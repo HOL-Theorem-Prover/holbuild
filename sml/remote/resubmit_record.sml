@@ -29,6 +29,7 @@ struct
 
 structure PR = HolbuildPlanRecord
 structure Base = HolbuildBuildExecBase
+structure File = HolbuildFileUtil
 structure RemoteClient = HolbuildBuildExecRemoteClient
 structure TheoryActions = HolbuildBuildExecTheoryActions
 structure TheoryCache = HolbuildBuildExecTheoryCache
@@ -245,24 +246,6 @@ fun track_executable () =
       (PR.stamp path)
   end handle OS.SysErr _ => started_executable := NONE
 
-fun regular_input path = #1 (Base.open_regular path ("not a regular file: " ^ path))
-
-fun checkout_hash path =
-  let
-    fun produce feed =
-      HolbuildFileUtil.with_input_stream (regular_input path) (fn input =>
-        let
-          fun read () =
-            case TextIO.inputN (input, 65536) of
-                "" => ()
-              | chunk => (feed chunk; read ())
-        in read () end)
-  in
-    case HolbuildHash.native_stream_sha256 produce of
-        SOME hash => hash
-      | NONE => HolbuildHash.string_sha256_large (HolbuildFileUtil.read_text_and_close (regular_input path))
-  end
-
 fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments
             {toolchain_key, action_toolchain_key} : checkout =
   let
@@ -328,10 +311,10 @@ fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments
         else changed path
       end
     val (semantic_file, semantic_key) = file (fn path =>
-      let val text = HolbuildFileUtil.read_text_and_close (regular_input path)
+      let val text = File.read_regular_text path
       in (HolbuildHash.string_sha256 text, HolbuildHolSharedCache.parse_theory_toolchain_key path text) end)
       theory_toolchain
-    val files = semantic_file :: map (#1 o file (fn path => (checkout_hash path, ())))
+    val files = semantic_file :: map (#1 o file (fn path => (File.hash_regular path, ())))
                                 (List.filter (fn path => path <> theory_toolchain) paths)
     fun digest path =
       case List.find (fn entry => #path entry = path) files of
@@ -461,7 +444,7 @@ type ready =
   {input_key : string, text : string,
    submission : unit -> {text : string, bundle : {hash : string, text : string} option},
    script : string, hash : string, name : string, scratch : (string * string) list,
-   plan_size : {selected : int, universe : int}, stamps_held : bool, record_verdict : unit -> unit}
+   plan_size : {selected : int, universe : int}, stamps_held : bool}
 
 datatype attempt = Ready of ready | Declined of string
 
@@ -537,7 +520,7 @@ fun checkout_record project (tc : HolbuildToolchain.t) =
     val argv = argv_stamp ()
     fun load path =
       let
-        val record = decode (HolbuildFileUtil.read_text_and_close (regular_input path))
+        val record = decode (File.read_regular_text path)
       in
         case record of
             {checkout = SOME {invocation, ...}, ...} =>
@@ -549,7 +532,7 @@ fun checkout_record project (tc : HolbuildToolchain.t) =
               then SOME record else NONE
           | _ => NONE
       end
-      handle Base.Error _ => NONE | IO.Io _ => NONE | OS.SysErr _ => NONE | PR.Error _ => NONE
+      handle IO.Io _ => NONE | OS.SysErr _ => NONE | PR.Error _ => NONE
     fun find [] = decline "no matching re-submit record"
       | find (path :: rest) = case load path of SOME record => record | NONE => find rest
     val paths = PR.records_newest_first (record_dir project)
@@ -577,7 +560,7 @@ fun attempt {project, tc : HolbuildToolchain.t, argv, plan_identity} =
     val {path = script, cache_path, deps} = #script record
     val recorded_hash = Option.map #hash (List.find (fn {path, ...} => path = script) (#files record))
     val marked = Option.isSome (#checkout record)
-    val hash_file = if marked then checkout_hash else HolbuildHash.file_sha256
+    val hash_file = if marked then File.hash_regular else HolbuildHash.file_sha256
     fun file_stamp path =
       if not marked then PR.stamp path
       else
@@ -689,8 +672,7 @@ fun attempt {project, tc : HolbuildToolchain.t, argv, plan_identity} =
   in
     Ready {input_key = input_key, text = text, submission = submission,
            script = script, hash = hash, name = #name record, scratch = scratch, plan_size = #plan_size record,
-           stamps_held = stamps_held,
-           record_verdict = fn () => Option.app (fn _ => recording (fn () => save project record)) (#checkout record)}
+           stamps_held = stamps_held}
   end
   handle Decline reason => Declined reason
 
@@ -742,10 +724,12 @@ fun active () = case !fast of Off => false | Fast _ => true
 val inline_files = 4
 
 fun small_file path =
-  let val input = if !Base.show_probe_handles then regular_input path else TextIO.openIn path
-  in HolbuildFileUtil.with_input_stream input (fn input =>
-    let val bytes = TextIO.inputN (input, HolbuildFileUtil.inline_max_bytes + 1)
-    in if size bytes > HolbuildFileUtil.inline_max_bytes then NONE else SOME bytes end) end
+  let val input = if !Base.show_probe_handles then #1 (File.open_regular path) else TextIO.openIn path
+  in
+    File.with_input_stream input (fn input =>
+      let val bytes = TextIO.inputN (input, File.inline_max_bytes + 1)
+      in if size bytes > File.inline_max_bytes then NONE else SOME bytes end)
+  end
 
 (* NONE lets the full planning path take over.  A coordinator that refuses
    the batch with inline files as a request it won't take (a 4xx other than
@@ -828,7 +812,7 @@ fun confirm_plan root_key =
       SOME {input_key, script, hash, ...} =>
         if root_key = input_key then true
         else
-          (note_decline (if ((if !Base.show_probe_handles then checkout_hash else HolbuildHash.file_sha256) script
+          (note_decline (if ((if !Base.show_probe_handles then File.hash_regular else HolbuildHash.file_sha256) script
                               handle _ => "") <> hash
                          then "an edit landed while the check ran"
                          else "the plan's input key differs");

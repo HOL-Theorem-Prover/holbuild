@@ -120,7 +120,6 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
                                 selected = #selected (#plan_size ready), universe = #universe (#plan_size ready)}
                           then
                             (drop_ahead (#stop planning);
-                             #record_verdict ready ();
                              HolbuildStatus.message_stderr
                                ("holbuild: remote execution: " ^ batch_reason batch_id reason progress ^ "\n");
                              HolbuildStatus.report_remote_failure

@@ -285,33 +285,25 @@ val probe_attempt = ref (NONE : string option)
 val probe_storage_failed = ref false
 fun probe_attempt_id () = getOpt (!probe_attempt, HolbuildTempPath.new_token ())
 
-(* The device and inode of a regular file, from its status. *)
+(* The device and inode of a file, from its status. *)
 fun stat_identity st =
-  if Posix.FileSys.ST.isReg st
-  then SOME (SysWord.toString (Posix.FileSys.devToWord (Posix.FileSys.ST.dev st)) ^ "." ^
-             SysWord.toString (Posix.FileSys.inoToWord (Posix.FileSys.ST.ino st)))
-  else NONE
+  SysWord.toString (Posix.FileSys.devToWord (Posix.FileSys.ST.dev st)) ^ "." ^
+  SysWord.toString (Posix.FileSys.inoToWord (Posix.FileSys.ST.ino st))
 
 (* The device and inode of the regular file at PATH, none for a link or another entry. *)
-fun file_identity path = stat_identity (Posix.FileSys.lstat path) handle OS.SysErr _ => NONE
+fun file_identity path =
+  let val st = Posix.FileSys.lstat path
+  in if Posix.FileSys.ST.isReg st then SOME (stat_identity st) else NONE end
+  handle OS.SysErr _ => NONE
 
 (* PATH opened once, without waiting for a writer, and the device and inode of
    the opened file, which must be a regular file: a pipe or another file put
    at the path meanwhile is neither waited on nor read.  Raises Error with
    WHAT otherwise. *)
 fun open_regular path what =
-  let
-    val fd =
-      Posix.FileSys.openf (path, Posix.FileSys.O_RDONLY, Posix.FileSys.O.nonblock)
-      handle OS.SysErr _ => raise Error what
-    val identity =
-      case stat_identity (Posix.FileSys.fstat fd) of
-          SOME identity => identity
-        | NONE => (Posix.IO.close fd; raise Error what)
-  in
-    (TextIO.mkInstream (TextIO.StreamIO.mkInstream (Posix.IO.mkTextReader {fd = fd, name = path, initBlkMode = true}, "")),
-     identity)
-  end
+  let val (input, st) = HolbuildFileUtil.open_regular path
+  in (input, stat_identity st) end
+  handle IO.Io _ => raise Error what
 
 (* The handles file a script's build left at PATH, read only if it is a
    regular file and no larger than the limit, so that neither a pipe nor a
