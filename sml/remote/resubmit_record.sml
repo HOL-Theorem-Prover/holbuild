@@ -478,11 +478,12 @@ fun save project (record : record) =
     PR.prune_records dir
   end
 
-fun recording f =
+fun recording fallback f =
   f () handle Thread.Interrupt => raise Thread.Interrupt
-       | e => if HolbuildStatus.verbose_mode ()
-              then HolbuildStatus.message_stderr ("holbuild: re-submit record not written: " ^ General.exnMessage e ^ "\n")
-              else ()
+       | e => (if HolbuildStatus.verbose_mode ()
+               then HolbuildStatus.message_stderr ("holbuild: re-submit record not written: " ^ General.exnMessage e ^ "\n")
+               else ();
+               fallback)
 
 (* ---- Writing ---- *)
 
@@ -548,19 +549,25 @@ fun checkout_for_plan targets plan node (plan_record : PR.t) ({invocation, absen
      files = inputs @ List.filter (fn {path = input, ...} => input <> path orelse keep_scratch) files, bindings = bindings}
   end
 
-fun write_checkout project tc argv targets last_plan_record snapshot options plan keys toolchain_key =
-  case (last_plan_record, snapshot, BP.root_nodes plan) of
-      (SOME plan_record, SOME snapshot, [node]) =>
-        if not (RemoteClient.is_theory_node node) orelse Option.isSome (RemoteClient.excluded_reason plan node)
-        then ()
-        else recording (fn () =>
-          write project argv plan_record (SOME (checkout_for_plan targets plan node plan_record snapshot))
-            {selected = length (BP.selected_nodes plan), universe = length (BP.universe_nodes plan)}
-            {runtime = HolbuildBuildExecProofSetup.runtime_identity (),
-             action_toolchain_key = #action_toolchain_key plan_record}
-            (RemoteClient.checkout_action plan_record options tc project plan keys toolchain_key
-                                          (not (null targets)) node))
-    | _ => ()
+fun prepare_checkout project tc argv targets last_plan_record snapshot options plan keys toolchain_key =
+  recording ignore (fn () =>
+    case (last_plan_record, snapshot, BP.root_nodes plan) of
+        (SOME plan_record, SOME snapshot, [node]) =>
+          if not (RemoteClient.is_theory_node node) orelse Option.isSome (RemoteClient.excluded_reason plan node)
+          then ignore
+          else
+            let
+              val exported = RemoteClient.checkout_action plan_record options tc project plan keys toolchain_key
+                                                           (not (null targets)) node
+              val plan_size = {selected = length (BP.selected_nodes plan), universe = length (BP.universe_nodes plan)}
+              val identity = {runtime = HolbuildBuildExecProofSetup.runtime_identity (),
+                              action_toolchain_key = #action_toolchain_key plan_record}
+            in
+              fn () => recording () (fn () =>
+                write project argv plan_record (SOME (checkout_for_plan targets plan node plan_record snapshot))
+                  plan_size identity exported)
+            end
+      | _ => ignore)
 
 fun on_local_failure plan record_verdict run =
   case BP.root_nodes plan of

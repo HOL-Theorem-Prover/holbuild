@@ -278,10 +278,11 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
         val marked = #probes_may_follow build_options andalso not detach andalso not (Option.isSome attach)
         val record_checkout = marked andalso record_verdict
         val root = case HolbuildBuildPlan.root_nodes plan of [node] => SOME node | _ => NONE
-        fun write_checkout () =
-          if record_checkout then HolbuildResubmit.write_checkout project tc resubmit_args targets (!last_plan_record) (!last_checkout)
-                           build_options plan keys toolchain_key
-          else ()
+        val write_checkout =
+          if record_checkout
+          then HolbuildResubmit.prepare_checkout project tc resubmit_args targets (!last_plan_record) (!last_checkout)
+                 build_options plan keys toolchain_key
+          else ignore
         fun record_proof_verdict input_key =
           case root of
               SOME node =>

@@ -398,7 +398,7 @@ fun run_once mode tc cli_jobs prepared
         val _ = if probes_may_follow then
                   (last_checkout := NONE;
                    Option.app (fn (record : HolbuildPlanRecord.t) =>
-                     HolbuildResubmit.recording (fn () =>
+                     HolbuildResubmit.recording () (fn () =>
                        last_checkout := SOME (HolbuildResubmit.capture project tc targets
                          {toolchain_key = #toolchain_key (#1 planned),
                           action_toolchain_key = #action_toolchain_key record}))) (!last_plan_record))
@@ -461,8 +461,8 @@ fun run_once mode tc cli_jobs prepared
         in
           if not probes_may_follow then run ()
           else
-            let fun write () =
-              HolbuildResubmit.write_checkout project tc (CommandLine.arguments ()) targets (!last_plan_record) (!last_checkout)
+            let val write =
+              HolbuildResubmit.prepare_checkout project tc (CommandLine.arguments ()) targets (!last_plan_record) (!last_checkout)
                 actual_options actual (actual_keys ()) actual_key
             in HolbuildResubmit.on_local_failure actual write run; write () end
         end

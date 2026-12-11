@@ -16,7 +16,7 @@ export HOLBUILD_TEST_DEPS_BUNDLE_BYTES=0
 unset REMOTE_ONLY
 tmpdir=$(make_temp_dir)
 cleanup() {
-  rm -f "${state:-}/hang"
+  rm -f "${state:-$tmpdir}/hang" "${state:-$tmpdir}/hold"
   cleanup_pids TERM "${server_pid:-}" "${coordinator_pid:-}" "${held_pid:-}"
   cleanup_temp_dir "$tmpdir"
 }
@@ -840,6 +840,27 @@ if ! can_trace_poly; then
   exit 0
 fi
 
+# A prebuilt toolchain can still need to provision its HOL source manifest.
+(
+  cp -a "$project" "$tmpdir/cold-manifest-project"
+  project=$tmpdir/cold-manifest-project
+  export HOLBUILD_CACHE=$tmpdir/cold-manifest-cache
+  built_entry=${HOLDIR%/*}
+  entry=$HOLBUILD_CACHE/hol-toolchains/${built_entry##*/}
+  mkdir -p "$entry"
+  for file in hol build.ok theory-toolchain; do
+    ln -s "$built_entry/$file" "$entry/$file"
+  done
+  cp -a "$built_entry/analysers" "$entry/"
+  write_marked cold-manifest 'FAIL_TAC "first verdict with provisioned manifest"'
+  check marked-cold-manifest 1 "${marked_options[@]}"
+  require_grep 'first verdict with provisioned manifest' "$tmpdir/marked-cold-manifest.log"
+  require_file "$entry/hol-source.manifest.toml"
+  python_marked accept
+  check marked-cold-manifest-repeat 1 "${marked_options[@]}"
+  resubmit marked-cold-manifest-repeat submitted
+)
+
 write_marked first 'FAIL_TAC "marked first"'
 check marked-first 1 "${marked_options[@]}"
 resubmit marked-first declined "no re-submit record"
@@ -1307,6 +1328,34 @@ python_marked accept
 sed -i 's/marked generator/marked generator edit/' "$project/src/BScript.sml"
 check marked-generator-edit 1 "${marked_options[@]}"
 resubmit marked-generator-edit submitted
+
+cp "$project/holproject.toml" "$tmpdir/marked-before-extra-dep"
+cat >> "$project/holproject.toml" <<'TOML'
+
+[actions.BTheory]
+extra_deps = ["gen/CheckoutGenerated.sml"]
+TOML
+cp "$project/src/BScript.sml" "$tmpdir/marked-before-generator-race"
+sed -i 's/marked generator edit/marked verdict with changing generator/' "$project/src/BScript.sml"
+touch "$state/hold"
+check marked-generator-race 1 "${marked_options[@]}" &
+held_pid=$!
+for _ in {1..600}; do
+  grep -q '^holbuild: remote marked:BTheory: running' "$tmpdir/marked-generator-race.log" 2>/dev/null && break
+  sleep 0.1
+done
+require_grep '^holbuild: remote marked:BTheory: running' "$tmpdir/marked-generator-race.log"
+cp "$project/generated.in" "$tmpdir/marked-generator-input"
+printf '(* generator input changed while following the batch *)\n' >> "$project/generated.in"
+rm "$state/hold"
+wait "$held_pid"
+held_pid=
+require_grep 'marked verdict with changing generator' "$tmpdir/marked-generator-race.log"
+cmp "$tmpdir/marked-generator-input" "$project/gen/CheckoutGenerated.sml"
+python_marked decline
+cp "$tmpdir/marked-generator-input" "$project/generated.in"
+mv "$tmpdir/marked-before-extra-dep" "$project/holproject.toml"
+mv "$tmpdir/marked-before-generator-race" "$project/src/BScript.sml"
 
 rm -f "$record_dir"/*
 mv "$project/holproject.toml" "$project/holbuild.toml"
