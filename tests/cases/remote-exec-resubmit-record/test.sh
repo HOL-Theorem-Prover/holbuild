@@ -721,7 +721,9 @@ validate_marked() {
 import os
 import shutil
 import sys
+from contextlib import nullcontext
 from pathlib import Path
+from unittest.mock import patch
 
 from holbuild_checkout import validate_checkout
 
@@ -729,11 +731,25 @@ project, executable, expected, *argv = sys.argv[1:]
 build_environment = dict(os.environ)
 os.environ["PATH"] = ""
 assert shutil.which("holbuild") is None
-record = validate_checkout(
-    Path(project), cwd=Path(project),
-    script=Path(os.environ.get("MARKED_SCRIPT", "src/BScript.sml")),
-    executable=Path(executable), argv=argv, environment=build_environment,
-)
+alternate = os.environ.get("MARKED_OPEN_INPUT")
+watched = Path(project).resolve() / "src/input.txt"
+real_open = os.open
+redirected = False
+
+def open_input(path: str, flags: int) -> int:
+    global redirected
+    if alternate is not None and Path(path) == watched:
+        redirected = True
+        path = alternate
+    return real_open(path, flags)
+
+with patch("os.open", side_effect=open_input) if alternate else nullcontext():
+    record = validate_checkout(
+        Path(project), cwd=Path(project),
+        script=Path(os.environ.get("MARKED_SCRIPT", "src/BScript.sml")),
+        executable=Path(executable), argv=argv, environment=build_environment,
+    )
+assert not alternate or redirected, "extra-input open was not exercised"
 assert (record is not None) == (expected == "accept"), record
 if record:
     assert record.theory == "marked:BTheory", record
@@ -807,8 +823,11 @@ reject_marked removed
 mv "$tmpdir/marked-lib" "$project/src/lib/CheckoutLib.sml"
 reset_marked_record
 
+cp "$project/src/input.txt" "$tmpdir/original-input"
 echo changed > "$project/src/input.txt"
-reject_marked extra-input
+# Python observes the changed input on stat but opens the original bytes
+# from another regular file. Both readers must decline this checkout.
+MARKED_OPEN_INPUT=$tmpdir/original-input reject_marked extra-input
 echo original > "$project/src/input.txt"
 reset_marked_record
 
