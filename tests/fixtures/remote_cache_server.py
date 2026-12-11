@@ -89,6 +89,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         while not (control / "action-get-release").exists():
             time.sleep(0.01)
 
+    @staticmethod
+    def claim_get_hold(marker: pathlib.Path) -> bool:
+        try:
+            os.close(os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        except FileExistsError:
+            return False
+        return True
+
     def hold_stale_get(self, key: str) -> None:
         """control/ac-stale-hold-<key>: the first GET served the stale entry
         of <key> (a prefetch's) is held until a GET with Cache-Control:
@@ -96,9 +104,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         stale entry; control/ac-stale-hold-<key>-released says which."""
         if not (control / f"ac-stale-hold-{key}").exists():
             return
-        try:
-            os.close(os.open(control / f"ac-stale-hold-{key}-held", os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-        except FileExistsError:
+        if not self.claim_get_hold(control / f"ac-stale-hold-{key}-held"):
             return
         recheck = control / f"ac-stale-hold-{key}-recheck"
         deadline = time.monotonic() + 10
@@ -127,9 +133,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         control/cas-get-wait-ac-released says which."""
         if control is None or not self.path.startswith("/cas/") or not (control / "cas-get-wait-ac").exists():
             return
-        try:
-            os.close(os.open(control / "cas-get-wait-ac-held", os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-        except FileExistsError:
+        if not self.claim_get_hold(control / "cas-get-wait-ac-held"):
             return
         armed = (control / "cas-get-wait-ac").stat().st_mtime
         deadline = time.monotonic() + 10

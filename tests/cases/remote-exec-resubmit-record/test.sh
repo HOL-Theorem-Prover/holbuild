@@ -136,20 +136,17 @@ open(path, "w").write("\n".join(lines))
 PY
 }
 
-# require_one_coordinator_connection LINES: the coordinator requests logged
-# after line LINES are the fast path's warm-up, its submission and its
-# events, all on the connection the warm-up opened while the action's files
-# uploaded; through the curl command (HOLBUILD_TEST_LIBCURL set), just the
-# submission and its events.
+# The curl command cannot reuse connections across requests, so it skips warm-up.
 require_one_coordinator_connection() {
-  tail -n +$(($1 + 1)) "$state/connections.log" | awk -v curl="${HOLBUILD_TEST_LIBCURL:+1}" '
+  local first_line=$(($1 + 1))
+  tail -n "+$first_line" "$state/connections.log" | awk -v curl="${HOLBUILD_TEST_LIBCURL:+1}" '
     { port[NR] = $1; request[NR] = $2 " " $3 }
     END { if (curl) exit !(NR == 2 && request[1] ~ /^POST \/v1\/batches\?/ &&
                            request[2] ~ /^GET \/v1\/batches\/[^\/]+\/events$/)
           exit !(NR == 3 && request[1] == "GET /v1/batches" && request[2] ~ /^POST \/v1\/batches\?/ &&
                  request[3] ~ /^GET \/v1\/batches\/[^\/]+\/events$/ && port[1] == port[2] && port[2] == port[3]) }' ||
     { echo "the fast path's coordinator requests did not share one connection:" >&2
-      tail -n +$(($1 + 1)) "$state/connections.log" >&2; return 1; }
+      tail -n "+$first_line" "$state/connections.log" >&2; return 1; }
 }
 
 # The first check sends A and B, of which no record is written; the second
