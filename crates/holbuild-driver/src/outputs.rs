@@ -6,7 +6,7 @@ use anyhow::Result;
 use crate::files::write_atomic;
 use crate::kv;
 use crate::plan::{Load, Node, Plan};
-use crate::sources::Source;
+use crate::sources::{Artifacts, Kind, Source};
 use crate::toolchain::Toolchain;
 
 /// Where each node's objects and key record go under `.holbuild`, and the
@@ -22,6 +22,7 @@ pub(crate) struct NodeOutputs {
     /// from `.hol/objs` beside it.
     objects: Vec<(PathBuf, String)>,
     record: PathBuf,
+    signature_objects: Option<[PathBuf; 2]>,
 }
 
 impl<'a> Outputs<'a> {
@@ -36,9 +37,12 @@ impl<'a> Outputs<'a> {
         let loads = node
             .loads
             .iter()
-            .map(|load| match load {
-                Load::Theory(name) | Load::Library(name) => name.clone(),
-                Load::Node(index) => object_stem(plan.nodes[*index].source).display().to_string(),
+            .filter_map(|load| match load {
+                Load::Theory(name) | Load::Library(name) => Some(name.clone()),
+                Load::Node(index) => {
+                    let source = plan.nodes[*index].source;
+                    (source.kind != Kind::Sig).then(|| object_stem(source).display().to_string())
+                }
             })
             .collect();
         let stem = object_stem(node.source);
@@ -47,19 +51,21 @@ impl<'a> Outputs<'a> {
             .objects(loads, &node.source.path)
             .into_iter()
             .flat_map(|object| {
-                let mut path = stem.clone().into_os_string();
-                path.push(format!(".{}", object.extension));
-                let path = PathBuf::from(path);
+                let path = with_object_extension(&stem, object.extension);
                 [
-                    (hol_objs_copy(&path), object.text.clone()),
-                    (path, object.text),
+                    (path.clone(), object.text.clone()),
+                    (hol_objs_copy(&path), object.text),
                 ]
-                .into_iter()
-                .rev()
             })
             .collect();
+        let signature_objects = matches!(node.artifacts, Artifacts::Implementation).then(|| {
+            let path = with_object_extension(&stem, "ui");
+            let copy = hol_objs_copy(&path);
+            [path, copy]
+        });
         NodeOutputs {
             objects,
+            signature_objects,
             record: self
                 .holbuild_dir
                 .join("dep")
@@ -80,6 +86,7 @@ impl<'a> Outputs<'a> {
             format!("source={}", source.relative_path),
         ];
         lines.extend(node.policy.lines());
+        lines.extend(node.extra_lines.iter().cloned());
         write_atomic(&outputs.record, &kv::render(&lines))?;
         Ok(())
     }
@@ -93,6 +100,10 @@ impl NodeOutputs {
             .iter()
             .all(|(path, text)| fs::read_to_string(path).is_ok_and(|found| found == *text));
         objects_current
+            && self
+                .signature_objects
+                .as_ref()
+                .is_none_or(|paths| paths.iter().all(|path| path.is_file()))
             && fs::read_to_string(&self.record).is_ok_and(|text| {
                 kv::find(&text, "input_key") == Some(key)
                     && kv::find(&text, "proofs") != Some("cached")
@@ -110,6 +121,12 @@ impl NodeOutputs {
 /// The source's object path without an extension.
 fn object_stem(source: &Source) -> PathBuf {
     source.package.obj_dir.join(source.relative_stem())
+}
+
+fn with_object_extension(stem: &Path, extension: &str) -> PathBuf {
+    let mut path = stem.as_os_str().to_os_string();
+    path.push(format!(".{extension}"));
+    path.into()
 }
 
 fn hol_objs_copy(path: &Path) -> PathBuf {

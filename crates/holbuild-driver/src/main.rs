@@ -18,17 +18,15 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 
 use crate::analysis::Analysis;
-use crate::cli::Invocation;
+use crate::cli::{Invocation, Mode};
 use crate::files::write_atomic;
 use crate::lock::ProjectLock;
 use crate::outputs::Outputs;
 use crate::plan::{Plan, Sigobj};
-use crate::project::Project;
-use crate::sources::Package;
-use crate::targets::Selection;
+use crate::project::{Graph, Project};
 use crate::toolchain::Toolchain;
 
 fn main() -> ExitCode {
@@ -45,31 +43,57 @@ fn main() -> ExitCode {
 fn build(invocation: Invocation) -> Result<()> {
     let started = Instant::now();
     let project = Project::discover(invocation.source_dir)?;
-    let holbuild_dir = project.holbuild_dir();
-    let _lock = ProjectLock::acquire(&holbuild_dir, "build")?;
-    let cache_root = toolchain::cache_root()?;
-    let toolchain = Toolchain::cached(&project.hol, &cache_root)?;
-    let package = Package::of_project(&project);
-    let sources = sources::discover(&project, &package)?;
-    let targets = Selection {
-        sources: &sources,
-        package: &package,
-        roots: &project.sources.roots,
+    if invocation.holdir.is_some() {
+        bail!("--holdir is no longer supported; declare dependencies.hol");
     }
-    .resolve(&invocation.targets, invocation.first_word.as_deref())?;
-    let jobs = invocation
-        .jobs
-        .or(project.jobs)
-        .map_or_else(default_jobs, NonZeroUsize::get);
-    let analysis = Analysis::new(&toolchain, &cache_root, jobs);
+    let cache_root = invocation
+        .cache_dir
+        .map_or_else(toolchain::cache_root, |path| Ok(std::path::absolute(path)?))?;
+    let graph = Graph::resolve(&project, &cache_root, invocation.kernel)?;
+    if matches!(invocation.mode, Mode::Context) {
+        if !invocation.targets.is_empty() {
+            bail!("usage: holbuild context [--trknl]");
+        }
+        return graph.write_context();
+    }
+    let jobs = invocation.jobs.or(project.jobs).map(NonZeroUsize::get);
+    let toolchain = Toolchain::ensure(graph.hol()?, &cache_root, invocation.kernel, jobs)?;
+    if matches!(invocation.mode, Mode::BuildHol) {
+        if !invocation.targets.is_empty() {
+            bail!("usage: holbuild buildhol [--trknl]");
+        }
+        println!("{}", toolchain.holdir.display());
+        return Ok(());
+    }
+    let holbuild_dir = project.holbuild_dir();
+    let operation = if invocation.dry_run {
+        "dry-run"
+    } else {
+        "build"
+    };
+    let _lock = ProjectLock::acquire(&holbuild_dir, operation)?;
+    let sources = graph.sources(&toolchain)?;
+    let targets = graph.targets(
+        &sources,
+        &invocation.targets,
+        invocation.first_word.as_deref(),
+    )?;
+    let analysis = Analysis::new(&toolchain, &cache_root, jobs.unwrap_or_else(default_jobs));
     let sigobj = toolchain.holdir.join("sigobj");
     let plan = Plan::new(&sources, &targets, &analysis, &Sigobj(&sigobj))?;
     let keys = plan.input_keys(&toolchain.action_key);
     dump_keys_if_requested(&plan, &keys)?;
+    if invocation.dry_run {
+        plan.describe(&keys);
+        return Ok(());
+    }
     let outputs = Outputs::new(&holbuild_dir, &toolchain);
     for (node, key) in plan.nodes.iter().zip(&keys) {
         let node_outputs = outputs.of(&plan, node);
-        if node_outputs.current(key) {
+        if !node.policy.always_reexecute && node_outputs.current(key) {
+            if invocation.verbose {
+                println!("{} is up to date", node.source.logical);
+            }
             continue;
         }
         node_outputs.write_objects()?;

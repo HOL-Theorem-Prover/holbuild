@@ -52,9 +52,16 @@ run() {
     echo "exit=$?" > "$out/status"
   )
   sed -i -E 's/finished in [0-9.]+s/finished/' "$out/stdout"
-  sed -i "s|$P|PROJECT|g" "$out/stdout" "$out/stderr"
-  for dir in obj dep; do
+  sed -i -e "s|$P|PROJECT|g" -e "s|$TMP/cache-$side|CACHE|g" "$out/stdout" "$out/stderr"
+  for dir in obj dep generate; do
     if [[ -d "$P/.holbuild/$dir" ]]; then cp -R "$P/.holbuild/$dir" "$out/$dir"; fi
+    for package in "$P/.holbuild/packages/"*; do
+      if [[ -d "$package/$dir" ]]; then
+        local dest="$out/packages/${package##*/}"
+        mkdir -p "$dest"
+        cp -R "$package/$dir" "$dest/$dir"
+      fi
+    done
   done
 }
 
@@ -123,6 +130,25 @@ module src/Z.sml Z
 compare roots
 compare roots-from-subdir src
 
+project grouped-roots '[build]
+members = ["src"]
+roots = ["@libs"]
+root_groups = ["other"]
+
+[build.groups.libs]
+include = ["src/lib"]
+exclude_globs = ["*Ignored.sml"]
+
+[build.groups.other]
+include_globs = ["src/Other.sml"]'
+module src/lib/Foo.sml Foo
+module src/lib/Ignored.sml Ignored
+module src/Other.sml Other
+module src/NotRoot.sml NotRoot
+compare grouped-roots
+compare group-target . @libs
+compare unknown-group . @missing
+
 project root-with-a-dot '[build]
 members = ["src"]
 roots = ["src/Mod.v2"]'
@@ -165,6 +191,15 @@ module src/A.sml A
 ln -s "$P" "$TMP/symlink-link"
 compare symlinked-source-dir . --source-dir "$TMP/symlink-link"
 
+project original-directory
+module src/A.sml A
+mkdir "$P/other"
+printf '[invalid]\n' > "$P/other/holbuild.toml"
+(
+  export HOLBUILD_ORIG_CWD="$P"
+  compare original-directory other A
+)
+
 project cycle
 module src/A.sml A 'val x = B.y'
 module src/B.sml B 'val y = A.x'
@@ -179,8 +214,116 @@ compare unknown-theory-mention
 project signature
 printf 'signature Foo = sig val x : int end\n' > "$P/src/Foo.sig"
 module src/Foo.sml Foo
-REFUSABLE=1 compare signature-by-path . src/Foo.sml
-REFUSABLE=1 compare signature-by-name . Foo
+compare signature-by-path . src/Foo.sml
+compare signature-by-name . Foo
+compare signature-file . src/Foo.sig
+module src/A.sml A 'val x = Foo.x'
+module src/Z.sml Z
+module src/Consumer.sml Consumer 'open listTheory val x = Foo.x + A.x + Z.x'
+compare signature-load-order . Consumer
+
+project split-signature
+mkdir -p "$P/src/a" "$P/src/z"
+printf 'signature Foo = sig type t = A.t end\n' > "$P/src/a/Foo.sig"
+module src/a/A.sml A 'type t = int'
+module src/z/Foo.sml Foo 'type t = int val x = 1'
+module src/a/Consumer.sml Consumer 'open listTheory val x = Foo.x + Z.x'
+module src/z/Z.sml Z
+compare split-signature-load-order . Consumer
+
+project checkout-and-shim
+dep_repo="$TMP/dep-repo"
+mkdir -p "$dep_repo"/src "$dep_repo"/extra
+printf '[project]\nname = "dep"\n[build]\nmembers = ["src"]\n' > "$dep_repo/holproject.toml"
+printf 'structure Dependency = struct val x = 1 end\n' > "$dep_repo/src/Dependency.sml"
+printf 'structure Extra = struct val x = Dependency.x + 1 end\n' > "$dep_repo/extra/Extra.sml"
+dep_rev=$(init_git_repo "$dep_repo")
+cat >> "$P/holproject.toml" <<TOML
+
+[dependencies.dep]
+git = "$dep_repo"
+rev = "$dep_rev"
+
+[dependencies.extra]
+from = "dep"
+path = "extra"
+manifest = "extra.toml"
+TOML
+printf '[project]\nname = "extra"\n' > "$P/extra.toml"
+module src/Consumer.sml Consumer 'val x = Extra.x'
+compare checkout-and-shim . Consumer
+for side in base new; do
+  bin=$BASE_BIN
+  if [[ $side == new ]]; then bin=$NEW_BIN; fi
+  rm -rf "$P/.holbuild"
+  run "$side" "$bin" "$TMP/out/dependency-context/$side" . context
+done
+verdict dependency-context "$TMP/out/dependency-context/base" "$TMP/out/dependency-context/new"
+
+cat > "$P/.holconfig.toml" <<'TOML'
+[overrides.dep]
+path = "${DIFFERENTIAL_DEP}"
+TOML
+export DIFFERENTIAL_DEP="$dep_repo"
+compare checkout-override . Consumer
+for side in base new; do
+  bin=$BASE_BIN
+  if [[ $side == new ]]; then bin=$NEW_BIN; fi
+  rm -rf "$P/.holbuild"
+  run "$side" "$bin" "$TMP/out/override-context/$side" . context
+done
+verdict override-context "$TMP/out/override-context/base" "$TMP/out/override-context/new"
+unset DIFFERENTIAL_DEP
+
+project generator-and-action-inputs
+module src/A.sml A
+cat > "$P/mk-module" <<'SH'
+#!/bin/sh
+set -eu
+printf 'structure Generated = struct val x = 1 end\n' > "src/$1.sml"
+SH
+printf 'declared library input\n' > "$P/scratch.txt"
+cat >> "$P/holproject.toml" <<'TOML'
+
+[generate_templates.module]
+command = ["sh", "mk-module", "{file}"]
+inputs = ["mk-module"]
+outputs = ["./src/{file}.sml"]
+
+[[generate]]
+name = "create"
+template = "module"
+files = ["Generated"]
+
+[[generate]]
+name = "data"
+command = ["sh", "-c", "printf fixture > data/generated/data.txt"]
+outputs = ["data/generated/data.txt"]
+
+[actions.Consumer]
+deps = ["A"]
+loads = ["bossLib"]
+extra_inputs = ["scratch.txt", "data/generated"]
+TOML
+module src/Consumer.sml Consumer 'val x = Generated.x'
+for side in base new; do
+  bin=$BASE_BIN
+  if [[ $side == new ]]; then bin=$NEW_BIN; fi
+  rm -rf "$P/.holbuild"
+  rm -rf "$P/data"
+  rm -f "$P/src/Generated.sml"
+  run "$side" "$bin" "$TMP/out/generator-and-action-inputs/$side/first" . build Consumer
+  run "$side" "$bin" "$TMP/out/generator-and-action-inputs/$side/repeat" . build Consumer
+done
+verdict generator-and-action-inputs "$TMP/out/generator-and-action-inputs/base" "$TMP/out/generator-and-action-inputs/new"
+
+project invalid-generator-template
+cat >> "$P/holproject.toml" <<'TOML'
+
+[generate_templates.bad]
+command = "not-an-array"
+TOML
+compare invalid-generator-template
 
 project command-word
 module src/A.sml A

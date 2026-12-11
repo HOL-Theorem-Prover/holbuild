@@ -11,3 +11,21 @@ pub(crate) fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     file.persist(path)?;
     Ok(())
 }
+
+pub(crate) fn remove_obsolete_lock_dir(path: &Path, kind: &str) -> io::Result<()> {
+    if fs::symlink_metadata(path).is_ok_and(|info| info.is_dir()) {
+        match fs::remove_dir_all(path) {
+            Ok(()) => eprintln!(
+                "holbuild: warning: removing obsolete directory {kind} lock: {}",
+                path.display()
+            ),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}

@@ -3,7 +3,14 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
+use sha1::Sha1;
 use sha2::{Digest, Sha256};
+
+/// The data's SHA-1, for compatibility with the Git mirror cache.
+#[must_use]
+pub fn sha1_hex(data: impl AsRef<[u8]>) -> String {
+    hex(&Sha1::digest(data))
+}
 
 /// The data's SHA-256, in lowercase hex.
 #[must_use]
@@ -32,7 +39,7 @@ pub fn file_sha256(path: &Path) -> io::Result<String> {
 fn hex(bytes: &[u8]) -> String {
     bytes
         .iter()
-        .fold(String::with_capacity(64), |mut text, byte| {
+        .fold(String::with_capacity(bytes.len() * 2), |mut text, byte| {
             write!(text, "{byte:02x}").ok();
             text
         })
