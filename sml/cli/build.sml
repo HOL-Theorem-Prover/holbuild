@@ -85,7 +85,7 @@ fun plan_entries (tc : HolbuildToolchain.t) components index entries =
 fun run_once mode tc cli_jobs prepared
     ({dry_run, watch, force, use_cache, verify_cache, skip_checkpoints,
       no_checkpoint_saves, checkpoint_seconds, fail_fast, all_checkpoints,
-      proof_steps, new_ir, proof_scope, tactic_timeout, tactic_timeout_set,
+      proof_steps, proof_scope, tactic_timeout, tactic_timeout_set,
       heavy_tactic_timeout, trace_steps, repl_on_failure, retain_debug_artifacts,
       warn_unreachable, emit_output_hashes, allow_cache_timeout_discrepancy,
       promote_preload, check_only}, targets) =
@@ -98,12 +98,11 @@ fun run_once mode tc cli_jobs prepared
     val trknl = HolbuildToolchain.kernel_variant_tracing (#kernel_variant tc)
     val debug_proof_steps = trace_steps orelse tactic_timeout_set orelse Option.isSome heavy_tactic_timeout orelse repl_on_failure orelse
                             proof_scope = HolbuildTacticTimeoutPolicy.ProofAll
-    val (skip_checkpoints, proof_steps, new_ir) =
+    val (skip_checkpoints, proof_steps) =
       if trknl then
         (skip_checkpoints orelse not repl_on_failure,
-         proof_steps andalso debug_proof_steps,
-         new_ir andalso debug_proof_steps)
-      else (skip_checkpoints, proof_steps, new_ir)
+         proof_steps andalso debug_proof_steps)
+      else (skip_checkpoints, proof_steps)
     val _ = HolbuildStatus.set_retain_debug_artifacts retain_debug_artifacts
     val jobs = if repl_on_failure then 1 else Project.effective_jobs project cli_jobs
     val _ = HolbuildDependencies.set_analyser_jobs jobs
@@ -122,8 +121,6 @@ fun run_once mode tc cli_jobs prepared
         raise Error "--repl-on-failure requires checkpoints; remove --skip-checkpoints"
       else if no_checkpoint_saves andalso repl_on_failure then
         raise Error "--repl-on-failure starts from the checkpoints a failure saves; remove --no-checkpoint-saves"
-      else if not proof_steps andalso new_ir then
-        raise Error "proof steps are required for proof IR; remove --skip-proof-steps"
       else if not proof_steps andalso tactic_timeout_set then
         raise Error "--tactic-timeout requires proof steps; remove --skip-proof-steps"
       else if not proof_steps andalso Option.isSome heavy_tactic_timeout then

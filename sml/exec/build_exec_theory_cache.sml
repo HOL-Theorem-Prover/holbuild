@@ -485,24 +485,15 @@ fun transient_stage_mldep_in_manifest text =
           | _ => NONE)
     (cache_manifest_lines text)
 
-fun drop_cache_manifest_if_unchanged root input_key old_text =
-  let
-    val dropped = ref false
-    fun drop () =
-      case HolbuildCache.get_action root input_key of
-          SOME current =>
-            if current = old_text then
-              (HolbuildCache.remove_action root input_key; dropped := true)
-            else ()
-        | NONE => ()
-    val _ = HolbuildCache.with_action_publish_lock_wait root input_key drop
-  in
-    !dropped
-  end
+fun drop_cache_manifest_if_unchanged root cause input_key old_text =
+  HolbuildCache.with_action_publish_lock_wait root input_key (fn () =>
+    if HolbuildCache.get_action root input_key = SOME old_text then
+      (HolbuildCache.remove_action root cause input_key; true)
+    else false)
 
 fun transient_cache_manifest_error root input_key manifest manifest_text dep =
   let
-    val dropped = drop_cache_manifest_if_unchanged root input_key manifest_text
+    val dropped = drop_cache_manifest_if_unchanged root HolbuildCacheBackend.Transient input_key manifest_text
     val action = if dropped then "; deleted cache manifest" else "; cache manifest not deleted because manifest changed"
   in
     raise Base.Error ("cache manifest contains transient stage mldep: " ^ dep ^ action)
