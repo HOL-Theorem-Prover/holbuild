@@ -91,6 +91,18 @@ fn log_receives_stdout_and_stderr() {
 }
 
 #[test]
+fn children_read_end_of_input_while_the_parent_pipe_stays_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("child.log");
+    let flags = ["--log", log.to_str().unwrap()];
+    let child = supervisor(dir.path(), &flags, &shell("timeout 5 cat; echo $?"))
+        .spawn()
+        .unwrap();
+    assert_eq!(finish(child), 0);
+    assert_eq!(fs::read_to_string(&log).unwrap(), "0\n");
+}
+
+#[test]
 fn parent_death_while_waiting_for_the_lease_starts_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let lease = dir.path().join("lease");
