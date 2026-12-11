@@ -865,6 +865,10 @@ fun restore_record {graph, tc : HolbuildToolchain.t, fingerprint, start_ns} text
        generator made of it. *)
     val generator_files = Binaryset.addList (Binaryset.empty String.compare, #generator_files record)
     val rehashed = ref 0
+    val hash_file =
+      case HolbuildManifestUtil.checkout_reads () of
+          HolbuildManifestUtil.Untracked => HolbuildHash.file_sha256
+        | _ => HolbuildFileUtil.hash_regular
     val hashes =
       List.foldl
         (fn ({path, stamp = recorded, racy, hash} : file, map) =>
@@ -874,7 +878,7 @@ fun restore_record {graph, tc : HolbuildToolchain.t, fingerprint, start_ns} text
                  (note_stamp path st;
                   if not racy andalso same_stamp (st, recorded) then Binarymap.insert(map, path, hash)
                   else
-                    let val now = HolbuildHash.file_sha256 path handle _ => fall ("cannot read " ^ path)
+                    let val now = hash_file path handle _ => fall ("cannot read " ^ path)
                     in
                       if now <> hash andalso Binaryset.member(generator_files, path)
                       then fall ("a generator's file changed: " ^ path)
