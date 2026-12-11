@@ -377,11 +377,17 @@ fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes
     fun note kind freed =
       evicted :=
         (case List.partition (fn (k, _, _) => k = kind) (!evicted) of
-             ([(_, families, bytes)], rest) => (kind, families + 1, bytes + freed) :: rest
-           | _ => (kind, 1, freed) :: !evicted)
+             ([], rest) => (kind, 1, freed) :: rest
+           | ((_, families, bytes) :: _, rest) => (kind, families + 1, bytes + freed) :: rest)
     fun kind name : cache_family list -> cache_family list =
       map (fn {mtime, evict} =>
-             {mtime = mtime, evict = fn () => let val freed = evict () in Option.app (fn bytes => if bytes > 0 then note name bytes else ()) freed; freed end})
+        {mtime = mtime,
+         evict = fn () =>
+           case evict () of
+               NONE => NONE
+             | result as SOME bytes =>
+                 (if bytes > 0 then note name bytes else ();
+                  result)})
     fun measure_shared () =
       let
         val measured = Time.toNanoseconds (Time.now ())

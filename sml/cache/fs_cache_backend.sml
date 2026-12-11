@@ -327,14 +327,16 @@ fun entry_present path =
   handle e as OS.SysErr (_, SOME err) =>
     if err = Posix.Error.noent orelse err = Posix.Error.notdir then false else raise e
 
-(* Dropping a manifest that isn't there mutates nothing, so it leaves the
-   generation alone; the check is repeated under the lock. *)
+(* Skip taking the lock for an absent manifest. A concurrent remover may
+   win while we wait, so check again before bumping the generation. *)
 fun remove_action cache key =
-  let
-    val path = action_manifest cache key
-    fun remove () = if entry_present path then mutate_manifests cache (fn () => remove_file path) else ()
+  let val path = action_manifest cache key
   in
-    if entry_present path then with_manifest_lock cache remove else ()
+    if entry_present path then
+      with_manifest_lock cache (fn () =>
+        if entry_present path then mutate_manifests cache (fn () => remove_file path)
+        else ())
+    else ()
   end
 
 fun get_action cache key =
