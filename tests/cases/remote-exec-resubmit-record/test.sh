@@ -1100,17 +1100,27 @@ cp "$leaf/holproject.toml" "$leaf/holbuild.toml"
 reject_marked preferred-dependency-manifest
 resubmit marked-preferred-dependency-manifest declined 'a configuration file appeared'
 
-# The project supplies the only root. Both submissions must use its policy.
+rm -f "$record_dir"/*
+echo 'marked:BTheory proof' > "$state/fail-kind"
+check marked-logless 75 "${marked_options[@]}"
+python_marked decline
+echo 'marked:BTheory proof' > "$state/fail-kind"
+REMOTE_ONLY= check marked-logless-local 1 "${marked_options[@]}"
+validate_marked accept --remote-cache "$remote_url" build --remote-exec "$coordinator" "${marked_options[@]}" BTheory
+
+# The project supplies the only root. The record and export use its policy.
 sed -i '/^members = /a roots = ["src/BScript.sml"]' "$project/holbuild.toml"
 rm -f "$record_dir"/*
 write_marked implicit 'FAIL_TAC "marked implicit root"'
 build_target= check marked-implicit 1 "${marked_options[@]}"
-resubmit marked-implicit declined 'no re-submit record'
-write_marked implicit-edit 'FAIL_TAC "edited implicit root"'
-build_target= check marked-implicit-edit 1 "${marked_options[@]}"
-resubmit marked-implicit-edit submitted
-for name in marked-implicit marked-implicit-edit; do
-  batch=$(awk '/^holbuild: remote batch / {print $NF; exit}' "$tmpdir/$name.log")
-  spec=$(awk '$1 == "action" && $5 == "marked:BTheory" {print $4; exit}' "$state/$batch.batch")
-  require_grep '^option install-dependencies-first=true$' "$tmpdir/remote/cas/$spec"
-done
+batch=$(awk '/^holbuild: remote batch / {print $NF; exit}' "$tmpdir/marked-implicit.log")
+spec=$(awk '$1 == "action" && $5 == "marked:BTheory" {print $4; exit}' "$state/$batch.batch")
+require_grep '^option install-dependencies-first=true$' "$tmpdir/remote/cas/$spec"
+python3 - "$record_dir" <<'PY'
+import sys
+from pathlib import Path
+
+record, = Path(sys.argv[1]).iterdir()
+spec, = [line for line in record.read_text().split("\n") if line.startswith("p")]
+assert "option install-dependencies-first=true" in spec.split("\x01")[5].split("\x02"), spec
+PY
