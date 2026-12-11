@@ -355,7 +355,7 @@ class _Record:
         (theory, _) = single["n"]
         (_, _) = single["a"]
         (_,) = single["x"]
-        (runtime, _, deps_key, _, _, _, _, _) = single["p"]
+        (runtime, _, deps_key, target, _, _, _, _) = single["p"]
         (hol_stamp, state_stamp, toolchain_racy) = single["T"]
         (selected, universe) = single["z"]
         _ = _Stamp.parse(hol_stamp)
@@ -372,6 +372,7 @@ class _Record:
             or not all(
                 _DIGEST.fullmatch(value) for value in (argv, env, runtime, deps_key)
             )
+            or not target
             or single.keys() != set("FITSnapxzCN")
             or script not in file_paths
             or not {executable, poly} <= input_paths
