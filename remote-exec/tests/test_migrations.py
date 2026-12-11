@@ -13,10 +13,9 @@ import sqlalchemy as sa
 from alembic import command
 from alembic.config import Config
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
-from sqlalchemy.sql.elements import TextClause
 
 from conftest import REMOTE_EXEC_DIR
-from helpers import FakeCache, ac_key, batch, build, input_key, spec, submit
+from helpers import FakeCache, ac_key, batch, blocked_by, build, input_key, spec, submit, wait_for_backend
 from remote_exec.coordinator import Coordinator
 
 NEW_COLUMNS = {"finished_at", "worker"}
@@ -68,16 +67,8 @@ async def migration_process(
             await process.communicate()
 
 
-async def wait_for_backend(watch: AsyncConnection, query: TextClause) -> int:
-    while (pid := await watch.scalar(query)) is None:
-        await asyncio.sleep(0.01)
-    return pid
-
-
 async def locked_migrator(watch: AsyncConnection, blocker_pid: int) -> int:
-    pid = await wait_for_backend(watch, sa.text(
-        "SELECT pid FROM pg_stat_activity WHERE :blocker = ANY(pg_blocking_pids(pid))"
-    ).bindparams(blocker=blocker_pid))
+    pid = await blocked_by(watch, blocker_pid)
     assert await watch.scalar(sa.text(
         "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = :pid AND locktype = 'advisory'"
         " AND classid = 1752132706 AND objid = 2 AND objsubid = 2 AND granted)"

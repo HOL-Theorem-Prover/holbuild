@@ -2,10 +2,9 @@ import asyncio
 import os
 from logging.config import fileConfig
 
-from sqlalchemy import Boolean, pool, select
+from sqlalchemy import Boolean, func, pool, select
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
-from sqlalchemy.sql.functions import Function
 
 from alembic import context
 
@@ -18,9 +17,9 @@ LOCK_TIMEOUT_ENV = "REMOTE_EXEC_MIGRATION_LOCK_TIMEOUT_SECONDS"
 
 async def _acquire_migration_lock(connection: AsyncConnection, timeout: int) -> None:
     isolation = await connection.get_isolation_level()
-    # Concurrent index builds can wait on snapshots, including a blocking lock request's.
+    # A transaction left open between polls could hold up CREATE INDEX CONCURRENTLY.
     await connection.execution_options(isolation_level="AUTOCOMMIT")
-    lock = select(Function[bool]("pg_try_advisory_lock", 1752132706, 2, type_=Boolean()))
+    lock = select(func.pg_try_advisory_lock(1752132706, 2, type_=Boolean()))
     try:
         async with asyncio.timeout(timeout):
             while not await connection.scalar(lock):
