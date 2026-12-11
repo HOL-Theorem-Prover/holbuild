@@ -98,8 +98,9 @@ fun remote_proof_failure (options : ProofSetup.build_options) tc project plan ke
     Base.detail_time_phase "build.remote_failure.report" (fn () =>
       diagnose node
       handle Base.Error _ => NONE
-           | e as HolbuildRemoteCache.Unavailable _ =>
-               if ProofSetup.probe_points_enabled (TheoryActions.checkpoint_policy_for_node options project node)
+           | e =>
+               if ProofSetup.probe_points_enabled (TheoryActions.checkpoint_policy_for_node options project node) andalso
+                  (case e of HolbuildRemoteCache.Unavailable _ => true | OS.SysErr _ => true | IO.Io _ => true | _ => false)
                then NONE else raise e)
   end
 

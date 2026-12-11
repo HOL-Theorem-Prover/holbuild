@@ -499,8 +499,14 @@ fun with_marked_logs f =
   (Mutex.lock marked_logs_lock; (f () before Mutex.unlock marked_logs_lock)
    handle e => (Mutex.unlock marked_logs_lock; raise e))
 
+(* The logs the host rejected, with the reason: a rejected log is never
+   copied again, so that nothing is stored or printed for its run. *)
+val rejected_logs : (string * string) list ref = ref []
+
 fun set_marked_log path identity =
-  with_marked_logs (fn () => marked_logs := (path, identity) :: List.filter (fn (p, _) => p <> path) (!marked_logs))
+  with_marked_logs (fn () =>
+    (rejected_logs := List.filter (fn (p, _) => p <> path) (!rejected_logs);
+     marked_logs := (path, identity) :: List.filter (fn (p, _) => p <> path) (!marked_logs)))
 
 fun mark_child_log path = set_marked_log path NONE
 
@@ -512,7 +518,8 @@ fun create_child_log path =
 (* What replaces a log the host rejected, which may hold a script's own block
    of handles. *)
 fun reject_probe_log path reason =
-  (HolbuildRemoveTree.remove path; write_text path ("holbuild: the build log was rejected: " ^ reason ^ "\n"))
+  (with_marked_logs (fn () => rejected_logs := (path, reason) :: List.filter (fn (p, _) => p <> path) (!rejected_logs));
+   HolbuildRemoveTree.remove path; write_text path ("holbuild: the build log was rejected: " ^ reason ^ "\n"))
   handle _ => ()
 
 (* The marked log at PATH, replaced by the host's own copy made through a
@@ -524,9 +531,10 @@ fun reject_probe_log path reason =
    inode compared, so that a pipe or another file put in its place is
    neither waited on nor copied.  An unmarked log is left alone. *)
 fun neutralize_probe_log path =
-  (case with_marked_logs (fn () => List.find (fn (p, _) => p = path) (!marked_logs)) of
-      NONE => ()
-    | SOME (_, registered) =>
+  (case with_marked_logs (fn () => (List.find (fn (p, _) => p = path) (!rejected_logs), List.find (fn (p, _) => p = path) (!marked_logs))) of
+      (SOME (_, reason), _) => raise Error reason
+    | (NONE, NONE) => ()
+    | (NONE, SOME (_, registered)) =>
         let
           val (input, opened) = open_regular path "the build log is not the regular file of the build"
           val () =
@@ -557,7 +565,6 @@ fun neutralize_probe_log path =
                       (remove_file tmp handle _ => ());
                       probe_storage_failed := true;
                       reject_probe_log path reason;
-                      (set_marked_log path (file_identity path) handle _ => ());
                       raise Error reason
                     end);
           set_marked_log path (file_identity path)

@@ -477,9 +477,15 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                               (if kind = "cancelled" then ()
                                else HolbuildStatus.message_stderr ("holbuild: remote " ^ theory ^ ": " ^ kind ^ "\n")))
                            cancelled_logs;
-                  settle_reporting cancelled_logs true logs []
-                    (HolbuildRemoteBuildFollow.failure_logs proof_keys failed_before @
-                     HolbuildRemoteBuildFollow.stopped_logs cancelled_logs);
+                  let
+                    val listed = map (fn ({input_key, ...} : HolbuildRemoteExec.action_failure) => input_key) (failed_before @ cancelled_logs)
+                    val omitted = List.filter (fn (key, _, _) => not (List.exists (fn k => k = key) listed))
+                                              (unfetched seen_logs proof_keys logs)
+                  in
+                    settle_reporting cancelled_logs true logs []
+                      (HolbuildRemoteBuildFollow.failure_logs proof_keys failed_before @
+                       HolbuildRemoteBuildFollow.stopped_logs cancelled_logs @ omitted)
+                  end;
                   (* Whoever cancelled it stopped this work, so a --remote-only
                      build doesn't ask for it to be built locally instead. *)
                   if remote_only then raise Error ("remote execution: " ^ reason) else fall_back reason

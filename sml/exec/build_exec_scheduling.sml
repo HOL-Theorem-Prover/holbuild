@@ -1933,10 +1933,11 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
           | NONE => false
       end
     fun required_log node =
-      TheoryActions.force_node options project node orelse
-      ProofSetup.trace_steps (TheoryActions.checkpoint_policy_for_node options project node) orelse
-      (ProofSetup.probe_points_enabled (TheoryActions.checkpoint_policy_for_node options project node) andalso
-       reported_by_build node)
+      let val policy = TheoryActions.checkpoint_policy_for_node options project node
+      in
+        if ProofSetup.probe_points_enabled policy then reported_by_build node
+        else TheoryActions.force_node options project node orelse ProofSetup.trace_steps policy
+      end
     fun restore node =
       let
         val traced = ProofSetup.trace_steps (TheoryActions.checkpoint_policy_for_node options project node)

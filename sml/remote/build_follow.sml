@@ -95,7 +95,7 @@ fun settle_logs_around restore_finished build_options project node_with_input_ke
     val finished = settle restore_finished
     val last = fetch optional
   in
-    case finished of SOME _ => finished | NONE => (case first of SOME _ => first | NONE => last)
+    case first of SOME _ => first | NONE => (case finished of SOME _ => finished | NONE => last)
   end
 
 fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, node_with_input_key,
