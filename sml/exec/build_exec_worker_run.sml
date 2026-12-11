@@ -238,7 +238,7 @@ fun cone_generation cache =
       NONE =>
         if isSome (HolbuildCache.manifest_generation cache) then NONE
         else
-          ((HolbuildCache.with_manifest_mutation cache (fn () => ());
+          ((HolbuildCache.with_manifest_mutation cache HolbuildCacheBackend.Settle (fn () => ());
             settled_generation cache)
            handle e as IO.Io _ => (Base.warn ("no cone generation: " ^ General.exnMessage e); NONE)
                 | e as OS.SysErr _ => (Base.warn ("no cone generation: " ^ General.exnMessage e); NONE)
@@ -287,7 +287,7 @@ fun write_cone_record cache path generation ({deps_output_key, skipped} : cone_c
    record of its generation when the manifests didn't move. *)
 fun forget_cone_record cache {path, generation} =
   (Base.remove_file path;
-   if settled_generation cache = SOME generation then HolbuildCache.with_manifest_mutation cache (fn () => ()) else ())
+   if settled_generation cache = SOME generation then HolbuildCache.with_manifest_mutation cache HolbuildCacheBackend.Forget (fn () => ()) else ())
 
 fun dep_hashes_with dat file stem : dep_hashes =
   {dat = dat (stem ^ ".dat"), files = map (fn suffix => file (stem ^ suffix)) Resident.hashed_suffixes}

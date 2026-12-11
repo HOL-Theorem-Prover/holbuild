@@ -42,10 +42,10 @@ fun put_action root policy request = HolbuildFSCacheBackend.put_action (filesyst
 fun write_action root request = HolbuildFSCacheBackend.write_action (filesystem_cache root) request
 fun write_action_repair root repair request =
   HolbuildFSCacheBackend.write_action_repair (filesystem_cache root) repair request
-fun remove_action root key = HolbuildFSCacheBackend.remove_action (filesystem_cache root) key
+fun remove_action root cause key = HolbuildFSCacheBackend.remove_action (filesystem_cache root) cause key
 fun manifest_generation root = HolbuildFSCacheBackend.manifest_generation (filesystem_cache root)
 fun manifests_settled root = HolbuildFSCacheBackend.manifests_settled (filesystem_cache root)
-fun with_manifest_mutation root f = HolbuildFSCacheBackend.with_manifest_mutation (filesystem_cache root) f
+fun with_manifest_mutation root cause f = HolbuildFSCacheBackend.with_manifest_mutation (filesystem_cache root) cause f
 val manifest_bumps = HolbuildFSCacheBackend.manifest_bumps
 fun touch_action root key = HolbuildFSCacheBackend.touch_action (filesystem_cache root) key
 fun has_blob root hash = HolbuildFSCacheBackend.has_blob (filesystem_cache root) hash
@@ -280,7 +280,7 @@ fun collect_live_actions cutoff root candidates =
     fun vacate action_dir =
       let val tombstone = Path.concat(tmp_dir root, Path.file action_dir ^ "." ^ HolbuildTempPath.suffix ())
       in
-        (with_manifest_mutation root (fn () => FS.rename {old = action_dir, new = tombstone});
+        (with_manifest_mutation root HolbuildCacheBackend.Stale (fn () => FS.rename {old = action_dir, new = tombstone});
          defer_tree tombstone)
         handle e => if missing_entry e andalso not (entry_exists action_dir) then () else raise e
       end

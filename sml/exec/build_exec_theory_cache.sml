@@ -492,7 +492,7 @@ fun drop_cache_manifest_if_unchanged root input_key old_text =
       case HolbuildCache.get_action root input_key of
           SOME current =>
             if current = old_text then
-              (HolbuildCache.remove_action root input_key; dropped := true)
+              (HolbuildCache.remove_action root HolbuildCacheBackend.Mismatch input_key; dropped := true)
             else ()
         | NONE => ()
     val _ = HolbuildCache.with_action_publish_lock_wait root input_key drop

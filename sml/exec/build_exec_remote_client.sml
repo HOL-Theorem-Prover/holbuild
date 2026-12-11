@@ -629,7 +629,7 @@ fun drop_local_cache_entries keys =
   let val root = HolbuildCache.cache_root ()
   in
     List.app (fn key => HolbuildCache.with_action_publish_lock_wait root key
-                          (fn () => HolbuildCache.remove_action root key))
+                          (fn () => HolbuildCache.remove_action root HolbuildCacheBackend.Drop key))
              keys
   end
 

@@ -207,9 +207,9 @@ evicted "$cache/blobs/$blob2" "a blob whose entry was evicted"
 evicted "$cache/blobs/$orphan" "an old unreferenced blob"
 kept "$cache/blobs/$recent_orphan" "a recently used unreferenced blob"
 evicted "$cache/theory-modules/old.pmo" "an old compiled theory module"
-sweep=$(grep -E '^holbuild: worker cache sweep \(ms\): (wait=[0-9]+ )?walk=[0-9]+ families=[0-9]+ evict=[0-9]+ rewalk=[0-9]+; evicted \(families/apparent bytes\):( [a-z]+=[0-9]+/[0-9]+)+$' \
+sweep=$(grep -E '^holbuild: worker cache sweep \(ms\): (wait=[0-9]+ )?walk=[0-9]+ families=[0-9]+ evict=[0-9]+ rewalk=[0-9]+; evicted \(families/apparent bytes\):( [a-z]+=[0-9]+/[0-9]+)+; resident \(apparent bytes\): store=[0-9]+ toolchain=[0-9]+ actions=[0-9]+ blobs=[0-9]+ modules=[0-9]+ action_entries=[0-9]+$' \
   "$tmpdir/exec.log") ||
-  { echo "no step timing or eviction tally for the sweep" >&2; cat "$tmpdir/exec.log" >&2; exit 1; }
+  { echo "no step timing, eviction tally or resident sizes for the sweep" >&2; cat "$tmpdir/exec.log" >&2; exit 1; }
 for kind in toolchain checkpoint local module orphan; do
   grep -Eq " $kind=[1-9][0-9]*/[1-9][0-9]*" <<<"$sweep" ||
     { echo "the sweep's tally has no $kind eviction: $sweep" >&2; exit 1; }

@@ -241,7 +241,8 @@ fun publish_blob cache = publish_blob_using (commit_blob cache) cache
    this process's own holder, and probing one drops it, so this process's
    mutations also hold manifest_mutex, which a probe takes too. *)
 val manifest_mutex = Mutex.mutex ()
-val manifest_bumps = ref 0
+val bump_counts : (HolbuildCacheBackend.manifest_bump * int) list ref = ref []
+fun manifest_bumps () = rev (!bump_counts)
 (* Beside commit.lock: a full flat locks directory must not stop publication. *)
 fun manifest_lock_path cache = Path.concat(action_locks_dir cache, "manifests.lock")
 fun manifest_generation_path cache = Path.concat(action_locks_dir cache, "manifests.generation")
@@ -275,13 +276,16 @@ fun with_manifest_lock cache f =
     handle e => (release (); raise e)
   end
 
-fun mutate_manifests cache f =
+fun mutate_manifests cache cause f =
   (bump_generation cache;
-   manifest_bumps := !manifest_bumps + 1;
+   bump_counts :=
+     (case List.partition (fn (counted, _) => counted = cause) (!bump_counts) of
+          ([], rest) => (cause, 1) :: rest
+        | ((_, n) :: _, rest) => (cause, n + 1) :: rest);
    test_gate "HOLBUILD_TEST_MANIFEST_BUMPED_GATE";
    f () before test_gate "HOLBUILD_TEST_MANIFEST_MUTATED_GATE")
 
-fun with_manifest_mutation cache f = with_manifest_lock cache (fn () => mutate_manifests cache f)
+fun with_manifest_mutation cache cause f = with_manifest_lock cache (fn () => mutate_manifests cache cause f)
 
 fun manifests_settled cache =
   Mutex.trylock manifest_mutex andalso
@@ -291,7 +295,7 @@ fun manifests_settled cache =
 
 fun install_manifest cache {old, new} =
   (Posix.FileSys.link {old = old, new = new}; remove_file old)
-  handle OS.SysErr _ => with_manifest_mutation cache (fn () => rename_replace {old = old, new = new})
+  handle OS.SysErr _ => with_manifest_mutation cache HolbuildCacheBackend.Replace (fn () => rename_replace {old = old, new = new})
 
 (* A worker inventory must start before the blob refresh or after the manifest
    rename, so it sees either a recent blob or the manifest's reference. *)
@@ -329,12 +333,12 @@ fun entry_present path =
 
 (* Skip taking the lock for an absent manifest. A concurrent remover may
    win while we wait, so check again before bumping the generation. *)
-fun remove_action cache key =
+fun remove_action cache cause key =
   let val path = action_manifest cache key
   in
     if entry_present path then
       with_manifest_lock cache (fn () =>
-        if entry_present path then mutate_manifests cache (fn () => remove_file path)
+        if entry_present path then mutate_manifests cache cause (fn () => remove_file path)
         else ())
     else ()
   end

@@ -32,6 +32,14 @@ local
         [count "depsmissn" missing, Option.map (fn n => ("rstdepskb", n)) kb,
          count "modstoremissn" (!Modules.store_missing_modules)]
     end
+
+  (* The total first, then one per cause. *)
+  fun manifest_bump_phases () =
+    let val bumps = HolbuildCache.manifest_bumps ()
+    in
+      ("manifestbumps", LargeInt.fromInt (List.foldl (fn ((_, n), total) => n + total) 0 bumps)) ::
+      map (fn (cause, n) => ("bump" ^ HolbuildCacheBackend.manifest_bump_name cause, LargeInt.fromInt n)) bumps
+    end
 in
 (* Runs one ActionSpec, writes its result record and returns the exit code.
    `toolchain` ensures the spec's HOL toolchain and returns it; AHEAD_PARENTS are
@@ -524,7 +532,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         fun count (name, n) = if !n > 0 then [(name, LargeInt.fromInt (!n))] else []
         val drops = count ("rstdropn", Actions.dropped_checkpoints) @ count ("rstmodrejn", Actions.rejected_heap_modules) @
                     count ("pubckptn", Actions.published_checkpoints) @ count ("pubgetn", Actions.publish_remote_reads) @
-                    count ("pubrecwhy", Actions.published_record) @ count ("manifestbumps", HolbuildCache.manifest_bumps)
+                    count ("pubrecwhy", Actions.published_record) @
+                    (if null (HolbuildCache.manifest_bumps ()) then [] else manifest_bump_phases ())
         val admission = if admitted = 0 then [] else [("holadmit", admission_ms)]
         val active =
           case if early then !hol_phase_start else NONE of
@@ -1098,7 +1107,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                                         mldeps_report = file "holbuild-theory-mldeps.txt"}
       in
         (* An entry left from an earlier outline would stay in its place. *)
-        HolbuildCache.remove_action cache key;
+        HolbuildCache.remove_action cache HolbuildCacheBackend.OutlinePublish key;
         Cache.publish_theory_cache (Cache.cache_warning_subject logical (#source_file action)) key (ProofSetup.tactic_timeout policy)
           (file (logical ^ ".sig")) published_sml dat NONE [] metadata;
         let val manifest = Inputs.local_entry_manifest key
@@ -1161,7 +1170,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val _ =
           case HolbuildCache.get_action cache (#input_key spec) of
               SOME _ =>
-                ((if forced andalso #check_only spec then () else HolbuildCache.remove_action cache (#input_key spec));
+                ((if forced andalso #check_only spec then () else HolbuildCache.remove_action cache HolbuildCacheBackend.Rerun (#input_key spec));
                  if forced orelse not (ProofSetup.checkpoint_saves_enabled policy) then ()
                  else (discard_preloaded []; Checkpoints.remove_checkpoint_family (Actions.action_checkpoint_base checkpoint_root action)))
             | NONE => ()
@@ -1758,7 +1767,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           let val outline = Modules.outline_action_key key
           in
             (* A copy the host kept may be of an earlier outline. *)
-            HolbuildCache.remove_action cache outline;
+            HolbuildCache.remove_action cache HolbuildCacheBackend.Outline outline;
             if restore_late outline_staging dep outline then (arrive_from outline_staging dep; outlined := key :: !outlined)
             else ignored := key :: !ignored
           end
@@ -2101,7 +2110,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
          " modules_installed=" ^ Int.toString installed ^ "/" ^ Int.toString missing ^
          " modules_probed=" ^ Int.toString probed ^ " modules_fetched=" ^ Int.toString fetched ^
          " modules_published=" ^ Int.toString published ^
-         " manifestbumps=" ^ Int.toString (!HolbuildCache.manifest_bumps) ^ trace ^ "\n")
+         String.concat (map (fn (name, n) => " " ^ name ^ "=" ^ LargeInt.toString n) (manifest_bump_phases ())) ^
+         trace ^ "\n")
   in
     case failure of
         NONE => 0
