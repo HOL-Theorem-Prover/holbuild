@@ -327,7 +327,7 @@ async def observations() -> AsyncIterator[AsyncEngine]:
 
 def module_statements() -> dict[str, sa.Executable]:
     statements: dict[str, sa.Executable] = {}
-    for source in (coordinator_module, sql):
+    for source in (coordinator_module, r, sql):
         for name, value in vars(source).items():
             if name.isupper() and not name.startswith('_') and isinstance(value, sa.Executable):
                 assert name not in statements, f"duplicate module statement {source.__name__}.{name}"
@@ -606,7 +606,9 @@ STATEMENTS = [
         10_000,
     ),
     # sweeps
-    Statement("SELECT id FROM batches WHERE state = 'running' AND created_at", lambda f: {"secs": 3600}, 100),
+    Statement(r.OVERDUE_BATCHES, lambda f: {"limit": timedelta(hours=12)}, 100),
+    Statement(r.DEADLINE_SNAPSHOT, lambda f: {"batch_id": f.fresh}, 15_000),
+    Statement(r.CLAIMED_SINCE, lambda f: {"since": now() - timedelta(minutes=10)}, 100),
     Statement("DELETE FROM batches WHERE id IN", lambda f: {"hours": 168}, 100),
     Statement(
         "WITH locked AS (SELECT package, theory, profile FROM peak_hints WHERE updated_at",
@@ -926,6 +928,9 @@ async def test_observation_queries_finish_under_the_statement_timeout_at_a_week_
             result = await explain(conn, statement, {}, buffers=True)
             rows = round(result.plan.rows_handled())
             assert 0 < rows <= budget, f"{rows} rows handled, budget {budget}"
+        for boundary in (until - timedelta(minutes=10), until + timedelta(minutes=10)):
+            result = await explain(conn, r.CLAIMED_SINCE, {"since": boundary}, buffers=True)
+            assert 0 < result.plan.rows_handled() <= 100
         assert await conn.scalar(
             sa.select(r.attempts.c.ready_at).where(r.attempt_token == token)
         ) == until

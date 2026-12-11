@@ -4,7 +4,7 @@ import asyncio
 import hashlib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
@@ -29,7 +29,7 @@ D1 = "d" * 64
 D2 = "e" * 64
 
 
-SqlScalar = str | int | float | UUID | datetime | None
+SqlScalar = str | int | float | UUID | datetime | timedelta | None
 SqlParameter = SqlScalar | Sequence[SqlScalar | tuple[SqlScalar, ...]]
 
 

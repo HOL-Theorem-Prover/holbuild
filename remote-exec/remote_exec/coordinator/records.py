@@ -826,18 +826,20 @@ class OverdueBatch(BaseModel):
     global_due: bool
 
 
+_batch_global_due = batch_created < sa.func.now() - sa.bindparam("limit", type_=sa.Interval())
+OVERDUE_BATCHES = sa.select(
+    batch_id,
+    sa.extract("epoch", batch_deadline - batch_created).label("deadline_s"),
+    sa.extract("epoch", sa.func.now() - batch_created).label("elapsed_s"),
+    _batch_global_due.label("global_due"),
+).where(
+    batch_state == sa.literal("running", literal_execute=True),
+    sa.or_(_batch_global_due, batch_deadline <= sa.func.now()),
+)
+
+
 async def overdue_batches(conn: AsyncConnection, limit: timedelta) -> list[OverdueBatch]:
-    now = sa.func.now()
-    global_due = batch_created < now - limit
-    running = sa.literal("running", literal_execute=True)
-    rows = await conn.execute(
-        sa.select(
-            batch_id,
-            sa.extract("epoch", batch_deadline - batch_created).label("deadline_s"),
-            sa.extract("epoch", now - batch_created).label("elapsed_s"),
-            global_due.label("global_due"),
-        ).where(batch_state == running, sa.or_(global_due, batch_deadline <= now))
-    )
+    rows = await conn.execute(OVERDUE_BATCHES, {"limit": limit})
     return [OverdueBatch.model_validate(row) for row in rows.mappings()]
 
 
@@ -848,58 +850,55 @@ class DeadlineSnapshot(BaseModel):
     first_claim_s: float | None
 
 
-def _successful_claim() -> sa.ColumnElement[bool]:
-    # Match the leased_at index predicate in revision 0020, including in a generic plan.
-    kinds = tuple(sa.literal(kind, literal_execute=True) for kind in ("ordinary", "check"))
-    return sa.and_(
-        attempt_kind.in_(kinds),
-        sa.or_(attempt_outcome.is_(None), attempt_outcome.not_in(("give_back", "unheld"))),
+# Keep the worker kinds literal so the leased_at partial index can serve a generic plan.
+_successful_claim = sa.and_(
+    attempt_kind.in_(tuple(sa.literal(kind, literal_execute=True) for kind in ("ordinary", "check"))),
+    sa.or_(attempt_outcome.is_(None), attempt_outcome.not_in(("give_back", "unheld"))),
+)
+_first_claim = (
+    sa.select(sa.func.min(attempt_leased))
+    .where(attempt_batch == batch_id, _successful_claim)
+    .correlate(batches)
+    .scalar_subquery()
+)
+_unfinished_counts = (
+    sa.select(
+        sa.func.count().filter(action_state == "waiting").label("waiting"),
+        sa.func.count().filter(action_state == "ready").label("ready"),
+        sa.func.count().filter(action_state == "running").label("running"),
     )
+    .where(
+        action_batch == batch_id,
+        action_state.in_(tuple(sa.literal(state, literal_execute=True) for state in ("waiting", "ready", "running"))),
+    )
+    .correlate(batches)
+    .lateral()
+)
+DEADLINE_SNAPSHOT = (
+    sa.select(
+        _unfinished_counts.c.waiting,
+        _unfinished_counts.c.ready,
+        _unfinished_counts.c.running,
+        sa.extract("epoch", _first_claim - batch_created).label("first_claim_s"),
+    )
+    .select_from(batches.join(_unfinished_counts, sa.true()))
+    .where(
+        batch_id == sa.bindparam("batch_id", type_=uuid),
+        batch_state == "running",
+        batch_failure.is_(None),
+        _unfinished_counts.c.waiting + _unfinished_counts.c.ready + _unfinished_counts.c.running > 0,
+    )
+)
+CLAIMED_SINCE = sa.select(sa.exists().where(attempt_leased > sa.bindparam("since", type_=ts), _successful_claim))
 
 
 async def deadline_snapshot(conn: AsyncConnection, batch: UUID) -> DeadlineSnapshot | None:
-    first_claim = (
-        sa.select(sa.func.min(attempt_leased))
-        .where(attempt_batch == batch_id, _successful_claim())
-        .correlate(batches)
-        .scalar_subquery()
-    )
-    counts = (
-        sa.select(
-            sa.func.count().filter(action_state == "waiting").label("waiting"),
-            sa.func.count().filter(action_state == "ready").label("ready"),
-            sa.func.count().filter(action_state == "running").label("running"),
-        )
-        .where(action_batch == batch_id, action_state.in_(("waiting", "ready", "running")))
-        .correlate(batches)
-        .lateral()
-    )
-    row = (
-        (
-            await conn.execute(
-                sa.select(
-                    counts.c.waiting,
-                    counts.c.ready,
-                    counts.c.running,
-                    sa.extract("epoch", first_claim - batch_created).label("first_claim_s"),
-                )
-                .select_from(batches.join(counts, sa.true()))
-                .where(
-                    batch_id == batch,
-                    batch_state == "running",
-                    batch_failure.is_(None),
-                    counts.c.waiting + counts.c.ready + counts.c.running > 0,
-                )
-            )
-        )
-        .mappings()
-        .one_or_none()
-    )
+    row = (await conn.execute(DEADLINE_SNAPSHOT, {"batch_id": batch})).mappings().one_or_none()
     return None if row is None else DeadlineSnapshot.model_validate(row)
 
 
 async def claimed_since(conn: AsyncConnection, since: datetime) -> bool:
-    return bool(await conn.scalar(sa.select(sa.exists().where(attempt_leased > since, _successful_claim()))))
+    return bool(await conn.scalar(CLAIMED_SINCE, {"since": since}))
 
 
 def store_batch(
