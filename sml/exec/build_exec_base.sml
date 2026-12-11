@@ -263,6 +263,7 @@ fun checkpoint_ok_path path = HolbuildCheckpointStore.ok_path path
    probe_points_runtime.sml's). *)
 val probe_config_file = ".holbuild/probe-points"
 val probe_handles_file = "handles"
+val proof_executions_file = "executions"
 val probe_failed_file = "failed"
 val probe_handle_prefix = "holbuild probe-point\t"
 
@@ -474,6 +475,9 @@ val probe_block_end = "holbuild probe-points-end"
 fun probe_block handles =
   String.concat (map (fn line => "\n" ^ line) (probe_block_marker :: handles @ [probe_block_end]))
 
+fun proof_execution_block run_id rows =
+  "\nholbuild proof-executions-v1\t" ^ run_id ^ "\n" ^ rows ^ "holbuild proof-executions-end\n"
+
 fun probe_handle_block log =
   let
     fun step (line, (open_block, done)) =
@@ -500,7 +504,8 @@ fun neutralize_probe_lines text =
 fun echoed_log text =
   if not (!show_probe_handles) then text
   else String.concatWith "\n"
-    (List.filter (fn line => not (String.isPrefix "holbuild probe-point" line))
+    (List.filter (fn line => not (String.isPrefix "holbuild probe-point" line orelse
+                                  String.isPrefix "holbuild proof-execution" line))
                  (String.fields (fn c => c = #"\n") text))
 
 fun echoed_child_output text =

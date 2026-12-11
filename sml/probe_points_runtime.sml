@@ -15,7 +15,8 @@ structure HolbuildProbePoints =
 struct
 
 type config = {points_dir : string, generations_dir : string, family : string, file_hash : string,
-               deps_key : string, runtime : string, generation : string, action : string, attempt : string}
+               deps_key : string, runtime : string, generation : string, action : string, attempt : string,
+               tactic_spans : (int, int * int) Binarymap.dict}
 
 val config_ref : config option ref = ref NONE
 fun enabled () = Option.isSome (!config_ref)
@@ -31,6 +32,7 @@ val failed_file = "failed"
 (* The file of the points dir that holds the handles of the run, one per
    line, for the host to print. *)
 val handles_file = "handles"
+val executions_file = "executions"
 
 (* What the script can read of its run: INPUTS, which the host digests of
    the action, and the process environment but for the entries that start
@@ -56,10 +58,19 @@ fun load stage_dir =
           case List.find (String.isPrefix (name ^ "=")) lines of
               SOME line => String.extract (line, size name + 1, NONE)
             | NONE => raise Fail ("probe points config lacks " ^ name)
+        fun add_span (span, spans) =
+          case String.tokens (fn c => c = #":") span of
+              [decl, first, last] =>
+                Binarymap.insert (spans, valOf (Int.fromString decl),
+                                  (valOf (Int.fromString first), valOf (Int.fromString last)))
+            | _ => raise Fail "invalid proof span in probe points config"
       in
         SOME {points_dir = field "points_dir", generations_dir = field "generations_dir", family = field "family",
               file_hash = field "file", deps_key = field "deps", runtime = field "runtime",
-              generation = generation (field "inputs") (String.fields (fn c => c = #",") (field "plumbing")), action = field "action", attempt = field "attempt"}
+              generation = generation (field "inputs") (String.fields (fn c => c = #",") (field "plumbing")),
+              action = field "action", attempt = field "attempt",
+              tactic_spans = List.foldl add_span (Binarymap.mkDict Int.compare)
+                (String.tokens (fn c => c = #",") (field "tactic_spans"))}
       end
   in
     config_ref :=
@@ -402,6 +413,41 @@ fun report point save =
         record config point save
         handle Interrupt => raise Interrupt
              | e => end_run e
+
+datatype execution_end = Finished | Failed of bool ref | Retried
+type execution = {span : int * int, began : Time.time, ended : Time.time, outcome : execution_end}
+val executions : execution list ref = ref []
+val failed_execution : bool ref option ref = ref NONE
+
+fun execution_span decl relative =
+  Option.map (fn (first, last) =>
+    case relative of
+        SOME (start, stop) => (first + start, first + stop)
+      | NONE => (first, last))
+    (Option.mapPartial (fn {tactic_spans, ...} => Binarymap.peek (tactic_spans, decl)) (!config_ref))
+
+fun record_execution span began ended outcome =
+  (executions := {span = span, began = began, ended = ended, outcome = outcome} :: !executions;
+   failed_execution := (case outcome of Failed reported => SOME reported | _ => NONE))
+
+fun flush_executions () =
+  case (!config_ref, !executions) of
+      (SOME {points_dir, ...}, steps as _ :: _) =>
+        let
+          fun line {span = (first, last), began, ended, outcome} =
+            String.concatWith "\t"
+              ["holbuild proof-execution", Int.toString first, Int.toString last,
+               LargeInt.toString (Time.toMicroseconds began),
+               LargeInt.toString (Time.toMicroseconds ended),
+               case outcome of Finished => "finished" | Retried => "retried"
+                             | Failed reported => if !reported then "reported-failure" else "failed"] ^ "\n"
+          val _ = executions := []
+        in
+          append_file (OS.Path.concat (points_dir, executions_file))
+            (String.concat (List.foldl (fn (step, lines) => line step :: lines) [] steps))
+          handle Interrupt => raise Interrupt | e => end_run e
+        end
+    | _ => ()
 
 (* What a state saved at a point holds for a call that loads it: the
    theorem's statement as a goal, the proof path it stands at, the open goals
