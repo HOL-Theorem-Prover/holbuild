@@ -218,7 +218,7 @@ async def test_a_claim_ahead_comes_after_ready_builds_of_its_priority_and_before
     assert order[:2] == ["x", "b"] and sorted(order[2:]) == ["y", "z"]
 
 
-@pytest.mark.parametrize("coordinator_overrides", [pytest.param({'claim_ranking_seconds': 0.5}, id="configured")], indirect=True)
+@pytest.mark.parametrize("coordinator_overrides", [pytest.param({'claim_ranking_seconds': 0}, id="configured")], indirect=True)
 async def test_a_claim_ahead_with_a_deeper_chain_than_its_batch_s_ready_builds_comes_before_them(
     http: httpx.AsyncClient
 ) -> None:
@@ -593,7 +593,7 @@ async def test_an_action_waiting_ahead_holds_one_burst_worker_of_the_demand_unti
     assert (queue["running_standard"], queue["waiting_ahead_standard"]) == (1, 0)
 
 
-@pytest.mark.parametrize("coordinator_overrides", [pytest.param({'claim_ranking_seconds': 0}, id="configured")], indirect=True)
+@pytest.mark.parametrize("coordinator_overrides", [pytest.param({'claim_ranking_seconds': 1}, id="configured")], indirect=True)
 async def test_a_parent_claimed_makes_its_child_a_candidate_from_the_next_read_of_the_candidates(
     http: httpx.AsyncClient
 ) -> None:
@@ -604,7 +604,7 @@ async def test_a_parent_claimed_makes_its_child_a_candidate_from_the_next_read_o
     assert await claim_named(http, "a")
     assert await claim_ahead(http, "high", also_claim=["standard"]) is None
 
-    claimed = await claim_ahead(http, "high", also_claim=["standard"])
+    claimed = await claim_ahead(http, "high", wait_s=1.5, also_claim=["standard"])
     assert claimed is not None and claimed["theory"] == "pkg:b"
 
 

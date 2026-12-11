@@ -31,7 +31,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::batches::Watches;
-use crate::settings::{parse, secs};
+use crate::settings::{flag, parse, secs};
 
 use self::claims::{ClaimResult, Poll};
 use self::hosts::Hosts;
@@ -71,8 +71,8 @@ impl ClaimSettings {
             priority_cap: i64::from(parse::<u32>("PRIORITY_CAP", 128)?),
             extra_checks: parse("CHECKS_ABOVE_BASE_PER_32", 3)?,
             ranking_ttl: secs("CLAIM_RANKING_SECONDS", 0.5)?,
-            pipeline: parse("PIPELINE", true)?,
-            locality: parse("LOCALITY", true)?,
+            pipeline: flag("PIPELINE", true)?,
+            locality: flag("LOCALITY", true)?,
             max_interruptions: parse("MAX_INTERRUPTIONS", 5)?,
             max_attempts: parse("MAX_ATTEMPTS", 3)?,
             ahead_depth: Some(parse("AHEAD_DEPTH", 1)?).filter(|depth| *depth != 0),

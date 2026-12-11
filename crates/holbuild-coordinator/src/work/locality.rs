@@ -184,7 +184,7 @@ impl Work {
     }
 
     pub(super) fn local_build_level(&self, check: &Check<'_>, host: &str) -> u8 {
-        if check.marked {
+        if check.marked && self.hosts.lock().expect("host mutex").has_check_hosts() {
             return 0;
         }
         self.locality

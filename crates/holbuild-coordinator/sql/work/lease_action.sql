@@ -6,5 +6,6 @@ UPDATE actions a SET
     ahead = CASE WHEN $4::bool THEN 'ahead' WHEN a.ahead = 'abandoned' THEN 'abandoned' ELSE 'no' END
 FROM batches b
 WHERE a.batch_id = $1 AND a.input_key = $2 AND a.batch_id = b.id
-RETURNING b.checkout, (b.ahead_cap IS NOT NULL AND a.class = 'build' AND a.critical_depth > 0) AS "pipelined!",
+RETURNING b.checkout,
+    (b.ahead_cap IS NOT NULL AND a.class = 'build' AND (a.critical_depth > 0 OR $4::bool)) AS "pipelined!",
     b.max_heap_mb

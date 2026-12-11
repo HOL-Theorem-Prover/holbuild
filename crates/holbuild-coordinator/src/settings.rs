@@ -68,3 +68,12 @@ pub(crate) fn secs(name: &str, default: f64) -> io::Result<Duration> {
     Duration::try_from_secs_f64(parse(name, default)?)
         .map_err(|_| io::Error::other(format!("invalid duration in REMOTE_EXEC_{name}")))
 }
+
+pub(crate) fn flag(name: &str, default: bool) -> io::Result<bool> {
+    let value = parse(name, default.to_string())?;
+    match value.to_ascii_lowercase().as_str() {
+        "1" | "on" | "t" | "true" | "y" | "yes" => Ok(true),
+        "0" | "off" | "f" | "false" | "n" | "no" => Ok(false),
+        _ => Err(io::Error::other(format!("invalid REMOTE_EXEC_{name}"))),
+    }
+}
