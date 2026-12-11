@@ -144,20 +144,29 @@ impl TheoryKeys<'_> {
         let mut lines = vec!["holbuild-output-digest-v1".to_owned()];
         let files = if node.source.kind == Kind::TheoryScript {
             let paths = TheoryPaths::new(node);
-            vec![
+            let mut files = vec![
                 ("dat", paths.dat),
                 ("sig", paths.sig),
                 ("sml", paths.sml),
                 ("ui", paths.theory_ui),
                 ("uo", paths.theory_uo),
-            ]
+            ];
+            if paths.trace.is_file() {
+                files.push(("trace", paths.trace));
+            }
+            files
         } else {
             lines.push(format!("self {}", self.plan.self_key(node, self.toolchain)));
             let stem = load_stem(node.source);
-            vec![
-                ("object", stem.with_added_extension("ui")),
-                ("object", stem.with_added_extension("uo")),
-            ]
+            let extensions: &[_] = if node.source.kind == Kind::Sig {
+                &["ui"]
+            } else {
+                &["ui", "uo"]
+            };
+            extensions
+                .iter()
+                .map(|extension| ("object", stem.with_added_extension(extension)))
+                .collect()
         };
         for remapped in [false, true] {
             for (role, canonical) in &files {
@@ -174,6 +183,13 @@ impl TheoryKeys<'_> {
                 let prefix = if remapped { "remapped " } else { "" };
                 lines.push(format!("{prefix}{role} {hash}"));
             }
+        }
+        for (declaration, path) in node
+            .extra_outputs
+            .iter()
+            .zip(crate::extra_outputs::paths(node))
+        {
+            lines.push(format!("extra {declaration} {}", file_sha256(&path)?));
         }
         Ok(sha256_hex(kv::render(&lines)))
     }

@@ -1,4 +1,7 @@
 mod inputs;
+mod record;
+
+pub(crate) use record::{PlanningInputs, Session as PlanRecord, start_plan_record};
 
 pub(crate) use inputs::StagedInput;
 
@@ -30,6 +33,7 @@ pub(crate) enum Load {
 
 pub(crate) struct Node<'a> {
     pub(crate) source: &'a Source,
+    source_index: usize,
     pub(crate) artifacts: Artifacts,
     pub(crate) policy: ActionPolicy,
     pub(crate) target: bool,
@@ -40,6 +44,7 @@ pub(crate) struct Node<'a> {
     pub(crate) extra_outputs: Vec<String>,
     /// In Holmake's load order.
     pub(crate) loads: Vec<Load>,
+    preload_nodes: BTreeSet<usize>,
     dependencies: Vec<usize>,
 }
 
@@ -50,6 +55,17 @@ impl Node<'_> {
 }
 
 impl Node<'_> {
+    pub(crate) fn preloads(&self) -> impl Iterator<Item = &Load> {
+        self.loads.iter().filter(|load| match load {
+            Load::Node(index) => self.preload_nodes.contains(index),
+            _ => true,
+        })
+    }
+
+    pub(crate) fn source_index(&self) -> usize {
+        self.source_index
+    }
+
     pub(crate) fn source_hash(&self) -> &str {
         &self.source_hash
     }
@@ -93,6 +109,16 @@ impl<'a> DraftPlan<'a> {
         analysis: &Analysis<'_>,
         sigobj: &Sigobj<'_>,
     ) -> Result<Self> {
+        Self::with_record(sources, targets, analysis, sigobj, None)
+    }
+
+    pub(crate) fn with_record(
+        sources: &'a [Source],
+        targets: &[usize],
+        analysis: &Analysis<'_>,
+        sigobj: &Sigobj<'_>,
+        mut record: Option<&mut PlanRecord>,
+    ) -> Result<Self> {
         let resolver = Resolver::new(sources, sigobj);
         let mut found: BTreeMap<usize, Found> = BTreeMap::new();
         let mut frontier: Vec<usize> = targets.to_vec();
@@ -100,34 +126,12 @@ impl<'a> DraftPlan<'a> {
             frontier.retain(|index| !found.contains_key(index));
             frontier.sort_unstable();
             frontier.dedup();
-            let planned = frontier
-                .iter()
-                .map(|&index| resolver.plannable(index))
-                .collect::<Result<Vec<(Artifacts, String)>>>()?;
-            let requests: Vec<Request> = frontier
-                .iter()
-                .zip(&planned)
-                .map(|(&index, (_, hash))| Request {
-                    source: sources[index].path.clone(),
-                    source_hash: hash.clone(),
-                    cache: deps_cache_path(&sources[index]),
-                })
-                .collect();
             let mut next = Vec::new();
-            for ((index, (artifacts, source_hash)), facts) in
-                frontier.iter().zip(planned).zip(analysis.deps(&requests)?)
+            for (index, node) in
+                resolver.plan_frontier(&frontier, analysis, record.as_deref_mut())?
             {
-                let graph_facts = resolver.resolve(*index, &facts)?;
-                next.extend(graph_facts.iter().flat_map(ResolvedFact::nodes));
-                found.insert(
-                    *index,
-                    Found {
-                        artifacts,
-                        source_hash,
-                        declarations: facts,
-                        facts: graph_facts,
-                    },
-                );
+                next.extend(node.facts.iter().flat_map(ResolvedFact::nodes));
+                found.insert(index, node);
             }
             frontier = next;
         }
@@ -152,11 +156,19 @@ impl<'a> DraftPlan<'a> {
     }
 
     pub(crate) fn finish(self) -> Result<Plan<'a>> {
+        self.finish_recorded(None)
+    }
+
+    pub(crate) fn finish_recorded(self, mut record: Option<&mut PlanRecord>) -> Result<Plan<'a>> {
         report_graph(self.sources, &self.found)?;
         for (&index, node) in &self.found {
-            inputs::prepare(&self.sources[index], &node.declarations)?;
+            inputs::prepare(&self.sources[index], &node.declarations, |observed| {
+                record
+                    .as_deref_mut()
+                    .map_or(Ok(()), |session| session.observe_generator(observed))
+            })?;
         }
-        let nodes = order(self.sources, &self.targets, self.found)?;
+        let nodes = order(self.sources, &self.targets, self.found, record)?;
         crate::extra_outputs::validate_owners(&nodes)?;
         Ok(Plan { nodes })
     }
@@ -229,13 +241,7 @@ impl<'a> Plan<'a> {
 
     /// Each node's input key, under the given toolchain key.
     pub(crate) fn input_keys(&self, toolchain_key: &str) -> Vec<String> {
-        let mut keys = Vec::with_capacity(self.nodes.len());
-        for node in &self.nodes {
-            let deps = self.action_deps(node, Some(&keys));
-            let config = node.config();
-            keys.push(node.action_text(toolchain_key, &config, &deps).key());
-        }
-        keys
+        self.keys_with(toolchain_key, |_, _| None)
     }
 
     pub(crate) fn self_key(&self, node: &Node<'_>, toolchain_key: &str) -> String {
@@ -306,7 +312,7 @@ impl<'a> Plan<'a> {
     }
 
     pub(crate) fn preload_lines(&self, node: &Node<'_>) -> impl Iterator<Item = String> {
-        node.loads.iter().map(|load| match load {
+        node.preloads().map(|load| match load {
             Load::Theory(name) => format!("external_theory {name}"),
             Load::Library(name) => format!("external_lib {name}"),
             Load::Node(index) => format!("project_load {}", self.nodes[*index].source.label()),
@@ -367,7 +373,56 @@ fn deps_cache_path(source: &Source) -> PathBuf {
     ))
 }
 
+impl Plan<'_> {
+    pub(crate) fn compare_record(
+        &self,
+        full: &Self,
+        keys: &[String],
+        toolchain: &str,
+    ) -> Result<()> {
+        if self.nodes.len() != full.nodes.len() {
+            bail!("plan record check failed: selected nodes differ");
+        }
+        for (cached, fresh) in self.nodes.iter().zip(&full.nodes) {
+            if cached.source_index != fresh.source_index
+                || cached.target != fresh.target
+                || cached.source_hash != fresh.source_hash
+                || cached.loads != fresh.loads
+                || cached.preload_nodes != fresh.preload_nodes
+                || cached.dependencies != fresh.dependencies
+                || cached.extra_lines != fresh.extra_lines
+                || cached.extra_outputs != fresh.extra_outputs
+            {
+                bail!(
+                    "plan record check failed: {} differs",
+                    cached.source.logical
+                );
+            }
+        }
+        if full.input_keys(toolchain) != keys {
+            bail!("plan record check failed: action keys differ");
+        }
+        Ok(())
+    }
+
+    fn keys_with(
+        &self,
+        toolchain_key: &str,
+        known: impl Fn(&Node<'_>, &[String]) -> Option<String>,
+    ) -> Vec<String> {
+        let mut keys = Vec::with_capacity(self.nodes.len());
+        for node in &self.nodes {
+            keys.push(known(node, &keys).unwrap_or_else(|| {
+                let deps = self.action_deps(node, Some(&keys));
+                node.action_text(toolchain_key, &node.config(), &deps).key()
+            }));
+        }
+        keys
+    }
+}
+
 /// A load before the plan's nodes are numbered.
+#[derive(Clone, PartialEq, Eq)]
 enum Resolved {
     External(Load),
     Source(usize),
@@ -382,7 +437,7 @@ impl Resolved {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Reason {
     ExtractedLoad,
     Mention,
@@ -405,6 +460,7 @@ impl Reason {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
 struct ResolvedFact {
     reason: Reason,
     name: String,
@@ -434,16 +490,6 @@ impl<'a, 's> Resolver<'a, 's> {
             by_logical,
             sigobj,
         }
-    }
-
-    /// What the source builds into, and its hash, if this build can plan it.
-    fn plannable(&self, index: usize) -> Result<(Artifacts, String)> {
-        let source = &self.sources[index];
-        let artifacts = source
-            .kind
-            .artifacts(self.signature_companion(source).is_some());
-        source.prepare()?;
-        Ok((artifacts, file_sha256(&source.path)?))
     }
 
     fn signature_companion(&self, source: &Source) -> Option<usize> {
@@ -557,10 +603,99 @@ fn is_theory_name(name: &str) -> bool {
 /// Numbers the found sources depth first from the targets, in their order,
 /// so each comes after what it loads, and sorts each node's loads into
 /// Holmake's order.
+struct FrontierSource {
+    index: usize,
+    artifacts: Artifacts,
+    source_hash: String,
+}
+
+impl Resolver<'_, '_> {
+    fn plan_frontier(
+        &self,
+        frontier: &[usize],
+        analysis: &Analysis<'_>,
+        mut record: Option<&mut record::Session>,
+    ) -> Result<Vec<(usize, Found)>> {
+        let planned = frontier
+            .iter()
+            .map(|&index| {
+                let source = &self.sources[index];
+                let artifacts = source
+                    .kind
+                    .artifacts(self.signature_companion(source).is_some());
+                let generator = source.prepare()?;
+                if let Some(record) = record.as_deref_mut() {
+                    record.observe_generator(generator)?;
+                }
+                let source_hash = record.as_deref_mut().map_or_else(
+                    || file_sha256(&source.path),
+                    |session| session.hash(&source.path),
+                )?;
+                Ok(FrontierSource {
+                    index,
+                    artifacts,
+                    source_hash,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let old = |entry: &FrontierSource| {
+            record
+                .as_deref()
+                .and_then(|session| session.node(entry.index))
+        };
+        let requests: Vec<_> = planned
+            .iter()
+            .filter(|entry| old(entry).is_none_or(|node| node.hash != entry.source_hash))
+            .map(|entry| {
+                let source = &self.sources[entry.index];
+                Request {
+                    source: source.path.clone(),
+                    source_hash: entry.source_hash.clone(),
+                    cache: deps_cache_path(source),
+                }
+            })
+            .collect();
+        let mut results = analysis.deps(&requests)?.into_iter();
+        planned
+            .into_iter()
+            .map(|entry| {
+                let previous = record
+                    .as_deref()
+                    .and_then(|session| session.node(entry.index));
+                let (declarations, facts) =
+                    if let Some(node) = previous.filter(|node| node.hash == entry.source_hash) {
+                        (node.deps.clone(), node.edges.clone())
+                    } else {
+                        let deps = results.next().unwrap_or_else(|| unreachable!());
+                        let edges = if let Some(node) = previous.filter(|node| node.deps == deps) {
+                            node.edges.clone()
+                        } else {
+                            self.resolve(entry.index, &deps)?
+                        };
+                        if let Some(session) = record.as_deref_mut() {
+                            session.reanalysed(entry.index, &deps);
+                        }
+                        (deps, edges)
+                    };
+                Ok((
+                    entry.index,
+                    Found {
+                        artifacts: entry.artifacts,
+                        source_hash: entry.source_hash,
+                        declarations,
+                        facts,
+                    },
+                ))
+            })
+            .collect()
+    }
+}
+
 fn order<'a>(
     sources: &'a [Source],
     targets: &[usize],
     mut found: BTreeMap<usize, Found>,
+    mut record: Option<&mut PlanRecord>,
 ) -> Result<Vec<Node<'a>>> {
     let mut sorted = Vec::with_capacity(found.len());
     let mut state: BTreeMap<usize, bool> = BTreeMap::new();
@@ -593,20 +728,17 @@ fn order<'a>(
                 .flat_map(ResolvedFact::nodes)
                 .map(|id| position[&id])
                 .collect();
-            let mut loads: Vec<Load> = facts
-                .into_iter()
-                .flat_map(|fact| fact.matches)
-                .map(|edge| match edge {
-                    Resolved::External(load) => load,
-                    Resolved::Source(source) => Load::Node(position[&source]),
-                })
+            let preload_nodes = facts
+                .iter()
+                .filter(|fact| fact.reason != Reason::DeclaredDependency)
+                .flat_map(ResolvedFact::nodes)
+                .map(|id| position[&id])
                 .collect();
-            let mut seen = BTreeSet::new();
-            loads.retain(|load| seen.insert(load.clone()));
-            loads.sort_by_cached_key(|load| load_order(sources, &sorted, load));
-            let inputs = inputs::collect(&sources[*index], &declarations)?;
-            Ok(Node {
+            let loads = node_loads(sources, &sorted, &position, &facts);
+            let inputs = inputs::collect(&sources[*index], &declarations, record.as_deref_mut())?;
+            let node = Node {
                 source: &sources[*index],
+                source_index: *index,
                 artifacts,
                 policy: sources[*index]
                     .rules()
@@ -618,10 +750,35 @@ fn order<'a>(
                 extra_inputs_key: inputs.key,
                 extra_outputs: inputs.extra_outputs,
                 loads,
+                preload_nodes,
                 dependencies,
-            })
+            };
+            if let Some(session) = record.as_deref_mut() {
+                session.capture(&node, declarations, facts);
+            }
+            Ok(node)
         })
         .collect()
+}
+
+fn node_loads(
+    sources: &[Source],
+    order: &[usize],
+    position: &BTreeMap<usize, usize>,
+    facts: &[ResolvedFact],
+) -> Vec<Load> {
+    let mut seen = BTreeSet::new();
+    let mut loads: Vec<_> = facts
+        .iter()
+        .flat_map(|fact| &fact.matches)
+        .map(|edge| match edge {
+            Resolved::External(load) => load.clone(),
+            Resolved::Source(source) => Load::Node(position[source]),
+        })
+        .filter(|load| seen.insert(load.clone()))
+        .collect();
+    loads.sort_by_cached_key(|load| load_order(sources, order, load));
+    loads
 }
 
 fn visit(

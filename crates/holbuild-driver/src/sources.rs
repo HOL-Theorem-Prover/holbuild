@@ -10,7 +10,9 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 
 use crate::kv;
-use crate::project::{self, ActionRules, GeneratorDiagnostics, Generators, SourceSelection};
+use crate::project::{
+    self, ActionRules, GeneratorDiagnostics, GeneratorUse, Generators, SourceSelection,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Kind {
@@ -123,17 +125,17 @@ impl Source {
         self.package.actions.get(&self.logical)
     }
 
-    pub(crate) fn prepare(&self) -> Result<()> {
+    pub(crate) fn prepare(&self) -> Result<GeneratorUse> {
         if self
             .path
             .starts_with(self.package.obj_dir.with_file_name("extra-outputs"))
         {
-            return Ok(());
+            return Ok(GeneratorUse::default());
         }
         self.prepare_inputs(|output| output == self.relative_path)
     }
 
-    pub(crate) fn prepare_inputs(&self, wanted: impl Fn(&str) -> bool) -> Result<()> {
+    pub(crate) fn prepare_inputs(&self, wanted: impl Fn(&str) -> bool) -> Result<GeneratorUse> {
         let artifacts = self
             .package
             .obj_dir
@@ -206,8 +208,13 @@ struct Filter<'a> {
 
 impl Filter<'_> {
     fn scan(&self, dir: &Path, sources: &mut Vec<Source>) -> Result<()> {
-        let entries =
-            fs::read_dir(dir).with_context(|| format!("cannot read {}", dir.display()))?;
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return Ok(()),
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot read {}", dir.display()));
+            }
+        };
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name();
@@ -222,7 +229,7 @@ impl Filter<'_> {
                 if !skip {
                     self.scan(&path, sources)?;
                 }
-            } else {
+            } else if name.to_str().and_then(classify).is_some() && File::open(&path).is_ok() {
                 self.add(&path, sources);
             }
         }

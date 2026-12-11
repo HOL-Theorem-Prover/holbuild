@@ -53,14 +53,18 @@ pub(crate) struct ProofAnalysis {
 
 impl ProofAnalysis {
     pub(crate) fn scan(analysis: &Analysis<'_>, source: &Path) -> Result<Self> {
-        let response = analysis.request(
-            &[source],
-            &[
-                "boundaries-recovering",
-                "terminations-strict",
-                "proof-ir-plans",
-            ],
-        )?;
+        let response = crate::timing::detail("build.exec.node.analyse_boundaries", || {
+            crate::timing::detail("build.exec.node.analyse_terminations", || {
+                analysis.request(
+                    &[source],
+                    &[
+                        "boundaries-recovering",
+                        "terminations-strict",
+                        "proof-ir-plans",
+                    ],
+                )
+            })
+        })?;
         let mut lines = response.lines().filter(|line| !line.is_empty());
         if lines
             .by_ref()

@@ -164,9 +164,10 @@ impl Generators {
         package: &str,
         diagnostics: GeneratorDiagnostics,
         wanted: impl Fn(&str) -> bool,
-    ) -> Result<()> {
+    ) -> Result<GeneratorUse> {
+        let mut observed = GeneratorUse::default();
         if self.entries.is_empty() {
-            return Ok(());
+            return Ok(observed);
         }
         let mut needed = BTreeSet::new();
         let mut work: Vec<_> = self
@@ -185,12 +186,26 @@ impl Generators {
         for generator in self.order.iter().map(|&index| &self.entries[index]) {
             if needed.contains(generator.name.as_str()) {
                 let key = generator.key(root, package, &results)?;
-                let result = generator.materialize(root, artifacts, package, &key, diagnostics)?;
+                let result = generator.materialize(
+                    root,
+                    artifacts,
+                    package,
+                    &key,
+                    diagnostics,
+                    &mut observed,
+                )?;
                 results.insert(generator.name.as_str(), result);
             }
         }
-        Ok(())
+        Ok(observed)
     }
+}
+
+#[derive(Default)]
+pub(crate) struct GeneratorUse {
+    pub(crate) ran: bool,
+    pub(crate) files: Vec<PathBuf>,
+    pub(crate) outputs: Vec<PathBuf>,
 }
 
 impl Declaration {
@@ -377,20 +392,34 @@ impl Generator {
         package: &str,
         key: &str,
         diagnostics: GeneratorDiagnostics,
+        observed: &mut GeneratorUse,
     ) -> Result<String> {
         let stem = artifacts
             .join("generate")
             .join(sha256_hex(format!("{package}:{}", self.name)));
         let record = stem.with_extension("key");
+        observed
+            .files
+            .extend(self.inputs.iter().map(|path| under(root, path)));
+        observed
+            .files
+            .extend(self.outputs.iter().map(|path| under(root, path)));
+        observed.files.push(record.clone());
+        observed
+            .outputs
+            .extend(self.outputs.iter().map(|path| under(root, path)));
         if let Ok(text) = fs::read_to_string(&record)
-            && self
-                .result_text(root, key)
-                .is_ok_and(|current| text == current)
+            && self.result_text(root, key).is_ok_and(|current| {
+                current
+                    .lines()
+                    .all(|line| text.lines().any(|entry| entry == line))
+            })
         {
             return Ok(sha256_hex(text));
         }
         let log = stem.with_extension("log");
         self.run(root, &log, diagnostics)?;
+        observed.ran = true;
         let text = self.result_text(root, key)?;
         write_atomic(&record, &text)?;
         Ok(sha256_hex(text))

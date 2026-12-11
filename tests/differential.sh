@@ -509,5 +509,40 @@ for side in base new; do
 done
 verdict up-to-date "$TMP/out/up-to-date/base" "$TMP/out/up-to-date/new"
 
+theory_chain record-incremental
+for side in base new; do
+  out="$TMP/out/record-incremental/$side"
+  mkdir -p "$out"
+  bin=$BASE_BIN
+  [[ $side == base ]] || bin=$NEW_BIN
+  build_log="$out/build-log"
+  original="$TMP/record-incremental-LeafScript.sml"
+  cp "$P/src/LeafScript.sml" "$original"
+  rm -rf "$P/.holbuild"
+  (
+    use_case_cache "$TMP/cache-$side"
+    cd "$P" || exit
+    unset HOLBUILD_DUMP_KEYS_TOOLCHAIN_KEY
+    export HOLBUILD_PLAN_RECORD=check HOLBUILD_DUMP_KEYS="$out/live.keys"
+    sleep 1.1
+    "$bin" -j1 --verbose build LeafTheory > "$build_log" 2>&1 || exit
+    cp "$HOLBUILD_DUMP_KEYS" "$out/initial.keys"
+    printf '\nval _ = save_thm ("record_edit", TRUTH);\n' >> src/LeafScript.sml
+    sleep 1.1
+    "$bin" -j1 --verbose build LeafTheory > "$build_log" 2>&1 || exit
+    grep '^holbuild: plan: from record (1 files rehashed, 1 keys changed)' "$build_log" > "$out/reuse"
+    mv "$HOLBUILD_DUMP_KEYS" "$out/edited.keys"
+    ! cmp -s "$out/initial.keys" "$out/edited.keys"
+  )
+  status=$?
+  mv "$original" "$P/src/LeafScript.sml"
+  if [[ $status != 0 ]]; then
+    cat "$build_log"
+    failed=1
+  fi
+  rm -f "$build_log"
+done
+verdict record-incremental "$TMP/out/record-incremental/base" "$TMP/out/record-incremental/new"
+
 echo "refused by NEW: $refused"
 exit "$failed"

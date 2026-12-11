@@ -26,13 +26,13 @@ use crate::sources::{self, Package, Source};
 pub(crate) use actions::ActionRules;
 pub(crate) use dependency::GitDependency;
 use dependency::{Dependency, DependencyFields, Override, OverrideFields};
-pub(crate) use generators::{GeneratorDiagnostics, GeneratorFailure, Generators};
+pub(crate) use generators::{GeneratorDiagnostics, GeneratorFailure, GeneratorUse, Generators};
 pub(crate) use git::{configure_offline, display_git, offline, require_online};
 pub(crate) use graph::Graph;
 pub(crate) use snapshot::PackageSnapshot;
 pub(crate) use tactic_timeouts::TacticTimeouts;
 
-const MANIFEST_NAMES: [&str; 2] = ["holbuild.toml", "holproject.toml"];
+pub(crate) const MANIFEST_NAMES: [&str; 2] = ["holbuild.toml", "holproject.toml"];
 const SUPPORTED_SCHEMA: i64 = 2;
 
 thread_local! {
@@ -321,6 +321,20 @@ impl Project {
                 })
             })?,
         })
+    }
+
+    fn planning_inputs(&self, fields: &mut Vec<String>) -> Result<()> {
+        fields.extend([
+            self.name.clone(),
+            self.root.display().to_string(),
+            self.artifact_root.display().to_string(),
+            self.manifest.display().to_string(),
+            self.sources.members.join("\x02"),
+            self.sources.excludes.join("\x02"),
+            self.sources.exclude_globs.join("\x02"),
+            std::fs::read_to_string(&self.manifest)?,
+        ]);
+        Ok(())
     }
 
     fn manifest_path(&self) -> &Path {

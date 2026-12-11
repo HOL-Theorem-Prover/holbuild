@@ -37,6 +37,30 @@ impl TacticTimeouts {
         Ok(Self { default, by_path })
     }
 
+    pub(crate) fn covers_roots(
+        project: &Project,
+        sources: &[Source],
+        plan: &Plan<'_>,
+    ) -> Result<bool> {
+        let selection = Self::selection(project, sources);
+        for root in project.sources.root_tactic_timeouts.keys() {
+            let name = selection.root_name(root)?;
+            if !plan.nodes.iter().any(|node| node.source.logical == name) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn selection<'a>(project: &'a Project, sources: &'a [Source]) -> Selection<'a> {
+        Selection {
+            sources,
+            package_name: &project.name,
+            package_root: &project.root,
+            rules: &project.sources,
+        }
+    }
+
     fn root_constraints(
         project: &Project,
         sources: &[Source],
@@ -48,12 +72,7 @@ impl TacticTimeouts {
         if roots.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let selection = Selection {
-            sources,
-            package_name: &project.name,
-            package_root: &project.root,
-            rules: &project.sources,
-        };
+        let selection = Self::selection(project, sources);
         let mut budgets: BTreeMap<String, Option<f64>> = BTreeMap::new();
         for (root, &seconds) in roots {
             budgets

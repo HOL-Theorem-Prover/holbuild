@@ -65,7 +65,7 @@ pub(crate) enum Kernel {
 }
 
 impl Kernel {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Standard => "stdknl",
             Self::Tracing => "trknl",
@@ -138,6 +138,10 @@ impl Toolchain {
             analyser: analyser.bin,
             _usage: usage,
         })
+    }
+
+    pub(crate) fn remember_exact_key(&self, key: &str) {
+        self.exact_key.set(key.to_owned()).ok();
     }
 
     pub(crate) fn exact_key(&self) -> Result<&str> {

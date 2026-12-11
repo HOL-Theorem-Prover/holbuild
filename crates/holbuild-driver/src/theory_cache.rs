@@ -152,34 +152,36 @@ impl<'a> TheoryCache<'a> {
             policy.check(manifest)?;
             files.check(manifest)
         };
-        let entry = match self.checked(key, policy.required, choices) {
-            Ok(Some(entry)) => entry,
+        let reject_parents = |entry: &CacheEntry| {
+            if self.trace {
+                eprintln!(
+                    "holbuild: cache miss: {subject} source/dependency key={key} (parent outputs differ)"
+                );
+            }
+            self.local.drop_if_unchanged(entry)?;
+            self.retry_parent_mismatch(key, policy.required, choices, files, &validate)
+        };
+        let outcome = match self.checked(key, policy.required, choices) {
+            Ok(Some(entry)) => match self.install_entry(&entry, files, &validate) {
+                Err(error) if error.is::<ParentMismatch>() => reject_parents(&entry),
+                other => other.map(Some),
+            },
             Ok(None) => {
                 if self.trace {
                     eprintln!(
                         "holbuild: cache miss: {subject} source/dependency key={key} (no manifest)"
                     );
                 }
-                return Ok(None);
+                Ok(None)
             }
-            Err(error) if disk_full(&error) || policy.required => return Err(error),
+            Err(error) if disk_full(&error) => Err(error),
             Err(error) => {
-                eprintln!("holbuild: warning: cache entry unusable for {subject}: {error:#}");
-                return Ok(None);
-            }
-        };
-        let outcome = self.install_entry(&entry, files, &validate);
-        let outcome = match outcome {
-            Err(error) if error.is::<ParentMismatch>() => {
-                if self.trace {
-                    eprintln!(
-                        "holbuild: cache miss: {subject} source/dependency key={key} (parent outputs differ)"
-                    );
+                if let Some(entry) = self.local_with_mismatched_parents(key, &validate)? {
+                    reject_parents(&entry)
+                } else {
+                    Err(error)
                 }
-                self.local.drop_if_unchanged(&entry)?;
-                self.retry_parent_mismatch(key, policy.required, choices, files, validate)
             }
-            other => other.map(Some),
         };
         match outcome {
             Ok(Some(metadata)) => {
@@ -196,6 +198,25 @@ impl<'a> TheoryCache<'a> {
                 Ok(None)
             }
         }
+    }
+
+    fn local_with_mismatched_parents(
+        &self,
+        key: &str,
+        validate: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<Option<CacheEntry>> {
+        let Some(text) = read_optional(&self.local.action(key).join("manifest"))? else {
+            return Ok(None);
+        };
+        let Ok(manifest) = TheoryManifest::parse(&text, key) else {
+            return Ok(None);
+        };
+        let digest = &manifest.blobs["dat"];
+        let path = self.local.blob(digest);
+        if file_sha256(&path).is_ok_and(|hash| hash == *digest) && validate(&path).is_err() {
+            return CacheEntry::theory(key.to_owned(), text).map(Some);
+        }
+        Ok(None)
     }
 
     fn retry_parent_mismatch(

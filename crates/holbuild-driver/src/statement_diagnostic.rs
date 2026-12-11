@@ -63,10 +63,19 @@ end"#
 }
 
 pub(crate) fn has_terminal_marker(log: &str) -> bool {
-    log.lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())
-        .is_some_and(|line| line.starts_with(MARKER))
+    terminal_marker(log.lines()).is_some()
+}
+
+fn terminal_marker<'a>(lines: impl DoubleEndedIterator<Item = &'a str>) -> Option<&'a str> {
+    for line in lines.rev() {
+        if let Some(marker) = line.strip_prefix(MARKER) {
+            return Some(marker);
+        }
+        if !line.trim().is_empty() && !line.starts_with("holbuild ") {
+            return None;
+        }
+    }
+    None
 }
 
 pub(crate) fn append_location(
@@ -94,11 +103,7 @@ fn statement_position<'a>(
     scan: &'a ProofAnalysis,
     lines: &[&str],
 ) -> Option<(&'a str, usize)> {
-    let terminal = lines
-        .iter()
-        .rev()
-        .find(|line| !line.trim().is_empty())?
-        .strip_prefix(MARKER)?;
+    let terminal = terminal_marker(lines.iter().copied())?;
     let fields = terminal.split('\t').collect::<Vec<_>>();
     let [file, binding, declared_line, marked_origin] = fields.as_slice() else {
         return None;

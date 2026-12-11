@@ -18,7 +18,7 @@ use crate::files::{copy_atomic, remove_if_present, remove_tree, write_atomic};
 use crate::kv;
 use crate::local_heap::{FileStamp, LocalHeap};
 use crate::module_store::ModuleStore;
-use crate::outputs::{TheoryPaths, hol_objs_copy, load_stem, ordered_load_names};
+use crate::outputs::{TheoryPaths, hol_objs_copy, load_stem, ordered_load_names, preload_names};
 use crate::plan::{Node, Plan};
 use crate::prelude;
 use crate::proof_analysis::ProofAnalysis;
@@ -471,7 +471,7 @@ impl<'a> Theory<'a> {
         };
         let modules = run.saves_contexts && supports_module_heaps(&run.base_state)?;
         let text = prelude::preload(
-            &ordered_load_names(run.plan, self.node),
+            &preload_names(run.plan, self.node),
             checkpoint.as_ref(),
             modules,
         );
@@ -621,7 +621,7 @@ impl<'a> Theory<'a> {
         )?;
         drop(reservation);
         let guard = self.cancel.register(&self.stage_root, child.canceller());
-        let status = child.wait()?.code;
+        let status = crate::timing::detail("build.exec.node.child_run", || child.wait())?.code;
         drop(guard);
         copy_atomic(&staged_log, &self.log)?;
         Ok(status)
@@ -650,6 +650,7 @@ impl<'a> Theory<'a> {
             log: &text,
             timeout: timeout.as_deref(),
             scan,
+            trace_steps: run.options.tracing.steps,
             code,
         }
         .render())

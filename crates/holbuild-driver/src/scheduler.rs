@@ -195,11 +195,8 @@ impl Build<'_> {
                 !self.forced(node)
                     && !node.policy.always_reexecute
                     && (!theory
-                        || (metadata_timeout(text).is_ok_and(|built| {
-                            self.cache_policy.allow_timeout_discrepancy
-                                || timeout
-                                    .is_none_or(|want| built.is_some_and(|built| built <= want))
-                        }) && self.context.outputs_match(node, text)))
+                        || (self.cache_policy.accepts_build_timeout(text, timeout)
+                            && self.context.outputs_match(node, text)))
             });
         if let Some(text) = existing
             .as_deref()
@@ -361,7 +358,9 @@ impl Build<'_> {
         };
         if enabled {
             let subject = format!("{subject} ({})", node.source.path.display());
-            self.cache.publish(key, &subject, &files, &metadata)?;
+            crate::timing::detail("build.exec.publish_cache", || {
+                self.cache.publish(key, &subject, &files, &metadata)
+            })?;
         }
         Ok((Outcome::Built, metadata.proof_timeout))
     }

@@ -445,6 +445,22 @@ impl<'a> Graph<'a> {
         Ok(())
     }
 
+    pub(crate) fn planning_inputs(&self, toolchain: &Toolchain) -> Result<Vec<String>> {
+        let config = self.root.root.join(".holconfig.toml");
+        let mut settings = vec![
+            toolchain.holdir.display().to_string(),
+            self.kernel.name().to_owned(),
+            toolchain.analyser_identity.clone(),
+            crate::files::read_optional(&config)?.unwrap_or_else(|| "\x01".to_owned()),
+        ];
+        self.root.planning_inputs(&mut settings)?;
+        for entry in self.packages.values() {
+            entry.project.planning_inputs(&mut settings)?;
+            settings.push(entry.provenance.output_identity(&entry.project.root));
+        }
+        Ok(settings)
+    }
+
     pub(crate) fn sources(&self, toolchain: &Toolchain) -> Result<Vec<Source>> {
         let mut all = self.package_sources(self.root, &self.root.holbuild_dir(), None, None)?;
         let hol = self.implicit_hol(toolchain.holdir.clone())?;

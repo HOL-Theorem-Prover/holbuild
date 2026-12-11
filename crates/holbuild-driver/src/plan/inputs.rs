@@ -9,6 +9,8 @@ use crate::kv;
 use crate::project::{under, wildcard_match};
 use crate::sources::Source;
 
+use super::PlanRecord;
+
 pub(crate) struct StagedInput {
     pub(crate) from: PathBuf,
     pub(crate) relative: PathBuf,
@@ -40,11 +42,19 @@ fn declared_inputs<'a>(source: &'a Source, facts: &'a Facts) -> impl Iterator<It
         }))
 }
 
-pub(super) fn prepare(source: &Source, facts: &Facts) -> Result<()> {
-    declared_inputs(source, facts).try_for_each(|input| input.prepare())
+pub(super) fn prepare(
+    source: &Source,
+    facts: &Facts,
+    mut observe: impl FnMut(crate::project::GeneratorUse) -> Result<()>,
+) -> Result<()> {
+    declared_inputs(source, facts).try_for_each(|input| observe(input.prepare()?))
 }
 
-pub(super) fn collect(source: &Source, facts: &Facts) -> Result<Inputs> {
+pub(super) fn collect(
+    source: &Source,
+    facts: &Facts,
+    mut record: Option<&mut PlanRecord>,
+) -> Result<Inputs> {
     let rules = source.rules();
     let mut lines = Vec::new();
     let mut inputs = Vec::new();
@@ -59,7 +69,7 @@ pub(super) fn collect(source: &Source, facts: &Facts) -> Result<Inputs> {
         );
     }
     for input in declared_inputs(source, facts) {
-        input.append(&mut inputs, &mut staged)?;
+        input.append(&mut inputs, &mut staged, record.as_deref_mut())?;
     }
     let key = (!inputs.is_empty())
         .then(|| sha256_hex(format!("holbuild-extra-inputs-v1\n{}", kv::render(&inputs))));
@@ -78,6 +88,19 @@ pub(super) fn collect(source: &Source, facts: &Facts) -> Result<Inputs> {
     })
 }
 
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ExpansionKey {
+    pub(super) package: String,
+    pub(super) base: PathBuf,
+    pub(super) declaration: String,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct Expansion {
+    pub(super) files: Vec<(String, PathBuf)>,
+    pub(super) observed: Vec<PathBuf>,
+}
+
 struct Input<'a> {
     source: &'a Source,
     dir: &'a str,
@@ -86,7 +109,7 @@ struct Input<'a> {
 }
 
 impl Input<'_> {
-    fn prepare(&self) -> Result<()> {
+    fn prepare(&self) -> Result<crate::project::GeneratorUse> {
         let root = &self.source.package.root;
         let base = root.join(self.dir);
         let path = under(&base, self.path);
@@ -105,28 +128,32 @@ impl Input<'_> {
         })
     }
 
-    fn append(&self, lines: &mut Vec<String>, staged: &mut Vec<StagedInput>) -> Result<()> {
+    fn append(
+        &self,
+        lines: &mut Vec<String>,
+        staged: &mut Vec<StagedInput>,
+        mut record: Option<&mut PlanRecord>,
+    ) -> Result<()> {
         let root = &self.source.package.root;
         let base = root.join(self.dir);
-        let path = under(&base, self.path);
-        let glob = self.path.contains(['*', '?']);
-        let mut files = Vec::new();
-        if glob {
-            walk(&base, "", &mut files)?;
-            files.retain(|(relative, _)| wildcard_match(self.path.as_bytes(), relative.as_bytes()));
-        } else if path.is_dir() {
-            walk(&path, self.path, &mut files)?;
-        } else if path.is_file() {
-            files.push((self.path.to_owned(), path));
+        let files = if let Some(record) = record.as_deref_mut() {
+            let key = ExpansionKey {
+                package: self.source.package.name.clone(),
+                base: base.clone(),
+                declaration: self.path.to_owned(),
+            };
+            record.expansion(key, || self.expand(&base))?.files
         } else {
-            bail!("extra dependency not found: {}", path.display());
-        }
+            self.expand(&base)?.files
+        };
         let label = self.label;
         lines.push(format!("{label}_decl={}", self.path));
         let mut hashed = files
             .into_iter()
             .map(|(relative, path)| {
-                let hash = file_sha256(&path)?;
+                let hash = record
+                    .as_deref_mut()
+                    .map_or_else(|| file_sha256(&path), |record| record.hash(&path))?;
                 let stage_path = under(&base, &relative);
                 if !Path::new(&relative).is_absolute()
                     && let Ok(relative) = stage_path.strip_prefix(root)
@@ -143,6 +170,26 @@ impl Input<'_> {
         lines.extend(hashed);
         Ok(())
     }
+
+    fn expand(&self, base: &Path) -> Result<Expansion> {
+        let path = under(base, self.path);
+        let mut expansion = Expansion::default();
+        if self.path.contains(['*', '?']) {
+            expansion.walk(base, "")?;
+            expansion
+                .files
+                .retain(|(relative, _)| wildcard_match(self.path.as_bytes(), relative.as_bytes()));
+        } else if path.is_dir() {
+            expansion.walk(&path, self.path)?;
+        } else if readable(&path) {
+            expansion.files.push((self.path.to_owned(), path));
+        } else {
+            bail!("extra dependency not found: {}", path.display());
+        }
+        expansion.files.sort_unstable();
+        expansion.observed.sort_unstable();
+        Ok(expansion)
+    }
 }
 
 fn hidden_state(relative: &Path) -> bool {
@@ -151,23 +198,32 @@ fn hidden_state(relative: &Path) -> bool {
         .any(|part| part.as_os_str() == ".holbuild")
 }
 
-fn walk(path: &Path, relative: &str, files: &mut Vec<(String, PathBuf)>) -> Result<()> {
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name == ".holbuild" {
-            continue;
+impl Expansion {
+    fn walk(&mut self, path: &Path, relative: &str) -> Result<()> {
+        self.observed.push(path.to_owned());
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name == ".holbuild" {
+                continue;
+            }
+            let child = entry.path();
+            let relative = Path::new(relative)
+                .join(name)
+                .to_string_lossy()
+                .into_owned();
+            if child.is_dir() {
+                self.walk(&child, &relative)?;
+            } else if readable(&child) {
+                self.files.push((relative, child));
+            } else {
+                self.observed.push(child);
+            }
         }
-        let child = entry.path();
-        let relative = Path::new(relative)
-            .join(name)
-            .to_string_lossy()
-            .into_owned();
-        if child.is_dir() {
-            walk(&child, &relative, files)?;
-        } else if child.is_file() {
-            files.push((relative, child));
-        }
+        Ok(())
     }
-    Ok(())
+}
+
+fn readable(path: &Path) -> bool {
+    path.is_file() && fs::File::open(path).is_ok()
 }

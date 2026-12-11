@@ -25,6 +25,7 @@ pub(crate) struct FailureReport<'a> {
     pub(crate) log: &'a str,
     pub(crate) timeout: Option<&'a str>,
     pub(crate) scan: Option<&'a ProofAnalysis>,
+    pub(crate) trace_steps: bool,
     pub(crate) code: i32,
 }
 
@@ -33,11 +34,16 @@ impl FailureReport<'_> {
         let lines: Vec<_> = self.log.lines().collect();
         let static_error = static_error(&self.source.path, self.source_text, &lines);
         let is_static = static_error.is_some();
-        let mut detail = if let Some(timeout) = self.timeout {
+        let failure = if let Some(timeout) = self.timeout {
             timeout_heading(timeout, &self.source.logical)
         } else {
             static_error.unwrap_or_default()
         };
+        let mut detail = String::new();
+        if self.trace_steps {
+            append_trace(&mut detail, &lines);
+        }
+        detail.push_str(&failure);
         if let Some(fragment) = self.scan.and_then(|scan| Fragment::find(scan, &lines)) {
             fragment.write(&mut detail, &self.source.path, self.source_text);
         }
@@ -54,7 +60,10 @@ impl FailureReport<'_> {
             writeln!(detail, "plan position: {position}").ok();
         }
         append_goal(&mut detail, self.log);
-        if !is_static && let Some(scan) = self.scan {
+        if !is_static
+            && self.code <= 128
+            && let Some(scan) = self.scan
+        {
             statement_diagnostic::append_location(
                 &mut detail,
                 &self.source.path,
@@ -419,6 +428,34 @@ fn write_termination_heading(
     )
     .ok();
     write_span(output, path, text, definition.tactic.clone());
+}
+
+fn append_trace(output: &mut String, lines: &[&str]) {
+    let events = || {
+        lines
+            .iter()
+            .copied()
+            .filter(|line| line.starts_with("holbuild proof-ir "))
+    };
+    let theorem = |line: &'_ str| {
+        line.split_whitespace()
+            .find_map(|field| field.strip_prefix("theorem="))
+            .map(str::to_owned)
+    };
+    let failed = events()
+        .rev()
+        .find(|line| line.starts_with("holbuild proof-ir after ") && line.contains("status=failed"))
+        .and_then(theorem);
+    if events().next().is_some() {
+        writeln!(output, "holbuild proof-ir trace:").ok();
+        for line in events().filter(|line| {
+            failed
+                .as_ref()
+                .is_none_or(|failed| theorem(line).as_ref() == Some(failed))
+        }) {
+            writeln!(output, "{line}").ok();
+        }
+    }
 }
 
 fn append_child_failure(output: &mut String, lines: &[&str]) -> bool {

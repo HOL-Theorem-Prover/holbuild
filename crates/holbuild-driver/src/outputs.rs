@@ -182,8 +182,15 @@ impl NodeOutputs {
 /// The names HOL loads before the node; a signature loads with its
 /// implementation.
 pub(crate) fn ordered_load_names(plan: &Plan<'_>, node: &Node<'_>) -> Vec<String> {
-    node.loads
-        .iter()
+    named_loads(plan, node.loads.iter())
+}
+
+pub(crate) fn preload_names(plan: &Plan<'_>, node: &Node<'_>) -> Vec<String> {
+    named_loads(plan, node.preloads())
+}
+
+fn named_loads<'a>(plan: &Plan<'_>, loads: impl Iterator<Item = &'a Load>) -> Vec<String> {
+    loads
         .filter_map(|load| match load {
             Load::Theory(name) | Load::Library(name) => Some(name.clone()),
             Load::Node(index) => {
