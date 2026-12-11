@@ -85,7 +85,22 @@ impl Supervised {
         spec: &ChildSpec,
         reservation: Option<&File>,
     ) -> io::Result<Self> {
+        Self::launch(spec, reservation, true)
+    }
+
+    /// Starts a child with only the environment in `spec`.
+    ///
+    /// # Errors
+    /// Fails if the supervisor cannot start or the reservation cannot be inherited.
+    pub fn spawn_isolated(spec: &ChildSpec, reservation: Option<&File>) -> io::Result<Self> {
+        Self::launch(spec, reservation, false)
+    }
+
+    fn launch(spec: &ChildSpec, reservation: Option<&File>, inherit: bool) -> io::Result<Self> {
         let mut command = Command::new(std::env::current_exe()?);
+        if !inherit {
+            command.env_clear();
+        }
         command
             .arg0(SUPERVISOR_NAME)
             .args(supervisor_args(spec))

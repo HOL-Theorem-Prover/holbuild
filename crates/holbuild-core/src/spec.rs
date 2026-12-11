@@ -1,4 +1,49 @@
+macro_rules! tokens {
+    ($(#[$meta:meta])* $name:ident { $($variant:ident = $text:literal),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum $name { $($variant),+ }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+                out.write_str(match self { $(Self::$variant => $text),+ })
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = String;
+
+            fn from_str(text: &str) -> Result<Self, String> {
+                match text {
+                    $($text => Ok(Self::$variant),)+
+                    _ => Err(format!("unexpected {} {text:?}", stringify!($name))),
+                }
+            }
+        }
+    }
+}
+
+mod action;
+mod batch;
+mod result;
+
+pub use action::{
+    ActionSpec, LibraryObject, SpecDirective, SpecFile, SpecFileRole, SpecHead, SpecIdentity,
+    SpecLoad, SpecOption, SpecOutput, SpecSwitch, SpecTheory, SpecToolchain,
+};
+pub use batch::{BatchAction, BatchEdge, BatchSubmission, InlineBlob};
+pub use result::{
+    ActionFailure, ActionResult, MissingInput, MissingKind, Publication, ResultLog,
+    ResultStartMemory, ResultStatus,
+};
+
 use crate::hash::sha256_hex;
+
+/// The Bazel action-cache address for a holbuild input key.
+#[must_use]
+pub fn remote_action_key(key: &str) -> String {
+    sha256_hex(format!("holbuild-remote-ac-v1\n{key}\n"))
+}
 
 /// How holbuild may reuse an action's result, from the project's `[actions]`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -107,6 +152,27 @@ impl ActionText<'_> {
     pub fn key(&self) -> String {
         sha256_hex(self.render())
     }
+}
+
+fn valid_sha256(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn require_sha256(what: &str, text: &str) -> Result<(), String> {
+    if valid_sha256(text) {
+        Ok(())
+    } else {
+        Err(format!("bad {what}: {text:?}"))
+    }
+}
+
+fn record_body<'a>(text: &'a str, header: &str) -> Result<std::str::Lines<'a>, String> {
+    let mut lines = text.lines();
+    let first = lines.next().unwrap_or_default();
+    if first != header {
+        return Err(format!("expected header {header:?}, got {first:?}"));
+    }
+    Ok(lines)
 }
 
 #[cfg(test)]

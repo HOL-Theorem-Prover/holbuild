@@ -42,6 +42,7 @@ impl ExecutionOptions {
             .arg(
                 Arg::new("cooperate-dir")
                     .long("cooperate-dir")
+                    .global(true)
                     .value_name("DIR")
                     .value_parser(value_parser!(OsString)),
             )
@@ -60,6 +61,7 @@ impl ExecutionOptions {
             .arg(
                 Arg::new("max-heap")
                     .long("max-heap")
+                    .global(true)
                     .value_name("MB")
                     .value_parser(value_parser!(NonZeroU32)),
             )

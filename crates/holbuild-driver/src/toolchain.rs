@@ -71,6 +71,14 @@ struct TheoryToolchain {
 impl Toolchain {
     /// The cached toolchain for HOL, which must already be built.
     pub(crate) fn cached(hol: &HolDependency, cache_root: &Path) -> Result<Self> {
+        Self::from_cache(hol, cache_root, true)
+    }
+
+    pub(crate) fn cached_for_run(hol: &HolDependency, cache_root: &Path) -> Result<Self> {
+        Self::from_cache(hol, cache_root, false)
+    }
+
+    fn from_cache(hol: &HolDependency, cache_root: &Path, need_analyser: bool) -> Result<Self> {
         let entry = cache_root.join("hol-toolchains").join(local_key(&hol.rev)?);
         let holdir = entry.join("hol");
         let analyser_key = analyser_key()?;
@@ -87,8 +95,8 @@ impl Toolchain {
                 &entry.join("hol-source.manifest.toml"),
                 SOURCE_MANIFEST_HEADER,
             )
-            && executable(&analyser)
-            && analyser_dir.join("build.ok").exists()
+            && (!need_analyser
+                || (executable(&analyser) && analyser_dir.join("build.ok").exists()))
             && clean_checkout(&holdir)?;
         let theory = match theory {
             Some(theory) if ready => theory,

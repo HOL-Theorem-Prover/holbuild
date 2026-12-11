@@ -3,6 +3,7 @@ mod cancellation;
 mod cli;
 mod deps_checkpoint;
 mod diagnostics;
+mod exec_action;
 mod execution_options;
 mod files;
 mod kv;
@@ -15,6 +16,8 @@ mod project;
 mod proof_analysis;
 mod proof_checkpoints;
 mod proof_script;
+mod remote;
+mod run_action;
 mod runtime;
 mod saved_state;
 mod scheduler;
@@ -34,7 +37,7 @@ use std::time::Instant;
 use anyhow::Result;
 
 use crate::analysis::Analysis;
-use crate::cli::Invocation;
+use crate::cli::{BuildInvocation, Invocation};
 use crate::files::write_atomic;
 use crate::lock::ProjectLock;
 use crate::plan::{Plan, Sigobj};
@@ -46,16 +49,26 @@ use crate::toolchain::Toolchain;
 
 fn main() -> ExitCode {
     holbuild_core::run_supervisor_if_requested();
-    match cli::parse().and_then(build) {
-        Ok(()) => ExitCode::SUCCESS,
+    let result = cli::parse().and_then(|command| match command {
+        Invocation::Build(build_args) => build(build_args).map(|()| ExitCode::SUCCESS),
+        Invocation::Run(run_args) => run_action::run(run_args).map(|()| ExitCode::SUCCESS),
+        Invocation::Exec(action_args) => exec_action::run(action_args),
+        Invocation::SandboxCheck => exec_action::sandbox_check().map(|()| ExitCode::SUCCESS),
+    });
+    match result {
+        Ok(code) => code,
         Err(error) => {
             eprintln!("holbuild: {error:#}");
-            ExitCode::FAILURE
+            if error.is::<run_action::NeedsRemote>() {
+                ExitCode::from(75)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }
 
-fn build(invocation: Invocation) -> Result<()> {
+fn build(invocation: BuildInvocation) -> Result<()> {
     let started = Instant::now();
     let project = Project::discover(invocation.source_dir)?;
     let holbuild_dir = project.holbuild_dir();

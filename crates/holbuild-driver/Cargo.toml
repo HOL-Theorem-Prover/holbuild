@@ -15,11 +15,16 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0.102"
+base64 = "0.22.1"
 clap = { version = "4.6.10", default-features = false, features = ["std", "help", "usage", "error-context"] }
 holbuild-core = { path = "../holbuild-core" }
 rustix = { version = "1.1.6", features = ["fs", "process"] }
 serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.150"
+signal-hook = "0.4.4"
 strsim = "0.11.1"
 tempfile = "3.27.0"
 toml = { version = "1.2.3", default-features = false, features = ["parse", "serde"] }
+url = "2.5.8"
+uuid = { version = "1.29.3", features = ["v4"] }
 

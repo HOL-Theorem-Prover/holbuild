@@ -14,12 +14,13 @@ unset HOLBUILD_CACHE
 # shellcheck source=lib.sh
 source "$ROOT/tests/lib.sh"
 
-if [[ $# -ne 2 ]]; then
-  echo "usage: tests/differential.sh BASE_HOLBUILD NEW_HOLBUILD" >&2
+if [[ $# -ne 2 && ( $# -ne 4 || ${3:-} != --fleet-toolchain ) ]]; then
+  echo "usage: tests/differential.sh BASE_HOLBUILD NEW_HOLBUILD [--fleet-toolchain ENTRY]" >&2
   exit 2
 fi
 BASE_BIN=$(realpath "$1")
 NEW_BIN=$(realpath "$2")
+FLEET_TOOLCHAIN=${4:-}
 TMP=$(make_temp_dir)
 trap 'cleanup_temp_dir "$TMP"' EXIT
 UNSUPPORTED="not supported by this build yet"
@@ -237,6 +238,78 @@ for side in base new; do
   step 7-removed
 done
 verdict up-to-date "$TMP/out/up-to-date/base" "$TMP/out/up-to-date/new"
+
+# Observe the action that actually reached the coordinator and ran on its
+# worker. Each driver gets a cold cache and the same Python fleet and release.
+fleet_run() {
+  local side=$1 bin=$2 release=$3 dir=$TMP/fleet-$1 result=$TMP/out/fleet/$1
+  mkdir -p "$result"
+  if ! (cd "$P" && "$ROOT/remote-exec/local-fleet" --workers 1 --keep --dir "$dir" \
+      --toolchain "$FLEET_TOOLCHAIN" --client "$bin" --coordinator "$ROOT" \
+      --worker "$ROOT" --release-fixture "$release" -- \
+      sh -c 'holbuild --max-heap 768 run-action --remote-only --remote-exec "$LOCAL_FLEET_URL" \
+        --script run.sml --output result --outputs-dir "$1/outputs" hol:boolTheory' sh "$dir/run") \
+      > "$result/stdout" 2> "$dir.log"; then
+    cat "$dir.log" >&2
+    return 1
+  fi
+  python3 - "$dir" "$result" <<'PY'
+import csv
+import hashlib
+from pathlib import Path
+import sys
+
+fleet, result = map(Path, sys.argv[1:])
+with (fleet / "tables" / "actions.csv").open(newline="") as stream:
+    (action,) = csv.DictReader(stream)
+assert action["theory"] == "HOL:boolTheory", action["theory"]
+assert action["state"] == "done" and action["attempts"] == "1", {
+    field: action[field] for field in ("state", "attempts", "last_failure")
+}
+key, ac_key, spec = (action[field] for field in ("input_key", "ac_key", "spec_sha256"))
+text = (fleet / "remote" / "cas" / spec).read_bytes()
+assert hashlib.sha256(text).hexdigest() == spec
+(result / "action-keys").write_text(f"{key} {ac_key} {spec}\n")
+(result / "action-spec").write_bytes(text)
+outputs = fleet / "run" / "outputs" / "HOL" / "boolTheory"
+assert (outputs / "result").read_bytes() == b"remote parity\n"
+assert (outputs / "KEY").read_text().strip() == key
+assert (outputs / "CONTEXT").read_text().strip() == action["theory"]
+PY
+}
+
+if [[ -n "$FLEET_TOOLCHAIN" ]]; then
+  FLEET_TOOLCHAIN=$(realpath "$FLEET_TOOLCHAIN")
+  project fleet-parity
+  for side in base new; do
+    case $side in base) bin=$BASE_BIN ;; new) bin=$NEW_BIN ;; esac
+    out=$TMP/out/sandbox-check/$side
+    HOLBUILD_EXEC_TRUSTED_HOL_REPOSITORIES='*' run "$side" "$bin" "$out" . sandbox-check
+    if [[ $(cat "$out/status") != exit=0 ]]; then
+      echo "sandbox-check rejected the Python worker's wildcard trust configuration ($side)" >&2
+      failed=1
+    fi
+  done
+  verdict sandbox-check "$TMP/out/sandbox-check/base" "$TMP/out/sandbox-check/new"
+  cat > "$P/run.sml" <<'SML'
+val dir = valOf (OS.Process.getEnv "HOLBUILD_RUN_OUTPUT_DIR");
+val out = TextIO.openOut (OS.Path.concat (dir, "result"));
+val _ = (TextIO.output (out, "remote parity\n"); TextIO.closeOut out);
+SML
+  release=$TMP/rust-release
+  mkdir -p "$release/bin"
+  ln -s "$NEW_BIN" "$release/bin/holbuild"
+  if fleet_run base "$BASE_BIN" "$ROOT" && fleet_run new "$NEW_BIN" "$ROOT"; then
+    verdict fleet-run-action "$TMP/out/fleet/base" "$TMP/out/fleet/new"
+  else
+    failed=1
+  fi
+  if fleet_run rust-exec "$BASE_BIN" "$release"; then
+    verdict fleet-exec-action "$TMP/out/fleet/base" "$TMP/out/fleet/rust-exec"
+  else
+    failed=1
+  fi
+fi
 
 echo "refused by NEW: $refused"
 exit "$failed"

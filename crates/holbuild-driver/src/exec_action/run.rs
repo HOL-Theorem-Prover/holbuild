@@ -1,0 +1,285 @@
+use std::collections::BTreeMap;
+use std::env;
+use std::ffi::{OsStr, OsString};
+use std::fmt::Write as _;
+use std::fs;
+use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+use holbuild_core::{
+    ActionFailure, ChildOutput, ChildSpec, ResultStatus, SETUP_FAILED, SpecFile, Supervised,
+    file_sha256,
+};
+
+use crate::remote::{CacheBlob, CacheClient, CacheRead, RemoteAction};
+
+use super::spec::{RunPlan, SCRIPT_NAME};
+use super::{Options, fail, missing};
+use crate::machine_memory::Cooperation;
+
+pub(super) struct RunStage {
+    root: PathBuf,
+    src: PathBuf,
+    outputs: PathBuf,
+    scratch: PathBuf,
+    home: PathBuf,
+    tmp: PathBuf,
+}
+
+impl RunStage {
+    pub(super) fn create(root: &Path) -> Result<Self> {
+        let local = root.join(".holbuild");
+        let home = local.join("sandbox-home");
+        let stage = Self {
+            root: root.to_path_buf(),
+            src: local.join("run-src"),
+            outputs: local.join("run-output"),
+            scratch: local.join("run-scratch"),
+            tmp: home.join("tmp"),
+            home,
+        };
+        for dir in [&stage.src, &stage.outputs, &stage.scratch, &stage.tmp] {
+            fs::create_dir_all(dir)?;
+        }
+        Ok(stage)
+    }
+
+    pub(super) fn execute(
+        &self,
+        plan: &RunPlan<'_>,
+        holdir: &Path,
+        options: &Options,
+        cache: &CacheClient,
+        inline: &BTreeMap<String, &Path>,
+        log: &Path,
+    ) -> Result<()> {
+        for file in std::iter::once(&plan.script).chain(plan.support.iter().copied()) {
+            self.stage_file(file, cache, inline)?;
+        }
+        let prelude = self.root.join(".holbuild/run-prelude.sml");
+        fs::write(&prelude, prelude_text(&plan.loads))?;
+        let child = self.child(plan, holdir, options.max_heap, log, &prelude);
+        let code = run_hol(&child, options.cooperation.as_ref(), plan.timeout)?;
+        if code == SETUP_FAILED {
+            return Err(fail(
+                ActionFailure::Internal,
+                format!("could not start {} (see its log)", child.program.display()),
+            ));
+        }
+        if code != 0 {
+            return Err(fail(
+                ActionFailure::Script,
+                format!("the script failed\nexit status {code}"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn stage_file(
+        &self,
+        file: &SpecFile,
+        cache: &CacheClient,
+        inline: &BTreeMap<String, &Path>,
+    ) -> Result<()> {
+        let dest = self.src.join(&file.path);
+        if let Some(path) = inline.get(&file.sha256) {
+            if fs::metadata(path)?.len() != file.size {
+                bail!("inline blob {} has the wrong size", file.sha256);
+            }
+            fs::create_dir_all(dest.parent().expect("a staged file has a parent"))?;
+            fs::copy(path, &dest)?;
+        } else if !cache.fetch_blob(&file.sha256, Some(file.size), &dest)? {
+            return Err(missing(file.sha256.clone()));
+        }
+        Ok(())
+    }
+
+    fn child(
+        &self,
+        plan: &RunPlan<'_>,
+        holdir: &Path,
+        max_heap: Option<NonZeroU32>,
+        log: &Path,
+        prelude: &Path,
+    ) -> ChildSpec {
+        let mut args = vec!["--gcthreads=1".into()];
+        if let Some(max_heap) = max_heap {
+            args.extend(["--maxheap".into(), max_heap.to_string().into()]);
+        }
+        args.extend([
+            "run".into(),
+            "--noconfig".into(),
+            "--holstate".into(),
+            holdir.join("bin/hol.state").into_os_string(),
+            prelude.as_os_str().to_owned(),
+            SCRIPT_NAME.into(),
+        ]);
+        let source = theory_script(holdir, plan.theory);
+        let mut child_env: Vec<_> = env::vars_os()
+            .filter(|(name, _)| {
+                let name = name.to_string_lossy();
+                matches!(name.as_ref(), "PATH" | "LANG" | "LC_ALL" | "TZ")
+                    || name.starts_with("HOL4_")
+            })
+            .collect();
+        let private = [
+            ("HOME", self.home.as_os_str()),
+            ("TMPDIR", self.tmp.as_os_str()),
+            ("TMP", self.tmp.as_os_str()),
+            ("TEMP", self.tmp.as_os_str()),
+            ("HOLBUILD_ACTION_ROOT", self.root.as_os_str()),
+            ("HOLBUILD_RUN_ROOT", self.root.as_os_str()),
+            ("HOLBUILD_RUN_CONTEXT", OsStr::new(plan.context)),
+            ("HOLBUILD_RUN_CONTEXT_KEY", OsStr::new(plan.context_key)),
+            ("HOLBUILD_RUN_SOURCE", source.as_os_str()),
+            ("HOLBUILD_RUN_OUTPUT_DIR", self.outputs.as_os_str()),
+            ("HOLBUILD_RUN_SCRATCH", self.scratch.as_os_str()),
+        ];
+        child_env.extend(
+            private
+                .into_iter()
+                .map(|(name, value)| (OsString::from(name), value.to_owned())),
+        );
+        ChildSpec {
+            program: holdir.join("bin/hol").into_os_string(),
+            args,
+            env: child_env,
+            dir: self.src.clone(),
+            output: ChildOutput::File(log.to_path_buf()),
+            oom_score: None,
+            mutation_lease: None,
+        }
+    }
+
+    pub(super) fn publish(
+        &self,
+        plan: &RunPlan<'_>,
+        key: &str,
+        cache: &CacheClient,
+    ) -> Result<ResultStatus> {
+        let files = plan
+            .outputs
+            .iter()
+            .map(|&name| {
+                let path = self.outputs.join(name);
+                if !fs::metadata(&path).is_ok_and(|info| info.is_file()) {
+                    return Err(fail(
+                        ActionFailure::Script,
+                        format!("the script did not write its declared output {name}"),
+                    ));
+                }
+                Ok((name, path))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut manifest = format!("holbuild-cache-action-v4\ninput_key={key}\nkind=run\n");
+        let mut blobs = Vec::new();
+        for (name, path) in files {
+            let hash = file_sha256(&path)?;
+            if !blobs.iter().any(|blob: &CacheBlob| blob.digest() == hash) {
+                if !cache.put_blob(&hash, &path)? {
+                    return Err(fail(
+                        ActionFailure::Publish,
+                        format!("could not publish output {name}"),
+                    ));
+                }
+                blobs.push(CacheBlob::new(hash.clone(), fs::metadata(&path)?.len())?);
+            }
+            writeln!(manifest, "blob output:{name} {hash}")?;
+        }
+        publish_manifest(cache, key, &RemoteAction { manifest, blobs })
+    }
+}
+
+fn publish_manifest(cache: &CacheClient, key: &str, action: &RemoteAction) -> Result<ResultStatus> {
+    let policy = CacheRead {
+        required: true,
+        revalidate: false,
+    };
+    if cache.get_action(key, policy, |_| true)?.is_none() {
+        cache.put_action(key, action)?;
+    }
+    let Some(actual) = cache.get_action(key, policy, |_| true)? else {
+        return Err(fail(
+            ActionFailure::Publish,
+            "the remote cache holds no entry for the run after publishing",
+        ));
+    };
+    if actual.manifest != action.manifest {
+        return Err(fail(
+            ActionFailure::Publish,
+            "the remote cache holds different outputs for the run",
+        ));
+    }
+    Ok(ResultStatus::Built)
+}
+
+fn run_hol(spec: &ChildSpec, cooperate: Option<&Cooperation>, timeout: Option<u64>) -> Result<i32> {
+    let lease = cooperate.map(Cooperation::reserve).transpose()?;
+    let child = Supervised::spawn_isolated(spec, lease.as_ref())?;
+    drop(lease);
+    let Some(seconds) = timeout else {
+        return Ok(child.wait()?.code);
+    };
+    let Some(deadline) = Instant::now().checked_add(Duration::from_secs(seconds)) else {
+        return Ok(child.wait()?.code);
+    };
+    let finished = child.wait_until(deadline)?;
+    if finished.timed_out {
+        return Err(fail(
+            ActionFailure::Timeout,
+            format!("the script ran past its timeout of {seconds} s and was killed"),
+        ));
+    }
+    Ok(finished.result.code)
+}
+
+fn theory_script(holdir: &Path, theory: &str) -> PathBuf {
+    fs::canonicalize(holdir.join("sigobj").join(format!("{theory}.uo")))
+        .ok()
+        .and_then(|object| {
+            let mut dir = object.parent()?;
+            if dir.ends_with(".hol/objs") {
+                dir = dir.parent()?.parent()?;
+            }
+            let path = dir.join(format!("{}Script.sml", theory.strip_suffix("Theory")?));
+            path.is_file().then_some(path)
+        })
+        .unwrap_or_default()
+}
+
+fn prelude_text(loads: &[&str]) -> String {
+    let root = crate::runtime::root();
+    let mut prelude = String::new();
+    for file in crate::runtime::SESSION_FILES {
+        let file = root.join(file);
+        writeln!(prelude, "use {};", sml_string(file.as_os_str()))
+            .expect("writes to String succeed");
+    }
+    for name in loads {
+        writeln!(
+            prelude,
+            "val _ = HolbuildRuntime.load {};",
+            sml_string(OsStr::new(name))
+        )
+        .expect("writes to String succeed");
+    }
+    prelude
+}
+
+fn sml_string(value: &OsStr) -> String {
+    let mut literal = String::from("\"");
+    for &byte in value.as_encoded_bytes() {
+        match byte {
+            b'"' | b'\\' => {
+                literal.push('\\');
+                literal.push(char::from(byte));
+            }
+            b' '..=b'~' => literal.push(char::from(byte)),
+            _ => write!(literal, "\\{byte:03}").expect("writes to String succeed"),
+        }
+    }
+    literal.push('"');
+    literal
+}

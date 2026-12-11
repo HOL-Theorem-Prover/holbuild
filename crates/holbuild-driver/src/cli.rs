@@ -7,8 +7,15 @@ use clap::{Arg, ArgAction, Command, value_parser};
 use crate::execution_options::ExecutionOptions;
 use crate::targets::COMMANDS;
 
+pub(crate) enum Invocation {
+    Build(BuildInvocation),
+    Run(crate::run_action::Options),
+    Exec(crate::exec_action::Options),
+    SandboxCheck,
+}
+
 /// A parsed `build` command line.
-pub(crate) struct Invocation {
+pub(crate) struct BuildInvocation {
     pub(crate) jobs: Option<NonZeroUsize>,
     pub(crate) source_dir: Option<PathBuf>,
     pub(crate) targets: Vec<String>,
@@ -32,17 +39,32 @@ pub(crate) fn parse() -> Result<Invocation> {
         .arg(
             Arg::new("source-dir")
                 .long("source-dir")
+                .global(true)
                 .value_name("DIR")
                 .value_parser(value_parser!(PathBuf))
                 .help("Find the project from DIR instead of the current directory"),
         )
+        .arg(Arg::new("remote-cache").long("remote-cache").global(true))
         .arg(
             Arg::new("args")
                 .value_name("TARGET")
                 .action(ArgAction::Append)
                 .help("[build] followed by logical names or source paths"),
-        );
+        )
+        .subcommand(crate::run_action::command())
+        .subcommand(crate::exec_action::command())
+        .subcommand(Command::new("sandbox-check").hide(true))
+        .disable_help_subcommand(true);
     let matches = ExecutionOptions::args(command).get_matches();
+    if let Some(command) = matches.subcommand_matches("run-action") {
+        return crate::run_action::Options::parse(command).map(Invocation::Run);
+    }
+    if let Some(command) = matches.subcommand_matches("exec-action") {
+        return crate::exec_action::Options::parse(command).map(Invocation::Exec);
+    }
+    if matches.subcommand_matches("sandbox-check").is_some() {
+        return Ok(Invocation::SandboxCheck);
+    }
     let mut targets: Vec<String> = matches
         .get_many::<String>("args")
         .into_iter()
@@ -59,11 +81,11 @@ pub(crate) fn parse() -> Result<Invocation> {
         }
         _ => targets.first().cloned(),
     };
-    Ok(Invocation {
+    Ok(Invocation::Build(BuildInvocation {
         jobs: matches.get_one::<NonZeroUsize>("jobs").copied(),
         source_dir: matches.get_one::<PathBuf>("source-dir").cloned(),
         targets,
         execution: ExecutionOptions::read(&matches)?,
         first_word,
-    })
+    }))
 }
