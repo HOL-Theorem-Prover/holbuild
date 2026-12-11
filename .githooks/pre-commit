@@ -1,8 +1,10 @@
 #!/bin/sh
 if [ "${1:-}" = --check ]; then
-    set -- --all-files
+    shift
+    set -- --all-files "$@"
 else
-    git diff --cached --quiet -- remote-exec/ .pre-commit-config.yaml .githooks/pre-commit && exit 0
+    git diff --cached --quiet -- remote-exec/ crates/ Cargo.toml Cargo.lock clippy.toml rust-toolchain.toml \
+        .pre-commit-config.yaml .githooks/pre-commit && exit 0
     set --
 fi
 

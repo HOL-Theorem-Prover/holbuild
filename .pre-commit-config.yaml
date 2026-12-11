@@ -57,3 +57,21 @@ repos:
         files: ^remote-exec/
         pass_filenames: false
         always_run: true
+      - id: cargo-fmt
+        name: Rust format
+        entry: cargo fmt --all --check
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: clippy
+        name: Clippy
+        entry: cargo clippy --workspace --all-targets --locked
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: jscpd
+        name: Rust duplicate code
+        entry: npx --yes jscpd@5.4.3 --format rust --min-lines 8 --threshold 0 --silent crates/
+        language: system
+        pass_filenames: false
+        always_run: true

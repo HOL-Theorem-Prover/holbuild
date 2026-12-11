@@ -220,3 +220,17 @@ jobs:
         with:
           path: ~/.cache/holbuild/hol-toolchains
           key: hol-toolchains-theory-modules-${{ runner.os }}-${{ steps.polyml.outputs.polyml-rev }}-${{ steps.module-hol4-pin.outputs.hol4-ref }}-v1
+
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+      - name: Static checks
+        run: |
+          for hook in cargo-fmt clippy jscpd; do
+            .githooks/pre-commit --check "$hook"
+          done
+      - name: Tests
+        run: cargo test --workspace --locked

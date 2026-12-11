@@ -8,3 +8,4 @@ scratchbuilds/
 
 .sandbox
 __pycache__/
+/target/
