@@ -421,17 +421,20 @@ impl<'a> Graph<'a> {
         Ok(project)
     }
 
-    fn hol_provenance(&self, toolchain: &Toolchain) -> Result<Provenance> {
+    fn hol_provenance(&self, holdir: &Path) -> Result<Provenance> {
         let dependency = Dependency::Git(self.hol()?.clone());
-        Ok(self.provenance(self.root, "hol", &dependency, toolchain.holdir.clone()))
+        Ok(self.provenance(self.root, "hol", &dependency, holdir.to_owned()))
     }
 
     pub(crate) fn reset_extra_output_roots(&self, toolchain: &Toolchain) -> Result<()> {
+        self.reset_extra_output_roots_at(&toolchain.holdir)
+    }
+
+    fn reset_extra_output_roots_at(&self, holdir: &Path) -> Result<()> {
         let holbuild = self.root.holbuild_dir();
         let hol = OutputRoot::new(
             &holbuild.join("packages/hol"),
-            self.hol_provenance(toolchain)?
-                .output_identity(&toolchain.holdir),
+            self.hol_provenance(holdir)?.output_identity(holdir),
         );
         hol.reset(&holbuild, "hol")?;
         for entry in self.packages.values() {
@@ -462,13 +465,23 @@ impl<'a> Graph<'a> {
     }
 
     pub(crate) fn sources(&self, toolchain: &Toolchain) -> Result<Vec<Source>> {
+        self.sources_at(&toolchain.holdir)
+    }
+
+    pub(crate) fn sources_for_clean(&self) -> Result<Vec<Source>> {
+        let holdir = Toolchain::holdir_for(self.hol()?, self.cache_root, self.kernel)?;
+        self.reset_extra_output_roots_at(&holdir)?;
+        self.sources_at(&holdir)
+    }
+
+    fn sources_at(&self, holdir: &Path) -> Result<Vec<Source>> {
         let mut all = self.package_sources(self.root, &self.root.holbuild_dir(), None, None)?;
-        let hol = self.implicit_hol(toolchain.holdir.clone())?;
+        let hol = self.implicit_hol(holdir.to_owned())?;
         all.extend(self.package_sources(
             &hol,
             &hol.artifact_root,
             Some(PathBuf::new()),
-            Some(&self.hol_provenance(toolchain)?),
+            Some(&self.hol_provenance(holdir)?),
         )?);
         for package in self.packages.values() {
             all.extend(self.package_sources(

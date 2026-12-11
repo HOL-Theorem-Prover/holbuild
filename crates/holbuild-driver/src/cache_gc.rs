@@ -1,5 +1,7 @@
 mod checkpoints;
 
+pub(crate) use checkpoints::remove_checkpoint_family;
+
 use std::collections::BTreeSet;
 use std::env;
 use std::fs::{self, OpenOptions};

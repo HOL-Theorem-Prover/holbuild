@@ -15,12 +15,16 @@ pub(crate) struct DepsCheckpoint {
     context: String,
 }
 
+pub(crate) fn checkpoint_base(holbuild: &Path, source: &Source) -> PathBuf {
+    holbuild
+        .join("checkpoints")
+        .join(&source.package.name)
+        .join(&source.relative_path)
+}
+
 impl DepsCheckpoint {
     pub(crate) fn new(holbuild: &Path, source: &Source, context: &str) -> Self {
-        let family = holbuild
-            .join("checkpoints")
-            .join(&source.package.name)
-            .join(&source.relative_path);
+        let family = checkpoint_base(holbuild, source);
         let path = family
             .with_added_extension("deps")
             .join(context)

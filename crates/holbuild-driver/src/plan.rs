@@ -365,7 +365,7 @@ pub(crate) fn heap_runtime_key() -> Result<String> {
 }
 
 /// `<obj>/<dir>/<name>.uo.deps`, the package's copy of a source's facts.
-fn deps_cache_path(source: &Source) -> PathBuf {
+pub(crate) fn deps_cache_path(source: &Source) -> PathBuf {
     source.package.obj_dir.join(format!(
         "{}.{}.deps",
         source.relative_stem(),

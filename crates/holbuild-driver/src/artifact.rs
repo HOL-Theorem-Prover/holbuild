@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
-use std::io::ErrorKind;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -9,9 +8,12 @@ use holbuild_core::{ChildOutput, ChildSpec, Supervised};
 
 use crate::cli::Invocation;
 use crate::command_summary::Summary;
+use crate::deps_checkpoint::checkpoint_base;
+use crate::files::remove_if_present;
 use crate::lock::ProjectLock;
-use crate::plan::{Load, Plan};
-use crate::project::Project;
+use crate::outputs::{TheoryPaths, hol_objs_copy, record_path};
+use crate::plan::{Load, Plan, deps_cache_path};
+use crate::project::{Graph, Project};
 use crate::project_inputs::ProjectInputs;
 use crate::sources::{Kind, Source};
 use crate::targets::did_you_mean;
@@ -151,16 +153,27 @@ fn clean(invocation: &Invocation) -> Result<()> {
     if invocation.targets.is_empty() {
         bail!("usage: holbuild clean THEORY...");
     }
+    for target in &invocation.targets {
+        if [".uo", ".ui", ".dat", ".art"]
+            .iter()
+            .any(|suffix| target.ends_with(suffix))
+        {
+            bail!("build targets are logical names, not object files: {target}");
+        }
+    }
     let directory = project.holbuild_dir();
     let _lock = ProjectLock::acquire(&directory, "clean")?;
-    let sources = project.own_sources()?;
+    let cache = invocation.cache_root()?;
+    let sources = Graph::resolve(&project, &cache, invocation.kernel())?.sources_for_clean()?;
     let selection = invocation
         .targets
         .iter()
         .map(|target| clean_target(&sources, target))
         .collect::<Result<Vec<_>>>()?;
+    for source in &selection {
+        clean_outputs(&directory, &cache, source)?;
+    }
     for source in selection {
-        clean_outputs(&directory, source)?;
         println!("cleaned {}", source.logical);
     }
     println!(
@@ -170,12 +183,6 @@ fn clean(invocation: &Invocation) -> Result<()> {
 }
 
 fn clean_target<'a>(sources: &'a [Source], target: &str) -> Result<&'a Source> {
-    if [".uo", ".ui", ".dat", ".art"]
-        .iter()
-        .any(|suffix| target.ends_with(suffix))
-    {
-        bail!("build targets are logical names, not object files: {target}");
-    }
     let path = Path::new(target).canonicalize().ok();
     let source = sources
         .iter()
@@ -192,35 +199,23 @@ fn clean_target<'a>(sources: &'a [Source], target: &str) -> Result<&'a Source> {
     Ok(source)
 }
 
-fn clean_outputs(directory: &Path, source: &Source) -> Result<()> {
+fn clean_outputs(directory: &Path, cache: &Path, source: &Source) -> Result<()> {
     crate::extra_outputs::Registry::new(directory, source).clean()?;
-    let objects = directory.join("obj").join(source.relative_dir());
-    let name = &source.logical;
-    for ext in ["uo", "ui", "sml", "sig", "dat", "art"] {
-        let file = format!("{name}.{ext}");
-        remove(&objects.join(&file))?;
-        remove(&objects.join(".hol/objs").join(file))?;
+    let paths = TheoryPaths::for_source(source);
+    for path in [
+        paths.script_uo,
+        paths.theory_ui,
+        paths.theory_uo,
+        paths.dat,
+        paths.sig,
+        paths.sml,
+        paths.trace,
+    ] {
+        remove_if_present(&path)?;
+        remove_if_present(&hol_objs_copy(&path))?;
     }
-    remove(&objects.join(format!(
-            "{}.uo",
-            source
-                .path
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-        )))?;
-    remove(&objects.join(format!("{name}.uo.deps")))?;
-    remove(&objects.join(format!("{name}.tr.gz")))?;
-    let records = directory.join("dep").join(&source.package.name);
-    remove(&records.join(format!("{}.key", source.relative_path)))?;
-    remove(&records.join(format!("{}.deps", source.relative_path)))?;
+    crate::cache_gc::remove_checkpoint_family(&checkpoint_base(directory, source), cache)?;
+    remove_if_present(&record_path(directory, source))?;
+    remove_if_present(&deps_cache_path(source))?;
     Ok(())
-}
-
-fn remove(path: &Path) -> Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
 }

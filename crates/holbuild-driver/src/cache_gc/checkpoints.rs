@@ -101,16 +101,26 @@ pub(super) fn collect_project(
             report.evicted += 1;
         }
     }
+    collect_removed_heaps(cache, &removed_heaps)?;
+    write_index(dir, &families)?;
+    Ok(report)
+}
+
+pub(crate) fn remove_checkpoint_family(base: &Path, cache: &Path) -> Result<()> {
+    let mut removed_heaps = BTreeSet::new();
+    remove_family(base, &mut removed_heaps)?;
+    collect_removed_heaps(cache, &removed_heaps)
+}
+
+fn collect_removed_heaps(cache: &Path, removed_heaps: &BTreeSet<(u64, u64)>) -> Result<()> {
     if !removed_heaps.is_empty() {
-        let eligible = |family: &Path| {
+        collect_store_if(cache, |family| {
             fs::metadata(family.join(HEAP)).is_ok_and(|info| {
                 info.nlink() == 1 && removed_heaps.contains(&(info.dev(), info.ino()))
             })
-        };
-        collect_store_if(cache, eligible)?;
+        })?;
     }
-    write_index(dir, &families)?;
-    Ok(report)
+    Ok(())
 }
 
 fn scan(
