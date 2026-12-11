@@ -2,8 +2,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use holbuild_core::file_sha256;
 
-use crate::files::write_atomic;
+use crate::execution_options::OutputHashes;
+use crate::files::{remove_if_present, write_atomic};
 use crate::kv;
 use crate::plan::{Load, Node, Plan};
 use crate::sources::{Artifacts, Kind, Source};
@@ -72,6 +74,7 @@ impl<'a> Outputs<'a> {
         node: &Node<'_>,
         key: &str,
         metadata: Vec<String>,
+        hashes: OutputHashes,
     ) -> Result<()> {
         let source = node.source;
         let mut lines = vec![
@@ -86,12 +89,55 @@ impl<'a> Outputs<'a> {
         lines.extend(metadata);
         lines.extend(node.policy.lines());
         lines.extend(node.extra_lines.iter().cloned());
+        if hashes == OutputHashes::Emit {
+            for path in outputs.hash_paths() {
+                lines.push(format!(
+                    "output-sha256={} {}",
+                    path.display(),
+                    file_sha256(&path)?
+                ));
+            }
+        }
         write_atomic(&outputs.record, &kv::render(&lines))?;
         Ok(())
     }
 }
 
 impl NodeOutputs {
+    pub(crate) fn invalidate_metadata(&self) -> Result<()> {
+        Ok(remove_if_present(&self.record)?)
+    }
+
+    fn hash_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        let mut append = |group: &[&PathBuf]| {
+            paths.extend(group.iter().map(|&path| path.clone()));
+            paths.extend(group.iter().map(|path| hol_objs_copy(path)));
+        };
+        if let Some(theory) = &self.theory {
+            append(&[&theory.sig, &theory.sml]);
+            append(&[&theory.script_uo, &theory.theory_ui, &theory.theory_uo]);
+            append(&[&theory.dat]);
+            if theory.trace.is_file() {
+                append(&[&theory.trace]);
+            }
+        } else {
+            let mut objects: Vec<_> = self
+                .objects
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|[(path, _), _]| path)
+                .collect();
+            if let Some([signature, _]) = &self.signature_objects {
+                objects.push(signature);
+            }
+            objects.sort_unstable();
+            append(&objects);
+        }
+        paths
+    }
+
     pub(crate) fn metadata(&self) -> Option<String> {
         let objects_current = self
             .objects

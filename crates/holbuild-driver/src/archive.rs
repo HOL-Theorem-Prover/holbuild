@@ -15,7 +15,9 @@ pub(crate) const CAPSULE_FORMAT: &str = "holbuild-hbx-capsule-v1";
 
 pub(crate) fn import(path: &Path, root: &Path) -> Result<()> {
     let tmp = root.join("tmp");
-    fs::create_dir_all(&tmp)?;
+    for dir in [&tmp, &root.join("actions"), &root.join("blobs")] {
+        fs::create_dir_all(dir)?;
+    }
     let stage = tempfile::tempdir_in(&tmp)?;
     unpack(path, stage.path(), member_in_cache)?;
     let cache_dir = stage.path().join(CACHE_PART);
@@ -78,6 +80,10 @@ pub(crate) fn unpack(path: &Path, root: &Path, include: impl Fn(&Path) -> bool) 
                 "symbolic link"
             } else if kind.is_hard_link() {
                 "hard link"
+            } else if kind.is_character_special() || kind.is_block_special() {
+                "device"
+            } else if kind.is_fifo() {
+                "FIFO"
             } else {
                 "not a regular file or directory"
             };
@@ -87,7 +93,14 @@ pub(crate) fn unpack(path: &Path, root: &Path, include: impl Fn(&Path) -> bool) 
                 member.display()
             );
         }
-        if include(&normalized) && !entry.unpack_in(root)? {
+        if !include(&normalized) {
+            continue;
+        }
+        if kind.is_dir() && entry.header().mode()? & 0o500 != 0o500 {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied))
+                .context("could not read cache archive manifest");
+        }
+        if !entry.unpack_in(root)? {
             bail!("could not extract tar archive: {}", path.display());
         }
     }
@@ -222,9 +235,35 @@ pub(crate) fn staged_tar(
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
-    let stage = tempfile::tempdir_in(dir)?;
+    let stage = tempfile::Builder::new()
+        .prefix(&toolchain_stage_prefix(path))
+        .tempdir_in(dir)?;
     contents(stage.path())?;
     Ok(stage)
+}
+
+pub(crate) fn sweep_toolchain_staging(path: &Path) -> Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    let prefix = toolchain_stage_prefix(path);
+    for child in crate::files::children(parent)? {
+        if child
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|name| name.starts_with(&prefix))
+        {
+            fs::remove_dir_all(child)?;
+        }
+    }
+    Ok(())
+}
+
+fn toolchain_stage_prefix(path: &Path) -> String {
+    format!(
+        ".{}.restore-",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    )
 }
 
 pub(crate) fn unpack_toolchain(path: &Path, root: &Path, destination: &Path) -> Result<()> {

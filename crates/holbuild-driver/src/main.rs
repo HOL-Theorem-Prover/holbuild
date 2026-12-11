@@ -106,6 +106,13 @@ fn broken_pipe(error: &anyhow::Error) -> bool {
 
 fn dispatch(invocation: &Invocation, summary: &mut Summary) -> Result<()> {
     crate::project::configure_offline(invocation.flag("offline"));
+    match invocation.command.as_str() {
+        "exec-action" => crate::project::require_online("execute a remote action")?,
+        "action-spec" if invocation.flag("upload") => {
+            crate::project::require_online("upload action specs")?;
+        }
+        _ => {}
+    }
     let root = invocation.cache_root()?;
     let result = dispatch_command(invocation, summary);
     FileCache { root: &root }.flush_growth().ok();

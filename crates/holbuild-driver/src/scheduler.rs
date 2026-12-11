@@ -11,7 +11,9 @@ use crate::cache_cli::BuildCache;
 use crate::cancellation::Cancellation;
 use crate::command_summary::Summary;
 use crate::diagnostics::Failure;
-use crate::execution_options::{CheckpointMode, ExecutionOptions, HeapStore, TacticBudget};
+use crate::execution_options::{
+    CheckpointMode, ExecutionOptions, HeapStore, OutputHashes, TacticBudget,
+};
 use crate::kv;
 use crate::local_heap::LocalHeap;
 use crate::outputs::{Outputs, TheoryPaths};
@@ -156,31 +158,39 @@ impl Build<'_> {
             !self.forced(node)
                 && !node.policy.always_reexecute
                 && (!theory
-                    || ((self.cache_policy.allow_timeout_discrepancy
-                        || timeout_satisfies(timeout, text))
-                        && self.context.outputs_match(node, text)))
+                    || (metadata_timeout(text).is_ok_and(|built| {
+                        self.cache_policy.allow_timeout_discrepancy
+                            || timeout.is_none_or(|want| built.is_some_and(|built| built <= want))
+                    }) && self.context.outputs_match(node, text)))
         });
         if let Some(text) = existing
             .as_deref()
             .filter(|text| kv::find(text, "input_key") == Some(key))
         {
-            if theory
+            let hashes = self.options.output_hashes;
+            let old_hashes = text.lines().any(|line| line.starts_with("output-sha256="));
+            let old_theory = theory
                 && (kv::find(text, "parent_hashes") != Some("v1")
-                    || kv::find(text, "theory_dat").is_none())
-            {
-                let metadata = self.context.metadata(node, self.keys, timeout)?;
-                outputs.record(&files, node, key, metadata)?;
+                    || kv::find(text, "theory_dat").is_none());
+            if hashes == OutputHashes::Emit || old_hashes || old_theory {
+                let metadata = if theory {
+                    let timeout = self.reused_timeout(text, timeout)?;
+                    self.context.metadata(node, self.keys, timeout)?
+                } else {
+                    Vec::new()
+                };
+                outputs.record(&files, node, key, metadata, hashes)?;
             }
             return Ok(Outcome::Unchanged);
         }
-        let cutoff = theory
-            && existing
-                .as_deref()
-                .is_some_and(|text| self.unchanged_inputs(node, text));
+        let cutoff = existing
+            .as_deref()
+            .filter(|text| theory && self.unchanged_inputs(node, text));
         let (outcome, metadata) = if theory {
-            let (outcome, built_timeout) = if cutoff {
-                (Outcome::Unchanged, timeout)
+            let (outcome, built_timeout) = if let Some(text) = cutoff {
+                (Outcome::Unchanged, self.reused_timeout(text, timeout)?)
             } else {
+                files.invalidate_metadata()?;
                 self.run_theory(node, key, budget, cancel)?
             };
             (
@@ -191,14 +201,22 @@ impl Build<'_> {
             files.write_objects()?;
             (Outcome::Built, Vec::new())
         };
-        outputs.record(&files, node, key, metadata)?;
-        if cutoff && std::env::var("HOLBUILD_CACHE_TRACE").as_deref() == Ok("1") {
+        outputs.record(&files, node, key, metadata, self.options.output_hashes)?;
+        if cutoff.is_some() && std::env::var("HOLBUILD_CACHE_TRACE").as_deref() == Ok("1") {
             eprintln!(
                 "holbuild: early cutoff: {} (dependency outputs unchanged)",
                 node.source.logical
             );
         }
         Ok(outcome)
+    }
+
+    fn reused_timeout(&self, metadata: &str, requested: Option<f64>) -> Result<Option<f64>> {
+        if self.cache_policy.allow_timeout_discrepancy {
+            metadata_timeout(metadata)
+        } else {
+            Ok(requested)
+        }
     }
 
     fn run_theory(
@@ -232,7 +250,12 @@ impl Build<'_> {
             } else {
                 Outcome::RestoredLocal
             };
-            return Ok((outcome, metadata.proof_timeout));
+            let timeout = if policy.allow_timeout_discrepancy {
+                metadata.proof_timeout
+            } else {
+                policy.timeout
+            };
+            return Ok((outcome, timeout));
         }
         cancel.check()?;
         let context = self.context.output_context(node, self.keys);
@@ -351,12 +374,15 @@ impl DependencyQueue {
     }
 }
 
-fn timeout_satisfies(requested: Option<f64>, metadata: &str) -> bool {
+fn metadata_timeout(metadata: &str) -> Result<Option<f64>> {
     match kv::find(metadata, "proof_timeout") {
-        None => requested.is_none_or(|seconds| 2.5 <= seconds),
-        Some("none") => requested.is_none(),
-        Some(text) => text.parse::<f64>().is_ok_and(|built| {
-            built.is_finite() && built > 0.0 && requested.is_none_or(|seconds| built <= seconds)
-        }),
+        None => Ok(Some(2.5)),
+        Some("none") => Ok(None),
+        Some(text) => text
+            .parse::<f64>()
+            .ok()
+            .filter(|built| built.is_finite() && *built > 0.0)
+            .map(Some)
+            .ok_or_else(|| anyhow!("metadata invalid proof_timeout")),
     }
 }

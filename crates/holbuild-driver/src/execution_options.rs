@@ -21,6 +21,12 @@ pub(crate) enum HeapStore {
     Disabled,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutputHashes {
+    Omit,
+    Emit,
+}
+
 #[derive(Clone, Copy)]
 enum ProofScope {
     Plain,
@@ -72,6 +78,7 @@ pub(crate) struct ExecutionOptions {
     force: Force,
     pub(crate) all_checkpoints: bool,
     pub(crate) trace_steps: bool,
+    pub(crate) output_hashes: OutputHashes,
     pub(crate) fail_fast: bool,
     pub(crate) checkpoint_seconds: f64,
     tactic_timeout: TimeoutOverride,
@@ -150,6 +157,11 @@ impl ExecutionOptions {
             force: Force::read(invocation)?,
             all_checkpoints: invocation.flag("all-checkpoints"),
             trace_steps: invocation.flag("trace-steps"),
+            output_hashes: if invocation.flag("emit-output-hashes") {
+                OutputHashes::Emit
+            } else {
+                OutputHashes::Omit
+            },
             fail_fast: invocation.flag("fail-fast"),
             checkpoint_seconds: seconds(invocation, "checkpoint-seconds")?.unwrap_or(2.0),
             tactic_timeout: TimeoutOverride::parse(invocation, "tactic-timeout")?,

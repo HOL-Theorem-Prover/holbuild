@@ -58,7 +58,7 @@ pub(crate) fn export(invocation: &Invocation, summary: &mut Summary) -> Result<(
         project: &project,
         hol: graph.hol()?,
         toolchain_key: &toolchain.action_key,
-        targets: &invocation.targets,
+        targets: &[],
         closure,
         sources_only,
     };
@@ -68,6 +68,12 @@ pub(crate) fn export(invocation: &Invocation, summary: &mut Summary) -> Result<(
     }
     let sources = graph.sources(&toolchain)?;
     let indices = graph.targets(&sources, &invocation.targets, None)?;
+    let targets: Vec<_> = indices
+        .iter()
+        .map(|&index| &sources[index])
+        .filter(|source| closure || source.package.is_project_root)
+        .map(|source| source.logical.clone())
+        .collect();
     let analysis = Analysis::new(&toolchain, &root, jobs.unwrap_or_else(default_jobs));
     let plan = Plan::new(
         &sources,
@@ -83,7 +89,11 @@ pub(crate) fn export(invocation: &Invocation, summary: &mut Summary) -> Result<(
             .filter(|(node, _)| closure || node.source.package.is_project_root)
             .map(|(node, key)| (node.source, key.as_str())),
     );
-    export.write(&cache, &actions)
+    archive_export::Export {
+        targets: &targets,
+        ..export
+    }
+    .write(&cache, &actions)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

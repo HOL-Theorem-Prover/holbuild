@@ -8,7 +8,7 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 use holbuild_core::{RecordLock, file_sha256};
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempPath};
 
 use crate::files::write_atomic;
 use crate::kv;
@@ -64,7 +64,7 @@ impl FileCache<'_> {
         let parent = self.root.join("blobs");
         fs::create_dir_all(&parent)?;
         let mut file = NamedTempFile::new_in(&parent)?;
-        let size = io::copy(
+        io::copy(
             &mut File::open(source)
                 .with_context(|| format!("source cache blob missing: {digest}"))?,
             file.as_file_mut(),
@@ -72,11 +72,17 @@ impl FileCache<'_> {
         if file_sha256(file.path())? != digest {
             bail!("source cache blob corrupt: {digest} (local blob SHA256 mismatch)");
         }
+        self.publish_verified_blob(digest, file.into_temp_path())
+    }
+
+    pub(crate) fn publish_verified_blob(&self, digest: &str, file: TempPath) -> Result<()> {
+        let dest = self.blob(digest);
         let _threads = MUTATING_MANIFEST.lock().expect("cache mutation lock");
         let _commit = RecordLock::shared(&self.locks()?.join("commit.lock"))?;
         if file_sha256(&dest).is_ok_and(|hash| hash == digest) {
             return Ok(touch(&dest)?);
         }
+        let size = fs::metadata(&file)?.len();
         file.persist(&dest)?;
         self.note_growth(size);
         Ok(())
@@ -134,13 +140,14 @@ impl FileCache<'_> {
 
     fn commit_locked(&self, entry: &CacheEntry, subject: Option<&str>) -> Result<()> {
         let path = self.action(&entry.key).join("manifest");
-        if let Some(resident) = read_optional(&path)? {
+        let resident = read_optional(&path)?;
+        if let Some(resident) = resident.as_deref() {
             if resident == entry.text {
                 self.touch_entry(entry, &path);
                 return Ok(());
             }
-            if let Ok(existing) = TheoryManifest::parse(&resident, &entry.key)
-                && !replaceable(&entry.key, &entry.text, &resident)
+            if let Ok(existing) = TheoryManifest::parse(resident, &entry.key)
+                && !replaceable(&entry.key, &entry.text, resident)
                 && existing
                     .blobs
                     .values()
@@ -149,10 +156,12 @@ impl FileCache<'_> {
                 return report_conflict(entry, subject, &path, &existing);
             }
         }
-        self.bump_generation()?;
         for blob in &entry.blobs {
             touch(&self.blob(blob))
                 .with_context(|| format!("source cache blob missing: {blob}"))?;
+        }
+        if resident.is_some() {
+            self.bump_generation()?;
         }
         write_atomic(&path, &entry.text)?;
         self.note_growth(MANIFEST_ESTIMATE);
@@ -168,7 +177,11 @@ impl FileCache<'_> {
     pub(crate) fn mutate<T>(&self, body: impl FnOnce() -> Result<T>) -> Result<T> {
         let _threads = MUTATING_MANIFEST.lock().expect("manifest lock");
         let _lock = RecordLock::exclusive(&self.locks()?.join("manifests.lock"))?;
-        body()
+        let result = body()?;
+        if let Some(path) = std::env::var_os("HOLBUILD_TEST_MANIFEST_MUTATED_GATE") {
+            fs::read(path)?;
+        }
+        Ok(result)
     }
 
     pub(crate) fn evict_blob(&self, body: impl FnOnce() -> Result<bool>) -> Result<bool> {
@@ -338,10 +351,21 @@ pub(crate) fn touch(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::os::unix::fs::MetadataExt as _;
 
     use holbuild_core::sha256_hex;
 
-    use super::{CacheEntry, FileCache, MANIFEST_ESTIMATE};
+    use super::{CacheEntry, FileCache, MANIFEST_ESTIMATE, read_optional};
+
+    fn theory_entry(key: &str, hash: &str, timeout: &str) -> CacheEntry {
+        CacheEntry::theory(
+            key.to_owned(),
+            format!(
+                "holbuild-cache-action-v4\ninput_key={key}\nkind=theory\nproof-timeout={timeout}\nload-metadata-v1\nblob sig {hash}\nblob sml {hash}\nblob dat {hash}\n"
+            ),
+        )
+        .unwrap()
+    }
 
     #[test]
     fn growth_counts_new_content_and_flushes_once_per_command() {
@@ -353,13 +377,7 @@ mod tests {
         let hash = sha256_hex(content);
         fs::write(&source, content).unwrap();
         let key = sha256_hex("action");
-        let entry = CacheEntry::theory(
-            key.clone(),
-            format!(
-                "holbuild-cache-action-v4\ninput_key={key}\nkind=theory\nproof-timeout=none\nload-metadata-v1\nblob sig {hash}\nblob sml {hash}\nblob dat {hash}\n"
-            ),
-        )
-        .unwrap();
+        let entry = theory_entry(&key, &hash, "none");
         for _ in 0..2 {
             cache.publish_blob(&hash, &source).unwrap();
             cache.put(&entry).unwrap();
@@ -375,5 +393,58 @@ mod tests {
         );
         cache.reset_growth();
         assert_eq!(cache.growth(), 0);
+    }
+
+    #[test]
+    fn manifest_generation_changes_only_when_an_existing_entry_changes() {
+        let scratch = tempfile::tempdir().unwrap();
+        let cache = FileCache {
+            root: scratch.path(),
+        };
+        let contents = "one proof result";
+        let hash = sha256_hex(contents);
+        let source = scratch.path().join("output");
+        fs::write(&source, contents).unwrap();
+        cache.publish_blob(&hash, &source).unwrap();
+        let key = sha256_hex("action");
+        let weak = theory_entry(&key, &hash, "none");
+        let strong = theory_entry(&key, &hash, "2.5");
+        let generation =
+            || read_optional(&scratch.path().join("action-locks/manifests.generation")).unwrap();
+        let manifest = || fs::read_to_string(cache.action(&key).join("manifest")).unwrap();
+        cache.put(&weak).unwrap();
+        assert!(generation().is_none());
+        cache.put(&strong).unwrap();
+        let changed = generation();
+        assert!(changed.is_some());
+        cache.put(&weak).unwrap();
+        assert_eq!(manifest(), strong.text);
+        assert_eq!(generation(), changed);
+        cache.drop_if_unchanged(&weak).unwrap();
+        assert_eq!(generation(), changed);
+        cache.drop_if_unchanged(&strong).unwrap();
+        assert_ne!(generation(), changed);
+    }
+
+    #[test]
+    fn a_verified_download_replaces_a_corrupt_blob_without_copying() {
+        let scratch = tempfile::tempdir().unwrap();
+        let cache = FileCache {
+            root: scratch.path(),
+        };
+        let contents = "verified output";
+        let hash = sha256_hex(contents);
+        let target = cache.blob(&hash);
+        let dir = target.parent().unwrap();
+        fs::create_dir(dir).unwrap();
+        fs::write(&target, "corruption").unwrap();
+        let download = tempfile::NamedTempFile::new_in(dir)
+            .unwrap()
+            .into_temp_path();
+        fs::write(&download, contents).unwrap();
+        let inode = fs::metadata(&download).unwrap().ino();
+        cache.publish_verified_blob(&hash, download).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), contents);
+        assert_eq!(fs::metadata(target).unwrap().ino(), inode);
     }
 }

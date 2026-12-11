@@ -3,6 +3,7 @@ use std::fs;
 use std::io::{self, Write as _};
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
 use holbuild_core::{CacheBlob, CacheClient, CacheRead, RemoteAction, file_sha256};
@@ -21,6 +22,7 @@ pub(crate) struct TheoryCache<'a> {
     trace: bool,
     demand: Mutex<BTreeSet<String>>,
     remote_hits: Mutex<BTreeSet<String>>,
+    restore_warned: AtomicBool,
 }
 
 pub(crate) struct ExtraOutput<'a> {
@@ -52,6 +54,7 @@ impl<'a> TheoryCache<'a> {
             trace,
             demand: Mutex::default(),
             remote_hits: Mutex::default(),
+            restore_warned: AtomicBool::new(false),
         }
     }
 
@@ -250,7 +253,7 @@ impl<'a> TheoryCache<'a> {
             Ok(Some(entry)) => Ok(Some(entry)),
             Err(error) if required || disk_full(&error) => Err(error),
             Err(error) => {
-                eprintln!("holbuild: warning: remote cache entry unusable for {key}: {error:#}");
+                self.warn_restore(&error);
                 local
             }
             Ok(None) => local,
@@ -265,7 +268,10 @@ impl<'a> TheoryCache<'a> {
         accept: impl Fn(&RemoteAction) -> bool,
         prefetch: bool,
     ) -> Result<Option<CacheEntry>> {
-        let Some(record) = remote.get_action(key, policy, &accept)? else {
+        let Some(record) = remote
+            .get_action(key, policy, &accept)
+            .inspect_err(|error| self.warn_restore(error))?
+        else {
             return Ok(None);
         };
         let entry = CacheEntry::theory(key.to_owned(), record.manifest)?;
@@ -298,7 +304,7 @@ impl<'a> TheoryCache<'a> {
                 }
                 bail!("source cache blob missing: {digest}");
             }
-            self.local.publish_blob(digest, &staged)?;
+            self.local.publish_verified_blob(digest, staged)?;
         }
         let active = || {
             if prefetch && self.demand.lock().expect("cache demand").contains(key) {
@@ -317,6 +323,12 @@ impl<'a> TheoryCache<'a> {
             eprintln!("holbuild: remote cache hydrated: {key}");
         }
         Ok(Some(entry))
+    }
+
+    fn warn_restore(&self, error: &dyn std::fmt::Display) {
+        if !self.restore_warned.swap(true, Ordering::Relaxed) {
+            eprintln!("holbuild: warning: remote cache restore failed: {error:#}");
+        }
     }
 
     pub(crate) fn publish(
