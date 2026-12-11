@@ -360,7 +360,9 @@ inside `TRY` saves the state where the outermost combinator started its body,
 and the handle says so. A step applied to several goals (`ALLGOALS`) shows the first of them in its handle, and its state holds them all. A failure inside a choice that restores its state saves the state where the
 choice started, as the failed-prefix checkpoint does, and its handle describes the
 failing step. A hole in a proof inside `local`, whose tactics are built in the
-local scope, is not marked.
+local scope, is not marked. Nor is a proof given to an ML call such as
+`store_thm` or `prove` at the top of a script: only `Theorem`, `Resume` and
+termination proofs are planned, so a hole or failure there reports no point.
 
 The states go into the host's checkpoint store, in one family per source file,
 deps heap and runtime: each is its own file and its whole parent chain,

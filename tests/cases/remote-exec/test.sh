@@ -2402,6 +2402,19 @@ expect_exit marked-bad-nolog 1 "$status"
 require_grep "has no probe-points block" "$tmpdir/marked-bad-nolog.log"
 require_no_grep "building.*locally" "$tmpdir/marked-bad-nolog.log"
 
+# A failed proof whose log has no handle block is rerun locally, as one whose
+# log is missing is, and the rerun prints the handle.
+echo rxmarkedfailures:Bad1Theory > "$state/strip-probe-block"
+echo "(* cut *)" >> "$tmpdir/marked-failures/src/Bad1Script.sml"
+: > "$state/keep-going"
+status=0
+in_copy marked-failures --remote-cache "$remote_url" build --remote-exec "$coordinator" \
+  --probes-may-follow Bad1Theory > "$tmpdir/marked-bad-cut.log" 2>&1 || status=$?
+rm "$state/keep-going" "$state/strip-probe-block"
+expect_exit marked-bad-cut 1 "$status"
+require_grep_count 1 "holbuild probe-point.*decl=bad1" "$tmpdir/marked-bad-cut.log"
+require_grep "building.*locally" "$tmpdir/marked-bad-cut.log"
+
 # Two independent proof failures retain both logs and restore the healthy
 # branch; descendants are skipped rather than reported as extra failures.
 copy_nondet multi-failure rxmultifailure

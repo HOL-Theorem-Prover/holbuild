@@ -165,6 +165,15 @@ QED
 val _ = export_theory();
 SML
 
+cat > "$project/src/StScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "St";
+
+val stored = store_thm("stored_cheat", ``T``, cheat);
+
+val _ = export_theory();
+SML
+
 cat > "$project/src/FinScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "Fin";
@@ -474,6 +483,11 @@ build "$tmpdir/b.log" --probes-may-follow BTheory && { echo "expected a failure"
 failed=$(handles "$tmpdir/b.log" | head -n 1)
 [[ $(field "$failed" kind) == failed && $(field "$failed" state) == saved ]]
 [[ $(state_value "$failed" 'Int.toString (!counter)') == 1 ]]
+
+# A proof given to an ML call such as `store_thm` is no part of the proof plan:
+# its hole reports nothing and the build passes.
+build "$tmpdir/st.log" --probes-may-follow StTheory
+[[ -z $(handles "$tmpdir/st.log") ]]
 
 # A structural step that leaves its goals open is a failing step with a state.
 build "$tmpdir/l.log" --probes-may-follow LTheory && { echo "expected a failure" >&2; exit 1; }
