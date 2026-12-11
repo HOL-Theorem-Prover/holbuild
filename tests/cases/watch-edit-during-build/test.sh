@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # An edit made while a watch build runs must be built before the watch waits:
-# the inotify watch only starts after the build, so it never sees that edit.
+# the watch may have received the edit while the build was still running.
 # Covers a file in a directory extra input, a holbuild_extra_deps file in a
 # member directory, and the theory script itself.
 
@@ -20,10 +20,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-command -v inotifywait >/dev/null || {
-  echo "watch-edit-during-build test requires inotifywait" >&2
-  exit 1
-}
 
 project=$tmpdir/project
 runs=$tmpdir/runs

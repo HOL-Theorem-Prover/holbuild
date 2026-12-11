@@ -1,0 +1,350 @@
+use std::fmt::Write as _;
+use std::io::{self, IsTerminal, Write};
+use std::time::Instant;
+
+use anyhow::Result;
+use holbuild_core::sha256_hex;
+use serde::Serialize;
+
+use crate::sources::Source;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Normal,
+    Quiet,
+    Verbose,
+    Redraw,
+    Json,
+}
+
+impl Mode {
+    pub(crate) fn for_args(args: &[String]) -> Self {
+        if args.iter().any(|arg| arg == "--json") {
+            Self::Json
+        } else {
+            Self::Normal
+        }
+    }
+
+    pub(crate) fn for_matches(args: &clap::ArgMatches) -> Self {
+        if args.get_flag("json") {
+            return Self::Json;
+        }
+        let setting = std::env::var("HOLBUILD_STATUS").map(|value| value.to_ascii_lowercase());
+        let terminal = std::env::var("TERM").is_ok_and(|term| !term.is_empty() && term != "dumb");
+        let redraw = match setting.as_deref() {
+            Ok("1" | "true" | "yes" | "on") => true,
+            Ok("0" | "false" | "no" | "off") => false,
+            _ => io::stdout().is_terminal() && terminal,
+        };
+        if redraw {
+            return Self::Redraw;
+        }
+        let verbosity = args.get_one::<String>("verbosity").map(String::as_str);
+        if args.get_flag("quiet") || verbosity == Some("quiet") {
+            return Self::Quiet;
+        }
+        if args.get_flag("verbose") || verbosity == Some("verbose") {
+            Self::Verbose
+        } else {
+            Self::Normal
+        }
+    }
+
+    pub(crate) fn error(self, error: &anyhow::Error) -> io::Result<()> {
+        if self == Self::Json {
+            let message = format!("{error:#}");
+            emit(&ErrorEvent {
+                event: "error",
+                message: &message,
+                failure: Failure {
+                    kind: failure_kind(&message),
+                },
+            })
+        } else {
+            writeln!(io::stderr().lock(), "holbuild: {error:#}")
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ErrorEvent<'a> {
+    event: &'static str,
+    message: &'a str,
+    failure: Failure,
+}
+
+#[derive(Serialize)]
+struct Failure {
+    kind: &'static str,
+}
+
+fn failure_kind(message: &str) -> &'static str {
+    let labels: &[(&str, &[&str])] = &[
+        ("tactic_timeout", &["tactic timed out"]),
+        (
+            "termination_failure",
+            &["termination condition goal", "\ntermination: "],
+        ),
+        ("parse_error", &["HOL source parse error", ": parse error:"]),
+        ("type_error", &["static error:", ": error:"]),
+        (
+            "proof_failure",
+            &[
+                "failed tactic top input goal:",
+                "\nfragment: ",
+                "\nplan position: ",
+            ],
+        ),
+        ("type_error", &["Preterm.type-analysis"]),
+        (
+            "child_failure",
+            &[
+                "child failure:",
+                "child log:",
+                "Couldn't load HOL base-state",
+                "Uncaught exception",
+            ],
+        ),
+    ];
+    labels
+        .iter()
+        .find_map(|(kind, cues)| {
+            cues.iter()
+                .any(|cue| message.contains(cue))
+                .then_some(*kind)
+        })
+        .unwrap_or("unknown")
+}
+
+#[derive(Serialize)]
+struct NodeIdentity<'a> {
+    key: String,
+    target: &'a str,
+    package: &'a str,
+    source: &'a str,
+    source_path: &'a std::path::Path,
+}
+
+impl<'a> From<&'a Source> for NodeIdentity<'a> {
+    fn from(source: &'a Source) -> Self {
+        let target = &source.logical;
+        let package = &source.package.name;
+        let relative = &source.relative_path;
+        let digest = sha256_hex(format!("{package}\0{relative}\0{target}"));
+        Self {
+            key: format!("{target}#{}", &digest[..12]),
+            target,
+            package,
+            source: relative,
+            source_path: &source.path,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct NodeEvent<'a> {
+    event: &'static str,
+    #[serde(flatten)]
+    identity: NodeIdentity<'a>,
+    #[serde(flatten)]
+    progress: Option<NodeProgress>,
+}
+
+#[derive(Serialize)]
+struct NodeProgress {
+    outcome: &'static str,
+    finished: usize,
+    total: usize,
+}
+
+#[derive(Serialize)]
+struct BuildFinished {
+    event: &'static str,
+    elapsed_ms: u128,
+    total: usize,
+    built: usize,
+    from_cache: usize,
+    unchanged: usize,
+    from_remote: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Built,
+    RestoredLocal,
+    RestoredRemote,
+    Unchanged,
+}
+
+pub(crate) struct Status {
+    mode: Mode,
+    start: Instant,
+    total: usize,
+    jobs: usize,
+    built: usize,
+    unchanged: usize,
+    from_cache: usize,
+    from_remote: usize,
+}
+
+impl Status {
+    pub(crate) fn new(mode: Mode, start: Instant, total: usize, jobs: usize) -> Self {
+        Self {
+            mode,
+            start,
+            total,
+            jobs,
+            built: 0,
+            unchanged: 0,
+            from_cache: 0,
+            from_remote: 0,
+        }
+    }
+
+    pub(crate) fn start_node(&self, source: &Source) -> Result<Instant> {
+        match self.mode {
+            Mode::Json => emit(&NodeEvent {
+                event: "node_started",
+                identity: source.into(),
+                progress: None,
+            })?,
+            Mode::Redraw => self.redraw(Some(&source.logical), false)?,
+            Mode::Verbose => output(format_args!("{} started\n", source.logical))?,
+            _ => (),
+        }
+        Ok(Instant::now())
+    }
+
+    pub(crate) fn finish_node(
+        &mut self,
+        source: &Source,
+        start: Instant,
+        outcome: Outcome,
+    ) -> Result<()> {
+        let description = match outcome {
+            Outcome::Built => {
+                self.built += 1;
+                "built"
+            }
+            Outcome::RestoredLocal | Outcome::RestoredRemote => {
+                self.from_cache += 1;
+                self.from_remote += usize::from(outcome == Outcome::RestoredRemote);
+                "restored from cache"
+            }
+            Outcome::Unchanged => {
+                self.unchanged += 1;
+                "is up to date"
+            }
+        };
+        match self.mode {
+            Mode::Json => emit(&NodeEvent {
+                event: "node_finished",
+                identity: source.into(),
+                progress: Some(NodeProgress {
+                    outcome: description,
+                    finished: self.done(),
+                    total: self.total,
+                }),
+            })?,
+            Mode::Redraw => self.redraw(None, false)?,
+            Mode::Verbose => output(format_args!(
+                "{} {description} in {:.3}s\n",
+                source.logical,
+                start.elapsed().as_secs_f64()
+            ))?,
+            Mode::Normal if outcome != Outcome::Unchanged => {
+                output(format_args!("{} {description}\n", source.logical))?;
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(&self) -> Result<()> {
+        match self.mode {
+            Mode::Json => emit(&BuildFinished {
+                event: "build_finished",
+                elapsed_ms: self.start.elapsed().as_millis(),
+                total: self.total,
+                built: self.built,
+                unchanged: self.unchanged,
+                from_cache: self.from_cache,
+                from_remote: self.from_remote,
+            })?,
+            Mode::Redraw => self.redraw(None, true)?,
+            _ => output(format_args!(
+                "holbuild finished in {:.3}s\n",
+                self.start.elapsed().as_secs_f64()
+            ))?,
+        }
+        Ok(())
+    }
+
+    fn done(&self) -> usize {
+        self.built + self.unchanged + self.from_cache
+    }
+
+    fn redraw(&self, target: Option<&str>, final_line: bool) -> io::Result<()> {
+        let running = usize::from(target.is_some());
+        let mut line = format!(
+            "holbuild done={}/{total} running={running}/{jobs} built={built} from_cache={from_cache} unchanged={unchanged} from_remote={from_remote}",
+            self.done(),
+            total = self.total,
+            jobs = self.jobs,
+            built = self.built,
+            unchanged = self.unchanged,
+            from_cache = self.from_cache,
+            from_remote = self.from_remote,
+        );
+        if let Some(target) = target {
+            line.push_str(" :: ");
+            line.push_str(target);
+        }
+        if final_line {
+            let _ = write!(line, " elapsed={:.3}s", self.start.elapsed().as_secs_f64());
+        }
+        let suffix = if final_line { "\n" } else { "" };
+        if let Some(width) = terminal_width()
+            && line.chars().count() > width
+        {
+            let truncate = width.checked_sub(3).filter(|&width| width > 0);
+            let fitted = truncate.map_or_else(String::new, |columns| {
+                let end = line
+                    .char_indices()
+                    .nth(columns)
+                    .map_or(line.len(), |(end, _)| end);
+                format!("{}...", &line[..end])
+            });
+            return output(format_args!("\r{fitted}\x1b[0K{suffix}"));
+        }
+        output(format_args!("\r{line}\x1b[0K{suffix}"))
+    }
+}
+
+fn terminal_width() -> Option<usize> {
+    rustix::termios::tcgetwinsize(io::stdout())
+        .map(|size| usize::from(size.ws_col))
+        .ok()
+        .filter(|&width| width > 0)
+        .or_else(|| {
+            std::env::var("COLUMNS")
+                .ok()?
+                .parse()
+                .ok()
+                .filter(|&width| width > 0)
+        })
+}
+
+fn output(args: std::fmt::Arguments<'_>) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    out.write_fmt(args)?;
+    out.flush()
+}
+
+fn emit(value: &impl Serialize) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    serde_json::to_writer(&mut out, value)?;
+    writeln!(out)?;
+    out.flush()
+}

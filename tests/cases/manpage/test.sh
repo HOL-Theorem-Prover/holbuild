@@ -18,21 +18,20 @@ trap 'cleanup_temp_dir "$tmpdir"' EXIT
 # The page's text with roff escapes removed, so `\-\-flag` reads as `--flag`.
 sed -e 's/\\&//g' -e 's/\\-/-/g' -e 's/\\fB//g' -e 's/\\fI//g' -e 's/\\fR//g' "$manpage" > "$tmpdir/page.txt"
 
-# Everything the help texts and the parser source name.
-commands=$(sed -n '/^val command_names =/,/\]/p' "$ROOT/sml/project/names.sml" | grep -o '"[a-z-]*"' | tr -d '"')
-[[ -n "$commands" ]] || { echo "no commands found in sml/project/names.sml" >&2; exit 1; }
+# Clap renders the command tree as help. Take the names and options from
+# the installed binary so this also exercises command-specific help routing.
+commands=$(cd "$tmpdir" && "$HOLBUILD_BIN" __complete "")
+[[ -n "$commands" ]] || { echo "holbuild offered no commands" >&2; exit 1; }
 
 {
   "$HOLBUILD_BIN" --help
   for command in $commands; do "$HOLBUILD_BIN" "$command" --help; done
+  "$HOLBUILD_BIN" cache gc --help
 } > "$tmpdir/help.txt" 2>&1
 
-option_sources=("$ROOT/sml/commands.sml" "$ROOT/sml/cli/help.sml" "$ROOT/sml/cli/options.sml" "$ROOT/sml/cli/build_options.sml" "$ROOT/sml/cli/gc.sml" "$ROOT/sml/cli/exec_action.sml" "$ROOT/sml/cli/run_action.sml" "$ROOT/sml/cli/build.sml" "$ROOT/sml/cli/archive.sml" "$ROOT/sml/cli/session.sml" "$ROOT/sml/cli/check.sml" "$ROOT/sml/cli/project_context.sml")
 {
   grep -Eo -- '(^|[^-A-Za-z0-9])--[a-z][a-z-]*' "$tmpdir/help.txt" | sed -E 's/^[^-]*//'
-  grep -ho '"--[a-z][a-z-]*"' "${option_sources[@]}" | tr -d '"'
-  grep -ho '"-[A-Za-z]"' "${option_sources[@]}" | tr -d '"'
-  grep -Eo -- '(^|[[:space:]\[,])-[A-Za-z]([^-A-Za-z0-9]|$)' "$tmpdir/help.txt" | grep -Eo -- '-[A-Za-z]'
+  grep -Eo -- '^[[:space:]]+-[A-Za-z]([[:space:],]|$)' "$tmpdir/help.txt" | grep -Eo -- '-[A-Za-z]'
 } | sort -u > "$tmpdir/flags.txt"
 grep -Eo 'HOLBUILD_[A-Z_]+' "$tmpdir/help.txt" | sort -u > "$tmpdir/env.txt"
 

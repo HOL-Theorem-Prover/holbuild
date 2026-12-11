@@ -10,6 +10,11 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 export HOLBUILD_ROOT="$ROOT"
 export HOLBUILD_TEST_GLOBAL_CACHE="${HOLBUILD_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/holbuild}"
 unset HOLBUILD_CACHE
+# Both sides build cold: neither reads from nor publishes to a remote cache or
+# exec service configured in the machine's environment.
+for remote_var in $(compgen -e HOLBUILD_REMOTE_); do
+  unset "$remote_var"
+done
 
 # shellcheck source=lib.sh
 source "$ROOT/tests/lib.sh"
@@ -51,7 +56,7 @@ run() {
       "$bin" -j1 "$@" > "$out/stdout" 2> "$out/stderr"
     echo "exit=$?" > "$out/status"
   )
-  sed -i -E 's/finished in [0-9.]+s/finished/' "$out/stdout"
+  sed -i -E 's/finished in [0-9.]+s/finished/; s/"elapsed_ms":[0-9]+/"elapsed_ms":0/; s/elapsed=[0-9.]+s/elapsed=0s/' "$out/stdout"
   sed -i -e "s|$P|PROJECT|g" -e "s|$TMP/cache-$side|CACHE|g" "$out/stdout" "$out/stderr"
   for dir in obj dep generate; do
     if [[ -d "$P/.holbuild/$dir" ]]; then cp -R "$P/.holbuild/$dir" "$out/$dir"; fi
@@ -96,6 +101,46 @@ compare() {
   verdict "$name" "$out/base" "$out/new"
 }
 
+# Commands with no build to repeat.
+compare_cli() {
+  local name=$1
+  shift
+  local out="$TMP/out/$name"
+  run base "$BASE_BIN" "$out/base" . "$@"
+  run new "$NEW_BIN" "$out/new" . "$@"
+  verdict "$name" "$out/base" "$out/new"
+}
+
+project cli
+module src/A.sml A
+compare_cli mistyped-command-help biuld --help
+compare_cli watch-dry-run build --watch --dry-run
+compare_cli watch-repl-on-failure build --watch --repl-on-failure
+compare_cli watch-json --json build --watch
+compare_cli archive-modes export --closure --sources-only -o out.hbx
+compare_cli archive-import-usage import
+compare_cli check-selector check --fingerprint MissingTheory:theorem
+compare_cli execution-plan-usage execution-plan
+compare_cli artifact-image-usage heap
+compare_cli mistyped-cache-command cache gcc
+compare_cli cached-buildhol buildhol
+printf 'val _ = print "session ok\\n";\n' > "$P/session.sml"
+compare_cli run-script run session.sml
+
+project plan-inspection
+cat > "$P/src/PlanScript.sml" <<'SML'
+Theory Plan
+Ancestors bool
+Theorem truth_thm:
+  T
+Proof
+  ACCEPT_TAC TRUTH
+QED
+SML
+compare_cli execution-plan-proof execution-plan PlanTheory:truth_thm
+compare_cli execution-plan-name execution-plan PlanTheory:theorem:truth_thn
+
+
 project plain-sml
 module src/A.sml A
 module src/sub/B.sml B 'val y = A.x + 1'
@@ -103,6 +148,9 @@ module src/C.sml C 'open listTheory val z = B.y'
 printf 'val _ = load "bossLib";\nstructure D = struct val t = boolLib.TRUTH val c = C.z end\n' > "$P/src/D.sml"
 compare plain-sml
 compare plain-sml-targets . D sub/B.sml
+compare plain-sml-dry-run . --dry-run D
+compare plain-sml-json . --json D
+HOLBUILD_STATUS=1 COLUMNS=120 compare plain-sml-status . D
 compare plain-sml-path-from-subdir src ../src/C.sml
 
 project order
@@ -397,6 +445,17 @@ project command-word
 module src/A.sml A
 module src/check.sml check
 compare target-named-like-a-command . check
+
+# Query completion without running a build or fetching HOL.
+for side in base new; do
+  bin=$BASE_BIN
+  if [[ $side == new ]]; then bin=$NEW_BIN; fi
+  out="$TMP/out/complete/$side"
+  mkdir -p "$out"
+  (cd "$P" && "$bin" __complete build "") > "$out/stdout" 2> "$out/stderr"
+  echo "exit=$?" > "$out/status"
+done
+verdict complete "$TMP/out/complete/base" "$TMP/out/complete/new"
 
 # up to date: one project built in place step by step on each side.
 for side in base new; do

@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::mpsc;
@@ -9,6 +9,7 @@ use anyhow::{Result, anyhow};
 use crate::analysis::Analysis;
 use crate::cache_cli::BuildCache;
 use crate::cancellation::Cancellation;
+use crate::command_summary::Summary;
 use crate::diagnostics::Failure;
 use crate::execution_options::{CheckpointMode, ExecutionOptions, HeapStore, TacticBudget};
 use crate::kv;
@@ -17,6 +18,7 @@ use crate::outputs::{Outputs, TheoryPaths};
 use crate::plan::Node;
 use crate::project::TacticTimeouts;
 use crate::sources::Kind;
+use crate::status::{Outcome, Status};
 use crate::theory::{Theory, install_load_objects};
 use crate::theory_cache::{TheoryCache, TheoryFiles, TheoryPolicy};
 use crate::theory_keys::TheoryKeys;
@@ -32,13 +34,17 @@ pub(crate) struct Build<'a> {
     pub(crate) cache: &'a TheoryCache<'a>,
     pub(crate) cache_policy: &'a BuildCache,
     pub(crate) tactic_timeouts: &'a TacticTimeouts,
-    pub(crate) verbose: bool,
 }
 
 impl Build<'_> {
-    pub(crate) fn run(&self, jobs: usize) -> Result<u64> {
+    pub(crate) fn run(
+        &self,
+        jobs: usize,
+        status: &mut Status,
+        summary: &mut Summary,
+    ) -> Result<u64> {
         if !self.cache.has_remote() || self.cache_policy.disabled {
-            return self.schedule(jobs);
+            return self.schedule(jobs, status, summary);
         }
         let width = self
             .cache_policy
@@ -50,7 +56,7 @@ impl Build<'_> {
             &candidates,
             width,
             |index| self.prefetch(index),
-            || self.schedule(jobs),
+            || self.schedule(jobs, status, summary),
         )
     }
 
@@ -73,8 +79,9 @@ impl Build<'_> {
             .prefetch(key, &self.policy(self.budget(node).step));
     }
 
-    fn schedule(&self, jobs: usize) -> Result<u64> {
+    fn schedule(&self, jobs: usize, status: &mut Status, summary: &mut Summary) -> Result<u64> {
         let nodes = &self.context.plan.nodes;
+        let mut started = BTreeMap::new();
         let cancel = &Cancellation::default();
         let mut pending = DependencyQueue::new(nodes);
         let mut failure = None;
@@ -87,6 +94,7 @@ impl Build<'_> {
                     let Some(index) = pending.ready.pop_first() else {
                         break;
                     };
+                    started.insert(index, status.start_node(nodes[index].source)?);
                     let report = sender.clone();
                     scope.spawn(move || {
                         let outcome =
@@ -104,15 +112,9 @@ impl Build<'_> {
                 match outcome {
                     Ok(outcome) => {
                         let source = nodes[index].source;
-                        match outcome {
-                            Outcome::Built => println!("{} built", source.logical),
-                            Outcome::Restored => println!("{} restored from cache", source.logical),
-                            Outcome::Current if self.verbose => {
-                                println!("{} is up to date", source.logical);
-                            }
-                            Outcome::Current => {}
-                        }
-                        if source.kind == Kind::TheoryScript && outcome != Outcome::Current {
+                        status.finish_node(source, started[&index], outcome)?;
+                        summary.outcome(outcome);
+                        if source.kind == Kind::TheoryScript && outcome != Outcome::Unchanged {
                             work += 1;
                         }
                         pending.complete(index);
@@ -169,7 +171,7 @@ impl Build<'_> {
                 let metadata = self.context.metadata(node, self.keys, timeout)?;
                 outputs.record(&files, node, key, metadata)?;
             }
-            return Ok(Outcome::Current);
+            return Ok(Outcome::Unchanged);
         }
         let cutoff = theory
             && existing
@@ -177,7 +179,7 @@ impl Build<'_> {
                 .is_some_and(|text| self.unchanged_inputs(node, text));
         let (outcome, metadata) = if theory {
             let (outcome, built_timeout) = if cutoff {
-                (Outcome::Current, timeout)
+                (Outcome::Unchanged, timeout)
             } else {
                 self.run_theory(node, key, budget, cancel)?
             };
@@ -225,7 +227,12 @@ impl Build<'_> {
             })?
         {
             install_load_objects(plan, node, &paths, &metadata)?;
-            return Ok((Outcome::Restored, metadata.proof_timeout));
+            let outcome = if self.cache.was_hydrated(key) {
+                Outcome::RestoredRemote
+            } else {
+                Outcome::RestoredLocal
+            };
+            return Ok((outcome, metadata.proof_timeout));
         }
         cancel.check()?;
         let context = self.context.output_context(node, self.keys);
@@ -308,13 +315,6 @@ impl Build<'_> {
                 .dependency_outputs(node)
                 .is_ok_and(|digest| kv::find(text, "deps_output_key") == Some(digest.as_str()))
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Outcome {
-    Current,
-    Built,
-    Restored,
 }
 
 struct DependencyQueue {

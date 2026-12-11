@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result, bail};
 use holbuild_core::RecordLock;
 
-use crate::cache_cli::GcScope;
+use crate::archive_cli::GcScope;
 use crate::files::{children, write_atomic};
 use crate::fs_cache::{FileCache, blob_refs, read_optional, touch};
 use crate::lock::ProjectLock;

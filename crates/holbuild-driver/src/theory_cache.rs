@@ -20,6 +20,7 @@ pub(crate) struct TheoryCache<'a> {
     remote: Option<&'a CacheClient>,
     trace: bool,
     demand: Mutex<BTreeSet<String>>,
+    remote_hits: Mutex<BTreeSet<String>>,
 }
 
 pub(crate) struct ExtraOutput<'a> {
@@ -50,11 +51,19 @@ impl<'a> TheoryCache<'a> {
             remote,
             trace,
             demand: Mutex::default(),
+            remote_hits: Mutex::default(),
         }
     }
 
     pub(crate) fn blob(&self, digest: &str) -> std::path::PathBuf {
         self.local.blob(digest)
+    }
+
+    pub(crate) fn was_hydrated(&self, key: &str) -> bool {
+        self.remote_hits
+            .lock()
+            .expect("remote cache hits")
+            .contains(key)
     }
 
     pub(crate) fn has_remote(&self) -> bool {
@@ -291,7 +300,16 @@ impl<'a> TheoryCache<'a> {
             }
             self.local.publish_blob(digest, &staged)?;
         }
-        let active = || !prefetch || !self.demand.lock().expect("cache demand").contains(key);
+        let active = || {
+            if prefetch && self.demand.lock().expect("cache demand").contains(key) {
+                return false;
+            }
+            self.remote_hits
+                .lock()
+                .expect("remote cache hits")
+                .insert(key.to_owned());
+            true
+        };
         if !self.local.put_if(&entry, active)? {
             return Ok(None);
         }
