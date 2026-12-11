@@ -330,9 +330,9 @@ fun extra_output_declarations path =
   List.filter valid_extra_output_decl (#extra_outputs (HolbuildDependencies.extract_textual path))
   handle HolbuildDependencies.Error _ => []
 
-(* The extra outputs the theory file at PATH declares, as entries "o<declaration>". *)
+(* A common prefix preserves the declaration parser's sorted, unique order. *)
 fun declaration_entries path =
-  sort_unique_strings (map (fn output => "o" ^ output) (extra_output_declarations path))
+  map (fn output => "o" ^ output) (extra_output_declarations path)
   handle IO.Io _ => raise Error ("cannot read " ^ path)
 
 fun observed_entries path = if is_dir path then classified_entries path else declaration_entries path

@@ -1017,8 +1017,7 @@ local
       val root = normalize_path (build_metadata_root project)
     in
       if String.isPrefix (root ^ "/") path then
-        (FS.remove path handle e as OS.SysErr (_, SOME err) =>
-           if err = Posix.Error.noent then () else raise e)
+        (FS.remove path handle e => if HolbuildCache.missing_entry e then () else raise e)
       else raise Error ("extra-output owner has an invalid metadata path: " ^ path)
     end
 in
@@ -1055,11 +1054,15 @@ fun claim_extra_outputs project plan node outputs =
       end
     fun scan [] = ()
       | scan (remaining as output :: rest) =
-          (case read_extra_output_claim (extra_output_claim_path project output) output of
-               SOME existing =>
-                 if same_extra_output_owner (owner, existing) then scan rest
-                 else with_claim_lock (fn () => update remaining)
-             | NONE => with_claim_lock (fn () => update remaining))
+          let
+            val already_owned =
+              case read_extra_output_claim (extra_output_claim_path project output) output of
+                  SOME existing => same_extra_output_owner (owner, existing)
+                | NONE => false
+          in
+            if already_owned then scan rest
+            else with_claim_lock (fn () => update remaining)
+          end
   in
     scan outputs
   end
