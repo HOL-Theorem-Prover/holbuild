@@ -193,6 +193,8 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
                 await asyncio.sleep(5)
 
         await coordinator.record_startup()
+        if settings.enforce_batch_deadlines:
+            await coordinator.fail_overdue()
         sweeper = asyncio.create_task(sweep_forever())
         spans = asyncio.create_task(spans_forever())
         summarizer = asyncio.create_task(summarize_forever())
@@ -258,6 +260,7 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
         fail_fast: bool = False,
         probe: Literal["true", "false"] | None = None,
         priority: int = Query(default=0, ge=0, le=MAX_PG_INT),
+        deadline_s: float | None = Query(default=None, gt=0, allow_inf_nan=False),
         action_class: Literal["build", "run"] = Query(default="build", alias="class"),
         speculative_loading: int | None = Query(default=None, ge=1, le=64),
         batch_id: UUID | None = Header(default=None, alias="Holbuild-Batch-Id"),
@@ -282,7 +285,7 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
             return {"batch_id": await coordinator.submit(
                 batch, profile, action_class, max_heap_mb, fail_fast=fail_fast, priority=priority,
                 ahead_cap=speculative_loading, batch_id=batch_id, checkout=checkout,
-                probe=None if probe is None else probe == "true",
+                probe=None if probe is None else probe == "true", deadline_s=deadline_s,
             )}
         finally:
             # Timed from before the body is read, so a slow upload or parse shows too.

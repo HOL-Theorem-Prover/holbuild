@@ -158,7 +158,7 @@ fun command_text "build" =
     \      Given more than once, HOLBUILD_SCRATCH_INPUT holds the paths in order,\n\
     \      separated by \":\".\n\
     \  --remote-exec URL [--remote-only] [--priority N] [--speculative-loading[=N]]\n\
-    \      [--probe | --no-probe] [--detach | --attach BATCH-ID]\n\n\
+    \      [--batch-deadline SECONDS] [--probe | --no-probe] [--detach | --attach BATCH-ID]\n\n\
     \With --remote-exec, theories the remote cache lacks and that aren't\n\
     \built here for their current inputs (except with --detach) are built\n\
     \by the coordinator's workers and restored from the remote cache. Needs\n\
@@ -169,6 +169,8 @@ fun command_text "build" =
     \--no-probe clears the mark. By default, holbuild marks the first wave\n\
     \of a followed build with checkpoints enabled. A replacement batch\n\
     \submitted by --attach defaults to --no-probe.\n\
+    \--batch-deadline sends a positive number of whole seconds from the\n\
+    \new batch's submission. Overrides HOLBUILD_BATCH_DEADLINE_SECONDS.\n\
     \The options have no effect on local builds.\n\
     \--speculative-loading starts loading a\n\
     \theory's ancestors on a worker before its parents are built, at most N\n\

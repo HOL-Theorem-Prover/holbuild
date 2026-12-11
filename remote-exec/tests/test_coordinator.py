@@ -16,7 +16,7 @@ import httpx
 import pytest
 from pydantic import TypeAdapter
 import sqlalchemy as sa
-from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 from starlette.requests import Request
 
 from remote_exec import app as app_module
@@ -24,7 +24,7 @@ from remote_exec import coordinator as coordinator_module
 from remote_exec.coordinator.hosts import HostLease
 from remote_exec.coordinator import hosts as hosts_module
 from remote_exec.app import CountResponses, create_app, summary_line
-from remote_exec.coordinator import models, sql
+from remote_exec.coordinator import models, records, sql
 from remote_exec.coordinator import Claim, ClaimCtx, ClaimWaiter, Coordinator, Wake, _claim_rank
 from remote_exec.formats import DISK_FLOOR, FormatError, parse_batch, parse_result
 from helpers import (
@@ -4252,6 +4252,88 @@ async def test_retention_deletes_old_terminal_batches_and_stale_hints(
     async with remote_exec_engine.connect() as connection:
         assert await connection.scalar(sa.text("SELECT count(*) FROM peak_hints")) == 0
         assert await connection.scalar(sa.text("SELECT count(*) FROM actions")) == 0
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "later", "nan", "inf", "1e999", ""])
+async def test_submit_rejects_an_invalid_batch_deadline(http: httpx.AsyncClient, value: str) -> None:
+    response = await http.post("/v1/batches", content=batch_text(["a"]), params={"deadline_s": value}, headers=CLIENT)
+    assert response.status_code == 422, response.text
+
+
+@pytest.mark.parametrize(("seconds", "expected"), [(None, None), ("2.5", 2.5), ("50000", 43200)])
+async def test_submit_stores_a_clamped_batch_deadline_and_keeps_it_on_retry(
+    http: httpx.AsyncClient, remote_exec_engine: AsyncEngine, seconds: str | None, expected: float | None,
+) -> None:
+    batch_id = uuid4()
+    headers = CLIENT | {"Holbuild-Batch-Id": str(batch_id)}
+    params = {} if seconds is None else {"deadline_s": seconds}
+    body = batch_text(["a"])
+    assert (await http.post("/v1/batches", content=body, params=params, headers=headers)).status_code == 201
+    assert (await http.post("/v1/batches?deadline_s=200", content=body, headers=headers)).status_code == 201
+    async with remote_exec_engine.connect() as conn:
+        delta = await conn.scalar(sa.select(records.batch_deadline - records.batch_created)
+                                  .where(records.batch_id == batch_id))
+    assert delta == (None if expected is None else timedelta(seconds=expected))
+
+
+async def test_batch_deadline_default_shadows_ready_and_running_batches_without_revoking(
+    http: httpx.AsyncClient, coordinator: Coordinator, caplog: pytest.LogCaptureFixture,
+) -> None:
+    running = await submit(http, ["a"], deadline_s=60)
+    token = await claim_named(http, "a")
+    ready = await submit(http, ["b"], deadline_s=60)
+    async with coordinator.engine.begin() as conn:
+        created = sa.func.now() - timedelta(seconds=61)
+        await conn.execute(records.batches.update().values(
+            created_at=created, deadline_at=created + timedelta(seconds=60),
+        ))
+        await conn.execute(records.attempts.update().values(leased_at=created + timedelta(seconds=4)))
+
+    with caplog.at_level(logging.INFO):
+        await coordinator.fail_overdue()
+        await coordinator.fail_overdue()
+    shadow = [line for line in caplog.messages if line.startswith("would-fail ")]
+    assert len(shadow) == 2
+    assert any(f"batch_id={ready} deadline_s=60" in line and "queue_startup_overran=True" in line for line in shadow)
+    assert any(f"batch_id={running} deadline_s=60" in line and "queue_startup_overran=False" in line for line in shadow)
+    assert await states(http, ready) == {"b": "ready"}
+    assert await states(http, running) == {"a": "running"}
+    assert (await http.post(f"/v1/work/{token}/heartbeat", headers=WORKER)).status_code == 200
+
+
+async def test_enforced_batch_deadline_revokes_a_lease_and_cancels_an_interrupted_retry_at_startup(
+    http: httpx.AsyncClient, coordinator: Coordinator,
+) -> None:
+    batch_id = await submit(http, ["a", "b"], deadline_s=60)
+    running = await claim_named(http, "a")
+    burst = await claim(http, tier="high", also_claim=["standard"])
+    assert burst is not None and burst["theory"] == "pkg:b"
+    response = await complete(http, burst["attempt_token"], result("b", "failed", "unavailable", detail="interrupted"))
+    assert response.status_code == 200, response.text
+    before = await batch(http, batch_id)
+    assert [(a["state"], a["attempts"]) for a in before["actions"]] == [("running", 1), ("ready", 0)]
+    async with coordinator.engine.begin() as conn:
+        created = sa.func.now() - timedelta(seconds=61)
+        await conn.execute(records.batches.update().values(
+            created_at=created, deadline_at=created + timedelta(seconds=60),
+        ))
+
+    settings = coordinator.settings.model_copy(update={"enforce_batch_deadlines": True})
+    restarted = Coordinator(coordinator.engine, coordinator.cache, settings)
+    app = create_app(restarted, settings)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=Settled(app, restarted), base_url="http://coordinator.test") as after,
+    ):
+        assert await claim(after, tier="high", also_claim=["standard"]) is None
+        assert (await after.post(f"/v1/work/{running}/heartbeat", headers=WORKER)).status_code == 409
+        assert await states(after, batch_id) == {"a": "cancelled", "b": "cancelled"}
+        async with restarted.engine.begin() as conn:
+            await conn.execute(records.leases.update().values(expires_at=sa.func.now() - timedelta(seconds=120)))
+        await restarted.sweep()
+        final = await batch(after, batch_id)
+        assert final["state"] == "failed"
+        assert final["failure"] == "deadline: still running after 60 s"
 
 
 async def test_batches_past_the_deadline_fail_and_then_expire(

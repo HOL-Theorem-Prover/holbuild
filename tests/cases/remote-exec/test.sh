@@ -2481,6 +2481,21 @@ in_copy local-cas --remote-cache "$remote_url" build --remote-exec "$coordinator
   --detach --priority=2147483647 LocalUntrustedTheory > "$tmpdir/priority-equals.log" 2>&1
 require_grep '^POST /v1/batches?priority=2147483647&probe=' "$state/requests.log"
 
+HOLBUILD_BATCH_DEADLINE_SECONDS=80 in_copy local-cas --remote-cache "$remote_url" \
+  build --remote-exec "$coordinator" --detach LocalUntrustedTheory > "$tmpdir/deadline-env.log" 2>&1
+require_grep '^POST /v1/batches?deadline_s=80&probe=false' "$state/requests.log"
+HOLBUILD_BATCH_DEADLINE_SECONDS=80 in_copy local-cas --remote-cache "$remote_url" \
+  build --remote-exec "$coordinator" --detach --batch-deadline=120 LocalUntrustedTheory > "$tmpdir/deadline-flag.log" 2>&1
+require_grep '^POST /v1/batches?deadline_s=120&probe=false' "$state/requests.log"
+for value in 0 -1 3later; do
+  if in_copy local-cas build --remote-exec "$coordinator" --batch-deadline "$value" PriorityTheory \
+       > "$tmpdir/deadline-invalid.log" 2>&1; then
+    echo "accepted invalid --batch-deadline=$value" >&2
+    exit 1
+  fi
+  require_grep 'batch-deadline must be a positive integer' "$tmpdir/deadline-invalid.log"
+done
+
 for value in -1 1.5 urgent 2147483648; do
   if in_copy local-cas build --remote-exec "$coordinator" --priority "$value" PriorityTheory > "$tmpdir/priority-invalid.log" 2>&1; then
     echo "accepted invalid priority $value" >&2

@@ -990,6 +990,13 @@ fail instead of building locally, with exit status 75.
 .BI \-\-priority " N"
 The batch's priority with the coordinator (default 0).
 .TP
+.BI \-\-batch\-deadline " SECONDS"
+Request a shorter lifetime for each newly submitted remote build batch.
+The value is a positive integer and overrides
+.BR HOLBUILD_BATCH_DEADLINE_SECONDS .
+The coordinator caps the value at its global batch lifetime and controls
+whether it is logged or enforced.
+.TP
 .BR \-\-probe " | " \-\-no\-probe
 Set or clear the check mark on remote build submissions.
 By default, holbuild automatically marks the first wave of a followed build

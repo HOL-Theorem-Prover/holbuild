@@ -480,8 +480,9 @@ check json 0 --json
 resubmit json submitted
 require_grep '"event"' "$tmpdir/json.log"
 write_b 21p 'A bool'
-check priority 0 --priority 3
+check priority 0 --priority 3 --batch-deadline 75
 resubmit priority submitted
+require_grep '^POST /v1/batches?priority=3&deadline_s=75&probe=' "$state/requests.log"
 echo "PASS fast path accepts --json and --priority"
 
 write_b cap-default 'A bool'
