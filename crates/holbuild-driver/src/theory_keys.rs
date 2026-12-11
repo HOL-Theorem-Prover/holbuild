@@ -196,6 +196,14 @@ impl TheoryKeys<'_> {
     }
 }
 
+pub(crate) fn dat_parent_names(path: &Path) -> io::Result<Vec<String>> {
+    let header = dat_header(path)?;
+    Ok(parse_dat_parent_hashes(&header)
+        .keys()
+        .map(|&name| name.to_owned())
+        .collect())
+}
+
 fn dat_header(path: &Path) -> io::Result<String> {
     const CORE: &[u8] = b"(core-data";
     let mut reader = BufReader::with_capacity(65_536, fs::File::open(path)?);

@@ -17,10 +17,7 @@ pub(crate) struct DepsCheckpoint {
 
 impl DepsCheckpoint {
     pub(crate) fn new(holbuild: &Path, source: &Source, context: &str) -> Self {
-        let family = holbuild
-            .join("checkpoints")
-            .join(&source.package.name)
-            .join(&source.relative_path);
+        let family = checkpoint_family(holbuild, source);
         let path = family
             .with_added_extension("deps")
             .join(context)
@@ -92,6 +89,10 @@ impl DepsCheckpoint {
         )
     }
 
+    pub(crate) fn retained_failure(holbuild: &Path, source: &Source) -> bool {
+        has_failed_prefix(&checkpoint_family(holbuild, source).with_added_extension("theorems"))
+    }
+
     pub(crate) fn remove_descendants(&self) -> io::Result<()> {
         for suffix in ["theorems", "decls"] {
             let path = self.family.with_added_extension(suffix).join(&self.context);
@@ -115,6 +116,13 @@ impl DepsCheckpoint {
         fs::create_dir_all(self.path.parent().unwrap_or(Path::new(".")))?;
         Ok(&self.ok_text)
     }
+}
+
+fn checkpoint_family(holbuild: &Path, source: &Source) -> PathBuf {
+    holbuild
+        .join("checkpoints")
+        .join(&source.package.name)
+        .join(&source.relative_path)
 }
 
 fn has_failed_prefix(path: &Path) -> bool {

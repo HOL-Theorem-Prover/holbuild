@@ -49,14 +49,13 @@ pub(super) fn execute(
         env: super::private_environment(root)?,
     };
     let analysis = Analysis::new(&toolchain, cache_dir, 1).on_worker(&worker.env);
-    let modules = ModuleStore::new(cache_dir, &toolchain.holdir, toolchain.exact_key()?);
     let theory = Theory::new(
         &root.join(".holbuild"),
         &source,
         plan.key,
         &cancel,
         policy.budget,
-        &modules,
+        ModuleStore::new(cache_dir, &toolchain.holdir, toolchain.exact_key()?),
         false,
     )
     .on_worker(&worker, &root.join(RUN_LOG));

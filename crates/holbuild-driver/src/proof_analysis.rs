@@ -53,6 +53,30 @@ pub(crate) struct ProofAnalysis {
 }
 
 impl ProofAnalysis {
+    pub(crate) fn boundaries(
+        analysis: &Analysis<'_>,
+        source: &Path,
+        cancel: &Cancellation,
+    ) -> Result<Vec<Proof>> {
+        let response = analysis.request(&[source], &["boundaries-strict"], Some(cancel))?;
+        let mut lines = proof_records(&response, source)?;
+        let mut proofs = Vec::new();
+        for line in lines.by_ref().take_while(|line| *line != "end-file 1") {
+            match split(line).as_slice() {
+                [tag, fields @ ..] if tag == "boundary" => proofs.extend(Proof::parse(fields)?),
+                [tag, message] if tag == "parse-error" => bail!("{message}"),
+                _ => {}
+            }
+        }
+        if lines.next() != Some("end") {
+            bail!(
+                "incomplete analyser response for {}: missing end",
+                source.display()
+            );
+        }
+        Ok(proofs)
+    }
+
     pub(crate) fn scan(
         analysis: &Analysis<'_>,
         source: &Path,
@@ -71,17 +95,7 @@ impl ProofAnalysis {
                 )
             })
         })?;
-        let mut lines = response.lines().filter(|line| !line.is_empty());
-        if lines
-            .by_ref()
-            .take(3)
-            .ne(["version 1", "ok", "begin-file 1"])
-        {
-            bail!(
-                "incomplete analyser response for {}: missing file envelope",
-                source.display()
-            );
-        }
+        let mut lines = proof_records(&response, source)?;
         let mut proofs = Vec::new();
         let mut terminations = Vec::new();
         let mut result = Self::default();
@@ -126,6 +140,21 @@ impl ProofAnalysis {
         }
         Ok(result)
     }
+}
+
+fn proof_records<'a>(response: &'a str, source: &Path) -> Result<impl Iterator<Item = &'a str>> {
+    let mut lines = response.lines().filter(|line| !line.is_empty());
+    if lines
+        .by_ref()
+        .take(3)
+        .ne(["version 1", "ok", "begin-file 1"])
+    {
+        bail!(
+            "incomplete analyser response for {}: missing file envelope",
+            source.display()
+        );
+    }
+    Ok(lines)
 }
 
 fn take_declaration<T>(declarations: &mut [Option<T>], index: &str, expected: usize) -> Result<T> {
