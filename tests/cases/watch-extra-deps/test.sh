@@ -15,10 +15,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-command -v inotifywait >/dev/null || {
-  echo "watch-extra-deps test requires inotifywait" >&2
-  exit 1
-}
 
 # Extra inputs outside the members: ones named by globs in the manifest, one
 # declared in the source.  Changing any must trigger a rebuild, including

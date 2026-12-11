@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::mpsc;
@@ -8,6 +8,7 @@ use anyhow::{Result, anyhow};
 
 use crate::analysis::Analysis;
 use crate::cancellation::Cancellation;
+use crate::command_summary::Summary;
 use crate::diagnostics::Failure;
 use crate::execution_options::{CheckpointMode, ExecutionOptions, HeapStore};
 use crate::kv;
@@ -16,6 +17,7 @@ use crate::outputs::Outputs;
 use crate::plan::Node;
 use crate::project::TacticTimeouts;
 use crate::sources::Kind;
+use crate::status::{Outcome, Status};
 use crate::theory::Theory;
 use crate::theory_keys::TheoryKeys;
 use crate::toolchain::Toolchain;
@@ -28,12 +30,17 @@ pub(crate) struct Build<'a> {
     pub(crate) analysis: &'a Analysis<'a>,
     pub(crate) options: &'a ExecutionOptions,
     pub(crate) tactic_timeouts: &'a TacticTimeouts,
-    pub(crate) verbose: bool,
 }
 
 impl Build<'_> {
-    pub(crate) fn run(&self, jobs: usize) -> Result<()> {
+    pub(crate) fn run(
+        &self,
+        jobs: usize,
+        status: &mut Status,
+        summary: &mut Summary,
+    ) -> Result<()> {
         let nodes = &self.context.plan.nodes;
+        let mut started = BTreeMap::new();
         let cancel = &Cancellation::default();
         let mut pending = DependencyQueue::new(nodes);
         let mut failure = None;
@@ -45,6 +52,7 @@ impl Build<'_> {
                     let Some(index) = pending.ready.pop_first() else {
                         break;
                     };
+                    started.insert(index, status.start_node(nodes[index].source)?);
                     let report = sender.clone();
                     scope.spawn(move || {
                         let outcome =
@@ -60,8 +68,9 @@ impl Build<'_> {
                 let (index, outcome) = receiver.recv()?;
                 active -= 1;
                 match outcome {
-                    Ok(built) => {
-                        self.announce(&nodes[index], built);
+                    Ok(outcome) => {
+                        status.finish_node(nodes[index].source, started[&index], outcome)?;
+                        summary.outcome(outcome);
                         pending.complete(index);
                     }
                     Err(error) => {
@@ -92,15 +101,7 @@ impl Build<'_> {
         })
     }
 
-    fn announce(&self, node: &Node<'_>, built: bool) {
-        if built {
-            println!("{} built", node.source.logical);
-        } else if self.verbose {
-            println!("{} is up to date", node.source.logical);
-        }
-    }
-
-    fn run_node(&self, index: usize, cancel: &Cancellation) -> Result<bool> {
+    fn run_node(&self, index: usize, cancel: &Cancellation) -> Result<Outcome> {
         let plan = self.context.plan;
         let node = &plan.nodes[index];
         let key = &self.keys[index];
@@ -130,7 +131,7 @@ impl Build<'_> {
                 let metadata = self.context.metadata(node, self.keys, timeout)?;
                 outputs.record(&files, node, key, metadata)?;
             }
-            return Ok(false);
+            return Ok(Outcome::Unchanged);
         }
         let cutoff = theory
             && existing
@@ -161,7 +162,11 @@ impl Build<'_> {
                 node.source.logical
             );
         }
-        Ok(!cutoff)
+        Ok(if cutoff {
+            Outcome::Unchanged
+        } else {
+            Outcome::Built
+        })
     }
 
     fn local_heap(&self, node: &Node<'_>) -> Option<LocalHeap> {
