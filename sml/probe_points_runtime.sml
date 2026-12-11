@@ -125,127 +125,18 @@ fun tokens text =
         end
   in scan 0 [] end
 
-val reserved = ["val", "fun", "fn", "in", "end", "let", "then", "else", "if", "while", "do", "orelse", "andalso", "case",
-                "local", "open", "raise", "datatype", "type", "structure", "signature", "functor",
-                "struct", "sig", "where", "withtype", "abstype", "exception", "infix", "infixr", "nonfix"]
-
-fun member word words = List.exists (fn w => w = word) words
-
-fun is_name word = Char.isAlpha (String.sub (word, 0)) orelse member (String.str (String.sub (word, 0))) ["_", "'"]
-
-(* Whether WORD is in a type, datatype, exception or fixity declaration (whose
-   names no hole is, and none is bound by): DECL says the
-   words since its keyword were all type syntax, which only a reserved word
-   (`in`, `end`, `val`, ..), `;`, `=>` or `:=` ends. *)
-fun type_head decl word =
-  member word ["type", "withtype", "eqtype", "datatype", "abstype", "exception", "infix", "infixr", "nonfix"] orelse
-  (decl andalso not (member word reserved) andalso not (member word [";", "=>", ":="]))
-
-(* Whether a name that follows PREVIOUS in a type, datatype or exception
-   declaration is declared there: after its keyword, `and`, a constructor's
-   `|`, a type variable or the parentheses around some before the `=` (EQ
-   says it was seen), or after `=` in a datatype (KIND is the keyword of the
-   declaration, which `and` continues), its first constructor.  After `=` in
-   a type, or after `of`, or after parentheses that follow the `=`, it is a
-   type that is no binder. *)
-fun declared kind eq previous =
-  member previous ["type", "withtype", "eqtype", "datatype", "abstype", "exception", "and", "|"] orelse
-  ((previous = ")" orelse String.isPrefix "'" previous) andalso not eq) orelse
-  (previous = "=" andalso member kind ["datatype", "abstype"])
-
-(* Whether a token after PREVIOUS, with the brackets STACK open, is in a type:
-   after `:` or `->` (a `*` in a type is carried on as `:`, one that
-   multiplies is not), or inside a bracket of one. *)
-fun in_type stack previous =
-  member previous [":", "->"] orelse (case stack of (_, typed) :: _ => typed | [] => false)
-
-val infix_words = ["THEN", "THENL", "THEN1", "THEN_LT", "ORELSE", "ORELSE_LT", "THENC", "ORELSEC", "o", "before",
-                   "handle", "as", "mod", "div"]
-
-(* Whether WORD, after PREVIOUS in a declaration, is the `datatype` of a
-   replication (`datatype t = datatype u`), after which comes a type, not a
-   name the declaration binds. *)
-fun replicates previous word = previous = "=" andalso word = "datatype"
-
-(* What the next token sees as the one before it, when WORD follows PREVIOUS
-   with STACK open: a name inside a type, or the parenthesis that closes a
-   type's bracket, goes on the type, as in the postfix `tactic cheat`, so it
-   is `:`, unless it is an infix, which ends it. *)
-fun carry stack previous decl word =
-  if decl then (if replicates previous word then ":" else word)
-  else if member word [")", "}"] andalso (case stack of (_, typed) :: _ => typed | [] => false) then ":"
-  else if in_type stack previous andalso (word = "*" orelse
-          (is_name word andalso not (member word reserved) andalso not (member word infix_words) andalso not (member word ["and", "of"])))
-  then ":" else word
-
-(* A `cheat` that is the tactic: neither in a type, nor a record selector,
-   which follows a `#`, nor a record label, which after `{` or a comma is
-   followed by `=`. *)
-fun is_cheat stack previous rest (word, _, _) =
-  word = "cheat" andalso not (in_type stack previous) andalso previous <> "#" andalso
-  not (case (stack, rest) of
-           (("{", _) :: _, ("=", _, _) :: _) => previous = "{" orelse previous = ","
-         | _ => false)
-
-(* The brackets open around a token, each with whether it stands in a type
-   (after `:`, `->` or `*`, in a type declaration, or inside one): STACK
-   updated for WORD, which follows PREVIOUS; DECL is as for type_head after
-   PREVIOUS. *)
-fun brackets stack previous decl word =
-  if word = "(" orelse word = "[" orelse word = "{" then
-    (word, decl orelse in_type stack previous) :: stack
-  else if word = ")" orelse word = "]" orelse word = "}" then (case stack of _ :: rest => rest | [] => [])
-  else stack
-
-(* Whether the name `cheat` is bound in TOKENS: an occurrence of it is a
-   binder when, going back over what a pattern is made of (names, brackets,
-   commas, `:`, `::`, `->`, `*`, `~`), the first other token is a word that
-   starts a pattern (`val`, `fun`, `fn`, `and`, `rec`, `as`, `of`, `handle`
-   or `|`), a record field's `=` after its label included.  Anything else
-   before it, an operator, `=>`, `=`, `in`, `then`, puts it in an expression. *)
-fun binds_cheat tokens =
-  let
-    val starts = ["val", "fun", "fn", "and", "rec", "as", "of", "handle", "|"]
-    val pattern_marks = ["(", ")", ",", "{", "}", "[", "]", ":", "::", "->", "*", "~", "#"]
-    val words = Vector.fromList (map #1 tokens)
-    fun opens_field i = i >= 0 andalso member (Vector.sub (words, i)) ["{", ","]
-    fun is_label word = is_name word orelse Char.isDigit (String.sub (word, 0))
-    fun field_label i = (i >= 1 andalso opens_field (i - 1)) orelse
-                        (i >= 2 andalso is_label (Vector.sub (words, i - 1)) andalso opens_field (i - 2))
-    fun pattern_start i =
-      i >= 0 andalso
-      (let val word = Vector.sub (words, i)
-       in member word starts orelse
-          ((member word pattern_marks orelse is_label word andalso not (member word reserved) orelse
-            (word = "=" andalso field_label i)) andalso
-           pattern_start (i - 1))
-       end)
-    val declarations = ["type", "withtype", "eqtype", "datatype", "abstype", "exception"]
-    fun go i kind eq stack previous decl ((token as (word, _, _)) :: rest) =
-          (is_cheat stack previous rest token andalso (if decl then declared kind eq previous else pattern_start (i - 1))) orelse
-          go (i + 1) (if member word declarations andalso not (replicates previous word) then word else kind)
-             (if (member word declarations andalso not (replicates previous word)) orelse word = "and" then false
-              else eq orelse word = "=")
-             (brackets stack previous decl word) (if word = "op" then previous else carry stack previous decl word)
-             (type_head decl word) rest
-      | go _ _ _ _ _ _ [] = false
-  in go 0 "" false [] "" false tokens end
-
 (* The spans, in TEXT, of the unqualified `cheat` identifiers, an `op cheat`
-   whole, none in a type declaration. A text that
-   binds the name or opens a structure has none: its `cheat` is not the
+   whole.  A text that opens a structure has none: its `cheat` may not be the
    tactic. *)
 fun holes text =
   let
     val toks = tokens text
-    fun found stack (previous, start) decl ((token as (word, a, b)) :: rest) =
-          (if not decl andalso is_cheat stack previous rest token then [(if previous = "op" then start else a, b)] else []) @
-          found (brackets stack previous decl word) (carry stack previous decl word, a) (type_head decl word) rest
-      | found _ _ _ [] = []
-    val spans = found [] ("", 0) false toks
+    fun found previous ((word, a, b) :: rest) =
+          (if word = "cheat" then [(case previous of SOME ("op", start) => start | _ => a, b)] else []) @
+          found (SOME (word, a)) rest
+      | found _ [] = []
   in
-    if binds_cheat toks orelse List.exists (fn (word, _, _) => word = "open") toks then []
-    else spans
+    if List.exists (fn (word, _, _) => word = "open") toks then [] else found NONE toks
   end
 
 (* Whether TEXT holds only spaces, parentheses and comments. *)

@@ -123,10 +123,28 @@ fun place_state stored dst =
 
 fun saved_parent path = PolyML.SaveState.showParent path handle _ => NONE
 
+(* A module file a shared heap may list: not one of a store's control
+   files (module_store_unsupported, module_store_base_theories). *)
+fun heap_module_name file = TheoryCache.plain_file_name file andalso String.isSuffix ".pmo" file
+
+fun store_module_file store path =
+  Path.dir path = store andalso heap_module_name (Path.file path) andalso
+  (Posix.FileSys.ST.isReg (Posix.FileSys.lstat path) handle OS.SysErr _ => false)
+
 fun saved_module_ids path =
   case Base.show_module_dependencies of
       NONE => []
     | SOME show => show path
+
+fun saved_modules path = map #2 (saved_module_ids path)
+
+fun module_file_id path =
+  HolbuildModuleVerification.read_id path handle IO.Io _ => NONE
+
+fun module_file_has_id (id, path) =
+  case module_file_id path of
+      SOME found => found = id
+    | NONE => Storage.file_exists path
 
 fun module_id_hex id =
   String.concat (map (fn c => StringCvt.padLeft #"0" 2 (Int.fmt StringCvt.HEX (ord c))) (explode id))
@@ -145,79 +163,19 @@ fun probe_family deps_key file_hash =
     (HolbuildKVCodec.render ["holbuild-probe-points-v1", "deps=" ^ deps_key, "file=" ^ file_hash,
                              "runtime=" ^ ProofSetup.runtime_identity ()])
 
-val probe_chain_limit = 100000
+(* The state of a point and every state it chains from, down to the
+   toolchain's base state. *)
+fun saved_chain point =
+  let val real = FS.fullPath point
+  in real :: (case PolyML.SaveState.showParent real of SOME parent => saved_chain parent | NONE => []) end
 
-(* The states a point's state chains from: its parents inside the build's
-   checkpoint tree, down to the deps heap this build saved or restored, or
-   to the toolchain's base state where it has none, then what those chain
-   from, which the toolchain made.  A state saved inside the tree is a
-   regular file there, not a link the script put in its place; the deps heap
-   may be a link into the checkpoint store, and its parent is the base state.
-   A parent outside the tree, one that cannot be read, a chain that is too
-   long, a deps heap with another parent, or a chain that reaches neither the
-   deps heap nor the base state is no state to store. *)
-fun saved_chain (real_root, deps_loaded, store, base_state) point =
-  let
-    fun file_kind stat path = Posix.FileSys.ST.isReg (stat path) handle OS.SysErr _ => false
-    val plain = file_kind Posix.FileSys.lstat
-    val regular = file_kind Posix.FileSys.stat
-    fun inside path = String.isPrefix (real_root ^ "/") (FS.fullPath path) handle OS.SysErr _ => false
-    fun is_base path = FS.fullPath path = base_state handle OS.SysErr _ => false
-    fun is_deps path = path = deps_loaded
-    fun deps_heap_ok path =
-      regular path andalso (inside path orelse String.isPrefix (store ^ "/") (FS.fullPath path))
-    fun counted n = if n > probe_chain_limit then raise Base.Error "a probe point's parent chain is too long" else ()
-    fun checked ok path =
-      if ok path then path else raise Base.Error ("a probe point's state is not a regular file of the checkpoint tree: " ^ path)
-    fun beyond n path =
-      let val real = FS.fullPath path
-      in (counted n; checked regular real :: (case PolyML.SaveState.showParent real of SOME parent => beyond (n + 1) parent | NONE => [])) end
-    fun within n path =
-      (counted n;
-       if is_deps path then
-         OS.FileSys.fullPath (checked deps_heap_ok path) ::
-         (case PolyML.SaveState.showParent path of
-              SOME parent => if is_base parent then within (n + 1) parent
-                             else raise Base.Error ("a probe point's deps heap has a parent other than the base state: " ^ parent)
-            | NONE => raise Base.Error "a probe point's deps heap has no parent")
-       else if is_base path then beyond n path
-       else
-         case (ignore (checked (fn p => plain p andalso inside p) path); PolyML.SaveState.showParent path) of
-             SOME parent =>
-               if is_deps parent orelse is_base parent orelse inside parent then path :: within (n + 1) parent
-               else raise Base.Error ("a probe point's parent leaves the checkpoint tree: " ^ parent)
-           | NONE => raise Base.Error "a probe point's parent chain does not reach the deps heap")
-  in (ignore (checked (fn p => plain p andalso inside p) point); within 0 point) end
-
-(* A module file a shared heap may list: not one of a store's control
-   files (module_store_unsupported, module_store_base_theories). *)
-fun heap_module_name file = TheoryCache.plain_file_name file andalso String.isSuffix ".pmo" file
-
-fun store_module_file store path =
-  Path.dir path = store andalso heap_module_name (Path.file path) andalso
-  (Posix.FileSys.ST.isReg (Posix.FileSys.lstat path) handle OS.SysErr _ => false)
-
-fun saved_modules path = map #2 (saved_module_ids path)
-
-fun module_file_id path =
-  HolbuildModuleVerification.read_id path handle IO.Io _ => NONE
-
-fun module_file_has_id (id, path) =
-  case module_file_id path of
-      SOME found => found = id
-    | NONE => Storage.file_exists path
-
-fun publish_probe_point confine module_store store family sidecar =
+fun publish_probe_point store family sidecar =
   let
     val base = Base.drop_suffix ".point" sidecar
     val generation = Path.concat (Path.concat (store, family), Path.file base ^ ".gen")
-    val chain = saved_chain confine (base ^ ".save")
+    val chain = saved_chain (base ^ ".save")
     val shas = map HolbuildHash.file_sha256 chain
     val loaded = List.concat (map saved_module_ids chain)
-    val _ =
-      case List.find (fn (id, path) => not (store_module_file module_store path andalso module_file_id path = SOME id)) loaded of
-          SOME (_, path) => raise Base.Error ("a probe point's state loads a module that is not in the theory module store as it names it: " ^ path)
-        | NONE => ()
     val modules =
       Redblackset.listItems
         (Redblackset.addList (Redblackset.empty String.compare,
@@ -250,23 +208,9 @@ fun publish_probe_point confine module_store store family sidecar =
     Base.remove_file sidecar
   end
 
-(* Stores the states of the sidecars in POINTS_DIR, each of which must be one
-   of ALLOWED, the point and generation names of the handles that report a saved state. *)
-fun publish_probe_points confine module_store store family points_dir allowed =
-  let
-    val children = Storage.children points_dir
-    val sidecars = List.filter (Base.has_suffix ".point") children
-    fun name suffix path = Base.drop_suffix suffix (Path.file path)
-    fun reported path = List.exists (fn allowed_name => allowed_name = path) allowed
-  in
-    case List.find (fn sidecar => not (reported (name ".point" sidecar))) sidecars of
-        SOME sidecar => raise Base.Error ("a state was left that no handle reports: " ^ Path.file sidecar)
-      | NONE =>
-          case List.find (fn state => Base.has_suffix ".save" state andalso
-                                     not (List.exists (fn sidecar => name ".point" sidecar = name ".save" state) sidecars)) children of
-              SOME state => raise Base.Error ("a state was left that no handle reports: " ^ Path.file state)
-            | NONE => List.app (publish_probe_point confine module_store store family) sidecars
-  end
+fun publish_probe_points store family points_dir =
+  List.app (publish_probe_point store family)
+           (List.filter (Base.has_suffix ".point") (Storage.children points_dir))
 
 (* The files under DIR with their contents' hashes, in name order; a link is
    named with its target text and followed to the contents it resolves to
@@ -1048,7 +992,6 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
           failure_output
       end
     val build_log = Path.concat(stage, "holbuild-build.log")
-    val _ = if ProofSetup.probe_points_enabled policy then Base.mark_child_log build_log else ()
     val failure_message = "hol run failed while building theory script"
     (* The run holds the lease of its point family from the child's start to
        the handles' printing, and refreshes the family's age, since a reused
@@ -1061,59 +1004,19 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
             then OS.FileSys.setTime (Path.concat (probe_store, family), NONE) else ());
            f ()))
     fun refresh_current_log () =
-      let val current = Storage.current_build_log log_dir
-      in
-        ignore (TheoryCache.finalize_current_log build_log (SOME current));
-        Base.copy_probe_rejection build_log current
-      end
-    fun neutralize_script_output () =
-      if ProofSetup.probe_points_enabled policy
-      then (Base.neutralize_probe_log build_log; refresh_current_log ())
-           handle e =>
-             (Base.probe_storage_failed := true;
-              Base.reject_probe_log build_log (case e of Base.Error reason => reason | _ => General.exnMessage e);
-              refresh_current_log ();
-              raise e)
-      else ()
+      ignore (TheoryCache.finalize_current_log build_log (SOME (Storage.current_build_log log_dir)))
     (* Stores the states the build saved, then prints its probe-point handles
-       and ends the build's log with them, where a cut of the log keeps them
-       (a worker's failure line may follow, which is bounded).  A state that
-       cannot be stored fails the build before any handle is out, and so do
-       handles over the limit that cut keeps. *)
-    fun tactic_length name start =
-      Option.map (fn ({tactic_start, tactic_end, ...} : HolbuildTheoryCheckpoints.boundary) => tactic_end - tactic_start)
-        (List.find (fn ({name = n, theorem_start, ...} : HolbuildTheoryCheckpoints.boundary) => n = name andalso theorem_start = start)
-                   boundaries)
-    fun expected_handle_fields () =
-      [("theory", String.substring (#logical action, 0, size (#logical action) - size "Theory")),
-       ("family", family), ("file", source_hash), ("deps", deps_key), ("runtime", ProofSetup.runtime_identity ()),
-       ("action", input_key), ("attempt", probe_attempt)]
+       and ends the build's log with them. *)
     fun store_probe_points () =
       if not (ProofSetup.probe_points_enabled policy) then ()
       else
         let
-          val _ = if Storage.file_exists (Path.concat (probe_points_dir, Base.probe_failed_file)) orelse
-                     not (OS.FileSys.isDir probe_points_dir handle OS.SysErr _ => false) orelse
-                     not (OS.FileSys.access (probe_points_dir, [OS.FileSys.A_WRITE, OS.FileSys.A_EXEC]))
+          val _ = if Storage.file_exists (Path.concat (probe_points_dir, Base.probe_failed_file))
                   then raise Base.Error "the build could not record or save a probe point" else ()
           val handles_path = Path.concat (probe_points_dir, Base.probe_handles_file)
-          fun generation_name line = Base.probe_handle_field "point" line ^ "." ^ Base.probe_handle_field "gen" line
           val handles =
-            (let
-               val handles =
-                 if Base.path_present handles_path then Base.probe_handles_of_file (Base.read_probe_handles handles_path) else []
-               val saved = List.filter (fn line => Base.probe_handle_field "state" line = "saved") handles
-             in
-               if List.all (Base.valid_probe_handle (expected_handle_fields ()) (size original_source) tactic_length) handles andalso
-                  not (Base.has_duplicate_points handles) then ()
-               else raise Base.Error "a handle the build left is not one the runtime could have written";
-               publish_probe_points (probe_root, deps_loaded, probe_store, FS.fullPath (HolbuildToolchain.base_state tc))
-                 (Base.module_store tc) probe_store family probe_points_dir (map generation_name saved);
-               if List.all (fn line => OS.FileSys.access (Path.concat (Path.concat (probe_store, family), generation_name line ^ ".gen"), []))
-                           saved
-               then handles
-               else raise Base.Error "a handle names a state that was not stored"
-             end
+            (let val handles = if Storage.file_exists handles_path then Base.probe_handles (Base.read_text handles_path) else []
+             in publish_probe_points probe_store family probe_points_dir; handles end
              handle e => raise Base.Error ("could not store probe points: " ^ General.exnMessage e))
         in
           Base.remove_file handles_path;
@@ -1225,9 +1128,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
               before remove_promote_scratch ())
              handle e => (remove_promote_scratch (); raise e)))
       handle Base.Error msg =>
-        ((if Base.child_log_created build_log then neutralize_script_output () else ())
-          handle Base.Error reason => raise Base.Error (msg ^ "\n" ^ reason);
-        (if Base.child_log_created build_log then finish_probe_points () else ())
+        ((if Storage.file_exists build_log then finish_probe_points () else ())
           handle Base.Error reason => raise Base.Error (msg ^ "\n" ^ reason);
         check_cancelled ();
         if TheoryCache.invalid_checkpoint_retryable base_context (#context run_spec) msg then
@@ -1256,7 +1157,6 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
           in
             raise failure_error
           end)
-    val _ = neutralize_script_output ()
     val _ = check_cancelled () handle e => (finish_probe_points (); raise e)
     val _ = !Base.after_child_passed build_log
     in finish_probe_points () end)

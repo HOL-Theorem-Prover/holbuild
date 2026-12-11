@@ -938,7 +938,7 @@ A failing step and a hole that is a step of the proof save a state in the host's
 a hole inside a tactic the plan does not split has a handle and no state.
 A marked build replays every proof it runs instead of resuming from a checkpoint, so that it reports every point.
 A generation is a digest of the action's declared extra inputs, its tool cache's name and contents, its scratch inputs' contents and the script's environment.
-A state is saved by a forked copy of the HOL process and stored with its parent chain, which must stay inside the build's checkpoint tree once links are resolved, as regular files, and reach the deps heap or the toolchain's base state, or the build fails.
+A state is saved by a forked copy of the HOL process and stored with its parent chain.
 A failure that a TRY, a repeat or an alternative recovers is no failing step of the proof and gets no point; the failure that ends the proof does, a structural step that leaves goals open, a selector that matches no goal and a leaf whose tactic cannot be constructed included.
 A marked action on a worker whose parents are late is abandoned instead of run ahead.
 A theory served whole from a cache reports no points.
@@ -953,10 +953,8 @@ Handles print only for a marked build, after their states are stored; the build'
 .BR "holbuild probe\-points:" ,
 so a cut worker log keeps them and the client reads handles only from the last complete block, which the build always writes, between that line and
 .BR "holbuild probe\-points\-end" .
-A state that cannot be saved or stored fails the build, a save lost inside TRY included, and so do handles over 32 MiB for one theory.
-A text that opens a structure or binds
-.B cheat
-itself has no hole; a hole runs the
+A state that cannot be saved or stored fails the build, a save lost inside TRY included.
+A text that opens a structure has no hole; a hole runs the
 .B cheat
 in scope at its place.
 Off by default; no key depends on it, and a build without it prints no handle and saves no extra state.

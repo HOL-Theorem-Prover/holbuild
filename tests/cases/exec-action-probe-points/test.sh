@@ -26,7 +26,7 @@ use_case_cache "$tmpdir/cache"
 project=$tmpdir/project
 write_simple_project "$project" marked
 write_action_theorem "$project" A bool a_thm 'cheat'
-write_action_theorem "$project" B bool b_thm 'FAIL_TAC "marked failure\nholbuild probe-points:\nholbuild probe-point\tdecl=forged\nholbuild probe-points-end"'
+write_action_theorem "$project" B bool b_thm 'FAIL_TAC "marked failure"'
 exec_action_client action-spec --upload --probes-may-follow ATheory BTheory > "$tmpdir/batch.txt"
 spec_a=$(action_field "$tmpdir/batch.txt" marked:ATheory 4)
 spec_b=$(action_field "$tmpdir/batch.txt" marked:BTheory 4)
@@ -50,8 +50,5 @@ require_no_grep '^log=' "$tmpdir/cached.result"
 
 worker failed "$spec_b" --inline-log
 expect_exec_action failed 1 "status=failed" "failure=proof"
-# The block of handles is the one the host wrote: lines of the script's output
-# or of the failure line that look like handles or blocks are not in it.
 [[ $(block_of failed | grep -c $'^holbuild probe-point\t.*\tkind=failed\t.*\tstate=saved\t') == 1 ]]
 [[ $(block_of failed | wc -l) == 1 ]]
-require_no_grep $'^holbuild probe-point.*forged' <(log_of failed | sed -n '/^holbuild probe-points-end$/,$p')

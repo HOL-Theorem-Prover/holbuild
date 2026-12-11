@@ -344,48 +344,36 @@ tactics at its failing steps and holes. Each failing step and each hole, an
 unqualified `cheat`, prints a handle on standard output: a line starting with
 `holbuild probe-point` of tab-separated `key=value` fields (theory,
 declaration, proof path, hole span as offsets in the declaration's tactic
-text, visit, focused goal and the number of focused goals, file hash, deps heap key, runtime identity,
-generation, whether a state was saved). A failing step and a hole that is a
-step of the proof save a state, whatever the proof's attributes: the failing
-step's is the state its failed-prefix checkpoint would hold, a hole's is the
-state just before it, saved on every visit. A hole inside a tactic the proof
-plan does not split has a handle and no state. The states go into the host's
-checkpoint store, in one family per source file, deps heap and runtime: each is
-its own file and its whole parent chain, hard-linked and named by content, and
-a state is saved by a forked copy of the HOL process, so it is no parent of
-the saves that follow it; the chain must stay inside the build's checkpoint
-tree once links are resolved, as regular files (the deps heap may be a link into the checkpoint store), and reach the deps heap, whose parent must be the toolchain's base state, or that state, or the build fails, and a state no handle reports (a state file with no sidecar included) or a handle the script's build left that this build's runtime could not have written (other fields, another family, file, dependencies, runtime, action or attempt than the build's own, a name that is not a SHA-256 digest, or a kind, note, span or count that is none the runtime writes, such as a nested note on a failed step, a failed step with no state, a hole or a failure handle with no span, a goal over 64 KiB, a declaration or span beyond the source, a point twice, a theory other than the action's, a number as Int.toString never writes, a path the proof walker cannot make, a visit below 1, a path that is no proof path (a step, then alternately what a combinator adds and a step, ending in a step) a goal not in the form the runtime escapes it to (a raw carriage return is none), a handles file with a blank line, or a point that is not the digest of the fields that identify it) fails it too, as does a state no handle reports or one that loads a theory module the module store does not hold as the state names it, and
-`POINT.GENERATION.gen` names the states a generation is and the theory modules, by id, digest and name, that they load, which a loader restores if the worker's module store evicted them. A generation is a
-digest of the action's declared extra inputs, the name and the contents of its
-tool cache (a link followed to the contents it resolves to), the contents of its scratch inputs and the process environment the
-script ran in (less the temporary directory, the working directory, the home
-directory where the action runs in a private one, and the `HOLBUILD_` variables
-read only to run a build, which the host lists), so a
-rerun with the same ones is the same generation and adds no state, and one with
-others is a second generation of the same point. The build's later checks do not
-delete them, and the store's eviction removes a family at a time. A marked
-build replays every proof it runs instead of resuming from a checkpoint, so it
-reports every point; a theory served whole from a cache runs no proof and
-reports none. A nested hole in a proof inside `local`, whose tactics are built
-in the local scope, is not marked, and neither is a `cheat` in a tactic that
-binds that name itself. A timeout inside `TRY` saves the state where the
-outermost combinator started its body, and the handle keeps the failed step's
-point and says so. The state of a `>-` that leaves goals open, or of a repeat that reaches its guard, stands after what its body did before the failure, and its handle says so (a note `after-failure`). A failure that a `TRY`, a repeat or an alternative recovers
-is no failing step of the proof and gets no point: the failure that ends the
-proof does, captured with its goals where it fails, a `>-` that leaves its
-goals open, a selector that matches no goal, a case count that does not match, a repeat that reaches its iteration guard and a leaf whose tactic cannot be constructed included; text that does not compile as ML fails the script before any proof runs, so it has no point, and a leaf whose marked text the compiler rejects runs as written, without its holes. A marked target is never run speculatively ahead of its
-plan, which would run its proofs without reporting; on a worker, a marked
-action whose parents are late is abandoned like a check-only one. A hole reports the goals
-its own step applies to, and a step with none has no hole to report. A failed
-step is captured where it fails, so a choice that restores its state afterwards
-still reports the step. A marked build refuses `--no-checkpoint-saves` and
-`--skip-proof-steps`, which would drop the states, the tracing kernel, `--attach`, since only the build that submitted a batch knows it was marked, `--detach`, which follows no batch and so prints no handle, a target
-that is not pure, and a target outside the proof scope. Handles print only for a marked build,
-after the states they name are stored, and a worker log cut for its size keeps
-them. A marked action uploads its log before it publishes its entry, and when that fails it drops the worker's own entry and fails, so that the retry runs it again (the log uploaded once, before the entry, is the one reported, after a later failure too, and is never uploaded again), and it never answers before its log is uploaded, and runs neither ahead of its parents, nor pipelined, nor on a light hydrate or with a same-host preload (a run discarded after it stored its states), which would run its proofs without reporting or keep states of a run that was thrown away. A points directory the build can no longer write to counts as a failure to record a point, and a host copy of the marked log that fails, or a first check of it (its opening and identity included) that fails, rejects the log on the first failure, and a rejected log is never copied again (its reason is written after write access to its directory is restored and whatever stands at its path is removed, so a pipe or a read-only directory cannot block it), and a log is copied once for each size it has, and no failure line is added to it, so that nothing is stored or printed for its run, as an internal one. A state that cannot be saved or stored fails the build rather than print its handle (a worker reports a point its runtime could not record or save as an internal failure), a save lost inside `TRY` included, as do handles over 32 MiB for one theory, a failed one too (the handles file the build left is opened once without waiting for a writer, must be a regular file on the opened descriptor and no link at its path, and is read up to that size only; on a worker that is an internal failure, also after a failing proof, which the client treats like any other: it builds the theory locally, where the same failure fails the build). A marked batch that fails a proof and also something else, such as a storage failure, is built locally rather than diagnosed. The build stores the states first, then prints the handles and ends its log with a block, the line `holbuild probe-points:`, the handles and the line `holbuild probe-points-end`, always written to the host's own copy of the log (a build whose script removed the log, or replaced it with another file than the one the host created for the child's output (opened once and the opened file's device and inode compared, so no other file or pipe is waited on or copied, so no other file is opened or copied), fails, a failed child's too, and the log that goes up then holds only the reason, whatever the script put at its path, a directory included), made after the host has indented any line of the script's own output that looks like a handle or a block line, so a cut of a long worker log keeps it and the client reads handles only from the last complete block of a marked action's log; on a marked action the failure line after it is cut to 64 KiB and indented where it would look like a handle or a block line. A proof that ends with goals still open reports a failing point after its last step, with the whole tactic as its span, and a marked build whose checkpoint is missing before a child started retries as an unmarked one does. A text that opens a structure or binds `cheat` itself, as a pattern or as a type, datatype constructor (the first of a datatype included) or exception (the right-hand side of a datatype replication and the names of a fixity declaration are no hole), comments, a `cheat` after `:`, `->` or `*` (a type constructor applied to a type, `tactic cheat`, `(bool) cheat` or `{a : int} cheat`, included), inside a type or on a type declaration's right-hand side is a type name and no hole, an `op cheat` is one hole (and an `op cheat` in a datatype or exception declaration a binder), a numeric literal is a token (`#1` before a `cheat`), and strings and quotations aside, has no hole (an occurrence is a binder when the first token before it, past names, brackets, commas, type marks and a record field's `=`, is `val`, `fun`, `fn`, `and`, `rec`, `as`, `of`, `handle` or `|`), and a hole runs the `cheat` in scope at its place, which the script may have rebound outside the text. A theory served whole from a cache by a worker uploads no log and reports no point; a marked target whose log an action of this build reported and that passed with no complete block in it fails the build, with no local fallback, also when another log's fetch fails first or the batch failed for another reason (every required log, the marked failure logs of a failed, a cancelled or a retried batch and of a batch whose stream was lost included, is fetched and its block checked before the first fetch failure is raised, a failure log the cache lacks counting as one except a proof failure's, which is built locally, and that of an action a cancellation or the batch deadline stopped, a log carried from an earlier attempt included, which no build requires, the log an action holds from an earlier attempt after the follow stream was lost included (a carried log under the same key and another digest does not stand in for the current attempt's log, which is fetched too), a fetch of a log that is not required failing on the cache or on reading it (an error, not a miss) being no error either (also when the follow stream was lost, the kinds the client saw kept, the required failure logs fetched first, then the finished ones, then the optional failure logs (a cancelled batch's included, with the log of an action whose cancellation update omits it, which keeps the log it failed with), and when a cancellation update for the action follows, which also leaves a done action's log as it was, and, when the follow stream was lost, gives a stopped action the log its update carries, an optional one), a passing marked target whose own log can't be fetched failing the build instead of falling back, and the check and the first fetch failure (the diagnosis' fetches of every failed theory's log included) come before any restore of a failed batch and any local build, a failed batch's early and final diagnosis of its proof failures (a marked build makes no early one), a restore after a passed batch, the build after an empty resubmission, a failed batch's resubmission and deferred submissions, a cancelled batch's fallback and the fallback after a lost follow stream; a log carried from a cancelled attempt is not one, and a theory a resubmitted batch serves from a cache keeps the log of the batch that ran it), and the client reads each log's block when it fetches it and prints the handles of every log it fetched, from every batch, together once the build ends, none before every required log was checked, and whether or not a later log could not be fetched. The switch is off by default and in no cache key; a build
-without it prints no handle and saves no extra state, and with
-`--remote-exec` the workers store the states and the client prints the handles
-from their logs.
+text, visit, focused goal and the number of focused goals, file hash, deps heap
+key, runtime identity, generation, whether a state was saved). A failing step
+and a hole that is a step of the proof save a state, whatever the proof's
+attributes: the failing step's is the state its failed-prefix checkpoint would
+hold, a hole's is the state just before it, saved on every visit. A hole inside
+a tactic the proof plan does not split has a handle and no state. A timeout
+inside `TRY` saves the state where the outermost combinator started its body,
+and the handle says so.
+
+The states go into the host's checkpoint store, in one family per source file,
+deps heap and runtime: each is its own file and its whole parent chain,
+hard-linked and named by content, and `POINT.GENERATION.gen` names the states a
+generation is and the theory modules they load. A generation is a digest of the
+action's declared extra inputs, its tool cache and scratch inputs and the
+process environment the script ran in, so a rerun with the same ones adds no
+state and one with others is a second generation of the same point. The build's
+later checks do not delete them, and the store's eviction removes a family at a
+time. A marked build replays every proof it runs, so it reports every point; a
+theory served whole from a cache runs no proof and reports none.
+
+Handles print after the states they name are stored, and the build's log ends
+with a block of them (the line `holbuild probe-points:`, the handles, the line
+`holbuild probe-points-end`). With `--remote-exec` the workers store the states
+and upload that log, and the client prints the handles from the logs of the
+targets that ran and of a failed proof; a marked target whose log or block is
+missing fails the build instead of building locally. A marked build refuses
+`--no-checkpoint-saves`, `--skip-proof-steps`, the tracing kernel, `--attach`
+and `--detach`, a target that is not pure and a target outside the proof scope.
+The switch is off by default and in no cache key; a build without it prints no
+handle and saves no extra state.
 
 Keep-going applies within a resolved build plan. Setup or dependency-planning
 errors still stop the command. A theory that generates SML sources must finish

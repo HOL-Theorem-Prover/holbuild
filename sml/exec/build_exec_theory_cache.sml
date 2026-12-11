@@ -192,7 +192,6 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
   let
     val log = Path.concat(stage, log_name)
     val _ = Base.ensure_parent log
-    val _ = Base.create_child_log log
     val _ = create_current_log_link log current_log
     val started = Time.toMilliseconds (Time.now ())
     val _ = observation := {started = SOME started, outcome = NONE}
@@ -243,11 +242,10 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
     val ended = Time.toMilliseconds (Time.now ())
     val _ = observation := {started = #started (!observation), outcome = SOME {status = status, ended = ended}}
     val _ = hol_children_ms := Option.map (fn ms => ms + child_time (started, ended)) (!hol_children_ms)
-    val _ = Base.neutralize_probe_log log handle Base.Error _ => raise Base.Error error_message
     val detail_log = finalize_current_log log current_log
   in
     if HolbuildToolchain.success status then
-      if echo_child_logs () then HolbuildStatus.message_stdout (Base.echoed_child_output (Base.read_text log handle _ => "")) else ()
+      if echo_child_logs () then HolbuildStatus.message_stdout (Base.read_text log handle _ => "") else ()
     else
       raise Base.Error (String.concatWith "\n"
         ([error_message] @ exit_detail status log @ [child_log_detail detail_log]))
