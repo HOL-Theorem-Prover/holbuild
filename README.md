@@ -1661,6 +1661,17 @@ Poly/ML objects, and restored toolchains execute cached binaries. Use an
 authenticated HTTPS endpoint with trusted writers. Content hashes detect
 corruption but do not authenticate the cache publisher.
 
+A checkout is trusted too, its `.holbuild` directory included. Plan records,
+dependency metadata (the `.key` files that decide up-to-date checks and early
+cutoff), installed objects, checkpoints and re-submit records are read without
+being authenticated, and a build publishes to the local and remote caches
+under keys derived from them. Theory scripts and the ML they load also run
+unconfined, as the calling user locally and as the worker's user on remote
+workers. So whoever can write a checkout can get outputs of their choosing
+published under a genuine key; holbuild doesn't guard against that. Build
+checkouts you don't trust only against caches and remote workers that trusted
+builds don't restore from, and confine them at the operating-system level.
+
 holbuild talks to the remote cache through libcurl (7.68 or later, with an
 asynchronous DNS resolver), loaded at run time: `libcurl.so.4` on Linux, the
 system `/usr/lib/libcurl.4.dylib` on macOS. If it can't be loaded or lacks
