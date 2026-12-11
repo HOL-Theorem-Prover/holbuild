@@ -1,15 +1,14 @@
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::fs::{self, File, symlink_metadata};
+use std::io::{self, Write as _};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, PoisonError};
 
-use rustix::fs::{FlockOperation, fcntl_lock};
+use rustix::fs::{FlockOperation, Mode as FileMode, OFlags, fcntl_lock, open};
 use rustix::io::Errno;
 
-/// A whole-file POSIX `fcntl` write lock, the kind older holbuild releases
-/// take on the same files.
+/// A whole-file POSIX `fcntl` lock, compatible with the SML cache and project locks.
 pub struct RecordLock(File);
 
 impl RecordLock {
@@ -19,34 +18,80 @@ impl RecordLock {
     /// # Errors
     /// Fails if the file cannot be opened or locked for another reason.
     pub fn try_exclusive(path: &Path) -> io::Result<Option<Self>> {
-        let file = open_lock(path)?;
-        match fcntl_lock(&file, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => Ok(Some(Self(file))),
-            Err(Errno::AGAIN | Errno::ACCESS) => Ok(None),
-            Err(error) => Err(error.into()),
+        Self::acquire(
+            path,
+            OFlags::CREATE,
+            FlockOperation::NonBlockingLockExclusive,
+        )
+    }
+
+    /// # Errors
+    /// Fails if the existing lock file cannot be opened or locked.
+    pub fn try_existing(path: &Path) -> io::Result<Option<Self>> {
+        Self::acquire(
+            path,
+            OFlags::empty(),
+            FlockOperation::NonBlockingLockExclusive,
+        )
+    }
+
+    /// # Errors
+    /// Fails if the file cannot be created or locked.
+    pub fn exclusive(path: &Path) -> io::Result<Self> {
+        Self::blocking(path, FlockOperation::LockExclusive)
+    }
+
+    /// # Errors
+    /// Fails if the file cannot be created or locked.
+    pub fn shared(path: &Path) -> io::Result<Self> {
+        Self::blocking(path, FlockOperation::LockShared)
+    }
+
+    fn blocking(path: &Path, operation: FlockOperation) -> io::Result<Self> {
+        Self::acquire(path, OFlags::CREATE, operation)?
+            .ok_or_else(|| io::Error::other("could not acquire lock"))
+    }
+
+    fn acquire(path: &Path, flags: OFlags, operation: FlockOperation) -> io::Result<Option<Self>> {
+        let file = File::from(open(
+            path,
+            OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW | flags,
+            FileMode::RUSR | FileMode::WUSR,
+        )?);
+        loop {
+            match fcntl_lock(&file, operation) {
+                Ok(()) => return Ok(Some(Self(file))),
+                Err(Errno::INTR) => {}
+                Err(Errno::AGAIN | Errno::ACCESS) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            }
         }
     }
 
-    /// Takes a shared whole-file lock, waiting for an exclusive holder.
-    ///
-    /// # Errors
-    /// Fails if the file cannot be opened or locked.
-    pub fn shared(path: &Path) -> io::Result<Self> {
-        Self::acquire(path, FlockOperation::LockShared)
+    /// Checks a removable lock is still the file found by subsequent openers.
+    #[must_use]
+    pub fn at_path(&self, path: &Path) -> bool {
+        let Ok(held) = self.0.metadata() else {
+            return false;
+        };
+        symlink_metadata(path)
+            .is_ok_and(|named| held.dev() == named.dev() && held.ino() == named.ino())
     }
 
-    /// Takes an exclusive whole-file lock, waiting for existing holders.
+    /// Sets the content of the same inode while this lock is held.
     ///
     /// # Errors
-    /// Fails if the file cannot be opened or locked.
-    pub fn exclusive(path: &Path) -> io::Result<Self> {
-        Self::acquire(path, FlockOperation::LockExclusive)
+    /// The write or truncate failed.
+    pub fn write_marker(&mut self, text: &str) -> io::Result<()> {
+        self.0.set_len(0)?;
+        std::io::Seek::rewind(&mut self.0)?;
+        self.0.write_all(text.as_bytes())
     }
 
-    fn acquire(path: &Path, operation: FlockOperation) -> io::Result<Self> {
-        let file = open_lock(path)?;
-        fcntl_lock(&file, operation)?;
-        Ok(Self(file))
+    /// # Errors
+    /// The lock inode cannot be read.
+    pub fn has_marker(&self) -> io::Result<bool> {
+        Ok(self.0.metadata()?.len() > 0)
     }
 
     /// Releases the lock before the file is closed.
@@ -195,7 +240,7 @@ fn open_current(path: &Path, mode: Mode) -> io::Result<Option<File>> {
             Err(error) => return Err(error.into()),
         }
         let held = file.metadata()?;
-        match path.metadata() {
+        match symlink_metadata(path) {
             Ok(named) if (held.dev(), held.ino()) == (named.dev(), named.ino()) => {
                 return Ok(Some(file));
             }
@@ -207,10 +252,10 @@ fn open_current(path: &Path, mode: Mode) -> io::Result<Option<File>> {
 }
 
 fn open_lock(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
+    let fd = open(
+        path,
+        OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        FileMode::RUSR | FileMode::WUSR,
+    )?;
+    Ok(File::from(fd))
 }

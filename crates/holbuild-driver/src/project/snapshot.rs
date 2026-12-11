@@ -9,9 +9,9 @@ use anyhow::{Result, anyhow, bail};
 use super::dependency::Dependency;
 use super::{LocalConfig, Project, under, wildcard_match};
 
-pub(super) struct PackageSnapshot {
-    pub(super) files: Vec<String>,
-    pub(super) directories: Vec<String>,
+pub(crate) struct PackageSnapshot {
+    pub(crate) files: Vec<String>,
+    pub(crate) directories: Vec<String>,
 }
 
 impl PackageSnapshot {

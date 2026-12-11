@@ -74,6 +74,7 @@ impl<'a> Outputs<'a> {
         node: &Node<'_>,
         key: &str,
         metadata: Vec<String>,
+        emit_hashes: bool,
     ) -> Result<()> {
         let source = node.source;
         let mut lines = vec![
@@ -88,6 +89,9 @@ impl<'a> Outputs<'a> {
         lines.extend(metadata);
         lines.extend(node.policy.lines());
         lines.extend(node.extra_lines.iter().cloned());
+        if emit_hashes {
+            lines.extend(outputs.output_hashes()?);
+        }
         write_atomic(&outputs.record, &kv::render(&lines))?;
         Ok(())
     }
@@ -104,7 +108,7 @@ impl NodeOutputs {
             .filter(|text| kv::find(text, "input_key") == Some(key))
     }
 
-    pub(crate) fn metadata(&self) -> Option<String> {
+    pub(crate) fn metadata(&self, require_trace: bool) -> Option<String> {
         let objects_current = self
             .objects
             .iter()
@@ -114,7 +118,10 @@ impl NodeOutputs {
                 .signature_objects
                 .as_ref()
                 .is_none_or(|paths| paths.iter().all(|path| path.is_file()))
-            && self.theory.as_ref().is_none_or(TheoryPaths::present)
+            && self
+                .theory
+                .as_ref()
+                .is_none_or(|paths| paths.present(require_trace))
             && self.extra_outputs.iter().all(|path| path.is_file());
         if present {
             fs::read_to_string(&self.record)
@@ -123,6 +130,26 @@ impl NodeOutputs {
         } else {
             None
         }
+    }
+
+    fn output_hashes(&self) -> Result<Vec<String>> {
+        let objects = self.objects.iter().map(|(path, _)| path);
+        let signature = self.signature_objects.iter().flatten();
+        let theory = self
+            .theory
+            .iter()
+            .flat_map(TheoryPaths::output_paths)
+            .flat_map(|path| [path.to_owned(), hol_objs_copy(path)]);
+        objects
+            .chain(signature)
+            .chain(&self.extra_outputs)
+            .cloned()
+            .chain(theory)
+            .map(|path| {
+                let hash = holbuild_core::file_sha256(&path)?;
+                Ok(format!("output-sha256={} {hash}", path.display()))
+            })
+            .collect()
     }
 
     pub(crate) fn write_objects(&self) -> Result<()> {
@@ -176,6 +203,7 @@ pub(crate) struct TheoryPaths {
     pub(crate) dat: PathBuf,
     pub(crate) sig: PathBuf,
     pub(crate) sml: PathBuf,
+    pub(crate) trace: PathBuf,
     pub(crate) theory_ui: PathBuf,
     pub(crate) theory_uo: PathBuf,
     pub(crate) script_uo: PathBuf,
@@ -193,13 +221,27 @@ impl TheoryPaths {
             dat: suffix("dat"),
             sig: suffix("sig"),
             sml: suffix("sml"),
+            trace: suffix("tr.gz"),
             theory_ui: suffix("ui"),
             theory_uo: suffix("uo"),
             script_uo: script.with_added_extension("uo"),
         }
     }
 
-    pub(crate) fn present(&self) -> bool {
+    fn output_paths(&self) -> impl Iterator<Item = &PathBuf> {
+        [
+            &self.sig,
+            &self.sml,
+            &self.theory_ui,
+            &self.theory_uo,
+            &self.script_uo,
+            &self.dat,
+        ]
+        .into_iter()
+        .chain(self.trace.is_file().then_some(&self.trace))
+    }
+
+    pub(crate) fn present(&self, require_trace: bool) -> bool {
         [
             &self.dat,
             &self.sig,
@@ -209,6 +251,7 @@ impl TheoryPaths {
             &self.script_uo,
         ]
         .into_iter()
+        .chain(require_trace.then_some(&self.trace))
         .all(|path| {
             [path, &hol_objs_copy(path)].into_iter().all(|path| {
                 fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)

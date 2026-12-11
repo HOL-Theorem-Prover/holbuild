@@ -59,7 +59,7 @@ impl Node<'_> {
 struct Found {
     artifacts: Artifacts,
     source_hash: String,
-    inputs: inputs::Inputs,
+    declarations: Facts,
     facts: Vec<ResolvedFact>,
 }
 
@@ -79,7 +79,13 @@ impl Sigobj<'_> {
     }
 }
 
-impl<'a> Plan<'a> {
+pub(crate) struct DraftPlan<'a> {
+    sources: &'a [Source],
+    targets: Vec<usize>,
+    found: BTreeMap<usize, Found>,
+}
+
+impl<'a> DraftPlan<'a> {
     /// Plans TARGETS, in order, and everything they load.
     pub(crate) fn new(
         sources: &'a [Source],
@@ -111,26 +117,60 @@ impl<'a> Plan<'a> {
             for ((index, (artifacts, source_hash)), facts) in
                 frontier.iter().zip(planned).zip(analysis.deps(&requests)?)
             {
-                let source = &sources[*index];
                 let graph_facts = resolver.resolve(*index, &facts)?;
-                let inputs = inputs::collect(source, &facts)?;
                 next.extend(graph_facts.iter().flat_map(ResolvedFact::nodes));
                 found.insert(
                     *index,
                     Found {
                         artifacts,
                         source_hash,
-                        inputs,
+                        declarations: facts,
                         facts: graph_facts,
                     },
                 );
             }
             frontier = next;
         }
-        report_graph(sources, &found)?;
-        let nodes = order(sources, targets, found)?;
+        Ok(Self {
+            sources,
+            targets: targets.to_vec(),
+            found,
+        })
+    }
+
+    pub(crate) fn owners(&self) -> Vec<usize> {
+        self.found
+            .iter()
+            .filter(|(_, node)| {
+                node.declarations
+                    .extra_outputs
+                    .iter()
+                    .any(|path| crate::sources::discoverable_generated_source(path))
+            })
+            .map(|(&index, _)| index)
+            .collect()
+    }
+
+    pub(crate) fn finish(self) -> Result<Plan<'a>> {
+        report_graph(self.sources, &self.found)?;
+        for (&index, node) in &self.found {
+            inputs::prepare(&self.sources[index], &node.declarations)?;
+        }
+        let nodes = order(self.sources, &self.targets, self.found)?;
         crate::extra_outputs::validate_owners(&nodes)?;
-        Ok(Self { nodes })
+        Ok(Plan { nodes })
+    }
+}
+
+impl<'a> Plan<'a> {
+    /// Plans TARGETS, in order, and everything they load.
+    pub(crate) fn new(
+        sources: &'a [Source],
+        targets: &[usize],
+        analysis: &Analysis<'_>,
+        sigobj: &Sigobj<'_>,
+    ) -> Result<Self> {
+        DraftPlan::new(sources, targets, analysis, sigobj)?.finish()
     }
 
     pub(crate) fn describe(&self, keys: &[String]) {
@@ -539,13 +579,13 @@ fn order<'a>(
         .enumerate()
         .map(|(at, &index)| (index, at))
         .collect();
-    Ok(sorted
+    sorted
         .iter()
         .map(|index| {
             let Found {
                 artifacts,
                 source_hash,
-                inputs,
+                declarations,
                 facts,
             } = found.remove(index).unwrap_or_else(|| unreachable!());
             let dependencies = facts
@@ -564,7 +604,8 @@ fn order<'a>(
             let mut seen = BTreeSet::new();
             loads.retain(|load| seen.insert(load.clone()));
             loads.sort_by_cached_key(|load| load_order(sources, &sorted, load));
-            Node {
+            let inputs = inputs::collect(&sources[*index], &declarations)?;
+            Ok(Node {
                 source: &sources[*index],
                 artifacts,
                 policy: sources[*index]
@@ -578,9 +619,9 @@ fn order<'a>(
                 extra_outputs: inputs.extra_outputs,
                 loads,
                 dependencies,
-            }
+            })
         })
-        .collect())
+        .collect()
 }
 
 fn visit(

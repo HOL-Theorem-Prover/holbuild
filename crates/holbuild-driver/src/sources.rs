@@ -1,3 +1,7 @@
+mod overlay;
+
+pub(crate) use overlay::{OutputRoot, discoverable_generated_source};
+
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -6,7 +10,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 
 use crate::kv;
-use crate::project::{self, ActionRules, Generators, SourceSelection};
+use crate::project::{self, ActionRules, GeneratorDiagnostics, Generators, SourceSelection};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Kind {
@@ -84,6 +88,7 @@ pub(crate) struct Package {
     pub(crate) obj_dir: PathBuf,
     pub(crate) actions: Arc<BTreeMap<String, ActionRules>>,
     pub(crate) generators: Arc<Generators>,
+    pub(crate) generator_diagnostics: GeneratorDiagnostics,
     /// Loads sort by tier first; HOL's own objects come before every package's.
     pub(crate) tier: usize,
     pub(crate) is_project_root: bool,
@@ -119,6 +124,12 @@ impl Source {
     }
 
     pub(crate) fn prepare(&self) -> Result<()> {
+        if self
+            .path
+            .starts_with(self.package.obj_dir.with_file_name("extra-outputs"))
+        {
+            return Ok(());
+        }
         self.prepare_inputs(|output| output == self.relative_path)
     }
 
@@ -128,9 +139,13 @@ impl Source {
             .obj_dir
             .parent()
             .unwrap_or(&self.package.obj_dir);
-        self.package
-            .generators
-            .ensure(&self.package.root, artifacts, &self.package.name, wanted)
+        self.package.generators.ensure(
+            &self.package.root,
+            artifacts,
+            &self.package.name,
+            self.package.generator_diagnostics,
+            wanted,
+        )
     }
 
     pub(crate) fn key(&self) -> String {
@@ -147,7 +162,11 @@ impl Source {
 
 /// The sources of the project's package, sorted by package and path.
 pub(crate) fn discover(selection: &SourceSelection, package: &Arc<Package>) -> Result<Vec<Source>> {
-    let filter = Filter { selection, package };
+    let filter = Filter {
+        selection,
+        package,
+        root: &package.root,
+    };
     let mut sources = Vec::new();
     let generated: Vec<_> = package
         .generators
@@ -182,6 +201,7 @@ pub(crate) fn order(sources: &mut Vec<Source>) -> Result<()> {
 struct Filter<'a> {
     selection: &'a SourceSelection,
     package: &'a Arc<Package>,
+    root: &'a Path,
 }
 
 impl Filter<'_> {
@@ -229,7 +249,7 @@ impl Filter<'_> {
     }
 
     fn relative(&self, path: &Path) -> String {
-        path.strip_prefix(&self.package.root)
+        path.strip_prefix(self.root)
             .unwrap_or(path)
             .to_string_lossy()
             .into_owned()

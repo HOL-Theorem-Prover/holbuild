@@ -11,8 +11,9 @@ use indexmap::IndexMap;
 use super::dependency::{Dependency, GitDependency, Override};
 use super::description::{Provenance, fields};
 use super::git::{GitCache, display_git};
-use super::{LocalConfig, MANIFEST_PARSES, Project, manifest_in, under};
-use crate::sources::{self, Package, Source};
+use super::{GeneratorDiagnostics, LocalConfig, MANIFEST_PARSES, Project, manifest_in, under};
+use crate::plan::Plan;
+use crate::sources::{self, Kind, OutputRoot, Package, Source};
 use crate::targets::Selection;
 use crate::toolchain::{self, Kernel, Toolchain};
 
@@ -25,6 +26,7 @@ pub(crate) struct Graph<'a> {
     cache_root: &'a Path,
     kernel: Kernel,
     parses_before_resolve: usize,
+    generator_diagnostics: GeneratorDiagnostics,
 }
 
 struct Materialized {
@@ -51,6 +53,7 @@ impl<'a> Graph<'a> {
             cache_root,
             kernel,
             parses_before_resolve: MANIFEST_PARSES.with(Cell::get),
+            generator_diagnostics: GeneratorDiagnostics::Text,
         };
         let mut seen = IndexMap::new();
         graph.visit(root, &mut seen)?;
@@ -59,6 +62,11 @@ impl<'a> Graph<'a> {
             bail!("dependency graph must contain exactly one hol dependency");
         }
         Ok(graph)
+    }
+
+    pub(crate) fn with_generator_diagnostics(mut self, diagnostics: GeneratorDiagnostics) -> Self {
+        self.generator_diagnostics = diagnostics;
+        self
     }
 
     pub(crate) fn hol(&self) -> Result<&GitDependency> {
@@ -413,15 +421,45 @@ impl<'a> Graph<'a> {
         Ok(project)
     }
 
+    fn hol_provenance(&self, toolchain: &Toolchain) -> Result<Provenance> {
+        let dependency = Dependency::Git(self.hol()?.clone());
+        Ok(self.provenance(self.root, "hol", &dependency, toolchain.holdir.clone()))
+    }
+
+    pub(crate) fn reset_extra_output_roots(&self, toolchain: &Toolchain) -> Result<()> {
+        let holbuild = self.root.holbuild_dir();
+        let hol = OutputRoot::new(
+            &holbuild.join("packages/hol"),
+            self.hol_provenance(toolchain)?
+                .output_identity(&toolchain.holdir),
+        );
+        hol.reset(&holbuild, "hol")?;
+        for entry in self.packages.values() {
+            let project = &entry.project;
+            OutputRoot::new(
+                &project.artifact_root,
+                entry.provenance.output_identity(&project.root),
+            )
+            .reset(&holbuild, &project.name)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn sources(&self, toolchain: &Toolchain) -> Result<Vec<Source>> {
-        let mut all = self.package_sources(self.root, &self.root.holbuild_dir(), None)?;
+        let mut all = self.package_sources(self.root, &self.root.holbuild_dir(), None, None)?;
         let hol = self.implicit_hol(toolchain.holdir.clone())?;
-        all.extend(self.package_sources(&hol, &hol.artifact_root, Some(PathBuf::new()))?);
+        all.extend(self.package_sources(
+            &hol,
+            &hol.artifact_root,
+            Some(PathBuf::new()),
+            Some(&self.hol_provenance(toolchain)?),
+        )?);
         for package in self.packages.values() {
             all.extend(self.package_sources(
                 &package.project,
                 &package.project.artifact_root,
                 package.toolchain_dir.clone(),
+                Some(&package.provenance),
             )?);
         }
         sources::order(&mut all)?;
@@ -433,6 +471,7 @@ impl<'a> Graph<'a> {
         project: &Project,
         artifacts: &Path,
         toolchain_dir: Option<PathBuf>,
+        provenance: Option<&Provenance>,
     ) -> Result<Vec<Source>> {
         let package = Arc::new(Package {
             name: project.name.clone(),
@@ -440,11 +479,19 @@ impl<'a> Graph<'a> {
             obj_dir: artifacts.join("obj"),
             actions: Arc::clone(&project.actions),
             generators: Arc::clone(&project.generators),
+            generator_diagnostics: self.generator_diagnostics,
             tier: self.tier(project, &mut BTreeSet::new()),
             is_project_root: project.name == self.root.name,
             toolchain_dir,
         });
-        let sources = sources::discover(&project.sources, &package)?;
+        let mut sources = sources::discover(&project.sources, &package)?;
+        if let Some(provenance) = provenance {
+            OutputRoot::new(artifacts, provenance.output_identity(&project.root)).admit(
+                &project.sources,
+                &package,
+                &mut sources,
+            )?;
+        }
         for name in project.actions.keys() {
             if !sources.iter().any(|source| &source.logical == name) {
                 bail!(
@@ -454,6 +501,46 @@ impl<'a> Graph<'a> {
             }
         }
         Ok(sources)
+    }
+
+    pub(crate) fn warn_unreachable(&self, sources: &[Source], plan: &Plan<'_>) {
+        let rooted = std::iter::once(self.root)
+            .chain(self.packages.values().map(|package| &package.project))
+            .filter(|project| {
+                !project.sources.roots.is_empty() || !project.sources.root_groups.is_empty()
+            })
+            .map(|project| &project.name)
+            .collect::<BTreeSet<_>>();
+        let reachable = plan
+            .nodes
+            .iter()
+            .map(|node| node.source.key())
+            .collect::<BTreeSet<_>>();
+        let omitted: Vec<_> = sources
+            .iter()
+            .filter(|source| {
+                source.kind == Kind::TheoryScript
+                    && rooted.contains(&source.package.name)
+                    && !reachable.contains(&source.key())
+            })
+            .collect();
+        if omitted.is_empty() {
+            return;
+        }
+        eprintln!(
+            "holbuild: warning: {} discoverable theory script(s) are not reachable from build.roots",
+            omitted.len()
+        );
+        for source in omitted.iter().take(20) {
+            eprintln!(
+                "holbuild: warning:   unreachable: {} ({})",
+                source.label(),
+                source.logical
+            );
+        }
+        if omitted.len() > 20 {
+            eprintln!("holbuild: warning:   ... {} more", omitted.len() - 20);
+        }
     }
 
     pub(crate) fn targets(

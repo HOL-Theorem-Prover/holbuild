@@ -289,9 +289,6 @@ fn diagnostic(error: &clap::Error, command: &str, words: &[String]) -> String {
                 option.map_or(invalid, String::as_str)
             )
         }
-        ErrorKind::ArgumentConflict if invalid == "--from" => {
-            "--from given more than once".to_owned()
-        }
         ErrorKind::InvalidValue if invalid == "--verbosity" => {
             "--verbosity must be one of: quiet, normal, verbose".to_owned()
         }
@@ -420,6 +417,7 @@ fn validate_build_output(args: &ArgMatches) -> Result<()> {
     if dry_run && repl {
         bail!("--repl-on-failure requires build execution");
     }
+    validate_check_only(args, repl)?;
     if repl && args.get_flag("skip-checkpoints") {
         bail!("--repl-on-failure requires checkpoints; remove --skip-checkpoints");
     }
@@ -427,6 +425,23 @@ fn validate_build_output(args: &ArgMatches) -> Result<()> {
         bail!(
             "--repl-on-failure starts from the checkpoints a failure saves; remove --no-checkpoint-saves"
         );
+    }
+    Ok(())
+}
+
+fn validate_check_only(args: &ArgMatches, repl: bool) -> Result<()> {
+    if args.get_flag("check-only") {
+        if args.get_flag("emit-output-hashes") {
+            bail!("--check-only writes no outputs to hash; remove --emit-output-hashes");
+        }
+        if args.get_flag("trknl") {
+            bail!("--check-only writes no proof traces; remove --trknl");
+        }
+        if repl {
+            bail!(
+                "--check-only saves no checkpoints for a REPL to start from; remove --repl-on-failure"
+            );
+        }
     }
     Ok(())
 }

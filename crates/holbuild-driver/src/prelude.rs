@@ -161,7 +161,10 @@ pub(crate) fn script_source(source_name: &str, source: &str) -> String {
     format!("#(FILE={})\n#(LINE=0)\n{source}", sml_string(source_name))
 }
 
-pub(crate) fn export(stage: &Path, signature: &Path) -> String {
+pub(crate) fn export(stage: &Path, signature: &Path, check_only: bool) -> String {
+    if check_only {
+        return kv::render(&[phase_marker("holscriptend"), phase_marker("holexportend")]);
+    }
     let signature = sml_path(signature);
     let parents = sml_path(&stage.join("holbuild-theory-parents.txt"));
     let mldeps = sml_path(&stage.join("holbuild-theory-mldeps.txt"));

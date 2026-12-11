@@ -4,7 +4,6 @@ mod description;
 mod generators;
 mod git;
 mod graph;
-#[cfg(test)]
 mod snapshot;
 mod tactic_timeouts;
 
@@ -21,14 +20,16 @@ use holbuild_core::ReleaseVersion;
 use indexmap::IndexMap;
 use serde::Deserialize;
 
+use crate::cache_config::{GcConfig, RemoteConfig};
 use crate::sources::{self, Package, Source};
 
 pub(crate) use actions::ActionRules;
 pub(crate) use dependency::GitDependency;
 use dependency::{Dependency, DependencyFields, Override, OverrideFields};
-pub(crate) use generators::Generators;
-pub(crate) use git::{display_git, offline, require_online};
+pub(crate) use generators::{GeneratorDiagnostics, GeneratorFailure, Generators};
+pub(crate) use git::{configure_offline, display_git, offline, require_online};
 pub(crate) use graph::Graph;
+pub(crate) use snapshot::PackageSnapshot;
 pub(crate) use tactic_timeouts::TacticTimeouts;
 
 const MANIFEST_NAMES: [&str; 2] = ["holbuild.toml", "holproject.toml"];
@@ -57,6 +58,9 @@ pub(crate) struct Project {
     generators: Arc<Generators>,
     /// The local configuration's job count.
     pub(crate) jobs: Option<NonZeroUsize>,
+    pub(crate) remote_cache: RemoteConfig,
+    pub(crate) gc: GcConfig,
+    pub(crate) checkpoint_limit_gb: u64,
 }
 
 /// Which files of the package are its sources, and which it builds by default.
@@ -152,8 +156,10 @@ struct LocalConfig {
     build: LocalBuild,
     #[serde(default)]
     overrides: IndexMap<String, OverrideFields>,
-    remote_cache: Option<RemoteCacheConfig>,
-    gc: Option<GcConfig>,
+    #[serde(default)]
+    remote_cache: RemoteConfig,
+    #[serde(default)]
+    gc: GcConfig,
 }
 
 #[derive(Deserialize, Default)]
@@ -166,26 +172,6 @@ struct LocalBuild {
     jobs: Option<i64>,
     tactic_timeout: Option<f64>,
     checkpoint_limit_gb: Option<i64>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RemoteCacheConfig {
-    #[serde(rename = "url")]
-    _url: Option<String>,
-    #[serde(rename = "curl_config")]
-    _curl_config: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GcConfig {
-    #[serde(rename = "auto")]
-    _auto: Option<bool>,
-    #[serde(rename = "cache_gb")]
-    _cache_gb: Option<i64>,
-    #[serde(rename = "project_builds")]
-    _project_builds: Option<i64>,
 }
 
 impl Default for Build {
@@ -327,11 +313,36 @@ impl Project {
                         })
                 })
                 .transpose()?,
+            remote_cache: local.remote_cache,
+            gc: local.gc,
+            checkpoint_limit_gb: local.build.checkpoint_limit_gb.map_or(Ok(5), |gb| {
+                u64::try_from(gb).ok().filter(|gb| *gb > 0).ok_or_else(|| {
+                    anyhow!(".holconfig.toml build.checkpoint_limit_gb must be a positive integer")
+                })
+            })?,
         })
     }
 
     fn manifest_path(&self) -> &Path {
         &self.manifest
+    }
+
+    pub(crate) fn snapshot(&self) -> Result<PackageSnapshot> {
+        PackageSnapshot::read(self.manifest_path())
+    }
+
+    pub(crate) fn git_dependencies(&self) -> impl Iterator<Item = (&str, &GitDependency)> {
+        self.dependencies.iter().filter_map(|(name, dependency)| {
+            if let Dependency::Git(dependency) = dependency {
+                Some((name.as_str(), dependency))
+            } else {
+                None
+            }
+        })
+    }
+
+    pub(crate) fn capsule_version(&self) -> Option<&str> {
+        self.version.as_deref()
     }
 
     pub(crate) fn holbuild_dir(&self) -> PathBuf {
@@ -346,6 +357,7 @@ impl Project {
             obj_dir: self.holbuild_dir().join("obj"),
             actions: Arc::clone(&self.actions),
             generators: Arc::clone(&self.generators),
+            generator_diagnostics: GeneratorDiagnostics::Text,
             tier: 1,
             is_project_root: true,
             toolchain_dir: None,
@@ -360,20 +372,8 @@ impl LocalConfig {
         let Ok(text) = fs::read_to_string(&path) else {
             return Ok(Self::default());
         };
-        let config: Self = description::parse_toml(&text, description::ConfigFile::Local)
-            .with_context(|| path.display().to_string())?;
-        let unsupported = [
-            ("remote_cache", config.remote_cache.is_some()),
-            ("gc", config.gc.is_some()),
-            (
-                "build.checkpoint_limit_gb",
-                config.build.checkpoint_limit_gb.is_some(),
-            ),
-        ];
-        if let Some((field, _)) = unsupported.iter().find(|(_, set)| *set) {
-            bail!(".holconfig.toml {field}: not supported by this build yet");
-        }
-        Ok(config)
+        description::parse_toml(&text, description::ConfigFile::Local)
+            .with_context(|| path.display().to_string())
     }
 }
 

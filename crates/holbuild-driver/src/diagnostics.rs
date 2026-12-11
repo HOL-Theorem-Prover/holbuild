@@ -1,6 +1,6 @@
 use std::fmt::{self, Write as _};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::delimiters::{Position, append_note};
 use crate::goal_diagnostic::{append_branch_note, append_goal};
@@ -13,6 +13,7 @@ const FAILED: &str = "hol run failed while building theory script";
 #[derive(Debug)]
 pub(crate) struct Failure {
     pub(crate) detail: String,
+    pub(crate) retained_log: Option<PathBuf>,
 }
 
 pub(crate) struct FailureReport<'a> {
@@ -20,6 +21,7 @@ pub(crate) struct FailureReport<'a> {
     pub(crate) source_text: &'a str,
     pub(crate) source_name: &'a str,
     pub(crate) path: &'a Path,
+    pub(crate) retain_log: bool,
     pub(crate) log: &'a str,
     pub(crate) timeout: Option<&'a str>,
     pub(crate) scan: Option<&'a ProofAnalysis>,
@@ -68,8 +70,13 @@ impl FailureReport<'_> {
         }
         let exit = exit_detail(self.code, self.log);
         detail.push_str(&exit);
-        append_retained_log(&mut detail, self.path, self.log.len());
-        Failure { detail }
+        if self.retain_log {
+            append_retained_log(&mut detail, self.path, self.log.len());
+        }
+        Failure {
+            detail,
+            retained_log: self.retain_log.then(|| self.path.to_owned()),
+        }
     }
 }
 
@@ -348,6 +355,9 @@ fn error_marker(line: &str) -> Option<(&str, &str)> {
 
 fn error_location(line: &str) -> Option<(&str, usize)> {
     let (location, _) = error_marker(line)?;
+    if let Some(position) = Position::parse(location) {
+        return Some((position.path, position.line));
+    }
     let (path, line) = location.rsplit_once(':')?;
     let number = line.parse().ok()?;
     match path.rsplit_once(':') {

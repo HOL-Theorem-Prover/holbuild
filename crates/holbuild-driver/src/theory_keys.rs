@@ -85,6 +85,13 @@ impl TheoryKeys<'_> {
         }
     }
 
+    pub(crate) fn check_cache_parents(&self, node: &Node<'_>, dat: &Path) -> anyhow::Result<()> {
+        if !self.parents_match(node, "", &dat_header(dat)?) {
+            anyhow::bail!("cached theory parent hashes do not match installed dependencies");
+        }
+        Ok(())
+    }
+
     fn parents_match(&self, node: &Node<'_>, metadata: &str, header: &str) -> bool {
         let has_table = kv::find(metadata, "parent_hashes") == Some("v1");
         let parent_hashes = parse_dat_parent_hashes(header);

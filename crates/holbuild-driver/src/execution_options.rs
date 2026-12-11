@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use anyhow::{Result, anyhow, bail};
 
+use crate::action_environment::ActionEnvironment;
 use crate::cli::Invocation;
 
 use crate::machine_memory::Cooperation;
@@ -64,8 +65,22 @@ impl TimeoutOverride {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExecutionKind {
+    Build,
+    CheckOnly,
+    ReplOnFailure,
+}
+
+pub(crate) struct OutputTracing {
+    pub(crate) steps: bool,
+    pub(crate) theories: bool,
+    pub(crate) hashes: bool,
+}
+
 pub(crate) struct ExecutionOptions {
     pub(crate) cooperation: Option<Cooperation>,
+    pub(crate) environment: ActionEnvironment,
     pub(crate) mode: Mode,
     pub(crate) max_heap: Option<NonZeroU32>,
     pub(crate) heap_store: HeapStore,
@@ -73,7 +88,9 @@ pub(crate) struct ExecutionOptions {
     scope: ProofScope,
     force: Force,
     pub(crate) all_checkpoints: bool,
-    pub(crate) trace_steps: bool,
+    pub(crate) tracing: OutputTracing,
+    pub(crate) kind: ExecutionKind,
+    pub(crate) retain_debug_artifacts: bool,
     pub(crate) fail_fast: bool,
     pub(crate) checkpoint_seconds: f64,
     tactic_timeout: TimeoutOverride,
@@ -117,7 +134,18 @@ impl ExecutionOptions {
     }
 
     pub(crate) fn read(invocation: &Invocation) -> Result<Self> {
-        let scope = proof_scope(invocation)?;
+        let mut scope = proof_scope(invocation)?;
+        let traces = invocation.flag("trknl");
+        let repl_on_failure = invocation.flag("repl-on-failure");
+        if traces
+            && !(repl_on_failure
+                || invocation.flag("trace-steps")
+                || invocation.value("tactic-timeout").is_some()
+                || invocation.value("heavy-tactic-timeout").is_some()
+                || matches!(scope, ProofScope::All))
+        {
+            scope = ProofScope::Plain;
+        }
         let force = Force::read(invocation)?;
         if matches!(scope, ProofScope::All)
             && (!matches!(force, Force::All) || !invocation.flag("no-cache"))
@@ -129,6 +157,7 @@ impl ExecutionOptions {
         let max_heap = positive(invocation, "max-heap")?;
         Ok(Self {
             cooperation: cooperation(invocation, max_heap)?,
+            environment: ActionEnvironment::read(invocation)?,
             mode: Mode::for_matches(&invocation.options),
             max_heap,
             heap_store: if invocation.flag("no-cache") {
@@ -136,7 +165,10 @@ impl ExecutionOptions {
             } else {
                 HeapStore::Enabled
             },
-            checkpoints: if invocation.flag("skip-checkpoints") {
+            checkpoints: if invocation.command == "check"
+                || invocation.flag("skip-checkpoints")
+                || (traces && !repl_on_failure)
+            {
                 CheckpointMode::Skip
             } else if invocation.flag("no-checkpoint-saves") {
                 CheckpointMode::ReadOnly
@@ -146,7 +178,19 @@ impl ExecutionOptions {
             scope,
             force,
             all_checkpoints: invocation.flag("all-checkpoints"),
-            trace_steps: invocation.flag("trace-steps"),
+            tracing: OutputTracing {
+                steps: invocation.flag("trace-steps"),
+                theories: traces,
+                hashes: invocation.flag("emit-output-hashes"),
+            },
+            kind: if repl_on_failure {
+                ExecutionKind::ReplOnFailure
+            } else if invocation.flag("check-only") {
+                ExecutionKind::CheckOnly
+            } else {
+                ExecutionKind::Build
+            },
+            retain_debug_artifacts: invocation.flag("retain-debug-artifacts"),
             fail_fast: invocation.flag("fail-fast"),
             checkpoint_seconds: seconds(invocation, "checkpoint-seconds")?.unwrap_or(2.0),
             tactic_timeout: TimeoutOverride::parse(invocation, "tactic-timeout")?,
@@ -156,6 +200,9 @@ impl ExecutionOptions {
 }
 
 fn proof_scope(invocation: &Invocation) -> Result<ProofScope> {
+    if invocation.command != "build" {
+        return Ok(ProofScope::Plain);
+    }
     let scope = match invocation.value("proof-scope").map(String::as_str) {
         None | Some("root") => ProofScope::Root,
         Some("all") => ProofScope::All,
@@ -175,6 +222,7 @@ fn proof_scope(invocation: &Invocation) -> Result<ProofScope> {
         ),
         (matches!(scope, ProofScope::All), "proof-scope=all"),
         (invocation.flag("trace-steps"), "trace-steps"),
+        (invocation.flag("repl-on-failure"), "repl-on-failure"),
     ];
     if let Some((_, flag)) = conflicting.into_iter().find(|(set, _)| *set) {
         bail!("--{flag} requires proof steps; remove --skip-proof-steps");

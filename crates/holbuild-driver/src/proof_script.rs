@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -5,7 +6,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, anyhow};
 use holbuild_core::prefix_sha256s;
 
-use crate::execution_options::{ExecutionOptions, TacticBudget, real_text};
+use crate::execution_options::{ExecutionKind, ExecutionOptions, TacticBudget, real_text};
+use crate::failure_repl::{self, FailedProof};
 use crate::prelude::{script_source, sml_string};
 use crate::proof_analysis::{Proof, ProofAnalysis, ProofPosition, Step, Termination};
 use crate::proof_checkpoints::{
@@ -292,21 +294,60 @@ impl<'a> ProofScript<'a> {
         let mut replays: Vec<_> = proofs
             .chain(terminations)
             .filter_map(|(step, checkpoint)| {
-                let leaves = checkpoint.failed_steps()?;
-                let parent = checkpoint.parent()?;
-                let current = parent == base
-                    || deps.is_some_and(|deps| {
-                        parent == deps || contexts.iter().any(|context| context.path == parent)
-                    });
-                current.then_some(FailedReplay {
+                Some(FailedReplay {
                     step,
                     checkpoint,
-                    leaves,
+                    leaves: checkpoint.failed_steps()?,
                 })
             })
             .collect();
         replays.sort_unstable_by_key(FailedReplay::boundary);
+        let mut parents: BTreeSet<&Path> = contexts.iter().map(|context| context.path).collect();
+        parents.extend(std::iter::once(base).chain(deps));
+        replays.retain(|replay| {
+            if replay
+                .checkpoint
+                .parent()
+                .is_some_and(|parent| parents.contains(parent.as_path()))
+            {
+                parents.insert(replay.checkpoint.path.as_path());
+                true
+            } else {
+                false
+            }
+        });
         replays
+    }
+
+    pub(crate) fn failure_repl<'b>(
+        &'b self,
+        log: &str,
+        termination: &'b Path,
+    ) -> Option<FailedProof<'b>> {
+        let start = failure_repl::failed_start(log)?;
+        if let Some(step) = self
+            .analysis
+            .terminations
+            .iter()
+            .find(|step| step.declaration.position.start == start)
+        {
+            let definition = &step.declaration;
+            return failure_repl::is_termination_heap(termination, start).then_some(FailedProof {
+                path: termination,
+                termination: Some((&definition.position.name, &definition.induction)),
+            });
+        }
+        let (_, proof) = self
+            .analysis
+            .proofs
+            .iter()
+            .zip(&self.checkpoints)
+            .find(|(step, _)| step.declaration.position.start == start)?;
+        proof.failed.failed_steps()?;
+        Some(FailedProof {
+            path: &proof.failed.path,
+            termination: None,
+        })
     }
 
     pub(crate) fn render_failed(
@@ -720,10 +761,15 @@ fn runtime_install(policy: &ScriptPolicy<'_>) -> String {
             |value| format!("SOME {}", real_text(value)),
         )
     };
+    let termination = if options.kind == ExecutionKind::ReplOnFailure {
+        failure_repl::runtime_path(policy.timeout_marker)
+    } else {
+        "NONE : string option".to_owned()
+    };
     format!(
         "val _ = HolbuildProofRuntime.install {{checkpoint_enabled = {}, context_checkpoints = {}, \
          share_failed_prefix = {}, checkpoint_seconds = {}, tactic_timeout = {}, heavy_tactic_timeout = {}, \
-         timeout_marker = SOME {}, termination_repl = NONE : string option, plan_theorem = NONE : string option, \
+         timeout_marker = SOME {}, termination_repl = {termination}, plan_theorem = NONE : string option, \
          trace_all = {}, plan_only_marker = NONE : string option}};\n",
         policy.save,
         policy.contexts,
@@ -732,7 +778,7 @@ fn runtime_install(policy: &ScriptPolicy<'_>) -> String {
         real(policy.budget.step),
         real(policy.budget.heavy),
         sml_string(&policy.timeout_marker.to_string_lossy()),
-        options.trace_steps,
+        options.tracing.steps,
     )
 }
 

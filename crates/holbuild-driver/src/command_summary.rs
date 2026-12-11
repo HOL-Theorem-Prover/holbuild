@@ -101,6 +101,8 @@ impl Summary {
     pub(crate) fn outcome(&mut self, outcome: Outcome) {
         match outcome {
             Outcome::Built => self.local_outcomes.built += 1,
+            Outcome::RestoredLocal => self.local_outcomes.restored_local += 1,
+            Outcome::RestoredRemote => self.local_outcomes.restored_remote += 1,
             Outcome::Unchanged => self.local_outcomes.up_to_date += 1,
         }
     }

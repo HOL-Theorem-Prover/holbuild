@@ -1,11 +1,13 @@
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Write};
+use std::path::Path;
 use std::time::Instant;
 
 use anyhow::Result;
 use holbuild_core::sha256_hex;
 use serde::Serialize;
 
+use crate::project::GeneratorFailure;
 use crate::sources::Source;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,26 +55,33 @@ impl Mode {
 
     pub(crate) fn error(self, error: &anyhow::Error) -> io::Result<()> {
         if self == Self::Json {
-            let message = error
-                .downcast_ref::<crate::diagnostics::Failure>()
-                .map_or_else(
-                    || format!("{error:#}"),
-                    |failure| {
-                        failure
-                            .detail
-                            .lines()
-                            .take_while(|line| {
-                                !line.starts_with("instrumented log:")
-                                    && !line.starts_with("child log:")
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    },
-                );
+            let failure = error.downcast_ref::<crate::diagnostics::Failure>();
+            let message = failure.map_or_else(
+                || format!("{error:#}"),
+                |failure| {
+                    failure
+                        .detail
+                        .lines()
+                        .take_while(|line| {
+                            !line.starts_with("instrumented log") && !line.starts_with("child log:")
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                },
+            );
             emit(&ErrorEvent {
                 event: "error",
                 message: &message,
                 failure: Failure::read(&message, None),
+                debug_artifacts: failure
+                    .and_then(|failure| failure.retained_log.as_deref())
+                    .or_else(|| {
+                        error
+                            .downcast_ref::<GeneratorFailure>()?
+                            .retained_log
+                            .as_deref()
+                    })
+                    .map(|log| DebugArtifacts { log }),
             })
         } else {
             writeln!(io::stderr().lock(), "holbuild: {error:#}")
@@ -107,12 +116,18 @@ impl Mode {
         }
     }
 
-    pub(crate) fn node_failed(self, source: &Source, detail: &str) -> io::Result<()> {
+    pub(crate) fn node_failed(
+        self,
+        source: &Source,
+        detail: &str,
+        log: Option<&Path>,
+    ) -> io::Result<()> {
         if self == Self::Json {
             emit(&NodeFailure {
                 event: "node_failed",
                 identity: source.into(),
                 failure: Failure::read(detail, Some(&source.relative_path)),
+                debug_artifacts: log.map(|log| DebugArtifacts { log }),
             })
         } else {
             writeln!(io::stderr().lock(), "{} failed:\n{detail}", source.logical)
@@ -125,6 +140,13 @@ struct ErrorEvent<'a> {
     event: &'static str,
     message: &'a str,
     failure: Failure<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    debug_artifacts: Option<DebugArtifacts<'a>>,
+}
+
+#[derive(Serialize)]
+struct DebugArtifacts<'a> {
+    log: &'a Path,
 }
 
 #[derive(Serialize)]
@@ -200,6 +222,16 @@ struct NodeFailure<'a> {
     #[serde(flatten)]
     identity: NodeIdentity<'a>,
     failure: Failure<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    debug_artifacts: Option<DebugArtifacts<'a>>,
+}
+
+#[derive(Serialize)]
+struct SkippedNode<'a> {
+    event: &'static str,
+    #[serde(flatten)]
+    identity: NodeIdentity<'a>,
+    reason: &'a str,
 }
 
 #[derive(Serialize)]
@@ -300,9 +332,11 @@ struct BuildFinished {
     from_remote: usize,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Built,
+    RestoredLocal,
+    RestoredRemote,
     Unchanged,
 }
 
@@ -313,6 +347,9 @@ pub(crate) struct Status {
     jobs: usize,
     built: usize,
     unchanged: usize,
+    from_cache: usize,
+    from_remote: usize,
+    skipped: usize,
 }
 
 impl Status {
@@ -324,6 +361,9 @@ impl Status {
             jobs,
             built: 0,
             unchanged: 0,
+            from_cache: 0,
+            from_remote: 0,
+            skipped: 0,
         }
     }
 
@@ -352,6 +392,11 @@ impl Status {
                 self.built += 1;
                 "built"
             }
+            Outcome::RestoredLocal | Outcome::RestoredRemote => {
+                self.from_cache += 1;
+                self.from_remote += usize::from(outcome == Outcome::RestoredRemote);
+                "restored from cache"
+            }
             Outcome::Unchanged => {
                 self.unchanged += 1;
                 "is up to date"
@@ -373,12 +418,29 @@ impl Status {
                 source.logical,
                 start.elapsed().as_secs_f64()
             ))?,
-            Mode::Normal if matches!(outcome, Outcome::Built) => {
-                output(format_args!("{} built\n", source.logical))?;
+            Mode::Normal if outcome != Outcome::Unchanged => {
+                output(format_args!("{} {description}\n", source.logical))?;
             }
             _ => (),
         }
         Ok(())
+    }
+
+    pub(crate) fn skip(&mut self, source: &Source, reason: &str) -> io::Result<()> {
+        self.skipped += 1;
+        if self.mode == Mode::Json {
+            emit(&SkippedNode {
+                event: "node_skipped",
+                identity: source.into(),
+                reason,
+            })
+        } else {
+            writeln!(
+                io::stderr().lock(),
+                "{} skipped because of {reason}",
+                source.logical
+            )
+        }
     }
 
     pub(crate) fn finish(&self) -> Result<()> {
@@ -389,8 +451,8 @@ impl Status {
                 total: self.total,
                 built: self.built,
                 unchanged: self.unchanged,
-                from_cache: 0,
-                from_remote: 0,
+                from_cache: self.from_cache,
+                from_remote: self.from_remote,
             })?,
             Mode::Redraw => self.redraw(None, true)?,
             _ => output(format_args!(
@@ -402,18 +464,20 @@ impl Status {
     }
 
     fn done(&self) -> usize {
-        self.built + self.unchanged
+        self.built + self.unchanged + self.from_cache + self.skipped
     }
 
     fn redraw(&self, target: Option<&str>, final_line: bool) -> io::Result<()> {
         let running = usize::from(target.is_some());
         let mut line = format!(
-            "holbuild done={}/{total} running={running}/{jobs} built={built} from_cache=0 unchanged={unchanged} from_remote=0",
+            "holbuild done={}/{total} running={running}/{jobs} built={built} from_cache={from_cache} unchanged={unchanged} from_remote={from_remote}",
             self.done(),
             total = self.total,
             jobs = self.jobs,
             built = self.built,
-            unchanged = self.unchanged
+            unchanged = self.unchanged,
+            from_cache = self.from_cache,
+            from_remote = self.from_remote,
         );
         if let Some(target) = target {
             line.push_str(" :: ");

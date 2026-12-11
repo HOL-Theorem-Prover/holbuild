@@ -234,6 +234,27 @@ module src/Skip.sml Skip
 printf '[build]\nexclude = ["src/Skip.sml"]\n' > "$P/.holconfig.toml"
 compare local-config
 
+project remote-cache-local-config
+module src/A.sml A
+cat > "$P/.holconfig.toml" <<'TOML'
+[remote_cache]
+url = "http://127.0.0.1:9"
+curl_config = "not-read-offline.conf"
+[gc]
+auto = false
+cache_gb = 2
+project_builds = 5
+TOML
+compare offline-project-cache-config . --offline
+
+for side in base new; do
+  bin=$BASE_BIN
+  if [[ $side == new ]]; then bin=$NEW_BIN; fi
+  run "$side" "$bin" "$TMP/out/offline-explicit-cache/$side" . \
+    --offline --remote-cache http://127.0.0.1:9 build
+done
+verdict offline-explicit-cache "$TMP/out/offline-explicit-cache/base" "$TMP/out/offline-explicit-cache/new"
+
 project symlink
 module src/A.sml A
 ln -s "$P" "$TMP/symlink-link"
@@ -396,6 +417,13 @@ compare theory-chain-plain . --skip-checkpoints --skip-proof-steps
 theory_chain theory-chain-proof-ir
 compare theory-chain-proof-ir . --skip-checkpoints
 
+# Both runs use the same source and per-side cache. Each starts without outputs.
+project theory-cache
+write_action_theorem "$P" Cached "" cached "ACCEPT_TAC TRUTH"
+compare theory-cache-publish . --skip-checkpoints
+compare theory-cache-restore . --skip-checkpoints
+compare theory-cache-disabled . --skip-checkpoints --no-cache
+compare theory-cache-force . --skip-checkpoints --force
 theory_chain theory-manifest-timeouts
 cat >> "$P/holproject.toml" <<'TOML'
 tactic_timeout = 4.0
@@ -408,6 +436,34 @@ StemTheory = 0.6
 TOML
 compare theory-manifest-timeouts . --skip-checkpoints --no-cache
 compare theory-cli-timeout-override . --skip-checkpoints --no-cache --tactic-timeout 2
+
+theory_chain theory-check-only
+compare theory-check-only . --check-only LeafTheory
+compare_cli theory-check-only-hashes build --check-only --emit-output-hashes LeafTheory
+compare_cli theory-check-only-repl build --check-only --repl-on-failure LeafTheory
+
+project theory-local-operands
+printf 'scratch input\n' > "$P/first.txt"
+printf 'scratch again\n' > "$P/second.txt"
+cat > "$P/src/OperandScript.sml" <<'SML'
+Theory Operand
+Ancestors bool
+
+val SOME tools = OS.Process.getEnv "HOLBUILD_TOOL_CACHE_DIR";
+val true = OS.FileSys.isDir tools;
+val SOME scratch = OS.Process.getEnv "HOLBUILD_SCRATCH_INPUT";
+val [first, second] = String.fields (fn c => c = #":") scratch;
+val true = List.all (fn file => OS.FileSys.access (file, [OS.FileSys.A_READ])) [first, second];
+
+Theorem operand:
+  T
+Proof
+  ACCEPT_TAC TRUTH
+QED
+SML
+compare theory-local-operands . --tool-cache operand-cache --scratch-input "$P/first.txt" --scratch-input "$P/second.txt"
+compare_cli theory-local-bad-tool-cache build --tool-cache ../bad OperandTheory
+compare_cli theory-local-missing-scratch build --scratch-input "$P/missing.txt" OperandTheory
 
 project theory-static-error
 write_action_theorem "$P" Fail "" fails "unknown_tactic"

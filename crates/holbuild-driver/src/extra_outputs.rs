@@ -7,9 +7,10 @@ use anyhow::{Result, bail};
 use holbuild_core::sha256_hex;
 
 use crate::analysis::{escape, unescape};
-use crate::files::{copy_atomic, remove_if_present, write_atomic};
+use crate::files::{copy_atomic, read_optional, remove_if_present, write_atomic};
 use crate::kv;
 use crate::plan::Node;
+use crate::project::under;
 use crate::sources::{Kind, Source};
 
 const OWNER: &str = "holbuild-extra-output-owner-v1";
@@ -32,7 +33,7 @@ pub(crate) fn paths<'a>(node: &'a Node<'_>) -> impl Iterator<Item = PathBuf> + '
     };
     node.extra_outputs
         .iter()
-        .map(move |output| dir.join(output))
+        .map(move |output| under(&dir, output))
 }
 
 pub(crate) fn validate_owners(nodes: &[Node<'_>]) -> Result<()> {
@@ -46,10 +47,13 @@ pub(crate) fn validate_owners(nodes: &[Node<'_>]) -> Result<()> {
                     path.display()
                 );
             }
-            if let Some(previous) = owners.insert(path.clone(), &node.source.logical) {
+            if let Some(previous) = owners.insert(path.clone(), node.source)
+                && !std::ptr::eq(previous, node.source)
+            {
                 bail!(
-                    "extra output has multiple owners: {} ({previous} and {})",
+                    "extra output has multiple owners: {} ({} and {})",
                     path.display(),
+                    previous.logical,
                     node.source.logical,
                 );
             }
@@ -58,9 +62,9 @@ pub(crate) fn validate_owners(nodes: &[Node<'_>]) -> Result<()> {
     Ok(())
 }
 
-fn validate_declaration(source: &Source, declaration: &str) -> Result<()> {
+pub(crate) fn declaration_problem(declaration: &str) -> Option<&'static str> {
     let components = declaration.split(['/', '\\']);
-    let problem = if declaration.is_empty() {
+    if declaration.is_empty() {
         Some("contains an empty path")
     } else if Path::new(declaration).is_absolute() {
         Some("path must be relative to the declaring source")
@@ -72,13 +76,41 @@ fn validate_declaration(source: &Source, declaration: &str) -> Result<()> {
         Some("path must be a fixed file path, not a glob")
     } else {
         None
-    };
+    }
+}
+
+fn validate_declaration(source: &Source, declaration: &str) -> Result<()> {
     let file = source.path.display();
-    if let Some(problem) = problem {
+    if let Some(problem) = declaration_problem(declaration) {
         bail!("holbuild_extra_outputs in {file} {problem}: {declaration}");
     }
     if source.kind != Kind::TheoryScript {
         bail!("holbuild_extra_outputs in {file} is only supported for theory-script actions");
+    }
+    Ok(())
+}
+
+pub(crate) fn clear_package(holbuild: &Path, package: &str) -> Result<()> {
+    let root = holbuild.join("extra-outputs");
+    for subdir in ["owners", "actions"] {
+        let dir = root.join(subdir);
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let path = entry?.path();
+            if let Some(text) = read_optional(&path)?
+                && text
+                    .lines()
+                    .nth(1)
+                    .and_then(Owner::parse)
+                    .is_some_and(|owner| owner.package == package)
+            {
+                remove_if_present(&path)?;
+            }
+        }
     }
     Ok(())
 }
@@ -98,6 +130,8 @@ impl<'a> Registry<'a> {
 
     pub(crate) fn claim(&self, node: &Node<'_>) -> Result<()> {
         let missing = paths(node)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .filter_map(|path| match self.owner(&path) {
                 Ok(Some(owner)) if owner.matches(self.source) => None,
                 Ok(Some(owner)) => Some(Err(anyhow::anyhow!(
@@ -140,6 +174,10 @@ impl<'a> Registry<'a> {
         for (declaration, path) in node.extra_outputs.iter().zip(paths(node)) {
             copy_atomic(&stage.join(declaration), &path)?;
         }
+        self.record_install(node)
+    }
+
+    pub(crate) fn record_install(&self, node: &Node<'_>) -> Result<()> {
         self.record(&paths(node).collect())
     }
 
@@ -191,7 +229,7 @@ impl<'a> Registry<'a> {
     }
 
     fn recorded(&self, file: &Path) -> Result<Vec<PathBuf>> {
-        let Some(text) = read_if_present(file)? else {
+        let Some(text) = read_optional(file)? else {
             return Ok(Vec::new());
         };
         let mut lines = text.lines();
@@ -244,7 +282,7 @@ impl<'a> Registry<'a> {
 
     fn owner(&self, output: &Path) -> Result<Option<Owner>> {
         let file = self.owner_path(output);
-        let Some(text) = read_if_present(&file)? else {
+        let Some(text) = read_optional(&file)? else {
             return Ok(None);
         };
         let lines = text.lines().collect::<Vec<_>>();
@@ -289,14 +327,6 @@ impl Owner {
 
     fn label(&self) -> String {
         format!("{}:{} ({})", self.package, self.logical, self.source)
-    }
-}
-
-fn read_if_present(path: &Path) -> io::Result<Option<String>> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
     }
 }
 
