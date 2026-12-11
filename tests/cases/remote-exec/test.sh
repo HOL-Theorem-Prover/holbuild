@@ -1845,6 +1845,22 @@ rm "$state/b$((n + 1)).events"
 require_grep "building locally" "$tmpdir/cancelled-proof-marked.log"
 require_no_grep "could not fetch the remote build log" "$tmpdir/cancelled-proof-marked.log"
 
+# The log of an action a cancel stopped, a carried one included, is no log the
+# build requires.
+echo "(* stopped *)" >> "$project/src/BScript.sml"
+stopped_key=$(exec_action_client action-spec BTheory | action_field - rxf:BTheory 2)
+stopped_gone_sha=$(seed_worker_log "$tmpdir/stopped-gone-log.log" "the stopped action's lost log")
+rm "$remote_root/cas/$stopped_gone_sha"
+n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
+{
+  record_action "$stopped_key" rxf:BTheory cancelled '"memory"' "$stopped_gone_sha"
+  printf '%s\n' '{"type": "batch", "state": "cancelled", "failure": null}'
+} > "$state/b$((n + 1)).events"
+run cancelled-stopped-marked 0 build --remote-exec "$coordinator" --probes-may-follow BTheory
+rm "$state/b$((n + 1)).events"
+require_grep "building locally" "$tmpdir/cancelled-stopped-marked.log"
+require_no_grep "could not fetch the remote build log" "$tmpdir/cancelled-stopped-marked.log"
+
 for flag in --force=project --force=full --force --force-project --force-full; do
   : > "$state/results"
   run force-scope 0 build --remote-exec "$coordinator" --remote-only "$flag" BTheory

@@ -530,14 +530,16 @@ for line in open(path).read().split("\n"):
     value = dict(pairs)
     if sys.argv[2] == "goal":
         value["goal"] += "\\q"
-    else:
+    elif sys.argv[2] == "cr":
+        value["goal"] += "\r"
+    elif sys.argv[2] != "blank":
         value["path"] = "" if sys.argv[2] == "empty" else value["path"] + "/try"
     value["point"] = sha("\n".join([value[n] for n in names] + [sha(unescape(value["goal"])), value["runtime"]]))
     lines.append("\t".join([head] + [k + "=" + value[k] for k, _ in pairs]))
-open(path, "w").write("\n".join(lines) + "\n")
+open(path, "w").write("\n".join(lines) + ("\n\n" if sys.argv[2] == "blank" else "\n"))
 PY
 
-for forged in BadPath:try EmptyPath:empty BadGoal:goal; do
+for forged in BadPath:try EmptyPath:empty BadGoal:goal RawCr:cr Blank:blank; do
 cat > "$project/src/${forged%%:*}Script.sml" <<SML
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "${forged%%:*}";
@@ -675,6 +677,21 @@ Proof
 QED
 
 val _ = OS.Process.system "rm -f holbuild-build.log && mkfifo holbuild-build.log";
+
+val _ = export_theory();
+SML
+
+cat > "$project/src/DirScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "Dir";
+
+Theorem dir_log:
+  T
+Proof
+  cheat
+QED
+
+val _ = OS.Process.system "rm -f holbuild-build.log && mkdir holbuild-build.log && echo x > holbuild-build.log/inner";
 
 val _ = export_theory();
 SML
@@ -1066,7 +1083,7 @@ grep -q 'not one the runtime could have written' "$tmpdir/t.log"
 require_no_grep '^holbuild probe-point' "$tmpdir/t.log"
 build "$tmpdir/renamed.log" --probes-may-follow RenamedTheory && { echo "expected a handle with another point name to fail the build" >&2; exit 1; }
 grep -q 'not one the runtime could have written' "$tmpdir/renamed.log"
-for case in Retheory:retheory Junk:junk Dangling:dangling Linked:linked BadPath:badpath EmptyPath:emptypath BadGoal:badgoal; do
+for case in Retheory:retheory Junk:junk Dangling:dangling Linked:linked BadPath:badpath EmptyPath:emptypath BadGoal:badgoal RawCr:rawcr Blank:blank; do
   build "$tmpdir/${case#*:}.log" --probes-may-follow "${case%%:*}Theory" && { echo "expected ${case%%:*} to fail the build" >&2; exit 1; }
   grep -q 'could have written\|no handle\|not a regular file' "$tmpdir/${case#*:}.log"
   require_no_grep '^holbuild probe-point' "$tmpdir/${case#*:}.log"
@@ -1090,6 +1107,10 @@ build "$tmpdir/w.log" --probes-may-follow WTheory && { echo "expected a removed 
 grep -q 'not the regular file of the build' "$tmpdir/w.log"
 build "$tmpdir/pipe.log" --probes-may-follow PipeTheory && { echo "expected a log replaced by a pipe to fail the build" >&2; exit 1; }
 grep -q 'not the regular file of the build' "$tmpdir/pipe.log"
+build "$tmpdir/dir.log" --probes-may-follow DirTheory && { echo "expected a log replaced by a directory to fail the build" >&2; exit 1; }
+grep -q 'not the regular file of the build' "$tmpdir/dir.log"
+[[ -f "$project/.holbuild/logs/current/probe-points/DirTheory/build.log" ]]
+grep -q 'the build log was rejected' "$project/.holbuild/logs/current/probe-points/DirTheory/build.log"
 build "$tmpdir/x.log" --probes-may-follow XTheory && { echo "expected a swapped log to fail the build" >&2; exit 1; }
 grep -q 'not the file the build wrote to' "$tmpdir/x.log"
 require_no_grep 'forged' "$project/.holbuild/logs/current/probe-points/XTheory/build.log"

@@ -410,8 +410,9 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                 in
                   case log_error of
                       SOME reason =>
-                        ((if !Base.show_probe_handles then settle_logs true logs [] [] else ());
-                         fall_back reason)
+                        if !Base.show_probe_handles
+                        then (settle_logs true logs [] []; raise Base.Error reason)
+                        else fall_back reason
                     | NONE =>
                         (Scheduling.require_probe_blocks ();
                          HolbuildStatus.message_stderr ("holbuild: remote execution: " ^ HolbuildRemoteBuildFollow.progress_message progress ^ "\n");
@@ -452,9 +453,9 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                           proof_failed reason failures (#spans failure_spans) early restore_finished_logs
                             (if marked then restore_failed else (fn () => ())) deferred_errors
                         else
-                          ((if marked then restore_failed () else ());
-                           List.app report_failed_log failures;
+                          (List.app report_failed_log failures;
                            settle_logs false logs failed (HolbuildRemoteBuildFollow.failure_logs proof_keys failures);
+                           (if marked then restore_failed () else ());
                            List.app (fn (_, e) => HolbuildStatus.message_stderr
                                        ("holbuild: remote execution: " ^ Scheduling.build_error_message e ^ "\n"))
                              (deferred_errors ());
@@ -470,7 +471,9 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                                else HolbuildStatus.message_stderr ("holbuild: remote " ^ theory ^ ": " ^ kind ^ "\n");
                                report_failed_log log))
                            cancelled_logs;
-                  settle_logs true logs [] (HolbuildRemoteBuildFollow.failure_logs proof_keys (cancelled_logs @ failed_before));
+                  settle_logs true logs []
+                    (HolbuildRemoteBuildFollow.failure_logs proof_keys failed_before @
+                     HolbuildRemoteBuildFollow.stopped_logs cancelled_logs);
                   (* Whoever cancelled it stopped this work, so a --remote-only
                      build doesn't ask for it to be built locally instead. *)
                   if remote_only then raise Error ("remote execution: " ^ reason) else fall_back reason

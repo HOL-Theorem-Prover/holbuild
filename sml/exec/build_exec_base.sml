@@ -330,7 +330,9 @@ fun probe_handles log =
 
 (* The handles file's lines: the runtime writes nothing else to it. *)
 fun probe_handles_of_file text =
-  let val lines = List.filter (fn line => line <> "") (String.fields (fn c => c = #"\n") text)
+  let
+    val lines = String.fields (fn c => c = #"\n") text
+    val lines = if List.last lines = "" then List.take (lines, length lines - 1) else lines
   in
     if List.all (String.isPrefix probe_handle_prefix) lines then lines
     else raise Error "the probe handles file holds a line that is no handle"
@@ -387,6 +389,7 @@ fun valid_probe_handle expected line =
           [] => true
         | #"\\" :: c :: rest => List.exists (fn e => e = c) [#"n", #"t", #"r", #"\\"] andalso well_escaped rest
         | #"\\" :: [] => false
+        | #"\r" :: _ => false
         | _ :: rest => well_escaped rest
     val point_identity =
       HolbuildSha256.string_hex
@@ -509,7 +512,7 @@ fun create_child_log path =
 (* What replaces a log the host rejected, which may hold a script's own block
    of handles. *)
 fun reject_probe_log path reason =
-  (remove_file path; write_text path ("holbuild: the build log was rejected: " ^ reason ^ "\n"))
+  (HolbuildRemoveTree.remove path; write_text path ("holbuild: the build log was rejected: " ^ reason ^ "\n"))
   handle _ => ()
 
 (* The marked log at PATH, replaced by the host's own copy made through a

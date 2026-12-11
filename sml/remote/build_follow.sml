@@ -62,6 +62,11 @@ fun failure_logs proofs (failures : HolbuildRemoteExec.action_failure list) =
          (input_key, log_sha256, not (is_proof_failure kind orelse List.exists (fn k => k = input_key) proofs)))
       failures
 
+(* The logs of actions a cancel stopped, the carried logs of earlier attempts
+   among them: no log the build requires. *)
+fun stopped_logs (stopped : HolbuildRemoteExec.action_failure list) =
+  map (fn {input_key, log_sha256, ...} => (input_key, log_sha256, false)) stopped
+
 (* Fetches the log of every failed marked target among LOGS, whatever fails
    meanwhile, so that its block is held before anything is diagnosed or built
    locally. *)
