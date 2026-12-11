@@ -402,6 +402,9 @@ impl LocalExecution<'_> {
             plan.describe(&keys);
             return Ok(None);
         }
+        if self.invocation.command != "action-spec" {
+            summary.observe(self.project, &plan, sources.len());
+        }
         let work = self.execute(&sources, &plan, &keys, Some(request), summary)?;
         if work.is_some() {
             inspect(self.project, &plan, self.toolchain)?;
@@ -527,7 +530,6 @@ impl LocalExecution<'_> {
             toolchain: self.toolchain.exact_key()?,
             heap_runtime: self.heap_runtime,
         };
-        summary.observe(self.project, plan, sources.len());
         let tactic_timeouts = TacticTimeouts::for_project(
             self.project,
             sources,

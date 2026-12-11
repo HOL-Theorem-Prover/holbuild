@@ -3,6 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use holbuild_core::{ActionEvent, ActionState, sha256_hex};
 use serde::Serialize;
 
+use crate::diagnostics::failure_error;
+use crate::status;
+
 #[derive(Default, Serialize)]
 pub(crate) struct FleetSummary {
     fleet_submissions: Vec<Submission>,
@@ -11,8 +14,7 @@ pub(crate) struct FleetSummary {
     fleet_batches: BTreeSet<String>,
     #[serde(serialize_with = "as_list")]
     fleet_actions: BTreeMap<String, Observation>,
-    #[serde(serialize_with = "as_list")]
-    failures: BTreeMap<String, Failure>,
+    failures: Vec<Failure>,
     #[serde(skip_serializing_if = "Option::is_none")]
     first_failure_at_ms: Option<u128>,
 }
@@ -63,6 +65,12 @@ struct Attempt {
 struct Failure {
     theory: String,
     kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    theorem: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 impl FleetSummary {
@@ -98,26 +106,55 @@ impl FleetSummary {
         });
     }
 
+    pub(crate) fn diagnosed_failure(&mut self, theory: &str, detail: &str) {
+        let parsed = status::Failure::read(detail, None);
+        self.failure(Failure {
+            theory: theory.to_owned(),
+            kind: parsed.kind.to_owned(),
+            theorem: parsed.theorem.map(str::to_owned),
+            line: parsed.source_line,
+            error: Some(failure_error(detail)),
+        });
+    }
+
+    fn failure(&mut self, mut failure: Failure) {
+        self.first_failure_at_ms.get_or_insert_with(now);
+        if let Some(previous) = self
+            .failures
+            .iter_mut()
+            .find(|previous| previous.theory == failure.theory)
+        {
+            if previous.error.is_none() && failure.error.is_some() {
+                if failure.kind == "unknown" {
+                    failure.kind.clone_from(&previous.kind);
+                }
+                *previous = failure;
+            }
+        } else if self.failures.len() < 20 {
+            self.failures.push(failure);
+        }
+    }
+
     pub(crate) fn action(&mut self, batch: &str, action: &ActionEvent) {
         if action.state == ActionState::Failed
             || action.state == ActionState::Cancelled
                 && action.last_failure.as_deref() == Some("deadline")
         {
-            self.first_failure_at_ms.get_or_insert_with(now);
             let name = action
                 .theory
                 .rsplit_once(':')
                 .map_or(action.theory.as_str(), |(_, leaf)| leaf);
-            self.failures
-                .entry(name.to_owned())
-                .or_insert_with(|| Failure {
-                    theory: name.to_owned(),
-                    kind: action
-                        .last_failure
-                        .as_deref()
-                        .unwrap_or("internal")
-                        .to_owned(),
-                });
+            self.failure(Failure {
+                theory: name.to_owned(),
+                kind: action
+                    .last_failure
+                    .as_deref()
+                    .unwrap_or("internal")
+                    .to_owned(),
+                theorem: None,
+                line: None,
+                error: None,
+            });
         }
         let began = action
             .timings

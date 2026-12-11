@@ -13,7 +13,7 @@ use anyhow::Result;
 use serde::Serialize;
 
 use crate::files::write_atomic;
-use crate::plan::{Load, Plan};
+use crate::plan::Plan;
 use crate::project::Project;
 use crate::sources::{Kind, Source};
 use crate::status::Outcome;
@@ -212,9 +212,9 @@ fn count_affected_theories(plan: &Plan<'_>, changed: usize) -> usize {
     let mut affected = BTreeSet::from([changed]);
     for (index, node) in plan.nodes.iter().enumerate().skip(changed + 1) {
         if node
-            .loads
+            .dependencies()
             .iter()
-            .any(|load| matches!(load, Load::Node(parent) if affected.contains(parent)))
+            .any(|parent| affected.contains(parent))
         {
             affected.insert(index);
         }

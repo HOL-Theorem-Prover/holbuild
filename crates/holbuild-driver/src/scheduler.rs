@@ -175,7 +175,7 @@ impl Build<'_> {
                             }
                             cancel.stop();
                         }
-                        self.report_failure(status, nodes, &mut pending, index, &error)?;
+                        self.report_failure(status, nodes, &mut pending, index, &error, summary)?;
                         failures.push((nodes[index].source.logical.as_str(), error));
                     }
                 }
@@ -198,11 +198,13 @@ impl Build<'_> {
         pending: &mut DependencyQueue,
         index: usize,
         error: &anyhow::Error,
+        summary: &mut Summary,
     ) -> Result<()> {
         let source = nodes[index].source;
         let detail = error.downcast_ref::<Failure>();
         let message = detail.map_or_else(|| format!("{error:#}"), |failure| failure.detail.clone());
         let log = detail.and_then(|failure| failure.retained_log.as_deref());
+        summary.fleet.diagnosed_failure(&source.logical, &message);
         self.options.mode.node_failed(source, &message, log)?;
         if !self.options.fail_fast {
             for blocked in pending.block_dependents(index) {

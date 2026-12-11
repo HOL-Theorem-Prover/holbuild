@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -101,42 +102,53 @@ impl fmt::Display for Failure {
         {
             write!(writer, ": theorem {theorem}")?;
         }
-        let excerpt = self
-            .detail
-            .lines()
-            .skip_while(|line| *line != "child failure:")
-            .skip(1)
-            .take_while(|line| {
-                !line.is_empty()
-                    && *line != "preceding HOL output:"
-                    && !line.starts_with("instrumented log")
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        let additional = if excerpt.is_empty() {
-            self.detail
-                .lines()
-                .find(|line| line.contains("error:"))
-                .unwrap_or(heading)
-        } else {
-            &excerpt
-        };
+        let additional = failure_excerpt(&self.detail);
         if additional != heading {
-            if additional.len() > 300 {
-                write!(
-                    writer,
-                    ": {}...",
-                    &additional[..additional.floor_char_boundary(297)]
-                )?;
-            } else {
-                write!(writer, ": {additional}")?;
-            }
+            write!(writer, ": {}", shorten_error(additional))?;
         }
         writer.write_str(" (full diagnostic above)")
     }
 }
 
 impl std::error::Error for Failure {}
+
+pub(crate) fn failure_error(detail: &str) -> String {
+    let detail = detail.strip_prefix("static error:\n").unwrap_or(detail);
+    shorten_error(failure_excerpt(detail)).into_owned()
+}
+
+fn failure_excerpt(detail: &str) -> Cow<'_, str> {
+    let excerpt = detail
+        .lines()
+        .skip_while(|line| *line != "child failure:")
+        .skip(1)
+        .take_while(|line| {
+            !line.is_empty()
+                && *line != "preceding HOL output:"
+                && !line.starts_with("instrumented log")
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if excerpt.is_empty() {
+        Cow::Borrowed(
+            detail
+                .lines()
+                .find(|line| line.contains("error:"))
+                .or_else(|| detail.lines().next())
+                .unwrap_or(FAILED),
+        )
+    } else {
+        Cow::Owned(excerpt)
+    }
+}
+
+fn shorten_error(error: Cow<'_, str>) -> Cow<'_, str> {
+    if error.len() > 300 {
+        Cow::Owned(format!("{}...", &error[..error.floor_char_boundary(297)]))
+    } else {
+        error
+    }
+}
 
 fn timeout_heading(text: &str, theory: &str) -> String {
     let mut words = text.split_whitespace().collect::<Vec<_>>();
