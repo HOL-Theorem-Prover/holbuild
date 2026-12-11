@@ -1127,6 +1127,13 @@ echo 'marked:BTheory proof' > "$state/fail-kind"
 REMOTE_ONLY= check marked-logless-local 1 "${marked_options[@]}"
 validate_marked accept --remote-cache "$remote_url" build --remote-exec "$coordinator" "${marked_options[@]}" BTheory
 
+rm -f "$record_dir"/* "$project/.holbuild/obj/src/BTheory.dat"
+write_marked logless-local-pass 'ACCEPT_TAC a_thm'
+echo 'marked:BTheory proof' > "$state/fail-kind"
+REMOTE_ONLY= check marked-logless-local-pass 1 "${marked_options[@]}"
+require_file "$project/.holbuild/obj/src/BTheory.dat"
+validate_marked accept --remote-cache "$remote_url" build --remote-exec "$coordinator" "${marked_options[@]}" BTheory
+
 rm -f "$record_dir"/*
 write_marked restore-miss 'FAIL_TAC "marked restore miss ran locally"'
 echo 'marked:BTheory' > "$state/skip-output"

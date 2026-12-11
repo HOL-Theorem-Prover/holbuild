@@ -81,6 +81,7 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                       else if is_proof then
                         (warn_log ("; building " ^ name ^ " locally");
                          (HolbuildStatus.reporting_finished_only (fn () => build_theory_locally name);
+                          record_proof_verdict input_key;
                           Base.Error (name ^ " failed remotely: " ^ kind))
                          handle Thread.Interrupt => raise Thread.Interrupt | e => e)
                       else e
