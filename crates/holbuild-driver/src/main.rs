@@ -299,6 +299,7 @@ pub(crate) fn build_and_inspect(
     };
     if let Some(work) = run.build(&graph, &targets, summary, inspect)?
         && !invocation.flag("no-checkpoint-saves")
+        && !invocation.flag("watch")
     {
         cache_gc::automatic(&project, lock, &cache_root, work);
     }

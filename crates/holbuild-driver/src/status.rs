@@ -109,10 +109,10 @@ impl Mode {
     }
 
     pub(crate) fn resume(self, args: std::fmt::Arguments<'_>) -> io::Result<()> {
-        if matches!(self, Self::Json | Self::Quiet) {
-            Ok(())
-        } else {
-            output(args)
+        match self {
+            Self::Json | Self::Quiet => Ok(()),
+            Self::Redraw => output(format_args!("\r\x1b[0K{args}")),
+            _ => output(args),
         }
     }
 

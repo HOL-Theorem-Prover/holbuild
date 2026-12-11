@@ -8,8 +8,13 @@ use std::fmt;
 
 use crate::cli::Invocation;
 use crate::command_summary::Summary;
+use crate::outputs::load_stem;
+use crate::plan::Plan;
+use crate::project::Project;
 use crate::project_inputs::ProjectInputs;
+use crate::sources::Kind;
 use crate::targets::did_you_mean;
+use crate::toolchain::Toolchain;
 
 pub(crate) fn run(invocation: &Invocation, summary: &mut Summary) -> Result<()> {
     let args = &invocation.options;
@@ -44,16 +49,67 @@ pub(crate) fn run(invocation: &Invocation, summary: &mut Summary) -> Result<()> 
     if args.get_flag("remote-only") {
         bail!("--remote-only needs --remote-exec URL");
     }
+    let run_loads = &inputs.run().loads;
+    let mut pending = None;
     crate::build_and_inspect(invocation, &targets, summary, |project, plan, toolchain| {
-        let passed = fingerprint || audit::check(project, plan, &selectors)?;
-        if fingerprint || args.get_flag("with-fingerprints") {
-            fingerprint::run(invocation, project, toolchain, &selectors)?;
+        let inspect = Inspection {
+            theories: &targets,
+            report: (!fingerprint)
+                .then(|| audit::check(project, plan, &selectors))
+                .transpose(),
+            loads: (fingerprint || args.get_flag("with-fingerprints"))
+                .then(|| target_loads(plan).collect()),
+        };
+        if run_loads.is_empty() {
+            inspect.finish(invocation, project, toolchain)
+        } else {
+            pending = Some(inspect);
+            Ok(())
+        }
+    })?;
+    if let Some(mut inspect) = pending {
+        crate::build_and_inspect(
+            invocation,
+            run_loads,
+            summary,
+            |project, plan, toolchain| {
+                let _stage = inspect
+                    .loads
+                    .as_mut()
+                    .map(|loads| fingerprint::stage_run_loads(project, plan, run_loads, loads))
+                    .transpose()?;
+                inspect.finish(invocation, project, toolchain)
+            },
+        )?;
+    }
+    Ok(())
+}
+
+struct Inspection<'a> {
+    theories: &'a [String],
+    report: Result<Option<audit::Report>>,
+    loads: Option<Vec<String>>,
+}
+
+impl Inspection<'_> {
+    fn finish(self, invocation: &Invocation, project: &Project, tc: &Toolchain) -> Result<()> {
+        let passed = self.report?.is_none_or(audit::Report::print);
+        if let Some(loads) = self.loads {
+            fingerprint::run(invocation, project, tc, self.theories, &loads)?;
         }
         if !passed {
             bail!(CheckFailed);
         }
         Ok(())
-    })
+    }
+}
+
+fn target_loads<'a>(plan: &'a Plan<'_>) -> impl Iterator<Item = String> + 'a {
+    plan.nodes
+        .iter()
+        .filter(|node| node.target && node.source.kind != Kind::Sig)
+        .map(|node| node.source)
+        .map(|source| load_stem(source).display().to_string())
 }
 
 #[derive(Debug)]

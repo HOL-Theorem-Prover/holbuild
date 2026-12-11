@@ -135,7 +135,7 @@ fn build_policy() -> Vec<Arg> {
         flag("emit-output-hashes"),
         flag("warn-unreachable"),
         flag("trknl"),
-        value("proof-scope", "root or all"),
+        value("proof-scope", "SCOPE").value_parser(["root", "all"]),
         value("tactic-timeout", "SECONDS").allow_negative_numbers(true),
         value("heavy-tactic-timeout", "SECONDS").allow_negative_numbers(true),
         value("checkpoint-seconds", "SECONDS").allow_negative_numbers(true),
