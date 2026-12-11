@@ -53,6 +53,18 @@ impl Mode {
         }
     }
 
+    pub(crate) fn message_stderr(self, message: &str) -> io::Result<()> {
+        if self == Self::Json {
+            emit(&MessageEvent {
+                event: "message",
+                stream: "stderr",
+                message,
+            })
+        } else {
+            io::stderr().lock().write_all(message.as_bytes())
+        }
+    }
+
     pub(crate) fn error(self, error: &anyhow::Error) -> io::Result<()> {
         if self == Self::Json {
             let failure = error.downcast_ref::<crate::diagnostics::Failure>();
@@ -133,6 +145,13 @@ impl Mode {
             writeln!(io::stderr().lock(), "{} failed:\n{detail}", source.logical)
         }
     }
+}
+
+#[derive(Serialize)]
+struct MessageEvent<'a> {
+    event: &'static str,
+    stream: &'static str,
+    message: &'a str,
 }
 
 #[derive(Serialize)]

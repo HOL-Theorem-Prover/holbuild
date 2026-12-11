@@ -118,6 +118,8 @@ compare_cli mistyped-command-help biuld --help
 compare_cli watch-dry-run build --watch --dry-run
 compare_cli watch-repl-on-failure build --watch --repl-on-failure
 compare_cli watch-json --json build --watch
+compare_cli deprecated-new-ir build --new-ir --watch --dry-run
+compare_cli deprecated-new-ir-json --json build --new-ir --watch
 compare_cli archive-modes export --closure --sources-only -o out.hbx
 compare_cli archive-import-usage import
 compare_cli check-selector check --fingerprint MissingTheory:theorem
