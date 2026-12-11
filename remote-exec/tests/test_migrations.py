@@ -1,6 +1,10 @@
 """Additive migrations preserve existing data and can be rolled back."""
 
 import asyncio
+import os
+import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from uuid import UUID, uuid4
 
 import httpx
@@ -8,7 +12,8 @@ import pytest
 import sqlalchemy as sa
 from alembic import command
 from alembic.config import Config
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+from sqlalchemy.sql.elements import TextClause
 
 from conftest import REMOTE_EXEC_DIR
 from helpers import FakeCache, ac_key, batch, build, input_key, spec, submit
@@ -40,6 +45,81 @@ async def index_valid(engine: AsyncEngine, name: str) -> bool | None:
 async def version(engine: AsyncEngine) -> str:
     async with engine.connect() as connection:
         return await connection.scalar(sa.text("SELECT version_num FROM remote_exec_alembic_version"))
+
+
+@asynccontextmanager
+async def migration_process(
+    engine: AsyncEngine, direction: str, target: str, *, lock_timeout: int = 30,
+) -> AsyncIterator[asyncio.subprocess.Process]:
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "alembic", direction, target, cwd=REMOTE_EXEC_DIR,
+        env={
+            **os.environ,
+            "REMOTE_EXEC_DATABASE_URL": engine.url.render_as_string(hide_password=False),
+            "REMOTE_EXEC_MIGRATION_LOCK_TIMEOUT_SECONDS": str(lock_timeout),
+        },
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+    )
+    try:
+        yield process
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.communicate()
+
+
+async def wait_for_backend(watch: AsyncConnection, query: TextClause) -> int:
+    while (pid := await watch.scalar(query)) is None:
+        await asyncio.sleep(0.01)
+    return pid
+
+
+async def locked_migrator(watch: AsyncConnection, blocker_pid: int) -> int:
+    pid = await wait_for_backend(watch, sa.text(
+        "SELECT pid FROM pg_stat_activity WHERE :blocker = ANY(pg_blocking_pids(pid))"
+    ).bindparams(blocker=blocker_pid))
+    assert await watch.scalar(sa.text(
+        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = :pid AND locktype = 'advisory'"
+        " AND classid = 1752132706 AND objid = 2 AND objsubid = 2 AND granted)"
+    ).bindparams(pid=pid)), "the backend executing the migration does not hold the advisory lock"
+    return pid
+
+
+async def test_migrations_serialize_through_concurrent_ddl_and_revision_update(
+    remote_exec_engine: AsyncEngine,
+) -> None:
+    engine = remote_exec_engine
+    await asyncio.to_thread(migrate, engine, "0019", downgrade=True)
+    try:
+        async with (
+            asyncio.timeout(30), engine.connect() as ddl, engine.connect() as stamp, engine.connect() as watch,
+        ):
+            await watch.execution_options(isolation_level="AUTOCOMMIT")
+            await ddl.execute(sa.text("LOCK TABLE attempts IN SHARE UPDATE EXCLUSIVE MODE"))
+            await stamp.execute(sa.text("LOCK TABLE remote_exec_alembic_version IN SHARE MODE"))
+            async with migration_process(engine, "upgrade", "0021") as holder:
+                holder_pid = await locked_migrator(watch, await ddl.scalar(sa.select(sa.func.pg_backend_pid())))
+                async with migration_process(engine, "upgrade", "0021", lock_timeout=1) as blocked:
+                    output, _ = await blocked.communicate()
+                    assert blocked.returncode != 0 and b"migration lock" in output, output.decode()
+                    assert await version(engine) == "0019"
+
+                async with migration_process(engine, "downgrade", "0020") as waiter:
+                    await wait_for_backend(watch, sa.text(
+                        "SELECT pid FROM pg_stat_activity WHERE datname = current_database()"
+                        " AND query LIKE 'SELECT pg_try_advisory_lock(%' AND state = 'idle'"
+                        " AND xact_start IS NULL AND backend_xmin IS NULL"
+                    ))
+                    await ddl.commit()
+                    assert await locked_migrator(watch, await stamp.scalar(sa.select(sa.func.pg_backend_pid()))) == holder_pid
+                    await stamp.commit()
+                    for process in (holder, waiter):
+                        output, _ = await process.communicate()
+                        assert process.returncode == 0, output.decode()
+        assert await version(engine) == "0020"
+        assert await index_valid(engine, "attempts_room_resume_at") is True
+    finally:
+        await asyncio.to_thread(migrate, engine, "head")
 
 
 async def legacy_batch(engine: AsyncEngine, action_class: str = "build") -> UUID:
