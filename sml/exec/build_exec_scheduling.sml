@@ -1819,11 +1819,14 @@ fun fetch_remote_build_log (options : ProofSetup.build_options) project node log
 (* A failed marked target's log, fetched and its block held before any
    diagnosis of a failure can fail on another log or build locally.  A log
    the cache lacks is an error where STRICT, and otherwise left to the
-   diagnosis of a proof failure, which builds the theory locally. *)
+   diagnosis of a proof failure, which builds the theory locally; where
+   not STRICT, a cache that can't be reached is no error either. *)
 fun fetch_marked_failure_log strict (options : ProofSetup.build_options) project node log_sha256 =
   if ProofSetup.probe_points_enabled (TheoryActions.checkpoint_policy_for_node options project node)
   then
-    (case fetch_remote_build_log options project node log_sha256 of
+    (case (if strict then fetch_remote_build_log options project node log_sha256
+           else fetch_remote_build_log options project node log_sha256
+                  handle HolbuildRemoteCache.Unavailable _ => NONE | OS.SysErr _ => NONE | IO.Io _ => NONE) of
          SOME _ => ()
        | NONE =>
            if strict

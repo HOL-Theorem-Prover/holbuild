@@ -1861,6 +1861,32 @@ rm "$state/b$((n + 1)).events"
 require_grep "building locally" "$tmpdir/cancelled-stopped-marked.log"
 require_no_grep "could not fetch the remote build log" "$tmpdir/cancelled-stopped-marked.log"
 
+# Nor is the log of an action the batch deadline stopped in a failed batch, and
+# a cache that can't be reached for the log of a stopped action is no error.
+for case in deadline-gone:gone outage:outage; do
+  echo "(* ${case%%:*} *)" >> "$project/src/BScript.sml"
+  optional_key=$(exec_action_client action-spec BTheory | action_field - rxf:BTheory 2)
+  optional_sha=$(seed_worker_log "$tmpdir/${case%%:*}-log.log" "the ${case%%:*} log")
+  if [[ ${case#*:} == gone ]]; then
+    rm "$remote_root/cas/$optional_sha"
+    batch_state='{"type": "batch", "state": "failed", "failure": "deadline: still running after 12 h"}'
+    stopped_kind='"deadline"'
+  else
+    echo 500 > "$tmpdir/cache-control/cas-get-status-$optional_sha"
+    batch_state='{"type": "batch", "state": "cancelled", "failure": null}'
+    stopped_kind='"memory"'
+  fi
+  n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
+  {
+    record_action "$optional_key" rxf:BTheory cancelled "$stopped_kind" "$optional_sha"
+    printf '%s\n' "$batch_state"
+  } > "$state/b$((n + 1)).events"
+  run "optional-log-${case%%:*}" 0 build --remote-exec "$coordinator" --probes-may-follow BTheory
+  rm "$state/b$((n + 1)).events"
+  rm -f "$tmpdir/cache-control/cas-get-status-$optional_sha"
+  require_no_grep "could not fetch the remote build log" "$tmpdir/optional-log-${case%%:*}.log"
+done
+
 for flag in --force=project --force=full --force --force-project --force-full; do
   : > "$state/results"
   run force-scope 0 build --remote-exec "$coordinator" --remote-only "$flag" BTheory

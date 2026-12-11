@@ -56,10 +56,12 @@ fun note_done build_options node_with_input_key add key =
 (* The input key and log of each of FAILURES, and whether the build requires
    the log: a proof failure's, one of PROOFS included (the keys of actions
    that failed a proof before a cancellation relabelled them), is built
-   locally when the cache lacks it. *)
+   locally when the cache lacks it, and the log of an action the batch
+   deadline stopped is none a build requires. *)
 fun failure_logs proofs (failures : HolbuildRemoteExec.action_failure list) =
   map (fn {input_key, log_sha256, kind, ...} =>
-         (input_key, log_sha256, not (is_proof_failure kind orelse List.exists (fn k => k = input_key) proofs)))
+         (input_key, log_sha256,
+          not (is_proof_failure kind orelse kind = "deadline" orelse List.exists (fn k => k = input_key) proofs)))
       failures
 
 (* The logs of actions a cancel stopped, the carried logs of earlier attempts
