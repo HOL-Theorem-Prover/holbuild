@@ -113,8 +113,8 @@ fn force() -> Arg {
         .num_args(0..=1)
         .require_equals(true)
         .default_missing_value("full")
+        .value_parser(["none", "target", "theory", "project", "all", "full"])
         .overrides_with_all(["force-theory", "force-project", "force-full"])
-        .value_parser(["theory", "project", "full"])
         .help("Bypass cached outputs within the selected scope")
 }
 
@@ -218,7 +218,7 @@ fn gc() -> Command {
         flag("clean-only"),
         flag("cache-only"),
         flag("toolchains-only"),
-        value("max-checkpoints-gb", "GB").allow_negative_numbers(true),
+        value("max-checkpoints-gb", "GB"),
     ])
 }
 
