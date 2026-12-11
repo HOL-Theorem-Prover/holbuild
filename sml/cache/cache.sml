@@ -265,8 +265,7 @@ fun action_modified action_dir =
 
 fun entry_exists path =
   ((ignore (Posix.FileSys.lstat path); true)
-   handle e as OS.SysErr (_, SOME err) =>
-            if err = Posix.Error.noent then false else raise e)
+   handle e => if missing_entry e then false else raise e)
 
 fun collect_live_actions cutoff root candidates =
   let
