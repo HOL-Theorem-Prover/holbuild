@@ -17,6 +17,19 @@ pub(crate) struct ProjectLock {
 
 impl ProjectLock {
     pub(crate) fn acquire(holbuild_dir: &Path, command: &str) -> Result<Self> {
+        if let Some(lock) = Self::try_acquire(holbuild_dir, command)? {
+            return Ok(lock);
+        }
+        let path = holbuild_dir.join("locks/project.lock");
+        let owner = fs::read_to_string(path.with_extension("lock.owner")).unwrap_or_default();
+        bail!(
+            "project is already being modified by another holbuild process\nlock: {}\nowner: {}",
+            path.display(),
+            owner_summary(&owner),
+        );
+    }
+
+    pub(crate) fn try_acquire(holbuild_dir: &Path, command: &str) -> Result<Option<Self>> {
         let path = holbuild_dir.join("locks/project.lock");
         let owner = path.with_extension("lock.owner");
         fs::create_dir_all(holbuild_dir.join("locks"))?;
@@ -28,18 +41,10 @@ impl ProjectLock {
             )
         })?;
         let Some(lock) = acquired else {
-            let text = fs::read_to_string(&owner).unwrap_or_default();
-            let field = |key| kv::find(&text, key).unwrap_or("unknown").to_owned();
-            bail!(
-                "project is already being modified by another holbuild process\nlock: {}\nowner: command={} pid={} cwd={}",
-                path.display(),
-                field("command"),
-                field("pid"),
-                field("cwd")
-            );
+            return Ok(None);
         };
         fs::write(&owner, owner_text(command)?)?;
-        Ok(Self { lock, owner })
+        Ok(Some(Self { lock, owner }))
     }
 }
 

@@ -199,16 +199,22 @@ fn default_members() -> Vec<String> {
 impl Project {
     /// Finds the manifest in the start directory or its parents.
     pub(crate) fn discover(source_dir: Option<PathBuf>) -> Result<Self> {
+        Self::discover_optional(source_dir)?.context(concat!(
+            "no holbuild.toml or holproject.toml found in ",
+            "--source-dir/current directory or parents",
+        ))
+    }
+
+    pub(crate) fn discover_optional(source_dir: Option<PathBuf>) -> Result<Option<Self>> {
         let cwd = env::current_dir().context("cannot read the current directory")?;
         let chosen = source_dir.or_else(|| env::var_os("HOLBUILD_SOURCE_DIR").map(PathBuf::from));
         let original = env::var_os("HOLBUILD_ORIG_CWD").map_or(cwd, PathBuf::from);
         let start = normalize(&std::path::absolute(
             chosen.as_deref().unwrap_or(&original),
         )?);
-        let manifest = start
-            .ancestors()
-            .find_map(manifest_in)
-            .ok_or_else(|| anyhow!("no holbuild.toml or holproject.toml found in --source-dir/current directory or parents"))?;
+        let Some(manifest) = start.ancestors().find_map(manifest_in) else {
+            return Ok(None);
+        };
         let root = manifest
             .parent()
             .map_or_else(PathBuf::new, Path::to_path_buf);
@@ -223,7 +229,7 @@ impl Project {
         if project.name == "hol" {
             bail!("conflicting package identity for name hol");
         }
-        Ok(project)
+        Ok(Some(project))
     }
 
     fn load(

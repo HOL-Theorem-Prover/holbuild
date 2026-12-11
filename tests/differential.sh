@@ -116,6 +116,7 @@ compare_cli() {
 project cli
 module src/A.sml A
 compare_cli mistyped-command-help biuld --help
+compare_cli context-unknown-option context --unknown
 compare_cli watch-dry-run build --watch --dry-run
 compare_cli watch-repl-on-failure build --watch --repl-on-failure
 compare_cli watch-json --json build --watch
