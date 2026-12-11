@@ -10,9 +10,27 @@ use crate::files::copy_atomic;
 use crate::outputs::{hol_objs_copy, load_stem};
 use crate::plan::Plan;
 use crate::project::Project;
-use crate::session::{context_file, hol_args, sml_string};
+use crate::session::{Start, context_file, hol_args, sml_string};
 use crate::sources::Kind;
 use crate::toolchain::Toolchain;
+
+pub(super) struct Session {
+    start: Start,
+    pub(super) loads: Vec<String>,
+}
+
+impl Session {
+    pub(super) fn new(project: &Project, tc: &Toolchain, plan: &Plan<'_>) -> Result<Self> {
+        let start = Start::for_check(project, tc, plan)?;
+        let loads = plan
+            .nodes
+            .iter()
+            .filter(|node| node.target)
+            .map(|node| load_stem(node.source).display().to_string())
+            .collect();
+        Ok(Self { start, loads })
+    }
+}
 
 pub(super) fn stage_run_loads(
     project: &Project,
@@ -63,9 +81,9 @@ pub(super) fn run(
     project: &Project,
     tc: &Toolchain,
     theories: &[String],
-    loads: &[String],
+    session: &Session,
 ) -> Result<()> {
-    let context = context_file(project, loads, false, None)?;
+    let context = context_file(project, &session.loads, session.start.checkpoint, None)?;
     let dir = project.holbuild_dir();
     let mut script = tempfile::Builder::new()
         .prefix("holbuild-check-")
@@ -89,7 +107,7 @@ pub(super) fn run(
     let mut args = hol_args(invocation, "run");
     args.extend([
         "--holstate".into(),
-        tc.holdir.join("bin/hol.state").into(),
+        session.start.state.as_os_str().into(),
         context.path().into(),
         script.path().into(),
     ]);

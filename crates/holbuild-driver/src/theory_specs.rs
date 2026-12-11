@@ -21,7 +21,7 @@ use holbuild_core::{
     SpecTheory, SpecToolchain, sha256_hex,
 };
 
-use crate::execution_options::{CheckpointMode, ExecutionOptions};
+use crate::execution_options::{CheckpointMode, ExecutionOptions, PreloadMode};
 use crate::files::write_atomic;
 use crate::outputs::{TheoryPaths, load_stem};
 use crate::plan::{Load, Node, Plan};
@@ -398,6 +398,10 @@ impl SpecExport<'_> {
         if matches!(config.checkpoints, CheckpointMode::Skip) {
             lines.push(switch(SpecSwitch::SkipCheckpoints, true));
         }
+        lines.extend(
+            (config.preload == PreloadMode::Promote)
+                .then(|| switch(SpecSwitch::PromotePreload, true)),
+        );
         if check_only {
             lines.push(switch(SpecSwitch::CheckOnly, true));
         }

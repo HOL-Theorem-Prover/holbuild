@@ -9,11 +9,8 @@ use std::fmt;
 use crate::RequestedTargets;
 use crate::cli::Invocation;
 use crate::command_summary::Summary;
-use crate::outputs::load_stem;
-use crate::plan::Plan;
 use crate::project::Project;
 use crate::project_inputs::ProjectInputs;
-use crate::sources::Kind;
 use crate::toolchain::Toolchain;
 
 pub(crate) fn run(invocation: &Invocation, summary: &mut Summary) -> Result<()> {
@@ -60,8 +57,9 @@ pub(crate) fn run(invocation: &Invocation, summary: &mut Summary) -> Result<()> 
                 report: (!fingerprint)
                     .then(|| audit::check(project, plan, &selectors))
                     .transpose(),
-                loads: (fingerprint || args.get_flag("with-fingerprints"))
-                    .then(|| target_loads(plan).collect()),
+                fingerprints: (fingerprint || args.get_flag("with-fingerprints"))
+                    .then(|| fingerprint::Session::new(project, toolchain, plan))
+                    .transpose()?,
             };
             if run_loads.is_empty() {
                 inspect.finish(invocation, project, toolchain)
@@ -78,9 +76,11 @@ pub(crate) fn run(invocation: &Invocation, summary: &mut Summary) -> Result<()> 
             summary,
             |project, plan, toolchain| {
                 let _stage = inspect
-                    .loads
+                    .fingerprints
                     .as_mut()
-                    .map(|loads| fingerprint::stage_run_loads(project, plan, run_loads, loads))
+                    .map(|session| {
+                        fingerprint::stage_run_loads(project, plan, run_loads, &mut session.loads)
+                    })
                     .transpose()?;
                 inspect.finish(invocation, project, toolchain)
             },
@@ -92,28 +92,20 @@ pub(crate) fn run(invocation: &Invocation, summary: &mut Summary) -> Result<()> 
 struct Inspection<'a> {
     theories: &'a [String],
     report: Result<Option<audit::Report>>,
-    loads: Option<Vec<String>>,
+    fingerprints: Option<fingerprint::Session>,
 }
 
 impl Inspection<'_> {
     fn finish(self, invocation: &Invocation, project: &Project, tc: &Toolchain) -> Result<()> {
         let passed = self.report?.is_none_or(audit::Report::print);
-        if let Some(loads) = self.loads {
-            fingerprint::run(invocation, project, tc, self.theories, &loads)?;
+        if let Some(session) = self.fingerprints {
+            fingerprint::run(invocation, project, tc, self.theories, &session)?;
         }
         if !passed {
             bail!(CheckFailed);
         }
         Ok(())
     }
-}
-
-fn target_loads<'a>(plan: &'a Plan<'_>) -> impl Iterator<Item = String> + 'a {
-    plan.nodes
-        .iter()
-        .filter(|node| node.target && node.source.kind != Kind::Sig)
-        .map(|node| node.source)
-        .map(|source| load_stem(source).display().to_string())
 }
 
 #[derive(Debug)]

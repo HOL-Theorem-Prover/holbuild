@@ -18,6 +18,12 @@ pub(crate) enum CheckpointMode {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreloadMode {
+    Plain,
+    Promote,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HeapStore {
     Enabled,
     Disabled,
@@ -92,6 +98,7 @@ pub(crate) struct ExecutionOptions {
     pub(crate) max_heap: Option<NonZeroU32>,
     pub(crate) heap_store: HeapStore,
     pub(crate) checkpoints: CheckpointMode,
+    pub(crate) preload: PreloadMode,
     scope: ProofScope,
     force: Force,
     pub(crate) all_checkpoints: bool,
@@ -120,6 +127,7 @@ impl ExecutionOptions {
         checkpoints: CheckpointMode,
         checkpoint_seconds: f64,
         trace_steps: bool,
+        preload: PreloadMode,
     ) -> Self {
         Self {
             cooperation,
@@ -128,6 +136,7 @@ impl ExecutionOptions {
             max_heap,
             heap_store: HeapStore::Disabled,
             checkpoints,
+            preload,
             scope: ProofScope::Plain,
             force: Force::None,
             all_checkpoints: false,
@@ -221,6 +230,11 @@ impl ExecutionOptions {
                 CheckpointMode::ReadOnly
             } else {
                 CheckpointMode::Save
+            },
+            preload: if invocation.command == "check" {
+                PreloadMode::Promote
+            } else {
+                PreloadMode::Plain
             },
             scope,
             force,

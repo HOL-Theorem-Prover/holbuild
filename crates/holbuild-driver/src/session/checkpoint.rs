@@ -13,14 +13,46 @@ use crate::plan::{self, Plan, Sigobj};
 use crate::project::{Graph, Project};
 use crate::sources::{Kind, Source};
 use crate::theory_keys::TheoryKeys;
+use crate::toolchain::Toolchain;
 
-pub(super) struct Start {
-    pub(super) state: PathBuf,
+pub(crate) struct Start {
+    pub(crate) state: PathBuf,
     pub(super) load: Option<String>,
-    pub(super) checkpoint: bool,
+    pub(crate) checkpoint: bool,
 }
 
 impl Start {
+    pub(crate) fn for_check(
+        project: &Project,
+        toolchain: &Toolchain,
+        plan: &Plan<'_>,
+    ) -> Result<Self> {
+        let mut targets = plan
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, node)| node.target.then_some(index));
+        let index = match (targets.next(), targets.next()) {
+            (only, None) => only,
+            _ => deepest_root_theory(plan),
+        };
+        if let Some(index) = index
+            && let Checkpoint::Ready { path, .. } =
+                Checkpoint::from_plan(project, toolchain, plan, index)?
+        {
+            return Ok(Self {
+                state: path,
+                load: None,
+                checkpoint: true,
+            });
+        }
+        Ok(Self {
+            state: toolchain.holdir.join("bin/hol.state"),
+            load: None,
+            checkpoint: false,
+        })
+    }
+
     pub(super) fn remote_target(
         invocation: &Invocation,
         project: &Project,
@@ -149,21 +181,11 @@ impl<'a> Choice<'a> {
         scripts: &[&Path],
     ) -> Result<Option<(String, Checkpoint)>> {
         self.with_selected(explicit, scripts, |plan, index| {
-            let toolchain = &self.resolved.toolchain;
-            let heap_runtime = plan::heap_runtime_key()?;
-            let context = TheoryKeys {
-                plan,
-                toolchain: toolchain.exact_key()?,
-                heap_runtime: &heap_runtime,
-            };
-            let keys = plan.input_keys(&toolchain.action_key);
-            let holbuild = self.project.holbuild_dir();
-            let outputs = Outputs::new(&holbuild, toolchain);
             let label = explicit
                 .cloned()
                 .unwrap_or_else(|| plan.nodes[index].source.logical.clone());
-            let checkpoint = Checkpoint::find(&context, &keys, index, &outputs, &holbuild);
-            Ok((label, checkpoint))
+            Checkpoint::from_plan(self.project, &self.resolved.toolchain, plan, index)
+                .map(|checkpoint| (label, checkpoint))
         })?
         .transpose()
     }
@@ -215,20 +237,7 @@ impl<'a> Choice<'a> {
                     None
                 }
             }
-            None => plan
-                .nodes
-                .iter()
-                .enumerate()
-                .filter(|(_, node)| {
-                    node.source.package.is_project_root && node.source.kind == Kind::TheoryScript
-                })
-                .rev()
-                .max_by_key(|(_, node)| {
-                    plan.dependency_order(node)
-                        .into_iter()
-                        .filter(|&i| plan.nodes[i].source.kind == Kind::TheoryScript)
-                        .count()
-                }),
+            None => deepest_root_theory(&plan).map(|index| (index, &plan.nodes[index])),
         };
         Ok(node.map(|(index, _)| selected(&plan, index)))
     }
@@ -270,6 +279,23 @@ impl<'a> Choice<'a> {
     }
 }
 
+fn deepest_root_theory(plan: &Plan<'_>) -> Option<usize> {
+    plan.nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| {
+            node.source.package.is_project_root && node.source.kind == Kind::TheoryScript
+        })
+        .rev()
+        .max_by_key(|(_, node)| {
+            plan.dependency_order(node)
+                .into_iter()
+                .filter(|&i| plan.nodes[i].source.kind == Kind::TheoryScript)
+                .count()
+        })
+        .map(|(index, _)| index)
+}
+
 enum Checkpoint {
     Ready {
         path: PathBuf,
@@ -279,6 +305,24 @@ enum Checkpoint {
 }
 
 impl Checkpoint {
+    fn from_plan(
+        project: &Project,
+        toolchain: &Toolchain,
+        plan: &Plan<'_>,
+        index: usize,
+    ) -> Result<Self> {
+        let heap_runtime = plan::heap_runtime_key()?;
+        let context = TheoryKeys {
+            plan,
+            toolchain: toolchain.exact_key()?,
+            heap_runtime: &heap_runtime,
+        };
+        let keys = plan.input_keys(&toolchain.action_key);
+        let holbuild = project.holbuild_dir();
+        let outputs = Outputs::new(&holbuild, toolchain);
+        Ok(Self::find(&context, &keys, index, &outputs, &holbuild))
+    }
+
     fn find(
         context: &TheoryKeys<'_>,
         keys: &[String],

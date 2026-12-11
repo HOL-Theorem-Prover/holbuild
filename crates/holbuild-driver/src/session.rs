@@ -18,7 +18,7 @@ use crate::project::Project;
 use crate::project_inputs::ProjectInputs;
 use crate::status::Mode;
 
-use self::checkpoint::Start;
+pub(crate) use self::checkpoint::Start;
 
 pub(crate) fn run(invocation: &Invocation, summary: &mut Summary) -> Result<()> {
     let remote = invocation.value("remote-exec").is_some();

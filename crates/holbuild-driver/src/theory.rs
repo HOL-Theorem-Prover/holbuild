@@ -734,6 +734,8 @@ impl<'a> Theory<'a> {
             modules,
             run.pipeline.is_some(),
             ahead.as_ref().map(Ahead::dir),
+            run.options.preload == crate::execution_options::PreloadMode::Promote
+                && run.checkpoint_mode == TheoryCheckpoint::None,
         );
         write_atomic(&self.stage.join("holbuild-preload.sml"), &text)?;
         self.run(run, &run.base_state, true, ahead.as_ref())

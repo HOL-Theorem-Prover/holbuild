@@ -1,7 +1,7 @@
 use anyhow::Result;
 use holbuild_core::{SpecOption, SpecSwitch};
 
-use crate::execution_options::{CheckpointMode, ExecutionOptions, TacticBudget};
+use crate::execution_options::{CheckpointMode, ExecutionOptions, PreloadMode, TacticBudget};
 use crate::theory::TheoryCheckpoint;
 
 use super::super::{Options, reject};
@@ -69,6 +69,11 @@ impl WorkerPolicy {
             mode,
             seconds,
             switch(SpecSwitch::TraceSteps)?.unwrap_or(false),
+            if switch(SpecSwitch::PromotePreload)? == Some(true) {
+                PreloadMode::Promote
+            } else {
+                PreloadMode::Plain
+            },
         );
         Ok(Self {
             execution,
