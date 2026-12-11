@@ -99,17 +99,33 @@ fun memo_by cache arg f () =
       | NONE => compute ()
   end
 
-val poly_version = memo_by (ref NONE) poly_command (fn poly =>
-  let
-    val run = HolbuildSpawn.run {program = poly, args = ["-v"], stderr = HolbuildSpawn.Merge}
-  in
-    if HolbuildSpawn.succeeded run then trim (#output run)
-    else die ("command failed: " ^ quote poly ^ " -v\n" ^ #output run)
-  end)
-
 val poly_executable_path = memo_by (ref NONE) poly_command (fn poly =>
   let val path = trim (command_output ("command -v " ^ quote poly))
   in FS.fullPath path end)
+
+local
+val track_poly = ref false
+val version_probe = memo_by (ref NONE) poly_command (fn poly =>
+  let
+    val program = if !track_poly then poly_executable_path () else poly
+    val stamp = if !track_poly then HolbuildStatCache.regular_ident program else NONE
+    val run = HolbuildSpawn.run {program = program, args = ["-v"], stderr = HolbuildSpawn.Merge}
+  in
+    if HolbuildSpawn.succeeded run then
+      {version = trim (#output run), selection =
+         if !track_poly andalso HolbuildStatCache.regular_ident program = stamp
+         then Option.map (fn st => (program, st)) stamp else NONE}
+    else die ("command failed: " ^ quote poly ^ " -v\n" ^ #output run)
+  end)
+in
+fun track_poly_selection () = track_poly := true
+fun poly_version () = #version (version_probe ())
+fun selected_poly () =
+  case #selection (version_probe ()) of
+      SOME (path, stamp) =>
+        if HolbuildStatCache.regular_ident path = SOME stamp then SOME (path, stamp) else NONE
+    | NONE => NONE
+end
 
 (* poly -v prints "Poly/ML 5.9.2 Release    RTS version: Arm64-5.9.2 (Git
    version v5.9.2)".  release is the text before "RTS version:", without the

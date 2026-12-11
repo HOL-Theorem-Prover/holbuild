@@ -251,7 +251,10 @@ fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments
   let
     val (executable, startup_stamp) =
       case !started_executable of SOME image => image | NONE => raise PR.Unrecordable "cannot identify the running holbuild"
-    val poly = HolbuildHolSharedCache.poly_executable_path ()
+    val (poly, poly_stamp) =
+      case HolbuildHolSharedCache.selected_poly () of
+          SOME observed => observed
+        | NONE => raise PR.Unrecordable "the Poly/ML executable changed since selecting the toolchain"
     val cwd = OS.FileSys.getDir ()
     val env_skip = PR.execution_env_prefixes
     val env_names =
@@ -306,6 +309,7 @@ fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments
       in
         if HolbuildStatCache.same_ident (before_hash, after_hash) andalso
            (path <> executable orelse HolbuildStatCache.same_ident (before_hash, startup_stamp)) andalso
+           (path <> poly orelse HolbuildStatCache.same_ident (before_hash, poly_stamp)) andalso
            (case Binarymap.peek (read_manifests, path) of SOME expected => expected = SOME hash | NONE => true)
         then ({path = path, stamp = before_hash, racy = PR.racy_at scan before_hash, hash = hash}, value)
         else changed path
@@ -405,9 +409,10 @@ fun checkout_for_plan targets plan node (plan_record : PR.t) ({invocation, absen
     val read_as_input = List.exists (fn (input, _) => input = path) (BP.input_hashes plan)
     val inputs = if read_as_input then List.filter (fn {path = input, ...} => path = input) (#files plan_record)
                  else []
+    val keep_scratch = not read_as_input andalso List.exists (fn input => input = path) (!TheoryCache.scratch_input_files)
   in
     {invocation = invocation, absent = absent,
-     files = inputs @ List.filter (fn {path = input, ...} => input <> path) files, bindings = bindings}
+     files = inputs @ List.filter (fn {path = input, ...} => input <> path orelse keep_scratch) files, bindings = bindings}
   end
 
 fun write_checkout project tc argv targets last_plan_record snapshot options plan keys toolchain_key =

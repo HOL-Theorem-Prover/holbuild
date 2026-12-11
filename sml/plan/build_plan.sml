@@ -942,7 +942,8 @@ fun kind_name source = HolbuildSourceIndex.kind_string (#kind source)
 val readable = HolbuildFileUtil.readable
 
 fun file_hash path =
-  if readable path then HolbuildHash.file_sha256 path
+  if readable path then (HolbuildFileUtil.hash_regular path
+                         handle IO.Io {cause, ...} => raise Error (General.exnMessage cause))
   else raise Error ("extra dependency not found: " ^ path)
 
 val is_dir = HolbuildFileUtil.is_dir
