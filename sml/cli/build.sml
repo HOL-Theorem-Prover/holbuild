@@ -300,7 +300,7 @@ fun run_once mode tc cli_jobs prepared
            toolchain = {hol = HolbuildToolchain.hol tc, state = HolbuildToolchain.base_state tc, key = toolchain_key},
            action_toolchain_key = HolbuildRemoteBuild.action_toolchain_key tc toolchain_key,
            graph = graph, members = members, dirs = dirs, stamps = stamps, index = index, targets = targets}
-        fun write context prior plan keys =
+        fun write runs context prior plan keys =
           let
             val (built, written) =
               time "plan.record.build" (fn () => HolbuildPlanRecord.writer record_dir context prior plan keys)
@@ -309,11 +309,13 @@ fun run_once mode tc cli_jobs prepared
                   HolbuildPlanRecord.Written => ()
                 | HolbuildPlanRecord.NotWritten reason => say ("plan record not written: " ^ reason)
           in
-            last_plan_record := built;
-            if record_mode = HolbuildPlanRecord.Off then ()
-            else if defer_write andalso (record_mode <> HolbuildPlanRecord.Check orelse !planning_ahead)
-            then pending_plan_write := write_now
-            else write_now ()
+            if runs <> !HolbuildGenerators.runs then say "plan record not written: a generator ran"
+            else
+              (last_plan_record := built;
+               if record_mode = HolbuildPlanRecord.Off then ()
+               else if defer_write andalso (record_mode <> HolbuildPlanRecord.Check orelse !planning_ahead)
+               then pending_plan_write := write_now
+               else write_now ())
           end
         fun full {reason, record} =
           let
@@ -321,27 +323,23 @@ fun run_once mode tc cli_jobs prepared
             val members = HolbuildPlanRecord.member_kinds graph
             fun prepare () = with_options (prepare_plan (Project.prepare_source_index "build" resolution project))
             val initial = prepare ()
-            val (planned as ({index, targets, plan, toolchain_key, ...}, _, keys), unsettled) =
+            val (planned as ({index, targets, plan, toolchain_key, ...}, _, keys), plan_runs) =
               if probes_may_follow andalso generator_ran () then
                 let val runs = !HolbuildGenerators.runs
-                    val settled = prepare ()
-                in (settled, runs <> !HolbuildGenerators.runs) end
-              else (initial, generator_ran ())
+                in (prepare (), runs) end
+              else (initial, generator_runs)
             fun record_plan () =
               case stale_source_owner planned of
                   SOME owner =>
                     say ("plan record not written: " ^ HolbuildBuildPlan.logical_name owner ^
                          " writes SML sources and is not up to date")
               | NONE =>
-                  write (context {members = members,
+                  write plan_runs (context {members = members,
                                   dirs = HolbuildPlanRecord.watched_dirs graph (rev (!HolbuildSourceIndex.observed_dirs)),
                                   stamps = Binarymap.mkDict String.compare, index = index,
                                   targets = targets, toolchain_key = toolchain_key})
                     NONE plan (keys ())
-            val _ = if record then
-                      if unsettled then say "plan record not written: a generator ran"
-                      else record_plan ()
-                    else ()
+            val _ = if record then record_plan () else ()
           in
             planned
           end
@@ -371,7 +369,7 @@ fun run_once mode tc cli_jobs prepared
                          (if sliced then ", sliced from other targets' plan)" else ")"))
             val _ =
               if changed orelse changed_keys > 0 orelse sliced then
-                write (context {members = #members record,
+                write generator_runs (context {members = #members record,
                                 dirs = map (fn {path, entries, ...} =>
                                               (path, Binarymap.peek(stamps, path), entries)) (#dirs record),
                                 stamps = stamps, index = index, targets = targets,
