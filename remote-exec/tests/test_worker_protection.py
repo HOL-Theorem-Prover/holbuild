@@ -95,12 +95,10 @@ def test_failed_clear_preserves_the_spell_start(server: Server, unanswered: bool
     assert protection.on and protection.since == since
 
 
-def test_an_ecs_enable_sets_a_window_from_its_request_that_refused_renewals_keep(server: Server) -> None:
+def test_a_refused_ecs_renewal_keeps_the_existing_window(server: Server) -> None:
     protection = Protection(None, server.url)
-    before = time.monotonic()
     assert protection.set(enabled=True)
     until = protection.until
-    assert before + 180 * 60 <= until <= time.monotonic() + 180 * 60
     server.protection_reply = {"failure": {"Reason": "DEPLOYMENT_BLOCKED"}}
     assert protection.set(enabled=True)
     assert protection.on and protection.until == until

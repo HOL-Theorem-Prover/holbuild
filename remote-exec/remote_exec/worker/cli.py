@@ -246,7 +246,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--protection-minutes", type=protection_minutes,
-        default=os.environ.get("REMOTE_EXEC_PROTECTION_MINUTES") or str(PROTECTION_MINUTES),
+        default=os.environ.get("REMOTE_EXEC_PROTECTION_MINUTES") or PROTECTION_MINUTES,
         help="how long each ECS scale-in protection grant lasts; ECS refuses renewals while a scale-in or rolling "
         "deployment wants the task, so a busy task holds it at most this long after the last accepted renewal "
         f"(default: $REMOTE_EXEC_PROTECTION_MINUTES, else {PROTECTION_MINUTES})",
