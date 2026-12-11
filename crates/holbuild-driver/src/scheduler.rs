@@ -411,7 +411,7 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
                     && self.rank.depth[id] >= self.rank.depth[index]
             })
             .count();
-        let allows = self.can_speculate(index);
+        let allows = self.can_speculate(index) && !self.build.cuts_off(index);
         let pipelined = allows
             && ahead + 1 < free
             && self.pending.dependents[index].iter().any(|&id| {
