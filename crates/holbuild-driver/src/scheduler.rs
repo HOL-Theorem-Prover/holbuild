@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Instant;
 
+use holbuild_core::CacheClient;
+
 use anyhow::{Result, anyhow};
 
 use crate::ahead::{Abandoned, AheadWork, Arrival};
@@ -91,12 +93,12 @@ impl<'a> Build<'a> {
         crate::cache_prefetch::while_running(
             &candidates,
             width,
-            |index| self.prefetch(index),
+            |index| self.prefetch(index, None),
             || self.schedule(jobs, status, summary, Mode::Build),
         )
     }
 
-    fn prefetch(&self, index: usize) {
+    pub(crate) fn prefetch(&self, index: usize, transport: Option<&CacheClient>) {
         let plan = self.context.plan;
         let node = &plan.nodes[index];
         if node.source.kind != Kind::TheoryScript || !self.cache_enabled(node) || self.forced(node)
@@ -112,7 +114,7 @@ impl<'a> Build<'a> {
             return;
         }
         self.cache
-            .prefetch(key, &self.policy(self.budget(node).step));
+            .prefetch(key, &self.policy(self.budget(node).step), transport);
     }
 
     pub(crate) fn restore_only(
@@ -348,6 +350,25 @@ impl<'a> Build<'a> {
             && node.target
             && node.source.kind == Kind::TheoryScript
             && dependents.is_empty()
+    }
+
+    pub(crate) fn built_here(&self, index: usize, check_only: bool) -> bool {
+        let plan = self.context.plan;
+        let node = &plan.nodes[index];
+        if self.up_to_date(index) {
+            return true;
+        }
+        !check_only
+            && self
+                .cache
+                .verified_local(
+                    &self.keys[index],
+                    &self.policy(self.budget(node).step),
+                    |manifest| {
+                        manifest.check_extra_outputs(node.extra_outputs.iter().map(String::as_str))
+                    },
+                )
+                .is_some()
     }
 
     pub(crate) fn settled(&self, index: usize) -> bool {

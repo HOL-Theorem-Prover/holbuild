@@ -97,7 +97,7 @@ impl SpecExport<'_> {
             crate::project::require_online("upload action specs")?;
         }
         let cache = cache.context("action-spec needs a remote cache: pass --remote-cache URL")?;
-        let include = self.uncached(cache, probes, quiet, &BTreeSet::new())?;
+        let include = self.uncached(cache, probes, quiet, &BTreeSet::new(), &BTreeSet::new())?;
         let directory = self.project.holbuild_dir().join("action-specs");
         print!(
             "{}",
@@ -121,12 +121,15 @@ impl SpecExport<'_> {
         probes: usize,
         quiet: bool,
         forced: &BTreeSet<String>,
+        built_here: &BTreeSet<usize>,
     ) -> Result<BTreeSet<usize>> {
         let mut theories = Vec::new();
         for (index, node) in self.plan.nodes.iter().enumerate() {
             if node.source.kind == Kind::TheoryScript {
                 check_remote(node)?;
-                theories.push(index);
+                if !built_here.contains(&index) {
+                    theories.push(index);
+                }
             }
         }
         if theories.is_empty() || std::env::var("HOLBUILD_OFFLINE").as_deref() == Ok("1") {
@@ -136,40 +139,83 @@ impl SpecExport<'_> {
         if !quiet {
             eprintln!("checking remote cache: 0/{total} theories");
         }
-        let width = total.min(probes);
-        let include = thread::scope(|scope| {
-            let workers: Vec<_> = (0..width)
-                .map(|offset| {
-                    let theories = &theories;
-                    scope.spawn(move || {
-                        theories.iter().skip(offset).step_by(width).try_fold(
-                            Vec::new(),
-                            |mut missing, &index| {
-                                if forced.contains(&self.keys[index])
-                                    || !self.cached(cache, index)?
-                                {
-                                    missing.push(index);
-                                }
-                                Ok::<_, anyhow::Error>(missing)
-                            },
-                        )
-                    })
-                })
-                .collect();
-            let mut include = BTreeSet::new();
-            for worker in workers {
-                include.extend(
-                    worker
-                        .join()
-                        .map_err(|_| anyhow::anyhow!("remote cache check thread panicked"))??,
-                );
-            }
-            Ok::<_, anyhow::Error>(include)
+        let include = select_indices(&theories, probes, |index| {
+            Ok(forced.contains(&self.keys[index]) || !self.cached(cache, index)?)
         })?;
         if !quiet {
             eprintln!("checking remote cache: {total}/{total} theories");
         }
         Ok(include)
+    }
+
+    pub(crate) fn built_here(
+        &self,
+        build: &crate::scheduler::Build<'_>,
+        probes: usize,
+        forced: &BTreeSet<String>,
+    ) -> Result<BTreeSet<usize>> {
+        let candidates: Vec<_> = self
+            .plan
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(index, node)| {
+                node.source.kind == Kind::TheoryScript
+                    && !forced.contains(&self.keys[*index])
+                    && !self.options.forces(node)
+                    && !self.options.tracing.steps
+            })
+            .map(|(index, _)| index)
+            .collect();
+        select_indices(&candidates, probes, |index| {
+            let node = &self.plan.nodes[index];
+            Ok(build.built_here(index, self.check_targets.contains(&node.source_index())))
+        })
+    }
+
+    pub(crate) fn missing_dependencies(
+        &self,
+        included: &BTreeSet<usize>,
+        built_here: &BTreeSet<usize>,
+        probes: usize,
+        available: impl Fn(usize) -> Result<bool> + Sync,
+    ) -> Result<BTreeSet<usize>> {
+        let mut needed = vec![false; self.plan.nodes.len()];
+        let mut candidates = Vec::new();
+        for (index, node) in self.plan.nodes.iter().enumerate().rev() {
+            if included.contains(&index) {
+                needed[index] = true;
+            } else if needed[index] && built_here.contains(&index) {
+                candidates.push(index);
+            }
+            if needed[index] {
+                for &parent in node.dependencies() {
+                    needed[parent] = true;
+                }
+            }
+        }
+        select_indices(&candidates, probes, |index| Ok(!available(index)?))
+    }
+
+    pub(crate) fn available<C>(
+        &self,
+        cache: &CacheClient,
+        ledger: &Ledger,
+        index: usize,
+        publish: C,
+    ) -> Result<bool>
+    where
+        C: FnOnce() -> Result<bool>,
+    {
+        let key = &self.keys[index];
+        if ledger.knows(LedgerEntry::Theory, key) {
+            return Ok(true);
+        }
+        let found = self.cached(cache, index)? || publish()?;
+        if found {
+            ledger.learn(LedgerEntry::Theory, key);
+        }
+        Ok(found)
     }
 
     fn cached(&self, cache: &CacheClient, index: usize) -> Result<bool> {
@@ -204,6 +250,11 @@ impl SpecExport<'_> {
                 ..policy
             },
         )?)
+    }
+
+    pub(crate) fn prefetches(&self, index: usize) -> bool {
+        let node = &self.plan.nodes[index];
+        node.source.kind == Kind::TheoryScript && !self.check_targets.contains(&node.source_index())
     }
 
     pub(crate) fn batch(
@@ -468,6 +519,35 @@ impl SpecExport<'_> {
         }
         Ok(())
     }
+}
+
+fn select_indices(
+    candidates: &[usize],
+    width: usize,
+    include: impl Fn(usize) -> Result<bool> + Sync,
+) -> Result<BTreeSet<usize>> {
+    let width = candidates.len().min(width);
+    thread::scope(|scope| {
+        let include = &include;
+        let workers: Vec<_> = (0..width)
+            .map(|offset| {
+                scope.spawn(move || {
+                    let mut selected = Vec::new();
+                    for &index in candidates.iter().skip(offset).step_by(width) {
+                        if include(index)? {
+                            selected.push(index);
+                        }
+                    }
+                    Ok::<_, anyhow::Error>(selected)
+                })
+            })
+            .collect();
+        let mut selected = BTreeSet::new();
+        for worker in workers {
+            selected.extend(worker.join().expect("parallel cache selection")?);
+        }
+        Ok(selected)
+    })
 }
 
 fn check_targets(plan: &Plan<'_>) -> BTreeSet<usize> {

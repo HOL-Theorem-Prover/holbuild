@@ -32,6 +32,18 @@ pub(crate) struct TheoryManifest {
 }
 
 impl TheoryManifest {
+    pub(crate) fn check_extra_outputs<'a>(
+        &self,
+        declarations: impl Iterator<Item = &'a str>,
+    ) -> Result<()> {
+        let expected: std::collections::BTreeSet<_> = declarations.map(extra_role).collect();
+        let actual = self.blobs.keys().filter(|role| role.starts_with("extra:"));
+        if !actual.eq(expected.iter()) {
+            bail!("cache manifest extra outputs do not match the action declaration");
+        }
+        Ok(())
+    }
+
     pub(crate) fn parse(text: &str, key: &str) -> Result<Self> {
         let mut lines = text.lines().filter(|line| !line.is_empty());
         if lines.next() != Some(HEADER) {

@@ -557,6 +557,8 @@ val _ = let val input = TextIO.openIn "generated/value.txt"
         in if text = "generated input" then () else raise Fail text end
 SML
 printf '\n[actions.ReaderTheory]\ndeps = ["WriterTheory"]\n' >> "$P/holproject.toml"
+compare_cli theory-generated-detach --remote-cache http://127.0.0.1:9 \
+  build --remote-exec http://127.0.0.1:9 --detach ReaderTheory
 overlay_rev=$(init_git_repo "$overlay_repo")
 project theory-dependency-input-overlay
 printf '\n[dependencies.overlay-input-dep]\ngit = "%s"\nrev = "%s"\n' \

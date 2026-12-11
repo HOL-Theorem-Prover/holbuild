@@ -280,8 +280,21 @@ pub(crate) fn build_and_inspect(
     let analysis = Analysis::new(&toolchain, &cache_root, workers);
     let sigobj_dir = toolchain.holdir.join("sigobj");
     let sigobj = Sigobj(&sigobj_dir);
+    let remote_options = if dry_run || export {
+        None
+    } else {
+        RemoteOptions::read(invocation)?
+    };
+    let route = if export {
+        BuildRoute::Export
+    } else {
+        remote_options
+            .as_ref()
+            .map_or(BuildRoute::Local, BuildRoute::Remote)
+    };
     let run = LocalExecution {
         invocation,
+        route,
         hol: graph.hol()?,
         remote: remote.as_ref(),
         project: &project,
@@ -319,8 +332,28 @@ struct LocalTargets<'a> {
     dry_run: bool,
 }
 
+#[derive(Clone, Copy)]
+enum BuildRoute<'a> {
+    Local,
+    Restore,
+    Export,
+    Remote(&'a RemoteOptions),
+}
+
+#[derive(Clone, Copy)]
+struct PlanUse<'a> {
+    targets: Option<&'a LocalTargets<'a>>,
+    route: BuildRoute<'a>,
+}
+
+struct GeneratedSources<'a> {
+    route: BuildRoute<'a>,
+    rebuilt: bool,
+}
+
 struct LocalExecution<'a> {
     invocation: &'a Invocation,
+    route: BuildRoute<'a>,
     hol: &'a project::GitDependency,
     remote: Option<&'a CacheClient>,
     project: &'a Project,
@@ -367,21 +400,15 @@ impl LocalExecution<'_> {
             .restore(&inventory, resolve)
             .map_or_else(|| discover(&mut record), Ok)?;
         let draft = self.draft(&sources, &targets, &mut record)?;
-        let owners = self.stale_source_owners(&sources, draft.owners())?;
-        let plan = if owners.is_empty() || request.dry_run {
-            if let Some(owner) = owners.first() {
-                record.skip_source_owner(&sources[*owner].logical);
-            }
-            draft.finish_recorded(Some(&mut record))?
-        } else {
+        let GeneratedSources { route, rebuilt } =
+            self.build_source_owners(&sources, draft.owners(), request, &mut record, summary)?;
+        let plan = if rebuilt {
             drop(draft);
-            record.announce_source_owner(&sources[owners[0]].logical);
-            let plan = Plan::new(&sources, &owners, self.analysis, self.sigobj)?;
-            let keys = plan.input_keys(&self.toolchain.action_key);
-            self.execute(&sources, &plan, &keys, None, summary, || {})?;
             record.restart("theories that write SML sources ran");
             (sources, targets) = discover(&mut record)?;
             self.full_plan(&sources, &targets, &mut record)?
+        } else {
+            draft.finish_recorded(Some(&mut record))?
         };
         let rediscovered =
             if let Some(reason) = self.record_fallback_reason(&plan, &sources, &record)? {
@@ -420,11 +447,86 @@ impl LocalExecution<'_> {
             plan.describe(&keys);
             return Ok(None);
         }
-        let work = self.execute(sources, &plan, &keys, Some(request), summary, record)?;
+        let purpose = PlanUse {
+            targets: Some(request),
+            route,
+        };
+        let work = self.execute(sources, &plan, &keys, purpose, summary, record)?;
         if work.is_some() {
             inspect(self.project, &plan, self.toolchain)?;
         }
         Ok(work)
+    }
+
+    fn build_source_owners(
+        &self,
+        sources: &[sources::Source],
+        candidates: Vec<usize>,
+        request: &LocalTargets<'_>,
+        record: &mut PlanRecord,
+        summary: &mut Summary,
+    ) -> Result<GeneratedSources<'_>> {
+        let route = if candidates.is_empty() || request.dry_run {
+            self.route
+        } else {
+            self.route_after_generated(summary)?
+        };
+        let owners = self.stale_source_owners(sources, candidates)?;
+        if owners.is_empty() || request.dry_run {
+            if let Some(&owner) = owners.first() {
+                record.skip_source_owner(&sources[owner].logical);
+            }
+            return Ok(GeneratedSources {
+                route,
+                rebuilt: false,
+            });
+        }
+        record.announce_source_owner(&sources[owners[0]].logical);
+        let plan = Plan::new(sources, &owners, self.analysis, self.sigobj)?;
+        let keys = plan.input_keys(&self.toolchain.action_key);
+        let purpose = PlanUse {
+            targets: None,
+            route: match route {
+                BuildRoute::Export => BuildRoute::Local,
+                other => other,
+            },
+        };
+        self.execute(sources, &plan, &keys, purpose, summary, || {})?;
+        Ok(GeneratedSources {
+            route,
+            rebuilt: true,
+        })
+    }
+
+    fn route_after_generated(&self, summary: &mut Summary) -> Result<BuildRoute<'_>> {
+        let BuildRoute::Remote(options) = self.route else {
+            return Ok(self.route);
+        };
+        match &options.mode {
+            RemoteMode::Build => Ok(self.route),
+            RemoteMode::Detach => bail!(
+                "remote execution: {}",
+                crate::remote_build::GENERATED_REASON
+            ),
+            RemoteMode::Attach(batch) => {
+                let cache = self
+                    .remote
+                    .context("--remote-exec needs a remote cache: pass --remote-cache URL")?;
+                let coordinator = Coordinator::new(&options.coordinator)?;
+                options.follow_generated(
+                    &coordinator,
+                    batch,
+                    cache,
+                    self.holbuild,
+                    &mut summary.fleet,
+                )?;
+                Ok(if options.remote_only {
+                    BuildRoute::Restore
+                } else {
+                    BuildRoute::Local
+                })
+            }
+        }
     }
 
     fn verify_record(
@@ -555,7 +657,7 @@ impl LocalExecution<'_> {
         sources: &[crate::sources::Source],
         plan: &Plan<'_>,
         keys: &[String],
-        request: Option<&LocalTargets<'_>>,
+        PlanUse { targets, route }: PlanUse<'_>,
         summary: &mut Summary,
         record: impl FnOnce(),
     ) -> Result<Option<u64>> {
@@ -571,7 +673,7 @@ impl LocalExecution<'_> {
             self.sigobj,
             self.options.uses_proof_steps(),
         )?;
-        if request.is_some() && self.invocation.command != "action-spec" {
+        if targets.is_some() && self.invocation.command != "action-spec" {
             summary.observe(self.project, plan, sources.len());
             dump_keys_if_requested(&theory_keys, keys)?;
         }
@@ -586,32 +688,14 @@ impl LocalExecution<'_> {
             cache: &self.cache,
             cache_policy: &self.cache_policy,
             tactic_timeouts: &tactic_timeouts,
-            check_only: request.is_some_and(|request| !request.requested.is_empty())
+            check_only: targets.is_some_and(|request| !request.requested.is_empty())
                 && self.options.kind == ExecutionKind::CheckOnly,
             remote_settled: &std::collections::BTreeSet::new(),
             remote_checks: &std::collections::BTreeSet::new(),
         };
-        if let Some(request) = request {
-            let specs = SpecExport::for_build(
-                self.project,
-                self.hol,
-                &build,
-                !request.requested.is_empty(),
-            );
-            self.run_planned(&build, summary, &specs, record)
-        } else {
-            let mut status = status::Status::new(
-                self.options.mode,
-                self.started,
-                plan.nodes.len(),
-                self.workers,
-            );
-            let result = self
-                .cache
-                .with_cpu_pressure(|| build.run(self.workers, &mut status, summary));
-            status.finish()?;
-            result.map(Some)
-        }
+        let named = targets.is_some_and(|request| !request.requested.is_empty());
+        let specs = SpecExport::for_build(self.project, self.hol, &build, named);
+        self.run_planned(&build, summary, &specs, route, record)
     }
 
     fn run_planned(
@@ -619,19 +703,19 @@ impl LocalExecution<'_> {
         build: &scheduler::Build<'_>,
         summary: &mut Summary,
         specs: &SpecExport<'_>,
+        route: BuildRoute<'_>,
         record: impl FnOnce(),
     ) -> Result<Option<u64>> {
         let probes = build.cache_policy.prefetch.unwrap_or(16);
-        let status_mode = status::Mode::for_matches(&self.invocation.options);
+        let status_mode = self.options.mode;
         let invocation = self.invocation;
         let quiet = status_mode == status::Mode::Quiet;
-        if invocation.command == "action-spec" {
+        if matches!(route, BuildRoute::Export) {
             record();
             SpecExport::check_export(invocation.kernel(), build.cache_policy.disabled)?;
             specs.print(self.remote, invocation.flag("upload"), probes, quiet)?;
             return Ok(None);
         }
-        let remote_options = RemoteOptions::read(invocation)?;
         let mut status = status::Status::new(
             status_mode,
             self.started,
@@ -639,9 +723,13 @@ impl LocalExecution<'_> {
             self.workers,
         );
         let result = build.cache.with_cpu_pressure(|| {
-            let Some(options) = &remote_options else {
+            let BuildRoute::Remote(options) = route else {
                 record();
-                return build.run(self.workers, &mut status, summary);
+                return if matches!(route, BuildRoute::Restore) {
+                    build.restore_only(self.workers, &mut status, summary)
+                } else {
+                    build.run(self.workers, &mut status, summary)
+                };
             };
             let cache = self
                 .remote
@@ -654,13 +742,15 @@ impl LocalExecution<'_> {
                 specs,
                 options,
                 probes,
+                prefetch_width: build
+                    .cache_policy
+                    .prefetch
+                    .unwrap_or_else(|| (2 * self.workers).max(50)),
                 quiet,
             }
             .run(build, self.workers, &mut status, summary, record)
         });
-        if remote_options
-            .as_ref()
-            .is_some_and(|options| matches!(options.mode, RemoteMode::Detach))
+        if matches!(route, BuildRoute::Remote(options) if matches!(options.mode, RemoteMode::Detach))
         {
             return result.map(|_| None);
         }

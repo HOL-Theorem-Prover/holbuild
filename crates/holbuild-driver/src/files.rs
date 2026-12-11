@@ -10,12 +10,12 @@ pub(crate) fn readable(path: &Path) -> bool {
     rustix::fs::access(path, rustix::fs::Access::READ_OK).is_ok()
 }
 
-/// Replaces PATH with TEXT so readers see the old or the new file whole.
-pub(crate) fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+/// Replaces a file atomically so concurrent readers see a complete version.
+pub(crate) fn write_atomic(path: &Path, contents: &(impl AsRef<[u8]> + ?Sized)) -> io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    file.write_all(text.as_bytes())?;
+    file.write_all(contents.as_ref())?;
     file.persist(path)?;
     Ok(())
 }
