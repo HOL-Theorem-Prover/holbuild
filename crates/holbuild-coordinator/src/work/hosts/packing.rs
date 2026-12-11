@@ -1,16 +1,13 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
-use std::time::Duration;
 
 use holbuild_core::{WorkerIdentity, WorkerKind, WorkerTier};
 use tokio::time::Instant;
 
-use super::{HOST_TTL, Hosts, Report, Sighting};
+use super::{HOST_TTL, Hosts, LeaseState, Report, Sighting, TURNAROUND};
 use crate::work::Work;
 use crate::work::claims::Poll;
 use crate::work::queue::Packing;
-
-const TURNAROUND: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy)]
 pub(in crate::work) struct Demand {
@@ -85,10 +82,9 @@ impl Work {
         identity: &'a WorkerIdentity,
         ahead: bool,
     ) -> ClaimActivity<'a> {
-        self.hosts
-            .lock()
-            .expect("host mutex")
-            .activity(identity, ahead, true);
+        let mut hosts = self.hosts.lock().expect("host mutex");
+        hosts.activity(identity, ahead, true);
+        hosts.observe_worker(&self.spans, identity);
         ClaimActivity {
             work: self,
             identity,
@@ -249,7 +245,9 @@ impl Hosts {
 
     fn ordinary(&self, now: Instant) -> impl Iterator<Item = &super::HostedLease> {
         self.leases.values().filter(move |lease| {
-            !lease.finishing && lease.kind == WorkerKind::Ordinary && lease.until > now
+            lease.state != LeaseState::Finishing
+                && lease.kind == WorkerKind::Ordinary
+                && lease.until > now
         })
     }
 
@@ -263,6 +261,7 @@ impl Hosts {
             return;
         };
         sighting.ahead |= ahead;
+        sighting.at = Instant::now();
         if starting {
             sighting.claims += 1;
         } else {
@@ -302,10 +301,8 @@ pub(in crate::work) struct ClaimActivity<'a> {
 
 impl Drop for ClaimActivity<'_> {
     fn drop(&mut self) {
-        self.work
-            .hosts
-            .lock()
-            .expect("host mutex")
-            .activity(self.identity, self.ahead, false);
+        let mut hosts = self.work.hosts.lock().expect("host mutex");
+        hosts.activity(self.identity, self.ahead, false);
+        hosts.observe_worker(&self.work.spans, self.identity);
     }
 }

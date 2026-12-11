@@ -5,7 +5,7 @@ use holbuild_core::{WorkerHost, WorkerKind};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use super::{Failures, HOST_TTL, HostedLease, Hosts, RESULT_TTL, Report};
+use super::{Failures, HOST_TTL, HostedLease, Hosts, LeaseState, RESULT_TTL, Report};
 use crate::work::Work;
 
 struct LiveLease {
@@ -133,7 +133,7 @@ impl Hosts {
                         worker: row.worker,
                         kind,
                         until,
-                        finishing: true,
+                        state: LeaseState::Finishing,
                         burst: false,
                     },
                 );
@@ -157,7 +157,7 @@ impl Hosts {
                 worker: row.worker,
                 kind,
                 until,
-                finishing: false,
+                state: LeaseState::Restored,
                 burst: row
                     .tiers
                     .is_some_and(|tiers| tiers.iter().any(|tier| tier == "high")),

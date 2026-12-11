@@ -1,15 +1,16 @@
 """Claims served by independent coordinators using the same database."""
 
 import asyncio
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import Mapping
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
-import pytest_asyncio
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from helpers import (
+    CLIENT,
     WORKER,
     claim,
     claim_named,
@@ -21,19 +22,10 @@ from helpers import (
     submit,
 )
 
-from .conftest import Backend, coordinator_process, wait_for_blocked_backend
+from .conftest import wait_for_blocked_backend
 
 
 RUN_ADMISSION = sa.select(sa.func.pg_advisory_xact_lock(1752132706, 1))
-
-
-@pytest_asyncio.fixture
-async def replica(
-    coordinator_binary: Backend, coordinator_environment: Mapping[str, str]
-) -> AsyncIterator[httpx.AsyncClient]:
-    async with coordinator_process(coordinator_binary, coordinator_environment) as process:
-        async with httpx.AsyncClient(base_url=process.url, timeout=5, trust_env=False) as http:
-            yield http
 
 
 @pytest.mark.parametrize(
@@ -146,9 +138,10 @@ async def test_run_admission_waiters_leave_connections_for_heartbeats_and_comple
     await submit(http, ["build"])
     token = await claim_named(http, "build")
     await submit(http, ["run"], **{"class": "run"})
+    claimers = [f"w{i}" for i in range(20)]
     async with asyncio.TaskGroup() as claims, remote_exec_engine.begin() as hold:
         await hold.execute(RUN_ADMISSION)
-        waiting = [claims.create_task(claim(http, worker=f"w{i}")) for i in range(20)]
+        waiting = [claims.create_task(claim(http, worker=worker)) for worker in claimers]
         await wait_for_blocked_backend(hold, 2)
         renewed = await http.post(f"/v1/work/{token}/heartbeat", headers=WORKER, timeout=2)
         assert renewed.is_success, renewed.text
@@ -156,8 +149,17 @@ async def test_run_admission_waiters_leave_connections_for_heartbeats_and_comple
         assert completed.is_success, completed.text
         for waiter in waiting:
             waiter.cancel()
+        await asyncio.gather(*waiting, return_exceptions=True)
     response = await claim(http, worker="after-cancel", wait_s=2)
     assert response is not None and response["theory"] == "pkg:run"
+    attempts = sa.table("attempts", sa.column("worker"))
+    async with remote_exec_engine.connect() as connection:
+        assert (
+            await connection.scalar(
+                sa.select(sa.func.count()).select_from(attempts).where(attempts.c.worker.in_(claimers))
+            )
+            == 0
+        )
 
 
 async def test_a_waiting_claim_finds_an_action_another_coordinator_process_made_ready(
@@ -172,3 +174,25 @@ async def test_a_waiting_claim_finds_an_action_another_coordinator_process_made_
         await submit(http, ["a"])
         response = await asyncio.wait_for(waiting, 8)
     assert response.is_success and response.json()["theory"] == "pkg:a", response.text
+
+
+@pytest.mark.parametrize(
+    "coordinator_overrides",
+    [{"database_pool_size": 1, "database_pool_timeout_s": 0.2}],
+    indirect=True,
+)
+async def test_a_request_that_finds_no_free_database_connection_answers_503(
+    http: httpx.AsyncClient, remote_exec_engine: AsyncEngine
+) -> None:
+    batch = UUID(await submit(http, ["build"]))
+    token = await claim_named(http, "build")
+    batches = sa.table("batches", sa.column("id"))
+    async with asyncio.TaskGroup() as requests:
+        async with remote_exec_engine.begin() as hold:
+            await hold.execute(sa.select(batches.c.id).where(batches.c.id == batch).with_for_update())
+            finishing = requests.create_task(complete(http, token, result("build", "failed", "proof")))
+            await wait_for_blocked_backend(hold)
+            response = await http.get(f"/v1/batches/{uuid4()}/events", headers=CLIENT)
+            assert (response.status_code, response.json()) == (503, {"detail": "database busy"})
+            assert response.headers["Retry-After"] == "5"
+    assert finishing.result().is_success, finishing.result().text

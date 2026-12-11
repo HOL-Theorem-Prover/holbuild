@@ -256,7 +256,7 @@ jobs:
       - name: Apply the coordinator migrations
         env:
           SQLX_OFFLINE: "true"
-        run: cargo run --locked -p holbuild-coordinator -- migrate
+        run: REMOTE_EXEC_DATABASE_URL="$DATABASE_URL" cargo run --locked -p holbuild-coordinator -- migrate
       - name: Check SQLx descriptions against PostgreSQL 17
         env:
           SQLX_OFFLINE: "false"

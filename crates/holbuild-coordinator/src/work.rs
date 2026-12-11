@@ -174,7 +174,6 @@ impl Work {
             let arrived = poll.arrived;
             work.report(&identity, true, false);
             let _activity = work.claim_activity(&identity, poll.request.ahead);
-            work.spans.observe(&identity, "waiting");
             let result = work.poll(poll, &mut client).await;
             if let Ok(lease) = &result {
                 let held = lease.as_ref().map(|delivery| delivery.token);
@@ -186,7 +185,6 @@ impl Work {
                     return;
                 }
             }
-            work.spans.observe(&identity, "quiet");
             let _answer = client.send(result);
         });
         Ok(receiver)
@@ -194,8 +192,6 @@ impl Work {
 
     pub(crate) fn worker_report(&self, worker: &WorkerIdentity, idle: bool, draining: bool) {
         self.report(worker, idle, draining);
-        self.spans
-            .observe(worker, if draining { "draining" } else { "quiet" });
         if let Some(host) = &worker.host {
             self.host_changed(&host.id, false);
         }
@@ -220,6 +216,12 @@ impl Work {
         };
         let was_blocked = blocked(&hosts);
         hosts.report(worker, idle, draining, now);
+        hosts.observe_worker(&self.spans, worker);
+        if worker.kind == WorkerKind::Check
+            && let Some(base) = worker.host_workers
+        {
+            self.spans.check_host(&host.id, base);
+        }
         let room_freed = was_blocked && !blocked(&hosts);
         drop(hosts);
         if room_freed || draining {
@@ -234,7 +236,8 @@ impl Work {
         arrived: DateTime<Utc>,
     ) -> Result<Option<i32>, sqlx::Error> {
         if let Some(host) = &body.host {
-            self.hosts
+            let _reported = self
+                .hosts
                 .lock()
                 .expect("host mutex")
                 .observe(host, Instant::now());

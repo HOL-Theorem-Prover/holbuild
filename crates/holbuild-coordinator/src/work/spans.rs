@@ -3,12 +3,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use holbuild_core::WorkerIdentity;
+use holbuild_core::WorkerTier;
 use serde::Serialize;
 use sqlx::types::Json;
 use uuid::Uuid;
 
-use super::{Work, kind, tier_name};
+use super::{Work, tier_name};
 
 pub(super) struct Spans {
     process: String,
@@ -19,7 +19,7 @@ pub(super) struct Spans {
 
 #[derive(Default)]
 struct State {
-    active: BTreeMap<(String, String), Span>,
+    active: BTreeMap<(String, Option<String>), Span>,
     offered_bases: HashMap<String, (i32, DateTime<Utc>)>,
     opened: Vec<Span>,
     closed: Vec<Span>,
@@ -37,6 +37,16 @@ struct Span {
     ended_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Observation<'a> {
+    pub(super) host: &'a str,
+    pub(super) worker: Option<&'a str>,
+    pub(super) tiers: Option<&'a [WorkerTier]>,
+    pub(super) kind: &'static str,
+    pub(super) rank: u16,
+    pub(super) state: Option<&'static str>,
+}
+
 impl Default for Spans {
     fn default() -> Self {
         Self {
@@ -49,25 +59,17 @@ impl Default for Spans {
 }
 
 impl Spans {
-    pub(super) fn observe(&self, identity: &WorkerIdentity, state: &'static str) {
-        let Some(host) = &identity.host else {
-            return;
-        };
-        let kind = format!("{}@{}", kind(identity.kind), self.process);
+    pub(super) fn observe(&self, observation: Observation<'_>, at: DateTime<Utc>) {
+        let kind = format!("{}@{}", observation.kind, self.process);
         let mut current = self.state.lock().expect("span mutex");
-        let at = Utc::now();
-        if let Some(base) = identity.host_workers {
-            current.base(
-                &host.id,
-                i32::try_from(base).expect("validated host_workers"),
-                at,
-            );
-        }
-        let key = (host.id.clone(), identity.worker.clone());
+        let key = (
+            observation.host.to_owned(),
+            observation.worker.map(str::to_owned),
+        );
         if current
             .active
             .get(&key)
-            .is_some_and(|span| span.state == state && span.kind == kind)
+            .is_some_and(|span| Some(span.state) == observation.state && span.kind == kind)
         {
             return;
         }
@@ -75,22 +77,33 @@ impl Spans {
             old.ended_at = Some(at);
             current.closed.push(old);
         }
-        let tiers = std::iter::once(identity.tier)
-            .chain(identity.also_claim.iter().copied())
-            .map(tier_name)
-            .collect();
+        let Some(state) = observation.state else {
+            return;
+        };
         let span = Span {
-            host: host.id.clone(),
-            worker: Some(identity.worker.clone()),
-            tiers: Some(tiers),
+            host: key.0.clone(),
+            worker: key.1.clone(),
+            tiers: observation
+                .tiers
+                .map(|tiers| tiers.iter().copied().map(tier_name).collect()),
             kind,
             state,
-            rank: i32::from(host.rank),
+            rank: i32::from(observation.rank),
             started_at: at,
-            ended_at: None,
+            ended_at: (state == "gone").then_some(at),
         };
-        current.active.insert(key, span.clone());
+        if span.ended_at.is_none() {
+            current.active.insert(key, span.clone());
+        }
         current.opened.push(span);
+    }
+
+    pub(super) fn check_host(&self, host: &str, base: u32) {
+        self.state.lock().expect("span mutex").base(
+            host,
+            i32::try_from(base).expect("validated host_workers"),
+            Utc::now(),
+        );
     }
 }
 
@@ -143,7 +156,7 @@ impl Work {
         let work = Arc::clone(self);
         Ok(tokio::spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
                 if let Err(error) = work.flush_spans(false).await {
                     eprintln!("recording fleet observations: {error}");
                 }
@@ -154,6 +167,12 @@ impl Work {
     pub(crate) async fn flush_spans(&self, stopping: bool) -> Result<(), sqlx::Error> {
         let _flushing = self.spans.flushing.lock().await;
         let now = Utc::now();
+        if !stopping {
+            self.hosts
+                .lock()
+                .expect("host mutex")
+                .observe_states(&self.spans, now);
+        }
         let (opened, closed) = self
             .spans
             .state

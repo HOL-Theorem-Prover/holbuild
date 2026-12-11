@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use holbuild_core::{ActionFailure, ActionResult, InlineBlob, ResultStatus};
 use sqlx::PgConnection;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::batches;
@@ -391,6 +392,7 @@ impl Work {
         arrived: DateTime<Utc>,
     ) -> Result<Option<Uuid>, CompleteError> {
         let record = ResultRecord::new(result);
+        let local = self.hosts.lock().expect("host mutex").is_local_lease(token);
         let mut db = self.db.begin().await?;
         let Some(completion) =
             LockedCompletion::read(&mut db, token, record.failure.is_none()).await?
@@ -423,7 +425,7 @@ impl Work {
         db.commit().await?;
         self.ahead.ended(token);
         self.release_completed_room(token, &record);
-        self.after_completion(token, batch, &action, &record, &decision)
+        self.after_completion(token, batch, &action, &record, &decision, local)
             .await?;
         Ok(Some(batch))
     }
@@ -625,17 +627,19 @@ impl Work {
         action: &LeasedAction,
         record: &ResultRecord<'_>,
         decision: &Decision,
+        local: bool,
     ) -> Result<(), sqlx::Error> {
-        if let Some(host) = &action.host {
+        if local && let Some(host) = &action.host {
             let kind = if action.kind.as_deref() == Some("check") {
                 holbuild_core::WorkerKind::Check
             } else {
                 holbuild_core::WorkerKind::Ordinary
             };
-            self.hosts
-                .lock()
-                .expect("host mutex")
-                .result(host, kind, batch, record.failure);
+            let quarantined = {
+                let mut hosts = self.hosts.lock().expect("host mutex");
+                hosts.result(host, kind, batch, record.failure);
+                hosts.quarantined(host, kind, Instant::now()).is_some()
+            };
             self.note_locality(Observation {
                 batch,
                 key: &action.input_key,
@@ -647,6 +651,7 @@ impl Work {
                 context: record.context_update(),
                 refused: record.failure == Some(ActionFailure::MemoryRefused),
                 publication: record.result.publication,
+                quarantined,
             });
         }
         if record.promotes(action) {

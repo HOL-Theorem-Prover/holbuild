@@ -3,8 +3,11 @@ mod batch;
 mod events;
 mod worker;
 
+use std::future::IntoFuture;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, State};
@@ -12,10 +15,12 @@ use axum::http::header;
 use axum::middleware::{from_fn, from_fn_with_state};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
+use futures_util::future::{Either, select};
 use holbuild_core::CacheNode;
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::migrations::database_url;
@@ -101,16 +106,33 @@ pub(crate) async fn serve(host: IpAddr, port: u16) -> Result<(), Box<dyn std::er
     .router();
     let socket = TcpListener::bind((host, port)).await?;
     eprintln!("coordinator listening on {}", socket.local_addr()?);
-    axum::serve(
+    serve_until_shutdown(socket, app).await?;
+    span_writer.abort();
+    let _stopped = span_writer.await;
+    tokio::time::timeout(Duration::from_secs(2), work.flush_spans(true)).await??;
+    Ok(())
+}
+
+async fn serve_until_shutdown(socket: TcpListener, app: Router) -> std::io::Result<()> {
+    let (stopping, stop) = oneshot::channel();
+    let server = axum::serve(
         socket,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown())
-    .await?;
-    span_writer.abort();
-    let _stopped = span_writer.await;
-    tokio::time::timeout(std::time::Duration::from_secs(2), work.flush_spans(true)).await??;
-    Ok(())
+    .with_graceful_shutdown(async {
+        let _stopped = stop.await;
+    })
+    .into_future();
+    let mut server = pin!(server);
+    match select(server.as_mut(), pin!(shutdown())).await {
+        Either::Left((result, _signal)) => result,
+        Either::Right(((), draining)) => {
+            let _notified = stopping.send(());
+            tokio::time::timeout(Duration::from_secs(2), draining)
+                .await
+                .unwrap_or(Ok(()))
+        }
+    }
 }
 
 async fn openapi() -> impl IntoResponse {

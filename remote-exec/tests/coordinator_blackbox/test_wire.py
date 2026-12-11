@@ -7,10 +7,13 @@ from urllib.parse import urlparse
 from uuid import UUID
 
 import httpx
+import pytest
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from helpers import (
+    CLIENT_TOKEN,
+    WORKER_TOKEN,
     CLIENT,
     WORKER,
     FakeCache,
@@ -109,6 +112,7 @@ from test_inline import (
     test_a_final_failures_log_shows_in_status_and_events as test_a_final_failures_log_shows_in_status_and_events,
     test_a_run_batch_with_inline_files_is_refused as test_a_run_batch_with_inline_files_is_refused,
     test_every_claim_of_an_inline_batch_carries_its_files_and_a_plain_batch_none as test_every_claim_of_an_inline_batch_carries_its_files_and_a_plain_batch_none,
+    test_the_log_shown_is_the_last_attempts as test_the_log_shown_is_the_last_attempts,
 )
 
 from test_load_ahead import (
@@ -184,6 +188,8 @@ from test_records import (
     test_a_lease_end_commits_while_the_other_leases_batch_is_locked as test_a_lease_end_commits_while_the_other_leases_batch_is_locked,
 )
 
+
+from remote_exec.auth import cache_discovery_token
 
 from .conftest import blocked_count, wait_for_blocked_backend
 
@@ -391,3 +397,19 @@ async def test_a_report_with_an_expired_lease_s_token_naming_another_running_act
     assert (await complete(http, tokens["a"], result("b", "built"))).status_code == 409
     assert await states(http, batch_id) == {"a": "ready", "b": "running"}
     assert (await http.post(f"/v1/work/{tokens['b']}/heartbeat", headers=WORKER)).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "coordinator_overrides",
+    [{"cache_url": "http://user:example@127.0.0.1:1,http://127.0.0.1:2"}],
+    indirect=True,
+)
+async def test_members_endpoint_auth_and_no_credentials(http: httpx.AsyncClient) -> None:
+    for token in (None, "wrong", cache_discovery_token("wrong-worker"), cache_discovery_token(CLIENT_TOKEN)):
+        response = await http.get("/v1/cache/members", headers={"Authorization": f"Bearer {token}"})
+        assert response.status_code == 401, response.text
+    for token in (CLIENT_TOKEN, WORKER_TOKEN, cache_discovery_token(WORKER_TOKEN)):
+        response = await http.get("/v1/cache/members", headers={"Authorization": f"Bearer {token}"})
+        assert response.status_code == 200, response.text
+        assert response.text == "holbuild-cache-members-v1\nhttp://127.0.0.1:1\nhttp://127.0.0.1:2\n"
+        assert response.headers["cache-control"] == "no-store"

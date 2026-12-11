@@ -110,6 +110,7 @@ pub(super) struct Observation<'a> {
     pub(super) context: ContextUpdate,
     pub(super) refused: bool,
     pub(super) publication: Publication,
+    pub(super) quarantined: bool,
 }
 
 impl Work {
@@ -194,7 +195,7 @@ impl Work {
             .level(host, &check.key())
     }
 
-    pub(super) fn note_locality(&self, observation: Observation<'_>) {
+    pub(super) fn note_locality(&self, mut observation: Observation<'_>) {
         let mut locality = self.locality.state.lock().expect("locality mutex");
         locality.remember_context(&observation);
         if observation.refused {
@@ -227,6 +228,10 @@ impl Work {
                 .insert(observation.theory.clone(), observation.host.to_owned());
             if observation.publication != Publication::Complete {
                 counts.pending_registered += 1;
+                if observation.quarantined {
+                    counts.pending_quarantined += 1;
+                    observation.publication = Publication::Complete;
+                }
             }
             counts.pending_replaced += locality.replace_publication(observation);
         }

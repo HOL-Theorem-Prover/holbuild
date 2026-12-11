@@ -1,3 +1,4 @@
+mod history;
 mod packing;
 mod restore;
 
@@ -12,6 +13,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 const HOST_TTL: Duration = Duration::from_secs(120);
+const TURNAROUND: Duration = Duration::from_secs(15);
 const RESULT_TTL: Duration = Duration::from_secs(122);
 const MIN_DISK: u64 = 4 << 30;
 const MIN_CHECK_MEMORY: u64 = 6 << 30;
@@ -112,8 +114,15 @@ struct HostedLease {
     worker: String,
     kind: WorkerKind,
     until: Instant,
-    finishing: bool,
+    state: LeaseState,
     burst: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeaseState {
+    Local,
+    Restored,
+    Finishing,
 }
 
 #[derive(Clone, Copy)]
@@ -143,29 +152,28 @@ struct CheckWorker {
 }
 
 impl Hosts {
-    pub(super) fn observe(&mut self, host: &WorkerHost, now: Instant) {
-        if self.reports.len() == MAX_HOSTS
-            && !self.reports.contains_key(&host.id)
-            && let Some(oldest) = self.reports.values().min_by_key(|row| row.at)
-        {
-            let oldest = oldest.host.id.clone();
-            self.reports.remove(&oldest);
+    pub(super) fn observe(&mut self, host: &WorkerHost, now: Instant) -> bool {
+        if self.reports.len() >= MAX_HOSTS && !self.reports.contains_key(&host.id) {
+            return false;
         }
         let report = self
             .reports
             .entry(host.id.clone())
             .or_insert_with(|| Report {
                 host: host.clone(),
-                at: now,
+                at: now - HOST_TTL,
                 base: None,
                 restored: None,
                 failures: Failures::default(),
                 workers: BTreeMap::new(),
             });
-        if host.mem_total.is_some() || host.mem_available.is_some() || host.disk_free.is_some() {
+        if host.memory_short.is_some() {
+            let idle = host.cpu_idle_pct.or(report.host.cpu_idle_pct);
             report.host = host.clone();
+            report.host.cpu_idle_pct = idle;
             report.at = now;
         }
+        true
     }
 
     pub(super) fn report(
@@ -178,13 +186,15 @@ impl Hosts {
         let Some(host) = &worker.host else {
             return;
         };
-        self.observe(host, now);
-        let report = self.reports.get_mut(&host.id).expect("just observed host");
-        if worker.kind == WorkerKind::Check {
-            report.base = worker.host_workers;
+        if !self.observe(host, now) {
+            return;
         }
-        let mut tiers = worker.also_claim.clone();
-        tiers.push(worker.tier);
+        let report = self.reports.get_mut(&host.id).expect("just observed host");
+        if worker.kind == WorkerKind::Check
+            && let Some(base) = worker.host_workers
+        {
+            report.base = Some(base);
+        }
         let sighting = report
             .workers
             .entry(worker.worker.clone())
@@ -198,11 +208,15 @@ impl Hosts {
             });
         sighting.at = now;
         sighting.kind = worker.kind;
-        sighting.draining = draining;
-        sighting.tiers = tiers;
+        sighting.draining |= draining;
+        sighting.tiers = std::iter::once(worker.tier)
+            .chain(worker.also_claim.iter().copied())
+            .collect();
         if idle {
             self.leases.retain(|_, lease| {
-                !lease.finishing || lease.host != host.id || lease.worker != worker.worker
+                lease.state != LeaseState::Finishing
+                    || lease.host != host.id
+                    || lease.worker != worker.worker
             });
         }
     }
@@ -411,7 +425,7 @@ impl Hosts {
                     worker: worker.worker.clone(),
                     kind: worker.kind,
                     until,
-                    finishing: false,
+                    state: LeaseState::Local,
                     burst: worker.tier == WorkerTier::High
                         || worker.also_claim.contains(&WorkerTier::High),
                 },
@@ -428,7 +442,7 @@ impl Hosts {
                 .and_then(|report| report.workers.get_mut(&lease.worker))
             {
                 worker.at = Instant::now();
-                worker.draining = draining;
+                worker.draining |= draining;
             }
         }
     }
@@ -437,11 +451,17 @@ impl Hosts {
         self.leases.get(&token).map(|lease| lease.host.clone())
     }
 
+    pub(super) fn is_local_lease(&self, token: Uuid) -> bool {
+        self.leases
+            .get(&token)
+            .is_some_and(|lease| lease.state == LeaseState::Local)
+    }
+
     pub(super) fn release(&mut self, token: Uuid, spawned: bool) {
         if spawned {
             if let Some(lease) = self.leases.get_mut(&token) {
                 lease.until = Instant::now() + RESULT_TTL;
-                lease.finishing = true;
+                lease.state = LeaseState::Finishing;
             }
         } else {
             self.leases.remove(&token);
@@ -499,18 +519,6 @@ impl Hosts {
                 i32::try_from(count).expect("host worker count fits i32")
             })
             .sum()
-    }
-
-    pub(super) fn prune(&mut self, now: Instant) {
-        self.leases.retain(|_, lease| lease.until > now);
-        self.reports.retain(|_, report| {
-            report
-                .workers
-                .retain(|_, sighting| now - sighting.at < HOST_TTL);
-            now - report.at < HOST_TTL
-                || !report.workers.is_empty()
-                || report.restored.is_some_and(|until| until > now)
-        });
     }
 }
 

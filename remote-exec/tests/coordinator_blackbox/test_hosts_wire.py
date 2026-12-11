@@ -1,12 +1,28 @@
 """Observe host packing and quarantine through the deployed coordinator API."""
 
+import re
 from collections.abc import Mapping
 
 import httpx
 
-from helpers import CLIENT, WORKER, FakeCache, complete, complete_built, post_claim, result, submit
+from helpers import (
+    CLIENT,
+    WORKER,
+    FakeCache,
+    claim_named,
+    complete,
+    complete_built,
+    make_host_report,
+    post_claim,
+    result,
+    run_on,
+    submit,
+    submit_as,
+    wait_until,
+)
+from remote_exec.app import ClaimRequest, ReportRequest
 
-from .conftest import Backend, coordinator_process
+from .conftest import Backend, ServerAddress, coordinator_process
 
 
 async def report_workers(http: httpx.AsyncClient, host: str, rank: int, workers: int, tier: str = "high") -> None:
@@ -138,3 +154,32 @@ async def test_restart_counts_a_live_child_against_the_reported_host_base(
         assert report.status_code == 204, report.text
         lease = await post_claim(http, second)
         assert lease.status_code == 200 and lease.json()["theory"] == "pkg:b", lease.text
+
+
+async def test_claim_access_log_matches_the_coordinator_image_gate(
+    http: httpx.AsyncClient,
+    coordinator_address: ServerAddress,
+) -> None:
+    response = await post_claim(http, {"tier": "standard", "worker": "idle"})
+    assert response.status_code == 204, response.text
+    expected = re.compile(r'^INFO:     127\.0\.0\.1:[0-9]+ - "POST /v1/work/claim HTTP/1\.1" 204 No Content\n$')
+    await wait_until(lambda: any(expected.fullmatch(line) for line in coordinator_address.output), timeout=3)
+
+
+async def test_check_worker_cannot_claim_other_work(http: httpx.AsyncClient, cache: FakeCache) -> None:
+    await run_on(http, cache, "home", "seed", "repeat", None, saves=True)
+    await submit(http, ["parent", "ahead"], [("ahead", "parent")], speculative_loading="2", probe="false")
+    await claim_named(http, "parent")
+    await submit(http, ["batch"], probe="false")
+    await submit_as(http, "run", "run", action_class="run")
+    await submit_as(http, "first", "first")
+    await submit_as(http, "repeat-edit", "repeat")
+
+    report = ReportRequest(tier="standard", worker="away-ordinary", host=make_host_report("away"))
+    response = await http.post("/v1/work/report", json=report.model_dump(mode="json"), headers=WORKER)
+    assert response.status_code == 204, response.text
+    check = ClaimRequest(
+        tier="standard", worker="away-check", host=report.host, kind="check", host_workers=16, ahead=True
+    )
+    response = await post_claim(http, check.model_dump(mode="json"))
+    assert response.status_code == 204, response.text

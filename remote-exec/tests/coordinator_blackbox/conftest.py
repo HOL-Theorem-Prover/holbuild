@@ -4,8 +4,7 @@ import asyncio
 import os
 import re
 import socket
-import sys
-from asyncio.subprocess import PIPE, STDOUT
+from asyncio.subprocess import PIPE, STDOUT, Process
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -24,7 +23,7 @@ from uvicorn import Config, Server
 
 from helpers import CLIENT_TOKEN, WORKER_TOKEN, FakeCache
 
-PYTHON_COORDINATOR = (sys.executable, "-m", "uvicorn", "--factory", "remote_exec.app:app")
+PYTHON_COORDINATOR = ("sh", str(Path(__file__).resolve().parents[2] / "entrypoint.sh"), "coordinator")
 ADDRESS = re.compile(rb"(?:coordinator listening on |Uvicorn running on http://)(127\.0\.0\.1:[0-9]+)")
 
 
@@ -49,6 +48,7 @@ def coordinator_binary(request: pytest.FixtureRequest) -> Backend:
 class ServerAddress:
     url: str
     output: list[str]
+    process: Process
 
 
 @asynccontextmanager
@@ -74,7 +74,7 @@ async def coordinator_process(backend: Backend, env: Mapping[str, str]) -> Async
                 lines.append(line.decode())
 
         tail = asyncio.create_task(drain())
-        yield ServerAddress("http://" + address[1].decode(), lines)
+        yield ServerAddress("http://" + address[1].decode(), lines, child)
     finally:
         if child.returncode is None:
             child.terminate()
@@ -159,6 +159,17 @@ async def coordinator_address(
 @pytest_asyncio.fixture
 async def http(coordinator_address: ServerAddress) -> AsyncIterator[httpx.AsyncClient]:
     async with httpx.AsyncClient(base_url=coordinator_address.url, timeout=5, trust_env=False) as client:
+        yield client
+
+
+@pytest_asyncio.fixture
+async def replica(
+    coordinator_binary: Backend, coordinator_environment: Mapping[str, str]
+) -> AsyncIterator[httpx.AsyncClient]:
+    async with (
+        coordinator_process(coordinator_binary, coordinator_environment) as process,
+        httpx.AsyncClient(base_url=process.url, timeout=5, trust_env=False) as client,
+    ):
         yield client
 
 

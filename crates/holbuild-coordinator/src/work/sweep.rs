@@ -67,10 +67,6 @@ impl Work {
         self.prune_records().await?;
         self.releases.prune();
         self.prune_locality();
-        self.hosts
-            .lock()
-            .expect("host mutex")
-            .prune(tokio::time::Instant::now());
         self.scale().await
     }
 
