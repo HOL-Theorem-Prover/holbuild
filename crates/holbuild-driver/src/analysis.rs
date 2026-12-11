@@ -363,7 +363,7 @@ fn parse_response(text: &str, files: &[&Path]) -> Result<Vec<Facts>> {
     Ok(results)
 }
 
-fn escape(field: &str) -> String {
+pub(crate) fn escape(field: &str) -> String {
     let mut text = String::with_capacity(field.len());
     for c in field.chars() {
         match c {

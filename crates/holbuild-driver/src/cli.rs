@@ -344,6 +344,9 @@ fn validate(invocation: &Invocation) -> Result<()> {
             bail!("--offline conflicts with explicit --remote-exec");
         }
     }
+    if matches!(command, "run" | "repl") && invocation.value("from").is_some_and(String::is_empty) {
+        bail!("--from requires THEORY");
+    }
     if command == "build" {
         validate_build(args)?;
     }
@@ -414,6 +417,7 @@ fn validate_build_output(args: &ArgMatches) -> Result<()> {
     if dry_run && repl {
         bail!("--repl-on-failure requires build execution");
     }
+    validate_check_only(args, repl)?;
     if repl && args.get_flag("skip-checkpoints") {
         bail!("--repl-on-failure requires checkpoints; remove --skip-checkpoints");
     }
@@ -421,6 +425,23 @@ fn validate_build_output(args: &ArgMatches) -> Result<()> {
         bail!(
             "--repl-on-failure starts from the checkpoints a failure saves; remove --no-checkpoint-saves"
         );
+    }
+    Ok(())
+}
+
+fn validate_check_only(args: &ArgMatches, repl: bool) -> Result<()> {
+    if args.get_flag("check-only") {
+        if args.get_flag("emit-output-hashes") {
+            bail!("--check-only writes no outputs to hash; remove --emit-output-hashes");
+        }
+        if args.get_flag("trknl") {
+            bail!("--check-only writes no proof traces; remove --trknl");
+        }
+        if repl {
+            bail!(
+                "--check-only saves no checkpoints for a REPL to start from; remove --repl-on-failure"
+            );
+        }
     }
     Ok(())
 }

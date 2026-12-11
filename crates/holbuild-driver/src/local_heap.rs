@@ -14,7 +14,7 @@ use crate::plan::{Load, Node};
 use crate::saved_state::{MissingModule, resume_parent};
 use crate::sources::Kind;
 use crate::theory_keys::{TheoryKeys, dat_hash};
-use crate::toolchain::{Toolchain, cache_root};
+use crate::toolchain::Toolchain;
 
 const MAX_UNLINKED_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 const MAX_AGE: Duration = Duration::from_hours(24);
@@ -52,6 +52,7 @@ impl FileStamp {
 
 impl LocalHeap {
     pub(crate) fn for_node(
+        cache_root: &Path,
         root: &Path,
         node: &Node<'_>,
         keys: &[String],
@@ -96,7 +97,7 @@ impl LocalHeap {
             format!("holdir={}", fs::canonicalize(&toolchain.holdir)?.display()),
             format!("runtime={}", context.heap_runtime),
         ]));
-        let family = cache_root()?.join("checkpoint-store").join(key);
+        let family = cache_root.join("checkpoint-store").join(key);
         let stored = family.join("deps_loaded.save");
         Ok(Self { family, stored })
     }
@@ -173,8 +174,8 @@ impl LocalHeap {
         Ok(())
     }
 
-    pub(crate) fn sweep() -> Result<()> {
-        let store = cache_root()?.join("checkpoint-store");
+    pub(crate) fn sweep(cache_root: &Path) -> Result<()> {
+        let store = cache_root.join("checkpoint-store");
         let entries = match fs::read_dir(store) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),

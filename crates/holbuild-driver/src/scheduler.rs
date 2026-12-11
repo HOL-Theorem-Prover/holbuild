@@ -15,10 +15,13 @@ use crate::cancellation::Cancellation;
 use crate::command_summary::Summary;
 use crate::deps_checkpoint::DepsCheckpoint;
 use crate::diagnostics::Failure;
-use crate::execution_options::{CheckpointMode, ExecutionOptions, HeapStore, TacticBudget};
+use crate::execution_options::{
+    CheckpointMode, ExecutionOptions, HeapStore, OutputHashes, TacticBudget, metadata_timeout,
+};
 use crate::kv;
 use crate::local_heap::LocalHeap;
 use crate::local_pipeline::{Pipeline, Saved, Slot};
+use crate::module_store::ModuleStore;
 use crate::outline::{Export, Outline, OutlineView};
 use crate::outputs::{Outputs, TheoryPaths};
 use crate::plan::Node;
@@ -26,13 +29,14 @@ use crate::project::TacticTimeouts;
 use crate::sources::Kind;
 use crate::status::{Outcome, Status};
 use crate::theory::{PipelineRun, Theory, TheoryInput, install_load_objects};
-use crate::theory_cache::{TheoryCache, TheoryFiles, TheoryPolicy};
+use crate::theory_cache::{ExtraOutput, TheoryCache, TheoryFiles, TheoryPolicy};
 use crate::theory_keys::TheoryKeys;
 use crate::theory_manifest::TheoryMetadata;
 use crate::toolchain::Toolchain;
 
 pub(crate) struct Build<'a> {
     pub(crate) holbuild: &'a Path,
+    pub(crate) cache_root: &'a Path,
     pub(crate) toolchain: &'a Toolchain,
     pub(crate) keys: &'a [String],
     pub(crate) context: &'a TheoryKeys<'a>,
@@ -41,6 +45,7 @@ pub(crate) struct Build<'a> {
     pub(crate) cache: &'a TheoryCache<'a>,
     pub(crate) cache_policy: &'a BuildCache,
     pub(crate) tactic_timeouts: &'a TacticTimeouts,
+    pub(crate) check_only: bool,
 }
 
 impl<'a> Build<'a> {
@@ -77,7 +82,7 @@ impl<'a> Build<'a> {
         let key = &self.keys[index];
         let files = Outputs::new(self.holbuild, self.toolchain).of(plan, node);
         if files
-            .metadata()
+            .metadata(self.options.tracing.theories)
             .is_some_and(|text| kv::find(&text, "input_key") == Some(key))
         {
             return;
@@ -160,8 +165,10 @@ impl<'a> Build<'a> {
             Report::Speculated(result)
         } else {
             Report::Built(
-                catch_unwind(AssertUnwindSafe(|| self.run_node(index, cancel)))
-                    .unwrap_or_else(|_| Err(anyhow!("theory build thread panicked"))),
+                catch_unwind(AssertUnwindSafe(|| {
+                    self.run_node(index, cancel, work.check_only)
+                }))
+                .unwrap_or_else(|_| Err(anyhow!("theory build thread panicked"))),
             )
         }
     }
@@ -184,7 +191,7 @@ impl<'a> Build<'a> {
             && self.cache.available(
                 &self.keys[index],
                 &self.policy(budget.step),
-                &cache_files(&TheoryPaths::new(node)),
+                &cache_files(&TheoryPaths::new(node), &[]),
             )
         {
             return Ok(None);
@@ -197,6 +204,8 @@ impl<'a> Build<'a> {
             &self.speculative_key(index),
             cancel,
             budget,
+            self.modules(),
+            false,
         )
         .speculative(&input, pipeline)
         .map(Some)
@@ -219,14 +228,25 @@ impl<'a> Build<'a> {
     fn commit_attempt(&self, index: usize, stage: &Theory<'_>) -> Result<Outcome> {
         let plan = self.context.plan;
         let node = &plan.nodes[index];
-        let manifest = stage.commit(plan)?;
-        self.publish(node, &self.keys[index], &manifest)?;
+        let manifest = stage.commit(plan, self.options)?;
+        self.publish(
+            node,
+            &self.keys[index],
+            &cache_files(&TheoryPaths::new(node), &[]),
+            &manifest,
+        )?;
         let outputs = Outputs::new(self.holbuild, self.toolchain);
         let files = outputs.of(plan, node);
         let metadata = self
             .context
             .metadata(node, self.keys, manifest.proof_timeout)?;
-        outputs.record(&files, node, &self.keys[index], metadata)?;
+        outputs.record(
+            &files,
+            node,
+            &self.keys[index],
+            metadata,
+            self.options.output_hashes,
+        )?;
         Ok(Outcome::Built)
     }
 
@@ -238,12 +258,19 @@ impl<'a> Build<'a> {
             return None;
         }
         let outputs = Outputs::new(self.holbuild, self.toolchain);
-        outputs.of(plan, node).metadata().filter(|text| {
-            !theory
-                || ((self.cache_policy.allow_timeout_discrepancy
-                    || timeout_satisfies(self.budget(node).step, text))
-                    && self.context.outputs_match(node, text))
-        })
+        outputs
+            .of(plan, node)
+            .metadata(self.options.tracing.theories)
+            .filter(|text| {
+                !theory
+                    || (metadata_timeout(text).is_ok_and(|built| {
+                        self.cache_policy.allow_timeout_discrepancy
+                            || self
+                                .budget(node)
+                                .step
+                                .is_none_or(|want| built.is_some_and(|built| built <= want))
+                    }) && self.context.outputs_match(node, text))
+            })
     }
 
     fn up_to_date(&self, index: usize) -> bool {
@@ -256,7 +283,22 @@ impl<'a> Build<'a> {
             .is_some_and(|text| self.unchanged_inputs(&self.context.plan.nodes[index], &text))
     }
 
-    fn run_node(&self, index: usize, cancel: &Cancellation) -> Result<Outcome> {
+    fn check_only(&self, node: &Node<'_>, dependents: &[usize]) -> bool {
+        self.check_only
+            && node.target
+            && node.source.kind == Kind::TheoryScript
+            && dependents.is_empty()
+    }
+
+    fn modules(&self) -> ModuleStore {
+        ModuleStore::new(
+            self.cache_root,
+            &self.toolchain.holdir,
+            self.context.toolchain,
+        )
+    }
+
+    fn run_node(&self, index: usize, cancel: &Cancellation, check_only: bool) -> Result<Outcome> {
         cancel.check()?;
         let plan = self.context.plan;
         let node = &plan.nodes[index];
@@ -271,24 +313,37 @@ impl<'a> Build<'a> {
             .as_deref()
             .filter(|text| kv::find(text, "input_key") == Some(key))
         {
-            if theory
-                && (kv::find(text, "parent_hashes") != Some("v1")
-                    || kv::find(text, "theory_dat").is_none())
-            {
-                let metadata = self.context.metadata(node, self.keys, timeout)?;
-                outputs.record(&files, node, key, metadata)?;
+            if !check_only && self.outputs_need_metadata(theory, text) {
+                let metadata = if theory {
+                    self.context
+                        .metadata(node, self.keys, self.reused_timeout(text, timeout)?)?
+                } else {
+                    Vec::new()
+                };
+                outputs.record(&files, node, key, metadata, self.options.output_hashes)?;
             }
             return Ok(Outcome::Unchanged);
         }
-        let cutoff = theory
-            && existing
-                .as_deref()
-                .is_some_and(|text| self.unchanged_inputs(node, text));
+        let cutoff = existing
+            .as_deref()
+            .filter(|text| theory && self.unchanged_inputs(node, text));
+        if check_only {
+            if cutoff.is_some() {
+                return Ok(Outcome::Unchanged);
+            }
+            return self
+                .run_theory(node, key, budget, cancel, true)
+                .map(|(outcome, _)| outcome);
+        }
+        if cutoff.is_none() {
+            files.invalidate()?;
+        }
         let (outcome, metadata) = if theory {
-            let (outcome, built_timeout) = if cutoff {
-                (Outcome::Unchanged, timeout)
+            let (outcome, built_timeout) = if let Some(text) = cutoff {
+                self.reuse_cutoff(node, key, text);
+                (Outcome::Unchanged, self.reused_timeout(text, timeout)?)
             } else {
-                self.run_theory(node, key, budget, cancel)?
+                self.run_theory(node, key, budget, cancel, false)?
             };
             (
                 outcome,
@@ -298,14 +353,38 @@ impl<'a> Build<'a> {
             files.write_objects()?;
             (Outcome::Built, Vec::new())
         };
-        outputs.record(&files, node, key, metadata)?;
-        if cutoff && std::env::var("HOLBUILD_CACHE_TRACE").as_deref() == Ok("1") {
+        outputs.record(&files, node, key, metadata, self.options.output_hashes)?;
+        Ok(outcome)
+    }
+
+    fn reuse_cutoff(&self, node: &Node<'_>, key: &str, text: &str) {
+        if self.cache_enabled(node)
+            && let Some(old_key) = kv::find(text, "input_key")
+        {
+            self.cache.alias(old_key, key);
+        }
+        if self.cache.tracing() {
             eprintln!(
                 "holbuild: early cutoff: {} (dependency outputs unchanged)",
                 node.source.logical
             );
         }
-        Ok(outcome)
+    }
+
+    fn outputs_need_metadata(&self, theory: bool, text: &str) -> bool {
+        self.options.output_hashes == OutputHashes::Emit
+            || kv::find(text, "output-sha256").is_some()
+            || (theory
+                && (kv::find(text, "parent_hashes") != Some("v1")
+                    || kv::find(text, "theory_dat").is_none()))
+    }
+
+    fn reused_timeout(&self, metadata: &str, requested: Option<f64>) -> Result<Option<f64>> {
+        if self.cache_policy.allow_timeout_discrepancy {
+            metadata_timeout(metadata)
+        } else {
+            Ok(requested)
+        }
     }
 
     fn run_theory(
@@ -314,52 +393,84 @@ impl<'a> Build<'a> {
         key: &str,
         budget: TacticBudget,
         cancel: &Cancellation,
+        check_only: bool,
     ) -> Result<(Outcome, Option<f64>)> {
         let plan = self.context.plan;
         let subject = &node.source.logical;
         let paths = TheoryPaths::new(node);
-        let files = cache_files(&paths);
+        let extra_paths: Vec<_> = crate::extra_outputs::paths(node).collect();
+        let extra: Vec<_> = node
+            .extra_outputs
+            .iter()
+            .zip(&extra_paths)
+            .map(|(declaration, path)| ExtraOutput { declaration, path })
+            .collect();
+        let files = cache_files(&paths, &extra);
         let policy = self.policy(budget.step);
-        if self.cache_enabled(node)
-            && !self.forced(node)
-            && let Some(metadata) = self.cache.restore(key, subject, &policy, &files, |dat| {
-                self.context.check_cache_parents(node, dat)
-            })?
+        let enabled = self.cache_enabled(node);
+        let validate = |dat: &Path| self.context.check_cache_parents(node, dat);
+        let can_restore = enabled && !self.forced(node);
+        if check_only && can_restore && self.cache.local_verdict(key, &policy, &files, validate) {
+            return Ok((Outcome::RestoredLocal, budget.step));
+        }
+        if !check_only
+            && can_restore
+            && let Some(metadata) = self
+                .cache
+                .restore(key, subject, &policy, &files, validate)?
         {
             install_load_objects(plan, node, &paths, &metadata)?;
+            crate::extra_outputs::Registry::new(self.holbuild, node.source).record_install(node)?;
             let outcome = if self.cache.was_hydrated(key) {
                 Outcome::RestoredRemote
             } else {
                 Outcome::RestoredLocal
             };
-            return Ok((outcome, metadata.proof_timeout));
+            let timeout = if policy.allow_timeout_discrepancy {
+                metadata.proof_timeout
+            } else {
+                policy.timeout
+            };
+            return Ok((outcome, timeout));
         }
         cancel.check()?;
         let context = self.context.output_context(node, self.keys);
-        let heap = self.local_heap(node);
-        let metadata = Theory::new(self.holbuild, node, key, cancel, budget)
-            .build(&self.input(&context), heap.as_ref())?;
-        self.publish(node, key, &metadata)?;
+        let heap = (!check_only).then(|| self.local_heap(node)).flatten();
+        let metadata = Theory::new(
+            self.holbuild,
+            node,
+            key,
+            cancel,
+            budget,
+            self.modules(),
+            check_only,
+        )
+        .build(&self.input(&context), heap.as_ref())?;
+        let Some(metadata) = metadata else {
+            return Ok((Outcome::Built, budget.step));
+        };
+        self.publish(node, key, &files, &metadata)?;
         Ok((Outcome::Built, metadata.proof_timeout))
     }
 
-    fn publish(&self, node: &Node<'_>, key: &str, metadata: &TheoryMetadata) -> Result<()> {
+    fn publish(
+        &self,
+        node: &Node<'_>,
+        key: &str,
+        files: &TheoryFiles<'_>,
+        metadata: &TheoryMetadata,
+    ) -> Result<()> {
         if self.cache_enabled(node) {
             let source = node.source;
             let subject = format!("{} ({})", source.logical, source.path.display());
-            self.cache.publish(
-                key,
-                &subject,
-                &cache_files(&TheoryPaths::new(node)),
-                metadata,
-            )?;
+            self.cache.publish(key, &subject, files, metadata)?;
         }
         Ok(())
     }
 
     fn forced(&self, node: &Node<'_>) -> bool {
         self.options.forces(node)
-            || (node.source.kind == Kind::TheoryScript && self.options.trace_steps)
+            || (node.source.kind == Kind::TheoryScript && self.options.tracing.steps)
     }
 
     fn budget(&self, node: &Node<'_>) -> TacticBudget {
@@ -372,7 +483,7 @@ impl<'a> Build<'a> {
     fn sweep_local_heaps(&self) {
         if self.options.heap_store == HeapStore::Enabled
             && self.options.checkpoints == CheckpointMode::Save
-            && let Err(error) = LocalHeap::sweep()
+            && let Err(error) = LocalHeap::sweep(self.cache_root)
         {
             eprintln!("holbuild: warning: could not sweep the host deps heap store: {error:#}");
         }
@@ -386,7 +497,7 @@ impl<'a> Build<'a> {
         TheoryPolicy {
             timeout,
             allow_timeout_discrepancy: self.cache_policy.allow_timeout_discrepancy,
-            require_trace: false,
+            require_trace: self.options.tracing.theories,
             required: false,
         }
     }
@@ -400,6 +511,7 @@ impl<'a> Build<'a> {
             return None;
         }
         LocalHeap::for_node(
+            self.cache_root,
             self.holbuild.parent().unwrap_or(Path::new(".")),
             node,
             self.keys,
@@ -424,6 +536,7 @@ impl<'a> Build<'a> {
 
 struct Work {
     index: usize,
+    check_only: bool,
     view: Option<OutlineView>,
     ahead: Option<AheadDispatch>,
 }
@@ -478,6 +591,12 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
     ) -> Result<Self> {
         let nodes = &build.context.plan.nodes;
         let pending = DependencyQueue::new(nodes);
+        for (index, node) in nodes.iter().enumerate() {
+            if !node.extra_outputs.is_empty() && !build.check_only(node, &pending.dependents[index])
+            {
+                crate::extra_outputs::Registry::new(build.holbuild, node.source).claim(node)?;
+            }
+        }
         let rank = Ranking::new(&pending.dependents, jobs > 1);
         Ok(Self {
             build,
@@ -572,7 +691,12 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
         self.candidates.remove(&index);
         self.candidates
             .extend(self.pending.dependents[index].iter().copied());
-        Work { index, view, ahead }
+        Work {
+            index,
+            check_only: self.check_only(index),
+            view,
+            ahead,
+        }
     }
 
     fn start_status(&mut self, index: usize) -> Result<()> {
@@ -746,8 +870,17 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
         !late.parents.is_empty()
     }
 
+    fn check_only(&self, index: usize) -> bool {
+        self.build.check_only(
+            &self.build.context.plan.nodes[index],
+            &self.pending.dependents[index],
+        )
+    }
+
     fn can_speculate(&self, index: usize) -> bool {
         self.pipeline.allows(index, &self.build.keys[index])
+            && !self.check_only(index)
+            && !self.pending.blocked.contains(&index)
             && !self.slots[index].cache_candidate
             && !self.focus.resuming.contains(&index)
             && !self.build.up_to_date(index)
@@ -966,13 +1099,20 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
                 if self.build.options.fail_fast {
                     cancel.stop();
                 }
-                if let Some(detail) = error.downcast_ref::<Failure>() {
-                    eprintln!("{} failed:\n{}", self.name(index), detail.detail);
+                let nodes = &self.build.context.plan.nodes;
+                let source = nodes[index].source;
+                let detail = error.downcast_ref::<Failure>();
+                let message =
+                    detail.map_or_else(|| format!("{error:#}"), |failure| failure.detail.clone());
+                let log = detail.and_then(|failure| failure.retained_log.as_deref());
+                self.build.options.mode.node_failed(source, &message, log)?;
+                if !self.build.options.fail_fast {
+                    for blocked in self.pending.block_dependents(index) {
+                        self.status.skip(nodes[blocked].source, &source.logical)?;
+                    }
                 }
                 if self.failure.is_none() {
                     self.failure = Some(error);
-                } else {
-                    eprintln!("holbuild: {error:#}");
                 }
             }
         }
@@ -1101,6 +1241,7 @@ struct DependencyQueue {
     ready: BTreeSet<usize>,
     remaining: Vec<usize>,
     dependents: Vec<Vec<usize>>,
+    blocked: BTreeSet<usize>,
 }
 
 impl DependencyQueue {
@@ -1109,6 +1250,7 @@ impl DependencyQueue {
             ready: BTreeSet::new(),
             remaining: nodes.iter().map(|node| node.dependencies().len()).collect(),
             dependents: vec![Vec::new(); nodes.len()],
+            blocked: BTreeSet::new(),
         };
         for (index, node) in nodes.iter().enumerate() {
             if node.dependencies().is_empty() {
@@ -1121,6 +1263,18 @@ impl DependencyQueue {
         queue
     }
 
+    fn block_dependents(&mut self, failed: usize) -> Vec<usize> {
+        let mut pending = self.dependents[failed].clone();
+        let mut blocked = Vec::new();
+        while let Some(node) = pending.pop() {
+            if self.blocked.insert(node) {
+                blocked.push(node);
+                pending.extend(&self.dependents[node]);
+            }
+        }
+        blocked
+    }
+
     fn complete(&mut self, node: usize) {
         for &dependent in &self.dependents[node] {
             self.remaining[dependent] -= 1;
@@ -1131,22 +1285,12 @@ impl DependencyQueue {
     }
 }
 
-fn cache_files(paths: &TheoryPaths) -> TheoryFiles<'_> {
+fn cache_files<'a>(paths: &'a TheoryPaths, extra: &'a [ExtraOutput<'a>]) -> TheoryFiles<'a> {
     TheoryFiles {
         sig: &paths.sig,
         sml: &paths.sml,
         dat: &paths.dat,
         trace: &paths.trace,
-        extra: &[],
-    }
-}
-
-fn timeout_satisfies(requested: Option<f64>, metadata: &str) -> bool {
-    match kv::find(metadata, "proof_timeout") {
-        None => requested.is_none_or(|seconds| 2.5 <= seconds),
-        Some("none") => requested.is_none(),
-        Some(text) => text.parse::<f64>().is_ok_and(|built| {
-            built.is_finite() && built > 0.0 && requested.is_none_or(|seconds| built <= seconds)
-        }),
+        extra,
     }
 }

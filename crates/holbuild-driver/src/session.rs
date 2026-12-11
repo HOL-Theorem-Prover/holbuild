@@ -1,7 +1,9 @@
+mod checkpoint;
+
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -14,13 +16,15 @@ use crate::cli::Invocation;
 use crate::command_summary::Summary;
 use crate::project::Project;
 use crate::project_inputs::ProjectInputs;
-use crate::sources::Kind;
+use crate::status::Mode;
+
+use self::checkpoint::Start;
 
 pub(crate) fn run(invocation: &Invocation, summary: &mut Summary) -> Result<()> {
     let inputs = ProjectInputs::discover(invocation.source_dir.as_deref())?;
     let project = Project::discover(invocation.source_dir.clone())?;
     let cache_root = invocation.cache_root()?;
-    let toolchain = Resolved::new(invocation, &project, &cache_root)?.toolchain;
+    let resolved = Resolved::new(invocation, &project, &cache_root)?;
     let command = invocation.command.as_str();
     if invocation
         .options
@@ -33,33 +37,46 @@ pub(crate) fn run(invocation: &Invocation, summary: &mut Summary) -> Result<()> 
         bail!("--remote-only needs --remote-exec URL");
     }
     let settings = inputs.run();
-    let mut state = toolchain.holdir.join("bin/hol.state");
-    if let Some(heap) = &settings.heap {
-        state = project.root.join(heap);
-    }
-    if let Some(from) = invocation.options.get_one::<String>("from") {
-        bail!("{}", from_error(&project, from)?);
-    }
     if !settings.loads.is_empty() {
         crate::build_and_inspect(invocation, &settings.loads, summary, |_, _, _| Ok(()))?;
     }
-    let context = context_file(&project, &settings.loads)?;
+    let start = Start::select(
+        invocation,
+        &project,
+        &resolved,
+        &cache_root,
+        settings.heap.as_deref(),
+    )?;
+    let context = context_file(
+        &project,
+        &settings.loads,
+        start.checkpoint,
+        start.load.as_deref(),
+    )?;
     let mut args = hol_args(invocation, command);
-    args.extend(["--holstate".into(), state.into(), context.path().into()]);
+    args.extend([
+        "--holstate".into(),
+        start.state.into(),
+        context.path().into(),
+    ]);
     args.extend(invocation.targets.iter().map(OsString::from));
-    let executable = toolchain.holdir.join("bin/hol");
+    let executable = resolved.toolchain.holdir.join("bin/hol");
     let passed = if command == "repl" {
         Command::new(executable).args(args).status()?.success()
     } else {
-        Supervised::spawn(&ChildSpec {
-            program: executable.into(),
-            args,
-            env: Vec::new(),
-            dir: std::env::current_dir()?,
-            output: ChildOutput::Inherit,
-            oom_score: None,
-            mutation_lease: None,
-        })?
+        let lease = reserve(invocation)?;
+        Supervised::spawn_with_reservation(
+            &ChildSpec {
+                program: executable.into(),
+                args,
+                env: Vec::new(),
+                dir: std::env::current_dir()?,
+                output: ChildOutput::Inherit,
+                oom_score: None,
+                mutation_lease: None,
+            },
+            lease.as_ref(),
+        )?
         .wait()?
         .code
             == 0
@@ -79,27 +96,25 @@ pub(crate) fn hol_args(invocation: &Invocation, command: &str) -> Vec<OsString> 
     args
 }
 
-fn from_error(project: &Project, from: &str) -> Result<String> {
-    if from.is_empty() {
-        return Ok("--from requires THEORY".to_owned());
-    }
-    let sources = project.own_sources()?;
-    Ok(match sources.iter().find(|source| source.logical == from) {
-        Some(source) if source.kind == Kind::TheoryScript => {
-            "holbuild --from checkpoint: not supported by this build yet".to_owned()
-        }
-        Some(source) => format!("--from requires a theory target, not {}", source.logical),
-        None => format!(
-            "--from {from}: unknown build target: {from}{}",
-            crate::targets::did_you_mean(
-                from,
-                sources.iter().map(|source| source.logical.as_str())
-            )
-        ),
-    })
+pub(crate) fn reserve(invocation: &Invocation) -> Result<Option<File>> {
+    let max_heap = invocation
+        .value("max-heap")
+        .map(|heap| heap.parse())
+        .transpose()?;
+    let mode = Mode::for_matches(&invocation.options);
+    crate::execution_options::cooperation(invocation, max_heap)?
+        .map(|cooperation| {
+            cooperation.reserve_until(|| false, |detail| mode.waiting_for_memory(None, detail))
+        })
+        .transpose()
 }
 
-pub(crate) fn context_file(project: &Project, loads: &[String]) -> Result<tempfile::NamedTempFile> {
+pub(crate) fn context_file(
+    project: &Project,
+    loads: &[String],
+    checkpoint: bool,
+    from_load: Option<&str>,
+) -> Result<tempfile::NamedTempFile> {
     let dir = project.holbuild_dir();
     fs::create_dir_all(&dir)?;
     let mut file = tempfile::Builder::new()
@@ -139,6 +154,22 @@ pub(crate) fn context_file(project: &Project, loads: &[String]) -> Result<tempfi
         )
     });
     writeln!(file, "{}", uses.join(" "))?;
+    if checkpoint {
+        write!(file, "{}", crate::prelude::reset_child_traces())?;
+    }
+    if let Some(stem) = from_load {
+        let name = Path::new(stem)
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        let message = sml_string(&format!("holbuild: could not load {name}: "));
+        let suffix = sml_string("; continuing with its ancestors loaded\n");
+        writeln!(
+            file,
+            "val _ = HolbuildRuntime.load {} handle e => TextIO.output (TextIO.stdErr, {message} ^ General.exnMessage e ^ {suffix});",
+            sml_string(stem),
+        )?;
+    }
     for load in loads {
         writeln!(file, "val _ = HolbuildRuntime.load {};", sml_string(load))?;
     }

@@ -1,3 +1,4 @@
+mod action_environment;
 mod ahead;
 mod ahead_prediction;
 mod analysis;
@@ -18,13 +19,17 @@ mod deps_checkpoint;
 mod diagnostics;
 mod execution_options;
 mod execution_plan;
+mod extra_outputs;
+mod failure_repl;
 mod files;
 mod fs_cache;
+mod goal_diagnostic;
 mod kv;
 mod local_heap;
 mod local_pipeline;
 mod lock;
 mod machine_memory;
+mod module_store;
 mod outline;
 mod outputs;
 mod plan;
@@ -41,6 +46,7 @@ mod scheduler;
 mod session;
 mod source_directives;
 mod sources;
+mod statement_diagnostic;
 mod status;
 mod targets;
 mod theory;
@@ -67,12 +73,12 @@ use crate::analysis::Analysis;
 use crate::cache_cli::BuildCache;
 use crate::cli::Invocation;
 use crate::command_summary::Summary;
-use crate::execution_options::ExecutionOptions;
+use crate::execution_options::{ExecutionKind, ExecutionOptions};
 use crate::files::write_atomic;
 use crate::fs_cache::FileCache;
 use crate::lock::ProjectLock;
-use crate::plan::{Plan, Sigobj};
-use crate::project::{Graph, Project, TacticTimeouts};
+use crate::plan::{DraftPlan, Plan, Sigobj};
+use crate::project::{GeneratorDiagnostics, Graph, Project, TacticTimeouts};
 use crate::sources::Kind;
 use crate::theory_cache::TheoryCache;
 use crate::theory_keys::TheoryKeys;
@@ -113,6 +119,13 @@ fn broken_pipe(error: &anyhow::Error) -> bool {
 
 fn dispatch(invocation: &Invocation, summary: &mut Summary) -> Result<()> {
     crate::project::configure_offline(invocation.flag("offline"));
+    match invocation.command.as_str() {
+        "exec-action" => crate::project::require_online("execute a remote action")?,
+        "action-spec" if invocation.flag("upload") => {
+            crate::project::require_online("upload action specs")?;
+        }
+        _ => {}
+    }
     let root = invocation.cache_root()?;
     let result = dispatch_command(invocation, summary);
     FileCache { root: &root }.flush_growth().ok();
@@ -184,7 +197,8 @@ impl<'a> Resolved<'a> {
         cache_root: &'a Path,
     ) -> Result<Self> {
         let kernel = invocation.kernel();
-        let graph = Graph::resolve(project, cache_root, kernel)?;
+        let graph = Graph::resolve(project, cache_root, kernel)?
+            .with_generator_diagnostics(GeneratorDiagnostics::read(invocation));
         let jobs = invocation.jobs.or(project.jobs).map(NonZeroUsize::get);
         let remote = project.remote_cache.client(
             invocation.value("remote-cache").map(String::as_str),
@@ -207,6 +221,8 @@ pub(crate) fn build_and_inspect(
     summary: &mut Summary,
     inspect: impl FnOnce(&Project, &Plan<'_>, &Toolchain) -> Result<()>,
 ) -> Result<()> {
+    let execution = ExecutionOptions::read(invocation)?;
+    goal_diagnostic::validate_limits()?;
     let started = Instant::now();
     let project = Project::discover(invocation.source_dir.clone())?;
     let cache_root = invocation.cache_root()?;
@@ -220,61 +236,159 @@ pub(crate) fn build_and_inspect(
     let dry_run = invocation.flag("dry-run");
     let operation = if dry_run { "dry-run" } else { "build" };
     let lock = ProjectLock::acquire(&holbuild_dir, operation)?;
-    let sources = graph.sources(&toolchain)?;
-    let targets = graph.targets(&sources, requested, invocation.first_word.as_deref())?;
-    let workers = jobs.unwrap_or_else(default_jobs);
+    graph.reset_extra_output_roots(&toolchain)?;
+    let workers = if execution.kind == ExecutionKind::ReplOnFailure {
+        1
+    } else {
+        jobs.unwrap_or_else(default_jobs)
+    };
     let analysis = Analysis::new(&toolchain, &cache_root, workers);
     let sigobj_dir = toolchain.holdir.join("sigobj");
     let sigobj = Sigobj(&sigobj_dir);
-    let plan = Plan::new(&sources, &targets, &analysis, &sigobj)?;
-    let keys = plan.input_keys(&toolchain.action_key);
-    let heap_runtime = plan::heap_runtime_key()?;
-    let theory_keys = TheoryKeys {
-        plan: &plan,
-        toolchain: toolchain.exact_key()?,
-        heap_runtime: &heap_runtime,
-    };
-    if dry_run {
-        plan.describe(&keys);
-        return Ok(());
-    }
-    dump_keys_if_requested(&theory_keys, &keys)?;
-    summary.observe(&project, &plan, sources.len());
-    let execution = ExecutionOptions::read(invocation)?;
-    let tactic_timeouts = TacticTimeouts::for_project(
-        &project,
-        &sources,
-        &analysis,
-        &sigobj,
-        execution.uses_proof_steps(),
-    )?;
-    let cache_policy = BuildCache::read(invocation);
-    let cache = TheoryCache::new(&cache_root, remote.as_ref());
-    let mut status = status::Status::new(
-        status::Mode::for_matches(&invocation.options),
-        started,
-        plan.nodes.len(),
+    let run = LocalExecution {
+        project: &project,
+        holbuild: &holbuild_dir,
+        cache_root: &cache_root,
+        toolchain: &toolchain,
+        exact_toolchain_key: toolchain.exact_key()?,
+        heap_runtime: &plan::heap_runtime_key()?,
+        analysis: &analysis,
+        sigobj: &sigobj,
+        options: &execution,
+        cache: TheoryCache::new(&cache_root, remote.as_ref()),
+        cache_policy: BuildCache::read(invocation),
         workers,
-    );
-    let result = cache.with_cpu_pressure(|| {
-        scheduler::Build {
-            holbuild: &holbuild_dir,
-            toolchain: &toolchain,
-            keys: &keys,
-            context: &theory_keys,
-            analysis: &analysis,
-            options: &execution,
-            cache: &cache,
-            cache_policy: &cache_policy,
-            tactic_timeouts: &tactic_timeouts,
-        }
-        .run(workers, &mut status, summary)
-    });
-    status.finish()?;
-    let work = result?;
-    inspect(&project, &plan, &toolchain)?;
-    cache_gc::automatic(&project, lock, &cache_root, work);
+        started,
+    };
+    let targets = LocalTargets {
+        requested,
+        first_word: invocation.first_word.as_deref(),
+        warn_unreachable: requested.is_empty() && invocation.flag("warn-unreachable"),
+        dry_run,
+    };
+    let work = run.build(&graph, &targets, summary, inspect)?;
+    if !dry_run {
+        cache_gc::automatic(&project, lock, &cache_root, work);
+    }
     Ok(())
+}
+
+struct LocalTargets<'a> {
+    requested: &'a [String],
+    first_word: Option<&'a str>,
+    warn_unreachable: bool,
+    dry_run: bool,
+}
+
+struct LocalExecution<'a> {
+    project: &'a Project,
+    holbuild: &'a Path,
+    cache_root: &'a Path,
+    toolchain: &'a Toolchain,
+    exact_toolchain_key: &'a str,
+    heap_runtime: &'a str,
+    analysis: &'a Analysis<'a>,
+    sigobj: &'a Sigobj<'a>,
+    options: &'a ExecutionOptions,
+    cache: TheoryCache<'a>,
+    cache_policy: BuildCache,
+    workers: usize,
+    started: Instant,
+}
+
+impl LocalExecution<'_> {
+    fn build(
+        &self,
+        graph: &Graph<'_>,
+        request: &LocalTargets<'_>,
+        summary: &mut Summary,
+        inspect: impl FnOnce(&Project, &Plan<'_>, &Toolchain) -> Result<()>,
+    ) -> Result<u64> {
+        let discover = || {
+            let sources = graph.sources(self.toolchain)?;
+            let targets = graph.targets(&sources, request.requested, request.first_word)?;
+            Ok::<_, anyhow::Error>((sources, targets))
+        };
+        let (mut sources, targets) = discover()?;
+        let draft = DraftPlan::new(&sources, &targets, self.analysis, self.sigobj)?;
+        let owners = if request.dry_run {
+            Vec::new()
+        } else {
+            draft.owners()
+        };
+        let plan = if owners.is_empty() {
+            draft.finish()?
+        } else {
+            drop(draft);
+            {
+                let owners = Plan::new(&sources, &owners, self.analysis, self.sigobj)?;
+                self.execute(&sources, &owners, false, summary)?;
+            }
+            let targets;
+            (sources, targets) = discover()?;
+            Plan::new(&sources, &targets, self.analysis, self.sigobj)?
+        };
+        if request.warn_unreachable {
+            graph.warn_unreachable(&sources, &plan);
+        }
+        if request.dry_run {
+            plan.describe(&plan.input_keys(&self.toolchain.action_key));
+            return Ok(0);
+        }
+        let work = self.execute(&sources, &plan, true, summary)?;
+        inspect(self.project, &plan, self.toolchain)?;
+        Ok(work)
+    }
+
+    fn execute(
+        &self,
+        sources: &[crate::sources::Source],
+        plan: &Plan<'_>,
+        primary: bool,
+        summary: &mut Summary,
+    ) -> Result<u64> {
+        let keys = plan.input_keys(&self.toolchain.action_key);
+        let theory_keys = TheoryKeys {
+            plan,
+            toolchain: self.exact_toolchain_key,
+            heap_runtime: self.heap_runtime,
+        };
+        if primary {
+            dump_keys_if_requested(&theory_keys, &keys)?;
+        }
+        summary.observe(self.project, plan, sources.len());
+        let tactic_timeouts = TacticTimeouts::for_project(
+            self.project,
+            sources,
+            self.analysis,
+            self.sigobj,
+            self.options.uses_proof_steps(),
+        )?;
+        let mut status = status::Status::new(
+            self.options.mode,
+            self.started,
+            plan.nodes.len(),
+            self.workers,
+        );
+        let result = self.cache.with_cpu_pressure(|| {
+            scheduler::Build {
+                holbuild: self.holbuild,
+                cache_root: self.cache_root,
+                toolchain: self.toolchain,
+                keys: &keys,
+                context: &theory_keys,
+                analysis: self.analysis,
+                options: self.options,
+                cache: &self.cache,
+                cache_policy: &self.cache_policy,
+                tactic_timeouts: &tactic_timeouts,
+                check_only: primary && self.options.kind == ExecutionKind::CheckOnly,
+            }
+            .run(self.workers, &mut status, summary)
+        });
+        status.finish()?;
+        result
+    }
 }
 
 fn default_jobs() -> usize {

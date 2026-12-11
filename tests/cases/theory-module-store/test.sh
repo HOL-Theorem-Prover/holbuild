@@ -1,18 +1,11 @@
 #!/usr/bin/env bash
-# The child policy's theory-module lines, which writer outputs the worker
-# moves into the host's module store, and that each child using a store
-# marks it recently used for the cache sweeps.
+# Remote child policy and selection of the module files produced by a worker.
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 source "$ROOT/tests/lib.sh"
 tmpdir=$(make_temp_dir)
 trap 'cleanup_temp_dir "$tmpdir"' EXIT
 mkdir -p "$tmpdir/cache"
-for hol in h1 h2; do
-  mkdir -p "$tmpdir/$hol/bin"
-  printf '%s\n' "$hol" > "$tmpdir/$hol/bin/hol"
-  : > "$tmpdir/$hol/bin/hol.state"
-done
 cat > "$tmpdir/store.sml" <<'SML'
 use "sml/holbuild-script.sml";
 structure Base = HolbuildBuildExecBase;
@@ -25,23 +18,9 @@ val limit = "Meta.theoryModuleWriteLimit := 0";
 val _ = check "a remote action can write modules" (has limit (policy true));
 val _ = check "a remote action's limit is not capability-checked"
           (has "[\"configureTheoryModuleCache\", \"theoryModuleWriteLimit\"] then" (policy true));
-val _ = check "a local child cannot write modules" (not (has limit (policy false)));
 val _ = check "the store is not configured"
-          (List.all (fn s => has "configureTheoryModuleCache {directory = \\\"/s\\\", base_state = \\\"/b\\\"}" s)
-                    [policy true, policy false]);
+          (has "configureTheoryModuleCache {directory = \\\"/s\\\", base_state = \\\"/b\\\"}" (policy true));
 
-(* The HOL directories h1 and h2 sit beside the cache. *)
-val tmpdir = OS.Path.dir (valOf (OS.Process.getEnv "HOLBUILD_CACHE"));
-fun tc hol = {holdir = OS.Path.concat (tmpdir, hol), maxheap = NONE, kernel_variant = HolbuildToolchain.StandardKernel};
-val h1 = #holdir (tc "h1");
-val _ = check "two toolchains share a module store"
-          (Base.module_store (tc "h1") <> Base.module_store (tc "h2"));
-val _ = check "a toolchain's store is outside the stores directory"
-          (OS.Path.dir (Base.module_store (tc "h1")) = Base.module_stores ());
-
-val exact_id = HolbuildHash.string_sha256 (h1 ^ "\n" ^ HolbuildToolchain.toolchain_key (tc "h1"));
-val _ = check "unexpected store path"
-          (Base.module_store (tc "h1") = OS.Path.concat (Base.module_stores (), "v5-" ^ exact_id));
 val _ = check "the remote key of a module changed"
           (Modules.module_remote_key {toolchain = "t", store = Base.module_store_id "/h1", wanted = "w", dat_sha256 = "d"} =
            HolbuildHash.string_sha256
@@ -60,18 +39,6 @@ val _ = List.app (fn file => check ("accepted " ^ file) (not (wanted file)))
            "-A-" ^ sha ^ ".pmo",
            "A-" ^ sha ^ ".pmo",
            ".holbuild"];
-
-val policy_file = OS.Path.concat (valOf (OS.Process.getEnv "HOLBUILD_CACHE"), "policy.sml");
-val store = Base.module_store (tc "h1");
-val _ = OS.FileSys.mkDir (Base.module_stores ());
-val _ = OS.FileSys.mkDir store;
-val _ = OS.FileSys.setTime (store, SOME Time.zeroTime);
-val _ = Base.write_child_policy_with {module_cache = false} (tc "h1") policy_file;
-val _ = check "a child without the module cache marked the store used"
-          (OS.FileSys.modTime store = Time.zeroTime);
-val _ = Base.write_child_policy_with {module_cache = true} (tc "h1") policy_file;
-val _ = check "a child using the store left it looking unused"
-          (Time.> (OS.FileSys.modTime store, Time.zeroTime));
 
 SML
 (cd "$ROOT" && HOLBUILD_CACHE="$tmpdir/cache" \

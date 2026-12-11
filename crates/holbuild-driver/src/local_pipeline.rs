@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail};
 
-use crate::execution_options::{CheckpointMode, ExecutionOptions};
+use crate::execution_options::{CheckpointMode, ExecutionKind, ExecutionOptions};
 use crate::outline::{Outline, OutlineView};
 use crate::plan::Plan;
 use crate::sources::Kind;
@@ -43,7 +43,7 @@ impl Pipeline {
     ) -> Result<Self> {
         let enabled = jobs > 1
             && std::env::var("HOLBUILD_PIPELINE").as_deref() != Ok("off")
-            && !options.trace_steps
+            && !options.tracing.steps
             && !toolchain.tracing()
             && fs::read_to_string(toolchain.holdir.join("src/1/Tactical.sig"))
                 .is_ok_and(|text| text.contains("val TAC_PROOF_in"));
@@ -78,10 +78,12 @@ impl Pipeline {
                 enabled
                     && node.source.kind == Kind::TheoryScript
                     && !node.policy.always_reexecute
-                    && !node.has_extra_outputs
+                    && node.extra_outputs.is_empty()
                     && !(options.checkpoints != CheckpointMode::Skip
                         && options.includes_package(node)
-                        && (node.target || options.all_checkpoints))
+                        && (node.target
+                            || options.all_checkpoints
+                            || options.kind == ExecutionKind::ReplOnFailure))
             })
             .collect();
         Ok(Self {

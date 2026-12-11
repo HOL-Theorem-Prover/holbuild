@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use holbuild_core::{file_sha256, sha256_hex};
 
-use crate::execution_options::timeout_text;
+use crate::execution_options::{timeout_satisfies, timeout_text};
 use crate::files::remove_if_present;
 use crate::kv;
 use crate::proof_analysis::{Proof, Termination};
@@ -123,16 +123,8 @@ impl Checkpoint {
         if matching(&found) != matching(&self.marker) {
             return false;
         }
-        let allowed = kv::find(&self.marker, "proof_timeout");
-        match (allowed, kv::find(&found, "proof_timeout")) {
-            (Some("none"), Some(_)) => true,
-            (Some(requested), Some(built)) => requested
-                .parse::<f64>()
-                .ok()
-                .zip(built.parse::<f64>().ok())
-                .is_some_and(|(requested, built)| built > 0.0 && built <= requested),
-            _ => false,
-        }
+        let requested = kv::find(&self.marker, "proof_timeout").and_then(|text| text.parse().ok());
+        timeout_satisfies(requested, &found)
     }
 
     pub(crate) fn prepare_for_save(&self) -> io::Result<()> {
@@ -144,6 +136,7 @@ pub(crate) struct ProofCheckpoints<'a> {
     theorem_root: PathBuf,
     definition_root: PathBuf,
     dependencies: &'a str,
+    inputs: Option<&'a str>,
     timeout: String,
     runtime: String,
 }
@@ -153,6 +146,7 @@ impl<'a> ProofCheckpoints<'a> {
         holbuild: &Path,
         source: &Source,
         dependencies: &'a str,
+        inputs: Option<&'a str>,
         timeout: Option<f64>,
     ) -> io::Result<Self> {
         let package_root = holbuild.join("checkpoints").join(&source.package.name);
@@ -166,6 +160,7 @@ impl<'a> ProofCheckpoints<'a> {
             theorem_root: family("theorems"),
             definition_root: family("decls"),
             dependencies,
+            inputs,
             timeout: timeout_text(timeout),
             runtime: runtime_identity()?,
         })
@@ -191,7 +186,7 @@ impl<'a> ProofCheckpoints<'a> {
         };
         let properties = [
             format!("safe_name={safe_name}"),
-            format!("pre_theorem_key={pre_hash}"),
+            format!("pre_theorem_key={}", self.prefix(pre_hash)),
             format!("header_key={}", sha256_hex(header)),
             format!("failure_diagnostic_key={ENGINE}:finish_goal_state_v3"),
             format!("resume_schema_key={ENGINE}:dependency_prefix_history_v4"),
@@ -231,7 +226,20 @@ impl<'a> ProofCheckpoints<'a> {
         DefinitionCheckpoint { context, failed }
     }
 
+    fn prefix<'b>(&self, source: &'b str) -> std::borrow::Cow<'b, str> {
+        self.inputs.map_or_else(
+            || source.into(),
+            |key| {
+                sha256_hex(format!(
+                    "holbuild-script-prefix-v1\nsource_prefix={source}\nextra_inputs={key}\n"
+                ))
+                .into()
+            },
+        )
+    }
+
     fn context(&self, context: Context<'_>, prefix: &str) -> Checkpoint {
+        let prefix = self.prefix(prefix);
         let (root, kind, name, safe_name, boundary, mut lines) = match context {
             Context::Theorem(proof) => (
                 &self.theorem_root,
@@ -266,7 +274,9 @@ impl<'a> ProofCheckpoints<'a> {
         ]);
         let key = sha256_hex(kv::render(&lines));
         Checkpoint {
-            path: root.join(prefix).join(format!("{safe_name}_context.save")),
+            path: root
+                .join(prefix.as_ref())
+                .join(format!("{safe_name}_context.save")),
             marker: self.marker(
                 kind,
                 [

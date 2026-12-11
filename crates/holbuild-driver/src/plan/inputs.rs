@@ -2,15 +2,53 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
-use holbuild_core::file_sha256;
+use holbuild_core::{file_sha256, sha256_hex};
 
 use crate::analysis::Facts;
+use crate::kv;
 use crate::project::{under, wildcard_match};
 use crate::sources::Source;
 
-pub(super) fn lines(source: &Source, facts: &Facts) -> Result<Vec<String>> {
+pub(crate) struct StagedInput {
+    pub(crate) from: PathBuf,
+    pub(crate) relative: PathBuf,
+}
+
+pub(super) struct Inputs {
+    pub(super) lines: Vec<String>,
+    pub(super) staged: Vec<StagedInput>,
+    pub(super) key: Option<String>,
+    pub(super) extra_outputs: Vec<String>,
+}
+
+fn declared_inputs<'a>(source: &'a Source, facts: &'a Facts) -> impl Iterator<Item = Input<'a>> {
+    source
+        .rules()
+        .into_iter()
+        .flat_map(|rules| &rules.inputs)
+        .map(|path| Input {
+            source,
+            dir: "",
+            path,
+            label: "extra_dep",
+        })
+        .chain(facts.extra_deps.iter().map(|path| Input {
+            source,
+            dir: source.relative_dir(),
+            path,
+            label: "source_extra_dep",
+        }))
+}
+
+pub(super) fn prepare(source: &Source, facts: &Facts) -> Result<()> {
+    declared_inputs(source, facts).try_for_each(|input| input.prepare())
+}
+
+pub(super) fn collect(source: &Source, facts: &Facts) -> Result<Inputs> {
     let rules = source.rules();
     let mut lines = Vec::new();
+    let mut inputs = Vec::new();
+    let mut staged = Vec::new();
     if let Some(rules) = rules {
         lines.extend(rules.deps.iter().map(|name| format!("declared_dep={name}")));
         lines.extend(
@@ -19,32 +57,25 @@ pub(super) fn lines(source: &Source, facts: &Facts) -> Result<Vec<String>> {
                 .iter()
                 .map(|name| format!("declared_load={name}")),
         );
-        for input in &rules.inputs {
-            Input {
-                source,
-                dir: "",
-                path: input,
-                label: "extra_dep",
-            }
-            .append(&mut lines)?;
-        }
     }
-    for input in &facts.extra_deps {
-        Input {
-            source,
-            dir: source.relative_dir(),
-            path: input,
-            label: "source_extra_dep",
-        }
-        .append(&mut lines)?;
+    for input in declared_inputs(source, facts) {
+        input.append(&mut inputs, &mut staged)?;
     }
+    let key = (!inputs.is_empty())
+        .then(|| sha256_hex(format!("holbuild-extra-inputs-v1\n{}", kv::render(&inputs))));
+    lines.extend(inputs);
     lines.extend(
         facts
             .extra_outputs
             .iter()
             .map(|path| format!("source_extra_output={path}")),
     );
-    Ok(lines)
+    Ok(Inputs {
+        lines,
+        staged,
+        key,
+        extra_outputs: facts.extra_outputs.iter().cloned().collect(),
+    })
 }
 
 struct Input<'a> {
@@ -55,7 +86,7 @@ struct Input<'a> {
 }
 
 impl Input<'_> {
-    fn append(&self, lines: &mut Vec<String>) -> Result<()> {
+    fn prepare(&self) -> Result<()> {
         let root = &self.source.package.root;
         let base = root.join(self.dir);
         let path = under(&base, self.path);
@@ -71,7 +102,14 @@ impl Input<'_> {
             } else {
                 full.strip_prefix(&path).is_ok_and(|rel| !hidden_state(rel))
             }
-        })?;
+        })
+    }
+
+    fn append(&self, lines: &mut Vec<String>, staged: &mut Vec<StagedInput>) -> Result<()> {
+        let root = &self.source.package.root;
+        let base = root.join(self.dir);
+        let path = under(&base, self.path);
+        let glob = self.path.contains(['*', '?']);
         let mut files = Vec::new();
         if glob {
             walk(&base, "", &mut files)?;
@@ -87,7 +125,19 @@ impl Input<'_> {
         lines.push(format!("{label}_decl={}", self.path));
         let mut hashed = files
             .into_iter()
-            .map(|(relative, path)| Ok(format!("{label}={relative}@{}", file_sha256(&path)?)))
+            .map(|(relative, path)| {
+                let hash = file_sha256(&path)?;
+                let stage_path = under(&base, &relative);
+                if !Path::new(&relative).is_absolute()
+                    && let Ok(relative) = stage_path.strip_prefix(root)
+                {
+                    staged.push(StagedInput {
+                        from: path,
+                        relative: relative.to_owned(),
+                    });
+                }
+                Ok(format!("{label}={relative}@{hash}"))
+            })
             .collect::<Result<Vec<_>>>()?;
         hashed.sort();
         lines.extend(hashed);

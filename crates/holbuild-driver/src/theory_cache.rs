@@ -3,14 +3,15 @@ use std::fs;
 use std::io::{self, Write as _};
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
 use holbuild_core::{CacheBlob, CacheClient, CacheRead, RemoteAction, file_sha256};
 use tempfile::NamedTempFile;
 
 use crate::execution_options::timeout_text;
-use crate::files::{copy_atomic, write_atomic};
-use crate::fs_cache::{CacheEntry, FileCache, read_optional, retired, touch};
+use crate::files::{copy_atomic, read_optional, write_atomic};
+use crate::fs_cache::{CacheEntry, FileCache, retired, touch};
 use crate::theory_manifest::{DAT_TOKEN, TheoryManifest, extra_role};
 
 use crate::theory_manifest::TheoryMetadata;
@@ -21,6 +22,7 @@ pub(crate) struct TheoryCache<'a> {
     trace: bool,
     demand: Mutex<BTreeSet<String>>,
     remote_hits: Mutex<BTreeSet<String>>,
+    restore_warned: AtomicBool,
 }
 
 pub(crate) struct ExtraOutput<'a> {
@@ -52,6 +54,7 @@ impl<'a> TheoryCache<'a> {
             trace,
             demand: Mutex::default(),
             remote_hits: Mutex::default(),
+            restore_warned: AtomicBool::new(false),
         }
     }
 
@@ -80,6 +83,30 @@ impl<'a> TheoryCache<'a> {
             eprintln!("holbuild: system cpu pressure some delta: {delta}us");
         }
         result
+    }
+
+    pub(crate) fn tracing(&self) -> bool {
+        self.trace
+    }
+
+    pub(crate) fn local_verdict(
+        &self,
+        key: &str,
+        policy: &TheoryPolicy,
+        files: &TheoryFiles<'_>,
+        validate: impl FnOnce(&Path) -> Result<()>,
+    ) -> bool {
+        let manifest = fs::read_to_string(self.local.action(key).join("manifest"))
+            .ok()
+            .and_then(|text| TheoryManifest::parse(&text, key).ok());
+        manifest.is_some_and(|manifest| {
+            policy.check(&manifest).is_ok()
+                && files.check(&manifest).is_ok()
+                && manifest.blobs.values().all(|digest| {
+                    file_sha256(&self.local.blob(digest)).is_ok_and(|hash| hash == *digest)
+                })
+                && validate(&self.local.blob(&manifest.blobs["dat"])).is_ok()
+        })
     }
 
     pub(crate) fn prefetch_started(&self, count: usize) {
@@ -270,7 +297,7 @@ impl<'a> TheoryCache<'a> {
             Ok(Some(entry)) => Ok(Some(entry)),
             Err(error) if required || disk_full(&error) => Err(error),
             Err(error) => {
-                eprintln!("holbuild: warning: remote cache entry unusable for {key}: {error:#}");
+                self.warn_restore(&error);
                 local
             }
             Ok(None) => local,
@@ -285,7 +312,10 @@ impl<'a> TheoryCache<'a> {
         accept: impl Fn(&RemoteAction) -> bool,
         prefetch: bool,
     ) -> Result<Option<CacheEntry>> {
-        let Some(record) = remote.get_action(key, policy, &accept)? else {
+        let Some(record) = remote
+            .get_action(key, policy, &accept)
+            .inspect_err(|error| self.warn_restore(error))?
+        else {
             return Ok(None);
         };
         let entry = CacheEntry::theory(key.to_owned(), record.manifest)?;
@@ -318,7 +348,7 @@ impl<'a> TheoryCache<'a> {
                 }
                 bail!("source cache blob missing: {digest}");
             }
-            self.local.publish_blob(digest, &staged)?;
+            self.local.publish_verified_blob(digest, staged)?;
         }
         let active = || {
             if prefetch && self.demand.lock().expect("cache demand").contains(key) {
@@ -337,6 +367,12 @@ impl<'a> TheoryCache<'a> {
             eprintln!("holbuild: remote cache hydrated: {key}");
         }
         Ok(Some(entry))
+    }
+
+    fn warn_restore(&self, error: &dyn std::fmt::Display) {
+        if !self.restore_warned.swap(true, Ordering::Relaxed) {
+            eprintln!("holbuild: warning: remote cache restore failed: {error:#}");
+        }
     }
 
     pub(crate) fn publish(
@@ -358,6 +394,35 @@ impl<'a> TheoryCache<'a> {
             && let Err(error) = self.publish_remote(remote, key)
         {
             eprintln!("holbuild: warning: could not publish remote cache entry {key}: {error:#}");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn alias(&self, old_key: &str, new_key: &str) {
+        if let Err(error) = self.alias_entry(old_key, new_key) {
+            eprintln!("holbuild: warning: could not alias cache entry: {error:#}");
+        }
+    }
+
+    fn alias_entry(&self, old_key: &str, new_key: &str) -> Result<()> {
+        crate::fs_cache::require_digest(old_key)?;
+        let Some(text) = read_optional(&self.local.action(old_key).join("manifest"))? else {
+            return Ok(());
+        };
+        let manifest = TheoryManifest::parse(&text, old_key)?;
+        let entry = CacheEntry::theory(new_key.to_owned(), manifest.render(new_key))?;
+        let dest = self.local.action(new_key).join("manifest");
+        if dest.exists()
+            || !entry.blobs.iter().all(|digest| {
+                file_sha256(&self.local.blob(digest)).is_ok_and(|hash| hash == *digest)
+            })
+        {
+            return Ok(());
+        }
+        if self.local.put_if(&entry, || !dest.exists())?
+            && let Some(remote) = self.remote
+        {
+            self.publish_remote(remote, new_key)?;
         }
         Ok(())
     }

@@ -60,7 +60,17 @@ impl TheoryKeys<'_> {
 
     pub(crate) fn outputs_match(&self, node: &Node<'_>, metadata: &str) -> bool {
         let paths = TheoryPaths::new(node);
-        let installed = if let Some(hash) = kv::find(metadata, "theory_dat") {
+        Self::installed_output_matches(node, metadata)
+            && dat_header(&paths.dat)
+                .is_ok_and(|header| self.parents_match(node, metadata, &header))
+    }
+
+    pub(crate) fn installed_output_matches(node: &Node<'_>, metadata: &str) -> bool {
+        if node.source.kind != Kind::TheoryScript {
+            return true;
+        }
+        let paths = TheoryPaths::new(node);
+        if let Some(hash) = kv::find(metadata, "theory_dat") {
             dat_hash(&paths.dat).is_ok_and(|current| current == hash)
         } else {
             let owner = node.source.path.to_string_lossy();
@@ -72,10 +82,7 @@ impl TheoryKeys<'_> {
                         .and_then(|text| text.lines().last().map(str::to_owned))
                         .is_some_and(|line| line == owner)
                 })
-        };
-        installed
-            && dat_header(&paths.dat)
-                .is_ok_and(|header| self.parents_match(node, metadata, &header))
+        }
     }
 
     pub(crate) fn check_cache_parents(&self, node: &Node<'_>, dat: &Path) -> anyhow::Result<()> {

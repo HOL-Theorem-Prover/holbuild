@@ -48,11 +48,11 @@ impl Scan<'_> {
             if self.index >= self.text.len() {
                 return candidate;
             }
-            let action = match mode {
+            let control = match mode {
                 Mode::Code(code) => self.code(code, candidate),
                 Mode::Quote(quote) => self.quote(quote),
             };
-            match action {
+            match control {
                 Control::Next => (),
                 Control::Boundary => return candidate,
                 Control::Closed => return None,

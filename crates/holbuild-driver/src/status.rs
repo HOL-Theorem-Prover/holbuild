@@ -1,11 +1,13 @@
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Write};
+use std::path::Path;
 use std::time::Instant;
 
 use anyhow::Result;
 use holbuild_core::sha256_hex;
 use serde::Serialize;
 
+use crate::project::GeneratorFailure;
 use crate::sources::Source;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,16 +55,82 @@ impl Mode {
 
     pub(crate) fn error(self, error: &anyhow::Error) -> io::Result<()> {
         if self == Self::Json {
-            let message = format!("{error:#}");
+            let failure = error.downcast_ref::<crate::diagnostics::Failure>();
+            let message = failure.map_or_else(
+                || format!("{error:#}"),
+                |failure| {
+                    failure
+                        .detail
+                        .lines()
+                        .take_while(|line| {
+                            !line.starts_with("instrumented log") && !line.starts_with("child log:")
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                },
+            );
             emit(&ErrorEvent {
                 event: "error",
                 message: &message,
-                failure: Failure {
-                    kind: failure_kind(&message),
-                },
+                failure: Failure::read(&message, None),
+                debug_artifacts: failure
+                    .and_then(|failure| failure.retained_log.as_deref())
+                    .or_else(|| {
+                        error
+                            .downcast_ref::<GeneratorFailure>()?
+                            .retained_log
+                            .as_deref()
+                    })
+                    .map(|log| DebugArtifacts { log }),
             })
         } else {
             writeln!(io::stderr().lock(), "holbuild: {error:#}")
+        }
+    }
+    pub(crate) fn waiting_for_memory(
+        self,
+        source: Option<&Source>,
+        detail: &str,
+    ) -> io::Result<()> {
+        match self {
+            Self::Json => emit(&MemoryWait {
+                event: "waiting_for_memory",
+                identity: source.map(NodeIdentity::from),
+                detail,
+            }),
+            Self::Quiet => Ok(()),
+            _ => {
+                let name = source.map_or("holbuild", |source| source.logical.as_str());
+                output(format_args!(
+                    "{name} waiting for machine memory: {detail}\n"
+                ))
+            }
+        }
+    }
+
+    pub(crate) fn resume(self, args: std::fmt::Arguments<'_>) -> io::Result<()> {
+        if matches!(self, Self::Json | Self::Quiet) {
+            Ok(())
+        } else {
+            output(args)
+        }
+    }
+
+    pub(crate) fn node_failed(
+        self,
+        source: &Source,
+        detail: &str,
+        log: Option<&Path>,
+    ) -> io::Result<()> {
+        if self == Self::Json {
+            emit(&NodeFailure {
+                event: "node_failed",
+                identity: source.into(),
+                failure: Failure::read(detail, Some(&source.relative_path)),
+                debug_artifacts: log.map(|log| DebugArtifacts { log }),
+            })
+        } else {
+            writeln!(io::stderr().lock(), "{} failed:\n{detail}", source.logical)
         }
     }
 }
@@ -71,12 +139,107 @@ impl Mode {
 struct ErrorEvent<'a> {
     event: &'static str,
     message: &'a str,
-    failure: Failure,
+    failure: Failure<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    debug_artifacts: Option<DebugArtifacts<'a>>,
 }
 
 #[derive(Serialize)]
-struct Failure {
+struct DebugArtifacts<'a> {
+    log: &'a Path,
+}
+
+#[derive(Serialize)]
+struct Failure<'a> {
     kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    theorem: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_file: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan_position: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_goal_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_goal_truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_goal_preview_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    evidence_mode: Option<&'static str>,
+}
+
+impl<'a> Failure<'a> {
+    fn read(detail: &'a str, source: Option<&'a str>) -> Self {
+        let lines = || {
+            detail.lines().filter(|line| {
+                let numbered = line
+                    .strip_prefix("  ")
+                    .or_else(|| line.strip_prefix("> "))
+                    .and_then(|row| row.trim_start().split_once(" | "))
+                    .is_some_and(|(number, _)| number.parse::<usize>().is_ok());
+                !line.starts_with("  | ") && !numbered
+            })
+        };
+        let field = |prefix| lines().find_map(|line| line.strip_prefix(prefix));
+        let location = field("source: ").and_then(|location| {
+            let (path, line) = location.split_once(':')?;
+            Some((path, decimal_prefix(line)?))
+        });
+        let preview = detail
+            .split_once("top goal truncated; showing first ")
+            .and_then(|(_, count)| decimal_prefix(count));
+        Self {
+            kind: failure_kind(&lines().collect::<Vec<_>>().join("\n")),
+            theorem: field("theorem: ").map(|theorem| {
+                theorem
+                    .split_once(" (line ")
+                    .map_or(theorem, |(name, _)| name)
+            }),
+            source_file: source.or(location.map(|(path, _)| path)),
+            source_line: location.map(|(_, line)| line),
+            plan_position: field("plan position: "),
+            input_goal_count: field("failed tactic input goals: ").and_then(decimal_prefix),
+            top_goal_truncated: preview.map(|_| true),
+            top_goal_preview_bytes: preview,
+            evidence_mode: preview.map(|_| "preview_only"),
+        }
+    }
+}
+
+fn decimal_prefix(text: &str) -> Option<usize> {
+    let end = text
+        .bytes()
+        .position(|byte| !byte.is_ascii_digit())
+        .unwrap_or(text.len());
+    text[..end].parse().ok()
+}
+
+#[derive(Serialize)]
+struct NodeFailure<'a> {
+    event: &'static str,
+    #[serde(flatten)]
+    identity: NodeIdentity<'a>,
+    failure: Failure<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    debug_artifacts: Option<DebugArtifacts<'a>>,
+}
+
+#[derive(Serialize)]
+struct SkippedNode<'a> {
+    event: &'static str,
+    #[serde(flatten)]
+    identity: NodeIdentity<'a>,
+    reason: &'a str,
+}
+
+#[derive(Serialize)]
+struct MemoryWait<'a> {
+    event: &'static str,
+    #[serde(flatten)]
+    identity: Option<NodeIdentity<'a>>,
+    detail: &'a str,
 }
 
 fn failure_kind(message: &str) -> &'static str {
@@ -186,6 +349,7 @@ pub(crate) struct Status {
     unchanged: usize,
     from_cache: usize,
     from_remote: usize,
+    skipped: usize,
 }
 
 impl Status {
@@ -199,6 +363,7 @@ impl Status {
             unchanged: 0,
             from_cache: 0,
             from_remote: 0,
+            skipped: 0,
         }
     }
 
@@ -261,6 +426,23 @@ impl Status {
         Ok(())
     }
 
+    pub(crate) fn skip(&mut self, source: &Source, reason: &str) -> io::Result<()> {
+        self.skipped += 1;
+        if self.mode == Mode::Json {
+            emit(&SkippedNode {
+                event: "node_skipped",
+                identity: source.into(),
+                reason,
+            })
+        } else {
+            writeln!(
+                io::stderr().lock(),
+                "{} skipped because of {reason}",
+                source.logical
+            )
+        }
+    }
+
     pub(crate) fn finish(&self) -> Result<()> {
         match self.mode {
             Mode::Json => emit(&BuildFinished {
@@ -282,7 +464,7 @@ impl Status {
     }
 
     fn done(&self) -> usize {
-        self.built + self.unchanged + self.from_cache
+        self.built + self.unchanged + self.from_cache + self.skipped
     }
 
     fn redraw(&self, target: Option<&str>, final_line: bool) -> io::Result<()> {

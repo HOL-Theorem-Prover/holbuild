@@ -193,6 +193,7 @@ fn clean_target<'a>(sources: &'a [Source], target: &str) -> Result<&'a Source> {
 }
 
 fn clean_outputs(directory: &Path, source: &Source) -> Result<()> {
+    crate::extra_outputs::Registry::new(directory, source).clean()?;
     let objects = directory.join("obj").join(source.relative_dir());
     let name = &source.logical;
     for ext in ["uo", "ui", "sml", "sig", "dat", "art"] {
