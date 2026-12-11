@@ -38,6 +38,7 @@ from helpers import (
     sql_listener,
     submit,
     submit_text,
+    watch_batch_turn,
 )
 from remote_exec.app import create_app
 from remote_exec.coordinator import Coordinator
@@ -1215,6 +1216,7 @@ async def waiting_for_statement(conn: AsyncConnection, fragment: str) -> None:
 async def test_input_missing_requeue_is_recorded_after_the_build_it_waited_for(
     http: httpx.AsyncClient,
     coordinator: Coordinator,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     await coordinator.record_startup()
     since = datetime.now(UTC)
@@ -1233,8 +1235,10 @@ async def test_input_missing_requeue_is_recorded_after_the_build_it_waited_for(
             async with coordinator.engine.connect() as observer:
                 await observer.execution_options(isolation_level="AUTOCOMMIT")
                 await waiting_for_statement(observer, "ORDER BY a.input_key FOR UPDATE OF a")
+            with watch_batch_turn(coordinator, batch, monkeypatch) as requested:
                 retry = asyncio.create_task(complete(http, child, missing))
-                await waiting_for_statement(observer, "SELECT state FROM batches WHERE id = $1 FOR NO KEY UPDATE")
+                await requested.wait()
+                assert not retry.done()
             await hold.commit()
             assert all(response.is_success for response in await asyncio.gather(built, retry))
         finally:
