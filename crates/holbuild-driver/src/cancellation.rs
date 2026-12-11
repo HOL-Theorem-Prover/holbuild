@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Result, bail};
-use holbuild_core::Canceller;
+use holbuild_core::{Canceller, Supervised};
 
 #[derive(Default)]
 pub(crate) struct Cancellation {
@@ -32,18 +33,16 @@ impl Cancellation {
         Ok(())
     }
 
-    pub(crate) fn register<'a>(
+    pub(crate) fn launch<'a>(
         &'a self,
         path: &'a Path,
-        child: Canceller,
-    ) -> ChildRegistration<'a> {
+        spawn: impl FnOnce() -> io::Result<Supervised>,
+    ) -> Result<(Supervised, ChildRegistration<'a>)> {
         let mut children = self.children.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.stopped() {
-            child.cancel();
-        } else {
-            children.insert(path.to_owned(), child);
-        }
-        ChildRegistration { parent: self, path }
+        self.check()?;
+        let child = spawn()?;
+        children.insert(path.to_owned(), child.canceller());
+        Ok((child, ChildRegistration { parent: self, path }))
     }
 }
 
@@ -59,5 +58,24 @@ impl Drop for ChildRegistration<'_> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::Cancellation;
+
+    #[test]
+    fn cancelled_scope_starts_no_child() {
+        let cancelled = Cancellation::default();
+        cancelled.stop();
+        let launch = cancelled.launch(Path::new("analyser"), || {
+            panic!("launched after cancellation")
+        });
+        assert!(launch.is_err());
+        assert!(cancelled.children.lock().unwrap().is_empty());
+        assert!(Cancellation::default().check().is_ok());
     }
 }

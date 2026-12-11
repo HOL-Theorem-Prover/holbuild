@@ -4,6 +4,7 @@ use std::path::Path;
 use anyhow::{Result, bail};
 
 use crate::analysis::{Analysis, split, unescape};
+use crate::cancellation::Cancellation;
 
 pub(crate) struct ProofIr {
     pub(crate) steps: String,
@@ -52,7 +53,11 @@ pub(crate) struct ProofAnalysis {
 }
 
 impl ProofAnalysis {
-    pub(crate) fn scan(analysis: &Analysis<'_>, source: &Path) -> Result<Self> {
+    pub(crate) fn scan(
+        analysis: &Analysis<'_>,
+        source: &Path,
+        cancel: &Cancellation,
+    ) -> Result<Self> {
         let response = crate::timing::detail("build.exec.node.analyse_boundaries", || {
             crate::timing::detail("build.exec.node.analyse_terminations", || {
                 analysis.request(
@@ -62,6 +67,7 @@ impl ProofAnalysis {
                         "terminations-strict",
                         "proof-ir-plans",
                     ],
+                    Some(cancel),
                 )
             })
         })?;

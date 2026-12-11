@@ -766,6 +766,7 @@ fn order<'a>(
                 .iter()
                 .filter(|fact| fact.reason != Reason::DeclaredDependency)
                 .flat_map(ResolvedFact::nodes)
+                .filter(|&id| sources[id].kind != Kind::Sig)
                 .map(|id| position[&id])
                 .collect();
             let loads = node_loads(sources, &sorted, &position, &facts);

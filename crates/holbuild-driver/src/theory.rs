@@ -258,7 +258,7 @@ impl<'a> Theory<'a> {
                 && fs::read_to_string(&self.log)
                     .is_ok_and(|log| statement_diagnostic::has_terminal_marker(&log))
             {
-                scan = ProofAnalysis::scan(analysis, &source.path).ok();
+                scan = ProofAnalysis::scan(analysis, &source.path, self.cancel).ok();
             }
             let failure = self.failure(&run, scan.as_ref(), status)?;
             if options.mode == Mode::Json {
@@ -563,9 +563,10 @@ impl<'a> Theory<'a> {
 
     fn proof_analysis(&self, analysis: &Analysis<'_>, text: &str) -> Result<ProofAnalysis> {
         let logical = &self.source.logical;
-        let mut result = match ProofAnalysis::scan(analysis, &self.source.path) {
+        let mut result = match ProofAnalysis::scan(analysis, &self.source.path, self.cancel) {
             Ok(scan) => scan,
             Err(error) => {
+                self.cancel.check()?;
                 if let Some(seconds) = self.budget.step {
                     bail!(
                         "cannot enforce requested tactic timeout of {}s while building {logical} because theorem instrumentation is unavailable\n{error}",
@@ -694,14 +695,15 @@ impl<'a> Theory<'a> {
             oom_score: Some(200),
             mutation_lease: None,
         };
-        let child = if let Some(worker) = self.worker {
-            spec.env.extend(worker.env.iter().cloned());
-            Supervised::spawn_isolated(&spec, reservation.as_ref())?
-        } else {
-            Supervised::spawn_with_reservation(&spec, reservation.as_ref())?
-        };
+        let (child, guard) = self.cancel.launch(&self.stage_root, || {
+            if let Some(worker) = self.worker {
+                spec.env.extend(worker.env.iter().cloned());
+                Supervised::spawn_isolated(&spec, reservation.as_ref())
+            } else {
+                Supervised::spawn_with_reservation(&spec, reservation.as_ref())
+            }
+        })?;
         drop(reservation);
-        let guard = self.cancel.register(&self.stage_root, child.canceller());
         let status = crate::timing::detail("build.exec.node.child_run", || child.wait())?.code;
         drop(guard);
         copy_atomic(&staged_log, &self.log)?;

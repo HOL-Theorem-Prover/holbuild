@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod invalidation_test;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, Write as _};

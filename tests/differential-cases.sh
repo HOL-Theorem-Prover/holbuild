@@ -144,6 +144,18 @@ compare_case() {
     mv "$output/replacement-base" "$output/base"
   fi
   run_case "$new" "$root" "$name" "$mode" "$output/new"
+  if [[ $name == analyser-failure && ! -s "$output/base/plans" ]]; then
+    # The base case calls the SML driver internals directly. The Rust case
+    # exercises the analyser through the CLI, including its raw wait status.
+    for side in base new; do
+      if [[ $(cat "$output/$side/status") != 0 ]]; then
+        tail -n 25 "$output/$side/case.log" >&2
+        return 1
+      fi
+    done
+    printf '%s %s checked on both drivers (no base action plans)\n' "$name" "$mode"
+    return 0
+  fi
   local differences=0
   if ! diff -u "$output/base/plans" "$output/new/plans"; then
     differences=1

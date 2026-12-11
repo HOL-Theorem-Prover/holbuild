@@ -44,11 +44,11 @@ pub(super) fn execute(
     }
     let toolchain = toolchain(action, cache_dir, remote)?;
     let source = stage_source(&plan, root, &inputs)?;
-    let analysis = Analysis::new(&toolchain, cache_dir, 1);
     let cancel = Cancellation::default();
     let worker = WorkerChild {
         env: super::private_environment(root)?,
     };
+    let analysis = Analysis::new(&toolchain, cache_dir, 1).on_worker(&worker.env);
     let modules = ModuleStore::new(cache_dir, &toolchain.holdir, toolchain.exact_key()?);
     let theory = Theory::new(
         &root.join(".holbuild"),

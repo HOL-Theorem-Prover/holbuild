@@ -417,6 +417,9 @@ theory_chain theory-chain-plain
 compare theory-chain-plain . --skip-checkpoints --skip-proof-steps
 theory_chain theory-chain-proof-ir
 compare theory-chain-proof-ir . --skip-checkpoints
+theory_chain theory-chain-with-signature
+printf 'signature Helper = sig val marker : bool end\n' > "$P/src/Helper.sig"
+compare theory-chain-with-signature . --skip-checkpoints
 
 theory_spec() {
   local side=$1 bin=$2 result=$TMP/out/theory-spec/$1
