@@ -139,7 +139,7 @@ impl Toolchain {
 
     pub(crate) fn cached_for_run(hol: &GitDependency, cache_root: &Path) -> Result<Self> {
         Self::open(hol, cache_root, Kernel::Standard, |entry, _| {
-            if entry.validate(hol)?
+            if entry.validate(hol, true)?
                 && entry.manifest_built()
                 && let Some(theory) = TheoryToolchain::read(&entry.dir.join("theory-toolchain"))
             {
@@ -266,7 +266,8 @@ impl Entry {
         local: LocalToolchain,
     ) -> Result<TheoryToolchain> {
         let theory_path = self.dir.join("theory-toolchain");
-        if self.validate(hol)?
+        // Restore-only can reuse a ready entry without inspecting its checkout.
+        if self.validate(hol, local == LocalToolchain::Allowed)?
             && self.manifest_built()
             && analyser.built()
             && let Some(theory) = TheoryToolchain::read(&theory_path)
@@ -275,7 +276,7 @@ impl Entry {
         }
         let _lock = bootstrap::BuildLock::acquire(&self.lock)?;
         self.await_previous_mutation()?;
-        let theory = if self.validate(hol)? {
+        let theory = if self.validate(hol, true)? {
             TheoryToolchain::read(&theory_path)
         } else {
             None
@@ -360,7 +361,7 @@ impl Entry {
         )
     }
 
-    fn validate(&self, hol: &GitDependency) -> Result<bool> {
+    fn validate(&self, hol: &GitDependency, check_checkout: bool) -> Result<bool> {
         if !self.dir.join("build.ok").is_file() {
             return Ok(false);
         }
@@ -383,6 +384,9 @@ impl Entry {
         }
         if !self.holdir.join(".git").exists() {
             return Ok(false);
+        }
+        if !check_checkout {
+            return Ok(true);
         }
         let status = clean_status(&self.holdir)?;
         if status.is_empty() {
