@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::thread;
 
 use anyhow::{Context, Result, bail};
 use holbuild_core::{
@@ -14,7 +15,7 @@ use crate::files::write_atomic;
 use crate::outputs::{TheoryPaths, load_stem};
 use crate::plan::{Load, Node, Plan};
 use crate::project::Project;
-use crate::remote::{CacheClient, open_cache};
+use crate::remote::{CacheClient, CacheRead, open_cache};
 use crate::sources::{Kind, Source};
 
 pub(crate) struct SpecExport<'a> {
@@ -27,26 +28,124 @@ pub(crate) struct SpecExport<'a> {
     pub(crate) named_targets: bool,
 }
 
+pub(crate) struct ExportOptions {
+    pub(crate) cache: Option<String>,
+    pub(crate) upload: bool,
+    pub(crate) quiet: bool,
+    pub(crate) probes: usize,
+}
+
 impl SpecExport<'_> {
-    pub(crate) fn print(&self, cache_url: Option<&str>, upload: bool) -> Result<()> {
-        let cache = open_cache("action-spec", cache_url)?;
-        let include = self
-            .plan
-            .nodes
-            .iter()
-            .enumerate()
-            .filter_map(|(index, node)| (node.source.kind == Kind::TheoryScript).then_some(index))
-            .collect();
-        let remote = if upload {
-            if std::env::var("HOLBUILD_OFFLINE").as_deref() == Ok("1") {
-                bail!("offline: cannot upload action specs");
-            }
-            Some(&cache)
-        } else {
-            None
-        };
-        print!("{}", self.batch(&include, remote)?);
+    pub(crate) fn print(&self, options: &ExportOptions) -> Result<()> {
+        let cache = open_cache("action-spec", options.cache.as_deref())?;
+        if options.upload && std::env::var("HOLBUILD_OFFLINE").as_deref() == Ok("1") {
+            bail!("offline: cannot upload action specs");
+        }
+        let include = self.uncached(&cache, options.probes, options.quiet, &BTreeSet::new())?;
+        print!(
+            "{}",
+            self.batch(&include, options.upload.then_some(&cache))?
+        );
         Ok(())
+    }
+
+    fn uncached(
+        &self,
+        cache: &CacheClient,
+        probes: usize,
+        quiet: bool,
+        forced: &BTreeSet<String>,
+    ) -> Result<BTreeSet<usize>> {
+        let mut theories = Vec::new();
+        for (index, node) in self.plan.nodes.iter().enumerate() {
+            if node.source.kind == Kind::TheoryScript {
+                check_remote(node)?;
+                theories.push(index);
+            }
+        }
+        if theories.is_empty() || std::env::var("HOLBUILD_OFFLINE").as_deref() == Ok("1") {
+            return Ok(theories.into_iter().collect());
+        }
+        let total = theories.len();
+        if !quiet {
+            eprintln!("checking remote cache: 0/{total} theories");
+        }
+        let width = total.min(probes);
+        let include = thread::scope(|scope| {
+            let workers: Vec<_> = (0..width)
+                .map(|offset| {
+                    let theories = &theories;
+                    scope.spawn(move || {
+                        theories.iter().skip(offset).step_by(width).try_fold(
+                            Vec::new(),
+                            |mut missing, &index| {
+                                if forced.contains(&self.keys[index])
+                                    || !self.cached(cache, index)?
+                                {
+                                    missing.push(index);
+                                }
+                                Ok::<_, anyhow::Error>(missing)
+                            },
+                        )
+                    })
+                })
+                .collect();
+            let mut include = BTreeSet::new();
+            for worker in workers {
+                include.extend(
+                    worker
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("remote cache check thread panicked"))??,
+                );
+            }
+            Ok::<_, anyhow::Error>(include)
+        })?;
+        if !quiet {
+            eprintln!("checking remote cache: {total}/{total} theories");
+        }
+        Ok(include)
+    }
+
+    fn cached(&self, cache: &CacheClient, index: usize) -> Result<bool> {
+        let key = &self.keys[index];
+        let node = &self.plan.nodes[index];
+        if self.options.trace_steps {
+            return Ok(false);
+        }
+        let timeout = self.options.proof_timeout(node);
+        let policy = CacheRead {
+            required: true,
+            revalidate: false,
+        };
+        let Some(entry) = cache.get_action(key, policy, |entry| {
+            let text = &entry.manifest;
+            text.starts_with("holbuild-cache-action-v4\n")
+                && crate::kv::find(text, "kind") == Some("theory")
+                && crate::kv::find(text, "input_key") == Some(key)
+                && crate::kv::find(text, "proof-timeout").is_some_and(|built| {
+                    timeout.is_none_or(|seconds| {
+                        built.parse::<f64>().is_ok_and(|value| {
+                            value.is_finite() && value >= 0.0 && value <= seconds
+                        })
+                    })
+                })
+                && !text
+                    .lines()
+                    .any(|line| line.starts_with("blob sml-template "))
+                && ["sig", "sml", "dat"].iter().all(|role| {
+                    let prefix = format!("blob {role} ");
+                    text.lines().any(|line| line.starts_with(&prefix))
+                })
+        })?
+        else {
+            return Ok(false);
+        };
+        for blob in entry.blobs {
+            if !cache.head_blob(blob.digest(), policy)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn batch(
@@ -120,7 +219,6 @@ impl SpecExport<'_> {
         files: &mut BTreeMap<String, PathBuf>,
     ) -> Result<ActionSpec> {
         let src = node.source;
-        check_remote(node)?;
         let action_text = self
             .plan
             .render_action_text(node, self.toolchain_key, self.keys);

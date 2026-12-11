@@ -75,7 +75,7 @@ fn build(invocation: BuildInvocation) -> Result<()> {
     let holbuild_dir = project.holbuild_dir();
     let locked_for = match invocation.mode {
         BuildMode::Local => "build",
-        BuildMode::ActionSpec { .. } => "action-spec",
+        BuildMode::ActionSpec(_) => "action-spec",
     };
     let _lock = ProjectLock::acquire(&holbuild_dir, locked_for)?;
     let cache_root = toolchain::cache_root()?;
@@ -97,7 +97,7 @@ fn build(invocation: BuildInvocation) -> Result<()> {
     let plan = Plan::new(&sources, &targets, &analysis, &Sigobj(&sigobj))?;
     let keys = plan.input_keys(&toolchain.action_key);
     let heap_runtime = plan::heap_runtime_key()?;
-    if let BuildMode::ActionSpec { upload, cache } = invocation.mode {
+    if let BuildMode::ActionSpec(options) = invocation.mode {
         return theory_specs::SpecExport {
             project: &project,
             plan: &plan,
@@ -107,7 +107,7 @@ fn build(invocation: BuildInvocation) -> Result<()> {
             options: &invocation.execution,
             named_targets: !invocation.targets.is_empty(),
         }
-        .print(cache.as_deref(), upload);
+        .print(&options);
     }
     let theory_keys = TheoryKeys {
         plan: &plan,

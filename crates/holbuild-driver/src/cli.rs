@@ -6,6 +6,7 @@ use clap::{Arg, ArgAction, Command, value_parser};
 
 use crate::execution_options::ExecutionOptions;
 use crate::targets::COMMANDS;
+use crate::theory_specs::ExportOptions;
 
 pub(crate) enum Invocation {
     Build(BuildInvocation),
@@ -27,7 +28,7 @@ pub(crate) struct BuildInvocation {
 
 pub(crate) enum BuildMode {
     Local,
-    ActionSpec { upload: bool, cache: Option<String> },
+    ActionSpec(ExportOptions),
 }
 
 pub(crate) fn parse() -> Result<Invocation> {
@@ -52,6 +53,18 @@ pub(crate) fn parse() -> Result<Invocation> {
         )
         .arg(Arg::new("remote-cache").long("remote-cache").global(true))
         .arg(
+            Arg::new("quiet")
+                .long("quiet")
+                .global(true)
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("prefetch-concurrency")
+                .long("prefetch-concurrency")
+                .global(true)
+                .value_parser(value_parser!(NonZeroUsize)),
+        )
+        .arg(
             Arg::new("args")
                 .value_name("TARGET")
                 .action(ArgAction::Append)
@@ -70,17 +83,7 @@ pub(crate) fn parse() -> Result<Invocation> {
         return crate::exec_action::Options::parse(command).map(Invocation::Exec);
     }
     if let Some(command) = matches.subcommand_matches("action-spec") {
-        let action = BuildMode::ActionSpec {
-            upload: command.get_flag("upload"),
-            cache: command.get_one::<String>("remote-cache").cloned(),
-        };
-        let targets = command
-            .get_many::<String>("targets")
-            .into_iter()
-            .flatten()
-            .cloned()
-            .collect();
-        return invocation(&matches, command, targets, None, action);
+        return export_invocation(&matches, command);
     }
     if matches.subcommand_matches("sandbox-check").is_some() {
         return Ok(Invocation::SandboxCheck);
@@ -104,6 +107,35 @@ pub(crate) fn parse() -> Result<Invocation> {
     invocation(&matches, &matches, targets, first_word, BuildMode::Local)
 }
 
+fn export_invocation(outer: &clap::ArgMatches, command: &clap::ArgMatches) -> Result<Invocation> {
+    if ["dry-run", "watch", "repl-on-failure"]
+        .iter()
+        .any(|flag| command.get_flag(flag))
+    {
+        bail!("action-spec does not run builds: remove --dry-run, --watch and --repl-on-failure");
+    }
+    if command.get_flag("no-cache") {
+        bail!(
+            "action-spec: a remote action's result is its cache entry, so --no-cache can't apply"
+        );
+    }
+    let action = BuildMode::ActionSpec(ExportOptions {
+        upload: command.get_flag("upload"),
+        cache: command.get_one::<String>("remote-cache").cloned(),
+        quiet: command.get_flag("quiet"),
+        probes: command
+            .get_one::<NonZeroUsize>("prefetch-concurrency")
+            .map_or(16, |n| n.get()),
+    });
+    let targets = command
+        .get_many::<String>("targets")
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+    invocation(outer, command, targets, None, action)
+}
+
 fn invocation(
     outer: &clap::ArgMatches,
     options: &clap::ArgMatches,
@@ -125,11 +157,17 @@ fn action_spec() -> Command {
     ExecutionOptions::args(
         Command::new("action-spec")
             .about("Export the action specifications of a build without running it")
-            .arg(Arg::new("upload").long("upload").action(ArgAction::SetTrue))
-            .arg(
-                Arg::new("remote-only")
-                    .long("remote-only")
-                    .action(ArgAction::SetTrue),
+            .args(
+                [
+                    "upload",
+                    "remote-only",
+                    "dry-run",
+                    "watch",
+                    "repl-on-failure",
+                    "no-cache",
+                ]
+                .into_iter()
+                .map(|name| Arg::new(name).long(name).action(ArgAction::SetTrue)),
             )
             .arg(
                 Arg::new("targets")

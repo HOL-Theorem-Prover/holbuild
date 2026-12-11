@@ -244,6 +244,32 @@ else
   failed=1
 fi
 
+warm_theory_specs() {
+  (
+    use_case_cache "$TMP/theory-spec-worker"
+    cd "$P" || exit
+    "$BASE_BIN" -j1 --remote-cache "$remote_url" action-spec --upload --skip-checkpoints LeafTheory \
+      > "$TMP/theory-upload" || exit
+    local digest
+    while IFS= read -r digest; do
+      HOLBUILD_EXEC_TRUSTED_HOL_REPOSITORIES='*' "$BASE_BIN" --max-heap 768 \
+        --remote-cache "$remote_url" exec-action "$digest" --cache-limit-gb 1000 \
+        > "$TMP/theory-worker.log" 2>&1 || { cat "$TMP/theory-worker.log" >&2; exit 1; }
+    done < <(awk '$1 == "action" {print $4}' "$TMP/theory-upload")
+    "$BASE_BIN" --quiet -j1 --remote-cache "$remote_url" action-spec --skip-checkpoints LeafTheory \
+      > "$TMP/theory-warm-base" || exit
+    "$NEW_BIN" --quiet -j1 --remote-cache "$remote_url" action-spec --skip-checkpoints LeafTheory \
+      > "$TMP/theory-warm-new" || exit
+    printf 'holbuild-action-batch-v1\n' | cmp - "$TMP/theory-warm-base" &&
+      diff -u "$TMP/theory-warm-base" "$TMP/theory-warm-new"
+  )
+}
+if warm_theory_specs; then
+  echo "ok          theory-spec-warm"
+else
+  failed=1
+fi
+
 project run-memory-result
 cat > "$P/run.sml" <<'SML'
 val padding = CharVector.tabulate (65536, fn _ => #"x");
