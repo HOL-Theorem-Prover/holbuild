@@ -703,7 +703,7 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
                     SOME text => if hydrated orelse text <> existing then materialize false text else TheoryCache.CacheMiss
                   | NONE => TheoryCache.CacheMiss
               end
-            fun discard () = TheoryCache.drop_cache_manifest_if_unchanged root input_key existing
+            fun discard () = TheoryCache.drop_cache_manifest_if_unchanged root HolbuildCacheBackend.Rejected input_key existing
             fun reject (misfit, reason) =
               (TheoryCache.cache_trace ("cache miss: " ^ Base.logical_name node ^ " " ^ TheoryCache.cache_key_role ^ "=" ^
                             input_key ^ " (" ^ reason ^ ")");
