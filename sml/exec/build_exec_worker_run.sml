@@ -644,7 +644,7 @@ fun toolchain_theory_script holdir theory =
   end
   handle OS.SysErr _ => ""
 
-fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : run_spec) log set_stream_log =
+fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : run_spec) log {set_stream_log, record_usage} =
   let
     val src = Base.in_root root ".holbuild/run-src"
     val output_dir = Base.in_root root ".holbuild/run-output"
@@ -737,14 +737,18 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
       HolbuildToolchain.hol_subcommand_argv tc "run" @
       ["--noconfig", "--holstate", HolbuildToolchain.base_state tc, prelude, run_script_name]
     val stdout = Base.in_root root ".holbuild/run-stdout"
+    val streams = #streams spec
     val oom_before = Diagnostics.cgroup_oom_kills ()
     val _ = check_cancelled ()
     val outcome =
       hol_phase (fn () =>
-        if #streams spec then
-          HolbuildToolchain.run_streamed_in_dir src env argv
-            {stdout = stdout, stderr = log, status_file = Base.in_root root ".holbuild/run-status",
-             timeout = Option.map (Time.fromSeconds o LargeInt.fromInt) (#timeout spec)}
+        if streams orelse isSome (#startup spec) then
+          Option.map (fn {status, cpu_ms, peak_mb} =>
+                         (record_usage {cpu_ms = cpu_ms, peak_mb = peak_mb}; status))
+            (HolbuildToolchain.run_tracked_in_dir src env argv
+              {stdout = if streams then stdout else log, stderr = if streams then SOME log else NONE,
+               status_file = Base.in_root root ".holbuild/run-status",
+               timeout = Option.map (Time.fromSeconds o LargeInt.fromInt) (#timeout spec)})
         else
           let
             val argv = "env" :: env @ argv

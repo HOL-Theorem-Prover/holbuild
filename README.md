@@ -287,6 +287,8 @@ holbuild buildhol
 On a fleet client, `holbuild buildhol --remote-only` prints the path to a ready
 toolchain in the local cache. An absent or incomplete entry gives exit 75.
 Run `holbuild buildhol` in the same cache to prepare it.
+An unusable Poly/ML installation or a cache lease error is a configuration
+error and exits 1.
 
 ### Tracing-kernel toolchains
 

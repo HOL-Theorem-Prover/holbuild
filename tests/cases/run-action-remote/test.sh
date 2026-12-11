@@ -517,6 +517,17 @@ require_grep '^POST /v1/batches?class=run&priority=5 ' "$state/requests.log"
 [[ $(grep -c $'^fingerprint\tATheory\ttheorem\ta_thm\t' "$tmpdir/shared.fleet.out") == 1 ]]
 check_case clean 0 --with-fingerprints CTheory:c_thm
 require_grep '"local_hol_starts":[[:space:]]*1,' "$tmpdir/clean.local.json"
+clean_key=$(python3 - "$tmpdir/clean.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1]) as record:
+    last_action = json.load(record)["fleet_actions"][-1]["action"]
+print(last_action["input_key"])
+PY
+)
+require_grep '^phase-ms=.*holcpu:[0-9][0-9]*' "$state/result-$clean_key"
+require_grep '^peak-rss-mb=[1-9][0-9]*$' "$state/result-$clean_key"
 before=$(posts)
 check_remote clean 0 --with-fingerprints CTheory:c_thm
 [[ $(posts) == "$before" ]]
@@ -543,6 +554,7 @@ cat > "$project/src/Observer.sml" <<'SML'
 structure Observer = struct
   val _ = print ("C already loaded: " ^
     Bool.toString (isSome (#lookupStruct PolyML.globalNameSpace "CTheory")) ^ "\n")
+  val _ = TextIO.output (TextIO.stdErr, "unterminated stderr")
 end
 SML
 check_case checkpoint 0 --fingerprint CTheory

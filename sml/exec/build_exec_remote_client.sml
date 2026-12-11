@@ -1322,14 +1322,15 @@ fun plan_runs tc project planned jobs {keep_specs}
               (["start=" ^ (if load_target then "deps-target@" else "deps@") ^ bind node] @
                map load_line (Base.preload_loads root plan node), [node])
             end
-    fun unavailable nodes =
+    fun unavailable lookup nodes =
       case planned of
           NONE => []
         | SOME {options, plan, ...} =>
             let
               val missing =
                 failing_on_pool remote jobs "checking remote cache" "theories"
-                  (fn remote => fn node => remote_available remote options project plan node (key_of node) true)
+                  (fn remote => fn node =>
+                    lookup (fn () => remote_available remote options project plan node (key_of node) true))
                   nodes
             in
               case List.find (fn node => LocalBuild.local_entry_satisfies options project plan node (key_of node)) missing of
@@ -1344,7 +1345,8 @@ fun plan_runs tc project planned jobs {keep_specs}
     val stage_theories = unique_nodes (List.concat (List.mapPartial
       (fn (_, SOME (PlannedContext node)) => SOME (List.filter is_theory_node (cone node)) | _ => NONE) stages))
     val missing_stages =
-      Binaryset.addList (Binaryset.empty String.compare, map HolbuildBuildPlan.key (unavailable stage_theories))
+      Binaryset.addList (Binaryset.empty String.compare,
+        map HolbuildBuildPlan.key (unavailable HolbuildRemoteCache.required stage_theories))
     fun resolve_stage (requested, context) =
       case context of
           SOME (PlannedContext node) =>
@@ -1539,7 +1541,7 @@ fun plan_runs tc project planned jobs {keep_specs}
         val theories = unique_nodes (List.concat (map #theories runs))
         (* A theory the remote cache still lacks though the local cache
            holds it failed to publish, which a later try may not. *)
-        val unavailable = unavailable (List.filter
+        val unavailable = unavailable (fn find => find ()) (List.filter
           (fn node => not (Binaryset.member (present_stage_keys, HolbuildBuildPlan.key node))) theories)
         val unavailable_keys = Binaryset.addList (Binaryset.empty String.compare, map HolbuildBuildPlan.key unavailable)
         fun is_unavailable node = Binaryset.member (unavailable_keys, HolbuildBuildPlan.key node)

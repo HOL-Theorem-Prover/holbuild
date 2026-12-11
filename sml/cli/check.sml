@@ -290,16 +290,17 @@ fun remote_check tc {project, index, components, logical_names = _} cli_jobs {ur
                make_script load "report" "fingerprints" ^
                "val _ = (TextIO.closeOut report; TextIO.closeOut fingerprints);\nend;\n"
       in HolbuildFileUtil.write_text script (hash_runtime_script "" ^ body) end
-    fun display read rewrite output name run =
+    fun display reader output name run =
       let val path = OS.Path.concat (Client.run_output_dir dir (#name (run : Client.run)), name)
+          val read = reader path
           fun copy input =
             case read input of
                 NONE => TextIO.flushOut output
-              | SOME chunk => (HolbuildBoundedOutput.text (output, rewrite chunk); copy input)
+              | SOME chunk => (HolbuildBoundedOutput.text (output, chunk); copy input)
       in HolbuildFileUtil.with_input path copy end
-    fun output_chunk input =
+    fun output_chunk _ input =
       case TextIO.inputN (input, 65536) of "" => NONE | chunk => SOME chunk
-    val display_output = display output_chunk (fn s => s) TextIO.stdOut
+    val display_output = display output_chunk TextIO.stdOut
     fun diagnostic_paths NONE = (fn s => s)
       | diagnostic_paths (SOME {root = worker, holdir}) =
           let
@@ -312,6 +313,19 @@ fun remote_check tc {project, index, components, logical_names = _} cli_jobs {ur
             fn line => if List.exists (fn prefix => String.isPrefix prefix line) prefixes
                        then Base.rewrite_all replacements line else line
           end
+    fun diagnostic_chunk rewrite path =
+      let val remaining = ref (OS.FileSys.fileSize path)
+      in
+        fn input => Option.map
+          (fn line =>
+            let val count = Position.fromInt (size line)
+            in
+              (* inputLine synthesizes a newline at EOF. *)
+              if Position.> (count, !remaining) then String.substring (line, 0, size line - 1)
+              else (remaining := Position.- (!remaining, count); rewrite line)
+            end)
+          (TextIO.inputLine input)
+      end
     fun locked f = HolbuildBuildExecCheckpointStorage.with_project_lock project "check" f
     fun run () =
       let
@@ -334,7 +348,7 @@ fun remote_check tc {project, index, components, logical_names = _} cli_jobs {ur
           case #runs result of
               [(run, RunAction.Streams {status, paths})] =>
                 (display_output "STDOUT" run;
-                 display TextIO.inputLine (diagnostic_paths paths) TextIO.stdErr "STDERR" run;
+                 display (diagnostic_chunk (diagnostic_paths paths)) TextIO.stdErr "STDERR" run;
                  status = Client.Exited 0)
             | [(run, RunAction.Outputs)] =>
                 (RunAction.require_finished result;

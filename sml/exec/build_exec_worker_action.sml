@@ -667,13 +667,13 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             val tc = verified_toolchain
               (fn () => toolchain (#toolchain spec)) (fn () => Run.run_text_value spec "toolchain") "run"
             val log = OS.Path.concat(root, ".holbuild/run.log")
-            fun measure_hol f =
-              (phase "hol" f before peak := Diagnostics.children_peak_rss_mb ())
-              handle e => (peak := Diagnostics.children_peak_rss_mb (); raise e)
+            fun record_usage {cpu_ms, peak_mb} =
+              (peak := SOME peak_mb; phases := ("holcpu", cpu_ms) :: !phases)
           in
             run_log := SOME log;
-            Run.exec_run (measure_hol, (fn f => phase "publish" f))
-              check_cancelled remote root tc spec log (fn result => run_stream_log := SOME result);
+            Run.exec_run (phase "hol", phase "publish")
+              check_cancelled remote root tc spec log
+              {set_stream_log = fn result => run_stream_log := SOME result, record_usage = record_usage};
             "built"
           end
       end

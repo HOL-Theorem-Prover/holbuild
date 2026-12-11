@@ -259,19 +259,21 @@ fun run_in_dir_to_file_by dir argv output deadline =
 fun run_in_dir_to_file_until dir argv output limit =
   run_in_dir_to_file_by dir argv output (fn () => Time.+ (Time.now (), limit))
 
-fun run_streamed_in_dir dir environment argv {stdout, stderr, status_file, timeout} =
+fun run_tracked_in_dir dir environment argv {stdout, stderr, status_file, timeout} =
   let
     val launch = HolbuildRuntimePaths.executable_path () ::
                    "--internal-record-child-status" :: status_file :: argv
     val deadline = Option.map (fn limit => fn () => Time.+ (Time.now (), limit)) timeout
-    val {status, timed_out} = run_captured_in_dir dir environment launch stdout (SOME stderr) deadline
+    val {status, timed_out} = run_captured_in_dir dir environment launch stdout stderr deadline
+    fun result status cpu peak =
+      SOME {status = status, cpu_ms = valOf (LargeInt.fromString cpu), peak_mb = valOf (Int.fromString peak)}
     fun read_status () =
       case String.tokens Char.isSpace (HolbuildFileUtil.read_text status_file) of
-          ["exit", code] =>
-            SOME (Posix.Process.W_EXITSTATUS (Word8.fromInt (valOf (Int.fromString code))))
-        | ["signal", signal] =>
-            SOME (Posix.Process.W_SIGNALED
-              (Posix.Signal.fromWord (SysWord.fromInt (valOf (Int.fromString signal)))))
+          ["exit", code, cpu, peak] =>
+            result (Posix.Process.W_EXITSTATUS (Word8.fromInt (valOf (Int.fromString code)))) cpu peak
+        | ["signal", signal, cpu, peak] =>
+            result (Posix.Process.W_SIGNALED
+              (Posix.Signal.fromWord (SysWord.fromInt (valOf (Int.fromString signal))))) cpu peak
         | _ => raise Error "could not read the run's exit status"
   in
     if timed_out then NONE

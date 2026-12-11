@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 
 struct _exportDescription;
@@ -50,14 +51,28 @@ static int record_child_status(const char *path, char **argv)
         perror("waitpid");
         return 125;
     }
+    struct rusage usage;
+    if (getrusage(RUSAGE_CHILDREN, &usage) != 0) {
+        perror("getrusage");
+        return 125;
+    }
+    long long cpu_ms =
+        ((long long)usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) * 1000 +
+        (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1000;
+#if defined(__APPLE__)
+    long peak_mb = usage.ru_maxrss / (1024 * 1024);
+#else
+    long peak_mb = usage.ru_maxrss / 1024;
+#endif
     FILE *result = fopen(path, "w");
     if (result == NULL) {
         perror(path);
         return 125;
     }
-    int written = WIFEXITED(status)
-        ? fprintf(result, "exit %d\n", WEXITSTATUS(status))
-        : fprintf(result, "signal %d\n", WTERMSIG(status));
+    int exited = WIFEXITED(status);
+    int written = fprintf(result, "%s %d %lld %ld\n",
+        exited ? "exit" : "signal", exited ? WEXITSTATUS(status) : WTERMSIG(status),
+        cpu_ms, peak_mb);
     int closed = fclose(result);
     return written >= 0 && closed == 0 ? 0 : 125;
 }
