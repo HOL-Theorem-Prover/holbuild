@@ -629,8 +629,10 @@ fun run identity_prefix tc cli_jobs args =
         SOME url =>
           let
             val deadline =
-              if detach then NONE
-              else case batch_deadline of SOME _ => batch_deadline | NONE => BuildOptions.default_batch_deadline ()
+              case (detach, batch_deadline) of
+                  (true, _) => NONE
+                | (false, SOME seconds) => SOME seconds
+                | (false, NONE) => BuildOptions.default_batch_deadline ()
           in
             execute (RemoteExec {url = url, remote_only = remote_only, detach = detach, attach = attach,
                                  priority = priority, batch_deadline = deadline, speculative_loading = speculative_loading,
