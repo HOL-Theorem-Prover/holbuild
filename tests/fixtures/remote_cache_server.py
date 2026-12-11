@@ -199,15 +199,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # Cache-Control: no-cache has it check its copy.  A
             # control/ac-stale-next-<key> then takes its place: the store's
             # entry was replaced again after that check.
+            # control/ac-stale-keep-<key> leaves the stale copy visible to
+            # ordinary GETs even after a revalidating GET reads the store.
             stale = control / f"ac-stale-{key}"
             if stale.exists():
-                if no_cache:
+                if no_cache and not (control / f"ac-stale-keep-{key}").exists():
                     stale.unlink()
                     following = control / f"ac-stale-next-{key}"
                     if following.exists():
                         following.rename(stale)
                     self.release_stale_hold(key)
-                else:
+                elif not no_cache:
                     data = stale.read_bytes()
                     self.hold_stale_get(key)
                     self.send_response(200)

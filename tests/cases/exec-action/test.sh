@@ -349,6 +349,41 @@ for hash in $entry_blobs; do
   fi
 done
 
+# A truncated remote header is an input miss for its children. The owner
+# rebuilds and replaces the bad entry so a second worker gets a cache hit.
+truncate_cached_theory_header "$tmpdir/worker-again" "$key_a"
+python3 "$SCRIPT_DIR/../../fixtures/remote_cache_entry.py" \
+  "$tmpdir/worker-again" "$key_a" "$remote_root/cas" "$remote_root/ac/$ac_a"
+cp "$remote_root/ac/$ac_a" "$tmpdir/bad-entry"
+worker bad-parent "$spec_b"
+expect bad-parent 3 "failure=input-missing" "missing=theory $key_a"
+require_grep 'invalid theory parent header' "$tmpdir/bad-parent.result"
+
+echo 507 > "$control/ac-put-status"
+worker bad-resident-refused "$spec_a"
+rm "$control/ac-put-status"
+expect bad-resident-refused 3 "status=failed" "failure=unavailable"
+require_grep 'exec-action failed: could not replace remote cache entry .*invalid theory parent header' "$tmpdir/bad-resident-refused.log"
+require_file "$tmpdir/worker-bad-resident-refused/actions/$key_a/manifest"
+cmp "$tmpdir/bad-entry" "$remote_root/ac/$ac_a"
+
+worker bad-resident "$spec_a"
+expect bad-resident 0 "status=built"
+require_grep 'replacing remote cache entry .*invalid theory parent header' "$tmpdir/bad-resident.log"
+worker repaired-resident "$spec_a"
+expect repaired-resident 0 "status=cached"
+
+# A stale copy of the truncated entry is not a reason to overwrite a valid one.
+cp "$tmpdir/bad-entry" "$control/ac-stale-$ac_a"
+touch "$control/ac-stale-keep-$ac_a"
+: > "$request_log"
+rm -f "$control/no-cache-gets"
+worker stale-bad-resident "$spec_a"
+rm "$control/ac-stale-$ac_a" "$control/ac-stale-keep-$ac_a"
+expect stale-bad-resident 0 "status=built"
+require_grep "^$ac_a$" "$control/no-cache-gets"
+require_no_grep "^PUT /ac/$ac_a$" "$request_log"
+
 # A worker that still holds an entry the remote lost publishes it again
 # before reporting it cached.
 rm "$remote_root/ac/$ac_a"
@@ -655,11 +690,30 @@ expect c 0
 grep -qE "^phase-ms=(.*,)?hydinstn:[1-9][0-9]*(,|\$)" "$tmpdir/c.result" || {
   echo "worker c counted no install:" >&2; cat "$tmpdir/c.result" >&2; exit 1; }
 [[ $(stat -c %i "$stem_a.dat") != "$inode_a" ]] || { echo "worker c kept A after its entry changed" >&2; exit 1; }
-touch "$tmpdir/worker-c/action/.holbuild/obj/stray"
-rm "$tmpdir/worker-c/action-resident"
+# The previous reader could retain a malformed dependency with no recorded
+# parent hashes. Its record still matches the local manifest and installed files.
+worker_cache=$tmpdir/worker-c
+truncate_cached_theory_header "$worker_cache" "$key_a"
+legacy_manifest=$worker_cache/actions/$key_a/manifest
+legacy_dat=$(awk '$1 == "blob" && $2 == "dat" { print $3 }' "$legacy_manifest")
+legacy_source=$(sha256sum "$legacy_manifest" | cut -d' ' -f1)
+cp --remove-destination "$worker_cache/blobs/$legacy_dat" "$stem_a.dat"
+cp "$remote_root/ac/$ac_a" "$tmpdir/valid-a"
+python3 "$SCRIPT_DIR/../../fixtures/remote_cache_entry.py" \
+  "$worker_cache" "$key_a" "$remote_root/cas" "$remote_root/ac/$ac_a"
+awk -v stem="$stem_a" -v source="$legacy_source" '
+  BEGIN { FS = OFS = "\t" }
+  NR == 1 { $0 = "holbuild-action-resident-v1" }
+  $1 == "theory" && $2 == stem { $5 = source; $9 = "-" }
+  { print }
+' "$worker_cache/action-resident" > "$worker_cache/legacy-records"
+mv "$worker_cache/legacy-records" "$worker_cache/action-resident"
+touch "$worker_cache/action/.holbuild/obj/stray"
 worker c "$spec_a2"
-expect c 0
-[[ ! -e "$tmpdir/worker-c/action/.holbuild/obj/stray" ]] || { echo "worker c kept a root it has no records of" >&2; exit 1; }
+expect c 3 "failure=input-missing" "missing=theory $key_a"
+require_grep 'invalid theory parent header' "$tmpdir/c.result"
+mv "$tmpdir/valid-a" "$remote_root/ac/$ac_a"
+[[ ! -e "$worker_cache/action/.holbuild/obj/stray" ]] || { echo "worker c kept an outdated root" >&2; exit 1; }
 # A release that keeps no records removes the root around its actions; the
 # records go once the root is emptied, even when the action then fails.
 rm -rf "$tmpdir/worker-c/action"
