@@ -8,6 +8,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use holbuild_core::ReleaseVersion;
 use serde::Deserialize;
 
+use crate::cache_config::{GcConfig, RemoteConfig};
+
 const MANIFEST_NAMES: [&str; 2] = ["holbuild.toml", "holproject.toml"];
 const SUPPORTED_SCHEMA: i64 = 2;
 
@@ -15,12 +17,15 @@ const SUPPORTED_SCHEMA: i64 = 2;
 /// `.holbuild` directory goes.
 pub(crate) struct Project {
     pub(crate) root: PathBuf,
+    pub(crate) manifest_path: PathBuf,
     pub(crate) artifact_root: PathBuf,
     pub(crate) name: String,
     pub(crate) sources: SourceSelection,
     pub(crate) hol: HolDependency,
     /// The local configuration's job count.
     pub(crate) jobs: Option<NonZeroUsize>,
+    pub(crate) remote_cache: RemoteConfig,
+    pub(crate) gc: GcConfig,
 }
 
 /// Which files of the package are its sources, and which it builds by default.
@@ -77,8 +82,10 @@ struct LocalConfig {
     #[serde(default)]
     build: LocalBuild,
     overrides: Option<toml::Table>,
-    remote_cache: Option<toml::Table>,
-    gc: Option<toml::Table>,
+    #[serde(default)]
+    remote_cache: RemoteConfig,
+    #[serde(default)]
+    gc: GcConfig,
 }
 
 #[derive(Deserialize, Default)]
@@ -166,11 +173,14 @@ impl Project {
         hol.check()?;
         Ok(Self {
             root,
+            manifest_path: manifest.to_path_buf(),
             artifact_root,
             name: project.name,
             sources,
             hol,
             jobs: local.build.jobs,
+            remote_cache: local.remote_cache,
+            gc: local.gc,
         })
     }
 
@@ -188,8 +198,6 @@ impl LocalConfig {
         let config: Self = toml::from_str(&text).with_context(|| path.display().to_string())?;
         let unsupported = [
             ("overrides", config.overrides.is_some()),
-            ("remote_cache", config.remote_cache.is_some()),
-            ("gc", config.gc.is_some()),
             (
                 "build.tactic_timeout",
                 config.build.tactic_timeout.is_some(),

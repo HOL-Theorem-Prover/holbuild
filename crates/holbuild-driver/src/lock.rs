@@ -48,7 +48,7 @@ impl Drop for ProjectLock {
     }
 }
 
-fn owner_text(command: &str) -> Result<String> {
+pub(crate) fn owner_text(command: &str) -> Result<String> {
     let started = SystemTime::now().duration_since(UNIX_EPOCH)?;
     let read = |path: &str| {
         fs::read_to_string(path)
@@ -83,4 +83,14 @@ fn owner_text(command: &str) -> Result<String> {
             started.subsec_millis()
         ),
     ]))
+}
+
+pub(crate) fn owner_summary(text: &str) -> String {
+    let field = |key| kv::find(text, key).unwrap_or("unknown");
+    format!(
+        "command={} pid={} cwd={}",
+        field("command"),
+        field("pid"),
+        field("cwd")
+    )
 }

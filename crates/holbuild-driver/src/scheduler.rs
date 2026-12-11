@@ -6,13 +6,15 @@ use std::thread;
 use anyhow::Result;
 
 use crate::analysis::Analysis;
+use crate::cache_cli::BuildCache;
 use crate::diagnostics::Failure;
 use crate::execution_options::ExecutionOptions;
 use crate::kv;
-use crate::outputs::Outputs;
+use crate::outputs::{Outputs, TheoryPaths};
 use crate::plan::Node;
 use crate::sources::Kind;
-use crate::theory::Theory;
+use crate::theory::{Theory, install_load_objects};
+use crate::theory_cache::{TheoryCache, TheoryFiles, TheoryPolicy};
 use crate::theory_keys::TheoryKeys;
 use crate::toolchain::Toolchain;
 
@@ -23,14 +25,54 @@ pub(crate) struct Build<'a> {
     pub(crate) context: &'a TheoryKeys<'a>,
     pub(crate) analysis: &'a Analysis<'a>,
     pub(crate) options: &'a ExecutionOptions,
+    pub(crate) cache: &'a TheoryCache<'a>,
+    pub(crate) cache_policy: &'a BuildCache,
 }
 
 impl Build<'_> {
-    pub(crate) fn run(&self, jobs: usize) -> Result<()> {
+    pub(crate) fn run(&self, jobs: usize) -> Result<u64> {
+        if !self.cache.has_remote() || self.cache_policy.disabled {
+            return self.schedule(jobs);
+        }
+        let width = self
+            .cache_policy
+            .prefetch
+            .unwrap_or_else(|| (2 * jobs).max(50));
+        let candidates: Vec<usize> = (0..self.keys.len()).collect();
+        self.cache.prefetch_started(width.min(candidates.len()));
+        crate::cache_prefetch::while_running(
+            &candidates,
+            width,
+            |index| self.prefetch(index),
+            || self.schedule(jobs),
+        )
+    }
+
+    fn prefetch(&self, index: usize) {
+        let plan = self.context.plan;
+        let node = &plan.nodes[index];
+        if node.source.kind != Kind::TheoryScript || !self.cache_enabled(node) || self.forced(node)
+        {
+            return;
+        }
+        let key = &self.keys[index];
+        let files = Outputs::new(self.holbuild, self.toolchain).of(plan, node);
+        if files
+            .metadata()
+            .is_some_and(|text| kv::find(&text, "input_key") == Some(key))
+        {
+            return;
+        }
+        self.cache
+            .prefetch(key, &self.policy(self.options.proof_timeout(node)));
+    }
+
+    fn schedule(&self, jobs: usize) -> Result<u64> {
         let nodes = &self.context.plan.nodes;
         let mut pending = DependencyQueue::new(nodes);
         let mut failure = None;
         let mut active = 0;
+        let mut work = 0;
         let (sender, receiver) = mpsc::channel();
         thread::scope(|scope| {
             loop {
@@ -50,9 +92,15 @@ impl Build<'_> {
                 let (index, outcome) = receiver.recv()?;
                 active -= 1;
                 match outcome {
-                    Ok(built) => {
-                        if built {
-                            println!("{} built", nodes[index].source.logical);
+                    Ok(outcome) => {
+                        let source = nodes[index].source;
+                        match outcome {
+                            Outcome::Built => println!("{} built", source.logical),
+                            Outcome::Restored => println!("{} restored from cache", source.logical),
+                            Outcome::Current => {}
+                        }
+                        if source.kind == Kind::TheoryScript && outcome != Outcome::Current {
+                            work += 1;
                         }
                         pending.complete(index);
                     }
@@ -68,11 +116,11 @@ impl Build<'_> {
                     }
                 }
             }
-            failure.map_or(Ok(()), Err)
+            failure.map_or(Ok(work), Err)
         })
     }
 
-    fn run_node(&self, index: usize) -> Result<bool> {
+    fn run_node(&self, index: usize) -> Result<Outcome> {
         let plan = self.context.plan;
         let node = &plan.nodes[index];
         let key = &self.keys[index];
@@ -81,38 +129,98 @@ impl Build<'_> {
         let theory = node.source.kind == Kind::TheoryScript;
         let timeout = self.options.proof_timeout(node);
         let existing = files.metadata().filter(|text| {
-            !node.policy.always_reexecute
+            !self.forced(node)
+                && !node.policy.always_reexecute
                 && (!theory
-                    || (timeout_satisfies(timeout, text) && self.context.outputs_match(node, text)))
+                    || ((self.cache_policy.allow_timeout_discrepancy
+                        || timeout_satisfies(timeout, text))
+                        && self.context.outputs_match(node, text)))
         });
         if existing
             .as_deref()
             .is_some_and(|text| kv::find(text, "input_key") == Some(key))
         {
-            return Ok(false);
+            return Ok(Outcome::Current);
         }
         let cutoff = theory
             && existing
                 .as_deref()
                 .is_some_and(|text| self.unchanged_inputs(node, text));
-        let metadata = if theory {
-            if !cutoff {
-                let context = self.context.output_context(node, self.keys);
-                Theory::new(self.holbuild, node, key).build(
-                    plan,
-                    self.toolchain,
-                    self.analysis,
-                    &context,
-                    self.options,
-                )?;
-            }
-            self.context.metadata(node, self.keys, timeout)?
+        let (outcome, metadata) = if theory {
+            let (outcome, built_timeout) = if cutoff {
+                (Outcome::Current, timeout)
+            } else {
+                self.run_theory(node, key, timeout)?
+            };
+            (
+                outcome,
+                self.context.metadata(node, self.keys, built_timeout)?,
+            )
         } else {
             files.write_objects()?;
-            Vec::new()
+            (Outcome::Built, Vec::new())
         };
         outputs.record(&files, node, key, metadata)?;
-        Ok(!cutoff)
+        Ok(outcome)
+    }
+
+    fn run_theory(
+        &self,
+        node: &Node<'_>,
+        key: &str,
+        timeout: Option<f64>,
+    ) -> Result<(Outcome, Option<f64>)> {
+        let plan = self.context.plan;
+        let subject = &node.source.logical;
+        let paths = TheoryPaths::new(node);
+        let files = TheoryFiles {
+            sig: &paths.sig,
+            sml: &paths.sml,
+            dat: &paths.dat,
+            trace: &paths.trace,
+            extra: &[],
+        };
+        let policy = self.policy(timeout);
+        let enabled = self.cache_enabled(node);
+        if enabled
+            && !self.forced(node)
+            && let Some(metadata) = self.cache.restore(key, subject, &policy, &files, |dat| {
+                self.context.check_cache_parents(node, dat)
+            })?
+        {
+            install_load_objects(plan, node, &paths, &metadata)?;
+            return Ok((Outcome::Restored, metadata.proof_timeout));
+        }
+        let context = self.context.output_context(node, self.keys);
+        let metadata = Theory::new(self.holbuild, node, key).build(
+            plan,
+            self.toolchain,
+            self.analysis,
+            &context,
+            self.options,
+        )?;
+        if enabled {
+            let subject = format!("{subject} ({})", node.source.path.display());
+            self.cache.publish(key, &subject, &files, &metadata)?;
+        }
+        Ok((Outcome::Built, metadata.proof_timeout))
+    }
+
+    fn forced(&self, node: &Node<'_>) -> bool {
+        (self.cache_policy.force && node.target) || self.options.trace_steps
+    }
+
+    fn cache_enabled(&self, node: &Node<'_>) -> bool {
+        !self.cache_policy.disabled && !node.policy.always_reexecute && node.policy.cache
+    }
+
+    fn policy(&self, timeout: Option<f64>) -> TheoryPolicy {
+        TheoryPolicy {
+            timeout,
+            allow_timeout_discrepancy: self.cache_policy.allow_timeout_discrepancy,
+            require_trace: false,
+            required: false,
+        }
     }
 
     fn unchanged_inputs(&self, node: &Node<'_>, text: &str) -> bool {
@@ -123,6 +231,13 @@ impl Build<'_> {
                 .dependency_outputs(node)
                 .is_ok_and(|digest| kv::find(text, "deps_output_key") == Some(digest.as_str()))
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Current,
+    Built,
+    Restored,
 }
 
 struct DependencyQueue {

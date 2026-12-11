@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -10,7 +10,7 @@ use crate::analysis::Analysis;
 use crate::deps_checkpoint::DepsCheckpoint;
 use crate::diagnostics;
 use crate::execution_options::{CheckpointMode, ExecutionOptions, real_text};
-use crate::files::write_atomic;
+use crate::files::{copy_atomic, write_atomic};
 use crate::kv;
 use crate::machine_memory::Cooperation;
 use crate::outputs::{TheoryPaths, hol_objs_copy, load_stem, ordered_load_names};
@@ -20,6 +20,7 @@ use crate::proof_analysis::ProofAnalysis;
 use crate::proof_checkpoints::ProofCheckpoints;
 use crate::proof_script::{ProofScript, ScriptPolicy};
 use crate::saved_state::supports_module_heaps;
+use crate::theory_manifest::TheoryMetadata;
 use crate::toolchain::Toolchain;
 
 pub(crate) struct Theory<'a> {
@@ -74,7 +75,7 @@ impl<'a> Theory<'a> {
         analysis: &Analysis<'_>,
         context: &str,
         options: &ExecutionOptions,
-    ) -> Result<()> {
+    ) -> Result<TheoryMetadata> {
         self.prepare()?;
         let source = self.node.source;
         let in_scope = options.includes_package(self.node);
@@ -110,12 +111,12 @@ impl<'a> Theory<'a> {
         if std::env::var("HOLBUILD_ECHO_CHILD_LOGS").as_deref() == Ok("1") {
             io::stdout().write_all(&fs::read(&self.log)?)?;
         }
-        self.install(plan)?;
+        let metadata = self.install(plan, options.proof_timeout(self.node))?;
         drop(fs::remove_file(
             self.log.with_file_name("instrumented-failure.log"),
         ));
         fs::remove_dir_all(&self.stage_root)?;
-        Ok(())
+        Ok(metadata)
     }
 
     fn run_selected(&self, run: &TheoryRun<'_>, script: Option<&ProofScript<'_>>) -> Result<i32> {
@@ -420,9 +421,8 @@ impl<'a> Theory<'a> {
             .join(format!("{}.{suffix}", self.node.source.logical))
     }
 
-    fn install(&self, plan: &Plan<'_>) -> Result<()> {
+    fn install(&self, plan: &Plan<'_>, proof_timeout: Option<f64>) -> Result<TheoryMetadata> {
         let paths = TheoryPaths::new(self.node);
-        let loads = generated_loads(plan, &self.stage)?;
         let source = self.node.source;
         copy_atomic(&self.staged("dat"), &paths.dat)?;
         copy_atomic(&self.staged("sig"), &paths.sig)?;
@@ -430,17 +430,13 @@ impl<'a> Theory<'a> {
         let stage_dat = self.stage.join(format!("{}.dat", source.logical));
         let sml = relocate_dat(sml, &stage_dat, &paths.dat);
         write_atomic(&paths.sml, &sml)?;
-        for path in [&paths.dat, &paths.sig, &paths.sml] {
-            copy_atomic(path, &hol_objs_copy(path))?;
-        }
-        let mut theory_loads = loads;
-        theory_loads.push(paths.sml.display().to_string());
-        let mut script_loads = ordered_load_names(plan, self.node);
-        script_loads.push(source.path.display().to_string());
-        write_manifest(&paths.theory_ui, &[paths.sig.display().to_string()])?;
-        write_manifest(&paths.theory_uo, &theory_loads)?;
-        write_manifest(&paths.script_uo, &script_loads)?;
-        Ok(())
+        let metadata = TheoryMetadata {
+            parents: report_lines(&self.stage, "holbuild-theory-parents.txt")?,
+            mldeps: report_lines(&self.stage, "holbuild-theory-mldeps.txt")?,
+            proof_timeout,
+        };
+        install_load_objects(plan, self.node, &paths, &metadata)?;
+        Ok(metadata)
     }
 }
 
@@ -462,19 +458,33 @@ fn relocate_dat(mut sml: String, stage: &Path, installed: &Path) -> String {
     sml
 }
 
-fn generated_loads(plan: &Plan<'_>, stage: &Path) -> Result<Vec<String>> {
-    let parents = read_report(stage, "holbuild-theory-parents.txt")?;
-    let mldeps = read_report(stage, "holbuild-theory-mldeps.txt")?;
-    let mut loads = parents
-        .lines()
-        .filter(|name| !name.is_empty())
+pub(crate) fn install_load_objects(
+    plan: &Plan<'_>,
+    node: &Node<'_>,
+    paths: &TheoryPaths,
+    metadata: &TheoryMetadata,
+) -> Result<()> {
+    for path in [&paths.dat, &paths.sig, &paths.sml, &paths.trace] {
+        if path != &paths.trace || path.is_file() {
+            copy_atomic(path, &hol_objs_copy(path))?;
+        }
+    }
+    let mut theory_loads = generated_loads(plan, metadata);
+    theory_loads.push(paths.sml.display().to_string());
+    let mut script_loads = ordered_load_names(plan, node);
+    script_loads.push(node.source.path.display().to_string());
+    write_manifest(&paths.theory_ui, &[paths.sig.display().to_string()])?;
+    write_manifest(&paths.theory_uo, &theory_loads)?;
+    write_manifest(&paths.script_uo, &script_loads)?;
+    Ok(())
+}
+
+fn generated_loads(plan: &Plan<'_>, metadata: &TheoryMetadata) -> Vec<String> {
+    let mut loads = metadata
+        .parents
+        .iter()
         .map(|name| format!("{name}Theory"))
-        .chain(
-            mldeps
-                .lines()
-                .filter(|name| !name.is_empty() && !name.contains("/.holbuild/stage/"))
-                .map(str::to_owned),
-        )
+        .chain(metadata.mldeps.iter().cloned())
         .map(|name| {
             let node = plan.nodes.iter().find(|node| node.source.logical == name);
             node.map_or_else(
@@ -501,25 +511,22 @@ fn generated_loads(plan: &Plan<'_>, stage: &Path) -> Result<Vec<String>> {
         .collect::<Vec<_>>();
     loads.sort();
     loads.dedup();
-    Ok(loads.into_iter().map(|(_, stem)| stem).collect())
+    loads.into_iter().map(|(_, stem)| stem).collect()
 }
 
-fn read_report(stage: &Path, name: &str) -> Result<String> {
+fn report_lines(stage: &Path, name: &str) -> Result<Vec<String>> {
     let path = stage.join(name);
-    fs::read_to_string(&path).with_context(|| format!("could not read {}", path.display()))
+    let text =
+        fs::read_to_string(&path).with_context(|| format!("could not read {}", path.display()))?;
+    Ok(text
+        .lines()
+        .filter(|name| !name.is_empty() && !name.contains("/.holbuild/stage/"))
+        .map(str::to_owned)
+        .collect())
 }
 
 fn write_manifest(path: &Path, lines: &[String]) -> io::Result<()> {
     let text = kv::render(lines);
     write_atomic(path, &text)?;
     write_atomic(&hol_objs_copy(path), &text)
-}
-
-fn copy_atomic(from: &Path, to: &Path) -> io::Result<()> {
-    let directory = to.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(directory)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-    io::copy(&mut File::open(from)?, &mut temporary)?;
-    temporary.persist(to)?;
-    Ok(())
 }
