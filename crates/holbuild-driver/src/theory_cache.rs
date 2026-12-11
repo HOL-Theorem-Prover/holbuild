@@ -385,7 +385,14 @@ impl<'a> TheoryCache<'a> {
         accept: impl Fn(&RemoteAction) -> bool,
         prefetch: bool,
     ) -> Result<Option<CacheEntry>> {
-        let Some(record) = remote.get_action_reporting_outages(key, policy, &accept)? else {
+        let record = match remote.get_action_reporting_outages(key, policy, &accept) {
+            Err(error) if !policy.required && error.kind() != io::ErrorKind::InvalidData => {
+                self.warn_restore(&error);
+                return Ok(None);
+            }
+            result => result?,
+        };
+        let Some(record) = record else {
             return Ok(None);
         };
         let entry = CacheEntry::theory(key.to_owned(), record.manifest)?;

@@ -811,9 +811,9 @@ wait "$second_pid"
 require_file "$(dirname "$published_holdir")/build.ok"
 rm -f "$concurrent_event" "$concurrent_gate" "$lock_wait_event"
 
-# If the remote AC record is absent, killing a live local build child leaves a
-# markerless final path. Restoring the action and invoking again repairs it
-# without another local build.
+# If the remote AC record is absent, killing the owner during a local build
+# leaves a markerless final path. The restored action repairs it without
+# another local build.
 mv "${action_files[0]}" "$tmpdir/action-disabled"
 rm -rf "$cache/hol-toolchains"
 build_event=$tmpdir/build-event
@@ -834,8 +834,7 @@ kill_toolchain_owner
 # process-group watcher has already stopped.
 printf 'continue\n' 1<>"$build_gate"
 wait "$fallback_pid" 2>/dev/null || true
-wait_for_file "$published_holdir/built" "orphaned local build completion" ||
-  handshake_failed local-fallback "$fallback_log"
+require_file "$published_holdir/configured"
 [[ ! -e "$(dirname "$published_holdir")/build.ok" ]]
 rm -f "$build_event" "$build_gate"
 mv "$tmpdir/action-disabled" "${action_files[0]}"

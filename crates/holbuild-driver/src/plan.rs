@@ -7,6 +7,7 @@ pub(crate) use inputs::{StagedInput, extra_inputs_key};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
@@ -198,16 +199,18 @@ impl<'a> Plan<'a> {
         DraftPlan::new(sources, targets, analysis, sigobj)?.finish()
     }
 
-    pub(crate) fn describe(&self, keys: &[String]) {
+    pub(crate) fn describe(&self, keys: &[String]) -> io::Result<()> {
+        let mut out = io::stdout().lock();
         for (node, key) in self.nodes.iter().zip(keys) {
             let source = node.source;
-            println!(
+            writeln!(
+                out,
                 "{} ({}, package {})",
                 source.logical,
                 source.kind.name(),
                 source.package.name
-            );
-            println!("  source: {}", source.label());
+            )?;
+            writeln!(out, "  source: {}", source.label())?;
             let ui = source
                 .package
                 .obj_dir
@@ -226,30 +229,34 @@ impl<'a> Plan<'a> {
                         .display()
                 )
             };
-            println!("  objects: {objects}");
-            println!("  input_key: {key}");
+            writeln!(out, "  objects: {objects}")?;
+            writeln!(out, "  input_key: {key}")?;
             print_list(
+                &mut out,
                 "project deps",
                 node.loads.iter().filter_map(|load| match load {
                     Load::Node(index) => Some(self.nodes[*index].source.logical.as_str()),
                     _ => None,
                 }),
-            );
+            )?;
             print_list(
+                &mut out,
                 "external theories",
                 node.loads.iter().filter_map(|load| match load {
                     Load::Theory(name) => Some(name.as_str()),
                     _ => None,
                 }),
-            );
+            )?;
             print_list(
+                &mut out,
                 "external libs",
                 node.loads.iter().filter_map(|load| match load {
                     Load::Library(name) => Some(name.as_str()),
                     _ => None,
                 }),
-            );
+            )?;
         }
+        Ok(())
     }
 
     /// Each node's input key, under the given toolchain key.
@@ -973,9 +980,14 @@ struct GraphRecords {
     external: Vec<String>,
 }
 
-fn print_list<'a>(label: &str, values: impl Iterator<Item = &'a str>) {
+fn print_list<'a>(
+    out: &mut impl Write,
+    label: &str,
+    values: impl Iterator<Item = &'a str>,
+) -> io::Result<()> {
     let list = values.collect::<Vec<_>>().join(", ");
     if !list.is_empty() {
-        println!("  {label}: {list}");
+        writeln!(out, "  {label}: {list}")?;
     }
+    Ok(())
 }

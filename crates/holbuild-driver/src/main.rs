@@ -444,7 +444,7 @@ impl LocalExecution<'_> {
         }
         if request.dry_run {
             record();
-            plan.describe(&keys);
+            plan.describe(&keys)?;
             return Ok(None);
         }
         let purpose = PlanUse {
