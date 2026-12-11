@@ -327,7 +327,12 @@ fun extra_output_decl_problem path =
 fun valid_extra_output_decl path = not (Option.isSome (extra_output_decl_problem path))
 
 fun extra_output_declarations path =
-  List.filter valid_extra_output_decl (HolbuildDependencies.textual_extra_outputs path)
+  let
+    val regular =
+      case HolbuildManifestUtil.checkout_reads () of HolbuildManifestUtil.Untracked => false | _ => true
+  in
+    List.filter valid_extra_output_decl (HolbuildDependencies.textual_extra_outputs {regular = regular} path)
+  end
 
 (* A common prefix preserves the declaration parser's sorted, unique order. *)
 fun declaration_entries path =

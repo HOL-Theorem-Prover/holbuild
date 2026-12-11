@@ -234,8 +234,8 @@ fun extract_textual path =
      holdep_mentions = []}
   end
 
-fun textual_extra_outputs path =
-  let val text = read_all path
+fun textual_extra_outputs {regular} path =
+  let val text = if regular then HolbuildFileUtil.read_regular_text path else read_all path
   in sort_unique (#extra_outputs (scan_dependencies text)) handle Error _ => [] end
 
 fun empty_deps () =

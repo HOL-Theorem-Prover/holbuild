@@ -850,6 +850,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
     val probe_config = Path.concat(stage, Base.probe_config_file)
     val probe_store = Storage.share_store (HolbuildCache.cache_root ())
     val probe_points_dir = checkpoint_base ^ ".points"
+    val probe_failure = Path.concat (probe_points_dir, Base.probe_failed_file)
     val source_hash = HolbuildHash.string_sha256 original_source
     val family = probe_family deps_key source_hash
     val probe_attempt = if ProofSetup.probe_points_enabled policy then Base.probe_attempt_id () else ""
@@ -1019,7 +1020,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
       if not (ProofSetup.probe_points_enabled policy) then ()
       else
         let
-          val _ = if Storage.file_exists (Path.concat (probe_points_dir, Base.probe_failed_file))
+          val _ = if Storage.file_exists probe_failure
                   then raise Base.Error "the build could not record or save a probe point" else ()
           val handles_path = Path.concat (probe_points_dir, Base.probe_handles_file)
           val handles =
@@ -1086,15 +1087,8 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
       if ProofSetup.promotes_preload policy then Base.remove_file (Base.promote_scratch_path preload) else ()
     val running_child = ref (NONE : TheoryCache.child_observation ref option)
     fun track_child observation = (running_child := SOME observation; observe_child observation)
-    fun probe_abort msg =
-      let
-        fun ending ("--- end child log tail ---" :: line :: _) =
-              String.isPrefix "holbuild: could not record a probe point:" line
-          | ending (line :: rest) = if String.isPrefix "child log: " line then ending rest else false
-          | ending [] = false
-      in ending (rev (String.tokens (fn c => c = #"\n") msg)) end
-    fun script_failed msg =
-      Storage.file_exists script_active andalso not (probe_abort msg) andalso
+    fun script_failed () =
+      Storage.file_exists script_active andalso not (Storage.file_exists probe_failure) andalso
       (case Option.mapPartial (fn child => #outcome (!child)) (!running_child) of
            SOME {status, ...} =>
              (case Posix.Process.fromStatus status of Posix.Process.W_EXITSTATUS code => code <> 0w0 | _ => false)
@@ -1172,7 +1166,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
           let
             val failure_error = describe_failure msg
             val _ = if ProofSetup.probe_points_enabled policy andalso
-                       (script_failed msg orelse Storage.file_exists timeout_marker)
+                       (script_failed () orelse Storage.file_exists timeout_marker)
                     then !script_failure (#package action, #relative_path action, logical) else ()
             val _ =
               (ProofSetup.run_failure_repl tc policy theorem_checkpoints (#failure_checkpoints run_spec) deps_loaded stage

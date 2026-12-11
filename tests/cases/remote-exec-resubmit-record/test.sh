@@ -807,7 +807,7 @@ reject_marked() {
   resubmit "marked-$name" declined
 }
 
-for damage in T z a x stamp-time stamp-device stamp-inode file-digest input-digest deps-digest \
+for damage in T z a x stamp-time stamp-device stamp-inode stamp-size file-digest input-digest deps-digest \
     missing-script duplicate-N missing-executable missing-poly legacy-row blank-line missing-tag no-final-newline; do
   reset_marked_record
   python3 - "${record[0]}" "$damage" "$project/src/input.txt" <<'PY'
@@ -851,14 +851,17 @@ elif damage in ("missing-executable", "missing-poly", "input-digest"):
         lines[index] = b"\x01".join([*fields[:2], b"0", b"invalid"])
     else:
         del lines[index]
-elif damage in ("stamp-device", "stamp-inode", "file-digest"):
+elif damage in ("stamp-device", "stamp-inode", "stamp-size", "file-digest"):
     index = row_index(b"f" + os.fsencode(sys.argv[3]) + b"\x01")
     fields = lines[index].split(b"\x01")
     if damage == "file-digest":
         fields[2:] = [b"0", b"invalid"]
     else:
         stamp = fields[1].split(b"\x03")
-        stamp[1 if damage == "stamp-inode" else 0] = b"not-hex"
+        if damage == "stamp-size":
+            stamp[2] = str(1 << 62).encode()
+        else:
+            stamp[1 if damage == "stamp-inode" else 0] = b"not-hex"
         fields[1] = b"\x03".join(stamp)
     lines[index] = b"\x01".join(fields)
 elif damage == "stamp-time":
