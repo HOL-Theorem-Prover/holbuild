@@ -56,8 +56,8 @@ class BatchTurns:
                 async with turn.admission:
                     for _ in range(1 if shared else self._shared_limit):
                         await permits.enter_async_context(turn.shared_slots)
-                await permits.enter_async_context(self._slots)
-                yield
+                async with self._slots:
+                    yield
         finally:
             turn.users -= 1
             if not turn.users:

@@ -176,8 +176,11 @@ async def test_batch_waiters_leave_connections_for_other_work_and_cancel(
                 await locking_children.wait()
 
             batch_id = UUID(batch)
-            with watch_batch_turn(coordinator, batch_id, monkeypatch, requests=40) as waiting:
-                for grant in claims[1:41]:
+            first_poll = 41
+            failed_grants = claims[1:first_poll]
+            polling_workers = range(first_poll, len(claims))
+            with watch_batch_turn(coordinator, batch_id, monkeypatch, requests=len(failed_grants)) as waiting:
+                for grant in failed_grants:
                     name = grant["theory"].removeprefix("pkg:")
                     tasks.create_task(complete(http, grant["attempt_token"], result(name, "failed", "internal")))
                 await waiting.wait()
@@ -186,10 +189,10 @@ async def test_batch_waiters_leave_connections_for_other_work_and_cancel(
                 await waiting.wait()
             pool = cast(AsyncAdaptedQueuePool, coordinator.engine.pool)
             assert pool.checkedout() == 1
-            with watch_batch_turn(coordinator, batch_id, monkeypatch, requests=19) as waiting:
+            with watch_batch_turn(coordinator, batch_id, monkeypatch, requests=len(polling_workers)) as waiting:
                 polls = [
                     tasks.create_task(post_claim(http, {"tier": "standard", "worker": f"worker-{i}"}))
-                    for i in range(41, 60)
+                    for i in polling_workers
                 ]
                 await waiting.wait()
                 assert all(response.status_code in {200, 204} for response in await asyncio.gather(*polls))

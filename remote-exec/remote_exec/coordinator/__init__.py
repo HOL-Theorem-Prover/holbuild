@@ -3354,9 +3354,10 @@ class Coordinator:
     async def release_unheld(self, worker: str, held: str | None, before: datetime) -> None:
         """End the live leases of ``worker`` claimed ``before`` the claim that just ``held`` one arrived: it claims
         only while it runs nothing, so it holds none of them. The answer to the claim that took each never reached it
-        (it gave up waiting for a slow coordinator), or it gave up reporting the result. Each action goes back at once
-        and, as an ``unavailable`` result does, doesn't count the attempt. A lease claimed since may be one the worker
-        runs: it gave up on this claim and claimed again before this ran."""
+        (it gave up waiting for a slow coordinator), or it gave up reporting the result. Cleanup is deferred when
+        the batch's write turn is busy or no pool permit is available. An unheld lease uses the same interruption
+        allowance as an ``unavailable`` result. A lease claimed since may be one the worker runs: it gave up on
+        this claim and claimed again before this ran."""
         try:
             async with self.engine.connect() as conn:
                 unheld = list(await conn.execute(sql.UNHELD_LEASES, {"worker": worker, "held": held, "before": before}))
@@ -4230,6 +4231,9 @@ class Coordinator:
         async with self.engine.connect() as conn:
             if await conn.scalar(sql.FIRST_UNFINISHED, {"id": batch_id}) is not None:
                 return
+        await self._finish_with_batch_lock(batch_id)
+
+    async def _finish_with_batch_lock(self, batch_id: UUID) -> None:
         async with self._revoking_transaction(batch_id) as (conn, _):
             if await self._lock_batch(conn, batch_id) == "running":
                 await self._finish_if_done(conn, batch_id)
@@ -4241,10 +4245,7 @@ class Coordinator:
         async with self.engine.connect() as conn:
             finished = list(await conn.scalars(sql.FINISHED_RUNNING))
         for batch_id in finished:
-            async with self._revoking_transaction(batch_id) as (conn, _):
-                if await self._lock_batch(conn, batch_id) == "running":
-                    await self._finish_if_done(conn, batch_id)
-            self._batch_changed(batch_id)
+            await self._finish_with_batch_lock(batch_id)
 
     async def _fail(
         self, conn: AsyncConnection, batch_id: UUID, input_key: str, action_class: str, failure: str,
