@@ -273,19 +273,20 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                   then HolbuildStatus.message_stderr ("holbuild: re-submit record not written: " ^ General.exnMessage e ^ "\n")
                   else ()
     val first_export = ref true
-    fun remote_build_plan (build_options, plan, keys, toolchain_key) rebuilt attach fast =
+    fun remote_build_plan (build_options, plan, keys, toolchain_key) {rebuilt, attach, fast, record_verdict} =
       let
         val later_wave = rebuilt orelse Option.isSome attach
         val marked = #probes_may_follow build_options andalso not detach andalso not (Option.isSome attach)
+        val record_checkout = marked andalso record_verdict
         val root = case HolbuildBuildPlan.root_nodes plan of [node] => SOME node | _ => NONE
         fun write_checkout () =
-          if marked then HolbuildResubmit.write_checkout project tc resubmit_args targets (!last_plan_record) (!last_checkout)
+          if record_checkout then HolbuildResubmit.write_checkout project tc resubmit_args targets (!last_plan_record) (!last_checkout)
                            build_options plan keys toolchain_key
           else ()
         fun record_proof_verdict input_key =
           case root of
               SOME node =>
-                if marked andalso HolbuildBuildPlan.input_key_for keys node = input_key
+                if record_checkout andalso HolbuildBuildPlan.input_key_for keys node = input_key
                 then write_checkout () else ()
             | NONE => ()
         (* The theories the last export deferred: they wait for their
@@ -351,7 +352,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
           Scheduling.build_checked settled failed options tc project plan keys toolchain_key jobs
         fun restore_options only = Scheduling.remote_restore_options only build_options
         fun observe_local_verdict run =
-          if marked then HolbuildResubmit.on_local_failure plan write_checkout run else run ()
+          if record_checkout then HolbuildResubmit.on_local_failure plan write_checkout run else run ()
         fun build_locally () =
           observe_local_verdict (fn () =>
             HolbuildToolchain.time_phase "build.execute" (fn () => build_checked NONE [] build_options))
@@ -596,7 +597,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
         pending_plan_write := ignore;
         after_remote_build (fn () => pending_plan_write := requested_write) (fn () =>
           remote_build_plan (options, owner_plan, build_input_keys tc project options owner_plan toolchain_key,
-                             toolchain_key) false NONE NONE)
+                             toolchain_key) {rebuilt = false, attach = NONE, fast = NONE, record_verdict = false})
       end
     val reason = "theories that write SML sources build before the rest is planned"
     (* The batch's keys cannot be matched until the generated sources exist. *)
@@ -637,7 +638,8 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
               handle e => (HolbuildCommandSummary.observe_plan project plan; raise e)
           in
             HolbuildCommandSummary.observe_plan project actual;
-            remote_build_plan arguments rebuilt (if rebuilt then NONE else attach) fast_batch
+            remote_build_plan arguments
+              {rebuilt = rebuilt, attach = if rebuilt then NONE else attach, fast = fast_batch, record_verdict = true}
           end
   end
   (* The fast path's batch stays registered until its follow starts: a
