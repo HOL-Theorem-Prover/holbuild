@@ -25,10 +25,10 @@ fun collect url batch_id {on_done, note_failure, on_failure} =
     val seen = ref []
     val misfit = ref false
     fun on_change (key, state, failure, log, detail) =
-      (logs := List.filter (fn (k, _) => k <> key) (!logs);
-       if state = "cancelled" then ()
+      (if state = "cancelled" then ()
        else
-         (proofs := List.filter (fn k => k <> key) (!proofs);
+         (logs := List.filter (fn (k, _) => k <> key) (!logs);
+          proofs := List.filter (fn k => k <> key) (!proofs);
           (case (state, failure) of
                ("failed", SOME kind) => if is_proof_failure kind then proofs := key :: !proofs else ()
              | _ => ());
@@ -54,9 +54,13 @@ fun note_done build_options node_with_input_key add key =
   else (TheoryCache.expect_remote_entry key; add key)
 
 (* The input key and log of each of FAILURES, and whether the build requires
-   the log: a proof failure's is built locally when the cache lacks it. *)
-fun failure_logs (failures : HolbuildRemoteExec.action_failure list) =
-  map (fn {input_key, log_sha256, kind, ...} => (input_key, log_sha256, not (is_proof_failure kind))) failures
+   the log: a proof failure's, one of PROOFS included (the keys of actions
+   that failed a proof before a cancellation relabelled them), is built
+   locally when the cache lacks it. *)
+fun failure_logs proofs (failures : HolbuildRemoteExec.action_failure list) =
+  map (fn {input_key, log_sha256, kind, ...} =>
+         (input_key, log_sha256, not (is_proof_failure kind orelse List.exists (fn k => k = input_key) proofs)))
+      failures
 
 (* Fetches the log of every failed marked target among LOGS, whatever fails
    meanwhile, so that its block is held before anything is diagnosed or built
@@ -78,7 +82,7 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
     fun worker_failure name kind = name ^ " failed on a remote worker: " ^ kind
     val missing_log = "could not fetch the failed theory's build log"
     fun warn_log detail = Base.warn ("remote execution: " ^ missing_log ^ detail)
-    fun proof_failed reason failures spans early restore_finished_logs later =
+    fun proof_failed reason failures spans early restore_finished_logs restore later =
       let
         val _ = HolbuildStatus.message_stderr ("holbuild: remote execution: " ^ reason ^ "\n")
         val needs_local = ref false
@@ -122,7 +126,7 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                 end
         fun settle work = (work (); NONE) handle Thread.Interrupt => raise Thread.Interrupt | e => SOME e
         val settled =
-          case (settle restore_finished_logs, settle (fn () => fetch_failure_logs build_options project node_with_input_key (failure_logs failures))) of
+          case (settle restore_finished_logs, settle (fn () => fetch_failure_logs build_options project node_with_input_key (failure_logs [] failures))) of
               (NONE, second) => second
             | (first, _) => first
         val _ = Scheduling.require_probe_blocks ()
@@ -134,6 +138,7 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                | e => (if Option.isSome (!fetch_error) then () else fetch_error := SOME e; NONE)
         val fetched = map fetch failures
         val _ = case !fetch_error of SOME e => raise e | NONE => ()
+        val _ = restore ()
         val diagnosed = ListPair.map (fn (failure, fetched) => diagnose failure fetched) (failures, fetched)
         val later_errors = later ()
         fun report (SOME identity, _, e, _) =

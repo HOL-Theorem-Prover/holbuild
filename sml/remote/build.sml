@@ -425,18 +425,22 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                 val reason = batch_status reason
               in
                 case retry_batch proof_failure reason {misfit = misfit, fast = fast, batch_id = batch_id, seen = seen_logs, logs = logs} of
-                    SOME forced => (settle_logs true logs failed (HolbuildRemoteBuildFollow.failure_logs failures); export_and_submit false NONE skip forced)
+                    SOME forced => (settle_logs true logs failed (HolbuildRemoteBuildFollow.failure_logs proof_keys failures); export_and_submit false NONE skip forced)
                   | NONE =>
                       let
                         val skip = skip @ failed
                         val build_deferred = not fail_fast andalso not (null (!deferred))
-                        val _ = settle_logs true logs failed (HolbuildRemoteBuildFollow.failure_logs failures)
+                        val _ = settle_logs true logs failed (HolbuildRemoteBuildFollow.failure_logs proof_keys failures)
                         (* A marked build retries a failure that is not a proof's
                            locally, as when its batch failed for that alone. *)
                         val retry_locally = !Base.show_probe_handles andalso
                           List.exists (fn {kind, ...} => not (HolbuildRemoteBuildFollow.is_proof_failure kind)) failures
-                        val _ = if build_deferred then () else restore_after_failures settled skip
-                        val _ = HolbuildHolSharedCache.local_build_needed := false
+                        fun restore_failed () =
+                          ((if build_deferred then () else restore_after_failures settled skip);
+                           HolbuildHolSharedCache.local_build_needed := false)
+                        (* A marked build restores once the diagnosis has fetched every log. *)
+                        val marked = !Base.show_probe_handles
+                        val _ = if marked then () else restore_failed ()
                         fun restore_finished_logs () = fetch_finished_logs false logs failed
                         fun deferred_errors () =
                           if not build_deferred then []
@@ -445,10 +449,12 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                                     | e => [("theories deferred for early cutoff", e)]
                       in
                         if proof_failure andalso not retry_locally then
-                          proof_failed reason failures (#spans failure_spans) early restore_finished_logs deferred_errors
+                          proof_failed reason failures (#spans failure_spans) early restore_finished_logs
+                            (if marked then restore_failed else (fn () => ())) deferred_errors
                         else
-                          (List.app report_failed_log failures;
-                           settle_logs false logs failed (HolbuildRemoteBuildFollow.failure_logs failures);
+                          ((if marked then restore_failed () else ());
+                           List.app report_failed_log failures;
+                           settle_logs false logs failed (HolbuildRemoteBuildFollow.failure_logs proof_keys failures);
                            List.app (fn (_, e) => HolbuildStatus.message_stderr
                                        ("holbuild: remote execution: " ^ Scheduling.build_error_message e ^ "\n"))
                              (deferred_errors ());
@@ -464,7 +470,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                                else HolbuildStatus.message_stderr ("holbuild: remote " ^ theory ^ ": " ^ kind ^ "\n");
                                report_failed_log log))
                            cancelled_logs;
-                  settle_logs true logs [] (HolbuildRemoteBuildFollow.failure_logs (cancelled_logs @ failed_before));
+                  settle_logs true logs [] (HolbuildRemoteBuildFollow.failure_logs proof_keys (cancelled_logs @ failed_before));
                   (* Whoever cancelled it stopped this work, so a --remote-only
                      build doesn't ask for it to be built locally instead. *)
                   if remote_only then raise Error ("remote execution: " ^ reason) else fall_back reason

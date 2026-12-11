@@ -327,6 +327,12 @@ Proof
   let fun g (t : tactic) = 3 val n = 2 * g ALL_TAC in cheat end
 QED
 
+Theorem char_then_hole:
+  T
+Proof
+  let fun g (c : char) (t : tactic) = t in g #"x" cheat end
+QED
+
 infix 1 cheat;
 
 Theorem op_infix:
@@ -522,13 +528,16 @@ for line in open(path).read().split("\n"):
     head, *fields = line.split("\t")
     pairs = [field.split("=", 1) for field in fields]
     value = dict(pairs)
-    value["path"] = "" if sys.argv[2] == "empty" else value["path"] + "/try"
+    if sys.argv[2] == "goal":
+        value["goal"] += "\\q"
+    else:
+        value["path"] = "" if sys.argv[2] == "empty" else value["path"] + "/try"
     value["point"] = sha("\n".join([value[n] for n in names] + [sha(unescape(value["goal"])), value["runtime"]]))
     lines.append("\t".join([head] + [k + "=" + value[k] for k, _ in pairs]))
 open(path, "w").write("\n".join(lines) + "\n")
 PY
 
-for forged in BadPath:try EmptyPath:empty; do
+for forged in BadPath:try EmptyPath:empty BadGoal:goal; do
 cat > "$project/src/${forged%%:*}Script.sml" <<SML
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "${forged%%:*}";
@@ -951,6 +960,7 @@ all_goals=$(handle_of "$marked" all_goals_hole)
 [[ $(field "$(handle_of "$marked" op_infix)" kind) == hole ]]
 [[ $(field "$(handle_of "$marked" type_variable_argument)" kind) == hole ]]
 [[ $(field "$(handle_of "$marked" product_then_name)" kind) == hole ]]
+[[ $(field "$(handle_of "$marked" char_then_hole)" kind) == hole ]]
 [[ $(handle_of "$marked" built_hole | wc -l) == 1 ]]
 [[ $(field "$(handle_of "$marked" built_hole)" path) == step:1 ]]
 [[ $(field "$(handle_of "$marked" type_variable_named_cheat)" kind) == hole ]]
@@ -1056,7 +1066,7 @@ grep -q 'not one the runtime could have written' "$tmpdir/t.log"
 require_no_grep '^holbuild probe-point' "$tmpdir/t.log"
 build "$tmpdir/renamed.log" --probes-may-follow RenamedTheory && { echo "expected a handle with another point name to fail the build" >&2; exit 1; }
 grep -q 'not one the runtime could have written' "$tmpdir/renamed.log"
-for case in Retheory:retheory Junk:junk Dangling:dangling Linked:linked BadPath:badpath EmptyPath:emptypath; do
+for case in Retheory:retheory Junk:junk Dangling:dangling Linked:linked BadPath:badpath EmptyPath:emptypath BadGoal:badgoal; do
   build "$tmpdir/${case#*:}.log" --probes-may-follow "${case%%:*}Theory" && { echo "expected ${case%%:*} to fail the build" >&2; exit 1; }
   grep -q 'could have written\|no handle\|not a regular file' "$tmpdir/${case#*:}.log"
   require_no_grep '^holbuild probe-point' "$tmpdir/${case#*:}.log"

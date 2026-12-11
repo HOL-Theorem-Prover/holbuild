@@ -1828,6 +1828,23 @@ mv "$tmpdir/first-log.blob" "$remote_root/cas/$first_sha"
 require_grep "resubmitting" "$tmpdir/resubmitted-late-marked.log"
 require_no_grep "could not fetch the remote build log" "$tmpdir/resubmitted-late-marked.log"
 
+# A proof failure whose log the cache lacks is built locally, also when a
+# cancellation update for the action follows it.
+echo "(* cancel *)" >> "$project/src/BScript.sml"
+cancel_key=$(exec_action_client action-spec BTheory | action_field - rxf:BTheory 2)
+gone_sha=$(seed_worker_log "$tmpdir/gone-log.log" "the log the cache lost")
+rm "$remote_root/cas/$gone_sha"
+n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
+{
+  record_action "$cancel_key" rxf:BTheory failed '"proof"' "$gone_sha"
+  record_action "$cancel_key" rxf:BTheory cancelled '"proof"' "$gone_sha"
+  printf '%s\n' '{"type": "batch", "state": "cancelled", "failure": null}'
+} > "$state/b$((n + 1)).events"
+run cancelled-proof-marked 0 build --remote-exec "$coordinator" --probes-may-follow BTheory
+rm "$state/b$((n + 1)).events"
+require_grep "building locally" "$tmpdir/cancelled-proof-marked.log"
+require_no_grep "could not fetch the remote build log" "$tmpdir/cancelled-proof-marked.log"
+
 for flag in --force=project --force=full --force --force-project --force-full; do
   : > "$state/results"
   run force-scope 0 build --remote-exec "$coordinator" --remote-only "$flag" BTheory

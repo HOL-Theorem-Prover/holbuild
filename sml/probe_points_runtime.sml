@@ -115,6 +115,7 @@ fun tokens text =
           fun token j = scan j ((String.substring (text, i, j - i), i, j) :: acc)
         in
           if c = #"\"" then scan (string (i + 1)) acc
+          else if c = #"#" andalso has (i + 1) "\"" then scan (string (i + 2)) acc
           else if Char.isAlpha c orelse c = #"_" orelse (c = #"'" andalso i + 1 < n andalso ident (at (i + 1)))
           then token (long i)
           else if Char.isDigit c then scan (stop Char.isAlphaNum i) acc

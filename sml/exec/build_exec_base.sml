@@ -381,6 +381,13 @@ fun valid_probe_handle expected line =
         | #"\\" :: #"\\" :: rest => #"\\" :: unescaped rest
         | c :: rest => c :: unescaped rest
         | [] => []
+    (* The goal as HolbuildProbePoints.escape writes it. *)
+    fun well_escaped chars =
+      case chars of
+          [] => true
+        | #"\\" :: c :: rest => List.exists (fn e => e = c) [#"n", #"t", #"r", #"\\"] andalso well_escaped rest
+        | #"\\" :: [] => false
+        | _ :: rest => well_escaped rest
     val point_identity =
       HolbuildSha256.string_hex
         (String.concatWith "\n"
@@ -429,7 +436,7 @@ fun valid_probe_handle expected line =
     map (fn field => hd (String.fields (fn c => c = #"=") field)) fields = probe_handle_names andalso
     List.all (fn (name, expected) => value name = expected) expected andalso
     value "point" = point_identity andalso HolbuildHash.valid_sha256 (value "gen") andalso
-    proof_path (value "path") andalso
+    proof_path (value "path") andalso well_escaped (String.explode (value "goal")) andalso
     (saved orelse value "state" = "none") andalso point_shape andalso
     digits (value "decl_start") andalso digits (value "goals") andalso
     (case number (value "visit") of SOME visit => visit >= 1 | NONE => false) andalso

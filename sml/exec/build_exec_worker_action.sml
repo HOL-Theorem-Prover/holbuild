@@ -141,6 +141,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         (f () before record ()) handle e => (record (); raise e)
       end
     val log_unavailable = ref NONE
+    (* The log a marked action uploaded before it published its entry. *)
+    val published_log = ref NONE
     val log_required = ref false
     val marked_action = ref false
     val fallback = ref NONE
@@ -1497,7 +1499,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               (* A marked action's log holds the handles: uploaded before the
                  entry is published, and the worker's own entry dropped when
                  it fails, so that the retry runs the action. *)
-              (if #probe_points spec andalso not (Option.isSome (phase "log" upload_log))
+              (if #probe_points spec andalso (published_log := phase "log" upload_log; not (Option.isSome (!published_log)))
                then
                  (ignore (Cache.drop_cache_manifest_if_unchanged (Cache.cache_root ()) (#input_key spec)
                             (Inputs.local_entry_manifest (#input_key spec)));
@@ -1981,7 +1983,12 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           if reported orelse not (!HolbuildActionSandbox.child_completed) then () else
           (Option.app (fn msg => append_to_log (build_log ()) ("holbuild: pipeline: building plain: " ^ msg)) (!fallback);
            Option.app (fn (_, msg) => append_to_log (build_log ()) ("holbuild: exec-action failed: " ^ msg)) failure)
-        val log = if reported then NONE else phase "log" upload_log
+        val log =
+          if reported then NONE
+          else
+            case (failure, !published_log) of
+                (NONE, SOME log) => SOME log
+              | _ => phase "log" upload_log
         (* The share pause holds after log upload and before staging.
            Upload the log before checkpoints can trip the cache breaker.
            Interrupted actions report before sharing because the worker
