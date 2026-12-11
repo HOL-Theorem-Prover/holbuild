@@ -7,3 +7,6 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+rustix = { version = "1.1.6", features = ["process", "fs"] }

@@ -1,0 +1,110 @@
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read};
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use rustix::fs::{FlockOperation, flock};
+
+fn supervisor(dir: &Path, flags: &[&str], program: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_holbuild"));
+    command
+        .arg0("holbuild-supervise")
+        .arg("--dir")
+        .arg(dir)
+        .args(flags)
+        .arg("--")
+        .args(program)
+        .stdin(Stdio::piped());
+    command
+}
+
+fn shell(script: &str) -> [&str; 3] {
+    ["/bin/sh", "-c", script]
+}
+
+/// Waits with the parent pipe held open, as a live driver does.
+fn finish(mut child: Child) -> i32 {
+    let parent = child.stdin.take();
+    let status = child.wait().unwrap();
+    drop(parent);
+    status.code().unwrap()
+}
+
+fn lease_is_free(lease: &Path) -> bool {
+    let file = File::open(lease).unwrap();
+    flock(&file, FlockOperation::NonBlockingLockExclusive).is_ok()
+}
+
+#[test]
+fn child_exit_code_is_the_supervisor_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let child = supervisor(dir.path(), &[], &shell("exit 7"))
+        .spawn()
+        .unwrap();
+    assert_eq!(finish(child), 7);
+}
+
+#[test]
+fn missing_program_or_directory_is_a_setup_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = supervisor(dir.path(), &[], &["/nonexistent/program"]);
+    let elsewhere = supervisor(&dir.path().join("absent"), &[], &shell("exit 0"));
+    for mut command in [missing, elsewhere] {
+        assert_eq!(finish(command.spawn().unwrap()), 125);
+    }
+}
+
+#[test]
+fn log_receives_stdout_and_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("child.log");
+    let flags = ["--log", log.to_str().unwrap()];
+    let child = supervisor(dir.path(), &flags, &shell("echo out; echo err >&2"))
+        .spawn()
+        .unwrap();
+    assert_eq!(finish(child), 0);
+    assert_eq!(fs::read_to_string(&log).unwrap(), "out\nerr\n");
+}
+
+#[test]
+fn parent_death_while_waiting_for_the_lease_starts_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let lease = dir.path().join("lease");
+    let marker = dir.path().join("started");
+    let holder = File::create(&lease).unwrap();
+    flock(&holder, FlockOperation::LockExclusive).unwrap();
+    let script = format!("touch '{}'", marker.display());
+    let flags = ["--lease", lease.to_str().unwrap()];
+    let mut child = supervisor(dir.path(), &flags, &shell(&script))
+        .spawn()
+        .unwrap();
+    drop(child.stdin.take());
+    assert_eq!(child.wait().unwrap().code(), Some(125));
+    assert!(!marker.exists());
+    drop(holder);
+    assert!(lease_is_free(&lease));
+}
+
+#[test]
+fn cancel_kills_a_term_ignoring_group_and_releases_the_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let lease = dir.path().join("lease");
+    let flags = ["--lease", lease.to_str().unwrap()];
+    let script = "trap '' TERM; sleep 600 & echo ready; wait";
+    let mut child = supervisor(dir.path(), &flags, &shell(script))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut ready = String::new();
+    output.read_line(&mut ready).unwrap();
+    assert_eq!(ready, "ready\n");
+    let cancelled = Instant::now();
+    drop(child.stdin.take());
+    assert_eq!(child.wait().unwrap().code(), Some(137));
+    output.read_to_end(&mut Vec::new()).unwrap();
+    assert!(cancelled.elapsed() < Duration::from_secs(5));
+    assert!(lease_is_free(&lease));
+}
