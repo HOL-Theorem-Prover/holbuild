@@ -422,13 +422,12 @@ fun valid_probe_handle expected line =
     val saved = value "state" = "saved"
     val spanned = value "span" <> ""
     (* The points the runtime reports, with the note, state and span each
-       kind has: a failed step is always saved, a construction failure has
-       its leaf's span, a step-level hole is saved, a nested hole has one
+       kind has: a failed step is always saved and has its span, a step-level hole is saved, a nested hole has one
        goal and no state; every hole has its span. *)
     val point_shape =
       case (value "kind", value "note") of
-          ("failed", "") => saved
-        | ("failed", "outer-combinator") => saved
+          ("failed", "") => saved andalso spanned
+        | ("failed", "outer-combinator") => saved andalso spanned
         | ("failed", "after-failure") => saved andalso spanned
         | ("failed", "construction") => saved andalso spanned
         | ("hole", "") => saved andalso spanned andalso value "goals" <> "0"
@@ -546,7 +545,7 @@ fun neutralize_probe_log path =
       (SOME (_, reason), _) => raise Error reason
     | (NONE, NONE) => ()
     | (NONE, SOME (_, registered)) =>
-        let
+        (let
           val (input, opened) = open_regular path "the build log is not the regular file of the build"
           val size = Posix.FileSys.ST.size (Posix.FileSys.stat path) handle _ => ~1
           val copied_before =
@@ -573,20 +572,19 @@ fun neutralize_probe_log path =
           if copied_before then TextIO.closeIn input
           else
           (((copied () before TextIO.closeIn input)
-           handle Thread.Interrupt => raise Thread.Interrupt
-                | e =>
-                    let val reason = case e of Error reason => reason | _ => General.exnMessage e
-                    in
-                      (TextIO.closeIn input handle _ => ());
-                      (remove_file tmp handle _ => ());
-                      probe_storage_failed := true;
-                      reject_probe_log path reason;
-                      raise Error reason
-                    end);
+           handle e => ((TextIO.closeIn input handle _ => ()); (remove_file tmp handle _ => ()); raise e));
            set_marked_log path (file_identity path);
            with_marked_logs (fn () =>
              neutralized_logs := (path, Posix.FileSys.ST.size (Posix.FileSys.stat path)) :: !neutralized_logs))
-        end)
+        end
+         handle Thread.Interrupt => raise Thread.Interrupt
+              | e =>
+                  let val reason = case e of Error reason => reason | _ => General.exnMessage e
+                  in
+                    probe_storage_failed := true;
+                    reject_probe_log path reason;
+                    raise Error reason
+                  end))
   handle Error reason => raise Error reason
        | Thread.Interrupt => raise Thread.Interrupt
        | e => raise Error (General.exnMessage e)

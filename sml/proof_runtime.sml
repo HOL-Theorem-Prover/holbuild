@@ -1381,9 +1381,9 @@ fun probe_state_here path application focus =
 type failed_step = {path : HolbuildProofIr.proof_path, span : (int * int) option, goals : Abbrev.goal list,
                     application : string}
 
-fun failed_step_now label goals : failed_step =
-  {path = !current_path_ref, span = !failed_step_span_ref, goals = goals,
-   application = case !failed_step_span_ref of SOME span => step_source span | NONE => label}
+fun failed_step_now goals : failed_step =
+  let val span = Option.getOpt (!failed_step_span_ref, (0, size (!active_tactic_text_ref)))
+  in {path = !current_path_ref, span = SOME span, goals = goals, application = step_source span} end
 
 (* The failed step a timeout left behind: the combinator that handles the
    timeout puts the runtime back before it reports. *)
@@ -1479,7 +1479,7 @@ fun emit_step_failure_diagnostic label goals here outer e =
    combinator that chose it.  raise_body_timeout saves one where the outermost
    combinator started the body instead. *)
 fun report_step_failure_with_goals label goals e =
-  let val here = if HolbuildProbePoints.enabled () then SOME (failed_step_now label goals) else NONE
+  let val here = if HolbuildProbePoints.enabled () then SOME (failed_step_now goals) else NONE
       val _ = step_failure_reported_ref := true
   in
     case (e, !suppress_expected_failure_diagnostics_ref) of

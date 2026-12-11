@@ -225,7 +225,8 @@ fun binds_cheat tokens =
           go (i + 1) (if member word declarations andalso not (replicates previous word) then word else kind)
              (if (member word declarations andalso not (replicates previous word)) orelse word = "and" then false
               else eq orelse word = "=")
-             (brackets stack previous decl word) (carry stack previous decl word) (type_head decl word) rest
+             (brackets stack previous decl word) (if word = "op" then previous else carry stack previous decl word)
+             (type_head decl word) rest
       | go _ _ _ _ _ _ [] = false
   in go 0 "" false [] "" false tokens end
 

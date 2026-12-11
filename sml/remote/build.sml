@@ -415,6 +415,8 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                      NONE)
                     handle Base.Error reason => SOME reason
                          | HolbuildRemoteCache.Unavailable reason => SOME reason
+                         | Thread.Interrupt => raise Thread.Interrupt
+                         | e => SOME (General.exnMessage e)
                 in
                   case log_error of
                       SOME reason =>
@@ -484,7 +486,8 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                   in
                     settle_reporting cancelled_logs true logs []
                       (HolbuildRemoteBuildFollow.failure_logs proof_keys failed_before @
-                       HolbuildRemoteBuildFollow.stopped_logs cancelled_logs @ omitted)
+                       HolbuildRemoteBuildFollow.stopped_logs
+                         (List.filter (fn {input_key, ...} => not (List.exists (fn (k, _) => k = input_key) logs)) cancelled_logs) @ omitted)
                   end;
                   (* Whoever cancelled it stopped this work, so a --remote-only
                      build doesn't ask for it to be built locally instead. *)
