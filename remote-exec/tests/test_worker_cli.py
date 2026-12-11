@@ -46,7 +46,7 @@ def test_protection_minutes_come_from_the_option_else_the_environment_else_180(
     assert parse_args([*ARGS, "--protection-minutes", "2880"]).protection_minutes == 2880
 
 
-@pytest.mark.parametrize("minutes", ["0", "-1", "2881", "1.5", "ten"])
+@pytest.mark.parametrize("minutes", ["0", "4", "2881", "1.5", "ten"])
 def test_protection_minutes_must_be_a_whole_number_ecs_accepts(
     monkeypatch: pytest.MonkeyPatch, minutes: str
 ) -> None:

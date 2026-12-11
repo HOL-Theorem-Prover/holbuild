@@ -10,6 +10,8 @@ from typing import Any
 
 # ECS can refuse renewals during scale-in. By default the existing window must outlast the action.
 PROTECTION_MINUTES = 180
+# Heartbeats renew it, every third of the coordinator's lease (120 s by default), so it must outlast the lease.
+MIN_PROTECTION_MINUTES = 5
 MAX_PROTECTION_MINUTES = 2880  # ECS's limit on ExpiresInMinutes
 
 

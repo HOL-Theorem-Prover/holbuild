@@ -1015,14 +1015,19 @@ action. With `--protection-cmd COMMAND`, the worker runs `COMMAND on` when it
 takes an action and on each heartbeat, and `COMMAND off` once it is idle.
 Without it, when `ECS_AGENT_URI` is set (as on Amazon ECS), it sets the task's
 scale-in protection through the agent's `task-protection/v1/state` endpoint,
-for `--protection-minutes` at a time (1 to 2880, else
-`$REMOTE_EXEC_PROTECTION_MINUTES`, else 180). ECS refuses protection with
+for `--protection-minutes` at a time (5 to 2880, else
+`$REMOTE_EXEC_PROTECTION_MINUTES`, else 180). Heartbeats renew it, so keep it
+longer than the coordinator's lease (`REMOTE_EXEC_LEASE_SECONDS`): a shorter
+window can lapse while a heartbeat is late and the action still runs. ECS refuses protection with
 `DEPLOYMENT_BLOCKED` while the service has more protected tasks than it wants,
 as in a scale-in or a rolling deployment, so the window set when the action
 is claimed has to outlast the longest action that such a stop shouldn't
-interrupt. A shorter window lets a service whose count only changes in a
-deployment replace a busy task within that window: the task drains and its
-action comes back `unavailable`. Protection stays on from one action into the next
+interrupt. A shorter window suits a service whose count only changes in a
+deployment: once a deployment refuses renewals, a busy task's protection
+lapses within that window of its last accepted renewal, and ECS stops it. The
+task drains, and an action that doesn't finish in the drain time comes back
+`unavailable`. A deployment that accepts renewals takes the task at the gap
+described below. Protection stays on from one action into the next
 claim, so a worker going straight from one action to the next is never
 unprotected; the worker clears it once a claim finds nothing (or fails),
 before it waits for disk or memory, after an `unavailable` result or an error

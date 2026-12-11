@@ -28,7 +28,7 @@ from remote_exec.membership import Membership, check_plain_http
 from . import client, runner, telemetry
 from .client import COORDINATOR_ERRORS, Coordinator
 from .lifecycle import Drain, DrainStopped
-from .protection import MAX_PROTECTION_MINUTES, PROTECTION_MINUTES, Protection
+from .protection import MAX_PROTECTION_MINUTES, MIN_PROTECTION_MINUTES, PROTECTION_MINUTES, Protection
 from .releases import MIN_SANDBOX_RELEASE, RELEASE, Releases
 from .telemetry import Phases, child_charge
 
@@ -114,8 +114,8 @@ def ahead_wait_seconds(text: str) -> int:
 
 def protection_minutes(text: str) -> int:
     minutes = int(text)
-    if not 1 <= minutes <= MAX_PROTECTION_MINUTES:
-        raise argparse.ArgumentTypeError(f"{text} must be between 1 and {MAX_PROTECTION_MINUTES}")
+    if not MIN_PROTECTION_MINUTES <= minutes <= MAX_PROTECTION_MINUTES:
+        raise argparse.ArgumentTypeError(f"{text} must be between {MIN_PROTECTION_MINUTES} and {MAX_PROTECTION_MINUTES}")
     return minutes
 
 
