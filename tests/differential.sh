@@ -119,11 +119,22 @@ compare_cli mistyped-command-help biuld --help
 compare_cli watch-dry-run build --watch --dry-run
 compare_cli watch-repl-on-failure build --watch --repl-on-failure
 compare_cli watch-json --json build --watch
+compare_cli deprecated-new-ir build --new-ir --watch --dry-run
+compare_cli deprecated-new-ir-json --json build --new-ir --watch
+compare_cli deprecated-trace-steps build --dry-run --goalfrag-trace
+compare_cli deprecated-trace-steps-json --json build --goalfrag-trace
+compare_cli deprecated-skip-steps build --skip-goalfrag --tactic-timeout 0 A
+compare_cli deprecated-proof-flag-order build --skip-goalfrag --new-ir A
 compare_cli archive-modes export --closure --sources-only -o out.hbx
 compare_cli archive-import-usage import
 compare_cli check-selector check --fingerprint MissingTheory:theorem
+compare_cli check-option-after-theory check MissingTheory --fingerprint
+compare_cli check-remote-only-needs-url check --remote-only MissingTheory
+compare_cli check-remote-no-detach check --detach MissingTheory
 compare_cli execution-plan-usage execution-plan
 compare_cli artifact-image-usage heap
+compare_cli artifact-remote-only-needs-url heap --remote-only NAME
+compare_cli artifact-remote-no-attach executable --attach batch NAME
 compare_cli mistyped-cache-command cache gcc
 compare_cli cached-buildhol buildhol
 printf 'val _ = print "session ok\\n";\n' > "$P/session.sml"
@@ -416,6 +427,7 @@ SML
 }
 theory_chain theory-chain-plain
 compare theory-chain-plain . --skip-checkpoints --skip-proof-steps
+compare theory-deprecated-skip-steps . --skip-checkpoints --new-ir --skip-goalfrag
 theory_chain theory-chain-proof-ir
 compare theory-chain-proof-ir . --skip-checkpoints
 theory_chain theory-chain-with-signature
@@ -633,6 +645,31 @@ compare theory-cache-publish . --skip-checkpoints
 compare theory-cache-restore . --skip-checkpoints
 compare theory-cache-disabled . --skip-checkpoints --no-cache
 compare theory-cache-force . --skip-checkpoints --force
+
+project remote-theory-cache
+write_action_theorem "$P" Cached "" cached "ACCEPT_TAC TRUTH"
+for side in base new; do
+  if [[ $side == base ]]; then bin=$BASE_BIN; else bin=$NEW_BIN; fi
+  start_remote_cache_server "$TMP/remote-store-$side" "$TMP/remote-stats-$side"
+  rm -rf "$P/.holbuild"
+  run "$side" "$bin" "$TMP/out/remote-cache-publish/$side" . \
+    --remote-cache "$remote_url" build --skip-checkpoints
+  rm -rf "$P/.holbuild" "$TMP/cache-$side/actions" "$TMP/cache-$side/blobs"
+  run "$side" "$bin" "$TMP/out/remote-cache-restore/$side" . \
+    --remote-cache "$remote_url" build --skip-checkpoints
+  cleanup_pids TERM "$server_pid"
+done
+verdict remote-cache-publish "$TMP/out/remote-cache-publish/base" "$TMP/out/remote-cache-publish/new"
+verdict remote-cache-restore "$TMP/out/remote-cache-restore/base" "$TMP/out/remote-cache-restore/new"
+
+project project-cache-clean
+for side in base new; do
+  if [[ $side == base ]]; then bin=$BASE_BIN; else bin=$NEW_BIN; fi
+  mkdir -p "$P/.holbuild/"{stage,logs,action-specs,run-specs}
+  touch -t 200001010000 "$P/.holbuild/"{stage,logs,action-specs,run-specs}/old
+  run "$side" "$bin" "$TMP/out/project-cache-clean/$side" . gc --clean-only --retention-days 1
+done
+verdict project-cache-clean "$TMP/out/project-cache-clean/base" "$TMP/out/project-cache-clean/new"
 
 theory_chain theory-manifest-timeouts
 cat >> "$P/holproject.toml" <<'TOML'
@@ -893,6 +930,38 @@ for row in actions:
 PY
 }
 
+fleet_prebuild() {
+  local side=$1 bin=$2 dir=$TMP/fleet-prebuild-$1 result=$TMP/out/fleet-prebuild/$1
+  mkdir -p "$result"
+  rm -rf "$P/.holbuild"
+  rm -f "$P/image.heap" "$P/program.exe"
+  if ! (cd "$P" && "$ROOT/remote-exec/local-fleet" \
+      --workers 1 --dir "$dir" --toolchain "$FLEET_TOOLCHAIN" \
+      --client "$bin" --coordinator "$ROOT" --worker "$ROOT" \
+      --release-fixture "$ROOT" -- sh -ec '
+        build() {
+          log=$1
+          theory=$2
+          shift 2
+          holbuild -j1 --max-heap 768 "$@" --remote-only --remote-exec "$LOCAL_FLEET_URL" > "$log"
+          grep -q "^$theory restored from cache" "$log"
+        }
+        build "$1/audit" StemTheory check StemTheory:stem
+        build "$1/fingerprints" LeafTheory check --fingerprint LeafTheory
+        build "$1/heap" ImageTheory heap image
+        test -s image.heap
+        build "$1/executable" ProgramTheory executable program
+        test -x program.exe
+        ./program.exe
+      ' sh "$dir/logs") > "$result/executable" 2> "$dir.log"; then
+    cat "$dir.log" "$dir/logs"/{audit,fingerprints,heap,executable} 2>/dev/null
+    return 1
+  fi
+  grep '^StemTheory\.stem: clean (1 theorem)$' "$dir/logs/audit" > "$result/audit" &&
+    grep $'^fingerprint\tLeafTheory\ttheorem\tleaf\t' "$dir/logs/fingerprints" > "$result/fingerprints" &&
+    grep -qx 'hello from the executable' "$result/executable"
+}
+
 if [[ -n "$FLEET_TOOLCHAIN" ]]; then
   FLEET_TOOLCHAIN=$(realpath "$FLEET_TOOLCHAIN")
   project fleet-parity
@@ -997,6 +1066,27 @@ SML
     verdict fleet-project-exec "$TMP/out/fleet/project-base" "$TMP/out/fleet/project-rust-exec"
   fi
 
+  theory_chain fleet-prebuild
+  write_action_theorem "$P" Image "bool" image "simp[]"
+  write_action_theorem "$P" Program "bool" program "simp[]"
+  printf 'fun main () = print "hello from the executable\\n"\n' > "$P/src/Main.sml"
+  cat >> "$P/holproject.toml" <<'TOML'
+
+[[heap]]
+name = "image"
+output = "image.heap"
+objects = ["ImageTheory"]
+
+[[executable]]
+name = "program"
+output = "program.exe"
+objects = ["ProgramTheory", "Main"]
+TOML
+  if fleet_prebuild base "$BASE_BIN" && fleet_prebuild new "$NEW_BIN"; then
+    verdict fleet-command-prebuild "$TMP/out/fleet-prebuild/base" "$TMP/out/fleet-prebuild/new"
+  else
+    failed=1
+  fi
 fi
 
 echo "refused by NEW: $refused"

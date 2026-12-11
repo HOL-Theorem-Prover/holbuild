@@ -25,18 +25,14 @@ pub(super) fn tree() -> Command {
             session("run", "Run HOL with project context"),
             command("execution-plan", "Inspect a proof-step execution plan")
                 .arg(operand("THEORY:[KIND:]NAME")),
-            remote(command("check", "Check for oracles, axioms and hypotheses")).args([
-                flag("fingerprint"),
-                flag("with-fingerprints"),
-                operands("SELECTOR"),
-            ]),
+            check(),
             command(
                 "buildhol",
                 "Build or reuse the declared HOL and print its path",
             )
             .arg(flag("trknl")),
-            remote(command("heap", "Build a configured heap")).arg(operand("NAME")),
-            remote(command("executable", "Build a configured executable heap"))
+            remote_prebuild(command("heap", "Build a configured heap")).arg(operand("NAME")),
+            remote_prebuild(command("executable", "Build a configured executable heap"))
                 .arg(operand("NAME")),
             command("clean", "Remove local theory outputs").arg(operands("THEORY")),
             export(),
@@ -56,6 +52,20 @@ fn command(name: &'static str, about: &'static str) -> Command {
         .about(about)
         .after_help(REFERENCE)
         .args_override_self(true)
+}
+
+fn check() -> Command {
+    remote_prebuild(command("check", "Check for oracles, axioms and hypotheses"))
+        .override_usage(concat!(
+            "holbuild [GLOBAL OPTIONS] check THEORY[:THEOREM] [THEORY[:THEOREM] ...]\n",
+            "       holbuild [GLOBAL OPTIONS] check --fingerprint THEORY [THEORY ...]\n",
+            "       holbuild [GLOBAL OPTIONS] check --with-fingerprints THEORY[:THEOREM] [...]",
+        ))
+        .args([
+            flag("fingerprint"),
+            flag("with-fingerprints"),
+            operands("THEORY[:THEOREM]"),
+        ])
 }
 
 fn flag(name: &'static str) -> Arg {
@@ -80,6 +90,13 @@ fn operands(metavar: &'static str) -> Arg {
 
 fn remote(command: Command) -> Command {
     command.args([value("remote-exec", "URL"), flag("remote-only")])
+}
+
+fn remote_prebuild(command: Command) -> Command {
+    remote(command).args([
+        flag("detach").hide(true),
+        value("attach", "BATCH-ID").hide(true),
+    ])
 }
 
 fn globals() -> impl Iterator<Item = Arg> {
@@ -135,7 +152,7 @@ fn build_policy() -> Vec<Arg> {
         flag("emit-output-hashes"),
         flag("warn-unreachable"),
         flag("trknl"),
-        value("proof-scope", "root or all"),
+        value("proof-scope", "SCOPE").value_parser(["root", "all"]),
         value("tactic-timeout", "SECONDS").allow_negative_numbers(true),
         value("heavy-tactic-timeout", "SECONDS").allow_negative_numbers(true),
         value("checkpoint-seconds", "SECONDS").allow_negative_numbers(true),
@@ -194,7 +211,7 @@ fn session(name: &'static str, about: &'static str) -> Command {
 }
 
 fn export() -> Command {
-    remote(command(
+    remote_prebuild(command(
         "export",
         "Export a package capsule or cached build outputs",
     ))

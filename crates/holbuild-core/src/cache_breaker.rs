@@ -18,6 +18,10 @@ pub(crate) struct Ticket {
 }
 
 impl CacheBreaker {
+    pub(crate) fn tripped(&self) -> bool {
+        self.retry.is_some()
+    }
+
     pub(crate) fn admit(&mut self, now: Instant) -> Option<Ticket> {
         if self.probing || self.retry.is_some_and(|time| now < time) {
             return None;

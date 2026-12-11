@@ -142,12 +142,19 @@ compare_case() {
   local name=$1 mode=$2
   local output="$tmp/results/$name/$mode"
   local baseline=$base_root
-  # Run the added warm-catalogue scenarios on both binaries.
-  [[ $name != plan-record ]] || baseline=$root
+  # Both drivers run the same warm catalogue and child heap scenarios.
+  case "$name" in
+    plan-record|max-heap) baseline=$root ;;
+  esac
   run_case "$base" "$baseline" "$name" "$mode" "$output/base"
   case "$name" in
-    checkpoint-store-lease|child-observation|large-artifact-restore|remove-tree)
-      if [[ ! -s "$output/base/plans" ]]; then
+    driver-heap-floor)
+      [[ $(cat "$output/base/status") == 0 && ! -s "$output/base/plans" && ! -s "$output/base/exports" ]] || return 1
+      printf '%s has no action plans (SML driver heap assertions retired)\n' "$name"
+      return 0
+      ;;
+    action-sandbox-trust|checkpoint-store-lease|child-observation|export-file-hash|large-artifact-restore|remove-tree)
+      if [[ ! -s "$output/base/plans" && ! -s "$output/base/exports" ]]; then
         [[ $(cat "$output/base/status") == 0 ]] || return 1
         printf '%s has no action plans (ported to Rust workspace tests)\n' "$name"
         return 0

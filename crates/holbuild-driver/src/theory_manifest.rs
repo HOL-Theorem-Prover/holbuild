@@ -215,8 +215,22 @@ impl Parser {
     }
 }
 
+pub(crate) fn transient_stage_mldep(text: &str) -> Option<&str> {
+    text.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        match (fields.next(), fields.next(), fields.next()) {
+            (Some("mldep"), Some(dep), None) if transient_stage_path(dep) => Some(dep),
+            _ => None,
+        }
+    })
+}
+
+fn transient_stage_path(path: &str) -> bool {
+    path.contains("/.holbuild/stage/")
+}
+
 fn add_name(name: &str, names: &mut Vec<String>) -> Result<()> {
-    if name.contains("/.holbuild/stage/") {
+    if transient_stage_path(name) {
         bail!("cache manifest contains transient stage mldep: {name}");
     }
     if !names.iter().any(|entry| entry == name) {

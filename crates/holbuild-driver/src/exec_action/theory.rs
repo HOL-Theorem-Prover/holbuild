@@ -16,14 +16,14 @@ use holbuild_core::{
 use crate::analysis::Analysis;
 use crate::files::copy_atomic;
 use crate::module_store::ModuleStore;
-use crate::project::{GeneratorDiagnostics, Generators, GitDependency};
+use crate::project::{GeneratorDiagnostics, Generators};
 use crate::shared_prefix::SharedPrefix;
 use crate::shared_restore::RestorePhases;
 use crate::sources::{Kind, Package, Source};
 use crate::theory::{Theory, TheoryRequest, WorkerChild};
 use crate::theory_cache::{ExtraOutput, TheoryCache, TheoryFiles};
 use crate::theory_manifest::TheoryManifest;
-use crate::toolchain::{Kernel, Toolchain};
+use crate::toolchain::Toolchain;
 
 use self::cutoff::Cutoff;
 use self::policy::WorkerPolicy;
@@ -262,17 +262,7 @@ fn publish(
 }
 
 fn toolchain(action: &ActionSpec, cache_dir: &Path, remote: &CacheClient) -> Result<Toolchain> {
-    let toolchain = Toolchain::ensure(
-        &GitDependency {
-            git: action.toolchain.git.clone(),
-            rev: action.toolchain.rev.clone(),
-        },
-        cache_dir,
-        Kernel::Standard,
-        Some(1),
-        Some(remote),
-    )
-    .map_err(|error| fail(ActionFailure::Toolchain, error.to_string()))?;
+    let toolchain = super::worker_toolchain(&action.toolchain, cache_dir, remote)?;
     if crate::kv::find(&action.key_text, "toolchain") != Some(toolchain.action_key.as_str()) {
         return Err(reject(
             "the toolchain's identity does not match the action text",

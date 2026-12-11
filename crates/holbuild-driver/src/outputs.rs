@@ -62,11 +62,7 @@ impl<'a> Outputs<'a> {
             signature_objects,
             theory: (node.source.kind == Kind::TheoryScript).then(|| TheoryPaths::new(node)),
             extra_outputs: crate::extra_outputs::paths(node).collect(),
-            record: self
-                .holbuild_dir
-                .join("dep")
-                .join(&node.source.package.name)
-                .join(format!("{}.key", node.source.relative_path)),
+            record: record_path(self.holbuild_dir, node.source),
         }
     }
 
@@ -225,6 +221,13 @@ pub(crate) fn hol_objs_copy(path: &Path) -> PathBuf {
         .join(path.file_name().unwrap_or_default())
 }
 
+pub(crate) fn record_path(holbuild: &Path, source: &Source) -> PathBuf {
+    holbuild
+        .join("dep")
+        .join(&source.package.name)
+        .join(format!("{}.key", source.relative_path))
+}
+
 pub(crate) struct TheoryPaths {
     pub(crate) dat: PathBuf,
     pub(crate) sig: PathBuf,
@@ -237,12 +240,13 @@ pub(crate) struct TheoryPaths {
 
 impl TheoryPaths {
     pub(crate) fn new(node: &Node<'_>) -> Self {
-        let script = node
-            .source
-            .package
-            .obj_dir
-            .join(node.source.relative_stem());
-        let suffix = |ext: &str| load_stem(node.source).with_added_extension(ext);
+        Self::for_source(node.source)
+    }
+
+    pub(crate) fn for_source(source: &Source) -> Self {
+        let script = source.package.obj_dir.join(source.relative_stem());
+        let stem = load_stem(source);
+        let suffix = |ext: &str| stem.with_added_extension(ext);
         Self {
             dat: suffix("dat"),
             sig: suffix("sig"),

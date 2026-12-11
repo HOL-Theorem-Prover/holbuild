@@ -1,3 +1,4 @@
+mod adoption;
 mod bootstrap;
 mod source_manifest;
 
@@ -122,9 +123,25 @@ impl Toolchain {
         jobs: Option<usize>,
         remote: Option<&CacheClient>,
     ) -> Result<Self> {
-        Self::open(hol, cache_root, kernel, |entry, analyser| {
+        Self::open(hol, cache_root, kernel, |entry, analyser, _| {
             entry.ensure_ready(hol, analyser, jobs, remote, LocalToolchain::Allowed)
         })
+    }
+
+    pub(crate) fn ensure_for_action(
+        hol: &GitDependency,
+        cache_root: &Path,
+        remote: &CacheClient,
+    ) -> Result<Self> {
+        Self::open(
+            hol,
+            cache_root,
+            Kernel::Standard,
+            |entry, analyser, usage| {
+                entry.reconcile(remote, usage, analyser);
+                entry.ensure_ready(hol, analyser, Some(1), Some(remote), LocalToolchain::Adopt)
+            },
+        )
     }
 
     pub(crate) fn restore(
@@ -133,14 +150,14 @@ impl Toolchain {
         kernel: Kernel,
         remote: Option<&CacheClient>,
     ) -> Result<Self> {
-        Self::open(hol, cache_root, kernel, |entry, analyser| {
+        Self::open(hol, cache_root, kernel, |entry, analyser, _| {
             entry.ensure_ready(hol, analyser, None, remote, LocalToolchain::Forbidden)
         })
     }
 
     pub(crate) fn cached_for_run(hol: &GitDependency, cache_root: &Path) -> Result<Self> {
-        Self::open(hol, cache_root, Kernel::Standard, |entry, _| {
-            if entry.validate(hol)?
+        Self::open(hol, cache_root, Kernel::Standard, |entry, _, _| {
+            if entry.validate(hol, true)?
                 && entry.manifest_built()
                 && let Some(theory) = TheoryToolchain::read(&entry.dir.join("theory-toolchain"))
             {
@@ -159,12 +176,12 @@ impl Toolchain {
         hol: &GitDependency,
         cache_root: &Path,
         kernel: Kernel,
-        prepare: impl FnOnce(&Entry, &Analyser) -> Result<TheoryToolchain>,
+        prepare: impl FnOnce(&Entry, &Analyser, &RecordLock) -> Result<TheoryToolchain>,
     ) -> Result<Self> {
         let entry = Entry::new(hol, cache_root, kernel)?;
         let analyser = Analyser::new(&entry.dir)?;
         let usage = entry.hold_usage()?;
-        let theory = prepare(&entry, &analyser)?;
+        let theory = prepare(&entry, &analyser, &usage)?;
         fs::write(entry.dir.join("last-used"), "").ok();
         let action_key = match kernel {
             Kernel::Standard => theory.key,
@@ -200,6 +217,7 @@ impl Toolchain {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LocalToolchain {
     Allowed,
+    Adopt,
     Forbidden,
 }
 
@@ -267,7 +285,8 @@ impl Entry {
         local: LocalToolchain,
     ) -> Result<TheoryToolchain> {
         let theory_path = self.dir.join("theory-toolchain");
-        if self.validate(hol)?
+        // Restore-only can reuse a ready entry without inspecting its checkout.
+        if self.validate(hol, local != LocalToolchain::Forbidden)?
             && self.manifest_built()
             && analyser.built()
             && let Some(theory) = TheoryToolchain::read(&theory_path)
@@ -276,13 +295,20 @@ impl Entry {
         }
         let _lock = bootstrap::BuildLock::acquire(&self.lock)?;
         self.await_previous_mutation()?;
-        let theory = if self.validate(hol)? {
+        let replaced = crate::archive::toolchain_replaced(&self.dir);
+        if replaced.is_dir() && !self.dir.join("build.ok").is_file() {
+            if self.dir.exists() {
+                fs::remove_dir_all(&self.dir)?;
+            }
+            fs::rename(replaced, &self.dir)?;
+        }
+        let theory = if self.validate(hol, true)? {
             TheoryToolchain::read(&theory_path)
         } else {
             None
         };
         let theory = if let Some(theory) = theory {
-            bootstrap::signal("HOLBUILD_TEST_TOOLCHAIN_REVALIDATED")?;
+            crate::files::test_signal("HOLBUILD_TEST_TOOLCHAIN_REVALIDATED")?;
             theory
         } else {
             self.restore_or_build(hol, jobs, remote, local)?
@@ -317,7 +343,7 @@ impl Entry {
             self.holdir.display()
         ))?;
         let build = || {
-            bootstrap::signal("HOLBUILD_TEST_TOOLCHAIN_LOCAL_FALLBACK")?;
+            crate::files::test_signal("HOLBUILD_TEST_TOOLCHAIN_LOCAL_FALLBACK")?;
             self.build_entry(hol, jobs)
         };
         let Some(remote) = remote else {
@@ -335,23 +361,48 @@ impl Entry {
                 Err(error) => Err(error.context(refused)),
             };
         }
-        archive.prepare(&self.dir, |digest| self.finish_restore(digest), build)
+        archive.prepare(
+            &self.dir,
+            |digest| self.finish_restore(digest),
+            build,
+            local == LocalToolchain::Adopt,
+        )
     }
 
     fn finish_restore(&self, digest: &str) -> Result<TheoryToolchain> {
-        bootstrap::signal("HOLBUILD_TEST_TOOLCHAIN_RENAMED")?;
+        crate::files::test_signal("HOLBUILD_TEST_TOOLCHAIN_RENAMED")?;
+        let theory = self.checked_archive()?;
+        write_atomic(&self.dir.join("archive-blob"), &format!("{digest}\n"))?;
+        write_atomic(&self.dir.join("build.ok"), "ok\n")?;
+        Ok(theory)
+    }
+
+    fn checked_archive(&self) -> Result<TheoryToolchain> {
         let theory = TheoryToolchain::read(&self.dir.join("theory-toolchain"));
         if self.built()
-            && self.manifest_built()
             && self.holdir.join(".git").exists()
             && clean_status(&self.holdir)?.is_empty()
+            && self.heap_loads()
             && let Some(theory) = theory
         {
-            write_atomic(&self.dir.join("archive-blob"), &format!("{digest}\n"))?;
-            write_atomic(&self.dir.join("build.ok"), "ok\n")?;
             return Ok(theory);
         }
         bail!("restored HOL toolchain failed final validation")
+    }
+
+    fn heap_loads(&self) -> bool {
+        self.run(
+            &self.holdir.join("bin/hol"),
+            vec![
+                "--noconfig".into(),
+                "--holstate".into(),
+                self.holdir.join("bin/hol.state").into_os_string(),
+            ],
+            &self.holdir,
+            Vec::new(),
+            None,
+        )
+        .is_ok()
     }
 
     fn manifest_built(&self) -> bool {
@@ -361,7 +412,7 @@ impl Entry {
         )
     }
 
-    fn validate(&self, hol: &GitDependency) -> Result<bool> {
+    fn validate(&self, hol: &GitDependency, check_checkout: bool) -> Result<bool> {
         if !self.dir.join("build.ok").is_file() {
             return Ok(false);
         }
@@ -381,6 +432,9 @@ impl Entry {
                 "broken HOL toolchain cache entry: {}",
                 self.dir.display()
             ));
+        }
+        if !check_checkout {
+            return Ok(true);
         }
         if !self.holdir.join(".git").exists() {
             return Ok(false);

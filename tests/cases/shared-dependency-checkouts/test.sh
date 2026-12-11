@@ -150,9 +150,17 @@ require_outputs "$project"
 run "$project" rebuild "rebuild failed" --verbose build
 require_grep "UTheory is up to date" "$tmpdir/rebuild.log"
 
-# Seed the copy with 0.14.64 records that name files tracked by the dependency.
+objects=.holbuild/packages/dep/obj/src
+mkdir -p "$tmpdir/copy/$objects/.hol/objs"
+cp "$project/$objects/DTheory.dat" "$tmpdir/copy/$objects/"
+cp "$project/$objects/.hol/objs/DScript.uo" "$tmpdir/copy/$objects/.hol/objs/"
 (cd "$tmpdir/copy" && "$HOLBUILD_BIN" clean DTheory) > /dev/null
+require_no_file "$tmpdir/copy/$objects/DTheory.dat"
+require_no_file "$tmpdir/copy/$objects/.hol/objs/DScript.uo"
+require_file "$project/$objects/DTheory.dat"
 require_file "$tmpdir/copy/.holbuild/packages/dep/extra-outputs.source"
+
+# Seed the copy with 0.14.64 records that name files tracked by the dependency.
 record=$(grep -l 'results/D.txt' "$project"/.holbuild/extra-outputs/actions/*.outputs)
 output=$(grep -m1 '^path .*results/D.txt$' "$record")
 output=${output#path }

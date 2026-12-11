@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, anyhow, bail};
 
 use crate::project::{self, SourceSelection};
-use crate::sources::Source;
+use crate::sources::{Kind, Source};
 
 /// The words `holbuild` takes as commands, offered when a first word that
 /// may be a mistyped command names no target.
@@ -31,6 +31,39 @@ pub(crate) const COMMANDS: [&str; 17] = [
     "exec-action",
     "run-action",
 ];
+
+pub(crate) fn find_theory(command: &str, sources: &[Source], name: &str) -> Result<usize> {
+    let theories = sources
+        .iter()
+        .enumerate()
+        .filter(|(_, source)| source.kind == Kind::TheoryScript);
+    let matches: Vec<_> = theories
+        .clone()
+        .filter(|(_, source)| source.logical == name)
+        .collect();
+    match matches.as_slice() {
+        [(index, _)] => Ok(*index),
+        [] => bail!(
+            "theory not found for {command}: {name}{}",
+            did_you_mean(name, theories.map(|(_, source)| source.logical.as_str())),
+        ),
+        _ => bail!(
+            "ambiguous theory for {command}: {name} in {}",
+            matches
+                .into_iter()
+                .map(|(_, source)| describe_source(source))
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+    }
+}
+
+pub(crate) fn describe_source(source: &Source) -> String {
+    format!(
+        "{}:{} ({})",
+        source.package.name, source.relative_path, source.logical
+    )
+}
 
 pub(crate) struct Selection<'a> {
     pub(crate) sources: &'a [Source],

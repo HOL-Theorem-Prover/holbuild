@@ -13,9 +13,10 @@ use anyhow::{Result, anyhow};
 use crate::ahead::{Abandoned, AheadWork, Arrival};
 use crate::analysis::Analysis;
 use crate::cache_cli::BuildCache;
+use crate::cache_gc::Budget;
 use crate::cancellation::Cancellation;
 use crate::command_summary::Summary;
-use crate::deps_checkpoint::DepsCheckpoint;
+use crate::deps_checkpoint::{DepsCheckpoint, checkpoint_family};
 use crate::diagnostics::Failure;
 use crate::execution_options::{
     CheckpointMode, ExecutionOptions, HeapStore, OutputHashes, TacticBudget, metadata_timeout,
@@ -48,6 +49,7 @@ pub(crate) struct Build<'a> {
     pub(crate) cache: &'a TheoryCache<'a>,
     pub(crate) cache_policy: &'a BuildCache,
     pub(crate) tactic_timeouts: &'a TacticTimeouts,
+    pub(crate) checkpoint_limit_gb: u64,
     pub(crate) check_only: bool,
     pub(crate) remote_settled: &'a BTreeSet<usize>,
     pub(crate) remote_checks: &'a BTreeSet<String>,
@@ -137,7 +139,7 @@ impl<'a> Build<'a> {
         let cancel = &Cancellation::default();
         let mut schedule = Schedule::new(self, jobs, status, summary, mode)?;
         let (sender, receiver) = mpsc::channel();
-        thread::scope(|scope| {
+        let result = thread::scope(|scope| {
             loop {
                 while let Some(work) = schedule.next_work() {
                     if work.view.is_none()
@@ -165,16 +167,20 @@ impl<'a> Build<'a> {
                     return Err(error);
                 }
             }
-            if mode == Mode::Build {
-                self.sweep_local_heaps();
-            }
             schedule.pipeline.summary();
             if schedule.failures.is_empty() {
                 Ok(schedule.work)
             } else {
-                Err(build_failures(schedule.failures))
+                Err(build_failures(std::mem::take(&mut schedule.failures)))
             }
-        })
+        });
+        if let Some(budget) = schedule.checkpoint_budget {
+            budget.finish(result.is_err());
+        }
+        if mode == Mode::Build {
+            self.sweep_local_heaps();
+        }
+        result
     }
 
     fn work<'run>(
@@ -785,6 +791,7 @@ struct Schedule<'b, 'a, 'run> {
     ahead: BTreeMap<usize, LateParents>,
     candidates: BTreeSet<usize>,
     mode: Mode,
+    checkpoint_budget: Option<Budget>,
 }
 
 impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
@@ -827,6 +834,10 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
             ahead: BTreeMap::new(),
             candidates: BTreeSet::new(),
             mode,
+            checkpoint_budget: (mode == Mode::Build
+                && build.options.checkpoints == CheckpointMode::Save)
+                .then(|| Budget::start(build.holbuild, build.checkpoint_limit_gb))
+                .transpose()?,
         })
     }
 
@@ -1279,6 +1290,29 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
             .max_by_key(|&id| self.rank.key(id))
     }
 
+    fn maintain_checkpoints(&mut self, index: usize, outcome: Outcome) {
+        let nodes = &self.build.context.plan.nodes;
+        let node = &nodes[index];
+        if outcome == Outcome::Built
+            && self.build.options.includes_package(node)
+            && let Some(budget) = &mut self.checkpoint_budget
+        {
+            let protected = self
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|&(id, slot)| {
+                    id != index && matches!(slot.saved, Saved::Running(_) | Saved::Awaiting { .. })
+                })
+                .map(|(id, _)| checkpoint_family(self.build.holbuild, nodes[id].source))
+                .collect();
+            budget.refresh(
+                &checkpoint_family(self.build.holbuild, node.source),
+                &protected,
+            );
+        }
+    }
+
     fn finish(
         &mut self,
         index: usize,
@@ -1295,6 +1329,7 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
                 self.summary.outcome(outcome);
                 if source.kind == Kind::TheoryScript && outcome != Outcome::Unchanged {
                     self.work += 1;
+                    self.maintain_checkpoints(index, outcome);
                 }
                 self.slots[index].saved = Saved::Installed;
                 self.pending.complete(index);
@@ -1313,6 +1348,9 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
                 let message =
                     detail.map_or_else(|| format!("{error:#}"), |failure| failure.detail.clone());
                 let log = detail.and_then(|failure| failure.retained_log.as_deref());
+                self.summary
+                    .fleet
+                    .diagnosed_failure(&source.logical, &message);
                 self.build.options.mode.node_failed(source, &message, log)?;
                 if !self.build.options.fail_fast {
                     for blocked in self.pending.block_dependents(index) {

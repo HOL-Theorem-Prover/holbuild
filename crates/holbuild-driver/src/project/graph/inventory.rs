@@ -21,19 +21,23 @@ struct Entry {
 
 impl Graph<'_> {
     pub(crate) fn inventory(&self, toolchain: &Toolchain) -> Result<Inventory> {
-        let toolchain_dir = self.root.root.strip_prefix(&toolchain.holdir).ok();
+        self.inventory_at(&toolchain.holdir)
+    }
+
+    fn inventory_at(&self, holdir: &Path) -> Result<Inventory> {
+        let toolchain_dir = self.root.root.strip_prefix(holdir).ok();
         let root = self.inventory_entry(
             self.root,
             &self.root.holbuild_dir(),
             toolchain_dir.map(Path::to_owned),
             None,
         );
-        let hol = self.implicit_hol(toolchain.holdir.clone())?;
+        let hol = self.implicit_hol(holdir.to_owned())?;
         let hol = self.inventory_entry(
             &hol,
             &hol.artifact_root,
             Some(PathBuf::new()),
-            Some(&self.hol_provenance(toolchain)?),
+            Some(&self.hol_provenance(holdir)?),
         );
         let entries = self.packages.values().map(|package| {
             self.inventory_entry(
@@ -85,6 +89,13 @@ impl Graph<'_> {
 
     pub(crate) fn sources(&self, toolchain: &Toolchain) -> Result<Vec<Source>> {
         self.inventory(toolchain)?
+            .scan(&mut Observations::new(None))
+    }
+
+    pub(crate) fn sources_for_clean(&self) -> Result<Vec<Source>> {
+        let holdir = Toolchain::holdir_for(self.hol()?, self.cache_root, self.kernel)?;
+        self.reset_extra_output_roots_at(&holdir)?;
+        self.inventory_at(&holdir)?
             .scan(&mut Observations::new(None))
     }
 }

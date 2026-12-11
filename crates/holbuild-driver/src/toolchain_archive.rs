@@ -1,3 +1,5 @@
+mod pax;
+
 use std::env;
 use std::fs::{self, File};
 use std::io;
@@ -8,11 +10,11 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use holbuild_core::{CacheBlob, CacheClient, CacheRead, RemoteAction, file_sha256};
 
-use crate::archive;
+use crate::archive::{self, TOOLCHAIN_MANIFEST as MANIFEST};
 use crate::fs_cache::blob_refs;
+use pax::ToolchainTar;
 
 const FORMAT: &str = "holbuild-toolchain-archive-v1";
-const MANIFEST: &str = ".holbuild-toolchain-archive-manifest";
 const GIT_CONFIG: &str = "hol/.git/config";
 const GIT_KEYS: &str = concat!(
     "^core\\.(autocrlf|bare|eol|filemode|ignorecase|logallrefupdates|precomposeunicode|repositoryformatversion|symlinks)$",
@@ -24,6 +26,21 @@ const GIT_KEYS: &str = concat!(
 pub(crate) struct ToolchainArchive<'a> {
     remote: &'a CacheClient,
     identity: String,
+}
+
+pub(crate) struct StagedArchive {
+    stage: tempfile::TempDir,
+    digest: String,
+}
+
+impl StagedArchive {
+    pub(crate) fn digest(&self) -> &str {
+        &self.digest
+    }
+
+    pub(crate) fn install(&self, destination: &Path) -> io::Result<()> {
+        fs::rename(self.stage.path().join("entry"), destination)
+    }
 }
 
 impl<'a> ToolchainArchive<'a> {
@@ -50,8 +67,9 @@ impl<'a> ToolchainArchive<'a> {
     pub(crate) fn prepare<T>(
         &self,
         entry: &Path,
-        finish_restore: impl FnOnce(&str) -> Result<T>,
+        finish_restore: impl Fn(&str) -> Result<T>,
         build: impl FnOnce() -> Result<T>,
+        adopt_published: bool,
     ) -> Result<T> {
         archive::sweep_toolchain_staging(entry)?;
         let mut replace = false;
@@ -79,7 +97,18 @@ impl<'a> ToolchainArchive<'a> {
             Ok(Some(digest)) => {
                 crate::files::write_atomic(&entry.join("archive-blob"), &format!("{digest}\n"))?;
             }
+            Ok(None) if adopt_published => {
+                fs::remove_dir_all(entry)?;
+                let digest = self
+                    .restore(entry)?
+                    .context("could not restore the published HOL toolchain archive")?;
+                return finish_restore(&digest);
+            }
             Ok(None) => {}
+            Err(error) if adopt_published => {
+                fs::remove_dir_all(entry)?;
+                return Err(error);
+            }
             Err(error) => {
                 eprintln!(
                     "holbuild: warning: could not publish HOL toolchain to remote cache: {error:#}"
@@ -94,6 +123,7 @@ impl<'a> ToolchainArchive<'a> {
         entry: &Path,
         finish: impl FnOnce(&str) -> Result<T>,
     ) -> Result<Option<T>> {
+        archive::sweep_toolchain_staging(entry)?;
         let Some(digest) = self.restore(entry)? else {
             return Ok(None);
         };
@@ -110,6 +140,18 @@ impl<'a> ToolchainArchive<'a> {
         let Some(record) = self.record(false)? else {
             return Ok(None);
         };
+        let stage = self.stage(final_dir, &record)?;
+        if fs::symlink_metadata(final_dir).is_ok() {
+            bail!(
+                "toolchain install path already exists: {}",
+                final_dir.display()
+            );
+        }
+        stage.install(final_dir)?;
+        Ok(Some(stage.digest))
+    }
+
+    pub(crate) fn record_digest(record: &RemoteAction) -> Result<&str> {
         let mut hashes = blob_refs(&record.manifest);
         let hash = hashes
             .next()
@@ -120,6 +162,11 @@ impl<'a> ToolchainArchive<'a> {
         if crate::fs_cache::require_digest(hash).is_err() {
             return Err(BadArchive("remote toolchain action has invalid SHA256".to_owned()).into());
         }
+        Ok(hash)
+    }
+
+    pub(crate) fn stage(&self, final_dir: &Path, record: &RemoteAction) -> Result<StagedArchive> {
+        let hash = Self::record_digest(record)?;
         let size = record
             .blobs
             .iter()
@@ -142,18 +189,13 @@ impl<'a> ToolchainArchive<'a> {
                 .and_then(|()| self.validate(&tree))
                 .map_err(|error| BadArchive(format!("{error:#}")).into())
         })?;
-        let source = stage.path().join("entry");
-        if fs::symlink_metadata(final_dir).is_ok() {
-            bail!(
-                "toolchain install path already exists: {}",
-                final_dir.display()
-            );
-        }
-        fs::rename(source, final_dir)?;
-        Ok(Some(hash.to_owned()))
+        Ok(StagedArchive {
+            stage,
+            digest: hash.to_owned(),
+        })
     }
 
-    fn publish(&self, entry: &Path, replace: bool) -> Result<Option<String>> {
+    pub(crate) fn publish(&self, entry: &Path, replace: bool) -> Result<Option<String>> {
         if !replace && self.record(false)?.is_some() {
             return Ok(None);
         }
@@ -179,7 +221,7 @@ impl<'a> ToolchainArchive<'a> {
             .map(|_| digest))
     }
 
-    fn record(&self, required: bool) -> io::Result<Option<RemoteAction>> {
+    pub(crate) fn record(&self, required: bool) -> io::Result<Option<RemoteAction>> {
         self.remote.get_action(
             &self.identity,
             CacheRead {
@@ -201,13 +243,12 @@ impl<'a> ToolchainArchive<'a> {
         fs::write(&manifest, self.manifest())?;
         let config = stage.join("sanitized-config");
         let has_config = sanitize_git_config(&entry.join(GIT_CONFIG), &config)?;
-        let mut tar = tar::Builder::new(File::create(stage.join("archive.tar"))?);
-        tar.mode(tar::HeaderMode::Deterministic);
-        tar.follow_symlinks(false);
-        tar.append_path_with_name(manifest, MANIFEST)?;
+        let mut tar = ToolchainTar::new(File::create(stage.join("archive.tar"))?);
+        tar.append(&manifest, Path::new(MANIFEST))?;
+        tar.append(entry, Path::new("."))?;
         pack(&mut tar, entry, Path::new(""))?;
         if has_config {
-            tar.append_path_with_name(config, GIT_CONFIG)?;
+            tar.append(&config, Path::new(GIT_CONFIG))?;
         }
         tar.finish()?;
         Ok(())
@@ -218,11 +259,6 @@ impl<'a> ToolchainArchive<'a> {
     }
 
     fn validate(&self, tree: &Path) -> Result<()> {
-        for name in ["build.ok", "last-used", "archive-blob", "analysers"] {
-            if fs::symlink_metadata(tree.join(name)).is_ok() {
-                bail!("archive contains {name}");
-            }
-        }
         let manifest = tree.join(MANIFEST);
         let meta = fs::symlink_metadata(&manifest)
             .context("extracted toolchain archive manifest is missing")?;
@@ -252,7 +288,7 @@ impl std::fmt::Display for BadArchive {
 
 impl std::error::Error for BadArchive {}
 
-fn pack(tar: &mut tar::Builder<File>, entry: &Path, parent: &Path) -> Result<()> {
+fn pack(tar: &mut ToolchainTar, entry: &Path, parent: &Path) -> Result<()> {
     let mut children = fs::read_dir(entry.join(parent))?.collect::<io::Result<Vec<_>>>()?;
     children.sort_by_cached_key(fs::DirEntry::file_name);
     for child in children {
@@ -261,14 +297,9 @@ fn pack(tar: &mut tar::Builder<File>, entry: &Path, parent: &Path) -> Result<()>
         if omitted(name) {
             continue;
         }
-        let stat = fs::symlink_metadata(&source)?;
-        if stat.is_dir() {
-            tar.append_dir(name, &source)?;
+        tar.append(&source, &Path::new(".").join(name))?;
+        if child.file_type()?.is_dir() {
             pack(tar, entry, name)?;
-        } else if stat.is_symlink() || stat.is_file() {
-            tar.append_path_with_name(&source, name)?;
-        } else {
-            bail!("unsafe toolchain archive path: {}", name.display());
         }
     }
     Ok(())

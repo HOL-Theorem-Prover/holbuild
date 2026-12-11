@@ -20,6 +20,7 @@ const STALL: Duration = Duration::from_secs(30);
 const TOTAL: Duration = Duration::from_mins(30);
 const LARGE_BLOB: u64 = 64 * 1024 * 1024;
 const ACTION_LIMIT: u64 = 64 * 1024 * 1024;
+const REPAIR_ATTEMPTS: usize = 3;
 static PROBE_SLOTS: AtomicUsize = AtomicUsize::new(16);
 
 /// Shared blocking transport for a Bazel HTTP cache ring.
@@ -122,6 +123,29 @@ impl CacheClient {
         policy: CacheRead,
         accept: impl Fn(&RemoteAction) -> bool,
     ) -> io::Result<Option<RemoteAction>> {
+        self.lookup_action(key, policy, false, accept)
+    }
+
+    /// Looks up an action and allows the caller to report an outage on an optional read.
+    ///
+    /// # Errors
+    /// HTTP errors, malformed action envelopes, and exhausted transport attempts.
+    pub fn get_action_reporting_outages(
+        &self,
+        key: &str,
+        policy: CacheRead,
+        accept: impl Fn(&RemoteAction) -> bool,
+    ) -> io::Result<Option<RemoteAction>> {
+        self.lookup_action(key, policy, true, accept)
+    }
+
+    fn lookup_action(
+        &self,
+        key: &str,
+        policy: CacheRead,
+        report_outages: bool,
+        accept: impl Fn(&RemoteAction) -> bool,
+    ) -> io::Result<Option<RemoteAction>> {
         let digest = remote_action_key(key);
         let object = Object::action(&digest);
         let mut rejected = false;
@@ -130,6 +154,7 @@ impl CacheClient {
                 &object,
                 &Method::GET,
                 policy,
+                report_outages,
                 || None,
                 |response| {
                     let body = response.into_body().into_reader();
@@ -142,12 +167,13 @@ impl CacheClient {
         };
         let result = read(policy)?;
         if result.is_none() && rejected && !policy.revalidate {
-            return self.get_action(
+            return self.lookup_action(
                 key,
                 CacheRead {
                     revalidate: true,
                     ..policy
                 },
+                report_outages,
                 accept,
             );
         }
@@ -167,6 +193,7 @@ impl CacheClient {
             &object,
             &Method::GET,
             policy,
+            true,
             || None,
             |response| {
                 let compressed = response
@@ -190,14 +217,16 @@ impl CacheClient {
                     decode(body, size, file.as_file_mut())?
                 };
                 if size.is_some_and(|size| written != size) {
-                    return Err(io::Error::other(format!(
-                        "downloaded blob size mismatch: {digest}"
-                    )));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("downloaded blob size mismatch: {digest}"),
+                    ));
                 }
                 if file_sha256(file.path())? != digest {
-                    return Err(io::Error::other(format!(
-                        "downloaded blob SHA256 mismatch: {digest}"
-                    )));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("downloaded blob SHA256 mismatch: {digest}"),
+                    ));
                 }
                 if self.trace {
                     let encoding = if compressed { "zstd" } else { "identity" };
@@ -235,6 +264,7 @@ impl CacheClient {
                 &Object::blob(digest, None),
                 &Method::HEAD,
                 policy,
+                false,
                 || Some(()),
                 |_| Ok(Some(())),
             )?
@@ -308,6 +338,76 @@ impl CacheClient {
         Ok(outcome.value()?.is_some())
     }
 
+    /// Replaces compatible resident records without tripping the cache breaker.
+    /// Returns the first malformed record or failed replacement, if any.
+    ///
+    /// # Panics
+    /// Panics if the cache breaker mutex is poisoned.
+    pub fn repair_action_replicas(
+        &self,
+        key: &str,
+        action: &RemoteAction,
+        should_replace: impl Fn(&RemoteAction) -> io::Result<bool>,
+    ) -> Option<io::Error> {
+        if self.breaker.lock().expect("cache breaker").tripped() {
+            return None;
+        }
+        let digest = remote_action_key(key);
+        let object = Object::action(&digest);
+        let nodes = self.nodes();
+        let text = action.render();
+        let mut failure = None;
+        for node in self.ring.ranked(&nodes, &digest) {
+            if let Err(error) = self.repair_replica(&object, node, text.as_bytes(), &should_replace)
+                && failure.is_none()
+            {
+                failure = Some(io::Error::other(format!(
+                    "could not reconcile cache replica {}: {error}",
+                    object.url(node)
+                )));
+            }
+        }
+        failure
+    }
+
+    fn repair_replica(
+        &self,
+        object: &Object<'_>,
+        node: &CacheNode,
+        text: &[u8],
+        should_replace: &impl Fn(&RemoteAction) -> io::Result<bool>,
+    ) -> io::Result<()> {
+        for attempt in 0..=REPAIR_ATTEMPTS {
+            let response = match self.request(object, node, &Method::GET, HeaderMap::new(), ()) {
+                Ok(response) if response.status() == StatusCode::OK => response,
+                Ok(response) => {
+                    drain_response(response);
+                    return Ok(());
+                }
+                Err(_) => return Ok(()),
+            };
+            let resident = RemoteAction::parse(&read_http_text(
+                response.into_body().into_reader(),
+                ACTION_LIMIT,
+            )?)?;
+            if !should_replace(&resident)? {
+                return Ok(());
+            }
+            if attempt == REPAIR_ATTEMPTS {
+                return Err(io::Error::other(
+                    "weaker timeout contract remains after repair",
+                ));
+            }
+            let answer = self
+                .request(object, node, &Method::PUT, HeaderMap::new(), text)
+                .and_then(check_repair_response);
+            if attempt + 1 == REPAIR_ATTEMPTS {
+                answer?;
+            }
+        }
+        Ok(())
+    }
+
     fn nodes(&self) -> Vec<CacheNode> {
         self.discovery.as_ref().map_or_else(
             || self.ring.permanent().to_vec(),
@@ -320,6 +420,7 @@ impl CacheClient {
         object: &Object<'_>,
         method: &Method,
         policy: CacheRead,
+        report_outages: bool,
         complete_probe: impl Fn() -> Option<T>,
         mut use_response: impl FnMut(Response<Body>) -> io::Result<Option<T>>,
     ) -> io::Result<Option<T>> {
@@ -386,7 +487,7 @@ impl CacheClient {
             outcome.transport_error(),
             Instant::now(),
         );
-        if !policy.required && outcome.retryable_write() {
+        if !policy.required && !report_outages && outcome.retryable_write() {
             return Ok(None);
         }
         outcome.value()
@@ -415,8 +516,7 @@ impl CacheClient {
             };
             match self.request(object, node, &Method::PUT, headers.clone(), body) {
                 Ok(response) if matches!(response.status().as_u16(), 200 | 201 | 204) => {
-                    let mut reader = response.into_body().into_reader().take(16384);
-                    let _ = io::copy(&mut reader, &mut io::sink());
+                    drain_response(response);
                     Attempt::Hit(())
                 }
                 other => from_response(object, node, &Method::PUT, other),
@@ -664,6 +764,21 @@ fn body_failure<T>(
     Attempt::Invalid(error)
 }
 
+fn drain_response(response: Response<Body>) -> StatusCode {
+    let status = response.status();
+    let mut reader = response.into_body().into_reader().take(16384);
+    let _ = io::copy(&mut reader, &mut io::sink());
+    status
+}
+
+fn check_repair_response(response: Response<Body>) -> io::Result<()> {
+    let status = drain_response(response).as_u16();
+    match status {
+        200 | 201 | 204 => Ok(()),
+        _ => Err(io::Error::other(format!("HTTP {status} during repair"))),
+    }
+}
+
 fn from_response<T>(
     object: &Object<'_>,
     node: &CacheNode,
@@ -675,9 +790,7 @@ fn from_response<T>(
         Ok(response) => response,
         Err(error) => return Attempt::Transport(format!("{method} {url} failed: {error}")),
     };
-    let status = response.status();
-    let mut reader = response.into_body().into_reader().take(16384);
-    let _ = io::copy(&mut reader, &mut io::sink());
+    let status = drain_response(response);
     if status == StatusCode::NOT_FOUND && method != Method::PUT {
         return Attempt::Miss;
     }

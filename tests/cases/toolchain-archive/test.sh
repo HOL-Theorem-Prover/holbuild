@@ -100,7 +100,7 @@ require_grep '^GET /cas/' "$request_log"
 
 # The analyser is rebuilt after a restore rather than archived, so a changed
 # analyser still restores the published toolchain.
-if tar -tf "$original_archive" | grep -q '^\./analysers'; then
+if tar -tf "$original_archive" | grep -Eq '^(\./)?analysers(/|$)'; then
   record_regression_failure "toolchain archive contains analysers"
 fi
 analyser_src=$tmpdir/analyser-src
@@ -512,7 +512,8 @@ SML
 # Under exec-action nothing runs in a toolchain's checkout, so a worker's
 # entry keeps the bytes it was restored with; buildhol here checked the
 # checkout, which rewrote its git index, so that goes back as restored.
-tar -xf "$original_archive" -C "$reconcile_entry" ./hol/.git/index
+index_member=$(tar -tf "$original_archive" | grep -Ex '(\./)?hol/\.git/index')
+tar -xf "$original_archive" -C "$reconcile_entry" "$index_member"
 republish_log=$tmpdir/reconcile-republish.log
 RECONCILE_ENTRY=$reconcile_entry RECONCILE_URL=$remote_url RECONCILE_TMP=$tmpdir ORIGINAL_BLOB=$original_blob \
   REMOTE_CAS=$remote_root/cas REMOTE_ACTION=${action_files[0]} SERVER_CONTROL=$server_control \
@@ -523,122 +524,9 @@ python3 "$tmpdir/mutate_archive.py" \
   "$original_archive" "$tmpdir/republished.tar" "${action_files[0]}" "$remote_root/cas" republished
 republished_blob=$(grep -o 'blob=[0-9a-f]*' "${action_files[0]}" | cut -d= -f2)
 
-cat > "$tmpdir/reconcile.sml" <<'SML'
-use (OS.Path.concat (valOf (OS.Process.getEnv "RECONCILE_TMP"), "reconcile-prelude.sml"));
-fun leftovers () =
-  List.exists (fn name => String.isPrefix ("." ^ k ^ ".") name)
-              (let val d = OS.FileSys.openDir (OS.Path.dir (env "RECONCILE_ENTRY"))
-                   fun names acc = case OS.FileSys.readDir d of NONE => acc | SOME n => names (n :: acc)
-               in names [] before OS.FileSys.closeDir d end);
-
-val _ = make_stale ();
-val _ = reconcile ();
-val _ = assert "a local build compared its toolchain" (exists marker andalso not (exists stamp));
-val _ = HolbuildHolSharedCache.adopt_published_archive := true;
-
-val held = env "RECONCILE_TMP" ^ "/lease-held";
-val release = env "RECONCILE_TMP" ^ "/lease-release";
-val _ = sh ("python3 " ^ env "RECONCILE_TMP" ^ "/hold_lease.py " ^
-            HolbuildHolSharedCache.usage_lease_path k ^ " " ^ held ^ " " ^ release ^ " &");
-val _ = wait_until "lease holder" (fn () => exists held);
-val _ = reconcile ();
-val _ = assert "replaced a toolchain another process uses" (exists marker);
-val _ = assert "a deferred comparison counted as done" (not (exists stamp));
-val _ = write release "";
-val _ = wait_until "lease release" (fn () => not (exists held));
-val _ = assert "the busy check dropped this process's lease" (not (lease_free "exclusive"));
-
-(* An action that starts while the remote's archive is staged keeps the
-   toolchain it found. *)
-val staged_event = env "RECONCILE_TMP" ^ "/staged-event";
-val staged_gate = env "RECONCILE_TMP" ^ "/staged-gate";
-val _ = sh ("rm -f " ^ release ^ " " ^ staged_event ^ " " ^ staged_gate ^ " && mkfifo " ^ staged_gate);
-val _ = sh ("python3 " ^ env "RECONCILE_TMP" ^ "/late_action.py " ^ staged_event ^ " " ^
-            HolbuildHolSharedCache.usage_lease_path k ^ " " ^ held ^ " " ^ release ^ " " ^ staged_gate ^ " &");
-val _ = reconcile ();
-val _ = assert "replaced a toolchain an action took while it was staged"
-  (exists marker andalso recorded () = env "ORIGINAL_BLOB" ^ "\n" andalso exists (entry_file "build.ok"));
-val _ = assert "a swap deferred after staging counted as done" (not (exists stamp));
-val _ = assert "a deferred swap left a staged archive behind" (not (leftovers ()));
-val _ = write release "";
-val _ = wait_until "late action release" (fn () => not (exists held));
-val _ = sh ("rm -f " ^ staged_gate ^ " && touch " ^ staged_gate);
-
-val _ = reconcile ();
-val _ = assert "kept a toolchain the remote no longer holds" (not (exists marker));
-val _ = assert "did not install the remote's archive" (exists (entry_file "republished"));
-val _ = assert "did not record the remote's archive" (recorded () = env "REPUBLISHED_BLOB" ^ "\n");
-val _ = assert "replaced toolchain is incomplete" (exists (entry_file "build.ok"));
-val _ = assert "comparison not recorded" (exists stamp);
-val _ = assert "the lease is not shared again after the swap"
-  (lease_free "shared" andalso not (lease_free "exclusive"));
-val _ = assert "replaced toolchain has no analyser"
-  (HolbuildHolSharedCache.analyser_built k (HolbuildHolSharedCache.analyser_key ()));
-val _ = assert "left the old toolchain or a staged archive behind" (not (leftovers ()));
-
-val _ = make_stale ();
-val _ = HolbuildHolSharedCache.reconcile_with_published k;
-val _ = assert "compared again in the same process" (exists marker andalso not (exists stamp));
-val _ = write stamp "";
-val _ = reconcile ();
-val _ = assert "compared again within the interval" (exists marker);
-
-val _ = sh (env "CORRUPT_COMMAND");
-val _ = make_stale ();
-val _ = reconcile ();
-val _ = assert "a failed replacement lost the toolchain"
-  (exists marker andalso exists (entry_file "build.ok") andalso recorded () = env "ORIGINAL_BLOB" ^ "\n");
-val _ = OS.Process.exit OS.Process.success;
-SML
-reconcile_log=$tmpdir/reconcile.log
-touch "$tmpdir/staged-gate"
-RECONCILE_ENTRY=$reconcile_entry RECONCILE_URL=$remote_url RECONCILE_TMP=$tmpdir \
-  ORIGINAL_BLOB=$original_blob REPUBLISHED_BLOB=$republished_blob \
-  CORRUPT_COMMAND="python3 $tmpdir/mutate_archive.py $original_archive $tmpdir/reconcile-corrupt.tar ${action_files[0]} $remote_root/cas corrupt-heap" \
-  HOLBUILD_TEST_TOOLCHAIN_STAGED="$tmpdir/staged-event" HOLBUILD_TEST_TOOLCHAIN_STAGED_GATE="$tmpdir/staged-gate" \
-  "$real_poly" -q --error-exit --script "$tmpdir/reconcile.sml" > "$reconcile_log" 2>&1 ||
-  { cat "$reconcile_log" >&2; exit 1; }
-require_grep 'could not compare the HOL toolchain' "$reconcile_log"
-
-# A swap killed once the new toolchain is complete but for build.ok leaves the
-# old one at its replaced path; the next build puts it back.  The old entry's
-# marker is beside its checkout, where a build's check of it doesn't look.
-rm -f "$reconcile_entry/hol/stale-build"
-touch "$reconcile_entry/old-entry"
-python3 "$tmpdir/mutate_archive.py" \
-  "$original_archive" "$tmpdir/republished.tar" "${action_files[0]}" "$remote_root/cas" republished
-cat > "$tmpdir/interrupted.sml" <<'SML'
-use (OS.Path.concat (valOf (OS.Process.getEnv "RECONCILE_TMP"), "reconcile-prelude.sml"));
-val _ = HolbuildHolSharedCache.adopt_published_archive := true;
-val _ = OS.FileSys.remove stamp handle OS.SysErr _ => ();
-val _ = write (entry_file "archive-blob") (env "ORIGINAL_BLOB" ^ "\n");
-val _ = reconcile ();
-val _ = assert "the swap was not interrupted" false;
-SML
-replace_event=$tmpdir/replace-event
-replace_gate=$tmpdir/replace-gate
-rm -f "$replace_event" "$replace_gate"
-mkfifo "$replace_gate"
-RECONCILE_ENTRY=$reconcile_entry RECONCILE_URL=$remote_url RECONCILE_TMP=$tmpdir ORIGINAL_BLOB=$original_blob \
-  HOLBUILD_TEST_TOOLCHAIN_REPLACE_COMPLETED="$replace_event" HOLBUILD_TEST_TOOLCHAIN_REPLACE_COMPLETED_GATE="$replace_gate" \
-  "$real_poly" -q --error-exit --script "$tmpdir/interrupted.sml" > "$tmpdir/interrupted.log" 2>&1 &
-interrupted_pid=$!
-# Staging and the analyser build come first.
-for _ in {1..30000}; do
-  [[ -e $replace_event ]] || ! kill -0 "$interrupted_pid" 2>/dev/null && break
-  sleep 0.01
-done
-[[ -e $replace_event ]] || { cat "$tmpdir/interrupted.log" >&2; exit 1; }
-kill -KILL "$interrupted_pid"
-wait "$interrupted_pid" || true
-rm -f "$replace_gate"
-replaced=$(dirname "$reconcile_entry")/.$(basename "$reconcile_entry").restore-replaced
-[[ -e $replaced/old-entry && ! -e $reconcile_entry/build.ok && ! -e $reconcile_entry/old-entry ]]
-(cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" buildhol) > "$tmpdir/interrupted-build.log" 2>&1 ||
-  { cat "$tmpdir/interrupted-build.log" >&2; exit 1; }
-[[ -e $reconcile_entry/old-entry && -e $reconcile_entry/build.ok && ! -e $replaced ]]
-[[ $(< "$reconcile_entry/archive-blob") = "$original_blob" ]]
-cp "$original_action" "${action_files[0]}"
+# shellcheck source=reconcile-action.sh
+source "$SCRIPT_DIR/reconcile-action.sh"
+reconcile_with_worker
 
 invalid_restore() {
   local mutation=$1
@@ -837,57 +725,24 @@ if (( ${#remaining_download_scratch[@]} > 0 )); then
   record_regression_failure "next lock owner did not sweep interrupted download scratch"
 fi
 
-real_tar=$(command -v tar)
-tarbin=$tmpdir/tarbin
-mkdir -p "$tarbin"
-cat > "$tarbin/tar" <<'SH'
-#!/usr/bin/env bash
-set -euo pipefail
-extract=0
-archive=
-stage=
-args=("$@")
-for ((i = 0; i < ${#args[@]}; i++)); do
-  case "${args[$i]}" in
-    -xf) extract=1; archive=${args[$((i + 1))]} ;;
-    -C) stage=${args[$((i + 1))]} ;;
-  esac
-done
-if [[ $extract -eq 0 || -z "${HOLBUILD_TEST_TAR_EVENT:-}" ]]; then
-  exec "$HOLBUILD_TEST_REAL_TAR" "$@"
-fi
-"$HOLBUILD_TEST_REAL_TAR" -xf "$archive" -C "$stage" .holbuild-toolchain-archive-manifest
-printf 'observed\n' > "$HOLBUILD_TEST_TAR_EVENT"
-while [[ ! -e "$HOLBUILD_TEST_TAR_RELEASE" ]]; do
-  sleep 0.01
-done
-"$HOLBUILD_TEST_REAL_TAR" "$@"
-touch "$HOLBUILD_TEST_TAR_DONE"
-SH
-chmod +x "$tarbin/tar"
-
 interrupt_extraction() {
   rm -rf "$cache/hol-toolchains"
   local event=$tmpdir/extract-event
-  local release=$tmpdir/extract-release
-  local done=$tmpdir/extract-done
-  rm -f "$event" "$release" "$done"
-  mkfifo "$event"
+  local gate=$tmpdir/extract-gate
+  mkfifo "$event" "$gate"
   local log=$tmpdir/interrupted-extraction.log
   (
     cd "$project"
-    exec env PATH="$tarbin:$PATH" \
-      HOLBUILD_TEST_REAL_TAR="$real_tar" \
-      HOLBUILD_TEST_TAR_EVENT="$event" \
-      HOLBUILD_TEST_TAR_RELEASE="$release" \
-      HOLBUILD_TEST_TAR_DONE="$done" \
+    exec env \
+      HOLBUILD_TEST_TOOLCHAIN_UNPACKING="$event" \
+      HOLBUILD_TEST_TOOLCHAIN_UNPACKING_GATE="$gate" \
       "$HOLBUILD_BIN" --remote-cache "$remote_url" buildhol
   ) > "$log" 2>&1 &
   local pid=$!
   await_event "$event" extraction "$log"
   local path staging_dir=
   while IFS= read -r path; do
-    if [[ -e "$path/.holbuild-toolchain-archive-manifest" ]]; then
+    if [[ -e "$path/entry/.holbuild-toolchain-archive-manifest" ]]; then
       staging_dir=$path
       break
     fi
@@ -895,9 +750,7 @@ interrupt_extraction() {
   [[ -n "$staging_dir" ]]
   kill_toolchain_owner
   wait "$pid" 2>/dev/null || true
-  touch "$release"
-  wait_for_file "$done" "orphaned extraction completion"
-  rm -f "$event"
+  rm -f "$event" "$gate"
   restore_after_interruption extraction "$(wc -l < "$build_count")"
 }
 
@@ -931,19 +784,15 @@ restore_after_interruption rename "$(wc -l < "$build_count")"
 # release it reports a revalidated local hit without a second CAS transfer.
 rm -rf "$cache/hol-toolchains"
 concurrent_event=$tmpdir/concurrent-extract-event
-concurrent_release=$tmpdir/concurrent-extract-release
-concurrent_done=$tmpdir/concurrent-extract-done
+concurrent_gate=$tmpdir/concurrent-extract-gate
 lock_wait_event=$tmpdir/concurrent-lock-wait
-rm -f "$concurrent_event" "$concurrent_release" "$concurrent_done" "$lock_wait_event"
-mkfifo "$concurrent_event" "$lock_wait_event"
+mkfifo "$concurrent_event" "$concurrent_gate" "$lock_wait_event"
 cas_gets_before=$(grep -c '^GET /cas/' "$request_log")
 (
   cd "$project"
-  exec env PATH="$tarbin:$PATH" \
-    HOLBUILD_TEST_REAL_TAR="$real_tar" \
-    HOLBUILD_TEST_TAR_EVENT="$concurrent_event" \
-    HOLBUILD_TEST_TAR_RELEASE="$concurrent_release" \
-    HOLBUILD_TEST_TAR_DONE="$concurrent_done" \
+  exec env \
+    HOLBUILD_TEST_TOOLCHAIN_UNPACKING="$concurrent_event" \
+    HOLBUILD_TEST_TOOLCHAIN_UNPACKING_GATE="$concurrent_gate" \
     "$HOLBUILD_BIN" --remote-cache "$remote_url" buildhol
 ) > "$tmpdir/concurrent-first.log" 2>&1 &
 first_pid=$!
@@ -955,17 +804,16 @@ await_event "$concurrent_event" concurrent-first "$tmpdir/concurrent-first.log"
 ) > "$tmpdir/concurrent-second.log" 2>&1 &
 second_pid=$!
 await_event "$lock_wait_event" concurrent-second "$tmpdir/concurrent-second.log"
-touch "$concurrent_release"
+printf 'continue\n' > "$concurrent_gate"
 wait "$first_pid"
 wait "$second_pid"
-wait_for_file "$concurrent_done" "concurrent extraction completion"
 [[ $(grep -c '^GET /cas/' "$request_log") -eq $((cas_gets_before + 1)) ]]
 require_file "$(dirname "$published_holdir")/build.ok"
-rm -f "$concurrent_event" "$lock_wait_event"
+rm -f "$concurrent_event" "$concurrent_gate" "$lock_wait_event"
 
-# If the remote AC record is absent, killing a live local build child leaves a
-# markerless final path. Restoring the action and invoking again repairs it
-# without another local build.
+# If the remote AC record is absent, killing the owner during a local build
+# leaves a markerless final path. The restored action repairs it without
+# another local build.
 mv "${action_files[0]}" "$tmpdir/action-disabled"
 rm -rf "$cache/hol-toolchains"
 build_event=$tmpdir/build-event
@@ -986,8 +834,7 @@ kill_toolchain_owner
 # process-group watcher has already stopped.
 printf 'continue\n' 1<>"$build_gate"
 wait "$fallback_pid" 2>/dev/null || true
-wait_for_file "$published_holdir/built" "orphaned local build completion" ||
-  handshake_failed local-fallback "$fallback_log"
+require_file "$published_holdir/configured"
 [[ ! -e "$(dirname "$published_holdir")/build.ok" ]]
 rm -f "$build_event" "$build_gate"
 mv "$tmpdir/action-disabled" "${action_files[0]}"

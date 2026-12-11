@@ -75,16 +75,16 @@ impl std::str::FromStr for CurlConfig {
                     "unsupported separator after {name} (curl reads it as part of the value)"
                 )));
             }
-            let value = parse_value(remaining.trim_start_matches(separator))?;
+            let value = || parse_value(remaining.trim_start_matches(separator));
             match option {
-                "user" => config.user = Some(basic_authorization(&value)?),
+                "user" => config.user = Some(basic_authorization(&value()?)?),
                 "header" => {
-                    let (name, value) = parse_header(&value)?;
+                    let (name, value) = parse_header(&value()?)?;
                     config.headers.append(name, value);
                 }
                 "connect-timeout" => {
                     config.connect = Some(
-                        value
+                        value()?
                             .parse::<f64>()
                             .ok()
                             .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())

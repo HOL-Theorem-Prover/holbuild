@@ -1,7 +1,10 @@
 mod checkpoints;
 mod worker;
 
+pub(crate) use checkpoints::Budget;
 pub(crate) use worker::WorkerCap;
+
+pub(crate) use checkpoints::remove_checkpoint_family;
 
 use std::collections::BTreeSet;
 use std::env;

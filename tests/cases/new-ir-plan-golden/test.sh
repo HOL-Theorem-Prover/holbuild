@@ -24,7 +24,10 @@ check_plan() {
   local expected=$tmpdir/$theorem.expected
   local actual=$tmpdir/$theorem.actual
   cat > "$expected"
-  (cd "$project" && "$HOLBUILD_BIN" execution-plan ATheory:"$theorem") > "$actual" 2>&1
+  if ! (cd "$project" && "$HOLBUILD_BIN" execution-plan ATheory:"$theorem") > "$actual" 2>&1; then
+    cat "$actual" >&2
+    exit 1
+  fi
   if ! diff -u "$expected" "$actual"; then
     echo "new-ir plan mismatch for $theorem" >&2
     exit 1

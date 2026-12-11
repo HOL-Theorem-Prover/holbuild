@@ -20,7 +20,7 @@ use std::time::Instant;
 use anyhow::{Result, bail};
 use holbuild_core::{
     ActionFailure, ActionResult, ActionSpec, InlineBlob, MissingInput, MissingKind, RecordLock,
-    ResultLog, ResultStatus, file_sha256, sha256_hex,
+    ResultLog, ResultStatus, SpecToolchain, file_sha256, sha256_hex,
 };
 
 use crate::cache_gc::WorkerCap;
@@ -327,12 +327,7 @@ fn execute(
     if cached_run(cache, run_key, &plan.outputs)? {
         return Ok(ResultStatus::Cached);
     }
-    let dependency = GitDependency {
-        git: spec.toolchain.git.clone(),
-        rev: spec.toolchain.rev.clone(),
-    };
-    let toolchain = Toolchain::cached_for_run(&dependency, cache_dir)
-        .map_err(|error| fail(ActionFailure::Toolchain, error.to_string()))?;
+    let toolchain = worker_toolchain(&spec.toolchain, cache_dir, cache)?;
     if plan.toolchain_key != toolchain.action_key {
         return Err(fail(
             ActionFailure::Toolchain,
@@ -345,6 +340,19 @@ fn execute(
     let publication = stage.publish(&plan, run_key, cache);
     result.phases_ms.insert("publishend".to_owned(), now_ms());
     publication
+}
+
+fn worker_toolchain(
+    spec: &SpecToolchain,
+    cache_dir: &Path,
+    remote: &CacheClient,
+) -> Result<Toolchain> {
+    let source = GitDependency {
+        git: spec.git.clone(),
+        rev: spec.rev.clone(),
+    };
+    Toolchain::ensure_for_action(&source, cache_dir, remote)
+        .map_err(|error| fail(ActionFailure::Toolchain, error.to_string()))
 }
 
 fn read_spec(options: &Options, cache: &CacheClient, root: &Path) -> Result<ActionSpec> {

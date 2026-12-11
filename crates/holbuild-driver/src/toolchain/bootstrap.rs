@@ -3,7 +3,6 @@ use std::env;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -12,7 +11,7 @@ use anyhow::{Result, bail};
 use holbuild_core::{RecordLock, file_sha256, sha256_hex};
 
 use super::{Entry, Kernel, TheoryToolchain, clean_status, source_manifest};
-use crate::files::{remove_obsolete_lock_dir, write_atomic};
+use crate::files::{remove_obsolete_lock_dir, test_signal, write_atomic};
 use crate::kv;
 use crate::project::{GitDependency, display_git, offline, require_online};
 
@@ -28,9 +27,20 @@ impl BuildLock {
         let lock = if let Some(lock) = RecordLock::try_exclusive(path)? {
             lock
         } else {
-            signal("HOLBUILD_TEST_TOOLCHAIN_LOCK_WAITING")?;
+            test_signal("HOLBUILD_TEST_TOOLCHAIN_LOCK_WAITING")?;
             Self::wait(path, &owner)?
         };
+        Self::record_owner(owner, lock)
+    }
+
+    pub(super) fn try_acquire(path: &Path) -> Result<Option<Self>> {
+        remove_obsolete_lock_dir(path, "HOL toolchain")?;
+        RecordLock::try_exclusive(path)?
+            .map(|lock| Self::record_owner(path.with_extension("lock.owner"), lock))
+            .transpose()
+    }
+
+    fn record_owner(owner: PathBuf, lock: RecordLock) -> Result<Self> {
         let host = fs::read_to_string("/proc/sys/kernel/hostname")
             .unwrap_or_else(|_| "unknown".to_owned());
         let started = SystemTime::now()
@@ -79,16 +89,6 @@ impl Drop for BuildLock {
     fn drop(&mut self) {
         fs::remove_file(&self.owner).ok();
     }
-}
-
-pub(super) fn signal(variable: &str) -> io::Result<()> {
-    if let Some(path) = env::var_os(variable) {
-        fs::write(path, "observed\n")?;
-    }
-    if let Some(path) = env::var_os(format!("{variable}_GATE")) {
-        fs::read(path)?;
-    }
-    Ok(())
 }
 
 impl Entry {

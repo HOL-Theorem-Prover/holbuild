@@ -327,12 +327,13 @@ impl SupervisorRequest {
         command
             .args(&self.args)
             .current_dir(&self.dir)
-            .process_group(0);
+            .process_group(0)
+            .stdin(Stdio::null());
         if let Some(log) = &self.log {
             let file = File::create(log)?;
             command.stdout(file.try_clone()?).stderr(file);
         } else if self.capture {
-            command.stdout(Stdio::piped()).stdin(Stdio::null());
+            command.stdout(Stdio::piped());
             if let Some(stderr) = &self.stderr {
                 command.stderr(File::create(stderr)?);
             }

@@ -781,6 +781,8 @@ impl<'a> Theory<'a> {
             modules,
             run.pipeline.is_some(),
             ahead.as_ref().map(Ahead::dir),
+            run.options.preload == crate::execution_options::PreloadMode::Promote
+                && run.checkpoint_mode == TheoryCheckpoint::None,
         );
         if let Some(capture) = capture {
             text.push_str(&capture.script());

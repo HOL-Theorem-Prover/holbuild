@@ -51,6 +51,7 @@ pub(crate) fn preload(
     module_heaps: bool,
     pipeline: bool,
     ahead: Option<&Path>,
+    promote: bool,
 ) -> String {
     let root = runtime::root();
     let mut lines = vec![session_runtime(&root)];
@@ -79,6 +80,9 @@ pub(crate) fn preload(
          if List.all (Option.isSome o #lookupVal (PolyML.NameSpace.Structures.contents modules)) \
          [\"statistics\"] then (CompilerSpecific.quietbind {statistics} handle _ => ()) else ();"
     ));
+    if promote {
+        lines.push(include_str!("promote_preload.sml").trim_end().to_owned());
+    }
     if pipeline {
         lines.push(format!(
             "val _ = HolbuildRuntime.use {};",

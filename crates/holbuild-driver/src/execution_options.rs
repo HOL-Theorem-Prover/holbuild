@@ -18,6 +18,12 @@ pub(crate) enum CheckpointMode {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreloadMode {
+    Plain,
+    Promote,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HeapStore {
     Enabled,
     Disabled,
@@ -92,6 +98,7 @@ pub(crate) struct ExecutionOptions {
     pub(crate) max_heap: Option<NonZeroU32>,
     pub(crate) heap_store: HeapStore,
     pub(crate) checkpoints: CheckpointMode,
+    pub(crate) preload: PreloadMode,
     scope: ProofScope,
     force: Force,
     pub(crate) all_checkpoints: bool,
@@ -120,6 +127,7 @@ impl ExecutionOptions {
         checkpoints: CheckpointMode,
         checkpoint_seconds: f64,
         trace_steps: bool,
+        preload: PreloadMode,
     ) -> Self {
         Self {
             cooperation,
@@ -128,6 +136,7 @@ impl ExecutionOptions {
             max_heap,
             heap_store: HeapStore::Disabled,
             checkpoints,
+            preload,
             scope: ProofScope::Plain,
             force: Force::None,
             all_checkpoints: false,
@@ -222,6 +231,11 @@ impl ExecutionOptions {
             } else {
                 CheckpointMode::Save
             },
+            preload: if invocation.command == "check" {
+                PreloadMode::Promote
+            } else {
+                PreloadMode::Plain
+            },
             scope,
             force,
             all_checkpoints: invocation.flag("all-checkpoints"),
@@ -251,7 +265,10 @@ impl ExecutionOptions {
 }
 
 fn proof_scope(invocation: &Invocation) -> Result<ProofScope> {
-    if !matches!(invocation.command.as_str(), "build" | "action-spec") {
+    if !matches!(
+        invocation.command.as_str(),
+        "build" | "action-spec" | "export"
+    ) {
         return Ok(ProofScope::Plain);
     }
     let scope = match invocation.value("proof-scope").map(String::as_str) {
@@ -261,6 +278,9 @@ fn proof_scope(invocation: &Invocation) -> Result<ProofScope> {
     };
     if !invocation.flag("skip-proof-steps") {
         return Ok(scope);
+    }
+    if invocation.flag("new-ir") {
+        bail!("proof steps are required for proof IR; remove --skip-proof-steps");
     }
     let conflicting = [
         (

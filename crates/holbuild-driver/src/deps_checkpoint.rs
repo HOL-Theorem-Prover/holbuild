@@ -122,7 +122,7 @@ impl DepsCheckpoint {
     }
 }
 
-fn checkpoint_family(holbuild: &Path, source: &Source) -> PathBuf {
+pub(crate) fn checkpoint_family(holbuild: &Path, source: &Source) -> PathBuf {
     holbuild
         .join("checkpoints")
         .join(&source.package.name)

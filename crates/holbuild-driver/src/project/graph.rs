@@ -424,17 +424,20 @@ impl<'a> Graph<'a> {
         Ok(project)
     }
 
-    fn hol_provenance(&self, toolchain: &Toolchain) -> Result<Provenance> {
+    fn hol_provenance(&self, holdir: &Path) -> Result<Provenance> {
         let dependency = Dependency::Git(self.hol()?.clone());
-        Ok(self.provenance(self.root, "hol", &dependency, toolchain.holdir.clone()))
+        Ok(self.provenance(self.root, "hol", &dependency, holdir.to_owned()))
     }
 
     pub(crate) fn reset_extra_output_roots(&self, toolchain: &Toolchain) -> Result<()> {
+        self.reset_extra_output_roots_at(&toolchain.holdir)
+    }
+
+    fn reset_extra_output_roots_at(&self, holdir: &Path) -> Result<()> {
         let holbuild = self.root.holbuild_dir();
         let hol = OutputRoot::new(
             &holbuild.join("packages/hol"),
-            self.hol_provenance(toolchain)?
-                .output_identity(&toolchain.holdir),
+            self.hol_provenance(holdir)?.output_identity(holdir),
         );
         hol.reset(&holbuild, "hol")?;
         for entry in self.packages.values() {

@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
@@ -8,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use holbuild_core::RecordLock;
 
-use super::{CacheEntry, FileCache};
+use super::FileCache;
 
 const CACHE_ENV: &str = "HOLBUILD_INVALIDATION_TEST_CACHE";
 const KEY: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -67,12 +66,7 @@ fn invalidate_test_manifest() {
     let cache = FileCache {
         root: Path::new(&root),
     };
-    let entry = CacheEntry {
-        key: KEY.to_owned(),
-        text: REJECTED.to_owned(),
-        blobs: BTreeSet::new(),
-    };
-    cache.drop_if_unchanged(&entry).unwrap();
+    assert!(cache.drop_if_unchanged(KEY, REJECTED).unwrap());
 }
 
 struct Invalidator(Child);

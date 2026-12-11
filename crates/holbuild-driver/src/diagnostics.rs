@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -60,7 +61,10 @@ impl FailureReport<'_> {
             append_trace(&mut detail, &lines);
         }
         detail.push_str(&failure);
-        if let Some(fragment) = self.scan.and_then(|scan| Fragment::find(scan, &lines)) {
+        if let Some(fragment) = self
+            .scan
+            .and_then(|scan| Fragment::find(scan, &lines, self.source_text))
+        {
             fragment.write(&mut detail, &self.source.path, self.source_text);
         }
         if let Some(scan) = self.scan {
@@ -117,42 +121,53 @@ impl fmt::Display for Failure {
         {
             write!(writer, ": theorem {theorem}")?;
         }
-        let excerpt = self
-            .detail
-            .lines()
-            .skip_while(|line| *line != "child failure:")
-            .skip(1)
-            .take_while(|line| {
-                !line.is_empty()
-                    && *line != "preceding HOL output:"
-                    && !line.starts_with("instrumented log")
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        let additional = if excerpt.is_empty() {
-            self.detail
-                .lines()
-                .find(|line| line.contains("error:"))
-                .unwrap_or(heading)
-        } else {
-            &excerpt
-        };
+        let additional = failure_excerpt(&self.detail);
         if additional != heading {
-            if additional.len() > 300 {
-                write!(
-                    writer,
-                    ": {}...",
-                    &additional[..additional.floor_char_boundary(297)]
-                )?;
-            } else {
-                write!(writer, ": {additional}")?;
-            }
+            write!(writer, ": {}", shorten_error(additional))?;
         }
         writer.write_str(" (full diagnostic above)")
     }
 }
 
 impl std::error::Error for Failure {}
+
+pub(crate) fn failure_error(detail: &str) -> String {
+    let detail = detail.strip_prefix("static error:\n").unwrap_or(detail);
+    shorten_error(failure_excerpt(detail)).into_owned()
+}
+
+fn failure_excerpt(detail: &str) -> Cow<'_, str> {
+    let excerpt = detail
+        .lines()
+        .skip_while(|line| *line != "child failure:")
+        .skip(1)
+        .take_while(|line| {
+            !line.is_empty()
+                && *line != "preceding HOL output:"
+                && !line.starts_with("instrumented log")
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if excerpt.is_empty() {
+        Cow::Borrowed(
+            detail
+                .lines()
+                .find(|line| line.contains("error:"))
+                .or_else(|| detail.lines().next())
+                .unwrap_or(FAILED),
+        )
+    } else {
+        Cow::Owned(excerpt)
+    }
+}
+
+fn shorten_error(error: Cow<'_, str>) -> Cow<'_, str> {
+    if error.len() > 300 {
+        Cow::Owned(format!("{}...", &error[..error.floor_char_boundary(297)]))
+    } else {
+        error
+    }
+}
 
 fn timeout_heading(text: &str, theory: &str) -> String {
     let mut words = text.split_whitespace().collect::<Vec<_>>();
@@ -253,7 +268,7 @@ struct Fragment<'a> {
 }
 
 impl<'a> Fragment<'a> {
-    fn find(analysis: &'a ProofAnalysis, lines: &[&'a str]) -> Option<Self> {
+    fn find(analysis: &'a ProofAnalysis, lines: &[&'a str], source: &str) -> Option<Self> {
         let name = marker(lines, "holbuild failed theorem: ")?;
         let label = marker(lines, "holbuild goal state at failed fragment: ")?;
         let start = marker(lines, "holbuild failed declaration start: ")
@@ -266,17 +281,15 @@ impl<'a> Fragment<'a> {
             .find(|proof| {
                 proof.position.name == name && matches(proof.position.start, proof.position.local)
             });
-        let (unit, declaration, tactic) = if let Some(theorem) = theorem {
+        let (unit, position, finish) = if let Some(theorem) = theorem {
             let unit = if theorem.kind == "resume" {
                 "resume"
             } else {
                 "theorem"
             };
-            (
-                unit,
-                theorem.position.start,
-                theorem.position.tactic.clone(),
-            )
+            let position = &theorem.position;
+            let finish = source.as_bytes().get(position.tactic.end..theorem.stop);
+            (unit, position, finish)
         } else {
             let termination = analysis
                 .terminations
@@ -286,14 +299,10 @@ impl<'a> Fragment<'a> {
                     definition.position.name == name
                         && matches(definition.position.start, definition.position.local)
                 })?;
-            (
-                "termination",
-                termination.position.start,
-                termination.position.tactic.clone(),
-            )
+            ("termination", &termination.position, None)
         };
-        let maximum = tactic.end - tactic.start;
-        let span = fragment_span(lines, maximum);
+        let finish = finish.filter(|_| label.ends_with(" finish"));
+        let span = fragment_span(lines, position.tactic.len(), finish);
         Some(Self {
             unit,
             name,
@@ -307,8 +316,8 @@ impl<'a> Fragment<'a> {
                         .take(3)
                         .eq(["end", ">-", "solved"])
                 }),
-            declaration,
-            tactic,
+            declaration: position.start,
+            tactic: position.tactic.clone(),
             span,
         })
     }
@@ -347,11 +356,21 @@ fn write_span(output: &mut String, path: &Path, text: &str, span: Range<usize>) 
     );
 }
 
-fn fragment_span(lines: &[&str], max: usize) -> Range<usize> {
+fn fragment_span(lines: &[&str], max: usize, finish: Option<&[u8]>) -> Range<usize> {
     if let Some((start, end)) =
         marker(lines, "holbuild failed fragment span: ").and_then(|span| span.split_once(' '))
         && let (Ok(start), Ok(end)) = (start.parse::<usize>(), end.parse::<usize>())
     {
+        if start == end
+            && let Some(suffix) = finish
+        {
+            let whitespace = suffix
+                .iter()
+                .take_while(|&&byte| matches!(byte, b' ' | b'\t'..=b'\r'))
+                .count();
+            let offset = max + whitespace;
+            return offset..offset + 1;
+        }
         return start.min(max)..end.min(max);
     }
     let end = marker(lines, "holbuild failed fragment end: ")
