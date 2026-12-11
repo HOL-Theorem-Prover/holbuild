@@ -33,6 +33,8 @@ batch_checkout = sa.column("checkout", string)
 batch_mark = sa.column("check_mark", string)
 batch_end = sa.column("ended_at", ts)
 batch_created = sa.column("created_at", ts)
+batch_deadline = sa.column("deadline_at", ts)
+batch_failure = sa.column("failure", string)
 batch_state = sa.column("state", string)
 batch_ahead_cap = sa.column("ahead_cap", integer)
 batches = sa.table(
@@ -42,6 +44,8 @@ batches = sa.table(
     batch_mark,
     batch_end,
     batch_created,
+    batch_deadline,
+    batch_failure,
     batch_state,
     sa.column("profile", string),
     sa.column("priority", integer),
@@ -1031,6 +1035,98 @@ async def store_inline(conn: AsyncConnection, batch: UUID, inline: list[InlineBl
         )
 
 
+class OverdueBatch(BaseModel):
+    id: UUID
+    deadline_s: float | None
+    elapsed_s: float
+    global_due: bool
+    failure: str | None
+
+
+_batch_global_due = batch_created < sa.func.now() - sa.bindparam("limit", type_=sa.Interval())
+OVERDUE_BATCHES = sa.select(
+    batch_id,
+    sa.extract("epoch", batch_deadline - batch_created).label("deadline_s"),
+    sa.extract("epoch", sa.func.now() - batch_created).label("elapsed_s"),
+    _batch_global_due.label("global_due"),
+    batch_failure,
+).where(
+    batch_state == sa.literal("running", literal_execute=True),
+    sa.or_(_batch_global_due, batch_deadline <= sa.func.now()),
+)
+
+
+async def overdue_batches(conn: AsyncConnection, limit: timedelta) -> list[OverdueBatch]:
+    rows = await conn.execute(OVERDUE_BATCHES, {"limit": limit})
+    return [OverdueBatch.model_validate(row) for row in rows.mappings()]
+
+
+BATCH_FAILURE = sa.select(batch_failure).where(batch_id == sa.bindparam("batch_id", type_=uuid))
+
+
+class DeadlineSnapshot(BaseModel):
+    waiting: int
+    ready: int
+    running: int
+    first_claim_s: float | None
+
+
+# Keep the worker kinds literal so the leased_at partial index can serve a generic plan.
+_successful_claim = sa.and_(
+    attempt_kind.in_(tuple(sa.literal(kind, literal_execute=True) for kind in ("ordinary", "check"))),
+    sa.or_(attempt_outcome.is_(None), attempt_outcome.not_in(("give_back", "unheld"))),
+)
+_first_claim = (
+    sa.select(sa.func.min(attempt_leased))
+    .where(attempt_batch == batch_id, _successful_claim)
+    .correlate(batches)
+    .scalar_subquery()
+)
+_unfinished_counts = (
+    sa.select(
+        sa.func.count().filter(action_state == "waiting").label("waiting"),
+        sa.func.count().filter(action_state == "ready").label("ready"),
+        sa.func.count().filter(action_state == "running").label("running"),
+    )
+    .where(
+        action_batch == batch_id,
+        action_state.in_(tuple(sa.literal(state, literal_execute=True) for state in ("waiting", "ready", "running"))),
+    )
+    .correlate(batches)
+    .lateral()
+)
+DEADLINE_SNAPSHOT = (
+    sa.select(
+        _unfinished_counts.c.waiting,
+        _unfinished_counts.c.ready,
+        _unfinished_counts.c.running,
+        sa.extract("epoch", _first_claim - batch_created).label("first_claim_s"),
+    )
+    .select_from(batches.join(_unfinished_counts, sa.true()))
+    .where(
+        batch_id == sa.bindparam("batch_id", type_=uuid),
+        batch_state == "running",
+        batch_failure.is_(None),
+        _unfinished_counts.c.waiting + _unfinished_counts.c.ready + _unfinished_counts.c.running > 0,
+    )
+)
+CLAIMED_WITHIN = sa.select(
+    sa.exists().where(
+        attempt_leased > sa.func.now() - sa.bindparam("window", type_=sa.Interval()),
+        _successful_claim,
+    )
+)
+
+
+async def deadline_snapshot(conn: AsyncConnection, batch: UUID) -> DeadlineSnapshot | None:
+    row = (await conn.execute(DEADLINE_SNAPSHOT, {"batch_id": batch})).mappings().one_or_none()
+    return None if row is None else DeadlineSnapshot.model_validate(row)
+
+
+async def claimed_within(conn: AsyncConnection, window: timedelta) -> bool:
+    return bool(await conn.scalar(CLAIMED_WITHIN, {"window": window}))
+
+
 def store_batch(
     batch: UUID,
     profile: str,
@@ -1042,8 +1138,9 @@ def store_batch(
     *,
     fail_fast: bool,
     running: bool,
+    deadline: timedelta | None = None,
 ) -> ReturningInsert[tuple[UUID]]:
-    return (
+    statement = (
         insert(batches)
         .values(
             id=batch,
@@ -1061,6 +1158,9 @@ def store_batch(
         .on_conflict_do_nothing(index_elements=[batch_id])
         .returning(batch_id)
     )
+    if deadline is not None:
+        statement = statement.values(deadline_at=sa.func.now() + deadline)
+    return statement
 
 
 @dataclass(frozen=True)

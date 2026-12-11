@@ -110,6 +110,7 @@ logger = logging.getLogger(__name__)
 claims_logger = logging.getLogger("uvicorn.claims")
 # Each memory failure's attempt, and what became of the retries; see _log_memory.
 memory_logger = logging.getLogger("uvicorn.memory")
+deadlines_logger = logging.getLogger("uvicorn.deadlines")
 scaling_logger = logging.getLogger("uvicorn.scaling")
 
 CLAIM_RECHECK_SECONDS = 5  # how often a waiting claim looks for actions another coordinator process made ready
@@ -599,6 +600,8 @@ class Coordinator:
         self._queue_effects: ContextVar[_QueueEffects] = ContextVar("queue_effects")
         self.scaler: ScaleRun | None = None  # the scale command's last run
         self.scale_lock = asyncio.Lock()
+        self._claimable_since: datetime | None = None
+        self._shadowed_deadlines: set[UUID] = set()
         self.scale_pending = False
         self.scale_task: asyncio.Task[None] | None = None
         # How many actions this process's release has made ready, and waiting claims' tiers, rank, wake (the tier
@@ -720,6 +723,7 @@ class Coordinator:
         batch_id: UUID | None = None,
         checkout: str | None = None,
         probe: bool | None = None,
+        deadline_s: float | None = None,
     ) -> UUID:
         """Store a batch; its actions without uncached parents become ready. With ``ahead_cap``, up to that many
         of its actions at once may be claimed ahead of their parents; see _claim_ahead.
@@ -738,6 +742,11 @@ class Coordinator:
         dag_priority = dag_priorities([a.input_key for a in batch.actions], batch.edges)
         packages = [a.theory.split(":", 1)[0] for a in batch.actions]
         names = [a.theory.split(":", 1)[1] for a in batch.actions]
+        deadline = (
+            None
+            if deadline_s is None
+            else timedelta(seconds=min(deadline_s, self.settings.batch_deadline_hours * 3600))
+        )
         async with self.engine.begin() as conn:
             stored = await conn.scalar(
                 records.store_batch(
@@ -750,6 +759,7 @@ class Coordinator:
                     mark,
                     fail_fast=fail_fast,
                     running=bool(batch.actions),
+                    deadline=deadline,
                 )
             )
             if stored is None:
@@ -4610,34 +4620,35 @@ class Coordinator:
         return _LeaseExpiry("attempt", action.ahead_batch)
 
     async def fail_overdue(self) -> None:
-        """Fail the batches still running ``batch_deadline_hours`` after their submission: one that can't finish,
-        such as a high-tier action with no high-tier worker or a parent check the cache keeps refusing, would
-        otherwise run, and be kept from retention, forever."""
+        """Fail batches past the global deadline and log or enforce earlier requested deadlines."""
         hours = self.settings.batch_deadline_hours
+        enforce = self.settings.enforce_batch_deadlines
         async with self.engine.connect() as conn:
-            overdue = records.BATCH_IDS.validate_python(
-                (
-                    await conn.scalars(
-                        sa.text(
-                            "SELECT id FROM batches WHERE state = 'running' "
-                            "AND created_at < now() - make_interval(secs => :secs)"
-                        ),
-                        {"secs": hours * 3600},
-                    )
-                ).all()
+            overdue = await records.overdue_batches(conn, timedelta(hours=hours))
+            if not enforce:
+                await self._report_deadline_shadow(conn, overdue)
+        for batch in overdue:
+            if batch.failure is None and not batch.global_due and not enforce:
+                continue
+            batch_id = batch.id
+            deadline = batch.deadline_s
+            detail = (
+                f"still running after {deadline:g} s"
+                if enforce and deadline is not None and deadline < hours * 3600
+                else f"still running after {hours:g} h"
             )
-        failure = f"deadline: still running after {hours:g} h"
-        for batch_id in overdue:
+            failure = f"deadline: {detail}"
             async with self._revoking_transaction(batch_id) as (conn, revoked):
                 if await self._lock_batch(conn, batch_id) != "running":
                     continue
+                recorded_failure = await conn.scalar(records.BATCH_FAILURE, {"batch_id": batch_id})
                 if await self._finish_if_done(conn, batch_id):
                     pass  # Its last build committed but it wasn't ended yet (see _finish_when_done): done, not overdue.
                 elif not await conn.scalar(
                     sa.text("SELECT EXISTS (SELECT 1 FROM leases WHERE batch_id = :id)"), {"id": batch_id}
                 ):
-                    await self._end_batch(conn, batch_id, "failed", failure)
-                elif await conn.scalar(sa.text("SELECT failure IS NULL FROM batches WHERE id = :id"), {"id": batch_id}):
+                    await self._end_batch(conn, batch_id, "failed", recorded_failure or failure)
+                elif recorded_failure is None:
                     # The batch stays running until its workers report the logs of the actions they stop, or their
                     # leases go, so the client following it gets those logs.
                     await conn.execute(
@@ -4649,12 +4660,39 @@ class Coordinator:
                             "UPDATE actions SET last_failure = 'deadline', failure_detail = :detail "
                             "WHERE batch_id = :id AND state = 'running'"
                         ),
-                        {"id": batch_id, "detail": f"still running after {hours:g} h"},
+                        {"id": batch_id, "detail": detail},
                     )
                     await self._cancel_unfinished(conn, batch_id)
             await self._wake_revocation_peers(batch_id, revoked)
             self._refresh_check_wakes()
             self._batch_changed(batch_id)
+
+    async def _report_deadline_shadow(
+        self,
+        conn: AsyncConnection,
+        overdue: list[records.OverdueBatch],
+    ) -> None:
+        self._shadowed_deadlines.intersection_update(batch.id for batch in overdue if not batch.global_due)
+        for batch in overdue:
+            deadline = batch.deadline_s
+            if batch.global_due or deadline is None or batch.id in self._shadowed_deadlines:
+                continue
+            snapshot = await records.deadline_snapshot(conn, batch.id)
+            if snapshot is None:
+                continue
+            deadlines_logger.info(
+                "would-fail batch_id=%s deadline_s=%g elapsed_s=%.3f batch_state=running "
+                "waiting=%d ready=%d running=%d first_claim_s=%s queue_startup_overran=%s",
+                batch.id,
+                deadline,
+                batch.elapsed_s,
+                snapshot.waiting,
+                snapshot.ready,
+                snapshot.running,
+                snapshot.first_claim_s,
+                snapshot.first_claim_s is None or snapshot.first_claim_s >= deadline,
+            )
+            self._shadowed_deadlines.add(batch.id)
 
     async def delete_expired(self) -> None:
         """Delete terminal batches past the retention period, a bounded number at a time, and stale peak hints."""
@@ -4697,6 +4735,8 @@ class Coordinator:
             check_hosts = await records.restore_check_hosts(conn, now - timedelta(seconds=HOST_REPORT_SECONDS))
         self.hosts.restore(restored, recent, check_hosts, now, grace)
         await self.hosts.spans.record_startup(self.engine, now)
+        if self.settings.enforce_batch_deadlines:
+            await self.fail_overdue()
 
     async def flush_spans(self, *, stopping: bool = False) -> None:
         through = self.clock()
@@ -4879,7 +4919,8 @@ class Coordinator:
         async with self.scale_lock:
             async with self.engine.connect() as conn:
                 counts = await self._read_counts(conn, sql.COUNT_ACTIVE)
-            now = self.clock()
+                now = self.clock()
+                await self._report_ready_starvation(conn, counts, now)
             self._forget_silent_hosts(now)
             warm, burst = self.hosts.quarantined_workers(lambda: now)
             demand = self._burst_demand(counts, warm, burst)
@@ -4921,6 +4962,23 @@ class Coordinator:
                 self.scaler = ScaleRun(desired, now, str(error))
                 return
             self.scaler = ScaleRun(desired, now, None)
+
+    async def _report_ready_starvation(self, conn: AsyncConnection, counts: QueueCounts, now: datetime) -> None:
+        if not (counts.claimable_standard or counts.claimable_high):
+            self._claimable_since = None
+            return
+        if self._claimable_since is None:
+            self._claimable_since = now
+        wait = now - self._claimable_since
+        window = timedelta(seconds=600)
+        if wait >= window and not await records.claimed_within(conn, window):
+            logger.warning(
+                f"ready_starved wait_s=%.0f window_s={window.total_seconds():.0f} "
+                "claimable_standard=%d claimable_high=%d successful_claims=0",
+                wait.total_seconds(),
+                counts.claimable_standard,
+                counts.claimable_high,
+            )
 
     @property
     def _burst_demand_history_s(self) -> float:

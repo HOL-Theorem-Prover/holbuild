@@ -50,6 +50,7 @@ class Settings(BaseSettings):
     retention_hours: int = 168
     # A batch still running this long after its submission fails, so nothing keeps it, or workers for it, alive.
     batch_deadline_hours: float = 12.0
+    enforce_batch_deadlines: bool = False
     hint_ttl_days: int = 30
     sweep_seconds: float = 5.0
     # An event stream reads its batch when a write of this process to the batch wakes it, on average at most once

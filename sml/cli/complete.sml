@@ -43,7 +43,7 @@ fun command name : command =
         {flags = ["--watch", "--dry-run", "--repl-on-failure", "--remote-only", "--detach",
                   "--speculative-loading", "--probe", "--no-probe"] @
                  build_cache_flags,
-         valued = build_cache_valued @ remote_valued @ [("--priority", Nothing), ("--attach", Nothing)],
+         valued = build_cache_valued @ remote_valued @ [("--priority", Nothing), ("--batch-deadline", Nothing), ("--attach", Nothing)],
          operands = Targets}
     | "action-spec" =>
         {flags = ["--upload", "--remote-only"] @ build_cache_flags, valued = build_cache_valued, operands = Targets}

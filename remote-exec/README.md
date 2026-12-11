@@ -156,6 +156,7 @@ The coordinator reads its settings from the environment:
 | `REMOTE_EXEC_STANDARD_TIER_MB` | peak memory from which a theory goes to the high-memory tier | 16000 |
 | `REMOTE_EXEC_RETENTION_HOURS` | age after which a finished batch is deleted | 168 |
 | `REMOTE_EXEC_BATCH_DEADLINE_HOURS` | age at which a batch still running fails | 12 |
+| `REMOTE_EXEC_ENFORCE_BATCH_DEADLINES` | enforce a shorter caller-supplied batch deadline | false |
 | `REMOTE_EXEC_HINT_TTL_DAYS` | age after which an unused peak hint is deleted | 30 |
 | `REMOTE_EXEC_DATABASE_POOL_SIZE` | database connections the coordinator holds at most | 50 |
 | `REMOTE_EXEC_DATABASE_POOL_TIMEOUT_S` | how long a request waits for a free connection before it fails | 10 |
@@ -820,6 +821,22 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   running ones with `last_failure` `deadline`) and revokes their leases; it
   stays running until its workers have reported their logs or the leases
   ran out, so a client following it gets the logs.
+
+  A client can send `deadline_s` on batch submission. The coordinator stores
+  the resulting expiry from submission time, capped at the global limit.
+  By default a shorter deadline logs `would-fail` with the batch id, action
+  counts, elapsed time and whether the first claim missed the deadline.
+  Enable `REMOTE_EXEC_ENFORCE_BATCH_DEADLINES=true` to apply cancellation
+  on the coordinator sweep. The first overdue pass also runs before an
+  enforcing coordinator accepts worker requests after startup. A cancellation
+  already recorded finishes after its leases drain even if enforcement is
+  disabled in the meantime.
+
+- **Starvation.** The coordinator logs `ready_starved` while it sees claimable
+  builds for at least 600 seconds with no successful worker grants in the
+  last 600 seconds. Single-flight copies already covered by a live lease do
+  not count as claimable.
+
 - **Retention.** The sweep deletes finished batches older than
   `RETENTION_HOURS`, at most 100 per statement, never a running one, and peak
   hints not used for `HINT_TTL_DAYS`.
@@ -1083,13 +1100,15 @@ retries, and a request still queued for a connection would be done twice.
 
 ### Client
 
-`POST /v1/batches?profile=<name>&class=build|run&priority=<integer>&speculative_loading=<cap>` with the batch
+`POST /v1/batches?profile=<name>&class=build|run&priority=<integer>&speculative_loading=<cap>&deadline_s=<seconds>` with the batch
 text as the body (`text/plain`). `profile` defaults to `default`; `class` defaults to `build`.
 An unknown class returns 422. `priority` defaults to 0 and accepts integers
 from 0 to 2147483647; invalid values return 422. Existing batches retain priority 0.
 `speculative_loading`, from 1 to 64, lets that many of the batch's actions
 at once be claimed ahead of their parents (see "Loading ahead"); without it
 none is. A run batch with it returns 400.
+`deadline_s`, when present, must be finite and greater than zero. An invalid
+value returns 422.
 
 A `Holbuild-Batch-Id: <uuid>` header names the id to store the batch under;
 without it the coordinator picks one. A batch already stored under that id is

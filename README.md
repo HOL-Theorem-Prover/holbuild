@@ -2419,6 +2419,14 @@ uploaded whether or not the cache already holds it, since a cache node can
 answer for a blob from its own disk after its backing store has dropped it,
 and an upload writes it there again.
 
+`build --batch-deadline SECONDS` requests a lifetime for each new remote
+batch the client follows, including time spent waiting for workers. Supply
+a positive integer. The flag overrides `HOLBUILD_BATCH_DEADLINE_SECONDS`,
+which also applies to remote prebuilds. Detached builds ignore the variable
+and reject the flag. The coordinator defaults to its ordinary batch lifetime,
+caps requests at that limit, and controls whether shorter deadlines are
+logged or enforced.
+
 `build --remote-exec URL --priority N` assigns a batch scheduling priority
 between 0 and 2147483647 (default 0). Higher values are claimed before lower
 values within the same action class and worker memory tier; equal priorities
