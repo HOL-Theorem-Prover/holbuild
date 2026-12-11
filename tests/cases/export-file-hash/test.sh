@@ -36,12 +36,23 @@ fun calls () =
       val lines = TextIO.inputAll input before TextIO.closeIn input
   in length (String.tokens (fn c => c = #"\n") lines) end;
 val _ = (let
+  fun check_stream size =
+    let
+      val text = CharVector.tabulate (size, fn i => Char.chr (i mod 256))
+      fun produce feed =
+        let fun chunks i = if i < size then
+              let val count = Int.min (37, size - i)
+              in feed (String.substring (text, i, count)); chunks (i + count) end else ()
+        in chunks 0 end
+    in assert "streamed and direct SHA-256 differ" (HolbuildFileUtil.sml_stream_sha256 produce = HolbuildHash.string_sha256 text) end
+  val _ = List.app check_stream [0, 55, 56, 63, 64, 65, 4097]
   val path = tmp ^ "/library.sml"
   val _ = write path #"a"
   val old_time = OS.FileSys.modTime path
   val _ = OS.Process.sleep (Time.fromSeconds 2)
   val hash = #hash (HolbuildBuildExecRemoteClient.export_file_hash [])
   val first = hash path
+  val _ = assert "portable file hash differs" (first = HolbuildHash.string_sha256 (CharVector.tabulate (256 * 1024, fn _ => #"a")))
   val _ = assert "stable file was not reused" (hash path = first andalso calls () = 1)
   val _ = write path #"b"
   val _ = OS.FileSys.setTime(path, SOME old_time)
