@@ -371,6 +371,15 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
             Scheduling.require_probe_blocks ();
             case (case first of NONE => second | _ => first) of SOME e => raise e | NONE => ()
           end
+        (* The same, then the logs of REPORTED printed, also when it fails: the
+           logs a build requires are fetched before an optional one is tried. *)
+        fun settle_reporting reported marked_only logs failed failures =
+          let fun report () = List.app report_failed_log reported
+          in
+            (settle_logs marked_only logs failed failures
+             handle Thread.Interrupt => raise Thread.Interrupt | e => (report (); raise e));
+            report ()
+          end
         (* The logs of the actions a batch reported that its done ones lack: the failed. *)
         fun unfetched seen proof_keys logs =
           map (fn (key, sha) => (key, sha, not (List.exists (fn k => k = key) proof_keys)))
@@ -453,8 +462,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                           proof_failed reason failures (#spans failure_spans) early restore_finished_logs
                             (if marked then restore_failed else (fn () => ())) deferred_errors
                         else
-                          (List.app report_failed_log failures;
-                           settle_logs false logs failed (HolbuildRemoteBuildFollow.failure_logs proof_keys failures);
+                          (settle_reporting failures false logs failed (HolbuildRemoteBuildFollow.failure_logs proof_keys failures);
                            (if marked then restore_failed () else ());
                            List.app (fn (_, e) => HolbuildStatus.message_stderr
                                        ("holbuild: remote execution: " ^ Scheduling.build_error_message e ^ "\n"))
@@ -468,10 +476,9 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                 in
                   List.app (fn (log as {kind, theory, ...} : HolbuildRemoteExec.action_failure) =>
                               (if kind = "cancelled" then ()
-                               else HolbuildStatus.message_stderr ("holbuild: remote " ^ theory ^ ": " ^ kind ^ "\n");
-                               report_failed_log log))
+                               else HolbuildStatus.message_stderr ("holbuild: remote " ^ theory ^ ": " ^ kind ^ "\n")))
                            cancelled_logs;
-                  settle_logs true logs []
+                  settle_reporting cancelled_logs true logs []
                     (HolbuildRemoteBuildFollow.failure_logs proof_keys failed_before @
                      HolbuildRemoteBuildFollow.stopped_logs cancelled_logs);
                   (* Whoever cancelled it stopped this work, so a --remote-only

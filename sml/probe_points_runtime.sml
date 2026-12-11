@@ -286,19 +286,21 @@ fun hole_span tactic_text start_pos end_pos program =
    same order, whatever it adds around them; a program whose holes are not
    those of its text is left as it is. *)
 fun mark_program tactic_text start_pos end_pos program =
-  let
-    val found = holes program
-    val source =
-      if start_pos < 0 orelse end_pos > size tactic_text orelse start_pos > end_pos then []
-      else holes (String.substring (tactic_text, start_pos, end_pos - start_pos))
-    fun piece (((a, b), (sa, sb)), (pos, acc)) =
-      (b, "(HolbuildProbePoints.hole (" ^ Int.toString (start_pos + sa) ^ ", " ^
-          Int.toString (start_pos + sb) ^ ") (op cheat))" :: String.substring (program, pos, a - pos) :: acc)
-    val (pos, acc) = List.foldl piece (0, []) (ListPair.zip (found, source))
-  in
-    if not (enabled ()) orelse null found orelse is_hole program orelse length found <> length source then program
-    else String.concat (rev (String.extract (program, pos, NONE) :: acc))
-  end
+  if not (enabled ()) then program
+  else
+    let
+      val found = holes program
+      val source =
+        if start_pos < 0 orelse end_pos > size tactic_text orelse start_pos > end_pos then []
+        else holes (String.substring (tactic_text, start_pos, end_pos - start_pos))
+      fun piece (((a, b), (sa, sb)), (pos, acc)) =
+        (b, "(HolbuildProbePoints.hole (" ^ Int.toString (start_pos + sa) ^ ", " ^
+            Int.toString (start_pos + sb) ^ ") (op cheat))" :: String.substring (program, pos, a - pos) :: acc)
+      val (pos, acc) = List.foldl piece (0, []) (ListPair.zip (found, source))
+    in
+      if null found orelse is_hole program orelse length found <> length source then program
+      else String.concat (rev (String.extract (program, pos, NONE) :: acc))
+    end
 
 fun escape text =
   String.translate

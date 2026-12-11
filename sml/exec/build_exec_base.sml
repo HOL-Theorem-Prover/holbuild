@@ -524,7 +524,7 @@ fun reject_probe_log path reason =
    inode compared, so that a pipe or another file put in its place is
    neither waited on nor copied.  An unmarked log is left alone. *)
 fun neutralize_probe_log path =
-  case with_marked_logs (fn () => List.find (fn (p, _) => p = path) (!marked_logs)) of
+  (case with_marked_logs (fn () => List.find (fn (p, _) => p = path) (!marked_logs)) of
       NONE => ()
     | SOME (_, registered) =>
         let
@@ -547,7 +547,10 @@ fun neutralize_probe_log path =
           TextIO.closeOut output;
           OS.FileSys.rename {old = tmp, new = path};
           set_marked_log path (file_identity path)
-        end
+        end)
+  handle Error reason => raise Error reason
+       | Thread.Interrupt => raise Thread.Interrupt
+       | e => raise Error (General.exnMessage e)
 
 fun remove_checkpoint path = HolbuildCheckpointStore.remove_checkpoint path
 
