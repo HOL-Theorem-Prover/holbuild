@@ -13,7 +13,9 @@ datatype action_publish_policy = PutIfAbsent | PutIfAbsentOrSame
 datatype fetch_result = Hit | Miss | Corrupt of string
 
 (* What a manifest mutation that bumped the host's generation was for. *)
-datatype manifest_bump = Evict | Replace | Stale | Outline | OutlinePublish | Rerun | Mismatch | Settle | Forget | Drop
+datatype manifest_bump =
+    Evict | Replace | Stale | Outline | OutlinePublish | Rerun | Mismatch | BlobMissing | BadParent | Retired
+  | Transient | Rejected | Settle | Forget | Drop
 
 fun manifest_bump_name Evict = "evict"
   | manifest_bump_name Replace = "replace"
@@ -22,6 +24,11 @@ fun manifest_bump_name Evict = "evict"
   | manifest_bump_name OutlinePublish = "outlinepub"
   | manifest_bump_name Rerun = "rerun"
   | manifest_bump_name Mismatch = "mismatch"
+  | manifest_bump_name BlobMissing = "blobmiss"
+  | manifest_bump_name BadParent = "badparent"
+  | manifest_bump_name Retired = "retired"
+  | manifest_bump_name Transient = "transient"
+  | manifest_bump_name Rejected = "rejected"
   | manifest_bump_name Settle = "settle"
   | manifest_bump_name Forget = "forget"
   | manifest_bump_name Drop = "drop"

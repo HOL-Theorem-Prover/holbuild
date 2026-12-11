@@ -622,7 +622,7 @@ fun drop_local_copy_if_stale remote key =
               NONE => false
             | SOME theirs =>
                 not (TheoryCache.cache_manifest_outputs_equal key mine theirs handle _ => false) andalso
-                TheoryCache.drop_cache_manifest_if_unchanged cache key mine
+                TheoryCache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Mismatch key mine
   end
 
 fun drop_local_cache_entries keys =

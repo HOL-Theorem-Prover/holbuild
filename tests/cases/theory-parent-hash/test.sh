@@ -57,7 +57,7 @@ val _ = assert "unexpectedly accepted an invalid parent header"
 val key = String.implode (List.tabulate (64, fn _ => #"a"))
 val _ = HolbuildBuildExecBase.write_text ready "ready"
 val _ = assert "busy publisher left the rejected manifest behind"
-  (HolbuildBuildExecTheoryCache.drop_cache_manifest_if_unchanged cache key "rejected\n")
+  (HolbuildBuildExecTheoryCache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Rejected key "rejected\n")
 
 val _ = print "parent-hash parser unit tests passed\n"
 SML

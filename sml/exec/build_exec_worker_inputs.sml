@@ -586,7 +586,7 @@ fun restore_spec_theory_using preferred remote {files, named} resolver
              in fetch_spec_blob remote {hash = hash, dst = Base.in_root files (Base.normalize_path path)} end,
          write_manifests = write_manifests}
       handle e as ActionFailed (InputMissing _, _) =>
-        (ignore (Cache.drop_cache_manifest_if_unchanged cache key manifest_text);
+        (ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.BlobMissing key manifest_text);
          raise e)
   in
     {manifest_text = manifest_text, metadata = !written,
@@ -865,7 +865,7 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
            HolbuildHash.string_sha256 (Base.manifest_text (uo_lines path metadata))]
         val dat_parents = Binarymap.listItems (Actions.read_dat_parent_hashes (path ^ ".dat"))
           handle Actions.DatParentHeaderError msg =>
-            (ignore (Cache.drop_cache_manifest_if_unchanged (Cache.cache_root ()) key source_text);
+            (ignore (Cache.drop_cache_manifest_if_unchanged (Cache.cache_root ()) HolbuildCacheBackend.BadParent key source_text);
              raise ActionFailed (InputMissing ["theory " ^ key], "dependency " ^ target ^ ": " ^ msg))
       in
         Resident.put resident path
@@ -983,7 +983,7 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
               case HolbuildCache.get_action cache key of
                   SOME text =>
                     if Manifest.retired_theory_manifest key text then
-                      (ignore (Cache.drop_cache_manifest_if_unchanged cache key text); read_remote ())
+                      (ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Retired key text); read_remote ())
                     else text
                 | NONE => read_remote ()
             (* As checked_cache_entry does, a manifest with a transient stage
@@ -1002,7 +1002,7 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
               Base.replace_all Cache.cache_sml_token (path ^ ".dat")
                 (fetch_spec_text remote {hash = sml_hash, dst = fetched} before Base.remove_file fetched)
               handle e as ActionFailed (InputMissing _, _) =>
-                (ignore (Cache.drop_cache_manifest_if_unchanged cache key source_text); raise e)
+                (ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.BlobMissing key source_text); raise e)
             val ui = [path ^ ".sig"]
             val uo = uo_lines path {parents = parents, mldeps = mldeps}
           in
@@ -1392,7 +1392,7 @@ fun check_remote_publication remote root (spec : action_spec) =
           if not (Cache.cache_manifest_outputs_equal key mine theirs) andalso
              not (resident_differs_only_in_dat remote root spec mine theirs) then
             (* The retry then restores the remote's entry, not this one. *)
-            (ignore (Cache.drop_cache_manifest_if_unchanged (Cache.cache_root ()) key mine);
+            (ignore (Cache.drop_cache_manifest_if_unchanged (Cache.cache_root ()) HolbuildCacheBackend.Mismatch key mine);
              fail ("the remote cache holds different outputs for the action" ^
                    "\n  existing outputs: " ^
                    Cache.cache_manifest_output_summary (Cache.cache_manifest_blobs_from_lines key (Cache.cache_manifest_lines theirs)) ^

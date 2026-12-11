@@ -388,15 +388,16 @@ fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes
              | result as SOME bytes =>
                  (if bytes > 0 then note name bytes else ();
                   result)})
-    (* The last walk's sizes and action entry count, for the sweep line. *)
-    val resident : (Position.int list * int) option ref = ref NONE
+    (* The last walk's sizes and action and blob entry counts, for the sweep line. *)
+    val resident : (Position.int list * int * int) option ref = ref NONE
+    fun entries dir = length (HolbuildCache.children dir) handle OS.SysErr _ => 0
     fun measure_shared () =
       let
         val measured = Time.toNanoseconds (Time.now ())
         val ids = root_ids ()
         val sizes = map (fn {measure, ...} => measure ()) roots
       in
-        resident := SOME (sizes, length (HolbuildCache.children (HolbuildCache.actions_dir cache)));
+        resident := SOME (sizes, entries (HolbuildCache.actions_dir cache), entries (HolbuildCache.blobs_dir cache));
         {measured = measured, ids = ids, sizes = sizes}
       end
     fun publish floor_handled {measured, ids, sizes} =
@@ -479,11 +480,11 @@ fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes
                                                 (rev (!evicted)))) ^
                (case !resident of
                     NONE => ""
-                  | SOME (sizes, entries) =>
+                  | SOME (sizes, actions, blobs) =>
                       "; resident (apparent bytes): " ^
                       String.concatWith " " (ListPair.map (fn ({name, ...}, bytes) => name ^ "=" ^ Position.toString bytes)
                                                           (roots, sizes)) ^
-                      " action_entries=" ^ Int.toString entries) ^
+                      " action_entries=" ^ Int.toString actions ^ " blob_entries=" ^ Int.toString blobs) ^
                "\n"))
   in
     if refresh then

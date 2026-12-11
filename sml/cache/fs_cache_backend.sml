@@ -242,7 +242,7 @@ fun publish_blob cache = publish_blob_using (commit_blob cache) cache
    mutations also hold manifest_mutex, which a probe takes too. *)
 val manifest_mutex = Mutex.mutex ()
 val bump_counts : (HolbuildCacheBackend.manifest_bump * int) list ref = ref []
-fun manifest_bumps () = rev (!bump_counts)
+fun manifest_bumps () = !bump_counts
 (* Beside commit.lock: a full flat locks directory must not stop publication. *)
 fun manifest_lock_path cache = Path.concat(action_locks_dir cache, "manifests.lock")
 fun manifest_generation_path cache = Path.concat(action_locks_dir cache, "manifests.generation")
@@ -279,9 +279,9 @@ fun with_manifest_lock cache f =
 fun mutate_manifests cache cause f =
   (bump_generation cache;
    bump_counts :=
-     (case List.partition (fn (counted, _) => counted = cause) (!bump_counts) of
-          ([], rest) => (cause, 1) :: rest
-        | ((_, n) :: _, rest) => (cause, n + 1) :: rest);
+     (if List.exists (fn (counted, _) => counted = cause) (!bump_counts)
+      then map (fn (counted, n) => (counted, if counted = cause then n + 1 else n)) (!bump_counts)
+      else !bump_counts @ [(cause, 1)]);
    test_gate "HOLBUILD_TEST_MANIFEST_BUMPED_GATE";
    f () before test_gate "HOLBUILD_TEST_MANIFEST_MUTATED_GATE")
 
