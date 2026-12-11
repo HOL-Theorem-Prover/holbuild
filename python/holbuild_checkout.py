@@ -59,12 +59,15 @@ class _Stamp:
             raise _Decline("stamp identity")
         if not (size.isascii() and size.isdecimal()):
             raise _Decline("stamp size")
+        byte_count = int(size)
+        if byte_count >= 1 << 62:  # Poly/ML's signed 63-bit Int.
+            raise _Decline("stamp size")
         if not (_STAMP_TIME.fullmatch(mtime) and _STAMP_TIME.fullmatch(ctime)):
             raise _Decline("stamp time")
         return cls(
             int(dev, 16),
             int(ino, 16),
-            int(size),
+            byte_count,
             int(mtime.replace("~", "-")),
             int(ctime.replace("~", "-")),
         )
