@@ -39,6 +39,8 @@ structure J = HolbuildStatus
 
 val format = "holbuild-resubmit-record-v3"
 
+val poly_preload = "/etc/ld.so.preload"
+
 fun poly_runtime_library path = String.isPrefix "libpolyml.so." (OS.Path.file path)
 
 fun record_dir project =
@@ -158,6 +160,12 @@ fun decode {marked} text : record =
         if not marked orelse (valid_stamp_id (#dev stamp) andalso valid_stamp_id (#ino stamp))
         then stamp else PR.bad "stamp identity"
       end
+    fun valid_action_target [target, source] =
+          (case (PR.fields_on #" " target, PR.fields_on #" " source) of
+               (["target", name], ["source", package, path]) =>
+                 name <> "" andalso package <> "" andalso path <> ""
+             | _ => false)
+      | valid_action_target _ = false
     fun require condition field = if marked andalso not (condition ()) then PR.bad field else ()
     fun set field value =
       (if isSome (!field) then duplicate := true else (); field := SOME value)
@@ -187,11 +195,14 @@ fun decode {marked} text : record =
               | (#"n", [value, path]) => (set name value; metadata := SOME path)
               | (#"a", [head, tail]) => set action {head = split head, tail = split tail}
               | (#"p", [runtime, toolchain_line, deps_key, target, body, options, timing, spec_files]) =>
-                  (require (fn () => valid_digest runtime andalso valid_digest deps_key) "action digests";
-                   require (fn () => target <> "") "missing action target";
-                   set spec {runtime = runtime, toolchain_line = toolchain_line, deps_key = deps_key,
-                             target = split target, body = split body, options = split options,
-                             timing = split timing, files = split spec_files})
+                  let val target = split target
+                  in
+                    require (fn () => valid_digest runtime andalso valid_digest deps_key) "action digests";
+                    require (fn () => valid_action_target target) "action target";
+                    set spec {runtime = runtime, toolchain_line = toolchain_line, deps_key = deps_key,
+                              target = target, body = split body, options = split options,
+                              timing = split timing, files = split spec_files}
+                  end
               | (#"x", [values]) => set scratch (split values)
               | (#"z", [selected, universe]) =>
                   set plan_size {selected = PR.parse_int selected, universe = PR.parse_int universe}
@@ -249,7 +260,8 @@ fun decode {marked} text : record =
                                not (OS.Path.isAbsolute (#poly_runtime invocation) andalso
                                     poly_runtime_library (#poly_runtime invocation) andalso
                                     #poly_runtime invocation <> #poly invocation andalso
-                                    stamped (#poly_runtime invocation) inputs)) orelse
+                                    stamped (#poly_runtime invocation) inputs andalso
+                                    List.exists (fn path => path = poly_preload) absent)) orelse
                               (marked andalso not (stamped (#path script) (!files)))
                            then PR.bad "checkout stamps"
                            else SOME {invocation = invocation, absent = absent, bindings = bindings, files = inputs}
@@ -290,7 +302,6 @@ local
   structure Cache = HolbuildHolSharedCache
   exception Unobserved
   fun require ok = if ok then () else raise Unobserved
-  val preload = "/etc/ld.so.preload"
 
   fun trace_poly poly =
     let
@@ -325,7 +336,7 @@ fun poly_runtime_evidence poly =
   let
     val _ = require (not (List.exists (fn entry => String.isPrefix "GLIBC_TUNABLES=" entry orelse
                                 (String.isPrefix "LD_" entry andalso not (String.isPrefix "LD_LIBRARY_PATH=" entry)))
-                       (Posix.ProcEnv.environ ())) andalso not (present preload))
+                       (Posix.ProcEnv.environ ())) andalso not (present poly_preload))
     val _ = require (File.with_input_stream (#1 (File.open_regular poly))
                        (fn input => TextIO.inputN (input, 4)) = "\127ELF")
     val observation as (library, loaded, paths, directories) = trace_poly poly
@@ -336,7 +347,7 @@ fun poly_runtime_evidence poly =
         | NONE => raise Unobserved
     val files = map (fn path => (path, stamp path)) present_paths
     val bindings = map (fn path => (path, resolved_path path)) directories
-    val absent = preload :: missing
+    val absent = poly_preload :: missing
     val _ = require (List.all present loaded andalso observation = trace_poly poly andalso
                      List.all (fn (path, st) => HolbuildStatCache.same_ident (st, stamp path)) files andalso
                      List.all (not o present) absent andalso

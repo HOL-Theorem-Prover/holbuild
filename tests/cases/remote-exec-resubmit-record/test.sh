@@ -886,7 +886,7 @@ reject_marked() {
 }
 
 for damage in T z a x stamp-time stamp-device stamp-inode stamp-size file-digest input-digest deps-digest runtime-digest \
-    missing-script duplicate-N missing-executable missing-poly missing-poly-runtime wrong-poly-runtime input-path empty-target \
+    missing-script duplicate-N missing-executable missing-poly missing-poly-runtime wrong-poly-runtime input-path empty-target missing-target-line missing-preload \
     legacy-row blank-line missing-tag no-final-newline; do
   reset_marked_record
   python3 - "${record[0]}" "$damage" "$project/src/input.txt" <<'PY'
@@ -911,16 +911,24 @@ elif damage == "missing-tag":
     lines.insert(-2, b"\x01untagged")
 elif damage == "no-final-newline":
     lines.pop()
-elif damage in ("deps-digest", "runtime-digest", "empty-target"):
+elif damage in ("deps-digest", "runtime-digest", "empty-target", "missing-target-line"):
     index = row_index(b"p")
     fields = lines[index].split(b"\x01")
     if damage == "runtime-digest":
         fields[0] = b"pinvalid"
     elif damage == "empty-target":
         fields[3] = b""
+    elif damage == "missing-target-line":
+        fields[3] = fields[3].split(b"\x02", 1)[1]
     else:
         fields[2] = b"invalid"
     lines[index] = b"\x01".join(fields)
+elif damage == "missing-preload":
+    index = row_index(b"N")
+    absent, bindings = lines[index][1:].split(b"\x01")
+    paths = absent.split(b"\x02")
+    paths.remove(b"/etc/ld.so.preload")
+    lines[index] = b"N" + b"\x01".join([b"\x02".join(paths), bindings])
 elif damage == "duplicate-N":
     row, = (line for line in lines if line.startswith(b"N"))
     lines.insert(-2, row)
@@ -1280,7 +1288,7 @@ rm -f "$record_dir"/*
 
 # A cold generator must not prevent a record for the theory that loaded it.
 rm -f "$record_dir"/*
-mkdir "$project/gen"
+[[ ! -e "$project/gen" ]]
 printf 'structure CheckoutGenerated = struct end\n' > "$project/generated.in"
 sed -i 's/^members = \["src"\]/members = ["src", "gen"]/' "$project/holproject.toml"
 cat >> "$project/holproject.toml" <<'TOML'
