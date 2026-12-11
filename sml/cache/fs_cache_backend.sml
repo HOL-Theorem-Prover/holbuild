@@ -263,7 +263,7 @@ fun test_gate variable =
       SOME path => ignore (read_text path)
     | NONE => ()
 
-fun with_manifest_mutation cache f =
+fun with_manifest_lock cache f =
   let
     val _ = Mutex.lock manifest_mutex
     fun unlock () = Mutex.unlock manifest_mutex
@@ -271,13 +271,17 @@ fun with_manifest_mutation cache f =
       handle e => (unlock (); raise e)
     fun release () = (HolbuildFileLock.release lock; unlock ())
   in
-    (bump_generation cache;
-     manifest_bumps := !manifest_bumps + 1;
-     test_gate "HOLBUILD_TEST_MANIFEST_BUMPED_GATE";
-     f () before test_gate "HOLBUILD_TEST_MANIFEST_MUTATED_GATE")
-    before release ()
+    f () before release ()
     handle e => (release (); raise e)
   end
+
+fun mutate_manifests cache f =
+  (bump_generation cache;
+   manifest_bumps := !manifest_bumps + 1;
+   test_gate "HOLBUILD_TEST_MANIFEST_BUMPED_GATE";
+   f () before test_gate "HOLBUILD_TEST_MANIFEST_MUTATED_GATE")
+
+fun with_manifest_mutation cache f = with_manifest_lock cache (fn () => mutate_manifests cache f)
 
 fun manifests_settled cache =
   Mutex.trylock manifest_mutex andalso
@@ -318,7 +322,20 @@ fun write_action_repair cache repair {key, text} =
 
 fun write_action cache = write_action_repair cache (fn _ => NONE)
 
-fun remove_action cache key = with_manifest_mutation cache (fn () => remove_file (action_manifest cache key))
+fun entry_present path =
+  (ignore (Posix.FileSys.lstat path); true)
+  handle e as OS.SysErr (_, SOME err) =>
+    if err = Posix.Error.noent orelse err = Posix.Error.notdir then false else raise e
+
+(* Dropping a manifest that isn't there mutates nothing, so it leaves the
+   generation alone; the check is repeated under the lock. *)
+fun remove_action cache key =
+  let
+    val path = action_manifest cache key
+    fun remove () = if entry_present path then mutate_manifests cache (fn () => remove_file path) else ()
+  in
+    if entry_present path then with_manifest_lock cache remove else ()
+  end
 
 fun get_action cache key =
   SOME (read_text (action_manifest cache key)) handle _ => NONE
