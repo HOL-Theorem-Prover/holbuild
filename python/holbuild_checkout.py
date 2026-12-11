@@ -18,6 +18,7 @@ __all__ = ["CheckoutRecord", "validate_checkout"]
 _FORMAT = "holbuild-resubmit-record-v3"
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _FINGERPRINT = re.compile(r"[0-9a-f]{64}-[0-9a-f]{64}")
+_RECORD_INT = re.compile(r"[0-9]{1,9}")
 
 
 class _Decline(ValueError):
@@ -52,6 +53,8 @@ class _Stamp:
     @classmethod
     def parse(cls, text: str) -> _Stamp:
         dev, ino, size, mtime, ctime = text.split("\x03")
+        if not _RECORD_INT.fullmatch(size):
+            raise _Decline("stamp size")
         return cls(int(dev, 16), int(ino, 16), int(size), int(mtime), int(ctime))
 
     @classmethod
@@ -312,6 +315,13 @@ class _Record:
         (script, _, _, _, _, _, _) = single["S"]
         (theory, _) = single["n"]
         (_, _, deps_key, _, _, _, _, _) = single["p"]
+        (hol_stamp, state_stamp, toolchain_racy) = single["T"]
+        (selected, universe) = single["z"]
+        _ = _Stamp.parse(hol_stamp)
+        _ = _Stamp.parse(state_stamp)
+        _ = _racy(toolchain_racy)
+        if not (_RECORD_INT.fullmatch(selected) and _RECORD_INT.fullmatch(universe)):
+            raise _Decline("plan size")
         identity_hash = hashlib.sha256(
             os.fsencode("\n".join(_items(identity)))
         ).hexdigest()
