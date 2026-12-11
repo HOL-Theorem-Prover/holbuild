@@ -12,7 +12,6 @@ datatype action_publish_policy = PutIfAbsent | PutIfAbsentOrSame
 
 datatype fetch_result = Hit | Miss | Corrupt of string
 
-(* What a manifest mutation that bumped the host's generation was for. *)
 datatype manifest_bump =
     Evict | Replace | Stale | Outline | OutlinePublish | Rerun | Mismatch | BlobMissing | BadParent | Retired
   | Transient | Rejected | Settle | Forget | Drop

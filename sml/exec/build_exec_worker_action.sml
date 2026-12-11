@@ -2110,7 +2110,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
          " modules_installed=" ^ Int.toString installed ^ "/" ^ Int.toString missing ^
          " modules_probed=" ^ Int.toString probed ^ " modules_fetched=" ^ Int.toString fetched ^
          " modules_published=" ^ Int.toString published ^
-         String.concat (map (fn (name, n) => " " ^ name ^ "=" ^ LargeInt.toString n) (manifest_bump_phases ())) ^
+         " " ^ Diagnostics.phases_text " " "=" (manifest_bump_phases ()) ^
          trace ^ "\n")
   in
     case failure of

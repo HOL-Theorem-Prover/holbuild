@@ -277,13 +277,17 @@ fun with_manifest_lock cache f =
   end
 
 fun mutate_manifests cache cause f =
-  (bump_generation cache;
-   bump_counts :=
-     (if List.exists (fn (counted, _) => counted = cause) (!bump_counts)
-      then map (fn (counted, n) => (counted, if counted = cause then n + 1 else n)) (!bump_counts)
-      else !bump_counts @ [(cause, 1)]);
-   test_gate "HOLBUILD_TEST_MANIFEST_BUMPED_GATE";
-   f () before test_gate "HOLBUILD_TEST_MANIFEST_MUTATED_GATE")
+  let
+    fun increment [] = [(cause, 1)]
+      | increment ((entry as (counted, n)) :: rest) =
+          if counted = cause then (counted, n + 1) :: rest
+          else entry :: increment rest
+  in
+    bump_generation cache;
+    bump_counts := increment (!bump_counts);
+    test_gate "HOLBUILD_TEST_MANIFEST_BUMPED_GATE";
+    f () before test_gate "HOLBUILD_TEST_MANIFEST_MUTATED_GATE"
+  end
 
 fun with_manifest_mutation cache cause f = with_manifest_lock cache (fn () => mutate_manifests cache cause f)
 
