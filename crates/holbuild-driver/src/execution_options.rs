@@ -132,7 +132,7 @@ impl ExecutionOptions {
         Self {
             cooperation,
             environment: ActionEnvironment::default(),
-            mode: Mode::Quiet,
+            mode: Mode::Normal,
             max_heap,
             heap_store: HeapStore::Disabled,
             checkpoints,

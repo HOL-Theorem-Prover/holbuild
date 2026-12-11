@@ -73,7 +73,11 @@ impl DepsCheckpoint {
     }
 
     pub(crate) fn matches_base(&self, base: &Path) -> bool {
-        resume_parent(&self.path).is_ok_and(|parent| {
+        Self::matches_parent(&self.path, base)
+    }
+
+    pub(crate) fn matches_parent(path: &Path, base: &Path) -> bool {
+        resume_parent(path).is_ok_and(|parent| {
             parent
                 .as_deref()
                 .is_some_and(|parent| same_path(parent, base))

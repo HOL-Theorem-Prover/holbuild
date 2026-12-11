@@ -48,6 +48,8 @@ mod runtime;
 mod saved_state;
 mod scheduler;
 mod session;
+mod shared_heap;
+mod shared_prefix;
 mod source_directives;
 mod sources;
 mod statement_diagnostic;

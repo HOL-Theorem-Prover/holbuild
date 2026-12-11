@@ -389,7 +389,7 @@ fn physical_holdir(final_dir: &Path) -> Result<PathBuf> {
         .join("hol"))
 }
 
-fn platform_value(program: &str, arg: &str) -> String {
+pub(crate) fn platform_value(program: &str, arg: &str) -> String {
     let output = Command::new(program).arg(arg).output();
     parse_libc_version(
         output

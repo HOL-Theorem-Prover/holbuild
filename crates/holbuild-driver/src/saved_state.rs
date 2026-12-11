@@ -117,6 +117,14 @@ pub(crate) fn supports_module_heaps(path: &Path) -> Result<bool, Unreadable> {
     Ok(word(&reader.header, 8) != 2)
 }
 
+pub(crate) fn has_external_modules(path: &Path) -> Result<bool, Unreadable> {
+    let reader = Reader::open(path)?;
+    if &reader.header[..8] != b"POLYSAVE" {
+        return Err(unreadable("file is not a Poly/ML state"));
+    }
+    Ok(reader.header.len() == 104 && word(&reader.header, 96) != 0)
+}
+
 pub(crate) fn resume_parent(path: &Path) -> Result<Option<PathBuf>, Unreadable> {
     let mut reader = Reader::open(path)?;
     if &reader.header[..8] != b"POLYSAVE" {
