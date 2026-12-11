@@ -46,19 +46,19 @@ fun load_without_holdir holdir =
   let val project = load ()
   in reject_holdir holdir; project end
 
-fun project_hol_holdir kernel_variant jobs project =
+fun project_hol_holdir acquire kernel_variant project =
   let val resolution = {kernel_variant = kernel_variant}
   in
     (ignore (HolbuildProjectGraph.resolve {project = project, resolution = resolution});
      case HolbuildProject.resolved_hol_dependency_with resolution project of
          SOME (HolbuildProject.Dependency {source = HolbuildProject.GitSource {git, rev}, ...}) =>
-           HolbuildHolSharedCache.ensure_built_with_kernel jobs
-             {git = git, rev = rev, kernel_variant = kernel_variant}
+           acquire {git = git, rev = rev, kernel_variant = kernel_variant}
        | _ => raise Error "schema 2 project has no dependencies.hol")
   end
 
 fun effective_toolchain kernel_variant holdir maxheap jobs : HolbuildToolchain.t =
-  {holdir = project_hol_holdir kernel_variant jobs (load_without_holdir holdir),
+  {holdir = project_hol_holdir (HolbuildHolSharedCache.ensure_built_with_kernel jobs)
+              kernel_variant (load_without_holdir holdir),
    maxheap = maxheap, kernel_variant = kernel_variant}
 
 fun toolchain_for_command holdir maxheap jobs args =
@@ -91,8 +91,13 @@ fun context kernel_variant =
   end
 
 fun buildhol holdir jobs args =
-  let val tc = effective_toolchain (parse_kernel_variant "buildhol" args) holdir NONE jobs
-  in print (#holdir tc ^ "\n") end
+  let
+    val remote_only = ref false
+    val flags = HolbuildCliOptions.split_switches [("--remote-only", remote_only)] args
+    val kernel = parse_kernel_variant "buildhol" flags
+    val acquire = if !remote_only then HolbuildHolSharedCache.require_ready_with_kernel
+                  else HolbuildHolSharedCache.ensure_built_with_kernel jobs
+  in print (project_hol_holdir acquire kernel (load_without_holdir holdir) ^ "\n") end
 
 fun reject_object_target target =
   if List.exists (fn suffix => String.isSuffix suffix target) [".uo", ".ui", ".dat", ".art"] then

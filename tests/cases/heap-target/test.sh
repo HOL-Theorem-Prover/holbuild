@@ -68,8 +68,10 @@ assert len(records)==5, records
 assert all(len(r['plans'])==1 for r in records), records
 assert records[0]['plans'][0]['cold_worktree']
 assert not records[1]['plans'][0]['cold_worktree']
+assert records[1]['local_hol_starts']==1, records[1]
 assert [s['name'] for s in records[2]['plans'][0]['changed_sources']]==['ATheory'], records[2]
 assert [s['name'] for s in records[3]['plans'][0]['changed_sources']]==['runtests'], records[3]
+assert records[3]['local_hol_starts']==1, records[3]
 assert not records[4]['plans'][0]['changed_sources'], records[4]
 PYCODE
 

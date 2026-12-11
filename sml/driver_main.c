@@ -19,12 +19,63 @@
    command line (/proc/self/cmdline, which holbuild reads for the runtime
    options a user gave) doesn't hold the defaults. */
 
+#include <errno.h>
+#include <spawn.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
 
 struct _exportDescription;
 extern struct _exportDescription poly_exports;
 extern int polymain(int argc, char **argv, struct _exportDescription *exports);
+extern char **environ;
+
+/* Preserve the distinction between an exit code and a signal across the
+   process group's shell. The status file exists only after a child ran. */
+static int record_child_status(const char *path, char **argv)
+{
+    pid_t pid;
+    int status;
+    int error = posix_spawnp(&pid, argv[0], NULL, NULL, argv, environ);
+    if (error != 0) {
+        fprintf(stderr, "%s: %s\n", argv[0], strerror(error));
+        return 125;
+    }
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited == -1 && errno == EINTR);
+    if (waited == -1) {
+        perror("waitpid");
+        return 125;
+    }
+    struct rusage usage;
+    if (getrusage(RUSAGE_CHILDREN, &usage) != 0) {
+        perror("getrusage");
+        return 125;
+    }
+    long long cpu_ms =
+        ((long long)usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) * 1000 +
+        (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1000;
+#if defined(__APPLE__)
+    long peak_mb = usage.ru_maxrss / (1024 * 1024);
+#else
+    long peak_mb = usage.ru_maxrss / 1024;
+#endif
+    FILE *result = fopen(path, "w");
+    if (result == NULL) {
+        perror(path);
+        return 125;
+    }
+    int exited = WIFEXITED(status);
+    int written = fprintf(result, "%s %d %lld %ld\n",
+        exited ? "exit" : "signal", exited ? WEXITSTATUS(status) : WTERMSIG(status),
+        cpu_ms, peak_mb);
+    int closed = fclose(result);
+    return written >= 0 && closed == 0 ? 0 : 125;
+}
 
 static int sizes_heap(const char *arg)
 {
@@ -34,6 +85,8 @@ static int sizes_heap(const char *arg)
 
 int main(int argc, char **argv)
 {
+    if (argc >= 4 && strcmp(argv[1], "--internal-record-child-status") == 0)
+        return record_child_status(argv[2], argv + 3);
     for (int i = 1; i < argc; i++)
         if (sizes_heap(argv[i]))
             return polymain(argc, argv, &poly_exports);
