@@ -2386,6 +2386,7 @@ rm "$state/keep-going" "$state/strip-probe-block"
 expect_exit marked-good-unchecked 1 "$status"
 require_grep "has no probe-points block" "$tmpdir/marked-good-unchecked.log"
 require_no_grep "building.*locally" "$tmpdir/marked-good-unchecked.log"
+require_no_grep "Failed to prove theorem" "$tmpdir/marked-good-unchecked.log"
 
 # The failed proof's own log being out of reach doesn't start its local rerun
 # before the passing target's block is checked.
