@@ -1461,7 +1461,7 @@ async def test_tail_hosts_empty_once_demand_falls_after_a_peak_ran_every_theory_
             name = f"s{step}"
             await submit_text(http, batch_text([name], theories={name: f"t{step % theories}"}))
             host, claim = await asyncio.wait_for(claimed.get(), 10)
-            running.append((host, f"s{step}", claim))
+            running.append((host, name, claim))
             tail_leases.append(sum(h in hosts[2:] for h, _, _ in running))
     finally:
         for task in waiting:
