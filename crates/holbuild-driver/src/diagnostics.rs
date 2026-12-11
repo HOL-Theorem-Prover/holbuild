@@ -30,10 +30,26 @@ pub(crate) struct FailureReport<'a> {
 }
 
 impl FailureReport<'_> {
-    pub(crate) fn render(&self) -> Failure {
+    pub(crate) fn render(&self, child_log: Option<&Path>) -> Failure {
         let lines: Vec<_> = self.log.lines().collect();
         let static_error = static_error(&self.source.path, self.source_text, &lines);
         let is_static = static_error.is_some();
+        if let Some(path) = child_log
+            && self.timeout.is_none()
+            && !is_static
+            && self
+                .scan
+                .is_none_or(|scan| scan.proofs.is_empty() && scan.terminations.is_empty())
+        {
+            return Failure {
+                detail: format!(
+                    "{FAILED}\n{}{}",
+                    exit_detail(self.code, self.log),
+                    log_tail(path)
+                ),
+                retained_log: Some(path.to_owned()),
+            };
+        }
         let failure = if let Some(timeout) = self.timeout {
             timeout_heading(timeout, &self.source.logical)
         } else {
@@ -555,6 +571,34 @@ fn append_retained_log(output: &mut String, path: &Path, size: usize) {
         writeln!(output, "instrumented log warning: log is {size} bytes (>64 KiB); do not read the whole log.              Use the summary above; only read targeted ranges if explicitly needed.").ok();
     }
     writeln!(output, "instrumented log: {}", path.display()).ok();
+}
+
+pub(crate) fn log_tail(path: &Path) -> String {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let contents = (|| {
+        let mut file = std::fs::File::open(path)?;
+        let bytes = file.metadata()?.len();
+        file.seek(SeekFrom::Start(bytes.saturating_sub(65_536)))?;
+        let mut tail = Vec::new();
+        file.take(65_536).read_to_end(&mut tail)?;
+        Ok::<_, std::io::Error>(tail)
+    })();
+    let Ok(tail) = contents else {
+        return format!("child log was not created: {}", path.display());
+    };
+    let prefix = tail.strip_suffix(b"\n").unwrap_or(&tail);
+    let start = prefix
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, byte)| **byte == b'\n')
+        .nth(79)
+        .map_or(0, |(index, _)| index + 1);
+    format!(
+        "--- child log tail ---\n{}\n--- end child log tail ---\nchild log: {}",
+        String::from_utf8_lossy(&tail[start..]),
+        path.display()
+    )
 }
 
 #[cfg(test)]

@@ -11,10 +11,11 @@ use holbuild_core::{
     ActionFailure, ActionResult, ChildOutput, ChildSpec, ResultStatus, SETUP_FAILED, file_sha256,
 };
 
+use crate::diagnostics::log_tail;
 use crate::remote::{CacheBlob, CacheClient, CacheRead, RemoteAction};
 
 use super::child::Observation;
-use super::diagnostics::{Diagnostic, child_failure, log_tail, oom_kills};
+use super::diagnostics::{Diagnostic, child_failure, oom_kills};
 use super::inputs::WorkerFiles;
 use super::spec::{RunContext, RunPlan, SCRIPT_NAME};
 use super::{Failure, Options, RUN_LOG, fail};

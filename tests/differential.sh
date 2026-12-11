@@ -58,6 +58,7 @@ run() {
     echo "exit=$?" > "$out/status"
   )
   sed -i -E 's/finished in [0-9.]+s/finished/; s/"elapsed_ms":[0-9]+/"elapsed_ms":0/; s/elapsed=[0-9.]+s/elapsed=0s/' "$out/stdout"
+  sed -i -E 's/^(holbuild hol-phases [a-z]+)=[0-9]+$/\1=TIME/' "$out/stderr"
   sed -i -e "s|$P|PROJECT|g" -e "s|$TMP/cache-$side|CACHE|g" "$out/stdout" "$out/stderr"
   for dir in obj dep generate; do
     if [[ -d "$P/.holbuild/$dir" ]]; then cp -R "$P/.holbuild/$dir" "$out/$dir"; fi
@@ -617,6 +618,15 @@ compare_cli theory-local-missing-scratch build --scratch-input "$P/missing.txt" 
 project theory-static-error
 write_action_theorem "$P" Fail "" fails "unknown_tactic"
 compare theory-static-error . --skip-checkpoints
+
+project theory-uncaught-exception
+cat > "$P/src/FailScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "Fail";
+val _ = print "child failure debug marker\n";
+val _ = raise Fail "forced child failure";
+SML
+compare theory-uncaught-exception
 
 project command-word
 module src/A.sml A

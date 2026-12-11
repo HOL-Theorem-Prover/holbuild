@@ -956,13 +956,12 @@ impl<'a> Theory<'a> {
     ) -> Result<diagnostics::Failure> {
         let retain_log = run.options.mode != Mode::Json || run.options.retain_debug_artifacts;
         let log = self.log.with_file_name("instrumented-failure.log");
-        if retain_log {
-            copy_atomic(&self.log, &log)?;
-        }
         let contents = fs::read(&self.log)?;
         let text = String::from_utf8_lossy(&contents);
         let timeout = fs::read_to_string(&run.timeout_marker).ok();
-        Ok(diagnostics::FailureReport {
+        let child_log =
+            (self.worker.is_none() && run.options.mode != Mode::Json).then_some(self.log.as_path());
+        let failure = diagnostics::FailureReport {
             source: self.source,
             source_text: &run.source_text,
             source_name: &run.source_name,
@@ -974,7 +973,11 @@ impl<'a> Theory<'a> {
             trace_steps: run.options.tracing.steps,
             code,
         }
-        .render())
+        .render(child_log);
+        if failure.retained_log.as_deref() == Some(log.as_path()) {
+            copy_atomic(&self.log, &log)?;
+        }
+        Ok(failure)
     }
 
     pub(crate) fn staged(&self, suffix: &str) -> PathBuf {
