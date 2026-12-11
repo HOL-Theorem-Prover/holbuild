@@ -129,7 +129,7 @@ fun encode ({fingerprint, identity, checkout, toolchain = {hol, state, racy}, me
        [PR.line "E" [""]])
   end
 
-fun decode text : record =
+fun decode {marked} text : record =
   let
     val fingerprint = ref NONE val identity = ref NONE val toolchain = ref NONE val script = ref NONE
     val action = ref NONE val spec = ref NONE val scratch = ref NONE val name = ref NONE val metadata = ref NONE
@@ -139,6 +139,23 @@ fun decode text : record =
     val duplicate = ref false
     val members = ref [] val dirs = ref [] val files = ref [] val input_dirs = ref []
     val split = PR.split_items
+    fun valid_digest value =
+      size value = 64 andalso CharVector.all (fn c => Char.isHexDigit c andalso not (Char.isUpper c)) value
+    fun valid_fingerprint value =
+      case PR.fields_on #"-" value of
+          [head, tail] => valid_digest head andalso valid_digest tail
+        | _ => false
+    fun valid_stamp_id value =
+      value = "0" orelse
+      (value <> "" andalso size value <= 16 andalso String.sub (value, 0) <> #"0" andalso
+       CharVector.all (fn c => Char.isHexDigit c andalso not (Char.isLower c)) value)
+    fun parse_stamp text =
+      let val stamp = PR.parse_stamp text
+      in
+        if not marked orelse (valid_stamp_id (#dev stamp) andalso valid_stamp_id (#ino stamp))
+        then stamp else PR.bad "stamp identity"
+      end
+    fun require condition field = if marked andalso not (condition ()) then PR.bad field else ()
     fun set field value =
       (if isSome (!field) then duplicate := true else (); field := SOME value)
     fun watch_entries text =
@@ -150,53 +167,67 @@ fun decode text : record =
           {loads = split loads, uses = split uses, extra_deps = split extra_deps,
            extra_outputs = split extra_outputs, holdep_mentions = split holdep_mentions}
       | deps _ = PR.bad "dependency facts"
-    fun entry [""] = ()
-      | entry [] = ()
+    fun entry [""] = if marked then PR.bad "empty row" else ()
+      | entry ("" :: _) = PR.bad "missing row tag"
+      | entry [] = PR.bad "empty row"
       | entry (first :: rest) =
           if !complete then PR.bad "text after the end marker"
           else
             case (String.sub (first, 0), String.extract (first, 1, NONE) :: rest) of
-                (#"F", [value]) => set fingerprint value
+                (#"F", [value]) =>
+                  (require (fn () => valid_fingerprint value) "fingerprint"; set fingerprint value)
               | (#"I", [values]) => set identity (split values)
               | (#"T", [hol, state, racy]) =>
-                  set toolchain {hol = PR.parse_stamp hol, state = PR.parse_stamp state, racy = PR.parse_bool racy}
+                  set toolchain {hol = parse_stamp hol, state = parse_stamp state, racy = PR.parse_bool racy}
               | (#"S", path :: cache_path :: facts) =>
                   set script {path = path, cache_path = cache_path, deps = deps facts}
               | (#"n", [value, path]) => (set name value; metadata := SOME path)
               | (#"a", [head, tail]) => set action {head = split head, tail = split tail}
               | (#"p", [runtime, toolchain_line, deps_key, target, body, options, timing, spec_files]) =>
-                  set spec {runtime = runtime, toolchain_line = toolchain_line, deps_key = deps_key,
-                                target = split target, body = split body, options = split options,
-                                timing = split timing, files = split spec_files}
+                  (require (fn () => valid_digest deps_key) "dependency key";
+                   set spec {runtime = runtime, toolchain_line = toolchain_line, deps_key = deps_key,
+                             target = split target, body = split body, options = split options,
+                             timing = split timing, files = split spec_files})
               | (#"x", [values]) => set scratch (split values)
               | (#"z", [selected, universe]) =>
                   set plan_size {selected = PR.parse_int selected, universe = PR.parse_int universe}
               | (#"C", [cwd, executable, holdir, poly, argv, env_skip, env_names, env]) =>
-                  set invocation {cwd = cwd, executable = executable, holdir = holdir, poly = poly, argv = argv, env_skip = split env_skip,
-                                      env_names = split env_names, env = env}
+                  (require (fn () => valid_digest argv andalso valid_digest env) "invocation digest";
+                   set invocation {cwd = cwd, executable = executable, holdir = holdir, poly = poly, argv = argv,
+                                   env_skip = split env_skip, env_names = split env_names, env = env})
               | (#"N", [paths, bindings]) =>
                   set absent (split paths, map (fn item =>
                     case PR.split_parts item of [path, real] => (path, real) | _ => PR.bad "checkout path")
                     (split bindings))
-              | (#"M", [path, kind]) => members := (path, kind) :: !members
+              | (#"M", [path, kind]) =>
+                  (require (fn () => kind = "d" orelse kind = "f" orelse kind = "n") "member kind";
+                   members := (path, kind) :: !members)
               | (#"D", [path, st, racy, entries]) =>
-                  dirs := {path = path, stamp = PR.parse_stamp st, racy = PR.parse_bool racy,
+                  dirs := {path = path, stamp = parse_stamp st, racy = PR.parse_bool racy,
                            entries = watch_entries entries} :: !dirs
               | (tag, [path, st, racy, hash]) =>
                   if tag = #"f" orelse tag = #"u" then
                     let val into = if tag = #"f" then files else identity_files
-                    in into := {path = path, stamp = PR.parse_stamp st, racy = PR.parse_bool racy, hash = hash} :: !into end
+                    in
+                      require (fn () => valid_digest hash) "file digest";
+                      into := {path = path, stamp = parse_stamp st, racy = PR.parse_bool racy, hash = hash} :: !into
+                    end
                   else PR.bad ("line " ^ str tag)
               | (#"d", [path, st, racy]) =>
-                  input_dirs := {path = path, stamp = PR.parse_stamp st, racy = PR.parse_bool racy} :: !input_dirs
-              | (#"b", [_, _]) => ()
+                  input_dirs := {path = path, stamp = parse_stamp st, racy = PR.parse_bool racy} :: !input_dirs
+              | (#"b", [_, _]) => if marked then PR.bad "legacy row" else ()
               | (#"E", [""]) => complete := true
               | (tag, _) => PR.bad ("line " ^ str tag)
+    fun rows [[""]] = ()
+      | rows (row :: rest) = (entry row; rows rest)
+      | rows [] = if marked then PR.bad "missing final newline" else ()
     val _ = case PR.lines_fields text of
-                [first] :: rest => if first = format then List.app entry rest else PR.bad ("format " ^ first)
+                [first] :: rest => if first = format then rows rest else PR.bad ("format " ^ first)
               | _ => PR.bad "format"
     fun get (SOME value) = value
       | get NONE = PR.bad "a line is missing"
+    val script = get (!script)
+    fun stamped path = List.exists (fn (file : PR.file) => #path file = path)
   in
     if not (!complete) then PR.bad "the record ends early"
     else
@@ -206,16 +237,17 @@ fun decode text : record =
                      | (SOME invocation, SOME (absent, bindings)) =>
                          let
                            val inputs = rev (!identity_files)
-                           fun stamped path = List.exists (fn (file : PR.file) => #path file = path) inputs
                          in
-                           if !duplicate orelse not (stamped (#executable invocation) andalso stamped (#poly invocation))
+                           if !duplicate orelse
+                              not (stamped (#executable invocation) inputs andalso stamped (#poly invocation) inputs) orelse
+                              (marked andalso not (stamped (#path script) (!files)))
                            then PR.bad "checkout stamps"
                            else SOME {invocation = invocation, absent = absent, bindings = bindings, files = inputs}
                          end
                      | _ => PR.bad "checkout stamps"),
        toolchain = get (!toolchain),
        members = rev (!members), dirs = rev (!dirs), files = rev (!files), input_dirs = rev (!input_dirs),
-       script = get (!script), name = get (!name), metadata = get (!metadata), action = get (!action), spec = get (!spec), scratch = get (!scratch),
+       script = script, name = get (!name), metadata = get (!metadata), action = get (!action), spec = get (!spec), scratch = get (!scratch),
        plan_size = get (!plan_size)}
   end
 
@@ -506,7 +538,7 @@ fun legacy_record project (tc : HolbuildToolchain.t) argv plan_identity =
                       (PR.records_newest_first dir)) of
                 SOME text => text
               | NONE => decline "no re-submit record"
-    val record = decode text handle PR.Error msg => decline msg
+    val record = decode {marked = false} text handle PR.Error msg => decline msg
     val _ = if #fingerprint record = fingerprint then () else decline "the record names other inputs"
     val _ = mark "read"
     val {hol, state, racy} = #toolchain record
@@ -541,7 +573,7 @@ fun checkout_record project (tc : HolbuildToolchain.t) =
     val argv = argv_stamp ()
     fun load path =
       let
-        val record = decode (File.read_regular_text path)
+        val record = decode {marked = true} (File.read_regular_text path)
       in
         case record of
             {checkout = SOME {invocation, ...}, ...} =>
