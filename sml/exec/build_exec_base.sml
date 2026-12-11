@@ -1043,14 +1043,15 @@ fun claim_extra_outputs project plan node outputs =
         val applied = ref []
         fun apply (entry as (path, output, previous)) =
           (Option.app (invalidate_owner_metadata project) previous;
-           applied := entry :: !applied;
-           write_text path (extra_output_claim_text owner output))
+           write_text path (extra_output_claim_text owner output);
+           applied := entry :: !applied)
         fun undo (path, _, NONE) = remove_file path
           | undo (path, output, SOME previous) =
               write_text path (extra_output_claim_text previous output)
       in
         List.app apply changes
-        handle e => (List.app undo (!applied); raise e)
+        handle e => (List.app (fn entry => undo entry handle Error _ => ()) (!applied);
+                     raise e)
       end
     fun scan [] = ()
       | scan (remaining as output :: rest) =
