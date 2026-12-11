@@ -1357,11 +1357,14 @@ fun plan_runs tc project planned jobs {keep_specs}
                          HolbuildStatus.message_stderr ("holbuild: run-action: omitting staged theory " ^ name ^
                            " (its closure is not available in either cache)\n")
                       | _ => ()) stages
-    fun required_closure () =
-      unique_nodes (List.concat (map cone (List.mapPartial #1 loads @ targets @ startup_nodes)))
     fun load_closure () =
-      unique_nodes (required_closure () @ List.concat (List.mapPartial
-        (fn (_, SOME (PlannedContext node)) => SOME (cone node) | _ => NONE) stages))
+      let
+        val required = List.mapPartial #1 loads @ targets @ startup_nodes
+        val staged = List.mapPartial
+          (fn (_, SOME (PlannedContext node)) => SOME node | _ => NONE) stages
+      in
+        unique_nodes (List.concat (map cone (required @ staged)))
+      end
     val run_text_tail =
       ["script=" ^ script_sha256] @
       map (fn {rel, path} => "support=" ^ rel ^ "@" ^ hash_file path) supports @

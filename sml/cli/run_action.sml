@@ -56,7 +56,7 @@ fun parse (tc : HolbuildToolchain.t) args =
     val streams = ref false
     val timeout = ref NONE
     val held = ref NONE
-    fun push r x = r := !r @ [x]
+    fun push r x = r := x :: !r
     fun once flag r value =
       if isSome (!r) then raise Error ("run-action takes one " ^ flag) else r := SOME value
     fun timeout_option text =
@@ -122,8 +122,9 @@ fun parse (tc : HolbuildToolchain.t) args =
         | NONE => usage "run-action needs --script"
     val request =
       Client.run_request (#holdir tc)
-        {targets = targets, script = script, supports = !supports, loads = !loads,
-         outputs = !outputs, timeout = !timeout, closure = !closure, streams = !streams, stages = !stages}
+        {targets = targets, script = script, supports = rev (!supports), loads = rev (!loads),
+         outputs = rev (!outputs), timeout = !timeout, closure = !closure, streams = !streams,
+         stages = rev (!stages)}
     val mode =
       if !export_only then Export request
       else
@@ -282,7 +283,7 @@ fun execute report (tc : HolbuildToolchain.t) project jobs planned_runs with_pro
           handle HolbuildRemoteCache.Unavailable _ => false
                | e => (error := SOME e; false))
         fetches
-    val fetch_error = List.find Option.isSome (map (! o #3) fetches)
+    val fetch_error = HolbuildStatus.first_some (! o #3) fetches
     val _ =
       if null missing orelse fetch_only then ()
       else stopped := SOME ("could not fetch the results of " ^ Int.toString (length missing) ^
@@ -292,7 +293,7 @@ fun execute report (tc : HolbuildToolchain.t) project jobs planned_runs with_pro
          [#name run, #run_key run, if Option.isSome (!result) then status else "missing"] ^ "\n") else ();
        (run, Option.getOpt (!result, NoResult)))
     val runs = map result fetches
-    val _ = case fetch_error of SOME (SOME e) => raise e | _ => ()
+    val _ = case fetch_error of SOME e => raise e | NONE => ()
     val _ =
       if (streams orelse not (null stages)) andalso
          List.exists (fn (_, WorkerFailed "input-missing") => true | _ => false) runs

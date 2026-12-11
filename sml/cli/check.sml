@@ -556,28 +556,27 @@ fun run tc cli_jobs args =
   let
     val ({url, remote_only}, args) = BuildOptions.split_remote_prebuild_flags "check" args
     val (priority, args) = BuildOptions.split_build_priority args
-    val (needs_hol, selectors) =
+    datatype check_mode = Plain | Fingerprint | WithFingerprints
+    val (mode, selectors) =
       case args of
-          "--fingerprint" :: rest => (true, rest)
-        | "--with-fingerprints" :: rest => (true, rest)
-        | _ => (false, args)
+          "--fingerprint" :: rest => (Fingerprint, rest)
+        | "--with-fingerprints" :: rest => (WithFingerprints, rest)
+        | _ => (Plain, args)
     val _ =
       case List.find (String.isPrefix "-") selectors of
           SOME flag => raise Error ("unknown check option: " ^ flag)
         | NONE => ()
     val build_mode =
       case url of
-          SOME u => Build.remote_prebuild_mode u (remote_only orelse needs_hol) (Option.getOpt (priority, 0))
+          SOME u => Build.remote_prebuild_mode u (remote_only orelse mode <> Plain) (Option.getOpt (priority, 0))
         | NONE => Build.BuildTargets
   in
-    case args of
-        "--fingerprint" :: (theories as _ :: _) => check_fingerprint tc cli_jobs build_mode theories
-      | [] => raise Error "usage: holbuild check THEORY[:THEOREM] [THEORY[:THEOREM] ...] | check --fingerprint THEORY [THEORY ...]"
-      | ["--fingerprint"] => raise Error "check --fingerprint requires at least one theory"
-      | "--with-fingerprints" :: (selectors as _ :: _) =>
-          check_selectors tc cli_jobs build_mode {with_fingerprints = true} selectors
-      | ["--with-fingerprints"] => raise Error "check --with-fingerprints requires at least one selector"
-      | selectors => check_selectors tc cli_jobs build_mode {with_fingerprints = false} selectors
+    case (mode, selectors) of
+        (Plain, []) => raise Error "usage: holbuild check THEORY[:THEOREM] [THEORY[:THEOREM] ...] | check --fingerprint THEORY [THEORY ...]"
+      | (Fingerprint, []) => raise Error "check --fingerprint requires at least one theory"
+      | (WithFingerprints, []) => raise Error "check --with-fingerprints requires at least one selector"
+      | (Fingerprint, _) => check_fingerprint tc cli_jobs build_mode selectors
+      | _ => check_selectors tc cli_jobs build_mode {with_fingerprints = mode = WithFingerprints} selectors
   end
 
 end

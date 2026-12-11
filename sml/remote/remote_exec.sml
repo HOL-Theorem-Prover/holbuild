@@ -444,8 +444,10 @@ fun follow_reporting report_events url batch_id (on_change : string * string * s
               val _ = if Option.getOpt (attempts, 0) > 1
                       then retried := Binaryset.add (!retried, key) else ()
               val theory = json_string_field "theory" line
+              val action_name = Option.getOpt (theory, key)
             in
-              names := Binarymap.insert (!names, key, Option.getOpt (theory, key));
+              (if Binarymap.peek (!names, key) = SOME action_name then ()
+               else names := Binarymap.insert (!names, key, action_name));
               if Option.map (fn (_, status, detail) => (status, detail)) previous = SOME (status, detail) then ()
               else
                 (sequence := !sequence + 1;
