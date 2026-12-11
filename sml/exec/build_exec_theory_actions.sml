@@ -182,12 +182,12 @@ fun saved_chain (real_root, deps_loaded, store, base_state) point =
             | NONE => raise Base.Error "a probe point's deps heap has no parent")
        else if is_base path then beyond n path
        else
-         case (checked (fn p => plain p andalso inside p) path; PolyML.SaveState.showParent path) of
+         case (ignore (checked (fn p => plain p andalso inside p) path); PolyML.SaveState.showParent path) of
              SOME parent =>
                if is_deps parent orelse is_base parent orelse inside parent then path :: within (n + 1) parent
                else raise Base.Error ("a probe point's parent leaves the checkpoint tree: " ^ parent)
            | NONE => raise Base.Error "a probe point's parent chain does not reach the deps heap")
-  in (checked (fn p => plain p andalso inside p) point; within 0 point) end
+  in (ignore (checked (fn p => plain p andalso inside p) point); within 0 point) end
 
 (* A module file a shared heap may list: not one of a store's control
    files (module_store_unsupported, module_store_base_theories). *)
