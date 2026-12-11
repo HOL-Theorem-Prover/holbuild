@@ -1,15 +1,72 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail};
 use holbuild_core::{ChildOutput, ChildSpec, Supervised, file_sha256, sha256_hex};
 use serde::Deserialize;
 
 use super::{package_relative, under};
+use crate::cli::Invocation;
 use crate::files::write_atomic;
 use crate::kv;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum GeneratorDiagnostics {
+    #[default]
+    Text,
+    Json,
+    RetainedJson,
+}
+
+impl GeneratorDiagnostics {
+    pub(crate) fn read(invocation: &Invocation) -> Self {
+        match (
+            invocation.flag("json"),
+            invocation.flag("retain-debug-artifacts"),
+        ) {
+            (false, _) => Self::Text,
+            (true, false) => Self::Json,
+            (true, true) => Self::RetainedJson,
+        }
+    }
+
+    fn failure(self, name: &str, log: &Path) -> GeneratorFailure {
+        let detail = match self {
+            Self::Text => format!("; log: {}", log.display()),
+            Self::Json | Self::RetainedJson => {
+                let text = fs::read(log).unwrap_or_default();
+                if text.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "\n--- generator output ---\n{}--- end generator output ---\n",
+                        String::from_utf8_lossy(&text)
+                    )
+                }
+            }
+        };
+        GeneratorFailure {
+            message: format!("generator {name} failed{detail}"),
+            retained_log: (self == Self::RetainedJson).then(|| log.to_owned()),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct GeneratorFailure {
+    message: String,
+    pub(crate) retained_log: Option<PathBuf>,
+}
+
+impl std::fmt::Display for GeneratorFailure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for GeneratorFailure {}
 
 #[derive(Clone, Deserialize)]
 #[serde(untagged)]
@@ -105,6 +162,7 @@ impl Generators {
         root: &Path,
         artifacts: &Path,
         package: &str,
+        diagnostics: GeneratorDiagnostics,
         wanted: impl Fn(&str) -> bool,
     ) -> Result<()> {
         if self.entries.is_empty() {
@@ -127,7 +185,7 @@ impl Generators {
         for generator in self.order.iter().map(|&index| &self.entries[index]) {
             if needed.contains(generator.name.as_str()) {
                 let key = generator.key(root, package, &results)?;
-                let result = generator.materialize(root, artifacts, package, &key)?;
+                let result = generator.materialize(root, artifacts, package, &key, diagnostics)?;
                 results.insert(generator.name.as_str(), result);
             }
         }
@@ -318,6 +376,7 @@ impl Generator {
         artifacts: &Path,
         package: &str,
         key: &str,
+        diagnostics: GeneratorDiagnostics,
     ) -> Result<String> {
         let stem = artifacts
             .join("generate")
@@ -331,13 +390,19 @@ impl Generator {
             return Ok(sha256_hex(text));
         }
         let log = stem.with_extension("log");
-        self.run(root, &log)?;
+        self.run(root, &log, diagnostics)?;
         let text = self.result_text(root, key)?;
         write_atomic(&record, &text)?;
         Ok(sha256_hex(text))
     }
 
-    fn run(&self, root: &Path, log: &Path) -> Result<()> {
+    fn run(&self, root: &Path, log: &Path, diagnostics: GeneratorDiagnostics) -> Result<()> {
+        let temporary = (diagnostics == GeneratorDiagnostics::Json)
+            .then(tempfile::NamedTempFile::new)
+            .transpose()?;
+        let log = temporary
+            .as_ref()
+            .map_or(log, tempfile::NamedTempFile::path);
         for relative in &self.outputs {
             if let Some(parent) = under(root, relative).parent() {
                 fs::create_dir_all(parent)?;
@@ -358,7 +423,7 @@ impl Generator {
         })?
         .wait()?;
         if status.code != 0 {
-            bail!("generator {} failed; log: {}", self.name, log.display());
+            return Err(diagnostics.failure(&self.name, log).into());
         }
         Ok(())
     }

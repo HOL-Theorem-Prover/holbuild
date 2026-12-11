@@ -550,6 +550,34 @@ TOML
 compare theory-manifest-timeouts . --skip-checkpoints --no-cache
 compare theory-cli-timeout-override . --skip-checkpoints --no-cache --tactic-timeout 2
 
+theory_chain theory-check-only
+compare theory-check-only . --check-only LeafTheory
+compare_cli theory-check-only-hashes build --check-only --emit-output-hashes LeafTheory
+compare_cli theory-check-only-repl build --check-only --repl-on-failure LeafTheory
+
+project theory-local-operands
+printf 'scratch input\n' > "$P/first.txt"
+printf 'scratch again\n' > "$P/second.txt"
+cat > "$P/src/OperandScript.sml" <<'SML'
+Theory Operand
+Ancestors bool
+
+val SOME tools = OS.Process.getEnv "HOLBUILD_TOOL_CACHE_DIR";
+val true = OS.FileSys.isDir tools;
+val SOME scratch = OS.Process.getEnv "HOLBUILD_SCRATCH_INPUT";
+val [first, second] = String.fields (fn c => c = #":") scratch;
+val true = List.all (fn file => OS.FileSys.access (file, [OS.FileSys.A_READ])) [first, second];
+
+Theorem operand:
+  T
+Proof
+  ACCEPT_TAC TRUTH
+QED
+SML
+compare theory-local-operands . --tool-cache operand-cache --scratch-input "$P/first.txt" --scratch-input "$P/second.txt"
+compare_cli theory-local-bad-tool-cache build --tool-cache ../bad OperandTheory
+compare_cli theory-local-missing-scratch build --scratch-input "$P/missing.txt" OperandTheory
+
 project theory-static-error
 write_action_theorem "$P" Fail "" fails "unknown_tactic"
 compare theory-static-error . --skip-checkpoints

@@ -13,7 +13,8 @@ use holbuild_core::{
 use crate::analysis::Analysis;
 use crate::cancellation::Cancellation;
 use crate::files::copy_atomic;
-use crate::project::{Generators, GitDependency};
+use crate::module_store::ModuleStore;
+use crate::project::{GeneratorDiagnostics, Generators, GitDependency};
 use crate::sources::{Kind, Package, Source};
 use crate::theory::{Theory, TheoryRequest, WorkerChild};
 use crate::theory_cache::{ExtraOutput, TheoryCache, TheoryFiles};
@@ -48,15 +49,19 @@ pub(super) fn execute(
     let worker = WorkerChild {
         env: super::private_environment(root)?,
     };
+    let modules = ModuleStore::new(cache_dir, &toolchain.holdir, toolchain.exact_key()?);
     let theory = Theory::new(
         &root.join(".holbuild"),
         &source,
         plan.key,
         &cancel,
         policy.budget,
+        &modules,
+        false,
     )
     .on_worker(&worker, &root.join(RUN_LOG));
     let loads = inputs.load_names(action.directives.iter().chain(&bundle));
+    let extra_inputs_key = crate::plan::extra_inputs_key(action.key_text.lines());
     let request = TheoryRequest {
         loads: &loads,
         toolchain: &toolchain,
@@ -65,6 +70,8 @@ pub(super) fn execute(
         options: &policy.execution,
         instrument: policy.proof,
         checkpoint: policy.checkpoint,
+        extra_inputs_key: extra_inputs_key.as_deref(),
+        has_extra_outputs: !plan.extra_outputs.is_empty(),
     };
     inputs.library_inputs(&plan.files)?;
     inputs.restore_dependencies(&cache, &plan.deps, &plan.files)?;
@@ -136,45 +143,47 @@ fn evaluate(
     result
         .phases_ms
         .insert("hol".to_owned(), finished.saturating_sub(started));
-    evaluated.map_err(|error| {
-        if error.is::<Failure>() {
-            return error;
-        }
-        let marker = theory
-            .stage_root()
-            .join(
-                Path::new(&plan.source.path)
-                    .parent()
-                    .unwrap_or(Path::new("")),
-            )
-            .join("holbuild-tactic-timeout.txt");
-        let kind = if marker.is_file() {
-            ActionFailure::TacticTimeout
-        } else if error.is::<crate::diagnostics::Failure>() {
-            ActionFailure::Proof
-        } else {
-            ActionFailure::Internal
-        };
-        let child_failed = matches!(kind, ActionFailure::Proof | ActionFailure::TacticTimeout);
-        let diagnostics::Diagnostic {
-            kind,
-            message,
-            memory_cause,
-        } = diagnostics::Diagnostic::from_failure(
-            kind,
-            error.to_string(),
-            log,
-            before,
-            child_failed,
-        );
-        Failure {
-            kind,
-            message,
-            memory_cause,
-            missing: None,
-        }
-        .into()
-    })
+    evaluated
+        .map(|metadata| metadata.expect("a worker theory build installs outputs"))
+        .map_err(|error| {
+            if error.is::<Failure>() {
+                return error;
+            }
+            let marker = theory
+                .stage_root()
+                .join(
+                    Path::new(&plan.source.path)
+                        .parent()
+                        .unwrap_or(Path::new("")),
+                )
+                .join("holbuild-tactic-timeout.txt");
+            let kind = if marker.is_file() {
+                ActionFailure::TacticTimeout
+            } else if error.is::<crate::diagnostics::Failure>() {
+                ActionFailure::Proof
+            } else {
+                ActionFailure::Internal
+            };
+            let child_failed = matches!(kind, ActionFailure::Proof | ActionFailure::TacticTimeout);
+            let diagnostics::Diagnostic {
+                kind,
+                message,
+                memory_cause,
+            } = diagnostics::Diagnostic::from_failure(
+                kind,
+                error.to_string(),
+                log,
+                before,
+                child_failed,
+            );
+            Failure {
+                kind,
+                message,
+                memory_cause,
+                missing: None,
+            }
+            .into()
+        })
 }
 
 fn cached(remote: &CacheClient, plan: &TheorySpec<'_>, policy: &WorkerPolicy) -> Result<bool> {
@@ -209,6 +218,7 @@ fn stage_source(plan: &TheorySpec<'_>, root: &Path, inputs: &WorkerFiles<'_>) ->
             obj_dir: root.join(".holbuild/obj"),
             actions: Arc::new(BTreeMap::new()),
             generators: Arc::new(Generators::default()),
+            generator_diagnostics: GeneratorDiagnostics::default(),
             tier: 1,
             is_project_root: true,
             toolchain_dir: None,

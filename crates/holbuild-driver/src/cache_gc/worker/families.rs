@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime};
 use anyhow::Result;
 use holbuild_core::RecordLock;
 
-use crate::files::children;
-use crate::fs_cache::{FileCache, blob_refs, read_optional};
+use crate::files::{children, read_optional};
+use crate::fs_cache::{FileCache, blob_refs};
 
 use super::super::{Collection, Retired, checkpoints, modified, name, remove};
 use super::stamp::{Roots, tree_bytes};

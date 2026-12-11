@@ -274,16 +274,21 @@ impl RunRequest<'_> {
             files,
         )?;
         let mut seen = BTreeMap::new();
-        for input in &node.extra_inputs {
+        for input in &node.staged_inputs {
+            let relative = input
+                .relative
+                .as_ref()
+                .context("extra input outside its package root")?;
             let path = format!(
                 ".holbuild/action-src/{}/{}",
-                node.source.package.name, input.target
+                node.source.package.name,
+                relative.display()
             );
-            let file = take_file(&input.path, &path, files)?;
+            let file = take_file(&input.from, &path, files)?;
             if file.sha256 != input.sha256 {
                 bail!(
                     "extra input changed since the build was planned: {}",
-                    input.path.display()
+                    input.from.display()
                 );
             }
             if let Some(previous) = seen.insert(file.path.clone(), file.sha256.clone()) {

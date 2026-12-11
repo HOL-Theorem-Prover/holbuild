@@ -26,7 +26,7 @@ use crate::sources::{self, Package, Source};
 pub(crate) use actions::ActionRules;
 pub(crate) use dependency::GitDependency;
 use dependency::{Dependency, DependencyFields, Override, OverrideFields};
-pub(crate) use generators::Generators;
+pub(crate) use generators::{GeneratorDiagnostics, GeneratorFailure, Generators};
 pub(crate) use git::{configure_offline, display_git, offline, require_online};
 pub(crate) use graph::Graph;
 pub(crate) use snapshot::PackageSnapshot;
@@ -357,6 +357,7 @@ impl Project {
             obj_dir: self.holbuild_dir().join("obj"),
             actions: Arc::clone(&self.actions),
             generators: Arc::clone(&self.generators),
+            generator_diagnostics: GeneratorDiagnostics::Text,
             tier: 1,
             is_project_root: true,
             toolchain_dir: None,

@@ -22,7 +22,7 @@ pub(super) fn run(
         .filter(|selector| seen.insert(selector.theory))
         .map(|selector| selector.theory.to_owned())
         .collect();
-    let context = context_file(project, &loads)?;
+    let context = context_file(project, &loads, false, None)?;
     let dir = project.holbuild_dir();
     let mut script = tempfile::Builder::new()
         .prefix("holbuild-check-")
@@ -50,15 +50,19 @@ pub(super) fn run(
         context.path().into(),
         script.path().into(),
     ]);
-    let result = Supervised::spawn(&ChildSpec {
-        program: tc.holdir.join("bin/hol").into(),
-        args,
-        env: Vec::new(),
-        dir: project.root.clone(),
-        output: ChildOutput::Inherit,
-        oom_score: None,
-        mutation_lease: None,
-    })?
+    let lease = crate::session::reserve(invocation)?;
+    let result = Supervised::spawn_with_reservation(
+        &ChildSpec {
+            program: tc.holdir.join("bin/hol").into(),
+            args,
+            env: Vec::new(),
+            dir: project.root.clone(),
+            output: ChildOutput::Inherit,
+            oom_score: None,
+            mutation_lease: None,
+        },
+        lease.as_ref(),
+    )?
     .wait()?;
     if result.code != 0 {
         bail!(super::CheckFailed);

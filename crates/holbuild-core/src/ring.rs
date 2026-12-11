@@ -185,3 +185,69 @@ fn require_https(nodes: &[CacheNode]) -> io::Result<()> {
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{CacheNode, CacheRing, MEMBERS_HEADER};
+
+    #[test]
+    fn membership_uses_only_configured_recipients_and_credentials() {
+        let defaults =
+            CacheNode::parse_list("https://ci:fixture@a.example,https://ci:fixture@b.example")
+                .unwrap();
+        let ring = CacheRing::new(defaults, Vec::new());
+        let burst = CacheNode::parse_list(
+            "https://localhost:4403,https://localhost:4404,https://localhost:4405,https://localhost:4406",
+        )
+        .unwrap();
+        let snapshot = std::iter::once(MEMBERS_HEADER)
+            .chain(
+                ring.permanent()
+                    .iter()
+                    .chain(&burst)
+                    .map(CacheNode::identity),
+            )
+            .collect::<Vec<_>>()
+            .join("\n");
+        let nodes = ring.discover(&burst, false, &snapshot).unwrap();
+        assert_eq!(nodes.len(), 6);
+        assert!(
+            nodes
+                .iter()
+                .all(|node| node.userinfo() == Some("ci:fixture"))
+        );
+        assert!(
+            ring.discover(
+                &burst,
+                false,
+                &format!("{snapshot}\nhttps://unconfigured.example")
+            )
+            .is_err()
+        );
+        assert!(
+            ring.discover(
+                &burst,
+                false,
+                &snapshot.replace("https://a.example", "https://a:reply@a.example")
+            )
+            .is_err()
+        );
+        assert!(
+            ring.discover(&burst, false, &snapshot.replace("https://a.example\n", ""))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn membership_rejects_plain_http_when_cache_auth_is_configured() {
+        let address = "http://localhost:4403";
+        let snapshot = format!("{MEMBERS_HEADER}\n{address}");
+        let defaults = CacheNode::parse_list(address).unwrap();
+        let ring = CacheRing::new(defaults, Vec::new());
+        assert!(ring.discover(&[], false, &snapshot).is_ok());
+        assert!(ring.discover(&[], true, &snapshot).is_err());
+        let defaults = CacheNode::parse_list("http://ci:fixture@localhost:4403").unwrap();
+        let authenticated = CacheRing::new(defaults, Vec::new());
+        assert!(authenticated.discover(&[], false, &snapshot).is_err());
+    }
+}

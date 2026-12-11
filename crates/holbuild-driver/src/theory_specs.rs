@@ -161,7 +161,7 @@ impl SpecExport<'_> {
     fn cached(&self, cache: &CacheClient, index: usize) -> Result<bool> {
         let key = &self.keys[index];
         let node = &self.plan.nodes[index];
-        if self.options.forces(node) || self.options.trace_steps {
+        if self.options.forces(node) || self.options.tracing.steps {
             return Ok(false);
         }
         let timeout = self.budget(node).step;
@@ -275,12 +275,16 @@ impl SpecExport<'_> {
                 file,
             },
         ];
-        for input in &node.extra_inputs {
-            let file = take_file(&input.path, &input.target, files)?;
+        for input in &node.staged_inputs {
+            let relative = input
+                .relative
+                .as_ref()
+                .context("extra input outside its package root")?;
+            let file = take_file(&input.from, &relative.to_string_lossy(), files)?;
             if file.sha256 != input.sha256 {
                 bail!(
                     "extra input files changed since the build was planned: {}",
-                    input.path.display()
+                    input.from.display()
                 );
             }
             directives.push(SpecDirective::File(SpecFileRole::Input, file));
@@ -336,7 +340,7 @@ impl SpecExport<'_> {
         let config = self.options;
         let budget = self.budget(node);
         let proof = config.proof_enabled(node);
-        let trace = proof && config.trace_steps;
+        let trace = proof && config.tracing.steps;
         let checkpoint = config.all_checkpoints || node.target;
         lines.extend([
             switch(SpecSwitch::ProofSteps, proof),
@@ -588,12 +592,12 @@ pub(crate) fn check_remote(node: &Node<'_>) -> Result<()> {
 }
 
 fn check_remote_loads(node: &Node<'_>) -> Result<()> {
-    for input in &node.extra_inputs {
-        if escapes_package(&input.target) {
+    for input in &node.staged_inputs {
+        if input.relative.is_none() {
             bail!(
                 "action-spec: {} can't run remotely: its extra input {} lies outside its package root",
                 label(node.source),
-                input.target
+                input.declared
             );
         }
     }
@@ -608,14 +612,6 @@ fn check_remote_loads(node: &Node<'_>) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn escapes_package(path: &str) -> bool {
-    let path = Path::new(path);
-    path.is_absolute()
-        || path
-            .components()
-            .any(|component| component == std::path::Component::ParentDir)
 }
 
 pub(crate) fn label(src: &Source) -> String {

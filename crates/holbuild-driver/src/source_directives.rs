@@ -1,8 +1,16 @@
 pub(crate) fn extra_deps(source: &str) -> Vec<String> {
+    path_directives(source, "holbuild_extra_deps")
+}
+
+pub(crate) fn extra_outputs(source: &str) -> Vec<String> {
+    path_directives(source, "holbuild_extra_outputs")
+}
+
+fn path_directives(source: &str, directive: &str) -> Vec<String> {
     let mut tokens = Lexer(source).peekable();
     let mut paths = Vec::new();
     while let Some(token) = tokens.next() {
-        if token != Token::Word("holbuild_extra_deps") || tokens.peek() != Some(&Token::Open) {
+        if token != Token::Word(directive) || tokens.peek() != Some(&Token::Open) {
             continue;
         }
         tokens.next();

@@ -44,8 +44,35 @@ impl DepsCheckpoint {
                 .is_ok_and(|text| text == self.ok_text)
     }
 
+    pub(crate) fn has_other_context(&self) -> bool {
+        fs::read_dir(self.family.with_added_extension("deps")).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                let key = entry.file_name();
+                let key = key.to_string_lossy();
+                if key == self.context {
+                    return false;
+                }
+                let state = entry.path().join("deps_loaded.save");
+                state.is_file()
+                    && fs::read_to_string(state.with_added_extension("ok")).is_ok_and(|text| {
+                        kv::find(&text, "kind") == Some("deps_loaded")
+                            && kv::find(&text, "deps_key") == Some(&key)
+                    })
+            })
+        })
+    }
+
     pub(crate) fn usable(&self, base: &Path) -> bool {
         self.marked() && self.matches_base(base)
+    }
+
+    pub(crate) fn replayable(&self, base: &Path) -> bool {
+        match resume_parent(&self.path) {
+            Ok(parent) => parent
+                .as_deref()
+                .is_some_and(|parent| same_path(parent, base)),
+            Err(_) => true,
+        }
     }
 
     pub(crate) fn matches_base(&self, base: &Path) -> bool {

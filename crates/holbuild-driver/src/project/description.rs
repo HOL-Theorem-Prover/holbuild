@@ -363,6 +363,17 @@ impl Provenance {
         }
     }
 
+    pub(super) fn output_identity(&self, project_root: &Path) -> String {
+        let resolve = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
+        format!(
+            "{}\n{}\n{}\n{}",
+            self.snapshot,
+            self.retrieval,
+            resolve(&self.source_root).display(),
+            resolve(project_root).display()
+        )
+    }
+
     pub(super) fn describe(&self, project: &Project, manifest: &Path, artifact_root: &Path) {
         let name = &project.name;
         let content = sha256_hex(fields([

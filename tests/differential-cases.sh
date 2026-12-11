@@ -49,8 +49,21 @@ cat > "$wrapper" <<'WRAPPER'
 #!/usr/bin/env bash
 set -euo pipefail
 export HOLBUILD_DUMP_KEYS
-HOLBUILD_DUMP_KEYS=$(mktemp "$HOLBUILD_CASE_KEYS/run.XXXXXX")
-exec "$HOLBUILD_CASE_BINARY" "$@"
+result=$(mktemp "$HOLBUILD_CASE_KEYS/run.XXXXXX")
+if [[ -z ${HOLBUILD_CASE_STABLE_KEY:-} ]]; then
+  HOLBUILD_DUMP_KEYS=$result
+  exec "$HOLBUILD_CASE_BINARY" "$@"
+fi
+# The plan-record cases run their builds serially and assert reuse across
+# commands. The SML planner fingerprints HOLBUILD_DUMP_KEYS itself.
+HOLBUILD_DUMP_KEYS=$HOLBUILD_CASE_STABLE_KEY
+rm -f "$HOLBUILD_DUMP_KEYS"
+status=0
+"$HOLBUILD_CASE_BINARY" "$@" || status=$?
+if [[ -f $HOLBUILD_DUMP_KEYS ]]; then
+  mv "$HOLBUILD_DUMP_KEYS" "$result"
+fi
+exit "$status"
 WRAPPER
 chmod +x "$wrapper"
 
@@ -84,6 +97,9 @@ run_case() {
   (
     export HOLBUILD_ROOT="$runtime" TMPDIR="$fixtures" XDG_CACHE_HOME="$cache" BASH_ENV="$fixture_env"
     export HOLBUILD_CASE_KEYS="$output/keys" HOLBUILD_CASE_BINARY="$binary"
+    case "$case_name" in
+      plan-record|plan-record-builds) export HOLBUILD_CASE_STABLE_KEY="$output/live.keys" ;;
+    esac
     export REAL_HOLBUILD_BIN="$binary"
     if [[ $mode == portable ]]; then
       export HOLBUILD_DUMP_KEYS_TOOLCHAIN_KEY=golden-toolchain-v1
@@ -110,11 +126,15 @@ compare_case() {
   local name=$1 mode=$2
   local output="$tmp/results/$name/$mode"
   run_case "$base" "$base_root" "$name" "$mode" "$output/base"
-  if [[ $name == checkpoint-store-lease && ! -s "$output/base/plans" ]]; then
-    [[ $(cat "$output/base/status") == 0 ]] || return 1
-    printf '%s has no action plans (ported to the Rust lease race test)\n' "$name"
-    return 0
-  fi
+  case "$name" in
+    checkpoint-store-lease|child-observation|large-artifact-restore|remove-tree)
+      if [[ ! -s "$output/base/plans" ]]; then
+        [[ $(cat "$output/base/status") == 0 ]] || return 1
+        printf '%s has no action plans (ported to Rust workspace tests)\n' "$name"
+        return 0
+      fi
+      ;;
+  esac
   # The old process case exercised the supervisor directly. Its replacement
   # also plans a real build, so run that fixture against the base binary too.
   if [[ $name == process-group-cancellation && ! -s "$output/base/plans" ]]; then

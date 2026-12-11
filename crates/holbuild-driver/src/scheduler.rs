@@ -11,9 +11,12 @@ use crate::cache_cli::BuildCache;
 use crate::cancellation::Cancellation;
 use crate::command_summary::Summary;
 use crate::diagnostics::Failure;
-use crate::execution_options::{CheckpointMode, ExecutionOptions, HeapStore, TacticBudget};
+use crate::execution_options::{
+    CheckpointMode, ExecutionOptions, HeapStore, OutputHashes, TacticBudget, metadata_timeout,
+};
 use crate::kv;
 use crate::local_heap::LocalHeap;
+use crate::module_store::ModuleStore;
 use crate::outputs::{Outputs, TheoryPaths, ordered_load_names};
 use crate::plan::Node;
 use crate::project::TacticTimeouts;
@@ -26,6 +29,7 @@ use crate::toolchain::Toolchain;
 
 pub(crate) struct Build<'a> {
     pub(crate) holbuild: &'a Path,
+    pub(crate) cache_root: &'a Path,
     pub(crate) toolchain: &'a Toolchain,
     pub(crate) keys: &'a [String],
     pub(crate) context: &'a TheoryKeys<'a>,
@@ -34,6 +38,7 @@ pub(crate) struct Build<'a> {
     pub(crate) cache: &'a TheoryCache<'a>,
     pub(crate) cache_policy: &'a BuildCache,
     pub(crate) tactic_timeouts: &'a TacticTimeouts,
+    pub(crate) check_only: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -91,7 +96,7 @@ impl Build<'_> {
         let key = &self.keys[index];
         let files = Outputs::new(self.holbuild, self.toolchain).of(plan, node);
         if files
-            .metadata()
+            .metadata(self.options.tracing.theories)
             .is_some_and(|text| kv::find(&text, "input_key") == Some(key))
         {
             return;
@@ -117,9 +122,15 @@ impl Build<'_> {
         mode: Mode,
     ) -> Result<u64> {
         let nodes = &self.context.plan.nodes;
+        let mut pending = DependencyQueue::new(nodes);
+        for (index, node) in nodes.iter().enumerate() {
+            if !node.extra_outputs.is_empty() && !self.check_only(node, &pending.dependents[index])
+            {
+                crate::extra_outputs::Registry::new(self.holbuild, node.source).claim(node)?;
+            }
+        }
         let mut started = BTreeMap::new();
         let cancel = &Cancellation::default();
-        let mut pending = DependencyQueue::new(nodes);
         let mut failure = None;
         let mut active = 0;
         let mut work = 0;
@@ -132,10 +143,12 @@ impl Build<'_> {
                     };
                     started.insert(index, status.start_node(nodes[index].source)?);
                     let report = sender.clone();
+                    let check_only = self.check_only(&nodes[index], &pending.dependents[index]);
                     scope.spawn(move || {
-                        let outcome =
-                            catch_unwind(AssertUnwindSafe(|| self.run_node(index, cancel, mode)))
-                                .unwrap_or_else(|_| Err(anyhow!("theory build thread panicked")));
+                        let outcome = catch_unwind(AssertUnwindSafe(|| {
+                            self.run_node(index, cancel, mode, check_only)
+                        }))
+                        .unwrap_or_else(|_| Err(anyhow!("theory build thread panicked")));
                         report.send((index, outcome)).ok();
                     });
                     active += 1;
@@ -162,13 +175,9 @@ impl Build<'_> {
                             }
                             cancel.stop();
                         }
-                        if let Some(detail) = error.downcast_ref::<Failure>() {
-                            eprintln!("{} failed:\n{}", nodes[index].source.logical, detail.detail);
-                        }
+                        self.report_failure(status, nodes, &mut pending, index, &error)?;
                         if failure.is_none() {
                             failure = Some(error);
-                        } else {
-                            eprintln!("holbuild: {error:#}");
                         }
                     }
                 }
@@ -180,7 +189,41 @@ impl Build<'_> {
         })
     }
 
-    fn run_node(&self, index: usize, cancel: &Cancellation, mode: Mode) -> Result<Outcome> {
+    fn report_failure(
+        &self,
+        status: &mut Status,
+        nodes: &[Node<'_>],
+        pending: &mut DependencyQueue,
+        index: usize,
+        error: &anyhow::Error,
+    ) -> Result<()> {
+        let source = nodes[index].source;
+        let detail = error.downcast_ref::<Failure>();
+        let message = detail.map_or_else(|| format!("{error:#}"), |failure| failure.detail.clone());
+        let log = detail.and_then(|failure| failure.retained_log.as_deref());
+        self.options.mode.node_failed(source, &message, log)?;
+        if !self.options.fail_fast {
+            for blocked in pending.block_dependents(index) {
+                status.skip(nodes[blocked].source, &source.logical)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_only(&self, node: &Node<'_>, dependents: &[usize]) -> bool {
+        self.check_only
+            && node.target
+            && node.source.kind == Kind::TheoryScript
+            && dependents.is_empty()
+    }
+
+    fn run_node(
+        &self,
+        index: usize,
+        cancel: &Cancellation,
+        mode: Mode,
+        check_only: bool,
+    ) -> Result<Outcome> {
         cancel.check()?;
         let plan = self.context.plan;
         let node = &plan.nodes[index];
@@ -190,37 +233,53 @@ impl Build<'_> {
         let theory = node.source.kind == Kind::TheoryScript;
         let budget = self.budget(node);
         let timeout = budget.step;
-        let existing = files.metadata().filter(|text| {
-            (mode == Mode::Restore && !self.options.trace_steps || !self.forced(node))
-                && !node.policy.always_reexecute
-                && (!theory
-                    || ((self.cache_policy.allow_timeout_discrepancy
-                        || timeout_satisfies(timeout, text))
-                        && self.context.outputs_match(node, text)))
-        });
+        let existing = files
+            .metadata(self.options.tracing.theories)
+            .filter(|text| {
+                (mode == Mode::Restore && !self.options.tracing.steps || !self.forced(node))
+                    && !node.policy.always_reexecute
+                    && (!theory
+                        || (metadata_timeout(text).is_ok_and(|built| {
+                            self.cache_policy.allow_timeout_discrepancy
+                                || timeout
+                                    .is_none_or(|want| built.is_some_and(|built| built <= want))
+                        }) && self.context.outputs_match(node, text)))
+            });
         if let Some(text) = existing
             .as_deref()
             .filter(|text| kv::find(text, "input_key") == Some(key))
         {
-            if theory
-                && (kv::find(text, "parent_hashes") != Some("v1")
-                    || kv::find(text, "theory_dat").is_none())
-            {
-                let metadata = self.context.metadata(node, self.keys, timeout)?;
-                outputs.record(&files, node, key, metadata)?;
+            if !check_only && self.outputs_need_metadata(theory, text) {
+                let metadata = if theory {
+                    self.context
+                        .metadata(node, self.keys, self.reused_timeout(text, timeout)?)?
+                } else {
+                    Vec::new()
+                };
+                outputs.record(&files, node, key, metadata, self.options.output_hashes)?;
             }
             return Ok(Outcome::Unchanged);
         }
-        let cutoff = mode == Mode::Build
-            && theory
-            && existing
-                .as_deref()
-                .is_some_and(|text| self.unchanged_inputs(node, text));
+        let cutoff = existing
+            .as_deref()
+            .filter(|text| mode == Mode::Build && theory && self.unchanged_inputs(node, text));
+        if check_only {
+            if cutoff.is_some() {
+                return Ok(Outcome::Unchanged);
+            }
+            return self
+                .run_theory(node, key, budget, cancel, mode, true)
+                .map(|(outcome, _)| outcome);
+        }
+        if cutoff.is_none() {
+            files.invalidate()?;
+        }
         let (outcome, metadata) = if theory {
-            let (outcome, built_timeout) = if cutoff {
-                (Outcome::Unchanged, timeout)
+            let (outcome, built_timeout) = if let Some(text) = cutoff {
+                self.reuse_cutoff(node, key, text);
+                (Outcome::Unchanged, self.reused_timeout(text, timeout)?)
             } else {
-                self.run_theory(node, key, budget, cancel, mode)?
+                self.run_theory(node, key, budget, cancel, mode, false)?
             };
             (
                 outcome,
@@ -230,14 +289,38 @@ impl Build<'_> {
             files.write_objects()?;
             (Outcome::Built, Vec::new())
         };
-        outputs.record(&files, node, key, metadata)?;
-        if cutoff && std::env::var("HOLBUILD_CACHE_TRACE").as_deref() == Ok("1") {
+        outputs.record(&files, node, key, metadata, self.options.output_hashes)?;
+        Ok(outcome)
+    }
+
+    fn reuse_cutoff(&self, node: &Node<'_>, key: &str, text: &str) {
+        if self.cache_enabled(node)
+            && let Some(old_key) = kv::find(text, "input_key")
+        {
+            self.cache.alias(old_key, key);
+        }
+        if self.cache.tracing() {
             eprintln!(
                 "holbuild: early cutoff: {} (dependency outputs unchanged)",
                 node.source.logical
             );
         }
-        Ok(outcome)
+    }
+
+    fn outputs_need_metadata(&self, theory: bool, text: &str) -> bool {
+        self.options.output_hashes == OutputHashes::Emit
+            || kv::find(text, "output-sha256").is_some()
+            || (theory
+                && (kv::find(text, "parent_hashes") != Some("v1")
+                    || kv::find(text, "theory_dat").is_none()))
+    }
+
+    fn reused_timeout(&self, metadata: &str, requested: Option<f64>) -> Result<Option<f64>> {
+        if self.cache_policy.allow_timeout_discrepancy {
+            metadata_timeout(metadata)
+        } else {
+            Ok(requested)
+        }
     }
 
     fn run_theory(
@@ -247,16 +330,12 @@ impl Build<'_> {
         budget: TacticBudget,
         cancel: &Cancellation,
         mode: Mode,
+        check_only: bool,
     ) -> Result<(Outcome, Option<f64>)> {
         let plan = self.context.plan;
         let subject = &node.source.logical;
         let paths = TheoryPaths::new(node);
-        let extra_dir = node.extra_output_dir();
-        let extra_paths: Vec<_> = node
-            .extra_outputs
-            .iter()
-            .map(|name| extra_dir.join(name))
-            .collect();
+        let extra_paths: Vec<_> = crate::extra_outputs::paths(node).collect();
         let extra: Vec<_> = node
             .extra_outputs
             .iter()
@@ -272,45 +351,44 @@ impl Build<'_> {
         };
         let policy = TheoryPolicy {
             required: mode == Mode::Restore,
-            require_trace: mode == Mode::Restore && self.options.trace_steps,
+            require_trace: self.options.tracing.theories
+                || mode == Mode::Restore && self.options.tracing.steps,
             ..self.policy(budget.step)
         };
         let enabled = self.cache_enabled(node);
-        if enabled
-            && (mode == Mode::Restore || !self.forced(node))
-            && let Some(metadata) = self.cache.restore(key, subject, &policy, &files, |dat| {
-                self.context.check_cache_parents(node, dat)
-            })?
+        let validate = |dat: &Path| self.context.check_cache_parents(node, dat);
+        let can_restore = enabled && (mode == Mode::Restore || !self.forced(node));
+        if check_only && can_restore && self.cache.local_verdict(key, &policy, &files, validate) {
+            return Ok((Outcome::RestoredLocal, budget.step));
+        }
+        if !check_only
+            && can_restore
+            && let Some(metadata) = self
+                .cache
+                .restore(key, subject, &policy, &files, validate)?
         {
             install_load_objects(plan, node, &paths, &metadata)?;
+            crate::extra_outputs::Registry::new(self.holbuild, node.source).record_install(node)?;
             let outcome = if self.cache.was_hydrated(key) {
                 Outcome::RestoredRemote
             } else {
                 Outcome::RestoredLocal
             };
-            return Ok((outcome, metadata.proof_timeout));
+            let timeout = if policy.allow_timeout_discrepancy {
+                metadata.proof_timeout
+            } else {
+                policy.timeout
+            };
+            return Ok((outcome, timeout));
         }
         cancel.check()?;
         if mode == Mode::Restore {
             return Err(RestoreMiss(subject.clone()).into());
         }
-        let context = self.context.output_context(node, self.keys);
-        let heap = self.local_heap(node);
-        let request = TheoryRequest {
-            loads: &ordered_load_names(plan, node),
-            toolchain: self.toolchain,
-            analysis: self.analysis,
-            context: &context,
-            options: self.options,
-            instrument: self.options.proof_enabled(node),
-            checkpoint: TheoryCheckpoint::for_node(self.options, node),
+        let metadata = self.evaluate_theory(node, key, budget, cancel, check_only)?;
+        let Some(metadata) = metadata else {
+            return Ok((Outcome::Built, budget.step));
         };
-        let metadata = Theory::new(self.holbuild, node.source, key, cancel, budget).build(
-            plan,
-            node,
-            &request,
-            heap.as_ref(),
-        )?;
         if enabled {
             let subject = format!("{subject} ({})", node.source.path.display());
             self.cache.publish(key, &subject, &files, &metadata)?;
@@ -318,9 +396,48 @@ impl Build<'_> {
         Ok((Outcome::Built, metadata.proof_timeout))
     }
 
+    fn evaluate_theory(
+        &self,
+        node: &Node<'_>,
+        key: &str,
+        budget: TacticBudget,
+        cancel: &Cancellation,
+        check_only: bool,
+    ) -> Result<Option<crate::theory_manifest::TheoryMetadata>> {
+        let plan = self.context.plan;
+        let context = self.context.output_context(node, self.keys);
+        let heap = (!check_only).then(|| self.local_heap(node)).flatten();
+        let modules = ModuleStore::new(
+            self.cache_root,
+            &self.toolchain.holdir,
+            self.context.toolchain,
+        );
+        let request = TheoryRequest {
+            loads: &ordered_load_names(plan, node),
+            toolchain: self.toolchain,
+            analysis: self.analysis,
+            context: &context,
+            options: self.options,
+            instrument: self.options.proof_enabled(node),
+            checkpoint: TheoryCheckpoint::for_node(self.options, node, check_only),
+            extra_inputs_key: node.extra_inputs_key.as_deref(),
+            has_extra_outputs: !node.extra_outputs.is_empty(),
+        };
+        Theory::new(
+            self.holbuild,
+            node.source,
+            key,
+            cancel,
+            budget,
+            &modules,
+            check_only,
+        )
+        .build(plan, node, &request, heap.as_ref())
+    }
+
     fn forced(&self, node: &Node<'_>) -> bool {
         self.options.forces(node)
-            || (node.source.kind == Kind::TheoryScript && self.options.trace_steps)
+            || (node.source.kind == Kind::TheoryScript && self.options.tracing.steps)
     }
 
     fn budget(&self, node: &Node<'_>) -> TacticBudget {
@@ -333,7 +450,7 @@ impl Build<'_> {
     fn sweep_local_heaps(&self) {
         if self.options.heap_store == HeapStore::Enabled
             && self.options.checkpoints == CheckpointMode::Save
-            && let Err(error) = LocalHeap::sweep()
+            && let Err(error) = LocalHeap::sweep(self.cache_root)
         {
             eprintln!("holbuild: warning: could not sweep the host deps heap store: {error:#}");
         }
@@ -347,7 +464,7 @@ impl Build<'_> {
         TheoryPolicy {
             timeout,
             allow_timeout_discrepancy: self.cache_policy.allow_timeout_discrepancy,
-            require_trace: false,
+            require_trace: self.options.tracing.theories,
             required: false,
         }
     }
@@ -361,6 +478,7 @@ impl Build<'_> {
             return None;
         }
         LocalHeap::for_node(
+            self.cache_root,
             self.holbuild.parent().unwrap_or(Path::new(".")),
             node,
             self.keys,
@@ -387,6 +505,7 @@ struct DependencyQueue {
     ready: BTreeSet<usize>,
     remaining: Vec<usize>,
     dependents: Vec<Vec<usize>>,
+    blocked: BTreeSet<usize>,
 }
 
 impl DependencyQueue {
@@ -395,6 +514,7 @@ impl DependencyQueue {
             ready: BTreeSet::new(),
             remaining: nodes.iter().map(|node| node.dependencies().len()).collect(),
             dependents: vec![Vec::new(); nodes.len()],
+            blocked: BTreeSet::new(),
         };
         for (index, node) in nodes.iter().enumerate() {
             if node.dependencies().is_empty() {
@@ -407,6 +527,18 @@ impl DependencyQueue {
         queue
     }
 
+    fn block_dependents(&mut self, failed: usize) -> Vec<usize> {
+        let mut pending = self.dependents[failed].clone();
+        let mut blocked = Vec::new();
+        while let Some(node) = pending.pop() {
+            if self.blocked.insert(node) {
+                blocked.push(node);
+                pending.extend(&self.dependents[node]);
+            }
+        }
+        blocked
+    }
+
     fn complete(&mut self, node: usize) {
         for &dependent in &self.dependents[node] {
             self.remaining[dependent] -= 1;
@@ -414,15 +546,5 @@ impl DependencyQueue {
                 self.ready.insert(dependent);
             }
         }
-    }
-}
-
-fn timeout_satisfies(requested: Option<f64>, metadata: &str) -> bool {
-    match kv::find(metadata, "proof_timeout") {
-        None => requested.is_none_or(|seconds| 2.5 <= seconds),
-        Some("none") => requested.is_none(),
-        Some(text) => text.parse::<f64>().is_ok_and(|built| {
-            built.is_finite() && built > 0.0 && requested.is_none_or(|seconds| built <= seconds)
-        }),
     }
 }

@@ -55,25 +55,27 @@ impl Cooperation {
         }))
     }
 
-    pub(crate) fn reserve(&self) -> Result<File> {
-        self.reserve_until(|| false)
-    }
-
-    pub(crate) fn reserve_until(&self, stopped: impl Fn() -> bool) -> Result<File> {
+    pub(crate) fn reserve_until(
+        &self,
+        stopped: impl Fn() -> bool,
+        report: impl FnOnce(&str) -> io::Result<()>,
+    ) -> Result<File> {
         fs::create_dir_all(&self.dir)?;
-        let mut waiting = false;
+        let mut report = Some(report);
         loop {
             check_running(&stopped)?;
             let why = match self.try_reserve(&stopped)? {
-                Reservation::Acquired(file) => return Ok(file),
+                Reservation::Acquired(file) => {
+                    check_running(&stopped)?;
+                    return Ok(file);
+                }
                 Reservation::Wait(why) => why,
             };
-            if !waiting {
-                eprintln!(
-                    "holbuild: waiting for machine memory: needs {}, {why}",
+            if let Some(report) = report.take() {
+                report(&format!(
+                    "needs {}, {why}",
                     mib_text(i128::from(self.charge))
-                );
-                waiting = true;
+                ))?;
             }
             let jitter = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)

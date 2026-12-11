@@ -195,3 +195,21 @@ fn captured_output_keeps_an_exited_leaders_group_cancellable_without_ps() {
     assert_eq!(output.read_to_string(&mut String::new()).unwrap(), 0);
     assert!(!dir.path().join("ps-calls").exists());
 }
+
+#[test]
+fn an_inner_child_failure_does_not_finish_the_outer_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let outer_script = "echo ready; while [ ! -e release ]; do /bin/sleep 0.02; done; exit 0";
+    let mut outer = supervisor(dir.path(), &[], &shell(outer_script))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_ready(&mut outer, "ready\n");
+    let inner = supervisor(dir.path(), &[], &shell("exit 7"))
+        .spawn()
+        .unwrap();
+    assert_eq!(finish(inner), 7);
+    assert!(outer.try_wait().unwrap().is_none());
+    fs::write(dir.path().join("release"), b"").unwrap();
+    assert_eq!(finish(outer), 0);
+}

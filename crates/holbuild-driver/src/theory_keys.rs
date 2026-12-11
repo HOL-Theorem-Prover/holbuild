@@ -54,9 +54,12 @@ impl TheoryKeys<'_> {
                     Some(format!("parent_dat={name} {hash}"))
                 }),
         );
-        let extra_dir = node.extra_output_dir();
-        for name in &node.extra_outputs {
-            let hash = file_sha256(&extra_dir.join(name))?;
+        for (name, path) in node
+            .extra_outputs
+            .iter()
+            .zip(crate::extra_outputs::paths(node))
+        {
+            let hash = file_sha256(&path)?;
             lines.push(format!("extra_output={hash} {name}"));
         }
         lines.push(format!("proof_timeout={}", timeout_text(timeout)));
@@ -64,6 +67,16 @@ impl TheoryKeys<'_> {
     }
 
     pub(crate) fn outputs_match(&self, node: &Node<'_>, metadata: &str) -> bool {
+        let paths = TheoryPaths::new(node);
+        Self::installed_output_matches(node, metadata)
+            && dat_header(&paths.dat)
+                .is_ok_and(|header| self.parents_match(node, metadata, &header))
+    }
+
+    pub(crate) fn installed_output_matches(node: &Node<'_>, metadata: &str) -> bool {
+        if node.source.kind != Kind::TheoryScript {
+            return true;
+        }
         let paths = TheoryPaths::new(node);
         let installed = if let Some(hash) = kv::find(metadata, "theory_dat") {
             dat_hash(&paths.dat).is_ok_and(|current| current == hash)
@@ -78,21 +91,20 @@ impl TheoryKeys<'_> {
                         .is_some_and(|line| line == owner)
                 })
         };
-        installed
-            && Self::extra_outputs_match(node, metadata)
-            && dat_header(&paths.dat)
-                .is_ok_and(|header| self.parents_match(node, metadata, &header))
+        installed && Self::extra_outputs_match(node, metadata)
     }
 
     fn extra_outputs_match(node: &Node<'_>, metadata: &str) -> bool {
-        let root = node.extra_output_dir();
-        node.extra_outputs.iter().all(|name| {
-            let expected = kv::values(metadata, "extra_output").find_map(|value| {
-                let (hash, declaration) = value.split_once(' ')?;
-                (declaration == name).then_some(hash)
-            });
-            file_sha256(&root.join(name)).is_ok_and(|hash| expected == Some(hash.as_str()))
-        })
+        node.extra_outputs
+            .iter()
+            .zip(crate::extra_outputs::paths(node))
+            .all(|(name, path)| {
+                let expected = kv::values(metadata, "extra_output").find_map(|value| {
+                    let (hash, declaration) = value.split_once(' ')?;
+                    (declaration == name).then_some(hash)
+                });
+                file_sha256(&path).is_ok_and(|hash| expected == Some(hash.as_str()))
+            })
     }
 
     pub(crate) fn check_cache_parents(&self, node: &Node<'_>, dat: &Path) -> anyhow::Result<()> {
@@ -185,9 +197,12 @@ impl TheoryKeys<'_> {
                 lines.push(format!("{prefix}{role} {hash}"));
             }
         }
-        let extra_dir = node.extra_output_dir();
-        for name in &node.extra_outputs {
-            let hash = file_sha256(&extra_dir.join(name))?;
+        for (name, path) in node
+            .extra_outputs
+            .iter()
+            .zip(crate::extra_outputs::paths(node))
+        {
+            let hash = file_sha256(&path)?;
             lines.push(format!("extra {name} {hash}"));
         }
         Ok(sha256_hex(kv::render(&lines)))

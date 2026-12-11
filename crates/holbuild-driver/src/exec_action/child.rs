@@ -38,7 +38,9 @@ impl Observation {
         cooperation: Option<&Cooperation>,
         timeout: Option<u64>,
     ) -> anyhow::Result<Outcome> {
-        let lease = cooperation.map(Cooperation::reserve).transpose()?;
+        let lease = cooperation
+            .map(|cooperation| cooperation.reserve_until(|| false, |_| Ok(())))
+            .transpose()?;
         let child = Supervised::spawn_isolated(spec, lease.as_ref())?;
         drop(lease);
         let deadline =

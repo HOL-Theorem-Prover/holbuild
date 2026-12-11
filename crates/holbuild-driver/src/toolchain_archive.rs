@@ -29,13 +29,12 @@ pub(crate) struct ToolchainArchive<'a> {
 impl<'a> ToolchainArchive<'a> {
     pub(crate) fn new(remote: &'a CacheClient, final_dir: &Path, key: &str) -> Result<Self> {
         let holdir = physical_holdir(final_dir)?;
-        let platform = rustix::system::uname();
-        let libc = libc_version();
+        let os = platform_value("uname", "-s");
+        let arch = platform_value("uname", "-m");
+        let libc = platform_value("getconf", "GNU_LIBC_VERSION");
         let identity = format!(
-            "{FORMAT}\ntoolchain-key={key}\nholdir={}\nplatform-os={}\nplatform-arch={}\nplatform-libc={libc}",
+            "{FORMAT}\ntoolchain-key={key}\nholdir={}\nplatform-os={os}\nplatform-arch={arch}\nplatform-libc={libc}",
             holdir.display(),
-            platform.sysname().to_string_lossy(),
-            platform.machine().to_string_lossy(),
         );
         Ok(Self { remote, identity })
     }
@@ -46,6 +45,7 @@ impl<'a> ToolchainArchive<'a> {
         finish_restore: impl FnOnce(&str) -> Result<T>,
         build: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
+        archive::sweep_toolchain_staging(entry)?;
         let mut replace = false;
         match self.restore(entry) {
             Ok(Some(digest)) => match finish_restore(&digest) {
@@ -350,8 +350,8 @@ fn physical_holdir(final_dir: &Path) -> Result<PathBuf> {
         .join("hol"))
 }
 
-fn libc_version() -> String {
-    let output = Command::new("getconf").arg("GNU_LIBC_VERSION").output();
+fn platform_value(program: &str, arg: &str) -> String {
+    let output = Command::new(program).arg(arg).output();
     parse_libc_version(
         output
             .as_ref()

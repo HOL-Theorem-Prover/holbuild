@@ -15,8 +15,8 @@ use anyhow::{Context, Result, bail};
 use holbuild_core::RecordLock;
 
 use crate::archive_cli::GcScope;
-use crate::files::{children, write_atomic};
-use crate::fs_cache::{FileCache, blob_refs, read_optional, touch};
+use crate::files::{children, read_optional, remove_obsolete_lock_dir, write_atomic};
+use crate::fs_cache::{FileCache, blob_refs, touch};
 use crate::lock::ProjectLock;
 use crate::project::Project;
 
@@ -209,12 +209,13 @@ impl Collection {
         mut collect: impl FnMut(&Path) -> Result<bool>,
     ) -> Result<usize> {
         let started = Instant::now();
+        let in_place = self.in_place && !matches!(stage, "toolchains" | "checkouts");
         let mut next = self.interval;
         let mut progress = false;
         let mut removed = 0;
         for (index, path) in paths.iter().enumerate() {
             let result = collect(path);
-            if result.is_err() && self.in_place && progress {
+            if result.is_err() && in_place && progress {
                 eprintln!();
             }
             removed += usize::from(result?);
@@ -222,8 +223,8 @@ impl Collection {
             if !self.quiet && elapsed >= next {
                 progress = true;
                 next = elapsed + self.interval;
-                let prefix = if self.in_place { "\r" } else { "" };
-                let suffix = if self.in_place { "\x1b[K" } else { "\n" };
+                let prefix = if in_place { "\r" } else { "" };
+                let suffix = if in_place { "\x1b[K" } else { "\n" };
                 eprint!(
                     "{prefix}cache gc: {stage}: {}/{} scanned, {removed} removed, {:.1}s{suffix}",
                     index + 1,
@@ -232,7 +233,7 @@ impl Collection {
                 );
             }
         }
-        if self.in_place && progress {
+        if in_place && progress {
             eprintln!();
         }
         Ok(removed)
@@ -574,7 +575,11 @@ impl Collection {
         let locks = path.with_file_name(".locks");
         fs::create_dir_all(&locks)?;
         let key = format!("{prefix}{entry}.lock");
-        let Some(_entry) = RecordLock::try_exclusive(&locks.join(&key))? else {
+        let lock = locks.join(&key);
+        if !checkout {
+            remove_obsolete_lock_dir(&lock, "HOL toolchain")?;
+        }
+        let Some(_entry) = RecordLock::try_exclusive(&lock)? else {
             return Ok(Retired::Busy);
         };
         let usage = if checkout {
