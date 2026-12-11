@@ -35,7 +35,8 @@ SqlParameter = SqlScalar | Sequence[SqlScalar | tuple[SqlScalar, ...]]
 
 async def database_now(engine: AsyncEngine) -> datetime:
     async with engine.connect() as conn:
-        return (await conn.execute(select(func.clock_timestamp(type_=DateTime(timezone=True))))).scalar_one()
+        result = await conn.execute(select(func.clock_timestamp(type_=DateTime(timezone=True))))
+        return result.scalar_one()
 
 
 class ExplainNode(BaseModel):
