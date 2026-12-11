@@ -237,10 +237,12 @@ cp "$tmpdir/AScript.sml" "$conflict/src/AScript.sml"
 (cd "$conflict" && "$HOLBUILD_BIN" build ATheory) > "$tmpdir/takeover-a-again.log" 2>&1
 require_grep "^A$" "$conflict/src/owned.nsv"
 
-# Release and takeover can run together when the former owner drops its declaration.
+# Claim the output while A still has its old record but no longer declares it.
 printf 'Theory A\n' > "$conflict/src/AScript.sml"
-mv "$tmpdir/BScript.sml" "$conflict/src/BScript.sml"
-(cd "$conflict" && "$HOLBUILD_BIN" -j2 build ATheory BTheory) > "$tmpdir/takeover-removed-declaration.log" 2>&1
+cp "$tmpdir/BScript.sml" "$conflict/src/BScript.sml"
+(cd "$conflict" && "$HOLBUILD_BIN" build BTheory) > "$tmpdir/takeover-removed-declaration.log" 2>&1
+require_grep "^B$" "$conflict/src/owned.nsv"
+(cd "$conflict" && "$HOLBUILD_BIN" build ATheory) > "$tmpdir/former-owner-rebuild.log" 2>&1
 require_grep "^B$" "$conflict/src/owned.nsv"
 
 mv "$tmpdir/AScript.sml" "$conflict/src/AScript.sml"
@@ -250,6 +252,25 @@ if ! (cd "$conflict" && "$HOLBUILD_BIN" build ATheory) > "$tmpdir/takeover-malfo
   exit 1
 fi
 require_grep "^A$" "$conflict/src/owned.nsv"
+
+# An unavailable generated script is still a project member.
+mv "$tmpdir/BScript.sml" "$conflict/src/BScript.sml"
+mv "$conflict/src/AScript.sml" "$conflict/AScript.sml.in"
+cat >> "$conflict/holproject.toml" <<'TOML'
+
+[[generate]]
+name = "owner-script"
+command = ["cp", "AScript.sml.in", "src/AScript.sml"]
+inputs = ["AScript.sml.in"]
+outputs = ["src/AScript.sml"]
+TOML
+if (cd "$conflict" && "$HOLBUILD_BIN" build BTheory) > "$tmpdir/takeover-missing-generated-owner.log" 2>&1; then
+  echo "takeover accepted an unreadable owner in the project" >&2
+  exit 1
+fi
+require_grep "could not read .*src/AScript.sml" "$tmpdir/takeover-missing-generated-owner.log"
+require_grep "^A$" "$conflict/src/owned.nsv"
+require_grep "ATheory" "$claim"
 
 # A theory can write an SML source as an extra output, as EmitML code does. In
 # a fresh checkout the source does not exist when the build is planned, so the

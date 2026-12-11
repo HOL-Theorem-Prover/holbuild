@@ -327,13 +327,13 @@ fun extra_output_decl_problem path =
 fun valid_extra_output_decl path = not (Option.isSome (extra_output_decl_problem path))
 
 fun extra_output_declarations path =
-  List.filter valid_extra_output_decl (#extra_outputs (HolbuildDependencies.extract_textual path))
-  handle HolbuildDependencies.Error _ => []
+  List.filter valid_extra_output_decl (HolbuildDependencies.textual_extra_outputs path)
 
 (* A common prefix preserves the declaration parser's sorted, unique order. *)
 fun declaration_entries path =
   map (fn output => "o" ^ output) (extra_output_declarations path)
   handle IO.Io _ => raise Error ("cannot read " ^ path)
+       | HolbuildDependencies.Error _ => []
 
 fun observed_entries path = if is_dir path then classified_entries path else declaration_entries path
 
@@ -585,7 +585,7 @@ fun script_extra_outputs (script : source) =
           (extra_output_declarations (#source_path script))
       (* One the analyser can't read declares nothing here; it fails when
          a build selects it. *)
-      handle IO.Io _ => []
+      handle IO.Io _ => [] | HolbuildDependencies.Error _ => []
   end
 
 (* The package-relative paths the theories among SCRIPTS declare as extra
