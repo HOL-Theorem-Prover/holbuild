@@ -19,6 +19,7 @@ _FORMAT = "holbuild-resubmit-record-v3"
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _FINGERPRINT = re.compile(r"[0-9a-f]{64}-[0-9a-f]{64}")
 _RECORD_INT = re.compile(r"[0-9]{1,9}")
+_STAMP_ID = re.compile(r"(?:0|[1-9A-F][0-9A-F]{0,15})")
 _STAMP_TIME = re.compile(r"~?[0-9]+")
 
 
@@ -54,6 +55,8 @@ class _Stamp:
     @classmethod
     def parse(cls, text: str) -> _Stamp:
         dev, ino, size, mtime, ctime = text.split("\x03")
+        if not (_STAMP_ID.fullmatch(dev) and _STAMP_ID.fullmatch(ino)):
+            raise _Decline("stamp identity")
         if not (size.isascii() and size.isdecimal()):
             raise _Decline("stamp size")
         if not (_STAMP_TIME.fullmatch(mtime) and _STAMP_TIME.fullmatch(ctime)):
