@@ -489,7 +489,7 @@ fun probe_handle_block log =
       else if line = probe_block_end then (NONE, case open_block of SOME block => SOME (rev block) | NONE => done)
       else
         (case open_block of
-             SOME block => if String.isPrefix probe_handle_prefix line then (SOME (line :: block), done) else (open_block, done)
+             SOME block => if String.isPrefix probe_handle_prefix line then (SOME (line :: block), done) else (NONE, done)
            | NONE => (open_block, done))
   in
     #2 (List.foldl step (NONE, NONE) (String.fields (fn c => c = #"\n") log))

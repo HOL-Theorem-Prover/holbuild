@@ -1871,7 +1871,14 @@ fun settle_all work items =
   let
     val first = ref NONE
     val mutex = Mutex.mutex ()
-    fun note e = (Mutex.lock mutex; (if Option.isSome (!first) then () else first := SOME e); Mutex.unlock mutex)
+    (* A marked target's failure is the one that fails a build for good. *)
+    fun marked (SOME (Base.MarkedLog _)) = true
+      | marked _ = false
+    fun note e =
+      (Mutex.lock mutex;
+       (if Option.isSome (!first) andalso (marked (!first) orelse (case e of Base.MarkedLog _ => false | _ => true))
+        then () else first := SOME e);
+       Mutex.unlock mutex)
     fun guarded item = work item handle Thread.Interrupt => raise Thread.Interrupt | e => note e
   in
     ProofSetup.parallel_all remote_probe_width guarded items;

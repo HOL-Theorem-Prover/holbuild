@@ -189,6 +189,12 @@ Proof
   let exception cheat in simp[] end
 QED
 
+Theorem and_after_type:
+  T
+Proof
+  let val x = true : bool and cheat = ALL_TAC in cheat >> simp[] end
+QED
+
 Theorem op_exception_decl:
   T
 Proof
@@ -998,7 +1004,7 @@ all_goals=$(handle_of "$marked" all_goals_hole)
 [[ -z $(handle_of "$marked" record_shorthand) ]]
 [[ -z $(handle_of "$marked" type_named_cheat) ]]
 [[ -z $(handle_of "$marked" type_decl) && -z $(handle_of "$marked" numeric_label) ]]
-[[ -z $(handle_of "$marked" exception_decl) && -z $(handle_of "$marked" datatype_decl) && -z $(handle_of "$marked" op_exception_decl) ]]
+[[ -z $(handle_of "$marked" exception_decl) && -z $(handle_of "$marked" datatype_decl) && -z $(handle_of "$marked" op_exception_decl) && -z $(handle_of "$marked" and_after_type) ]]
 [[ -z $(handle_of "$marked" parameterized_type_decl) ]]
 [[ $(field "$(handle_of "$marked" datatype_record_arg)" kind) == hole ]]
 [[ $(field "$(handle_of "$marked" op_cheat)" kind) == hole ]]

@@ -175,7 +175,7 @@ fun carry stack previous decl word =
   if decl then (if replicates previous word then ":" else word)
   else if member word [")", "}"] andalso (case stack of (_, typed) :: _ => typed | [] => false) then ":"
   else if in_type stack previous andalso (word = "*" orelse
-          (is_name word andalso not (member word reserved) andalso not (member word infix_words)))
+          (is_name word andalso not (member word reserved) andalso not (member word infix_words) andalso not (member word ["and", "of"])))
   then ":" else word
 
 (* A `cheat` that is the tactic: neither in a type, nor a record selector,
