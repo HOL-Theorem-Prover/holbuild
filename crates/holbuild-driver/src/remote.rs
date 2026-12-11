@@ -366,6 +366,20 @@ impl BatchOutcome {
         self.events.progress()
     }
 
+    pub(crate) fn verdict_message(&self, verdict: &BatchEvent) -> String {
+        let state = match verdict.state {
+            BatchState::Cancelled => "cancelled",
+            BatchState::Failed => "failed",
+            BatchState::Running => "running",
+            BatchState::Done => "finished",
+        };
+        let failure = verdict
+            .failure
+            .as_ref()
+            .map_or_else(String::new, |reason| format!(": {reason}"));
+        format!("batch {} {state}{failure}; {}", self.id, self.progress())
+    }
+
     pub(crate) fn actions(&self) -> impl Iterator<Item = &holbuild_core::ActionEvent> {
         self.events.actions()
     }

@@ -17,7 +17,7 @@ use crate::remote::{BatchOutcome, BuildRequest, Coordinator, SubmitKind, SubmitO
 use crate::run_action::NeedsRemote;
 use crate::scheduler::Build;
 use crate::status::Status;
-use crate::theory_specs::{SpecExport, SpecUpload};
+use crate::theory_specs::{Ledger, SpecExport, SpecUpload};
 use options::checkout_id;
 use recovery::Recovery;
 use settled::Followed;
@@ -112,7 +112,6 @@ impl RemoteBuild<'_> {
                 });
         }
         let checkout = checkout_id(&self.specs.project.root);
-        let execution = self.specs.options;
         let detach = matches!(self.options.mode, RemoteMode::Detach);
         let stage = tempfile::tempdir()?;
         let mut recovery = Recovery::default();
@@ -124,31 +123,21 @@ impl RemoteBuild<'_> {
                 eprintln!("holbuild: remote execution: nothing to build remotely");
                 return Ok(None);
             }
+            let ledger = Ledger::read(build.cache_root, self.cache);
             let upload = SpecUpload {
+                ledger: Some(&ledger),
                 cache: self.cache,
                 width: self.probes,
                 quiet: self.quiet,
             };
             let batch = self.specs.batch(&include, Some(upload), stage.path())?;
-            let submit = SubmitOptions {
-                kind: SubmitKind::Build(BuildRequest {
-                    checkout: &checkout,
-                    fail_fast: execution.fail_fast,
-                    priority: self.options.priority,
-                    speculative_loading: self.options.speculative_loading,
-                    probe: self.options.probe.unwrap_or_else(|| {
-                        execution.checkpoints != CheckpointMode::Skip
-                            && !detach
-                            && !recovery.retried()
-                    }),
-                }),
-                max_heap: execution.max_heap.map(std::num::NonZeroU32::get),
-                wait_unreachable: self.options.remote_only || detach,
-                reattach: reattach.clone(),
-                detach,
-            };
+            let submit =
+                self.submit_options(&checkout, reattach.clone(), detach, recovery.retried());
             let outcome = self
-                .submit_live(build, &batch, &include, &submit, summary, &mut write_record)
+                .submit_live(build, &batch, &include, &submit, summary, &mut || {
+                    ledger.record();
+                    write_record();
+                })
                 .map_err(|error| {
                     if detach && error.to_string() != "interrupted" {
                         anyhow::anyhow!("remote execution: {error:#}")
@@ -156,17 +145,43 @@ impl RemoteBuild<'_> {
                         error
                     }
                 })?;
-            if let Some(reason) = outcome
-                .batch
-                .verdict
-                .as_ref()
-                .and_then(|verdict| verdict.failure.as_deref())
-                && recovery.note(reason)
+            if let Some(verdict) = &outcome.batch.verdict
+                && verdict
+                    .failure
+                    .as_deref()
+                    .is_some_and(|reason| recovery.note(reason))
             {
+                let reason = outcome.batch.verdict_message(verdict);
                 eprintln!("holbuild: remote execution: {reason}; resubmitting");
+                ledger.forget();
                 continue;
             }
             return Ok(Some(outcome));
+        }
+    }
+
+    fn submit_options<'a>(
+        &self,
+        checkout: &'a str,
+        reattach: Option<String>,
+        detach: bool,
+        retried: bool,
+    ) -> SubmitOptions<'a> {
+        let execution = self.specs.options;
+        SubmitOptions {
+            kind: SubmitKind::Build(BuildRequest {
+                checkout,
+                fail_fast: execution.fail_fast,
+                priority: self.options.priority,
+                speculative_loading: self.options.speculative_loading,
+                probe: self.options.probe.unwrap_or(
+                    execution.checkpoints != CheckpointMode::Skip && !detach && !retried,
+                ),
+            }),
+            max_heap: execution.max_heap.map(std::num::NonZeroU32::get),
+            wait_unreachable: self.options.remote_only || detach,
+            reattach,
+            detach,
         }
     }
 
@@ -205,18 +220,7 @@ impl RemoteBuild<'_> {
             self.restore_logs(batch);
             return result;
         }
-        let id = &batch.id;
-        let failure = verdict
-            .failure
-            .as_ref()
-            .map_or_else(String::new, |reason| format!(": {reason}"));
-        let state = match verdict.state {
-            BatchState::Cancelled => "cancelled",
-            BatchState::Failed => "failed",
-            BatchState::Running => "running",
-            BatchState::Done => unreachable!(),
-        };
-        let reason = format!("batch {id} {state}{failure}; {progress}");
+        let reason = batch.verdict_message(verdict);
         if self.options.remote_only && verdict.state == BatchState::Cancelled {
             self.restore_logs(batch);
             bail!("remote execution: {reason}");

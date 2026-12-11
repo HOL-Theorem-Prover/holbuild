@@ -1,6 +1,9 @@
 mod export_hashes;
+mod remote_ledger;
 
 pub(crate) use export_hashes::ExportHashes;
+use remote_ledger::Kind as LedgerEntry;
+pub(crate) use remote_ledger::Ledger;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -103,6 +106,7 @@ impl SpecExport<'_> {
                 upload_now.then_some(SpecUpload {
                     cache,
                     width: probes,
+                    ledger: None,
                     quiet
                 }),
                 &directory,
@@ -234,9 +238,31 @@ impl SpecExport<'_> {
             });
         }
         if let Some(upload) = upload {
-            upload.send(&files)?;
+            if let Some(ledger) = upload.ledger {
+                self.record_cached_dependencies(include, ledger);
+            }
+            upload.send(&files, directory)?;
         }
         Ok(batch)
+    }
+
+    fn record_cached_dependencies(&self, include: &BTreeSet<usize>, ledger: &Ledger) {
+        let mut needed = vec![false; self.plan.nodes.len()];
+        for (index, node) in self.plan.nodes.iter().enumerate().rev() {
+            if include.contains(&index) {
+                needed[index] = true;
+            } else if needed[index] && node.source.kind == Kind::TheoryScript {
+                let key = &self.keys[index];
+                if !ledger.knows(LedgerEntry::Theory, key) {
+                    ledger.learn(LedgerEntry::Theory, key);
+                }
+            }
+            if needed[index] {
+                for &parent in node.dependencies() {
+                    needed[parent] = true;
+                }
+            }
+        }
     }
 
     fn edge_parents(
@@ -391,7 +417,12 @@ impl SpecExport<'_> {
         }
         let theorem_checkpoints =
             config.includes_package(node) && !matches!(config.checkpoints, CheckpointMode::Skip);
-        if !(check_only || trace || config.all_checkpoints && theorem_checkpoints)
+        if !check_only
+            && !trace
+            && !((config.all_checkpoints || node.target) && theorem_checkpoints)
+            && node.extra_outputs.is_empty()
+            && !config.tracing.theories
+            && config.kind != crate::execution_options::ExecutionKind::ReplOnFailure
             && std::env::var("HOLBUILD_PIPELINE").as_deref() != Ok("off")
         {
             lines.push(switch(SpecSwitch::Pipeline, true));
@@ -689,15 +720,16 @@ pub(crate) struct SpecUpload<'a> {
     pub(crate) cache: &'a CacheClient,
     pub(crate) width: usize,
     pub(crate) quiet: bool,
+    pub(crate) ledger: Option<&'a Ledger>,
 }
 
 impl SpecUpload<'_> {
-    fn send(&self, files: &BTreeMap<String, PathBuf>) -> Result<()> {
+    fn send(&self, files: &BTreeMap<String, PathBuf>, specs: &Path) -> Result<()> {
         if files.is_empty() {
             return Ok(());
         }
         let start = Instant::now();
-        let result = self.transfer(files);
+        let result = self.transfer(files, specs);
         if let Some(path) = std::env::var_os("HOLBUILD_TIMING_LOG")
             && let Ok(mut log) = fs::OpenOptions::new().append(true).create(true).open(path)
         {
@@ -711,7 +743,7 @@ impl SpecUpload<'_> {
         result
     }
 
-    fn transfer(&self, files: &BTreeMap<String, PathBuf>) -> Result<()> {
+    fn transfer(&self, files: &BTreeMap<String, PathBuf>, specs: &Path) -> Result<()> {
         let total = files.len();
         if !self.quiet {
             eprintln!("uploading to remote cache: 0/{total} files");
@@ -720,11 +752,19 @@ impl SpecUpload<'_> {
         let stopped = AtomicBool::new(false);
         let work = || {
             while let Some((digest, path)) = next_file(&remaining, &stopped) {
+                let ledger = self.ledger.filter(|_| !path.starts_with(specs));
+                if ledger.is_some_and(|ledger| ledger.knows(LedgerEntry::Blob, digest)) {
+                    continue;
+                }
                 let elapsed = Instant::now();
                 let sent = self.cache.put_blob_wait(digest, path, || {
                     !stopped.load(Ordering::Acquire) && elapsed.elapsed() < Duration::from_secs(180)
                 });
-                if !matches!(sent, Ok(true)) && !stopped.swap(true, Ordering::AcqRel) {
+                if matches!(sent, Ok(true)) {
+                    if let Some(ledger) = ledger {
+                        ledger.learn(LedgerEntry::Blob, digest);
+                    }
+                } else if !stopped.swap(true, Ordering::AcqRel) {
                     let message = || format!("could not upload {}", path.display());
                     sent.with_context(message)?;
                     bail!("{}: skipped", message());
