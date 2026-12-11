@@ -1,0 +1,170 @@
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::mpsc;
+use std::thread;
+
+use anyhow::Result;
+
+use crate::analysis::Analysis;
+use crate::diagnostics::Failure;
+use crate::execution_options::ExecutionOptions;
+use crate::kv;
+use crate::outputs::Outputs;
+use crate::plan::Node;
+use crate::sources::Kind;
+use crate::theory::Theory;
+use crate::theory_keys::TheoryKeys;
+use crate::toolchain::Toolchain;
+
+pub(crate) struct Build<'a> {
+    pub(crate) holbuild: &'a Path,
+    pub(crate) toolchain: &'a Toolchain,
+    pub(crate) keys: &'a [String],
+    pub(crate) context: &'a TheoryKeys<'a>,
+    pub(crate) analysis: &'a Analysis<'a>,
+    pub(crate) options: &'a ExecutionOptions,
+}
+
+impl Build<'_> {
+    pub(crate) fn run(&self, jobs: usize) -> Result<()> {
+        let nodes = &self.context.plan.nodes;
+        let mut pending = DependencyQueue::new(nodes);
+        let mut failure = None;
+        let mut active = 0;
+        let (sender, receiver) = mpsc::channel();
+        thread::scope(|scope| {
+            loop {
+                while active < jobs && (failure.is_none() || !self.options.fail_fast) {
+                    let Some(index) = pending.ready.pop_first() else {
+                        break;
+                    };
+                    let report = sender.clone();
+                    scope.spawn(move || {
+                        report.send((index, self.run_node(index))).ok();
+                    });
+                    active += 1;
+                }
+                if active == 0 {
+                    break;
+                }
+                let (index, outcome) = receiver.recv()?;
+                active -= 1;
+                match outcome {
+                    Ok(built) => {
+                        if built {
+                            println!("{} built", nodes[index].source.logical);
+                        }
+                        pending.complete(index);
+                    }
+                    Err(error) => {
+                        if let Some(detail) = error.downcast_ref::<Failure>() {
+                            eprintln!("{} failed:\n{}", nodes[index].source.logical, detail.detail);
+                        }
+                        if failure.is_none() {
+                            failure = Some(error);
+                        } else {
+                            eprintln!("holbuild: {error:#}");
+                        }
+                    }
+                }
+            }
+            failure.map_or(Ok(()), Err)
+        })
+    }
+
+    fn run_node(&self, index: usize) -> Result<bool> {
+        let plan = self.context.plan;
+        let node = &plan.nodes[index];
+        let key = &self.keys[index];
+        let outputs = Outputs::new(self.holbuild, self.toolchain);
+        let files = outputs.of(plan, node);
+        let theory = node.source.kind == Kind::TheoryScript;
+        let timeout = self.options.proof_timeout(node);
+        let existing = files.metadata().filter(|text| {
+            !node.policy.always_reexecute
+                && (!theory
+                    || (timeout_satisfies(timeout, text) && self.context.outputs_match(node, text)))
+        });
+        if existing
+            .as_deref()
+            .is_some_and(|text| kv::find(text, "input_key") == Some(key))
+        {
+            return Ok(false);
+        }
+        let cutoff = theory
+            && existing
+                .as_deref()
+                .is_some_and(|text| self.unchanged_inputs(node, text));
+        let metadata = if theory {
+            if !cutoff {
+                let context = self.context.output_context(node, self.keys);
+                Theory::new(self.holbuild, node, key).build(
+                    plan,
+                    self.toolchain,
+                    self.analysis,
+                    &context,
+                    self.options,
+                )?;
+            }
+            self.context.metadata(node, self.keys, timeout)?
+        } else {
+            files.write_objects()?;
+            Vec::new()
+        };
+        outputs.record(&files, node, key, metadata)?;
+        Ok(!cutoff)
+    }
+
+    fn unchanged_inputs(&self, node: &Node<'_>, text: &str) -> bool {
+        let key = self.context.plan.self_key(node, self.context.toolchain);
+        kv::find(text, "self_input_key") == Some(key.as_str())
+            && self
+                .context
+                .dependency_outputs(node)
+                .is_ok_and(|digest| kv::find(text, "deps_output_key") == Some(digest.as_str()))
+    }
+}
+
+struct DependencyQueue {
+    ready: BTreeSet<usize>,
+    remaining: Vec<usize>,
+    dependents: Vec<Vec<usize>>,
+}
+
+impl DependencyQueue {
+    fn new(nodes: &[Node<'_>]) -> Self {
+        let mut queue = Self {
+            ready: BTreeSet::new(),
+            remaining: nodes.iter().map(|node| node.dependencies().len()).collect(),
+            dependents: vec![Vec::new(); nodes.len()],
+        };
+        for (index, node) in nodes.iter().enumerate() {
+            if node.dependencies().is_empty() {
+                queue.ready.insert(index);
+            }
+            for &dep in node.dependencies() {
+                queue.dependents[dep].push(index);
+            }
+        }
+        queue
+    }
+
+    fn complete(&mut self, node: usize) {
+        for &dependent in &self.dependents[node] {
+            self.remaining[dependent] -= 1;
+            if self.remaining[dependent] == 0 {
+                self.ready.insert(dependent);
+            }
+        }
+    }
+}
+
+fn timeout_satisfies(requested: Option<f64>, metadata: &str) -> bool {
+    match kv::find(metadata, "proof_timeout") {
+        None => requested.is_none_or(|seconds| 2.5 <= seconds),
+        Some("none") => requested.is_none(),
+        Some(text) => text.parse::<f64>().is_ok_and(|built| {
+            built.is_finite() && built > 0.0 && requested.is_none_or(|seconds| built <= seconds)
+        }),
+    }
+}

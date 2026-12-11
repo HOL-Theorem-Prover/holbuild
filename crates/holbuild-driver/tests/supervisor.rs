@@ -124,3 +124,45 @@ fn cancel_kills_a_term_ignoring_group_and_releases_the_lease() {
     assert!(cancelled.elapsed() < Duration::from_secs(5));
     assert!(lease_is_free(&lease));
 }
+
+#[test]
+fn cancel_is_scoped_and_a_completed_handle_can_close_safely() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = "trap '' TERM; /bin/sleep 600 & echo ready; wait";
+    let mut first = supervisor(dir.path(), &[], &shell(script))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut second = supervisor(dir.path(), &[], &shell(script))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    for child in [&mut first, &mut second] {
+        let mut ready = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready, "ready\n");
+    }
+    drop(first.stdin.take());
+    assert_eq!(first.wait().unwrap().code(), Some(137));
+    assert!(second.try_wait().unwrap().is_none());
+
+    let mut later = supervisor(dir.path(), &[], &shell("echo later; exit 0"))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = String::new();
+    later
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut output)
+        .unwrap();
+    assert!(later.wait().unwrap().success());
+    drop(later.stdin.take());
+    assert_eq!(output, "later\n");
+    assert!(second.try_wait().unwrap().is_none());
+    drop(second.stdin.take());
+    assert_eq!(second.wait().unwrap().code(), Some(137));
+}

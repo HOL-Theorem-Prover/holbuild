@@ -2,6 +2,13 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub(crate) const SESSION_FILES: [&str; 4] = [
+    "sml/bounded_output.sml",
+    "sml/holbuild_runtime.sml",
+    "sml/sha256.sml",
+    "sml/fingerprint_runtime.sml",
+];
+
 /// Where the SML runtime sources are: next to an installed binary, else the
 /// source tree this binary was built from.
 pub(crate) fn root() -> PathBuf {
@@ -16,7 +23,10 @@ pub(crate) fn root() -> PathBuf {
         });
     installed
         .and_then(|dir| fs::canonicalize(dir).ok())
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .unwrap_or_else(|| {
+            let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            fs::canonicalize(&source).unwrap_or(source)
+        })
 }
 
 fn has_runtime(dir: &Path) -> bool {

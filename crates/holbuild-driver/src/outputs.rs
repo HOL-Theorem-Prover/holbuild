@@ -6,7 +6,7 @@ use anyhow::Result;
 use crate::files::write_atomic;
 use crate::kv;
 use crate::plan::{Load, Node, Plan};
-use crate::sources::Source;
+use crate::sources::{Kind, Source};
 use crate::toolchain::Toolchain;
 
 /// Where each node's objects and key record go under `.holbuild`, and the
@@ -22,6 +22,7 @@ pub(crate) struct NodeOutputs {
     /// from `.hol/objs` beside it.
     objects: Vec<(PathBuf, String)>,
     record: PathBuf,
+    theory: Option<TheoryPaths>,
 }
 
 impl<'a> Outputs<'a> {
@@ -33,15 +34,8 @@ impl<'a> Outputs<'a> {
     }
 
     pub(crate) fn of(&self, plan: &Plan<'_>, node: &Node<'_>) -> NodeOutputs {
-        let loads = node
-            .loads
-            .iter()
-            .map(|load| match load {
-                Load::Theory(name) | Load::Library(name) => name.clone(),
-                Load::Node(index) => object_stem(plan.nodes[*index].source).display().to_string(),
-            })
-            .collect();
-        let stem = object_stem(node.source);
+        let loads = ordered_load_names(plan, node);
+        let stem = load_stem(node.source);
         let objects = node
             .artifacts
             .objects(loads, &node.source.path)
@@ -60,6 +54,7 @@ impl<'a> Outputs<'a> {
             .collect();
         NodeOutputs {
             objects,
+            theory: (node.source.kind == Kind::TheoryScript).then(|| TheoryPaths::new(node)),
             record: self
                 .holbuild_dir
                 .join("dep")
@@ -68,7 +63,13 @@ impl<'a> Outputs<'a> {
         }
     }
 
-    pub(crate) fn record(&self, outputs: &NodeOutputs, node: &Node<'_>, key: &str) -> Result<()> {
+    pub(crate) fn record(
+        &self,
+        outputs: &NodeOutputs,
+        node: &Node<'_>,
+        key: &str,
+        metadata: Vec<String>,
+    ) -> Result<()> {
         let source = node.source;
         let mut lines = vec![
             "holbuild-action-metadata-v1".to_owned(),
@@ -79,6 +80,7 @@ impl<'a> Outputs<'a> {
             format!("logical={}", source.logical),
             format!("source={}", source.relative_path),
         ];
+        lines.extend(metadata);
         lines.extend(node.policy.lines());
         write_atomic(&outputs.record, &kv::render(&lines))?;
         Ok(())
@@ -86,17 +88,18 @@ impl<'a> Outputs<'a> {
 }
 
 impl NodeOutputs {
-    /// Whether the node's objects and record are those of KEY.
-    pub(crate) fn current(&self, key: &str) -> bool {
+    pub(crate) fn metadata(&self) -> Option<String> {
         let objects_current = self
             .objects
             .iter()
             .all(|(path, text)| fs::read_to_string(path).is_ok_and(|found| found == *text));
-        objects_current
-            && fs::read_to_string(&self.record).is_ok_and(|text| {
-                kv::find(&text, "input_key") == Some(key)
-                    && kv::find(&text, "proofs") != Some("cached")
-            })
+        if objects_current && self.theory.as_ref().is_none_or(TheoryPaths::present) {
+            fs::read_to_string(&self.record)
+                .ok()
+                .filter(|text| kv::find(text, "proofs") != Some("cached"))
+        } else {
+            None
+        }
     }
 
     pub(crate) fn write_objects(&self) -> Result<()> {
@@ -107,13 +110,75 @@ impl NodeOutputs {
     }
 }
 
-/// The source's object path without an extension.
-fn object_stem(source: &Source) -> PathBuf {
-    source.package.obj_dir.join(source.relative_stem())
+pub(crate) fn ordered_load_names(plan: &Plan<'_>, node: &Node<'_>) -> Vec<String> {
+    node.loads
+        .iter()
+        .map(|load| match load {
+            Load::Theory(name) | Load::Library(name) => name.clone(),
+            Load::Node(index) => load_stem(plan.nodes[*index].source).display().to_string(),
+        })
+        .collect()
 }
 
-fn hol_objs_copy(path: &Path) -> PathBuf {
+/// Where HOL loads this source, without an extension.
+pub(crate) fn load_stem(source: &Source) -> PathBuf {
+    match source.kind {
+        Kind::TheoryScript => source
+            .package
+            .obj_dir
+            .join(source.relative_dir())
+            .join(&source.logical),
+        _ => source.package.obj_dir.join(source.relative_stem()),
+    }
+}
+
+pub(crate) fn hol_objs_copy(path: &Path) -> PathBuf {
     let dir = path.parent().unwrap_or(Path::new("."));
     dir.join(".hol/objs")
         .join(path.file_name().unwrap_or_default())
+}
+
+pub(crate) struct TheoryPaths {
+    pub(crate) dat: PathBuf,
+    pub(crate) sig: PathBuf,
+    pub(crate) sml: PathBuf,
+    pub(crate) theory_ui: PathBuf,
+    pub(crate) theory_uo: PathBuf,
+    pub(crate) script_uo: PathBuf,
+}
+
+impl TheoryPaths {
+    pub(crate) fn new(node: &Node<'_>) -> Self {
+        let script = node
+            .source
+            .package
+            .obj_dir
+            .join(node.source.relative_stem());
+        let suffix = |ext: &str| load_stem(node.source).with_added_extension(ext);
+        Self {
+            dat: suffix("dat"),
+            sig: suffix("sig"),
+            sml: suffix("sml"),
+            theory_ui: suffix("ui"),
+            theory_uo: suffix("uo"),
+            script_uo: script.with_added_extension("uo"),
+        }
+    }
+
+    pub(crate) fn present(&self) -> bool {
+        [
+            &self.dat,
+            &self.sig,
+            &self.sml,
+            &self.theory_ui,
+            &self.theory_uo,
+            &self.script_uo,
+        ]
+        .into_iter()
+        .all(|path| {
+            [path, &hol_objs_copy(path)].into_iter().all(|path| {
+                fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+            })
+        })
+    }
 }

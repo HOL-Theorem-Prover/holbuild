@@ -9,6 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use rustix::fs::{FlockOperation, flock};
+use rustix::io::{FdFlags, fcntl_getfd, fcntl_setfd};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, setsid, waitid};
 
 /// The name this binary is re-executed under to supervise one child.
@@ -16,6 +17,7 @@ const SUPERVISOR_NAME: &str = "holbuild-supervise";
 /// Exit status when the child could not be started.
 pub const SETUP_FAILED: i32 = 125;
 const KILL_GRACE: Duration = Duration::from_millis(200);
+static LAUNCH: Mutex<()> = Mutex::new(());
 
 /// Where a supervised child's output goes.
 pub enum ChildOutput {
@@ -66,6 +68,17 @@ impl Supervised {
     /// # Errors
     /// Fails if this executable cannot be found or the supervisor cannot be spawned.
     pub fn spawn(spec: &ChildSpec) -> io::Result<Self> {
+        Self::spawn_with_reservation(spec, None)
+    }
+
+    /// The supervisor inherits a locked reservation until the child group exits.
+    ///
+    /// # Errors
+    /// Fails if the supervisor cannot start or the reservation cannot be inherited.
+    pub fn spawn_with_reservation(
+        spec: &ChildSpec,
+        reservation: Option<&File>,
+    ) -> io::Result<Self> {
         let mut command = Command::new(std::env::current_exe()?);
         command
             .arg0(SUPERVISOR_NAME)
@@ -75,7 +88,13 @@ impl Supervised {
         if matches!(spec.output, ChildOutput::Capture) {
             command.stdout(Stdio::piped());
         }
-        let mut supervisor = command.spawn()?;
+        let mut supervisor = {
+            let _launch = lock(&LAUNCH);
+            match reservation {
+                Some(lease) => spawn_inheriting(&mut command, lease)?,
+                None => command.spawn()?,
+            }
+        };
         let parent = supervisor.stdin.take();
         Ok(Self {
             supervisor,
@@ -98,6 +117,14 @@ impl Supervised {
         let code = exit_code(self.supervisor.wait()?);
         Ok(Finished { code, output })
     }
+}
+
+fn spawn_inheriting(command: &mut Command, lease: &File) -> io::Result<Child> {
+    let flags = fcntl_getfd(lease)?;
+    fcntl_setfd(lease, flags.difference(FdFlags::CLOEXEC))?;
+    let child = command.spawn();
+    fcntl_setfd(lease, flags)?;
+    child
 }
 
 fn supervisor_args(spec: &ChildSpec) -> Vec<OsString> {

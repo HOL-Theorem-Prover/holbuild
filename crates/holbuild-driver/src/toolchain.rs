@@ -18,7 +18,7 @@ const BUILD_ARGS: &str = "--no-helpdocs --seq=tools/sequences/upto-hol";
 const SOURCE_MANIFEST_HEADER: &str = "# holbuild-hol-source-manifest-v4\n";
 const ANALYSER_FORMAT: &str = "holbuild-hol-analyser-v2";
 const ANALYSER_PROTOCOL: &str = "1";
-const ANALYSER_SOURCES: [&str; 20] = [
+pub(crate) const ANALYSER_SOURCES: [&str; 20] = [
     "../sha256.sml",
     "../bounded_output.sml",
     "../spawn.sml",

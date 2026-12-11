@@ -1,11 +1,15 @@
 mod hash;
 mod locks;
+mod memory;
 mod process;
 mod spec;
 mod version;
 
-pub use hash::{file_sha256, sha256_hex};
+pub use hash::{file_sha256, prefix_sha256s, sha256_hex};
 pub use locks::RecordLock;
+pub use memory::{
+    Admission, CgroupMemory, HostMemory, MIB, Reservations, STARTUP_SECONDS, memory_admission,
+};
 pub use process::{
     Canceller, ChildOutput, ChildSpec, Finished, SETUP_FAILED, Supervised,
     run_supervisor_if_requested,

@@ -40,7 +40,7 @@ pub enum ActionDep {
 }
 
 impl ActionDep {
-    fn line(&self) -> String {
+    fn line(&self, keyed: bool) -> String {
         match self {
             Self::HolTheory(name) => format!("dep=HOL:{name}"),
             Self::HolLibrary(name) => format!("dep=HOLLIB:{name}"),
@@ -48,7 +48,10 @@ impl ActionDep {
                 package,
                 logical,
                 key,
-            } => format!("dep={package}:{logical}@{key}"),
+            } if keyed => format!("dep={package}:{logical}@{key}"),
+            Self::Source {
+                package, logical, ..
+            } => format!("dep={package}:{logical}"),
         }
     }
 }
@@ -71,6 +74,10 @@ pub struct ActionText<'a> {
 impl ActionText<'_> {
     #[must_use]
     pub fn render(&self) -> String {
+        self.render_with_deps(true)
+    }
+
+    fn render_with_deps(&self, keyed: bool) -> String {
         let mut lines = vec![
             "holbuild-action-v1".to_owned(),
             format!("toolchain={}", self.toolchain),
@@ -82,9 +89,18 @@ impl ActionText<'_> {
         ];
         lines.extend(self.policy.lines());
         lines.extend(self.config.iter().map(|line| (*line).to_owned()));
-        lines.extend(self.deps.iter().map(ActionDep::line));
+        lines.extend(self.deps.iter().map(|dep| dep.line(keyed)));
         lines.push(String::new());
         lines.join("\n")
+    }
+
+    /// The cutoff identity includes the load names and omits their input keys.
+    #[must_use]
+    pub fn self_key(&self) -> String {
+        sha256_hex(format!(
+            "holbuild-self-input-v1\n{}",
+            self.render_with_deps(false)
+        ))
     }
 
     #[must_use]

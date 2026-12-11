@@ -210,22 +210,26 @@ impl<'a> Analysis<'a> {
     }
 
     fn run(&self, files: &[&Path]) -> Result<Vec<Facts>> {
+        let response = self.request(files, &["deps"])?;
+        parse_response(&response, files)
+    }
+
+    pub(crate) fn request(&self, files: &[&Path], wants: &[&str]) -> Result<String> {
         let mut request = format!("version {PROTOCOL_VERSION}\ncommand analyse\n");
         for (index, file) in files.iter().enumerate() {
-            let fields = [
-                "file".to_owned(),
-                (index + 1).to_string(),
-                file.to_string_lossy().into_owned(),
-                "deps".to_owned(),
-            ];
-            request.push_str(&fields.map(|field| escape(&field)).join(" "));
+            let id = (index + 1).to_string();
+            let path = file.to_string_lossy();
+            let fields = ["file", id.as_str(), &path]
+                .into_iter()
+                .chain(wants.iter().copied());
+            request.push_str(&fields.map(escape).collect::<Vec<_>>().join(" "));
             request.push('\n');
         }
         request.push_str("end\n");
         for attempt in 0..=KILL_RETRIES {
             let (code, response) = self.attempt(&request)?;
             match response {
-                Some(text) => return parse_response(&text, files),
+                Some(text) => return Ok(text),
                 None if code == SIGKILL_STATUS && attempt < KILL_RETRIES => {
                     eprintln!(
                         "holbuild-hol-analyser was killed; retrying analyser ({}/{KILL_RETRIES})",
@@ -338,11 +342,11 @@ fn escape(field: &str) -> String {
     text
 }
 
-fn split(line: &str) -> Vec<String> {
+pub(crate) fn split(line: &str) -> Vec<String> {
     line.split(' ').map(unescape).collect()
 }
 
-fn unescape(field: &str) -> String {
+pub(crate) fn unescape(field: &str) -> String {
     let mut text = String::with_capacity(field.len());
     let mut chars = field.chars();
     while let Some(c) = chars.next() {

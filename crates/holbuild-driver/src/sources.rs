@@ -28,7 +28,8 @@ impl Kind {
     pub(crate) fn artifacts(self, label: &str) -> Result<Artifacts> {
         match self {
             Self::Sml => Ok(Artifacts::SmlModule),
-            Self::Sig | Self::TheoryScript => bail!(
+            Self::TheoryScript => Ok(Artifacts::Theory),
+            Self::Sig => bail!(
                 "{label}: {} sources are not supported by this build yet",
                 self.name()
             ),
@@ -41,6 +42,7 @@ impl Kind {
 pub(crate) enum Artifacts {
     /// A `.uo` listing what to load, then the source; an empty `.ui`.
     SmlModule,
+    Theory,
 }
 
 /// One compiled object: its extension and contents.
@@ -51,11 +53,12 @@ pub(crate) struct Object {
 
 impl Artifacts {
     /// The objects, given the paths or names loaded before the source.
-    pub(crate) fn objects(self, mut loads: Vec<String>, source: &Path) -> [Object; 2] {
+    pub(crate) fn objects(self, mut loads: Vec<String>, source: &Path) -> Vec<Object> {
         match self {
+            Self::Theory => Vec::new(),
             Self::SmlModule => {
                 loads.push(source.display().to_string());
-                [
+                vec![
                     Object {
                         extension: "uo",
                         text: kv::render(&loads),
@@ -112,6 +115,13 @@ impl Source {
         self.relative_path
             .rsplit_once('/')
             .map_or("", |(dir, _)| dir)
+    }
+
+    pub(crate) fn key(&self) -> String {
+        format!(
+            "{}\0{}\0{}",
+            self.package.name, self.relative_path, self.logical
+        )
     }
 
     pub(crate) fn label(&self) -> String {

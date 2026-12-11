@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 use clap::{Arg, ArgAction, Command, value_parser};
 
+use crate::execution_options::ExecutionOptions;
 use crate::targets::COMMANDS;
 
 /// A parsed `build` command line.
@@ -11,12 +12,13 @@ pub(crate) struct Invocation {
     pub(crate) jobs: Option<NonZeroUsize>,
     pub(crate) source_dir: Option<PathBuf>,
     pub(crate) targets: Vec<String>,
+    pub(crate) execution: ExecutionOptions,
     /// The first word, when `build` was left out and it may be a mistyped command.
     pub(crate) first_word: Option<String>,
 }
 
 pub(crate) fn parse() -> Result<Invocation> {
-    let matches = Command::new("holbuild")
+    let command = Command::new("holbuild")
         .version(env!("CARGO_PKG_VERSION"))
         .about("Build HOL4 projects")
         .arg(
@@ -39,8 +41,8 @@ pub(crate) fn parse() -> Result<Invocation> {
                 .value_name("TARGET")
                 .action(ArgAction::Append)
                 .help("[build] followed by logical names or source paths"),
-        )
-        .get_matches();
+        );
+    let matches = ExecutionOptions::args(command).get_matches();
     let mut targets: Vec<String> = matches
         .get_many::<String>("args")
         .into_iter()
@@ -61,6 +63,7 @@ pub(crate) fn parse() -> Result<Invocation> {
         jobs: matches.get_one::<NonZeroUsize>("jobs").copied(),
         source_dir: matches.get_one::<PathBuf>("source-dir").cloned(),
         targets,
+        execution: ExecutionOptions::read(&matches)?,
         first_word,
     })
 }

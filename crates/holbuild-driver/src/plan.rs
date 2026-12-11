@@ -2,10 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
-use holbuild_core::{ActionDep, ActionPolicy, ActionText, file_sha256};
+use holbuild_core::{ActionDep, ActionPolicy, ActionText, file_sha256, sha256_hex};
 
 use crate::analysis::{Analysis, Facts, Request};
 use crate::sources::{Artifacts, Kind, Source};
+use crate::{kv, runtime};
 
 /// Build-wide lines in every action text. The theory manifest version is
 /// bumped when that format changes, so every key changes.
@@ -26,9 +27,17 @@ pub(crate) struct Node<'a> {
     pub(crate) source: &'a Source,
     pub(crate) artifacts: Artifacts,
     pub(crate) policy: ActionPolicy,
+    pub(crate) target: bool,
     source_hash: String,
     /// In Holmake's load order.
     pub(crate) loads: Vec<Load>,
+    dependencies: Vec<usize>,
+}
+
+impl Node<'_> {
+    pub(crate) fn dependencies(&self) -> &[usize] {
+        &self.dependencies
+    }
 }
 
 /// A planned source before the plan's nodes are numbered.
@@ -106,40 +115,119 @@ impl<'a> Plan<'a> {
 
     /// Each node's input key, under the given toolchain key.
     pub(crate) fn input_keys(&self, toolchain_key: &str) -> Vec<String> {
-        let mut keys: Vec<String> = Vec::with_capacity(self.nodes.len());
+        let mut keys = Vec::with_capacity(self.nodes.len());
         for node in &self.nodes {
-            let source = node.source;
-            let deps: Vec<ActionDep> = node
-                .loads
-                .iter()
-                .map(|load| match load {
-                    Load::Theory(name) => ActionDep::HolTheory(name.clone()),
-                    Load::Library(name) => ActionDep::HolLibrary(name.clone()),
-                    Load::Node(index) => {
-                        let dep = self.nodes[*index].source;
-                        ActionDep::Source {
-                            package: dep.package.name.clone(),
-                            logical: dep.logical.clone(),
-                            key: keys[*index].clone(),
-                        }
-                    }
-                })
-                .collect();
-            let text = ActionText {
-                toolchain: toolchain_key,
-                kind: source.kind.name(),
-                package: &source.package.name,
-                logical: &source.logical,
-                source: &source.relative_path,
-                source_sha256: &node.source_hash,
-                policy: node.policy,
-                config: &CONFIG,
-                deps: &deps,
-            };
-            keys.push(text.key());
+            let deps = self.action_deps(node, Some(&keys));
+            keys.push(node.action_text(toolchain_key, &deps).key());
         }
         keys
     }
+
+    pub(crate) fn self_key(&self, node: &Node<'_>, toolchain_key: &str) -> String {
+        let deps = self.action_deps(node, None);
+        node.action_text(toolchain_key, &deps).self_key()
+    }
+
+    fn action_deps(&self, node: &Node<'_>, keys: Option<&[String]>) -> Vec<ActionDep> {
+        node.loads
+            .iter()
+            .map(|load| match load {
+                Load::Theory(name) => ActionDep::HolTheory(name.clone()),
+                Load::Library(name) => ActionDep::HolLibrary(name.clone()),
+                Load::Node(index) => {
+                    let dep = self.nodes[*index].source;
+                    ActionDep::Source {
+                        package: dep.package.name.clone(),
+                        logical: dep.logical.clone(),
+                        key: keys.map_or_else(String::new, |keys| keys[*index].clone()),
+                    }
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn dependency_order(&self, node: &Node<'_>) -> Vec<usize> {
+        fn visit(
+            plan: &Plan<'_>,
+            index: usize,
+            seen: &mut BTreeSet<usize>,
+            output: &mut Vec<usize>,
+        ) {
+            if seen.insert(index) {
+                for &dep in &plan.nodes[index].dependencies {
+                    visit(plan, dep, seen, output);
+                }
+                output.push(index);
+            }
+        }
+        let mut order = Vec::new();
+        let mut seen = BTreeSet::new();
+        for &dep in &node.dependencies {
+            visit(self, dep, &mut seen, &mut order);
+        }
+        order
+    }
+
+    pub(crate) fn dependency_key(
+        &self,
+        node: &Node<'_>,
+        keys: &[String],
+        toolchain: &str,
+        heap_runtime: &str,
+    ) -> String {
+        let mut lines = vec![
+            "holbuild-dependency-context-v4".to_owned(),
+            format!("toolchain_key={toolchain}"),
+            format!("runtime={heap_runtime}"),
+        ];
+        lines.extend(
+            self.dependency_order(node)
+                .into_iter()
+                .map(|index| format!("project {} {}", self.nodes[index].source.key(), keys[index])),
+        );
+        lines.extend(self.preload_lines(node));
+        sha256_hex(kv::render(&lines))
+    }
+
+    pub(crate) fn preload_lines(&self, node: &Node<'_>) -> impl Iterator<Item = String> {
+        node.loads.iter().map(|load| match load {
+            Load::Theory(name) => format!("external_theory {name}"),
+            Load::Library(name) => format!("external_lib {name}"),
+            Load::Node(index) => format!("project_load {}", self.nodes[*index].source.label()),
+        })
+    }
+}
+
+impl Node<'_> {
+    fn action_text<'a>(&'a self, toolchain: &'a str, deps: &'a [ActionDep]) -> ActionText<'a> {
+        ActionText {
+            toolchain,
+            kind: self.source.kind.name(),
+            package: &self.source.package.name,
+            logical: &self.source.logical,
+            source: &self.source.relative_path,
+            source_sha256: &self.source_hash,
+            policy: self.policy,
+            config: &CONFIG,
+            deps,
+        }
+    }
+}
+
+pub(crate) fn heap_runtime_key() -> Result<String> {
+    let root = runtime::root();
+    let mut files = runtime::SESSION_FILES.to_vec();
+    files.extend([
+        "sml/checkpoint_save_runtime.sml",
+        "sml/ahead_load_runtime.sml",
+    ]);
+    files.sort_unstable();
+    let mut lines = vec!["holbuild-heap-runtime-v5".to_owned()];
+    for file in files {
+        let hash = file_sha256(&root.join(file))?;
+        lines.push(format!("{file} {hash}"));
+    }
+    Ok(sha256_hex(kv::render(&lines)))
 }
 
 /// `<obj>/<dir>/<name>.uo.deps`, the package's copy of a source's facts.
@@ -299,6 +387,11 @@ fn order<'a>(
                 source_hash,
                 edges,
             } = found.remove(index).unwrap_or_else(|| unreachable!());
+            let dependencies = edges
+                .iter()
+                .filter_map(Resolved::node)
+                .map(|id| position[&id])
+                .collect();
             let mut loads: Vec<Load> = edges
                 .into_iter()
                 .map(|edge| match edge {
@@ -312,8 +405,10 @@ fn order<'a>(
                 source: &sources[*index],
                 artifacts,
                 policy: ActionPolicy::DEFAULT,
+                target: targets.contains(index),
                 source_hash,
                 loads,
+                dependencies,
             }
         })
         .collect())
