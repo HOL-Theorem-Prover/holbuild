@@ -8,6 +8,8 @@ structure BuildOptions = HolbuildCliBuildOptions
 structure Project = HolbuildCliProjectContext
 structure Base = HolbuildBuildExecBase
 structure TheoryActions = HolbuildBuildExecTheoryActions
+structure Client = HolbuildBuildExecRemoteClient
+structure RunAction = HolbuildCliRunAction
 exception Error = HolbuildCliOptions.Error
 
 fun parse_check_selector selector =
@@ -101,7 +103,7 @@ fun kernel_bypass_findings tc hol components index logical_names =
   end
 
 (* Loading from disk preserves oracle tags. Find axioms by scanning the ancestry. *)
-fun check_script {source : HolbuildSourceIndex.source, theorem, project_theories, source_findings} =
+fun check_script load report {source : HolbuildSourceIndex.source, theorem, project_theories, source_findings} =
   let
     val sml_string = HolbuildToolchain.sml_string
     val theory = TheoryActions.theory_name_from_logical (#logical_name source)
@@ -111,13 +113,13 @@ fun check_script {source : HolbuildSourceIndex.source, theorem, project_theories
         | SOME name => "SOME " ^ sml_string name
   in
     String.concatWith "\n"
-      [HolbuildToolchain.run_load_line (Base.source_load_stem source),
+      [load source,
        "local",
        "  val theory = " ^ sml_string theory,
        "  val selected : string option = " ^ selected,
        "  val project_theories = " ^ HolbuildToolchain.sml_list project_theories,
        "  val source_findings = " ^ HolbuildToolchain.sml_list source_findings,
-       "  fun out s = (TextIO.output(TextIO.stdOut, s ^ \"\\n\"); TextIO.flushOut TextIO.stdOut)",
+       "  fun out s = (TextIO.output(" ^ report ^ ", s ^ \"\\n\"); TextIO.flushOut " ^ report ^ ")",
        "  fun fail s = (TextIO.output(TextIO.stdErr, \"holbuild: \" ^ s ^ \"\\n\");",
        "                TextIO.flushOut TextIO.stdErr; OS.Process.exit OS.Process.failure)",
        "  fun qualified thy name = thy ^ \"Theory.\" ^ name",
@@ -163,13 +165,13 @@ fun check_script {source : HolbuildSourceIndex.source, theorem, project_theories
   end
 
 (* Fingerprint rows share stdout with build and HOL messages. *)
-fun fingerprint_script sources =
+fun fingerprint_script load output sources =
   let
     val sources = Base.unique_by #logical_name sources
     val theories = map (TheoryActions.theory_name_from_logical o #logical_name) sources
   in
     String.concatWith "\n"
-      (["local"] @ map (HolbuildToolchain.run_load_line o Base.source_load_stem) sources @
+      (["local"] @ map load sources @
       ["  val theories = " ^ HolbuildToolchain.sml_list theories,
        "  val trace = OS.Process.getEnv \"HOLBUILD_TEST_FINGERPRINT_BACKENDS\" = SOME \"1\"",
        "  val openssl = ref 0",
@@ -200,9 +202,9 @@ fun fingerprint_script sources =
        "     List.concat (map (fn thy => thy :: Theory.ancestry thy) theories)))",
        "  val lines = List.concat (map theory_items ancestry)",
        "in",
-       "  val _ = List.app (fn line => TextIO.output (TextIO.stdOut, line))",
+       "  val _ = List.app (fn line => TextIO.output (" ^ output ^ ", line))",
        "                   (Listsort.sort String.compare lines)",
-       "  val _ = TextIO.flushOut TextIO.stdOut",
+       "  val _ = TextIO.flushOut " ^ output,
        "  val _ = if trace then TextIO.output (TextIO.stdErr,",
        "    \"holbuild: fingerprint backends: openssl=\" ^ Int.toString (!openssl) ^",
        "    \" portable=\" ^ Int.toString (!portable) ^ \"\\n\") else ()",
@@ -229,6 +231,134 @@ fun with_check_targets tc cli_jobs build_mode theories inspect =
              logical_names = logical_names}
   end
 
+val hash_runtime = ["sml/spawn.sml", "sml/temp_path.sml", "sml/hash.sml"]
+
+fun hash_runtime_script root =
+  String.concat (map (fn path => "use " ^
+    HolbuildToolchain.sml_string (if root = "" then path else OS.Path.concat (root, path)) ^ ";\n") hash_runtime)
+
+fun local_check tc {project, index, components, logical_names = _} from body =
+  let
+    val script = HolbuildToolchain.invocation_sml_file project "holbuild-check"
+    val _ = HolbuildFileUtil.write_text script
+              (hash_runtime_script (HolbuildRuntimePaths.runtime_root ()) ^ body)
+    fun cleanup () = HolbuildFileUtil.remove_file script
+  in
+    (HolbuildToolchain.success (HolbuildCliSession.run_check tc project {index = index, components = components} from script)
+     before cleanup ()) handle e => (cleanup (); raise e)
+  end
+
+fun remote_check tc {project, index, components, logical_names = _} cli_jobs {url, priority} from
+    (sources : HolbuildSourceIndex.source list) make_script =
+  let
+    val jobs = Project.effective_jobs project cli_jobs
+    val loads = #run_loads project
+    val start = HolbuildCliSession.check_start tc project {index = index, components = components} from
+    val targets = map (fn source => #package source ^ ":" ^ #logical_name source) sources
+    val names = map #logical_name sources @ loads @ (case start of Client.DepsStart {theory, ...} => [theory] | _ => [])
+    val planned = ref NONE
+    fun plan () =
+      case !planned of
+          SOME run_plan => SOME run_plan
+        | NONE =>
+            let
+              val plan = HolbuildBuildPlan.plan_targets components (#holdir tc) index (Base.unique_strings names)
+              val options = BuildOptions.execution_defaults
+                {proof_steps = false, node_tactic_timeouts = HolbuildTacticTimeoutPolicy.no_timeouts, trknl = false}
+              val run_plan = {plan = plan, options = options, toolchain_key = HolbuildToolchain.toolchain_key tc}
+            in planned := SOME run_plan; SOME run_plan end
+    val dir = HolbuildTempPath.temporary "fingerprint"
+    val script = OS.Path.concat (dir, "check.sml")
+    val root = Base.project_artifact_root project
+    fun support path =
+      let val dst = OS.Path.concat (dir, path)
+      in
+        Base.ensure_parent dst;
+        Base.copy_binary (OS.Path.concat (HolbuildRuntimePaths.runtime_root (), path)) dst;
+        dst
+      end
+    fun load source =
+      "val _ = HolbuildRuntime.load (OS.Path.concat (valOf (OS.Process.getEnv \"HOLBUILD_RUN_ROOT\"), " ^
+      HolbuildToolchain.sml_string (Base.root_relative root (Base.source_load_stem source)) ^ "));"
+    fun write_script streams =
+      let
+        fun open_output name = "val " ^ name ^ " = TextIO.openOut (OS.Path.concat " ^
+          "(valOf (OS.Process.getEnv \"HOLBUILD_RUN_OUTPUT_DIR\"), " ^ HolbuildToolchain.sml_string name ^ "));\n"
+        val body =
+          if streams then make_script load "TextIO.stdOut" "TextIO.stdOut"
+          else "local\n" ^ open_output "report" ^ open_output "fingerprints" ^ "in\n" ^
+               make_script load "report" "fingerprints" ^
+               "val _ = (TextIO.closeOut report; TextIO.closeOut fingerprints);\nend;\n"
+      in HolbuildFileUtil.write_text script (hash_runtime_script "" ^ body) end
+    fun display read rewrite output name run =
+      let val path = OS.Path.concat (Client.run_output_dir dir (#name (run : Client.run)), name)
+          fun copy input =
+            case read input of
+                NONE => TextIO.flushOut output
+              | SOME chunk => (HolbuildBoundedOutput.text (output, rewrite chunk); copy input)
+      in HolbuildFileUtil.with_input path copy end
+    fun output_chunk input =
+      case TextIO.inputN (input, 65536) of "" => NONE | chunk => SOME chunk
+    val display_output = display output_chunk (fn s => s) TextIO.stdOut
+    fun diagnostic_paths NONE = (fn s => s)
+      | diagnostic_paths (SOME {root = worker, holdir}) =
+          let
+            val packages = Base.unique_by #1 (map (fn source => (#package source, #package_root source)) index)
+            val mounts = map (fn (pkg, dir) => (worker ^ "/.holbuild/action-src/" ^ pkg ^ "/", dir ^ "/")) packages
+            val replacements = mounts @ [(worker ^ "/", root ^ "/"), (holdir ^ "/", #holdir tc ^ "/")]
+            val prefixes = ["error in quse ", "error in load ", "Uncaught exception at ",
+                            "Cannot find file ", "Use: non-existent file "]
+          in
+            fn line => if List.exists (fn prefix => String.isPrefix prefix line) prefixes
+                       then Base.rewrite_all replacements line else line
+          end
+    fun locked f = HolbuildBuildExecCheckpointStorage.with_project_lock project "check" f
+    fun run () =
+      let
+        val supports = map support hash_runtime
+        fun execute streams =
+          let
+            val verbosity = HolbuildStatus.verbosity ()
+            fun execute () = RunAction.execute false tc project jobs plan locked
+             {request = Client.fingerprint_request
+                {script = script, supports = supports, loads = loads, targets = Base.unique_strings targets,
+                 start = start, streams = streams},
+              url = SOME url, fetch_only = false, outputs_dir = dir, profile = NONE, held = [], priority = priority}
+          in
+            write_script streams;
+            HolbuildStatus.set_verbosity HolbuildStatus.Quiet;
+            (execute () before HolbuildStatus.set_verbosity verbosity)
+            handle e => (HolbuildStatus.set_verbosity verbosity; raise e)
+          end
+        fun collect result =
+          case #runs result of
+              [(run, RunAction.Streams {status, paths})] =>
+                (display_output "STDOUT" run;
+                 display TextIO.inputLine (diagnostic_paths paths) TextIO.stdErr "STDERR" run;
+                 status = Client.Exited 0)
+            | [(run, RunAction.Outputs)] =>
+                (RunAction.require_finished result;
+                 display_output "report" run; display_output "fingerprints" run; true)
+            | [(_, RunAction.WorkerFailed "memory")] =>
+                raise Error "remote check worker ran out of memory"
+            | _ =>
+                (RunAction.require_finished result;
+                 HolbuildHolSharedCache.local_build_needed := true;
+                 raise Error "remote check did not produce a result")
+      in
+        if not (null loads) then collect (execute true)
+        else
+          let val cached = execute false
+          in case #runs cached of
+                 [(_, RunAction.WorkerFailed "script")] => collect (execute true)
+               | _ => collect cached
+          end
+      end
+    fun cleanup () = Base.remove_tree dir
+  in
+    (run () before cleanup ()) handle e => (cleanup (); raise e)
+  end
+
 (* Fingerprinting needs HOL terms; ordinary checks only need stored metadata. *)
 fun run_check_script tc cli_jobs build_mode theories make_script =
   with_check_targets tc cli_jobs build_mode theories
@@ -240,18 +370,16 @@ fun run_check_script tc cli_jobs build_mode theories make_script =
       case targets of
           [target] => SOME target
         | _ => HolbuildCliSession.infer_from_targets tc project {index = index, components = components} targets
-    val script_path = HolbuildToolchain.invocation_sml_file project "holbuild-check"
-    val root = HolbuildRuntimePaths.runtime_root ()
-    fun load path = "use " ^ HolbuildToolchain.sml_string (OS.Path.concat (root, path)) ^ ";\n"
-    val hash_runtime = String.concat (map load ["sml/spawn.sml", "sml/temp_path.sml", "sml/hash.sml"])
-    val _ = HolbuildFileUtil.write_text script_path (hash_runtime ^ make_script context sources)
-    fun cleanup () = HolbuildFileUtil.remove_file script_path
-    val status =
-      HolbuildCliSession.run_check tc project {index = index, components = components} from script_path
-      handle e => (cleanup (); raise e)
+    val script = make_script context sources
+    val passed =
+      case build_mode of
+          Build.RemoteExec {url, priority, ...} =>
+            remote_check tc context cli_jobs {url = url, priority = priority} from sources script
+        | _ =>
+            local_check tc context from
+              (script (HolbuildToolchain.run_load_line o Base.source_load_stem) "TextIO.stdOut" "TextIO.stdOut")
   in
-    cleanup ();
-    if HolbuildToolchain.success status then () else OS.Process.exit OS.Process.failure
+    if passed then () else OS.Process.exit OS.Process.failure
   end)
 
 type check_theorem = {oracles : string list, hypotheses : bool, axiom : bool}
@@ -390,19 +518,19 @@ fun check_selectors tc cli_jobs build_mode {with_fingerprints} selectors =
   let
     val selections = map parse_check_selector selectors
     val theories = map #theory selections
-    fun make_script {project, index, components, logical_names} sources =
+    fun make_script {project, index, components, logical_names} sources load report fingerprints =
       let
         val hol = hol_package_id tc project
         val project_theories = project_theory_names hol index
         val bypass_findings = kernel_bypass_findings tc hol components index logical_names
         fun block (source : HolbuildSourceIndex.source, {theory = _, theorem}) =
-          check_script {source = source, theorem = theorem,
+          check_script load report {source = source, theorem = theorem,
                         project_theories = project_theories,
                         source_findings = bypass_findings (#logical_name source)}
       in
         "local val HolbuildCheckFailed = ref false in\n" ^
         String.concat (ListPair.mapEq block (sources, selections)) ^
-        fingerprint_script sources ^
+        fingerprint_script load fingerprints sources ^
         "val _ = if !HolbuildCheckFailed then OS.Process.exit OS.Process.failure else ();\nend;\n"
       end
   in
@@ -420,24 +548,26 @@ fun check_fingerprint tc cli_jobs build_mode selectors =
           {theory, theorem = NONE} => theory
         | _ => raise Error "check --fingerprint takes a theory, not THEORY:THEOREM"
   in
-    run_check_script tc cli_jobs build_mode (map theory selectors) (fn _ => fingerprint_script)
+    run_check_script tc cli_jobs build_mode (map theory selectors) (fn _ => fn sources => fn load => fn _ => fn out =>
+      fingerprint_script load out sources)
   end
 
 fun run tc cli_jobs args =
   let
     val ({url, remote_only}, args) = BuildOptions.split_remote_prebuild_flags "check" args
-    val selectors =
+    val (priority, args) = BuildOptions.split_build_priority args
+    val (needs_hol, selectors) =
       case args of
-          "--fingerprint" :: rest => rest
-        | "--with-fingerprints" :: rest => rest
-        | _ => args
+          "--fingerprint" :: rest => (true, rest)
+        | "--with-fingerprints" :: rest => (true, rest)
+        | _ => (false, args)
     val _ =
       case List.find (String.isPrefix "-") selectors of
           SOME flag => raise Error ("unknown check option: " ^ flag)
         | NONE => ()
     val build_mode =
       case url of
-          SOME u => Build.remote_prebuild_mode u remote_only
+          SOME u => Build.remote_prebuild_mode u (remote_only orelse needs_hol) (Option.getOpt (priority, 0))
         | NONE => Build.BuildTargets
   in
     case args of

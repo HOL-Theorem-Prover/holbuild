@@ -5,6 +5,10 @@ structure HolbuildCliSession : sig
     HolbuildToolchain.t -> HolbuildProject.t ->
     {index : HolbuildSourceIndex.t, components : HolbuildComponentProvider.project_components} ->
     string list -> string option
+  val check_start :
+    HolbuildToolchain.t -> HolbuildProject.t ->
+    {index : HolbuildSourceIndex.t, components : HolbuildComponentProvider.project_components} ->
+    string option -> HolbuildBuildExecRemoteClient.check_start
   val run_check :
     HolbuildToolchain.t -> HolbuildProject.t ->
     {index : HolbuildSourceIndex.t, components : HolbuildComponentProvider.project_components} ->
@@ -76,6 +80,13 @@ fun from_theory_state tc project (prepared as {index, components}) theory =
   in
     LocalBuild.run_from_state tc project plan keys node
   end
+
+fun check_start _ _ _ NONE = HolbuildBuildExecRemoteClient.BaseStart
+  | check_start tc project prepared (SOME theory) =
+      case from_theory_state tc project prepared theory of
+          LocalBuild.DepsLoadedState {load, ...} =>
+            HolbuildBuildExecRemoteClient.DepsStart {theory = theory, load_target = Option.isSome load}
+        | LocalBuild.NoRunFromState _ => HolbuildBuildExecRemoteClient.BaseStart
 
 fun checkpoint_start path loads =
   {holstate = path, context_lines = HolbuildBuildExecBase.child_policy_reset_lines, loads = loads}
@@ -190,7 +201,7 @@ fun remote_from_targets tc project from =
 
 fun run_session runner tc project {holstate, context_lines, loads} load_dirs run_loads subcommand user_args =
   HolbuildToolchain.with_run_context project
-    {prelude_lines = context_lines, load_dirs = load_dirs, from_loads = loads, loads = run_loads}
+    {prelude_lines = context_lines, load_dirs = load_dirs, ancestor_loads = [], from_loads = loads, loads = run_loads}
     (fn context => runner (HolbuildToolchain.hol_subcommand_argv tc subcommand @
                            ["--holstate", holstate, context] @ user_args))
 
@@ -223,7 +234,7 @@ fun run_hol_with runner tc cli_jobs subcommand args =
     val ({from, url, remote_only}, user_args) = split_run_options args
     val build_mode =
       case url of
-          SOME url => Build.remote_prebuild_mode url remote_only
+          SOME url => Build.remote_prebuild_mode url remote_only 0
         | NONE =>
             if remote_only then raise Error "--remote-only needs --remote-exec URL"
             else Build.BuildTargets

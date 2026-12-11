@@ -78,11 +78,11 @@ SML
 script run.sml 1
 
 out=$tmpdir/out
-run() {
+run_action() {
   local name=$1 code=$2
   shift 2
   set +e
-  exec_action_client run-action --outputs-dir "$out" --output first --output second "$@" \
+  exec_action_client run-action --outputs-dir "$out" "$@" \
     > "$tmpdir/$name.out" 2> "$tmpdir/$name.err"
   local status=$?
   set -e
@@ -92,6 +92,11 @@ run() {
     cat "$tmpdir/worker.log" >&2 2>/dev/null || true
     exit 1
   fi
+}
+run() {
+  local name=$1 code=$2
+  shift 2
+  run_action "$name" "$code" --output first --output second "$@"
 }
 # line NAME CONTEXT STATUS: the run's line, and its run key printed.
 line() {
@@ -340,6 +345,218 @@ if grep -q '^log=' "$state/result-$untrusted_key"; then
 fi
 require_grep 'holbuild: remote rr:CTheory: failed (spec-rejected: exec-action HOL repository is not trusted by this worker: ' \
   "$tmpdir/untrusted.err"
+
+# Streamed scripts keep output bytes apart, including their own exit code.
+streams() {
+  local name=$1 code=$2
+  shift 2
+  run_action "$name" "$code" --remote-exec "$coordinator" --remote-only --streams --priority 6 "$@" hol:bool
+}
+stream_dir=$out/HOL/boolTheory
+for code in 0 1 75 125 137 255; do
+  cat > "$runner/exit-$code.sml" <<SML
+val _ = (TextIO.output (TextIO.stdOut, "out\\n"); TextIO.flushOut TextIO.stdOut);
+val _ = (TextIO.output (TextIO.stdErr, "err\\n"); TextIO.flushOut TextIO.stdErr);
+val _ = Posix.Process.exit (Word8.fromInt $code);
+SML
+  streams "exit-$code" 0 --script "$runner/exit-$code.sml"
+  [[ $(< "$stream_dir/STATUS") == "exit $code" ]]
+  cmp "$stream_dir/STDOUT" <(printf 'out\n')
+  cmp "$stream_dir/STDERR" <(printf 'err\n')
+  end=done
+  [[ $code == 0 ]] || end='failed script'
+  key=$(line "exit-$code" HOL:boolTheory "$end")
+  require_no_file "$(ac_file "$key")"
+  require_grep '^option streams=true$' "$remote_root/cas/$(awk -v k="$key" '$2 == k {print $4}' "$state"/*.batch)"
+done
+require_grep '^POST /v1/batches?class=run&priority=6 ' "$state/requests.log"
+before=$(posts)
+streams repeat 0 --script "$runner/exit-0.sml"
+[[ $(posts) == "$((before + 1))" ]]
+[[ $(line repeat HOL:boolTheory done) == "$(line exit-0 HOL:boolTheory done)" ]]
+cmp "$stream_dir/STDOUT" <(printf 'out\n')
+
+cat > "$runner/timeout.sml" <<'SML'
+val _ = (print "partial\n"; TextIO.flushOut TextIO.stdOut);
+val _ = OS.Process.sleep (Time.fromSeconds 60);
+SML
+streams timeout 0 --script "$runner/timeout.sml" --option timeout=2
+line timeout HOL:boolTheory "failed timeout" > /dev/null
+[[ $(< "$stream_dir/STATUS") == timeout ]]
+cmp "$stream_dir/STDOUT" <(printf 'partial\n')
+
+touch "$state/drop-log"
+streams no-streams 75 --script "$runner/exit-1.sml"
+rm "$state/drop-log"
+line no-streams HOL:boolTheory missing > /dev/null
+require_no_file "$stream_dir/STATUS"
+
+cat > "$runner/oom.sml" <<'SML'
+val _ = TextIO.output (TextIO.stdErr, "Run out of store - interrupting threads\n");
+val _ = Posix.Process.exit 0w1;
+SML
+streams oom 0 --script "$runner/oom.sml"
+oom_key=$(line oom HOL:boolTheory 'failed memory')
+require_grep 'Run out of store' "$stream_dir/LOG"
+require_no_file "$stream_dir/STATUS"
+oom_log=$(result_log_hash "$state/result-$oom_key")
+
+# The deadline while queued may retain a diagnostic from an earlier attempt.
+# Replay the coordinator's final snapshot without running another worker.
+cat > "$state/on-submit" <<SH
+batch=\$(ls "$state"/*.batch | sort -V | tail -n 1)
+key=\$(awk '\$1 == "action" {print \$2}' "\$batch")
+cat > "\${batch%.batch}.events" <<EOF
+{"type":"action","input_key":"\$key","theory":"HOL:boolTheory","state":"cancelled","last_failure":"memory","log_sha256":"$oom_log","attempts":1}
+{"type":"batch","state":"failed","failure":"deadline: still running after 12 h"}
+EOF
+SH
+streams queued 75 --script "$runner/oom.sml"
+rm "$state/on-submit"
+line queued HOL:boolTheory 'failed queued-timeout' > /dev/null
+[[ $(< "$stream_dir/STATUS") == queued-timeout ]]
+[[ ! -s "$stream_dir/STDOUT" && ! -s "$stream_dir/STDERR" ]]
+require_no_file "$stream_dir/LOG"
+
+cat > "$runner/stage.sml" <<'SML'
+fun query name =
+  if Option.isSome (#lookupStruct PolyML.globalNameSpace name) then "already loaded"
+  else (load name; "loaded") handle _ => "absent";
+val result = map query ["CTheory", "DTheory", "UnknownTheory"];
+val output = TextIO.openOut (OS.Path.concat (valOf (OS.Process.getEnv "HOLBUILD_RUN_OUTPUT_DIR"), "report"));
+val _ = (List.app (fn s => TextIO.output (output, s ^ "\n")) result; TextIO.closeOut output);
+SML
+staged() {
+  local name=$1 code=$2
+  shift 2
+  run_action "$name" "$code" --remote-exec "$coordinator" --remote-only --output report \
+    --script "$runner/stage.sml" --stage rr:C "$@" hol:bool
+}
+staged stage 0 --stage arithmeticTheory --stage DTheory --stage UnknownTheory
+require_grep 'omitting staged theory rr:DTheory' "$tmpdir/stage.err"
+require_grep 'omitting staged theory UnknownTheory' "$tmpdir/stage.err"
+cmp "$stream_dir/report" <(printf 'loaded\nabsent\nabsent\n')
+staged stage-repeat 0 --stage hol:arithmetic --stage DTheory --stage UnknownTheory
+[[ $(line stage-repeat HOL:boolTheory cached) == "$(line stage HOL:boolTheory done)" ]]
+
+(cd "$project" && "$HOLBUILD_BIN" build --skip-proof-steps DTheory >/dev/null)
+staged stage-now-present 0 --stage arithmeticTheory --stage DTheory --stage UnknownTheory
+[[ $(line stage-now-present HOL:boolTheory done) != "$(line stage HOL:boolTheory done)" ]]
+cmp "$stream_dir/report" <(printf 'loaded\nloaded\nabsent\n')
+
+write_action_theorem "$project" Evicted A evicted_thm 'simp[]'
+(cd "$project" && "$HOLBUILD_BIN" build --skip-proof-steps EvictedTheory >/dev/null)
+cat > "$state/on-submit" <<SH
+batch=\$(ls "$state"/*.batch | sort -V | tail -n 1)
+spec=\$(awk '\$1 == "action" {print \$4}' "\$batch")
+key=\$(sed -n 's/^stage=rr:EvictedTheory@//p' "$remote_root/cas/\$spec")
+source "$SCRIPT_DIR/../../lib.sh"
+rm "$remote_root/ac/\$(exec_action_cache_key "\$key")"
+SH
+streams evicted 75 --script "$runner/exit-0.sml" --stage EvictedTheory
+rm "$state/on-submit"
+line evicted HOL:boolTheory 'failed input-missing' > /dev/null
+require_no_file "$stream_dir/STATUS"
+
+# Compare both check paths against the same built theories and HOL runtime.
+check_case() {
+  local name=$1 expected=$2
+  shift 2
+  local status=0
+  (
+    cd "$project" || exit
+    export HOLBUILD_COMMAND_RECORD="$tmpdir/$name.local.json" HOLBUILD_COMMAND_RECORD_PID="$BASHPID"
+    exec "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --quiet check "$@"
+  ) > "$tmpdir/$name.local.out" 2> "$tmpdir/$name.local.err" || status=$?
+  [[ $status == "$expected" ]] || { cat "$tmpdir/$name.local.err" >&2; return 1; }
+  check_remote "$name" "$expected" "$@"
+}
+check_remote() {
+  local name=$1 expected=$2
+  shift 2
+  local status=0
+  (
+    cd "$project" || exit
+    export HOLBUILD_COMMAND_RECORD="$tmpdir/$name.json" HOLBUILD_COMMAND_RECORD_PID="$BASHPID"
+    exec "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --quiet --remote-cache "$remote_url" \
+      check "$@" --remote-exec "$coordinator" --remote-only --priority 5
+  ) > "$tmpdir/$name.fleet.out" 2> "$tmpdir/$name.fleet.err" || status=$?
+  [[ $status == "$expected" ]] || { cat "$tmpdir/$name.fleet.err" "$tmpdir/worker.log" >&2; return 1; }
+  require_grep '"local_hol_starts":[[:space:]]*0,' "$tmpdir/$name.json"
+  # The prebuild reports its own elapsed time and fleet activity.
+  diff -u <(sed '/^holbuild finished in /d' "$tmpdir/$name.local.out") \
+          <(sed '/^holbuild finished in /d' "$tmpdir/$name.fleet.out")
+  diff -u "$tmpdir/$name.local.err" <(sed '/^holbuild: remote execution: nothing to build remotely$/d' "$tmpdir/$name.fleet.err")
+}
+
+write_action_theorem "$project" B A b_thm 'ACCEPT_TAC a_thm'
+status=0
+(cd "$project" && "$HOLBUILD_BIN" --quiet check --remote-only --fingerprint MissingTheory) \
+  > "$tmpdir/no-check-coordinator.out" 2> "$tmpdir/no-check-coordinator.err" || status=$?
+[[ $status == 1 ]]
+require_grep 'needs --remote-exec' "$tmpdir/no-check-coordinator.err"
+check_case shared 0 --fingerprint CTheory BTheory
+require_grep '^POST /v1/batches?class=run&priority=5 ' "$state/requests.log"
+[[ $(grep -c $'^fingerprint\tATheory\ttheorem\ta_thm\t' "$tmpdir/shared.fleet.out") == 1 ]]
+check_case clean 0 --with-fingerprints CTheory:c_thm
+require_grep '"local_hol_starts":[[:space:]]*1,' "$tmpdir/clean.local.json"
+before=$(posts)
+check_remote clean 0 --with-fingerprints CTheory:c_thm
+[[ $(posts) == "$before" ]]
+
+cat > "$project/src/FindingScript.sml" <<'SML'
+Theory Finding
+Ancestors bool
+
+val _ = save_thm ("finding_thm", ASSUME boolSyntax.T);
+SML
+before=$(posts)
+check_case finding 1 --with-fingerprints FindingTheory:finding_thm
+[[ $(posts) == "$((before + 2))" ]]
+require_grep 'undischarged hypotheses' "$tmpdir/finding.fleet.out"
+check_case missing-thm 1 --with-fingerprints CTheory:missing
+require_grep 'theorem not found: CTheory.missing' "$tmpdir/missing-thm.fleet.err"
+
+cat >> "$project/holproject.toml" <<'TOML'
+
+[run]
+loads = ["Observer"]
+TOML
+cat > "$project/src/Observer.sml" <<'SML'
+structure Observer = struct
+  val _ = print ("C already loaded: " ^
+    Bool.toString (isSome (#lookupStruct PolyML.globalNameSpace "CTheory")) ^ "\n")
+end
+SML
+check_case checkpoint 0 --fingerprint CTheory
+require_grep '^C already loaded: true$' "$tmpdir/checkpoint.fleet.out"
+mv "$project/.holbuild/checkpoints" "$tmpdir/saved-checkpoints"
+check_case base 0 --fingerprint CTheory
+require_grep '^C already loaded: false$' "$tmpdir/base.fleet.out"
+cat > "$project/src/Observer.sml" <<'SML'
+structure Observer = struct
+  val _ = raise Fail "observer load error"
+end
+SML
+check_case load-error 1 --with-fingerprints CTheory:c_thm
+grep -q 'observer load error' "$tmpdir/load-error.fleet.out" "$tmpdir/load-error.fleet.err"
+
+dep=$tmpdir/fingerprint-dependency
+write_simple_project "$dep" fingerprint-dependency
+write_action_theorem "$dep" DepFirst bool dep_first_thm 'simp[]'
+write_action_theorem "$dep" DepSecond DepFirst dep_second_thm 'ACCEPT_TAC dep_first_thm'
+dep_rev=$(init_git_repo "$dep")
+project=$tmpdir/fingerprint-root
+write_simple_project "$project" fingerprint-root
+cat >> "$project/holproject.toml" <<TOML
+
+[dependencies.fingerprint-dependency]
+git = "$dep"
+rev = "$dep_rev"
+TOML
+check_case dependency 0 --with-fingerprints DepFirstTheory DepSecondTheory
+require_grep '^DepSecondTheory: clean' "$tmpdir/dependency.fleet.out"
+project=$tmpdir/project
 
 # Stop during input hydration, before HOL exists. The driver must not
 # launch the script or publish its result after the transfer finishes.

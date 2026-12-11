@@ -156,11 +156,14 @@ fun run_reserved argv =
   HolbuildMachineMemory.with_reservation
     (fn lease =>
         timed_system "run" argv NONE
-          (fn () => HolbuildProcessGroup.run_shell_inheriting lease (command argv)))
+          (fn () =>
+             (HolbuildHolSharedCache.note_hol_start ();
+              HolbuildProcessGroup.run_shell_inheriting lease (command argv))))
   handle HolbuildMachineMemory.Error msg => raise Error msg
 
 fun run_interactive argv =
-  timed_system "run_interactive" argv NONE (fn () => OS.Process.system (command argv))
+  timed_system "run_interactive" argv NONE (fn () =>
+    (HolbuildHolSharedCache.note_hol_start (); OS.Process.system (command argv)))
 
 fun run_in_dir dir argv =
   timed_shell "run_in_dir" argv NONE ("cd " ^ quote dir ^ " && " ^ command argv)
@@ -178,7 +181,7 @@ fun oom_score_setup NONE = ""
    at OOM_SCORE (oom_score_setup); exit status 125 if it can't enter DIR, open
    OUTPUT or find ARGV's program, so a child's own exit status stays its
    result. *)
-fun child_script environment oom_score dir argv run output =
+fun child_script environment oom_score dir argv run output stderr =
   let
     val program = hd argv
     val found =
@@ -186,9 +189,12 @@ fun child_script environment oom_score dir argv run output =
       else "command -v " ^ quote program ^ " > /dev/null"
   in
     oom_score_setup oom_score ^
-    "cd " ^ quote dir ^ " && true > " ^ quote output ^ " && " ^ found ^ " || exit 125; " ^
+    "cd " ^ quote dir ^ " && true > " ^ quote output ^
+    (case stderr of NONE => "" | SOME path => " && true > " ^ quote path) ^
+    " && " ^ found ^ " || exit 125; " ^
     (if null environment then "" else "export " ^ command environment ^ "; ") ^
-    command run ^ " > " ^ quote output ^ " 2>&1"
+    command run ^ " > " ^ quote output ^
+    (case stderr of NONE => " 2>&1" | SOME path => " 2> " ^ quote path)
   end
 
 (* Theory children, generators and heap exports all start here, so this is
@@ -204,7 +210,7 @@ fun run_scored_in_dir_to_file_prepared token on_lease environment oom_score dir 
                 HolbuildActionSandbox.launch argv
                   (fn run =>
                       HolbuildProcessGroup.run_shell_inheriting_checked token lease
-                        (child_script environment oom_score dir argv run output))
+                        (child_script environment oom_score dir argv run output NONE))
                   (fn status => status))
         end)
   handle HolbuildMachineMemory.Error msg => raise Error msg
@@ -216,7 +222,7 @@ fun run_in_dir_to_file dir argv output = run_scored_in_dir_to_file NONE dir argv
 
 (* As run_in_dir_to_file, killing the child at the time DEADLINE () gives
    once the memory reservation is granted. *)
-fun run_in_dir_to_file_by dir argv output deadline =
+fun run_captured_in_dir dir environment argv output stderr deadline =
   let
     val timed_out = ref false
     val status =
@@ -228,8 +234,12 @@ fun run_in_dir_to_file_by dir argv output deadline =
                     val result =
                       HolbuildActionSandbox.launch argv
                         (fn run =>
-                            HolbuildProcessGroup.run_shell_inheriting_until lease (deadline ())
-                              (child_script [] NONE dir argv run output))
+                          let val shell = child_script environment NONE dir argv run output stderr
+                          in case deadline of
+                                 SOME deadline => HolbuildProcessGroup.run_shell_inheriting_until lease (deadline ()) shell
+                               | NONE => {status = HolbuildProcessGroup.run_shell_inheriting lease shell,
+                                          timed_out = false}
+                          end)
                         #status
                   in
                     timed_out := #timed_out result;
@@ -240,10 +250,33 @@ fun run_in_dir_to_file_by dir argv output deadline =
     {status = status, timed_out = !timed_out}
   end
 
+fun run_in_dir_to_file_by dir argv output deadline =
+  run_captured_in_dir dir [] argv output NONE (SOME deadline)
+
 (* As run_in_dir_to_file, killing the child once it has run for LIMIT.  The
    clock starts once the memory reservation is granted. *)
 fun run_in_dir_to_file_until dir argv output limit =
   run_in_dir_to_file_by dir argv output (fn () => Time.+ (Time.now (), limit))
+
+fun run_streamed_in_dir dir environment argv {stdout, stderr, status_file, timeout} =
+  let
+    val launch = HolbuildRuntimePaths.executable_path () ::
+                   "--internal-record-child-status" :: status_file :: argv
+    val deadline = Option.map (fn limit => fn () => Time.+ (Time.now (), limit)) timeout
+    val {status, timed_out} = run_captured_in_dir dir environment launch stdout (SOME stderr) deadline
+    fun read_status () =
+      case String.tokens Char.isSpace (HolbuildFileUtil.read_text status_file) of
+          ["exit", code] =>
+            SOME (Posix.Process.W_EXITSTATUS (Word8.fromInt (valOf (Int.fromString code))))
+        | ["signal", signal] =>
+            SOME (Posix.Process.W_SIGNALED
+              (Posix.Signal.fromWord (SysWord.fromInt (valOf (Int.fromString signal)))))
+        | _ => raise Error "could not read the run's exit status"
+  in
+    if timed_out then NONE
+    else if success status then read_status ()
+    else raise Error ("could not run " ^ hd argv ^ " (see its log)")
+  end
 
 val ensure_parent = HolbuildFileUtil.ensure_parent
 
@@ -356,6 +389,10 @@ fun run_context_load_path_dirs (project : HolbuildProject.t) packages =
    scripts may call. *)
 val runtime_files = ["sml/bounded_output.sml", "sml/holbuild_runtime.sml", "sml/sha256.sml", "sml/fingerprint_runtime.sml"]
 
+fun run_runtime_hash () =
+  hash_text (String.concatWith "\n"
+    (map (fn file => file ^ "=" ^ file_hash (Path.concat (HolbuildRuntimePaths.runtime_root (), file))) runtime_files))
+
 fun runtime_line () =
   String.concatWith " "
     (map (fn file => "use " ^ sml_string (Path.concat(HolbuildRuntimePaths.runtime_root (), file)) ^ ";")
@@ -387,7 +424,7 @@ fun invocation_sml_file (project : HolbuildProject.t) prefix =
      prefix ^ "-" ^ HolbuildFileLock.current_pid_text () ^ "-" ^
      run_context_nonce () ^ ".sml")
 
-fun write_run_prelude path {prelude_lines, load_dirs, from_loads, loads} =
+fun write_run_prelude path {prelude_lines, load_dirs, ancestor_loads, from_loads, loads} =
   let
     val _ = ensure_parent path
     val out = TextIO.openOut path
@@ -398,6 +435,7 @@ fun write_run_prelude path {prelude_lines, load_dirs, from_loads, loads} =
     List.app line prelude_lines;
     line ("val _ = loadPath := " ^ sml_list load_dirs ^ " @ !loadPath;");
     line (runtime_line ());
+    List.app (line o run_load_line) ancestor_loads;
     List.app (line o run_from_load_line) from_loads;
     List.app (line o run_load_line) loads;
     TextIO.closeOut out

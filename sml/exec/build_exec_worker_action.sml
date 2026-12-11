@@ -437,6 +437,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                  phases := ("scratchcopyn", LargeInt.fromInt (!copied)) :: !phases))
       end
     val run_log = ref NONE
+    val run_stream_log = ref NONE
     fun build_log () =
       case !run_log of
           SOME path => path
@@ -658,16 +659,21 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       in
         (* The coordinator may have checked the cache already; a run that
            another worker finished since needs no HOL. *)
-        if Remote.run_already_done remote (#run_key spec) (#outputs spec) then "cached"
+        if not (#streams spec) andalso null (#staged spec) andalso Remote.run_already_done remote (#run_key spec) (#outputs spec)
+        then "cached"
         else
           let
             val _ = check_cancelled ()
             val tc = verified_toolchain
               (fn () => toolchain (#toolchain spec)) (fn () => Run.run_text_value spec "toolchain") "run"
             val log = OS.Path.concat(root, ".holbuild/run.log")
+            fun measure_hol f =
+              (phase "hol" f before peak := Diagnostics.children_peak_rss_mb ())
+              handle e => (peak := Diagnostics.children_peak_rss_mb (); raise e)
           in
             run_log := SOME log;
-            Run.exec_run ((fn f => phase "hol" f), (fn f => phase "publish" f)) check_cancelled remote root tc spec log;
+            Run.exec_run (measure_hol, (fn f => phase "publish" f))
+              check_cancelled remote root tc spec log (fn result => run_stream_log := SOME result);
             "built"
           end
       end
@@ -1967,7 +1973,11 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           if reported orelse not (!HolbuildActionSandbox.child_completed) then () else
           (Option.app (fn msg => append_to_log (build_log ()) ("holbuild: pipeline: building plain: " ^ msg)) (!fallback);
            Option.app (fn (_, msg) => append_to_log (build_log ()) ("holbuild: exec-action failed: " ^ msg)) failure)
-        val log = if reported then NONE else phase "log" upload_log
+        val log =
+          if reported then NONE
+          else case !run_stream_log of
+                   SOME result => SOME result
+                 | NONE => phase "log" upload_log
         (* The share pause holds after log upload and before staging.
            Upload the log before checkpoints can trip the cache breaker.
            Interrupted actions report before sharing because the worker

@@ -91,7 +91,8 @@ fun context kernel_variant =
   end
 
 fun buildhol holdir jobs args =
-  let val tc = effective_toolchain (parse_kernel_variant "buildhol" args) holdir NONE jobs
+  let val flags = HolbuildCliOptions.split_switches [("--remote-only", ref false)] args
+      val tc = effective_toolchain (parse_kernel_variant "buildhol" flags) holdir NONE jobs
   in print (#holdir tc ^ "\n") end
 
 fun reject_object_target target =

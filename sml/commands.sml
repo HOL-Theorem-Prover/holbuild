@@ -69,7 +69,14 @@ fun dispatch_with_options identity_context
    Option.app HolbuildRemoteCacheConfig.set_url remote_cache;
    Option.app HolbuildRemoteCacheConfig.set_prefetch_concurrency prefetch_concurrency;
    if HolbuildHelp.handle_global args orelse HolbuildHelp.handle_command args then () else
-   (HolbuildHolSharedCache.restore_only := List.exists (fn arg => arg = "--remote-only") args;
+   (HolbuildHolSharedCache.restore_only :=
+      ((case args of
+            "check" :: rest =>
+              let val ({url, ...}, selectors) = BuildOptions.split_remote_prebuild_flags "check" rest
+              in Option.isSome url andalso
+                 List.exists (fn arg => arg = "--fingerprint" orelse arg = "--with-fingerprints") selectors
+              end
+          | _ => false) orelse List.exists (fn arg => arg = "--remote-only") args);
    case args of
        (* Workers use this to check trust before a release's first action. *)
        ["sandbox-check"] => ignore (HolbuildActionSandbox.trusted_repositories ())

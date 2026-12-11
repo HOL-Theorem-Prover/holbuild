@@ -8,7 +8,7 @@ local
   val refused_runs = Error "run-action: some targets aren't built; see above"
   val run_action_usage =
     "usage: holbuild run-action --remote-exec URL [--remote-only] --outputs-dir D [--profile P]\n\
-    \       --script S [--support F]... [--load L]... --output N... [--option timeout=SECONDS]\n\
+    \       --script S [--support F]... [--load L]... [--stage T]... (--output N... | --streams) [--option timeout=SECONDS]\n\
     \       [--closure] TARGET...\n\
     \   or: holbuild run-action --fetch-only --outputs-dir D --script S ... TARGET...\n\
     \   or: holbuild run-action --export-only --script S ... TARGET..."
@@ -31,10 +31,13 @@ local
 
 in
 
-datatype mode =
-    Export of Client.run_request
-  | Remote of {request : Client.run_request, url : string option, fetch_only : bool,
-               outputs_dir : string, profile : string option, held : string list}
+type remote_request =
+  {request : Client.run_request, url : string option, fetch_only : bool,
+   outputs_dir : string, profile : string option, held : string list, priority : int}
+
+datatype mode = Export of Client.run_request | Remote of remote_request
+
+datatype run_outcome = Outputs | Streams of Client.stream_result | WorkerFailed of string | NoResult
 
 fun parse (tc : HolbuildToolchain.t) args =
   let
@@ -48,7 +51,9 @@ fun parse (tc : HolbuildToolchain.t) args =
     val script = ref NONE
     val supports = ref []
     val loads = ref []
+    val stages = ref []
     val outputs = ref []
+    val streams = ref false
     val timeout = ref NONE
     val held = ref NONE
     fun push r x = r := !r @ [x]
@@ -80,7 +85,9 @@ fun parse (tc : HolbuildToolchain.t) args =
           | ("--script", NONE) => read (once flag script)
           | ("--support", NONE) => read (push supports)
           | ("--load", NONE) => read (push loads)
+          | ("--stage", NONE) => read (push stages)
           | ("--output", NONE) => read (push outputs)
+          | ("--streams", NONE) => Options.set_flag streams
           | ("--option", NONE) => read (fn value => timeout := SOME (timeout_option value))
           | ("--remote-exec", NONE) => read (once flag url)
           | ("--outputs-dir", NONE) => read (once flag outputs_dir)
@@ -88,6 +95,7 @@ fun parse (tc : HolbuildToolchain.t) args =
           | ("--profile", NONE) => read (fn value => once flag profile (profile_name value))
           | _ => Options.Keep ()
       end
+    val (priority, args) = HolbuildCliBuildOptions.split_build_priority args
     val ((), rest) = Options.split_options parse () args
 
     val (flags, targets) = split_build_flags ("--skip-proof-steps" :: rest)
@@ -97,6 +105,8 @@ fun parse (tc : HolbuildToolchain.t) args =
               (!fetch_only orelse !remote_only orelse Option.isSome (!url) orelse
                Option.isSome (!outputs_dir) orelse Option.isSome (!profile) orelse Option.isSome (!held)) then
         raise Error "run-action --export-only takes none of --fetch-only, --remote-exec, --remote-only, --outputs-dir, --profile and --held"
+      else if !streams andalso (!fetch_only orelse Option.isSome (!held)) then
+        usage "run-action --streams takes neither --fetch-only nor --held"
       else if not (!export_only orelse !fetch_only orelse Option.isSome (!url)) then
         if !remote_only then
           (HolbuildHolSharedCache.local_build_needed := true;
@@ -113,13 +123,13 @@ fun parse (tc : HolbuildToolchain.t) args =
     val request =
       Client.run_request (#holdir tc)
         {targets = targets, script = script, supports = !supports, loads = !loads,
-         outputs = !outputs, timeout = !timeout, closure = !closure}
+         outputs = !outputs, timeout = !timeout, closure = !closure, streams = !streams, stages = !stages}
     val mode =
       if !export_only then Export request
       else
         Remote {request = request, url = !url, fetch_only = !fetch_only,
                    outputs_dir = OS.Path.mkAbsolute {path = valOf (!outputs_dir), relativeTo = OS.FileSys.getDir ()},
-                   profile = !profile,
+                   profile = !profile, priority = Option.getOpt (priority, 0),
                    held = case !held of
                               NONE => []
                             | SOME path =>
@@ -139,15 +149,16 @@ fun export tc project jobs planned_runs request () =
     if refused then raise refused_runs else ()
   end
 
-fun remote (tc : HolbuildToolchain.t) project jobs planned_runs with_project_lock
-    {request, url, fetch_only, outputs_dir, profile, held} =
+fun execute report (tc : HolbuildToolchain.t) project jobs planned_runs with_project_lock
+    ({request, url, fetch_only, outputs_dir, profile, held, priority} : remote_request) =
   let
-    val outputs = #outputs request
+    val {outputs, streams, stages, ...} = request
     fun run_keys runs = Binaryset.addList (Binaryset.empty String.compare,
                                            map (fn ({run_key, ...} : Client.run) => run_key) runs)
     fun has keys ({run_key, ...} : Client.run) = Binaryset.member (keys, run_key)
     val held_keys = Binaryset.addList (Binaryset.empty String.compare, held)
     val stopped : (string * bool) option ref = ref NONE
+    val batch_deadline = ref false
     fun with_coordinator [] empty _ = empty
       | with_coordinator pending _ run =
           case url of
@@ -162,6 +173,7 @@ fun remote (tc : HolbuildToolchain.t) project jobs planned_runs with_project_loc
                 (fn () => Client.plan_runs tc project (planned_runs ()) jobs {keep_specs = false} request)
             val uncached =
               if fetch_only then []
+              else if streams then runs
               else
                 Client.failing_on_pool remote jobs "checking remote cache" "runs"
                   (fn remote => fn ({run_key, ...} : Client.run) =>
@@ -186,7 +198,8 @@ fun remote (tc : HolbuildToolchain.t) project jobs planned_runs with_project_loc
                      String.concatWith " "
                        ["action", run_key, HolbuildRemoteCache.remote_action_key run_key, spec_sha256, name])
                  exported) ^ "\n"
-        val query = "class=run" :: (case profile of SOME p => ["profile=" ^ p] | NONE => [])
+        val query = ["class=run"] @ (case profile of SOME p => ["profile=" ^ p] | NONE => []) @
+                    (if priority = 0 then [] else ["priority=" ^ Int.toString priority])
         fun on_change (key, state, failure, log, _) = states := Redblackmap.insert (!states, key, (state, failure, log))
       in
         (* A run never runs here, so an unreachable coordinator is waited for. *)
@@ -195,13 +208,15 @@ fun remote (tc : HolbuildToolchain.t) project jobs planned_runs with_project_loc
           | HolbuildRemoteExec.Ok batch_id =>
               HolbuildRemoteExec.while_followed url batch_id (fn () =>
               let
-                val _ = HolbuildStatus.message_stderr ("holbuild: remote batch " ^ batch_id ^ "\n")
+                val _ = if report then HolbuildStatus.message_stderr ("holbuild: remote batch " ^ batch_id ^ "\n") else ()
                 val batch = "batch " ^ batch_id
-                val (outcome, _) = HolbuildRemoteExec.follow url batch_id on_change
+                val (outcome, _) = HolbuildRemoteExec.follow_reporting report url batch_id on_change
               in
                 case outcome of
                     HolbuildRemoteExec.Done => ()
-                  | HolbuildRemoteExec.Failed (reason, _) => stopped := SOME (batch ^ " " ^ reason, true)
+                  | HolbuildRemoteExec.Failed (reason, _) =>
+                      (batch_deadline := String.isPrefix "failed: deadline:" reason;
+                       stopped := SOME (batch ^ " " ^ reason, true))
                   | HolbuildRemoteExec.Cancelled _ => stopped := SOME (batch ^ " cancelled", false)
                   | HolbuildRemoteExec.Unfollowable reason =>
                       stopped := SOME (batch ^ " " ^ reason ^
@@ -212,11 +227,17 @@ fun remote (tc : HolbuildToolchain.t) project jobs planned_runs with_project_loc
                       stopped := SOME (reason ^ "; " ^ batch ^ " is left running", true)
               end)
       end
+    val _ =
+      if streams then List.app (fn ({name, ...} : Client.run) =>
+        HolbuildBuildExecBase.remove_tree (Client.run_output_dir outputs_dir name)) runs else ()
     val _ = with_coordinator exported () submit_and_follow
+    fun queued failure = !batch_deadline andalso failure <> SOME "deadline"
     fun ended_as ({run_key, ...} : Client.run) =
       case Redblackmap.peek (!states, run_key) of
           SOME ("done", _, _) => "done"
         | SOME ("failed", failure, _) => "failed " ^ Option.getOpt (failure, "unknown")
+        | SOME ("cancelled", failure, _) =>
+            if streams andalso queued failure then "failed queued-timeout" else "missing"
         | _ => "missing"
     fun status run =
       if has held_keys run then "held"
@@ -224,42 +245,75 @@ fun remote (tc : HolbuildToolchain.t) project jobs planned_runs with_project_loc
       else if has refused_keys run then "missing"
       else ended_as run
     val ended = map (fn run => (run, status run)) runs
-    (* Raise fetch errors after the status lines. *)
-    val fetches = List.mapPartial (fn (run, status) =>
-      if status = "missing" orelse status = "held" then NONE else SOME (run, ref NONE)) ended
-    val not_fetched =
-      map #1 (Client.failing_on_pool remote jobs "fetching from remote cache" "runs"
-                (fn remote => fn (run, error) =>
-                    (case Redblackmap.peek (!states, #run_key run) of
-                         SOME ("failed", _, log) =>
-                           (Client.fetch_failed_run remote outputs_dir run log; true)
-                       | SOME ("done", _, _) =>
-                           (* A worker just put it, maybe on its own node only. *)
-                           HolbuildRemoteCache.required (fn () =>
-                             Client.fetch_run remote outputs_dir outputs run)
-                       | _ => Client.fetch_run remote outputs_dir outputs run)
-                    handle e => (error := SOME e; false))
-                fetches)
-    val not_fetched_keys = run_keys not_fetched
-    val fetch_error = List.find Option.isSome (map (! o #2) fetches)
-    (* Without --fetch-only every run listed ended, so one that didn't
-       fetch was lost on the way, which a later try may not lose. *)
+    fun streams_result remote run log accepts queued =
+      case Client.fetch_run_streams remote outputs_dir run {log = log, accepts = accepts, queued = queued} of
+          SOME status => SOME (Streams status)
+        | NONE => NONE
+    fun fetch remote (run, status) =
+      let
+        fun outputs_result get = if get remote outputs_dir outputs run then SOME Outputs else NONE
+        fun has_exit success (Client.Exited n) = (n = 0) = success
+          | has_exit _ _ = false
+        fun worker_failed failure log =
+          (if report then Client.fetch_failed_run remote outputs_dir run log else ();
+           SOME (WorkerFailed (Option.getOpt (failure, "unknown"))))
+      in
+        if status = "missing" orelse status = "held" then SOME NoResult
+        else
+          case Redblackmap.peek (!states, #run_key run) of
+              SOME ("failed", failure as SOME "script", log) =>
+                if streams then streams_result remote run log (has_exit false) false
+                else worker_failed failure log
+            | SOME ("failed", failure as SOME "timeout", log) =>
+                if streams then streams_result remote run log (fn result => result = Client.TimedOut) false
+                else worker_failed failure log
+            | SOME ("failed", failure, log) => worker_failed failure log
+            | SOME ("cancelled", _, _) => streams_result remote run NONE (fn _ => false) true
+            | SOME ("done", _, log) =>
+                if streams then streams_result remote run log (has_exit true) false
+                else HolbuildRemoteCache.required (fn () => outputs_result Client.fetch_run)
+            | _ => outputs_result Client.fetch_run
+      end
+    val fetches = map (fn run => (run, ref NONE, ref NONE)) ended
+    val missing =
+      Client.failing_on_pool remote jobs "fetching from remote cache" "runs"
+        (fn remote => fn (run, result, error) =>
+          (result := fetch remote run; Option.isSome (!result))
+          handle HolbuildRemoteCache.Unavailable _ => false
+               | e => (error := SOME e; false))
+        fetches
+    val fetch_error = List.find Option.isSome (map (! o #3) fetches)
     val _ =
-      if null not_fetched orelse fetch_only orelse Option.isSome (!stopped) then ()
-      else stopped := SOME ("could not fetch the outputs of " ^ Int.toString (length not_fetched) ^
+      if null missing orelse fetch_only then ()
+      else stopped := SOME ("could not fetch the results of " ^ Int.toString (length missing) ^
                             " runs from the remote cache", true)
+    fun result (((run : Client.run), status), result, _) =
+      (if report then print (String.concatWith " "
+         [#name run, #run_key run, if Option.isSome (!result) then status else "missing"] ^ "\n") else ();
+       (run, Option.getOpt (!result, NoResult)))
+    val runs = map result fetches
+    val _ = case fetch_error of SOME (SOME e) => raise e | _ => ()
+    val _ =
+      if (streams orelse not (null stages)) andalso
+         List.exists (fn (_, WorkerFailed "input-missing") => true | _ => false) runs
+      then stopped := SOME ("a run's required inputs are missing from the remote cache", true)
+      else ()
   in
-    List.app (fn (run as {name, run_key, ...} : Client.run, status) =>
-                 print (String.concatWith " "
-                          [name, run_key, if has not_fetched_keys run then "missing" else status] ^ "\n"))
-             ended;
-    (case fetch_error of SOME (SOME e) => raise e | _ => ());
-    case !stopped of
-        NONE => if null refused then () else raise refused_runs
-      | SOME (reason, retryable) =>
-          (if retryable then HolbuildHolSharedCache.local_build_needed := true else ();
-           raise Error ("remote execution: " ^ reason))
+    {runs = runs, stopped = !stopped, refused = not (null refused)}
   end
+  handle HolbuildRemoteCache.Unavailable reason =>
+    (HolbuildHolSharedCache.local_build_needed := true;
+     raise Error ("remote cache: " ^ reason))
+
+fun require_finished {runs, stopped, refused} =
+  case stopped of
+      NONE => if refused then raise refused_runs else ()
+    | SOME (reason, retryable) =>
+        (if retryable then HolbuildHolSharedCache.local_build_needed := true else ();
+         raise Error ("remote execution: " ^ reason))
+
+fun remote tc project jobs planned_runs with_project_lock args =
+  require_finished (execute true tc project jobs planned_runs with_project_lock args)
 
 end
 end

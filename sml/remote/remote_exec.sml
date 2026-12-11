@@ -376,7 +376,7 @@ fun keep_inline_log sha hex =
    on a quiet stream, so a proxy doesn't close a healthy one for being
    idle.  The coordinator ends a batch at its deadline, so this ends too.  A failed
    batch comes with the action whose proof failed, when one did. *)
-fun follow url batch_id (on_change : string * string * string option * string option * string option -> unit)
+fun follow_reporting report_events url batch_id (on_change : string * string * string option * string option * string option -> unit)
     : outcome * progress =
   let
     val followed_at = Time.now ()
@@ -453,7 +453,9 @@ fun follow url batch_id (on_change : string * string * string option * string op
                  (* A new log can arrive in a repeated done snapshot after a
                     missed requeue. Only state progress resets stream retries. *)
                  if Option.map (fn (_, (s, _, _), _) => s) previous = SOME state then ()
-                 else (changed := true; report_action line (theory, raw_state, failure, detail, attempts, log));
+                 else (changed := true;
+                       if report_events then report_action line (theory, raw_state, failure, detail, attempts, log)
+                       else ());
                  (case (state, log, json_string_field "log_inline" line) of
                       ("failed", SOME sha, SOME hex) => keep_inline_log sha hex
                     | _ => ());
@@ -545,7 +547,7 @@ fun follow url batch_id (on_change : string * string * string option * string op
         | _ => ()
     val failures = failed_actions true
     val _ =
-      if null failures andalso null skipped then ()
+      if not report_events orelse (null failures andalso null skipped) then ()
       else
         (HolbuildStatus.message_stderr ("holbuild: remote failure summary: " ^
            Int.toString (length failures) ^ " failed, " ^ Int.toString (length skipped) ^ " skipped\n");
@@ -559,6 +561,8 @@ fun follow url batch_id (on_change : string * string * string option * string op
                  if state = "done" then count + 1 else count) 0 (!states),
       total = Binarymap.numItems (!states)})
   end
+
+val follow = follow_reporting true
 
 (* Asks the coordinator to cancel a batch; true when it did.  It answers
    with the batch's state, which for a batch that already ended is that

@@ -643,7 +643,7 @@ set -e
 for name in toolchain-only toolchain-only-implicit; do
   [[ $name == toolchain-only ]] && code=$status || code=$implicit_status
   expect_exit "$name" 75 "$code"
-  require_grep "HOL toolchain could not be restored from a cache, and --remote-only builds nothing locally" "$tmpdir/$name.log"
+  require_grep "HOL toolchain is not ready" "$tmpdir/$name.log"
 done
 [[ ! -s "$tmpdir/fake-build-count" ]] || { cat "$tmpdir/fake-build-count" >&2; exit 1; }
 
@@ -2084,9 +2084,8 @@ source=next(s for s in records[0]['plans'][0]['newly_observed_sources'] if s['pa
 assert source['sha256']==hashlib.sha256((root/'src/Gen2ML.sml').read_bytes()).hexdigest(), source
 PYCODE
 
-# check and check --fingerprint pre-build on the remote coordinator and run the
-# check script locally; when a valid deps_loaded checkpoint exists, check
-# starts from it via FromTheory.
+# Plain check uses the remote prebuild, then reads the restored theory data.
+# Fingerprint check also sends its HOL session to the coordinator.
 copy_nondet check-remote rxchk
 cat > "$tmpdir/check-remote/src/ChkScript.sml" <<'SML'
 Theory Chk

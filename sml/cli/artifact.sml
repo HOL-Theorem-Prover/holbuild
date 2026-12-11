@@ -77,7 +77,7 @@ fun build_image tc cli_jobs command args =
         val HolbuildProject.Heap {objects, ...} = heap_named project command target
         val _ = prepare_objects objects
       in
-        Build.prebuild (Build.remote_prebuild_mode url remote_only) tc cli_jobs
+        Build.prebuild (Build.remote_prebuild_mode url remote_only 0) tc cli_jobs
           (BuildOptions.prebuild_request {for_check = false} objects)
       end) url
   in

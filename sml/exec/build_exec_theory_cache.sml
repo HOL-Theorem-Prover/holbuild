@@ -136,16 +136,19 @@ fun signal_text s =
       | NONE => number
   end
 
-fun exit_detail status log =
-  case death_signal status of
+fun exit_detail_for status signal empty_log =
+  case signal of
       SOME s => [hol_signal_marker ^ " " ^ signal_text s]
     | NONE =>
-        case Posix.Process.fromStatus status of
+        case status of
             Posix.Process.W_EXITSTATUS w =>
-              if Storage.file_size log = 0 then
+              if empty_log () then
                 [hol_silent_exit_marker ^ " (exit status " ^ Word8.fmt StringCvt.DEC w ^ ")"]
               else []
           | _ => []
+
+fun exit_detail status log =
+  exit_detail_for (Posix.Process.fromStatus status) (death_signal status) (fn () => Storage.file_size log = 0)
 
 (* Specs carry the tool cache name. Children get its directory through HOLBUILD_TOOL_CACHE_DIR. *)
 val tool_cache_name : string option ref = ref NONE
@@ -219,6 +222,7 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
           (if missing_loads then [Base.report_missing_loads_env ^ "=1"] else []) @
           (case ready of SOME path => [failure_env ^ "=" ^ path] | NONE => [])
       in
+        HolbuildHolSharedCache.note_hol_start ();
         (if null tool_env then [] else "env" :: tool_env) @
         HolbuildToolchain.theory_run_argv tc @ ["--noconfig"] @
         ["--holstate", hol_context_path context] @ map (hol_run_file_arg workdir) files
