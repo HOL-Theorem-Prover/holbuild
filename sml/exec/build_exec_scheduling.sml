@@ -1952,7 +1952,8 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
         val owns = required andalso reported_by_build node
         val log =
           Option.mapPartial (fetch_passed_build_log options project node owns) reported_sha
-          handle e as HolbuildRemoteCache.Unavailable _ => if required then raise e else NONE
+          handle Thread.Interrupt => raise Thread.Interrupt
+                 | e => if required then raise e else NONE
         val reason =
           (if Option.isSome reported then "could not fetch the remote build log for "
            else "remote batch did not execute the required theory ") ^ Base.package node ^ ":" ^ Base.logical_name node

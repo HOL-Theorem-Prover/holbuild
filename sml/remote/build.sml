@@ -382,7 +382,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
         (* The logs of the actions a batch reported that its done ones lack: the failed. *)
         fun unfetched seen proof_keys logs =
           map (fn (key, sha) => (key, sha, not (List.exists (fn k => k = key) proof_keys)))
-            (List.filter (fn (key, _) => not (List.exists (fn (k, _) => k = key) logs)) seen)
+            (List.filter (fn entry => not (List.exists (fn l => l = entry) logs)) seen)
         val submitted_keys = ref ([] : string list)
         fun finish fast skip in_batch batch_id =
           let

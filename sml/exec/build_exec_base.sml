@@ -429,7 +429,7 @@ fun valid_probe_handle expected line =
       case (value "kind", value "note") of
           ("failed", "") => saved
         | ("failed", "outer-combinator") => saved
-        | ("failed", "after-failure") => saved
+        | ("failed", "after-failure") => saved andalso spanned
         | ("failed", "construction") => saved andalso spanned
         | ("hole", "") => saved andalso spanned andalso value "goals" <> "0"
         | ("hole", "nested") => not saved andalso spanned andalso value "goals" = "1"
@@ -440,6 +440,7 @@ fun valid_probe_handle expected line =
     List.all (fn (name, expected) => value name = expected) expected andalso
     value "point" = point_identity andalso HolbuildHash.valid_sha256 (value "gen") andalso
     proof_path (value "path") andalso well_escaped (String.explode (value "goal")) andalso
+    length (unescaped (String.explode (value "goal"))) <= 65536 andalso
     (saved orelse value "state" = "none") andalso point_shape andalso
     digits (value "decl_start") andalso digits (value "goals") andalso
     (case number (value "visit") of SOME visit => visit >= 1 | NONE => false) andalso
@@ -503,9 +504,14 @@ fun with_marked_logs f =
    copied again, so that nothing is stored or printed for its run. *)
 val rejected_logs : (string * string) list ref = ref []
 
+(* The logs the host copied, with the size of the copy: a log copied again
+   with that size is as it was left. *)
+val neutralized_logs : (string * Position.int) list ref = ref []
+
 fun set_marked_log path identity =
   with_marked_logs (fn () =>
     (rejected_logs := List.filter (fn (p, _) => p <> path) (!rejected_logs);
+     neutralized_logs := List.filter (fn (p, _) => p <> path) (!neutralized_logs);
      marked_logs := (path, identity) :: List.filter (fn (p, _) => p <> path) (!marked_logs)))
 
 fun mark_child_log path = set_marked_log path NONE
@@ -519,6 +525,11 @@ fun create_child_log path =
    of handles. *)
 fun reject_probe_log path reason =
   (with_marked_logs (fn () => rejected_logs := (path, reason) :: List.filter (fn (p, _) => p <> path) (!rejected_logs));
+   (let
+      val dir = OS.Path.dir path
+      val mode = Posix.FileSys.ST.mode (Posix.FileSys.stat dir)
+    in Posix.FileSys.chmod (dir, Posix.FileSys.S.flags [mode, Posix.FileSys.S.irwxu]) end
+    handle _ => ());
    HolbuildRemoveTree.remove path; write_text path ("holbuild: the build log was rejected: " ^ reason ^ "\n"))
   handle _ => ()
 
@@ -537,6 +548,9 @@ fun neutralize_probe_log path =
     | (NONE, SOME (_, registered)) =>
         let
           val (input, opened) = open_regular path "the build log is not the regular file of the build"
+          val size = Posix.FileSys.ST.size (Posix.FileSys.stat path) handle _ => ~1
+          val copied_before =
+            with_marked_logs (fn () => List.exists (fn (p, s) => p = path andalso s = size) (!neutralized_logs))
           val () =
             (case registered of
                  NONE => raise Error "the build log was not created for the build"
@@ -556,7 +570,9 @@ fun neutralize_probe_log path =
               OS.FileSys.rename {old = tmp, new = path}
             end
         in
-          ((copied () before TextIO.closeIn input)
+          if copied_before then TextIO.closeIn input
+          else
+          (((copied () before TextIO.closeIn input)
            handle Thread.Interrupt => raise Thread.Interrupt
                 | e =>
                     let val reason = case e of Error reason => reason | _ => General.exnMessage e
@@ -567,7 +583,9 @@ fun neutralize_probe_log path =
                       reject_probe_log path reason;
                       raise Error reason
                     end);
-          set_marked_log path (file_identity path)
+           set_marked_log path (file_identity path);
+           with_marked_logs (fn () =>
+             neutralized_logs := (path, Posix.FileSys.ST.size (Posix.FileSys.stat path)) :: !neutralized_logs))
         end)
   handle Error reason => raise Error reason
        | Thread.Interrupt => raise Thread.Interrupt

@@ -118,7 +118,7 @@ fun tokens text =
           else if c = #"#" andalso has (i + 1) "\"" then scan (string (i + 2)) acc
           else if Char.isAlpha c orelse c = #"_" orelse (c = #"'" andalso i + 1 < n andalso ident (at (i + 1)))
           then token (long i)
-          else if Char.isDigit c then scan (stop Char.isAlphaNum i) acc
+          else if Char.isDigit c then token (stop Char.isAlphaNum i)
           else if symbolic c then token (stop symbolic i)
           else if Char.contains "()[]{},;" c then token (i + 1)
           else scan (i + 1) acc

@@ -681,6 +681,21 @@ val _ = OS.Process.system "rm -f holbuild-build.log && mkfifo holbuild-build.log
 val _ = export_theory();
 SML
 
+cat > "$project/src/PipeRoScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "PipeRo";
+
+Theorem fifo_ro_log:
+  T
+Proof
+  cheat
+QED
+
+val _ = OS.Process.system "rm -f holbuild-build.log && mkfifo holbuild-build.log && chmod a-w .";
+
+val _ = export_theory();
+SML
+
 cat > "$project/src/DirScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "Dir";
@@ -1107,6 +1122,8 @@ build "$tmpdir/w.log" --probes-may-follow WTheory && { echo "expected a removed 
 grep -q 'not the regular file of the build' "$tmpdir/w.log"
 build "$tmpdir/pipe.log" --probes-may-follow PipeTheory && { echo "expected a log replaced by a pipe to fail the build" >&2; exit 1; }
 grep -q 'not the regular file of the build' "$tmpdir/pipe.log"
+build "$tmpdir/piperow.log" --probes-may-follow PipeRoTheory && { echo "expected a pipe in a read-only directory to fail the build" >&2; exit 1; }
+grep -q 'not the regular file of the build' "$tmpdir/piperow.log"
 build "$tmpdir/dir.log" --probes-may-follow DirTheory && { echo "expected a log replaced by a directory to fail the build" >&2; exit 1; }
 grep -q 'not the regular file of the build' "$tmpdir/dir.log"
 [[ -f "$project/.holbuild/logs/current/probe-points/DirTheory/build.log" ]]
