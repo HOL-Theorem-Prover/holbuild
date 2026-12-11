@@ -271,6 +271,18 @@ async def build(http: httpx.AsyncClient, cache: FakeCache, name: str) -> None:
     assert (await complete(http, token, result(name, "built", peak_rss_mb="100"))).status_code == 200
 
 
+async def wait_for_backend(observer: AsyncConnection, query: TextClause) -> int:
+    """Poll for a backend PID in autocommit so each query sees fresh activity."""
+    while (pid := await observer.scalar(query)) is None:
+        await asyncio.sleep(0.01)
+    return pid
+
+
+async def blocked_by(observer: AsyncConnection, pid: int) -> int:
+    query = text("SELECT pid FROM pg_stat_activity WHERE :pid = ANY(pg_blocking_pids(pid))").bindparams(pid=pid)
+    return await wait_for_backend(observer, query)
+
+
 async def wait_until(condition: Callable[[], bool], timeout: float | None = None) -> None:
     """Wait for ``condition``; with ``timeout``, fail if it doesn't hold within that many seconds."""
     async with asyncio.timeout(timeout):
