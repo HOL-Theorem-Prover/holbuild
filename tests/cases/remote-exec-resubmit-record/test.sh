@@ -807,8 +807,8 @@ reject_marked() {
   resubmit "marked-$name" declined
 }
 
-for damage in T z a x stamp-time stamp-device stamp-inode stamp-size file-digest input-digest deps-digest \
-    missing-script duplicate-N missing-executable missing-poly legacy-row blank-line missing-tag no-final-newline; do
+for damage in T z a x stamp-time stamp-device stamp-inode stamp-size file-digest input-digest deps-digest runtime-digest \
+    missing-script duplicate-N missing-executable missing-poly input-path legacy-row blank-line missing-tag no-final-newline; do
   reset_marked_record
   python3 - "${record[0]}" "$damage" "$project/src/input.txt" <<'PY'
 import os
@@ -832,10 +832,13 @@ elif damage == "missing-tag":
     lines.insert(-2, b"\x01untagged")
 elif damage == "no-final-newline":
     lines.pop()
-elif damage == "deps-digest":
+elif damage in ("deps-digest", "runtime-digest"):
     index = row_index(b"p")
     fields = lines[index].split(b"\x01")
-    fields[2] = b"invalid"
+    if damage == "runtime-digest":
+        fields[0] = b"pinvalid"
+    else:
+        fields[2] = b"invalid"
     lines[index] = b"\x01".join(fields)
 elif damage == "duplicate-N":
     row, = (line for line in lines if line.startswith(b"N"))
@@ -843,12 +846,16 @@ elif damage == "duplicate-N":
 elif damage == "missing-script":
     script = lines[row_index(b"S")][1:].split(b"\x01", 1)[0]
     del lines[row_index(b"f" + script + b"\x01")]
-elif damage in ("missing-executable", "missing-poly", "input-digest"):
+elif damage in ("missing-executable", "missing-poly", "input-digest", "input-path"):
     invocation = lines[row_index(b"C")].split(b"\x01")
     index = row_index(b"u" + invocation[3 if damage == "missing-poly" else 1] + b"\x01")
     if damage == "input-digest":
         fields = lines[index].split(b"\x01")
         lines[index] = b"\x01".join([*fields[:2], b"0", b"invalid"])
+    elif damage == "input-path":
+        fields = lines[index].split(b"\x01")
+        fields[0] += b"/"
+        lines[index] = b"\x01".join(fields)
     else:
         del lines[index]
 elif damage in ("stamp-device", "stamp-inode", "stamp-size", "file-digest"):
@@ -1068,6 +1075,24 @@ rm -rf "$project/.holbuild/plan"
 HOLBUILD_PLAN_RECORD=off check marked-no-plan 1 "${marked_options[@]}"
 HOLBUILD_PLAN_RECORD=off python_marked accept
 [[ ! -e "$project/.holbuild/plan" ]]
+
+rm -f "$record_dir"/*
+cp "$project/src/input.txt" "$tmpdir/planned-input"
+gate=$tmpdir/checkout-file-record-gate
+mkfifo "$gate"
+(
+  cd "$project"
+  status=0
+  HOLBUILD_TEST_PLAN_RECORD_GENERATOR_GATE=$gate "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" \
+    build "${marked_options[@]}" --verbose BTheory || status=$?
+  [[ $status -eq 1 ]]
+) > "$tmpdir/marked-file-raced.log" 2>&1 &
+gated=$!
+timeout 120 bash -ec 'exec 3>"$1"; printf "edited after planning\n" > "$2"' _ "$gate" "$project/src/input.txt"
+wait "$gated"
+require_grep 'plan record not written: a planned input changed before recording:' "$tmpdir/marked-file-raced.log"
+[[ -z $(ls -A "$record_dir") ]]
+cp "$tmpdir/planned-input" "$project/src/input.txt"
 
 # Select a runtime through an installed path. Redirecting it must decline
 # even when the new root has an identical runtime marker and source files.
