@@ -184,7 +184,7 @@ fun decode {marked} text : record =
               | (#"n", [value, path]) => (set name value; metadata := SOME path)
               | (#"a", [head, tail]) => set action {head = split head, tail = split tail}
               | (#"p", [runtime, toolchain_line, deps_key, target, body, options, timing, spec_files]) =>
-                  (require (fn () => valid_digest deps_key) "dependency key";
+                  (require (fn () => valid_digest runtime andalso valid_digest deps_key) "action digests";
                    set spec {runtime = runtime, toolchain_line = toolchain_line, deps_key = deps_key,
                              target = split target, body = split body, options = split options,
                              timing = split timing, files = split spec_files})

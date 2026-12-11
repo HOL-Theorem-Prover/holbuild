@@ -298,6 +298,8 @@ class _Record:
         watches: list[_Watch] = []
         files: list[_File] = []
         inputs: list[_File] = []
+        file_paths: set[str] = set()
+        input_paths: set[str] = set()
         input_dirs: list[_Directory] = []
         for line in lines[:-2]:
             match line[:1], line[1:].split("\x01"):
@@ -309,6 +311,7 @@ class _Record:
                     "f",
                     "u",
                 ) and _DIGEST.fullmatch(digest):
+                    (file_paths if kind == "f" else input_paths).add(file)
                     (files if kind == "f" else inputs).append(
                         _File(Path(file), _Stamp.parse(stamp), _racy(racy), digest)
                     )
@@ -328,7 +331,7 @@ class _Record:
         (theory, _) = single["n"]
         (_, _) = single["a"]
         (_,) = single["x"]
-        (_, _, deps_key, _, _, _, _, _) = single["p"]
+        (runtime, _, deps_key, _, _, _, _, _) = single["p"]
         (hol_stamp, state_stamp, toolchain_racy) = single["T"]
         (selected, universe) = single["z"]
         _ = _Stamp.parse(hol_stamp)
@@ -342,10 +345,12 @@ class _Record:
         if (
             not _FINGERPRINT.fullmatch(fingerprint)
             or path.name != f"{fingerprint}-{identity_hash}"
-            or not all(_DIGEST.fullmatch(value) for value in (argv, env, deps_key))
+            or not all(
+                _DIGEST.fullmatch(value) for value in (argv, env, runtime, deps_key)
+            )
             or single.keys() != set("FITSnapxzCN")
-            or Path(script) not in {file.path for file in files}
-            or not {Path(executable), Path(poly)} <= {file.path for file in inputs}
+            or script not in file_paths
+            or not {executable, poly} <= input_paths
         ):
             raise _Decline("record identity")
         return cls(

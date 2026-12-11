@@ -80,6 +80,9 @@ fun split_parts text = fields_on sep_part text
 
 fun bad what = raise Error ("malformed plan record: " ^ what)
 
+fun marked_checkout () =
+  case HolbuildManifestUtil.checkout_reads () of HolbuildManifestUtil.Untracked => false | _ => true
+
 fun int_text n = Int.toString n
 fun bad_number text = bad ("expected a number, found " ^ text)
 fun parse_decimal text =
@@ -480,6 +483,7 @@ fun fingerprint {project : HolbuildProject.t, graph, holdir, kernel_variant, tar
         ([format, HolbuildVersion.version, OS.FileSys.getDir (), holdir,
           HolbuildHolToolchainConfig.kernel_variant_name kernel_variant,
           manifest (OS.Path.concat (#root project, ".holconfig.toml"))] @
+         (if marked_checkout () then ["marked-checkout"] else []) @
          BP.canonical_list "env" (BP.sort_strings (List.filter recorded_env_var (Posix.ProcEnv.environ ()))) @
          List.concat (map (fn package => BP.canonical_list "package" (package_text package))
                           (HolbuildProjectGraph.packages graph))))
@@ -573,6 +577,7 @@ val source_key = BP.source_key
 fun build dir ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, members, dirs,
                 stamps, index, targets} : context) prior plan keys : t * (unit -> unit) =
   let
+    val marked = marked_checkout ()
     val packages = HolbuildProjectGraph.packages graph
     val hol_roots = map HolbuildProject.package_root (List.filter is_hol_package packages)
     fun in_hol path = List.exists (fn root => under root path) hol_roots
@@ -661,8 +666,14 @@ fun build dir ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, m
         selected
     val expansions = BP.input_expansions plan
     val input_files = BP.input_hashes plan
+    fun insert_hash ((path, hash), map) =
+      case if marked then Binarymap.peek (map, path) else NONE of
+          SOME prior =>
+            if prior = hash then map
+            else raise Unrecordable ("the plan read different versions of " ^ path)
+        | NONE => Binarymap.insert (map, path, hash)
     val known_hashes =
-      List.foldl (fn ((path, hash), map) => Binarymap.insert(map, path, hash))
+      List.foldl insert_hash
         (Binarymap.mkDict String.compare) (source_files @ input_files)
     (* Do not record a graph that read an unsettled generator output or a file
        whose hash changed while planning. *)
@@ -727,11 +738,28 @@ fun build dir ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, m
                                                handle _ => raise Unrecordable ("cannot read " ^ path)))
         known_and_generator_hashes
         (List.concat (map (BP.generated_sources plan) (BP.generated_source_owner_nodes plan)))
+    val prior_files =
+      List.foldl (fn (entry : file, map) => Binarymap.insert (map, #path entry, entry))
+        (Binarymap.mkDict String.compare)
+        (case prior of SOME (record : t) => if marked then #files record else [] | NONE => [])
+    fun verify path hash =
+      let val (opened, actual) = HolbuildFileUtil.hash_regular_with_stat path
+          handle IO.Io _ => raise Unrecordable ("cannot verify planned input: " ^ path)
+      in
+        if actual = hash then SC.ident_of_stat opened
+        else raise Unrecordable ("a planned input changed before recording: " ^ path)
+      end
+    fun file_stamp path hash =
+      if marked then
+        case (Binarymap.peek (prior_files, path), Binarymap.peek (stamps, path)) of
+            (SOME saved, SOME st) =>
+              if #hash saved = hash andalso SC.same_ident (#stamp saved, st) then st else verify path hash
+          | _ => verify path hash
+      else
+        case Binarymap.peek (generator_facts, path) of SOME (st, _) => st | NONE => stamp_of path
     val file_entries =
       map (fn (path, hash) =>
-             let val st = case Binarymap.peek (generator_facts, path) of
-                              SOME (st, _) => st
-                            | NONE => stamp_of path
+             let val st = file_stamp path hash
              in {path = path, stamp = st, racy = racy st, hash = hash} end)
         (Binarymap.listItems file_hashes)
     val input_dir_entries =
