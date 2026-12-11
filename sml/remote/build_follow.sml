@@ -31,7 +31,8 @@ fun collect url batch_id {on_done, note_failure, on_failure} =
           proofs := List.filter (fn k => k <> key) (!proofs);
           (case (state, failure) of
                ("failed", SOME kind) => if is_proof_failure kind then proofs := key :: !proofs else ()
-             | _ => ());
+             | ("failed", NONE) => ()
+             | _ => proofs := key :: !proofs);
           seen := (key, log) :: List.filter (fn (k, _) => k <> key) (!seen));
        if state = "done" then (on_done key; logs := (key, log) :: !logs)
        else if state = "failed" then note_failure () else ();
@@ -72,13 +73,30 @@ fun stopped_logs (stopped : HolbuildRemoteExec.action_failure list) =
 (* Fetches the log of every failed marked target among LOGS, whatever fails
    meanwhile, so that its block is held before anything is diagnosed or built
    locally. *)
-fun fetch_failure_logs build_options project node_with_input_key logs =
+fun fetch_failure_logs_of build_options project node_with_input_key logs =
   Scheduling.settle_all
     (fn (input_key, log_sha256, strict) =>
         case (node_with_input_key input_key, log_sha256) of
             (SOME node, SOME sha) => Scheduling.fetch_marked_failure_log strict build_options project node sha
           | _ => ())
     logs
+
+(* RESTORE_FINISHED and the failure LOGS, whatever fails meanwhile: the failure
+   logs a build requires, then the finished ones, then the failure logs it does
+   not, so that an outage met on a log nothing requires can't put the transport
+   in cooldown before a required one is tried.  The first error, in that
+   order. *)
+fun settle_logs_around restore_finished build_options project node_with_input_key logs =
+  let
+    val (required, optional) = List.partition (fn (_, _, strict) => strict) logs
+    fun settle work = (work (); NONE) handle Thread.Interrupt => raise Thread.Interrupt | e => SOME e
+    fun fetch logs = settle (fn () => fetch_failure_logs_of build_options project node_with_input_key logs)
+    val first = fetch required
+    val finished = settle restore_finished
+    val last = fetch optional
+  in
+    case finished of SOME _ => finished | NONE => (case first of SOME _ => first | NONE => last)
+  end
 
 fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, node_with_input_key,
               prefetch_keys, deferred, record_pending, remote_only, build_theory_locally} =
@@ -131,11 +149,8 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                    case error of SOME e => e | NONE => without_log (),
                    Option.isSome previous andalso not (HolbuildStatus.json_mode ()))
                 end
-        fun settle work = (work (); NONE) handle Thread.Interrupt => raise Thread.Interrupt | e => SOME e
         val settled =
-          case (settle restore_finished_logs, settle (fn () => fetch_failure_logs build_options project node_with_input_key (failure_logs [] failures))) of
-              (NONE, second) => second
-            | (first, _) => first
+          settle_logs_around restore_finished_logs build_options project node_with_input_key (failure_logs [] failures)
         val _ = Scheduling.require_probe_blocks ()
         val _ = case settled of SOME e => raise e | NONE => ()
         val fetch_error = ref NONE

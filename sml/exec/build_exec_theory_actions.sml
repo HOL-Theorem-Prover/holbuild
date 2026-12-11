@@ -1069,7 +1069,8 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
       else
         let
           val _ = if Storage.file_exists (Path.concat (probe_points_dir, Base.probe_failed_file)) orelse
-                     not (OS.FileSys.isDir probe_points_dir handle OS.SysErr _ => false)
+                     not (OS.FileSys.isDir probe_points_dir handle OS.SysErr _ => false) orelse
+                     not (OS.FileSys.access (probe_points_dir, [OS.FileSys.A_WRITE, OS.FileSys.A_EXEC]))
                   then raise Base.Error "the build could not record or save a probe point" else ()
           val handles_path = Path.concat (probe_points_dir, Base.probe_handles_file)
           fun generation_name line = Base.probe_handle_field "point" line ^ "." ^ Base.probe_handle_field "gen" line
@@ -1201,7 +1202,8 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
       handle Base.Error msg =>
         ((neutralize_script_output ())
           handle Base.Error reason => raise Base.Error (msg ^ "\n" ^ reason);
-        finish_probe_points ();
+        (finish_probe_points ())
+          handle Base.Error reason => raise Base.Error (msg ^ "\n" ^ reason);
         check_cancelled ();
         if TheoryCache.invalid_checkpoint_retryable base_context (#context run_spec) msg then
           let

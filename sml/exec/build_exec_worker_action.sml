@@ -769,7 +769,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         (* The saved state starts loading once the source is in place: on a
            recorded cone, before the light hydrate's dependency walk. *)
         fun start_preload () =
-          if not last_host orelse not share_heaps orelse deps_heap_only orelse #skip_checkpoints spec
+          if not last_host orelse not share_heaps orelse deps_heap_only orelse #skip_checkpoints spec orelse #probe_points spec
           then ()
           else
             let val action = Inputs.spec_theory_action root spec (Run.cutoff_context spec NONE)

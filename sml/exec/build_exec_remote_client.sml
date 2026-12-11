@@ -95,7 +95,12 @@ fun remote_proof_failure (options : ProofSetup.build_options) tc project plan ke
                        | NONE => remote_failure_spans options project plan keys toolchain_key node)
                     kind (HolbuildBuildPlan.source_hash plan node))
   in
-    Base.detail_time_phase "build.remote_failure.report" (fn () => diagnose node handle Base.Error _ => NONE)
+    Base.detail_time_phase "build.remote_failure.report" (fn () =>
+      diagnose node
+      handle Base.Error _ => NONE
+           | e as HolbuildRemoteCache.Unavailable _ =>
+               if ProofSetup.probe_points_enabled (TheoryActions.checkpoint_policy_for_node options project node)
+               then NONE else raise e)
   end
 
 (* ActionSpecs: a theory action serialized for a remote worker, and the batch

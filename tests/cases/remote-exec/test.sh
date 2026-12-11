@@ -2484,6 +2484,7 @@ in_copy marked-failures --remote-cache "$remote_url" build --remote-exec "$coord
 rm "$state/keep-going" "$state/log-outage"
 expect_exit marked-failures 1 "$status"
 require_grep_count 1 "holbuild probe-point.*decl=bad2" "$tmpdir/marked-failures.log"
+require_grep "building Bad1Theory locally" "$tmpdir/marked-failures.log"
 
 # A marked batch that fails a proof and something else is built locally.
 : > "$state/keep-going"

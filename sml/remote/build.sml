@@ -359,17 +359,16 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
         fun fetch_finished_logs marked_only logs failed =
           HolbuildToolchain.time_phase "remote_exec.logs" (fn () =>
             Scheduling.restore_finished_build_logs build_options tc project plan keys toolchain_key logs (reported ()) failed marked_only)
-        fun capture work = (work (); NONE) handle Thread.Interrupt => raise Thread.Interrupt | e => SOME e
         (* Fetches the marked logs, passing and FAILURES', whatever fails meanwhile,
            and checks every block before a fetch error is raised. *)
         fun fetch_marked_logs marked_only logs failed failures =
-          (capture (fn () => fetch_finished_logs marked_only logs failed),
-           capture (fn () => HolbuildRemoteBuildFollow.fetch_failure_logs build_options project node_with_input_key failures))
+          HolbuildRemoteBuildFollow.settle_logs_around (fn () => fetch_finished_logs marked_only logs failed)
+            build_options project node_with_input_key failures
         fun settle_logs marked_only logs failed failures =
-          let val (first, second) = fetch_marked_logs marked_only logs failed failures
+          let val first = fetch_marked_logs marked_only logs failed failures
           in
             Scheduling.require_probe_blocks ();
-            case (case first of NONE => second | _ => first) of SOME e => raise e | NONE => ()
+            case first of SOME e => raise e | NONE => ()
           end
         (* The same, then the logs of REPORTED printed, also when it fails: the
            logs a build requires are fetched before an optional one is tried. *)

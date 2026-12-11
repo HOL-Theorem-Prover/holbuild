@@ -536,16 +536,30 @@ fun neutralize_probe_log path =
                    if opened = created then () else raise Error "the build log is not the file the build wrote to")
             handle e => (TextIO.closeIn input; raise e)
           val tmp = temp_near path
-          val output = TextIO.openOut tmp
-          fun copy () =
+          fun copy output =
             case TextIO.inputLine input of
                 NONE => ()
-              | SOME line => (HolbuildBoundedOutput.text (output, neutralize_probe_lines line); copy ())
-          val () = copy () handle e => (TextIO.closeIn input; TextIO.closeOut output; raise e)
+              | SOME line => (HolbuildBoundedOutput.text (output, neutralize_probe_lines line); copy output)
+          fun copied () =
+            let val output = TextIO.openOut tmp
+            in
+              (copy output handle e => (TextIO.closeOut output handle _ => (); raise e));
+              TextIO.closeOut output;
+              OS.FileSys.rename {old = tmp, new = path}
+            end
         in
-          TextIO.closeIn input;
-          TextIO.closeOut output;
-          OS.FileSys.rename {old = tmp, new = path};
+          ((copied () before TextIO.closeIn input)
+           handle Thread.Interrupt => raise Thread.Interrupt
+                | e =>
+                    let val reason = case e of Error reason => reason | _ => General.exnMessage e
+                    in
+                      (TextIO.closeIn input handle _ => ());
+                      (remove_file tmp handle _ => ());
+                      probe_storage_failed := true;
+                      reject_probe_log path reason;
+                      (set_marked_log path (file_identity path) handle _ => ());
+                      raise Error reason
+                    end);
           set_marked_log path (file_identity path)
         end)
   handle Error reason => raise Error reason
