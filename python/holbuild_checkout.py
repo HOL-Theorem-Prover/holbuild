@@ -202,6 +202,13 @@ class _Watch:
     racy: bool
     entries: tuple[str, ...]
 
+    @classmethod
+    def parse(cls, path: str, stamp: str, racy: str, entries: str) -> _Watch:
+        names = tuple(_items(entries))
+        if any(len(name) < 2 or name[0] not in "dDfFlo" for name in names):
+            raise _Decline("watch entry")
+        return cls(Path(path), _Stamp.parse(stamp), _racy(racy), names)
+
     def matches(self, kept: set[Path]) -> bool:
         stamp = _Stamp.read(self.path)
         if not self.path.is_dir():
@@ -294,17 +301,7 @@ class _Record:
                 case "M", [member, kind] if kind in ("d", "f", "n"):
                     members.append(_Member(Path(member), kind))
                 case "D", [directory, stamp, racy, entries]:
-                    names = tuple(_items(entries))
-                    if any(len(name) < 2 or name[0] not in "dDfFlo" for name in names):
-                        raise _Decline("watch entry")
-                    watches.append(
-                        _Watch(
-                            Path(directory),
-                            _Stamp.parse(stamp),
-                            _racy(racy),
-                            names,
-                        )
-                    )
+                    watches.append(_Watch.parse(directory, stamp, racy, entries))
                 case (kind, [file, stamp, racy, digest]) if kind in (
                     "f",
                     "u",
