@@ -36,5 +36,13 @@ val _ = read ()
 val _ = write original
 val _ = read ()
 val _ = require_conflict ()
+
+val _ = M.track_checkout_reads ()
+val _ = read ()
+val _ = OS.FileSys.remove manifest
+val _ = Posix.FileSys.mkfifo (manifest, Posix.FileSys.S.irusr)
+val _ = if M.fingerprint_manifest manifest = SOME original then ()
+        else raise Fail "fingerprint did not use the parsed manifest"
+val _ = OS.FileSys.remove manifest
 SML
-(cd "$HOLBUILD_ROOT" && CHECKOUT_TEST_TMP="$tmpdir" "${HOLBUILD_POLY:-poly}" -q --error-exit --script "$tmpdir/check.sml")
+(cd "$HOLBUILD_ROOT" && CHECKOUT_TEST_TMP="$tmpdir" timeout 120 "${HOLBUILD_POLY:-poly}" -q --error-exit --script "$tmpdir/check.sml")

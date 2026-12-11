@@ -93,9 +93,12 @@ fun parse_decimal text =
 fun parse_int text = if size text > 9 then bad_number text else parse_decimal text
 fun large_text n = LargeInt.toString n
 fun parse_large text =
-  case LargeInt.fromString text of
-      SOME n => n
-    | NONE => bad ("expected a number, found " ^ text)
+  let val digits = if String.isPrefix "~" text then String.extract (text, 1, NONE) else text
+  in
+    if digits <> "" andalso CharVector.all Char.isDigit digits then
+      case LargeInt.fromString text of SOME n => n | NONE => bad_number text
+    else bad_number text
+  end
 
 fun bool_text true = "1"
   | bool_text false = "0"
@@ -460,6 +463,7 @@ fun argument_text arg =
 fun fingerprint {project : HolbuildProject.t, graph, holdir, kernel_variant, targets} =
   let
     val target_args = map argument_text targets
+    fun manifest path = getOpt (HolbuildManifestUtil.fingerprint_manifest path, "\001")
     fun package_text package =
       [HolbuildProject.package_name package, HolbuildProject.package_root package,
        HolbuildProject.package_artifact_root package, HolbuildProject.package_manifest package,
@@ -468,13 +472,13 @@ fun fingerprint {project : HolbuildProject.t, graph, holdir, kernel_variant, tar
        String.concatWith "\002" (HolbuildProject.package_members package),
        String.concatWith "\002" (HolbuildProject.package_excludes package),
        String.concatWith "\002" (HolbuildProject.package_exclude_globs package),
-       getOpt (read_optional (HolbuildProject.package_manifest package), "\001")]
+       manifest (HolbuildProject.package_manifest package)]
   in
     HolbuildHash.string_sha256
       (BP.canonical_fields
         ([format, HolbuildVersion.version, OS.FileSys.getDir (), holdir,
           HolbuildHolToolchainConfig.kernel_variant_name kernel_variant,
-          getOpt (read_optional (OS.Path.concat (#root project, ".holconfig.toml")), "\001")] @
+          manifest (OS.Path.concat (#root project, ".holconfig.toml"))] @
          BP.canonical_list "env" (BP.sort_strings (List.filter recorded_env_var (Posix.ProcEnv.environ ()))) @
          List.concat (map (fn package => BP.canonical_list "package" (package_text package))
                           (HolbuildProjectGraph.packages graph))))
