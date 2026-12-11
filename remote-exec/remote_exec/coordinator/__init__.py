@@ -3486,9 +3486,7 @@ class Coordinator:
         self._batch_changed(batch_id)
 
     async def fail_overdue(self) -> None:
-        """Fail the batches still running ``batch_deadline_hours`` after their submission: one that can't finish,
-        such as a high-tier action with no high-tier worker or a parent check the cache keeps refusing, would
-        otherwise run, and be kept from retention, forever."""
+        """Fail batches past the global deadline and log or enforce earlier requested deadlines."""
         hours = self.settings.batch_deadline_hours
         enforce = self.settings.enforce_batch_deadlines
         async with self.engine.connect() as conn:
@@ -3594,6 +3592,8 @@ class Coordinator:
             check_hosts = await records.restore_check_hosts(conn, now - timedelta(seconds=HOST_REPORT_SECONDS))
         self.hosts.restore(restored, recent, check_hosts, now, grace)
         await self.hosts.spans.record_startup(self.engine, now)
+        if self.settings.enforce_batch_deadlines:
+            await self.fail_overdue()
 
     async def flush_spans(self, *, stopping: bool = False) -> None:
         through = self.clock()

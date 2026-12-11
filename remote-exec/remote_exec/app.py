@@ -193,8 +193,6 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
                 await asyncio.sleep(5)
 
         await coordinator.record_startup()
-        if settings.enforce_batch_deadlines:
-            await coordinator.fail_overdue()
         sweeper = asyncio.create_task(sweep_forever())
         spans = asyncio.create_task(spans_forever())
         summarizer = asyncio.create_task(summarize_forever())
