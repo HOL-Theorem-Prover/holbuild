@@ -53,6 +53,10 @@ awk '\$1 == "action" { print \$2, \$4, \$5 }' "\$1" | while read -r key spec the
     rm "$state/fail-kind"
     exit 1
   fi
+  if [[ -e "$state/skip-output" && "\$(cat "$state/skip-output")" == "\$theory" ]]; then
+    rm "$state/skip-output"
+    continue
+  fi
   status=0
   HOLBUILD_CACHE="$tmpdir/worker-cache" "$HOLBUILD_BIN" --remote-cache "$remote_url" \
     exec-action "\$spec" --cache-limit-gb 1000 --result "$tmpdir/worker.result" "\${blobs[@]}" \
@@ -810,10 +814,9 @@ reset_marked_record
 
 mv "$project/src/input.txt" "$tmpdir/marked-input"
 mkfifo "$project/src/input.txt"
-# The old plan and the quick route must both decline the now-unused input.
-sed -i '/^val _ = holbuild_extra_deps /d' "$project/src/BScript.sml"
-reject_marked fifo-input
+check_deadline=60 reject_marked fifo-input
 resubmit marked-fifo-input declined "not a regular file: $project/src/input.txt"
+require_grep "not a regular file: $project/src/input.txt" "$tmpdir/marked-fifo-input.log"
 rm "$project/src/input.txt"
 mv "$tmpdir/marked-input" "$project/src/input.txt"
 write_marked edit 'FAIL_TAC "marked edit"'
@@ -906,6 +909,14 @@ python_marked accept --scratch-input "$tmpdir/scratch-link"
 ln -sfn "$tmpdir/scratch-new" "$tmpdir/scratch-link"
 reject_marked scratch-retarget --scratch-input "$tmpdir/scratch-link"
 resubmit marked-scratch-retarget declined "a checkout path changed"
+
+rm -f "$record_dir/"*
+ln -s "$project/src/BScript.sml" "$tmpdir/scratch-script"
+check marked-scratch-script 1 "${marked_options[@]}" --scratch-input "$tmpdir/scratch-script"
+python_marked accept --scratch-input "$tmpdir/scratch-script"
+write_marked scratch-script-edit 'FAIL_TAC "marked scratch script edit"'
+reject_marked scratch-script-edit --scratch-input "$tmpdir/scratch-script"
+resubmit marked-scratch-script-edit declined "file changed: $project/src/BScript.sml"
 
 # Replace the scratch file after its option was parsed, before capture.
 rm -f "$record_dir/"* "$project/.holbuild/plan/"*
@@ -1114,6 +1125,14 @@ check marked-logless 75 "${marked_options[@]}"
 python_marked decline
 echo 'marked:BTheory proof' > "$state/fail-kind"
 REMOTE_ONLY= check marked-logless-local 1 "${marked_options[@]}"
+validate_marked accept --remote-cache "$remote_url" build --remote-exec "$coordinator" "${marked_options[@]}" BTheory
+
+rm -f "$record_dir"/*
+write_marked restore-miss 'FAIL_TAC "marked restore miss ran locally"'
+echo 'marked:BTheory' > "$state/skip-output"
+REMOTE_ONLY= check marked-restore-miss 1 "${marked_options[@]}"
+[[ ! -e $state/skip-output ]]
+require_grep 'marked restore miss ran locally' "$tmpdir/marked-restore-miss.log"
 validate_marked accept --remote-cache "$remote_url" build --remote-exec "$coordinator" "${marked_options[@]}" BTheory
 
 # The project supplies the only root. The record and export use its policy.
