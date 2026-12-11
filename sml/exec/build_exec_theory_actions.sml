@@ -842,7 +842,6 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
     val source_hash = HolbuildHash.string_sha256 original_source
     val family = probe_family deps_key source_hash
     val probe_attempt = if ProofSetup.probe_points_enabled policy then Base.probe_attempt_id () else ""
-    val _ = Base.remove_file probe_config
     val _ =
       if ProofSetup.probe_points_enabled policy then
         (Base.remove_tree probe_points_dir;
@@ -858,8 +857,6 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
                        "action=" ^ input_key,
                        "attempt=" ^ probe_attempt]))
       else ()
-    (* The tree the states must stay inside, as it is before the child runs. *)
-    val probe_root = if ProofSetup.probe_points_enabled policy then FS.fullPath checkpoint_root else checkpoint_root
     val termination_repl = ProofSetup.termination_repl_output policy (SOME timeout_marker)
     fun clear_termination_repl () = Option.app Base.remove_checkpoint termination_repl
     val _ = clear_termination_repl ()

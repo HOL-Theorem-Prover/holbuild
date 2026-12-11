@@ -264,7 +264,6 @@ fun checkpoint_ok_path path = HolbuildCheckpointStore.ok_path path
 val probe_config_file = ".holbuild/probe-points"
 val probe_handles_file = "handles"
 val probe_failed_file = "failed"
-val probe_handle_prefix = "holbuild probe-point\t"
 
 (* Whether this build prints the handles it finds in worker logs: a marked one. *)
 val show_probe_handles = ref false
@@ -279,11 +278,6 @@ fun probe_attempt_id () = getOpt (!probe_attempt, HolbuildTempPath.new_token ())
 val probe_storage_failed = ref false
 
 fun probe_handles text = List.filter (fn line => line <> "") (String.fields (fn c => c = #"\n") text)
-
-fun probe_handle_field name line =
-  case List.find (String.isPrefix (name ^ "=")) (String.fields (fn c => c = #"\t") line) of
-      SOME field => String.extract (field, size name + 1, NONE)
-    | NONE => ""
 
 (* The block the host writes at the end of a marked action's log, always, even
    with no handle: the marker line, the handles it stored, the end line.  A

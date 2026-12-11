@@ -374,7 +374,7 @@ and upload that log, and the client prints the handles from the logs of the
 targets that ran and of a failed proof; a marked target whose log or block is
 missing fails the build instead of building locally. A marked build refuses
 `--no-checkpoint-saves`, `--skip-proof-steps`, the tracing kernel, `--attach`
-and `--detach`, a target that is not pure and a target outside the proof scope.
+and `--detach`, a target that is not pure and a target outside the proof scope, and fails when the analysis of a theory's proofs is unavailable.
 The switch is off by default and in no cache key; a build without it prints no
 handle and saves no extra state.
 

@@ -67,6 +67,11 @@ Theorem in_local:
 Proof
   SUBGOAL_THEN ``T`` (fn th => cheat) >- closer
 QED
+Theorem in_local_bare:
+  T
+Proof
+  cheat
+QED
 end
 
 Theorem tail_hole:
@@ -392,6 +397,7 @@ unsplit=$(handle_of "$marked" unsplit_hole)
 [[ $(handle_of "$marked" listed_holes | while read -r line; do field "$line" note; done | sort -u) == nested ]]
 [[ $(handle_of "$marked" listed_holes | while read -r line; do field "$line" goals; done | sort -u) == 1 ]]
 [[ -z $(handle_of "$marked" in_local) ]]
+[[ -z $(handle_of "$marked" in_local_bare) ]]
 
 # A hole is reported for the goals its step applies to, not the tail goals
 # beside them, and once per visit of the step.

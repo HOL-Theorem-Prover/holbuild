@@ -1815,6 +1815,9 @@ fun report_batch_log project theory log_sha256 =
          | e as IO.Io _ => warn_log (General.exnMessage e)
   end
 
+fun marked_node options project node =
+  ProofSetup.probe_points_enabled (TheoryActions.checkpoint_policy_for_node options project node)
+
 (* A passing theory's log can still report a proof step that needed a retry. *)
 fun restore_finished_build_logs (options : ProofSetup.build_options) tc project plan keys toolchain_key logs =
   let
@@ -1824,12 +1827,19 @@ fun restore_finished_build_logs (options : ProofSetup.build_options) tc project 
     val nodes = List.foldl
       (fn (node, table) => Redblackmap.insert (table, HolbuildBuildPlan.input_key_for keys node, node))
       (Redblackmap.mkDict String.compare) theories
+    (* A marked target that passed has its handles in this log only. *)
+    fun require node sha =
+      case fetch_remote_build_log project node sha of
+          SOME path => hold_probe_log true path
+        | NONE => raise Base.Error ("could not fetch the remote build log for " ^ Base.package node ^ ":" ^ Base.logical_name node)
     fun restore (key, SOME sha) =
-          ((case Redblackmap.peek (nodes, key) of
-                SOME node => ignore (fetch_remote_build_log project node sha)
-              | NONE => ())
-           handle Thread.Interrupt => raise Thread.Interrupt
-                | _ => ())
+          (case Redblackmap.peek (nodes, key) of
+               SOME node =>
+                 if marked_node options project node then require node sha
+                 else ((ignore (fetch_remote_build_log project node sha))
+                       handle Thread.Interrupt => raise Thread.Interrupt
+                            | _ => ())
+             | NONE => ())
       | restore (_, NONE) = ()
   in
     Base.detail_time_phase "build.remote_failure.finished_logs"
@@ -1842,7 +1852,7 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
     val log_table = List.foldl
       (fn ((key, sha), table) => Redblackmap.insert (table, key, sha))
       (Redblackmap.mkDict String.compare) logs
-    fun marked node = ProofSetup.probe_points_enabled (TheoryActions.checkpoint_policy_for_node options project node)
+    fun marked node = marked_node options project node
     (* A marked target served whole from a cache ran nothing and has no log. *)
     fun required_log node =
       TheoryActions.force_node options project node orelse ProofSetup.trace_steps (TheoryActions.checkpoint_policy_for_node options project node)

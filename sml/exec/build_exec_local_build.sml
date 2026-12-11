@@ -194,6 +194,10 @@ fun termination_proof_plans_for_action policy (action : Base.theory_action) plan
    again, which would fail or be killed the same way. *)
 fun source_spans_unavailable policy (action : Base.theory_action) msg =
   (reject_unenforced_tactic_timeout policy action msg;
+   if ProofSetup.probe_points_enabled policy
+   then raise Base.Error ("cannot report probe points while building " ^ #logical action ^
+                          " because theorem instrumentation is unavailable\n" ^ msg)
+   else ();
    Base.warn ("could not safely instrument theorem boundaries for " ^ #logical action ^
          "; building without proof steps/checkpoints for this theory\n" ^ msg);
    {source_boundaries = NONE, termination_diagnostics = []})

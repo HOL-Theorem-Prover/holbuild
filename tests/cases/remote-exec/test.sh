@@ -2356,6 +2356,26 @@ expect_exit marked-failures 1 "$status"
 require_grep_count 1 "holbuild probe-point.*decl=bad1" "$tmpdir/marked-failures.log"
 require_grep_count 1 "holbuild probe-point.*decl=bad2" "$tmpdir/marked-failures.log"
 
+# A target that passed in the same batch needs its log too: the failure
+# can't fall back to a local build that would run none of its proofs.
+cat > "$tmpdir/marked-failures/src/GoodScript.sml" <<'SML'
+Theory Good
+Ancestors bool
+Theorem good: T
+Proof
+  ACCEPT_TAC TRUTH
+QED
+SML
+echo rxmarkedfailures:GoodTheory > "$state/log-outage"
+: > "$state/keep-going"
+status=0
+in_copy marked-failures --remote-cache "$remote_url" build --remote-exec "$coordinator" \
+  --probes-may-follow Bad1Theory GoodTheory > "$tmpdir/marked-good-outage.log" 2>&1 || status=$?
+rm "$state/keep-going" "$state/log-outage"
+expect_exit marked-good-outage 1 "$status"
+require_grep "could not fetch the remote build log for rxmarkedfailures:GoodTheory" "$tmpdir/marked-good-outage.log"
+require_no_grep "building locally" "$tmpdir/marked-good-outage.log"
+
 # Two independent proof failures retain both logs and restore the healthy
 # branch; descendants are skipped rather than reported as extra failures.
 copy_nondet multi-failure rxmultifailure

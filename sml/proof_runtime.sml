@@ -1446,10 +1446,21 @@ fun probe_construction_failure path proof_step =
         (SOME (probe_state_here path application (length goals))) (length goals) goals
     end
 
+(* A leaf of a proof inside `local` that a factory holds is built in the
+   local scope; marked text would compile at top level, outside it, so the
+   holes of such a leaf stay unmarked. *)
+fun in_local_with_factory program =
+  case (!theorem_info_ref, !proof_factories_ref) of
+      (SOME (_, _, _, "", _, _, _, _, _, _), SOME {tactics, list_tactics}) =>
+        List.exists (fn (text, _) => text = program) tactics orelse
+        List.exists (fn (text, _) => text = program) list_tactics
+    | _ => false
+
 fun probe_hole_step proof_step =
   case proof_step of
       HolbuildProofIr.StepTactic {start_pos, end_pos, program, ...} =>
-        if HolbuildProbePoints.enabled () andalso HolbuildProbePoints.is_hole program then
+        if HolbuildProbePoints.enabled () andalso HolbuildProbePoints.is_hole program
+           andalso not (in_local_with_factory program) then
           let
             val {goals, generated_count, ...} = active_focus_snapshot "hole" handle _ =>
               {goals = [], total_count = 0, generated_count = 0, tail_count = 0}
@@ -1538,16 +1549,6 @@ fun compile_tactic label program =
           !compiled_tactic_ref
         else raise Fail ("tactic fragment did not compile: " ^ label)
 
-(* A leaf of a proof inside `local` that a factory holds is built in the
-   local scope; marked text would compile at top level, outside it, so the
-   holes of such a leaf stay unmarked. *)
-fun in_local_with_factory program =
-  case (!theorem_info_ref, !proof_factories_ref) of
-      (SOME (_, _, _, "", _, _, _, _, _, _), SOME {tactics, list_tactics}) =>
-        List.exists (fn (text, _) => text = program) tactics orelse
-        List.exists (fn (text, _) => text = program) list_tactics
-    | _ => false
-
 fun compile_list_tactic label program =
   case Option.mapPartial (fn {list_tactics, ...} => List.find (fn (text, _) => text = program) list_tactics) (!proof_factories_ref) of
       SOME (_, make) => make
@@ -1609,7 +1610,8 @@ fun record_leaf_boundary count =
   leaf_boundaries_ref := Binarymap.insert (!leaf_boundaries_ref, count, !leaf_applications_ref)
 
 fun leaf_key start_pos end_pos program =
-  String.concat [Int.toString start_pos, ":", Int.toString end_pos, ":", program]
+  String.concat [if HolbuildProbePoints.enabled () then "m:" else "u:",
+                 Int.toString start_pos, ":", Int.toString end_pos, ":", program]
 
 fun built_leaf start_pos end_pos program =
   let
