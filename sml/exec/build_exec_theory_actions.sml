@@ -170,7 +170,8 @@ fun saved_chain (real_root, deps_loaded, store, base_state) point =
     fun checked ok path =
       if ok path then path else raise Base.Error ("a probe point's state is not a regular file of the checkpoint tree: " ^ path)
     fun beyond n path =
-      (counted n; checked regular path :: (case PolyML.SaveState.showParent path of SOME parent => beyond (n + 1) parent | NONE => []))
+      let val real = FS.fullPath path
+      in (counted n; checked regular real :: (case PolyML.SaveState.showParent real of SOME parent => beyond (n + 1) parent | NONE => [])) end
     fun within n path =
       (counted n;
        if is_deps path then
@@ -1080,7 +1081,8 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
                  if Base.path_present handles_path then Base.probe_handles_of_file (Base.read_probe_handles handles_path) else []
                val saved = List.filter (fn line => Base.probe_handle_field "state" line = "saved") handles
              in
-               if List.all (Base.valid_probe_handle (expected_handle_fields ())) handles then ()
+               if List.all (Base.valid_probe_handle (expected_handle_fields ()) (size original_source)) handles andalso
+                  not (Base.has_duplicate_points handles) then ()
                else raise Base.Error "a handle the build left is not one the runtime could have written";
                publish_probe_points (probe_root, deps_loaded, probe_store, FS.fullPath (HolbuildToolchain.base_state tc))
                  (Base.module_store tc) probe_store family probe_points_dir (map generation_name saved);
@@ -1200,9 +1202,9 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
               before remove_promote_scratch ())
              handle e => (remove_promote_scratch (); raise e)))
       handle Base.Error msg =>
-        ((neutralize_script_output ())
+        ((if Base.child_log_created build_log then neutralize_script_output () else ())
           handle Base.Error reason => raise Base.Error (msg ^ "\n" ^ reason);
-        (finish_probe_points ())
+        (if Base.child_log_created build_log then finish_probe_points () else ())
           handle Base.Error reason => raise Base.Error (msg ^ "\n" ^ reason);
         check_cancelled ();
         if TheoryCache.invalid_checkpoint_retryable base_context (#context run_spec) msg then

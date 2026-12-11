@@ -383,6 +383,16 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
         fun unfetched seen proof_keys logs =
           map (fn (key, sha) => (key, sha, not (List.exists (fn k => k = key) proof_keys)))
             (List.filter (fn entry => not (List.exists (fn l => l = entry) logs)) seen)
+        (* After a lost stream, an action a cancellation stopped keeps the log
+           its update carries, an optional one, over the log it failed with. *)
+        fun lost_stream_logs seen proof_keys logs batch_id =
+          let
+            val stopped = List.filter (fn (key, _) => not (List.exists (fn (k, _) => k = key) logs))
+                                      (HolbuildRemoteExec.late_logs url batch_id)
+          in
+            List.filter (fn (key, _, _) => not (List.exists (fn (k, _) => k = key) stopped)) (unfetched seen proof_keys logs) @
+            map (fn (key, sha) => (key, SOME sha, false)) stopped
+          end
         val submitted_keys = ref ([] : string list)
         fun finish fast skip in_batch batch_id =
           let
@@ -493,10 +503,10 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                      build doesn't ask for it to be built locally instead. *)
                   if remote_only then raise Error ("remote execution: " ^ reason) else fall_back reason
                 end
-            | HolbuildRemoteExec.Unfollowable reason => (settle_logs true logs [] (unfetched seen_logs proof_keys logs); abandon batch_id (batch_status reason))
+            | HolbuildRemoteExec.Unfollowable reason => (settle_logs true logs [] (lost_stream_logs seen_logs proof_keys logs batch_id); abandon batch_id (batch_status reason))
             | HolbuildRemoteExec.Unreachable reason =>
                 (* Reattachment expects a build that can restore outputs. *)
-                (settle_logs true logs [] (unfetched seen_logs proof_keys logs);
+                (settle_logs true logs [] (lost_stream_logs seen_logs proof_keys logs batch_id);
                 if remote_only
                 then fall_back (with_progress reason progress ^
                                 (if check_only then "" else

@@ -485,6 +485,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       Base.neutralize_probe_lines
         (if size line > 65536 then String.substring (line, 0, 65536) ^ "..." else line)
     fun append_to_log path line =
+      if !marked_action andalso Base.probe_log_rejected path then () else
       let
         val line = if !marked_action then marked_line line else line
         val _ = Base.ensure_parent path

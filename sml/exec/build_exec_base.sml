@@ -310,7 +310,7 @@ fun open_regular path what =
 fun read_probe_handles path =
   let
     fun loop input pieces total =
-      case TextIO.inputN (input, 65536) of
+      case TextIO.inputN (input, Int.min (65536, probe_handles_limit - total + 1)) of
           "" => String.concat (rev pieces)
         | piece =>
             if total + size piece > probe_handles_limit
@@ -352,12 +352,20 @@ val probe_handle_names =
   ["theory", "decl", "decl_start", "path", "span", "visit", "kind", "goals", "goal", "file", "deps", "runtime",
    "family", "point", "gen", "state", "note", "action", "attempt"]
 
+(* Whether two of HANDLES are the one point. *)
+fun has_duplicate_points handles =
+  let
+    fun add (line, (seen, duplicate)) =
+      let val point = probe_handle_field "point" line
+      in (Redblackmap.insert (seen, point, ()), duplicate orelse Option.isSome (Redblackmap.peek (seen, point))) end
+  in #2 (List.foldl add (Redblackmap.mkDict String.compare, false) handles) end
+
 (* Whether LINE, a handle a script's build left, is one this build's runtime
    could have written: the runtime's fields in its order, those this attempt
    configured (EXPECTED: its family, file, dependencies, runtime, action and
-   attempt) with their values, SHA-256 digests as point and generation names
+   attempt) with their values, a declaration and span inside a source of SOURCE_SIZE bytes, SHA-256 digests as point and generation names
    and a state that is saved or none. *)
-fun valid_probe_handle expected line =
+fun valid_probe_handle expected source_size line =
   let
     (* A number as Int.toString writes it. *)
     fun number text =
@@ -442,6 +450,12 @@ fun valid_probe_handle expected line =
     length (unescaped (String.explode (value "goal"))) <= 65536 andalso
     (saved orelse value "state" = "none") andalso point_shape andalso
     digits (value "decl_start") andalso digits (value "goals") andalso
+    (case number (value "decl_start") of SOME start => start <= source_size | NONE => false) andalso
+    (case String.fields (fn c => c = #"-") (value "span") of
+         [_, b] => (case (number (value "decl_start"), number b) of
+                        (SOME start, SOME stop) => start + stop <= source_size
+                      | _ => false)
+       | _ => true) andalso
     (case number (value "visit") of SOME visit => visit >= 1 | NONE => false) andalso
     span (value "span")
   end
@@ -519,6 +533,13 @@ fun create_child_log path =
   (TextIO.closeOut (TextIO.openOut path);
    with_marked_logs (fn () =>
      marked_logs := map (fn (p, id) => if p = path then (p, file_identity path) else (p, id)) (!marked_logs)))
+
+fun probe_log_rejected path =
+  with_marked_logs (fn () => List.exists (fn (p, _) => p = path) (!rejected_logs))
+
+(* Whether the child that writes the marked log at PATH was started. *)
+fun child_log_created path =
+  with_marked_logs (fn () => case List.find (fn (p, _) => p = path) (!marked_logs) of SOME (_, SOME _) => true | _ => false)
 
 (* What replaces a log the host rejected, which may hold a script's own block
    of handles. *)

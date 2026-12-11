@@ -376,6 +376,19 @@ QED
 val _ = export_theory();
 SML
 
+cat > "$project/src/FinScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "Fin";
+
+Theorem unfinished:
+  T
+Proof
+  ALL_TAC
+QED
+
+val _ = export_theory();
+SML
+
 cat > "$project/src/OScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "O";
@@ -1081,6 +1094,12 @@ unmatched=$(handle_of "$tmpdir/n.log" no_match | head -n 1)
 build "$tmpdir/o.log" --probes-may-follow OTheory && { echo "expected a failure" >&2; exit 1; }
 unbuilt=$(handle_of "$tmpdir/o.log" bad_arg | head -n 1)
 [[ $(field "$unbuilt" kind) == failed && $(field "$unbuilt" note) == construction && $(field "$unbuilt" state) == saved ]]
+
+# A proof that ends with goals open is a failing point too, after its last step.
+build "$tmpdir/fin.log" --probes-may-follow FinTheory && { echo "expected a failure" >&2; exit 1; }
+unfinished=$(handle_of "$tmpdir/fin.log" unfinished | head -n 1)
+[[ $(field "$unfinished" kind) == failed && $(field "$unfinished" note) == after-failure && $(field "$unfinished" state) == saved ]]
+[[ $(field "$unfinished" path) == step:0 && -n $(field "$unfinished" span) ]]
 
 # A leaf nested in a selector that cannot be constructed names its own position.
 build "$tmpdir/r.log" --probes-may-follow RTheory && { echo "expected a failure" >&2; exit 1; }

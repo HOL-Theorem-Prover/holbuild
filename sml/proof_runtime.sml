@@ -1502,8 +1502,15 @@ fun report_step_failure_with_goals label goals e =
 (* A proof that fails outside a step (goals left at its end, say) saves a
    failed-prefix checkpoint too, so an edit that only appends steps resumes
    after the last one that ran. *)
-fun report_finish_failure name e =
+fun report_finish_failure name plan e =
   let
+    val last = length plan - 1
+    val _ =
+      if HolbuildProbePoints.enabled () andalso last >= 0
+      then probe_failed_step "after-failure" NONE
+             {path = [HolbuildProofIr.PathStep last], span = SOME (0, size (!active_tactic_text_ref)),
+              goals = (history_top_goals () handle _ => []), application = "finish " ^ name}
+      else ()
     fun diagnostic () =
       (ignore (print_finish_goal_state name)
        handle print_e =>
@@ -2502,14 +2509,14 @@ fun run_steps steps =
 (* Runs a proof's steps and returns its theorem.  The leaves stay built until
    it returns: a failed-prefix checkpoint that report_finish_failure saves
    needs their boundaries to resume. *)
-fun finish_proof name run top =
+fun finish_proof name plan run top =
   let
     val th =
       (run ()
        handle e =>
          if !failed_goal_state_printed_ref then raise e
-         else report_finish_failure name e;
-       top () handle e => report_finish_failure name e)
+         else report_finish_failure name plan e;
+       top () handle e => report_finish_failure name plan e)
   in
     reset_built_leaves ();
     th
@@ -2580,7 +2587,7 @@ fun proof_ir_prove name g original_tac tactic_text =
       with_proof_factories factories (fn () =>
         with_proof_ir_execution ctxt (fn () =>
           (init_history Lib.I goal (HolbuildProofIr.display_step_count plan + 1);
-           finish_proof name (fn () => run_steps plan) (fn () => history_top_thm goal))))
+           finish_proof name plan (fn () => run_steps plan) (fn () => history_top_thm goal))))
     (* HOL's supplied tactic owns the native modifier and its lexical scope.
        The injected entry consumes this hook before running any nested proof. *)
     val _ = plan_runner_ref := SOME run
@@ -2629,7 +2636,7 @@ fun termination_tactic name start tactic_text plan original_tac factories checkp
         val _ = trace_plan name plan
         val _ = stop_after_plan_if_requested ()
         val _ = init_history termination_finalizer g (HolbuildProofIr.display_step_count plan + 1)
-        val th = finish_proof name (fn () => run_steps plan) (fn () => history_top_thm g)
+        val th = finish_proof name plan (fn () => run_steps plan) (fn () => history_top_thm g)
         val _ = drop_all ()
         val _ = clear ()
       in
@@ -3020,7 +3027,7 @@ fun resume_failed_prefix kind name start metadata_text tactic_text failed_prefix
           val _ = dynamic_events_ref := rev (#events metadata)
           val _ = resume_events_ref := #events metadata
           val th =
-            finish_proof name
+            finish_proof name plan
               (fn () =>
                  if #step_count metadata = 0 then run_structural_steps 0 plan
                  else run_steps_from_path (#path metadata) 0 plan)
