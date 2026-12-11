@@ -163,7 +163,7 @@ fun command_text "build" =
     \      Given more than once, HOLBUILD_SCRATCH_INPUT holds the paths in order,\n\
     \      separated by \":\".\n\
     \  --remote-exec URL [--remote-only] [--priority N] [--speculative-loading[=N]]\n\
-    \      [--probe | --no-probe] [--detach | --attach BATCH-ID]\n\n\
+    \      [--batch-deadline SECONDS] [--probe | --no-probe] [--detach | --attach BATCH-ID]\n\n\
     \With --remote-exec, theories the remote cache lacks and that aren't\n\
     \built here for their current inputs (except with --detach) are built\n\
     \by the coordinator's workers and restored from the remote cache. Needs\n\
@@ -174,6 +174,9 @@ fun command_text "build" =
     \--no-probe clears the mark. By default, holbuild marks the first wave\n\
     \of a followed build with checkpoints enabled. A replacement batch\n\
     \submitted by --attach defaults to --no-probe.\n\
+    \--batch-deadline sends a positive number of whole seconds from the\n\
+    \new batch's submission. Overrides HOLBUILD_BATCH_DEADLINE_SECONDS.\n\
+    \Detached builds ignore the variable and reject this option.\n\
     \The options have no effect on local builds.\n\
     \--speculative-loading starts loading a\n\
     \theory's ancestors on a worker before its parents are built, at most N\n\
@@ -229,15 +232,19 @@ fun command_text "build" =
     \The build runs without proof steps or checkpoints, so it reuses theories\n\
     \built by build --skip-proof-steps and applies no step timeout. With\n\
     \--remote-exec URL [--remote-only], uncached theories are built on the\n\
-    \coordinator's workers and restored from the remote cache.\n\n\
+    \coordinator's workers and restored from the remote cache. Fingerprint\n\
+    \modes also run their HOL session on a worker. Checks with configured\n\
+    \[run].loads rerun every time so those loads' output is included.\n\
+    \--remote-only requires --remote-exec. --priority N sets batch priority.\n\n\
     \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
   | command_text "buildhol" =
     "Usage:\n\
-    \  holbuild [GLOBAL OPTIONS] buildhol [--trknl]\n\n\
+    \  holbuild [GLOBAL OPTIONS] buildhol [--trknl] [--remote-only]\n\n\
     \Build/reuse the declared HOL tree and print its path. Use --trknl to select\n\
     \the tracing kernel. A configured remote cache restores toolchains and\n\
     \publishes successful local builds automatically. A global -j N is passed to\n\
-    \HOL's bin/build when the toolchain is built here.\n\n\
+    \HOL's bin/build when the toolchain is built here. --remote-only prints\n\
+    \the path to a ready toolchain in the local cache or exits 75.\n\n\
     \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
   | command_text "heap" =
     "Usage:\n\
@@ -358,7 +365,8 @@ fun command_text "build" =
     "Usage:\n\
     \  holbuild [GLOBAL OPTIONS] run-action --remote-exec URL [--remote-only]\n\
     \      --outputs-dir D [--profile P] --script S [--support F]... [--load L]...\n\
-    \      --output N... [--option timeout=SECONDS] [--closure] [OPTIONS] TARGET...\n\
+    \      [--stage T]... (--output N... | --streams) [--option timeout=SECONDS]\n\
+    \      [--closure] [--priority N] [OPTIONS] TARGET...\n\
     \  holbuild [GLOBAL OPTIONS] run-action --fetch-only --outputs-dir D --script S ...\n\
     \  holbuild [GLOBAL OPTIONS] run-action --export-only --script S ...\n\n\
     \Run script S in the context of each TARGET on remote workers, once per\n\
@@ -377,10 +385,15 @@ fun command_text "build" =
     \proof-step timeouts are checked by build, not by run-action.\n\n\
     \--support F     A file the script reads, under the script's directory.\n\
     \--load L        A library to load before the script, in order.\n\
+    \--stage T       With hol:bool, make a theory and its ancestors available\n\
+    \                to the script's own loads if the cache holds their outputs.\n\
     \--output N      A file the script writes; at least one.\n\
+    \--streams       Run every time and fetch STDOUT, STDERR and STATUS instead.\n\
+    \                STATUS holds 'exit N', 'timeout' or 'queued-timeout'.\n\
     \--option timeout=SECONDS  How long the run may take; not part of its key.\n\
     \--closure       Also run in the context of each project TARGET's ancestry.\n\
     \--profile P     The coordinator's memory profile for the batch.\n\
+    \--priority N    The coordinator's priority for the batch.\n\
     \--remote-only   Exit 75, not 1, when no --remote-exec is given.\n\
     \--fetch-only    Fetch what the remote cache holds; submit nothing.\n\
     \--export-only   Only write and upload each run's spec and print\n\

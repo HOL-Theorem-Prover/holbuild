@@ -43,17 +43,17 @@ fun command name : command =
         {flags = ["--watch", "--dry-run", "--repl-on-failure", "--remote-only", "--detach",
                   "--speculative-loading", "--probe", "--no-probe"] @
                  build_cache_flags,
-         valued = build_cache_valued @ remote_valued @ [("--priority", Nothing), ("--attach", Nothing)],
+         valued = build_cache_valued @ remote_valued @ [("--priority", Nothing), ("--batch-deadline", Nothing), ("--attach", Nothing)],
          operands = Targets}
     | "action-spec" =>
         {flags = ["--upload", "--remote-only"] @ build_cache_flags, valued = build_cache_valued, operands = Targets}
     | "context" => {flags = ["--trknl"], valued = [], operands = Nothing}
-    | "buildhol" => {flags = ["--trknl"], valued = [], operands = Nothing}
+    | "buildhol" => {flags = ["--trknl", "--remote-only"], valued = [], operands = Nothing}
     | "repl" => {flags = ["--remote-only"], valued = ("--from", Theories) :: remote_valued, operands = Nothing}
     | "run" => {flags = ["--remote-only"], valued = ("--from", Theories) :: remote_valued, operands = Nothing}
     | "execution-plan" => {flags = [], valued = [], operands = Theories}
     | "check" =>
-        {flags = ["--fingerprint", "--with-fingerprints", "--remote-only"], valued = remote_valued,
+        {flags = ["--fingerprint", "--with-fingerprints", "--remote-only"], valued = ("--priority", Nothing) :: remote_valued,
          operands = Theories}
     | "heap" => {flags = ["--remote-only"], valued = remote_valued, operands = Heaps}
     | "executable" => {flags = ["--remote-only"], valued = remote_valued, operands = Executables}
@@ -74,8 +74,8 @@ fun command name : command =
                    ("--ahead-wait-seconds", Nothing), ("--checkout", Nothing)],
          operands = Nothing}
     | "run-action" =>
-        {flags = ["--remote-only", "--closure", "--fetch-only", "--export-only"],
-         valued = remote_valued @
+        {flags = ["--remote-only", "--closure", "--fetch-only", "--export-only", "--streams"],
+         valued = [("--stage", Theories), ("--priority", Nothing)] @ remote_valued @
                   map (fn option => (option, Nothing))
                     ["--outputs-dir", "--profile", "--script", "--support", "--load", "--output", "--option",
                      "--held"],

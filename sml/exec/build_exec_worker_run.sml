@@ -11,6 +11,7 @@ local
   structure RemoteClient = HolbuildBuildExecRemoteClient
   structure TheoryCache = HolbuildBuildExecTheoryCache
   structure WorkerInputs = HolbuildBuildExecWorkerInputs
+  structure Diagnostics = HolbuildBuildExecWorkerDiagnostics
 in
 
 (* Early cutoff for an action (DESIGN.md, "Early cutoff on remote
@@ -367,6 +368,24 @@ fun publish_early_cutoff remote pair_key input_key =
     | _ => Base.warn "could not publish the early cutoff entry"
   handle HolbuildRemoteCache.Unavailable msg => Base.warn ("could not publish the early cutoff entry: " ^ msg)
 
+datatype bound_theory = ToolchainTheory of string | ProjectTheory of {target : string, key : string}
+datatype startup = BaseStart | DepsStart of {theory : bound_theory, load_target : bool}
+
+fun bound_theory text =
+  case String.fields (fn c => c = #"@") text of
+      [name, key] =>
+        if WorkerInputs.sha256_text key then ProjectTheory {target = name, key = key}
+        else WorkerInputs.reject_spec ("run theory " ^ name ^ " has a malformed key")
+    | [name] =>
+        if String.isPrefix "HOL:" name then ToolchainTheory (String.extract (name, size "HOL:", NONE))
+        else WorkerInputs.reject_spec ("run theory " ^ name ^ " has no key")
+    | _ => WorkerInputs.reject_spec ("invalid run theory " ^ text)
+
+fun startup_load text =
+  if String.isPrefix "object@" text then Base.LoadObject (String.extract (text, size "object@", NONE))
+  else if String.isPrefix "hol@" text then Base.LoadLibrary (String.extract (text, size "hol@", NONE))
+  else WorkerInputs.reject_spec ("invalid startup load " ^ text)
+
 type run_spec =
   {version : string, runtime : string,
    toolchain : {git : string, rev : string, kernel : string},
@@ -377,8 +396,10 @@ type run_spec =
    context_scripts : WorkerInputs.spec_file list, inputs : WorkerInputs.spec_file list,
    script : {sha256 : string, size : string},
    supports : WorkerInputs.spec_file list,
-   run_loads : string list, outputs : string list, timeout : int option,
-   run_text : string}
+   run_loads : string list, outputs : string list, timeout : int option, streams : bool,
+   staged : bound_theory list, targets : bound_theory list,
+   startup : startup option, startup_loads : Base.theory_load list,
+   check_cwd : string option, run_text : string}
 
 fun parse_run_spec text : run_spec =
   let
@@ -388,6 +409,7 @@ fun parse_run_spec text : run_spec =
     val context = ref NONE
     val script = ref NONE
     val timeout = ref NONE
+    val streams = ref NONE
     val libraries = ref []
     val deps = ref []
     val libs = ref []
@@ -431,6 +453,7 @@ fun parse_run_spec text : run_spec =
                           if n > 0 andalso Int.toString n = seconds then set timeout "timeout" n
                           else WorkerInputs.reject_spec ("malformed option timeout: " ^ seconds)
                       | NONE => WorkerInputs.reject_spec ("malformed option timeout: " ^ seconds))
+               | ("streams", "true") => set streams "streams" true
                | _ => WorkerInputs.reject_spec ("unknown spec option: " ^ option))
         | [single] => push values (WorkerInputs.spec_key_value single)
         | _ => WorkerInputs.reject_spec ("unknown spec line: " ^ text)
@@ -441,6 +464,26 @@ fun parse_run_spec text : run_spec =
         | NONE => WorkerInputs.reject_spec ("spec has no " ^ key)
     val (context, context_theory) =
       case !context of SOME c => c | NONE => WorkerInputs.reject_spec "spec has no context"
+    val text_values = WorkerInputs.text_values run_text
+    val startup =
+      case text_values "start=" of
+          [] => NONE
+        | ["base"] => SOME BaseStart
+        | [line] =>
+            let
+              fun deps prefix load_target =
+                SOME (DepsStart {theory = bound_theory (String.extract (line, size prefix, NONE)), load_target = load_target})
+            in
+              if String.isPrefix "deps-target@" line then deps "deps-target@" true
+              else if String.isPrefix "deps@" line then deps "deps@" false
+              else WorkerInputs.reject_spec ("invalid run startup " ^ line)
+            end
+        | _ => WorkerInputs.reject_spec "more than one run startup"
+    val check_cwd =
+      case text_values "check-cwd=" of
+          [] => NONE
+        | [path] => SOME path
+        | _ => WorkerInputs.reject_spec "more than one check working directory"
   in
     {version = value "holbuild-version", runtime = value "holbuild-runtime",
      toolchain = (case !toolchain of SOME t => t | NONE => WorkerInputs.reject_spec "spec has no toolchain"),
@@ -449,7 +492,10 @@ fun parse_run_spec text : run_spec =
      context_scripts = rev (!context_scripts), inputs = rev (!inputs),
      script = (case !script of SOME s => s | NONE => WorkerInputs.reject_spec "spec has no script"),
      supports = rev (!supports), run_loads = rev (!run_loads), outputs = rev (!outputs),
-     timeout = !timeout, run_text = run_text}
+     timeout = !timeout, streams = Option.getOpt (!streams, false),
+     staged = map bound_theory (text_values "stage="), targets = map bound_theory (text_values "target="),
+     startup = startup, startup_loads = map startup_load (text_values "start-load="),
+     check_cwd = check_cwd, run_text = run_text}
   end
 
 val run_script_name = "holbuild-run-script.sml"
@@ -459,8 +505,17 @@ fun run_text_value (spec : run_spec) key =
       [value] => value
     | _ => WorkerInputs.reject_spec ("the run text has no single " ^ key ^ " line")
 
-fun run_load_lib (spec : run_spec) name =
-  List.find (fn {target, ...} => target = name) (#libs (#deps spec))
+fun run_load_lib (spec : run_spec) name suffix =
+  List.find (fn lib => #target lib = name andalso #suffix lib = suffix) (#libs (#deps spec))
+
+fun run_deps (spec : run_spec) =
+  List.foldl (fn (dep, by_name) => Binarymap.insert (by_name, #target dep, dep))
+    (Binarymap.mkDict String.compare) (#deps (#deps spec))
+
+fun theory_for deps target =
+  case Binarymap.peek (deps, target) of
+      SOME theory => theory
+    | NONE => WorkerInputs.reject_spec ("run names a theory absent from its dependencies: " ^ target)
 
 fun verify_run_spec (spec : run_spec) =
   let
@@ -468,27 +523,47 @@ fun verify_run_spec (spec : run_spec) =
     val text_values = WorkerInputs.text_values (#run_text spec)
     val single = run_text_value spec
     val {libraries, deps, libs, ...} = #deps spec
+    val theory_deps = run_deps spec
     fun valid_output name = (ignore (RemoteClient.output_name name); true) handle Base.Error _ => false
     fun run_load_ok name =
       if String.isPrefix "HOLLIB:" name then
         size name > size "HOLLIB:" andalso not (CharVector.exists (fn c => c = #"/") name)
-      else Option.isSome (run_load_lib spec name)
+      else Option.isSome (Binarymap.peek (theory_deps, name)) orelse
+           Option.isSome (run_load_lib spec name ".uo")
     (* A run-load and its load= line, as run-action writes them: HOLLIB:x and
        hol:x as x, any other pkg:x as pkg:x@<its input key>. *)
     fun run_load_matches (name, value) =
-      case String.fields (fn c => c = #":") name of
-          ["HOLLIB", x] => value = x
-        | ["hol", x] => value = x
-        | [_, _] =>
-            String.isPrefix (name ^ "@") value andalso
-            WorkerInputs.sha256_text (String.extract (value, size name + 1, NONE))
-        | _ => false
+      case Binarymap.peek (theory_deps, name) of
+          SOME {key, ...} => value = name ^ "@" ^ key
+        | NONE =>
+            case String.fields (fn c => c = #":") name of
+                ["HOLLIB", x] => value = x
+              | ["hol", x] => value = x
+              | [_, _] =>
+                  String.isPrefix (name ^ "@") value andalso
+                  WorkerInputs.sha256_text (String.extract (value, size name + 1, NONE))
+              | _ => false
+    fun verify_theory (ProjectTheory {target, key}) =
+          check (#key (theory_for theory_deps target) = key)
+            ("the run text does not match the key of " ^ target)
+      | verify_theory (ToolchainTheory name) =
+          check (RemoteClient.theory_logical_name name andalso
+                 not (CharVector.exists (fn c => c = #"/") name))
+            ("invalid staged HOL theory " ^ name)
+    val load_stems = Binaryset.addList (Binaryset.empty String.compare, map #stem deps @ map #stem libs)
+    fun verify_start_load (Base.LoadObject stem) =
+          check (Binaryset.member (load_stems, stem)) ("startup load has no object in the spec: " ^ stem)
+      | verify_start_load load =
+          check (not (CharVector.exists (fn c => c = #"/") (Base.load_name load))) "startup HOL load has a path"
+    val staged = #staged spec
+    val omitted = text_values "stage-omitted="
     val support_paths = map #path (#supports spec)
     val input_paths = map #path (#inputs spec)
-    fun source_path path =
+    fun source_path allow_package_root path =
       path = Base.normalize_path path andalso
       case String.fields (fn c => c = #"/") path of
-          ".holbuild" :: "action-src" :: pkg :: relative => pkg <> "" andalso not (null relative)
+          ".holbuild" :: "action-src" :: pkg :: relative =>
+            pkg <> "" andalso (allow_package_root orelse not (null relative))
         | _ => false
     fun check_file ({path, sha256, ...} : WorkerInputs.spec_file, seen) =
       case Binarymap.peek (seen, path) of
@@ -497,7 +572,7 @@ fun verify_run_spec (spec : run_spec) =
             if previous = sha256 then seen
             else WorkerInputs.reject_spec ("conflicting files at " ^ path)
   in
-    check (List.all source_path input_paths) "an input is not a canonical action-src path";
+    check (List.all (source_path false) input_paths) "an input is not a canonical action-src path";
     check (length (Base.unique_strings input_paths) = length input_paths) "duplicate input paths";
     ignore (List.foldl check_file (Binarymap.mkDict String.compare)
               (libraries @ #context_scripts spec @ #inputs spec));
@@ -519,7 +594,33 @@ fun verify_run_spec (spec : run_spec) =
     check (Storage.sort_strings (text_values "support=") =
            Storage.sort_strings (map (fn {path, sha256, ...} => path ^ "@" ^ sha256) (#supports spec)))
       "the support files do not match the run text";
-    check (not (null (#outputs spec)) andalso List.all valid_output (#outputs spec) andalso
+    check ((null staged andalso null omitted) orelse #context spec = "HOL:boolTheory")
+      "staged runs require the HOL:boolTheory context";
+    List.app verify_theory staged;
+    (case #startup spec of
+         NONE =>
+           check (null (#targets spec) andalso null (#startup_loads spec) andalso
+                  null (text_values "run-runtime=") andalso not (isSome (#check_cwd spec)) andalso
+                  null (text_values "check-input="))
+             "fingerprint inputs have no startup case"
+       | SOME start =>
+           (check (not (null (#targets spec))) "fingerprint run has no targets";
+            check (single "run-runtime" = HolbuildToolchain.run_runtime_hash ()) "run prelude runtime files differ";
+            check (isSome (#check_cwd spec) = not (null (#run_loads spec)) andalso
+                   Option.getOpt (Option.map (source_path true) (#check_cwd spec), true))
+              "configured check loads need a canonical action-src working directory";
+            check (Storage.sort_strings (text_values "check-input=") =
+                   Storage.sort_strings (map (fn {path, sha256, ...} => path ^ "@" ^ sha256) (#inputs spec)))
+              "the check inputs do not match the run text";
+            List.app verify_theory (#targets spec);
+            case start of
+                BaseStart => check (null (#startup_loads spec)) "base startup has ancestor loads"
+              | DepsStart {theory = theory as ProjectTheory _, ...} =>
+                  (verify_theory theory; List.app verify_start_load (#startup_loads spec))
+              | DepsStart _ => WorkerInputs.reject_spec "a checkpoint startup needs a project theory"));
+    check (text_values "streams=" = (if #streams spec then ["true"] else []))
+      "the streams option does not match the run text";
+    check ((#streams spec = null (#outputs spec)) andalso List.all valid_output (#outputs spec) andalso
            length (Base.unique_strings (#outputs spec)) = length (#outputs spec))
       "the outputs are not distinct names a script can write";
     check (Storage.sort_strings (text_values "output=") = Storage.sort_strings (#outputs spec))
@@ -559,12 +660,16 @@ fun toolchain_theory_script holdir theory =
   end
   handle OS.SysErr _ => ""
 
-fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : run_spec) log =
+fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : run_spec) log {set_stream_log, record_usage} =
   let
     val src = Base.in_root root ".holbuild/run-src"
     val output_dir = Base.in_root root ".holbuild/run-output"
     val scratch = Base.in_root root ".holbuild/run-scratch"
     val script = Path.concat (src, run_script_name)
+    val (cwd, script_arg) =
+      case #check_cwd spec of
+          SOME path => (Base.in_root root path, script)
+        | NONE => (src, run_script_name)
     val files =
       {hash = #sha256 (#script spec), dst = script} ::
       map (fn {path, sha256, ...} => {hash = sha256, dst = Path.concat (src, path)}) (#supports spec) @
@@ -572,20 +677,67 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
     val {libraries, deps, libs, orders} = #deps spec
     val deps = {libraries = libraries, libs = libs, orders = orders,
                 deps = deps @ (case #context_theory spec of SOME theory => [theory] | NONE => [])}
+    val resident = Resident.empty ()
     val _ = check_cancelled ()
-    val _ = WorkerInputs.hydrate_spec_deps remote root (Resident.empty ()) [] files deps (fn () => fn _ => false) WorkerInputs.Full
+    val _ = WorkerInputs.hydrate_spec_deps remote root resident [] files deps (fn () => fn _ => false) WorkerInputs.Full
     val _ = check_cancelled ()
-    val _ = (Base.ensure_dir output_dir; Base.ensure_dir scratch)
+    val theory_deps = run_deps spec
+    fun theory_stem target = Base.in_root root (#stem (theory_for theory_deps target))
+    fun verify_hydrated (ProjectTheory {target, key}) =
+          if Option.map #key (Resident.theory resident (theory_stem target)) = SOME key then ()
+          else raise WorkerInputs.ActionFailed (WorkerInputs.InputMissing ["theory " ^ key],
+                   "the run did not hydrate " ^ target ^ " at " ^ key)
+      | verify_hydrated (ToolchainTheory name) =
+          if RemoteClient.sigobj_has (#holdir tc) name then ()
+          else raise WorkerInputs.ActionFailed (WorkerInputs.ToolchainFailure, "toolchain has no theory " ^ name)
+    val _ = List.app verify_hydrated (#staged spec @ #targets spec)
+    val _ = (Base.ensure_dir cwd; Base.ensure_dir output_dir; Base.ensure_dir scratch)
     fun load name =
       if String.isPrefix "HOLLIB:" name then String.extract (name, size "HOLLIB:", NONE)
-      else case run_load_lib spec name of
-               SOME {stem, ...} => Base.in_root root stem
-             | NONE => WorkerInputs.reject_spec ("run-load " ^ name ^ " names no library of the spec")
+      else
+        case Binarymap.peek (theory_deps, name) of
+            SOME {stem, ...} => Base.in_root root stem
+          | NONE =>
+              let
+                val {stem, ...} = valOf (run_load_lib spec name ".uo")
+                val obj = Base.in_root root stem
+              in
+                case run_load_lib spec name ".ui" of
+                    SOME {stem = interface, ...} =>
+                      if interface = stem then obj
+                      else
+                        let
+                          val (pkg, thy) = WorkerInputs.target_name name
+                          val combined = Base.in_root root (".holbuild/run-loads/" ^ pkg ^ "/" ^ thy)
+                          fun place suffix from =
+                            (Base.link_or_copy_file (Base.in_root root from) (combined ^ suffix);
+                             Base.place_root_object (combined ^ suffix))
+                        in
+                          Base.ensure_parent combined;
+                          place ".ui" (interface ^ ".ui");
+                          place ".uo" (stem ^ ".uo");
+                          combined
+                        end
+                  | NONE => obj
+              end
+    val checkpoint = case #startup spec of SOME (DepsStart _) => true | _ => false
+    val from_loads =
+      case #startup spec of
+          SOME (DepsStart {theory = ProjectTheory {target, ...}, load_target = true}) => [theory_stem target]
+        | _ => []
     val prelude = Base.in_root root ".holbuild/run-prelude.sml"
+    val replay_log = Base.in_root root ".holbuild/run-ancestor-replay.log"
+    val ancestor_replay =
+      case #startup_loads spec of
+          [] => NONE
+        | loads => SOME {log = replay_log,
+                         loads = map (fn Base.LoadObject stem => Base.in_root root stem | load => Base.load_name load)
+                                     loads}
     val _ =
       HolbuildToolchain.write_run_prelude prelude
-        {prelude_lines = [], load_dirs = HolbuildToolchain.load_path_dirs_under (Base.in_root root ".holbuild"),
-         from_loads = [], loads = map load (#run_loads spec)}
+        {prelude_lines = if checkpoint then Base.child_policy_reset_lines else [],
+         load_dirs = HolbuildToolchain.load_path_dirs_under (Base.in_root root ".holbuild"),
+         ancestor_replay = ancestor_replay, from_loads = from_loads, loads = map load (#run_loads spec)}
     (* The first context script is the project context's source. *)
     val (context_key, source) =
       case (#context_theory spec, #context_scripts spec) of
@@ -602,43 +754,37 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
        "HOLBUILD_RUN_OUTPUT_DIR=" ^ output_dir,
        "HOLBUILD_RUN_SCRATCH=" ^ scratch]
     val argv =
-      "env" :: env @ HolbuildToolchain.hol_subcommand_argv tc "run" @
-      ["--noconfig", "--holstate", HolbuildToolchain.base_state tc, prelude, run_script_name]
-    val oom_before = HolbuildBuildExecWorkerDiagnostics.cgroup_oom_kills ()
+      HolbuildToolchain.hol_subcommand_argv tc "run" @
+      ["--noconfig", "--holstate", HolbuildToolchain.base_state tc, prelude, script_arg]
+    val stdout = Base.in_root root ".holbuild/run-stdout"
+    val streams = #streams spec
+    val oom_before = Diagnostics.cgroup_oom_kills ()
     val _ = check_cancelled ()
-    val {status, timed_out} =
-      hol_phase (fn () => (case #timeout spec of
-           SOME seconds =>
-             HolbuildToolchain.run_in_dir_to_file_until src argv log
-               (Time.fromSeconds (LargeInt.fromInt seconds))
-         | NONE => {status = HolbuildToolchain.run_in_dir_to_file src argv log, timed_out = false})
-      handle HolbuildToolchain.Error msg => raise WorkerInputs.action_failed WorkerInputs.InternalFailure msg)
+    val outcome =
+      hol_phase (fn () =>
+        if streams orelse isSome (#startup spec) then
+          Option.map (fn {status, cpu_ms, peak_mb} =>
+                         (record_usage {cpu_ms = cpu_ms, peak_mb = peak_mb}; status))
+            (HolbuildToolchain.run_tracked_in_dir cwd env argv
+              {stdout = if streams then stdout else log, stderr = if streams then SOME log else NONE,
+               status_file = Base.in_root root ".holbuild/run-status",
+               timeout = Option.map (Time.fromSeconds o LargeInt.fromInt) (#timeout spec)})
+        else
+          let
+            val argv = "env" :: env @ argv
+            val {status, timed_out} =
+              case #timeout spec of
+                  SOME seconds => HolbuildToolchain.run_in_dir_to_file_until src argv log
+                                    (Time.fromSeconds (LargeInt.fromInt seconds))
+                | NONE => {status = HolbuildToolchain.run_in_dir_to_file src argv log, timed_out = false}
+          in
+            if timed_out then NONE
+            else case TheoryCache.death_signal status of
+                     SOME signal => SOME (Posix.Process.W_SIGNALED signal)
+                   | NONE => SOME (Posix.Process.fromStatus status)
+          end)
+      handle HolbuildToolchain.Error msg => raise WorkerInputs.action_failed WorkerInputs.InternalFailure msg
     val _ = check_cancelled ()
-    val _ =
-      if timed_out then
-        raise WorkerInputs.ActionFailed (WorkerInputs.TimeoutFailure,
-                            "the script ran past its timeout of " ^
-                            Int.toString (valOf (#timeout spec)) ^ " s and was killed")
-      else if HolbuildToolchain.success status then ()
-      else
-        let
-          val msg = String.concatWith "\n" ("the script failed" :: TheoryCache.exit_detail status log)
-          val failure =
-            case HolbuildBuildExecWorkerDiagnostics.classify_run_failure_with_status
-                   (true, TheoryCache.death_signal status) root log oom_before msg of
-                (WorkerInputs.ProofFailure, msg) => (WorkerInputs.ScriptFailure, msg)
-              | classified => classified
-        in
-          raise WorkerInputs.ActionFailed (#1 failure, #2 failure ^ "\n" ^ TheoryCache.child_log_detail log)
-        end
-    fun output name =
-      let val path = Path.concat (output_dir, name)
-      in
-        (* Only a regular file: hashing a FIFO would block for ever. *)
-        if (Posix.FileSys.ST.isReg (Posix.FileSys.stat path) handle OS.SysErr _ => false) then (name, path)
-        else raise WorkerInputs.ActionFailed (WorkerInputs.ScriptFailure, "the script did not write its declared output " ^ name)
-      end
-    val files = map output (Storage.sort_strings (#outputs spec))
     fun publish (name, path) =
       let
         val hash = HolbuildHash.file_sha256 path
@@ -647,12 +793,66 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
         case HolbuildRemoteCache.publish_blob remote {hash = hash, src = path} of
             HolbuildCacheBackend.Published => (name, hash)
           | HolbuildCacheBackend.AlreadyPresent => (name, hash)
-          | _ => raise WorkerInputs.action_failed WorkerInputs.PublishFailure ("could not publish output " ^ name)
+          | _ => raise WorkerInputs.action_failed WorkerInputs.PublishFailure ("could not publish " ^ name)
+      end
+    fun publish_streams status =
+      if not (#streams spec) then ()
+      else publish_phase (fn () =>
+        let
+          val (_, out) = publish ("stdout", stdout)
+          val (_, err) = publish ("stderr", log)
+          val manifest = Base.in_root root ".holbuild/run-streams"
+          val paths = Option.map (fn _ => {root = root, holdir = #holdir tc}) (#startup spec)
+          val _ = Base.write_text manifest
+            (RemoteClient.stream_manifest (#run_key spec) {status = status, paths = paths} out err)
+          val (_, hash) = publish ("streams manifest", manifest)
+        in set_stream_log (hash, Position.toString (FS.fileSize manifest)) end)
+    fun script_failed status =
+        let
+          val signal = case status of Posix.Process.W_SIGNALED s => SOME s | _ => NONE
+          val replay_failed = Storage.file_exists replay_log
+          val logs = (if #streams spec then [log, stdout] else [log]) @
+                       (if replay_failed then [replay_log] else [])
+          val details = TheoryCache.exit_detail_for status signal
+                          (fn () => List.all (fn path => Storage.file_size path = 0) logs)
+          val msg = String.concatWith "\n" ("the script failed" :: details)
+          val failure =
+            case Diagnostics.classify_run_failure_with_logs (true, signal) root logs oom_before msg of
+                (WorkerInputs.ProofFailure, msg) =>
+                  if replay_failed then (WorkerInputs.InternalFailure, "checkpoint ancestor replay failed: " ^ msg)
+                  else (WorkerInputs.ScriptFailure, msg)
+              | classified => classified
+          val _ =
+            case (#1 failure, status) of
+                (WorkerInputs.ScriptFailure, Posix.Process.W_EXITSTATUS code) =>
+                  publish_streams (RemoteClient.Exited (Word8.toInt code))
+              | _ => ()
+        in
+          raise WorkerInputs.ActionFailed
+            (#1 failure, String.concatWith "\n" (#2 failure :: map TheoryCache.child_log_detail logs))
+        end
+    val _ =
+      case outcome of
+          NONE =>
+            (publish_streams RemoteClient.TimedOut;
+             raise WorkerInputs.ActionFailed (WorkerInputs.TimeoutFailure,
+               "the script ran past its timeout of " ^
+               Int.toString (valOf (#timeout spec)) ^ " s and was killed"))
+        | SOME Posix.Process.W_EXITED => publish_streams (RemoteClient.Exited 0)
+        | SOME (Posix.Process.W_EXITSTATUS 0w0) => publish_streams (RemoteClient.Exited 0)
+        | SOME status => script_failed status
+    fun output name =
+      let val path = Path.concat (output_dir, name)
+      in
+        (* Only a regular file: hashing a FIFO would block for ever. *)
+        if (Posix.FileSys.ST.isReg (Posix.FileSys.stat path) handle OS.SysErr _ => false) then (name, path)
+        else raise WorkerInputs.ActionFailed (WorkerInputs.ScriptFailure, "the script did not write its declared output " ^ name)
       end
   in
-    publish_phase (fn () =>
+    if #streams spec then ()
+    else publish_phase (fn () =>
       let
-        val outputs = map publish files
+        val outputs = map (publish o output) (Storage.sort_strings (#outputs spec))
         val manifest =
           HolbuildTheoryCacheManifest.run_manifest_text
             {input_key = #run_key spec, parent = Option.map #key (#context_theory spec),

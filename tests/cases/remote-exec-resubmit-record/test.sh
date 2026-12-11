@@ -22,7 +22,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
+start_remote_cache_server "$tmpdir/remote" "$tmpdir/server" "$tmpdir/control"
 use_case_cache "$tmpdir/cache"
 
 # Stand-in workers: run each action with exec-action, in order, until one
@@ -30,7 +30,9 @@ use_case_cache "$tmpdir/cache"
 # reported missing that blob, once, and one named in fail-kind ("THEORY
 # KIND") fails once with that kind and no log, as a worker out of memory.
 # With inline-log, exec-action puts a failed action's log in its result,
-# and the log then leaves the remote cache.
+# and the log then leaves the remote cache.  A batch run with
+# control/overlap-gets-next arms that gate in the stub cache for the
+# client's reads after the batch.
 state=$tmpdir/coordinator
 mkdir -p "$state" "$tmpdir/worker-cwd"
 link_hol_toolchain_cache "$tmpdir/worker-cache"
@@ -66,6 +68,8 @@ awk '\$1 == "action" { print \$2, \$4, \$5 }' "\$1" | while read -r key spec the
   fi
   [[ \$status -eq 0 ]] || exit 1
 done
+echo "batch ran" >> "$request_log"
+[[ ! -e "$tmpdir/control/overlap-gets-next" ]] || mv "$tmpdir/control/overlap-gets-next" "$tmpdir/control/overlap-gets"
 SH
 chmod +x "$tmpdir/run-batch"
 start_stub_coordinator "$state" "$tmpdir/run-batch"
@@ -132,6 +136,19 @@ open(path, "w").write("\n".join(lines))
 PY
 }
 
+# The curl command cannot reuse connections across requests, so it skips warm-up.
+require_one_coordinator_connection() {
+  local first_line=$(($1 + 1))
+  tail -n "+$first_line" "$state/connections.log" | awk -v curl="${HOLBUILD_TEST_LIBCURL:+1}" '
+    { port[NR] = $1; request[NR] = $2 " " $3 }
+    END { if (curl) exit !(NR == 2 && request[1] ~ /^POST \/v1\/batches\?/ &&
+                           request[2] ~ /^GET \/v1\/batches\/[^\/]+\/events$/)
+          exit !(NR == 3 && request[1] == "GET /v1/batches" && request[2] ~ /^POST \/v1\/batches\?/ &&
+                 request[3] ~ /^GET \/v1\/batches\/[^\/]+\/events$/ && port[1] == port[2] && port[2] == port[3]) }' ||
+    { echo "the fast path's coordinator requests did not share one connection:" >&2
+      tail -n "+$first_line" "$state/connections.log" >&2; return 1; }
+}
+
 # The first check sends A and B, of which no record is written; the second
 # sends B alone and writes the record the third uses.
 write_b 0
@@ -154,7 +171,20 @@ resubmit memory submitted
 batches_before=$(ls "$state"/*.batch | wc -l)
 write_b 2u
 requests_before=$(wc -l < "$state/requests.log")
+connections_before=$(wc -l < "$state/connections.log")
+touch "$tmpdir/control/overlap-gets-next"
 HOLBUILD_TIMING_LOG="$tmpdir/fast.timing" check fast 0
+rm "$tmpdir/control/overlap-gets"
+require_one_coordinator_connection "$connections_before"
+# The submission's wait for the warm-up is timed.
+require_grep "name=remote_exec.warm" "$tmpdir/fast.timing"
+require_grep "name=remote_exec.hydrate" "$tmpdir/fast.timing"
+# The changed outputs download once, while the logs restore: the action's
+# GET and the log's were open at once.
+[[ $(cat "$tmpdir/control/overlap-gets-ac-met" "$tmpdir/control/overlap-gets-cas-met") == $'yes\nyes' ]] ||
+  { echo "the action was not looked up while the log downloaded:" >&2; cat "$request_log" >&2; exit 1; }
+[[ $(awk '/^batch ran$/ { gets = 0 } /^GET \/ac\// { gets++ } END { print gets }' "$request_log") -eq 1 ]] ||
+  { echo "the passed action's outputs were not looked up once:" >&2; cat "$request_log" >&2; exit 1; }
 require_submit_probes "$state/requests.log" "$requests_before" true
 resubmit fast submitted
 ! grep -q "name=action_spec.export" "$tmpdir/fast.timing" || { echo "the full path exported" >&2; exit 1; }
@@ -171,9 +201,11 @@ write_b 3u A 'FAIL_TAC "edit 3u"'
 mkfifo "$tmpdir/fail-plan-gate"
 cp "$project/.holbuild/command-sources" "$tmpdir/sources-before"
 requests_before=$(wc -l < "$state/requests.log")
+connections_before=$(wc -l < "$state/connections.log")
 HOLBUILD_TEST_RESUBMIT_PLAN_GATE=$tmpdir/fail-plan-gate \
   HOLBUILD_TIMING_LOG="$tmpdir/fast-fail.timing" check fast-fail 1 --json --no-probe
 require_submit_probes "$state/requests.log" "$requests_before" false
+require_one_coordinator_connection "$connections_before"
 # The edited script's hash is one line added to the planned sources' record.
 python3 - "$tmpdir/sources-before" "$project/.holbuild/command-sources" "$(sha256sum "$project/src/BScript.sml" | cut -d' ' -f1)" <<'PY'
 import sys
@@ -476,12 +508,14 @@ echo "PASS fast path declines on an action a cache holds"
 # With --json or a batch priority, as without them: neither changes the
 # action, so the record of a plain check serves.
 write_b 21 'A bool'
-check json 0 --json
+HOLBUILD_BATCH_DEADLINE_SECONDS=80 check json 0 --json
 resubmit json submitted
 require_grep '"event"' "$tmpdir/json.log"
+require_grep '^POST /v1/batches?deadline_s=80&probe=' "$state/requests.log"
 write_b 21p 'A bool'
-check priority 0 --priority 3
+check priority 0 --priority 3 --batch-deadline 75
 resubmit priority submitted
+require_grep '^POST /v1/batches?priority=3&deadline_s=75&probe=' "$state/requests.log"
 echo "PASS fast path accepts --json and --priority"
 
 write_b cap-default 'A bool'

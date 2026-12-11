@@ -2,8 +2,12 @@ from datetime import datetime
 from uuid import UUID
 
 import sqlalchemy as sa
+from pydantic import TypeAdapter
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 from . import records as r
+
+_count_result = TypeAdapter(int)
 
 
 # A batch's actions are found by key and their edges by subqueries per action and per edge, never by joins. The
@@ -256,6 +260,17 @@ CLAIM_ACTION = sa.select(
         else_=_claim_action.c.ready_at,
     ).label("claimable_at"),
 )
+
+async def lock_ready_action(
+    conn: AsyncConnection, batch_id: UUID, tier: str, action_class: str, taken: list[str],
+) -> r.BuildAction | None:
+    result = await conn.execute(
+        CLAIM_ACTION, {"batch_id": batch_id, "class": action_class, "tier": tier, "taken": taken},
+    )
+    row = result.mappings().first()
+    return None if row is None else r.BuildAction.model_validate(row)
+
+
 # Where CLAIM_ACTION would take a batch's first ready build of a tier, as (critical depth, descendants), without
 # locking it; see Coordinator._outranked_by_ahead.
 FIRST_READY_PLACE = sa.text(f"""
@@ -462,6 +477,22 @@ ORDER BY a.critical_depth DESC, a.descendant_count DESC,
     a.input_key NOT IN (SELECT root FROM ancestors WHERE distance = 1 AND NOT outlined) DESC, a.theory, a.input_key
 LIMIT 1 FOR UPDATE OF a SKIP LOCKED
 """)
+
+async def lock_ahead_action(
+    conn: AsyncConnection, batch_id: UUID, keys: list[str], tier: str, depth: int | None,
+    outlined: list[UUID], outlined_only: bool, taken: list[str],
+) -> r.AheadAction | None:
+    result = await conn.execute(
+        CLAIM_AHEAD_ACTION,
+        {
+            "batch_id": batch_id, "keys": keys, "tier": tier, "depth": depth,
+            "outlined": outlined, "outlined_only": outlined_only, "taken": taken,
+        },
+    )
+    row = result.mappings().first()
+    return None if row is None else r.AheadAction.model_validate(row)
+
+
 # The unfinished ancestors an action claimed ahead waits for, ancestors first (by their longest distance from it),
 # then by key; the largest ``generation`` of them is the action's.
 AHEAD_PARENTS = sa.text(f"""{AHEAD_WALK}
@@ -473,6 +504,12 @@ GROUP BY input_key, spec_sha256 ORDER BY max(distance) DESC, input_key
 COUNT_WAITING_AHEAD = sa.text(
     f"SELECT count(*) FROM actions w WHERE w.batch_id = :batch_id AND {WAITING_AHEAD.format(w='w')}"
 )
+
+
+async def count_waiting_ahead(conn: AsyncConnection, batch_id: UUID, outlined: list[UUID]) -> int:
+    result = await conn.execute(COUNT_WAITING_AHEAD, {"batch_id": batch_id, "outlined": outlined})
+    return _count_result.validate_python(result.scalar_one())
+
 
 
 # Recount the parents not done of the running actions claimed ahead of :key that waited for one, returning the new
@@ -701,8 +738,8 @@ OBSERVED_CHECKS = (
 )
 COUNT_UNFINISHED = sa.text(
     TRACKED_CHECKS
-    + "SELECT counts.*, NULL::uuid, NULL::text FROM ("
-    "SELECT a.state, a.tier, a.class, b.priority > 0, count(*) FROM actions a "
+    + "SELECT counts.*, NULL::uuid AS batch_id, NULL::text AS input_key FROM ("
+    "SELECT a.state, a.tier, a.class AS action_class, b.priority > 0 AS prioritized, count(*) AS n FROM actions a "
     "JOIN batches b ON b.id = a.batch_id "
     "WHERE a.state IN ('waiting', 'ready', 'running') "
     "GROUP BY a.state, a.tier, a.class, b.priority > 0 "
@@ -714,8 +751,8 @@ COUNT_UNFINISHED = sa.text(
 )
 COUNT_ACTIVE = sa.text(
     TRACKED_CHECKS
-    + "SELECT counts.*, NULL::uuid, NULL::text FROM ("
-    "SELECT state, tier, class, false, count(*) FROM actions "
+    + "SELECT counts.*, NULL::uuid AS batch_id, NULL::text AS input_key FROM ("
+    "SELECT state, tier, class AS action_class, false AS prioritized, count(*) AS n FROM actions "
     "WHERE state IN ('ready', 'running') GROUP BY state, tier, class "
     "UNION ALL SELECT 'ahead', w.tier, w.class, false, count(*) FROM actions w "
     f"WHERE {WAITING_AHEAD.format(w='w')} GROUP BY w.tier, w.class "

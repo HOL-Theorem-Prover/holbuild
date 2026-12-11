@@ -54,8 +54,9 @@ datatype build_mode =
   | RunAction of HolbuildCliRunAction.mode
   | RemoteExec of HolbuildRemoteBuild.request
 
-fun remote_prebuild_mode url remote_only =
-  RemoteExec {url = url, remote_only = remote_only, detach = false, attach = NONE, priority = 0,
+fun remote_prebuild_mode url remote_only priority =
+  RemoteExec {url = url, remote_only = remote_only, detach = false, attach = NONE, priority = priority,
+              batch_deadline = BuildOptions.default_batch_deadline (),
               speculative_loading = NONE, probe = NONE, resubmit_args = "prebuild" :: CommandLine.arguments ()}
 
 fun default_node_timeouts proof_scope (project : HolbuildProject.t) index entry_plan plan =
@@ -490,8 +491,23 @@ fun action_spec_command tc cli_jobs args =
   end
 
 fun run_action_command tc cli_jobs args =
-  let val (mode, parsed) = HolbuildCliRunAction.parse tc args
-  in prebuild (RunAction mode) tc cli_jobs parsed end
+  let
+    val (mode, (flags, targets)) = HolbuildCliRunAction.parse tc args
+    val request =
+      case mode of HolbuildCliRunAction.Export request => request
+                 | HolbuildCliRunAction.Remote {request, ...} => request
+  in
+    if null (#stages request) then prebuild (RunAction mode) tc cli_jobs (flags, targets)
+    else
+      let
+        val project = Project.load ()
+        val {index, components} = Project.prepare_source_index "run-action" (Project.resolution_for_toolchain tc) project
+        val targets = BP.unique_strings (targets @ HolbuildBuildExecRemoteClient.run_stage_targets request index)
+      in
+        run_once (RunAction mode) tc cli_jobs (SOME {project = project, index = index, components = components})
+          (flags, targets)
+      end
+  end
 
 fun build_iteration_error_message exn =
   case exn of
@@ -575,6 +591,7 @@ fun run identity_prefix tc cli_jobs args =
     val _ = HolbuildDiagnosticLimits.validate ()
     val (batch_priority, args) = BuildOptions.split_build_priority args
     val priority = Option.getOpt (batch_priority, 0)
+    val (batch_deadline, args) = BuildOptions.split_batch_deadline args
     val (speculative_loading, args) = BuildOptions.split_speculative_loading args
     val (probe, args) = BuildOptions.split_probe args
     val resubmit_args = identity_prefix @ args
@@ -594,6 +611,10 @@ fun run identity_prefix tc cli_jobs args =
         raise Error "--watch does not support --repl-on-failure"
       else if Option.isSome batch_priority andalso not (Option.isSome url) then
         raise Error "--priority needs --remote-exec URL"
+      else if Option.isSome batch_deadline andalso not (Option.isSome url) then
+        raise Error "--batch-deadline needs --remote-exec URL"
+      else if detach andalso Option.isSome batch_deadline then
+        raise Error "--batch-deadline cannot be used with --detach"
       else if Option.isSome speculative_loading andalso not (Option.isSome url) then
         raise Error "--speculative-loading needs --remote-exec URL"
       else if not (Option.isSome url) andalso (remote_only orelse detach orelse Option.isSome attach) then
@@ -625,9 +646,17 @@ fun run identity_prefix tc cli_jobs args =
   in
     case url of
         SOME url =>
-          execute (RemoteExec {url = url, remote_only = remote_only, detach = detach, attach = attach,
-                               priority = priority, speculative_loading = speculative_loading, probe = probe,
-                               resubmit_args = resubmit_args})
+          let
+            val deadline =
+              case (detach, batch_deadline) of
+                  (true, _) => NONE
+                | (false, SOME seconds) => SOME seconds
+                | (false, NONE) => BuildOptions.default_batch_deadline ()
+          in
+            execute (RemoteExec {url = url, remote_only = remote_only, detach = detach, attach = attach,
+                                 priority = priority, batch_deadline = deadline, speculative_loading = speculative_loading,
+                                 probe = probe, resubmit_args = resubmit_args})
+          end
       | NONE => if watch then build_watch tc cli_jobs parsed else execute BuildTargets
   end
 

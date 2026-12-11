@@ -534,7 +534,7 @@ fun build_theory dat_hash_cache cache_allowed policy tc project base_context pla
     val extra_output_paths = Base.source_extra_output_paths plan node
   in
     if ProofSetup.checks_only policy then Base.remove_tree (Checkpoints.stage_root_at root (#input_key action)) else
-    (Base.claim_extra_outputs project node extra_output_paths;
+    (Base.claim_extra_outputs project plan node extra_output_paths;
     List.app
       (fn declaration =>
           let
@@ -673,7 +673,7 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
     val cache_allowed = #use_cache options andalso Base.cache_enabled node
     val cache_restore_allowed = cache_allowed andalso not forced
     val allow_timeout_discrepancy = #allow_cache_timeout_discrepancy options
-    val _ = if ProofSetup.checks_only policy then () else Base.claim_extra_outputs project node (Base.source_extra_output_paths plan node)
+    val _ = if ProofSetup.checks_only policy then () else Base.claim_extra_outputs project plan node (Base.source_extra_output_paths plan node)
     fun invalidate_node_dat_hash () =
       Checkpoints.invalidate_cached_file_hash dat_hash_cache (#data_path (Base.theory_outputs node))
     val parents_differ = ref false
@@ -900,7 +900,7 @@ fun build_one is_settled is_failed speculated dat_hash_cache status options tc p
   if is_failed node then raise Base.Error (HolbuildBuildPlan.logical_name node ^ " failed on a remote worker")
   else if is_settled node then
     ((case #kind (HolbuildBuildPlan.source_of node) of
-          HolbuildSourceIndex.TheoryScript => Base.claim_extra_outputs project node (Base.source_extra_output_paths plan node)
+          HolbuildSourceIndex.TheoryScript => Base.claim_extra_outputs project plan node (Base.source_extra_output_paths plan node)
         | _ => ());
      report_up_to_date_node status project keys node;
      HolbuildStatus.UpToDate)

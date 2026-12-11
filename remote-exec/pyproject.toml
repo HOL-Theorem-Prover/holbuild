@@ -19,6 +19,7 @@ test = [
   "pytest-asyncio==1.3.0",
 ]
 lint = [
+  "asyncpg-stubs~=0.31.0",
   "basedpyright<1.40",
   "complexipy",
   "pre-commit",
@@ -48,7 +49,6 @@ force-exclude = true
 exclude = [
   "remote_exec/app.py",
   "remote_exec/cache.py",
-  "remote_exec/coordinator/__init__.py",
   "remote_exec/coordinator/holds.py",
   "remote_exec/coordinator/hosts.py",
   "remote_exec/coordinator/locality.py",
@@ -92,7 +92,6 @@ select = ["F", "I", "B", "UP", "SIM", "SLF", "PGH", "ERA", "ARG", "S608"]
 "tests/**" = ["I", "B", "UP", "SIM", "SLF", "PGH", "ERA", "ARG", "S608"]
 "remote_exec/alembic/env.py" = ["I001"]
 "remote_exec/app.py" = ["B008"]
-"remote_exec/coordinator/__init__.py" = ["B023", "I001", "SIM102"]
 "remote_exec/coordinator/models.py" = ["I001"]
 # Only constant SQL fragments are interpolated. Values are bound parameters.
 "remote_exec/coordinator/sql.py" = ["I001", "S608"]
@@ -106,7 +105,6 @@ include = ["remote_exec"]
 exclude = [
   "remote_exec/alembic",
   "remote_exec/app.py",
-  "remote_exec/coordinator/__init__.py",
   "remote_exec/worker/cli.py",
   "remote_exec/worker/lifecycle.py",
   "remote_exec/worker/protection.py",
@@ -125,7 +123,6 @@ reportUnnecessaryIsInstance = "error"
 exclude = [
   "remote_exec/alembic/**",
   "remote_exec/app.py",
-  "remote_exec/coordinator/__init__.py",
   "remote_exec/worker/cli.py",
   "remote_exec/worker/protection.py",
   "remote_exec/worker/runner.py",

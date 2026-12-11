@@ -284,6 +284,12 @@ To build that HOL toolchain ahead of time, for example in CI, run:
 holbuild buildhol
 ```
 
+On a fleet client, `holbuild buildhol --remote-only` prints the path to a ready
+toolchain in the local cache. An absent or incomplete entry gives exit 75.
+Run `holbuild buildhol` in the same cache to prepare it.
+An unusable Poly/ML installation or a cache lease error is a configuration
+error and exits 1.
+
 ### Tracing-kernel toolchains
 
 Proof-tracing builds use HOL's tracing kernel:
@@ -676,6 +682,13 @@ from a valid dependency checkpoint or the toolchain's base state, never from
 `[run].heap`, which may hold an older copy of a theory. These HOL sessions use
 one GC thread and take the same `--cooperate-dir` memory reservation as builds.
 
+With `--remote-exec URL`, both fingerprint modes run their HOL session on a
+worker after the theory build. Clean results are cached when `[run].loads` is
+empty. Failed checks and checks with configured loads return the session's
+output on every invocation. Cached check output contains the report and
+fingerprint rows. `--remote-only` requires `--remote-exec`, and `--priority N`
+sets the priority of both the build and check batches.
+
 Build progress and HOL's own messages share stdout, so keep the lines that
 start with `fingerprint` and a tab (`grep '^fingerprint'`). After that column
 come the theory, the kind (`axiom`, `definition` or `theorem`), the
@@ -968,9 +981,10 @@ SML sources a theory of the package currently declares there are discovered as
 the package's own, and the package's extra inputs that name its declared outputs,
 by path or through a directory or glob, read them there. The action must
 produce every declaration. Extra outputs participate in up-to-date checks and
-cache publication/restoration, and `holbuild clean TARGET` removes them. Holbuild records ownership lazily and
-rejects another action that attempts to materialize the same path. Holbuild
-takes ownership of an unclaimed file at a declared path. During a build or
+cache publication/restoration, and `holbuild clean TARGET` removes them. Holbuild
+records ownership lazily. A theory can take over a declared path if it is
+unclaimed or its previous owner no longer declares it in the project.
+Two theories that still declare the same path conflict. During a build or
 cache restore, an existing regular file with identical contents stays in
 place. Holbuild replaces symlinks with regular files. A normal build after
 cleaning may restore the outputs from cache. To require source execution, use
@@ -2446,6 +2460,14 @@ uploaded whether or not the cache already holds it, since a cache node can
 answer for a blob from its own disk after its backing store has dropped it,
 and an upload writes it there again.
 
+`build --batch-deadline SECONDS` requests a lifetime for each new remote
+batch the client follows, including time spent waiting for workers. Supply
+a positive integer. The flag overrides `HOLBUILD_BATCH_DEADLINE_SECONDS`,
+which also applies to remote prebuilds. Detached builds ignore the variable
+and reject the flag. The coordinator defaults to its ordinary batch lifetime,
+caps requests at that limit, and controls whether shorter deadlines are
+logged or enforced.
+
 `build --remote-exec URL --priority N` assigns a batch scheduling priority
 between 0 and 2147483647 (default 0). Higher values are claimed before lower
 values within the same action class and worker memory tier; equal priorities
@@ -2599,6 +2621,9 @@ wall-time analysis when clocks are synchronized. Deferred checkpoint
 uploads continue after the action result and are outside its client wait.
 The `rebuilt` counter describes theory-build actions only. Remote run actions
 carry execution, HOL, publication and log spans without claiming a source rebuild.
+The `local_hol_starts` count records HOL launches made by the client, including
+local sessions, theory builds, heap exports, toolchain builds and toolchain
+heap checks.
 
 It exports and uploads the batch as `action-spec --upload` does, submits it
 with `POST URL/v1/batches`, and follows `GET URL/v1/batches/<id>/events`,
@@ -2864,8 +2889,9 @@ writes:
 ```sh
 holbuild --remote-cache https://cache.example.org run-action \
   --remote-exec https://exec.example.org [--remote-only] --outputs-dir out \
-  [--profile P] --script run.sml [--support F]... [--load L]... --output N... \
-  [--option timeout=SECONDS] [--closure] [--held FILE] TARGET...
+  [--profile P] --script run.sml [--support F]... [--load L]... [--stage T]... \
+  (--output N... | --streams) [--option timeout=SECONDS] [--closure] \
+  [--held FILE] [--priority N] TARGET...
 ```
 
 The project write lock covers planning, cache checks, and spec export. It
@@ -2922,6 +2948,20 @@ remote worker": the `HOLBUILD_RUN_*` variables, among them
 `HOLBUILD_RUN_OUTPUT_DIR`, where it writes each declared output. Only a
 script that exits normally with every output written caches a result; a
 failed run caches nothing, so it runs again next time.
+
+`--streams` runs the script every time and fetches `STDOUT`, `STDERR` and
+`STATUS` beside `KEY` and `CONTEXT`. `STATUS` is `exit N`, `timeout` or
+`queued-timeout`. A script timeout returns any output already written. A
+queued timeout has empty streams. The script's exit code is in `STATUS`,
+so an exit of 75 from the script is independent of the command's transport
+status. Use `--streams` in place of `--output` and omit `--fetch-only` and
+`--held`.
+
+With the single target `hol:bool`, each `--stage T` makes a cached project or
+toolchain theory and its ancestors available for the script to load. A staged
+theory whose closure is unavailable is omitted and reported on stderr. If a
+staged input disappears after planning, the command exits 75. `--priority N`
+sets the batch's coordinator priority.
 
 `--fetch-only` fetches what the remote cache already holds and prints
 `cached` or `missing` for each run, without exporting, publishing or

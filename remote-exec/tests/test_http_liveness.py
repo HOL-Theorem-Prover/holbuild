@@ -32,6 +32,12 @@ IDLE_ORDINARY_WORKERS = 96
 CHECK_RECHECK_SECONDS = 0.5
 
 
+@dataclass
+class DatabaseLoad:
+    checkouts: int = 0
+    statements: int = 0
+
+
 @dataclass(frozen=True)
 class CheckLoad:
     waiters: int
@@ -62,6 +68,11 @@ async def test_claimers_keep_http_live(coordinator: Coordinator, check_workers: 
             limits = httpx.Limits(max_connections=490, max_keepalive_connections=490)
             async with httpx.AsyncClient(base_url=address, limits=limits, timeout=4, trust_env=False) as http:
                 await (check_worker_herd if check_workers else herd)(http)
+                response = await http.get("/_test/database-load")
+                response.raise_for_status()
+                load = TypeAdapter(DatabaseLoad).validate_json(response.content)
+                assert load.statements > 0 and load.checkouts > 0
+                print(f"database load: statements={load.statements}, checkouts={load.checkouts}")
     finally:
         if process.returncode is None:
             process.kill()
@@ -92,14 +103,30 @@ async def serve(url: str, *, check_workers: bool) -> None:
     app = create_app(coordinator, settings)
     full_host_waits: list[asyncio.Future] = []
 
+    load = DatabaseLoad()
+
+    @sa.event.listens_for(coordinator.engine.sync_engine, "checkout")
+    def checked_out(
+        _connection: sa.engine.interfaces.DBAPIConnection,
+        _record: sa.pool.ConnectionPoolEntry,
+        _proxy: sa.pool.PoolProxiedConnection,
+    ) -> None:
+        load.checkouts += 1
+
+    @sa.event.listens_for(coordinator.engine.sync_engine, "after_cursor_execute")
+    def statement_executed(
+        _conn: sa.engine.Connection, _cursor: sa.engine.interfaces.DBAPICursor, _statement: str,
+        _parameters: sa.engine.interfaces._DBAPIAnyExecuteParams, _context: sa.engine.ExecutionContext,
+        _executemany: bool,
+    ) -> None:
+        load.statements += 1
+
+    @app.get("/_test/database-load")
+    async def database_load() -> DatabaseLoad:
+        return load
+
     if check_workers:
         coordinator_module.CLAIM_RECHECK_SECONDS = CHECK_RECHECK_SECONDS
-        checkouts = 0
-
-        @sa.event.listens_for(coordinator.engine.sync_engine, "checkout")
-        def checked_out(*_args: object) -> None:
-            nonlocal checkouts
-            checkouts += 1
 
         def parked_check_wakes() -> set[asyncio.Future]:
             return {waiter.wake for waiter in coordinator.claim_waiters if waiter.kind == "check"}
@@ -108,7 +135,7 @@ async def serve(url: str, *, check_workers: bool) -> None:
         async def check_load() -> CheckLoad:
             checks = len(parked_check_wakes())
             return CheckLoad(
-                checks, len(coordinator.claim_waiters) - checks, checkouts,
+                checks, len(coordinator.claim_waiters) - checks, load.checkouts,
                 any(route.hosts == frozenset({"foreign-saver"}) for route in coordinator.check_routes.values()),
             )
 

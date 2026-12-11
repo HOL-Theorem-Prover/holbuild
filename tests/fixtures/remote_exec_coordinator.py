@@ -2,7 +2,8 @@
 """A stub remote-execution coordinator for tests.
 
 POST /v1/batches stores the batch as STATE/<id>.batch and answers 201 with its
-id.  GET /v1/batches/<id>/events runs `RUN <batch file>` (a stand-in for the
+id; GET /v1/batches answers 405, as the coordinator's POST-only route does.
+Answers keep their connection open, as HTTP/1.1 does; an event stream closes it.  GET /v1/batches/<id>/events runs `RUN <batch file>` (a stand-in for the
 workers), then streams one action event per action and the batch's final
 event: done when RUN exits 0, failed otherwise.  In a failed batch, an action
 RUN left a result for (STATE/result-<input key>, as exec-action writes it) is
@@ -46,7 +47,8 @@ comma-separated, the batch fails for resubmission naming them, as the coordinato
 final events are recorded as STATE/<id>.events for a later read.  Otherwise
 the cancel answers that it cancelled the batch.  `cancel-gate` holds the
 cancel reply until the test removes it, for up to 5 seconds.  Every request is logged to
-STATE/requests.log, with its User-Agent to STATE/agents.log, and each POST
+STATE/requests.log, with its User-Agent to STATE/agents.log, with its client port to
+STATE/connections.log, and each POST
 /v1/batches's Holbuild-Batch-Id header to STATE/submitted-ids, its Holbuild-Checkout header to
 STATE/submitted-checkouts.  A batch's inline files are kept as STATE/<id>.inline/<sha256>, for RUN to hand
 its workers as a claim does; `refuse-inline` makes POST answer 400 to a batch with inline files, as a coordinator
@@ -75,6 +77,8 @@ def rotate_token():
 
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def log_message(self, *args):
         pass
 
@@ -83,6 +87,8 @@ class Handler(BaseHTTPRequestHandler):
             log.write(f"{self.command} {self.path} {self.headers.get('Authorization', '-')}\n")
         with open(state / "agents.log", "a") as log:
             log.write(f"{self.command} {self.path} {self.headers.get('User-Agent', '-')}\n")
+        with open(state / "connections.log", "a") as log:
+            log.write(f"{self.client_address[1]} {self.command} {self.path}\n")
 
     def answer(self, code, body, separators=(",", ":")):
         data = json.dumps(body, separators=separators).encode()
@@ -91,6 +97,14 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def start_stream(self, length: int | None = None) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson")
+        self.send_header("Connection", "close")
+        if length is not None:
+            self.send_header("Content-Length", str(length))
+        self.end_headers()
 
     def cancel(self) -> None:
         for _ in range(500):
@@ -148,6 +162,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.log_request_line()
+        if self.path == "/v1/batches":
+            return self.answer(405, {"detail": "Method Not Allowed"})
         parts = self.path.split("/")
         batch = state / f"{parts[3]}.batch" if len(parts) == 5 and parts[4] == "events" else None
         if batch is None or not batch.exists():
@@ -161,15 +177,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.answer(503, {"detail": "restarting"})
         recorded = state / f"{parts[3]}.events"
         if recorded.exists():
-            self.send_response(200)
-            self.send_header("Content-Type", "application/x-ndjson")
-            self.end_headers()
+            self.start_stream()
             self.wfile.write(recorded.read_bytes())
             return
         if (state / "hang").exists():
-            self.send_response(200)
-            self.send_header("Content-Type", "application/x-ndjson")
-            self.end_headers()
+            self.start_stream()
             action = next(line.split() for line in batch.read_text().splitlines() if line.startswith("action "))
             running = {"type": "action", "input_key": action[1], "theory": action[4], "state": "running",
                        "tier": "standard", "attempts": 1, "last_failure": None, "log_sha256": None}
@@ -183,11 +195,8 @@ class Handler(BaseHTTPRequestHandler):
         replay = state / "replay"
         if replay.exists() and int(replay.read_text()) > 0:
             replay.write_text(str(int(replay.read_text()) - 1))
-            self.send_response(200)
-            self.send_header("Content-Type", "application/x-ndjson")
             # More than is sent, so curl reports the stream cut short.
-            self.send_header("Content-Length", "1000")
-            self.end_headers()
+            self.start_stream(1000)
             action = next(line.split() for line in batch.read_text().splitlines() if line.startswith("action "))
             running = {"type": "action", "input_key": action[1], "theory": action[4], "state": "running",
                        "tier": "standard", "attempts": 1, "last_failure": None, "log_sha256": None}
@@ -199,13 +208,10 @@ class Handler(BaseHTTPRequestHandler):
         # A failed action of a run batch fails only itself.
         final_state = "cancelled" if cancelled else "done" if ok or run_class else "failed"
         cut = (state / "cut").exists()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/x-ndjson")
         if cut:
-            # More than is sent, so curl reports the stream cut short.
             (state / "cut").unlink()
-            self.send_header("Content-Length", "1000")
-        self.end_headers()
+        # More than is sent when cut, so curl reports the stream cut short.
+        self.start_stream(1000 if cut else None)
         snapshot = []
         for line in batch.read_text().splitlines():
             fields = line.split()

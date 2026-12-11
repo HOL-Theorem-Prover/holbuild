@@ -442,6 +442,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                  phases := ("scratchcopyn", LargeInt.fromInt (!copied)) :: !phases))
       end
     val run_log = ref NONE
+    val run_stream_log = ref NONE
     fun build_log () =
       case !run_log of
           SOME path => path
@@ -667,16 +668,21 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       in
         (* The coordinator may have checked the cache already; a run that
            another worker finished since needs no HOL. *)
-        if Remote.run_already_done remote (#run_key spec) (#outputs spec) then "cached"
+        if not (#streams spec) andalso null (#staged spec) andalso Remote.run_already_done remote (#run_key spec) (#outputs spec)
+        then "cached"
         else
           let
             val _ = check_cancelled ()
             val tc = verified_toolchain
               (fn () => toolchain (#toolchain spec)) (fn () => Run.run_text_value spec "toolchain") "run"
             val log = OS.Path.concat(root, ".holbuild/run.log")
+            fun record_usage {cpu_ms, peak_mb} =
+              (peak := SOME peak_mb; phases := ("holcpu", cpu_ms) :: !phases)
           in
             run_log := SOME log;
-            Run.exec_run ((fn f => phase "hol" f), (fn f => phase "publish" f)) check_cancelled remote root tc spec log;
+            Run.exec_run (phase "hol", phase "publish")
+              check_cancelled remote root tc spec log
+              {set_stream_log = fn result => run_stream_log := SOME result, record_usage = record_usage};
             "built"
           end
       end
@@ -1990,8 +1996,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
            Option.app (fn (_, msg) => append_to_log (build_log ()) ("holbuild: exec-action failed: " ^ msg)) failure)
         val log =
           if reported then NONE
-          else
-            if !uploaded_before_publication then !published_log else phase "log" upload_log
+          else if !uploaded_before_publication then !published_log
+          else case !run_stream_log of
+                   SOME result => SOME result
+                 | NONE => phase "log" upload_log
         (* The share pause holds after log upload and before staging.
            Upload the log before checkpoints can trip the cache breaker.
            Interrupted actions report before sharing because the worker
@@ -2156,7 +2164,7 @@ fun export_heap tc (project : HolbuildProject.t) plan output heap_kind =
     val argv = base_args @ exe_args @ ["-o", output] @ buildheap_args heap_kind plan
     val _ = Base.ensure_dir stage
     val _ = Base.ensure_parent output
-    val status = HolbuildToolchain.run_in_dir_to_file (#root project) argv log
+    val status = HolbuildToolchain.run_hol_in_dir_to_file (#root project) argv log
                  handle HolbuildToolchain.Error msg => raise Base.Error msg
   in
     if HolbuildToolchain.success status then

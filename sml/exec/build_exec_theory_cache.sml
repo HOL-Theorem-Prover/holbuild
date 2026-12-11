@@ -141,16 +141,19 @@ fun signal_text s =
       | NONE => number
   end
 
-fun exit_detail status log =
-  case death_signal status of
+fun exit_detail_for status signal empty_log =
+  case signal of
       SOME s => [hol_signal_marker ^ " " ^ signal_text s]
     | NONE =>
-        case Posix.Process.fromStatus status of
+        case status of
             Posix.Process.W_EXITSTATUS w =>
-              if Storage.file_size log = 0 then
+              if empty_log () then
                 [hol_silent_exit_marker ^ " (exit status " ^ Word8.fmt StringCvt.DEC w ^ ")"]
               else []
           | _ => []
+
+fun exit_detail status log =
+  exit_detail_for (Posix.Process.fromStatus status) (death_signal status) (fn () => Storage.file_size log = 0)
 
 (* Specs carry the tool cache name. Children get its directory through HOLBUILD_TOOL_CACHE_DIR. *)
 val tool_cache_name : string option ref = ref NONE
@@ -230,7 +233,7 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
       end
     val status =
       (case HolbuildToolchain.run_scored_in_dir_to_file_prepared token on_lease
-              [Base.statement_error_env ^ "=1"] (SOME oom_score) workdir argv log of
+              HolbuildHolSharedCache.note_hol_start [Base.statement_error_env ^ "=1"] (SOME oom_score) workdir argv log of
            SOME status => status
          | NONE => raise PreloadUnavailable)
       before start_at_admission ()
@@ -1111,7 +1114,7 @@ fun materialize_theory_cache keep_checkpoints verify_cache allow_timeout_discrep
          requested_timeout = requested_timeout, require_trace = require_trace}
     val {sig_path, sml_path, data_path, ...} = Base.theory_outputs node
     val extra_output_paths = Base.source_extra_output_paths plan node
-    val _ = Base.claim_extra_outputs project node extra_output_paths
+    val _ = Base.claim_extra_outputs project plan node extra_output_paths
     fun install_extra (declaration, hash) =
       let val destination = HolbuildBuildPlan.extra_output_path node declaration
       in
@@ -1145,13 +1148,9 @@ fun materialize_theory_cache keep_checkpoints verify_cache allow_timeout_discrep
                Base.warn ("cache entry unusable for " ^ Base.logical_name node ^ ": " ^ General.exnMessage e);
                CacheMiss)
 
-fun metadata_path (project : HolbuildProject.t) node =
-  let
-    val source = HolbuildBuildPlan.source_of node
-    val base = Path.concat(Path.concat(Base.project_artifact_root project, ".holbuild/dep"), #package source)
-  in
-    Path.concat(base, #relative_path source ^ ".key")
-  end
+fun metadata_path project node =
+  Base.build_metadata_path project
+    {package = Base.package node, source = HolbuildBuildPlan.relative_path node}
 
 end
 end
