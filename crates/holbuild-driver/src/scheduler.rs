@@ -9,8 +9,9 @@ use anyhow::{Result, anyhow};
 use crate::analysis::Analysis;
 use crate::cancellation::Cancellation;
 use crate::diagnostics::Failure;
-use crate::execution_options::ExecutionOptions;
+use crate::execution_options::{CheckpointMode, ExecutionOptions, HeapStore};
 use crate::kv;
+use crate::local_heap::LocalHeap;
 use crate::outputs::Outputs;
 use crate::plan::Node;
 use crate::sources::Kind;
@@ -80,6 +81,12 @@ impl Build<'_> {
                     }
                 }
             }
+            if self.options.heap_store == HeapStore::Enabled
+                && self.options.checkpoints == CheckpointMode::Save
+                && let Err(error) = LocalHeap::sweep()
+            {
+                eprintln!("holbuild: warning: could not sweep the host deps heap store: {error:#}");
+            }
             failure.map_or(Ok(()), Err)
         })
     }
@@ -99,10 +106,17 @@ impl Build<'_> {
                 && (!theory
                     || (timeout_satisfies(timeout, text) && self.context.outputs_match(node, text)))
         });
-        if existing
+        if let Some(text) = existing
             .as_deref()
-            .is_some_and(|text| kv::find(text, "input_key") == Some(key))
+            .filter(|text| kv::find(text, "input_key") == Some(key))
         {
+            if theory
+                && (kv::find(text, "parent_hashes") != Some("v1")
+                    || kv::find(text, "theory_dat").is_none())
+            {
+                let metadata = self.context.metadata(node, self.keys, timeout)?;
+                outputs.record(&files, node, key, metadata)?;
+            }
             return Ok(false);
         }
         let cutoff = theory
@@ -112,12 +126,14 @@ impl Build<'_> {
         let metadata = if theory {
             if !cutoff {
                 let context = self.context.output_context(node, self.keys);
+                let heap = self.local_heap(node);
                 Theory::new(self.holbuild, node, key, cancel).build(
                     plan,
                     self.toolchain,
                     self.analysis,
                     &context,
                     self.options,
+                    heap.as_ref(),
                 )?;
             }
             self.context.metadata(node, self.keys, timeout)?
@@ -133,6 +149,27 @@ impl Build<'_> {
             );
         }
         Ok(!cutoff)
+    }
+
+    fn local_heap(&self, node: &Node<'_>) -> Option<LocalHeap> {
+        if self.options.heap_store == HeapStore::Disabled
+            || !node.policy.cache
+            || !self.options.includes_package(node)
+            || self.options.checkpoints != CheckpointMode::Save
+        {
+            return None;
+        }
+        LocalHeap::for_node(
+            self.holbuild.parent().unwrap_or(Path::new(".")),
+            node,
+            self.keys,
+            self.context,
+            self.toolchain,
+        )
+        .inspect_err(|error| {
+            eprintln!("holbuild: warning: could not find the host store's deps heap: {error:#}");
+        })
+        .ok()
     }
 
     fn unchanged_inputs(&self, node: &Node<'_>, text: &str) -> bool {

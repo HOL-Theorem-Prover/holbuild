@@ -288,10 +288,3 @@ SML
     exit 1
   fi
 done
-
-ATTR_TEST_TMP="$tmpdir" "${HOLBUILD_POLY:-poly}" -q --error-exit --gcthreads=1 \
-  < "$SCRIPT_DIR/checkpoint-policy.sml" > "$tmpdir/checkpoint-policy.log" 2>&1 || {
-    cat "$tmpdir/checkpoint-policy.log" >&2
-    exit 1
-  }
-require_grep 'ATTR_POLICY_OK' "$tmpdir/checkpoint-policy.log"

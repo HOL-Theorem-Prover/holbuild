@@ -6,6 +6,7 @@ mod diagnostics;
 mod execution_options;
 mod files;
 mod kv;
+mod local_heap;
 mod lock;
 mod machine_memory;
 mod outputs;

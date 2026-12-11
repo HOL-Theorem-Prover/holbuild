@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use holbuild_core::{file_sha256, sha256_hex};
 
 use crate::execution_options::timeout_text;
+use crate::files::remove_if_present;
 use crate::kv;
 use crate::proof_analysis::{Proof, Termination};
 use crate::runtime::{self, SESSION_FILES};
@@ -27,6 +28,44 @@ const PROOF_RUNTIME: [&str; 5] = [
     "sml/diagnostic_limits.sml",
     "sml/deferred_proofs_runtime.sml",
 ];
+
+pub(crate) fn remove_checkpoint(path: &Path) -> io::Result<()> {
+    for suffix in [
+        "ok.tmp",
+        "tmp",
+        "ok.bak",
+        "bak",
+        "ok",
+        "meta",
+        "prefix",
+        "steps",
+        "new",
+        "new.tmp",
+        "new.ok",
+        "new.ok.tmp",
+        "new.meta",
+        "new.meta.tmp",
+        "new.prefix",
+        "new.prefix.tmp",
+    ] {
+        remove_if_present(&path.with_added_extension(suffix))?;
+    }
+    remove_if_present(path)
+}
+
+pub(crate) fn remove_incomplete_residue(path: &Path) -> io::Result<()> {
+    let marker = path.with_added_extension("ok");
+    if marker.is_file() && !path.is_file() {
+        eprintln!(
+            "holbuild: warning: checkpoint metadata exists without checkpoint file; discarding metadata: {}",
+            path.display(),
+        );
+        remove_if_present(&marker)?;
+        remove_if_present(&path.with_added_extension("meta"))?;
+        remove_if_present(&path.with_added_extension("prefix"))?;
+    }
+    Ok(())
+}
 
 pub(crate) struct ProofCheckpoint {
     pub(crate) context: Checkpoint,

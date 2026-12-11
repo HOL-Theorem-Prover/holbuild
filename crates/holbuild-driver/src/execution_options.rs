@@ -16,6 +16,12 @@ pub(crate) enum CheckpointMode {
     Skip,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeapStore {
+    Enabled,
+    Disabled,
+}
+
 #[derive(Clone, Copy)]
 enum ProofScope {
     Plain,
@@ -34,6 +40,7 @@ enum Force {
 pub(crate) struct ExecutionOptions {
     pub(crate) cooperation: Option<Cooperation>,
     pub(crate) max_heap: Option<NonZeroU32>,
+    pub(crate) heap_store: HeapStore,
     pub(crate) checkpoints: CheckpointMode,
     scope: ProofScope,
     force: Force,
@@ -48,6 +55,11 @@ pub(crate) struct ExecutionOptions {
 impl ExecutionOptions {
     pub(crate) fn args(command: Command) -> Command {
         Force::args(command)
+            .arg(
+                Arg::new("no-cache")
+                    .long("no-cache")
+                    .action(ArgAction::SetTrue),
+            )
             .arg(
                 Arg::new("cooperate-dir")
                     .long("cooperate-dir")
@@ -165,6 +177,11 @@ impl ExecutionOptions {
         Ok(Self {
             cooperation,
             max_heap,
+            heap_store: if matches.get_flag("no-cache") {
+                HeapStore::Disabled
+            } else {
+                HeapStore::Enabled
+            },
             checkpoints: if matches.get_flag("skip-checkpoints") {
                 CheckpointMode::Skip
             } else if matches.get_flag("no-checkpoint-saves") {

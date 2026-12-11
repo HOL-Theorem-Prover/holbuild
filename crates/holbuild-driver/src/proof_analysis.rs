@@ -128,6 +128,10 @@ fn take_declaration<T>(declarations: &mut [Option<T>], index: &str, expected: us
 }
 
 impl Proof {
+    pub(crate) fn allows_failed_prefix(&self) -> bool {
+        !self.position.local && self.attrs.is_empty()
+    }
+
     fn parse(fields: &[String]) -> Result<Option<Self>> {
         let [
             kind,
@@ -240,4 +244,50 @@ fn proof_attrs(encoded: &str) -> Result<Vec<ProofAttribute>> {
             }
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::analysis::split;
+
+    use super::{Proof, ProofPosition, proof_attrs};
+
+    #[test]
+    fn attributes_round_trip_in_order_through_both_protocol_layers() {
+        let value = "space tab\tnewline\nbackslash\\";
+        let decoded = split(
+            r"proof-attrs attrs\nflip\ta\tb\nflip\ncustom\t\tspace\\stab\\tnewline\\nbackslash\\\\",
+        );
+        let attrs = proof_attrs(&decoded[1]).unwrap();
+        assert_eq!(attrs[0].name, "flip");
+        assert_eq!(attrs[0].arguments, ["a", "b"]);
+        assert_eq!(attrs[1].name, "flip");
+        assert_eq!(attrs[1].arguments, [] as [String; 0]);
+        assert_eq!(attrs[2].name, "custom");
+        assert_eq!(attrs[2].arguments, ["", value]);
+    }
+
+    #[test]
+    fn failed_prefix_selection_excludes_local_and_attributed_theorems() {
+        let mut candidate = Proof {
+            kind: "theorem".to_owned(),
+            position: ProofPosition {
+                name: "candidate".to_owned(),
+                safe_name: "candidate".to_owned(),
+                start: 0,
+                boundary: 0,
+                tactic: 0..0,
+                local: false,
+                tactic_text: String::new(),
+            },
+            attrs: Vec::new(),
+            prefix_hash: String::new(),
+        };
+        assert!(candidate.allows_failed_prefix());
+        candidate.attrs = proof_attrs("attrs\nexclude_simps\tattr_a_def").unwrap();
+        assert!(!candidate.allows_failed_prefix());
+        candidate.attrs.clear();
+        candidate.position.local = true;
+        assert!(!candidate.allows_failed_prefix());
+    }
 }

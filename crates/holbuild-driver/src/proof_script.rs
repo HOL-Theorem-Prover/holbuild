@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
@@ -179,6 +180,43 @@ impl<'a> ProofScript<'a> {
         Ok(())
     }
 
+    pub(crate) fn remove_incomplete_residue(&self) -> io::Result<()> {
+        for (checkpoint, _) in self.contexts() {
+            crate::proof_checkpoints::remove_incomplete_residue(&checkpoint.path)?;
+        }
+        for (step, checkpoint) in self.analysis.proofs.iter().zip(&self.checkpoints) {
+            if step.declaration.allows_failed_prefix() {
+                crate::proof_checkpoints::remove_incomplete_residue(&checkpoint.failed.path)?;
+            }
+        }
+        for failed in self
+            .definitions
+            .iter()
+            .flatten()
+            .filter_map(|definition| definition.failed.as_ref())
+        {
+            crate::proof_checkpoints::remove_incomplete_residue(&failed.path)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear_failed_prefixes(&self) -> io::Result<()> {
+        for (step, checkpoint) in self.analysis.proofs.iter().zip(&self.checkpoints) {
+            if !step.declaration.position.local {
+                crate::proof_checkpoints::remove_checkpoint(&checkpoint.failed.path)?;
+            }
+        }
+        for failed in self
+            .definitions
+            .iter()
+            .flatten()
+            .filter_map(|definition| definition.failed.as_ref())
+        {
+            crate::proof_checkpoints::remove_checkpoint(&failed.path)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn context_replays(&self, parent: &Path) -> Vec<ContextReplay<'_>> {
         let mut candidates: Vec<_> = self.contexts().collect();
         candidates.sort_unstable_by_key(|(_, context)| context.boundary);
@@ -247,9 +285,7 @@ impl<'a> ProofScript<'a> {
             .proofs
             .iter()
             .zip(&self.checkpoints)
-            .filter(|(step, _)| {
-                !step.declaration.position.local && step.declaration.attrs.is_empty()
-            })
+            .filter(|(step, _)| step.declaration.allows_failed_prefix())
             .map(|(step, checkpoint)| (FailedStep::Theorem(step), &checkpoint.failed));
         let terminations = self
             .analysis
