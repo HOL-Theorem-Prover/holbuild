@@ -5,7 +5,7 @@ mod process;
 mod spec;
 mod version;
 
-pub use hash::{file_sha256, prefix_sha256s, sha256_hex};
+pub use hash::{file_sha256, prefix_sha256s, sha1_hex, sha256_hex};
 pub use locks::RecordLock;
 pub use memory::{
     Admission, CgroupMemory, HostMemory, MIB, Reservations, STARTUP_SECONDS, memory_admission,

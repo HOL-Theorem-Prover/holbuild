@@ -6,7 +6,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 
 use crate::kv;
-use crate::project::{self, Project};
+use crate::project::{self, ActionRules, Generators, SourceSelection};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Kind {
@@ -24,28 +24,31 @@ impl Kind {
         }
     }
 
-    /// What building a source of this kind writes, if this build can yet.
-    pub(crate) fn artifacts(self, label: &str) -> Result<Artifacts> {
+    pub(crate) fn object_extension(self) -> &'static str {
         match self {
-            Self::Sml => Ok(Artifacts::SmlModule),
-            Self::TheoryScript => Ok(Artifacts::Theory),
-            Self::Sig => bail!(
-                "{label}: {} sources are not supported by this build yet",
-                self.name()
-            ),
+            Self::Sml | Self::TheoryScript => "uo",
+            Self::Sig => "ui",
+        }
+    }
+
+    pub(crate) fn artifacts(self, has_signature: bool) -> Artifacts {
+        match self {
+            Self::Sml if has_signature => Artifacts::Implementation,
+            Self::Sml => Artifacts::SmlModule,
+            Self::Sig => Artifacts::Signature,
+            Self::TheoryScript => Artifacts::Theory,
         }
     }
 }
 
-/// The objects a buildable kind compiles to.
 #[derive(Clone, Copy)]
 pub(crate) enum Artifacts {
-    /// A `.uo` listing what to load, then the source; an empty `.ui`.
     SmlModule,
+    Implementation,
+    Signature,
     Theory,
 }
 
-/// One compiled object: its extension and contents.
 pub(crate) struct Object {
     pub(crate) extension: &'static str,
     pub(crate) text: String,
@@ -54,22 +57,23 @@ pub(crate) struct Object {
 impl Artifacts {
     /// The objects, given the paths or names loaded before the source.
     pub(crate) fn objects(self, mut loads: Vec<String>, source: &Path) -> Vec<Object> {
-        match self {
-            Self::Theory => Vec::new(),
-            Self::SmlModule => {
-                loads.push(source.display().to_string());
-                vec![
-                    Object {
-                        extension: "uo",
-                        text: kv::render(&loads),
-                    },
-                    Object {
-                        extension: "ui",
-                        text: "\n".to_owned(),
-                    },
-                ]
-            }
+        let extension = match self {
+            Self::Theory => return Vec::new(),
+            Self::Signature => "ui",
+            Self::SmlModule | Self::Implementation => "uo",
+        };
+        loads.push(source.display().to_string());
+        let mut objects = vec![Object {
+            extension,
+            text: kv::render(&loads),
+        }];
+        if matches!(self, Self::SmlModule) {
+            objects.push(Object {
+                extension: "ui",
+                text: kv::render::<&str>(&[]),
+            });
         }
+        objects
     }
 }
 
@@ -78,19 +82,11 @@ pub(crate) struct Package {
     pub(crate) name: String,
     pub(crate) root: PathBuf,
     pub(crate) obj_dir: PathBuf,
+    pub(crate) actions: Arc<BTreeMap<String, ActionRules>>,
+    pub(crate) generators: Arc<Generators>,
     /// Loads sort by tier first; HOL's own objects come before every package's.
-    pub(crate) tier: u8,
-}
-
-impl Package {
-    pub(crate) fn of_project(project: &Project) -> Arc<Self> {
-        Arc::new(Self {
-            name: project.name.clone(),
-            root: project.root.clone(),
-            obj_dir: project.holbuild_dir().join("obj"),
-            tier: 1,
-        })
-    }
+    pub(crate) tier: usize,
+    pub(crate) toolchain_dir: Option<PathBuf>,
 }
 
 /// One source file of a package.
@@ -117,6 +113,25 @@ impl Source {
             .map_or("", |(dir, _)| dir)
     }
 
+    pub(crate) fn rules(&self) -> Option<&ActionRules> {
+        self.package.actions.get(&self.logical)
+    }
+
+    pub(crate) fn prepare(&self) -> Result<()> {
+        self.prepare_inputs(|output| output == self.relative_path)
+    }
+
+    pub(crate) fn prepare_inputs(&self, wanted: impl Fn(&str) -> bool) -> Result<()> {
+        let artifacts = self
+            .package
+            .obj_dir
+            .parent()
+            .unwrap_or(&self.package.obj_dir);
+        self.package
+            .generators
+            .ensure(&self.package.root, artifacts, &self.package.name, wanted)
+    }
+
     pub(crate) fn key(&self) -> String {
         format!(
             "{}\0{}\0{}",
@@ -130,29 +145,41 @@ impl Source {
 }
 
 /// The sources of the project's package, sorted by package and path.
-pub(crate) fn discover(project: &Project, package: &Arc<Package>) -> Result<Vec<Source>> {
-    let filter = Filter { project, package };
+pub(crate) fn discover(selection: &SourceSelection, package: &Arc<Package>) -> Result<Vec<Source>> {
+    let filter = Filter { selection, package };
     let mut sources = Vec::new();
-    for member in &project.sources.members {
+    let generated: Vec<_> = package
+        .generators
+        .outputs()
+        .map(|output| package.root.join(output))
+        .collect();
+    for member in &selection.members {
         let path = project::under(&package.root, member);
+        let declared = generated.iter().filter(|output| output.starts_with(&path));
         if path.is_dir() {
             filter.scan(&path, &mut sources)?;
         } else if File::open(&path).is_ok() {
             filter.add(&path, &mut sources);
-        } else {
+        } else if declared.clone().next().is_none() {
             bail!("member does not exist: {}", path.display());
         }
+        for output in declared {
+            filter.add(output, &mut sources);
+        }
     }
+    Ok(sources)
+}
+
+pub(crate) fn order(sources: &mut Vec<Source>) -> Result<()> {
     sources.sort_by(|a, b| {
         (&a.package.name, &a.relative_path).cmp(&(&b.package.name, &b.relative_path))
     });
     sources.dedup_by(|a, b| a.package.name == b.package.name && a.relative_path == b.relative_path);
-    check_unique_names(&sources)?;
-    Ok(sources)
+    check_unique_names(sources)
 }
 
 struct Filter<'a> {
-    project: &'a Project,
+    selection: &'a SourceSelection,
     package: &'a Arc<Package>,
 }
 
@@ -209,16 +236,8 @@ impl Filter<'_> {
 
     fn excluded(&self, path: &Path) -> bool {
         let relative = self.relative(path);
-        let selection = &self.project.sources;
-        selection.excludes.iter().any(|prefix| {
-            relative == *prefix
-                || relative
-                    .strip_prefix(prefix.as_str())
-                    .is_some_and(|rest| rest.starts_with('/'))
-        }) || selection
-            .exclude_globs
-            .iter()
-            .any(|glob| wildcard_match(glob.as_bytes(), relative.as_bytes()))
+        let selection = self.selection;
+        project::path_matches(&selection.excludes, &selection.exclude_globs, &relative)
     }
 }
 
@@ -234,17 +253,6 @@ fn classify(file: &str) -> Option<(Kind, String)> {
     }
     file.strip_suffix(".sig")
         .map(|name| (Kind::Sig, name.to_owned()))
-}
-
-/// `*` matches any run of characters, `/` included; `?` matches one.
-fn wildcard_match(pattern: &[u8], text: &[u8]) -> bool {
-    match pattern.split_first() {
-        None => text.is_empty(),
-        Some((b'*', rest)) => (0..=text.len()).any(|skip| wildcard_match(rest, &text[skip..])),
-        Some((&head, rest)) => text.split_first().is_some_and(|(&first, tail)| {
-            (head == b'?' || head == first) && wildcard_match(rest, tail)
-        }),
-    }
 }
 
 /// Two sources may share a logical name only as a module and its signature.
@@ -274,7 +282,7 @@ fn check_unique_names(sources: &[Source]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kind, classify, wildcard_match};
+    use super::{Kind, classify};
 
     #[test]
     fn file_names_classify_by_suffix() {
@@ -286,12 +294,5 @@ mod tests {
         );
         assert_eq!(classify("fooTheory.sml"), None);
         assert_eq!(classify("README.md"), None);
-    }
-
-    #[test]
-    fn stars_cross_directories() {
-        assert!(wildcard_match(b"src/*.sml", b"src/a/b.sml"));
-        assert!(wildcard_match(b"src/?.sml", b"src/a.sml"));
-        assert!(!wildcard_match(b"src/?.sml", b"src/ab.sml"));
     }
 }

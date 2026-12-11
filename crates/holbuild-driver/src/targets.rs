@@ -1,13 +1,14 @@
 //! The sources a build starts from: the command line's targets, else the
 //! package's roots, else every source of the package.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail};
 
-use crate::project;
-use crate::sources::{Package, Source};
+use crate::project::{self, SourceSelection};
+use crate::sources::Source;
 
 /// The words `holbuild` takes as commands, offered when a first word that
 /// may be a mistyped command names no target.
@@ -33,35 +34,30 @@ pub(crate) const COMMANDS: [&str; 17] = [
 
 pub(crate) struct Selection<'a> {
     pub(crate) sources: &'a [Source],
-    pub(crate) package: &'a Package,
-    pub(crate) roots: &'a [String],
+    pub(crate) package_name: &'a str,
+    pub(crate) package_root: &'a Path,
+    pub(crate) rules: &'a SourceSelection,
 }
 
 impl Selection<'_> {
-    /// Every source each target names, in target order. `first_word` is
-    /// the command line's first word when it may be a mistyped command.
-    pub(crate) fn resolve(
+    pub(crate) fn explicit_names(&self, targets: &[String]) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        for target in targets {
+            if let Some(name) = target.strip_prefix('@') {
+                project::group_name(target)?;
+                names.extend(self.group_members(name)?);
+            } else {
+                names.push(self.command_line_name(target)?);
+            }
+        }
+        Ok(names)
+    }
+
+    pub(crate) fn indices(
         &self,
-        targets: &[String],
+        names: Vec<String>,
         first_word: Option<&str>,
     ) -> Result<Vec<usize>> {
-        let names = if !targets.is_empty() {
-            targets
-                .iter()
-                .map(|target| self.command_line_name(target))
-                .collect::<Result<Vec<String>>>()?
-        } else if !self.roots.is_empty() {
-            self.roots
-                .iter()
-                .map(|root| self.root_name(root))
-                .collect::<Result<Vec<String>>>()?
-        } else {
-            self.sources
-                .iter()
-                .filter(|source| source.package.name == self.package.name)
-                .map(|source| source.logical.clone())
-                .collect()
-        };
         let mut selected = Vec::new();
         for name in names {
             let before = selected.len();
@@ -75,9 +71,58 @@ impl Selection<'_> {
         Ok(selected)
     }
 
+    pub(crate) fn root_names(&self) -> Vec<String> {
+        self.sources
+            .iter()
+            .filter(|source| source.package.name == self.package_name)
+            .map(|source| source.logical.clone())
+            .collect()
+    }
+
+    pub(crate) fn default_names(&self) -> Result<Vec<String>> {
+        let selection = self.rules;
+        let mut names = Vec::new();
+        for root in &selection.roots {
+            if let Some(name) = root.strip_prefix('@') {
+                names.extend(self.group_members(name)?);
+            } else {
+                names.push(self.root_name(root)?);
+            }
+        }
+        for group in &selection.root_groups {
+            names.extend(self.group_members(group)?);
+        }
+        Ok(names)
+    }
+
+    fn group_members(&self, name: &str) -> Result<BTreeSet<String>> {
+        let package = self.package_name;
+        let group = self
+            .rules
+            .groups
+            .get(name)
+            .ok_or_else(|| anyhow!("unknown group: {package}:{name}"))?;
+        let members: BTreeSet<_> = self
+            .sources
+            .iter()
+            .filter(|source| source.package.name == package && group.matches(&source.relative_path))
+            .map(|source| source.logical.clone())
+            .collect();
+        if members.is_empty() && !group.allow_empty {
+            bail!("group {package}:{name} matched no sources");
+        }
+        Ok(members)
+    }
+
     /// Targets are logical names unless they look like a file path, which
     /// is relative to the current directory.
     fn command_line_name(&self, token: &str) -> Result<String> {
+        if [".uo", ".ui", ".dat", ".art"]
+            .iter()
+            .any(|ext| token.ends_with(ext))
+        {
+            bail!("build targets are logical names, not object files: {token}");
+        }
         let source_file = Path::new(token)
             .extension()
             .is_some_and(|extension| extension == "sml" || extension == "sig");
@@ -112,21 +157,21 @@ impl Selection<'_> {
 
     /// A root is a logical name or a package-relative path, `.sml` optional.
     fn root_name(&self, root: &str) -> Result<String> {
-        let exact = project::under(&self.package.root, root);
+        let exact = project::under(self.package_root, root);
         let mut sml = exact.clone().into_os_string();
         sml.push(".sml");
         let relative: Vec<_> = [exact, PathBuf::from(sml)]
             .into_iter()
             .filter_map(|path| {
-                path.strip_prefix(&self.package.root)
+                path.strip_prefix(self.package_root)
                     .ok()
                     .map(Path::to_path_buf)
             })
             .collect();
-        let label = format!("{}:{root}", self.package.name);
+        let label = format!("{}:{root}", self.package_name);
         self.unique_name(
             |source| {
-                source.package.name == self.package.name
+                source.package.name == self.package_name
                     && (source.logical == root
                         || relative
                             .iter()

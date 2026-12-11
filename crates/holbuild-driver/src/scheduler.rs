@@ -29,6 +29,7 @@ pub(crate) struct Build<'a> {
     pub(crate) context: &'a TheoryKeys<'a>,
     pub(crate) analysis: &'a Analysis<'a>,
     pub(crate) options: &'a ExecutionOptions,
+    pub(crate) verbose: bool,
 }
 
 impl<'a> Build<'a> {
@@ -724,6 +725,8 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
             Ok(built) => {
                 if built {
                     println!("{} built", self.name(index));
+                } else if self.build.verbose {
+                    println!("{} is up to date", self.name(index));
                 }
                 self.slots[index].saved = Saved::Installed;
                 self.pending.complete(index);

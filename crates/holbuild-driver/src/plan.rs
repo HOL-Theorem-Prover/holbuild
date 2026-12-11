@@ -1,4 +1,7 @@
+mod inputs;
+
 use std::collections::{BTreeMap, BTreeSet};
+use std::env;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
@@ -29,6 +32,7 @@ pub(crate) struct Node<'a> {
     pub(crate) policy: ActionPolicy,
     pub(crate) target: bool,
     source_hash: String,
+    pub(crate) extra_lines: Vec<String>,
     /// In Holmake's load order.
     pub(crate) loads: Vec<Load>,
     dependencies: Vec<usize>,
@@ -44,7 +48,8 @@ impl Node<'_> {
 struct Found {
     artifacts: Artifacts,
     source_hash: String,
-    edges: Vec<Resolved>,
+    extra_lines: Vec<String>,
+    facts: Vec<ResolvedFact>,
 }
 
 /// The nodes a build needs, each after everything it loads.
@@ -95,22 +100,80 @@ impl<'a> Plan<'a> {
             for ((index, (artifacts, source_hash)), facts) in
                 frontier.iter().zip(planned).zip(analysis.deps(&requests)?)
             {
-                let edges = resolver.resolve(*index, &facts)?;
-                next.extend(edges.iter().filter_map(Resolved::node));
+                let source = &sources[*index];
+                let graph_facts = resolver.resolve(*index, &facts)?;
+                let extra_lines = inputs::lines(source, &facts)?;
+                next.extend(graph_facts.iter().flat_map(ResolvedFact::nodes));
                 found.insert(
                     *index,
                     Found {
                         artifacts,
                         source_hash,
-                        edges,
+                        extra_lines,
+                        facts: graph_facts,
                     },
                 );
             }
             frontier = next;
         }
+        report_graph(sources, &found)?;
         Ok(Self {
             nodes: order(sources, targets, found)?,
         })
+    }
+
+    pub(crate) fn describe(&self, keys: &[String]) {
+        for (node, key) in self.nodes.iter().zip(keys) {
+            let source = node.source;
+            println!(
+                "{} ({}, package {})",
+                source.logical,
+                source.kind.name(),
+                source.package.name
+            );
+            println!("  source: {}", source.label());
+            let ui = source
+                .package
+                .obj_dir
+                .join(format!("{}.ui", source.relative_stem()))
+                .display()
+                .to_string();
+            let objects = if source.kind == Kind::Sig {
+                ui
+            } else {
+                format!(
+                    "{ui}, {}",
+                    source
+                        .package
+                        .obj_dir
+                        .join(format!("{}.uo", source.relative_stem()))
+                        .display()
+                )
+            };
+            println!("  objects: {objects}");
+            println!("  input_key: {key}");
+            print_list(
+                "project deps",
+                node.loads.iter().filter_map(|load| match load {
+                    Load::Node(index) => Some(self.nodes[*index].source.logical.as_str()),
+                    _ => None,
+                }),
+            );
+            print_list(
+                "external theories",
+                node.loads.iter().filter_map(|load| match load {
+                    Load::Theory(name) => Some(name.as_str()),
+                    _ => None,
+                }),
+            );
+            print_list(
+                "external libs",
+                node.loads.iter().filter_map(|load| match load {
+                    Load::Library(name) => Some(name.as_str()),
+                    _ => None,
+                }),
+            );
+        }
     }
 
     /// Each node's input key, under the given toolchain key.
@@ -118,14 +181,16 @@ impl<'a> Plan<'a> {
         let mut keys = Vec::with_capacity(self.nodes.len());
         for node in &self.nodes {
             let deps = self.action_deps(node, Some(&keys));
-            keys.push(node.action_text(toolchain_key, &deps).key());
+            let config = node.config();
+            keys.push(node.action_text(toolchain_key, &config, &deps).key());
         }
         keys
     }
 
     pub(crate) fn self_key(&self, node: &Node<'_>, toolchain_key: &str) -> String {
         let deps = self.action_deps(node, None);
-        node.action_text(toolchain_key, &deps).self_key()
+        let config = node.config();
+        node.action_text(toolchain_key, &config, &deps).self_key()
     }
 
     fn action_deps(&self, node: &Node<'_>, keys: Option<&[String]>) -> Vec<ActionDep> {
@@ -199,7 +264,19 @@ impl<'a> Plan<'a> {
 }
 
 impl Node<'_> {
-    fn action_text<'a>(&'a self, toolchain: &'a str, deps: &'a [ActionDep]) -> ActionText<'a> {
+    fn config(&self) -> Vec<&str> {
+        CONFIG
+            .into_iter()
+            .chain(self.extra_lines.iter().map(String::as_str))
+            .collect()
+    }
+
+    fn action_text<'a>(
+        &'a self,
+        toolchain: &'a str,
+        config: &'a [&'a str],
+        deps: &'a [ActionDep],
+    ) -> ActionText<'a> {
         ActionText {
             toolchain,
             kind: self.source.kind.name(),
@@ -208,7 +285,7 @@ impl Node<'_> {
             source: &self.source.relative_path,
             source_sha256: &self.source_hash,
             policy: self.policy,
-            config: &CONFIG,
+            config,
             deps,
         }
     }
@@ -232,10 +309,11 @@ pub(crate) fn heap_runtime_key() -> Result<String> {
 
 /// `<obj>/<dir>/<name>.uo.deps`, the package's copy of a source's facts.
 fn deps_cache_path(source: &Source) -> PathBuf {
-    source
-        .package
-        .obj_dir
-        .join(format!("{}.uo.deps", source.relative_stem()))
+    source.package.obj_dir.join(format!(
+        "{}.{}.deps",
+        source.relative_stem(),
+        source.kind.object_extension()
+    ))
 }
 
 /// A load before the plan's nodes are numbered.
@@ -250,6 +328,41 @@ impl Resolved {
             Self::Source(index) => Some(*index),
             Self::External(_) => None,
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Reason {
+    ExtractedLoad,
+    Mention,
+    DeclaredDependency,
+    DeclaredLoad,
+    ExtraInput,
+    Companion,
+}
+
+impl Reason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::ExtractedLoad => "extracted-load",
+            Self::Mention => "holdep-mention",
+            Self::DeclaredDependency => "declared-dependency",
+            Self::DeclaredLoad => "declared-load",
+            Self::ExtraInput => "extra-input",
+            Self::Companion => "signature-companion",
+        }
+    }
+}
+
+struct ResolvedFact {
+    reason: Reason,
+    name: String,
+    matches: Vec<Resolved>,
+}
+
+impl ResolvedFact {
+    fn nodes(&self) -> impl Iterator<Item = usize> + '_ {
+        self.matches.iter().filter_map(Resolved::node)
     }
 }
 
@@ -275,22 +388,25 @@ impl<'a, 's> Resolver<'a, 's> {
     /// What the source builds into, and its hash, if this build can plan it.
     fn plannable(&self, index: usize) -> Result<(Artifacts, String)> {
         let source = &self.sources[index];
-        let label = source.label();
-        let artifacts = source.kind.artifacts(&label)?;
-        let signature = self.by_logical[source.logical.as_str()]
-            .iter()
-            .map(|&other| &self.sources[other])
-            .find(|other| other.kind == Kind::Sig && other.package.name == source.package.name);
-        if let Some(signature) = signature {
-            bail!(
-                "{label}: its signature {} is not supported by this build yet",
-                signature.label()
-            );
-        }
+        let artifacts = source
+            .kind
+            .artifacts(self.signature_companion(source).is_some());
+        source.prepare()?;
         Ok((artifacts, file_sha256(&source.path)?))
     }
 
-    fn resolve(&self, index: usize, deps: &Facts) -> Result<Vec<Resolved>> {
+    fn signature_companion(&self, source: &Source) -> Option<usize> {
+        (source.kind == Kind::Sml)
+            .then(|| &self.by_logical[source.logical.as_str()])?
+            .iter()
+            .copied()
+            .find(|&index| {
+                let other = &self.sources[index];
+                other.kind == Kind::Sig && other.package.name == source.package.name
+            })
+    }
+
+    fn resolve(&self, index: usize, deps: &Facts) -> Result<Vec<ResolvedFact>> {
         let source = &self.sources[index];
         if let Some(used) = deps.uses.first() {
             bail!(
@@ -298,45 +414,78 @@ impl<'a, 's> Resolver<'a, 's> {
                 source.label()
             );
         }
-        if let Some(extra) = deps.extra_deps.first().or(deps.extra_outputs.first()) {
-            bail!(
-                "{}: holbuild_extra_deps and holbuild_extra_outputs ({extra}) are not supported by this build yet",
+        let mut facts = Vec::new();
+        for (reason, names) in [
+            (Reason::ExtractedLoad, &deps.loads),
+            (Reason::Mention, &deps.mentions),
+        ] {
+            for name in names {
+                facts.push(self.resolve_name(index, reason, name)?);
+            }
+        }
+        if let Some(rules) = source.rules() {
+            for (reason, names) in [
+                (Reason::DeclaredDependency, &rules.deps),
+                (Reason::DeclaredLoad, &rules.loads),
+            ] {
+                for name in names {
+                    facts.push(self.resolve_name(index, reason, name)?);
+                }
+            }
+            facts.extend(rules.inputs.iter().map(|input| ResolvedFact {
+                reason: Reason::ExtraInput,
+                name: input.clone(),
+                matches: Vec::new(),
+            }));
+        }
+        if let Some(companion) = self.signature_companion(source) {
+            facts.push(ResolvedFact {
+                reason: Reason::Companion,
+                name: source.logical.clone(),
+                matches: vec![Resolved::Source(companion)],
+            });
+        }
+        Ok(facts)
+    }
+
+    fn resolve_name(&self, index: usize, reason: Reason, name: &str) -> Result<ResolvedFact> {
+        let candidates = self.candidates(index, name);
+        let matches = if candidates.is_empty() {
+            self.external(index, reason, name)?
+                .into_iter()
+                .map(Resolved::External)
+                .collect()
+        } else {
+            candidates.into_iter().map(Resolved::Source).collect()
+        };
+        Ok(ResolvedFact {
+            reason,
+            name: name.to_owned(),
+            matches,
+        })
+    }
+
+    fn external(&self, index: usize, reason: Reason, name: &str) -> Result<Option<Load>> {
+        let source = &self.sources[index];
+        let theory = is_theory_name(name);
+        let found = || self.sigobj.provides(name);
+        match reason {
+            Reason::ExtractedLoad if theory => Ok(Some(Load::Theory(name.to_owned()))),
+            Reason::ExtractedLoad if found() => Ok(Some(Load::Library(name.to_owned()))),
+            Reason::ExtractedLoad => bail!("unresolved load {name} in {}", source.label()),
+            Reason::Mention if found() && theory => Ok(Some(Load::Theory(name.to_owned()))),
+            Reason::Mention if found() => Ok(Some(Load::Library(name.to_owned()))),
+            Reason::Mention if theory && name != source.logical => bail!(
+                "unknown theory {name} in {}: no source in the project, its packages or HOL provides it",
                 source.label()
-            );
-        }
-        let mut resolved = Vec::new();
-        let mut external = BTreeSet::new();
-        for name in &deps.loads {
-            let candidates = self.candidates(index, name);
-            if !candidates.is_empty() {
-                resolved.extend(candidates.into_iter().map(Resolved::Source));
-            } else if is_theory_name(name) {
-                external.insert(Load::Theory(name.clone()));
-            } else if self.sigobj.provides(name) {
-                external.insert(Load::Library(name.clone()));
-            } else {
-                bail!("unresolved load {name} in {}", source.label());
+            ),
+            Reason::Mention => Ok(None),
+            Reason::DeclaredLoad => Ok(Some(Load::Library(name.to_owned()))),
+            Reason::DeclaredDependency => {
+                bail!("unresolved action dependency {name} in {}", source.label())
             }
+            Reason::ExtraInput | Reason::Companion => unreachable!(),
         }
-        for name in &deps.mentions {
-            let candidates = self.candidates(index, name);
-            if !candidates.is_empty() {
-                resolved.extend(candidates.into_iter().map(Resolved::Source));
-            } else if self.sigobj.provides(name) {
-                external.insert(if is_theory_name(name) {
-                    Load::Theory(name.clone())
-                } else {
-                    Load::Library(name.clone())
-                });
-            } else if is_theory_name(name) && *name != source.logical {
-                bail!(
-                    "unknown theory {name} in {}: no source in the project, its packages or HOL provides it",
-                    source.label()
-                );
-            }
-        }
-        resolved.extend(external.into_iter().map(Resolved::External));
-        Ok(resolved)
     }
 
     fn candidates(&self, index: usize, name: &str) -> Vec<usize> {
@@ -385,28 +534,34 @@ fn order<'a>(
             let Found {
                 artifacts,
                 source_hash,
-                edges,
+                extra_lines,
+                facts,
             } = found.remove(index).unwrap_or_else(|| unreachable!());
-            let dependencies = edges
+            let dependencies = facts
                 .iter()
-                .filter_map(Resolved::node)
+                .flat_map(ResolvedFact::nodes)
                 .map(|id| position[&id])
                 .collect();
-            let mut loads: Vec<Load> = edges
+            let mut loads: Vec<Load> = facts
                 .into_iter()
+                .flat_map(|fact| fact.matches)
                 .map(|edge| match edge {
                     Resolved::External(load) => load,
                     Resolved::Source(source) => Load::Node(position[&source]),
                 })
                 .collect();
+            let mut seen = BTreeSet::new();
+            loads.retain(|load| seen.insert(load.clone()));
             loads.sort_by_cached_key(|load| load_order(sources, &sorted, load));
-            loads.dedup();
             Node {
                 source: &sources[*index],
                 artifacts,
-                policy: ActionPolicy::DEFAULT,
+                policy: sources[*index]
+                    .rules()
+                    .map_or(ActionPolicy::DEFAULT, |rule| rule.execution),
                 target: targets.contains(index),
                 source_hash,
+                extra_lines,
                 loads,
                 dependencies,
             }
@@ -440,7 +595,7 @@ fn visit(
     }
     state.insert(index, false);
     path.push(index);
-    for dep in found[&index].edges.iter().filter_map(Resolved::node) {
+    for dep in found[&index].facts.iter().flat_map(ResolvedFact::nodes) {
         visit(sources, found, dep, state, path, sorted)?;
     }
     path.pop();
@@ -455,19 +610,114 @@ fn load_order(
     sources: &[Source],
     sorted: &[usize],
     load: &Load,
-) -> (u8, String, String, String, u8) {
+) -> (usize, String, String, String, u8) {
     match load {
         Load::Theory(name) => (0, String::new(), "sigobj".to_owned(), name.clone(), 0),
         Load::Library(name) => (0, String::new(), "sigobj".to_owned(), name.clone(), 1),
         Load::Node(at) => {
-            let source = &sources[sorted[*at]];
-            (
-                source.package.tier,
-                source.package.name.clone(),
-                source.relative_dir().to_owned(),
-                source.logical.clone(),
-                0,
-            )
+            let (tier, package, dir, name) = source_order(&sources[sorted[*at]]);
+            (tier, package, dir, name, 0)
         }
+    }
+}
+
+/// Where Holmake puts a project source among a node's loads.
+pub(crate) fn source_order(source: &Source) -> (usize, String, String, String) {
+    if source.package.name == "hol" {
+        return (
+            0,
+            String::new(),
+            "sigobj".to_owned(),
+            source.logical.clone(),
+        );
+    }
+    if let Some(dir) = &source.package.toolchain_dir {
+        return (
+            0,
+            String::new(),
+            crate::project::under(dir, source.relative_dir())
+                .to_string_lossy()
+                .into_owned(),
+            source.logical.clone(),
+        );
+    }
+    (
+        source.package.tier,
+        source.package.name.clone(),
+        source.relative_dir().to_owned(),
+        source.logical.clone(),
+    )
+}
+
+fn report_graph(sources: &[Source], found: &BTreeMap<usize, Found>) -> Result<()> {
+    let Some(path) = env::var_os("HOLBUILD_TEST_RESOLVED_GRAPH") else {
+        return Ok(());
+    };
+    if found.is_empty() {
+        return Ok(());
+    }
+    let label = |index: usize| format!("{}:{}", sources[index].label(), sources[index].logical);
+    let mut records = GraphRecords::default();
+    for (&index, node) in found {
+        let from = label(index);
+        for fact in &node.facts {
+            let reason = fact.reason.label();
+            let name = &fact.name;
+            records
+                .symbolic
+                .push(format!("symbolic {from} {reason} {name}"));
+            for target in fact.nodes() {
+                let to = label(target);
+                records
+                    .resolved
+                    .push(format!("resolved {from} {to} {reason} {name}"));
+                records
+                    .reverse
+                    .entry(target)
+                    .or_default()
+                    .push(format!("reverse {to} {from} {reason} {name}"));
+            }
+            if matches!(fact.reason, Reason::ExtraInput) {
+                records
+                    .external
+                    .push(format!("external {from} input {reason} {name}"));
+            }
+            for matched in &fact.matches {
+                if let Resolved::External(load) = matched {
+                    let kind = if matches!(load, Load::Theory(_)) {
+                        "theory"
+                    } else {
+                        "library"
+                    };
+                    records
+                        .external
+                        .push(format!("external {from} {kind} {reason} {name}"));
+                }
+            }
+        }
+    }
+    let lines: Vec<_> = records
+        .symbolic
+        .into_iter()
+        .chain(records.resolved)
+        .chain(records.reverse.into_values().flatten())
+        .chain(records.external)
+        .collect();
+    crate::files::write_atomic(path.as_ref(), &crate::kv::render(&lines))?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct GraphRecords {
+    symbolic: Vec<String>,
+    resolved: Vec<String>,
+    reverse: BTreeMap<usize, Vec<String>>,
+    external: Vec<String>,
+}
+
+fn print_list<'a>(label: &str, values: impl Iterator<Item = &'a str>) {
+    let list = values.collect::<Vec<_>>().join(", ");
+    if !list.is_empty() {
+        println!("  {label}: {list}");
     }
 }
