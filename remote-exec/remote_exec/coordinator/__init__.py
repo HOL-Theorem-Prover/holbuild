@@ -2813,7 +2813,7 @@ class Coordinator:
         restored = self.hosts.restored_leases.get(token)
         if renewed is not None and restored is not None:
             restored.expires_at = renewed.expires_at
-        await self._end_unheld(unheld)
+        await self._end_unheld(unheld, best_effort=True)
         # A worker running one long action claims nothing meanwhile: its heartbeats keep it counted on its host.
         if renewed is not None and (lease := self.hosts.leases.get(token)) is not None:
             self.report_worker(lease.host, lease.worker, lease.tiers, kind=lease.kind, draining=draining)
@@ -3362,29 +3362,33 @@ class Coordinator:
             async with self.engine.connect() as conn:
                 unheld = list(await conn.execute(sql.UNHELD_LEASES, {"worker": worker, "held": held, "before": before}))
         except DATABASE_UNAVAILABLE:
+            if held is None:
+                raise
             logger.warning("could not find unheld leases for worker %s", worker, exc_info=True)
             return
-        await self._end_unheld(unheld)
+        await self._end_unheld(unheld, best_effort=held is not None)
 
-    async def _end_unheld(self, unheld: list[sa.Row[tuple[UUID, UUID]]]) -> None:
+    async def _end_unheld(self, unheld: list[sa.Row[tuple[UUID, UUID]]], *, best_effort: bool) -> None:
         for token, batch_id in unheld:
             if token in self.unheld_releases:
                 continue
             if self.batch_turns.busy(batch_id):
                 self.unheld_releases[token] = asyncio.create_task(self._finish_unheld_in_background(token, batch_id))
             else:
-                await self._finish_unheld(token, batch_id)
+                await self._finish_unheld(token, batch_id, best_effort=best_effort)
 
     async def _finish_unheld_in_background(self, token: UUID, batch_id: UUID) -> None:
         try:
-            await self._finish_unheld(token, batch_id)
+            await self._finish_unheld(token, batch_id, best_effort=True)
         finally:
             del self.unheld_releases[token]
 
-    async def _finish_unheld(self, token: UUID, batch_id: UUID) -> None:
+    async def _finish_unheld(self, token: UUID, batch_id: UUID, *, best_effort: bool) -> None:
         try:
             await self._end_lease(token, batch_id, unheld=True)
         except DATABASE_UNAVAILABLE:
+            if not best_effort:
+                raise
             logger.warning("could not release unheld lease %s", token, exc_info=True)
         self.request_release(batch_id)
 

@@ -9,10 +9,10 @@ import httpx
 import pytest
 import pytest_asyncio
 import sqlalchemy as sa
-from sqlalchemy.engine import Connection, ExecutionContext
+from sqlalchemy.engine import AdaptedConnection, Connection, ExecutionContext
 from sqlalchemy.engine.interfaces import DBAPICursor
 from sqlalchemy.ext.asyncio import AsyncEngine
-from sqlalchemy.pool import AsyncAdaptedQueuePool
+from sqlalchemy.pool import AsyncAdaptedQueuePool, ConnectionPoolEntry, PoolProxiedConnection
 
 from helpers import (
     CLIENT,
@@ -121,6 +121,45 @@ async def test_unheld_cleanup_does_not_hide_a_committed_reply(fleet: Fleet, cach
     assert status is not None
     (returned,) = [action for action in status.actions if action.theory == old.theory]
     assert (returned.state, returned.attempts) == ("ready", 0)
+
+
+@pytest.mark.parametrize("ready", [False, True], ids=["idle", "grant"])
+@pytest.mark.parametrize(
+    "statement_prefix",
+    [
+        "SELECT l.attempt_token, l.batch_id FROM leases l",
+        "DELETE FROM leases WHERE attempt_token = ",
+    ],
+    ids=["lookup", "lease-write"],
+)
+async def test_claim_reply_on_unheld_cleanup_timeout(fleet: Fleet, ready: bool, statement_prefix: str) -> None:
+    coordinator, http = fleet.coordinator, fleet.http
+    await submit(http, ["old"])
+    assert await claim(http, worker="returning") is not None
+    new_batch = await submit(http, ["new"]) if ready else None
+    failed = False
+
+    def fail_cleanup(
+        _conn: Connection,
+        _cursor: DBAPICursor,
+        statement: str,
+        _params: tuple[str, ...],
+        _context: ExecutionContext,
+        _executemany: bool,
+    ) -> None:
+        nonlocal failed
+        if statement.startswith(statement_prefix):
+            failed = True
+            raise sa.exc.TimeoutError("test unheld lease cleanup")
+
+    with sql_listener(coordinator.engine.sync_engine, "before_cursor_execute", fail_cleanup):
+        response = await post_claim(http, {"tier": "standard", "worker": "returning"})
+    assert failed
+    if ready:
+        assert response.status_code == 200 and response.json()["batch_id"] == new_batch
+    else:
+        assert response.status_code == 503
+        assert response.json() == {"detail": "database busy"}
 
 
 async def test_batch_waiters_leave_connections_for_other_work_and_cancel(
@@ -274,21 +313,40 @@ async def test_contended_batches_leave_half_the_pool_available(
     cache.keys.update(ac_key(name) for name in names)
     pool = cast(AsyncAdaptedQueuePool, coordinator.engine.pool)
     blocked, extra, held = grants[:limit], grants[-2], grants[-1]
+    checkout_tasks: list[str] = []
+
+    def observe_checkout(
+        _connection: AdaptedConnection,
+        _record: ConnectionPoolEntry,
+        _proxy: PoolProxiedConnection,
+    ) -> None:
+        if (task := asyncio.current_task()) is not None:
+            checkout_tasks.append(task.get_name())
+
     with hold_built(coordinator, *names[:limit], until=limit) as paused:
         async with asyncio.timeout(12), asyncio.TaskGroup() as tasks:
             for name, grant in zip(names[:limit], blocked, strict=True):
                 tasks.create_task(complete(http, str(grant.attempt_token), result(name, "built")))
             await paused.reached.wait()
             try:
-                with watch_batch_turn(coordinator, extra.batch_id, monkeypatch) as waiting:
-                    queued = tasks.create_task(complete(http, str(extra.attempt_token), result(names[-2], "built")))
-                    await waiting.wait()
                 assert pool.checkedout() == limit
-                assert (await http.post(f"/v1/work/{held.attempt_token}/heartbeat", headers=WORKER)).status_code == 200
-                elapsed = coordinator.settings.database_pool_timeout_s + 0.1
-                done, _ = await asyncio.wait({queued}, timeout=elapsed)
-                assert not done
-                assert pool.checkedout() == limit
+                with sql_listener(coordinator.engine.sync_engine, "checkout", observe_checkout):
+                    with watch_batch_turn(coordinator, extra.batch_id, monkeypatch) as waiting:
+                        queued = tasks.create_task(
+                            complete(http, str(extra.attempt_token), result(names[-2], "built")),
+                            name="queued completion",
+                        )
+                        await waiting.wait()
+                    heartbeat = tasks.create_task(
+                        http.post(f"/v1/work/{held.attempt_token}/heartbeat", headers=WORKER),
+                        name="unrelated heartbeat",
+                    )
+                    assert (await heartbeat).status_code == 200
+                    elapsed = coordinator.settings.database_pool_timeout_s + 0.1
+                    done, _ = await asyncio.wait({queued}, timeout=elapsed)
+                    assert checkout_tasks.count(queued.get_name()) == 1
+                    assert heartbeat.get_name() in checkout_tasks
+                    assert not done
             finally:
                 paused.resume.set()
     assert queued.result().status_code == 200
