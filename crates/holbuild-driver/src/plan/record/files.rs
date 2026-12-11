@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 use holbuild_core::file_sha256;
 
-use super::stamp::Stamp;
+use crate::files::Stamp;
+
+use super::format::Record;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct File {
@@ -15,6 +17,7 @@ pub(super) struct File {
 
 pub(super) struct Files {
     started_ns: i128,
+    verified: BTreeMap<PathBuf, File>,
     pub(super) observed: BTreeMap<PathBuf, File>,
     pub(super) rehashed: usize,
 }
@@ -23,9 +26,35 @@ impl Files {
     pub(super) fn new(started_ns: i128) -> Self {
         Self {
             started_ns,
+            verified: BTreeMap::new(),
             observed: BTreeMap::new(),
             rehashed: 0,
         }
+    }
+
+    pub(super) fn restore(&mut self, record: &Record) -> Result<()> {
+        for (path, entry) in &record.files {
+            let stamp = Stamp::read(path)
+                .map_err(|_| anyhow::anyhow!("file vanished: {}", path.display()))?;
+            if !entry.racy && stamp == entry.stamp {
+                continue;
+            }
+            let hash =
+                file_sha256(path).map_err(|_| anyhow::anyhow!("cannot read {}", path.display()))?;
+            if hash != entry.hash && record.generator_files.contains(path) {
+                bail!("a generator's file changed: {}", path.display());
+            }
+            self.rehashed += 1;
+            self.verified.insert(
+                path.clone(),
+                File {
+                    stamp,
+                    racy: stamp.racy_at(self.started_ns),
+                    hash,
+                },
+            );
+        }
+        Ok(())
     }
 
     pub(super) fn hash(&mut self, path: &Path, previous: Option<&File>) -> std::io::Result<String> {
@@ -35,8 +64,11 @@ impl Files {
         {
             return Ok(entry.hash.clone());
         }
-        let hash = match previous {
-            Some(entry) if !entry.racy && entry.stamp == stamp => entry.hash.clone(),
+        let verified = self.verified.remove(path);
+        let hash = match verified.as_ref().or(previous) {
+            Some(entry) if (verified.is_some() || !entry.racy) && entry.stamp == stamp => {
+                entry.hash.clone()
+            }
             prior => {
                 self.rehashed += usize::from(prior.is_some());
                 file_sha256(path)?
@@ -52,6 +84,7 @@ impl Files {
         );
         Ok(hash)
     }
+
     pub(super) fn settle(&mut self, generator_files: impl Fn(&Path) -> bool) -> Result<()> {
         for (path, entry) in &mut self.observed {
             let stamp =

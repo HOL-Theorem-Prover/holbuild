@@ -50,6 +50,14 @@ cat > "$wrapper" <<'WRAPPER'
 set -euo pipefail
 export HOLBUILD_DUMP_KEYS
 result=$(mktemp "$HOLBUILD_CASE_KEYS/run.XXXXXX")
+for arg; do
+  if [[ $arg == action-spec ]]; then
+    # Export writes a batch rather than a key dump. Retain the published
+    # keys alongside ordinary build dumps, independently of spec digests.
+    "$HOLBUILD_CASE_BINARY" "$@" | tee "$result.batch"
+    exit
+  fi
+done
 if [[ -z ${HOLBUILD_CASE_STABLE_KEY:-} ]]; then
   HOLBUILD_DUMP_KEYS=$result
   exec "$HOLBUILD_CASE_BINARY" "$@"
@@ -98,7 +106,7 @@ run_case() {
     export HOLBUILD_ROOT="$runtime" TMPDIR="$fixtures" XDG_CACHE_HOME="$cache" BASH_ENV="$fixture_env"
     export HOLBUILD_CASE_KEYS="$output/keys" HOLBUILD_CASE_BINARY="$binary"
     case "$case_name" in
-      plan-record|plan-record-builds) export HOLBUILD_CASE_STABLE_KEY="$output/live.keys" ;;
+      check-run-loads|plan-record|plan-record-builds) export HOLBUILD_CASE_STABLE_KEY="$output/live.keys" ;;
     esac
     export REAL_HOLBUILD_BIN="$binary"
     if [[ $mode == portable ]]; then
@@ -110,11 +118,19 @@ run_case() {
   ) > "$output/case.log" 2>&1 || status=$?
   printf '%s\n' "$status" > "$output/status"
 
+  # Both drivers publish these keys with the real toolchain identity, even
+  # when ordinary build dumps substitute a portable identity.
+  if compgen -G "$output/keys/run.*.batch" >/dev/null; then
+    awk '$1 == "action" && NF == 5 { print $5 "\t" $2 "\t" $3 }' \
+      "$output"/keys/run.*.batch | LC_ALL=C sort > "$output/exports"
+  else
+    : > "$output/exports"
+  fi
   # Preserve the multiset of theory-bearing plans. Cases can launch builds
   # concurrently, so a sequence numbered by wrapper launch order is unstable.
   local dump digest label
   for dump in "$output"/keys/run.*; do
-    [[ -s $dump ]] || continue
+    [[ $dump != *.batch && -s $dump ]] || continue
     label=$(awk -F '\t' 'NF == 3 {print $1; exit}' "$dump")
     [[ -n $label ]] || continue
     digest=$(sha256sum "$dump")
@@ -125,7 +141,10 @@ run_case() {
 compare_case() {
   local name=$1 mode=$2
   local output="$tmp/results/$name/$mode"
-  run_case "$base" "$base_root" "$name" "$mode" "$output/base"
+  local baseline=$base_root
+  # Run the added warm-catalogue scenarios on both binaries.
+  [[ $name != plan-record ]] || baseline=$root
+  run_case "$base" "$baseline" "$name" "$mode" "$output/base"
   case "$name" in
     checkpoint-store-lease|child-observation|large-artifact-restore|remove-tree)
       if [[ ! -s "$output/base/plans" ]]; then
@@ -158,6 +177,9 @@ compare_case() {
   fi
   local differences=0
   if ! diff -u "$output/base/plans" "$output/new/plans"; then
+    differences=1
+  fi
+  if ! diff -u "$output/base/exports" "$output/new/exports"; then
     differences=1
   fi
   for side in base new; do

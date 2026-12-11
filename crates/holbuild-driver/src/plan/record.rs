@@ -3,10 +3,7 @@ mod edges;
 mod files;
 mod format;
 mod selection;
-mod stamp;
 mod storage;
-
-pub(crate) use stamp::now as start_plan_record;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -15,19 +12,20 @@ use anyhow::Result;
 use holbuild_core::file_sha256;
 
 use crate::analysis::Facts;
-use crate::sources::Source;
+use crate::project::Inventory;
+use crate::sources::{Observations, Source};
 use crate::status::Mode as StatusMode;
 use crate::timing;
 use crate::toolchain::Toolchain;
 
 use self::catalog::Catalog;
 use self::files::Files;
-use self::format::{NodeEntry, Record, Stamped, ToolchainEntry};
-use self::selection::{Match, Previous};
-use self::stamp::Stamp;
+use self::format::{NodeEntry, Record, ToolchainEntry};
+use self::selection::{Lookup, Match, Previous};
 use self::storage::{Mode, Storage};
 use super::inputs::{Expansion, ExpansionKey};
 use super::{Node, Plan, ResolvedFact};
+use crate::files::{Stamp, Stamped};
 
 pub(crate) struct Session {
     mode: Mode,
@@ -50,54 +48,75 @@ pub(crate) struct PlanningInputs<'a> {
     pub(crate) sources: &'a [Source],
     pub(crate) targets: &'a [usize],
     pub(crate) target_args: &'a [String],
-    pub(crate) settings: &'a [String],
-    pub(crate) start_ns: i128,
 }
 
 impl Session {
-    pub(crate) fn target_error(status: StatusMode) {
-        if status == StatusMode::Verbose {
-            let reason = if Mode::read().ok() == Some(Mode::Off) {
-                "plan record is off"
-            } else {
-                "no plan record for these inputs"
-            };
-            eprintln!("holbuild: plan: full ({reason})");
-        }
-    }
-
     pub(crate) fn new(
         holbuild: &Path,
         status: StatusMode,
-        settings: &PlanningInputs<'_>,
+        settings: &[String],
+        target_args: &[String],
+        start_ns: i128,
     ) -> Result<Self> {
         let mode = Mode::read()?;
-        let storage = Storage::new(holbuild, settings.settings, settings.target_args)?;
-        let catalog = Catalog::observe(settings.sources, settings.start_ns);
-        let (previous, full_reason) = if mode == Mode::Off {
-            (None, "plan record is off".to_owned())
-        } else {
-            match Match::find(&storage, &catalog, settings.targets) {
-                Match::Found(previous) => (Some(*previous), String::new()),
-                Match::Missing(reason) => (None, reason),
-            }
-        };
         Ok(Self {
             mode,
             verbose: status == StatusMode::Verbose,
-            storage,
-            catalog,
-            previous,
-            full_reason,
-            files: Files::new(settings.start_ns),
+            storage: Storage::new(holbuild, settings, target_args)?,
+            catalog: Catalog::default(),
+            previous: None,
+            full_reason: "plan record is off".to_owned(),
+            files: Files::new(start_ns),
             dependencies_changed: false,
             generator_ran: false,
             generator_files: BTreeSet::new(),
             stale_owner: None,
-            start_ns: settings.start_ns,
+            start_ns,
             nodes: BTreeMap::new(),
             expansions: BTreeMap::new(),
         })
+    }
+
+    pub(crate) fn restore(
+        &mut self,
+        inventory: &Inventory,
+        resolve: impl Fn(&[Source]) -> Result<Vec<usize>>,
+    ) -> Option<(Vec<Source>, Vec<usize>)> {
+        if self.mode == Mode::Off {
+            return None;
+        }
+        let lookup = Lookup {
+            inventory,
+            start: self.start_ns,
+            resolve,
+        };
+        match lookup.find(&self.storage) {
+            Match::Found(restored) => {
+                self.catalog = restored.catalog;
+                self.previous = Some(restored.previous);
+                self.files = restored.files;
+                Some((restored.sources, restored.targets))
+            }
+            Match::Missing(reason) => {
+                self.full_reason = reason;
+                None
+            }
+        }
+    }
+
+    pub(crate) fn discover(&mut self, inventory: &Inventory) -> Result<Vec<Source>> {
+        let mut observations = Observations::new((self.mode != Mode::Off).then_some(self.start_ns));
+        let sources = timing::detail("build.inventory.construct", || {
+            inventory.scan(&mut observations)
+        })?;
+        if self.mode != Mode::Off {
+            self.catalog = Catalog::observe(inventory, &sources, observations.paths);
+        }
+        Ok(sources)
+    }
+
+    pub(crate) fn explain_full(&self) {
+        self.say(&format!("full ({})", self.full_reason));
     }
 
     pub(super) fn observe_generator(
@@ -308,9 +327,8 @@ impl Session {
         ));
     }
 
-    pub(crate) fn restart(&mut self, sources: &[Source], reason: &str) {
+    pub(crate) fn restart(&mut self, reason: &str) {
         self.previous = None;
-        self.catalog = Catalog::observe(sources, self.start_ns);
         reason.clone_into(&mut self.full_reason);
         self.nodes.clear();
         self.files = Files::new(self.start_ns);
@@ -398,6 +416,7 @@ impl Session {
                 input_dirs: self.input_dirs()?,
                 expansions: self.expansions,
                 packages: self.catalog.packages,
+                members: self.catalog.members,
                 sources: self.catalog.sources,
                 dirs: self.catalog.dirs,
                 files: self.files.observed,

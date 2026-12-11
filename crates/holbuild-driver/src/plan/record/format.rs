@@ -5,13 +5,13 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 
 use crate::analysis::Facts;
-use crate::sources::{Kind, Source};
+use crate::sources::{Kind, Observation as Directory, Package as SourcePackage};
 
 use super::super::ResolvedFact;
 use super::super::inputs::{Expansion, ExpansionKey};
 use super::edges::Edges;
 use super::files::File;
-use super::stamp::Stamp;
+use crate::files::{Stamp, Stamped};
 
 pub(super) const VERSION: &str = "holbuild-plan-record-v6";
 
@@ -22,10 +22,10 @@ pub(super) struct Package {
 }
 
 impl Package {
-    pub(super) fn of(source: &Source) -> Self {
+    pub(super) fn of(package: &SourcePackage) -> Self {
         Self {
-            name: source.package.name.clone(),
-            root: source.package.root.clone(),
+            name: package.name.clone(),
+            root: package.root.clone(),
         }
     }
 }
@@ -193,15 +193,35 @@ impl ToolchainEntry {
 }
 
 #[derive(PartialEq, Eq)]
-pub(super) struct Directory {
-    pub(super) stat: Stamped,
-    pub(super) entries: Vec<String>,
+pub(super) struct Member {
+    pub(super) path: PathBuf,
+    pub(super) kind: MemberKind,
 }
 
 #[derive(PartialEq, Eq)]
-pub(super) struct Stamped {
-    pub(super) stamp: Stamp,
-    pub(super) racy: bool,
+pub(super) enum MemberKind {
+    Directory,
+    File,
+    Missing,
+}
+
+impl MemberKind {
+    fn parse(text: &str) -> Result<Self> {
+        match text {
+            "d" => Ok(Self::Directory),
+            "f" => Ok(Self::File),
+            "n" => Ok(Self::Missing),
+            _ => bail!("package member kind"),
+        }
+    }
+
+    fn token(&self) -> &'static str {
+        match self {
+            Self::Directory => "d",
+            Self::File => "f",
+            Self::Missing => "n",
+        }
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -212,6 +232,7 @@ pub(super) struct Record {
     pub(super) targets: Vec<String>,
     pub(super) roots: Vec<usize>,
     pub(super) packages: Vec<Package>,
+    pub(super) members: Vec<Member>,
     pub(super) sources: Vec<SourceEntry>,
     pub(super) dirs: BTreeMap<PathBuf, Directory>,
     pub(super) input_dirs: BTreeMap<PathBuf, Stamped>,
@@ -246,6 +267,7 @@ impl Record {
             targets,
             roots,
             packages: Vec::new(),
+            members: Vec::new(),
             sources: Vec::new(),
             dirs: BTreeMap::new(),
             input_dirs: BTreeMap::new(),
@@ -352,7 +374,10 @@ impl Record {
                 let observed = split_items(dirs).map(PathBuf::from).collect();
                 self.expansions.insert(key, Expansion { files, observed });
             }
-            ("M", [_, _]) => {}
+            ("M", [path, kind]) => self.members.push(Member {
+                path: PathBuf::from(path),
+                kind: MemberKind::parse(kind)?,
+            }),
             _ => bail!("entry {tag}"),
         }
         Ok(())
@@ -384,6 +409,13 @@ impl Record {
                 &mut body,
                 'P',
                 &[text(&package.name)?, path_text(&package.root)?],
+            );
+        }
+        for member in &self.members {
+            line(
+                &mut body,
+                'M',
+                &[path_text(&member.path)?, member.kind.token()],
             );
         }
         for (path, dir) in &self.dirs {

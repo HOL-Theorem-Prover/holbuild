@@ -1,7 +1,7 @@
 mod inputs;
 mod record;
 
-pub(crate) use record::{PlanningInputs, Session as PlanRecord, start_plan_record};
+pub(crate) use record::{PlanningInputs, Session as PlanRecord};
 
 pub(crate) use inputs::{StagedInput, extra_inputs_key};
 

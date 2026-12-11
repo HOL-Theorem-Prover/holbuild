@@ -64,6 +64,7 @@ impl Storage {
         let cwd = env::current_dir()?;
         let mut settings = vec![
             VERSION.to_owned(),
+            "source-catalogue=1".to_owned(),
             env!("CARGO_PKG_VERSION").to_owned(),
             cwd.to_string_lossy().into_owned(),
         ];
