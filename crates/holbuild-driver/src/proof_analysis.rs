@@ -14,6 +14,7 @@ pub(crate) struct ProofIr {
 pub(crate) struct Proof {
     pub(crate) kind: String,
     pub(crate) position: ProofPosition,
+    pub(crate) stop: usize,
     pub(crate) attrs: Vec<ProofAttribute>,
     pub(crate) prefix_hash: String,
 }
@@ -177,7 +178,7 @@ impl Proof {
             name,
             safe_name,
             start,
-            _,
+            stop,
             boundary,
             tactic_start,
             tactic_end,
@@ -200,6 +201,7 @@ impl Proof {
                 tactic_text,
             )?,
             kind: kind.clone(),
+            stop: stop.parse()?,
             attrs: proof_attrs(attrs)?,
             prefix_hash: prefix_hash.clone(),
         }))
@@ -339,6 +341,7 @@ mod tests {
                 local: false,
                 tactic_text: String::new(),
             },
+            stop: 0,
             attrs: Vec::new(),
             prefix_hash: String::new(),
         };
