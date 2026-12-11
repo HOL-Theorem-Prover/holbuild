@@ -558,6 +558,20 @@ fun failure_detail policy (action : Base.theory_action) source_text boundaries t
     detail ^ TheoryCache.retained_log_reference failure_output
   end
 
+exception DatParentHeaderError of string
+
+fun read_dat_parent_hashes path =
+  let
+    fun bad msg = raise DatParentHeaderError ("invalid theory parent header in " ^ path ^ ": " ^ msg)
+    fun insert ({thy = "min", hash = ""}, parents) = parents
+      | insert ({thy = "min", ...}, _) = bad "nonempty bootstrap parent hash"
+      | insert ({thy, hash}, parents) = Binarymap.insert (parents, thy, hash)
+  in
+    case DatHeader.read_parents path of
+        DatHeader.Success parents => List.foldl insert (Binarymap.mkDict String.compare) parents
+      | DatHeader.Failure msg => bad msg
+  end
+
 fun install_theory_stage check_cancelled cache_allowed policy {stage, logical, source_file, input_key, outputs,
                                                               staged_extra_outputs, generated_metadata, log_dir} =
   let
@@ -565,6 +579,7 @@ fun install_theory_stage check_cancelled cache_allowed policy {stage, logical, s
     val staged_sig = Storage.staged_theory_file stage logical ".sig"
     val staged_sml = Storage.staged_theory_file stage logical ".sml"
     val staged_dat = Storage.staged_theory_file stage logical ".dat"
+    val _ = read_dat_parent_hashes staged_dat
     val staged_trace = Storage.staged_theory_file stage logical ".tr.gz"
     val trace_path = Base.drop_suffix ".dat" data_path ^ ".tr.gz"
     val _ =
@@ -1382,71 +1397,12 @@ fun insert_first_string_dict (dict, key, value) =
       SOME _ => dict
     | NONE => Binarymap.insert (dict, key, value)
 
-fun parse_dat_parent_hashes dat_text =
-  let
-    val n = size dat_text
-    val empty = Binarymap.mkDict String.compare
-    fun whitespace c = c = #" " orelse c = #"\n" orelse c = #"\t" orelse c = #"\r"
-    fun skip_ws i = if i < n andalso whitespace (String.sub(dat_text, i)) then skip_ws (i + 1) else i
-    fun scan_quote i =
-      if i >= n then NONE
-      else if String.sub(dat_text, i) = #"\"" then SOME i
-      else scan_quote (i + 1)
-    fun parse_pair start dict =
-      let
-        val key_start = start + 2
-      in
-        case scan_quote key_start of
-            NONE => (dict, n)
-          | SOME key_end =>
-              let
-                val dot = skip_ws (key_end + 1)
-                val quote = skip_ws (dot + 1)
-                val next = key_end + 1
-              in
-                if dot < n andalso String.sub(dat_text, dot) = #"." andalso
-                   quote < n andalso String.sub(dat_text, quote) = #"\"" andalso
-                   quote + 41 <= n then
-                  let
-                    val hash = String.substring(dat_text, quote + 1, 40)
-                    val valid_hash = TheoryCache.valid_sha1_text hash
-                    val dict' =
-                      if valid_hash then
-                        insert_first_string_dict
-                          (dict,
-                           String.substring(dat_text, key_start, key_end - key_start),
-                           hash)
-                      else dict
-                  in
-                    (dict', if valid_hash then quote + 41 else quote + 1)
-                  end
-                else
-                  (dict, next)
-              end
-      end
-    fun loop i dict =
-      if i + 1 >= n then dict
-      else if String.sub(dat_text, i) = #"(" andalso String.sub(dat_text, i + 1) = #"\"" then
-        let val (dict', next) = parse_pair i dict
-        in loop next dict' end
-      else
-        loop (i + 1) dict
-  in
-    loop 0 empty
-  end
-
-(* The header of the .dat at PATH, which records its parents' hashes: the
-   text before its core data, without reading the rest. *)
-fun read_dat_header path =
-  let val text = Base.read_prefix (String.isSubstring "(core-data") path
-  in Substring.string (#1 (Substring.position "(core-data" (Substring.full text))) end
-
 fun parent_hash_metadata_lines plan node =
   case #kind (HolbuildBuildPlan.source_of node) of
       HolbuildSourceIndex.TheoryScript =>
         let
           val {data_path, ...} = Base.theory_outputs node
-          val parent_hashes = parse_dat_parent_hashes (read_dat_header data_path)
+          val parent_hashes = read_dat_parent_hashes data_path
           fun parent_line dep =
             let val parent_name = theory_name_from_logical (Base.logical_name dep)
             in
@@ -1639,7 +1595,7 @@ fun theory_parent_hash_matches dat_hash_cache parent_hashes dep =
 
 fun dat_parent_hashes_match dat_hash_cache plan node dat_path =
   let
-    val parent_hashes = parse_dat_parent_hashes (read_dat_header dat_path)
+    val parent_hashes = read_dat_parent_hashes dat_path
   in List.all (theory_parent_hash_matches dat_hash_cache parent_hashes)
               (project_theory_parent_deps parent_hashes (project_theory_deps plan node))
   end
@@ -1647,7 +1603,7 @@ fun dat_parent_hashes_match dat_hash_cache plan node dat_path =
 fun metadata_parent_hashes_match dat_hash_cache plan node text =
   let
     val lines = KV.lines text
-    val child_parent_hashes = parse_dat_parent_hashes (read_dat_header (#data_path (Base.theory_outputs node)))
+    val child_parent_hashes = read_dat_parent_hashes (#data_path (Base.theory_outputs node))
     val theory_deps = project_theory_deps plan node
     val child_parent_deps = project_theory_parent_deps child_parent_hashes theory_deps
   in
@@ -1676,10 +1632,7 @@ fun theory_parent_hashes_match dat_hash_cache plan node metadata_text =
   Base.detail_time_phase "build.exec.node.parent_hash_check"
     (fn () =>
         (case #kind (HolbuildBuildPlan.source_of node) of
-             HolbuildSourceIndex.TheoryScript =>
-               (case metadata_text of
-                    SOME text => metadata_parent_hashes_match dat_hash_cache plan node text
-                  | NONE => dat_parent_hashes_match dat_hash_cache plan node (#data_path (Base.theory_outputs node)))
+             HolbuildSourceIndex.TheoryScript => metadata_parent_hashes_match dat_hash_cache plan node metadata_text
            | _ => true)
         handle _ => false)
 
@@ -1692,7 +1645,7 @@ fun up_to_date_metadata dat_hash_cache allow_timeout_discrepancy checkpoint_poli
           if metadata_input_key_matches input_key text andalso
              metadata_timeout_satisfies allow_timeout_discrepancy checkpoint_policy node text andalso
              installed_output_matches dat_hash_cache node text andalso
-             theory_parent_hashes_match dat_hash_cache plan node (SOME text)
+             theory_parent_hashes_match dat_hash_cache plan node text
           then SOME text
           else NONE
       | NONE => NONE

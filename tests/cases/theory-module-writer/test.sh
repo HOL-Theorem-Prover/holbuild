@@ -23,7 +23,7 @@ for hol in hol1 hol2 hol3 hol4 hol5 hol6 hol7 hol8 hol9 hol10 hol11; do
   mkdir -p "$tmpdir/$hol/bin" "$tmpdir/$hol/sigobj" "$tmpdir/$hol/tools-poly/poly"
   : > "$tmpdir/$hol/bin/hol.state"
   : > "$tmpdir/$hol/sigobj/boolTheory.uo"
-  printf 'bool theory\n' > "$tmpdir/$hol/sigobj/boolTheory.dat"
+  printf '(theory ("bool" ("min" . "")) (core-data\n' > "$tmpdir/$hol/sigobj/boolTheory.dat"
   cat > "$tmpdir/$hol/bin/hol" <<SH
 #!/usr/bin/env bash
 echo run >> "$tmpdir/$hol.runs"
@@ -40,13 +40,13 @@ SH
   chmod +x "$tmpdir/$hol/bin/hol"
 done
 bool_sha=$(sha "$tmpdir/hol1/sigobj/boolTheory.dat")
-printf '(("bool" . "%s"))\n' "$bool_sha" > "$tmpdir/root/src/ATheory.dat"
+printf '(theory ("A" ("bool" . "%s")) (core-data\n' "$bool_sha" > "$tmpdir/root/src/ATheory.dat"
 a_sha=$(sha "$tmpdir/root/src/ATheory.dat")
-printf '(("A" . "%s") ("bool" . "%s"))\n' "$a_sha" "$bool_sha" > "$tmpdir/root/src/BTheory.dat"
+printf '(theory ("B" ("A" . "%s") ("bool" . "%s")) (core-data\n' "$a_sha" "$bool_sha" > "$tmpdir/root/src/BTheory.dat"
 b_sha=$(sha "$tmpdir/root/src/BTheory.dat")
 # The writer threshold for a store with its base theories is 16 missing modules.
 for i in $(seq 1 16); do
-  printf '(("bool" . "%s"))\n' "$bool_sha" > "$tmpdir/root/src/P${i}Theory.dat"
+  printf '(theory ("P%s" ("bool" . "%s")) (core-data\n' "$i" "$bool_sha" > "$tmpdir/root/src/P${i}Theory.dat"
   echo "\"ab12-P$i-$(sha "$tmpdir/root/src/P${i}Theory.dat").pmo\""
 done | paste -sd, > "$tmpdir/p-modules"
 

@@ -229,6 +229,17 @@ use_case_cache() {
   export HOLBUILD_CACHE="$cache"
 }
 
+# Publish a correctly addressed blob with a truncated header in a fixture cache.
+truncate_cached_theory_header() {
+  local cache=$1 key=$2 hash
+  local manifest=$cache/actions/$key/manifest
+  printf '%s' '(theory ("Child") (core-data' > "$cache/truncated.dat"
+  hash=$(sha256sum "$cache/truncated.dat" | cut -d' ' -f1)
+  mv "$cache/truncated.dat" "$cache/blobs/$hash"
+  sed "s/^blob dat .*/blob dat $hash/" "$manifest" > "$manifest.truncated"
+  mv "$manifest.truncated" "$manifest"
+}
+
 fake_hol_build_count() {
   wc -l < "$1" | tr -d ' '
 }
