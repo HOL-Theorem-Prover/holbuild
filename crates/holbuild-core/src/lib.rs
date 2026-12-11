@@ -13,6 +13,7 @@ mod ring;
 mod spec;
 mod version;
 mod wire;
+mod worker_wire;
 
 pub use cache_client::{CacheClient, CacheRead};
 pub use cache_discovery::CacheDiscovery;
@@ -40,4 +41,8 @@ pub use version::ReleaseVersion;
 pub use wire::{
     ActionEvent, ActionState, BatchEvent, BatchEventReader, BatchReply, BatchState,
     BatchStreamEvent, CancelReply, SubmitReply,
+};
+pub use worker_wire::{
+    WorkerAheadParent, WorkerClaim, WorkerClaimRequest, WorkerHeartbeat, WorkerHost,
+    WorkerIdentity, WorkerKind, WorkerPhases, WorkerPublished, WorkerReport, WorkerTier,
 };
