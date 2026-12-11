@@ -1271,6 +1271,9 @@ fun resident_differs_only_in_dat remote root (spec : action_spec) mine resident 
        SOME path => spec_parent_hashes_match (fn _ => NONE) root (theory_spec_deps spec) path
      | NONE => false)
   handle e as HolbuildRemoteCache.Unavailable _ => raise e
+       | Actions.DatParentHeaderError msg =>
+           raise HolbuildRemoteCache.Unavailable
+             ("could not verify remote cache entry " ^ #input_key spec ^ ": " ^ msg)
        | _ => false
 
 (* Whether the remote cache lost a blob ENTRY names, so that no build can
@@ -1320,57 +1323,53 @@ fun publish_action_entry remote root (spec : action_spec) =
     val resident =
       if uploaded orelse resident <> SOME manifest then HolbuildRemoteCache.get_action remote key
       else resident
-    val (_, published) =
-        Cache.publish_theory_action true remote
-          (case resident of
-               SOME resident =>
-                 let
-                   fun replace why =
-                     (Base.warn ("replacing remote cache entry " ^ key ^ ": " ^ why);
-                      ignore (HolbuildRemoteCache.replace_action_unconditionally remote {key = key, text = manifest});
-                      HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.get_action remote key))
-                   fun lost_blob text =
-                     remote_entry_lost_blob remote text handle HolbuildRemoteCache.Unavailable _ => false
-                   fun repair_and_read should_replace =
-                     (HolbuildRemoteCache.repair_action_replicas remote
-                        {key = key, text = manifest, attempts = Cache.remote_theory_publish_attempts,
-                         should_replace = should_replace};
-                      HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.get_action remote key))
-                 in
-                   if Manifest.retired_theory_manifest key resident orelse matches resident then SOME resident
-                   else if remote_entry_lost_blob remote resident then
-                     (* Written only to the nodes whose entry lost a blob: another
-                        may hold a restorable entry, which must stay.  The
-                        writes are best effort, so one still there is reported
-                        as the cache being unavailable, not as a conflict. *)
-                     (Base.warn ("replacing remote cache entry " ^ key ^ ": the cache no longer holds all of its blobs");
-                      case repair_and_read lost_blob of
-                          SOME text =>
-                            if remote_entry_lost_blob remote text then
-                              raise HolbuildRemoteCache.Unavailable
-                                ("could not replace remote cache entry " ^ key ^ ", whose blobs the cache lost")
-                            else SOME text
-                        | NONE => NONE)
-                   else
-                     ((if resident_misfits_parents remote root spec resident then
-                         replace "its recorded parents differ from the cache's"
-                       else SOME resident)
-                      handle Actions.DatParentHeaderError msg =>
-                        let
-                          val _ = Base.warn ("replacing remote cache entry " ^ key ^ ": " ^ msg)
-                          val observed = HolbuildRemoteCache.revalidating (fn () =>
-                            repair_and_read (fn text => text = resident))
-                        in
-                          if observed = SOME resident then
-                            raise HolbuildRemoteCache.Unavailable
-                              ("could not replace remote cache entry " ^ key ^ ": " ^ msg)
-                          else observed
-                        end)
-                 end
-             | NONE => NONE)
-          {key = key, text = manifest}
+    fun read_back () = HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.get_action remote key)
+    fun publish resident =
+      case #2 (Cache.publish_theory_action true remote resident {key = key, text = manifest}) of
+          NONE => read_back ()
+        | observed => observed
+    fun repair_and_read should_replace =
+      (HolbuildRemoteCache.repair_action_replicas remote
+         {key = key, text = manifest, attempts = Cache.remote_theory_publish_attempts,
+          should_replace = should_replace};
+       read_back ())
+    fun publish_resident resident =
+      if Manifest.retired_theory_manifest key resident orelse matches resident then publish (SOME resident)
+      else if remote_entry_lost_blob remote resident then
+        let
+          fun lost_blob text =
+            remote_entry_lost_blob remote text handle HolbuildRemoteCache.Unavailable _ => false
+          val _ = Base.warn ("replacing remote cache entry " ^ key ^ ": the cache no longer holds all of its blobs")
+        in
+          case repair_and_read lost_blob of
+              observed as SOME text =>
+                if remote_entry_lost_blob remote text then
+                  raise HolbuildRemoteCache.Unavailable
+                    ("could not replace remote cache entry " ^ key ^ ", whose blobs the cache lost")
+                else publish observed
+            | NONE => publish NONE
+        end
+      else
+        ((if resident_misfits_parents remote root spec resident then
+            (Base.warn ("replacing remote cache entry " ^ key ^ ": its recorded parents differ from the cache's");
+             ignore (HolbuildRemoteCache.replace_action_unconditionally remote {key = key, text = manifest});
+             publish (read_back ()))
+          else publish (SOME resident))
+         handle Actions.DatParentHeaderError msg =>
+           let
+             val _ = Base.warn ("replacing remote cache entry " ^ key ^ ": " ^ msg)
+             fun checked observed =
+               if observed = SOME resident then
+                 raise HolbuildRemoteCache.Unavailable
+                   ("could not replace remote cache entry " ^ key ^ ": " ^ msg)
+               else observed
+           in
+             HolbuildRemoteCache.revalidating (fn () =>
+               checked (publish (checked (repair_and_read (fn text => text = resident)))))
+           end)
+    val observed = case resident of SOME text => publish_resident text | NONE => publish NONE
   in
-    (manifest, published)
+    (manifest, observed)
   end
 
 (* Step 6: publish the entry, then check that the remote holds an entry for
@@ -1379,11 +1378,7 @@ fun publish_action_entry remote root (spec : action_spec) =
 fun check_remote_publication remote root (spec : action_spec) =
   let
     val key = #input_key spec
-    val (mine, published) = publish_action_entry remote root spec
-    val remote_manifest =
-      case published of
-          NONE => HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.get_action remote key)
-        | SOME _ => published
+    val (mine, remote_manifest) = publish_action_entry remote root spec
     fun fail msg = raise ActionFailed (PublishFailure, msg)
   in
     case remote_manifest of

@@ -375,10 +375,12 @@ expect repaired-resident 0 "status=cached"
 
 # A stale copy of the truncated entry is not a reason to overwrite a valid one.
 cp "$tmpdir/bad-entry" "$control/ac-stale-$ac_a"
+touch "$control/ac-stale-keep-$ac_a"
 : > "$request_log"
 rm -f "$control/no-cache-gets"
 worker stale-bad-resident "$spec_a"
-expect stale-bad-resident 0
+rm "$control/ac-stale-$ac_a" "$control/ac-stale-keep-$ac_a"
+expect stale-bad-resident 0 "status=built"
 require_grep "^$ac_a$" "$control/no-cache-gets"
 require_no_grep "^PUT /ac/$ac_a$" "$request_log"
 
