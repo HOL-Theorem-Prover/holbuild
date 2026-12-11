@@ -1,6 +1,7 @@
 mod generated;
 mod logs;
 mod options;
+mod prefetch;
 mod recovery;
 mod settled;
 
@@ -29,7 +30,13 @@ pub(crate) struct RemoteBuild<'a> {
     pub(crate) specs: &'a SpecExport<'a>,
     pub(crate) options: &'a RemoteOptions,
     pub(crate) probes: usize,
+    pub(crate) prefetch_width: usize,
     pub(crate) quiet: bool,
+}
+
+struct Selection {
+    include: BTreeSet<usize>,
+    ledger: Ledger,
 }
 
 impl RemoteBuild<'_> {
@@ -117,14 +124,12 @@ impl RemoteBuild<'_> {
         let stage = tempfile::tempdir()?;
         let mut recovery = Recovery::default();
         loop {
-            let include =
-                self.specs
-                    .uncached(self.cache, self.probes, self.quiet, recovery.theories())?;
-            if include.is_empty() {
+            let Some(Selection { include, ledger }) =
+                self.select(build, detach, recovery.theories())?
+            else {
                 eprintln!("holbuild: remote execution: nothing to build remotely");
                 return Ok(None);
-            }
-            let ledger = Ledger::read(build.cache_root, self.cache);
+            };
             let upload = SpecUpload {
                 ledger: Some(&ledger),
                 cache: self.cache,
@@ -159,6 +164,37 @@ impl RemoteBuild<'_> {
             }
             return Ok(Some(outcome));
         }
+    }
+
+    fn select(
+        &self,
+        build: &Build<'_>,
+        detach: bool,
+        forced: &BTreeSet<String>,
+    ) -> Result<Option<Selection>> {
+        let built_here = if detach {
+            BTreeSet::new()
+        } else {
+            self.specs.built_here(build, self.probes, forced)?
+        };
+        let mut include =
+            self.specs
+                .uncached(self.cache, self.probes, self.quiet, forced, &built_here)?;
+        if include.is_empty() {
+            return Ok(None);
+        }
+        let ledger = Ledger::read(build.cache_root, self.cache);
+        include.extend(self.specs.missing_dependencies(
+            &include,
+            &built_here,
+            self.probes,
+            |index| {
+                self.specs.available(self.cache, &ledger, index, || {
+                    build.cache.require_remote(&build.keys[index])
+                })
+            },
+        )?);
+        Ok(Some(Selection { include, ledger }))
     }
 
     fn submit_options<'a>(

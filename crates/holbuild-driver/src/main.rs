@@ -741,6 +741,10 @@ impl LocalExecution<'_> {
                 specs,
                 options,
                 probes,
+                prefetch_width: build
+                    .cache_policy
+                    .prefetch
+                    .unwrap_or_else(|| (2 * self.workers).max(50)),
                 quiet,
             }
             .run(build, self.workers, &mut status, summary, record)

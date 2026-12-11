@@ -96,17 +96,27 @@ impl<'a> TheoryCache<'a> {
         files: &TheoryFiles<'_>,
         validate: impl FnOnce(&Path) -> Result<()>,
     ) -> bool {
-        let manifest = fs::read_to_string(self.local.action(key).join("manifest"))
+        self.verified_local(key, policy, |manifest| files.check(manifest))
+            .is_some_and(|manifest| validate(&self.local.blob(&manifest.blobs["dat"])).is_ok())
+    }
+
+    pub(crate) fn verified_local(
+        &self,
+        key: &str,
+        policy: &TheoryPolicy,
+        check: impl FnOnce(&TheoryManifest) -> Result<()>,
+    ) -> Option<TheoryManifest> {
+        fs::read_to_string(self.local.action(key).join("manifest"))
             .ok()
-            .and_then(|text| TheoryManifest::parse(&text, key).ok());
-        manifest.is_some_and(|manifest| {
-            policy.check(&manifest).is_ok()
-                && files.check(&manifest).is_ok()
-                && manifest.blobs.values().all(|digest| {
-                    file_sha256(&self.local.blob(digest)).is_ok_and(|hash| hash == *digest)
-                })
-                && validate(&self.local.blob(&manifest.blobs["dat"])).is_ok()
-        })
+            .filter(|text| !retired(key, text))
+            .and_then(|text| TheoryManifest::parse(&text, key).ok())
+            .filter(|manifest| {
+                policy.check(manifest).is_ok()
+                    && check(manifest).is_ok()
+                    && manifest.blobs.values().all(|digest| {
+                        file_sha256(&self.local.blob(digest)).is_ok_and(|hash| hash == *digest)
+                    })
+            })
     }
 
     pub(crate) fn prefetch_started(&self, count: usize) {
@@ -115,8 +125,13 @@ impl<'a> TheoryCache<'a> {
         }
     }
 
-    pub(crate) fn prefetch(&self, key: &str, policy: &TheoryPolicy) {
-        let Some(remote) = self.remote else {
+    pub(crate) fn prefetch(
+        &self,
+        key: &str,
+        policy: &TheoryPolicy,
+        transport: Option<&CacheClient>,
+    ) {
+        let Some(remote) = transport.or(self.remote) else {
             return;
         };
         let claimed = || self.demand.lock().expect("cache demand").contains(key);
@@ -179,11 +194,15 @@ impl<'a> TheoryCache<'a> {
                 );
             }
             self.local.drop_if_unchanged(entry)?;
-            self.retry_parent_mismatch(key, policy.required, choices, files, &validate)
+            self.retry_restore(key, policy.required, choices, files, &validate)
         };
         let outcome = match self.checked(key, policy.required, choices) {
             Ok(Some(entry)) => match self.install_entry(&entry, files, &validate) {
                 Err(error) if error.is::<ParentMismatch>() => reject_parents(&entry),
+                Err(error) if error.is::<InvalidLocalBlob>() && self.remote.is_some() => {
+                    self.local.drop_if_unchanged(&entry)?;
+                    self.retry_restore(key, policy.required, choices, files, &validate)
+                }
                 other => other.map(Some),
             },
             Ok(None) => {
@@ -239,7 +258,7 @@ impl<'a> TheoryCache<'a> {
         Ok(None)
     }
 
-    fn retry_parent_mismatch(
+    fn retry_restore(
         &self,
         key: &str,
         required: bool,
@@ -634,15 +653,7 @@ impl TheoryFiles<'_> {
         let Some(extra) = self.extra else {
             return Ok(());
         };
-        let required = extra.iter().map(|extra| extra_role(extra.declaration));
-        let present = manifest
-            .blobs
-            .keys()
-            .filter(|role| role.starts_with("extra:"));
-        if !present.eq(required.collect::<std::collections::BTreeSet<_>>().iter()) {
-            bail!("cache manifest extra outputs do not match the action declaration");
-        }
-        Ok(())
+        manifest.check_extra_outputs(extra.iter().map(|extra| extra.declaration))
     }
 
     fn install(
@@ -654,10 +665,18 @@ impl TheoryFiles<'_> {
         let mut sources = BTreeMap::new();
         for (role, digest) in &manifest.blobs {
             let source = cache.blob(digest);
-            let found =
-                file_sha256(&source).with_context(|| format!("cache blob missing: {digest}"))?;
+            let found = match file_sha256(&source) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Err(error)
+                        .context(InvalidLocalBlob(format!("cache blob missing: {digest}")));
+                }
+                result => result?,
+            };
             if found != *digest {
-                bail!("cache blob missing or corrupt: {digest} (local blob SHA256 mismatch)");
+                return Err(InvalidLocalBlob(format!(
+                    "cache blob missing or corrupt: {digest} (local blob SHA256 mismatch)"
+                ))
+                .into());
             }
             touch(&source).ok();
             sources.insert(role.as_str(), source);
@@ -696,6 +715,17 @@ impl std::fmt::Display for ParentMismatch {
         formatter.write_str("parent outputs differ")
     }
 }
+
+#[derive(Debug)]
+struct InvalidLocalBlob(String);
+
+impl std::fmt::Display for InvalidLocalBlob {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InvalidLocalBlob {}
 
 fn cpu_pressure() -> Option<u64> {
     fs::read_to_string("/proc/pressure/cpu")

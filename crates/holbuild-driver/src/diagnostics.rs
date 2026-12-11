@@ -30,10 +30,26 @@ pub(crate) struct FailureReport<'a> {
 }
 
 impl FailureReport<'_> {
-    pub(crate) fn render(&self) -> Failure {
+    pub(crate) fn render(&self, child_log: Option<&Path>) -> Failure {
         let lines: Vec<_> = self.log.lines().collect();
         let static_error = static_error(&self.source.path, self.source_text, &lines);
         let is_static = static_error.is_some();
+        if let Some(path) = child_log
+            && self.timeout.is_none()
+            && !is_static
+            && self
+                .scan
+                .is_none_or(|scan| scan.proofs.is_empty() && scan.terminations.is_empty())
+        {
+            return Failure {
+                detail: format!(
+                    "{FAILED}\n{}{}",
+                    exit_detail(self.code, self.log),
+                    log_tail(path)
+                ),
+                retained_log: Some(path.to_owned()),
+            };
+        }
         let failure = if let Some(timeout) = self.timeout {
             timeout_heading(timeout, &self.source.logical)
         } else {
