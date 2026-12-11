@@ -1,0 +1,283 @@
+mod policy;
+mod spec;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::Result;
+use holbuild_core::{
+    ActionFailure, ActionResult, ActionSpec, CacheClient, CacheRead, ResultStatus,
+};
+
+use crate::analysis::Analysis;
+use crate::cancellation::Cancellation;
+use crate::files::copy_atomic;
+use crate::module_store::ModuleStore;
+use crate::project::{GeneratorDiagnostics, Generators, GitDependency};
+use crate::sources::{Kind, Package, Source};
+use crate::theory::{Theory, TheoryRequest, WorkerChild};
+use crate::theory_cache::{ExtraOutput, TheoryCache, TheoryFiles};
+use crate::theory_manifest::TheoryManifest;
+use crate::toolchain::{Kernel, Toolchain};
+
+use self::policy::WorkerPolicy;
+use self::spec::TheorySpec;
+use super::inputs::WorkerFiles;
+use super::{Failure, Options, RUN_LOG, diagnostics, fail, now_ms, reject};
+
+pub(super) fn execute(
+    action: &ActionSpec,
+    options: &Options,
+    remote: &CacheClient,
+    cache_dir: &Path,
+    root: &Path,
+    result: &mut ActionResult,
+) -> Result<ResultStatus> {
+    let inputs = WorkerFiles::from_inputs(root, remote, &options.blobs)?;
+    let bundle = inputs.dependency_bundle(action)?;
+    let plan = TheorySpec::read(action, &bundle)?;
+    let policy = WorkerPolicy::read(&plan.policies, options)?;
+    let cache = TheoryCache::new(cache_dir, Some(remote));
+    if !policy.force && cached(remote, &plan, &policy)? {
+        return Ok(ResultStatus::Cached);
+    }
+    let toolchain = toolchain(action, cache_dir, remote)?;
+    let source = stage_source(&plan, root, &inputs)?;
+    let analysis = Analysis::new(&toolchain, cache_dir, 1);
+    let cancel = Cancellation::default();
+    let worker = WorkerChild {
+        env: super::private_environment(root)?,
+    };
+    let modules = ModuleStore::new(cache_dir, &toolchain.holdir, toolchain.exact_key()?);
+    let theory = Theory::new(
+        &root.join(".holbuild"),
+        &source,
+        plan.key,
+        &cancel,
+        policy.budget,
+        &modules,
+        false,
+    )
+    .on_worker(&worker, &root.join(RUN_LOG));
+    let loads = inputs.load_names(action.directives.iter().chain(&bundle));
+    let extra_inputs_key = crate::plan::extra_inputs_key(action.key_text.lines());
+    let request = TheoryRequest {
+        loads: &loads,
+        toolchain: &toolchain,
+        analysis: &analysis,
+        context: plan.deps_key,
+        options: &policy.execution,
+        instrument: policy.proof,
+        checkpoint: policy.checkpoint,
+        extra_inputs_key: extra_inputs_key.as_deref(),
+        has_extra_outputs: !plan.extra_outputs.is_empty(),
+    };
+    inputs.library_inputs(&plan.files)?;
+    inputs.restore_dependencies(&cache, &plan.deps, &plan.files)?;
+    let metadata = evaluate(
+        &theory,
+        &request,
+        &inputs,
+        &plan,
+        &root.join(RUN_LOG),
+        result,
+    )?;
+    let paths = WorkerOutputs::new(root, &plan, &theory)?;
+    result.phases_ms.insert("publishstart".to_owned(), now_ms());
+    let extra: Vec<_> = plan
+        .extra_outputs
+        .iter()
+        .zip(&paths.extra)
+        .map(|(declaration, path)| ExtraOutput { declaration, path })
+        .collect();
+    cache
+        .publish(plan.key, plan.target, &paths.files(&extra), &metadata)
+        .map_err(|error| fail(ActionFailure::Publish, error.to_string()))?;
+    if !cached(remote, &plan, &policy)? {
+        return Err(fail(
+            ActionFailure::Publish,
+            "remote cache did not retain the published theory",
+        ));
+    }
+    result.phases_ms.insert("publishend".to_owned(), now_ms());
+    Ok(ResultStatus::Built)
+}
+
+fn toolchain(action: &ActionSpec, cache_dir: &Path, remote: &CacheClient) -> Result<Toolchain> {
+    let toolchain = Toolchain::ensure(
+        &GitDependency {
+            git: action.toolchain.git.clone(),
+            rev: action.toolchain.rev.clone(),
+        },
+        cache_dir,
+        Kernel::Standard,
+        Some(1),
+        Some(remote),
+    )
+    .map_err(|error| fail(ActionFailure::Toolchain, error.to_string()))?;
+    if crate::kv::find(&action.key_text, "toolchain") != Some(toolchain.action_key.as_str()) {
+        return Err(reject(
+            "the toolchain's identity does not match the action text",
+        ));
+    }
+    Ok(toolchain)
+}
+
+fn evaluate(
+    theory: &Theory<'_>,
+    request: &TheoryRequest<'_>,
+    inputs: &WorkerFiles<'_>,
+    plan: &TheorySpec<'_>,
+    log: &Path,
+    result: &mut ActionResult,
+) -> Result<crate::theory_manifest::TheoryMetadata> {
+    let before = diagnostics::oom_kills();
+    let started = now_ms();
+    result.phases_ms.insert("holstart".to_owned(), started);
+    let evaluated = theory.evaluate(request, None, |stage| {
+        inputs.stage_theory_inputs(stage, plan.source, &plan.files, &plan.extra_outputs)
+    });
+    let finished = now_ms();
+    result.phases_ms.insert("holend".to_owned(), finished);
+    result
+        .phases_ms
+        .insert("hol".to_owned(), finished.saturating_sub(started));
+    evaluated
+        .map(|metadata| metadata.expect("a worker theory build installs outputs"))
+        .map_err(|error| {
+            if error.is::<Failure>() {
+                return error;
+            }
+            let marker = theory
+                .stage_root()
+                .join(
+                    Path::new(&plan.source.path)
+                        .parent()
+                        .unwrap_or(Path::new("")),
+                )
+                .join("holbuild-tactic-timeout.txt");
+            let kind = if marker.is_file() {
+                ActionFailure::TacticTimeout
+            } else if error.is::<crate::diagnostics::Failure>() {
+                ActionFailure::Proof
+            } else {
+                ActionFailure::Internal
+            };
+            let child_failed = matches!(kind, ActionFailure::Proof | ActionFailure::TacticTimeout);
+            let diagnostics::Diagnostic {
+                kind,
+                message,
+                memory_cause,
+            } = diagnostics::Diagnostic::from_failure(
+                kind,
+                error.to_string(),
+                log,
+                before,
+                child_failed,
+            );
+            Failure {
+                kind,
+                message,
+                memory_cause,
+                missing: None,
+            }
+            .into()
+        })
+}
+
+fn cached(remote: &CacheClient, plan: &TheorySpec<'_>, policy: &WorkerPolicy) -> Result<bool> {
+    let read = CacheRead {
+        required: true,
+        revalidate: false,
+    };
+    let Some(entry) = remote.get_action(plan.key, read, |entry| {
+        TheoryManifest::parse(&entry.manifest, plan.key).is_ok_and(|manifest| {
+            policy.budget.step.is_none_or(|timeout| {
+                manifest
+                    .metadata
+                    .proof_timeout
+                    .is_some_and(|built| built <= timeout)
+            })
+        })
+    })?
+    else {
+        return Ok(false);
+    };
+    Ok(remote.has_blobs(&entry, read)?)
+}
+
+fn stage_source(plan: &TheorySpec<'_>, root: &Path, inputs: &WorkerFiles<'_>) -> Result<Source> {
+    let source_dir = root.join(".holbuild/action-src").join(plan.package);
+    let path = source_dir.join(&plan.source.path);
+    inputs.install_file(plan.source, &path)?;
+    Ok(Source {
+        package: Arc::new(Package {
+            root: source_dir,
+            name: plan.package.to_owned(),
+            obj_dir: root.join(".holbuild/obj"),
+            actions: Arc::new(BTreeMap::new()),
+            generators: Arc::new(Generators::default()),
+            generator_diagnostics: GeneratorDiagnostics::default(),
+            tier: 1,
+            is_project_root: true,
+            toolchain_dir: None,
+        }),
+        relative_path: plan.source.path.clone(),
+        logical: plan.logical.to_owned(),
+        kind: Kind::TheoryScript,
+        path,
+    })
+}
+
+struct WorkerOutputs {
+    sig: PathBuf,
+    sml: PathBuf,
+    dat: PathBuf,
+    trace: PathBuf,
+    extra: Vec<PathBuf>,
+}
+
+impl WorkerOutputs {
+    fn new(root: &Path, plan: &TheorySpec<'_>, theory: &Theory<'_>) -> Result<Self> {
+        let stem = root.join(plan.stem);
+        let sig = stem.with_added_extension("sig");
+        let sml = stem.with_added_extension("sml");
+        let dat = stem.with_added_extension("dat");
+        let trace = stem.with_added_extension("tr.gz");
+        copy_atomic(&theory.staged("sig"), &sig)?;
+        copy_atomic(&theory.staged("dat"), &dat)?;
+        theory.install_sml(&sml, &dat)?;
+        let extra = plan
+            .extra_outputs
+            .iter()
+            .map(|path| {
+                theory
+                    .stage_root()
+                    .join(
+                        Path::new(&plan.source.path)
+                            .parent()
+                            .unwrap_or(Path::new("")),
+                    )
+                    .join(path)
+            })
+            .collect();
+        Ok(Self {
+            sig,
+            sml,
+            dat,
+            trace,
+            extra,
+        })
+    }
+
+    fn files<'a>(&'a self, extra: &'a [ExtraOutput<'a>]) -> TheoryFiles<'a> {
+        TheoryFiles {
+            sig: &self.sig,
+            sml: &self.sml,
+            dat: &self.dat,
+            trace: &self.trace,
+            extra: Some(extra),
+        }
+    }
+}

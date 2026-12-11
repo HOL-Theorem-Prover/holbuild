@@ -1,0 +1,438 @@
+mod child;
+mod diagnostics;
+mod inputs;
+mod path;
+mod run;
+mod spec;
+mod theory;
+mod trust;
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fmt;
+use std::fs;
+use std::io::{self, Write as _};
+use std::num::NonZeroU32;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use anyhow::{Result, bail};
+use holbuild_core::{
+    ActionFailure, ActionResult, ActionSpec, InlineBlob, MissingInput, MissingKind, RecordLock,
+    ResultLog, ResultStatus, file_sha256, sha256_hex,
+};
+
+use crate::cache_gc::WorkerCap;
+use crate::cli::Invocation;
+use crate::execution_options::ExecutionOptions;
+use crate::files::write_atomic;
+use crate::machine_memory::Cooperation;
+use crate::project::GitDependency;
+use crate::remote::{CacheClient, open_cache};
+use crate::run_action::cached_run;
+use crate::toolchain::Toolchain;
+use child::now_ms;
+use run::RunStage;
+use spec::RunPlan;
+
+const MAX_INLINE_LOG: u64 = 64 * 1024;
+const RUN_LOG: &str = ".holbuild/run.log";
+
+pub(crate) use trust::check_config as sandbox_check;
+
+struct Options {
+    cap: WorkerCap,
+    spec: String,
+    result: Option<PathBuf>,
+    cached_spec: Option<PathBuf>,
+    blobs: Vec<PathBuf>,
+    inline_log: bool,
+    cache_root: PathBuf,
+    cache_url: Option<String>,
+    max_heap: Option<NonZeroU32>,
+    cooperation: Option<Cooperation>,
+}
+
+pub(crate) fn invoke(invocation: &Invocation) -> Result<()> {
+    let cap = WorkerCap::read(invocation)?;
+    let cache_root = invocation.cache_root()?;
+    if invocation.flag("sweep-only") {
+        if !invocation.targets.is_empty() {
+            bail!("exec-action --sweep-only takes no SPEC-SHA256");
+        }
+        let _lock = action_lock(&cache_root)?;
+        cap.sweep(&cache_root, false);
+        return Ok(());
+    }
+    run(Options::parse(invocation, cap, cache_root)?)
+}
+
+impl Options {
+    fn parse(invocation: &Invocation, cap: WorkerCap, cache_root: PathBuf) -> Result<Self> {
+        if invocation.flag("share-heaps") && invocation.flag("share-deps-heap") {
+            bail!("exec-action takes --share-heaps or --share-deps-heap, not both");
+        }
+        let spec = invocation.targets.first().cloned();
+        let execution = ExecutionOptions::read(invocation)?;
+        let max_heap = execution.max_heap;
+        Ok(Self {
+            cap,
+            spec: spec.ok_or_else(|| anyhow::anyhow!("exec-action requires SPEC-SHA256"))?,
+            result: invocation.value("result").map(PathBuf::from),
+            cached_spec: invocation.value("spec-file").map(PathBuf::from),
+            blobs: invocation
+                .options
+                .get_many::<String>("blob-file")
+                .into_iter()
+                .flatten()
+                .map(PathBuf::from)
+                .collect(),
+            inline_log: invocation.flag("inline-log"),
+            cache_root,
+            cache_url: invocation.value("remote-cache").cloned(),
+            max_heap,
+            cooperation: execution.cooperation,
+        })
+    }
+}
+
+fn run(options: Options) -> Result<()> {
+    let started = Instant::now();
+    let started_ms = now_ms();
+    let cache_dir = &options.cache_root;
+    let root = ActionRoot::new(cache_dir)?;
+    let log_path = root.path.join(RUN_LOG);
+    let mut result = ActionResult::new(options.spec.clone(), None, ResultStatus::Built);
+    result.phases_ms.insert("started".to_owned(), started_ms);
+    options.cap.sweep(cache_dir, false);
+    let outcome = open_cache("exec-action", options.cache_url.as_deref()).and_then(|cache| {
+        let outcome = execute(&options, &cache, cache_dir, &root.path, &mut result);
+        if log_path.is_file() {
+            publish_action_log(&options, &cache, &log_path, &mut result, outcome)
+        } else {
+            outcome
+        }
+    });
+    result.status = match outcome {
+        Ok(status) => status,
+        Err(error) => {
+            let known = error.downcast_ref::<Failure>();
+            let kind = known.map_or(ActionFailure::Internal, |failure| failure.kind);
+            result.memory_cause = known
+                .and_then(|failure| failure.memory_cause)
+                .map(str::to_owned);
+            if let Some(input) = known.and_then(|failure| failure.missing.as_ref()) {
+                result.missing.push(input.clone());
+            }
+            eprintln!("holbuild: exec-action failed: {error:#}");
+            result.detail = Some(format!("{error:#}"));
+            ResultStatus::Failed(kind)
+        }
+    };
+    result.phases_ms.insert(
+        "rebuilt".to_owned(),
+        u64::from(result.status == ResultStatus::Built),
+    );
+    result.max_heap_mb = options.max_heap.map(|heap| u64::from(heap.get()));
+    result.wall_ms = u64::try_from(started.elapsed().as_millis()).ok();
+    result.phases_ms.insert("finished".to_owned(), now_ms());
+    if let Some(path) = options.result {
+        write_atomic(&path, &result.to_string())?;
+    }
+    let checkpoints = cache_dir.join("checkpoints");
+    if fs::symlink_metadata(&checkpoints).is_ok_and(|metadata| metadata.is_dir()) {
+        fs::remove_dir_all(&checkpoints)?;
+    }
+    options.cap.sweep(cache_dir, true);
+    match result.status {
+        ResultStatus::Built | ResultStatus::Cached => Ok(()),
+        ResultStatus::Failed(kind) => Err(ReportedFailure(kind).into()),
+    }
+}
+
+fn action_lock(cache: &Path) -> Result<RecordLock> {
+    fs::create_dir_all(cache)?;
+    Ok(RecordLock::exclusive(&cache.join("action.lock"))?)
+}
+
+struct ActionRoot {
+    path: PathBuf,
+    _lock: RecordLock,
+}
+
+impl ActionRoot {
+    fn new(cache: &Path) -> Result<Self> {
+        let lock = action_lock(cache)?;
+        let path = cache.join("action");
+        match clear_action_root(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        fs::create_dir(&path)?;
+        Ok(Self { path, _lock: lock })
+    }
+}
+
+impl Drop for ActionRoot {
+    fn drop(&mut self) {
+        if let Err(error) = clear_action_root(&self.path) {
+            eprintln!(
+                "holbuild: warning: could not remove action root {}: {error}",
+                self.path.display()
+            );
+        }
+    }
+}
+
+fn clear_action_root(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            make_owner_accessible(path)?;
+            fs::remove_dir_all(path)
+        }
+        result => result,
+    }
+}
+
+fn make_owner_accessible(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() {
+        return Ok(());
+    }
+    let mode = metadata.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700))?;
+    }
+    for entry in fs::read_dir(path)? {
+        make_owner_accessible(&entry?.path())?;
+    }
+    Ok(())
+}
+
+fn private_environment(root: &Path) -> Result<Vec<(OsString, OsString)>> {
+    let home = root.join(".holbuild/sandbox-home");
+    let tmp = home.join("tmp");
+    fs::create_dir_all(&tmp)?;
+    Ok([
+        ("HOLBUILD_ACTION_ROOT", root),
+        ("HOME", &home),
+        ("XDG_CACHE_HOME", &home),
+        ("TMPDIR", &tmp),
+        ("TMP", &tmp),
+        ("TEMP", &tmp),
+    ]
+    .into_iter()
+    .map(|(name, path)| (name.into(), path.as_os_str().to_owned()))
+    .collect())
+}
+
+fn execute(
+    options: &Options,
+    cache: &CacheClient,
+    cache_dir: &Path,
+    root: &Path,
+    result: &mut ActionResult,
+) -> Result<ResultStatus> {
+    if crate::project::offline() {
+        bail!("offline: cannot execute a remote action");
+    }
+    let spec = read_spec(options, cache, root)?;
+    result.input_key = Some(spec::key(&spec).to_owned());
+    spec::validate(&spec)?;
+    trust::require(&spec.toolchain, cache_dir)?;
+    let holbuild_core::SpecIdentity::Run { run_key } = &spec.identity else {
+        return theory::execute(&spec, options, cache, cache_dir, root, result);
+    };
+    let plan = RunPlan::read(&spec, run_key)?;
+    if cached_run(cache, run_key, &plan.outputs)? {
+        return Ok(ResultStatus::Cached);
+    }
+    let dependency = GitDependency {
+        git: spec.toolchain.git.clone(),
+        rev: spec.toolchain.rev.clone(),
+    };
+    let toolchain = Toolchain::cached_for_run(&dependency, cache_dir)
+        .map_err(|error| fail(ActionFailure::Toolchain, error.to_string()))?;
+    if plan.toolchain_key != toolchain.action_key {
+        return Err(fail(
+            ActionFailure::Toolchain,
+            "the toolchain's identity does not match the run text",
+        ));
+    }
+    let inline = options
+        .blobs
+        .iter()
+        .map(|path| Ok((file_sha256(path)?, path.as_path())))
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    let stage = RunStage::create(root)?;
+    stage.execute(&plan, &toolchain.holdir, options, cache, inline, result)?;
+    result.phases_ms.insert("publishstart".to_owned(), now_ms());
+    let publication = stage.publish(&plan, run_key, cache);
+    result.phases_ms.insert("publishend".to_owned(), now_ms());
+    publication
+}
+
+fn read_spec(options: &Options, cache: &CacheClient, root: &Path) -> Result<ActionSpec> {
+    let hash = &options.spec;
+    let text = if let Some(path) = &options.cached_spec {
+        let text = fs::read_to_string(path)?;
+        if sha256_hex(&text) != *hash {
+            return Err(reject(format!(
+                "the spec file {} does not have digest {hash}",
+                path.display()
+            )));
+        }
+        text
+    } else {
+        let path = root.join("spec");
+        if !cache.fetch_blob(hash, None, &path)? {
+            return Err(reject(format!("the cache has no spec {hash}")));
+        }
+        fs::read_to_string(path)?
+    };
+    text.parse().map_err(reject)
+}
+
+fn publish_action_log(
+    options: &Options,
+    cache: &CacheClient,
+    path: &Path,
+    result: &mut ActionResult,
+    outcome: Result<ResultStatus>,
+) -> Result<ResultStatus> {
+    result.phases_ms.insert("logstart".to_owned(), now_ms());
+    let failure = outcome
+        .as_ref()
+        .err()
+        .and_then(|error| error.downcast_ref::<Failure>());
+    let final_failure = failure.is_some_and(|failure| failure.kind.is_final());
+    if let Some(failure) = failure
+        && let Ok(mut log) = fs::OpenOptions::new().append(true).open(path)
+    {
+        writeln!(log, "\nholbuild: exec-action failed: {failure}").ok();
+    }
+    let published = publish_log(cache, path, options.inline_log && final_failure);
+    result.phases_ms.insert("logend".to_owned(), now_ms());
+    match published {
+        Ok(log) => {
+            result.log = log;
+            if final_failure && result.log.is_none() {
+                return Err(fail(
+                    ActionFailure::Publish,
+                    format!(
+                        "could not upload the build log of a {} failure",
+                        failure.expect("a final failure").kind
+                    ),
+                ));
+            }
+        }
+        Err(error) if final_failure => {
+            return Err(fail(
+                ActionFailure::Publish,
+                format!("could not upload the build log: {error:#}"),
+            ));
+        }
+        Err(error) => eprintln!("holbuild: warning: could not publish the action log: {error:#}"),
+    }
+    outcome
+}
+
+fn publish_log(cache: &CacheClient, path: &Path, inline: bool) -> Result<Option<ResultLog>> {
+    let sha256 = file_sha256(path)?;
+    if !cache.put_blob(&sha256, path)? {
+        return Ok(None);
+    }
+    let size = fs::metadata(path)?.len();
+    let inline = if inline && size <= MAX_INLINE_LOG {
+        InlineBlob::new(fs::read(path)?)
+            .ok()
+            .filter(|blob| blob.sha256() == sha256)
+    } else {
+        None
+    };
+    Ok(Some(ResultLog {
+        sha256,
+        size: Some(size),
+        inline,
+    }))
+}
+
+#[derive(Debug)]
+pub(crate) struct ReportedFailure(ActionFailure);
+
+impl ReportedFailure {
+    pub(crate) fn code(&self) -> u8 {
+        match self.0 {
+            kind if kind.is_final() => 1,
+            ActionFailure::Memory => 2,
+            ActionFailure::SpecRejected => 4,
+            _ => 3,
+        }
+    }
+}
+
+impl std::fmt::Display for ReportedFailure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "exec-action: {}", self.0)
+    }
+}
+
+impl std::error::Error for ReportedFailure {}
+
+#[derive(Debug)]
+struct Failure {
+    kind: ActionFailure,
+    message: String,
+    missing: Option<MissingInput>,
+    memory_cause: Option<&'static str>,
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Failure {}
+
+fn fail(kind: ActionFailure, message: impl Into<String>) -> anyhow::Error {
+    Failure {
+        kind,
+        message: message.into(),
+        missing: None,
+        memory_cause: None,
+    }
+    .into()
+}
+
+fn reject(message: impl Into<String>) -> anyhow::Error {
+    fail(ActionFailure::SpecRejected, message)
+}
+
+fn missing(key: String) -> anyhow::Error {
+    Failure {
+        kind: ActionFailure::InputMissing,
+        message: format!("missing blob {key}"),
+        missing: Some(MissingInput {
+            kind: MissingKind::Blob,
+            key,
+        }),
+        memory_cause: None,
+    }
+    .into()
+}
+
+fn missing_theory(key: String) -> anyhow::Error {
+    Failure {
+        kind: ActionFailure::InputMissing,
+        message: format!("the remote cache is missing theory {key}"),
+        memory_cause: None,
+        missing: Some(MissingInput {
+            kind: MissingKind::Theory,
+            key,
+        }),
+    }
+    .into()
+}

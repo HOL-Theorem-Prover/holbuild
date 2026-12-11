@@ -13,7 +13,9 @@ use super::PlanRecord;
 
 pub(crate) struct StagedInput {
     pub(crate) from: PathBuf,
-    pub(crate) relative: PathBuf,
+    pub(crate) relative: Option<PathBuf>,
+    pub(crate) declared: String,
+    pub(crate) sha256: String,
 }
 
 pub(super) struct Inputs {
@@ -58,7 +60,8 @@ pub(super) fn collect(
     let rules = source.rules();
     let mut lines = Vec::new();
     let mut inputs = Vec::new();
-    let mut staged = Vec::new();
+    let mut source_files = Vec::new();
+    let mut manifest_files = Vec::new();
     if let Some(rules) = rules {
         lines.extend(rules.deps.iter().map(|name| format!("declared_dep={name}")));
         lines.extend(
@@ -69,10 +72,14 @@ pub(super) fn collect(
         );
     }
     for input in declared_inputs(source, facts) {
-        input.append(&mut inputs, &mut staged, record.as_deref_mut())?;
+        let files = if input.label == "source_extra_dep" {
+            &mut source_files
+        } else {
+            &mut manifest_files
+        };
+        input.append(&mut inputs, files, record.as_deref_mut())?;
     }
-    let key = (!inputs.is_empty())
-        .then(|| sha256_hex(format!("holbuild-extra-inputs-v1\n{}", kv::render(&inputs))));
+    let key = extra_inputs_key(inputs.iter().map(String::as_str));
     lines.extend(inputs);
     lines.extend(
         facts
@@ -80,9 +87,10 @@ pub(super) fn collect(
             .iter()
             .map(|path| format!("source_extra_output={path}")),
     );
+    source_files.extend(manifest_files);
     Ok(Inputs {
         lines,
-        staged,
+        staged: source_files,
         key,
         extra_outputs: facts.extra_outputs.iter().cloned().collect(),
     })
@@ -99,6 +107,22 @@ pub(super) struct ExpansionKey {
 pub(super) struct Expansion {
     pub(super) files: Vec<(String, PathBuf)>,
     pub(super) observed: Vec<PathBuf>,
+}
+
+pub(crate) fn extra_inputs_key<'a>(lines: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let inputs = lines
+        .into_iter()
+        .filter(|line| {
+            line.split_once('=').is_some_and(|(key, _)| {
+                matches!(
+                    key,
+                    "extra_dep" | "extra_dep_decl" | "source_extra_dep" | "source_extra_dep_decl"
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    (!inputs.is_empty())
+        .then(|| sha256_hex(format!("holbuild-extra-inputs-v1\n{}", kv::render(&inputs))))
 }
 
 struct Input<'a> {
@@ -148,26 +172,26 @@ impl Input<'_> {
         };
         let label = self.label;
         lines.push(format!("{label}_decl={}", self.path));
-        let mut hashed = files
-            .into_iter()
-            .map(|(relative, path)| {
-                let hash = record
-                    .as_deref_mut()
-                    .map_or_else(|| file_sha256(&path), |record| record.hash(&path))?;
-                let stage_path = under(&base, &relative);
-                if !Path::new(&relative).is_absolute()
-                    && let Ok(relative) = stage_path.strip_prefix(root)
-                {
-                    staged.push(StagedInput {
-                        from: path,
-                        relative: relative.to_owned(),
-                    });
-                }
-                Ok(format!("{label}={relative}@{hash}"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        hashed.sort();
-        lines.extend(hashed);
+        let start = lines.len();
+        for (declared, path) in files {
+            let hash = record
+                .as_deref_mut()
+                .map_or_else(|| file_sha256(&path), |record| record.hash(&path))?;
+            lines.push(format!("{label}={declared}@{hash}"));
+            let target = under(&base, &declared);
+            let relative = if Path::new(&declared).is_absolute() {
+                None
+            } else {
+                target.strip_prefix(root).ok().map(Path::to_owned)
+            };
+            staged.push(StagedInput {
+                from: path,
+                relative,
+                declared,
+                sha256: hash,
+            });
+        }
+        lines[start..].sort_unstable();
         Ok(())
     }
 

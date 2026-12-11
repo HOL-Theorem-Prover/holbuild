@@ -184,6 +184,17 @@ impl FileCache<'_> {
         Ok(result)
     }
 
+    pub(crate) fn inventory<T>(&self, body: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _threads = MUTATING_MANIFEST.lock().expect("cache mutation lock");
+        let path = self.locks()?.join("commit.lock");
+        let _commit = if let Some(lock) = RecordLock::try_exclusive(&path)? {
+            lock
+        } else {
+            RecordLock::exclusive(&path)?
+        };
+        body()
+    }
+
     pub(crate) fn evict_blob(&self, body: impl FnOnce() -> Result<bool>) -> Result<bool> {
         let _threads = MUTATING_MANIFEST.lock().expect("cache mutation lock");
         let Some(_commit) = RecordLock::try_exclusive(&self.locks()?.join("commit.lock"))? else {

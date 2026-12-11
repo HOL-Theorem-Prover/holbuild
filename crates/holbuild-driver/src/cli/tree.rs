@@ -259,6 +259,7 @@ fn run_action() -> Command {
         "run-action",
         "Run a script in theories' contexts on workers",
     ))
+    .override_usage("holbuild run-action --script S --output NAME ... TARGET ... --remote-exec URL --outputs-dir DIR\n       holbuild run-action --export-only --script S --output NAME ... TARGET ...\n       holbuild run-action --fetch-only --script S --output NAME ... TARGET ... --outputs-dir DIR")
     .args(build_policy())
     .args([
         flag("closure"),

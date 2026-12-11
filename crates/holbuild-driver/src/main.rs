@@ -15,6 +15,7 @@ mod command_summary;
 mod delimiters;
 mod deps_checkpoint;
 mod diagnostics;
+mod exec_action;
 mod execution_options;
 mod execution_plan;
 mod extra_outputs;
@@ -35,6 +36,9 @@ mod project_inputs;
 mod proof_analysis;
 mod proof_checkpoints;
 mod proof_script;
+mod remote;
+mod remote_build;
+mod run_action;
 mod runtime;
 mod saved_state;
 mod scheduler;
@@ -48,6 +52,7 @@ mod theory;
 mod theory_cache;
 mod theory_keys;
 mod theory_manifest;
+mod theory_specs;
 mod timing;
 mod toolchain;
 mod toolchain_archive;
@@ -61,7 +66,7 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::Instant;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use holbuild_core::CacheClient;
 
 use crate::analysis::Analysis;
@@ -74,9 +79,12 @@ use crate::fs_cache::FileCache;
 use crate::lock::ProjectLock;
 use crate::plan::{DraftPlan, Plan, PlanRecord, PlanningInputs, Sigobj, start_plan_record};
 use crate::project::{GeneratorDiagnostics, Graph, Project, TacticTimeouts};
+use crate::remote::Coordinator;
+use crate::remote_build::{RemoteBuild, RemoteMode, RemoteOptions};
 use crate::sources::Kind;
 use crate::theory_cache::TheoryCache;
 use crate::theory_keys::TheoryKeys;
+use crate::theory_specs::SpecExport;
 use crate::toolchain::Toolchain;
 
 fn main() -> ExitCode {
@@ -98,6 +106,18 @@ fn finish(result: &Result<()>, mode: status::Mode) -> u8 {
     match result {
         Ok(()) => 0,
         Err(error) if error.is::<check::CheckFailed>() => 1,
+        Err(error) if error.is::<exec_action::ReportedFailure>() => error
+            .downcast_ref::<exec_action::ReportedFailure>()
+            .expect("matched error")
+            .code(),
+        Err(error)
+            if error.is::<run_action::NeedsRemote>()
+                || error.is::<toolchain::NotRestored>()
+                || error.is::<scheduler::RestoreMiss>() =>
+        {
+            let _ = mode.error(error);
+            75
+        }
         Err(error) if broken_pipe(error) && mode != status::Mode::Json => 0,
         Err(error) => {
             let _ = mode.error(error);
@@ -132,7 +152,12 @@ fn dispatch_command(invocation: &Invocation, summary: &mut Summary) -> Result<()
         "build" if invocation.flag("watch") => {
             watch::build(invocation, |invocation| build(invocation, summary))
         }
-        "build" => build(invocation, summary),
+        "build" | "action-spec" => build(invocation, summary),
+        "exec-action" => exec_action::invoke(invocation),
+        "run-action" => {
+            run_action::run(run_action::Options::parse(invocation)?, &mut summary.fleet)
+        }
+        "sandbox-check" => exec_action::sandbox_check(),
         "context" => context(invocation),
         "buildhol" => buildhol(invocation),
         "heap" | "executable" | "clean" => artifact::run(invocation, summary),
@@ -171,9 +196,6 @@ fn buildhol(invocation: &Invocation) -> Result<()> {
 }
 
 pub(crate) fn build(invocation: &Invocation, summary: &mut Summary) -> Result<()> {
-    if invocation.value("remote-exec").is_some() {
-        bail!("holbuild build --remote-exec: not supported by this build yet");
-    }
     build_and_inspect(invocation, &invocation.targets, summary, |_, _, _| Ok(()))
 }
 
@@ -199,7 +221,12 @@ impl<'a> Resolved<'a> {
             invocation.value("remote-cache").map(String::as_str),
             crate::project::offline(),
         )?;
-        let toolchain = Toolchain::ensure(graph.hol()?, cache_root, kernel, jobs, remote.as_ref())?;
+        let hol = graph.hol()?;
+        let toolchain = if invocation.flag("remote-only") && invocation.command == "build" {
+            Toolchain::restore(hol, cache_root, kernel, remote.as_ref())?
+        } else {
+            Toolchain::ensure(hol, cache_root, kernel, jobs, remote.as_ref())?
+        };
         Ok(Self {
             graph,
             toolchain,
@@ -229,7 +256,14 @@ pub(crate) fn build_and_inspect(
     } = Resolved::new(invocation, &project, &cache_root)?;
     let holbuild_dir = project.holbuild_dir();
     let dry_run = invocation.flag("dry-run");
-    let operation = if dry_run { "dry-run" } else { "build" };
+    let export = invocation.command == "action-spec";
+    let operation = if export {
+        "action-spec"
+    } else if dry_run {
+        "dry-run"
+    } else {
+        "build"
+    };
     let lock = ProjectLock::acquire(&holbuild_dir, operation)?;
     graph.reset_extra_output_roots(&toolchain)?;
     let workers = if execution.kind == ExecutionKind::ReplOnFailure {
@@ -241,6 +275,9 @@ pub(crate) fn build_and_inspect(
     let sigobj_dir = toolchain.holdir.join("sigobj");
     let sigobj = Sigobj(&sigobj_dir);
     let run = LocalExecution {
+        invocation,
+        hol: graph.hol()?,
+        remote: remote.as_ref(),
         project: &project,
         holbuild: &holbuild_dir,
         cache_root: &cache_root,
@@ -260,8 +297,7 @@ pub(crate) fn build_and_inspect(
         warn_unreachable: requested.is_empty() && invocation.flag("warn-unreachable"),
         dry_run,
     };
-    let work = run.build(&graph, &targets, summary, inspect)?;
-    if !dry_run {
+    if let Some(work) = run.build(&graph, &targets, summary, inspect)? {
         cache_gc::automatic(&project, lock, &cache_root, work);
     }
     Ok(())
@@ -275,6 +311,9 @@ struct LocalTargets<'a> {
 }
 
 struct LocalExecution<'a> {
+    invocation: &'a Invocation,
+    hol: &'a project::GitDependency,
+    remote: Option<&'a CacheClient>,
     project: &'a Project,
     holbuild: &'a Path,
     cache_root: &'a Path,
@@ -296,7 +335,7 @@ impl LocalExecution<'_> {
         request: &LocalTargets<'_>,
         summary: &mut Summary,
         inspect: impl FnOnce(&Project, &Plan<'_>, &Toolchain) -> Result<()>,
-    ) -> Result<u64> {
+    ) -> Result<Option<u64>> {
         let discover = || {
             let sources = graph.sources(self.toolchain)?;
             let targets = graph
@@ -328,7 +367,7 @@ impl LocalExecution<'_> {
             record.announce_source_owner(&sources[owners[0]].logical);
             let plan = Plan::new(&sources, &owners, self.analysis, self.sigobj)?;
             let keys = plan.input_keys(&self.toolchain.action_key);
-            self.execute(&sources, &plan, &keys, false, summary)?;
+            self.execute(&sources, &plan, &keys, None, summary)?;
             (sources, targets) = discover()?;
             record.restart(&sources, "theories that write SML sources ran");
             self.full_plan(&sources, &targets, &mut record)?
@@ -357,10 +396,12 @@ impl LocalExecution<'_> {
         }
         if request.dry_run {
             plan.describe(&keys);
-            return Ok(0);
+            return Ok(None);
         }
-        let work = self.execute(&sources, &plan, &keys, true, summary)?;
-        inspect(self.project, &plan, self.toolchain)?;
+        let work = self.execute(&sources, &plan, &keys, Some(request), summary)?;
+        if work.is_some() {
+            inspect(self.project, &plan, self.toolchain)?;
+        }
         Ok(work)
     }
 
@@ -474,15 +515,15 @@ impl LocalExecution<'_> {
         sources: &[crate::sources::Source],
         plan: &Plan<'_>,
         keys: &[String],
-        primary: bool,
+        request: Option<&LocalTargets<'_>>,
         summary: &mut Summary,
-    ) -> Result<u64> {
+    ) -> Result<Option<u64>> {
         let theory_keys = TheoryKeys {
             plan,
             toolchain: self.toolchain.exact_key()?,
             heap_runtime: self.heap_runtime,
         };
-        if primary {
+        if request.is_some() {
             dump_keys_if_requested(&theory_keys, keys)?;
         }
         summary.observe(self.project, plan, sources.len());
@@ -493,31 +534,101 @@ impl LocalExecution<'_> {
             self.sigobj,
             self.options.uses_proof_steps(),
         )?;
-        let mut status = status::Status::new(
-            self.options.mode,
-            self.started,
-            plan.nodes.len(),
-            self.workers,
-        );
-        let result = self.cache.with_cpu_pressure(|| {
-            scheduler::Build {
-                holbuild: self.holbuild,
-                cache_root: self.cache_root,
-                toolchain: self.toolchain,
-                keys,
-                context: &theory_keys,
-                analysis: self.analysis,
-                options: self.options,
-                cache: &self.cache,
-                cache_policy: &self.cache_policy,
-                tactic_timeouts: &tactic_timeouts,
-                check_only: primary && self.options.kind == ExecutionKind::CheckOnly,
-            }
-            .run(self.workers, &mut status, summary)
-        });
-        status.finish()?;
-        result
+        let build = scheduler::Build {
+            holbuild: self.holbuild,
+            cache_root: self.cache_root,
+            toolchain: self.toolchain,
+            keys,
+            context: &theory_keys,
+            analysis: self.analysis,
+            options: self.options,
+            cache: &self.cache,
+            cache_policy: &self.cache_policy,
+            tactic_timeouts: &tactic_timeouts,
+            check_only: request.is_some() && self.options.kind == ExecutionKind::CheckOnly,
+        };
+        if let Some(request) = request {
+            let specs = SpecExport::for_build(
+                self.project,
+                self.hol,
+                &build,
+                !request.requested.is_empty(),
+            );
+            run_planned(
+                self.invocation,
+                &build,
+                summary,
+                &specs,
+                self.remote,
+                self.workers,
+                self.started,
+            )
+        } else {
+            let mut status = status::Status::new(
+                self.options.mode,
+                self.started,
+                plan.nodes.len(),
+                self.workers,
+            );
+            let result = self
+                .cache
+                .with_cpu_pressure(|| build.run(self.workers, &mut status, summary));
+            status.finish()?;
+            result.map(Some)
+        }
     }
+}
+
+fn run_planned(
+    invocation: &Invocation,
+    build: &scheduler::Build<'_>,
+    summary: &mut Summary,
+    specs: &SpecExport<'_>,
+    remote: Option<&CacheClient>,
+    workers: usize,
+    started: Instant,
+) -> Result<Option<u64>> {
+    let probes = build.cache_policy.prefetch.unwrap_or(16);
+    let status_mode = status::Mode::for_matches(&invocation.options);
+    let quiet = status_mode == status::Mode::Quiet;
+    if invocation.command == "action-spec" {
+        SpecExport::check_export(invocation.kernel(), build.cache_policy.disabled)?;
+        specs.print(remote, invocation.flag("upload"), probes, quiet)?;
+        return Ok(None);
+    }
+    let remote_options = RemoteOptions::read(invocation)?;
+    let mut status = status::Status::new(
+        status_mode,
+        started,
+        build.context.plan.nodes.len(),
+        workers,
+    );
+    let result = build.cache.with_cpu_pressure(|| {
+        let Some(options) = &remote_options else {
+            return build.run(workers, &mut status, summary);
+        };
+        let cache =
+            remote.context("--remote-exec needs a remote cache: pass --remote-cache URL")?;
+        let coordinator = Coordinator::new(&options.coordinator)?;
+        SpecExport::check_export(invocation.kernel(), build.cache_policy.disabled)?;
+        RemoteBuild {
+            coordinator: &coordinator,
+            cache,
+            specs,
+            options,
+            probes,
+            quiet,
+        }
+        .run(build, workers, &mut status, summary)
+    });
+    if remote_options
+        .as_ref()
+        .is_some_and(|options| matches!(options.mode, RemoteMode::Detach))
+    {
+        return result.map(|_| None);
+    }
+    status.finish()?;
+    result.map(Some)
 }
 
 fn default_jobs() -> usize {

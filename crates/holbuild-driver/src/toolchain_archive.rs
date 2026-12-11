@@ -81,6 +81,23 @@ impl<'a> ToolchainArchive<'a> {
         Ok(toolchain)
     }
 
+    pub(crate) fn restore_required<T>(
+        &self,
+        entry: &Path,
+        finish: impl FnOnce(&str) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let Some(digest) = self.restore(entry)? else {
+            return Ok(None);
+        };
+        match finish(&digest) {
+            Ok(restored) => Ok(Some(restored)),
+            Err(error) => {
+                fs::remove_dir_all(entry)?;
+                Err(error)
+            }
+        }
+    }
+
     fn restore(&self, final_dir: &Path) -> Result<Option<String>> {
         let Some(record) = self.record(false)? else {
             return Ok(None);

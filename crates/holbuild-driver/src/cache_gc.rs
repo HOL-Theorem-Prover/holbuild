@@ -1,4 +1,7 @@
 mod checkpoints;
+mod worker;
+
+pub(crate) use worker::WorkerCap;
 
 use std::collections::BTreeSet;
 use std::env;

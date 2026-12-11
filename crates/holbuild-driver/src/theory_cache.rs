@@ -35,7 +35,7 @@ pub(crate) struct TheoryFiles<'a> {
     pub(crate) sml: &'a Path,
     pub(crate) dat: &'a Path,
     pub(crate) trace: &'a Path,
-    pub(crate) extra: &'a [ExtraOutput<'a>],
+    pub(crate) extra: Option<&'a [ExtraOutput<'a>]>,
 }
 
 pub(crate) struct TheoryPolicy {
@@ -449,7 +449,7 @@ impl<'a> TheoryCache<'a> {
         {
             blobs.insert(role.to_owned(), self.store_blob(path)?);
         }
-        for extra in files.extra {
+        for extra in files.extra.unwrap_or_default() {
             blobs.insert(extra_role(extra.declaration), self.store_blob(extra.path)?);
         }
         let manifest = TheoryManifest {
@@ -470,6 +470,33 @@ impl<'a> TheoryCache<'a> {
         let digest = file_sha256(path)?;
         self.local.publish_blob(&digest, path)?;
         Ok(digest)
+    }
+
+    pub(crate) fn require_remote(&self, key: &str) -> Result<bool> {
+        let Some(remote) = self.remote else {
+            return Ok(false);
+        };
+        let available = || -> Result<bool> {
+            let read = CacheRead {
+                required: true,
+                revalidate: false,
+            };
+            let Some(entry) = remote.get_action(key, read, |entry| {
+                TheoryManifest::parse(&entry.manifest, key).is_ok()
+            })?
+            else {
+                return Ok(false);
+            };
+            Ok(remote.has_blobs(&entry, read)?)
+        };
+        if available()? {
+            return Ok(true);
+        }
+        if !self.local.action(key).join("manifest").is_file() {
+            return Ok(false);
+        }
+        self.publish_remote(remote, key)?;
+        available()
     }
 
     fn publish_remote(&self, remote: &CacheClient, key: &str) -> Result<()> {
@@ -572,8 +599,20 @@ impl TheoryPolicy {
 }
 
 impl TheoryFiles<'_> {
+    pub(crate) fn mirror(&self) -> io::Result<()> {
+        for path in [self.dat, self.sig, self.sml, self.trace] {
+            if path != self.trace || path.is_file() {
+                copy_atomic(path, &crate::outputs::hol_objs_copy(path))?;
+            }
+        }
+        Ok(())
+    }
+
     fn check(&self, manifest: &TheoryManifest) -> Result<()> {
-        let required = self.extra.iter().map(|extra| extra_role(extra.declaration));
+        let Some(extra) = self.extra else {
+            return Ok(());
+        };
+        let required = extra.iter().map(|extra| extra_role(extra.declaration));
         let present = manifest
             .blobs
             .keys()
@@ -610,8 +649,18 @@ impl TheoryFiles<'_> {
         if let Some(trace) = sources.get("trace") {
             copy_atomic(trace, self.trace)?;
         }
-        for extra in self.extra {
-            copy_atomic(&sources[extra_role(extra.declaration).as_str()], extra.path)?;
+        self.mirror()?;
+        for extra in self.extra.unwrap_or_default() {
+            let role = extra_role(extra.declaration);
+            let digest = &manifest.blobs[&role];
+            if !extra
+                .path
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.is_file())
+                || !file_sha256(extra.path).is_ok_and(|found| found == *digest)
+            {
+                copy_atomic(&sources[role.as_str()], extra.path)?;
+            }
         }
         Ok(())
     }
@@ -691,7 +740,7 @@ mod tests {
                     sml: &source,
                     dat: &data,
                     trace: &original.path().join("trace"),
-                    extra: &[],
+                    extra: Some(&[]),
                 },
                 &TheoryMetadata {
                     parents: Vec::new(),
@@ -707,7 +756,7 @@ mod tests {
             sml: &relocated.join("LargeTheory.sml"),
             dat: &destination,
             trace: &relocated.join("trace"),
-            extra: &[],
+            extra: Some(&[]),
         };
         let policy = TheoryPolicy {
             timeout: None,

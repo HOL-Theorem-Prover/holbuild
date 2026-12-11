@@ -19,14 +19,15 @@ done
 # shellcheck source=lib.sh
 source "$ROOT/tests/lib.sh"
 
-if [[ $# -ne 2 ]]; then
-  echo "usage: tests/differential.sh BASE_HOLBUILD NEW_HOLBUILD" >&2
+if [[ $# -ne 2 && ( $# -ne 4 || ${3:-} != --fleet-toolchain ) ]]; then
+  echo "usage: tests/differential.sh BASE_HOLBUILD NEW_HOLBUILD [--fleet-toolchain ENTRY]" >&2
   exit 2
 fi
 BASE_BIN=$(realpath "$1")
 NEW_BIN=$(realpath "$2")
+FLEET_TOOLCHAIN=${4:-}
 TMP=$(make_temp_dir)
-trap 'cleanup_temp_dir "$TMP"' EXIT
+trap 'cleanup_pids TERM "${server_pid:-}"; cleanup_temp_dir "$TMP"' EXIT
 UNSUPPORTED="not supported by this build yet"
 failed=0
 refused=0
@@ -417,6 +418,118 @@ compare theory-chain-plain . --skip-checkpoints --skip-proof-steps
 theory_chain theory-chain-proof-ir
 compare theory-chain-proof-ir . --skip-checkpoints
 
+theory_spec() {
+  local side=$1 bin=$2 result=$TMP/out/theory-spec/$1
+  shift 2
+  mkdir -p "$result"
+  rm -rf "$P/.holbuild"
+  (
+    use_case_cache "$TMP/cache-$side"
+    cd "$P" || exit
+    "$bin" -j1 --remote-cache "$remote_url" action-spec "$@" > "$result/batch" || exit
+    python3 - "$result" <<'PY'
+from hashlib import sha256
+from pathlib import Path
+import sys
+
+result = Path(sys.argv[1])
+spec_dir = Path(".holbuild/action-specs")
+for row in (result / "batch").read_text().splitlines()[1:]:
+    kind, *fields = row.split()
+    if kind == "action":
+        key, ac_key, spec, label = fields
+        data = (spec_dir / spec).read_bytes()
+        assert sha256(data).hexdigest() == spec
+        assert sha256(data.split(b"\naction-text\n", 1)[1]).hexdigest() == key
+        assert sha256(f"holbuild-remote-ac-v1\n{key}\n".encode()).hexdigest() == ac_key
+        (result / f"{label}.spec").write_bytes(data)
+assert len(list(result.glob("*.spec"))) == 2
+PY
+  )
+}
+
+# Use both declaration sites so their staged paths and order are checked.
+printf 'source input\n' > "$P/src/data.txt"
+printf 'manifest input\n' > "$P/config.txt"
+sed -i '/^Libs Helper$/r /dev/stdin' "$P/src/LeafScript.sml" <<'SML'
+fun holbuild_extra_deps (_ : string list) = ()
+val _ = holbuild_extra_deps ["data.txt"]
+SML
+cat >> "$P/holproject.toml" <<'TOML'
+
+[actions.LeafTheory]
+extra_inputs = ["config.txt"]
+TOML
+
+start_remote_cache_server "$TMP/theory-spec-remote" "$TMP/theory-spec-server" || exit 1
+if theory_spec base "$BASE_BIN" --skip-checkpoints LeafTheory &&
+   theory_spec new "$NEW_BIN" --skip-checkpoints LeafTheory; then
+  verdict theory-spec "$TMP/out/theory-spec/base" "$TMP/out/theory-spec/new"
+else
+  failed=1
+fi
+
+warm_theory_specs() {
+  (
+    use_case_cache "$TMP/theory-spec-worker"
+    cd "$P" || exit
+    "$BASE_BIN" -j1 --remote-cache "$remote_url" action-spec --upload --skip-checkpoints LeafTheory \
+      > "$TMP/theory-upload" || exit
+    local digest
+    while IFS= read -r digest; do
+      HOLBUILD_EXEC_TRUSTED_HOL_REPOSITORIES='*' "$BASE_BIN" --max-heap 768 \
+        --remote-cache "$remote_url" exec-action "$digest" --cache-limit-gb 1000 \
+        > "$TMP/theory-worker.log" 2>&1 || { cat "$TMP/theory-worker.log" >&2; exit 1; }
+    done < <(awk '$1 == "action" {print $4}' "$TMP/theory-upload")
+    "$BASE_BIN" --quiet -j1 --remote-cache "$remote_url" action-spec --skip-checkpoints LeafTheory \
+      > "$TMP/theory-warm-base" || exit
+    "$NEW_BIN" --quiet -j1 --remote-cache "$remote_url" action-spec --skip-checkpoints LeafTheory \
+      > "$TMP/theory-warm-new" || exit
+    printf 'holbuild-action-batch-v1\n' | cmp - "$TMP/theory-warm-base" &&
+      diff -u "$TMP/theory-warm-base" "$TMP/theory-warm-new"
+  )
+}
+if warm_theory_specs; then
+  echo "ok          theory-spec-warm"
+else
+  failed=1
+fi
+
+project run-memory-result
+cat > "$P/run.sml" <<'SML'
+val padding = CharVector.tabulate (65536, fn _ => #"x");
+val _ = List.app (fn _ => TextIO.output (TextIO.stdErr, padding)) [(), (), ()];
+val _ = TextIO.output (TextIO.stdErr, "Run out of store - interrupting threads\n");
+val _ = raise Fail "nested HOL child failed";
+SML
+if exported=$(
+  use_case_cache "$TMP/cache-base"
+  cd "$P" || exit
+  "$BASE_BIN" --remote-cache "$remote_url" run-action --export-only \
+    --script run.sml --output result hol:boolTheory
+); then
+  spec=${exported##* }
+  for side in base new; do
+    case $side in base) bin=$BASE_BIN ;; new) bin=$NEW_BIN ;; esac
+    out=$TMP/out/run-memory-result/$side
+    mkdir -p "$out"
+    (
+      use_case_cache "$TMP/memory-$side"
+      cd "$P" || exit
+      HOLBUILD_EXEC_TRUSTED_HOL_REPOSITORIES='*' "$bin" --remote-cache "$remote_url" \
+        exec-action "$spec" --cache-limit-gb 1000 --result "$out/result" > "$out/stdout" 2> "$out/stderr"
+      status=$?
+      [[ $status == 2 ]] &&
+        require_grep '^status=failed$' "$out/result" &&
+        require_grep '^failure=memory$' "$out/result" &&
+        require_grep '^memory-cause=poly-out-of-store$' "$out/result" &&
+        require_grep 'Run out of store - interrupting threads' "$out/stderr" &&
+        (( $(wc -c < "$out/stderr") < 70000 ))
+    ) || { head -c 2048 "$out/stderr" >&2; failed=1; }
+  done
+else
+  failed=1
+fi
 # Both runs use the same source and per-side cache. Each starts without outputs.
 project theory-cache
 write_action_theorem "$P" Cached "" cached "ACCEPT_TAC TRUTH"
@@ -543,6 +656,168 @@ for side in base new; do
   rm -f "$build_log"
 done
 verdict record-incremental "$TMP/out/record-incremental/base" "$TMP/out/record-incremental/new"
+
+# Observe the action that actually reached the coordinator and ran on its
+# worker. Each driver gets a cold cache and the same Python fleet and release.
+fleet_run() {
+  local side=$1 bin=$2 release=$3 target=${4:-hol:boolTheory} dir=$TMP/fleet-$1 result=$TMP/out/fleet/$1
+  local context=$target
+  if [[ $target == hol:boolTheory ]]; then context=HOL:boolTheory; fi
+  mkdir -p "$result"
+  if ! (cd "$P" && "$ROOT/remote-exec/local-fleet" --workers 1 --keep --dir "$dir" \
+      --toolchain "$FLEET_TOOLCHAIN" --client "$bin" --coordinator "$ROOT" \
+      --worker "$ROOT" --release-fixture "$release" -- \
+      sh -c '
+        if [ "$2" != hol:boolTheory ]; then
+          mkdir -p "$1" || exit
+          holbuild -j1 --max-heap 768 build --skip-checkpoints "${2#*:}" > "$1/build.log" || exit
+        fi
+        holbuild --max-heap 768 run-action --remote-only --remote-exec "$LOCAL_FLEET_URL" \
+          --script run.sml --output result --outputs-dir "$1/outputs" "$2"
+      ' sh "$dir/run" "$target") \
+      > "$result/stdout" 2> "$dir.log"; then
+    cat "$dir.log" >&2
+    return 1
+  fi
+  python3 - "$dir" "$result" "$context" <<'PY'
+import csv
+import hashlib
+from pathlib import Path
+import sys
+
+fleet, result = map(Path, sys.argv[1:3])
+context = sys.argv[3]
+with (fleet / "tables" / "actions.csv").open(newline="") as stream:
+    (action,) = csv.DictReader(stream)
+assert action["theory"] == context, action["theory"]
+assert action["state"] == "done" and action["attempts"] == "1", {
+    field: action[field] for field in ("state", "attempts", "last_failure")
+}
+key, ac_key, spec = (action[field] for field in ("input_key", "ac_key", "spec_sha256"))
+text = (fleet / "remote" / "cas" / spec).read_bytes()
+assert hashlib.sha256(text).hexdigest() == spec
+(result / "action-keys").write_text(f"{key} {ac_key} {spec}\n")
+(result / "action-spec").write_bytes(text)
+outputs = fleet / "run" / "outputs" / Path(*context.split(":"))
+assert (outputs / "result").read_bytes() == b"remote parity\n"
+assert (outputs / "KEY").read_text().strip() == key
+context_record = (outputs / "CONTEXT").read_text().strip()
+assert context_record.split("@")[0] == context
+(result / "context").write_text(context_record)
+(result / "result").write_bytes((outputs / "result").read_bytes())
+PY
+}
+
+fleet_theory() {
+  local side=$1 bin=$2 release=$3 dir=$TMP/fleet-theory-$1 result=$TMP/out/fleet-theory/$1
+  mkdir -p "$result"
+  rm -rf "$P/.holbuild"
+  if ! (cd "$P" && "$ROOT/remote-exec/local-fleet" --workers 1 --keep --dir "$dir" \
+      --toolchain "$FLEET_TOOLCHAIN" --client "$bin" --coordinator "$ROOT" \
+      --worker "$ROOT" --release-fixture "$release" -- \
+      sh -c 'holbuild -j1 --max-heap 768 build --remote-exec "$LOCAL_FLEET_URL" \
+        --remote-only --skip-checkpoints LeafTheory') > "$dir.stdout" 2> "$dir.log"; then
+    cat "$dir.log" >&2
+    return 1
+  fi
+  local theory extension
+  for theory in StemTheory LeafTheory; do
+    for extension in sig sml dat; do
+      test -s "$P/.holbuild/obj/src/$theory.$extension" || return 1
+      cp "$P/.holbuild/obj/src/$theory.$extension" "$result/"
+    done
+  done
+  python3 - "$dir" "$result" <<'PY'
+import csv
+import hashlib
+from pathlib import Path
+import sys
+
+fleet, result = map(Path, sys.argv[1:])
+with (fleet / "tables" / "actions.csv").open(newline="") as stream:
+    actions = sorted(csv.DictReader(stream), key=lambda row: row["theory"])
+assert [row["theory"] for row in actions] == ["fleet-theory:LeafTheory", "fleet-theory:StemTheory"]
+rows = []
+for row in actions:
+    assert row["state"] == "done" and row["attempts"] == "1", {
+        field: row[field] for field in ("theory", "state", "attempts", "last_failure")
+    }
+    label = row["theory"]
+    key, ac_key, spec = (row[field] for field in ("input_key", "ac_key", "spec_sha256"))
+    data = (fleet / "remote" / "cas" / spec).read_bytes()
+    assert hashlib.sha256(data).hexdigest() == spec
+    (result / f"{label}.spec").write_bytes(data)
+    rows.append(f"{label} {key} {ac_key} {spec}\n")
+(result / "action-keys").write_text("".join(rows))
+PY
+}
+
+if [[ -n "$FLEET_TOOLCHAIN" ]]; then
+  FLEET_TOOLCHAIN=$(realpath "$FLEET_TOOLCHAIN")
+  project fleet-parity
+  for side in base new; do
+    case $side in base) bin=$BASE_BIN ;; new) bin=$NEW_BIN ;; esac
+    out=$TMP/out/sandbox-check/$side
+    HOLBUILD_EXEC_TRUSTED_HOL_REPOSITORIES='*' run "$side" "$bin" "$out" . sandbox-check
+    if [[ $(cat "$out/status") != exit=0 ]]; then
+      echo "sandbox-check rejected the Python worker's wildcard trust configuration ($side)" >&2
+      failed=1
+    fi
+  done
+  verdict sandbox-check "$TMP/out/sandbox-check/base" "$TMP/out/sandbox-check/new"
+  cat > "$P/run.sml" <<'SML'
+val dir = valOf (OS.Process.getEnv "HOLBUILD_RUN_OUTPUT_DIR");
+val out = TextIO.openOut (OS.Path.concat (dir, "result"));
+val _ = (TextIO.output (out, "remote parity\n"); TextIO.closeOut out);
+SML
+  release=$TMP/rust-release
+  mkdir -p "$release/bin"
+  ln -s "$NEW_BIN" "$release/bin/holbuild"
+  if fleet_run base "$BASE_BIN" "$ROOT" && fleet_run new "$NEW_BIN" "$ROOT"; then
+    verdict fleet-run-action "$TMP/out/fleet/base" "$TMP/out/fleet/new"
+  else
+    failed=1
+  fi
+  if fleet_run rust-exec "$BASE_BIN" "$release"; then
+    verdict fleet-exec-action "$TMP/out/fleet/base" "$TMP/out/fleet/rust-exec"
+  else
+    failed=1
+  fi
+  theory_chain fleet-theory
+  if fleet_theory base "$BASE_BIN" "$ROOT" && fleet_theory new "$NEW_BIN" "$ROOT"; then
+    verdict fleet-theory "$TMP/out/fleet-theory/base" "$TMP/out/fleet-theory/new"
+  else
+    failed=1
+  fi
+  if fleet_theory rust-exec "$BASE_BIN" "$release"; then
+    verdict fleet-theory-exec-action "$TMP/out/fleet-theory/base" "$TMP/out/fleet-theory/rust-exec"
+  else
+    failed=1
+  fi
+  theory_chain fleet-run-project
+  cat > "$P/run.sml" <<'SML'
+val _ = load "LeafTheory";
+val dir = valOf (OS.Process.getEnv "HOLBUILD_RUN_OUTPUT_DIR");
+val out = TextIO.openOut (OS.Path.concat (dir, "result"));
+val _ = (TextIO.output (out, "remote parity\n"); TextIO.closeOut out);
+SML
+  for side in base new rust-exec; do
+    rm -rf "$P/.holbuild"
+    case $side in
+      base) bin=$BASE_BIN; fixture=$ROOT ;;
+      new) bin=$NEW_BIN; fixture=$ROOT ;;
+      rust-exec) bin=$BASE_BIN; fixture=$release ;;
+    esac
+    fleet_run "project-$side" "$bin" "$fixture" fleet-run-project:LeafTheory || failed=1
+  done
+  if [[ -f $TMP/out/fleet/project-base/result && -f $TMP/out/fleet/project-new/result ]]; then
+    verdict fleet-project-run "$TMP/out/fleet/project-base" "$TMP/out/fleet/project-new"
+  fi
+  if [[ -f $TMP/out/fleet/project-base/result && -f $TMP/out/fleet/project-rust-exec/result ]]; then
+    verdict fleet-project-exec "$TMP/out/fleet/project-base" "$TMP/out/fleet/project-rust-exec"
+  fi
+
+fi
 
 echo "refused by NEW: $refused"
 exit "$failed"

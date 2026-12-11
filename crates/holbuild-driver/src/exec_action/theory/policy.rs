@@ -1,0 +1,123 @@
+use anyhow::Result;
+use holbuild_core::{SpecOption, SpecSwitch};
+
+use crate::execution_options::{CheckpointMode, ExecutionOptions, TacticBudget};
+use crate::theory::TheoryCheckpoint;
+
+use super::super::{Options, reject};
+
+pub(super) struct WorkerPolicy {
+    pub(super) execution: ExecutionOptions,
+    pub(super) proof: bool,
+    pub(super) budget: TacticBudget,
+    pub(super) force: bool,
+    pub(super) checkpoint: TheoryCheckpoint,
+}
+
+impl WorkerPolicy {
+    pub(super) fn read(options: &[&SpecOption], worker: &Options) -> Result<Self> {
+        let switch = |switch: SpecSwitch| {
+            unique(
+                options,
+                |option| match option {
+                    SpecOption::Switch(name, enabled) if *name == switch => Some(*enabled),
+                    _ => None,
+                },
+                &switch.to_string(),
+            )
+        };
+        let proof = switch(SpecSwitch::ProofSteps)?
+            .ok_or_else(|| reject("spec has no option proof-steps"))?;
+        let new_ir =
+            switch(SpecSwitch::NewIr)?.ok_or_else(|| reject("spec has no option new-ir"))?;
+        if proof != new_ir {
+            return Err(reject("the spec's proof-steps and new-ir options disagree"));
+        }
+        let checkpoint = if switch(SpecSwitch::SkipCheckpoints)? == Some(true) {
+            TheoryCheckpoint::None
+        } else if switch(SpecSwitch::NoCheckpointSaves)? == Some(true) {
+            TheoryCheckpoint::Existing
+        } else if switch(SpecSwitch::CheckpointTarget)? == Some(true) {
+            TheoryCheckpoint::SaveContext
+        } else if switch(SpecSwitch::TheoremCheckpoints)? != Some(false) {
+            TheoryCheckpoint::SaveTheorems
+        } else {
+            TheoryCheckpoint::None
+        };
+        let seconds = unique(
+            options,
+            |option| {
+                if let SpecOption::CheckpointSeconds(seconds) = option {
+                    Some(*seconds)
+                } else {
+                    None
+                }
+            },
+            "checkpoint-seconds",
+        )?
+        .unwrap_or(2.0);
+        let mode = match checkpoint {
+            TheoryCheckpoint::None => CheckpointMode::Skip,
+            TheoryCheckpoint::Existing => CheckpointMode::ReadOnly,
+            TheoryCheckpoint::SaveContext | TheoryCheckpoint::SaveTheorems => CheckpointMode::Save,
+        };
+        let execution = ExecutionOptions::for_action(
+            worker.cooperation.clone(),
+            worker.max_heap,
+            mode,
+            seconds,
+            switch(SpecSwitch::TraceSteps)?.unwrap_or(false),
+        );
+        Ok(Self {
+            execution,
+            proof,
+            budget: budget(options)?,
+            force: switch(SpecSwitch::Force)?.unwrap_or(false),
+            checkpoint,
+        })
+    }
+}
+
+fn budget(options: &[&SpecOption]) -> Result<TacticBudget> {
+    let timeout = unique(
+        options,
+        |option| {
+            if let SpecOption::TacticTimeout(timeout) = option {
+                Some(*timeout)
+            } else {
+                None
+            }
+        },
+        "tactic-timeout",
+    )?
+    .ok_or_else(|| reject("spec has no option tactic-timeout"))?;
+    let heavy = unique(
+        options,
+        |option| {
+            if let SpecOption::HeavyTacticTimeout(timeout) = option {
+                Some(*timeout)
+            } else {
+                None
+            }
+        },
+        "heavy-tactic-timeout",
+    )?
+    .unwrap_or_else(|| timeout.map(|secs| secs * 2.0));
+    Ok(TacticBudget {
+        step: timeout,
+        heavy,
+    })
+}
+
+fn unique<T>(
+    options: &[&SpecOption],
+    get: impl Fn(&SpecOption) -> Option<T>,
+    name: &str,
+) -> Result<Option<T>> {
+    let mut values = options.iter().filter_map(|option| get(option));
+    let value = values.next();
+    if values.next().is_some() {
+        return Err(reject(format!("spec has more than one option {name}")));
+    }
+    Ok(value)
+}
