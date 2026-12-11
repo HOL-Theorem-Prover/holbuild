@@ -4,7 +4,7 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use holbuild_core::{ChildOutput, ChildSpec, Supervised};
@@ -14,6 +14,7 @@ use crate::files::write_atomic;
 use crate::kv;
 use crate::machine_memory::MemoryEvents;
 use crate::toolchain::Toolchain;
+use crate::worker_phases::WorkerPhases;
 use holbuild_core::sha256_hex;
 
 const CACHE_VERSION: &str = "holbuild-dependencies-cache-v4";
@@ -81,6 +82,7 @@ pub(crate) struct Request {
 pub(crate) struct Analysis<'a> {
     toolchain: &'a Toolchain,
     worker_env: Option<&'a [(OsString, OsString)]>,
+    worker_phases: Option<&'a WorkerPhases>,
     shared_dir: PathBuf,
     jobs: usize,
 }
@@ -90,13 +92,19 @@ impl<'a> Analysis<'a> {
         Self {
             toolchain,
             worker_env: None,
+            worker_phases: None,
             shared_dir: cache_root.join("analysis"),
             jobs,
         }
     }
 
-    pub(crate) fn on_worker(mut self, env: &'a [(OsString, OsString)]) -> Self {
+    pub(crate) fn on_worker(
+        mut self,
+        env: &'a [(OsString, OsString)],
+        phases: &'a WorkerPhases,
+    ) -> Self {
         self.worker_env = Some(env);
+        self.worker_phases = Some(phases);
         self
     }
 
@@ -344,13 +352,18 @@ impl<'a> Analysis<'a> {
                 Supervised::spawn(&spec)
             }
         };
+        let started = self.worker_phases.map(|_| Instant::now());
         let (child, registration) = if let Some(cancel) = cancel {
             let (child, registration) = cancel.launch(dir.path(), spawn)?;
             (child, Some(registration))
         } else {
             (spawn()?, None)
         };
-        let finished = child.wait()?;
+        let finished = child.wait();
+        if let Some((phases, started)) = self.worker_phases.zip(started) {
+            phases.ran_analyser(started.elapsed());
+        }
+        let finished = finished?;
         drop(registration);
         if let Some(cancel) = cancel {
             cancel.check()?;

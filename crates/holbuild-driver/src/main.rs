@@ -66,6 +66,7 @@ mod timing;
 mod toolchain;
 mod toolchain_archive;
 mod watch;
+mod worker_phases;
 
 use std::env;
 use std::fmt::Write as _;

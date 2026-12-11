@@ -1,15 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::{fs, io};
 
 use anyhow::{Context, Result, bail};
 use holbuild_core::{CacheBlob, CacheClient, CacheRead, RemoteAction, file_sha256, sha256_hex};
 
-use crate::files::copy_atomic;
+use crate::files::{copy_atomic, remove_if_present};
 use crate::kv;
-use crate::local_heap::{place_heap, same_path};
+use crate::local_heap::{StateFamily, same_path};
 use crate::proof_script::{CheckpointKind, ProofScript, SharedCandidate};
 use crate::saved_state::resume_parent;
 use crate::shared_restore::{RestorePhases, Step};
@@ -26,18 +26,21 @@ const READ: CacheRead = CacheRead {
 pub(crate) struct SharedPrefix<'a> {
     remote: &'a CacheClient,
     phases: &'a RestorePhases,
+    store: &'a Path,
     root: PathBuf,
     key: String,
     heap: String,
     index: String,
     resident: Option<Resident>,
     pending: Mutex<Option<PrefixUpload>>,
+    restored: Mutex<Option<StateFamily>>,
 }
 
 #[derive(Clone)]
 pub(crate) struct Resident {
     pub(crate) path: PathBuf,
     pub(crate) blob: CacheBlob,
+    pub(crate) _family: Option<Arc<StateFamily>>,
 }
 
 pub(crate) struct PrefixUpload {
@@ -70,6 +73,7 @@ struct PendingBlob {
 impl<'a> SharedPrefix<'a> {
     pub(crate) fn new(
         remote: &'a CacheClient,
+        store: &'a Path,
         root: PathBuf,
         heap: &str,
         package: &str,
@@ -82,6 +86,7 @@ impl<'a> SharedPrefix<'a> {
         Self {
             remote,
             phases,
+            store,
             root,
             key,
             heap: heap.to_owned(),
@@ -90,6 +95,7 @@ impl<'a> SharedPrefix<'a> {
             )),
             resident: None,
             pending: Mutex::default(),
+            restored: Mutex::default(),
         }
     }
 
@@ -201,26 +207,36 @@ impl<'a> SharedPrefix<'a> {
         let Some(files) = self.select(record, binding)? else {
             return Ok(false);
         };
-        fs::create_dir_all(&self.root)?;
-        let snapshot = tempfile::tempdir_in(&self.root)?;
+        let family_key = binding.resident.map_or_else(
+            || {
+                files
+                    .iter()
+                    .find(|file| file.state)
+                    .expect("shared manifest has a leaf")
+                    .blob
+                    .digest()
+            },
+            |resident| resident.blob.digest(),
+        );
+        let family = StateFamily::open(self.store, family_key)?;
         let marker = checkpoint.path.with_added_extension("ok");
         let marker_file = files
             .iter()
             .find(|file| file.path == marker)
             .context("shared checkpoint has no marker")?;
-        let marker_stage = snapshot.path().join("marker");
+        let marker_stage = family.blob(marker_file.blob.digest());
         self.fetch(binding.key, marker_file.blob, &marker_stage)?;
         if !checkpoint.accepts_marker(&fs::read_to_string(&marker_stage)?) {
             return Ok(false);
         }
-        let mut staged = BTreeMap::new();
         let mut prior = binding.base;
-        for (index, file) in files.iter().filter(|file| file.path != marker).enumerate() {
-            let at = snapshot.path().join(index.to_string());
+        for file in files.iter().filter(|file| file.path != marker) {
+            let at = family.blob(file.blob.digest());
             self.fetch(binding.key, file.blob, &at)?;
             if file.state {
-                if crate::saved_state::has_external_modules(&at)?
-                    || !resume_parent(&at)?.is_some_and(|parent| same_path(&parent, prior))
+                if self.phases.measure(Step::ModuleCheck, || {
+                    crate::saved_state::has_external_modules(&at)
+                })? || !resume_parent(&at)?.is_some_and(|parent| same_path(&parent, prior))
                 {
                     bail!(
                         "shared checkpoint failed validation: {}",
@@ -229,17 +245,18 @@ impl<'a> SharedPrefix<'a> {
                 }
                 prior = &file.path;
             }
-            staged.insert(file.path.clone(), at);
         }
         self.phases.measure(Step::Place, || {
+            remove_if_present(&marker)?;
             for file in files.iter().filter(|file| file.path != marker) {
+                let source = family.blob(file.blob.digest());
                 if file.state {
-                    place_heap(&staged[&file.path], &file.path)?;
+                    family.place(file.blob.digest(), &file.path)?;
                 } else {
-                    copy_atomic(&staged[&file.path], &file.path)?;
+                    self.copy_sidecar(&source, file)?;
                 }
             }
-            copy_atomic(&marker_stage, &marker)
+            self.copy_sidecar(&marker_stage, marker_file)
         })?;
         if !binding.candidate.usable() {
             crate::proof_checkpoints::remove_checkpoint(&checkpoint.path)?;
@@ -248,6 +265,7 @@ impl<'a> SharedPrefix<'a> {
                 checkpoint.path.display()
             );
         }
+        *self.restored.lock().expect("restored family") = Some(family);
         let kind = binding.candidate.kind.tag();
         let standalone = if binding.resident.is_some() {
             ""
@@ -266,6 +284,10 @@ impl<'a> SharedPrefix<'a> {
     }
 
     fn fetch(&self, key: &str, blob: &CacheBlob, destination: &Path) -> Result<()> {
+        if file_sha256(destination).is_ok_and(|hash| hash == blob.digest()) {
+            self.phases.store_hit();
+            return Ok(());
+        }
         let fetched = self.phases.measure(Step::Fetch, || {
             self.remote
                 .fetch_blob(blob.digest(), Some(blob.size()), destination)
@@ -277,6 +299,12 @@ impl<'a> SharedPrefix<'a> {
             );
         }
         self.phases.downloaded(blob.size(), false);
+        Ok(())
+    }
+
+    fn copy_sidecar(&self, source: &Path, file: &EntryFile<'_>) -> io::Result<()> {
+        copy_atomic(source, &file.path)?;
+        self.phases.copied(file.blob.size());
         Ok(())
     }
 
@@ -590,9 +618,9 @@ struct EntryFile<'a> {
 }
 
 impl PrefixUpload {
-    pub(crate) fn publish(self, remote: &CacheClient) -> Result<u64> {
+    pub(crate) fn publish(self, remote: &CacheClient, reads: &mut u64) -> Result<u64> {
         if let Some(target) = &self.target
-            && !target.current(remote)?
+            && !target.current(remote, reads)?
         {
             println!("the shared deps-loaded heap was replaced: not publishing its checkpoints");
             return Ok(0);
@@ -606,7 +634,7 @@ impl PrefixUpload {
             }
         }
         if let Some(target) = &self.target
-            && !target.current(remote)?
+            && !target.current(remote, reads)?
         {
             println!("the shared deps-loaded heap was replaced: not publishing its checkpoints");
             return Ok(0);
@@ -627,15 +655,16 @@ impl PrefixUpload {
             }
         }
         if let Some(target) = &self.target {
-            target.update_index(remote, &used)?;
+            target.update_index(remote, &used, reads)?;
         }
         Ok(u64::try_from(used.len())?)
     }
 }
 
 impl UploadHeap {
-    fn current(&self, remote: &CacheClient) -> Result<bool> {
+    fn current(&self, remote: &CacheClient, reads: &mut u64) -> Result<bool> {
         let line = format!("blob={} heap", self.blob.digest());
+        *reads += 1;
         Ok(remote
             .get_action(&self.key, READ, |record| {
                 record.manifest.lines().any(|entry| entry == line)
@@ -643,10 +672,11 @@ impl UploadHeap {
             .is_some())
     }
 
-    fn update_index(&self, remote: &CacheClient, used: &[String]) -> Result<()> {
+    fn update_index(&self, remote: &CacheClient, used: &[String], reads: &mut u64) -> Result<()> {
         if used.is_empty() {
             return Ok(());
         }
+        *reads += 1;
         let prior = remote.get_action(&self.index, READ, |record| {
             record.manifest.lines().next() == Some(INDEX)
         })?;

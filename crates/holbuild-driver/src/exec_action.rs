@@ -15,7 +15,8 @@ use std::num::NonZeroU32;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use holbuild_core::{
@@ -42,6 +43,7 @@ use spec::RunPlan;
 
 const MAX_INLINE_LOG: u64 = 64 * 1024;
 const RUN_LOG: &str = ".holbuild/run.log";
+const POST_RESULT_BUDGET: Duration = Duration::from_secs(100);
 
 pub(crate) use trust::check_config as sandbox_check;
 
@@ -66,19 +68,32 @@ struct WorkerPublications {
 }
 
 impl WorkerPublications {
-    fn publish(&mut self, cache: &CacheClient) -> Option<u64> {
+    fn publish(&mut self, cache: &CacheClient, reads: &mut u64) -> Option<u64> {
         let prefix = self.prefix.take();
         if let Some(heap) = self.heap.take() {
-            return Some(heap.publish(cache, prefix));
+            return Some(heap.publish(cache, prefix, reads));
         }
         prefix.map(|prefix| {
-            prefix.publish(cache).unwrap_or_else(|error| {
+            prefix.publish(cache, reads).unwrap_or_else(|error| {
                 eprintln!(
                     "holbuild: warning: could not publish the shared failed prefix: {error:#}"
                 );
                 0
             })
         })
+    }
+
+    fn publish_before_result(&mut self, cache: &CacheClient, result: &mut ActionResult) {
+        let sharing = Instant::now();
+        let mut reads = 0;
+        if let Some(published) = self.publish(cache, &mut reads) {
+            result.phases_ms.insert("pubckptn".to_owned(), published);
+            if reads != 0 {
+                result.phases_ms.insert("pubgetn".to_owned(), reads);
+            }
+            let elapsed = u64::try_from(sharing.elapsed().as_millis()).unwrap_or(u64::MAX);
+            result.phases_ms.insert("share".to_owned(), elapsed);
+        }
     }
 }
 
@@ -144,13 +159,19 @@ fn run(options: Options) -> Result<()> {
     let started_ms = now_ms();
     let cache_dir = &options.cache_root;
     let root = ActionRoot::new(cache_dir)?;
+    let reset_ms = now_ms().saturating_sub(started_ms);
     let log_path = root.path.join(RUN_LOG);
     let cancel = Arc::new(Cancellation::default());
     let signal = cancel.clone();
     let interrupt = Interrupt::install(move || signal.stop())?;
     let mut result = ActionResult::new(options.spec.clone(), None, ResultStatus::Built);
     result.phases_ms.insert("started".to_owned(), started_ms);
+    result.phases_ms.insert("reset".to_owned(), reset_ms);
+    let cap_started = now_ms();
     options.cap.sweep(cache_dir, false);
+    result
+        .phases_ms
+        .insert("cap".to_owned(), now_ms().saturating_sub(cap_started));
     let mut publications = WorkerPublications::default();
     let cache = open_cache("exec-action", options.cache_url.as_deref());
     let outcome = match &cache {
@@ -164,33 +185,13 @@ fn run(options: Options) -> Result<()> {
                 outcome = publish_action_log(&options, cache, &log_path, &mut result, outcome);
             }
             if !interrupt.stopped() && outcome.is_err() {
-                let sharing = Instant::now();
-                if let Some(published) = publications.publish(cache) {
-                    result.phases_ms.insert("pubckptn".to_owned(), published);
-                    let elapsed = u64::try_from(sharing.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    result.phases_ms.insert("share".to_owned(), elapsed);
-                }
+                publications.publish_before_result(cache, &mut result);
             }
             outcome
         }
         Err(error) => Err(anyhow::anyhow!("{error:#}")),
     };
-    result.status = match outcome {
-        Ok(status) => status,
-        Err(error) => {
-            let known = error.downcast_ref::<Failure>();
-            let kind = known.map_or(ActionFailure::Internal, |failure| failure.kind);
-            result.memory_cause = known
-                .and_then(|failure| failure.memory_cause)
-                .map(str::to_owned);
-            if let Some(input) = known.and_then(|failure| failure.missing.as_ref()) {
-                result.missing.push(input.clone());
-            }
-            eprintln!("holbuild: exec-action failed: {error:#}");
-            result.detail = Some(format!("{error:#}"));
-            ResultStatus::Failed(kind)
-        }
-    };
+    result.status = record_outcome(&mut result, outcome);
     if let Some(rebuilt) = result.phases_ms.get_mut("rebuilt") {
         *rebuilt = u64::from(result.status == ResultStatus::Built);
     }
@@ -202,15 +203,75 @@ fn run(options: Options) -> Result<()> {
     } else {
         print!("{result}");
     }
+    let reported = Instant::now();
     if let Ok(cache) = &cache {
-        publications.publish(cache);
+        let mut reads = 0;
+        publications.publish(cache, &mut reads);
     }
     remove_worker_tree(&cache_dir.join("checkpoints"))?;
-    options.cap.sweep(cache_dir, true);
+    drop(root);
+    post_result(cache_dir, &options.cap, &interrupt, reported);
     match result.status {
         ResultStatus::Built | ResultStatus::Cached => Ok(()),
         ResultStatus::Failed(kind) => Err(ReportedFailure(kind).into()),
     }
+}
+
+fn record_outcome(result: &mut ActionResult, outcome: Result<ResultStatus>) -> ResultStatus {
+    let error = match outcome {
+        Ok(status) => return status,
+        Err(error) => error,
+    };
+    let known = error.downcast_ref::<Failure>();
+    let kind = known.map_or(ActionFailure::Internal, |failure| failure.kind);
+    result.memory_cause = known
+        .and_then(|failure| failure.memory_cause)
+        .map(str::to_owned);
+    if let Some(input) = known.and_then(|failure| failure.missing.as_ref()) {
+        result.missing.push(input.clone());
+    }
+    eprintln!("holbuild: exec-action failed: {error:#}");
+    result.detail = Some(format!("{error:#}"));
+    ResultStatus::Failed(kind)
+}
+
+fn post_result(cache: &Path, cap: &WorkerCap, interrupt: &Interrupt, reported: Instant) {
+    let lock_path = cache.join("post-result.lock");
+    let status = loop {
+        if interrupt.stopped() {
+            break "cancelled";
+        }
+        match RecordLock::try_exclusive(&lock_path) {
+            Ok(Some(_lock)) => {
+                cap.sweep(cache, true);
+                break if interrupt.stopped() {
+                    "cancelled"
+                } else {
+                    "unscheduled"
+                };
+            }
+            Ok(None) if reported.elapsed() < POST_RESULT_BUDGET => {
+                thread::sleep(Duration::from_millis(100));
+            }
+            Ok(None) => {
+                eprintln!(
+                    "holbuild: warning: the previous action's work after its result still runs: skipping the cache sweep and the module writer"
+                );
+                break "busy";
+            }
+            Err(error) => {
+                eprintln!(
+                    "holbuild: warning: could not lock {}: {error}",
+                    lock_path.display()
+                );
+                break "unscheduled";
+            }
+        }
+    };
+    eprintln!(
+        "holbuild: exec-action after the result (ms): {} modules_ms=0 modules_installed=0/0 modules_probed=0 modules_fetched=0 modules_published=0 modules_writer=none:{status}",
+        reported.elapsed().as_millis()
+    );
 }
 
 fn action_lock(cache: &Path) -> Result<RecordLock> {

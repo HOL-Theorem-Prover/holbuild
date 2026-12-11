@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use holbuild_core::{ChildOutput, ChildSpec, Supervised};
@@ -42,6 +42,7 @@ use crate::statement_diagnostic;
 use crate::status::Mode;
 use crate::theory_manifest::TheoryMetadata;
 use crate::toolchain::{Toolchain, hol_run_args};
+use crate::worker_phases::WorkerPhases;
 
 pub(crate) struct Theory<'a> {
     stage_root: PathBuf,
@@ -72,6 +73,7 @@ pub(crate) struct WorkerChild<'a> {
     pub(crate) capture: Option<Capture>,
     pub(crate) prefix: Option<&'a SharedPrefix<'a>>,
     pub(crate) restore: &'a RestorePhases,
+    pub(crate) phases: &'a WorkerPhases,
 }
 
 pub(crate) struct TheoryRequest<'a> {
@@ -302,7 +304,14 @@ impl<'a> Theory<'a> {
             timeout_marker: self.stage.join("holbuild-tactic-timeout.txt"),
         };
         let mut scan = instrument
-            .then(|| self.proof_analysis(analysis, &run.source_text))
+            .then(|| {
+                let started = self.worker.map(|_| Instant::now());
+                let analysed = self.proof_analysis(analysis, &run.source_text);
+                if let Some((worker, started)) = self.worker.zip(started) {
+                    worker.phases.analysed(started.elapsed());
+                }
+                analysed
+            })
             .transpose()?;
         let placed = heap.and_then(|heap| {
             heap.restore(&run.checkpoint, &run.base_state).inspect_err(|error| {
@@ -457,7 +466,7 @@ impl<'a> Theory<'a> {
                 staged,
             );
             let prefix = self.worker.and_then(|worker| worker.prefix);
-            if let Some(prefix) = prefix
+            if let Some(prefix) = prefix.filter(|_| !run.has_extra_outputs)
                 && let Err(error) = prefix.restore(&script, &run.base_state)
             {
                 eprintln!("holbuild: warning: could not restore shared checkpoint: {error:#}");
@@ -469,10 +478,11 @@ impl<'a> Theory<'a> {
                 let proofs: Vec<_> = scan.proofs.iter().map(|step| &step.declaration).collect();
                 Deferrals::new(&run.source_text, &proofs, pipeline.pruning)
             });
-            let status = self.run_selected(run, Some(&script), deferrals.as_ref())?;
+            let status = self.run_selected(run, Some(&script), deferrals.as_ref());
             if run.checkpoint_mode.saves() {
+                let succeeded = status.as_ref().is_ok_and(|status| *status == 0);
                 if let Some(prefix) =
-                    prefix.filter(|_| status != 0 || run.checkpoint_mode.saves_deps())
+                    prefix.filter(|_| !succeeded || run.checkpoint_mode.saves_deps())
                 {
                     let saved = self
                         .worker
@@ -480,11 +490,11 @@ impl<'a> Theory<'a> {
                         .and_then(Capture::resident);
                     prefix.capture(&script, &run.base_state, saved.as_ref());
                 }
-                if status == 0 {
+                if succeeded {
                     script.clear_failed_prefixes()?;
                 }
             }
-            Ok(status)
+            status
         } else if let Some(pipeline) = run.pipeline {
             let proofs = ProofAnalysis::boundaries(analysis, &self.source.path, self.cancel)?;
             let definitions = Deferrals::new(
@@ -651,6 +661,13 @@ impl<'a> Theory<'a> {
                     context.is_none_or(|context| failed.boundary() >= context.boundary)
                 });
             if let Some(failed) = failed {
+                if let Some(worker) = self.worker {
+                    worker.restore.resumed_prefix(
+                        failed.boundary(),
+                        failed.leaves,
+                        failed.first_changed_byte(),
+                    );
+                }
                 let policy = ScriptPolicy {
                     contexts: policy.contexts && deps.is_some(),
                     ..*policy
@@ -902,6 +919,7 @@ impl<'a> Theory<'a> {
             remove_checkpoint(&self.stage.join("holbuild-termination-repl.save"))?;
         }
         fs::create_dir_all(self.log.parent().unwrap_or(Path::new(".")))?;
+        let admission_started = Instant::now();
         let reservation = options
             .cooperation
             .as_ref()
@@ -912,6 +930,11 @@ impl<'a> Theory<'a> {
                 )
             })
             .transpose()?;
+        if let Some(worker) = self.worker
+            && reservation.is_some()
+        {
+            worker.phases.admitted(admission_started.elapsed());
+        }
         self.cancel.check()?;
         let mut spec = ChildSpec {
             program: run.toolchain.holdir.join("bin/hol").into_os_string(),
@@ -922,6 +945,7 @@ impl<'a> Theory<'a> {
             oom_score: Some(if ahead.is_some() { 700 } else { 200 }),
             mutation_lease: None,
         };
+        let started = self.worker.map(|_| SystemTime::now());
         let (child, guard) = self.cancel.launch(&self.stage_root, || {
             if let Some(worker) = self.worker {
                 spec.env.extend(worker.env.iter().cloned());
@@ -934,8 +958,11 @@ impl<'a> Theory<'a> {
         let status = crate::timing::detail("build.exec.node.child_run", || match run.pipeline {
             Some(pipeline) => self.watch_pipeline(run, pipeline, ahead, child),
             None => Ok(child.wait()?),
-        })?
-        .code;
+        });
+        if let Some((worker, started)) = self.worker.zip(started) {
+            worker.phases.child(&staged_log, started);
+        }
+        let status = status?.code;
         drop(guard);
         copy_atomic(&staged_log, &self.log)?;
         Ok(status)

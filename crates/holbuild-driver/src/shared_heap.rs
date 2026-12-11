@@ -1,19 +1,17 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use holbuild_core::{
-    CacheBlob, CacheClient, CacheRead, FamilyLease, RemoteAction, file_sha256, sha256_hex,
-};
+use holbuild_core::{CacheBlob, CacheClient, CacheRead, RemoteAction, file_sha256, sha256_hex};
 use uuid::Uuid;
 
 use crate::cancellation::Cancellation;
 use crate::deps_checkpoint::DepsCheckpoint;
-use crate::local_heap::place_heap;
+use crate::local_heap::{StateFamily, place_heap};
 use crate::prelude::sml_string;
 use crate::shared_prefix::{PrefixUpload, Resident, SharedPrefix};
 use crate::shared_restore::{RestorePhases, Step};
@@ -97,7 +95,15 @@ impl SharedHeap<'_> {
         path: &str,
         phases: &'a RestorePhases,
     ) -> SharedPrefix<'a> {
-        SharedPrefix::new(self.remote, root, &self.key, package, path, phases)
+        SharedPrefix::new(
+            self.remote,
+            &self.store,
+            root,
+            &self.key,
+            package,
+            path,
+            phases,
+        )
     }
 
     fn live_claim(&self, owner: &str, seconds: u64) -> Result<bool> {
@@ -156,7 +162,8 @@ impl SharedHeap<'_> {
             return Ok(HeapLookup::Missing);
         };
         let hash = blob.digest();
-        let (_lease, path) = self.local_blob(hash)?;
+        let family = StateFamily::open(&self.store, hash)?;
+        let path = family.blob(hash);
         if file_sha256(&path).is_ok_and(|actual| actual == hash) {
             phases.store_hit();
         } else {
@@ -166,21 +173,28 @@ impl SharedHeap<'_> {
                 })
             })?;
             if !fetched {
+                eprintln!(
+                    "holbuild: warning: the cache lost blob {hash} of shared entry {}",
+                    self.key
+                );
                 return Ok(HeapLookup::Stale(hash.to_owned()));
             }
             phases.downloaded(blob.size(), true);
         }
-        if crate::saved_state::has_external_modules(&path)? {
+        if phases.measure(Step::ModuleCheck, || {
+            crate::saved_state::has_external_modules(&path)
+        })? {
             return Ok(HeapLookup::Stale(hash.to_owned()));
         }
         if !DepsCheckpoint::matches_parent(&path, base) {
             return Ok(HeapLookup::Stale(hash.to_owned()));
         }
-        phases.measure(Step::Place, || checkpoint.place(&path))?;
+        phases.measure(Step::Place, || checkpoint.place_shared(&family, hash))?;
         println!("restored shared deps-loaded heap {hash}");
         Ok(HeapLookup::Hit(Resident {
             path: checkpoint.path.clone(),
             blob: blob.clone(),
+            _family: Some(Arc::new(family)),
         }))
     }
 
@@ -207,13 +221,6 @@ impl SharedHeap<'_> {
         })
     }
 
-    fn local_blob(&self, hash: &str) -> Result<(FamilyLease, PathBuf)> {
-        fs::create_dir_all(&self.store)?;
-        let path = self.store.join(hash).join(hash);
-        let lock = self.store.join(format!("{hash}.lease"));
-        Ok((FamilyLease::shared(&lock)?, path))
-    }
-
     fn report(&self, phase: &str, status: &str, checkpoints: u64) {
         let extra = if phase == "publish" {
             format!(" checkpoints={checkpoints}")
@@ -228,7 +235,12 @@ impl SharedHeap<'_> {
 }
 
 impl HeapPublication {
-    pub(crate) fn publish(self, remote: &CacheClient, checkpoints: Option<PrefixUpload>) -> u64 {
+    pub(crate) fn publish(
+        self,
+        remote: &CacheClient,
+        checkpoints: Option<PrefixUpload>,
+        reads: &mut u64,
+    ) -> u64 {
         let heap = SharedHeap {
             remote,
             store: self.store.clone(),
@@ -239,7 +251,7 @@ impl HeapPublication {
         match self.upload(&heap) {
             Ok(status) => {
                 let count = checkpoints.map_or(0, |checkpoints| {
-                    checkpoints.publish(remote).unwrap_or_else(|error| {
+                    checkpoints.publish(remote, reads).unwrap_or_else(|error| {
                         eprintln!(
                             "holbuild: warning: could not publish shared checkpoints: {error:#}"
                         );
@@ -322,8 +334,8 @@ impl HeapPublication {
         {
             return Ok("failed");
         }
-        let (_lease, stored) = heap.local_blob(&self.hash)?;
-        place_heap(&path, &stored)?;
+        let family = StateFamily::open(&heap.store, &self.hash)?;
+        place_heap(&path, &family.blob(&self.hash))?;
         Ok("published")
     }
 }
@@ -420,6 +432,7 @@ impl Capture {
         Some(Resident {
             path: self.checkpoint.clone(),
             blob: CacheBlob::new(hash, size).ok()?,
+            _family: None,
         })
     }
 

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::files::{remove_if_present, write_atomic};
 use crate::kv;
-use crate::local_heap::{place_heap, same_path};
+use crate::local_heap::{StateFamily, place_heap, same_path};
 use crate::saved_state::resume_parent;
 use crate::sources::Source;
 
@@ -110,9 +110,17 @@ impl DepsCheckpoint {
     }
 
     pub(crate) fn place(&self, stored: &Path) -> io::Result<()> {
+        self.place_with(|| place_heap(stored, &self.path))
+    }
+
+    pub(crate) fn place_shared(&self, family: &StateFamily, digest: &str) -> io::Result<()> {
+        self.place_with(|| family.place(digest, &self.path))
+    }
+
+    fn place_with(&self, place: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         let marker = self.path.with_added_extension("ok");
         remove_if_present(&marker)?;
-        place_heap(stored, &self.path)?;
+        place()?;
         write_atomic(&marker, &self.ok_text)
     }
 

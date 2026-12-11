@@ -24,6 +24,7 @@ use crate::theory::{Theory, TheoryRequest, WorkerChild};
 use crate::theory_cache::{ExtraOutput, TheoryCache, TheoryFiles};
 use crate::theory_manifest::TheoryManifest;
 use crate::toolchain::Toolchain;
+use crate::worker_phases::WorkerPhases;
 
 use self::cutoff::Cutoff;
 use self::policy::WorkerPolicy;
@@ -119,12 +120,14 @@ impl Execution<'_, '_> {
         let root = inputs.root;
         let cache_dir = inputs.local.root;
         let restore = RestorePhases::default();
+        let phases = WorkerPhases::default();
         let mut worker = WorkerChild {
             env: super::private_environment(root)?,
             checkpoint_root: cache_dir.to_owned(),
             capture: None,
             prefix: None,
             restore: &restore,
+            phases: &phases,
         };
         let (loads, context) = self.context(cutoff, toolchain, &worker);
         let context = context.as_deref().unwrap_or(plan.deps_key);
@@ -140,7 +143,7 @@ impl Execution<'_, '_> {
             .filter(|_| self.options.heaps == HeapSharing::All)
             .map(|shared| shared.prefix(inputs, plan, &restore));
         worker.prefix = prefix.as_ref();
-        let analysis = Analysis::new(toolchain, cache_dir, 1).on_worker(&worker.env);
+        let analysis = Analysis::new(toolchain, cache_dir, 1).on_worker(&worker.env, &phases);
         let theory = Theory::new(
             &root.join(".holbuild"),
             source,
@@ -173,6 +176,9 @@ impl Execution<'_, '_> {
             self.result,
         );
         restore.record(&mut self.result.phases_ms);
+        if let Some(&hol) = self.result.phases_ms.get("hol") {
+            phases.record(hol, &mut self.result.phases_ms);
+        }
         self.publications.prefix = prefix.as_ref().and_then(SharedPrefix::publication);
         if let Some(shared) = &shared {
             self.publications.heap = shared.captured(worker.capture.as_ref(), policy);

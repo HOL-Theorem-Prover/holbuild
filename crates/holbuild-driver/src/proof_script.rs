@@ -149,6 +149,17 @@ impl FailedReplay<'_> {
         self.step.source().position.boundary
     }
 
+    pub(crate) fn first_changed_byte(&self) -> Option<usize> {
+        let saved = std::fs::read(self.path().with_added_extension("prefix")).ok()?;
+        let position = self.step.source().position;
+        let common = saved
+            .iter()
+            .zip(position.tactic_text.bytes())
+            .take_while(|(old, current)| **old == *current)
+            .count();
+        position.tactic.start.checked_add(common)
+    }
+
     pub(crate) fn label(&self) -> &str {
         &self.step.source().position.safe_name
     }
