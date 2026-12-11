@@ -22,6 +22,7 @@ mod runtime;
 mod saved_state;
 mod scheduler;
 mod sources;
+mod tactic_timeouts;
 mod targets;
 mod theory;
 mod theory_keys;
@@ -132,7 +133,10 @@ fn build_plan(
     )?;
     let analysis = Analysis::new(toolchain, cache_root, workers);
     let sigobj = toolchain.holdir.join("sigobj");
-    let plan = Plan::new(&sources, &targets, &analysis, &Sigobj(&sigobj))?;
+    let sigobj = Sigobj(&sigobj);
+    let plan = Plan::new(&sources, &targets, &analysis, &sigobj)?;
+    let timeouts = manifest_timeouts(project, &sources, &analysis, &sigobj)?;
+    let execution = invocation.execution.with_manifest(&project.name, timeouts);
     let keys = plan.input_keys(&toolchain.action_key);
     let heap_runtime = plan::heap_runtime_key()?;
     if let BuildMode::ActionSpec(options) = invocation.mode {
@@ -143,7 +147,7 @@ fn build_plan(
             keys: &keys,
             toolchain_key: &toolchain.action_key,
             heap_runtime: &heap_runtime,
-            options: &invocation.execution,
+            options: &execution,
             named_targets: !invocation.targets.is_empty(),
         }
         .print(&options);
@@ -164,7 +168,7 @@ fn build_plan(
         keys: &keys,
         context: &theory_keys,
         analysis: &analysis,
-        options: &invocation.execution,
+        options: &execution,
         verbose: invocation.verbose,
     }
     .run(workers);
@@ -173,6 +177,29 @@ fn build_plan(
         started.elapsed().as_secs_f64()
     );
     result
+}
+
+fn manifest_timeouts(
+    project: &Project,
+    sources: &[sources::Source],
+    analysis: &Analysis<'_>,
+    sigobj: &Sigobj<'_>,
+) -> Result<tactic_timeouts::ManifestTimeouts> {
+    let roots: Vec<_> = sources
+        .iter()
+        .enumerate()
+        .filter(|(_, source)| {
+            source.package.name == project.name
+                && project
+                    .root_tactic_timeouts()
+                    .contains_key(&source.relative_path)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    let entry_plan = (!roots.is_empty())
+        .then(|| Plan::new(sources, &roots, analysis, sigobj))
+        .transpose()?;
+    tactic_timeouts::ManifestTimeouts::read(project, sources, entry_plan.as_ref())
 }
 
 fn default_jobs() -> usize {

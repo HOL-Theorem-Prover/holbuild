@@ -12,15 +12,9 @@ pub(crate) struct ProofIr {
 
 pub(crate) struct Proof {
     pub(crate) kind: String,
-    pub(crate) name: String,
-    pub(crate) safe_name: String,
-    pub(crate) start: usize,
-    pub(crate) boundary: usize,
-    pub(crate) tactic: Range<usize>,
+    pub(crate) position: ProofPosition,
     pub(crate) attrs: Vec<ProofAttribute>,
     pub(crate) prefix_hash: String,
-    pub(crate) local: bool,
-    pub(crate) tactic_text: String,
 }
 
 pub(crate) struct ProofAttribute {
@@ -29,7 +23,14 @@ pub(crate) struct ProofAttribute {
 }
 
 pub(crate) struct Termination {
+    pub(crate) position: ProofPosition,
+    pub(crate) induction: String,
+    pub(crate) scope: Vec<String>,
+}
+
+pub(crate) struct ProofPosition {
     pub(crate) name: String,
+    pub(crate) safe_name: String,
     pub(crate) start: usize,
     pub(crate) boundary: usize,
     pub(crate) tactic: Range<usize>,
@@ -146,16 +147,18 @@ impl Proof {
             bail!("bad analyser boundary record");
         };
         Ok(Some(Self {
+            position: ProofPosition::parse(
+                name,
+                safe_name,
+                start,
+                boundary,
+                tactic_start.as_str()..tactic_end.as_str(),
+                local,
+                tactic_text,
+            )?,
             kind: kind.clone(),
-            name: name.clone(),
-            safe_name: safe_name.clone(),
-            start: start.parse()?,
-            boundary: boundary.parse()?,
-            tactic: tactic_start.parse()?..tactic_end.parse()?,
             attrs: proof_attrs(attrs)?,
             prefix_hash: prefix_hash.clone(),
-            local: local.parse()?,
-            tactic_text: tactic_text.clone(),
         }))
     }
 }
@@ -164,7 +167,7 @@ impl Termination {
     fn parse(fields: &[String]) -> Result<Option<Self>> {
         let [
             name,
-            _,
+            safe_name,
             start,
             _,
             boundary,
@@ -175,20 +178,51 @@ impl Termination {
             _,
             local,
             tactic_text,
-            _,
-            _,
+            induction,
+            scope,
         ] = fields
         else {
             bail!("bad analyser termination record");
         };
         Ok(Some(Self {
-            name: name.clone(),
+            position: ProofPosition::parse(
+                name,
+                safe_name,
+                start,
+                boundary,
+                tactic_start.as_str()..tactic_end.as_str(),
+                local,
+                tactic_text,
+            )?,
+            induction: induction.clone(),
+            scope: scope
+                .split(',')
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        }))
+    }
+}
+
+impl ProofPosition {
+    fn parse(
+        name: &str,
+        safe_name: &str,
+        start: &str,
+        boundary: &str,
+        tactic: Range<&str>,
+        local: &str,
+        text: &str,
+    ) -> Result<Self> {
+        Ok(Self {
+            name: name.to_owned(),
+            safe_name: safe_name.to_owned(),
             start: start.parse()?,
             boundary: boundary.parse()?,
-            tactic: tactic_start.parse()?..tactic_end.parse()?,
+            tactic: tactic.start.parse()?..tactic.end.parse()?,
             local: local.parse()?,
-            tactic_text: tactic_text.clone(),
-        }))
+            tactic_text: text.to_owned(),
+        })
     }
 }
 

@@ -330,6 +330,18 @@ impl Project {
         &self.manifest
     }
 
+    pub(crate) fn tactic_timeout(&self) -> Option<f64> {
+        self.tactic_timeout
+    }
+
+    pub(crate) fn theory_tactic_timeouts(&self) -> &BTreeMap<String, f64> {
+        &self.theory_tactic_timeouts
+    }
+
+    pub(crate) fn root_tactic_timeouts(&self) -> &BTreeMap<String, Option<f64>> {
+        &self.sources.root_tactic_timeouts
+    }
+
     pub(crate) fn holbuild_dir(&self) -> PathBuf {
         self.artifact_root.join(".holbuild")
     }

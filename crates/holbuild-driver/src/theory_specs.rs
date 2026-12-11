@@ -377,9 +377,9 @@ impl SpecExport<'_> {
         ] {
             lines.push(SpecDirective::Output(role, self.relative(&path)?));
         }
-        let config = self.options;
+        let config = self.options.for_node(node);
         let proof = config.proof_enabled(node);
-        let timeout = config.proof_timeout(node);
+        let timeout = config.tactic_timeout;
         let trace = proof && config.trace_steps;
         let checkpoint = config.all_checkpoints || node.target;
         lines.extend([

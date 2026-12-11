@@ -100,7 +100,9 @@ impl Build<'_> {
         let theory = node.source.kind == Kind::TheoryScript;
         let timeout = self.options.proof_timeout(node);
         let existing = files.metadata().filter(|text| {
-            !node.policy.always_reexecute
+            !(self.options.forces(node)
+                || node.policy.always_reexecute
+                || theory && self.options.trace_steps)
                 && (!theory
                     || (timeout_satisfies(timeout, text) && self.context.outputs_match(node, text)))
         });

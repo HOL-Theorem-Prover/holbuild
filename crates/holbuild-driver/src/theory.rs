@@ -83,6 +83,8 @@ impl<'a> Theory<'a> {
         context: &str,
         options: &ExecutionOptions,
     ) -> Result<()> {
+        let node_options = options.for_node(self.node);
+        let options = &node_options;
         self.prepare()?;
         let source = self.node.source;
         let in_scope = options.includes_package(self.node);
@@ -107,7 +109,16 @@ impl<'a> Theory<'a> {
         let status = if let Some(scan) = &scan {
             let checkpoints =
                 ProofCheckpoints::new(&self.holbuild_dir, source, context, options.tactic_timeout)?;
-            let script = ProofScript::new(&run.source_text, &run.source_name, scan, &checkpoints);
+            let staged =
+                fs::read_to_string(toolchain.holdir.join("src/num/termination/TotalDefn.sig"))
+                    .is_ok_and(|text| text.contains("val complete_definition"));
+            let script = ProofScript::new(
+                &run.source_text,
+                &run.source_name,
+                scan,
+                &checkpoints,
+                staged,
+            );
             if saves {
                 script.prepare_for_save()?;
             }
@@ -132,8 +143,6 @@ impl<'a> Theory<'a> {
 
     fn run_selected(&self, run: &TheoryRun<'_>, script: Option<&ProofScript<'_>>) -> Result<i32> {
         let resume = run.in_scope && run.options.checkpoints != CheckpointMode::Skip;
-        let deps = (resume && run.checkpoint.usable(&run.base_state))
-            .then_some(run.checkpoint.path.as_path());
         let policy = ScriptPolicy {
             options: run.options,
             save: run.saves,
@@ -141,10 +150,37 @@ impl<'a> Theory<'a> {
             share: false,
             timeout_marker: &run.timeout_marker,
         };
-        if resume && let Some((path, status)) = self.try_replay(run, script, deps, &policy)? {
-            if status == 0 || !self.checkpoint_load_failed()? {
-                return Ok(status);
+        if resume && let Some(status) = self.resume(run, script, &policy)? {
+            return Ok(status);
+        }
+        let policy = ScriptPolicy {
+            share: run.saves && !run.saves_contexts,
+            ..policy
+        };
+        self.write_script(script, &policy, &run.source_name, &run.source_text, 0)?;
+        self.run_fresh(run)
+    }
+
+    fn resume(
+        &self,
+        run: &TheoryRun<'_>,
+        script: Option<&ProofScript<'_>>,
+        policy: &ScriptPolicy<'_>,
+    ) -> Result<Option<i32>> {
+        loop {
+            let deps = run
+                .checkpoint
+                .usable(&run.base_state)
+                .then_some(run.checkpoint.path.as_path());
+            let Some((path, status)) = self.try_replay(run, script, deps, policy)? else {
+                break;
+            };
+            if status == 0 {
+                return Ok(Some(status));
             }
+            let Some(failure) = self.checkpoint_load_failure()? else {
+                return Ok(Some(status));
+            };
             let action = if run.options.checkpoints == CheckpointMode::ReadOnly {
                 "not resuming from"
             } else {
@@ -163,17 +199,12 @@ impl<'a> Theory<'a> {
                     }
                 }
             }
-            eprintln!(
-                "holbuild: warning: {action} checkpoint after failed resume: {}",
-                path.display()
-            );
+            eprintln!("holbuild: warning: {action} {failure}: {}", path.display());
+            if !run.saves {
+                break;
+            }
         }
-        let policy = ScriptPolicy {
-            share: run.saves && !run.saves_contexts,
-            ..policy
-        };
-        self.write_script(script, &policy, &run.source_name, &run.source_text, 0)?;
-        self.run_fresh(run)
+        Ok(None)
     }
 
     fn try_replay(
@@ -185,13 +216,14 @@ impl<'a> Theory<'a> {
     ) -> Result<Option<(PathBuf, i32)>> {
         let source = self.node.source;
         if let Some(script) = script.filter(|_| !run.options.trace_steps) {
-            let context = deps.and_then(|path| script.context_replay(path));
+            let contexts = deps.map_or_else(Vec::new, |path| script.context_replays(path));
+            let context = contexts.last();
             let failed = script
-                .failed_replay(&run.base_state, deps)
+                .failed_replays(&run.base_state, deps, &contexts)
+                .into_iter()
+                .next_back()
                 .filter(|failed| {
-                    context
-                        .as_ref()
-                        .is_none_or(|context| failed.boundary() >= context.boundary)
+                    context.is_none_or(|context| failed.boundary() >= context.boundary)
                 });
             if let Some(failed) = failed {
                 let policy = ScriptPolicy {
@@ -218,8 +250,8 @@ impl<'a> Theory<'a> {
                 )?;
                 let position = script.location_text(&source.path, context.boundary);
                 println!(
-                    "resuming {}\n  from: theorem-context checkpoint after {}\n  continuing at: {position}",
-                    source.logical, context.label
+                    "resuming {}\n  from: {} checkpoint after {}\n  continuing at: {position}",
+                    source.logical, context.kind, context.label
                 );
                 return self.run_replay(run, context.path);
             }
@@ -344,21 +376,31 @@ impl<'a> Theory<'a> {
         write_atomic(&self.stage.join(".hol/holbuild-script.sml"), &text)
     }
 
-    fn checkpoint_load_failed(&self) -> io::Result<bool> {
-        let log = fs::read_to_string(&self.log)?;
-        Ok([
+    fn checkpoint_load_failure(&self) -> io::Result<Option<&'static str>> {
+        let contents = fs::read(&self.log)?;
+        let log = String::from_utf8_lossy(&contents);
+        let load_failed = [
             "Couldn't load HOL base-state",
             "selected HOL base-state checkpoint is missing",
             "Structure (HolbuildRuntime) has not been declared",
             "Required module missing or changed",
+        ]
+        .iter()
+        .any(|marker| log.contains(marker));
+        if load_failed {
+            return Ok(Some("invalid checkpoint after HOL state load failure"));
+        }
+        let resume_failed = [
             "failed-prefix checkpoint cannot rewind",
             "failed-prefix checkpoint history does not match metadata",
             "failed-prefix proof path is not present in current proof-ir plan",
             "invalid proof-ir failed-prefix metadata",
+            "termination checkpoint cannot complete in native scope",
             "proof-ir dynamic replay mismatch",
         ]
         .iter()
-        .any(|marker| log.contains(marker)))
+        .any(|marker| log.contains(marker));
+        Ok(resume_failed.then_some("failed-prefix checkpoint after failed resume"))
     }
 
     fn run(
@@ -428,7 +470,8 @@ impl<'a> Theory<'a> {
     ) -> Result<diagnostics::Failure> {
         let log = self.log.with_file_name("instrumented-failure.log");
         copy_atomic(&self.log, &log)?;
-        let text = fs::read_to_string(&log)?;
+        let contents = fs::read(&log)?;
+        let text = String::from_utf8_lossy(&contents);
         let timeout = fs::read_to_string(&run.timeout_marker).ok();
         Ok(diagnostics::FailureReport {
             source: self.node.source,

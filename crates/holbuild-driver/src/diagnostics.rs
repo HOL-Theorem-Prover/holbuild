@@ -2,7 +2,7 @@ use std::fmt::{self, Write as _};
 use std::ops::Range;
 use std::path::Path;
 
-use crate::proof_analysis::ProofAnalysis;
+use crate::proof_analysis::{ProofAnalysis, ProofPosition};
 use crate::sources::Source;
 
 const FAILED: &str = "hol run failed while building theory script";
@@ -26,6 +26,7 @@ impl FailureReport<'_> {
     pub(crate) fn render(&self) -> Failure {
         let lines: Vec<_> = self.log.lines().collect();
         let static_error = static_error(&self.source.path, self.source_text, &lines);
+        let is_static = static_error.is_some();
         let mut detail = if let Some(timeout) = self.timeout {
             timeout_heading(timeout, &self.source.logical)
         } else {
@@ -34,11 +35,21 @@ impl FailureReport<'_> {
         if let Some(fragment) = self.scan.and_then(|scan| Fragment::find(scan, &lines)) {
             fragment.write(&mut detail, &self.source.path, self.source_text);
         }
+        if let Some(scan) = self.scan {
+            append_termination(
+                &mut detail,
+                &self.source.path,
+                self.source_text,
+                scan,
+                &lines,
+            );
+        }
         if let Some(position) = marker(&lines, "holbuild plan position: ") {
             writeln!(detail, "plan position: {position}").ok();
         }
         append_goals(&mut detail, &lines);
-        if self.timeout.is_none() {
+        let has_child_failure = !is_static && append_child_failure(&mut detail, &lines);
+        if self.timeout.is_none() && !has_child_failure {
             writeln!(detail, "{FAILED}").ok();
             if self.log.is_empty() {
                 writeln!(
@@ -133,23 +144,34 @@ impl<'a> Fragment<'a> {
             .proofs
             .iter()
             .map(|step| &step.declaration)
-            .find(|proof| proof.name == name && matches(proof.start, proof.local));
+            .find(|proof| {
+                proof.position.name == name && matches(proof.position.start, proof.position.local)
+            });
         let (unit, declaration, tactic) = if let Some(theorem) = theorem {
             let unit = if theorem.kind == "resume" {
                 "resume"
             } else {
                 "theorem"
             };
-            (unit, theorem.start, theorem.tactic.clone())
+            (
+                unit,
+                theorem.position.start,
+                theorem.position.tactic.clone(),
+            )
         } else {
             let termination = analysis
                 .terminations
                 .iter()
                 .map(|step| &step.declaration)
                 .find(|definition| {
-                    definition.name == name && matches(definition.start, definition.local)
+                    definition.position.name == name
+                        && matches(definition.position.start, definition.position.local)
                 })?;
-            ("termination", termination.start, termination.tactic.clone())
+            (
+                "termination",
+                termination.position.start,
+                termination.position.tactic.clone(),
+            )
         };
         let maximum = tactic.end - tactic.start;
         let span = fragment_span(lines, maximum);
@@ -167,30 +189,31 @@ impl<'a> Fragment<'a> {
         let (header, _) = locate(text, self.declaration);
         let (proof, _) = locate(text, self.tactic.start);
         let first = self.tactic.start + self.span.start;
-        let last = self.tactic.start + self.span.end.saturating_sub(1).max(self.span.start);
-        let (line, col) = locate(text, first);
-        let (end_line, end_col) = locate(text, last);
-        let range = if line == end_line {
-            format!("{line}:{col}-{}", end_col + 1)
-        } else {
-            format!("{line}:{col}-{end_line}:{}", end_col + 1)
-        };
+        let end = self.tactic.start + self.span.end;
         writeln!(output, "{}: {} (line {header})", self.unit, self.name).ok();
-        writeln!(
-            output,
-            "proof: line {proof}\nfragment: {}\nsource: {}:{range}",
-            self.label,
-            path.display()
-        )
-        .ok();
-        excerpt(
-            output,
-            text,
-            line,
-            end_line,
-            (line == end_line).then_some((col, last - first + 1)),
-        );
+        writeln!(output, "proof: line {proof}\nfragment: {}", self.label).ok();
+        write_span(output, path, text, first..end);
     }
+}
+
+fn write_span(output: &mut String, path: &Path, text: &str, span: Range<usize>) {
+    let first = span.start;
+    let last = span.end.saturating_sub(1).max(first);
+    let (line, col) = locate(text, first);
+    let (end_line, end_col) = locate(text, last);
+    let range = if line == end_line {
+        format!("{line}:{col}-{}", end_col + 1)
+    } else {
+        format!("{line}:{col}-{end_line}:{}", end_col + 1)
+    };
+    writeln!(output, "source: {}:{range}", path.display()).ok();
+    excerpt(
+        output,
+        text,
+        line,
+        end_line,
+        (line == end_line).then_some((col, last - first + 1)),
+    );
 }
 
 fn fragment_span(lines: &[&str], max: usize) -> Range<usize> {
@@ -289,4 +312,96 @@ fn append_goals(output: &mut String, lines: &[&str]) {
     {
         writeln!(output, "{line}").ok();
     }
+}
+
+fn append_termination(
+    output: &mut String,
+    path: &Path,
+    text: &str,
+    scan: &ProofAnalysis,
+    lines: &[&str],
+) {
+    let active = lines
+        .rsplit(|line| line.starts_with("holbuild termination definition "))
+        .next()
+        .unwrap_or_default();
+    let Some((index, definition)) = active.iter().enumerate().rev().find_map(|(index, line)| {
+        let goal = line.strip_prefix("holbuild termination condition goal for ")?;
+        let (name, start) = goal.strip_suffix(':')?.rsplit_once(" at ")?;
+        let start = start.parse::<usize>().ok()?;
+        let definition = scan
+            .terminations
+            .iter()
+            .map(|step| &step.declaration.position)
+            .find(|candidate| candidate.name == name && candidate.start == start)?;
+        Some((index, definition))
+    }) else {
+        return;
+    };
+    write_termination_heading(output, path, text, definition);
+    writeln!(output, "termination condition goal:").ok();
+    for line in active[index + 1..]
+        .iter()
+        .take_while(|line| !line.starts_with("holbuild "))
+    {
+        writeln!(output, "{line}").ok();
+    }
+}
+
+fn write_termination_heading(
+    output: &mut String,
+    path: &Path,
+    text: &str,
+    definition: &ProofPosition,
+) {
+    let (declaration, _) = locate(text, definition.start);
+    let (tactic, _) = locate(text, definition.tactic.start);
+    writeln!(
+        output,
+        "termination: {} (line {declaration})\nproof: line {tactic}",
+        definition.name
+    )
+    .ok();
+    write_span(output, path, text, definition.tactic.clone());
+}
+
+fn append_child_failure(output: &mut String, lines: &[&str]) -> bool {
+    let terminal = lines.iter().enumerate().rev().find_map(|(index, line)| {
+        line.strip_prefix("holbuild failure-ready: ")
+            .or_else(|| line.starts_with("Uncaught exception").then_some(*line))
+            .map(|line| (index, line))
+    });
+    if let Some((index, line)) = terminal {
+        writeln!(output, "child failure:\n{line}").ok();
+        let preceding: Vec<_> = lines[..index]
+            .iter()
+            .rev()
+            .filter(|line| !line.starts_with("holbuild "))
+            .take(10)
+            .collect();
+        if !preceding.is_empty() {
+            writeln!(output, "preceding HOL output:").ok();
+            for line in preceding.into_iter().rev() {
+                writeln!(output, "{line}").ok();
+            }
+        }
+        return true;
+    }
+    let Some(index) = lines.iter().rposition(|line| {
+        line.starts_with("Couldn't load HOL base-state")
+            || line.starts_with("HOL message:")
+            || line.starts_with("error in ")
+            || line.contains("Exception raised")
+    }) else {
+        return false;
+    };
+    writeln!(output, "child failure:").ok();
+    for line in lines[index..]
+        .iter()
+        .take(12)
+        .filter(|line| !line.starts_with("holbuild "))
+    {
+        writeln!(output, "{line}").ok();
+    }
+    true
 }

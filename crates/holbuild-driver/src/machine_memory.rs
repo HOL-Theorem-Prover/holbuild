@@ -14,6 +14,7 @@ use holbuild_core::{
 use rustix::fs::{FlockOperation, flock};
 use rustix::io::Errno;
 
+#[derive(Clone)]
 pub(crate) struct Cooperation {
     dir: PathBuf,
     budget: Option<u64>,
