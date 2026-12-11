@@ -579,9 +579,11 @@ fun restore_spec_theory_using preferred remote {files, named} resolver
         {outputs = {sig_path = stem_path ^ ".sig", sml_path = stem_path ^ ".sml", data_path = stem_path ^ ".dat"},
          (* Apart from the sources, so a restored output never replaces an
             input the action fetched by its hash; the build reads none. *)
-         extra_destination = fn decl =>
+         install_extra = fn (decl, hash) =>
            if escapes decl then raise Base.Error ("cache entry " ^ key ^ " has an extra output outside the action root: " ^ decl)
-           else Base.in_root files (Base.normalize_path (String.concatWith "/" [".holbuild/action-extra", key, decl])),
+           else
+             let val path = String.concatWith "/" [".holbuild/action-extra", key, decl]
+             in fetch_spec_blob remote {hash = hash, dst = Base.in_root files (Base.normalize_path path)} end,
          write_manifests = write_manifests}
       handle e as ActionFailed (InputMissing _, _) =>
         (ignore (Cache.drop_cache_manifest_if_unchanged cache key manifest_text);

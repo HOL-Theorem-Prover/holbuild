@@ -533,9 +533,15 @@ fun build_theory dat_hash_cache cache_allowed policy tc project base_context pla
     (Base.claim_extra_outputs project node extra_output_paths;
     List.app
       (fn declaration =>
-          let val destination = HolbuildBuildPlan.extra_output_path node declaration
-          in Base.ensure_parent destination;
-             Base.copy_binary (Base.staged_extra_output_path stage declaration) destination
+          let
+            val destination = HolbuildBuildPlan.extra_output_path node declaration
+            val staged = Base.staged_extra_output_path stage declaration
+            val matches =
+              case Base.existing_extra_output_hash destination of
+                  SOME hash => HolbuildHash.file_sha256 staged = hash
+                | NONE => false
+          in
+            if matches then () else Base.copy_binary staged destination
           end)
       (#extra_outputs action);
     Base.record_materialized_extra_outputs project node extra_output_paths;
