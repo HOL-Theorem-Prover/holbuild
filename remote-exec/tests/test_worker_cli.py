@@ -34,6 +34,30 @@ def test_cone_records_are_off_unless_the_environment_turns_them_on(monkeypatch: 
     assert not parse_args([*ARGS, "--no-cone-records"]).cone_records
 
 
+def test_protection_minutes_come_from_the_option_else_the_environment_else_180(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("REMOTE_EXEC_PROTECTION_MINUTES", raising=False)
+    assert parse_args(ARGS).protection_minutes == 180
+    monkeypatch.setenv("REMOTE_EXEC_PROTECTION_MINUTES", "")
+    assert parse_args(ARGS).protection_minutes == 180
+    monkeypatch.setenv("REMOTE_EXEC_PROTECTION_MINUTES", "10")
+    assert parse_args(ARGS).protection_minutes == 10
+    assert parse_args([*ARGS, "--protection-minutes", "2880"]).protection_minutes == 2880
+
+
+@pytest.mark.parametrize("minutes", ["0", "4", "2881", "1.5", "ten"])
+def test_protection_minutes_must_be_a_whole_number_ecs_accepts(
+    monkeypatch: pytest.MonkeyPatch, minutes: str
+) -> None:
+    monkeypatch.delenv("REMOTE_EXEC_PROTECTION_MINUTES", raising=False)
+    with pytest.raises(SystemExit):
+        parse_args([*ARGS, "--protection-minutes", minutes])
+    monkeypatch.setenv("REMOTE_EXEC_PROTECTION_MINUTES", minutes)
+    with pytest.raises(SystemExit):
+        parse_args(ARGS)
+
+
 @pytest.mark.parametrize("text", ["-1", "nan", "inf"])
 def test_drain_seconds_must_be_finite_and_nonnegative(text: str) -> None:
     with pytest.raises(SystemExit):

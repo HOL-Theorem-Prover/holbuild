@@ -702,8 +702,10 @@ holbuild rejects it where it can detect it (Linux).
 .TP
 .BI \-\-prefetch\-concurrency " N"
 How many remote cache entries a build copies into the local cache at once,
-ahead of the build workers; also limits remote-cache existence checks before
-batch export.
+ahead of the build workers.
+Also limits remote-cache existence checks before batch export and concurrent
+reads when fetching published theory value modules.
+Module fetches use at most 16 concurrent reads.
 Defaults to 50 or twice the number of jobs, whichever is larger.
 Only used with a remote cache.
 .TP

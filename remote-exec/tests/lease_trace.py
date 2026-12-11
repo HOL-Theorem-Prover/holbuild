@@ -68,11 +68,15 @@ NESTED = {
     ("_claim_ahead_in", "claim"),
     ("_end_lease", "give_back"),
     ("_end_lease", "_end_unheld"),
+    ("_end_lease", "_finish_unheld_in_background"),
+    ("_finish_with_batch_lock", "_finish_when_done"),
+    ("_finish_with_batch_lock", "finish_done"),
 }
 CROSS_ACTION_HELPERS = ("_requeue", "_skip", "_end_batch", "_cancel_unfinished", "_finish_if_done", "_add_edge")
 WORKER_REQUESTS = ("heartbeat", "complete", "outlined")
 COORDINATOR_METHODS = (
-    "submit", "cancel", "give_back", "release_unheld", "_end_unheld", "release", "_release_batch", "_run_releases",
+    "submit", "cancel", "give_back", "release_unheld", "_end_unheld", "_finish_unheld_in_background",
+    "release", "_release_batch", "_run_releases",
     "_finish_peers", "_requeue_evicted", "fail_overdue", "finish_done", "_finish_when_done", "delete_expired", "sweep",
     "scale", "_run_scales", "_record_peak", "_log_counted", "queue", "changes", "get",
 )  # fmt: skip
@@ -133,8 +137,7 @@ _writer: ContextVar[Writer | None] = ContextVar("lease_trace_writer", default=No
 
 
 def _openers() -> set[str]:
-    """The coordinator's functions that open a connection themselves (``self.engine.begin`` or ``.connect`` in their
-    own body, nested functions aside)."""
+    """The coordinator's functions that open a connection directly or through its batch transaction contexts."""
     names: set[str] = set()
     for function in ast.walk(ast.parse(COORDINATOR_FILE.read_text())):
         if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
@@ -144,13 +147,12 @@ def _openers() -> set[str]:
             node = todo.pop()
             if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda):
                 continue
-            if (
-                isinstance(node, ast.Attribute)
-                and node.attr in ("begin", "connect")
-                and isinstance(node.value, ast.Attribute)
-                and node.value.attr == "engine"
-            ):
-                names.add(function.name)
+            match node:
+                case (
+                    ast.Attribute(value=ast.Attribute(attr="engine"), attr="begin" | "connect")
+                    | ast.Attribute(value=ast.Name(id="self"), attr="_batch_transaction" | "_revoking_transaction")
+                ):
+                    names.add(function.name)
             todo.extend(ast.iter_child_nodes(node))
     return names
 

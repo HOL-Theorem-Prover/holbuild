@@ -22,7 +22,7 @@ fun probe () =
       ["read", path] =>
         let
           val text = HolbuildBuildExecBase.read_text path
-          val hashes = HolbuildBuildExecTheoryActions.parse_dat_parent_hashes text
+          val hashes = HolbuildBuildExecTheoryActions.read_dat_parent_hashes path
         in
           check "large data file truncated" (size text = 3200000 orelse size text = 3500000);
           check "parent hash lost across a read boundary"
@@ -57,9 +57,10 @@ import subprocess
 import sys
 
 root = Path(sys.argv[1])
+header = b'(theory ("Large" '
 parent = b'("Parent" . "0123456789abcdef0123456789abcdef01234567")'
 for size in (3200000, 3500000):
-    data = b"x" * 65530 + parent
+    data = header.ljust(65530) + parent + b") (core-data\n"
     source = root / "LargeTheory.dat"
     source.write_bytes(data + b"x" * (size - len(data)))
     # Poly/ML 5.9.2's inputAll abort is sensitive to GC scheduling. Repeating

@@ -43,6 +43,7 @@ from helpers import (
     batch_text,
     claim,
     complete,
+    complete_built,
     input_key,
     make_host_report,
     post_claim,
@@ -53,6 +54,7 @@ from helpers import (
     submit,
     submit_as,
     wait_until,
+    watch_batch_turn,
 )
 
 
@@ -185,6 +187,89 @@ def scaled_coordinator(coordinator: Coordinator, tmp_path: Path, script: str) ->
     )
     scaled = Coordinator(coordinator.engine, coordinator.cache, settings)
     return scaled, calls
+
+
+async def test_shadow_counts_sustained_warm_memory_pressure_without_scaling(
+    coordinator: Coordinator, cache: FakeCache, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    scaled, calls = scaled_coordinator(coordinator, tmp_path, "")
+    scaled.settings.warm_workers = 3
+    scaled.settings.max_burst_workers = 60
+    scaled.settings.lease_seconds = 120
+    scaled.settings.scale_down_hold_s = 60
+    caplog.set_level(logging.INFO, logger="uvicorn.scaling")
+    scale_cmd = scaled.settings.scale_cmd
+    scaled.settings.scale_cmd = None
+    now = START
+    scaled.clock = lambda: now
+    warm = make_host_report("warm")
+    short = replace(warm, mem_available=1_450_000_000, leases=1, memory_short=True)
+    identity_only = HostReport(id=warm.id)
+    sampled = False
+
+    async def sample_before_disconnect() -> bool:
+        nonlocal sampled
+        if not sampled:
+            sampled = True
+            await scaled.scale()
+        return True
+
+    app = app_module.create_app(scaled, scaled.settings)
+    async with httpx.AsyncClient(transport=Settled(app, scaled), base_url="http://coordinator.test") as http:
+        await submit(http, ["parent", "child"], [("child", "parent")])
+        leased = await claim(http, worker="warm-0", host=asdict(warm))
+        assert leased is not None
+        token = leased["attempt_token"]
+        await submit(http, ["ready-0", "ready-1"])
+        scaled.settings.scale_cmd = scale_cmd
+        for second, host, candidate, blocked in (
+            (0, short, 0, 0),
+            (10, short, 0, 0),
+            (20, short, 0, 0),
+            (30, warm, 0, 0),
+            (40, short, 0, 0),
+            (70, short, 0, 0),
+            (80, short, 0, 0),
+            (90, short, 0, 0),
+            (100, short, 2, 2),
+            (101, short, 2, 2),
+            (110, short, 2, 2),
+            (120, short, 2, 2),
+            (130, short, 2, 1),
+            (131, short, 2, 1),
+            (141, short, 3, 3),
+            (171, identity_only, 3, 0),
+            (202, warm, 0, 0),
+        ):
+            now = START + timedelta(seconds=second)
+            if second in (40, 80, 120):
+                assert (await http.post(f"/v1/work/{token}/heartbeat", headers=WORKER)).status_code == 200
+            if second == 141:
+                await complete_built(http, cache, token, "parent")
+            workers = ["warm-1", "warm-2" if second <= 100 else "warm-3"]
+            if second >= 141:
+                workers.append("warm-0")
+            for worker in workers:
+                body = app_module.ReportRequest(worker=worker, tier="standard", host=host)
+                response = await http.post("/v1/work/report", json=body.model_dump(), headers=WORKER)
+                assert response.status_code == 204
+            caplog.clear()
+            if second == 131:
+                assert await scaled.claim(
+                    ["standard"], "warm-1", host_id=warm.id, disconnected=sample_before_disconnect,
+                ) is None
+            else:
+                await scaled.scale()
+            ready = 2 if second < 141 else 3
+            assert [record.getMessage() for record in caplog.records if record.name == "uvicorn.scaling"] == [
+                f"would-target={candidate} target=0 candidate-demand={blocked} demand=0 "
+                f"blocked-warm={blocked} ready-standard={ready}"
+            ]
+            status = await scaled.queue()
+            assert status.counts.ready_standard == ready
+            assert status.counts.running_standard == int(second < 141)
+            assert status.desired_burst_workers == 0
+    assert calls.read_text().split() == ["0"]
 
 
 async def test_sweep_runs_the_scale_command_when_the_held_target_changes_and_keeps_it_across_restarts(
@@ -740,15 +825,15 @@ async def test_empty_batch_does_not_request_scaling(
 
 
 def test_quarantined_burst_workers_are_replaced_only_for_demand_beyond_the_actions_waiting_ahead(
-    coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
+    coordinator: Coordinator,
 ) -> None:
     coordinator.settings = coordinator.settings.model_copy(update={"warm_workers": 7, "max_burst_workers": 20})
-    monkeypatch.setattr(coordinator.hosts, "quarantined_workers", lambda _: (0, 4))
     # The burst worker holding the action claimed ahead meets it: nothing to replace a quarantined worker for.
     ahead = QueueCounts(0, 0, 0, 1, 0, waiting_ahead_standard=1)
-    assert coordinator._burst_demand(ahead) == 1
+    assert coordinator._burst_demand(ahead, unavailable_warm=0, unavailable_burst=4) == 1
     # A high-tier action is demand of its own, so the quarantined burst workers are replaced on top of it.
-    assert coordinator._burst_demand(QueueCounts(0, 0, 1, 1, 0, waiting_ahead_standard=1)) == 2 + 4
+    high = QueueCounts(0, 0, 1, 1, 0, waiting_ahead_standard=1)
+    assert coordinator._burst_demand(high, unavailable_warm=0, unavailable_burst=4) == 2 + 4
 
 
 class BurstHosts:
@@ -2625,6 +2710,7 @@ async def test_a_late_peer_wake_cannot_restore_an_old_check(
 
 async def test_a_delayed_ready_write_cannot_wake_a_cancelled_check(
     http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     await save_repeat(http, cache)
     coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
@@ -2647,18 +2733,23 @@ async def test_a_delayed_ready_write_cannot_wake_a_cancelled_check(
         sql_listener(coordinator.engine.sync_engine, "after_cursor_execute", mark_ready_connection),
         sql_listener(coordinator.engine.sync_engine, "checkin", delay_checkin),
     ):
-        submitting = asyncio.create_task(http.post(
-            "/v1/batches", content=batch_text(["edit"], theories={"edit": "repeat"}),
-            headers={**CLIENT, "Holbuild-Batch-Id": str(batch_id)},
-        ))
-        try:
-            await asyncio.wait_for(returned.wait(), 2)
-            assert await coordinator.cancel(batch_id) == "cancelled"
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            submitting = tasks.create_task(http.post(
+                "/v1/batches", content=batch_text(["edit"], theories={"edit": "repeat"}),
+                headers={**CLIENT, "Holbuild-Batch-Id": str(batch_id)},
+            ))
+            try:
+                await returned.wait()
+                with watch_batch_turn(coordinator, batch_id, monkeypatch) as requested:
+                    cancelling = tasks.create_task(coordinator.cancel(batch_id))
+                    await requested.wait()
+                    assert not cancelling.done()
+            finally:
+                resume.set()
+            assert await cancelling == "cancelled"
             made_ready = coordinator.made_ready
-        finally:
-            resume.set()
-            assert (await asyncio.wait_for(submitting, 2)).status_code == 201
-    assert coordinator.made_ready == made_ready
+            assert (await submitting).status_code == 201
+            assert coordinator.made_ready == made_ready
     key = batch_id, input_key("edit")
     assert key not in coordinator.holds.checks
     assert key not in coordinator.check_timers
