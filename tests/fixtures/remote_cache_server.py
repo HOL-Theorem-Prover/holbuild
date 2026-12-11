@@ -21,7 +21,6 @@ port = int(sys.argv[5]) if len(sys.argv) > 5 else 0
 
 action_put_lock = threading.Lock()
 action_put_count = 0
-last_action_get = 0.0
 
 
 def next_action_put():
@@ -127,20 +126,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         while not watched.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
 
-    def hold_cas_get_for_action_get(self) -> None:
-        """control/cas-get-wait-ac: the first CAS GET after it was written is
-        held until an action GET has arrived since then, or 10 s pass;
-        control/cas-get-wait-ac-released says which."""
-        if control is None or not self.path.startswith("/cas/") or not (control / "cas-get-wait-ac").exists():
+    def meet_action_and_cas_gets(self) -> None:
+        """control/overlap-gets: the first action GET and the first CAS GET
+        after it was written each wait, up to 10 s, until the other has
+        arrived; control/overlap-gets-<ac|cas>-met says whether it did."""
+        if control is None or not (control / "overlap-gets").exists():
             return
-        if not self.claim_get_hold(control / "cas-get-wait-ac-held"):
+        kind = "ac" if self.path.startswith("/ac/") else "cas" if self.path.startswith("/cas/") else None
+        if kind is None or not self.claim_get_hold(control / f"overlap-gets-{kind}"):
             return
-        armed = (control / "cas-get-wait-ac").stat().st_mtime
+        other = control / f"overlap-gets-{'cas' if kind == 'ac' else 'ac'}"
         deadline = time.monotonic() + 10
-        while last_action_get < armed and time.monotonic() < deadline:
+        while not other.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
-        released = "ac" if last_action_get >= armed else "timeout"
-        (control / "cas-get-wait-ac-released").write_text(released + "\n", encoding="utf-8")
+        (control / f"overlap-gets-{kind}-met").write_text(("yes" if other.exists() else "no") + "\n", encoding="utf-8")
 
     def gate_cas_put(self, size: int) -> None:
         """Hold a CAS PUT until control/cas-put-release exists: every one while control/cas-put-enable exists, and
@@ -187,11 +186,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return True
 
     def do_GET(self):
-        global last_action_get
         self.record_request()
-        if self.path.startswith("/ac/"):
-            last_action_get = time.time()
-        self.hold_cas_get_for_action_get()
+        self.meet_action_and_cas_gets()
         self.gate_action_get()
         if not self.authorized():
             return
