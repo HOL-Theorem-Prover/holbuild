@@ -389,7 +389,8 @@ handle and saves no extra state.
 A marked build of one theory eligible for remote execution also keeps the
 checkout's inputs in `.holbuild/resubmit/` when it reaches a verdict,
 including a proof failure. It does so even with `HOLBUILD_PLAN_RECORD=off`
-and after each verdict in `--watch` mode.
+and after each verdict in `--watch` mode. Scripts that are themselves generator
+files use the ordinary build path on rechecks.
 Install the standalone Python module with `pip install ./python`. Its
 `holbuild_checkout.validate_checkout` function checks the record against the
 same build invocation and the current checkout without starting a process.

@@ -326,11 +326,13 @@ fun run_once mode tc cli_jobs prepared
             val members = HolbuildPlanRecord.member_kinds graph
             fun prepare () = with_options (prepare_plan (Project.prepare_source_index "build" resolution project))
             val initial = prepare ()
-            val (planned as ({index, targets, plan, toolchain_key, ...}, _, keys), plan_runs) =
+            val (planned as ({index, targets, plan, toolchain_key, ...}, _, keys), members, plan_runs) =
               if probes_may_follow andalso generator_ran () then
-                let val runs = !HolbuildGenerators.runs
-                in (prepare (), runs) end
-              else (initial, generator_runs)
+                let
+                  val runs = !HolbuildGenerators.runs
+                  val members = HolbuildPlanRecord.member_kinds graph
+                in (prepare (), members, runs) end
+              else (initial, members, generator_runs)
             fun record_plan () =
               case stale_source_owner planned of
                   SOME owner =>
@@ -396,7 +398,7 @@ fun run_once mode tc cli_jobs prepared
         val _ = if probes_may_follow then
                   (last_checkout := NONE;
                    Option.app (fn (record : HolbuildPlanRecord.t) =>
-                     HolbuildResubmit.recording (fn () =>
+                     HolbuildResubmit.recording () (fn () =>
                        last_checkout := SOME (HolbuildResubmit.capture project tc targets
                          {toolchain_key = #toolchain_key (#1 planned),
                           action_toolchain_key = #action_toolchain_key record}))) (!last_plan_record))
@@ -459,8 +461,8 @@ fun run_once mode tc cli_jobs prepared
         in
           if not probes_may_follow then run ()
           else
-            let fun write () =
-              HolbuildResubmit.write_checkout project tc (CommandLine.arguments ()) targets (!last_plan_record) (!last_checkout)
+            let val write =
+              HolbuildResubmit.prepare_checkout project tc (CommandLine.arguments ()) targets (!last_plan_record) (!last_checkout)
                 actual_options actual (actual_keys ()) actual_key
             in HolbuildResubmit.on_local_failure actual write run; write () end
         end

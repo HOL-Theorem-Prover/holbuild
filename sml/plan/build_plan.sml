@@ -229,6 +229,7 @@ type t =
    extra_inputs_key_cache : string option option array,
    input_expansions : (string, input_expansion) Binarymap.dict ref,
    input_hashes : (string, string) Binarymap.dict ref,
+   changed_input : string option ref,
    declared_outputs : (string, (string * string list) list) Binarymap.dict ref,
    known_input_keys : known_input_key option array,
    package_tiers : (string * int) list,
@@ -847,6 +848,7 @@ fun assemble {nodes, name_index, roots, selected, analysis, dependency_graph, ho
      extra_inputs_key_cache = Array.array(length selected, NONE),
      input_expansions = ref (Binarymap.mkDict String.compare),
      input_hashes = ref (Binarymap.mkDict String.compare),
+     changed_input = ref NONE,
      declared_outputs = ref (Binarymap.mkDict String.compare),
      known_input_keys = Array.array(length selected, NONE),
      package_tiers =
@@ -976,16 +978,19 @@ fun sort_strings xs =
 
 (* Watch unreadable files too: chmod does not change the containing directory stat.
    Skip .holbuild, which other jobs can change during the walk. *)
-fun files_under abs rel (files, dirs) =
+fun files_under watch_links abs rel (files, dirs) =
   if is_dir abs then
-    List.foldl (fn (name, acc) => files_under (Path.concat(abs, name)) (join rel name) acc)
+    List.foldl (fn (name, acc) => files_under watch_links (Path.concat(abs, name)) (join rel name) acc)
       (files, abs :: dirs)
       (List.filter (fn name => name <> ".holbuild") (list_dir abs))
-  else if readable abs then ((rel, abs) :: files, dirs)
+  else if readable abs then
+    ((rel, abs) :: files, if watch_links andalso HolbuildSourceIndex.is_link abs then abs :: dirs else dirs)
   else (files, abs :: dirs)
 
 fun walked_files_under abs rel =
-  let val (files, dirs) = files_under abs rel ([], [])
+  let
+    val watch_links = case HolbuildManifestUtil.checkout_reads () of HolbuildManifestUtil.Untracked => false | _ => true
+    val (files, dirs) = files_under watch_links abs rel ([], [])
   in {files = rev files, dirs = rev dirs} end
 
 fun expand_extra_dep_walk base decl : input_expansion =
@@ -1009,14 +1014,21 @@ fun expansion_key package base decl = package ^ "\000" ^ base ^ "\000" ^ decl
 (* A later generator can rewrite an input already read by this plan. *)
 fun keeps_inputs plan = not (HolbuildComponentProvider.runs_generators (analysis_state plan))
 
+fun note_changed_input ({changed_input, ...} : t) path =
+  if Option.isSome (!changed_input) then () else changed_input := SOME path
+
+fun changed_input ({changed_input, ...} : t) = !changed_input
+
 fun input_expansion (plan as {input_expansions, ...} : t) expand package base decl =
   let val key = expansion_key package base decl
+      val prior = Binarymap.peek(!input_expansions, key)
   in
-    case if keeps_inputs plan then Binarymap.peek(!input_expansions, key) else NONE of
+    case if keeps_inputs plan then prior else NONE of
         SOME expansion => expansion
       | NONE =>
           let val expansion = expand ()
-          in input_expansions := Binarymap.insert(!input_expansions, key, expansion);
+          in Option.app (fn old => if old = expansion then () else note_changed_input plan decl) prior;
+             input_expansions := Binarymap.insert(!input_expansions, key, expansion);
              expansion
           end
   end
@@ -1025,11 +1037,17 @@ fun remember_input_expansion ({input_expansions, ...} : t) package base decl exp
   input_expansions := Binarymap.insert(!input_expansions, expansion_key package base decl, expansion)
 
 fun input_hash (plan as {input_hashes, ...} : t) path =
-  case if keeps_inputs plan then Binarymap.peek(!input_hashes, path) else NONE of
-      SOME hash => hash
-    | NONE =>
-        let val hash = file_hash path
-        in input_hashes := Binarymap.insert(!input_hashes, path, hash); hash end
+  let val prior = Binarymap.peek(!input_hashes, path)
+  in
+    case if keeps_inputs plan then prior else NONE of
+        SOME hash => hash
+      | NONE =>
+          let val hash = file_hash path
+          in Option.app (fn old => if old = hash then () else note_changed_input plan path) prior;
+             input_hashes := Binarymap.insert(!input_hashes, path, hash);
+             hash
+          end
+  end
 
 fun remember_input_hash ({input_hashes, ...} : t) path hash =
   input_hashes := Binarymap.insert(!input_hashes, path, hash)

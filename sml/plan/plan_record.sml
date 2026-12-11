@@ -666,6 +666,10 @@ fun build dir ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, m
         selected
     val expansions = BP.input_expansions plan
     val input_files = BP.input_hashes plan
+    val _ =
+      if marked then Option.app
+        (fn path => raise Unrecordable ("the plan read different versions of " ^ path)) (BP.changed_input plan)
+      else ()
     fun insert_hash ((path, hash), map) =
       case if marked then Binarymap.peek (map, path) else NONE of
           SOME prior =>

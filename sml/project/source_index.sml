@@ -237,10 +237,10 @@ fun unique_strings values =
     rev acc
   end
 
-fun skip_dir name = String.isPrefix "." name orelse name = "_build"
-
 fun contains_manifest path =
   Option.isSome (HolbuildManifestUtil.select_manifest_in path)
+
+fun skip_dir name = String.isPrefix "." name orelse name = "_build"
 
 fun list_dir path =
   let
@@ -280,7 +280,7 @@ fun classified_entry path name =
       if is_link path' then
         if source_or_manifest name then SOME ("l" ^ name) else NONE
       else if is_dir path' then
-        if name = "_build" then NONE
+        if skip_dir name then NONE
         else SOME ((if is_readable path' then "d" else "D") ^ name)
       else if source_or_manifest name andalso not (generated_theory_artifact name)
       then SOME ((if is_readable path' then "f" else "F") ^ name)
@@ -355,23 +355,21 @@ fun observe_boundary_dir package path =
 fun scan_dir package package_id source_root artifact_root policies generated_paths excludes exclude_globs path acc =
   let
     val stamp = HolbuildStatCache.stat_ident path
-    fun scan_name (name, acc) =
-      let val path' = join path name
+    fun scan_entry (entry, acc) =
+      let val path' = join path (entry_name entry)
       in
-        if is_link path' then acc
-        else if is_dir path' then
-          if skip_dir name orelse not (is_readable path') then acc
-          else if contains_manifest path' then (observe_boundary_dir package path'; acc)
-          else if excluded excludes exclude_globs (relative_path source_root path') then acc
-          else scan_dir package package_id source_root artifact_root policies generated_paths excludes exclude_globs path' acc
-        else if String.isPrefix "." name then acc
-        else if is_readable path' then scan_file package package_id source_root artifact_root policies generated_paths excludes exclude_globs path' acc
-        else acc
+        case String.sub (entry, 0) of
+            #"d" =>
+              if contains_manifest path' then (observe_boundary_dir package path'; acc)
+              else if excluded excludes exclude_globs (relative_path source_root path') then acc
+              else scan_dir package package_id source_root artifact_root policies generated_paths excludes exclude_globs path' acc
+          | #"f" => scan_file package package_id source_root artifact_root policies generated_paths excludes exclude_globs path' acc
+          | _ => acc
       end
-    val names = list_dir_if_readable path
-    val result = List.foldl scan_name acc names
+    val entries = List.mapPartial (classified_entry path) (list_dir_if_readable path)
+    val result = List.foldl scan_entry acc entries
   in
-    observe_dir package path stamp (classified_names path names);
+    observe_dir package path stamp (sort_unique_strings entries);
     result
   end
 
