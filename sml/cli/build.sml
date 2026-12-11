@@ -283,8 +283,10 @@ fun run_once mode tc cli_jobs prepared
                              kernel_variant = #kernel_variant tc, targets = targets}
         fun say text = if HolbuildStatus.verbose_mode () then HolbuildStatus.message_stderr ("holbuild: plan: " ^ text ^ "\n") else ()
         val attempt =
-          case record_mode of
-              HolbuildPlanRecord.Off => HolbuildPlanRecord.Fallback "plan record is off"
+          case (record_mode, HolbuildManifestUtil.checkout_reads ()) of
+              (HolbuildPlanRecord.Off, _) => HolbuildPlanRecord.Fallback "plan record is off"
+            | (_, HolbuildManifestUtil.ConflictingRead path) =>
+                HolbuildPlanRecord.Fallback ("read different versions of " ^ path)
             | _ =>
               if after_owners then HolbuildPlanRecord.Fallback "theories that write SML sources ran"
               else time "plan.record" (fn () =>
@@ -310,13 +312,16 @@ fun run_once mode tc cli_jobs prepared
                   HolbuildPlanRecord.Written => ()
                 | HolbuildPlanRecord.NotWritten reason => say ("plan record not written: " ^ reason)
           in
-            if runs <> !HolbuildGenerators.runs then say "plan record not written: a generator ran"
-            else
-              (last_plan_record := built;
-               if record_mode = HolbuildPlanRecord.Off then ()
-               else if defer_write andalso (record_mode <> HolbuildPlanRecord.Check orelse !planning_ahead)
-               then pending_plan_write := write_now
-               else write_now ())
+            case HolbuildManifestUtil.checkout_reads () of
+                HolbuildManifestUtil.ConflictingRead path => say ("plan record not written: read different versions of " ^ path)
+              | _ =>
+                  if runs <> !HolbuildGenerators.runs then say "plan record not written: a generator ran"
+                  else
+                    (last_plan_record := built;
+                     if record_mode = HolbuildPlanRecord.Off then ()
+                     else if defer_write andalso (record_mode <> HolbuildPlanRecord.Check orelse !planning_ahead)
+                     then pending_plan_write := write_now
+                     else write_now ())
           end
         fun full {reason, record} =
           let

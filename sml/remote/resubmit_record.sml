@@ -288,8 +288,8 @@ fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments
     val _ =
       if HolbuildProject.find_manifest_from (HolbuildProject.source_dir ()) = SOME (#manifest project)
       then () else changed (#manifest project)
-    val _ = List.app (fn (path, digest) =>
-      if Option.isSome digest = present path then () else changed path) (Binarymap.listItems read_manifests)
+    val _ = List.app (fn (path, text) =>
+      if Option.isSome text = present path then () else changed path) (Binarymap.listItems read_manifests)
     val _ = if selected_root = root then () else changed root
     val runtime = map (fn path => OS.Path.concat (root, path)) HolbuildBuildExecProofSetup.runtime_source_files
     val analyser_dir = absolute cwd (HolbuildHolSharedCache.analyser_source_dir ())
@@ -321,7 +321,10 @@ fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments
            HolbuildStatCache.same_ident (before_hash, HolbuildStatCache.ident_of_stat opened) andalso
            (path <> executable orelse HolbuildStatCache.same_ident (before_hash, startup_stamp)) andalso
            (path <> poly orelse HolbuildStatCache.same_ident (before_hash, poly_stamp)) andalso
-           (case Binarymap.peek (read_manifests, path) of SOME expected => expected = SOME hash | NONE => true)
+           (case Binarymap.peek (read_manifests, path) of
+                SOME (SOME text) => HolbuildHash.string_sha256 text = hash
+              | SOME NONE => false
+              | NONE => true)
         then ({path = path, stamp = before_hash, racy = PR.racy_at scan before_hash, hash = hash}, value)
         else changed path
       end
