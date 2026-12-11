@@ -1067,13 +1067,8 @@ fun checked_cache_entry_with preferred allow_timeout_discrepancy {root, input_ke
 
 val checked_cache_entry = checked_cache_entry_with NONE
 
-(* Installs a checked cache entry's outputs at the given paths, its extra
-   outputs with `install_extra`, and its load manifests with `write_manifests`.
-   COPY puts a blob at a path. SML_TEXT gives the text of the .sml blob,
-   which DST may hold after. OBJECT puts an installed file's .hol/objs
-   copy, and REFRESH marks the entry used
-   once its blobs are in place.  Returns the entry's proof timeout and the
-   .sml text written. *)
+(* The `sml_text` callback may return the blob's text without writing it
+   to the destination. *)
 fun install_cache_entry {copy, sml_text, object, refresh} input_key subject
                         {blobs = {sig_hash, sml_hash, dat_hash, trace_hash, extra_hashes, parents, mldeps},
                          proof_timeout, manifest_text = _}
@@ -1115,10 +1110,10 @@ fun materialize_theory_cache keep_checkpoints verify_cache allow_timeout_discrep
     fun install_extra (declaration, hash) =
       let val destination = HolbuildBuildPlan.extra_output_path node declaration
       in
-        if Base.existing_extra_output_hash destination = SOME hash then
-          if HolbuildCache.verify_blob root hash then ()
-          else raise Base.Error ("cache blob missing or corrupt: " ^ hash)
-        else copy_blob verify_cache root hash destination
+        if Base.existing_extra_output_hash destination <> SOME hash then
+          copy_blob verify_cache root hash destination
+        else if HolbuildCache.verify_blob root hash then ()
+        else raise Base.Error ("cache blob missing or corrupt: " ^ hash)
       end
     fun write_manifests metadata =
       (Base.record_materialized_extra_outputs project node extra_output_paths;
