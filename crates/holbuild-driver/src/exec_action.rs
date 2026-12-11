@@ -1,3 +1,4 @@
+mod child;
 mod diagnostics;
 mod run;
 mod spec;
@@ -27,10 +28,12 @@ use crate::project::HolDependency;
 use crate::remote::{CacheClient, open_cache};
 use crate::run_action::cached_run;
 use crate::toolchain::{self, Toolchain};
+use child::now_ms;
 use run::RunStage;
 use spec::RunPlan;
 
 const MAX_INLINE_LOG: u64 = 64 * 1024;
+const RUN_LOG: &str = ".holbuild/run.log";
 
 pub(crate) use trust::check_config as sandbox_check;
 
@@ -130,25 +133,21 @@ impl Options {
 
 pub(crate) fn run(options: Options) -> Result<ExitCode> {
     let started = Instant::now();
+    let started_ms = now_ms();
     let cache_dir = toolchain::cache_root()?;
     let root = ActionRoot::new(&cache_dir)?;
-    let log_path = root.path.join(".holbuild/run.log");
+    let log_path = root.path.join(RUN_LOG);
     let mut result = ActionResult::new(options.spec.clone(), None, ResultStatus::Built);
+    result.phases_ms.insert("started".to_owned(), started_ms);
     let outcome = open_cache("exec-action", options.cache_url.as_deref()).and_then(|cache| {
-        let outcome = execute(
-            &options,
-            &cache,
-            &cache_dir,
-            &root.path,
-            &log_path,
-            &mut result,
-        );
-        if let Err(error) = &outcome
-            && log_path.is_file()
-        {
+        let outcome = execute(&options, &cache, &cache_dir, &root.path, &mut result);
+        if log_path.is_file() {
+            result.phases_ms.insert("logstart".to_owned(), now_ms());
             let inline = options.inline_log
-                && error
-                    .downcast_ref::<Failure>()
+                && outcome
+                    .as_ref()
+                    .err()
+                    .and_then(|error| error.downcast_ref::<Failure>())
                     .is_some_and(|failure| failure.kind.is_final());
             match publish_log(&cache, &log_path, inline) {
                 Ok(log) => result.log = log,
@@ -156,6 +155,7 @@ pub(crate) fn run(options: Options) -> Result<ExitCode> {
                     eprintln!("holbuild: warning: could not publish the action log: {error:#}");
                 }
             }
+            result.phases_ms.insert("logend".to_owned(), now_ms());
         }
         outcome
     });
@@ -180,6 +180,7 @@ pub(crate) fn run(options: Options) -> Result<ExitCode> {
     };
     result.max_heap_mb = options.max_heap.map(|heap| u64::from(heap.get()));
     result.wall_ms = u64::try_from(started.elapsed().as_millis()).ok();
+    result.phases_ms.insert("finished".to_owned(), now_ms());
     if let Some(path) = options.result {
         write_atomic(&path, &result.to_string())?;
     }
@@ -217,7 +218,6 @@ fn execute(
     cache: &CacheClient,
     cache_dir: &Path,
     root: &Path,
-    log: &Path,
     result: &mut ActionResult,
 ) -> Result<ResultStatus> {
     if env::var("HOLBUILD_OFFLINE").as_deref() == Ok("1") {
@@ -254,8 +254,11 @@ fn execute(
         .map(|path| Ok((file_sha256(path)?, path.as_path())))
         .collect::<Result<BTreeMap<_, _>>>()?;
     let stage = RunStage::create(root)?;
-    stage.execute(&plan, &toolchain.holdir, options, cache, &inline, log)?;
-    stage.publish(&plan, run_key, cache)
+    stage.execute(&plan, &toolchain.holdir, options, cache, &inline, result)?;
+    result.phases_ms.insert("publishstart".to_owned(), now_ms());
+    let publication = stage.publish(&plan, run_key, cache);
+    result.phases_ms.insert("publishend".to_owned(), now_ms());
+    publication
 }
 
 fn read_spec(options: &Options, cache: &CacheClient, root: &Path) -> Result<ActionSpec> {

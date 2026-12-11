@@ -5,20 +5,19 @@ use std::fmt::Write as _;
 use std::fs;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use holbuild_core::{
-    ActionFailure, ChildOutput, ChildSpec, ResultStatus, SETUP_FAILED, SpecFile, Supervised,
+    ActionFailure, ActionResult, ChildOutput, ChildSpec, ResultStatus, SETUP_FAILED, SpecFile,
     file_sha256,
 };
 
 use crate::remote::{CacheBlob, CacheClient, CacheRead, RemoteAction};
 
+use super::child::Observation;
 use super::diagnostics::{Diagnostic, child_failure, log_tail, oom_kills};
 use super::spec::{RunPlan, SCRIPT_NAME};
-use super::{Failure, Options, fail, missing};
-use crate::machine_memory::Cooperation;
+use super::{Failure, Options, RUN_LOG, fail, missing};
 
 pub(super) struct RunStage {
     root: PathBuf,
@@ -54,16 +53,28 @@ impl RunStage {
         options: &Options,
         cache: &CacheClient,
         inline: &BTreeMap<String, &Path>,
-        log: &Path,
+        result: &mut ActionResult,
     ) -> Result<()> {
         for file in std::iter::once(&plan.script).chain(plan.support.iter().copied()) {
             self.stage_file(file, cache, inline)?;
         }
         let prelude = self.root.join(".holbuild/run-prelude.sml");
         fs::write(&prelude, prelude_text(&plan.loads))?;
-        let child = self.child(plan, holdir, options.max_heap, log, &prelude);
+        let log = self.root.join(RUN_LOG);
+        let child = self.child(plan, holdir, options.max_heap, &log, &prelude);
         let oom_before = oom_kills();
-        let code = run_hol(&child, options.cooperation.as_ref(), plan.timeout)?;
+        let mut observation = Observation::begin();
+        let outcome = observation.run(&child, options.cooperation.as_ref(), plan.timeout);
+        result.phases_ms.extend(observation.phases());
+        let outcome = outcome?;
+        if outcome.timed_out {
+            let seconds = plan.timeout.expect("only timed runs can expire");
+            return Err(fail(
+                ActionFailure::Timeout,
+                format!("the script ran past its timeout of {seconds} s and was killed"),
+            ));
+        }
+        let code = outcome.code;
         if code == SETUP_FAILED {
             return Err(fail(
                 ActionFailure::Internal,
@@ -71,15 +82,15 @@ impl RunStage {
             ));
         }
         if code != 0 {
-            let (default, message) = child_failure(code, log);
+            let (default, message) = child_failure(code, &log);
             let Diagnostic {
                 kind,
                 message,
                 memory_cause,
-            } = Diagnostic::from_failure(default, message, log, oom_before);
+            } = Diagnostic::from_failure(default, message, &log, oom_before);
             return Err(Failure {
                 kind,
-                message: format!("{message}\n{}", log_tail(log)),
+                message: format!("{message}\n{}", log_tail(&log)),
                 memory_cause,
                 missing: None,
             }
@@ -224,26 +235,6 @@ fn publish_manifest(cache: &CacheClient, key: &str, action: &RemoteAction) -> Re
         ));
     }
     Ok(ResultStatus::Built)
-}
-
-fn run_hol(spec: &ChildSpec, cooperate: Option<&Cooperation>, timeout: Option<u64>) -> Result<i32> {
-    let lease = cooperate.map(Cooperation::reserve).transpose()?;
-    let child = Supervised::spawn_isolated(spec, lease.as_ref())?;
-    drop(lease);
-    let Some(seconds) = timeout else {
-        return Ok(child.wait()?.code);
-    };
-    let Some(deadline) = Instant::now().checked_add(Duration::from_secs(seconds)) else {
-        return Ok(child.wait()?.code);
-    };
-    let finished = child.wait_until(deadline)?;
-    if finished.timed_out {
-        return Err(fail(
-            ActionFailure::Timeout,
-            format!("the script ran past its timeout of {seconds} s and was killed"),
-        ));
-    }
-    Ok(finished.result.code)
 }
 
 fn theory_script(holdir: &Path, theory: &str) -> PathBuf {

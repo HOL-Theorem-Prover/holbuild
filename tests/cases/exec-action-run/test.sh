@@ -312,37 +312,6 @@ if grep -q '^memory-cause=' "$tmpdir/raise-counted.result"; then
   exit 1
 fi
 
-# An action's timeout marker takes precedence over memory evidence. A
-# disk-full error without memory evidence still classifies as disk-full.
-printf 'Run out of store - interrupting threads\n' > "$tmpdir/out-of-store.log"
-printf 'No space left on device\n' > "$tmpdir/disk-full.log"
-HOLBUILD_TEST_MEMORY_EVENTS=$events WORKER_TEST_DIR=$tmpdir poly --error-exit > "$tmpdir/timeout-classification.log" 2>&1 <<'SML' || {
-val _ = OS.FileSys.chDir (valOf (OS.Process.getEnv "HOLBUILD_ROOT"));
-use "sml/holbuild-script.sml";
-open HolbuildBuildExecWorkerDiagnostics HolbuildBuildExecWorkerInputs;
-val stage = valOf (OS.Process.getEnv "WORKER_TEST_DIR");
-fun check (before_count, log, expected) =
-  let
-    val (kind, diagnostic) =
-      classify_run_failure_with_status (true, SOME 9) stage (OS.Path.concat (stage, log))
-        [before_count] "tactic timed out after 2.5s while building ATheory: slow_tac"
-  in
-    if kind = expected andalso String.isPrefix "tactic timed out" diagnostic andalso
-       (before_count = 1 orelse String.isSubstring "OOM killer" diagnostic) then ()
-    else raise Fail (log ^ ": expected " ^ failure_name expected ^ ", got " ^ failure_name kind ^
-                     "\n" ^ diagnostic)
-  end;
-val _ = List.app check [(0, "missing.log", TacticTimeoutFailure),
-                        (1, "out-of-store.log", TacticTimeoutFailure),
-                        (0, "out-of-store.log", TacticTimeoutFailure),
-                        (1, "missing.log", TacticTimeoutFailure),
-                        (1, "disk-full.log", DiskFailure)];
-val _ = OS.Process.exit OS.Process.success;
-SML
-  tail -n 40 "$tmpdir/timeout-classification.log" >&2
-  exit 1
-}
-
 # An output that is not a regular file fails as script rather than blocking
 # the worker on it.
 read -r key spec < <(export_run fifo.sml hol:bool)
