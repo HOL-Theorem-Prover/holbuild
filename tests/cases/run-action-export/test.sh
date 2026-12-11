@@ -29,7 +29,7 @@ write_action_theorem "$project" A bool a_thm 'simp[]'
 cat > "$project/src/helperLib.sml" <<'SML'
 structure helperLib = struct val helper_value = 1 end
 SML
-# Make repeated export hashing observable through the external hasher.
+# Use the same library body size as the export file hashing regression.
 python3 - "$project/src/helperLib.sml" <<'PY'
 import pathlib, sys
 with pathlib.Path(sys.argv[1]).open("a") as out:
@@ -265,54 +265,16 @@ run_export --support "$runner/data/conf.txt" --load helperLib --load bossLib \
 [[ $(key_of spec:CTheory "$tmpdir/export2.txt") == "$c_run_key" ]]
 [[ $(awk '{ print $3 }' "$tmpdir/export2.txt") != $(awk '$1 == "spec:CTheory" { print $3 }' "$tmpdir/export1.txt") ]]
 
-# Fetch-only computes identities without export-only library hashes. An
-# export hashes the shared library once across all contexts and uploads.
-real_sha256sum=$(command -v sha256sum)
-mkdir -p "$tmpdir/bin"
-cat > "$tmpdir/bin/sha256sum" <<SH
-#!/bin/sh
-if [ "\$#" = 1 ] && [ "\$1" = "$project/src/helperLib.sml" ]; then
-  echo hash >> "$tmpdir/library-hashes"
-fi
-exec "$real_sha256sum" "\$@"
-SH
-chmod +x "$tmpdir/bin/sha256sum"
-: > "$tmpdir/library-hashes"
-# sha256sum calls count the library hashes, so libcrypto is kept out.
-export HOLBUILD_TEST_LIBCRYPTO=libholbuild-test-no-such-crypto.so
-PATH="$tmpdir/bin:$PATH" exec_action_client run-action --fetch-only --closure \
+# Fetch-only and export preserve selector order across the shared closure.
+exec_action_client run-action --fetch-only --closure \
   --script "$runner/run.sml" --load helperLib --output result \
   --outputs-dir "$tmpdir/fetched" spec:CTheory spec:BTheory spec:CTheory spec:ATheory \
   > "$tmpdir/fetch.txt"
-[[ ! -s "$tmpdir/library-hashes" ]] || { echo 'fetch-only hashed export libraries' >&2; exit 1; }
 awk '{print $1}' "$tmpdir/fetch.txt" > "$tmpdir/order.txt"
 printf '%s\n' spec:CTheory spec:BTheory spec:ATheory > "$tmpdir/expected-order.txt"
 cmp "$tmpdir/expected-order.txt" "$tmpdir/order.txt"
-PATH="$tmpdir/bin:$PATH" run_export --closure --load helperLib --output result \
+run_export --closure --load helperLib --output result \
   spec:CTheory spec:BTheory spec:CTheory spec:ATheory > "$tmpdir/shared.txt"
-[[ $(wc -l < "$tmpdir/library-hashes") -eq 1 ]] || {
-  echo 'shared library was hashed more than once during export' >&2; exit 1;
-}
-unset HOLBUILD_TEST_LIBCRYPTO
-
-# With libcrypto holbuild starts no sha256sum, where without it the same
-# export does.
-cat > "$tmpdir/bin/sha256sum" <<SH
-#!/bin/sh
-echo "\$*" >> "$tmpdir/sha256sum-calls"
-exec "$real_sha256sum" "\$@"
-SH
-sha256sum_calls() {
-  : > "$tmpdir/sha256sum-calls"
-  PATH="$tmpdir/bin:$PATH" run_export --closure --load helperLib --output result \
-    spec:CTheory spec:BTheory spec:ATheory > /dev/null
-}
-HOLBUILD_TEST_LIBCRYPTO=libholbuild-test-no-such-crypto.so sha256sum_calls
-[[ -s "$tmpdir/sha256sum-calls" ]] || { echo 'the fallback export started no sha256sum' >&2; exit 1; }
-sha256sum_calls
-[[ ! -s "$tmpdir/sha256sum-calls" ]] || {
-  echo 'the export started sha256sum with libcrypto:' >&2; cat "$tmpdir/sha256sum-calls" >&2; exit 1;
-}
 awk '{print $1}' "$tmpdir/shared.txt" > "$tmpdir/order.txt"
 cmp "$tmpdir/expected-order.txt" "$tmpdir/order.txt"
 

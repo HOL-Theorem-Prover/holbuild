@@ -5,10 +5,6 @@ pub(crate) use holbuild_core::{CacheBlob, CacheClient, CacheRead, RemoteAction};
 
 use std::env;
 use std::io::BufReader;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
-use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -17,10 +13,9 @@ use holbuild_core::{
     BatchEvent, BatchEventReader, BatchState, BatchStreamEvent, BatchSubmission, CancelReply,
     HttpBody, HttpClient, HttpTimeout, SubmitReply, read_http_text,
 };
-use signal_hook::consts::{SIGINT, SIGTERM};
-use signal_hook::iterator::{Handle, Signals};
 use uuid::Uuid;
 
+use crate::cancellation::Interrupt;
 use crate::command_summary::{FleetSummary, fleet_now};
 
 use self::endpoint::Endpoint;
@@ -49,6 +44,19 @@ pub(crate) struct SubmitOptions<'a> {
 pub(crate) enum SubmitKind<'a> {
     Run { profile: Option<&'a str> },
     Build(BuildRequest<'a>),
+}
+
+#[derive(Clone, Copy)]
+enum OnUnreachable<'a> {
+    Cancel,
+    LeaveRunning,
+    Reattach(&'a str),
+}
+
+impl<'a> From<Option<&'a str>> for OnUnreachable<'a> {
+    fn from(reattach: Option<&'a str>) -> Self {
+        reattach.map_or(Self::Cancel, Self::Reattach)
+    }
 }
 
 pub(crate) struct BuildRequest<'a> {
@@ -107,9 +115,11 @@ impl Coordinator {
         batch: &BatchSubmission,
         options: &SubmitOptions<'_>,
         summary: &mut FleetSummary,
+        submitted_action: impl FnOnce(),
     ) -> Result<BatchOutcome> {
         let stream = HttpClient::new();
-        let interrupt = Interrupt::install(stream.clone())?;
+        let cancel = stream.clone();
+        let interrupt = Interrupt::install(|| cancel.cancel())?;
         let request_id = Uuid::new_v4().to_string();
         let start = fleet_now();
         let submitted = self.submit(batch, options, &request_id, &stream, &interrupt);
@@ -122,6 +132,7 @@ impl Coordinator {
             .map_or(request_id.as_str(), String::as_str);
         let result = submitted.as_ref().ok().map(|id| {
             eprintln!("holbuild: remote batch {id}");
+            submitted_action();
             if options.detach {
                 Ok(BatchOutcome {
                     id: id.clone(),
@@ -129,9 +140,12 @@ impl Coordinator {
                     events: Events::default(),
                 })
             } else {
-                let reattach = options.reattach.as_deref();
+                let on_unreachable = match options.kind {
+                    SubmitKind::Run { .. } => OnUnreachable::LeaveRunning,
+                    SubmitKind::Build(_) => options.reattach.as_deref().into(),
+                };
                 summary.followed(id, |summary| {
-                    self.follow(id, &stream, &interrupt, summary, reattach)
+                    self.follow(id, &stream, &interrupt, summary, on_unreachable)
                 })
             }
         });
@@ -152,9 +166,10 @@ impl Coordinator {
         reattach: Option<&str>,
     ) -> Result<BatchOutcome> {
         let stream = HttpClient::new();
-        let interrupt = Interrupt::install(stream.clone())?;
+        let cancel = stream.clone();
+        let interrupt = Interrupt::install(|| cancel.cancel())?;
         let result = summary.followed(id, |summary| {
-            self.follow(id, &stream, &interrupt, summary, reattach)
+            self.follow(id, &stream, &interrupt, summary, reattach.into())
         });
         if interrupt.stopped() {
             self.interrupted(id);
@@ -235,7 +250,7 @@ impl Coordinator {
         client: &HttpClient,
         interrupt: &Interrupt,
         summary: &mut FleetSummary,
-        reattach: Option<&str>,
+        on_unreachable: OnUnreachable<'_>,
     ) -> Result<BatchOutcome> {
         let url = self.service.route(&["v1", "batches", id, "events"]);
         let mut delays = retry_delays().into_iter();
@@ -292,8 +307,11 @@ impl Coordinator {
                 Some(Duration::from_secs(1))
             };
             let Some(delay) = delay else {
+                if matches!(on_unreachable, OnUnreachable::LeaveRunning) {
+                    bail!("{problem}; batch {id} is left running");
+                }
                 let progress = events.progress();
-                let suffix = if let Some(args) = reattach {
+                let suffix = if let OnUnreachable::Reattach(args) = on_unreachable {
                     format!("; reattach with --attach {id}{args}")
                 } else if self.cancel(id, REQUEST_TIME) {
                     ", cancelled the batch".to_owned()
@@ -398,55 +416,4 @@ fn retry_delays() -> Vec<Duration> {
         .chain(std::iter::repeat_n(8, 43))
         .map(Duration::from_secs)
         .collect()
-}
-
-struct Interrupt {
-    handle: Handle,
-    stopped: Arc<AtomicBool>,
-    notices: Receiver<()>,
-    worker: Option<JoinHandle<()>>,
-}
-
-impl Interrupt {
-    fn install(client: HttpClient) -> Result<Self> {
-        let mut signals = Signals::new([SIGINT, SIGTERM])?;
-        let handle = signals.handle();
-        let stopped = Arc::new(AtomicBool::new(false));
-        let mark = stopped.clone();
-        let (notify, notices) = mpsc::channel();
-        let worker = thread::spawn(move || {
-            if signals.forever().next().is_some() {
-                mark.store(true, Ordering::Release);
-                client.cancel();
-                let _ = notify.send(());
-            }
-        });
-        Ok(Self {
-            handle,
-            stopped,
-            notices,
-            worker: Some(worker),
-        })
-    }
-
-    fn stopped(&self) -> bool {
-        self.stopped.load(Ordering::Acquire)
-    }
-
-    fn delay(&self, duration: Duration) -> Result<()> {
-        let _ = self.notices.recv_timeout(duration);
-        if self.stopped() {
-            bail!("interrupted");
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Interrupt {
-    fn drop(&mut self) {
-        self.handle.close();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
 }

@@ -179,10 +179,15 @@ impl Input<'_> {
                 .map_or_else(|| file_sha256(&path), |record| record.hash(&path))?;
             lines.push(format!("{label}={declared}@{hash}"));
             let target = under(&base, &declared);
-            let relative = if Path::new(&declared).is_absolute() {
-                None
+            let (relative, declared) = if Path::new(&declared).is_absolute() {
+                (None, declared)
+            } else if let Ok(relative) = target.strip_prefix(root) {
+                (Some(relative.to_owned()), declared)
             } else {
-                target.strip_prefix(root).ok().map(Path::to_owned)
+                (
+                    None,
+                    relative_to(root, &target).to_string_lossy().into_owned(),
+                )
             };
             staged.push(StagedInput {
                 from: path,
@@ -214,6 +219,18 @@ impl Input<'_> {
         expansion.observed.sort_unstable();
         Ok(expansion)
     }
+}
+
+fn relative_to(root: &Path, target: &Path) -> PathBuf {
+    root.ancestors()
+        .enumerate()
+        .find_map(|(levels, ancestor)| {
+            let rest = target.strip_prefix(ancestor).ok()?;
+            let mut relative: PathBuf = std::iter::repeat_n("..", levels).collect();
+            relative.push(rest);
+            Some(relative)
+        })
+        .unwrap_or_else(|| target.to_owned())
 }
 
 fn hidden_state(relative: &Path) -> bool {

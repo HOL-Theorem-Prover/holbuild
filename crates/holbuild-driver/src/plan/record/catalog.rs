@@ -8,7 +8,7 @@ use crate::project::MANIFEST_NAMES;
 use crate::sources::{Source, classify};
 
 use super::format::{Directory, Package, Record, SourceEntry, Stamped};
-use super::stamp::Stamp;
+use crate::file_stamp::Stamp;
 
 pub(super) struct Catalog {
     pub(super) packages: Vec<Package>,

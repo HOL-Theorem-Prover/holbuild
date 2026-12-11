@@ -38,17 +38,28 @@ impl RecordLock {
     /// # Errors
     /// Fails if the file cannot be created or locked.
     pub fn exclusive(path: &Path) -> io::Result<Self> {
-        Self::blocking(path, FlockOperation::LockExclusive)
+        Self::blocking(
+            path,
+            FlockOperation::NonBlockingLockExclusive,
+            FlockOperation::LockExclusive,
+        )
     }
 
     /// # Errors
     /// Fails if the file cannot be created or locked.
     pub fn shared(path: &Path) -> io::Result<Self> {
-        Self::blocking(path, FlockOperation::LockShared)
+        Self::blocking(
+            path,
+            FlockOperation::NonBlockingLockShared,
+            FlockOperation::LockShared,
+        )
     }
 
-    fn blocking(path: &Path, operation: FlockOperation) -> io::Result<Self> {
-        Self::acquire(path, OFlags::CREATE, operation)?
+    fn blocking(path: &Path, try_lock: FlockOperation, wait: FlockOperation) -> io::Result<Self> {
+        if let Some(lock) = Self::acquire(path, OFlags::CREATE, try_lock)? {
+            return Ok(lock);
+        }
+        Self::acquire(path, OFlags::CREATE, wait)?
             .ok_or_else(|| io::Error::other("could not acquire lock"))
     }
 

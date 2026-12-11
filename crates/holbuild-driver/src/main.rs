@@ -20,6 +20,7 @@ mod execution_options;
 mod execution_plan;
 mod extra_outputs;
 mod failure_repl;
+mod file_stamp;
 mod files;
 mod fs_cache;
 mod goal_diagnostic;
@@ -222,7 +223,7 @@ impl<'a> Resolved<'a> {
             crate::project::offline(),
         )?;
         let hol = graph.hol()?;
-        let toolchain = if invocation.flag("remote-only") && invocation.command == "build" {
+        let toolchain = if invocation.flag("remote-only") {
             Toolchain::restore(hol, cache_root, kernel, remote.as_ref())?
         } else {
             Toolchain::ensure(hol, cache_root, kernel, jobs, remote.as_ref())?
@@ -367,7 +368,7 @@ impl LocalExecution<'_> {
             record.announce_source_owner(&sources[owners[0]].logical);
             let plan = Plan::new(&sources, &owners, self.analysis, self.sigobj)?;
             let keys = plan.input_keys(&self.toolchain.action_key);
-            self.execute(&sources, &plan, &keys, None, summary)?;
+            self.execute(&sources, &plan, &keys, None, summary, || {})?;
             (sources, targets) = discover()?;
             record.restart(&sources, "theories that write SML sources ran");
             self.full_plan(&sources, &targets, &mut record)?
@@ -390,15 +391,16 @@ impl LocalExecution<'_> {
             plan.compare_record(&full, &keys, &self.toolchain.action_key)?;
         }
         record.remember_toolchain(self.toolchain);
-        record.write(&plan, &keys, self.toolchain, &inputs);
+        let record = record.prepare(&plan, &keys, self.toolchain, &inputs);
         if request.warn_unreachable {
             graph.warn_unreachable(&sources, &plan);
         }
         if request.dry_run {
+            record();
             plan.describe(&keys);
             return Ok(None);
         }
-        let work = self.execute(&sources, &plan, &keys, Some(request), summary)?;
+        let work = self.execute(&sources, &plan, &keys, Some(request), summary, record)?;
         if work.is_some() {
             inspect(self.project, &plan, self.toolchain)?;
         }
@@ -517,6 +519,7 @@ impl LocalExecution<'_> {
         keys: &[String],
         request: Option<&LocalTargets<'_>>,
         summary: &mut Summary,
+        record: impl FnOnce(),
     ) -> Result<Option<u64>> {
         let theory_keys = TheoryKeys {
             plan,
@@ -554,15 +557,7 @@ impl LocalExecution<'_> {
                 &build,
                 !request.requested.is_empty(),
             );
-            run_planned(
-                self.invocation,
-                &build,
-                summary,
-                &specs,
-                self.remote,
-                self.workers,
-                self.started,
-            )
+            self.run_planned(&build, summary, &specs, record)
         } else {
             let mut status = status::Status::new(
                 self.options.mode,
@@ -577,58 +572,60 @@ impl LocalExecution<'_> {
             result.map(Some)
         }
     }
-}
 
-fn run_planned(
-    invocation: &Invocation,
-    build: &scheduler::Build<'_>,
-    summary: &mut Summary,
-    specs: &SpecExport<'_>,
-    remote: Option<&CacheClient>,
-    workers: usize,
-    started: Instant,
-) -> Result<Option<u64>> {
-    let probes = build.cache_policy.prefetch.unwrap_or(16);
-    let status_mode = status::Mode::for_matches(&invocation.options);
-    let quiet = status_mode == status::Mode::Quiet;
-    if invocation.command == "action-spec" {
-        SpecExport::check_export(invocation.kernel(), build.cache_policy.disabled)?;
-        specs.print(remote, invocation.flag("upload"), probes, quiet)?;
-        return Ok(None);
-    }
-    let remote_options = RemoteOptions::read(invocation)?;
-    let mut status = status::Status::new(
-        status_mode,
-        started,
-        build.context.plan.nodes.len(),
-        workers,
-    );
-    let result = build.cache.with_cpu_pressure(|| {
-        let Some(options) = &remote_options else {
-            return build.run(workers, &mut status, summary);
-        };
-        let cache =
-            remote.context("--remote-exec needs a remote cache: pass --remote-cache URL")?;
-        let coordinator = Coordinator::new(&options.coordinator)?;
-        SpecExport::check_export(invocation.kernel(), build.cache_policy.disabled)?;
-        RemoteBuild {
-            coordinator: &coordinator,
-            cache,
-            specs,
-            options,
-            probes,
-            quiet,
+    fn run_planned(
+        &self,
+        build: &scheduler::Build<'_>,
+        summary: &mut Summary,
+        specs: &SpecExport<'_>,
+        record: impl FnOnce(),
+    ) -> Result<Option<u64>> {
+        let probes = build.cache_policy.prefetch.unwrap_or(16);
+        let status_mode = status::Mode::for_matches(&self.invocation.options);
+        let invocation = self.invocation;
+        let quiet = status_mode == status::Mode::Quiet;
+        if invocation.command == "action-spec" {
+            record();
+            SpecExport::check_export(invocation.kernel(), build.cache_policy.disabled)?;
+            specs.print(self.remote, invocation.flag("upload"), probes, quiet)?;
+            return Ok(None);
         }
-        .run(build, workers, &mut status, summary)
-    });
-    if remote_options
-        .as_ref()
-        .is_some_and(|options| matches!(options.mode, RemoteMode::Detach))
-    {
-        return result.map(|_| None);
+        let remote_options = RemoteOptions::read(invocation)?;
+        let mut status = status::Status::new(
+            status_mode,
+            self.started,
+            build.context.plan.nodes.len(),
+            self.workers,
+        );
+        let result = build.cache.with_cpu_pressure(|| {
+            let Some(options) = &remote_options else {
+                record();
+                return build.run(self.workers, &mut status, summary);
+            };
+            let cache = self
+                .remote
+                .context("--remote-exec needs a remote cache: pass --remote-cache URL")?;
+            let coordinator = Coordinator::new(&options.coordinator)?;
+            SpecExport::check_export(invocation.kernel(), build.cache_policy.disabled)?;
+            RemoteBuild {
+                coordinator: &coordinator,
+                cache,
+                specs,
+                options,
+                probes,
+                quiet,
+            }
+            .run(build, self.workers, &mut status, summary, record)
+        });
+        if remote_options
+            .as_ref()
+            .is_some_and(|options| matches!(options.mode, RemoteMode::Detach))
+        {
+            return result.map(|_| None);
+        }
+        status.finish()?;
+        result.map(Some)
     }
-    status.finish()?;
-    result.map(Some)
 }
 
 fn default_jobs() -> usize {

@@ -8,7 +8,7 @@ use anyhow::{Result, bail};
 const SECOND: i128 = 1_000_000_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Stamp {
+pub(crate) struct Stamp {
     dev: u64,
     ino: u64,
     size: u64,
@@ -17,7 +17,7 @@ pub(super) struct Stamp {
 }
 
 impl Stamp {
-    pub(super) fn read(path: &Path) -> std::io::Result<Self> {
+    pub(crate) fn read(path: &Path) -> std::io::Result<Self> {
         let stat = fs::metadata(path)?;
         Ok(Self {
             dev: stat.dev(),
@@ -28,14 +28,18 @@ impl Stamp {
         })
     }
 
-    pub(super) fn render(self) -> String {
+    pub(crate) fn size(self) -> u64 {
+        self.size
+    }
+
+    pub(crate) fn render(self) -> String {
         format!(
             "{:X}\x03{:X}\x03{}\x03{}\x03{}",
             self.dev, self.ino, self.size, self.mtime_ns, self.ctime_ns
         )
     }
 
-    pub(super) fn parse(text: &str) -> Result<Self> {
+    pub(crate) fn parse(text: &str) -> Result<Self> {
         let fields = text.split('\x03').collect::<Vec<_>>();
         let [dev, ino, size, mtime_ns, ctime_ns] = fields.as_slice() else {
             bail!("stamp");
@@ -49,7 +53,7 @@ impl Stamp {
         })
     }
 
-    pub(super) fn racy_at(self, started_ns: i128) -> bool {
+    pub(crate) fn racy_at(self, started_ns: i128) -> bool {
         self.mtime_ns.max(self.ctime_ns) >= started_ns - SECOND
     }
 }

@@ -19,7 +19,7 @@ use crate::kv;
 use crate::local_heap::{FileStamp, LocalHeap};
 use crate::module_store::ModuleStore;
 use crate::outputs::{TheoryPaths, hol_objs_copy, load_stem, ordered_load_names};
-use crate::plan::{Node, Plan};
+use crate::plan::{LoadOrder, Node, Plan, source_order};
 use crate::prelude;
 use crate::proof_analysis::ProofAnalysis;
 use crate::proof_checkpoints::{ProofCheckpoints, remove_checkpoint, remove_incomplete_residue};
@@ -799,7 +799,19 @@ pub(crate) fn install_load_objects(
     paths: &TheoryPaths,
     metadata: &TheoryMetadata,
 ) -> Result<()> {
-    let mut theory_loads = generated_loads(plan, metadata);
+    let mut theory_loads = generated_loads(metadata, |name| {
+        Ok(plan
+            .nodes
+            .iter()
+            .find(|node| node.source.logical == name)
+            .map(|node| {
+                let source = node.source;
+                (
+                    source_order(source),
+                    load_stem(source).display().to_string(),
+                )
+            }))
+    })?;
     theory_loads.push(paths.sml.display().to_string());
     let mut script_loads = ordered_load_names(plan, node);
     script_loads.push(node.source.path.display().to_string());
@@ -809,34 +821,23 @@ pub(crate) fn install_load_objects(
     Ok(())
 }
 
-fn generated_loads(plan: &Plan<'_>, metadata: &TheoryMetadata) -> Vec<String> {
+pub(crate) fn generated_loads(
+    metadata: &TheoryMetadata,
+    resolve: impl Fn(&str) -> Result<Option<(LoadOrder, String)>>,
+) -> Result<Vec<String>> {
     let mut loads = metadata
         .parents
         .iter()
         .map(|name| format!("{name}Theory"))
         .chain(metadata.mldeps.iter().cloned())
         .map(|name| {
-            let node = plan.nodes.iter().find(|node| node.source.logical == name);
-            node.map_or_else(
-                || {
-                    (
-                        (0, String::new(), "sigobj".to_owned(), name.clone()),
-                        name.clone(),
-                    )
-                },
-                |node| {
-                    let source = node.source;
-                    (
-                        crate::plan::source_order(source),
-                        load_stem(source).display().to_string(),
-                    )
-                },
-            )
+            Ok(resolve(&name)?
+                .unwrap_or_else(|| ((0, String::new(), "sigobj".to_owned(), name.clone()), name)))
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>>>()?;
     loads.sort();
     loads.dedup();
-    loads.into_iter().map(|(_, stem)| stem).collect()
+    Ok(loads.into_iter().map(|(_, stem)| stem).collect())
 }
 
 fn report_lines(stage: &Path, name: &str) -> Result<Vec<String>> {

@@ -34,9 +34,19 @@ impl RemoteBuild<'_> {
         workers: usize,
         status: &mut Status,
         summary: &mut Summary,
+        record: impl FnOnce(),
     ) -> Result<u64> {
         let detach = matches!(self.options.mode, RemoteMode::Detach);
-        let outcome = self.submit(&mut summary.fleet);
+        let mut pending = Some(record);
+        let mut write_record = || {
+            if let Some(record) = pending.take() {
+                record();
+            }
+        };
+        let outcome = self.submit(&mut summary.fleet, &mut write_record);
+        if !matches!(&outcome, Err(error) if error.to_string() == "interrupted") {
+            write_record();
+        }
         match outcome {
             Ok(_) if detach => Ok(0),
             Ok(None) => self.restore(build, workers, status, summary),
@@ -75,12 +85,17 @@ impl RemoteBuild<'_> {
         }
     }
 
-    fn submit(&self, summary: &mut FleetSummary) -> Result<Option<BatchOutcome>> {
+    fn submit(
+        &self,
+        summary: &mut FleetSummary,
+        mut write_record: impl FnMut(),
+    ) -> Result<Option<BatchOutcome>> {
         let reattach = self
             .options
             .remote_only
             .then(|| self.options.reattach_args());
         if let RemoteMode::Attach(batch) = &self.options.mode {
+            write_record();
             return self
                 .coordinator
                 .attach(batch, summary, reattach.as_deref())
@@ -124,7 +139,7 @@ impl RemoteBuild<'_> {
             };
             let outcome = self
                 .coordinator
-                .run_batch(&batch, &submit, summary)
+                .run_batch(&batch, &submit, summary, &mut write_record)
                 .map_err(|error| {
                     if detach && error.to_string() != "interrupted" {
                         anyhow::anyhow!("remote execution: {error:#}")

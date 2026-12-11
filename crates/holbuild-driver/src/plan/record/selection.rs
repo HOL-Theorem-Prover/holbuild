@@ -4,8 +4,8 @@ use anyhow::{Result, bail};
 
 use super::catalog::Catalog;
 use super::format::Record;
-use super::stamp::Stamp;
 use super::storage::Storage;
+use crate::file_stamp::Stamp;
 use crate::timing;
 
 pub(super) struct Previous {

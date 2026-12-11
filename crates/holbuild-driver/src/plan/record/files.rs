@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 use holbuild_core::file_sha256;
 
-use super::stamp::Stamp;
+use crate::file_stamp::Stamp;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct File {

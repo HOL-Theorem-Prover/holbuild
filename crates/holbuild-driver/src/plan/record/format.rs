@@ -11,7 +11,7 @@ use super::super::ResolvedFact;
 use super::super::inputs::{Expansion, ExpansionKey};
 use super::edges::Edges;
 use super::files::File;
-use super::stamp::Stamp;
+use crate::file_stamp::Stamp;
 
 pub(super) const VERSION: &str = "holbuild-plan-record-v6";
 

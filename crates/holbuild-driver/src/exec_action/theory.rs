@@ -11,7 +11,6 @@ use holbuild_core::{
 };
 
 use crate::analysis::Analysis;
-use crate::cancellation::Cancellation;
 use crate::files::copy_atomic;
 use crate::module_store::ModuleStore;
 use crate::project::{GeneratorDiagnostics, Generators, GitDependency};
@@ -29,12 +28,12 @@ use super::{Failure, Options, RUN_LOG, diagnostics, fail, now_ms, reject};
 pub(super) fn execute(
     action: &ActionSpec,
     options: &Options,
-    remote: &CacheClient,
-    cache_dir: &Path,
-    root: &Path,
+    inputs: &WorkerFiles<'_>,
     result: &mut ActionResult,
 ) -> Result<ResultStatus> {
-    let inputs = WorkerFiles::from_inputs(root, remote, &options.blobs)?;
+    let root = inputs.root;
+    let cache_dir = inputs.local.root;
+    let remote = inputs.cache;
     let bundle = inputs.dependency_bundle(action)?;
     let plan = TheorySpec::read(action, &bundle)?;
     let policy = WorkerPolicy::read(&plan.policies, options)?;
@@ -43,9 +42,8 @@ pub(super) fn execute(
         return Ok(ResultStatus::Cached);
     }
     let toolchain = toolchain(action, cache_dir, remote)?;
-    let source = stage_source(&plan, root, &inputs)?;
+    let source = stage_source(&plan, root, inputs)?;
     let analysis = Analysis::new(&toolchain, cache_dir, 1);
-    let cancel = Cancellation::default();
     let worker = WorkerChild {
         env: super::private_environment(root)?,
     };
@@ -54,7 +52,7 @@ pub(super) fn execute(
         &root.join(".holbuild"),
         &source,
         plan.key,
-        &cancel,
+        inputs.cancel,
         policy.budget,
         &modules,
         false,
@@ -78,7 +76,7 @@ pub(super) fn execute(
     let metadata = evaluate(
         &theory,
         &request,
-        &inputs,
+        inputs,
         &plan,
         &root.join(RUN_LOG),
         result,

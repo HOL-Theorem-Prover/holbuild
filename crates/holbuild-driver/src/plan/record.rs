@@ -3,10 +3,9 @@ mod edges;
 mod files;
 mod format;
 mod selection;
-mod stamp;
 mod storage;
 
-pub(crate) use stamp::now as start_plan_record;
+pub(crate) use crate::file_stamp::now as start_plan_record;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -24,10 +23,10 @@ use self::catalog::Catalog;
 use self::files::Files;
 use self::format::{NodeEntry, Record, Stamped, ToolchainEntry};
 use self::selection::{Match, Previous};
-use self::stamp::Stamp;
 use self::storage::{Mode, Storage};
 use super::inputs::{Expansion, ExpansionKey};
 use super::{Node, Plan, ResolvedFact};
+use crate::file_stamp::Stamp;
 
 pub(crate) struct Session {
     mode: Mode,
@@ -45,6 +44,11 @@ pub(crate) struct Session {
     start_ns: i128,
     nodes: BTreeMap<usize, NodeEntry>,
     expansions: BTreeMap<ExpansionKey, Expansion>,
+}
+
+struct PreparedRecord {
+    storage: Storage,
+    record: Record,
 }
 
 pub(crate) struct PlanningInputs<'a> {
@@ -338,25 +342,49 @@ impl Session {
             .collect()
     }
 
-    pub(crate) fn write(
+    pub(crate) fn prepare(
+        self,
+        plan: &Plan<'_>,
+        keys: &[String],
+        toolchain: &Toolchain,
+        settings: &PlanningInputs<'_>,
+    ) -> impl FnOnce() + use<> {
+        let verbose = self.verbose;
+        let prepared = self.snapshot(plan, keys, toolchain, settings);
+        move || {
+            let result = prepared.and_then(|prepared| {
+                if let Some(prepared) = prepared {
+                    timing::phase("plan.record.write", || {
+                        prepared.storage.write(&prepared.record)
+                    })?;
+                }
+                Ok(())
+            });
+            if verbose && let Err(error) = result {
+                eprintln!("holbuild: plan: plan record not written: {error:#}");
+            }
+        }
+    }
+
+    fn snapshot(
         mut self,
         plan: &Plan<'_>,
         keys: &[String],
         toolchain: &Toolchain,
         settings: &PlanningInputs<'_>,
-    ) {
+    ) -> Result<Option<PreparedRecord>> {
         if self.mode == Mode::Off {
-            return;
+            return Ok(None);
         }
         if let Some(owner) = &self.stale_owner {
             self.say(&format!(
                 "plan record not written: {owner} writes SML sources and is not up to date"
             ));
-            return;
+            return Ok(None);
         }
         if self.generator_ran {
             self.say("plan record not written: a generator ran");
-            return;
+            return Ok(None);
         }
         for (node, key) in plan.nodes.iter().zip(keys) {
             self.nodes
@@ -365,60 +393,57 @@ impl Session {
                 .key
                 .clone_from(key);
         }
-        let verbose = self.verbose;
-        let result = timing::phase("plan.record.write", || {
-            if let Some(gate) = std::env::var_os("HOLBUILD_TEST_PLAN_RECORD_GENERATOR_GATE") {
-                std::fs::read(gate)?;
-            }
-            if std::env::var_os("HOLBUILD_TEST_PLAN_RECORD_GENERATOR_GATE").is_some()
-                && self.generator_files.iter().any(|path| {
-                    Stamp::read(path).ok() != self.files.observed.get(path).map(|file| file.stamp)
-                })
-                && let Some(output) = self.generator_outputs.first()
-            {
-                anyhow::bail!(
-                    "the plan read the output of a generator that would run: {}",
-                    output.display()
-                );
-            }
-            for path in generated_sources(plan) {
-                self.hash(&path)?;
-            }
-            self.files
-                .settle(|path| self.generator_files.contains(path))?;
-            let hol = Stamp::read(&toolchain.holdir.join("bin/hol"))?;
-            let state = Stamp::read(&toolchain.holdir.join("bin/hol.state"))?;
-            let record = Record {
-                fingerprint: self.storage.fingerprint.clone(),
-                toolchain: ToolchainEntry {
-                    racy: hol.racy_at(self.start_ns) || state.racy_at(self.start_ns),
-                    key: toolchain.exact_key()?.to_owned(),
-                    hol,
-                    state,
-                },
-                action_key: toolchain.action_key.clone(),
-                targets: settings.target_args.to_vec(),
-                roots: settings.targets.to_vec(),
-                input_dirs: self.input_dirs()?,
-                expansions: self.expansions,
-                packages: self.catalog.packages,
-                sources: self.catalog.sources,
-                dirs: self.catalog.dirs,
-                files: self.files.observed,
-                generator_files: self.generator_files,
-                nodes: self.nodes,
-            };
-            if self
-                .previous
-                .is_some_and(|previous| !previous.sliced && previous.record == record)
-            {
-                return Ok(());
-            }
-            self.storage.write(&record)
-        });
-        if verbose && let Err(error) = result {
-            eprintln!("holbuild: plan: plan record not written: {error:#}");
+        if let Some(gate) = std::env::var_os("HOLBUILD_TEST_PLAN_RECORD_GENERATOR_GATE") {
+            std::fs::read(gate)?;
         }
+        if std::env::var_os("HOLBUILD_TEST_PLAN_RECORD_GENERATOR_GATE").is_some()
+            && self.generator_files.iter().any(|path| {
+                Stamp::read(path).ok() != self.files.observed.get(path).map(|file| file.stamp)
+            })
+            && let Some(output) = self.generator_outputs.first()
+        {
+            anyhow::bail!(
+                "the plan read the output of a generator that would run: {}",
+                output.display()
+            );
+        }
+        for path in generated_sources(plan) {
+            self.hash(&path)?;
+        }
+        self.files
+            .settle(|path| self.generator_files.contains(path))?;
+        let hol = Stamp::read(&toolchain.holdir.join("bin/hol"))?;
+        let state = Stamp::read(&toolchain.holdir.join("bin/hol.state"))?;
+        let record = Record {
+            fingerprint: self.storage.fingerprint.clone(),
+            toolchain: ToolchainEntry {
+                racy: hol.racy_at(self.start_ns) || state.racy_at(self.start_ns),
+                key: toolchain.exact_key()?.to_owned(),
+                hol,
+                state,
+            },
+            action_key: toolchain.action_key.clone(),
+            targets: settings.target_args.to_vec(),
+            roots: settings.targets.to_vec(),
+            input_dirs: self.input_dirs()?,
+            expansions: self.expansions,
+            packages: self.catalog.packages,
+            sources: self.catalog.sources,
+            dirs: self.catalog.dirs,
+            files: self.files.observed,
+            generator_files: self.generator_files,
+            nodes: self.nodes,
+        };
+        if self
+            .previous
+            .is_some_and(|previous| !previous.sliced && previous.record == record)
+        {
+            return Ok(None);
+        }
+        Ok(Some(PreparedRecord {
+            storage: self.storage,
+            record,
+        }))
     }
 }
 

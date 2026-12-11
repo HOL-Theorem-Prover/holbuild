@@ -1,3 +1,7 @@
+mod export_hashes;
+
+pub(crate) use export_hashes::ExportHashes;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
@@ -10,8 +14,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use holbuild_core::{
     ActionSpec, BatchAction, BatchEdge, BatchSubmission, LibraryObject, ReleaseVersion,
-    SpecDirective, SpecFile, SpecFileRole, SpecIdentity, SpecLoad, SpecOption, SpecOutput,
-    SpecSwitch, SpecTheory, SpecToolchain, file_sha256, sha256_hex,
+    SpecDirective, SpecFileRole, SpecIdentity, SpecLoad, SpecOption, SpecOutput, SpecSwitch,
+    SpecTheory, SpecToolchain, sha256_hex,
 };
 
 use crate::execution_options::{CheckpointMode, ExecutionOptions};
@@ -198,11 +202,12 @@ impl SpecExport<'_> {
         let runtime = crate::runtime::action_identity()?;
         let mut batch = BatchSubmission::default();
         let mut files = BTreeMap::new();
+        let mut hashes = ExportHashes::default();
         for &index in include {
             let node = &self.plan.nodes[index];
             let name = label(node.source);
             let key = self.keys[index].clone();
-            let spec = self.theory(node, &key, &runtime, &mut files)?;
+            let spec = self.theory(node, &key, &runtime, &mut files, &mut hashes)?;
             let text = spec.to_string();
             let digest = sha256_hex(&text);
             let path = directory.join(&digest);
@@ -255,13 +260,14 @@ impl SpecExport<'_> {
         key: &str,
         runtime: &str,
         files: &mut BTreeMap<String, PathBuf>,
+        hashes: &mut ExportHashes,
     ) -> Result<ActionSpec> {
         let src = node.source;
         let action_text = self
             .plan
             .render_action_text(node, self.toolchain_key, self.keys);
         let name = label(src);
-        let file = take_file(&src.path, &src.relative_path, files)?;
+        let file = hashes.take_file(&src.path, &src.relative_path, files)?;
         if file.sha256 != node.source_hash() {
             bail!(
                 "source changed since the build was planned: {}",
@@ -280,7 +286,7 @@ impl SpecExport<'_> {
                 .relative
                 .as_ref()
                 .context("extra input outside its package root")?;
-            let file = take_file(&input.from, &relative.to_string_lossy(), files)?;
+            let file = hashes.take_file(&input.from, &relative.to_string_lossy(), files)?;
             if file.sha256 != input.sha256 {
                 bail!(
                     "extra input files changed since the build was planned: {}",
@@ -295,18 +301,16 @@ impl SpecExport<'_> {
             plan: self.plan,
             keys: self.keys,
         };
-        let mut deps_lines = serialization.dependencies(&deps, files)?.directives();
+        let mut deps_lines = serialization
+            .dependencies(&deps, files, hashes)?
+            .directives();
         deps_lines.extend(serialization.loads(node, false)?);
         self.bundle(deps_lines, &mut directives, files)?;
         self.outputs_and_options(node, &mut directives)?;
         Ok(ActionSpec {
             version: ReleaseVersion::CURRENT,
             runtime: runtime.to_owned(),
-            toolchain: SpecToolchain {
-                git: self.hol.git.clone(),
-                rev: self.hol.rev.clone(),
-                kernel: "stdknl".to_owned(),
-            },
+            toolchain: spec_toolchain(self.hol),
             identity: SpecIdentity::Theory {
                 input_key: key.to_owned(),
                 action_text_sha256: sha256_hex(&action_text),
@@ -460,6 +464,7 @@ impl SpecDependencies<'_> {
         &self,
         deps: &[usize],
         files: &mut BTreeMap<String, PathBuf>,
+        hashes: &mut ExportHashes,
     ) -> Result<DependencyLines> {
         let (theories, libs): (Vec<_>, Vec<_>) = deps
             .iter()
@@ -468,7 +473,7 @@ impl SpecDependencies<'_> {
         let mut lines = DependencyLines::default();
         for &ix in &libs {
             let src = self.plan.nodes[ix].source;
-            let file = take_file(&src.path, &source_path(src), files)?;
+            let file = hashes.take_file(&src.path, &source_path(src), files)?;
             if file.sha256 != self.plan.nodes[ix].source_hash() {
                 bail!(
                     "library changed since the build was planned: {}",
@@ -618,6 +623,14 @@ pub(crate) fn label(src: &Source) -> String {
     format!("{}:{}", src.package.name, src.logical)
 }
 
+pub(crate) fn spec_toolchain(hol: &GitDependency) -> SpecToolchain {
+    SpecToolchain {
+        git: hol.git.clone(),
+        rev: hol.rev.clone(),
+        kernel: "stdknl".to_owned(),
+    }
+}
+
 pub(crate) fn source_path(src: &Source) -> String {
     format!(
         ".holbuild/action-src/{}/{}",
@@ -626,33 +639,20 @@ pub(crate) fn source_path(src: &Source) -> String {
 }
 
 fn order(src: &Source) -> SpecDirective {
-    let relative = Path::new(&src.relative_path);
-    let dir = relative
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    let (tier, package, dir, _) = crate::plan::source_order(src);
+    let field = |name: String| {
+        if name.is_empty() {
+            ".".to_owned()
+        } else {
+            name
+        }
+    };
     SpecDirective::Order {
         target: label(src),
-        tier: src.package.tier as u64,
-        package: src.package.name.clone(),
-        dir: dir.display().to_string(),
+        tier: tier as u64,
+        package: field(package),
+        dir: field(dir),
     }
-}
-
-pub(crate) fn take_file(
-    path: &Path,
-    name: &str,
-    files: &mut BTreeMap<String, PathBuf>,
-) -> Result<SpecFile> {
-    let sha256 = file_sha256(path)?;
-    files
-        .entry(sha256.clone())
-        .or_insert_with(|| path.to_path_buf());
-    Ok(SpecFile {
-        path: token(name)?,
-        sha256,
-        size: fs::metadata(path)?.len(),
-    })
 }
 
 pub(crate) struct SpecUpload<'a> {
