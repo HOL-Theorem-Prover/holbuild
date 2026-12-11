@@ -1731,51 +1731,24 @@ Portable build-output archives (`.hbx`) use the same cache representation:
 
 ```sh
 holbuild build MyTheory
-holbuild export -o my-build.hbx MyTheory
+holbuild export -o my-build.hbx --metadata-out my-build.hbx.json MyTheory
 holbuild --cache-dir /path/to/other/cache import my-build.hbx
 ```
 
-`export` writes the root package as a capsule, an archive of two parts. The
-package part (`holbuild-package/`) is the package's source snapshot: its
-manifest, the sources its manifest discovers (with the committed manifest's own
-`exclude` and `exclude_globs`), the extra inputs, `holbuild_extra_deps`
-files, generator inputs and shim manifests that it declares. It never holds
-`.git`, `.holbuild`, `.holconfig.toml` or generator outputs, so its bytes do
-not depend on the publisher's checkout, local configuration, or whether
-generators have run. A symlink in the snapshot, a declared file that is
-missing, or a declared path outside the package root fails the export. Beside
-the files, `holbuild-package/manifest` (`holbuild-hbx-capsule-v1`) names the
-package, its version if declared, the `toolchain_key` of the toolchain that
-exported it and the holbuild version. Dependencies are not stored beside the
-snapshot: they are the declarations in the snapshot's `holproject.toml`. The
-snapshot holds the files as committed, `holproject.toml` included, so a
-dependency URL in it must not carry credentials.
+`export` writes the cached theory outputs for the selected targets and their
+dependencies. The archive (`holbuild-cache/`, format `holbuild-hbx-v2`) holds
+deduplicated blobs and action manifests, with views for the root package under
+`project/` and dependencies under `deps/<package>/`. Pass `--build` to build
+the targets first. `--closure` is accepted for compatibility.
+`--metadata-out` writes a JSON sidecar with the archive's digest, size, targets
+and package metadata.
 
-The cache part (`holbuild-cache/`, format `holbuild-hbx-v2`) holds the cached
-build outputs of the root package's theories among the selected targets. Targets
-in other packages are left out, not an error, and an unbuilt dependency theory
-does not fail the export. It stores a global deduplicated blob area plus
-`project/` package views of the exported action manifests. `export` does not run
-a build unless `--build` is passed.
-
-- `--closure` writes the cache part of the whole selected target closure,
-  dependencies included (`deps/<package>/` views), and no package part.
-- `--sources-only` writes the package part alone. It takes no targets and builds
-  no theories.
-
-`import` hydrates the global cache from the cache part (a capsule without one
-imports no actions, which is not an error). It never unpacks the source
-snapshot. Before unpacking anything it lists the archive and refuses one that
-holds a member other than a regular file or directory (a symbolic or hard link,
-a device, a FIFO), a `..` component or an absolute path, naming the member. A
-later `holbuild build MyTheory` materialises outputs
-through the normal cache-restore path, offline too, when every needed output is
-in the archive (use `--closure` for that). Import HBX archives only from trusted
-publishers because those cached build outputs may later be loaded by Poly/ML.
-
-Use `holbuild export --metadata-out MyTheory.hbx.json` to write a registry
-metadata sidecar for static hosting or GitHub Releases; see
-[`docs/hbx-registry.md`](docs/hbx-registry.md).
+`import` hydrates the global cache. Before unpacking, it checks that every
+archive member is a regular file or directory with a relative path and no
+`..` component. It names any member it rejects. A later `holbuild build MyTheory`
+restores the outputs through the normal cache path, including offline when
+the required outputs and dependencies are available. Import archives only from
+trusted publishers because Poly/ML can load the cached outputs.
 
 ### Exporting theory actions for remote execution
 
@@ -3087,7 +3060,7 @@ A release is breaking if, compared with the latest published release:
   schema in a way consumers must adapt to adds to one of its commits:
 
   ```text
-  Breaking-change: export writes a full source capsule unless given --closure
+  Breaking-change: switch scripts that export source snapshots to a source archive tool
   ```
 
   The value says what consumers must change; it goes in the release notes.
