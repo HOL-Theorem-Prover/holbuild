@@ -22,7 +22,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
+start_remote_cache_server "$tmpdir/remote" "$tmpdir/server" "$tmpdir/control"
 use_case_cache "$tmpdir/cache"
 
 # Stand-in workers: run each action with exec-action, in order, until one
@@ -30,7 +30,9 @@ use_case_cache "$tmpdir/cache"
 # reported missing that blob, once, and one named in fail-kind ("THEORY
 # KIND") fails once with that kind and no log, as a worker out of memory.
 # With inline-log, exec-action puts a failed action's log in its result,
-# and the log then leaves the remote cache.
+# and the log then leaves the remote cache.  A batch run with
+# control/cas-get-wait-ac-next arms that gate in the stub cache for the
+# client's reads after the batch.
 state=$tmpdir/coordinator
 mkdir -p "$state" "$tmpdir/worker-cwd"
 link_hol_toolchain_cache "$tmpdir/worker-cache"
@@ -67,6 +69,7 @@ awk '\$1 == "action" { print \$2, \$4, \$5 }' "\$1" | while read -r key spec the
   [[ \$status -eq 0 ]] || exit 1
 done
 echo "batch ran" >> "$request_log"
+[[ ! -e "$tmpdir/control/cas-get-wait-ac-next" ]] || { rm "$tmpdir/control/cas-get-wait-ac-next"; touch "$tmpdir/control/cas-get-wait-ac"; }
 SH
 chmod +x "$tmpdir/run-batch"
 start_stub_coordinator "$state" "$tmpdir/run-batch"
@@ -136,11 +139,14 @@ PY
 # require_one_coordinator_connection LINES: the coordinator requests logged
 # after line LINES are the fast path's warm-up, its submission and its
 # events, all on the connection the warm-up opened while the action's files
-# uploaded.
+# uploaded; through the curl command (HOLBUILD_TEST_LIBCURL set), just the
+# submission and its events.
 require_one_coordinator_connection() {
-  tail -n +$(($1 + 1)) "$state/connections.log" | awk '
+  tail -n +$(($1 + 1)) "$state/connections.log" | awk -v curl="${HOLBUILD_TEST_LIBCURL:+1}" '
     { port[NR] = $1; request[NR] = $2 " " $3 }
-    END { exit !(NR == 3 && request[1] == "GET /v1/batches" && request[2] ~ /^POST \/v1\/batches\?/ &&
+    END { if (curl) exit !(NR == 2 && request[1] ~ /^POST \/v1\/batches\?/ &&
+                           request[2] ~ /^GET \/v1\/batches\/[^\/]+\/events$/)
+          exit !(NR == 3 && request[1] == "GET /v1/batches" && request[2] ~ /^POST \/v1\/batches\?/ &&
                  request[3] ~ /^GET \/v1\/batches\/[^\/]+\/events$/ && port[1] == port[2] && port[2] == port[3]) }' ||
     { echo "the fast path's coordinator requests did not share one connection:" >&2
       tail -n +$(($1 + 1)) "$state/connections.log" >&2; return 1; }
@@ -169,12 +175,17 @@ batches_before=$(ls "$state"/*.batch | wc -l)
 write_b 2u
 requests_before=$(wc -l < "$state/requests.log")
 connections_before=$(wc -l < "$state/connections.log")
+touch "$tmpdir/control/cas-get-wait-ac-next"
 HOLBUILD_TIMING_LOG="$tmpdir/fast.timing" check fast 0
+rm "$tmpdir/control/cas-get-wait-ac"
 require_one_coordinator_connection "$connections_before"
 # The submission's wait for the warm-up is timed.
 require_grep "name=remote_exec.warm" "$tmpdir/fast.timing"
 require_grep "name=remote_exec.hydrate" "$tmpdir/fast.timing"
-# The changed outputs download once, while the logs restore.
+# The changed outputs download once, while the logs restore: the action's
+# GET came before the log's GET was answered.
+[[ $(cat "$tmpdir/control/cas-get-wait-ac-released") == ac ]] ||
+  { echo "the action was not looked up while the log downloaded:" >&2; cat "$request_log" >&2; exit 1; }
 [[ $(awk '/^batch ran$/ { gets = 0 } /^GET \/ac\// { gets++ } END { print gets }' "$request_log") -eq 1 ]] ||
   { echo "the passed action's outputs were not looked up once:" >&2; cat "$request_log" >&2; exit 1; }
 require_submit_probes "$state/requests.log" "$requests_before" true
