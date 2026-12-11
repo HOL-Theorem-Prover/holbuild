@@ -19,6 +19,7 @@ use crate::{RemoteAction, file_sha256, read_http_text};
 const STALL: Duration = Duration::from_secs(30);
 const TOTAL: Duration = Duration::from_mins(30);
 const LARGE_BLOB: u64 = 64 * 1024 * 1024;
+const SPEC_LIMIT: u64 = 64 * 1024 * 1024;
 const ACTION_LIMIT: u64 = 64 * 1024 * 1024;
 const REPAIR_ATTEMPTS: usize = 3;
 static PROBE_SLOTS: AtomicUsize = AtomicUsize::new(16);
@@ -240,6 +241,83 @@ impl CacheClient {
         };
         file.persist(dst)?;
         Ok(true)
+    }
+
+    /// Returns the active cache URLs, including any locally configured URL credentials.
+    #[must_use]
+    pub fn active_urls(&self) -> String {
+        self.nodes()
+            .iter()
+            .map(CacheNode::configured_url)
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// Reads an action spec from the old CAS layout or the compressed action-cache layout.
+    ///
+    /// # Errors
+    /// Invalid objects or permanent HTTP errors are returned directly. A required read
+    /// with transport errors, HTTP 429 or 5xx returns `WouldBlock` after failover.
+    pub fn fetch_spec(&self, digest: &str) -> io::Result<Option<String>> {
+        check_digest(digest)?;
+        let nodes = self.nodes();
+        let plain = Object::blob(digest, None);
+        if let Some(text) = self.read_spec_routes(&nodes, &plain, false)? {
+            return Ok(Some(text));
+        }
+        let key = crate::sha256_hex(format!("holbuild-zstd-blob-v1\n{digest}\n"));
+        self.read_spec_routes(&nodes, &Object::action(&key), true)
+    }
+
+    fn read_spec_routes(
+        &self,
+        nodes: &[CacheNode],
+        object: &Object<'_>,
+        compressed: bool,
+    ) -> io::Result<Option<String>> {
+        let mut outage = None;
+        for node in self.ring.ranked(nodes, object.digest) {
+            let response = self.request(
+                object,
+                node,
+                &Method::GET,
+                read_headers(object, CacheRead::default()),
+                (),
+            );
+            match response {
+                Ok(response) if response.status() == StatusCode::OK => {
+                    let zstd = compressed
+                        || response
+                            .headers()
+                            .get(CONTENT_ENCODING)
+                            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"zstd"));
+                    let reader = response.into_body().into_reader();
+                    let text = if zstd {
+                        read_http_text(zstd::stream::read::Decoder::new(reader)?, SPEC_LIMIT)
+                    } else {
+                        read_http_text(reader, SPEC_LIMIT)
+                    };
+                    match text {
+                        Ok(text) => return Ok(Some(text)),
+                        Err(error) => {
+                            match body_failure::<String>(object, node, &Method::GET, error) {
+                                Attempt::Transport(message) => outage = Some(message),
+                                error => return error.value(),
+                            }
+                        }
+                    }
+                }
+                other => match from_response::<String>(object, node, &Method::GET, other) {
+                    Attempt::Miss => (),
+                    Attempt::Transport(message) => outage = Some(message),
+                    Attempt::Transient(error) => outage = Some(error.to_string()),
+                    error => return error.value(),
+                },
+            }
+        }
+        outage.map_or(Ok(None), |why| {
+            Err(io::Error::new(io::ErrorKind::WouldBlock, why))
+        })
     }
 
     /// Checks that every blob named by an action is available.

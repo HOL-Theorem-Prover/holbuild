@@ -66,6 +66,13 @@ impl CacheNode {
         self.userinfo.as_deref()
     }
 
+    pub(crate) fn configured_url(&self) -> String {
+        match (self.userinfo(), self.identity.split_once("://")) {
+            (Some(user), Some((scheme, tail))) => format!("{scheme}://{user}@{tail}"),
+            _ => self.identity.clone(),
+        }
+    }
+
     fn resolves(&self) -> bool {
         url::Url::parse(&self.identity).is_ok_and(|url| {
             url.host_str()

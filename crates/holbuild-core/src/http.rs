@@ -4,7 +4,8 @@ use std::io::{self, Read};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ureq::http::{Method, Request, Response, Uri};
+use ureq::http::header::CONNECTION;
+use ureq::http::{HeaderValue, Method, Request, Response, Uri};
 use ureq::tls::{PemItem, RootCerts, TlsConfig, parse_pem};
 use ureq::unversioned::resolver::DefaultResolver;
 use ureq::unversioned::transport::{Connector as _, DefaultConnector};
@@ -34,6 +35,22 @@ pub struct HttpTimeout {
 impl HttpClient {
     #[must_use]
     pub fn new() -> Self {
+        Self::with_idle_connections(64)
+    }
+
+    /// Set the maximum number of idle connections retained for this pool.
+    #[must_use]
+    pub fn with_idle_connections(idle: usize) -> Self {
+        Self::configured(idle, 0)
+    }
+
+    /// Follow redirects for a source download without sharing authenticated request pools.
+    #[must_use]
+    pub fn for_download() -> Self {
+        Self::configured(1, 10)
+    }
+
+    fn configured(idle: usize, redirects: u32) -> Self {
         let (roots, invalid_ca_bundle) = match cache_roots() {
             Ok(roots) => (roots, None),
             Err(error) => (
@@ -50,8 +67,8 @@ impl HttpClient {
             .map(str::to_owned)
             .collect();
         Self {
-            agent: agent(roots.clone(), false),
-            head: agent(roots, true),
+            agent: agent(roots.clone(), false, idle, redirects),
+            head: agent(roots, true, 0, redirects),
             port_exceptions,
             invalid_ca_bundle,
         }
@@ -70,6 +87,28 @@ impl HttpClient {
         request: Request<impl AsSendBody>,
         timeout: HttpTimeout,
     ) -> Result<Response<Body>, ureq::Error> {
+        self.request(request, timeout, None)
+    }
+
+    /// A bounded-body coordinator request. Proxied requests use a fresh connection.
+    ///
+    /// # Errors
+    /// Like `send`, with a separate deadline for reading the entire response body.
+    pub fn send_with_body_limit(
+        &self,
+        request: Request<impl AsSendBody>,
+        timeout: HttpTimeout,
+        body: Duration,
+    ) -> Result<Response<Body>, ureq::Error> {
+        self.request(request, timeout, Some(body))
+    }
+
+    fn request(
+        &self,
+        mut request: Request<impl AsSendBody>,
+        timeout: HttpTimeout,
+        body: Option<Duration>,
+    ) -> Result<Response<Body>, ureq::Error> {
         if request.uri().scheme_str() == Some("https")
             && let Some(message) = &self.invalid_ca_bundle
         {
@@ -84,10 +123,22 @@ impl HttpClient {
         } else {
             &self.agent
         };
+        if body.is_some()
+            && !direct
+            && agent
+                .config()
+                .proxy()
+                .is_some_and(|proxy| !proxy.is_no_proxy(request.uri()))
+        {
+            request
+                .headers_mut()
+                .insert(CONNECTION, HeaderValue::from_static("close"));
+        }
         let mut config = agent
             .configure_request(request)
             .timeout_connect(timeout.connect.or(Some(CONNECT_TIMEOUT)))
             .timeout_per_call(timeout.total)
+            .timeout_recv_body(body)
             .timeout_per_read(timeout.stall)
             .timeout_per_write(timeout.stall);
         if direct {
@@ -103,13 +154,13 @@ impl Default for HttpClient {
     }
 }
 
-fn agent(roots: RootCerts, head: bool) -> Agent {
+fn agent(roots: RootCerts, head: bool, idle: usize, redirects: u32) -> Agent {
     let config = Agent::config_builder()
         .http_status_as_error(false)
-        .max_redirects(0)
+        .max_redirects(redirects)
         .max_idle_age(Duration::from_millis(3500))
-        .max_idle_connections(if head { 0 } else { 64 })
-        .max_idle_connections_per_host(64)
+        .max_idle_connections(idle)
+        .max_idle_connections_per_host(idle)
         .timeout_connect(Some(CONNECT_TIMEOUT))
         .timeout_resolve(Some(CONNECT_TIMEOUT))
         .tls_config(TlsConfig::builder().root_certs(roots).build())

@@ -10,6 +10,16 @@ pub struct ReleaseVersion {
 }
 
 impl ReleaseVersion {
+    /// Construct a release from its numeric components.
+    #[must_use]
+    pub const fn new(major: u64, minor: u64, patch: u64) -> Self {
+        Self {
+            major,
+            minor,
+            patch,
+        }
+    }
+
     /// This build's release.
     pub const CURRENT: Self = Self {
         major: cargo_component(env!("CARGO_PKG_VERSION_MAJOR")),

@@ -1,23 +1,14 @@
 mod stamp;
 
+pub(crate) use holbuild_core::{remove_if_present, write_atomic};
 pub(crate) use stamp::{Stamp, Stamped, now as start_observations};
 
 use std::fs;
-use std::io::{self, Write as _};
+use std::io;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn readable(path: &Path) -> bool {
     rustix::fs::access(path, rustix::fs::Access::READ_OK).is_ok()
-}
-
-/// Replaces a file atomically so concurrent readers see a complete version.
-pub(crate) fn write_atomic(path: &Path, contents: &(impl AsRef<[u8]> + ?Sized)) -> io::Result<()> {
-    let dir = path.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(dir)?;
-    let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    file.write_all(contents.as_ref())?;
-    file.persist(path)?;
-    Ok(())
 }
 
 pub(crate) fn read_optional(path: &Path) -> io::Result<Option<String>> {
@@ -71,14 +62,6 @@ pub(crate) fn remove_obsolete_lock_dir(path: &Path, kind: &str) -> io::Result<()
         }
     }
     Ok(())
-}
-
-pub(crate) fn remove_if_present(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
 }
 
 pub(crate) fn test_signal(variable: &str) -> io::Result<()> {
