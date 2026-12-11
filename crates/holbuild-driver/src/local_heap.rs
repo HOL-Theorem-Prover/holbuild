@@ -1,13 +1,15 @@
 use std::fs;
 use std::io;
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{MetadataExt as _, symlink};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 use holbuild_core::{FamilyLease, sha256_hex};
 
 use crate::deps_checkpoint::DepsCheckpoint;
+use crate::files::{copy_atomic, remove_if_present};
 use crate::kv;
 use crate::outputs::{TheoryPaths, load_stem};
 use crate::plan::{Load, Node};
@@ -22,6 +24,49 @@ const MAX_AGE: Duration = Duration::from_hours(24);
 pub(crate) struct LocalHeap {
     family: PathBuf,
     stored: PathBuf,
+}
+
+pub(crate) struct StateFamily {
+    path: PathBuf,
+    _lease: FamilyLease,
+}
+
+impl StateFamily {
+    pub(crate) fn open(store: &Path, key: &str) -> io::Result<Self> {
+        fs::create_dir_all(store)?;
+        let lease = FamilyLease::shared(&store.join(format!("{key}.lease")))?;
+        let path = store.join(key);
+        fs::create_dir_all(&path)?;
+        Ok(Self {
+            path,
+            _lease: lease,
+        })
+    }
+
+    pub(crate) fn blob(&self, digest: &str) -> PathBuf {
+        self.path.join(digest)
+    }
+
+    pub(crate) fn place(&self, digest: &str, destination: &Path) -> io::Result<()> {
+        static NOTED_STORE_MOUNT: AtomicBool = AtomicBool::new(false);
+
+        let source = self.blob(digest);
+        fs::create_dir_all(destination.parent().expect("checkpoint directory"))?;
+        remove_if_present(destination)?;
+        match fs::hard_link(&source, destination) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+                symlink(source.canonicalize()?, destination)?;
+                if !NOTED_STORE_MOUNT.swap(true, Ordering::Relaxed) {
+                    eprintln!(
+                        "holbuild: the checkpoint store is on another file system; linking its states symbolically"
+                    );
+                }
+                Ok(())
+            }
+            Err(_) => copy_atomic(&source, destination),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -8,6 +8,7 @@ use holbuild_core::{ChildOutput, ChildSpec, SpecDirective, SpecLoad, Supervised}
 
 use crate::files::write_atomic;
 use crate::prelude::sml_path;
+use crate::status::Mode;
 use crate::toolchain::{Toolchain, hol_run_args};
 
 use super::super::Options;
@@ -108,7 +109,12 @@ fn base_loaded(
     let reservation = options
         .cooperation
         .as_ref()
-        .map(|cooperation| cooperation.reserve_until(|| inputs.cancel.stopped(), |_| Ok(())))
+        .map(|cooperation| {
+            cooperation.reserve_until(
+                || inputs.cancel.stopped(),
+                |detail| Mode::Normal.waiting_for_memory(None, detail),
+            )
+        })
         .transpose()?;
     let (child, _guard) = inputs.cancel.launch(dir.path(), || {
         Supervised::spawn_isolated(&spec, reservation.as_ref())

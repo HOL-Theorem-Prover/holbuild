@@ -11,7 +11,7 @@ use crate::files::{children, read_optional};
 use crate::fs_cache::{FileCache, blob_refs};
 
 use super::super::{Collection, Retired, checkpoints, modified, name, remove};
-use super::stamp::{Roots, tree_bytes};
+use super::stamp::tree_bytes;
 
 pub(super) struct Inventory<'a> {
     root: &'a Path,
@@ -39,7 +39,7 @@ enum Family {
 }
 
 impl<'a> Inventory<'a> {
-    pub(super) fn read(root: &'a Path, roots: &Roots) -> Result<Self> {
+    pub(super) fn read(root: &'a Path, private: Option<&Path>) -> Result<Self> {
         let started = SystemTime::now();
         let mut inventory = Self {
             root,
@@ -58,14 +58,20 @@ impl<'a> Inventory<'a> {
             inventory.push(path, Family::Module, None)?;
         }
         inventory.read_toolchains(&root.join("hol-toolchains"))?;
-        for (path, family) in checkpoints::families(&roots.private)? {
-            inventory.entries.push(Entry {
-                family: Family::Private,
-                path,
-                time: family.mtime,
-                bytes: family.bytes,
-                young: false,
-            });
+        if let Some(private) = private {
+            inventory
+                .entries
+                .extend(
+                    checkpoints::families(private)?
+                        .into_iter()
+                        .map(|(path, family)| Entry {
+                            family: Family::Private,
+                            path,
+                            time: family.mtime,
+                            bytes: family.bytes,
+                            young: false,
+                        }),
+                );
         }
         let first_action = inventory.entries.len();
         if let Err(error) = inventory.read_actions(started) {

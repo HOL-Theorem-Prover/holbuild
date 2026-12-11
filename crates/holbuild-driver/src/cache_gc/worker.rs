@@ -95,8 +95,9 @@ impl WorkerCap {
         let started = Instant::now();
         let stamp = roots.measure()?;
         let walk = started.elapsed();
-        let private = tree_bytes(&roots.private)?;
-        let total = stamp.shared().saturating_add(private);
+        let private = wait.map(|_| roots.private.as_path());
+        let private_bytes = private.map(tree_bytes).transpose()?.unwrap_or_default();
+        let total = stamp.shared().saturating_add(private_bytes);
         let deficit = self.floor_deficit(root);
         let target = self.limit.saturating_sub(self.reserve);
         let goal = target.min(total.saturating_sub(deficit));
@@ -110,7 +111,7 @@ impl WorkerCap {
         }
         stamp.write(roots, deficit > 0)?;
         let planned = Instant::now();
-        let inventory = Inventory::read(root, roots)?;
+        let inventory = Inventory::read(root, private)?;
         let families = planned.elapsed();
         let evict_started = Instant::now();
         let after = inventory.evict(total, |remaining| {
