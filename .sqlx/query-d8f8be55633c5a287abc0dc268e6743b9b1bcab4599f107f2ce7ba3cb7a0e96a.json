@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO fleet_spans (host, worker, kind, rank, state, started_at, ended_at)\nVALUES ('coordinator', $1::text, 'coordinator', 0, 'running', $2, $2)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d8f8be55633c5a287abc0dc268e6743b9b1bcab4599f107f2ce7ba3cb7a0e96a"
+}

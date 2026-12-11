@@ -1,0 +1,72 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH RECURSIVE ahead_running AS MATERIALIZED (\n    SELECT a.batch_id, a.input_key, ARRAY(\n        SELECT e.parent_key FROM edges e WHERE e.batch_id = a.batch_id AND e.input_key = a.input_key\n    ) AS parents\n    FROM actions a WHERE a.batch_id = $1 AND a.state = 'running' AND a.ahead = 'ahead'\n), revoked(input_key) AS (\n    SELECT c.input_key FROM ahead_running c WHERE EXISTS (\n        WITH RECURSIVE up(input_key) AS (\n            SELECT parent_key FROM unnest(c.parents) AS parent_key\n            UNION\n            SELECT e.parent_key FROM up u\n            CROSS JOIN LATERAL unnest(ARRAY(\n                SELECT e.parent_key FROM edges e WHERE e.batch_id = c.batch_id AND e.input_key = u.input_key\n            )) AS e(parent_key)\n            WHERE (\n                SELECT p.ahead FROM actions p WHERE p.batch_id = c.batch_id AND p.input_key = u.input_key\n            ) = 'ahead'\n        )\n        SELECT 1 FROM up WHERE input_key = ANY(CAST($2 AS text[]))\n    )\n    UNION\n    SELECT c.input_key FROM revoked r CROSS JOIN ahead_running c WHERE r.input_key = ANY(c.parents)\n), unleased AS (\n    UPDATE actions SET state = 'waiting', ahead = 'no', attempts = attempts - 1, ready_at = NULL\n    WHERE batch_id = $1 AND input_key = ANY(ARRAY(SELECT input_key FROM revoked)) RETURNING input_key, spec_sha256, class AS action_class\n), ended AS (\n    DELETE FROM leases WHERE batch_id = $1 AND input_key = ANY(ARRAY(SELECT input_key FROM unleased))\n    RETURNING input_key, attempt_token,\n        CASE WHEN expires_at <= statement_timestamp() THEN expires_at END AS expired_at\n)\nSELECT unleased.*, ended.attempt_token, ended.expired_at FROM unleased LEFT JOIN ended USING (input_key)\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "input_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "input_key"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "spec_sha256",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "spec_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "action_class",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "class"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "attempt_token",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "leases",
+            "name": "attempt_token"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "expired_at",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "ce223f59f44b93035952f80b31180099c03fe41cb9edd9343a2f74af7b3e1e43"
+}

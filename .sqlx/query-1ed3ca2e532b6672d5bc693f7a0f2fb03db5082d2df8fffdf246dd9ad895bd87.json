@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n    SELECT 1 FROM actions WHERE state = 'ready' AND class = 'run' AND tier = ANY($1::text[])\n) AND (SELECT count(*) FROM actions WHERE state = 'running' AND class = 'run') < $2 AS \"available!\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "available!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "1ed3ca2e532b6672d5bc693f7a0f2fb03db5082d2df8fffdf246dd9ad895bd87"
+}

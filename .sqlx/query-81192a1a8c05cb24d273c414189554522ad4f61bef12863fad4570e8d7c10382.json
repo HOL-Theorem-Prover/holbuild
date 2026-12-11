@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH revoked AS MATERIALIZED (\n    SELECT attempt_token, expires_at FROM leases WHERE batch_id = $1 FOR UPDATE\n), expired AS (\n    UPDATE leases SET expires_at = statement_timestamp()\n    WHERE attempt_token IN (SELECT attempt_token FROM revoked) AND expires_at > statement_timestamp()\n), ended AS (\n    UPDATE attempts a SET ended_at = statement_timestamp(), outcome = 'revoked', left_state = 'cancelled',\n        counted = 'attempt', expired_at = CASE WHEN r.expires_at <= statement_timestamp() THEN r.expires_at END\n    FROM revoked r WHERE a.attempt_token = r.attempt_token AND a.ended_at IS NULL\n    RETURNING a.action_key, a.spec_sha256, a.batch_id, a.class, a.ended_at, a.expired_at\n)\nINSERT INTO build_releases (input_key, spec_sha256, batch_id, released_at)\nSELECT action_key, spec_sha256, batch_id, COALESCE(expired_at, ended_at) FROM ended WHERE class = 'build'\nON CONFLICT (input_key, spec_sha256, batch_id) DO UPDATE SET released_at = excluded.released_at\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "81192a1a8c05cb24d273c414189554522ad4f61bef12863fad4570e8d7c10382"
+}

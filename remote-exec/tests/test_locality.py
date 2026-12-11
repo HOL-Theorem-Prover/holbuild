@@ -55,13 +55,14 @@ def standard_waiters(coordinator: Coordinator, *hosts: str) -> dict[str, asyncio
     return waiters
 
 
-@pytest.mark.parametrize("locality", [True, False])
+@pytest.mark.parametrize(("coordinator_overrides", "locality"), [
+    ({"locality": True}, True), ({"locality": False}, False),
+], ids=["locality-on", "locality-off"], indirect=["coordinator_overrides"])
 async def test_a_claim_takes_the_batch_whose_dependency_context_its_host_holds(
-    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, locality: bool
+    http: httpx.AsyncClient, cache: FakeCache, locality: bool
 ) -> None:
     """``b`` shares ``x``'s dependency context, which host-1 ran: host-1 takes ``b``'s batch over the older ``a``
     of the same band, and a cold host takes ``a``."""
-    coordinator.settings.locality = locality
     await run_on(http, cache, "host-1", "x", "x", D1)
     await run_on(http, cache, "host-2", "b0", "b", D1)
     await submit_as(http, "a1", "a")
@@ -154,7 +155,7 @@ async def test_concurrent_claims_pass_a_batch_over_at_most_the_window(
 
 
 async def test_a_batch_of_a_higher_priority_is_never_passed_over(
-    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator
+    http: httpx.AsyncClient, cache: FakeCache
 ) -> None:
     await run_on(http, cache, "host-1", "b0", "b", D1)
     await submit_as(http, "a1", "a", priority=1)

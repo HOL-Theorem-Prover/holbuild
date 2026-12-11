@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE actions SET state = $3, ready_at = CASE WHEN $4 OR $3 <> 'waiting' THEN ready_at END\nWHERE batch_id = $1 AND input_key = $2\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "29e1277ba17932d10803f27cfe3105958e79f17aaa34ba1e855d5a79783d6479"
+}

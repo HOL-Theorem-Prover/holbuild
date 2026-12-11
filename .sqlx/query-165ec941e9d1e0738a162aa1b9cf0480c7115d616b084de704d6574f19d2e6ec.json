@@ -1,0 +1,59 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT result.locality_key AS \"locality_key!\",\n    result.batch_id AS \"batch_id!\",\n    result.action_key AS \"action_key!\",\n    result.at AS \"at!\",\n    result.source AS \"source!\",\n    result.attempt_token AS \"attempt_token\"\nFROM (\nWITH replay_keys AS\n(SELECT DISTINCT concat_ws(' ', theory, batches.checkout) AS locality_key\nFROM batches JOIN actions ON batches.id = actions.batch_id\nWHERE batches.created_at <= $2::timestamptz AND (batches.created_at >= $1::timestamptz OR batches.ended_at >= $1::timestamptz OR batches.ended_at IS NULL AND batches.state = 'running') AND actions.class = 'build')\n SELECT DISTINCT ON (anon_1.locality_key) anon_1.locality_key, anon_1.batch_id, anon_1.action_key, anon_1.at, anon_1.source, anon_1.attempt_token\nFROM (SELECT attempts.locality_key AS locality_key, attempts.batch_id AS batch_id, attempts.action_key AS action_key, attempts.leased_at AS at, 'attempt' AS source, attempts.attempt_token AS attempt_token\nFROM replay_keys JOIN attempts ON attempts.attempt_token = (SELECT attempts.attempt_token\nFROM attempts\nWHERE attempts.locality_key = replay_keys.locality_key AND attempts.leased_at < $1::timestamptz AND (SELECT batches.check_mark\nFROM batches\nWHERE batches.id = attempts.batch_id AND NOT (batches.created_at <= $2::timestamptz AND (batches.created_at >= $1::timestamptz OR batches.ended_at >= $1::timestamptz OR batches.ended_at IS NULL AND batches.state = 'running'))) IS NOT NULL ORDER BY attempts.leased_at DESC, attempts.attempt_token DESC\n LIMIT 1) UNION ALL SELECT anon_2.locality_key AS locality_key, anon_2.batch_id AS batch_id, anon_2.action_key AS action_key, anon_2.at AS at, 'peer' AS anon_3, NULL AS anon_4\nFROM (SELECT concat_ws(' ', theory, batches.checkout) AS locality_key, action_events.batch_id AS batch_id, action_key, action_events.at AS at\nFROM batches JOIN action_events ON action_events.batch_id = batches.id JOIN actions ON actions.batch_id = batches.id AND actions.input_key = action_key\nWHERE batches.ended_at <= ($1::timestamptz + interval '120 seconds') AND batches.check_mark IS NOT NULL AND action_events.kind = 'finished_by_peer' AND action_events.at < $1::timestamptz AND NOT (EXISTS (SELECT attempts.attempt_token\nFROM attempts\nWHERE attempts.batch_id = batches.id)) AND NOT (batches.created_at <= $2::timestamptz AND (batches.created_at >= $1::timestamptz OR batches.ended_at >= $1::timestamptz OR batches.ended_at IS NULL AND batches.state = 'running'))) AS anon_2 JOIN replay_keys ON anon_2.locality_key = replay_keys.locality_key) AS anon_1 ORDER BY anon_1.locality_key, anon_1.at DESC, anon_1.batch_id\n) result\nORDER BY result.locality_key\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "locality_key!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "batch_id!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "action_key!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "at!",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "source!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "attempt_token",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "165ec941e9d1e0738a162aa1b9cf0480c7115d616b084de704d6574f19d2e6ec"
+}

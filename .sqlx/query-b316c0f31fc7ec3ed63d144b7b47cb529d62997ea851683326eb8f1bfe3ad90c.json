@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT input_key, critical_depth, descendant_count FROM actions WHERE batch_id = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "input_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "input_key"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "critical_depth",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "critical_depth"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "descendant_count",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "descendant_count"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "b316c0f31fc7ec3ed63d144b7b47cb529d62997ea851683326eb8f1bfe3ad90c"
+}

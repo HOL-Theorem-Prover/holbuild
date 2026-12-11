@@ -1,0 +1,42 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT a.input_key, ARRAY(\n    SELECT (SELECT p.ac_key FROM actions p WHERE p.batch_id = e.batch_id AND p.input_key = e.parent_key)\n    FROM edges e WHERE e.batch_id = a.batch_id AND e.input_key = a.input_key ORDER BY e.parent_key\n) AS \"cache_keys!\", ARRAY(\n    SELECT e.parent_key FROM edges e WHERE e.batch_id = a.batch_id AND e.input_key = a.input_key ORDER BY e.parent_key\n) AS \"parent_keys!\"\nFROM actions a JOIN batches b ON b.id = a.batch_id\nWHERE a.state = 'waiting' AND a.remaining_deps = 0 AND b.state = 'running' AND a.batch_id = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "input_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "input_key"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "cache_keys!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "parent_keys!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "6ff85503ce9275620cc39d3ead8c3bcc2e492f802202967a78fc259963a6f6f6"
+}

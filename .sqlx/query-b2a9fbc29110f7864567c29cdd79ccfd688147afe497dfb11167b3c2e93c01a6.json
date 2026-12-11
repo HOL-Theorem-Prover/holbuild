@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO peak_hints (package, theory, profile, peak_rss_mb)\nVALUES ($1, $2, $3, $4)\nON CONFLICT (package, theory, profile) DO UPDATE\nSET peak_rss_mb = CASE WHEN $5 AND peak_hints.peak_rss_mb >= $6 THEN excluded.peak_rss_mb ELSE greatest(peak_hints.peak_rss_mb, excluded.peak_rss_mb) END,\n    updated_at = statement_timestamp()\nWHERE ($5 AND peak_hints.peak_rss_mb >= $6) OR peak_hints.peak_rss_mb < excluded.peak_rss_mb\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Int4",
+        "Bool",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b2a9fbc29110f7864567c29cdd79ccfd688147afe497dfb11167b3c2e93c01a6"
+}

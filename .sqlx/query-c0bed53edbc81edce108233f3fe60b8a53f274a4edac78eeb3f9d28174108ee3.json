@@ -1,0 +1,74 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT result.read_at, result.available, result.attempt_token AS \"attempt_token!\", result.prior_saver AS \"prior_saver!\", result.leased_at AS \"leased_at!\", result.workers AS \"workers!\" FROM (\nSELECT replay_grants.attempt_token, replay_grants.prior_saver, replay_grants.leased_at, anon_1.read_at, anon_1.available, coalesce((SELECT attempts.host_workers\nFROM attempts\nWHERE attempts.host = replay_grants.prior_saver AND attempts.leased_at <= replay_grants.leased_at AND attempts.host_workers IS NOT NULL ORDER BY attempts.leased_at DESC\n LIMIT 1), 0) AS workers\nFROM (SELECT anon_2.attempt_token AS attempt_token, anon_2.prior_saver AS prior_saver, anon_2.leased_at AS leased_at\nFROM (SELECT attempts.prior_saver AS prior_saver, min(attempts.leased_at) AS first_grant\nFROM attempts\nWHERE attempts.leased_at BETWEEN $1::timestamptz AND $2::timestamptz AND attempts.prior_saver IS NOT NULL AND (SELECT batches.check_mark\nFROM batches\nWHERE batches.id = attempts.batch_id) IS NOT NULL GROUP BY attempts.prior_saver) AS savers JOIN LATERAL (SELECT attempts.attempt_token AS attempt_token, attempts.prior_saver AS prior_saver, attempts.leased_at AS leased_at\nFROM attempts\nWHERE attempts.prior_saver = savers.prior_saver AND attempts.leased_at BETWEEN (SELECT attempts.leased_at\nFROM attempts\nWHERE attempts.prior_saver = savers.prior_saver AND attempts.leased_at <= savers.first_grant AND (SELECT batches.check_mark\nFROM batches\nWHERE batches.id = attempts.batch_id) IS NOT NULL AND NOT (EXISTS (SELECT previous_grant.leased_at\nFROM attempts AS previous_grant\nWHERE previous_grant.prior_saver = savers.prior_saver AND previous_grant.leased_at > attempts.leased_at - make_interval(secs=>30.0) AND previous_grant.leased_at < attempts.leased_at AND (SELECT batches.check_mark\nFROM batches\nWHERE batches.id = previous_grant.batch_id) IS NOT NULL)) ORDER BY attempts.leased_at DESC\n LIMIT 1) AND $2::timestamptz AND (SELECT batches.check_mark\nFROM batches\nWHERE batches.id = attempts.batch_id) IS NOT NULL\n LIMIT ALL OFFSET 0) AS anon_2 ON true) AS replay_grants LEFT OUTER JOIN LATERAL (SELECT anon_3.read_at AS read_at, anon_3.available AS available\nFROM ((SELECT attempts.claim_read_at AS read_at, attempts.claim_mem_available AS available\nFROM attempts\nWHERE attempts.host = replay_grants.prior_saver AND attempts.claim_read_at BETWEEN replay_grants.leased_at - make_interval(secs=>30.0) AND replay_grants.leased_at AND attempts.claim_mem_available IS NOT NULL ORDER BY attempts.claim_read_at DESC\n LIMIT 1) UNION ALL (SELECT attempts.start_read_at AS read_at, attempts.start_mem_available AS available\nFROM attempts\nWHERE attempts.host = replay_grants.prior_saver AND attempts.start_read_at BETWEEN replay_grants.leased_at - make_interval(secs=>30.0) AND replay_grants.leased_at AND attempts.start_mem_available IS NOT NULL ORDER BY attempts.start_read_at DESC\n LIMIT 1)) AS anon_3 ORDER BY anon_3.read_at DESC\n LIMIT 1) AS anon_1 ON true ORDER BY replay_grants.leased_at, replay_grants.attempt_token\n) result\nORDER BY result.leased_at\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "read_at",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "available",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "attempt_token!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "attempt_token"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "prior_saver!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "prior_saver"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "leased_at!",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "leased_at"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "workers!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      false,
+      true,
+      false,
+      null
+    ]
+  },
+  "hash": "c0bed53edbc81edce108233f3fe60b8a53f274a4edac78eeb3f9d28174108ee3"
+}

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM build_releases WHERE released_at < now() - make_interval(hours => $1)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2e265e06a14d4c4556d5d783d19e379a17d8267f3b2b49c6f1cb30fdd24d69c5"
+}

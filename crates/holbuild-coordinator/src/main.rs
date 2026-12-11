@@ -1,8 +1,13 @@
+include!(concat!(env!("OUT_DIR"), "/queries.rs"));
+
 mod batches;
 mod errors;
+mod export;
 mod http;
 mod migrations;
 mod settings;
+mod summary;
+mod work;
 
 use std::process::ExitCode;
 
@@ -29,6 +34,22 @@ fn cli() -> Command {
                 ),
         )
         .subcommand(Command::new("migrate").about("Apply coordinator schema migrations"))
+        .subcommand(
+            Command::new("export-attempts")
+                .about("Export coordinator attempts and observations as JSON lines")
+                .arg(
+                    Arg::new("since")
+                        .long("since")
+                        .required(true)
+                        .value_parser(clap::value_parser!(chrono::DateTime<chrono::Utc>)),
+                )
+                .arg(
+                    Arg::new("until")
+                        .long("until")
+                        .required(true)
+                        .value_parser(clap::value_parser!(chrono::DateTime<chrono::Utc>)),
+                ),
+        )
         .subcommand(Command::new("heads").about("Show the latest schema migration"))
         .subcommand(
             Command::new("show")
@@ -40,6 +61,7 @@ fn cli() -> Command {
                 .about("Undo the check summary indexes")
                 .arg(
                     Arg::new("revision")
+                        .allow_hyphen_values(true)
                         .value_parser(["0019", "-1"])
                         .default_value("-1"),
                 ),
@@ -49,11 +71,25 @@ fn cli() -> Command {
 #[tokio::main]
 async fn main() -> ExitCode {
     let args = cli().get_matches();
+    if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .init();
+    }
     let result = match args.subcommand() {
         Some(("coordinator", values)) => {
             let host = *values.get_one("host").expect("default host");
             let port = *values.get_one("port").expect("default port");
             http::serve(host, port).await
+        }
+        Some(("export-attempts", values)) => {
+            export::run(summary::Window {
+                since: *values.get_one("since").expect("required since"),
+                until: *values.get_one("until").expect("required until"),
+            })
+            .await
         }
         Some(("migrate", _)) => migrations::Command::Upgrade.run().await,
         Some(("heads", _)) => migrations::Command::Heads.run().await,

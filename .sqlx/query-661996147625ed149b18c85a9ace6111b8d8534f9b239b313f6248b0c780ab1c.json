@@ -1,0 +1,112 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, batch_id, action_key, at, kind, left_state, parent_key, attempt_token\nFROM action_events WHERE batch_id = ANY($1::uuid[]) ORDER BY batch_id, id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "action_events",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "batch_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "action_events",
+            "name": "batch_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "action_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "action_events",
+            "name": "action_key"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "action_events",
+            "name": "at"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "action_events",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "left_state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "action_events",
+            "name": "left_state"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "parent_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "action_events",
+            "name": "parent_key"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "attempt_token",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "action_events",
+            "name": "attempt_token"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "661996147625ed149b18c85a9ace6111b8d8534f9b239b313f6248b0c780ab1c"
+}

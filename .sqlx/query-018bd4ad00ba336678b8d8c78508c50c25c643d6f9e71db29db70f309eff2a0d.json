@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE fleet_spans SET ended_at = $3, state = CASE WHEN $4::bool THEN 'stopped' ELSE 'running' END\nWHERE worker = $1 AND started_at = $2 AND kind = 'coordinator'\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Timestamptz",
+        "Timestamptz",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "018bd4ad00ba336678b8d8c78508c50c25c643d6f9e71db29db70f309eff2a0d"
+}

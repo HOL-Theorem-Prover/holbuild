@@ -1,63 +1,17 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
 
 use axum::body::{Body, Bytes};
 use axum::http::{StatusCode, header};
 use axum::response::Response;
 use holbuild_core::{BatchState, BatchStreamEvent};
-use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
 use uuid::Uuid;
 
-use crate::batches::{ActionSnapshot, Snapshot, SnapshotRead};
+use crate::batches::{ActionSnapshot, Snapshot, SnapshotRead, Watch};
 use crate::errors::HttpError;
 use crate::settings::EventSettings;
 
 use super::Service;
-
-#[derive(Default)]
-pub(super) struct Watches(Mutex<HashMap<Uuid, watch::Sender<()>>>);
-
-impl Watches {
-    fn open(self: &Arc<Self>, id: Uuid) -> Watch {
-        let mut watches = self.0.lock().expect("watch mutex");
-        let sender = watches.entry(id).or_insert_with(|| watch::Sender::new(()));
-        Watch {
-            owner: Arc::clone(self),
-            id,
-            updates: sender.subscribe(),
-        }
-    }
-
-    pub(super) fn changed(&self, id: Uuid) {
-        if let Some(sender) = self.0.lock().expect("watch mutex").get(&id) {
-            sender.send_replace(());
-        }
-    }
-}
-
-struct Watch {
-    owner: Arc<Watches>,
-    id: Uuid,
-    updates: watch::Receiver<()>,
-}
-
-impl Watch {
-    async fn written(&mut self) {
-        if self.updates.changed().await.is_ok() {
-            self.updates.mark_changed();
-        }
-    }
-}
-
-impl Drop for Watch {
-    fn drop(&mut self) {
-        let mut watches = self.owner.0.lock().expect("watch mutex");
-        if watches[&self.id].receiver_count() == 1 {
-            watches.remove(&self.id);
-        }
-    }
-}
 
 struct Schedule {
     last_read: Instant,

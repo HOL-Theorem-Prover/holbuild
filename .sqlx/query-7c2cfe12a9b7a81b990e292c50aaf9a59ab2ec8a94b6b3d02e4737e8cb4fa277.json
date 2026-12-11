@@ -1,0 +1,98 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT l.attempt_token, l.worker, a.host, a.kind, l.expires_at, a.host_workers, a.tiers AS \"tiers?\"\nFROM leases l LEFT JOIN attempts a USING (attempt_token)\nWHERE l.expires_at > now() AND (a.host IS NOT NULL OR a.attempt_token IS NULL)\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "attempt_token",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "leases",
+            "name": "attempt_token"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "worker",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "leases",
+            "name": "worker"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "host",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "host"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "expires_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "leases",
+            "name": "expires_at"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "host_workers",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "host_workers"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "tiers?",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "tiers"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "7c2cfe12a9b7a81b990e292c50aaf9a59ab2ec8a94b6b3d02e4737e8cb4fa277"
+}

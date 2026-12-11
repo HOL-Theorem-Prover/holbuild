@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n    SELECT 1 FROM actions WHERE state = 'ready' AND class = 'build'\n    AND tier = ANY(CAST($1 AS text[]))\n    AND (input_key, spec_sha256) NOT IN (SELECT l.input_key, (SELECT la.spec_sha256 FROM actions la WHERE la.batch_id = l.batch_id AND la.input_key = l.input_key) FROM leases l WHERE l.expires_at > now())\n    FOR UPDATE SKIP LOCKED\n) AS \"present!\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "present!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "a91c13ff580eb932c400211367b214732354ba0944604e1d70b7fd24c9ff18f1"
+}

@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH RECURSIVE blocked(input_key) AS (\n    SELECT CAST($2 AS text)\n    UNION\n    SELECT e.input_key FROM blocked p CROSS JOIN LATERAL unnest(ARRAY(\n        SELECT e.input_key FROM edges e WHERE e.batch_id = $1 AND e.parent_key = p.input_key\n    )) AS e(input_key)\n)\nUPDATE actions SET state = 'cancelled', last_failure = $3, failure_detail = NULL\nWHERE batch_id = $1 AND input_key = ANY(ARRAY(SELECT input_key FROM blocked))\nAND state IN ('waiting', 'ready', 'running') RETURNING input_key\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "input_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "input_key"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "4b65a45fca93ab222ccb7b2a79bdcef2dbb327763a76685bfdf646efc4d91a07"
+}

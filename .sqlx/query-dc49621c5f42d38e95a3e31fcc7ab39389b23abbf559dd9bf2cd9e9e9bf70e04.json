@@ -1,0 +1,139 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH recent_batches AS (\n    SELECT id FROM batches WHERE state = 'running'\n    UNION ALL\n    SELECT id FROM batches WHERE ended_at >= $1::timestamptz - make_interval(secs => $2) AND state <> 'running'\n), receipts AS (\n    SELECT worker, max(started_at) FILTER (WHERE state = 'received') AS received_at,\n           bool_or(state = 'returned') AS returned\n    FROM fleet_spans\n    WHERE kind = 'revoked-result' AND started_at >= $1\n    GROUP BY worker\n)\nSELECT DISTINCT ON (a.host, a.worker)\n    a.attempt_token, a.worker, a.host AS \"host!\", a.kind, a.outcome, a.ended_at, a.expired_at,\n    a.leased_at, a.host_workers, receipts.received_at AS \"received_at?\",\n    coalesce(receipts.returned, false) AS \"returned!\"\nFROM recent_batches\nJOIN LATERAL (\n    SELECT attempts.attempt_token, attempts.host, attempts.worker, attempts.kind, attempts.outcome,\n           attempts.ended_at, attempts.expired_at, attempts.leased_at, attempts.host_workers\n    FROM attempts\n    WHERE attempts.batch_id = recent_batches.id AND attempts.host IS NOT NULL\n      AND (attempts.ended_at >= $1::timestamptz - make_interval(secs => $2) OR attempts.leased_at >= $1)\n    OFFSET 0\n) a ON true\nLEFT JOIN receipts ON a.attempt_token::text = receipts.worker\nORDER BY a.host, a.worker, a.leased_at DESC, a.attempt_token DESC\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "attempt_token",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "attempt_token"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "worker",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "worker"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "host!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "host"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "outcome",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "outcome"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "ended_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "ended_at"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "expired_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "expired_at"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "leased_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "leased_at"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "host_workers",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "host_workers"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "received_at?",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "returned!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      true,
+      null,
+      null
+    ]
+  },
+  "hash": "dc49621c5f42d38e95a3e31fcc7ab39389b23abbf559dd9bf2cd9e9e9bf70e04"
+}

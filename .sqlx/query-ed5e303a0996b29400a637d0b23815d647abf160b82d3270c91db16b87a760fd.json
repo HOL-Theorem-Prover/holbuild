@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT input_key, parent_key AS parent FROM edges WHERE batch_id = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "input_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "edges",
+            "name": "input_key"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "parent",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "edges",
+            "name": "parent_key"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "ed5e303a0996b29400a637d0b23815d647abf160b82d3270c91db16b87a760fd"
+}

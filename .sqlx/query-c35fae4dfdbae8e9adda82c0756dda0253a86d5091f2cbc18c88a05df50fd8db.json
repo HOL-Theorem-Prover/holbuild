@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE actions SET log_sha256 = COALESCE($3, log_sha256)\nWHERE batch_id = $1 AND input_key = $2\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c35fae4dfdbae8e9adda82c0756dda0253a86d5091f2cbc18c88a05df50fd8db"
+}

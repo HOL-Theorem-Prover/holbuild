@@ -1,0 +1,170 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT b.id, b.created_at, b.ended_at, b.state, b.profile, b.priority, b.max_heap_mb,\n    b.fail_fast, b.ahead_cap, b.checkout, b.check_mark, kind.action_class,\n    (kind.action_class IS NULL OR EXISTS (\n        SELECT 1 FROM action_events WHERE batch_id = b.id AND kind = 'batch_submitted'\n    )) AS \"recorded_from_submission!\"\nFROM batches b\nLEFT JOIN LATERAL (SELECT class AS action_class FROM actions WHERE batch_id = b.id LIMIT 1) kind ON true\nWHERE b.created_at <= $2 AND (b.created_at >= $1 OR b.ended_at >= $1 OR (b.ended_at IS NULL AND b.state = 'running'))\nAND ($3::timestamptz IS NULL OR (b.created_at, b.id) > ($3, $4::uuid))\nORDER BY b.created_at, b.id LIMIT 512\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "batches",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "batches",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "ended_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "batches",
+            "name": "ended_at"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "batches",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "profile",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "batches",
+            "name": "profile"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "priority",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "batches",
+            "name": "priority"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "max_heap_mb",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "batches",
+            "name": "max_heap_mb"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "fail_fast",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "batches",
+            "name": "fail_fast"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "ahead_cap",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "batches",
+            "name": "ahead_cap"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "checkout",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "batches",
+            "name": "checkout"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "check_mark",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "batches",
+            "name": "check_mark"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "action_class",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "class"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "recorded_from_submission!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Timestamptz",
+        "Timestamptz",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      true,
+      true,
+      false,
+      null
+    ]
+  },
+  "hash": "832eb4dd4f9fb1cb4221faa282999eaec518c6163a868c922340961af041153d"
+}

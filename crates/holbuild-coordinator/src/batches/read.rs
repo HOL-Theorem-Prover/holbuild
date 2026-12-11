@@ -8,8 +8,6 @@ use uuid::Uuid;
 
 use super::parse_batch_state;
 
-include!(concat!(env!("OUT_DIR"), "/queries.rs"));
-
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct ActionSnapshot {
     #[serde(flatten)]

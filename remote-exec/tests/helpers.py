@@ -29,7 +29,7 @@ D1 = "d" * 64
 D2 = "e" * 64
 
 
-SqlScalar = str | int | float | UUID | datetime | None
+SqlScalar = str | bytes | int | float | UUID | datetime | None
 SqlParameter = SqlScalar | Sequence[SqlScalar | tuple[SqlScalar, ...]]
 
 
@@ -194,8 +194,25 @@ async def states(http: httpx.AsyncClient, batch_id: str) -> dict[str, str]:
     return {a["theory"].removeprefix("pkg:"): a["state"] for a in response.json()["actions"]}
 
 
+async def expect_states(http: httpx.AsyncClient, batch_id: str, expected: dict[str, str]) -> None:
+    deadline = asyncio.get_running_loop().time() + 2
+    while (observed := await states(http, batch_id)) != expected:
+        assert asyncio.get_running_loop().time() < deadline, (observed, expected)
+        await asyncio.sleep(0.01)
+
+
 async def batch(http: httpx.AsyncClient, batch_id: str) -> dict[str, Any]:
     return (await http.get(f"/v1/batches/{batch_id}", headers=CLIENT)).json()
+
+
+async def expect_batch_state(
+    http: httpx.AsyncClient, batch_id: str, expected: str
+) -> dict[str, Any]:
+    deadline = asyncio.get_running_loop().time() + 2
+    while (observed := await batch(http, batch_id))["state"] != expected:
+        assert asyncio.get_running_loop().time() < deadline, (observed, expected)
+        await asyncio.sleep(0.01)
+    return observed
 
 
 async def post_claim(
@@ -219,7 +236,7 @@ async def claim(
 
 
 async def claim_named(http: httpx.AsyncClient, name: str, tier: str = "standard", worker: str | None = None) -> str:
-    claimed = await claim(http, tier, worker)
+    claimed = await claim(http, tier, worker, wait_s=1)
     assert claimed is not None and claimed["theory"] == f"pkg:{name}", claimed
     return claimed["attempt_token"]
 
@@ -228,7 +245,7 @@ async def claim_all(http: httpx.AsyncClient, count: int) -> dict[str, str]:
     """Claim ``count`` actions, in whatever order the coordinator hands them out; their tokens by name."""
     tokens: dict[str, str] = {}
     for _ in range(count):
-        claimed = await claim(http)
+        claimed = await claim(http, wait_s=1)
         assert claimed is not None
         tokens[claimed["theory"].removeprefix("pkg:")] = claimed["attempt_token"]
     return tokens

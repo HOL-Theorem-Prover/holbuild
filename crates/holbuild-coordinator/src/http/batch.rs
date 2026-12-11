@@ -38,6 +38,8 @@ pub(super) async fn submit(
     }) {
         return Err(invalid("Holbuild-Checkout must be a lowercase SHA-256"));
     }
+    let check = (batch.actions.len() == 1 && options.class == ActionClass::Build)
+        .then(|| crate::work::theory_key(&batch.actions[0].theory, checkout.as_deref()));
     let submission = Submission {
         id,
         checkout,
@@ -48,6 +50,10 @@ pub(super) async fn submit(
         .store(&service.db, service.settings.standard_tier_mb)
         .await?;
     service.batch_changed(id);
+    service.work.changed();
+    if let Some(check) = check {
+        service.work.check_changed(&check);
+    }
     Ok((
         StatusCode::CREATED,
         Json(SubmitReply {
@@ -135,6 +141,7 @@ pub(super) async fn cancel(
         .await?
         .ok_or_else(|| HttpError::no_batch(id))?;
     service.batch_changed(id);
+    service.work.changed();
     Ok(Json(CancelReply { state }))
 }
 
@@ -143,4 +150,10 @@ pub(super) async fn events(
     path: Result<Path<Uuid>, PathRejection>,
 ) -> Result<Response, HttpError> {
     stream::response(service, batch_id(path)?).await
+}
+
+pub(super) async fn queue(
+    State(service): State<Service>,
+) -> Result<Json<crate::work::Queue>, HttpError> {
+    Ok(Json(service.work.queue().await?))
 }

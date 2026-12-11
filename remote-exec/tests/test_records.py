@@ -15,6 +15,7 @@ from uuid import UUID
 import httpx
 import pytest
 import sqlalchemy as sa
+from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.ext.asyncio import AsyncConnection
 from sqlalchemy.engine.interfaces import DBAPICursor
 
@@ -30,6 +31,7 @@ from helpers import (
     claim_on,
     complete,
     complete_built,
+    expect_batch_state,
     input_key,
     make_host_report,
     published,
@@ -1035,8 +1037,7 @@ async def test_report_counts_a_peer_completion_separately(
     owner = await claim(http)
     assert owner["batch_id"] == batch
     await complete_built(http, cache, owner["attempt_token"], "a")
-    response = await http.get(f"/v1/batches/{peer}", headers=CLIENT)
-    assert response.json()["state"] == "done"
+    await expect_batch_state(http, peer, "done")
     counts = (await summary(http, since)).json()
     assert counts["checks"] == 2 and counts["satisfied_by_peer"] == int(not already_leased)
     assert counts["rechecks"] == int(already_leased)
@@ -1045,7 +1046,7 @@ async def test_report_counts_a_peer_completion_separately(
 
 async def test_release_record_is_committed_before_the_peer_wake(
     http: httpx.AsyncClient,
-    coordinator: Coordinator,
+    remote_exec_engine: AsyncEngine,
 ) -> None:
     owner = UUID(await submit(http, ["a"]))
     token = await claim_named(http, "a")
@@ -1062,7 +1063,7 @@ async def test_release_record_is_committed_before_the_peer_wake(
     ) -> None:
         nonlocal checked
         if statement.lstrip().startswith("SELECT actions.batch_id, actions.tier, actions.state,"):
-            with coordinator.engine.sync_engine.connect() as reader:
+            with remote_exec_engine.sync_engine.connect() as reader:
                 assert (
                     reader.scalar(
                         sa.text("SELECT released_at FROM build_releases WHERE batch_id = :id AND input_key = :key"),
@@ -1072,9 +1073,9 @@ async def test_release_record_is_committed_before_the_peer_wake(
                 )
             checked = True
 
-    async with coordinator.engine.begin() as conn:
+    async with remote_exec_engine.begin() as conn:
         await conn.execute(sa.text("SELECT id FROM batches WHERE id = :id FOR UPDATE"), {"id": ready_peer})
-        with sql_listener(coordinator.engine.sync_engine, "before_cursor_execute", before_peers):
+        with sql_listener(remote_exec_engine.sync_engine, "before_cursor_execute", before_peers):
             assert (await complete(http, token, result("a", "failed", "proof"))).is_success
     assert checked
 
@@ -1100,18 +1101,18 @@ async def test_attempt_records_the_resume_kind(
 @pytest.mark.parametrize(("ending", "other"), (("a", "b"), ("b", "a")))
 async def test_a_lease_end_commits_while_the_other_leases_batch_is_locked(
     http: httpx.AsyncClient,
-    coordinator: Coordinator,
+    remote_exec_engine: AsyncEngine,
     ending: str,
     other: str,
 ) -> None:
     owner = UUID(await submit(http, [ending, other], [(other, ending)]))
     peer = UUID(await submit(http, [other, ending], [(ending, other)]))
     leases = await claim_all(http, 2)
-    async with asyncio.timeout(5), coordinator.engine.begin() as hold:
+    async with asyncio.timeout(5), remote_exec_engine.begin() as hold:
         await hold.execute(sa.text("SELECT id FROM batches WHERE id = :id FOR UPDATE"), {"id": peer})
         completion = await complete(http, leases[ending], result(ending, "failed", "proof"))
         assert completion.is_success, completion.text
-        async with coordinator.engine.connect() as observer:
+        async with remote_exec_engine.connect() as observer:
             assert (
                 await observer.scalar(
                     sa.text("SELECT released_at FROM build_releases WHERE batch_id = :id AND input_key = :key"),
@@ -1174,7 +1175,7 @@ async def test_export_marks_in_flight_batches_that_predate_recording(
     assert {row.state for row in rows if isinstance(row, ActionRow) and row.batch_id == legacy} == {"ready", "running"}
 
 
-async def test_export_entrypoint_writes_json_lines(http: httpx.AsyncClient, coordinator: Coordinator) -> None:
+async def test_export_entrypoint_writes_json_lines(http: httpx.AsyncClient, remote_exec_engine: AsyncEngine) -> None:
     batch = await submit(http, ["a"])
     root = Path(__file__).resolve().parents[1]
     command = await asyncio.create_subprocess_exec(
@@ -1189,7 +1190,7 @@ async def test_export_entrypoint_writes_json_lines(http: httpx.AsyncClient, coor
         env={
             **os.environ,
             "PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}",
-            "REMOTE_EXEC_DATABASE_URL": coordinator.engine.url.render_as_string(hide_password=False),
+            "REMOTE_EXEC_DATABASE_URL": remote_exec_engine.url.render_as_string(hide_password=False),
         },
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,

@@ -4,22 +4,28 @@ use fixedbitset::FixedBitSet;
 use holbuild_core::{BatchEdge, BatchSubmission};
 
 #[derive(Default)]
-pub(super) struct Priority {
+pub(crate) struct Priority {
     pub(super) parents: i32,
-    pub(super) depth: i32,
-    pub(super) descendants: i32,
+    pub(crate) depth: i32,
+    pub(crate) descendants: i32,
 }
 
 pub(super) fn priorities(batch: &BatchSubmission) -> Vec<Priority> {
-    let offsets: HashMap<_, _> = batch
-        .actions
-        .iter()
-        .enumerate()
-        .map(|(index, action)| (action.input_key.as_str(), index))
-        .collect();
+    priorities_for(
+        batch.actions.iter().map(|action| action.input_key.as_str()),
+        &batch.edges,
+    )
+    .expect("validated batch is acyclic")
+}
+
+pub(crate) fn priorities_for<'a>(
+    keys: impl Iterator<Item = &'a str>,
+    edges: &[BatchEdge],
+) -> Option<Vec<Priority>> {
+    let offsets: HashMap<_, _> = keys.enumerate().map(|(index, key)| (key, index)).collect();
     let mut children = vec![Vec::new(); offsets.len()];
     let mut parents = vec![Vec::new(); offsets.len()];
-    for BatchEdge { input_key, parent } in &batch.edges {
+    for BatchEdge { input_key, parent } in edges {
         let (child, parent) = (offsets[input_key.as_str()], offsets[parent.as_str()]);
         children[parent].push(child);
         parents[child].push(parent);
@@ -38,7 +44,9 @@ pub(super) fn priorities(batch: &BatchSubmission) -> Vec<Priority> {
         })
         .collect();
     let mut descendants = vec![FixedBitSet::new(); offsets.len()];
+    let mut visited = 0;
     while let Some(node) = ready.pop() {
+        visited += 1;
         let mut reached = FixedBitSet::new();
         let mut depth = 0;
         for &child in &children[node] {
@@ -57,7 +65,7 @@ pub(super) fn priorities(batch: &BatchSubmission) -> Vec<Priority> {
             }
         }
     }
-    priorities
+    (visited == offsets.len()).then_some(priorities)
 }
 
 fn count(value: usize) -> i32 {

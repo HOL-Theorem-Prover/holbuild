@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE actions SET last_failure = 'deadline', failure_detail = $2\nWHERE batch_id = $1 AND state = 'running'\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "230562b0fcfad03ccf539755512a35aa91726562305e78094f7558ba8a2dccc9"
+}

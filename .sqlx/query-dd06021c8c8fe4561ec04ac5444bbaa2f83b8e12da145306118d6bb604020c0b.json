@@ -1,0 +1,78 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH RECURSIVE outlined AS MATERIALIZED (SELECT batch_id, input_key FROM leases WHERE attempt_token = ANY(CAST($1 AS uuid[])) AND expires_at > now()), capped AS MATERIALIZED (\n    SELECT b.id, b.priority, (\n        SELECT count(*) FROM actions w WHERE w.batch_id = b.id AND w.state = 'running'\n        AND w.ahead = 'ahead'\n        AND w.remaining_deps > 0\n        AND (w.batch_id, w.input_key) NOT IN (SELECT batch_id, input_key FROM leases WHERE attempt_token = ANY(CAST($1 AS uuid[])) AND expires_at > now()) AND (SELECT coalesce(bool_or(NOT (SELECT coalesce(bool_or(l.attempt_token = ANY(CAST($1 AS uuid[]))), false) FROM leases l\n WHERE l.batch_id = e.batch_id AND l.input_key = e.parent_key AND l.expires_at > now())), false) FROM edges e WHERE e.batch_id = w.batch_id AND e.input_key = w.input_key AND (SELECT p.state FROM actions p WHERE p.batch_id = e.batch_id AND p.input_key = e.parent_key) <> 'done')\n    ) < b.ahead_cap AS under_cap\n    FROM batches b WHERE b.state = 'running' AND b.ahead_cap IS NOT NULL\n), ahead_batches AS MATERIALIZED (\n    SELECT id, priority, under_cap FROM capped\n    WHERE under_cap OR id IN (SELECT batch_id FROM outlined)\n), waiting_ahead AS MATERIALIZED (\n    SELECT w.batch_id, w.input_key, ARRAY(\n        SELECT e.parent_key FROM edges e WHERE e.batch_id = w.batch_id AND e.input_key = w.input_key\n    ) AS parents\n    FROM ahead_batches b JOIN actions w ON w.batch_id = b.id\n    WHERE b.under_cap AND w.state = 'running' AND w.ahead = 'ahead' AND w.remaining_deps > 0\n    AND (w.batch_id, w.input_key) NOT IN (SELECT batch_id, input_key FROM outlined)\n), generations(batch_id, input_key, generation) AS (\n    SELECT r.batch_id, r.input_key, 0\n    FROM ahead_batches b JOIN actions r ON r.batch_id = b.id AND r.state = 'running' AND r.remaining_deps = 0\n    WHERE b.under_cap\n    UNION\n    SELECT batch_id, input_key, 0 FROM outlined WHERE batch_id IN (SELECT id FROM ahead_batches)\n    UNION\n    SELECT g.batch_id, w.input_key, g.generation + 1\n    FROM generations g JOIN waiting_ahead w ON w.batch_id = g.batch_id AND g.input_key = ANY(w.parents)\n    WHERE CAST($2 AS integer) IS NULL OR g.generation < $2\n), running AS MATERIALIZED (\n    SELECT batch_id, input_key FROM generations GROUP BY batch_id, input_key\n    HAVING CAST($2 AS integer) IS NULL OR max(generation) < $2\n), children AS MATERIALIZED (\n    SELECT r.batch_id, count(*) AS running_parents,\n    count(*) FILTER (WHERE (r.batch_id, r.input_key) IN (SELECT batch_id, input_key FROM outlined)) AS outlined_parents, (\n        SELECT a FROM actions a WHERE a.batch_id = r.batch_id AND a.input_key = e.input_key\n    ) AS a\n    FROM running r CROSS JOIN LATERAL unnest(ARRAY(\n        SELECT e.input_key FROM edges e WHERE e.batch_id = r.batch_id AND e.parent_key = r.input_key\n    )) AS e(input_key)\n    GROUP BY r.batch_id, e.input_key\n)\nSELECT (c.a).batch_id AS \"batch_id!\", (c.a).input_key AS \"input_key!\", (c.a).tier AS \"tier!\", b.priority,\n    (c.a).critical_depth AS \"critical_depth!\", (c.a).descendant_count AS \"descendant_count!\",\n    c.outlined_parents = c.running_parents AS \"outlined!\", (c.a).spec_sha256 AS \"spec_sha256!\"\nFROM children c JOIN ahead_batches b ON b.id = c.batch_id\nWHERE (c.a).state = 'waiting' AND (c.a).class = 'build' AND (c.a).ahead <> 'abandoned'\nAND (c.a).remaining_deps = c.running_parents AND (b.under_cap OR c.outlined_parents = c.running_parents)\nAND ((c.a).input_key, (c.a).spec_sha256) NOT IN (SELECT l.input_key, (SELECT la.spec_sha256 FROM actions la WHERE la.batch_id = l.batch_id AND la.input_key = l.input_key) FROM leases l WHERE l.expires_at > now())\nORDER BY b.priority DESC, (c.a).critical_depth DESC, (c.a).descendant_count DESC,\n    c.outlined_parents = c.running_parents DESC, (c.a).theory, (c.a).input_key\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "batch_id!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "input_key!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "tier!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "priority",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "batches",
+            "name": "priority"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "critical_depth!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "descendant_count!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "outlined!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "spec_sha256!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      false,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "dd06021c8c8fe4561ec04ac5444bbaa2f83b8e12da145306118d6bb604020c0b"
+}

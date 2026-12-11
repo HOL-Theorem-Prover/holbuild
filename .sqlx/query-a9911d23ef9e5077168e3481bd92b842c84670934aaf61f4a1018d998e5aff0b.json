@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE actions SET log_sha256 = CASE WHEN $3::bool THEN COALESCE($4, log_sha256) ELSE $4 END,\n    last_failure = $5, failure_detail = $6, timings = $7, finished_at = now(), display_log = $8\nWHERE batch_id = $1 AND input_key = $2\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Bool",
+        "Text",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a9911d23ef9e5077168e3481bd92b842c84670934aaf61f4a1018d998e5aff0b"
+}

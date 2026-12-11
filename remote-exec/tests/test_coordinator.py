@@ -16,6 +16,7 @@ import httpx
 import pytest
 from pydantic import TypeAdapter
 import sqlalchemy as sa
+from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 from starlette.requests import Request
 
@@ -43,6 +44,8 @@ from helpers import (
     complete,
     complete_built,
     explain,
+    expect_batch_state,
+    expect_states,
     input_key,
     make_host_report,
     make_settings,
@@ -61,7 +64,7 @@ from helpers import (
 async def test_submit_makes_roots_ready_and_children_wait(http: httpx.AsyncClient) -> None:
     batch_id = await submit(http, ["a", "b", "c"], [("b", "a"), ("c", "b")])
 
-    assert await states(http, batch_id) == {"a": "ready", "b": "waiting", "c": "waiting"}
+    await expect_states(http, batch_id, {"a": "ready", "b": "waiting", "c": "waiting"})
 
 
 async def test_submit_rejects_bad_batches_and_tokens(http: httpx.AsyncClient) -> None:
@@ -78,12 +81,12 @@ async def test_submit_rejects_bad_batches_and_tokens(http: httpx.AsyncClient) ->
 
 
 async def test_a_submission_repeated_under_its_id_answers_with_the_batch_stored_first(
-    http: httpx.AsyncClient, coordinator: Coordinator
+    http: httpx.AsyncClient, remote_exec_engine: AsyncEngine
 ) -> None:
     batch_id = str(uuid4())
     headers = {**CLIENT, "Holbuild-Batch-Id": batch_id}
     hint_touched = sa.text("SELECT updated_at FROM peak_hints WHERE package = 'pkg' AND theory = 'a'")
-    async with coordinator.engine.begin() as conn:
+    async with remote_exec_engine.begin() as conn:
         await conn.execute(sa.text(
             "INSERT INTO peak_hints (package, theory, profile, peak_rss_mb, updated_at) "
             "VALUES ('pkg', 'a', 'default', 100, now() - interval '1 day')"
@@ -93,11 +96,11 @@ async def test_a_submission_repeated_under_its_id_answers_with_the_batch_stored_
         response = await http.post("/v1/batches", content=batch_text(["a", "b"], [("b", "a")]), headers=headers)
         assert response.status_code == 201, response.text
         assert response.json()["batch_id"] == batch_id
-        async with coordinator.engine.connect() as conn:
+        async with remote_exec_engine.connect() as conn:
             touched.append(await conn.scalar(hint_touched))
 
     assert touched[0] == touched[1]  # the repeat left the peak hints alone
-    async with coordinator.engine.connect() as conn:
+    async with remote_exec_engine.connect() as conn:
         assert await conn.scalar(sa.text("SELECT count(*) FROM batches")) == 1
         assert await conn.scalar(sa.text("SELECT count(*) FROM actions")) == 2
     assert await states(http, batch_id) == {"a": "ready", "b": "waiting"}
@@ -216,7 +219,7 @@ async def test_empty_batch_is_done(http: httpx.AsyncClient) -> None:
 
 
 async def test_claim_leases_once_and_skips_locked_rows(
-    http: httpx.AsyncClient, coordinator: Coordinator, remote_exec_engine: Any
+    http: httpx.AsyncClient, remote_exec_engine: AsyncEngine
 ) -> None:
     await submit(http, ["a", "b"])
 
@@ -521,10 +524,10 @@ async def test_child_is_released_only_once_every_parent_key_is_in_the_cache(
     await complete_built(http, cache, tokens["a"], "a")
     # "b" reports built without a cache entry.
     assert (await complete(http, tokens["b"], result("b", "built"))).status_code == 200
-    assert await states(http, batch_id) == {"a": "done", "b": "ready", "c": "waiting"}
+    await expect_states(http, batch_id, {"a": "done", "b": "ready", "c": "waiting"})
 
     await build(http, cache, "b")
-    assert await states(http, batch_id) == {"a": "done", "b": "done", "c": "ready"}
+    await expect_states(http, batch_id, {"a": "done", "b": "done", "c": "ready"})
 
 
 async def test_a_parent_whose_blob_expired_is_built_again_once_its_child_cant_restore_it(
@@ -534,15 +537,15 @@ async def test_a_parent_whose_blob_expired_is_built_again_once_its_child_cant_re
     # worker that runs "b" can't restore "a" and reports it missing.
     batch_id = await submit(http, ["a", "b"], [("b", "a")])
     await build(http, cache, "a")
-    assert await states(http, batch_id) == {"a": "done", "b": "ready"}
+    await expect_states(http, batch_id, {"a": "done", "b": "ready"})
     token = await claim_named(http, "b")
     record = result("b", "failed", "input-missing", missing=f"theory {input_key('a')}")
     assert (await complete(http, token, record)).status_code == 200
-    assert await states(http, batch_id) == {"a": "ready", "b": "waiting"}
+    await expect_states(http, batch_id, {"a": "ready", "b": "waiting"})
 
     # Building "a" again uploads its blobs again.
     await build(http, cache, "a")
-    assert await states(http, batch_id) == {"a": "done", "b": "ready"}
+    await expect_states(http, batch_id, {"a": "done", "b": "ready"})
     await build(http, cache, "b")
     assert (await batch(http, batch_id))["state"] == "done"
 
@@ -552,16 +555,16 @@ async def test_a_parent_built_again_for_a_missing_input_takes_back_its_other_rea
 ) -> None:
     batch_id = await submit(http, ["a", "b", "c"], [("b", "a"), ("c", "a")])
     await build(http, cache, "a")
-    assert await states(http, batch_id) == {"a": "done", "b": "ready", "c": "ready"}
+    await expect_states(http, batch_id, {"a": "done", "b": "ready", "c": "ready"})
     claimed = await claim(http)
     assert claimed is not None
     name = claimed["theory"].removeprefix("pkg:")
     record = result(name, "failed", "input-missing", missing=f"theory {input_key('a')}")
     assert (await complete(http, claimed["attempt_token"], record)).status_code == 200
-    assert await states(http, batch_id) == {"a": "ready", "b": "waiting", "c": "waiting"}
+    await expect_states(http, batch_id, {"a": "ready", "b": "waiting", "c": "waiting"})
 
     await build(http, cache, "a")
-    assert await states(http, batch_id) == {"a": "done", "b": "ready", "c": "ready"}
+    await expect_states(http, batch_id, {"a": "done", "b": "ready", "c": "ready"})
 
 
 async def test_a_parent_found_in_the_cache_is_not_asked_about_again_until_an_input_goes_missing(
@@ -571,17 +574,18 @@ async def test_a_parent_found_in_the_cache_is_not_asked_about_again_until_an_inp
     await build(http, cache, "a")
     await build(http, cache, "b")
     # Releasing "c" needs "a" again, which was found whole when "b" was released.
+    await expect_states(http, batch_id, {"a": "done", "b": "done", "c": "ready", "d": "waiting"})
     assert cache.asked == [ac_key("a"), ac_key("b")]
-    assert await states(http, batch_id) == {"a": "done", "b": "done", "c": "ready", "d": "waiting"}
 
     # A blob "c" needs expired: it goes back to waiting, and releasing it asks about both its parents again.
     token = await claim_named(http, "c")
     record = result("c", "failed", "input-missing", missing=f"blob {'b' * 64}")
     assert (await complete(http, token, record)).status_code == 200
+    await expect_states(http, batch_id, {"a": "done", "b": "done", "c": "ready", "d": "waiting"})
     assert sorted(cache.asked[2:]) == sorted([ac_key("a"), ac_key("b")])
     await build(http, cache, "c")
+    await expect_states(http, batch_id, {"a": "done", "b": "done", "c": "done", "d": "ready"})
     assert cache.asked[4:] == [ac_key("c")]
-    assert await states(http, batch_id) == {"a": "done", "b": "done", "c": "done", "d": "ready"}
 
 
 async def test_concurrent_releases_share_one_check_of_a_parent(cache: FakeCache, coordinator: Coordinator) -> None:
@@ -781,10 +785,10 @@ async def test_retried_action_waits_for_a_parent_requeued_while_it_ran(
     record = result("c", "failed", "input-missing", missing=f"theory {input_key('a')}")
     assert (await complete(http, token_c, record)).status_code == 200
     assert (await complete(http, token_b, result("b", "failed", "publish"))).status_code == 200
-    assert await states(http, batch_id) == {"a": "ready", "b": "waiting", "c": "waiting"}
+    await expect_states(http, batch_id, {"a": "ready", "b": "waiting", "c": "waiting"})
 
     await build(http, cache, "a")
-    assert await states(http, batch_id) == {"a": "done", "b": "ready", "c": "ready"}
+    await expect_states(http, batch_id, {"a": "done", "b": "ready", "c": "ready"})
 
 
 async def test_expired_lease_returns_the_action_and_drops_the_old_token(
@@ -862,7 +866,7 @@ async def test_a_lease_whose_claim_never_reached_its_worker_goes_back_when_it_cl
 
 
 async def test_a_claim_that_gets_an_action_ends_the_leases_its_worker_got_no_answer_for(
-    http: httpx.AsyncClient, coordinator: Coordinator
+    http: httpx.AsyncClient
 ) -> None:
     batch_id = await submit(http, ["a", "b"])
     lost = await claim(http, worker="w9")
@@ -1047,9 +1051,9 @@ async def test_a_key_another_batch_is_building_is_held_then_done_with_it(
     await claim_named(http, "p")
     assert await claim(http) is None
     await complete_built(http, cache, token, "a")
-    assert (await states(http, leader), await states(http, ready), await states(http, waiting)) == (
-        {"a": "done"}, {"a": "done", "b": "running"}, {"p": "running", "a": "done", "c": "ready"}
-    )
+    await expect_states(http, leader, {"a": "done"})
+    await expect_states(http, ready, {"a": "done", "b": "running"})
+    await expect_states(http, waiting, {"p": "running", "a": "done", "c": "ready"})
     assert {a["theory"]: a["log_sha256"] for a in (await batch(http, ready))["actions"]}["pkg:a"] == "a" * 64
     await claim_named(http, "c")
     assert await claim(http) is None
@@ -1092,7 +1096,7 @@ async def test_one_release_finishes_the_copies_of_several_builds_in_a_batch_each
 
 
 async def test_a_copy_with_another_spec_is_claimed_while_the_build_runs_and_not_done_by_it(
-    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache
+    http: httpx.AsyncClient, cache: FakeCache
 ) -> None:
     await submit(http, ["a"])
     token = await claim_named(http, "a")
@@ -1107,7 +1111,7 @@ async def test_a_copy_with_another_spec_is_claimed_while_the_build_runs_and_not_
     )
 
     await complete_built(http, cache, token, "a")
-    await coordinator.release()
+    await expect_states(http, waiting, {"p": "ready", "a": "waiting"})
     assert (await states(http, ready), await states(http, waiting)) == ({"a": "running"}, {"p": "ready", "a": "waiting"})
 
 
@@ -1210,10 +1214,10 @@ async def test_a_hold_that_starts_ends_or_is_claimed_again_after_ready_reaches_t
     assert datetime.fromisoformat(events[3][2]) == datetime.fromisoformat(claimed_at)
 
 
+@pytest.mark.parametrize("coordinator_overrides", [pytest.param({'run_slots': 1}, id="configured")], indirect=True)
 async def test_a_held_build_leaves_the_idle_run_fallback_to_a_ready_run(
-    http: httpx.AsyncClient, coordinator: Coordinator
+    http: httpx.AsyncClient
 ) -> None:
-    coordinator.settings.run_slots = 1
     await submit(http, ["a"])
     await claim_named(http, "a")
     await submit(http, ["a"])
@@ -2670,7 +2674,7 @@ async def test_parents_of_one_child_finishing_at_once_both_count_for_it(
         await waiting_on_locks(remote_exec_engine, 2)
         await holder.rollback()
     assert [r.status_code for r in await asyncio.wait_for(asyncio.gather(*completions), 5)] == [200, 200]
-    assert await states(http, batch_id) == {"p": "done", "q": "done", "c": "ready"}
+    await expect_states(http, batch_id, {"p": "done", "q": "done", "c": "ready"})
     await build(http, cache, "c")
     assert (await batch(http, batch_id))["state"] == "done"
 
@@ -2697,7 +2701,7 @@ async def test_a_parent_and_its_child_claimed_ahead_finishing_at_once_do_not_dea
         await waiting_on_locks(remote_exec_engine, 2)
         await holder.rollback()
     assert [r.status_code for r in await asyncio.wait_for(asyncio.gather(*completions), 5)] == [200, 200]
-    assert await states(http, batch_id) == {"p": "done", "x": "done", "c": "ready"}
+    await expect_states(http, batch_id, {"p": "done", "x": "done", "c": "ready"})
 
 
 async def test_builds_finishing_at_once_with_a_cancel_neither_deadlock_nor_outlive_it(
@@ -2853,7 +2857,7 @@ async def test_memory_failure_moves_to_the_high_tier_and_retries_up_to_max_attem
     assert await claim(http, "standard") is None
     token = await claim_named(http, "a", "high")
     assert (await complete(http, token, result("a", "failed", "memory"))).status_code == 200
-    assert await states(http, batch_id) == {"a": "ready"}
+    await expect_states(http, batch_id, {"a": "ready"})
     token = await claim_named(http, "a", "high")
     assert (await complete(http, token, result("a", "failed", "memory"))).status_code == 200
     status = await batch(http, batch_id)
@@ -3189,7 +3193,7 @@ async def test_infrastructure_failures_retry_up_to_max_attempts(http: httpx.Asyn
     for _ in range(2):
         token = await claim_named(http, "a")
         assert (await complete(http, token, result("a", "failed", failure))).status_code == 200
-        assert await states(http, batch_id) == {"a": "ready"}
+        await expect_states(http, batch_id, {"a": "ready"})
 
     token = await claim_named(http, "a")
     assert (await complete(http, token, result("a", "failed", failure))).status_code == 200
@@ -3204,13 +3208,13 @@ async def test_an_action_its_worker_could_not_start_is_retried_without_using_an_
     for _ in range(4):
         token = await claim_named(http, "a")
         assert (await complete(http, token, result("a", "failed", "unavailable"))).status_code == 200
-        assert await states(http, batch_id) == {"a": "ready"}
+        await expect_states(http, batch_id, {"a": "ready"})
 
     # Still all three attempts left: the third infrastructure failure is the one that fails the batch.
     for _ in range(2):
         token = await claim_named(http, "a")
         assert (await complete(http, token, result("a", "failed", "internal"))).status_code == 200
-        assert await states(http, batch_id) == {"a": "ready"}
+        await expect_states(http, batch_id, {"a": "ready"})
     token = await claim_named(http, "a")
     assert (await complete(http, token, result("a", "failed", "internal"))).status_code == 200
     assert (await batch(http, batch_id))["state"] == "failed"
@@ -3222,7 +3226,7 @@ async def test_unavailable_results_past_the_interruption_cap_use_attempts(http: 
     for n in range(5 + 2):
         token = await claim_named(http, "a")
         assert (await complete(http, token, result("a", "failed", "unavailable"))).status_code == 200
-        assert await states(http, batch_id) == {"a": "ready"}
+        await expect_states(http, batch_id, {"a": "ready"})
         # Batch status counts the refunded ones, which success would clear from last_failure.
         assert (await batch(http, batch_id))["actions"][0]["interruptions"] == min(n + 1, 5)
     token = await claim_named(http, "a")
@@ -3268,7 +3272,7 @@ async def test_disk_failure_retries_once(http: httpx.AsyncClient) -> None:
     batch_id = await submit(http, ["a"])
     token = await claim_named(http, "a")
     assert (await complete(http, token, result("a", "failed", "disk"))).status_code == 200
-    assert await states(http, batch_id) == {"a": "ready"}
+    await expect_states(http, batch_id, {"a": "ready"})
 
     token = await claim_named(http, "a")
     assert (await complete(http, token, result("a", "failed", "disk"))).status_code == 200
@@ -3429,7 +3433,7 @@ async def test_missing_parent_in_the_batch_is_requeued(http: httpx.AsyncClient, 
     cache.keys.discard(ac_key("a"))  # evicted after the readiness check
     record = result("b", "failed", "input-missing", missing=f"theory {input_key('a')}")
     assert (await complete(http, token, record)).status_code == 200
-    assert await states(http, batch_id) == {"a": "ready", "b": "waiting"}
+    await expect_states(http, batch_id, {"a": "ready", "b": "waiting"})
 
     await build(http, cache, "a")
     await build(http, cache, "b")
@@ -3447,7 +3451,7 @@ async def test_a_parent_missing_again_once_requeued_costs_the_next_child_no_atte
     for name in ("b", "c"):
         record = result(name, "failed", "input-missing", missing=f"theory {input_key('a')}")
         assert (await complete(http, tokens[name], record)).status_code == 200
-    assert await states(http, batch_id) == {"a": "ready", "b": "waiting", "c": "waiting"}
+    await expect_states(http, batch_id, {"a": "ready", "b": "waiting", "c": "waiting"})
     async with remote_exec_engine.connect() as connection:
         rows = await connection.execute(sa.text("SELECT theory, attempts FROM actions"))
         assert {theory: attempts for theory, attempts in rows} == {"pkg:a": 1, "pkg:b": 1, "pkg:c": 0}
@@ -3468,7 +3472,7 @@ async def test_missing_transitive_dependency_holds_the_child_until_rebuilt(
     cache.keys.discard(ac_key("a"))
     record = result("c", "failed", "input-missing", missing=f"theory {input_key('a')}")
     assert (await complete(http, token, record)).status_code == 200
-    assert await states(http, batch_id) == {"a": "ready", "b": "done", "c": "waiting"}
+    await expect_states(http, batch_id, {"a": "ready", "b": "done", "c": "waiting"})
 
     await build(http, cache, "a")
     await build(http, cache, "c")
@@ -3485,7 +3489,7 @@ async def test_an_edge_added_for_a_missing_theory_raises_its_priority(
     cache.keys.discard(ac_key("a"))
     record = result("b", "failed", "input-missing", missing=f"theory {input_key('a')}")
     assert (await complete(http, token, record)).status_code == 200
-    assert await states(http, batch_id) == {"a": "ready", "b": "waiting"}
+    await expect_states(http, batch_id, {"a": "ready", "b": "waiting"})
     async with remote_exec_engine.connect() as connection:
         rows = await connection.execute(sa.text("SELECT theory, critical_depth, descendant_count FROM actions"))
         assert {theory: (depth, count) for theory, depth, count in rows} == {"pkg:a": (1, 1), "pkg:b": (0, 0)}
@@ -3509,7 +3513,7 @@ async def test_an_action_missing_itself_or_its_dependent_is_retried_without_an_e
 
     record = result("a", "failed", "input-missing", missing=f"theory {input_key(missing)}")
     assert (await complete(http, token, record)).status_code == 200
-    assert (await states(http, batch_id))["a"] == "ready"
+    await expect_states(http, batch_id, {"a": "ready", **dict.fromkeys(names[1:], "waiting")})
     async with remote_exec_engine.connect() as connection:
         stored = set(await connection.execute(sa.text("SELECT input_key, parent_key FROM edges")))
     assert stored == {(input_key(child), input_key(parent)) for child, parent in edges}
@@ -3528,7 +3532,7 @@ async def test_other_missing_inputs_retry_then_fail_the_batch_for_resubmission(
     for _ in range(2):
         token = await claim_named(http, "a")
         assert (await complete(http, token, record)).status_code == 200
-        assert await states(http, batch_id) == {"a": "ready"}
+        await expect_states(http, batch_id, {"a": "ready"})
 
     token = await claim_named(http, "a")
     assert (await complete(http, token, record)).status_code == 200
@@ -3586,7 +3590,7 @@ async def take_claim(http: httpx.AsyncClient, held: dict[str, str], name: str) -
     """The token of a claim of ``name``: one in ``held``, the tokens claimed and not completed yet by name, or a new
     one, adding any other action claimed before it to ``held``."""
     while name not in held:
-        claimed = await claim(http)
+        claimed = await claim(http, wait_s=1)
         assert claimed is not None
         held[claimed["theory"].removeprefix("pkg:")] = claimed["attempt_token"]
     return held.pop(name)
@@ -3697,7 +3701,7 @@ async def test_a_theory_never_in_the_cache_after_it_built_fails_the_batch_naming
         token = await claim_named(http, "a")
         assert (await complete(http, token, result("a", "built"))).status_code == 200
 
-    status = await batch(http, batch_id)
+    status = await expect_batch_state(http, batch_id, "failed")
     assert status["state"] == "failed"
     assert status["failure"] == f"resubmit: pkg:a (theory {input_key('a')}) is not in the cache after it built"
 
@@ -3798,7 +3802,7 @@ async def test_reclaim_replaces_worker_and_clears_previous_finish_time(http: htt
     previous = (await batch(http, batch_id))["actions"][0]
     assert previous["finished_at"] is not None
 
-    response = await post_claim(http, {"tier": "standard", "worker": "w2"})
+    response = await post_claim(http, {"tier": "standard", "worker": "w2", "wait_s": 1})
     assert response.status_code == 200
     action = (await batch(http, batch_id))["actions"][0]
     assert datetime.fromisoformat(action["last_claimed_at"]) > datetime.fromisoformat(previous["finished_at"])
@@ -4408,8 +4412,8 @@ async def test_builds_beat_older_runs_across_all_accepted_tiers(
     assert (await post_claim(http, body)).json()["theory"] == "pkg:run"
 
 
-async def test_run_slots_span_batches_and_free_on_completion(http: httpx.AsyncClient, coordinator: Coordinator) -> None:
-    coordinator.settings.run_slots = 2
+@pytest.mark.parametrize("coordinator_overrides", [pytest.param({'run_slots': 2}, id="configured")], indirect=True)
+async def test_run_slots_span_batches_and_free_on_completion(http: httpx.AsyncClient) -> None:
     for name in ("a", "b", "c"):
         await submit(http, [name], **{"class": "run"})
     token = await claim_named(http, "a")
@@ -4419,11 +4423,10 @@ async def test_run_slots_span_batches_and_free_on_completion(http: httpx.AsyncCl
     await claim_named(http, "c")
 
 
+@pytest.mark.parametrize("coordinator_overrides", [pytest.param({'run_floor': 1, 'run_slots': 2}, id="configured")], indirect=True)
 async def test_run_floor_precedes_builds_then_keeps_the_idle_run_fallback(
-    http: httpx.AsyncClient, coordinator: Coordinator
+    http: httpx.AsyncClient
 ) -> None:
-    coordinator.settings.run_floor = 1
-    coordinator.settings.run_slots = 2
     await submit(http, ["build"])
     await submit(http, ["run-a", "run-b", "run-c"], **{"class": "run"})
     token = await claim_named(http, "run-a")
@@ -4463,15 +4466,15 @@ async def test_concurrent_coordinators_recheck_the_run_floor_under_the_admission
     assert sum(c.theory.startswith("pkg:run") for c in claims if c is not None) == min(floor, 2)
 
 
+@pytest.mark.parametrize("coordinator_overrides", [pytest.param({'run_floor': 4}, id="configured")], indirect=True)
 @pytest.mark.parametrize("runs", ["absent", "other-tier", "floor-full"])
 async def test_run_floor_precheck_keeps_build_claims_off_the_admission_lock(
-    http: httpx.AsyncClient, coordinator: Coordinator, runs: str
+    http: httpx.AsyncClient, remote_exec_engine: AsyncEngine, runs: str
 ) -> None:
-    coordinator.settings.run_floor = 4
     if runs != "absent":
         await submit(http, [f"run{i:03}" for i in range(200)], **{"class": "run"})
         if runs == "other-tier":
-            async with coordinator.engine.begin() as connection:
+            async with remote_exec_engine.begin() as connection:
                 await connection.execute(sa.text("UPDATE actions SET tier = 'high'"))
         else:
             for i in range(4):
@@ -4481,17 +4484,16 @@ async def test_run_floor_precheck_keeps_build_claims_off_the_admission_lock(
     def before_execute(_: object, __: object, statement: str, *args: object) -> None:
         assert "pg_advisory_xact_lock" not in statement
 
-    async with coordinator.engine.begin() as blocker:
+    async with remote_exec_engine.begin() as blocker:
         await blocker.execute(sa.text("SELECT pg_advisory_xact_lock(1752132706, 1)"))
-        with sql_listener(coordinator.engine.sync_engine, "before_cursor_execute", before_execute):
+        with sql_listener(remote_exec_engine.sync_engine, "before_cursor_execute", before_execute):
             await asyncio.wait_for(claim_named(http, "build"), 2)
 
 
+@pytest.mark.parametrize("coordinator_overrides", [pytest.param({'run_floor': 4, 'claim_ranking_seconds': 3600}, id="configured")], indirect=True)
 async def test_run_claims_reuse_a_recent_none_until_a_run_is_made_ready(
-    http: httpx.AsyncClient, coordinator: Coordinator
+    http: httpx.AsyncClient, remote_exec_engine: AsyncEngine
 ) -> None:
-    coordinator.settings.run_floor = 4
-    coordinator.settings.claim_ranking_seconds = 3600
     asked = 0
 
     def before_execute(_: object, __: object, statement: str, *args: object) -> None:
@@ -4499,7 +4501,7 @@ async def test_run_claims_reuse_a_recent_none_until_a_run_is_made_ready(
         asked += "WHERE state = 'ready' AND class = 'run'" in statement
 
     await submit(http, ["build-a", "build-b"])
-    with sql_listener(coordinator.engine.sync_engine, "before_cursor_execute", before_execute):
+    with sql_listener(remote_exec_engine.sync_engine, "before_cursor_execute", before_execute):
         await claim_named(http, "build-a")
         assert asked == 1
         await claim_named(http, "build-b")
@@ -4531,13 +4533,11 @@ async def test_run_claims_keep_no_none_read_across_a_run_made_ready(
         assert asked == 2
 
 
+@pytest.mark.parametrize("coordinator_overrides", [pytest.param({'run_floor': 1, 'run_slots': 3, 'claim_ranking_seconds': 3600}, id="configured")], indirect=True)
 async def test_run_claims_go_past_the_floor_to_the_cap_and_take_a_freed_slot(
-    http: httpx.AsyncClient, coordinator: Coordinator
+    http: httpx.AsyncClient
 ) -> None:
     # The floor's "none" (its slot is taken) must not stand for the cap's.
-    coordinator.settings.run_floor = 1
-    coordinator.settings.run_slots = 3
-    coordinator.settings.claim_ranking_seconds = 3600
     await submit(http, ["run-a", "run-b", "run-c", "run-d"], **{"class": "run"})
     token = await claim_named(http, "run-a")
     await claim_named(http, "run-b")
@@ -4561,17 +4561,15 @@ async def test_run_claims_take_the_slot_an_expired_run_lease_freed(
     assert await claim(http) is not None
 
 
+@pytest.mark.parametrize("coordinator_overrides", [pytest.param({'run_floor': 1, 'run_slots': 1, 'claim_ranking_seconds': 0.2}, id="configured")], indirect=True)
 async def test_run_claims_read_again_once_a_none_is_older_than_the_ranking_ttl(
-    http: httpx.AsyncClient, coordinator: Coordinator
+    http: httpx.AsyncClient, remote_exec_engine: AsyncEngine
 ) -> None:
     # A slot freed out of this process's sight (another replica, a cancel) is seen once the TTL passes.
-    coordinator.settings.run_floor = 1
-    coordinator.settings.run_slots = 1
-    coordinator.settings.claim_ranking_seconds = 0.2
     await submit(http, ["run-a", "run-b"], **{"class": "run"})
     await claim_named(http, "run-a")
     assert await claim(http) is None
-    async with coordinator.engine.begin() as connection:
+    async with remote_exec_engine.begin() as connection:
         await connection.execute(sa.text("UPDATE actions SET state = 'cancelled' WHERE theory = 'pkg:run-a'"))
     await asyncio.sleep(0.3)
     await claim_named(http, "run-b")
@@ -4735,10 +4733,10 @@ async def test_a_full_run_cap_skips_admission_and_candidate_scans(
         assert await asyncio.gather(*(claim(http) for _ in range(20))) == [None] * 20
 
 
+@pytest.mark.parametrize("coordinator_overrides", [pytest.param({'run_slots': 0}, id="configured")], indirect=True)
 async def test_zero_run_slots_pauses_runs_and_keeps_builds_claimable(
-    http: httpx.AsyncClient, coordinator: Coordinator
+    http: httpx.AsyncClient
 ) -> None:
-    coordinator.settings.run_slots = 0
     await submit(http, ["run"], **{"class": "run"})
     assert await claim(http) is None
     await submit(http, ["build"])
@@ -4782,15 +4780,15 @@ async def test_a_build_claim_does_not_wait_for_run_admission(http: httpx.AsyncCl
                 await waiting
 
 
+@pytest.mark.parametrize("coordinator_overrides", [pytest.param({'max_attempts': 1}, id="configured")], indirect=True)
 @pytest.mark.parametrize("failure", ["script", "timeout", "spec-rejected", "internal", "disk", "memory"])
 @pytest.mark.parametrize("failed_first", [True, False])
 async def test_final_run_failure_is_independent_and_visible_in_events(
-    http: httpx.AsyncClient, coordinator: Coordinator, failure: str, failed_first: bool
+    http: httpx.AsyncClient, remote_exec_engine: AsyncEngine, failure: str, failed_first: bool
 ) -> None:
-    coordinator.settings.max_attempts = 1
     batch_id = await submit(http, ["a", "b"], **{"class": "run"})
     if failure == "memory":
-        async with coordinator.engine.begin() as connection:
+        async with remote_exec_engine.begin() as connection:
             await connection.execute(sa.text("UPDATE actions SET tier = 'high' WHERE theory = 'pkg:a'"))
     a = await claim_named(http, "a", "high" if failure == "memory" else "standard")
     b = await claim_named(http, "b")
@@ -4834,6 +4832,7 @@ async def test_a_failure_without_a_log_keeps_the_log_of_an_earlier_attempt(http:
     token = await claim_named(http, "a", tier="high")
     draining = "the worker drained before exec-action finished"
     assert (await complete(http, token, result("a", "failed", "unavailable", detail=draining))).status_code == 200
+    await expect_states(http, batch_id, {"a": "ready"})
     action = (await batch(http, batch_id))["actions"][0]
     assert (action["state"], action["last_failure"], action["failure_detail"], action["log_sha256"]) == (
         "ready", "unavailable", draining, "a" * 64
@@ -4881,7 +4880,7 @@ async def test_run_resubmit_and_deadline_still_end_the_batch(http: httpx.AsyncCl
 
 
 async def test_run_memory_failure_uses_the_existing_profile_hint_and_high_tier(
-    http: httpx.AsyncClient, coordinator: Coordinator
+    http: httpx.AsyncClient
 ) -> None:
     batch_id = await submit(http, ["a"], profile="scripts", **{"class": "run"})
     a = await claim_named(http, "a")
@@ -4889,7 +4888,7 @@ async def test_run_memory_failure_uses_the_existing_profile_hint_and_high_tier(
     assert await claim(http) is None
     a = await claim_named(http, "a", "high")
     assert (await complete(http, a, result("a", "built"))).status_code == 200
-    assert (await batch(http, batch_id))["state"] == "done"
+    await expect_batch_state(http, batch_id, "done")
     await submit(http, ["a"], profile="scripts", **{"class": "run"})
     await submit(http, ["b"], profile="other", **{"class": "run"})
     await claim_named(http, "b")
@@ -5069,7 +5068,7 @@ async def test_submit_rejects_invalid_heap_limit(http: httpx.AsyncClient, value:
 
 
 async def test_priority_precedes_batch_fair_share_and_preserves_equal_priority_turns(
-    http: httpx.AsyncClient, coordinator: Coordinator
+    http: httpx.AsyncClient
 ) -> None:
     await submit(http, ["normal"])
     await submit(http, ["p11", "p12", "p13"], priority="1")
@@ -5084,7 +5083,7 @@ async def test_priority_precedes_batch_fair_share_and_preserves_equal_priority_t
 
 
 async def test_normal_build_progresses_while_priority_chain_waits_for_its_parent(
-    http: httpx.AsyncClient, coordinator: Coordinator
+    http: httpx.AsyncClient
 ) -> None:
     await submit(http, ["normal1", "normal2"])
     await submit(http, ["parent", "child"], [("child", "parent")], priority="1")
@@ -5125,24 +5124,24 @@ async def test_invalid_priority_is_rejected(http: httpx.AsyncClient, value: str)
     assert response.status_code == 422
 
 
-@pytest.mark.parametrize("ranking_seconds", [0, 3600])
+@pytest.mark.parametrize("coordinator_overrides", [
+    pytest.param({"priority_cap": 2, "claim_ranking_seconds": age}, id=f"ranking-ttl-{age}")
+    for age in (0, 3600)
+], indirect=True)
 async def test_priority_builds_rank_like_priority_zero_ones_past_the_cap(
-    http: httpx.AsyncClient, coordinator: Coordinator, ranking_seconds: float
+    http: httpx.AsyncClient
 ) -> None:
     """Below the cap priority goes first, counted by fresh rankings and by claims sharing one; at the cap, batches
     take turns by their running builds whatever their priority."""
-    coordinator.settings.priority_cap = 2
-    coordinator.settings.claim_ranking_seconds = ranking_seconds
     await submit(http, ["n1", "n2", "n3"])
     await submit(http, ["p1", "p2", "p3", "p4"], priority="1")
     for name in ["p1", "p2", "n1", "n2", "p3", "n3", "p4"]:
         await claim_named(http, name)
 
 
-async def test_a_priority_build_ending_frees_its_cap_slot(http: httpx.AsyncClient, coordinator: Coordinator) -> None:
+@pytest.mark.parametrize("coordinator_overrides", [pytest.param({'priority_cap': 2, 'claim_ranking_seconds': 0}, id="configured")], indirect=True)
+async def test_a_priority_build_ending_frees_its_cap_slot(http: httpx.AsyncClient) -> None:
     """Below the cap again, priority goes first though its batch runs more builds than the normal one."""
-    coordinator.settings.priority_cap = 2
-    coordinator.settings.claim_ranking_seconds = 0
     await submit(http, ["n1", "n2"])
     await submit(http, ["p1", "p2", "p3"], priority="1")
     p1 = await claim_named(http, "p1")
@@ -5191,10 +5190,10 @@ async def test_failed_claim_checkout_does_not_consume_a_priority_slot(
     await claim_named(http, "urgent")
 
 
+@pytest.mark.parametrize("coordinator_overrides", [pytest.param({'priority_cap': 1}, id="configured")], indirect=True)
 async def test_priority_work_takes_every_slot_when_no_priority_zero_build_is_ready(
-    http: httpx.AsyncClient, coordinator: Coordinator
+    http: httpx.AsyncClient
 ) -> None:
-    coordinator.settings.priority_cap = 1
     await submit(http, ["parent", "child"], [("child", "parent")])
     await claim_named(http, "parent")
     await submit(http, ["p1", "p2", "p3"], priority="1")
@@ -5203,32 +5202,32 @@ async def test_priority_work_takes_every_slot_when_no_priority_zero_build_is_rea
     assert await claim(http) is None
 
 
+@pytest.mark.parametrize("coordinator_overrides", [pytest.param({'priority_cap': 0}, id="configured")], indirect=True)
 async def test_a_capped_priority_build_of_the_high_tier_ranks_like_the_others(
-    http: httpx.AsyncClient, coordinator: Coordinator
+    http: httpx.AsyncClient, remote_exec_engine: AsyncEngine
 ) -> None:
-    coordinator.settings.priority_cap = 0
     await submit(http, ["normal"])
     await submit(http, ["priority"], priority="1")
-    async with coordinator.engine.begin() as conn:
+    async with remote_exec_engine.begin() as conn:
         await conn.execute(sa.text("UPDATE actions SET tier = 'high' WHERE theory = 'pkg:priority'"))
     body = {"tier": "high", "also_claim": ["standard"], "worker": "w1"}
     assert (await post_claim(http, body)).json()["theory"] == "pkg:normal"
     assert (await post_claim(http, body)).json()["theory"] == "pkg:priority"
 
 
+@pytest.mark.parametrize("coordinator_overrides", [{"run_floor": 1, "priority_cap": 2}], indirect=True)
 async def test_queue_reports_priority_subsets_without_double_counting(
-    http: httpx.AsyncClient, coordinator: Coordinator
+    http: httpx.AsyncClient
 ) -> None:
     await submit(http, ["normal"])
     await submit(http, ["p1", "p2", "child"], [("child", "p1")], priority="1")
     await claim_named(http, "p1")
     # Priority run actions count in the tiers, not as priority builds.
     await submit(http, ["run1", "run2"], **{"class": "run", "priority": "1"})
-    coordinator.settings.run_floor = 1  # so the next claim takes a run ahead of the ready builds
     await claim_named(http, "run1")
     queue = (await http.get("/v1/queue", headers=CLIENT)).json()
     assert (queue["ready_priority"], queue["running_priority"]) == (1, 1)
-    assert queue["priority_cap"] == coordinator.settings.priority_cap
+    assert queue["priority_cap"] == 2
     assert (queue["ready_standard"], queue["running_standard"], queue["waiting"]) == (3, 2, 1)
 
 

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE batches SET ended_at = statement_timestamp(), (state, failure) = (\n    SELECT CASE WHEN count(*) = 0 THEN 'done' ELSE 'failed' END,\n           string_agg(theory || ': ' || COALESCE(last_failure, 'internal') ||\n                      COALESCE(': ' || failure_detail, ''), '; ' ORDER BY theory, input_key)\n    FROM actions WHERE batch_id = $1 AND class = 'build' AND state = 'failed'\n)\nWHERE id = $1 AND state = 'running' AND failure IS NULL AND (\n    SELECT input_key FROM actions WHERE batch_id = $1 AND state IN ('waiting', 'ready', 'running')\n    ORDER BY input_key LIMIT 1\n) IS NULL\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f7fc4e211a6f98d49ce53da1a5182e66bfa9dcbd64d722660b25d0f2e4bc6e2f"
+}

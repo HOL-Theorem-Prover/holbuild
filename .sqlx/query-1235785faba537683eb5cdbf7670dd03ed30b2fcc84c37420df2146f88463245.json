@@ -1,0 +1,43 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT result.host_workers, result.grants AS \"grants!\", result.refused AS \"refused!\" FROM (\nSELECT attempts.host_workers, count(*) AS grants, count(*) FILTER (WHERE room_refused) AS refused\nFROM attempts\nWHERE attempts.leased_at BETWEEN $1::timestamptz AND $2::timestamptz AND attempts.kind = 'ordinary' AND attempts.host IS NOT NULL GROUP BY attempts.host_workers ORDER BY attempts.host_workers\n) result\nORDER BY result.host_workers\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "host_workers",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "host_workers"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "grants!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "refused!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      true,
+      null,
+      null
+    ]
+  },
+  "hash": "1235785faba537683eb5cdbf7670dd03ed30b2fcc84c37420df2146f88463245"
+}

@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT batch_id FROM actions WHERE batch_id = ANY(ARRAY(\n    SELECT id FROM batches WHERE state = 'running' AND id <> $1\n))\nAND input_key = $2 AND spec_sha256 = $3 AND class = 'build' AND state IN ('waiting', 'ready')\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "batch_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "batch_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "87997b6abef99bb2c015a3fc09c589e5141982c7e8e0fc91e3341a7eb3446a3f"
+}

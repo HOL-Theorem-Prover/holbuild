@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE fleet_spans f SET ended_at = spans.ended_at FROM jsonb_to_recordset($1) AS spans (\n    host text, worker text, kind text, state text, started_at timestamptz, ended_at timestamptz\n)\nWHERE f.host = spans.host AND f.worker IS NOT DISTINCT FROM spans.worker AND f.kind = spans.kind\nAND f.state = spans.state AND f.started_at = spans.started_at AND f.ended_at IS NULL\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1772e82958d946904fe8eb274b96b01046df3f0b0bd7442b144fe72bc024cd38"
+}

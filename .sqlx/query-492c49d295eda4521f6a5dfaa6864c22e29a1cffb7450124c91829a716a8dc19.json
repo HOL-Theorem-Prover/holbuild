@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO fleet_spans (host, worker, kind, state, started_at, ended_at)\nSELECT host, attempt_token::text, 'revoked-result', $3, $2, $2\nFROM attempts\nWHERE attempt_token = $1 AND host IS NOT NULL AND outcome = 'revoked'\n  AND expired_at IS NULL AND ended_at > $2::timestamptz - make_interval(secs => $4)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz",
+        "Text",
+        "Float8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "492c49d295eda4521f6a5dfaa6864c22e29a1cffb7450124c91829a716a8dc19"
+}

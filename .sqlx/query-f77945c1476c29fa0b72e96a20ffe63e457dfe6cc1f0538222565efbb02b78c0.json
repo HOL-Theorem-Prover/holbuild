@@ -1,0 +1,115 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT result.host AS \"host!\",\n    result.worker AS \"worker\",\n    result.tiers AS \"tiers\",\n    result.kind AS \"kind!\",\n    result.rank AS \"rank\",\n    result.state AS \"state!\",\n    result.started_at AS \"started_at!\",\n    result.ended_at AS \"ended_at\",\n    result.process_id::uuid AS \"process_id!\"\nFROM (\nSELECT fleet_spans.host, fleet_spans.worker, tiers, split_part(fleet_spans.kind, '@', 1) AS kind, rank, fleet_spans.state, fleet_spans.started_at, fleet_spans.ended_at, split_part(fleet_spans.kind, '@', 2) AS process_id\nFROM fleet_spans\nWHERE (fleet_spans.kind LIKE '%%' || '@' || '%%') AND (fleet_spans.kind NOT LIKE 'gap@' || '%%') AND fleet_spans.started_at <= $2::timestamptz AND (fleet_spans.ended_at IS NULL OR fleet_spans.ended_at >= $1::timestamptz) ORDER BY fleet_spans.started_at, fleet_spans.host, fleet_spans.worker\n) result\nORDER BY result.started_at, result.host, result.worker\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "host!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "fleet_spans",
+            "name": "host"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "worker",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "fleet_spans",
+            "name": "worker"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "tiers",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "fleet_spans",
+            "name": "tiers"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "kind!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "rank",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "fleet_spans",
+            "name": "rank"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "state!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "fleet_spans",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "started_at!",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "fleet_spans",
+            "name": "started_at"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "ended_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "fleet_spans",
+            "name": "ended_at"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "process_id!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      null,
+      true,
+      false,
+      false,
+      true,
+      null
+    ]
+  },
+  "hash": "f77945c1476c29fa0b72e96a20ffe63e457dfe6cc1f0538222565efbb02b78c0"
+}

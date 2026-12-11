@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE attempts SET outlined_at = COALESCE(outlined_at, statement_timestamp())\nWHERE attempt_token = $1 AND EXISTS (\n    SELECT 1 FROM leases WHERE attempt_token = $1 AND expires_at > now()\n)\nRETURNING attempt_token\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "attempt_token",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "attempt_token"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "077c033c72eb68f983333e13856ec77497c101893069647b99a5903af2e017b2"
+}

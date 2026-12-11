@@ -1,7 +1,11 @@
+mod watch;
+pub(crate) use watch::{Watch, Watches};
+
 mod dag;
 mod read;
 mod submission;
 
+pub(crate) use dag::{Priority, priorities_for};
 pub(crate) use read::{ActionSnapshot, Snapshot, SnapshotRead};
 pub(crate) use submission::{ActionClass, Options, Submission};
 
@@ -17,27 +21,41 @@ pub(crate) async fn cancel(pool: &PgPool, id: Uuid) -> Result<Option<BatchState>
     if state != "running" {
         return parse_batch_state(&state).map(Some);
     }
-    let cancelled = sqlx::query_file_scalar!("sql/batches/cancel_unfinished.sql", id)
-        .fetch_all(&mut *tx)
-        .await?;
-    sqlx::query_file!("sql/batches/revoke_leases.sql", id)
-        .execute(&mut *tx)
-        .await?;
-    queue_events(&mut tx, id, "cancelled", "cancelled", &cancelled).await?;
-    sqlx::query_file!("sql/batches/end_batch.sql", id, "cancelled", None::<&str>)
-        .execute(&mut *tx)
-        .await?;
+    end(&mut tx, id, "cancelled", None).await?;
     tx.commit().await?;
     Ok(Some(BatchState::Cancelled))
 }
 
-async fn lock(db: &mut PgConnection, id: Uuid) -> Result<Option<String>, sqlx::Error> {
+pub(crate) async fn end(
+    db: &mut PgConnection,
+    id: Uuid,
+    state: &str,
+    failure: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    cancel_actions(db, id).await?;
+    sqlx::query_file!("sql/batches/end_batch.sql", id, state, failure)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn cancel_actions(db: &mut PgConnection, id: Uuid) -> Result<(), sqlx::Error> {
+    let cancelled = sqlx::query_file_scalar!("sql/batches/cancel_unfinished.sql", id)
+        .fetch_all(&mut *db)
+        .await?;
+    sqlx::query_file!("sql/batches/revoke_leases.sql", id)
+        .execute(&mut *db)
+        .await?;
+    queue_events(db, id, "revoked", "cancelled", &cancelled).await
+}
+
+pub(crate) async fn lock(db: &mut PgConnection, id: Uuid) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_file_scalar!("sql/batches/lock_batch.sql", id)
         .fetch_optional(db)
         .await
 }
 
-async fn queue_events(
+pub(crate) async fn queue_events(
     db: &mut PgConnection,
     id: Uuid,
     kind: &str,

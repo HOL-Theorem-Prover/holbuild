@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id FROM batches b WHERE state = 'running' AND failure IS NULL AND (\n    SELECT input_key FROM actions WHERE batch_id = b.id AND state IN ('waiting', 'ready', 'running')\n    ORDER BY input_key LIMIT 1\n) IS NULL\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "batches",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "99d9ace8ec3be19fa7349864efcca45f953cef6ff3655a8bdf748639af348af6"
+}

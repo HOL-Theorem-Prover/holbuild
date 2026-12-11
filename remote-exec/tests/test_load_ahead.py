@@ -1,6 +1,7 @@
 """Claims ahead of running parents, for batches submitted with ``speculative_loading``."""
 
 import asyncio
+from collections.abc import Mapping
 from contextlib import ExitStack
 import time
 from datetime import UTC, datetime, timedelta
@@ -26,6 +27,7 @@ from helpers import (
     claim_named,
     complete,
     complete_built,
+    expect_states,
     input_key,
     result,
     seed_layered_batch,
@@ -83,14 +85,17 @@ async def test_a_batch_without_speculative_loading_is_never_claimed_ahead(http: 
     assert await claim_ahead(http) is None
 
 
+@pytest.mark.parametrize("coordinator_overrides", [{"pipeline": True}, {"pipeline": False}],
+                         ids=["pipeline-on", "pipeline-off"], indirect=True)
 async def test_builds_of_a_batch_that_loads_ahead_are_claimed_pipelined_unless_the_setting_is_off(
-    http: httpx.AsyncClient, coordinator: Coordinator
+    http: httpx.AsyncClient, coordinator_overrides: Mapping[str, str | int | float | bool],
 ) -> None:
+    pipeline = coordinator_overrides["pipeline"]
     await submit(http, ["a", "b"], [("b", "a")], speculative_loading="4")
     claimed = await claim(http)
-    assert claimed is not None and claimed["pipeline"] is True
+    assert claimed is not None and claimed["pipeline"] is pipeline
     claimed = await claim_ahead(http)
-    assert claimed is not None and claimed["theory"] == "pkg:b" and claimed["pipeline"] is True
+    assert claimed is not None and claimed["theory"] == "pkg:b" and claimed["pipeline"] is pipeline
 
     # Nothing would start on the outline of a leaf claimed plain.
     await submit(http, ["l"], speculative_loading="4")
@@ -100,11 +105,6 @@ async def test_builds_of_a_batch_that_loads_ahead_are_claimed_pipelined_unless_t
     await submit(http, ["x"])
     claimed = await claim(http)
     assert claimed is not None and claimed["theory"] == "pkg:x" and claimed["pipeline"] is False
-
-    coordinator.settings.pipeline = False
-    await submit(http, ["y", "z"], [("z", "y")], speculative_loading="4")
-    claimed = await claim(http)
-    assert claimed is not None and claimed["theory"] == "pkg:y" and claimed["pipeline"] is False
 
 
 async def test_an_action_that_published_its_outline_frees_its_slot_of_the_cap_for_its_children(
@@ -133,11 +133,10 @@ async def test_an_action_that_published_its_outline_frees_its_slot_of_the_cap_fo
     assert coordinator.outlined_tokens == {}
 
 
+@pytest.mark.parametrize("coordinator_overrides", [pytest.param({'ahead_depth': 2, 'claim_ranking_seconds': 3600}, id="configured")], indirect=True)
 async def test_a_claim_ahead_past_an_outline_makes_its_children_candidates_at_once(
-    http: httpx.AsyncClient, coordinator: Coordinator
+    http: httpx.AsyncClient
 ) -> None:
-    coordinator.settings.ahead_depth = 2
-    coordinator.settings.claim_ranking_seconds = 3600
     await submit(http, ["a", "b", "c", "d"], [("b", "a"), ("c", "b"), ("d", "c")], speculative_loading="4")
     await claim_named(http, "a")
     b = await claim_ahead(http)
@@ -204,7 +203,7 @@ async def test_a_child_is_claimed_ahead_of_its_running_parent_once_nothing_is_re
 
 
 async def test_a_claim_ahead_comes_after_ready_builds_of_its_priority_and_before_those_of_lower_priorities(
-    http: httpx.AsyncClient, coordinator: Coordinator
+    http: httpx.AsyncClient
 ) -> None:
     await submit(http, ["a", "b"], [("b", "a")], speculative_loading="4", priority="2")
     await claim_named(http, "a")
@@ -219,10 +218,10 @@ async def test_a_claim_ahead_comes_after_ready_builds_of_its_priority_and_before
     assert order[:2] == ["x", "b"] and sorted(order[2:]) == ["y", "z"]
 
 
+@pytest.mark.parametrize("coordinator_overrides", [pytest.param({'claim_ranking_seconds': 0.5}, id="configured")], indirect=True)
 async def test_a_claim_ahead_with_a_deeper_chain_than_its_batch_s_ready_builds_comes_before_them(
-    http: httpx.AsyncClient, coordinator: Coordinator
+    http: httpx.AsyncClient
 ) -> None:
-    coordinator.settings.claim_ranking_seconds = 0  # a plain claim's children are candidates at the next read
     await submit(
         http,
         ["a", "b", "c", "d", "r", "s", "t", "l"],
@@ -270,14 +269,14 @@ async def test_of_claims_ahead_as_deep_the_one_on_outlines_alone_is_taken_first(
     assert claimed is not None and claimed["theory"] == "pkg:y"
 
 
+@pytest.mark.parametrize("coordinator_overrides", [pytest.param({'claim_ranking_seconds': 3600}, id="configured")], indirect=True)
 async def test_a_claim_ahead_on_outlines_alone_counts_as_a_build_of_its_batch_in_the_ranking_claims_share(
-    http: httpx.AsyncClient, coordinator: Coordinator
+    http: httpx.AsyncClient
 ) -> None:
     await submit(http, ["a", "b", "c", "l"], [("b", "a"), ("c", "b")], speculative_loading="4")
     a = await claim_named(http, "a")
     assert (await http.post(f"/v1/work/{a}/outlined", headers=WORKER)).status_code == 204
     await submit(http, ["y1", "y2"])
-    coordinator.settings.claim_ranking_seconds = 3600
 
     # Batches take turns by their running builds: "b", claimed ahead, is the second of its batch, so the other
     # batch's "y2" comes before "l".
@@ -356,13 +355,14 @@ async def test_a_child_another_batch_is_building_is_not_claimed_ahead_and_is_don
     assert await claim_ahead(http) is None
 
     await complete_built(http, cache, token, "b")
-    assert (await states(http, leader), await states(http, ahead)) == ({"b": "done"}, {"a": "running", "b": "done"})
+    await expect_states(http, leader, {"b": "done"})
+    await expect_states(http, ahead, {"a": "running", "b": "done"})
 
 
+@pytest.mark.parametrize("coordinator_overrides", [pytest.param({'claim_ranking_seconds': 0}, id="configured")], indirect=True)
 async def test_a_child_another_batch_s_claim_is_leasing_is_passed_over_for_the_next_one_ahead(
-    http: httpx.AsyncClient, coordinator: Coordinator, remote_exec_engine: AsyncEngine
+    http: httpx.AsyncClient, remote_exec_engine: AsyncEngine
 ) -> None:
-    coordinator.settings.claim_ranking_seconds = 0  # the second claim ahead reads the candidates again
     await submit(http, ["a", "b", "c"], [("b", "a"), ("c", "a")], speculative_loading="4")
     await claim_named(http, "a")
 
@@ -502,7 +502,7 @@ async def test_a_claim_ahead_gives_up_without_an_attempt_and_retries_plain(
     assert await claim_ahead(http) is None
 
     await complete_built(http, cache, a, "a")
-    plain = await claim_ahead(http)
+    plain = await claim_ahead(http, wait_s=1)
     assert plain is not None and (plain["theory"], plain["ahead_parents"]) == ("pkg:b", [])
     if failure == "ahead-abandoned":
         assert await ahead_state(remote_exec_engine, "b") == ("running", "abandoned", 1, 0)
@@ -513,9 +513,10 @@ async def test_a_claim_ahead_gives_up_without_an_attempt_and_retries_plain(
 async def test_ahead_abandoned_from_a_plain_claim_counts_as_an_internal_failure(
     http: httpx.AsyncClient, remote_exec_engine: AsyncEngine
 ) -> None:
-    await submit(http, ["a"], speculative_loading="4")
+    batch_id = await submit(http, ["a"], speculative_loading="4")
     a = await claim_named(http, "a")
     assert (await complete(http, a, result("a", "failed", "ahead-abandoned"))).status_code == 200
+    await expect_states(http, batch_id, {"a": "ready"})
     assert await ahead_state(remote_exec_engine, "a") == ("ready", "no", 1, 0)
 
 
@@ -592,18 +593,17 @@ async def test_an_action_waiting_ahead_holds_one_burst_worker_of_the_demand_unti
     assert (queue["running_standard"], queue["waiting_ahead_standard"]) == (1, 0)
 
 
+@pytest.mark.parametrize("coordinator_overrides", [pytest.param({'claim_ranking_seconds': 0}, id="configured")], indirect=True)
 async def test_a_parent_claimed_makes_its_child_a_candidate_from_the_next_read_of_the_candidates(
-    http: httpx.AsyncClient, coordinator: Coordinator
+    http: httpx.AsyncClient
 ) -> None:
     """A plain claim leaves the shared read of the candidates alone: its children may be claimed ahead from the
     next read, once that read is ``claim_ranking_seconds`` old."""
-    coordinator.settings.claim_ranking_seconds = 3600
     await submit(http, ["a", "b"], [("b", "a")], speculative_loading="4")
     assert await claim_ahead(http, "high") is None  # a is standard: nothing for this worker
     assert await claim_named(http, "a")
     assert await claim_ahead(http, "high", also_claim=["standard"]) is None
 
-    coordinator.settings.claim_ranking_seconds = 0
     claimed = await claim_ahead(http, "high", also_claim=["standard"])
     assert claimed is not None and claimed["theory"] == "pkg:b"
 
@@ -761,11 +761,11 @@ async def test_a_read_from_under_the_cap_still_claims_an_outline_ready_child_onc
 
 
 # An action abandoned ahead waits for its parents from then on; one retried may be claimed ahead again.
+@pytest.mark.parametrize("coordinator_overrides", [pytest.param({'claim_ranking_seconds': 3600}, id="configured")], indirect=True)
 @pytest.mark.parametrize(("failure", "next_ahead"), [("ahead-abandoned", "c"), ("unavailable", "b"), ("publish", "b")])
 async def test_a_claim_ahead_given_up_wakes_a_claim_waiting_for_its_slot_of_the_cap(
-    http: httpx.AsyncClient, coordinator: Coordinator, failure: str, next_ahead: str
+    http: httpx.AsyncClient, failure: str, next_ahead: str
 ) -> None:
-    coordinator.settings.claim_ranking_seconds = 3600
     await submit(http, ["a", "b", "c"], [("b", "a"), ("c", "a")], speculative_loading="1")
     await claim_named(http, "a")
     b = await claim_ahead(http)
@@ -980,11 +980,12 @@ async def test_a_claim_ahead_of_several_tiers_takes_a_higher_priority_before_a_b
     assert claimed is not None and claimed["theory"] == "pkg:x"
 
 
-@pytest.mark.parametrize(("cap", "first"), [(1, "n"), (2, "x")])
+@pytest.mark.parametrize(("coordinator_overrides", "first"), [
+    ({"priority_cap": 1}, "n"), ({"priority_cap": 2}, "x"),
+], ids=["capped", "available"], indirect=["coordinator_overrides"])
 async def test_past_the_priority_cap_a_claim_ahead_no_longer_outranks_a_ready_build(
-    http: httpx.AsyncClient, coordinator: Coordinator, cap: int, first: str
+    http: httpx.AsyncClient, first: str
 ) -> None:
-    coordinator.settings.priority_cap = cap
     await submit(http, ["a", "x"], [("x", "a")], speculative_loading="4", priority="1")
     await claim_named(http, "a")
     await submit(http, ["n"])
@@ -992,11 +993,10 @@ async def test_past_the_priority_cap_a_claim_ahead_no_longer_outranks_a_ready_bu
     assert claimed is not None and claimed["theory"] == f"pkg:{first}"
 
 
+@pytest.mark.parametrize("coordinator_overrides", [pytest.param({'priority_cap': 2, 'claim_ranking_seconds': 3600}, id="configured")], indirect=True)
 async def test_concurrent_claims_ahead_take_the_last_priority_cap_slot_once(
-    http: httpx.AsyncClient, coordinator: Coordinator
+    http: httpx.AsyncClient
 ) -> None:
-    coordinator.settings.priority_cap = 2
-    coordinator.settings.claim_ranking_seconds = 3600
     await submit(http, ["a", "x1", "x2"], [("x1", "a"), ("x2", "a")], speculative_loading="4", priority="1")
     await claim_named(http, "a")
     await submit(http, ["n1", "n2"])

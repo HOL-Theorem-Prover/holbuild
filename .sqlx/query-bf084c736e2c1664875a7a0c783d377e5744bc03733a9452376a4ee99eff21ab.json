@@ -1,0 +1,217 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT a.input_key, a.spec_sha256, a.theory, a.tier, a.attempts, a.interruptions, a.last_failure,\n       a.class AS action_class, a.ahead, b.profile, b.ahead_cap IS NOT NULL AS \"ahead_batch!\",\n       b.max_heap_mb, b.checkout, b.fail_fast,\n       record.host, record.kind, record.tiers\nFROM actions a JOIN batches b ON b.id = a.batch_id\nLEFT JOIN attempts record ON record.attempt_token = $3\nWHERE a.batch_id = $1 AND a.input_key = $2\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "input_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "input_key"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "spec_sha256",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "spec_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "theory",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "theory"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "tier",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "tier"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "attempts",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "attempts"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "interruptions",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "interruptions"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "last_failure",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "last_failure"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "action_class",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "class"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "ahead",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "ahead"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "profile",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "batches",
+            "name": "profile"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "ahead_batch!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "max_heap_mb",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "batches",
+            "name": "max_heap_mb"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "checkout",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "batches",
+            "name": "checkout"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "fail_fast",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "batches",
+            "name": "fail_fast"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "host",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "host"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "tiers",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "tiers"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      null,
+      true,
+      true,
+      false,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "bf084c736e2c1664875a7a0c783d377e5744bc03733a9452376a4ee99eff21ab"
+}

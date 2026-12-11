@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE actions SET tier = 'high' WHERE batch_id = $1 AND input_key = $2\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "65f6bc522670f79b179b3cd85c276b54c4978189a434e00a9310d3532aae9ca0"
+}

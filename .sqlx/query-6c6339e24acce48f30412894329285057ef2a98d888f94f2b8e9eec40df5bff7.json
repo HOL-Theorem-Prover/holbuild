@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM fleet_spans f WHERE started_at < now() - make_interval(hours => $1) AND (\n    ended_at < now() - make_interval(hours => $1) OR (ended_at IS NULL AND NOT EXISTS (\n        SELECT 1 FROM fleet_spans epoch WHERE epoch.kind = 'coordinator'\n        AND epoch.worker = split_part(f.kind, '@', 2)\n        AND epoch.ended_at >= now() - make_interval(hours => $1)\n    ))\n)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6c6339e24acce48f30412894329285057ef2a98d888f94f2b8e9eec40df5bff7"
+}

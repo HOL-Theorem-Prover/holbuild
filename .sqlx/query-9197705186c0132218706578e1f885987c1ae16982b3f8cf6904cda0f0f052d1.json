@@ -1,0 +1,132 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT a.input_key, a.theory, a.state, a.remaining_deps, a.attempts, a.interruptions,\n       a.class AS action_class, a.ahead, b.fail_fast, b.ahead_cap IS NOT NULL AS \"ahead_batch!\"\nFROM actions a JOIN batches b ON b.id = a.batch_id\nWHERE a.batch_id = $1 AND a.input_key = $2 FOR UPDATE OF a\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "input_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "input_key"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "theory",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "theory"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "remaining_deps",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "remaining_deps"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "attempts",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "attempts"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "interruptions",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "interruptions"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "action_class",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "class"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "ahead",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "ahead"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "fail_fast",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "batches",
+            "name": "fail_fast"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "ahead_batch!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "9197705186c0132218706578e1f885987c1ae16982b3f8cf6904cda0f0f052d1"
+}

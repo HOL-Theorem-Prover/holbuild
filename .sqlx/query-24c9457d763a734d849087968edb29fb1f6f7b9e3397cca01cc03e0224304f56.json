@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO fleet_spans (host, worker, tiers, kind, rank, state, started_at, ended_at)\nSELECT host, worker, tiers, kind, rank, state, started_at, ended_at\nFROM jsonb_to_recordset($1) AS spans (\n    host text, worker text, tiers text[], kind text, rank integer, state text,\n    started_at timestamptz, ended_at timestamptz\n)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "24c9457d763a734d849087968edb29fb1f6f7b9e3397cca01cc03e0224304f56"
+}

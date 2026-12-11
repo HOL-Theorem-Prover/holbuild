@@ -1,0 +1,68 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH outlined AS MATERIALIZED (SELECT batch_id, input_key FROM leases WHERE attempt_token = ANY(CAST($1 AS uuid[])) AND expires_at > now()),\ntracked AS (SELECT * FROM unnest($2::uuid[], $3::text[], $4::bool[]) AS keys(batch_id, input_key, held))\nSELECT state AS \"state!\", tier AS \"tier!\", class AS \"class!\", prioritized AS \"prioritized!\",\n       n AS \"count!\", batch_id AS \"batch_id?\", input_key AS \"input_key?\" FROM (\n    SELECT counts.*, NULL::uuid AS batch_id, NULL::text AS input_key FROM (\n        SELECT state, tier, class, false AS prioritized, count(*) AS n FROM actions\nWHERE state IN ('ready', 'running') GROUP BY state, tier, class\nUNION ALL\nSELECT 'ahead', w.tier, w.class, false, count(*) FROM actions w\nWHERE w.state = 'running'\n        AND w.ahead = 'ahead'\n        AND w.remaining_deps > 0\n        AND (w.batch_id, w.input_key) NOT IN (SELECT batch_id, input_key FROM leases WHERE attempt_token = ANY(CAST($1 AS uuid[])) AND expires_at > now()) AND (SELECT coalesce(bool_or(NOT (SELECT coalesce(bool_or(l.attempt_token = ANY(CAST($1 AS uuid[]))), false) FROM leases l\n WHERE l.batch_id = e.batch_id AND l.input_key = e.parent_key AND l.expires_at > now())), false) FROM edges e WHERE e.batch_id = w.batch_id AND e.input_key = w.input_key AND (SELECT p.state FROM actions p WHERE p.batch_id = e.batch_id AND p.input_key = e.parent_key) <> 'done')\nGROUP BY w.tier, w.class\n        UNION ALL\n        SELECT 'claimable', c.tier, c.class, false, count(DISTINCT (c.input_key, c.spec_sha256))\n        FROM actions c WHERE c.state = 'ready' AND c.class = 'build'\n        AND (c.batch_id, c.input_key) NOT IN (SELECT batch_id, input_key FROM tracked WHERE held)\n        AND (c.input_key, c.spec_sha256) NOT IN (SELECT l.input_key, (SELECT la.spec_sha256 FROM actions la WHERE la.batch_id = l.batch_id AND la.input_key = l.input_key) FROM leases l WHERE l.expires_at > now()) GROUP BY c.tier, c.class\n    ) counts\n    UNION ALL SELECT 'tracked', a.tier, 'build', false, tracked.held::int, tracked.batch_id, tracked.input_key\n    FROM tracked CROSS JOIN LATERAL (\n        SELECT a.tier FROM actions a WHERE a.batch_id = tracked.batch_id\n        AND a.input_key = tracked.input_key AND a.state = 'ready' OFFSET 0\n    ) a\n) queue\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "state!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "tier!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "class!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "prioritized!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "batch_id?",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "input_key?",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "UuidArray",
+        "TextArray",
+        "BoolArray"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "a3f949c8c074818080eba7214540d596012ad7c807dad251a87838358a591995"
+}

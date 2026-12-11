@@ -1,0 +1,42 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT l.attempt_token, l.batch_id\nFROM leases l JOIN actions a ON a.batch_id = l.batch_id AND a.input_key = l.input_key\nWHERE l.worker = $1 AND l.expires_at > now() AND l.attempt_token IS DISTINCT FROM $2::uuid\nAND a.last_claimed_at < $3\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "attempt_token",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "leases",
+            "name": "attempt_token"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "batch_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "leases",
+            "name": "batch_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "fae8b90e3dcc1f904df669eb2f76e8b0f6ebeea7aebeb09c22fc499e498a7a13"
+}

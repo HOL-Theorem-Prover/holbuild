@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT l.attempt_token, l.batch_id FROM leases l\nWHERE l.expires_at <= now() AND l.expires_at <= now() - CASE WHEN (\n    SELECT b.state = 'running' AND b.failure IS NULL FROM batches b WHERE b.id = l.batch_id\n) THEN interval '0' ELSE make_interval(secs => $1::integer) END\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "attempt_token",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "leases",
+            "name": "attempt_token"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "batch_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "leases",
+            "name": "batch_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "21cd5b8b538c9998ae0131dfb248f6f47a57733e5a29d5a65249ba79444ec23d"
+}

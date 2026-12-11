@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT b.id FROM batches b WHERE b.state = 'running' AND b.failure IS NULL\nAND EXISTS (SELECT 1 FROM actions a WHERE a.batch_id = b.id AND a.state = 'waiting' AND a.remaining_deps = 0)\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "batches",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "3b2825c88db4b0eaf77ae3575599109e561ccafa39ad1aff96ec6518935949f0"
+}

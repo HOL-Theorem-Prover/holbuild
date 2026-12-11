@@ -1,6 +1,6 @@
 import asyncio
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
 
 import httpx
@@ -76,21 +76,30 @@ async def cache() -> FakeCache:
     return FakeCache()
 
 
+@pytest.fixture
+def coordinator_overrides(request: pytest.FixtureRequest) -> Mapping[str, str | int | float | bool]:
+    return getattr(request, "param", {})
+
+
 @pytest_asyncio.fixture
-async def coordinator(remote_exec_engine: AsyncEngine, cache: FakeCache) -> AsyncIterator[Coordinator]:
+async def coordinator(
+    remote_exec_engine: AsyncEngine, cache: FakeCache,
+    coordinator_overrides: Mapping[str, str | int | float | bool],
+) -> AsyncIterator[Coordinator]:
     async with remote_exec_engine.begin() as connection:
         await connection.execute(sa.text(
             "TRUNCATE batches, actions, edges, leases, peak_hints, burst_demand, "
             "attempts, action_events, build_releases, fleet_spans, batch_blobs"
         ))
-    settings = make_settings(
-        cache_url="http://cache.test",
-        lease_seconds=60,
-        max_attempts=3,
-        standard_tier_mb=1000,
-        events_poll_seconds=0.01,
-        events_fallback_seconds=0.01,
-    )
+    defaults = {
+        "cache_url": "http://cache.test",
+        "lease_seconds": 60,
+        "max_attempts": 3,
+        "standard_tier_mb": 1000,
+        "events_poll_seconds": 0.01,
+        "events_fallback_seconds": 0.01,
+    }
+    settings = make_settings(**(defaults | {key.lower(): value for key, value in coordinator_overrides.items()}))
     async with httpx.AsyncClient(base_url=settings.cache_url, transport=httpx.MockTransport(cache.handle_async)) as client:
         coordinator = Coordinator(remote_exec_engine, client, settings)
         yield coordinator

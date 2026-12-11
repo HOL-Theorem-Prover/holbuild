@@ -64,7 +64,7 @@ pub(crate) fn parse<T: std::str::FromStr>(name: &str, default: T) -> io::Result<
     }
 }
 
-fn secs(name: &str, default: f64) -> io::Result<Duration> {
+pub(crate) fn secs(name: &str, default: f64) -> io::Result<Duration> {
     Duration::try_from_secs_f64(parse(name, default)?)
         .map_err(|_| io::Error::other(format!("invalid duration in REMOTE_EXEC_{name}")))
 }

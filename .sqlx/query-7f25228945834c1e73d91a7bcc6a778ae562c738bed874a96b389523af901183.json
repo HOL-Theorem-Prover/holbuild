@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE actions c SET (remaining_deps, state, ready_at) = (\n    SELECT n.remaining, CASE WHEN n.remaining > 0 THEN 'waiting' ELSE c.state END,\n    CASE WHEN n.remaining > 0 AND c.state = 'ready' THEN NULL ELSE c.ready_at END\n    FROM (\n        SELECT count(*) AS remaining FROM edges e\n        WHERE e.batch_id = c.batch_id AND e.input_key = c.input_key AND (\n            SELECT p.state FROM actions p WHERE p.batch_id = e.batch_id AND p.input_key = e.parent_key\n        ) <> 'done'\n    ) n\n)\nWHERE c.batch_id = $1 AND c.input_key = ANY(ARRAY(SELECT input_key FROM edges WHERE batch_id = $1 AND parent_key = ANY($2))) AND c.state IN ('waiting', 'ready')\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7f25228945834c1e73d91a7bcc6a778ae562c738bed874a96b389523af901183"
+}

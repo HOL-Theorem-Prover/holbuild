@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE attempts SET published_at = statement_timestamp(), published_ok = $2\nWHERE attempt_token = $1 AND published_at IS NULL\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8479ca44cc5d08c4f4bb38cd368389fa99e9c4d506d9349ed85617567bb0e0cb"
+}

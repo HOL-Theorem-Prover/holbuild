@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM batches WHERE id IN (SELECT id FROM batches WHERE state <> 'running'\nAND created_at < now() - make_interval(hours => $1) LIMIT 100)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0c87ca3838298d4173af7af3b559b247506991b903051305ba548933dc16cd02"
+}

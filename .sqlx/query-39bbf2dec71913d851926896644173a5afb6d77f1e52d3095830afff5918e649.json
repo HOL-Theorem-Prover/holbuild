@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE actions SET ahead = CASE WHEN $5 THEN 'abandoned' WHEN ahead = 'ahead' THEN 'no' ELSE ahead END,\n    attempts = attempts - CASE WHEN $3::bool THEN 1 ELSE 0 END,\n    interruptions = interruptions + CASE WHEN $4::bool THEN 1 ELSE 0 END\nWHERE batch_id = $1 AND input_key = $2\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Bool",
+        "Bool",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "39bbf2dec71913d851926896644173a5afb6d77f1e52d3095830afff5918e649"
+}

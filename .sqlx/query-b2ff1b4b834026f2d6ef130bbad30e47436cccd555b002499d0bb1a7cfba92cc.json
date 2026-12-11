@@ -1,0 +1,50 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE actions a SET\n    state = 'running', attempts = attempts + 1, finished_at = NULL, worker = $3,\n    last_claimed_at = CASE WHEN b.check_mark IS NOT NULL\n        THEN greatest(clock_timestamp(), a.last_claimed_at + interval '1 microsecond')\n        ELSE now() END,\n    ahead = CASE WHEN $4::bool THEN 'ahead' WHEN a.ahead = 'abandoned' THEN 'abandoned' ELSE 'no' END\nFROM batches b\nWHERE a.batch_id = $1 AND a.input_key = $2 AND a.batch_id = b.id\nRETURNING b.checkout, (b.ahead_cap IS NOT NULL AND a.class = 'build' AND a.critical_depth > 0) AS \"pipelined!\",\n    b.max_heap_mb\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "checkout",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "batches",
+            "name": "checkout"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "pipelined!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "max_heap_mb",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "batches",
+            "name": "max_heap_mb"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      true,
+      null,
+      true
+    ]
+  },
+  "hash": "b2ff1b4b834026f2d6ef130bbad30e47436cccd555b002499d0bb1a7cfba92cc"
+}

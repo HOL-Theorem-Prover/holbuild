@@ -1,0 +1,65 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH RECURSIVE walk(batch_id, root, input_key, distance, generation, outlined) AS (\n    SELECT k.batch_id, k.input_key, e.parent_key, 1, 1, (SELECT coalesce(bool_or(l.attempt_token = ANY(CAST($1 AS uuid[]))), false) FROM leases l\n WHERE l.batch_id = k.batch_id AND l.input_key = e.parent_key AND l.expires_at > now())\n    FROM (SELECT (SELECT CAST($2 AS uuid)) AS batch_id, unnest(CAST($3 AS text[])) AS input_key) k\n    CROSS JOIN LATERAL unnest(ARRAY(\n        SELECT e.parent_key FROM edges e WHERE e.batch_id = k.batch_id AND e.input_key = k.input_key\n    )) AS e(parent_key)\n    UNION\n    SELECT w.batch_id, w.root, e.parent_key, w.distance + 1,\n        CASE WHEN NOT w.outlined THEN w.generation + 1 END, (SELECT coalesce(bool_or(l.attempt_token = ANY(CAST($1 AS uuid[]))), false) FROM leases l\n WHERE l.batch_id = w.batch_id AND l.input_key = e.parent_key AND l.expires_at > now())\n    FROM walk w\n    CROSS JOIN LATERAL unnest(ARRAY(\n        SELECT e.parent_key FROM edges e WHERE e.batch_id = w.batch_id AND e.input_key = w.input_key\n    )) AS e(parent_key)\n    WHERE (CAST($4 AS integer) IS NULL OR w.outlined OR w.generation IS NULL OR w.generation < $4) AND (\n        SELECT p.state = 'running' AND p.remaining_deps > 0 FROM actions p\n        WHERE p.batch_id = w.batch_id AND p.input_key = w.input_key\n    )\n), walked AS MATERIALIZED (\n    SELECT w.root, w.input_key, w.distance, w.generation, w.outlined, (\n        SELECT p FROM actions p WHERE p.batch_id = w.batch_id AND p.input_key = w.input_key\n    ) AS p\n    FROM walk w\n), ancestors AS MATERIALIZED (\n    SELECT root, input_key, distance, generation, outlined, (p).spec_sha256, (p).state, (p).remaining_deps\n    FROM walked WHERE (p).state <> 'done'\n), candidates AS MATERIALIZED (\n    SELECT (\n        SELECT c FROM actions c WHERE c.batch_id = (SELECT CAST($2 AS uuid)) AND c.input_key = k.input_key\n    ) AS c\n    FROM unnest(CAST($3 AS text[])) AS k(input_key)\n)\nSELECT a.input_key, a.spec_sha256, a.theory, (SELECT b.checkout FROM batches b WHERE b.id = a.batch_id) AS checkout\nFROM candidates JOIN actions a ON a.batch_id = (c).batch_id AND a.input_key = (c).input_key\nWHERE (c).tier = $5 AND (c).state = 'waiting' AND (c).class = 'build' AND (c).ahead <> 'abandoned'\nAND (c).remaining_deps > 0\nAND (c).input_key NOT IN (\n    SELECT root FROM ancestors\n    WHERE state <> 'running' OR (generation = $4 AND remaining_deps > 0 AND NOT outlined)\n)\nAND ((c).input_key, (c).spec_sha256) NOT IN (SELECT l.input_key, (SELECT la.spec_sha256 FROM actions la WHERE la.batch_id = l.batch_id AND la.input_key = l.input_key) FROM leases l WHERE l.expires_at > now())\nAND (c).input_key <> ALL(CAST($6 AS text[]))\nAND NOT (\n    CAST($7 AS boolean)\n    AND (c).input_key IN (SELECT root FROM ancestors WHERE distance = 1 AND NOT outlined)\n)\nORDER BY a.critical_depth DESC, a.descendant_count DESC,\n    a.input_key NOT IN (SELECT root FROM ancestors WHERE distance = 1 AND NOT outlined) DESC, a.theory, a.input_key\nLIMIT 1 FOR UPDATE OF a SKIP LOCKED\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "input_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "input_key"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "spec_sha256",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "spec_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "theory",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "theory"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "checkout",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "Uuid",
+        "TextArray",
+        "Int4",
+        "Text",
+        "TextArray",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "5bbcaffcbbce13925231f5082e7b9548277860e4e786d3f1ef93b0f4d4aed6e2"
+}

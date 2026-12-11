@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH outlined AS MATERIALIZED (SELECT batch_id, input_key FROM leases WHERE attempt_token = ANY(CAST($1 AS uuid[])) AND expires_at > now())\nSELECT count(*) AS \"waiting!\" FROM actions w WHERE w.batch_id = $2 AND w.state = 'running'\n        AND w.ahead = 'ahead'\n        AND w.remaining_deps > 0\n        AND (w.batch_id, w.input_key) NOT IN (SELECT batch_id, input_key FROM leases WHERE attempt_token = ANY(CAST($1 AS uuid[])) AND expires_at > now()) AND (SELECT coalesce(bool_or(NOT (SELECT coalesce(bool_or(l.attempt_token = ANY(CAST($1 AS uuid[]))), false) FROM leases l\n WHERE l.batch_id = e.batch_id AND l.input_key = e.parent_key AND l.expires_at > now())), false) FROM edges e WHERE e.batch_id = w.batch_id AND e.input_key = w.input_key AND (SELECT p.state FROM actions p WHERE p.batch_id = e.batch_id AND p.input_key = e.parent_key) <> 'done')\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "waiting!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "af2f76fa89313cc6d3b2955fd41195a1061d3f4596e9922ddff0836602b5715f"
+}

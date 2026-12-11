@@ -1,0 +1,36 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM leases WHERE batch_id = $1 AND input_key = ANY($2::text[])\nRETURNING attempt_token, CASE WHEN expires_at <= statement_timestamp() THEN expires_at END AS expired_at\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "attempt_token",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "leases",
+            "name": "attempt_token"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "expired_at",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "ed2b790db17441cf1dd7bf486ecbe69cb9d61739d58421bfe71cd15312739ea5"
+}

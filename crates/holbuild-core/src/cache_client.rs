@@ -115,6 +115,29 @@ impl CacheClient {
         }
     }
 
+    /// Probe an already namespaced action cache digest without reading its blobs.
+    ///
+    /// An absent entry requires unanimous 404s. Transport or server errors leave its state unknown.
+    #[must_use]
+    pub fn action_entry_present(&self, digest: &str) -> Option<bool> {
+        let object = Object::action(digest);
+        let mut missing = false;
+        let mut failed = false;
+        for node in self.ring.ranked(self.ring.permanent(), digest) {
+            match self.request(&object, node, &Method::GET, HeaderMap::new(), ()) {
+                Ok(response) => match response.status() {
+                    StatusCode::OK => return Some(true),
+                    StatusCode::NOT_FOUND => missing = true,
+                    StatusCode::TOO_MANY_REQUESTS => failed = true,
+                    status if status.is_server_error() => failed = true,
+                    _ => return None,
+                },
+                Err(_) => failed = true,
+            }
+        }
+        (missing && !failed).then_some(false)
+    }
+
     /// # Errors
     /// HTTP errors, malformed action envelopes, and required cache reads interrupted by outages.
     pub fn get_action(

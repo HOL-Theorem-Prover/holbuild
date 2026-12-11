@@ -1,0 +1,54 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT result.process_id::uuid AS \"process_id!\",\n    result.started_at AS \"started_at!\",\n    result.last_alive_at AS \"last_alive_at!\",\n    result.stopped_cleanly AS \"stopped_cleanly!\"\nFROM (\nSELECT fleet_spans.worker AS process_id, fleet_spans.started_at, fleet_spans.ended_at AS last_alive_at, fleet_spans.state = 'stopped' AS stopped_cleanly\nFROM fleet_spans\nWHERE fleet_spans.kind = 'coordinator' AND fleet_spans.started_at <= $1::timestamptz ORDER BY fleet_spans.started_at, fleet_spans.worker\n) result\nORDER BY result.started_at, result.process_id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "process_id!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "started_at!",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "fleet_spans",
+            "name": "started_at"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "last_alive_at!",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "fleet_spans",
+            "name": "ended_at"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "stopped_cleanly!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      null,
+      false,
+      true,
+      null
+    ]
+  },
+  "hash": "1bc39afa9f27329d40142b95410b26cde2365ce0ba6e4dbd6099a4222abee296"
+}

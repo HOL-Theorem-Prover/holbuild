@@ -1,0 +1,432 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT attempt_token, batch_id, action_key, spec_sha256, class AS action_class, leased_ahead, locality_key,\n    host, worker, tiers, kind, rank, ready_at, leased_at, outlined_at,\n    coalesce(expired_at, (\n        SELECT expires_at FROM leases WHERE attempts.ended_at IS NULL\n        AND leases.attempt_token = attempts.attempt_token AND leases.expires_at <= $2\n    )) AS expired_at,\n    ended_at, outcome, left_state, counted, saved, resume_kind, published_at, published_ok, target,\n    prior_saver, dispatch, claim_read_at, claim_mem_available, start_read_at, start_mem_available,\n    host_workers, host_children, host_checks, room_refused\nFROM attempts WHERE batch_id = ANY($1::uuid[]) ORDER BY batch_id, leased_at, attempt_token\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "attempt_token",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "attempt_token"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "batch_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "batch_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "action_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "action_key"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "spec_sha256",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "spec_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "action_class",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "class"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "leased_ahead",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "leased_ahead"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "locality_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "locality_key"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "host",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "host"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "worker",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "worker"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "tiers",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "tiers"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "rank",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "rank"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "ready_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "ready_at"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "leased_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "leased_at"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "outlined_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "outlined_at"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "expired_at",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 16,
+        "name": "ended_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "ended_at"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "outcome",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "outcome"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "left_state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "left_state"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "counted",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "counted"
+          }
+        }
+      },
+      {
+        "ordinal": 20,
+        "name": "saved",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "saved"
+          }
+        }
+      },
+      {
+        "ordinal": 21,
+        "name": "resume_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "resume_kind"
+          }
+        }
+      },
+      {
+        "ordinal": 22,
+        "name": "published_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "published_at"
+          }
+        }
+      },
+      {
+        "ordinal": 23,
+        "name": "published_ok",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "published_ok"
+          }
+        }
+      },
+      {
+        "ordinal": 24,
+        "name": "target",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "target"
+          }
+        }
+      },
+      {
+        "ordinal": 25,
+        "name": "prior_saver",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "prior_saver"
+          }
+        }
+      },
+      {
+        "ordinal": 26,
+        "name": "dispatch",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "dispatch"
+          }
+        }
+      },
+      {
+        "ordinal": 27,
+        "name": "claim_read_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "claim_read_at"
+          }
+        }
+      },
+      {
+        "ordinal": 28,
+        "name": "claim_mem_available",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "claim_mem_available"
+          }
+        }
+      },
+      {
+        "ordinal": 29,
+        "name": "start_read_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "start_read_at"
+          }
+        }
+      },
+      {
+        "ordinal": 30,
+        "name": "start_mem_available",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "start_mem_available"
+          }
+        }
+      },
+      {
+        "ordinal": 31,
+        "name": "host_workers",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "host_workers"
+          }
+        }
+      },
+      {
+        "ordinal": 32,
+        "name": "host_children",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "host_children"
+          }
+        }
+      },
+      {
+        "ordinal": 33,
+        "name": "host_checks",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "host_checks"
+          }
+        }
+      },
+      {
+        "ordinal": 34,
+        "name": "room_refused",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "room_refused"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      false,
+      false,
+      true,
+      true,
+      true,
+      false,
+      true,
+      null,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "c6fc88319926e7cc1473d536e9782a300f5e77e4bd37e5ab8c91d1fd68f8aafc"
+}

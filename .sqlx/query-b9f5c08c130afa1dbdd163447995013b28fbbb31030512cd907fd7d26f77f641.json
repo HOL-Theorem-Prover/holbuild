@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE actions SET\n    failure_detail = CASE WHEN NOT $3 AND last_failure = 'lease expired' AND failure_detail IS NOT NULL\n        THEN failure_detail || ', ' || $4 ELSE $4 END,\n    last_failure = $5\nWHERE batch_id = $1 AND input_key = $2 RETURNING failure_detail AS \"detail!\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "detail!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "failure_detail"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Bool",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "b9f5c08c130afa1dbdd163447995013b28fbbb31030512cd907fd7d26f77f641"
+}

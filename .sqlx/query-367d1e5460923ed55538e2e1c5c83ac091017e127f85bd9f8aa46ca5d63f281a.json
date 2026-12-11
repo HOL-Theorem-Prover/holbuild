@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT result.checks AS \"checks!\", result.shape_checks AS \"shape_checks!\", result.satisfied_by_peer AS \"satisfied_by_peer!\" FROM (\nSELECT count(*) AS checks, count(*) FILTER (WHERE batches.check_mark = 'shape') AS shape_checks, count(*) FILTER (WHERE (EXISTS (SELECT action_events.id\nFROM action_events\nWHERE action_events.batch_id = batches.id AND action_events.kind = 'finished_by_peer' AND action_events.at <= $2::timestamptz)) AND NOT (EXISTS (SELECT attempts.attempt_token\nFROM attempts\nWHERE attempts.batch_id = batches.id AND attempts.leased_at <= $2::timestamptz))) AS satisfied_by_peer\nFROM batches\nWHERE batches.check_mark IS NOT NULL AND batches.created_at >= $1::timestamptz AND batches.created_at <= $2::timestamptz\n) result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "checks!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "shape_checks!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "satisfied_by_peer!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "367d1e5460923ed55538e2e1c5c83ac091017e127f85bd9f8aa46ca5d63f281a"
+}

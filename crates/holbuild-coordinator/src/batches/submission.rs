@@ -186,7 +186,7 @@ impl Submission {
         }
         let mut tx = db.begin().await?;
         if lock(&mut tx, self.id).await?.as_deref() == Some("running") {
-            let ready = sqlx::query_file_scalar!("sql/batches/new_roots.sql", self.id, &roots)
+            let ready = sqlx::query_file_scalar!("sql/complete/make_ready.sql", self.id, &roots)
                 .fetch_all(&mut *tx)
                 .await?;
             queue_events(&mut tx, self.id, "ready", "ready", &ready).await?;

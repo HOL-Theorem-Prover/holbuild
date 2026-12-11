@@ -1,0 +1,36 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT result.attempts AS \"attempts!\", result.resume_kind AS \"resume_kind!\" FROM (\nSELECT resume_kind, count(*) AS attempts\nFROM attempts\nWHERE attempts.leased_at BETWEEN $1::timestamptz AND $2::timestamptz AND attempts.kind = 'check' AND resume_kind IS NOT NULL GROUP BY resume_kind\n) result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "attempts!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "resume_kind!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "resume_kind"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      null,
+      true
+    ]
+  },
+  "hash": "1ea885b7031c8e2ef0aaa31befcea0ebdfc79fe15fd9a852476674c6bbe4c491"
+}

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO edges (batch_id, input_key, parent_key) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "615b192672e7c4b781d09e9642203c68bb3d4e870e97876a06412301ae2a6528"
+}

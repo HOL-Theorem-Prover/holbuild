@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT input_key FROM actions WHERE batch_id = $1 AND input_key = ANY($2::text[])\nAND state IN ('waiting', 'ready', 'running')\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "input_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "input_key"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "0ec4c41b6bdae0935773fc3690286b6f60c236248339cf122c462c8bfbbc6b03"
+}

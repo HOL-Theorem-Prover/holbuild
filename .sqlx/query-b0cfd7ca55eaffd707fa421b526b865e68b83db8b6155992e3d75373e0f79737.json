@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH new_lease AS (\n    INSERT INTO leases (attempt_token, batch_id, input_key, worker, expires_at)\n    VALUES ($1, $2, $3, $6, now() + $7::int * interval '1 second')\n)\nINSERT INTO attempts (attempt_token, batch_id, action_key, class, spec_sha256, worker, leased_at, ready_at,\n                      tiers, kind, rank, host, claim_read_at, claim_mem_available, leased_ahead,\n                      locality_key, target, prior_saver, dispatch, host_workers, host_children, host_checks, room_refused)\nSELECT $1, $2, $3, $4, $5, $6, clock_timestamp(), $8, tiers, kind, rank, host,\n       CASE WHEN available IS NOT NULL THEN observed_at END, available, ahead,\n       locality, target, saver, dispatch, workers, children, checks, refused\nFROM jsonb_to_record($9) AS report (\n    tiers text[], kind text, rank integer, host text, available bigint,\n    observed_at timestamptz, ahead boolean, locality text, target text, saver text,\n    dispatch text, workers integer, children integer, checks integer, refused boolean\n)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int4",
+        "Timestamptz",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b0cfd7ca55eaffd707fa421b526b865e68b83db8b6155992e3d75373e0f79737"
+}

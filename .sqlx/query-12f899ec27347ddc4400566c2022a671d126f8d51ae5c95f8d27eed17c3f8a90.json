@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE leases SET expires_at = statement_timestamp() + $2::int * interval '1 second'\nWHERE attempt_token = $1 AND expires_at > statement_timestamp()\nRETURNING worker\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "worker",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "leases",
+            "name": "worker"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "12f899ec27347ddc4400566c2022a671d126f8d51ae5c95f8d27eed17c3f8a90"
+}

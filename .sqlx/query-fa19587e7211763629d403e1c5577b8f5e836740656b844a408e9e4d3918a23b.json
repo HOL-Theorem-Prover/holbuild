@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH locked AS (\n    SELECT package, theory, profile FROM peak_hints WHERE updated_at < now() - make_interval(days => $1)\n    ORDER BY package, theory, profile FOR UPDATE\n)\nDELETE FROM peak_hints h USING locked l WHERE (h.package, h.theory, h.profile) = (l.package, l.theory, l.profile)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fa19587e7211763629d403e1c5577b8f5e836740656b844a408e9e4d3918a23b"
+}
