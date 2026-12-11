@@ -17,7 +17,7 @@ cleanup() {
 }
 trap cleanup EXIT
 if [[ -d /dev/shm && -w /dev/shm && "$(stat -c %d /dev/shm)" != "$(stat -c %d "$tmpdir")" ]]; then
-  xdev=$(mktemp -d /dev/shm/holbuild-test.XXXXXX)
+  xdev=$(TMPDIR=/dev/shm make_temp_dir)
 fi
 
 cat > "$tmpdir/fs-cache-backend-test.sml" <<'SML'
@@ -216,8 +216,7 @@ val _ = assert "corrupt resident blob was not replaced" (transfer () = (1, 0));
 val _ = assert "repair did not fetch exactly once" (!fetches = 1);
 val _ = assert "repair left corrupt bytes" (HolbuildFSCacheBackend.verify_blob cache hash);
 val _ = assert "verified temporary blob was copied again"
-  (!transferred_inode = SOME (Posix.FileSys.ST.ino
-    (Posix.FileSys.stat (HolbuildFSCacheBackend.blob_path cache hash))));
+  (!transferred_inode = SOME (inode blob));
 val _ = assert "consumed blob mode is not 0444" (mode blob = 0wx124);
 
 (* A missing last blob in a chunk must not discard intact neighbours, and

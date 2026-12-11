@@ -125,7 +125,7 @@ fun split_flags args =
     val ((), targets) = Options.split_options parse () args
   in
     ({dry_run = !dry_run, watch = !watch, force = !force, use_cache = !use_cache,
-      verify_cache = true, skip_checkpoints = !skip_checkpoints,
+      skip_checkpoints = !skip_checkpoints,
       no_checkpoint_saves = !no_checkpoint_saves, checkpoint_seconds = checkpoint_seconds,
       fail_fast = !fail_fast, all_checkpoints = !all_checkpoints,
       proof_steps = !proof_steps, proof_scope = !proof_scope,
@@ -141,7 +141,7 @@ fun split_flags args =
    the counted heap without keeping the checkpoints that session and heap commands use. *)
 fun prebuild_request {for_check} targets =
   ({dry_run = false, watch = false, force = ProofSetup.ForceNone,
-    use_cache = true, verify_cache = true,
+    use_cache = true,
     skip_checkpoints = for_check, no_checkpoint_saves = false, checkpoint_seconds = ProofSetup.default_checkpoint_seconds,
     fail_fast = false, all_checkpoints = false, proof_steps = false,
     proof_scope = HolbuildTacticTimeoutPolicy.ProofRoot,
@@ -152,7 +152,7 @@ fun prebuild_request {for_check} targets =
    targets)
 
 fun execution_defaults {proof_steps, node_tactic_timeouts, trknl} =
-  {use_cache = true, verify_cache = true, force = ProofSetup.ForceNone,
+  {use_cache = true, force = ProofSetup.ForceNone,
    force_targets = [], checkpoint_targets = [], check_only_targets = [],
    skip_checkpoints = false, no_checkpoint_saves = false, checkpoint_seconds = ProofSetup.default_checkpoint_seconds,
    proof_steps = proof_steps, proof_scope = HolbuildTacticTimeoutPolicy.ProofRoot,
