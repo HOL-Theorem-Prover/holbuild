@@ -174,9 +174,10 @@ async def replica(
 
 
 async def blocked_count(conn: AsyncConnection) -> int:
-    activity = sa.table("pg_stat_activity", sa.column("pid"))
-    blocked = sa.func.pg_backend_pid() == sa.any_(sa.func.pg_blocking_pids(activity.c.pid))
-    return int(await conn.scalar(sa.select(sa.func.count()).select_from(activity).where(blocked)) or 0)
+    locks = sa.table("pg_locks", sa.column("pid"), sa.column("granted"))
+    blocked = sa.func.pg_backend_pid() == sa.any_(sa.func.pg_blocking_pids(locks.c.pid))
+    count = sa.select(sa.func.count(sa.distinct(locks.c.pid))).where(locks.c.granted.is_(False), blocked)
+    return int(await conn.scalar(count) or 0)
 
 
 async def wait_for_blocked_backend(conn: AsyncConnection, timeout: float = 4) -> None:

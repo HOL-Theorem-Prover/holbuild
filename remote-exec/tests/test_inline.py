@@ -14,9 +14,9 @@ from helpers import (
     claim,
     claim_named,
     complete,
+    expect_states,
     inline_line,
     result,
-    states,
     submit,
     submit_text,
 )
@@ -121,10 +121,8 @@ async def test_the_log_shown_is_the_last_attempts(http: httpx.AsyncClient, inlin
     batch_id = await submit(http, ["a"])
     first = await claim_named(http, "a")
     assert (await complete(http, first, result("a", "failed", "publish"))).status_code == 200
-    assert (await states(http, batch_id), (await batch(http, batch_id))["actions"][0]["log_inline"]) == (
-        {"a": "ready"},
-        None,
-    )
+    await expect_states(http, batch_id, {"a": "ready"})
+    assert (await batch(http, batch_id))["actions"][0]["log_inline"] is None
 
     last = await claim_named(http, "a")
     assert (await complete(http, last, failed("a", "proof", LOG, inline=inline))).status_code == 200
