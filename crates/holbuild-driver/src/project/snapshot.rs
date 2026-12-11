@@ -3,13 +3,11 @@ mod sml;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
 
 use super::dependency::Dependency;
 use super::{LocalConfig, Project, under, wildcard_match};
-use crate::sources::{self, Package};
 
 pub(super) struct PackageSnapshot {
     pub(super) files: Vec<String>,
@@ -19,7 +17,6 @@ pub(super) struct PackageSnapshot {
 impl PackageSnapshot {
     pub(super) fn read(manifest: &Path) -> Result<Self> {
         let root = manifest.parent().unwrap_or_else(|| Path::new("."));
-        let artifacts = root.join(".holbuild");
         let project = Project::load(
             manifest,
             root.to_owned(),
@@ -30,17 +27,8 @@ impl PackageSnapshot {
             root,
             outputs: project.generators.outputs().collect(),
         };
-        let package = Arc::new(Package {
-            name: project.name.clone(),
-            root: root.to_owned(),
-            obj_dir: artifacts.join("obj"),
-            actions: Arc::clone(&project.actions),
-            generators: Arc::clone(&project.generators),
-            tier: 1,
-            toolchain_dir: None,
-        });
         snapshot.validate_outputs()?;
-        let sources = sources::discover(&project.sources, &package)?;
+        let sources = project.own_sources()?;
         let mut files = BTreeSet::new();
         snapshot.file(manifest, "manifest", &mut files)?;
         for action in project.actions.values() {

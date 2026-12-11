@@ -1,9 +1,14 @@
 mod analysis;
+mod archive_cli;
+mod artifact;
 mod cancellation;
+mod check;
 mod cli;
+mod command_summary;
 mod deps_checkpoint;
 mod diagnostics;
 mod execution_options;
+mod execution_plan;
 mod files;
 mod kv;
 mod lock;
@@ -12,21 +17,27 @@ mod outputs;
 mod plan;
 mod prelude;
 mod project;
+mod project_inputs;
 mod proof_analysis;
 mod proof_checkpoints;
 mod proof_script;
 mod runtime;
 mod saved_state;
 mod scheduler;
+mod session;
+mod source_directives;
 mod sources;
+mod status;
 mod targets;
 mod theory;
 mod theory_keys;
 mod toolchain;
+mod watch;
 
 use std::env;
 use std::fmt::Write as _;
 use std::num::NonZeroUsize;
+use std::path::Path;
 use std::process::ExitCode;
 use std::thread;
 use std::time::Instant;
@@ -34,7 +45,9 @@ use std::time::Instant;
 use anyhow::{Result, bail};
 
 use crate::analysis::Analysis;
-use crate::cli::{Invocation, Mode};
+use crate::cli::Invocation;
+use crate::command_summary::Summary;
+use crate::execution_options::ExecutionOptions;
 use crate::files::write_atomic;
 use crate::lock::ProjectLock;
 use crate::plan::{Plan, Sigobj};
@@ -45,53 +58,136 @@ use crate::toolchain::Toolchain;
 
 fn main() -> ExitCode {
     holbuild_core::run_supervisor_if_requested();
-    match cli::parse().and_then(build) {
-        Ok(()) => ExitCode::SUCCESS,
+    let words: Vec<String> = env::args().skip(1).collect();
+    let mode = status::Mode::for_args(&words);
+    let mut summary = Summary::new();
+    let result = cli::parse(&words).and_then(|invocation| {
+        invocation
+            .as_ref()
+            .map_or(Ok(()), |invocation| dispatch(invocation, &mut summary))
+    });
+    let code = finish(&result, mode);
+    summary.finish(code);
+    ExitCode::from(code)
+}
+
+fn finish(result: &Result<()>, mode: status::Mode) -> u8 {
+    match result {
+        Ok(()) => 0,
+        Err(error) if error.is::<check::CheckFailed>() => 1,
+        Err(error) if broken_pipe(error) && mode != status::Mode::Json => 0,
         Err(error) => {
-            eprintln!("holbuild: {error:#}");
-            ExitCode::FAILURE
+            let _ = mode.error(error);
+            1
         }
     }
 }
 
-fn build(invocation: Invocation) -> Result<()> {
+fn broken_pipe(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::BrokenPipe)
+}
+
+fn dispatch(invocation: &Invocation, summary: &mut Summary) -> Result<()> {
+    match invocation.command.as_str() {
+        "build" if invocation.flag("watch") => {
+            watch::build(invocation, |invocation| build(invocation, summary))
+        }
+        "build" => build(invocation, summary),
+        "context" => context(invocation),
+        "buildhol" => buildhol(invocation),
+        "heap" | "executable" | "clean" => artifact::run(invocation, summary),
+        "run" | "repl" => session::run(invocation, summary),
+        "check" => check::run(invocation, summary),
+        "execution-plan" => execution_plan::run(invocation),
+        "import" => archive_cli::import(invocation),
+        "export" => archive_cli::export(invocation),
+        "cache" => match invocation.options.subcommand() {
+            None => bail!("cache command requires subcommand: gc"),
+            Some(_) => bail!("holbuild cache gc: not supported by this build yet"),
+        },
+        command => bail!("holbuild {command}: not supported by this build yet"),
+    }
+}
+
+fn context(invocation: &Invocation) -> Result<()> {
+    if !invocation.targets.is_empty() {
+        bail!("usage: holbuild context [--trknl]");
+    }
+    let project = Project::discover(invocation.source_dir.clone())?;
+    Graph::resolve(&project, &invocation.cache_root()?, invocation.kernel())?.write_context()
+}
+
+fn buildhol(invocation: &Invocation) -> Result<()> {
+    if !invocation.targets.is_empty() {
+        bail!("usage: holbuild buildhol [--trknl]");
+    }
+    let project = Project::discover(invocation.source_dir.clone())?;
+    let cache_root = invocation.cache_root()?;
+    println!(
+        "{}",
+        Resolved::new(invocation, &project, &cache_root)?
+            .toolchain
+            .holdir
+            .display()
+    );
+    Ok(())
+}
+
+fn build(invocation: &Invocation, summary: &mut Summary) -> Result<()> {
+    if invocation.value("remote-exec").is_some() {
+        bail!("holbuild build --remote-exec: not supported by this build yet");
+    }
+    build_and_inspect(invocation, &invocation.targets, summary, |_, _, _| Ok(()))
+}
+
+/// The project's dependency graph and its HOL toolchain, built if missing.
+pub(crate) struct Resolved<'a> {
+    graph: Graph<'a>,
+    pub(crate) toolchain: Toolchain,
+    jobs: Option<usize>,
+}
+
+impl<'a> Resolved<'a> {
+    pub(crate) fn new(
+        invocation: &Invocation,
+        project: &'a Project,
+        cache_root: &'a Path,
+    ) -> Result<Self> {
+        let kernel = invocation.kernel();
+        let graph = Graph::resolve(project, cache_root, kernel)?;
+        let jobs = invocation.jobs.or(project.jobs).map(NonZeroUsize::get);
+        let toolchain = Toolchain::ensure(graph.hol()?, cache_root, kernel, jobs)?;
+        Ok(Self {
+            graph,
+            toolchain,
+            jobs,
+        })
+    }
+}
+
+/// Builds REQUESTED, then hands the built plan to INSPECT.
+pub(crate) fn build_and_inspect(
+    invocation: &Invocation,
+    requested: &[String],
+    summary: &mut Summary,
+    inspect: impl FnOnce(&Project, &Plan<'_>, &Toolchain) -> Result<()>,
+) -> Result<()> {
     let started = Instant::now();
-    let project = Project::discover(invocation.source_dir)?;
-    if invocation.holdir.is_some() {
-        bail!("--holdir is no longer supported; declare dependencies.hol");
-    }
-    let cache_root = invocation
-        .cache_dir
-        .map_or_else(toolchain::cache_root, |path| Ok(std::path::absolute(path)?))?;
-    let graph = Graph::resolve(&project, &cache_root, invocation.kernel)?;
-    if matches!(invocation.mode, Mode::Context) {
-        if !invocation.targets.is_empty() {
-            bail!("usage: holbuild context [--trknl]");
-        }
-        return graph.write_context();
-    }
-    let jobs = invocation.jobs.or(project.jobs).map(NonZeroUsize::get);
-    let toolchain = Toolchain::ensure(graph.hol()?, &cache_root, invocation.kernel, jobs)?;
-    if matches!(invocation.mode, Mode::BuildHol) {
-        if !invocation.targets.is_empty() {
-            bail!("usage: holbuild buildhol [--trknl]");
-        }
-        println!("{}", toolchain.holdir.display());
-        return Ok(());
-    }
+    let project = Project::discover(invocation.source_dir.clone())?;
+    let cache_root = invocation.cache_root()?;
+    let Resolved {
+        graph,
+        toolchain,
+        jobs,
+    } = Resolved::new(invocation, &project, &cache_root)?;
     let holbuild_dir = project.holbuild_dir();
-    let operation = if invocation.dry_run {
-        "dry-run"
-    } else {
-        "build"
-    };
+    let dry_run = invocation.flag("dry-run");
+    let operation = if dry_run { "dry-run" } else { "build" };
     let _lock = ProjectLock::acquire(&holbuild_dir, operation)?;
     let sources = graph.sources(&toolchain)?;
-    let targets = graph.targets(
-        &sources,
-        &invocation.targets,
-        invocation.first_word.as_deref(),
-    )?;
+    let targets = graph.targets(&sources, requested, invocation.first_word.as_deref())?;
     let workers = jobs.unwrap_or_else(default_jobs);
     let analysis = Analysis::new(&toolchain, &cache_root, workers);
     let sigobj = toolchain.holdir.join("sigobj");
@@ -103,26 +199,31 @@ fn build(invocation: Invocation) -> Result<()> {
         toolchain: toolchain.exact_key()?,
         heap_runtime: &heap_runtime,
     };
-    dump_keys_if_requested(&theory_keys, &keys)?;
-    if invocation.dry_run {
+    if dry_run {
         plan.describe(&keys);
         return Ok(());
     }
+    dump_keys_if_requested(&theory_keys, &keys)?;
+    summary.observe(&project, &plan, sources.len());
+    let execution = ExecutionOptions::read(invocation)?;
+    let mut status = status::Status::new(
+        status::Mode::for_matches(&invocation.options),
+        started,
+        plan.nodes.len(),
+        workers,
+    );
     let result = scheduler::Build {
         holbuild: &holbuild_dir,
         toolchain: &toolchain,
         keys: &keys,
         context: &theory_keys,
         analysis: &analysis,
-        options: &invocation.execution,
-        verbose: invocation.verbose,
+        options: &execution,
     }
-    .run(workers);
-    println!(
-        "holbuild finished in {:.3}s",
-        started.elapsed().as_secs_f64()
-    );
-    result
+    .run(workers, &mut status, summary);
+    status.finish()?;
+    result?;
+    inspect(&project, &plan, &toolchain)
 }
 
 fn default_jobs() -> usize {

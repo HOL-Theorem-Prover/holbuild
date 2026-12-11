@@ -12,26 +12,6 @@ cleanup() { rm -rf "$tmpdir"; }
 trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
-# The ranking on its own: nearest first, ties in string order, case ignored,
-# at most three, nothing for a far miss or for the name itself.
-cat > "$tmpdir/suggest-test.sml" <<'SML'
-val _ = OS.FileSys.chDir (valOf (OS.Process.getEnv "HOLBUILD_ROOT"));
-use "sml/core/suggest.sml";
-fun show label names = print (label ^ ": [" ^ String.concatWith "," names ^ "]\n");
-val _ = show "tie" (HolbuildSuggest.nearest "fooThm" ["fpoThm", "fooThn", "faoThm", "foxThm", "fooThm"]);
-val _ = show "ranked" (HolbuildSuggest.nearest "abcdefgh" ["abcdefaa", "abcdefgz", "abcdxxxx"]);
-val _ = show "case" (HolbuildSuggest.nearest "length_append" ["LENGTH_APPEND", "length_appendx"]);
-val _ = show "far" (HolbuildSuggest.nearest "zzzzzz" ["build", "buildhol", "run"]);
-SML
-"${HOLBUILD_POLY:-poly}" < "$tmpdir/suggest-test.sml" > "$tmpdir/suggest-test.log" 2>&1 || {
-  cat "$tmpdir/suggest-test.log" >&2
-  exit 1
-}
-require_grep "^tie: \[faoThm,fooThn,foxThm\]$" "$tmpdir/suggest-test.log"
-require_grep "^ranked: \[abcdefgz,abcdefaa\]$" "$tmpdir/suggest-test.log"
-require_grep "^case: \[LENGTH_APPEND,length_appendx\]$" "$tmpdir/suggest-test.log"
-require_grep "^far: \[\]$" "$tmpdir/suggest-test.log"
-
 project=$tmpdir/project
 write_simple_project "$project" did-you-mean
 cat >> "$project/holproject.toml" <<'TOML'

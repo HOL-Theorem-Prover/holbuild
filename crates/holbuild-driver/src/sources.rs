@@ -241,7 +241,7 @@ impl Filter<'_> {
     }
 }
 
-fn classify(file: &str) -> Option<(Kind, String)> {
+pub(crate) fn classify(file: &str) -> Option<(Kind, String)> {
     if file.ends_with("Theory.sml") || file.ends_with("Theory.sig") {
         return None;
     }
