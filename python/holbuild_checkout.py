@@ -24,16 +24,6 @@ class _Decline(ValueError):
     pass
 
 
-@contextmanager
-def _open_regular(path: Path) -> Generator[BufferedReader, None, None]:
-    with open(
-        path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)
-    ) as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            raise _Decline(f"not a regular file: {path}")
-        yield stream
-
-
 def _digest(items: Sequence[str]) -> str:
     return hashlib.sha256(b"\0".join(map(os.fsencode, items))).hexdigest()
 
@@ -69,7 +59,26 @@ class _Stamp:
         st = path.stat()
         if regular and not stat.S_ISREG(st.st_mode):
             raise _Decline(f"not a regular file: {path}")
+        return cls.from_stat(st)
+
+    @classmethod
+    def from_stat(cls, st: os.stat_result) -> _Stamp:
         return cls(st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+@contextmanager
+def _open_regular(
+    path: Path, *, stamp: _Stamp | None = None
+) -> Generator[BufferedReader, None, None]:
+    with open(
+        path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)
+    ) as stream:
+        opened = os.fstat(stream.fileno())
+        if not stat.S_ISREG(opened.st_mode):
+            raise _Decline(f"not a regular file: {path}")
+        if stamp is not None and stamp != _Stamp.from_stat(opened):
+            raise _Decline(f"file changed while opening: {path}")
+        yield stream
 
 
 def _racy(value: str) -> bool:
@@ -139,7 +148,7 @@ class _File:
         stamp = _Stamp.read(self.path, regular=True)
         if not self.racy and stamp == self.stamp:
             return True
-        with _open_regular(self.path) as stream:
+        with _open_regular(self.path, stamp=stamp) as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         return digest == self.digest and stamp == _Stamp.read(self.path, regular=True)
 
