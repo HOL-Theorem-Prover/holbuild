@@ -199,6 +199,10 @@ impl CacheClient {
                         "downloaded blob SHA256 mismatch: {digest}"
                     )));
                 }
+                if self.trace {
+                    let encoding = if compressed { "zstd" } else { "identity" };
+                    eprintln!("holbuild: remote cache decode cas/{digest} {encoding}");
+                }
                 Ok(Some(file))
             },
         )?;

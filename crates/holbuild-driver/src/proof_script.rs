@@ -43,7 +43,65 @@ pub(crate) struct ContextReplay<'a> {
     pub(crate) path: &'a Path,
     pub(crate) boundary: usize,
     pub(crate) label: &'a str,
-    pub(crate) kind: &'static str,
+    pub(crate) kind: CheckpointKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CheckpointKind {
+    Theorem,
+    Definition,
+    FailedPrefix,
+}
+
+impl CheckpointKind {
+    pub(crate) fn tag(self) -> &'static str {
+        match self {
+            Self::Theorem => "theorem_context",
+            Self::Definition => "definition_context",
+            Self::FailedPrefix => "failed_prefix",
+        }
+    }
+
+    pub(crate) fn resume_label(self) -> &'static str {
+        match self {
+            Self::Theorem => "theorem-context",
+            Self::Definition => "definition-context",
+            Self::FailedPrefix => "failed-prefix",
+        }
+    }
+
+    pub(crate) fn sidecars(self) -> &'static [&'static str] {
+        match self {
+            Self::Theorem | Self::Definition => &["ok"],
+            Self::FailedPrefix => &["ok", "meta", "prefix"],
+        }
+    }
+}
+
+pub(crate) struct SharedCandidate<'a> {
+    pub(crate) checkpoint: &'a Checkpoint,
+    pub(crate) kind: CheckpointKind,
+    boundary: usize,
+}
+
+impl SharedCandidate<'_> {
+    pub(crate) fn key(&self) -> String {
+        match self.kind {
+            CheckpointKind::FailedPrefix => self.checkpoint.shared_key(),
+            CheckpointKind::Theorem | CheckpointKind::Definition => {
+                crate::kv::find(&self.checkpoint.marker, "checkpoint_key")
+                    .expect("context checkpoint key")
+                    .to_owned()
+            }
+        }
+    }
+
+    pub(crate) fn usable(&self) -> bool {
+        match self.kind {
+            CheckpointKind::FailedPrefix => self.checkpoint.failed_steps().is_some(),
+            CheckpointKind::Theorem | CheckpointKind::Definition => self.checkpoint.usable_marker(),
+        }
+    }
 }
 
 pub(crate) struct FailedReplay<'a> {
@@ -243,7 +301,7 @@ impl<'a> ProofScript<'a> {
                         path: &checkpoint.context.path,
                         boundary: proof.position.boundary,
                         label: &proof.position.safe_name,
-                        kind: "theorem-context",
+                        kind: CheckpointKind::Theorem,
                     },
                 )
             })
@@ -261,7 +319,7 @@ impl<'a> ProofScript<'a> {
                                 path: &checkpoint.path,
                                 boundary: definition.position.boundary,
                                 label: &definition.position.safe_name,
-                                kind: "definition-context",
+                                kind: CheckpointKind::Definition,
                             },
                         ))
                     }),
@@ -290,8 +348,27 @@ impl<'a> ProofScript<'a> {
         proofs.chain(terminations)
     }
 
-    pub(crate) fn failed_candidates(&self) -> impl Iterator<Item = &Checkpoint> {
-        self.failed_steps().map(|(_, checkpoint)| checkpoint)
+    pub(crate) fn shared_candidates(&self) -> Vec<SharedCandidate<'_>> {
+        let contexts = self.contexts().map(|(checkpoint, replay)| SharedCandidate {
+            checkpoint,
+            kind: replay.kind,
+            boundary: replay.boundary,
+        });
+        let failed = self
+            .failed_steps()
+            .map(|(step, checkpoint)| SharedCandidate {
+                checkpoint,
+                kind: CheckpointKind::FailedPrefix,
+                boundary: step.source().position.boundary,
+            });
+        let mut candidates: Vec<_> = contexts.chain(failed).collect();
+        candidates.sort_by_key(|candidate| {
+            std::cmp::Reverse((
+                candidate.boundary,
+                candidate.kind == CheckpointKind::FailedPrefix,
+            ))
+        });
+        candidates
     }
 
     pub(crate) fn failed_replays(&self) -> Vec<FailedReplay<'_>> {

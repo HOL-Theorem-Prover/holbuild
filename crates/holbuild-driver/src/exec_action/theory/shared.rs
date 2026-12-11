@@ -1,6 +1,7 @@
 use crate::deps_checkpoint::DepsCheckpoint;
-use crate::shared_heap::{Capture, HeapPublication, SharedHeap};
-use crate::shared_prefix::SharedPrefix;
+use crate::shared_heap::{Capture, HeapLookup, HeapPublication, SharedHeap};
+use crate::shared_prefix::{Resident, SharedPrefix};
+use crate::shared_restore::RestorePhases;
 use crate::sources::Source;
 use crate::theory::TheoryCheckpoint;
 use crate::toolchain::Toolchain;
@@ -13,6 +14,7 @@ pub(super) struct Run<'a> {
     heap: SharedHeap<'a>,
     checkpoint: Option<DepsCheckpoint>,
     replace: Option<String>,
+    resident: Option<Resident>,
 }
 
 impl<'a> Run<'a> {
@@ -38,6 +40,7 @@ impl<'a> Run<'a> {
             heap,
             checkpoint: None,
             replace: None,
+            resident: None,
         })
     }
 
@@ -48,19 +51,18 @@ impl<'a> Run<'a> {
         source: &Source,
         context: &str,
         policy: &WorkerPolicy,
+        phases: &RestorePhases,
     ) -> Option<Capture> {
         let checkpoint = DepsCheckpoint::new(inputs.local.root, source, context);
         let base = toolchain.holdir.join("bin/hol.state");
-        self.replace = self
-            .heap
-            .restore(&checkpoint, &base, inputs.cancel)
-            .inspect_err(|error| {
-                eprintln!(
-                    "holbuild: warning: could not restore the shared deps-loaded heap: {error:#}"
-                );
-            })
-            .ok()
-            .flatten();
+        match self.heap.restore(&checkpoint, &base, inputs.cancel, phases) {
+            Ok(HeapLookup::Hit(resident)) => self.resident = Some(resident),
+            Ok(HeapLookup::Stale(hash)) => self.replace = Some(hash),
+            Ok(HeapLookup::Missing) => (),
+            Err(error) => eprintln!(
+                "holbuild: warning: could not restore the shared deps-loaded heap: {error:#}"
+            ),
+        }
         let capture = policy
             .checkpoint
             .saves_deps()
@@ -69,16 +71,23 @@ impl<'a> Run<'a> {
         capture
     }
 
-    pub(super) fn prefix(
-        &self,
+    pub(super) fn prefix<'r>(
+        &'r self,
         inputs: &WorkerFiles<'_>,
         plan: &TheorySpec<'_>,
-    ) -> SharedPrefix<'_> {
-        self.heap.prefix(
+        phases: &'r RestorePhases,
+    ) -> SharedPrefix<'r> {
+        let prefix = self.heap.prefix(
             inputs.local.root.join("checkpoints"),
             plan.package,
             &plan.source.path,
-        )
+            phases,
+        );
+        if let Some(resident) = &self.resident {
+            prefix.on_heap(resident.clone())
+        } else {
+            prefix
+        }
     }
 
     pub(super) fn captured(
@@ -92,7 +101,11 @@ impl<'a> Run<'a> {
         }
         self.heap.captured(
             checkpoint,
-            capture.and_then(Capture::digest),
+            capture.and_then(Capture::digest).or_else(|| {
+                self.resident
+                    .as_ref()
+                    .map(|resident| resident.blob.digest().to_owned())
+            }),
             self.replace.clone(),
             policy.checkpoint.saves_deps(),
         )

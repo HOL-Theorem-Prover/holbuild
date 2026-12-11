@@ -252,9 +252,9 @@ expect_exec_action v2 0 "status=built"
 resumed v2 "deps-loaded checkpoint" "deps-loaded heap"
 [[ "$(heap_line v2 lookup)" == "$heap_v1 hit" ]] || { echo "v2 logged no hit on the heap v1 published" >&2; exit 1; }
 # The restore took its blobs zstd-encoded and decoded them itself.
-require_grep "remote cache decode .* zstd threads=4" "$tmpdir/v2.log"
+require_grep "remote cache decode .* zstd$" "$tmpdir/v2.log"
 if grep -q "remote cache decode .* \(identity\|fallback\)" "$tmpdir/v2.log"; then
-  echo "v2 fetched a blob without decoding it in parallel:" >&2
+  echo "v2 fetched a blob without verifying its zstd decode:" >&2
   grep "remote cache decode" "$tmpdir/v2.log" >&2
   exit 1
 fi

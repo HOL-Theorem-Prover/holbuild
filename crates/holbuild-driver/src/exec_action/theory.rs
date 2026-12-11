@@ -18,6 +18,7 @@ use crate::files::copy_atomic;
 use crate::module_store::ModuleStore;
 use crate::project::{GeneratorDiagnostics, Generators, GitDependency};
 use crate::shared_prefix::SharedPrefix;
+use crate::shared_restore::RestorePhases;
 use crate::sources::{Kind, Package, Source};
 use crate::theory::{Theory, TheoryRequest, WorkerChild};
 use crate::theory_cache::{ExtraOutput, TheoryCache, TheoryFiles};
@@ -117,11 +118,13 @@ impl Execution<'_, '_> {
         let policy = self.policy;
         let root = inputs.root;
         let cache_dir = inputs.local.root;
+        let restore = RestorePhases::default();
         let mut worker = WorkerChild {
             env: super::private_environment(root)?,
             checkpoint_root: cache_dir.to_owned(),
             capture: None,
             prefix: None,
+            restore: &restore,
         };
         let (loads, context) = self.context(cutoff, toolchain, &worker);
         let context = context.as_deref().unwrap_or(plan.deps_key);
@@ -130,12 +133,12 @@ impl Execution<'_, '_> {
             .then(|| shared::Run::new(plan, inputs, toolchain, &loads, context))
             .flatten();
         if let Some(shared) = &mut shared {
-            worker.capture = shared.restore(inputs, toolchain, source, context, policy);
+            worker.capture = shared.restore(inputs, toolchain, source, context, policy, &restore);
         }
         let prefix = shared
             .as_ref()
             .filter(|_| self.options.heaps == HeapSharing::All)
-            .map(|shared| shared.prefix(inputs, plan));
+            .map(|shared| shared.prefix(inputs, plan, &restore));
         worker.prefix = prefix.as_ref();
         let analysis = Analysis::new(toolchain, cache_dir, 1).on_worker(&worker.env);
         let theory = Theory::new(
@@ -169,6 +172,7 @@ impl Execution<'_, '_> {
             &root.join(RUN_LOG),
             self.result,
         );
+        restore.record(&mut self.result.phases_ms);
         self.publications.prefix = prefix.as_ref().and_then(SharedPrefix::publication);
         if let Some(shared) = &shared {
             self.publications.heap = shared.captured(worker.capture.as_ref(), policy);

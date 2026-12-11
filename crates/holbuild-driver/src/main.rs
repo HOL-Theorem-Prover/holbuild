@@ -50,6 +50,7 @@ mod scheduler;
 mod session;
 mod shared_heap;
 mod shared_prefix;
+mod shared_restore;
 mod source_directives;
 mod sources;
 mod statement_diagnostic;

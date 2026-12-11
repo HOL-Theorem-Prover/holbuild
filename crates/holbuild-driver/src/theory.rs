@@ -36,6 +36,7 @@ use crate::proof_script::{ProofScript, ScriptPolicy};
 use crate::saved_state::supports_module_heaps;
 use crate::shared_heap::Capture;
 use crate::shared_prefix::SharedPrefix;
+use crate::shared_restore::RestorePhases;
 use crate::sources::Source;
 use crate::statement_diagnostic;
 use crate::status::Mode;
@@ -70,6 +71,7 @@ pub(crate) struct WorkerChild<'a> {
     pub(crate) checkpoint_root: PathBuf,
     pub(crate) capture: Option<Capture>,
     pub(crate) prefix: Option<&'a SharedPrefix<'a>>,
+    pub(crate) restore: &'a RestorePhases,
 }
 
 pub(crate) struct TheoryRequest<'a> {
@@ -454,10 +456,7 @@ impl<'a> Theory<'a> {
                 &checkpoints,
                 staged,
             );
-            let prefix = self
-                .worker
-                .and_then(|worker| worker.prefix)
-                .filter(|_| !run.checkpoint.marked());
+            let prefix = self.worker.and_then(|worker| worker.prefix);
             if let Some(prefix) = prefix
                 && let Err(error) = prefix.restore(&script, &run.base_state)
             {
@@ -472,12 +471,17 @@ impl<'a> Theory<'a> {
             });
             let status = self.run_selected(run, Some(&script), deferrals.as_ref())?;
             if run.checkpoint_mode.saves() {
+                if let Some(prefix) =
+                    prefix.filter(|_| status != 0 || run.checkpoint_mode.saves_deps())
+                {
+                    let saved = self
+                        .worker
+                        .and_then(|worker| worker.capture.as_ref())
+                        .and_then(Capture::resident);
+                    prefix.capture(&script, &run.base_state, saved.as_ref());
+                }
                 if status == 0 {
                     script.clear_failed_prefixes()?;
-                } else if let Some(prefix) = prefix
-                    && !run.checkpoint.marked()
-                {
-                    prefix.capture(&script, &run.base_state);
                 }
             }
             Ok(status)
@@ -535,6 +539,9 @@ impl<'a> Theory<'a> {
                 && (run.checkpoint_mode != TheoryCheckpoint::SaveContext),
             ..policy
         };
+        if let Some(worker) = self.worker {
+            worker.restore.resumed_at(None);
+        }
         self.write_script(script, &policy, &run.source_name, &run.source_text, 0)?;
         let status = self.run_fresh(run)?;
         self.finish_run(run, script, None, status)
@@ -628,6 +635,9 @@ impl<'a> Theory<'a> {
         policy: &ScriptPolicy<'_>,
     ) -> Result<Option<(PathBuf, i32)>> {
         let source = self.source;
+        if let Some(worker) = self.worker {
+            worker.restore.resumed_at(None);
+        }
         if let Some(script) =
             script.filter(|_| !run.options.tracing.steps && !run.has_extra_outputs)
         {
@@ -656,6 +666,9 @@ impl<'a> Theory<'a> {
                 return self.run_replay(run, failed.path());
             }
             if let Some(context) = context {
+                if let Some(worker) = self.worker {
+                    worker.restore.resumed_at(Some(context.boundary));
+                }
                 self.write_script(
                     Some(script),
                     policy,
@@ -666,7 +679,9 @@ impl<'a> Theory<'a> {
                 let position = script.location_text(&source.path, context.boundary);
                 run.options.mode.resume(format_args!(
                     "resuming {}\n  from: {} checkpoint after {}\n  continuing at: {position}\n",
-                    source.logical, context.kind, context.label
+                    source.logical,
+                    context.kind.resume_label(),
+                    context.label
                 ))?;
                 return self.run_replay(run, context.path);
             }

@@ -15,7 +15,8 @@ use crate::cancellation::Cancellation;
 use crate::deps_checkpoint::DepsCheckpoint;
 use crate::local_heap::place_heap;
 use crate::prelude::sml_string;
-use crate::shared_prefix::SharedPrefix;
+use crate::shared_prefix::{PrefixUpload, Resident, SharedPrefix};
+use crate::shared_restore::{RestorePhases, Step};
 use crate::toolchain::Toolchain;
 
 const HEAP: &str = "holbuild-shared-heap-v1";
@@ -35,6 +36,12 @@ pub(crate) struct SharedHeap<'a> {
     theory: &'a str,
     key: String,
     claim: String,
+}
+
+pub(crate) enum HeapLookup {
+    Missing,
+    Stale(String),
+    Hit(Resident),
 }
 
 pub(crate) struct HeapPublication {
@@ -83,8 +90,14 @@ impl SharedHeap<'_> {
         })
     }
 
-    pub(crate) fn prefix(&self, root: PathBuf, package: &str, path: &str) -> SharedPrefix<'_> {
-        SharedPrefix::new(self.remote, root, &self.key, package, path)
+    pub(crate) fn prefix<'a>(
+        &'a self,
+        root: PathBuf,
+        package: &str,
+        path: &str,
+        phases: &'a RestorePhases,
+    ) -> SharedPrefix<'a> {
+        SharedPrefix::new(self.remote, root, &self.key, package, path, phases)
     }
 
     fn live_claim(&self, owner: &str, seconds: u64) -> Result<bool> {
@@ -105,6 +118,7 @@ impl SharedHeap<'_> {
         &self,
         cancel: &Cancellation,
         deadline: Instant,
+        phases: &RestorePhases,
     ) -> Result<(Option<RemoteAction>, &'static str)> {
         let mut waited = false;
         while self.live_claim("", UPLOAD)? {
@@ -114,12 +128,12 @@ impl SharedHeap<'_> {
                 return Ok((None, "wait-timeout"));
             }
             thread::sleep(POLL.min(remaining));
-            if let Some(heap) = self.heap()? {
+            if let Some(heap) = phases.measure(Step::Probe, || self.heap())? {
                 return Ok((Some(heap), "wait-hit"));
             }
             waited = true;
         }
-        let entry = self.heap()?;
+        let entry = phases.measure(Step::Probe, || self.heap())?;
         let status = match (waited, entry.is_some()) {
             (false, true) => "hit",
             (false, false) => "miss",
@@ -134,28 +148,40 @@ impl SharedHeap<'_> {
         checkpoint: &DepsCheckpoint,
         base: &Path,
         cancel: &Cancellation,
-    ) -> Result<Option<String>> {
-        let (entry, status) = self.await_upload(cancel, Instant::now() + WAIT)?;
-        self.report("lookup", status);
-        let Some(entry) = entry else { return Ok(None) };
-        let Some(blob) = heap_blob(&entry) else {
-            return Ok(None);
+        phases: &RestorePhases,
+    ) -> Result<HeapLookup> {
+        let (entry, status) = self.await_upload(cancel, Instant::now() + WAIT, phases)?;
+        self.report("lookup", status, 0);
+        let Some(blob) = entry.as_ref().and_then(heap_blob) else {
+            return Ok(HeapLookup::Missing);
         };
         let hash = blob.digest();
         let (_lease, path) = self.local_blob(hash)?;
-        let stored = file_sha256(&path).is_ok_and(|actual| actual == hash);
-        if !stored && !self.remote.fetch_blob(hash, Some(blob.size()), &path)? {
-            return Ok(Some(hash.to_owned()));
+        if file_sha256(&path).is_ok_and(|actual| actual == hash) {
+            phases.store_hit();
+        } else {
+            let fetched = phases.measure(Step::Fetch, || {
+                phases.measure(Step::Heap, || {
+                    self.remote.fetch_blob(hash, Some(blob.size()), &path)
+                })
+            })?;
+            if !fetched {
+                return Ok(HeapLookup::Stale(hash.to_owned()));
+            }
+            phases.downloaded(blob.size(), true);
         }
         if crate::saved_state::has_external_modules(&path)? {
-            return Ok(None);
+            return Ok(HeapLookup::Stale(hash.to_owned()));
         }
         if !DepsCheckpoint::matches_parent(&path, base) {
-            return Ok(Some(hash.to_owned()));
+            return Ok(HeapLookup::Stale(hash.to_owned()));
         }
-        checkpoint.place(&path)?;
+        phases.measure(Step::Place, || checkpoint.place(&path))?;
         println!("restored shared deps-loaded heap {hash}");
-        Ok(None)
+        Ok(HeapLookup::Hit(Resident {
+            path: checkpoint.path.clone(),
+            blob: blob.clone(),
+        }))
     }
 
     pub(crate) fn captured(
@@ -166,7 +192,7 @@ impl SharedHeap<'_> {
         target: bool,
     ) -> Option<HeapPublication> {
         if !target {
-            self.report("publish", "non-target");
+            self.report("publish", "non-target", 0);
             return None;
         }
         let hash = captured.filter(|_| checkpoint.marked())?;
@@ -188,11 +214,11 @@ impl SharedHeap<'_> {
         Ok((FamilyLease::shared(&lock)?, path))
     }
 
-    fn report(&self, phase: &str, status: &str) {
+    fn report(&self, phase: &str, status: &str, checkpoints: u64) {
         let extra = if phase == "publish" {
-            " checkpoints=0"
+            format!(" checkpoints={checkpoints}")
         } else {
-            ""
+            String::new()
         };
         eprintln!(
             "holbuild shared-heap {phase} theory={} heap={} result={status}{extra}",
@@ -202,7 +228,7 @@ impl SharedHeap<'_> {
 }
 
 impl HeapPublication {
-    pub(crate) fn publish(self, remote: &CacheClient) {
+    pub(crate) fn publish(self, remote: &CacheClient, checkpoints: Option<PrefixUpload>) -> u64 {
         let heap = SharedHeap {
             remote,
             store: self.store.clone(),
@@ -211,12 +237,24 @@ impl HeapPublication {
             claim: self.claim.clone(),
         };
         match self.upload(&heap) {
-            Ok(status) => heap.report("publish", status),
+            Ok(status) => {
+                let count = checkpoints.map_or(0, |checkpoints| {
+                    checkpoints.publish(remote).unwrap_or_else(|error| {
+                        eprintln!(
+                            "holbuild: warning: could not publish shared checkpoints: {error:#}"
+                        );
+                        0
+                    })
+                });
+                heap.report("publish", status, count);
+                count
+            }
             Err(error) => {
-                heap.report("publish", "failed");
+                heap.report("publish", "failed", 0);
                 eprintln!(
                     "holbuild: warning: could not publish the shared deps-loaded heap: {error:#}"
                 );
+                0
             }
         }
     }
@@ -374,6 +412,15 @@ impl Capture {
 
     pub(crate) fn digest(&self) -> Option<String> {
         self.digest.lock().expect("deps heap capture").take()
+    }
+
+    pub(crate) fn resident(&self) -> Option<Resident> {
+        let hash = self.digest.lock().expect("deps heap capture").clone()?;
+        let size = self.checkpoint.metadata().ok()?.len();
+        Some(Resident {
+            path: self.checkpoint.clone(),
+            blob: CacheBlob::new(hash, size).ok()?,
+        })
     }
 
     pub(crate) fn run<T: Send>(

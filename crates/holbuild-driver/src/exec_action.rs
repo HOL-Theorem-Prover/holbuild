@@ -66,25 +66,19 @@ struct WorkerPublications {
 }
 
 impl WorkerPublications {
-    fn publish_prefix(&mut self, cache: &CacheClient, result: &mut ActionResult) {
-        let Some(prefix) = self.prefix.take() else {
-            return;
-        };
-        let started = Instant::now();
-        match prefix.publish(cache) {
-            Ok(published) => {
-                result
-                    .phases_ms
-                    .insert("pubcheckpointn".to_owned(), u64::from(published));
-            }
-            Err(error) => {
+    fn publish(&mut self, cache: &CacheClient) -> Option<u64> {
+        let prefix = self.prefix.take();
+        if let Some(heap) = self.heap.take() {
+            return Some(heap.publish(cache, prefix));
+        }
+        prefix.map(|prefix| {
+            prefix.publish(cache).unwrap_or_else(|error| {
                 eprintln!(
                     "holbuild: warning: could not publish the shared failed prefix: {error:#}"
                 );
-            }
-        }
-        let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        result.phases_ms.insert("share".to_owned(), elapsed);
+                0
+            })
+        })
     }
 }
 
@@ -169,8 +163,13 @@ fn run(options: Options) -> Result<()> {
             if log_path.is_file() {
                 outcome = publish_action_log(&options, cache, &log_path, &mut result, outcome);
             }
-            if !interrupt.stopped() {
-                publications.publish_prefix(cache, &mut result);
+            if !interrupt.stopped() && outcome.is_err() {
+                let sharing = Instant::now();
+                if let Some(published) = publications.publish(cache) {
+                    result.phases_ms.insert("pubckptn".to_owned(), published);
+                    let elapsed = u64::try_from(sharing.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    result.phases_ms.insert("share".to_owned(), elapsed);
+                }
             }
             outcome
         }
@@ -204,10 +203,7 @@ fn run(options: Options) -> Result<()> {
         print!("{result}");
     }
     if let Ok(cache) = &cache {
-        publications.publish_prefix(cache, &mut result);
-        if let Some(heap) = publications.heap {
-            heap.publish(cache);
-        }
+        publications.publish(cache);
     }
     remove_worker_tree(&cache_dir.join("checkpoints"))?;
     options.cap.sweep(cache_dir, true);
