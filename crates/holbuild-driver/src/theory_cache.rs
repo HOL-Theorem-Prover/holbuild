@@ -452,18 +452,17 @@ impl<'a> TheoryCache<'a> {
         files: &TheoryFiles<'_>,
         metadata: &TheoryMetadata,
     ) -> Result<()> {
-        let entry = match self.store(key, subject, files, metadata) {
-            Ok(entry) => entry,
-            Err(error) if disk_full(&error) => return Err(error),
-            Err(error) => {
-                eprintln!(
-                    "holbuild: warning: could not publish cache entry for {subject}: {error:#}"
-                );
-                return Ok(());
+        if let Err(error) = self.store(key, subject, files, metadata) {
+            if disk_full(&error) {
+                return Err(error);
             }
-        };
+            eprintln!("holbuild: warning: could not publish cache entry for {subject}: {error:#}");
+            return Ok(());
+        }
         if let Some(remote) = self.remote
-            && let Err(error) = self.publish_remote(remote, key, entry.text)
+            && let Err(error) = fs::read_to_string(self.local.action(key).join("manifest"))
+                .map_err(anyhow::Error::from)
+                .and_then(|text| self.publish_remote(remote, key, text))
         {
             eprintln!("holbuild: warning: could not publish remote cache entry {key}: {error:#}");
         }
@@ -505,7 +504,7 @@ impl<'a> TheoryCache<'a> {
         subject: &str,
         files: &TheoryFiles<'_>,
         metadata: &TheoryMetadata,
-    ) -> Result<CacheEntry> {
+    ) -> Result<()> {
         let tmp = self.local.root.join("blobs");
         fs::create_dir_all(&tmp)?;
         let mut sml = NamedTempFile::new_in(tmp)?;
@@ -540,8 +539,7 @@ impl<'a> TheoryCache<'a> {
             blobs,
         };
         let entry = CacheEntry::theory(key.to_owned(), manifest.render(key))?;
-        self.local.publish_theory(&entry, subject, sources)?;
-        Ok(entry)
+        self.local.publish_theory(&entry, subject, sources)
     }
 
     pub(crate) fn require_remote(&self, key: &str) -> Result<bool> {
