@@ -1,4 +1,9 @@
+mod overlay;
+
+pub(super) use overlay::Declarations;
+
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
@@ -9,6 +14,7 @@ use crate::kv;
 use crate::project::{under, wildcard_match};
 use crate::sources::Source;
 
+use self::overlay::Overlay;
 use super::PlanRecord;
 
 pub(crate) struct StagedInput {
@@ -20,12 +26,19 @@ pub(crate) struct StagedInput {
 
 pub(super) struct Inputs {
     pub(super) lines: Vec<String>,
+    pub(super) input_lines: Range<usize>,
     pub(super) staged: Vec<StagedInput>,
     pub(super) key: Option<String>,
     pub(super) extra_outputs: Vec<String>,
 }
 
-fn declared_inputs<'a>(source: &'a Source, facts: &'a Facts) -> impl Iterator<Item = Input<'a>> {
+fn declared_inputs<'a, 'b>(
+    source: &'a Source,
+    facts: &'b Facts,
+) -> impl Iterator<Item = Input<'a, 'b>>
+where
+    'a: 'b,
+{
     source
         .rules()
         .into_iter()
@@ -44,17 +57,25 @@ fn declared_inputs<'a>(source: &'a Source, facts: &'a Facts) -> impl Iterator<It
         }))
 }
 
-pub(super) fn prepare(
-    source: &Source,
+pub(super) fn prepare<'a>(
+    source: &'a Source,
     facts: &Facts,
+    declarations: &mut Declarations<'a>,
     mut observe: impl FnMut(crate::project::GeneratorUse) -> Result<()>,
 ) -> Result<()> {
-    declared_inputs(source, facts).try_for_each(|input| observe(input.prepare()?))
+    for input in declared_inputs(source, facts) {
+        if Overlay::find(&input, declarations).is_none_or(|overlay| overlay.fixed_base().is_none())
+        {
+            observe(input.prepare()?)?;
+        }
+    }
+    Ok(())
 }
 
-pub(super) fn collect(
-    source: &Source,
+pub(super) fn collect<'a>(
+    source: &'a Source,
     facts: &Facts,
+    declarations: &mut Declarations<'a>,
     mut record: Option<&mut PlanRecord>,
 ) -> Result<Inputs> {
     let rules = source.rules();
@@ -77,9 +98,10 @@ pub(super) fn collect(
         } else {
             &mut manifest_files
         };
-        input.append(&mut inputs, files, record.as_deref_mut())?;
+        input.append(&mut inputs, files, declarations, record.as_deref_mut())?;
     }
     let key = extra_inputs_key(inputs.iter().map(String::as_str));
+    let input_lines = lines.len()..lines.len() + inputs.len();
     lines.extend(inputs);
     lines.extend(
         facts
@@ -90,6 +112,7 @@ pub(super) fn collect(
     source_files.extend(manifest_files);
     Ok(Inputs {
         lines,
+        input_lines,
         staged: source_files,
         key,
         extra_outputs: facts.extra_outputs.iter().cloned().collect(),
@@ -125,14 +148,14 @@ pub(crate) fn extra_inputs_key<'a>(lines: impl IntoIterator<Item = &'a str>) -> 
         .then(|| sha256_hex(format!("holbuild-extra-inputs-v1\n{}", kv::render(&inputs))))
 }
 
-struct Input<'a> {
+struct Input<'a, 'b> {
     source: &'a Source,
     dir: &'a str,
-    path: &'a str,
+    path: &'b str,
     label: &'static str,
 }
 
-impl Input<'_> {
+impl<'a> Input<'a, '_> {
     fn prepare(&self) -> Result<crate::project::GeneratorUse> {
         let root = &self.source.package.root;
         let base = root.join(self.dir);
@@ -156,19 +179,29 @@ impl Input<'_> {
         &self,
         lines: &mut Vec<String>,
         staged: &mut Vec<StagedInput>,
+        declarations: &mut Declarations<'a>,
         mut record: Option<&mut PlanRecord>,
     ) -> Result<()> {
         let root = &self.source.package.root;
         let base = root.join(self.dir);
+        let overlay = Overlay::find(self, declarations);
+        let mut expand = || match &overlay {
+            Some(overlay) => overlay.expand(&base, declarations),
+            None => self.expand(&base),
+        };
         let files = if let Some(record) = record.as_deref_mut() {
             let key = ExpansionKey {
                 package: self.source.package.name.clone(),
-                base: base.clone(),
+                base: overlay
+                    .as_ref()
+                    .and_then(Overlay::fixed_base)
+                    .unwrap_or(&base)
+                    .to_owned(),
                 declaration: self.path.to_owned(),
             };
-            record.expansion(key, || self.expand(&base))?.files
+            record.expansion(key, expand)?.files
         } else {
-            self.expand(&base)?.files
+            expand()?.files
         };
         let label = self.label;
         lines.push(format!("{label}_decl={}", self.path));

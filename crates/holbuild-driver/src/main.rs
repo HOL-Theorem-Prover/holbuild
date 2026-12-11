@@ -298,7 +298,9 @@ pub(crate) fn build_and_inspect(
         warn_unreachable: requested.is_empty() && invocation.flag("warn-unreachable"),
         dry_run,
     };
-    if let Some(work) = run.build(&graph, &targets, summary, inspect)? {
+    if let Some(work) = run.build(&graph, &targets, summary, inspect)?
+        && !invocation.flag("no-checkpoint-saves")
+    {
         cache_gc::automatic(&project, lock, &cache_root, work);
     }
     Ok(())
@@ -338,7 +340,9 @@ impl LocalExecution<'_> {
         inspect: impl FnOnce(&Project, &Plan<'_>, &Toolchain) -> Result<()>,
     ) -> Result<Option<u64>> {
         let discover = || {
-            let sources = graph.sources(self.toolchain)?;
+            let sources = timing::detail("build.inventory.construct", || {
+                graph.sources(self.toolchain)
+            })?;
             let targets = graph
                 .targets(&sources, request.requested, request.first_word)
                 .inspect_err(|_| PlanRecord::target_error(self.options.mode))?;
@@ -526,9 +530,6 @@ impl LocalExecution<'_> {
             toolchain: self.toolchain.exact_key()?,
             heap_runtime: self.heap_runtime,
         };
-        if request.is_some() {
-            dump_keys_if_requested(&theory_keys, keys)?;
-        }
         summary.observe(self.project, plan, sources.len());
         let tactic_timeouts = TacticTimeouts::for_project(
             self.project,
@@ -537,6 +538,9 @@ impl LocalExecution<'_> {
             self.sigobj,
             self.options.uses_proof_steps(),
         )?;
+        if request.is_some() {
+            dump_keys_if_requested(&theory_keys, keys)?;
+        }
         let build = scheduler::Build {
             holbuild: self.holbuild,
             cache_root: self.cache_root,

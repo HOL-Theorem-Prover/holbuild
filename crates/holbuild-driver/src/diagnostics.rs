@@ -92,16 +92,47 @@ impl FailureReport<'_> {
 impl fmt::Display for Failure {
     fn fmt(&self, writer: &mut fmt::Formatter<'_>) -> fmt::Result {
         let heading = self.detail.lines().next().unwrap_or(FAILED);
-        let additional = self
+        writer.write_str(heading)?;
+        if !heading.starts_with("theorem: ")
+            && let Some(theorem) = self
+                .detail
+                .lines()
+                .find_map(|line| line.strip_prefix("theorem: "))
+        {
+            write!(writer, ": theorem {theorem}")?;
+        }
+        let excerpt = self
             .detail
             .lines()
-            .find(|line| line.contains("error:"))
-            .unwrap_or(heading);
-        if additional == heading {
-            write!(writer, "{heading} (full diagnostic above)")
+            .skip_while(|line| *line != "child failure:")
+            .skip(1)
+            .take_while(|line| {
+                !line.is_empty()
+                    && *line != "preceding HOL output:"
+                    && !line.starts_with("instrumented log")
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let additional = if excerpt.is_empty() {
+            self.detail
+                .lines()
+                .find(|line| line.contains("error:"))
+                .unwrap_or(heading)
         } else {
-            write!(writer, "{heading}: {additional} (full diagnostic above)")
+            &excerpt
+        };
+        if additional != heading {
+            if additional.len() > 300 {
+                write!(
+                    writer,
+                    ": {}...",
+                    &additional[..additional.floor_char_boundary(297)]
+                )?;
+            } else {
+                write!(writer, ": {additional}")?;
+            }
         }
+        writer.write_str(" (full diagnostic above)")
     }
 }
 

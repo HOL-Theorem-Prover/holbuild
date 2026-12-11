@@ -462,7 +462,13 @@ impl<'a> Graph<'a> {
     }
 
     pub(crate) fn sources(&self, toolchain: &Toolchain) -> Result<Vec<Source>> {
-        let mut all = self.package_sources(self.root, &self.root.holbuild_dir(), None, None)?;
+        let toolchain_dir = self.root.root.strip_prefix(&toolchain.holdir).ok();
+        let mut all = self.package_sources(
+            self.root,
+            &self.root.holbuild_dir(),
+            toolchain_dir.map(Path::to_owned),
+            None,
+        )?;
         let hol = self.implicit_hol(toolchain.holdir.clone())?;
         all.extend(self.package_sources(
             &hol,
@@ -489,6 +495,8 @@ impl<'a> Graph<'a> {
         toolchain_dir: Option<PathBuf>,
         provenance: Option<&Provenance>,
     ) -> Result<Vec<Source>> {
+        let extra_outputs =
+            provenance.map(|from| OutputRoot::new(artifacts, from.output_identity(&project.root)));
         let package = Arc::new(Package {
             name: project.name.clone(),
             root: project.root.clone(),
@@ -499,14 +507,11 @@ impl<'a> Graph<'a> {
             tier: self.tier(project, &mut BTreeSet::new()),
             is_project_root: project.name == self.root.name,
             toolchain_dir,
+            extra_outputs,
         });
         let mut sources = sources::discover(&project.sources, &package)?;
-        if let Some(provenance) = provenance {
-            OutputRoot::new(artifacts, provenance.output_identity(&project.root)).admit(
-                &project.sources,
-                &package,
-                &mut sources,
-            )?;
+        if let Some(outputs) = &package.extra_outputs {
+            outputs.admit(&project.sources, &package, &mut sources)?;
         }
         for name in project.actions.keys() {
             if !sources.iter().any(|source| &source.logical == name) {

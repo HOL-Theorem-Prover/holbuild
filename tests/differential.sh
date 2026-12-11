@@ -530,6 +530,34 @@ if exported=$(
 else
   failed=1
 fi
+
+project overlay-input-dep
+overlay_repo="$P"
+write_action_theorem "$P" Writer "" writer "simp[]"
+cat >> "$P/src/WriterScript.sml" <<'SML'
+fun holbuild_extra_outputs (_ : string list) = ()
+val _ = holbuild_extra_outputs ["generated/value.txt", "Generated.sml"]
+fun write path text =
+  let val out = TextIO.openOut path in TextIO.output (out, text); TextIO.closeOut out end
+val _ = write "generated/value.txt" "generated input"
+val _ = write "Generated.sml" "structure Generated = struct end"
+SML
+write_action_theorem "$P" Reader "" reader "simp[]"
+cat >> "$P/src/ReaderScript.sml" <<'SML'
+fun holbuild_extra_deps (_ : string list) = ()
+val _ = holbuild_extra_deps ["generated"]
+val _ = let val input = TextIO.openIn "generated/value.txt"
+            val text = TextIO.inputAll input before TextIO.closeIn input
+        in if text = "generated input" then () else raise Fail text end
+SML
+printf '\n[actions.ReaderTheory]\ndeps = ["WriterTheory"]\n' >> "$P/holproject.toml"
+overlay_rev=$(init_git_repo "$overlay_repo")
+project theory-dependency-input-overlay
+printf '\n[dependencies.overlay-input-dep]\ngit = "%s"\nrev = "%s"\n' \
+  "$overlay_repo" "$overlay_rev" >> "$P/holproject.toml"
+write_action_theorem "$P" Overlay "Reader" overlay "ACCEPT_TAC ReaderTheory.reader"
+compare theory-dependency-input-overlay . --skip-checkpoints OverlayTheory
+
 # Both runs use the same source and per-side cache. Each starts without outputs.
 project theory-cache
 write_action_theorem "$P" Cached "" cached "ACCEPT_TAC TRUTH"
@@ -709,34 +737,45 @@ PY
 }
 
 fleet_theory() {
-  local side=$1 bin=$2 release=$3 dir=$TMP/fleet-theory-$1 result=$TMP/out/fleet-theory/$1
+  local side=$1 bin=$2 release=$3 target=${4:-LeafTheory}
+  local dir=$TMP/fleet-theory-$1 result=$TMP/out/fleet-theory/$1
   mkdir -p "$result"
   rm -rf "$P/.holbuild"
-  if ! (cd "$P" && "$ROOT/remote-exec/local-fleet" --workers 1 --keep --dir "$dir" \
-      --toolchain "$FLEET_TOOLCHAIN" --client "$bin" --coordinator "$ROOT" \
-      --worker "$ROOT" --release-fixture "$release" -- \
+  if ! (cd "$P" && HOLBUILD_PIPELINE=off "$ROOT/remote-exec/local-fleet" \
+      --workers 1 --keep --dir "$dir" --toolchain "$FLEET_TOOLCHAIN" \
+      --client "$bin" --coordinator "$ROOT" --worker "$ROOT" \
+      --release-fixture "$release" -- \
       sh -c 'holbuild -j1 --max-heap 768 build --remote-exec "$LOCAL_FLEET_URL" \
-        --remote-only --skip-checkpoints LeafTheory') > "$dir.stdout" 2> "$dir.log"; then
-    cat "$dir.log" >&2
+        --remote-only --skip-checkpoints "$1"' sh "$target") > "$dir.stdout" 2> "$dir.log"; then
+    cat "$dir.stdout" "$dir.log" >&2
     return 1
   fi
-  local theory extension
-  for theory in StemTheory LeafTheory; do
+  local stem extension
+  local -a stems=(src/StemTheory src/LeafTheory)
+  if [[ $target == useTheory ]]; then
+    stems=(src/a/yTheory src/b/bTheory src/top/useTheory)
+  fi
+  for stem in "${stems[@]}"; do
     for extension in sig sml dat; do
-      test -s "$P/.holbuild/obj/src/$theory.$extension" || return 1
-      cp "$P/.holbuild/obj/src/$theory.$extension" "$result/"
+      test -s "$P/.holbuild/obj/$stem.$extension" || return 1
+      cp "$P/.holbuild/obj/$stem.$extension" "$result/"
     done
   done
-  python3 - "$dir" "$result" <<'PY'
+  python3 - "$dir" "$result" "$target" <<'PY'
 import csv
 import hashlib
 from pathlib import Path
 import sys
 
-fleet, result = map(Path, sys.argv[1:])
+fleet, result = map(Path, sys.argv[1:3])
+target = sys.argv[3]
 with (fleet / "tables" / "actions.csv").open(newline="") as stream:
     actions = sorted(csv.DictReader(stream), key=lambda row: row["theory"])
-assert [row["theory"] for row in actions] == ["fleet-theory:LeafTheory", "fleet-theory:StemTheory"]
+names = [row["theory"] for row in actions]
+if target == "useTheory":
+    assert "order:useTheory" in names, names
+else:
+    assert names == ["fleet-theory:LeafTheory", "fleet-theory:StemTheory"], names
 rows = []
 for row in actions:
     assert row["state"] == "done" and row["attempts"] == "1", {
@@ -791,6 +830,26 @@ SML
   fi
   if fleet_theory rust-exec "$BASE_BIN" "$release"; then
     verdict fleet-theory-exec-action "$TMP/out/fleet-theory/base" "$TMP/out/fleet-theory/rust-exec"
+  else
+    failed=1
+  fi
+  # shellcheck source=cases/holmake-load-order/fixture.sh
+  source "$ROOT/tests/cases/holmake-load-order/fixture.sh"
+  write_load_order_fixture "$TMP/load-order"
+  P=$TMP/load-order/project
+  if fleet_theory order-base "$BASE_BIN" "$ROOT" useTheory; then
+    for side in driver exec both; do
+      bin=$BASE_BIN
+      fixture=$ROOT
+      if [[ $side != exec ]]; then bin=$NEW_BIN; fi
+      if [[ $side != driver ]]; then fixture=$release; fi
+      if fleet_theory "order-$side" "$bin" "$fixture" useTheory; then
+        verdict "fleet-holmake-load-order-$side" "$TMP/out/fleet-theory/order-base" \
+          "$TMP/out/fleet-theory/order-$side"
+      else
+        failed=1
+      fi
+    done
   else
     failed=1
   fi

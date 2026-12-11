@@ -95,6 +95,7 @@ pub(crate) struct Package {
     pub(crate) tier: usize,
     pub(crate) is_project_root: bool,
     pub(crate) toolchain_dir: Option<PathBuf>,
+    pub(crate) extra_outputs: Option<OutputRoot>,
 }
 
 /// One source file of a package.
@@ -155,6 +156,13 @@ impl Source {
             "{}\0{}\0{}",
             self.package.name, self.relative_path, self.logical
         )
+    }
+
+    pub(crate) fn toolchain_source_name(&self) -> Option<String> {
+        self.package.toolchain_dir.as_ref().map(|directory| {
+            let path = crate::project::under(directory, &self.relative_path);
+            format!("$(HOLDIR)/{}", path.display())
+        })
     }
 
     pub(crate) fn label(&self) -> String {

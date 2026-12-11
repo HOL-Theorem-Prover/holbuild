@@ -50,6 +50,7 @@ pub(crate) struct WorkerChild {
 
 pub(crate) struct TheoryRequest<'a> {
     pub(crate) loads: &'a [String],
+    pub(crate) source_name: Option<&'a str>,
     pub(crate) toolchain: &'a Toolchain,
     pub(crate) analysis: &'a Analysis<'a>,
     pub(crate) context: &'a str,
@@ -71,7 +72,11 @@ pub(crate) enum TheoryCheckpoint {
 impl TheoryCheckpoint {
     pub(crate) fn for_node(options: &ExecutionOptions, node: &Node<'_>, check_only: bool) -> Self {
         match options.checkpoints {
-            _ if !options.includes_package(node) => Self::None,
+            _ if !options.includes_package(node)
+                || node.source.rules().is_some_and(|rules| rules.impure) =>
+            {
+                Self::None
+            }
             CheckpointMode::Skip => Self::None,
             CheckpointMode::ReadOnly => Self::Existing,
             CheckpointMode::Save
@@ -96,6 +101,7 @@ struct TheoryRun<'a> {
     toolchain: &'a Toolchain,
     options: &'a ExecutionOptions,
     source_name: String,
+    toolchain_source_name: Option<&'a str>,
     source_text: String,
     checkpoint: DepsCheckpoint,
     base_state: PathBuf,
@@ -202,6 +208,7 @@ impl<'a> Theory<'a> {
         let source = self.source;
         let TheoryRequest {
             loads,
+            source_name,
             toolchain,
             analysis,
             context,
@@ -220,7 +227,11 @@ impl<'a> Theory<'a> {
             extra_inputs_key,
             has_extra_outputs,
             checkpoint_mode: checkpoint,
-            source_name: format!("$({})/{}", source.package.name, source.relative_path),
+            source_name: source_name.map_or_else(
+                || format!("$({})/{}", source.package.name, source.relative_path),
+                str::to_owned,
+            ),
+            toolchain_source_name: source_name,
             source_text: fs::read_to_string(&source.path)?,
             checkpoint: DepsCheckpoint::new(&self.holbuild_dir, source, context),
             base_state,
@@ -292,6 +303,7 @@ impl<'a> Theory<'a> {
                 source,
                 context,
                 run.extra_inputs_key,
+                run.toolchain_source_name,
                 self.budget.step,
             )?;
             let staged = fs::read_to_string(
@@ -404,13 +416,8 @@ impl<'a> Theory<'a> {
                 run.checkpoint.remove_descendants()?;
             }
         }
-        if !run.checkpoint_mode.saves() && !run.checkpoint.replayable(&run.base_state) {
-            return Ok(None);
-        }
         loop {
-            let deps = run
-                .checkpoint
-                .marked()
+            let deps = (run.checkpoint.marked() && run.checkpoint.replayable(&run.base_state))
                 .then_some(run.checkpoint.path.as_path());
             let Some((path, status)) = self.try_replay(run, script, deps, policy)? else {
                 break;
@@ -456,7 +463,7 @@ impl<'a> Theory<'a> {
             let contexts = deps.map_or_else(Vec::new, |_| script.context_replays());
             let context = contexts.last();
             let failed = script
-                .failed_replays(&run.base_state, deps, &contexts)
+                .failed_replays()
                 .into_iter()
                 .next_back()
                 .filter(|failed| {
@@ -531,6 +538,7 @@ impl<'a> Theory<'a> {
         ];
         fs::create_dir_all(self.stage.join(".hol/objs"))?;
         install_inputs(&self.stage_root)?;
+        copy_atomic(&source.path, &self.stage.join(basename.as_ref()))?;
         for (name, text) in files {
             write_atomic(&self.stage.join(name), &text)?;
         }

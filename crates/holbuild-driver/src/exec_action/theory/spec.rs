@@ -19,6 +19,7 @@ pub(super) struct TheorySpec<'a> {
     pub(super) package: &'a str,
     pub(super) logical: &'a str,
     pub(super) source: &'a SpecFile,
+    pub(super) source_name: Option<&'a str>,
     pub(super) stem: &'a str,
     pub(super) deps: Vec<&'a SpecTheory>,
     pub(super) files: Vec<&'a SpecDirective>,
@@ -65,6 +66,7 @@ impl<'a> TheorySpec<'a> {
             package,
             logical,
             source,
+            source_name: None,
             stem,
             deps: Vec::new(),
             files: Vec::new(),
@@ -76,6 +78,12 @@ impl<'a> TheorySpec<'a> {
         }
         plan.verify_writes()?;
         plan.verify_text(action_text_sha256, &action.key_text)?;
+        let mut names = kv::values(&action.key_text, "source-name");
+        plan.source_name = names.next();
+        check(
+            names.next().is_none(),
+            "the action text has more than one source-name line",
+        )?;
         Ok(plan)
     }
 
