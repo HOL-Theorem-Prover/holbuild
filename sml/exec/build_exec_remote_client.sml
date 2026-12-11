@@ -214,7 +214,8 @@ fun export_file_hash seed =
             let
               val cached = locked (fn () => Redblackmap.peek (!hashes, path))
               fun compute () =
-                let val digest = HolbuildHash.file_sha256 path
+                let val digest = HolbuildFileUtil.hash_regular path
+                                 handle IO.Io {cause, ...} => raise Base.Error (General.exnMessage cause)
                 in
                   case HolbuildStatCache.regular_ident path of
                       SOME final_ident =>
