@@ -262,6 +262,9 @@ fn proof_scope(invocation: &Invocation) -> Result<ProofScope> {
     if !invocation.flag("skip-proof-steps") {
         return Ok(scope);
     }
+    if invocation.flag("new-ir") {
+        bail!("proof steps are required for proof IR; remove --skip-proof-steps");
+    }
     let conflicting = [
         (
             invocation.value("tactic-timeout").is_some(),

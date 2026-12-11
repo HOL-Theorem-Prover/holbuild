@@ -68,11 +68,6 @@ pub(crate) fn parse(words: &[String]) -> Result<Option<Invocation>> {
         command: name,
         options,
     };
-    if invocation.flag("new-ir") {
-        Mode::for_args(words).message_stderr(
-            "holbuild: warning: --new-ir is deprecated and has no effect; proof IR is the default\n",
-        )?;
-    }
     validate(&invocation)?;
     Ok(Some(invocation))
 }
@@ -354,20 +349,52 @@ fn validate(invocation: &Invocation) -> Result<()> {
         bail!("--from requires THEORY");
     }
     if command == "build" {
-        validate_build(args)?;
+        return validate_build(invocation);
+    }
+    warn_deprecated_flags(invocation)
+}
+
+fn warn_deprecated_flags(invocation: &Invocation) -> Result<()> {
+    let mode = if invocation.options.get_flag("json") {
+        Mode::Json
+    } else {
+        Mode::Normal
+    };
+    let mut warnings = [
+        (
+            "new-ir",
+            "is deprecated and has no effect; proof IR is the default",
+        ),
+        ("skip-goalfrag", "is deprecated; use --skip-proof-steps"),
+        ("goalfrag-trace", "is deprecated; use --trace-steps"),
+    ]
+    .map(|(flag, message)| (invocation.flag_index(flag), flag, message));
+    warnings.sort_unstable_by_key(|(index, ..)| *index);
+    for (index, flag, message) in warnings {
+        if index.is_some() {
+            mode.message_stderr(&format!("holbuild: warning: --{flag} {message}\n"))?;
+        }
     }
     Ok(())
 }
 
-fn validate_build(args: &ArgMatches) -> Result<()> {
+fn validate_build(invocation: &Invocation) -> Result<()> {
+    let args = &invocation.options;
     if args.get_flag("goalfrag") {
         bail!("--goalfrag has been removed; proof steps are enabled by default");
     }
     if args.get_flag("goalfrag-plan") {
         bail!("--goalfrag-plan has been removed; use execution-plan THEORY:THEOREM");
     }
+    let trace = invocation.flag("trace-steps");
+    if args.get_flag("json") && trace {
+        bail!(
+            "--json does not support --trace-steps until structured proof-step trace events exist"
+        );
+    }
+    warn_deprecated_flags(invocation)?;
     validate_watch(args)?;
-    validate_build_output(args)?;
+    validate_build_output(args, trace)?;
     if args.get_flag("probe") && args.get_flag("no-probe") {
         bail!("--probe and --no-probe exclude each other");
     }
@@ -400,18 +427,12 @@ fn validate_build(args: &ArgMatches) -> Result<()> {
     Ok(())
 }
 
-fn validate_build_output(args: &ArgMatches) -> Result<()> {
-    let trace = args.get_flag("trace-steps") || args.get_flag("goalfrag-trace");
+fn validate_build_output(args: &ArgMatches, trace: bool) -> Result<()> {
     let dry_run = args.get_flag("dry-run");
     let repl = args.get_flag("repl-on-failure");
     if args.get_flag("json") {
         if dry_run {
             bail!("--json does not support build --dry-run yet");
-        }
-        if trace {
-            bail!(
-                "--json does not support --trace-steps until structured proof-step trace events exist"
-            );
         }
         if repl {
             bail!("--json does not support --repl-on-failure");
@@ -469,6 +490,28 @@ fn validate_watch(args: &ArgMatches) -> Result<()> {
 impl Invocation {
     /// Whether the command was given FLAG; false for a command without it.
     pub(crate) fn flag(&self, flag: &str) -> bool {
+        match flag {
+            "trace-steps" => self.given_flag(flag) || self.given_flag("goalfrag-trace"),
+            "skip-proof-steps" => self.skip_proof_steps_index().is_some(),
+            "new-ir" => self
+                .flag_index(flag)
+                .is_some_and(|index| Some(index) > self.skip_proof_steps_index()),
+            _ => self.given_flag(flag),
+        }
+    }
+
+    fn skip_proof_steps_index(&self) -> Option<usize> {
+        self.flag_index("skip-proof-steps")
+            .max(self.flag_index("skip-goalfrag"))
+    }
+
+    fn flag_index(&self, flag: &str) -> Option<usize> {
+        self.given_flag(flag)
+            .then(|| self.options.index_of(flag))
+            .flatten()
+    }
+
+    fn given_flag(&self, flag: &str) -> bool {
         self.options.try_get_one::<bool>(flag).ok().flatten() == Some(&true)
     }
 
