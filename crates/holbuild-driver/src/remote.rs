@@ -270,7 +270,7 @@ impl Coordinator {
             let problem = match response {
                 Ok(response) if response.status().is_success() => {
                     match read_stream(response, &mut events, |action| summary.action(id, action)) {
-                        Ok(verdict) => {
+                        Ok(Some(verdict)) => {
                             events.report_end(id, verdict.state);
                             return Ok(BatchOutcome {
                                 id: id.to_owned(),
@@ -278,13 +278,11 @@ impl Coordinator {
                                 events,
                             });
                         }
-                        Err(_) => format!("lost the event stream for batch {id}"),
+                        Ok(None) => format!("lost the event stream for batch {id}"),
+                        Err(error) => format!("lost the event stream for batch {id}: {error:#}"),
                     }
                 }
-                Ok(response) if response.status().is_server_error() => format!(
-                    "the coordinator answered HTTP {} to the event stream for batch {id}",
-                    response.status().as_u16()
-                ),
+                Ok(response) if response.status().is_server_error() => server_error(response, id),
                 Ok(response) => {
                     let status = response.status().as_u16();
                     let text = read_http_text(response.into_body().into_reader(), REPLY_BYTES)?;
@@ -381,7 +379,7 @@ fn read_stream(
     response: Response<HttpBody>,
     events: &mut Events,
     mut observe: impl FnMut(&holbuild_core::ActionEvent),
-) -> Result<BatchEvent> {
+) -> Result<Option<BatchEvent>> {
     let mut reader = BatchEventReader::new(BufReader::new(response.into_body().into_reader()));
     while let Some(event) = reader.read()? {
         match event {
@@ -389,10 +387,25 @@ fn read_stream(
                 observe(&action);
                 events.update(*action);
             }
-            BatchStreamEvent::Batch(verdict) => return Ok(verdict),
+            BatchStreamEvent::Batch(verdict) => return Ok(Some(verdict)),
         }
     }
-    bail!("the coordinator closed the connection")
+    Ok(None)
+}
+
+fn server_error(response: Response<HttpBody>, id: &str) -> String {
+    let code = response.status().as_u16();
+    let mut reason =
+        format!("the coordinator answered HTTP {code} to the event stream for batch {id}");
+    let body = response.into_body().into_reader();
+    if let Ok(text) = read_http_text(body, REPLY_BYTES) {
+        let detail = text.trim();
+        if !detail.is_empty() {
+            reason.push_str(": ");
+            reason.push_str(detail);
+        }
+    }
+    reason
 }
 
 fn request_timeout(time: Duration) -> HttpTimeout {

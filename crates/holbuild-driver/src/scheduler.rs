@@ -17,7 +17,7 @@ use crate::execution_options::{
 use crate::kv;
 use crate::local_heap::LocalHeap;
 use crate::module_store::ModuleStore;
-use crate::outputs::{Outputs, TheoryPaths, preload_names};
+use crate::outputs::{NodeOutputs, Outputs, TheoryPaths, preload_names};
 use crate::plan::Node;
 use crate::project::TacticTimeouts;
 use crate::sources::Kind;
@@ -40,6 +40,7 @@ pub(crate) struct Build<'a> {
     pub(crate) cache_policy: &'a BuildCache,
     pub(crate) tactic_timeouts: &'a TacticTimeouts,
     pub(crate) check_only: bool,
+    pub(crate) remote_settled: &'a BTreeSet<usize>,
     pub(crate) remote_checks: &'a BTreeSet<String>,
 }
 
@@ -221,6 +222,36 @@ impl Build<'_> {
             && dependents.is_empty()
     }
 
+    pub(crate) fn settled(&self, index: usize) -> bool {
+        let plan = self.context.plan;
+        let node = &plan.nodes[index];
+        let files = Outputs::new(self.holbuild, self.toolchain).of(plan, node);
+        let theory = node.source.kind == Kind::TheoryScript;
+        self.usable_metadata(node, &files, Mode::Restore, self.budget(node).step)
+            .is_some_and(|text| {
+                kv::find(&text, "input_key") == Some(self.keys[index].as_str())
+                    && !self.outputs_need_metadata(theory, &text)
+            })
+    }
+
+    fn usable_metadata(
+        &self,
+        node: &Node<'_>,
+        files: &NodeOutputs,
+        mode: Mode,
+        timeout: Option<f64>,
+    ) -> Option<String> {
+        files
+            .metadata(self.options.tracing.theories)
+            .filter(|text| {
+                (mode == Mode::Restore && !self.options.tracing.steps || !self.forced(node))
+                    && !node.policy.always_reexecute
+                    && (node.source.kind != Kind::TheoryScript
+                        || (self.cache_policy.accepts_build_timeout(text, timeout)
+                            && self.context.outputs_match(node, text)))
+            })
+    }
+
     fn run_node(
         &self,
         index: usize,
@@ -229,6 +260,9 @@ impl Build<'_> {
         check_only: bool,
     ) -> Result<Outcome> {
         cancel.check()?;
+        if self.remote_settled.contains(&index) {
+            return Ok(Outcome::Unchanged);
+        }
         let plan = self.context.plan;
         let node = &plan.nodes[index];
         let key = &self.keys[index];
@@ -237,15 +271,7 @@ impl Build<'_> {
         let theory = node.source.kind == Kind::TheoryScript;
         let budget = self.budget(node);
         let timeout = budget.step;
-        let existing = files
-            .metadata(self.options.tracing.theories)
-            .filter(|text| {
-                (mode == Mode::Restore && !self.options.tracing.steps || !self.forced(node))
-                    && !node.policy.always_reexecute
-                    && (!theory
-                        || (self.cache_policy.accepts_build_timeout(text, timeout)
-                            && self.context.outputs_match(node, text)))
-            });
+        let existing = self.usable_metadata(node, &files, mode, timeout);
         if let Some(text) = existing
             .as_deref()
             .filter(|text| kv::find(text, "input_key") == Some(key))

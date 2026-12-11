@@ -1,7 +1,10 @@
 mod options;
 mod recovery;
+mod settled;
 
 pub(crate) use options::{RemoteMode, RemoteOptions};
+
+use std::collections::BTreeSet;
 
 use anyhow::{Result, bail};
 use holbuild_core::{ActionState, BatchState, CacheClient, sha256_hex};
@@ -17,6 +20,7 @@ use crate::status::Status;
 use crate::theory_specs::{SpecExport, SpecUpload};
 use options::checkout_id;
 use recovery::Recovery;
+use settled::Followed;
 
 pub(crate) struct RemoteBuild<'a> {
     pub(crate) coordinator: &'a Coordinator,
@@ -43,7 +47,7 @@ impl RemoteBuild<'_> {
                 record();
             }
         };
-        let outcome = self.submit(&mut summary.fleet, &mut write_record);
+        let outcome = self.submit(build, &mut summary.fleet, &mut write_record);
         if !matches!(&outcome, Err(error) if error.to_string() == "interrupted") {
             write_record();
         }
@@ -87,9 +91,10 @@ impl RemoteBuild<'_> {
 
     fn submit(
         &self,
+        build: &Build<'_>,
         summary: &mut FleetSummary,
         mut write_record: impl FnMut(),
-    ) -> Result<Option<BatchOutcome>> {
+    ) -> Result<Option<Followed>> {
         let reattach = self
             .options
             .remote_only
@@ -99,7 +104,12 @@ impl RemoteBuild<'_> {
             return self
                 .coordinator
                 .attach(batch, summary, reattach.as_deref())
-                .map(Some);
+                .map(|batch| {
+                    Some(Followed {
+                        batch,
+                        settled: BTreeSet::new(),
+                    })
+                });
         }
         let checkout = checkout_id(&self.specs.project.root);
         let execution = self.specs.options;
@@ -138,8 +148,7 @@ impl RemoteBuild<'_> {
                 detach,
             };
             let outcome = self
-                .coordinator
-                .run_batch(&batch, &submit, summary, &mut write_record)
+                .submit_live(build, &batch, &include, &submit, summary, &mut write_record)
                 .map_err(|error| {
                     if detach && error.to_string() != "interrupted" {
                         anyhow::anyhow!("remote execution: {error:#}")
@@ -148,6 +157,7 @@ impl RemoteBuild<'_> {
                     }
                 })?;
             if let Some(reason) = outcome
+                .batch
                 .verdict
                 .as_ref()
                 .and_then(|verdict| verdict.failure.as_deref())
@@ -166,8 +176,9 @@ impl RemoteBuild<'_> {
         workers: usize,
         status: &mut Status,
         summary: &mut Summary,
-        batch: &BatchOutcome,
+        followed: &Followed,
     ) -> Result<u64> {
+        let batch = &followed.batch;
         let verdict = batch
             .verdict
             .as_ref()
@@ -179,12 +190,18 @@ impl RemoteBuild<'_> {
             .collect();
         let build = &Build {
             remote_checks: &completed,
+            remote_settled: &followed.settled,
             ..*build
         };
         let progress = batch.progress();
         if verdict.state == BatchState::Done {
             eprintln!("holbuild: remote execution: {progress}");
-            let result = self.restore(build, workers, status, summary);
+            let options = build.options.for_remote_restore(self.options.remote_only);
+            let restored = Build {
+                options: &options,
+                ..*build
+            };
+            let result = self.restore(&restored, workers, status, summary);
             self.restore_logs(batch);
             return result;
         }

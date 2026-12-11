@@ -554,6 +554,7 @@ impl LocalExecution<'_> {
             tactic_timeouts: &tactic_timeouts,
             check_only: request.is_some_and(|request| !request.requested.is_empty())
                 && self.options.kind == ExecutionKind::CheckOnly,
+            remote_settled: &std::collections::BTreeSet::new(),
             remote_checks: &std::collections::BTreeSet::new(),
         };
         if let Some(request) = request {
