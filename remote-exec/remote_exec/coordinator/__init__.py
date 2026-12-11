@@ -44,7 +44,7 @@ from .hosts import (
     RoomAdmission,
     revoked_room_ttl,
 )
-from .locality import LocalityIndex, theory_key
+from .locality import LocalityIndex, remember_recent, theory_key
 from .models import (
     ACTION_STATUS,
     INFRA_FAILURES,
@@ -953,7 +953,7 @@ class Coordinator:
         # Quarantined hosts wait outside the claim queue so they cannot delay other waiters.
         if polling.wake is not None:
             self._pass_wake(polling.wake, reading, ahead=polling.ahead)
-        polling.wake = polling.loop.create_future()
+        polling.wake = None
         now = self.clock()
         host = ctx.host_id
         if (
@@ -2322,10 +2322,7 @@ class Coordinator:
         last = self.contention_logged.get(competitor_key)
         if last is not None and now - last < CONTENTION_WAIT_SECONDS:
             return False
-        self.contention_logged.pop(competitor_key, None)
-        self.contention_logged[competitor_key] = now
-        if len(self.contention_logged) > MAX_LEASE_HOSTS:
-            del self.contention_logged[next(iter(self.contention_logged))]
+        remember_recent(self.contention_logged, competitor_key, now, limit=MAX_LEASE_HOSTS)
         return True
 
     def _contention_hosts(self, kept: set[str]) -> str:
@@ -2336,8 +2333,8 @@ class Coordinator:
             short = "?" if report is None else int(bool(report[1].memory_short))
             idle = "?" if report is None or report[1].cpu_idle_pct is None else report[1].cpu_idle_pct
             live = sum(
-                (at - seen).total_seconds() < HOST_REPORT_SECONDS
-                for seen, *_ in self.hosts.workers.get(kept_id, {}).values()
+                (at - sighting.at).total_seconds() < HOST_REPORT_SECONDS
+                for _, sighting in self.hosts.ordinary_workers(kept_id)
             )
             hosts.append(f"{kept_id[:8]}:{short}:{idle}:{live}")
         return ";".join(hosts) or "-"
@@ -3246,14 +3243,19 @@ class Coordinator:
         *,
         ahead: bool,
     ) -> ClaimWaiter | None:
-        holder_level = self.locality_index.level
-        level = holder_level(waiter[1].host_id, theory)
-        holders = [w for w in compatible if holder_level(w[1].host_id, theory) > level]
-        if holders and kept is None:
+        hosts = {candidate.rank.host_id for candidate in compatible}
+        levels = {host: self.locality_index.level(host, theory) for host in hosts}
+        level = levels[waiter.rank.host_id]
+        holders = [candidate for candidate in compatible if levels[candidate.rank.host_id] > level]
+        if not holders:
+            return None
+        if kept is None:
             kept = self._kept_hosts(ready, tier, ahead=ahead)
-        holders = [w for w in holders if kept is not None and w[1].host_id in kept]
-        best = max((holder_level(w[1].host_id, theory) for w in holders), default=0)
-        return min((w for w in holders if holder_level(w[1].host_id, theory) == best), key=lambda w: w[1], default=None)
+        return min(
+            (candidate for candidate in holders if candidate.rank.host_id in kept),
+            key=lambda candidate: (-levels[candidate.rank.host_id], candidate.rank),
+            default=None,
+        )
 
     def _defers(self, tier: str, rank: ClaimRank, *, ahead_only: bool) -> bool:
         """A burst host past the scale-in line defers even if kept workers are between claims."""
@@ -4015,8 +4017,9 @@ class Coordinator:
                 await conn.execute(sql.REFRESH_AHEAD_CHILDREN, {"batch_id": batch_id, "key": action.input_key})
             ).mappings()
             children = list(map(records.AheadChild.model_validate, refreshed))
-            completion.unblocked = any(child.remaining_deps == 0 for child in children)
-            if self.settings.ahead_depth != 1:
+            if self.settings.ahead_depth == 1:
+                completion.unblocked = any(child.remaining_deps == 0 for child in children)
+            else:
                 # A child still waiting for a parent may be a generation nearer, so its own children may be
                 # claimed ahead now; and an action claimed ahead that finished before its parents' results
                 # came frees its slot of the cap.
@@ -4069,7 +4072,7 @@ class Coordinator:
             result,
             leased,
             token,
-            counted=completion.refund is None and not completion.input_refunded,
+            counted=completion.counted == "attempt",
         )
         for peak in completion.peaks:
             await self._record_peak(peak.package, peak.theory, peak.profile, peak.amount, lower=peak.lower)
