@@ -201,7 +201,7 @@ fun remote_from_targets tc project from =
 
 fun run_session runner tc project {holstate, context_lines, loads} load_dirs run_loads subcommand user_args =
   HolbuildToolchain.with_run_context project
-    {prelude_lines = context_lines, load_dirs = load_dirs, ancestor_loads = [], from_loads = loads, loads = run_loads}
+    {prelude_lines = context_lines, load_dirs = load_dirs, ancestor_replay = NONE, from_loads = loads, loads = run_loads}
     (fn context => runner (HolbuildToolchain.hol_subcommand_argv tc subcommand @
                            ["--holstate", holstate, context] @ user_args))
 

@@ -643,7 +643,7 @@ set -e
 for name in toolchain-only toolchain-only-implicit; do
   [[ $name == toolchain-only ]] && code=$status || code=$implicit_status
   expect_exit "$name" 75 "$code"
-  require_grep "HOL toolchain is not ready" "$tmpdir/$name.log"
+  require_grep "HOL toolchain could not be restored from a cache, and --remote-only builds nothing locally" "$tmpdir/$name.log"
 done
 [[ ! -s "$tmpdir/fake-build-count" ]] || { cat "$tmpdir/fake-build-count" >&2; exit 1; }
 

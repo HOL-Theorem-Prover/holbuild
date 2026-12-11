@@ -330,7 +330,7 @@ fun theory_toolchain_key_for_holdir holdir =
     parse_theory_toolchain_key path text
   end
 
-fun validate_entry req k =
+fun validate_entry check_checkout req k =
   let val dir = entry_dir_for_key k
       val holdir = holdir_for_key k
       fun invalid message =
@@ -344,7 +344,7 @@ fun validate_entry req k =
     else if not (path_exists (Path.concat(holdir, ".git"))) then false
     (* Under exec-action every action reads a built toolchain and none can
        write it, so its checkout is as clean as when build.ok was written. *)
-    else if HolbuildActionSandbox.active () then true
+    else if HolbuildActionSandbox.active () orelse not check_checkout then true
     else
       let val output = dirty_status k holdir
       in
@@ -595,6 +595,12 @@ end
 
 fun build_entry jobs req k =
   (HolbuildOffline.require_online ("prepare HOL toolchain " ^ #rev req ^ " at " ^ holdir_for_key k);
+  if !restore_only then
+    (local_build_needed := true;
+     die ("the HOL toolchain could not be restored from a cache, and --remote-only builds nothing locally" ^
+          " (HOL rev " ^ #rev req ^ ", toolchain key " ^ k ^
+          ", remote archive key " ^ HolbuildRemoteCache.remote_action_key (archive_identity k) ^ ")"))
+  else
   let
     val final = entry_dir_for_key k
     val hol = holdir_for_key k
@@ -671,8 +677,8 @@ fun build_entry jobs req k =
         val hol_source = hol_source_identity hol (hol_source_files hol)
       in
         bootstrap (fn () =>
-          (note_hol_start ();
-           run_in_dir build_command hol (quote (poly_command ()) ^ " --script tools/smart-configure.sml");
+          (run_in_dir build_command hol (quote (poly_command ()) ^ " --script tools/smart-configure.sml");
+           note_hol_start ();
            run_in_dir build_command hol
              ("bin/build " ^ jobs_arg ^ effective_build_args (#kernel_variant req) hol)));
         if built hol then () else die ("HOL build did not produce bin/hol, bin/Holmake, bin/build, and bin/hol.state in " ^ hol);
@@ -701,8 +707,8 @@ fun heap_loads k =
       quote hol ^ " --noconfig --holstate " ^ quote state ^
       " </dev/null >/dev/null 2>&1"
   in
-    note_hol_start ();
-    OS.Process.isSuccess (confine HolbuildProcessGroup.run_shell command)
+    OS.Process.isSuccess
+      (confine (HolbuildProcessGroup.run_shell_inheriting_checked NONE NONE note_hol_start) command)
   end
 
 fun complete_toolchain_contents k =
@@ -850,7 +856,7 @@ fun finish_entry jobs req k =
   let
     val _ = recover_replaced k
     val publication =
-      if validate_entry req k andalso theory_toolchain_built k then
+      if validate_entry true req k andalso theory_toolchain_built k then
         (signal_test_lock_event "HOLBUILD_TEST_TOOLCHAIN_REVALIDATED";
          NoPublication)
       else restore_or_build_entry jobs req k
@@ -991,38 +997,52 @@ fun reconcile_with_published k =
             if done then (write_file (published_check_path k) "" handle IO.Io _ => ()) else ()
           end
 
+fun complete k ak =
+  hol_source_manifest_built k andalso theory_toolchain_built k andalso analyser_built k ak
+
+fun require_ready_with_kernel req =
+  let
+    val k = key req
+    val _ = hold_usage_lease k
+    val holdir = holdir_for_key k
+    fun ready () =
+      (path_exists (ok_for_key k) andalso built holdir andalso
+       path_exists (Path.concat (holdir, ".git")) andalso complete k (analyser_key ()))
+      handle Error _ => false | IO.Io _ => false | OS.SysErr _ => false
+  in
+    if ready () then (touch_last_used k; holdir)
+    else
+      let
+        val repair = if path_exists (ok_for_key k) andalso not (built holdir)
+                     then "replace the incomplete entry at " ^ entry_dir_for_key k ^ " and "
+                     else ""
+        val kernel = case #kernel_variant req of
+                         HolbuildHolToolchainConfig.TracingKernel => " --trknl"
+                       | _ => ""
+      in
+        local_build_needed := true;
+        die ("HOL toolchain is not ready (HOL rev " ^ #rev req ^ ", toolchain key " ^ k ^
+             "); " ^ repair ^ "seed this cache with holbuild buildhol" ^ kernel)
+      end
+  end
+
 fun ensure_built_with_kernel jobs req =
   let
     val k = key req
     val ak = analyser_key ()
+    (* Lease before validating, so GC cannot remove the entry in between. *)
     val _ = hold_usage_lease k
-    fun complete () = hol_source_manifest_built k andalso theory_toolchain_built k andalso analyser_built k ak
-    fun ready () =
-      let val holdir = holdir_for_key k
-      in path_exists (ok_for_key k) andalso built holdir andalso
-         path_exists (Path.concat (holdir, ".git")) andalso complete ()
-      end
-      handle Error _ => false | IO.Io _ => false | OS.SysErr _ => false
+    val _ = reconcile_with_published k
+    (* Restore-only callers skip the checkout check when reusing a complete entry. *)
     val holdir =
-      if !restore_only then
-        if ready () then holdir_for_key k
-        else
-          (local_build_needed := true;
-           die ("HOL toolchain is not ready (HOL rev " ^ #rev req ^ ", toolchain key " ^ k ^
-                "); seed this cache with holbuild buildhol" ^
-                (case #kernel_variant req of
-                     HolbuildHolToolchainConfig.TracingKernel => " --trknl"
-                   | _ => "")))
+      if validate_entry (not (!restore_only)) req k andalso complete k ak then holdir_for_key k
       else
-        (reconcile_with_published k;
-         if validate_entry req k andalso complete () then holdir_for_key k
-         else
-           let val lock = acquire_lock k
-           in
-             (await_mutation_quiescence k;
-              finish_entry jobs req k before release_lock lock)
-             handle error => (release_lock lock; raise error)
-           end)
+        let val lock = acquire_lock k
+        in
+          (await_mutation_quiescence k;
+           finish_entry jobs req k before release_lock lock)
+          handle error => (release_lock lock; raise error)
+        end
   in
     touch_last_used k;
     holdir

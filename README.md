@@ -2560,7 +2560,8 @@ uploads continue after the action result and are outside its client wait.
 The `rebuilt` counter describes theory-build actions only. Remote run actions
 carry execution, HOL, publication and log spans without claiming a source rebuild.
 The `local_hol_starts` count records HOL launches made by the client, including
-local sessions, theory builds, toolchain builds and toolchain heap checks.
+local sessions, theory builds, heap exports, toolchain builds and toolchain
+heap checks.
 
 It exports and uploads the batch as `action-spec --upload` does, submits it
 with `POST URL/v1/batches`, and follows `GET URL/v1/batches/<id>/events`,

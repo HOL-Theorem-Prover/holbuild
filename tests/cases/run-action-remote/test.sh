@@ -48,6 +48,10 @@ awk '\$1 == "action" { print \$2, \$4, \$5 }' "\$1" | while read -r key spec the
   if [[ -e "$state/drop-log" ]]; then
     rm -f "$remote_root/cas/\$(result_log_hash "$state/result-\$key")"
   fi
+  if [[ -e "$state/drop-stderr" ]]; then
+    manifest="$remote_root/cas/\$(result_log_hash "$state/result-\$key")"
+    rm "$remote_root/cas/\$(sed -n 's/^stderr=//p' "\$manifest")"
+  fi
 done
 SH
 chmod +x "$tmpdir/run-batch"
@@ -58,6 +62,13 @@ project=$tmpdir/project
 write_simple_project "$project" rr
 write_action_theorem "$project" A bool a_thm 'simp[]'
 write_action_theorem "$project" C A c_thm 'ACCEPT_TAC a_thm'
+sed -i '/^Ancestors A$/a Libs ReplayOutput' "$project/src/CScript.sml"
+cat > "$project/src/ReplayOutput.sml" <<'SML'
+structure ReplayOutput = struct
+  val _ = print "replayed ancestor stdout\n"
+  val _ = TextIO.output (TextIO.stdErr, "replayed ancestor stderr\n")
+end
+SML
 
 runner=$tmpdir/runner
 mkdir -p "$runner"
@@ -389,6 +400,12 @@ touch "$state/drop-log"
 streams no-streams 75 --script "$runner/exit-1.sml"
 rm "$state/drop-log"
 line no-streams HOL:boolTheory missing > /dev/null
+require_no_file "$stream_dir/STATUS"
+
+touch "$state/drop-stderr"
+streams no-stderr 75 --script "$runner/exit-1.sml"
+rm "$state/drop-stderr"
+line no-stderr HOL:boolTheory missing > /dev/null
 require_no_file "$stream_dir/STATUS"
 
 cat > "$runner/oom.sml" <<'SML'

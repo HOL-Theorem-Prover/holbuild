@@ -2142,7 +2142,7 @@ fun export_heap tc (project : HolbuildProject.t) plan output heap_kind =
     val argv = base_args @ exe_args @ ["-o", output] @ buildheap_args heap_kind plan
     val _ = Base.ensure_dir stage
     val _ = Base.ensure_parent output
-    val status = HolbuildToolchain.run_in_dir_to_file (#root project) argv log
+    val status = HolbuildToolchain.run_hol_in_dir_to_file (#root project) argv log
                  handle HolbuildToolchain.Error msg => raise Base.Error msg
   in
     if HolbuildToolchain.success status then

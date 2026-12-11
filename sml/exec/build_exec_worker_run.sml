@@ -706,13 +706,18 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
           SOME (DepsStart {theory = ProjectTheory {target, ...}, load_target = true}) => [theory_stem target]
         | _ => []
     val prelude = Base.in_root root ".holbuild/run-prelude.sml"
+    val replay_log = Base.in_root root ".holbuild/run-ancestor-replay.log"
+    val ancestor_replay =
+      case #startup_loads spec of
+          [] => NONE
+        | loads => SOME {log = replay_log,
+                         loads = map (fn Base.LoadObject stem => Base.in_root root stem | load => Base.load_name load)
+                                     loads}
     val _ =
       HolbuildToolchain.write_run_prelude prelude
         {prelude_lines = if checkpoint then Base.child_policy_reset_lines else [],
          load_dirs = HolbuildToolchain.load_path_dirs_under (Base.in_root root ".holbuild"),
-         ancestor_loads = map (fn Base.LoadObject stem => Base.in_root root stem | load => Base.load_name load)
-                            (#startup_loads spec),
-         from_loads = from_loads, loads = map load (#run_loads spec)}
+         ancestor_replay = ancestor_replay, from_loads = from_loads, loads = map load (#run_loads spec)}
     (* The first context script is the project context's source. *)
     val (context_key, source) =
       case (#context_theory spec, #context_scripts spec) of
@@ -781,13 +786,17 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
     fun script_failed status =
         let
           val signal = case status of Posix.Process.W_SIGNALED s => SOME s | _ => NONE
-          val logs = if #streams spec then [log, stdout] else [log]
+          val replay_failed = Storage.file_exists replay_log
+          val logs = (if #streams spec then [log, stdout] else [log]) @
+                       (if replay_failed then [replay_log] else [])
           val details = TheoryCache.exit_detail_for status signal
                           (fn () => List.all (fn path => Storage.file_size path = 0) logs)
           val msg = String.concatWith "\n" ("the script failed" :: details)
           val failure =
             case Diagnostics.classify_run_failure_with_logs (true, signal) root logs oom_before msg of
-                (WorkerInputs.ProofFailure, msg) => (WorkerInputs.ScriptFailure, msg)
+                (WorkerInputs.ProofFailure, msg) =>
+                  if replay_failed then (WorkerInputs.InternalFailure, "checkpoint ancestor replay failed: " ^ msg)
+                  else (WorkerInputs.ScriptFailure, msg)
               | classified => classified
           val _ =
             case (#1 failure, status) of
