@@ -1,6 +1,11 @@
 """Connection and recovery policy for the coordinator's PostgreSQL pool."""
 
+import asyncio
+from collections.abc import AsyncGenerator
+from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import dataclass, field
 from typing import Protocol, cast
+from uuid import UUID
 from weakref import WeakSet
 
 import sqlalchemy as sa
@@ -12,11 +17,51 @@ from sqlalchemy.pool import ConnectionPoolEntry, PoolProxiedConnection
 
 from .models import Settings
 
-__all__ = ["create_database_engine"]
+__all__ = ["BatchTurns", "create_database_engine"]
 
 _CONNECT_TIMEOUT_S = 5.0
 _PROBE_TIMEOUT_S = 2.0
 _COMMAND_TIMEOUT_MARGIN_S = 5.0
+
+
+@dataclass
+class _BatchTurn:
+    shared_slots: asyncio.Semaphore
+    admission: asyncio.Lock = field(default_factory=asyncio.Lock)
+    users: int = 0
+
+
+class BatchTurns:
+    """Queue transactions before checkout. Keep pool slots for traffic that needs no batch row lock."""
+
+    def __init__(self, settings: Settings) -> None:
+        slots = max(1, settings.database_pool_size // 2)
+        self._shared_limit = min(8, slots)
+        self._slots = asyncio.Semaphore(slots)
+        self._turns: dict[UUID, _BatchTurn] = {}
+
+    def busy(self, batch_id: UUID) -> bool:
+        """Whether a writer would queue for this batch or a pool permit."""
+        return batch_id in self._turns or self._slots.locked()
+
+    @asynccontextmanager
+    async def enter(self, batch_id: UUID, *, shared: bool = False) -> AsyncGenerator[None, None]:
+        turn = self._turns.get(batch_id)
+        if turn is None:
+            turn = self._turns[batch_id] = _BatchTurn(asyncio.Semaphore(self._shared_limit))
+        turn.users += 1
+        try:
+            async with AsyncExitStack() as permits:
+                # A waiting writer stops admitting readers while the current readers drain.
+                async with turn.admission:
+                    for _ in range(1 if shared else self._shared_limit):
+                        await permits.enter_async_context(turn.shared_slots)
+                async with self._slots:
+                    yield
+        finally:
+            turn.users -= 1
+            if not turn.users:
+                del self._turns[batch_id]
 
 
 class _DriverConnection(Protocol):

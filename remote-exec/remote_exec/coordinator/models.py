@@ -1,6 +1,5 @@
 """The coordinator's settings and data records."""
 
-import asyncio
 import heapq
 import os
 from collections.abc import Awaitable, Callable
@@ -379,14 +378,6 @@ class Outranking:
         among themselves."""
         deepest = self.deepest.get((batch_id, tier))
         return deepest is not None and (ready is None or deepest > ready)
-
-
-@dataclass
-class AheadTurn:
-    """The lock a batch's claims ahead take in turn, and how many hold or wait for it."""
-
-    lock: asyncio.Lock
-    claims: int = 0
 
 
 class RankEntry(NamedTuple):

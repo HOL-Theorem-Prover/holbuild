@@ -31,7 +31,7 @@ from remote_exec.cache import cache_nodes, node_identity, ranked_nodes
 from remote_exec.formats import PHASE_FIELDS, AheadParent, Batch, Result, WorkerKind
 
 from . import records, sql
-from .database import create_database_engine
+from .database import BatchTurns, create_database_engine
 from .holds import CheckRouting, Holds, publication_cap
 from .hosts import HOST_REPORT_SECONDS, RESULT_ROOM_TTL, FinishingAction, HostLease, HostTracker, revoked_room_ttl
 from .locality import LocalityIndex, theory_key
@@ -44,7 +44,7 @@ from .models import (
     Hint, Hold, HostReport, HostStatus, MemoryAttempt, MissingInputResolution, Quarantine as Quarantine,
     PhaseReport, PhaseTotals, Publication, PublicationEnd,
     Claim, ClaimCtx, ClaimObservation, Claimed, Priority, RankEntry, Ranking, ReadyCheck,
-    AheadRead, AheadTurn, Outranking,
+    AheadRead, Outranking,
     Competitor, Contention,
 )
 
@@ -387,7 +387,7 @@ class Coordinator:
         self.ahead_read: AheadRead | None = None
         self.ahead_lock = asyncio.Lock()
         self.ahead_changes = 0
-        self.ahead_turns: dict[UUID, AheadTurn] = {}  # by batch; see _claim_ahead_in
+        self.batch_turns = BatchTurns(settings)
         # When each cache entry was last found, the checks of the cache under way, and how many times
         # input-missing results forgot both; see _in_cache.
         self.found_in_cache: dict[str, float] = {}
@@ -397,6 +397,7 @@ class Coordinator:
         # run them, one for every batch's and one for single batches'; see request_release.
         self.release_pending: set[UUID | None] = set()
         self.releasers: dict[bool, asyncio.Task[None]] = {}
+        self.unheld_releases: dict[UUID, asyncio.Task[None]] = {}
         # The copies other batches' workers built that releases are to mark done, by batch and key, with the
         # builder's log and whether the copy's batch loads ahead; see complete. Claims here pass over them meanwhile.
         self.peers_done: dict[UUID, dict[str, tuple[str | None, bool]]] = {}
@@ -461,8 +462,10 @@ class Coordinator:
             timer.cancel()
         if self.scale_task is not None:
             await self.scale_task
-        for task in [*self.releasers.values(), *self.contention_logs]:
+        tasks = [*self.releasers.values(), *self.unheld_releases.values(), *self.contention_logs]
+        for task in tasks:
             task.cancel()
+        for task in tasks:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         await self.cache.aclose()
@@ -624,7 +627,7 @@ class Coordinator:
     async def cancel(self, batch_id: UUID) -> str | None:
         """Cancel a running batch; its leases are revoked, so its workers' heartbeats are refused and their
         completions keep only the logs of the actions they stop."""
-        async with self._revoking_transaction() as (conn, revoked):
+        async with self._revoking_transaction(batch_id) as (conn, revoked):
             state = await self._lock_batch(conn, batch_id)
             if state != "running":
                 return state
@@ -1199,8 +1202,7 @@ class Coordinator:
         deeper_than: tuple[int, int] | None = None,
     ) -> Claim | None:
         disconnected = ctx.disconnected
-        # Serialize per batch before checking out a connection so one batch's claims can't fill the pool.
-        async with self._ahead_turn(batch_id):
+        async with self.batch_turns.enter(batch_id):
             if disconnected is not None and await disconnected():
                 return None
             if (batch_id, tier) in read.exhausted or not kept(tier):
@@ -1290,21 +1292,6 @@ class Coordinator:
         if (depth is None or max(p.generation or 0 for p in parents) < depth) and waiting < batch.ahead_cap:
             self._ahead_changed()
         return claimed
-
-    @contextlib.asynccontextmanager
-    async def _ahead_turn(self, batch_id: UUID) -> AsyncIterator[None]:
-        """Hold ``batch_id``'s claims ahead in this process to one at a time; see _claim_ahead_in."""
-        turn = self.ahead_turns.get(batch_id)
-        if turn is None:
-            turn = self.ahead_turns[batch_id] = AheadTurn(asyncio.Lock())
-        turn.claims += 1
-        try:
-            async with turn.lock:
-                yield
-        finally:
-            turn.claims -= 1
-            if not turn.claims:
-                del self.ahead_turns[batch_id]
 
     async def _ahead_candidates(self) -> AheadRead:
         """The last read of AHEAD_CANDIDATES if it began after this call, or if it is younger than
@@ -2651,11 +2638,20 @@ class Coordinator:
             self._ahead_changed()
 
     @contextlib.asynccontextmanager
-    async def _revoking_transaction(self) -> AsyncIterator[tuple[AsyncConnection, set[records.BuildRelease]]]:
+    async def _batch_transaction(
+        self, batch_id: UUID, *, shared: bool = False,
+    ) -> AsyncIterator[AsyncConnection]:
+        async with self.batch_turns.enter(batch_id, shared=shared), self.engine.begin() as conn:
+            yield conn
+
+    @contextlib.asynccontextmanager
+    async def _revoking_transaction(
+        self, batch_id: UUID, *, shared: bool = False,
+    ) -> AsyncIterator[tuple[AsyncConnection, set[records.BuildRelease]]]:
         effects = _QueueEffects()
         token = self._queue_effects.set(effects)
         try:
-            async with self.engine.begin() as conn:
+            async with self._batch_transaction(batch_id, shared=shared) as conn:
                 yield conn, effects.builds
                 self.holds.pending_refusals.update(effects.refusals)
             self._apply_queue_effects(effects)
@@ -2708,7 +2704,7 @@ class Coordinator:
         if not queued:
             return
         done: list[str] = []
-        async with transactions, self._revoking_transaction() as (conn, _):
+        async with transactions, self._revoking_transaction(batch_id) as (conn, _):
             if await self._lock_batch(conn, batch_id) == "running":
                 done = list(
                     await conn.scalars(
@@ -2821,7 +2817,7 @@ class Coordinator:
         restored = self.hosts.restored_leases.get(token)
         if renewed is not None and restored is not None:
             restored.expires_at = renewed.expires_at
-        await self._end_unheld(unheld)
+        await self._end_unheld(unheld, best_effort=True)
         # A worker running one long action claims nothing meanwhile: its heartbeats keep it counted on its host.
         if renewed is not None and (lease := self.hosts.leases.get(token)) is not None:
             self.report_worker(lease.host, lease.worker, lease.tiers, kind=lease.kind, draining=draining)
@@ -2936,11 +2932,12 @@ class Coordinator:
         batch_failure = None
         arrived = arrived or self.clock()
         peaks: list[tuple[str, str, str, int, bool]] = []  # and whether each may lower the hint; see _record_peak
-        async with self._revoking_transaction() as (conn, revoked):
+        async with self.engine.begin() as conn:
             batch_id = await conn.scalar(sql.LEASE_BATCH, {"token": token})
             if batch_id is None:
                 await self._finish_revoked_result(conn, token, origin, spawned=not gave_back)
                 return False
+        async with self._revoking_transaction(batch_id, shared=built) as (conn, revoked):
             if await self._lock_batch(conn, batch_id, shared=built) != "running" or await conn.scalar(
                 sa.text("SELECT failure IS NOT NULL FROM batches WHERE id = :id"), {"id": batch_id}
             ):
@@ -3232,8 +3229,10 @@ class Coordinator:
                     logger.exception("releasing %s failed", "every batch" if batch_id is None else batch_id)
 
     async def released(self) -> None:
-        """Wait until no release asked for is pending or running."""
-        while running := [releaser for releaser in self.releasers.values() if not releaser.done()]:
+        """Wait until all requested releases and deferred unheld leases are handled."""
+        while running := [
+            task for task in (*self.releasers.values(), *self.unheld_releases.values()) if not task.done()
+        ]:
             await asyncio.shield(asyncio.gather(*running))
 
     async def release(self, batch_id: UUID | None = None) -> None:
@@ -3303,7 +3302,7 @@ class Coordinator:
         if ready:
             # Taking the batch's lock before its actions', as every other writer does.
             with self._reading_check_wakes() as read:
-                async with transactions, self.engine.begin() as conn:
+                async with transactions, self._batch_transaction(batch_id) as conn:
                     if await self._lock_batch(conn, batch_id) != "running":
                         return False
                     # Completion requests another release once it has applied the refusal.
@@ -3359,24 +3358,50 @@ class Coordinator:
     async def release_unheld(self, worker: str, held: str | None, before: datetime) -> None:
         """End the live leases of ``worker`` claimed ``before`` the claim that just ``held`` one arrived: it claims
         only while it runs nothing, so it holds none of them. The answer to the claim that took each never reached it
-        (it gave up waiting for a slow coordinator), or it gave up reporting the result. Each action goes back at once
-        and, as an ``unavailable`` result does, doesn't count the attempt. A lease claimed since may be one the worker
-        runs: it gave up on this claim and claimed again before this ran."""
-        async with self.engine.connect() as conn:
-            unheld = list(await conn.execute(sql.UNHELD_LEASES, {"worker": worker, "held": held, "before": before}))
-        await self._end_unheld(unheld)
+        (it gave up waiting for a slow coordinator), or it gave up reporting the result. Cleanup is deferred when
+        the batch's write turn is busy or no pool permit is available. An unheld lease uses the same interruption
+        allowance as an ``unavailable`` result. A lease claimed since may be one the worker runs: it gave up on
+        this claim and claimed again before this ran."""
+        try:
+            async with self.engine.connect() as conn:
+                unheld = list(await conn.execute(sql.UNHELD_LEASES, {"worker": worker, "held": held, "before": before}))
+        except DATABASE_UNAVAILABLE:
+            if held is None:
+                raise
+            logger.warning("could not find unheld leases for worker %s", worker, exc_info=True)
+            return
+        await self._end_unheld(unheld, best_effort=held is not None)
 
-    async def _end_unheld(self, unheld: list[sa.Row[Any]]) -> None:
+    async def _end_unheld(self, unheld: list[sa.Row[tuple[UUID, UUID]]], *, best_effort: bool) -> None:
         for token, batch_id in unheld:
+            if token in self.unheld_releases:
+                continue
+            if self.batch_turns.busy(batch_id):
+                self.unheld_releases[token] = asyncio.create_task(self._finish_unheld_in_background(token, batch_id))
+            else:
+                await self._finish_unheld(token, batch_id, best_effort=best_effort)
+
+    async def _finish_unheld_in_background(self, token: UUID, batch_id: UUID) -> None:
+        try:
+            await self._finish_unheld(token, batch_id, best_effort=True)
+        finally:
+            del self.unheld_releases[token]
+
+    async def _finish_unheld(self, token: UUID, batch_id: UUID, *, best_effort: bool) -> None:
+        try:
             await self._end_lease(token, batch_id, unheld=True)
-            self.request_release(batch_id)
+        except DATABASE_UNAVAILABLE:
+            if not best_effort:
+                raise
+            logger.warning("could not release unheld lease %s", token, exc_info=True)
+        self.request_release(batch_id)
 
     async def _end_lease(
         self, token: UUID, batch_id: UUID, *, unheld: bool = False, given_back: bool = False
     ) -> None:
         """Only an unheld or unanswered claim can end a lease that is still live."""
         placement = self.hosts.leases.get(token) or self.hosts.restored_leases.get(token)
-        async with self._revoking_transaction() as (conn, revoked):
+        async with self._revoking_transaction(batch_id) as (conn, revoked):
             await self._lock_batch(conn, batch_id)
             lease = (
                 await conn.execute(
@@ -3499,7 +3524,7 @@ class Coordinator:
             )
         failure = f"deadline: still running after {hours:g} h"
         for batch_id in overdue:
-            async with self._revoking_transaction() as (conn, revoked):
+            async with self._revoking_transaction(batch_id) as (conn, revoked):
                 if await self._lock_batch(conn, batch_id) != "running":
                     continue
                 if await self._finish_if_done(conn, batch_id):
@@ -3917,7 +3942,7 @@ class Coordinator:
 
     async def _requeue_evicted(self, batch_id: UUID, parent: str) -> bool:
         """Re-queue a done parent whose key the cache no longer holds; True when it was."""
-        async with self._revoking_transaction() as (conn, revoked):
+        async with self._revoking_transaction(batch_id) as (conn, revoked):
             batch = (
                 await conn.execute(
                     sa.text("SELECT state, ahead_cap FROM batches WHERE id = :id FOR NO KEY UPDATE"), {"id": batch_id}
@@ -4242,7 +4267,10 @@ class Coordinator:
         async with self.engine.connect() as conn:
             if await conn.scalar(sql.FIRST_UNFINISHED, {"id": batch_id}) is not None:
                 return
-        async with self._revoking_transaction() as (conn, _):
+        await self._finish_with_batch_lock(batch_id)
+
+    async def _finish_with_batch_lock(self, batch_id: UUID) -> None:
+        async with self._revoking_transaction(batch_id) as (conn, _):
             if await self._lock_batch(conn, batch_id) == "running":
                 await self._finish_if_done(conn, batch_id)
         self._batch_changed(batch_id)
@@ -4253,10 +4281,7 @@ class Coordinator:
         async with self.engine.connect() as conn:
             finished = list(await conn.scalars(sql.FINISHED_RUNNING))
         for batch_id in finished:
-            async with self._revoking_transaction() as (conn, _):
-                if await self._lock_batch(conn, batch_id) == "running":
-                    await self._finish_if_done(conn, batch_id)
-            self._batch_changed(batch_id)
+            await self._finish_with_batch_lock(batch_id)
 
     async def _fail(
         self, conn: AsyncConnection, batch_id: UUID, input_key: str, action_class: str, failure: str,
