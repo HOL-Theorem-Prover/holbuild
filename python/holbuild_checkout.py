@@ -19,6 +19,7 @@ _FORMAT = "holbuild-resubmit-record-v3"
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _FINGERPRINT = re.compile(r"[0-9a-f]{64}-[0-9a-f]{64}")
 _RECORD_INT = re.compile(r"[0-9]{1,9}")
+_STAMP_TIME = re.compile(r"~?[0-9]+")
 
 
 class _Decline(ValueError):
@@ -55,7 +56,15 @@ class _Stamp:
         dev, ino, size, mtime, ctime = text.split("\x03")
         if not (size.isascii() and size.isdecimal()):
             raise _Decline("stamp size")
-        return cls(int(dev, 16), int(ino, 16), int(size), int(mtime), int(ctime))
+        if not (_STAMP_TIME.fullmatch(mtime) and _STAMP_TIME.fullmatch(ctime)):
+            raise _Decline("stamp time")
+        return cls(
+            int(dev, 16),
+            int(ino, 16),
+            int(size),
+            int(mtime.replace("~", "-")),
+            int(ctime.replace("~", "-")),
+        )
 
     @classmethod
     def read(cls, path: Path, *, regular: bool = False) -> _Stamp:
@@ -314,6 +323,8 @@ class _Record:
         (absent, bindings) = single["N"]
         (script, _, _, _, _, _, _) = single["S"]
         (theory, _) = single["n"]
+        (_, _) = single["a"]
+        (_,) = single["x"]
         (_, _, deps_key, _, _, _, _, _) = single["p"]
         (hol_stamp, state_stamp, toolchain_racy) = single["T"]
         (selected, universe) = single["z"]
