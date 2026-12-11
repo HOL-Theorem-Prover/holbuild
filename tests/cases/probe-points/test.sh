@@ -919,6 +919,8 @@ build() {
 
 handles() { grep -aP '^holbuild probe-point\t' "$1" || true; }
 handle_of() { handles "$1" | grep -aP "\tdecl=$2\t"; }
+# The one failing point of a proof that fails once.
+failed_of() { [[ $(handle_of "$1" "$2" | grep -acP "\tkind=failed\t") == 1 ]] && handle_of "$1" "$2" | grep -aP "\tkind=failed\t"; }
 field() { tr '\t' '\n' <<<"$1" | sed -n "s/^$2=//p"; }
 generation_file() { echo "$store/$(field "$1" family)/$(field "$1" point).$(field "$1" gen).gen"; }
 own_state() { sed -n '1s/^state //p' "$(generation_file "$1")"; }
@@ -1081,29 +1083,29 @@ failed=$(handles "$tmpdir/b.log" | head -n 1)
 
 # A structural step that leaves its goals open is a failing step with a state.
 build "$tmpdir/l.log" --probes-may-follow LTheory && { echo "expected a failure" >&2; exit 1; }
-opened=$(handle_of "$tmpdir/l.log" open_select | head -n 1)
+opened=$(failed_of "$tmpdir/l.log" open_select)
 [[ $(field "$opened" kind) == failed && $(field "$opened" state) == saved && -n $(own_state "$opened") ]]
 [[ $(field "$opened" note) == after-failure ]]
 
 # A selector that matches no goal, and a leaf whose tactic cannot be
 # constructed, are failing steps too.
 build "$tmpdir/n.log" --probes-may-follow NTheory && { echo "expected a failure" >&2; exit 1; }
-unmatched=$(handle_of "$tmpdir/n.log" no_match | head -n 1)
+unmatched=$(failed_of "$tmpdir/n.log" no_match)
 [[ $(field "$unmatched" kind) == failed && $(field "$unmatched" state) == saved ]]
 [[ $(field "$unmatched" path) == step:1 && -z $(field "$unmatched" note) ]]
 build "$tmpdir/o.log" --probes-may-follow OTheory && { echo "expected a failure" >&2; exit 1; }
-unbuilt=$(handle_of "$tmpdir/o.log" bad_arg | head -n 1)
+unbuilt=$(failed_of "$tmpdir/o.log" bad_arg)
 [[ $(field "$unbuilt" kind) == failed && $(field "$unbuilt" note) == construction && $(field "$unbuilt" state) == saved ]]
 
 # A proof that ends with goals open is a failing point too, after its last step.
 build "$tmpdir/fin.log" --probes-may-follow FinTheory && { echo "expected a failure" >&2; exit 1; }
-unfinished=$(handle_of "$tmpdir/fin.log" unfinished | head -n 1)
+unfinished=$(failed_of "$tmpdir/fin.log" unfinished)
 [[ $(field "$unfinished" kind) == failed && $(field "$unfinished" note) == after-failure && $(field "$unfinished" state) == saved ]]
 [[ $(field "$unfinished" path) == step:0 && -n $(field "$unfinished" span) ]]
 
 # A leaf nested in a selector that cannot be constructed names its own position.
 build "$tmpdir/r.log" --probes-may-follow RTheory && { echo "expected a failure" >&2; exit 1; }
-nested=$(handle_of "$tmpdir/r.log" nested_arg | head -n 1)
+nested=$(failed_of "$tmpdir/r.log" nested_arg)
 [[ $(field "$nested" kind) == failed && $(field "$nested" note) == construction ]]
 [[ $(field "$nested" path) == step:2/select/step:0 && $(field "$nested" state) == saved ]]
 

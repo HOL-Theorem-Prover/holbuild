@@ -315,14 +315,15 @@ fun open_regular path what =
    huge file costs the host more than the limit. *)
 fun read_probe_handles path =
   let
+    val too_big = Error ("the probe points of a theory are over the limit of " ^
+                         Int.toString probe_handles_limit ^ " bytes of handles")
     fun loop input pieces total =
-      case TextIO.inputN (input, Int.min (65536, probe_handles_limit - total + 1)) of
-          "" => String.concat (rev pieces)
-        | piece =>
-            if total + size piece > probe_handles_limit
-            then raise Error ("the probe points of a theory are over the limit of " ^
-                              Int.toString probe_handles_limit ^ " bytes of handles")
-            else loop input (piece :: pieces) (total + size piece)
+      if total = probe_handles_limit
+      then (case TextIO.inputN (input, 1) of "" => String.concat (rev pieces) | _ => raise too_big)
+      else
+        case TextIO.inputN (input, Int.min (65536, probe_handles_limit - total)) of
+            "" => String.concat (rev pieces)
+          | piece => loop input (piece :: pieces) (total + size piece)
     val what = "the probe handles file is not a regular file"
     val (input, opened) = open_regular path what
     val () = if file_identity path = SOME opened then () else (TextIO.closeIn input; raise Error what)

@@ -83,6 +83,7 @@ val failed_step_end_ref = ref NONE : int option ref
 val failed_step_span_ref = ref NONE : (int * int) option ref
 val failed_plan_position_ref = ref NONE : (int * string * string) option ref
 val failed_goal_state_printed_ref = ref false
+val failed_point_emitted_ref = ref false
 val suppress_expected_failure_diagnostics_ref = ref false
 type probe_state = {path : HolbuildProofIr.proof_path, goals : Abbrev.goal list, focus : int, application : string}
 val suppressed_failure_diagnostic_ref = ref (NONE : (probe_state option -> unit) option)
@@ -1401,9 +1402,10 @@ fun outer_state path proof_step =
    which is where it is saved; NOTE says what the state stands at otherwise
    (nothing, for a step whose own state it is). *)
 fun probe_failed_step note outer ({path, span, goals, application} : failed_step) =
-  probe_point "failed" path span (if Option.isSome outer then "outer-combinator" else note)
+  (failed_point_emitted_ref := true;
+   probe_point "failed" path span (if Option.isSome outer then "outer-combinator" else note)
     (SOME (Option.getOpt (outer, probe_state_here path application (length goals))))
-    (length goals) goals
+    (length goals) goals)
 
 (* A structural step that fails (selected goals left open, a case count that
    does not match) is a failing step of the proof too: it is reported as a
@@ -1439,6 +1441,7 @@ fun probe_construction_failure path proof_step =
       val end_pos = HolbuildProofIr.step_end proof_step
       val application = HolbuildProofIr.step_label proof_step ^ " " ^ step_source (start_pos, end_pos)
     in
+      failed_point_emitted_ref := true;
       probe_point "failed" path (SOME (start_pos, end_pos)) "construction"
         (SOME (probe_state_here path application (length goals))) (length goals) goals
     end
@@ -1506,7 +1509,7 @@ fun report_finish_failure name plan e =
   let
     val last = length plan - 1
     val _ =
-      if HolbuildProbePoints.enabled () andalso last >= 0
+      if HolbuildProbePoints.enabled () andalso last >= 0 andalso not (!failed_point_emitted_ref)
       then probe_failed_step "after-failure" NONE
              {path = [HolbuildProofIr.PathStep last], span = SOME (0, size (!active_tactic_text_ref)),
               goals = (history_top_goals () handle _ => []), application = "finish " ^ name}
@@ -2629,6 +2632,7 @@ fun termination_tactic name start tactic_text plan original_tac factories checkp
     val _ = failed_step_span_ref := NONE
     val _ = failed_plan_position_ref := NONE
     val _ = failed_goal_state_printed_ref := false
+    val _ = failed_point_emitted_ref := false
     fun execute () =
       let
         val _ = active_tactic_text_ref := tactic_text
@@ -3133,6 +3137,7 @@ fun install ({checkpoint_enabled, context_checkpoints, share_failed_prefix, chec
    failed_step_span_ref := NONE;
    failed_plan_position_ref := NONE;
    failed_goal_state_printed_ref := false;
+   failed_point_emitted_ref := false;
    suppressed_failure_diagnostic_ref := NONE;
    failed_prefix_resume_active_ref := false;
    failed_prefix_resumed_step_count_ref := NONE;

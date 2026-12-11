@@ -38,11 +38,16 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
       case !resubmitted_from of
           NONE => !resubmitted_logs
         | SOME (batch_id, seen) =>
-            (resubmitted_from := NONE;
-             !resubmitted_logs @
-             List.mapPartial (fn (key, sha) =>
-               if List.exists (fn entry => entry = (key, SOME sha)) seen then NONE else SOME (key, SOME sha))
-               (HolbuildRemoteExec.late_logs url batch_id))
+            let val held = !resubmitted_logs
+            in
+              resubmitted_from := NONE;
+              held @
+              List.mapPartial (fn (key, sha) =>
+                if List.exists (fn entry => entry = (key, SOME sha)) seen
+                   orelse List.exists (fn (k, log) => k = key andalso Option.isSome log) held
+                then NONE else SOME (key, SOME sha))
+                (HolbuildRemoteExec.late_logs url batch_id)
+            end
     fun note_runs batch_logs seen =
       let
         val seen_keys = Redblackset.addList (Redblackset.empty String.compare, map (fn (key, _) => key) seen)
