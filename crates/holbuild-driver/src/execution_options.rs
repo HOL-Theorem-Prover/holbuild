@@ -241,7 +241,10 @@ impl ExecutionOptions {
 }
 
 fn proof_scope(invocation: &Invocation) -> Result<ProofScope> {
-    if !matches!(invocation.command.as_str(), "build" | "action-spec") {
+    if !matches!(
+        invocation.command.as_str(),
+        "build" | "action-spec" | "export"
+    ) {
         return Ok(ProofScope::Plain);
     }
     let scope = match invocation.value("proof-scope").map(String::as_str) {

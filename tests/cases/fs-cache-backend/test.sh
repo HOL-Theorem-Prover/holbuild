@@ -316,3 +316,17 @@ if [[ -s "$tmpdir/cp.log" ]]; then
   cat "$tmpdir/cp.log" >&2
   exit 1
 fi
+
+# The driver can still evict an old action when a generation write fails.
+gc_full=$tmpdir/full-disk-gc
+stale=$gc_full/actions/stale/manifest
+generation=$gc_full/action-locks/manifests.generation
+mkdir -p "$(dirname "$stale")" "$(dirname "$generation")" "$gc_full/locks"
+printf 'holbuild-flat-action-locks-drained-v1\n' > "$gc_full/locks/gc.lock"
+printf 'manifest\n' > "$stale"
+printf 'token\n' > "$generation"
+touch -d '10 days ago' "$stale"
+(ulimit -f 0; trap '' XFSZ; HOLBUILD_CACHE=$gc_full exec "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" gc --cache-only --retention-days 1) 2>&1 |
+  cat > "$tmpdir/full-disk-gc.log" || { cat "$tmpdir/full-disk-gc.log" >&2; exit 1; }
+require_no_file "$stale"
+require_no_file "$generation"

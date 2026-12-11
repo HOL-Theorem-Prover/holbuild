@@ -20,6 +20,18 @@ pub(crate) enum Mode {
 }
 
 impl Mode {
+    pub(crate) fn message_stdout(self, message: impl std::fmt::Display) -> io::Result<()> {
+        if self == Self::Json {
+            emit(&OutputMessage {
+                event: "message",
+                stream: "stdout",
+                message: format!("{message}\n"),
+            })
+        } else {
+            output(format_args!("{message}\n"))
+        }
+    }
+
     pub(crate) fn for_args(args: &[String]) -> Self {
         if args.iter().any(|arg| arg == "--json") {
             Self::Json
@@ -522,6 +534,13 @@ fn output(args: std::fmt::Arguments<'_>) -> io::Result<()> {
     let mut out = io::stdout().lock();
     out.write_fmt(args)?;
     out.flush()
+}
+
+#[derive(Serialize)]
+struct OutputMessage {
+    event: &'static str,
+    stream: &'static str,
+    message: String,
 }
 
 fn emit(value: &impl Serialize) -> io::Result<()> {

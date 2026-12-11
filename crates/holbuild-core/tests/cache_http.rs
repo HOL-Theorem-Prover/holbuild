@@ -38,15 +38,7 @@ impl Server {
         socket
             .set_read_timeout(Some(Duration::from_secs(8)))
             .unwrap();
-        let mut reader = BufReader::new(&mut socket);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            reader.read_line(&mut line).unwrap();
-            if line == "\r\n" || line.is_empty() {
-                break;
-            }
-        }
+        assert!(read_request(&mut socket));
         socket
     }
 
@@ -62,6 +54,20 @@ impl Server {
         )
         .unwrap()
         .into_body()
+    }
+}
+
+fn read_request(socket: &mut TcpStream) -> bool {
+    let mut reader = BufReader::new(socket);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).unwrap() == 0 {
+            return false;
+        }
+        if line == "\r\n" {
+            return true;
+        }
     }
 }
 
@@ -149,6 +155,7 @@ fn curl_config_keeps_basic_and_header_credentials_and_names_unsupported_options(
     }
     for (input, message) in [
         ("--user = name:secret", "unsupported separator after --user"),
+        (r#"proxy ""#, "unsupported option proxy"),
         (
             "user = name:secret\nproxy = http://proxy\n",
             "unsupported option proxy",
@@ -248,4 +255,75 @@ fn a_progressing_response_outlives_the_stall_window() {
             "data"
         );
     });
+}
+
+#[test]
+fn the_connection_is_reused_before_expiry_and_closed_at_client_exit() {
+    let server = Server::new();
+    let client = HttpClient::new();
+    thread::scope(|scope| {
+        let peer = scope.spawn(|| {
+            let mut first = server.listen();
+            respond(&mut first);
+            assert!(read_request(&mut first));
+            respond(&mut first);
+            let mut second = server.listen();
+            assert_eq!(first.read(&mut [0]).unwrap(), 0);
+            respond(&mut second);
+            assert_eq!(second.read(&mut [0]).unwrap(), 0);
+        });
+        expect_response(server.get(&client));
+        expect_response(server.get(&client));
+        thread::sleep(Duration::from_millis(3600));
+        expect_response(server.get(&client));
+        drop(client);
+        peer.join().unwrap();
+    });
+}
+
+#[test]
+fn the_pool_holds_at_most_sixty_four_idle_connections() {
+    let servers: Vec<_> = (0..66).map(|_| Server::new()).collect();
+    let client = HttpClient::new();
+    thread::scope(|scope| {
+        let (send, receive) = mpsc::channel();
+        for server in &servers {
+            let send = send.clone();
+            scope.spawn(move || {
+                let mut socket = server.listen();
+                respond(&mut socket);
+                send.send(socket).unwrap();
+            });
+            expect_response(server.get(&client));
+        }
+        let mut sockets: Vec<_> = receive.try_iter().collect();
+        while sockets.len() < servers.len() {
+            sockets.push(receive.recv_timeout(Duration::from_secs(8)).unwrap());
+        }
+        let mut open = 0;
+        for socket in &sockets {
+            socket.set_nonblocking(true).unwrap();
+            match socket.peek(&mut [0]) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => open += 1,
+                Ok(0) => (),
+                other => panic!("unexpected idle connection result: {other:?}"),
+            }
+        }
+        assert!((1..=64).contains(&open), "idle connections: {open}");
+        drop(client);
+        for mut socket in sockets {
+            socket.set_nonblocking(false).unwrap();
+            assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+        }
+    });
+}
+
+fn respond(socket: &mut TcpStream) {
+    socket
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok\n")
+        .unwrap();
+}
+
+fn expect_response(body: holbuild_core::HttpBody) {
+    assert_eq!(read_http_text(body.into_reader(), 3).unwrap(), "ok\n");
 }

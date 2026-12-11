@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use holbuild_core::{RecordLock, file_sha256};
 use tempfile::{NamedTempFile, TempPath};
 
-use crate::files::{read_optional, write_atomic};
+use crate::files::{read_optional, remove_if_present, write_atomic};
 use crate::kv;
 use crate::theory_manifest::TheoryManifest;
 
@@ -106,15 +106,16 @@ impl FileCache<'_> {
         self.with_action_lock(&entry.key, |locks| self.commit(locks, entry, Some(subject)))
     }
 
-    pub(crate) fn drop_if_unchanged(&self, entry: &CacheEntry) -> Result<()> {
-        self.with_action_lock(&entry.key, |locks| {
+    pub(crate) fn drop_if_unchanged(&self, key: &str, old: &str) -> Result<bool> {
+        self.with_action_lock(key, |locks| {
             let _manifest = RecordLock::exclusive(&locks.join("manifests.lock"))?;
-            let path = self.action(&entry.key).join("manifest");
-            if read_optional(&path)?.as_deref() == Some(entry.text.as_str()) {
-                self.bump_generation()?;
-                fs::remove_file(path)?;
+            let path = self.action(key).join("manifest");
+            if read_optional(&path)?.as_deref() != Some(old) {
+                return Ok(false);
             }
-            Ok(())
+            self.bump_generation()?;
+            fs::remove_file(path)?;
+            Ok(true)
         })
     }
 
@@ -205,10 +206,12 @@ impl FileCache<'_> {
 
     pub(crate) fn bump_generation(&self) -> io::Result<()> {
         let id = MUTATION_ID.fetch_add(1, Ordering::Relaxed);
-        write_atomic(
-            &self.root.join("action-locks/manifests.generation"),
-            &format!("{} {:?} {id}\n", std::process::id(), SystemTime::now()),
-        )
+        let path = self.root.join("action-locks/manifests.generation");
+        let token = format!("{} {:?} {id}\n", std::process::id(), SystemTime::now());
+        if write_atomic(&path, &token).is_err() {
+            remove_if_present(&path)?;
+        }
+        Ok(())
     }
 
     fn touch_entry(&self, entry: &CacheEntry, manifest: &Path) {
@@ -423,9 +426,9 @@ mod tests {
         cache.put(&weak).unwrap();
         assert_eq!(manifest(), strong.text);
         assert_eq!(generation(), changed);
-        cache.drop_if_unchanged(&weak).unwrap();
+        cache.drop_if_unchanged(&key, &weak.text).unwrap();
         assert_eq!(generation(), changed);
-        cache.drop_if_unchanged(&strong).unwrap();
+        cache.drop_if_unchanged(&key, &strong.text).unwrap();
         assert_ne!(generation(), changed);
     }
 
@@ -449,5 +452,118 @@ mod tests {
         cache.publish_verified_blob(&hash, download).unwrap();
         assert_eq!(fs::read_to_string(&target).unwrap(), contents);
         assert_eq!(fs::metadata(target).unwrap().ino(), inode);
+    }
+
+    #[test]
+    fn resident_contract_keeps_the_stronger_timeout_and_rejects_conflicting_outputs() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = FileCache { root: temp.path() };
+        let source = temp.path().join("blob");
+        let bytes = b"theory output\n";
+        fs::write(&source, bytes).unwrap();
+        let hash = sha256_hex(bytes);
+        cache.publish_blob(&hash, &source).unwrap();
+        let key = sha256_hex("theory action");
+        let path = cache.action(&key).join("manifest");
+        let weak = theory_entry(&key, &hash, "none");
+        let strong = theory_entry(&key, &hash, "2.5");
+        let strongest = theory_entry(&key, &hash, "1.0");
+        for (incoming, expected) in [
+            (&weak, &weak),
+            (&strong, &strong),
+            (&weak, &strong),
+            (&strongest, &strongest),
+            (&strong, &strongest),
+            (&strongest, &strongest),
+        ] {
+            cache.put(incoming).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), expected.text);
+        }
+        let other = b"different theory data\n";
+        fs::write(&source, other).unwrap();
+        let other_hash = sha256_hex(other);
+        cache.publish_blob(&other_hash, &source).unwrap();
+        let replace_dat = |entry: &CacheEntry| {
+            CacheEntry::theory(
+                key.clone(),
+                entry.text.replace(
+                    &format!("blob dat {hash}"),
+                    &format!("blob dat {other_hash}"),
+                ),
+            )
+            .unwrap()
+        };
+        assert!(cache.put(&replace_dat(&weak)).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), strongest.text);
+        fs::write(&path, replace_dat(&weak).text).unwrap();
+        cache.put(&strong).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), strong.text);
+        let other_parent = weak.text.replace(
+            "load-metadata-v1\n",
+            "load-metadata-v1\nparent OtherTheory\n",
+        );
+        assert!(
+            cache
+                .put(&CacheEntry::theory(key, other_parent).unwrap())
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), strong.text);
+    }
+
+    #[test]
+    fn malformed_incoming_manifests_are_rejected_before_publication() {
+        let key = sha256_hex("theory action");
+        let hash = sha256_hex("valid bytes");
+        let entry = theory_entry(&key, &hash, "none");
+        for proof_timeout in ["", "0", "~1", "-1", "nan", "inf", "1e999", "2.5junk"] {
+            let text = entry.text.replace(
+                "proof-timeout=none",
+                &format!("proof-timeout={proof_timeout}"),
+            );
+            assert!(CacheEntry::theory(key.clone(), text).is_err());
+        }
+        for (old, bad) in [
+            ("kind=theory", "kind=library"),
+            ("holbuild-cache-action-v4", "holbuild-cache-action-v99"),
+            ("load-metadata-v1", "unknown-field=true"),
+            (
+                "proof-timeout=none",
+                "proof-timeout=none\nproof-timeout=2.5",
+            ),
+            ("input_key=", "not_input_key="),
+        ] {
+            assert!(CacheEntry::theory(key.clone(), entry.text.replace(old, bad)).is_err());
+        }
+        let dat = format!("blob dat {hash}");
+        for bad in ["blob dat invalid", ""] {
+            assert!(CacheEntry::theory(key.clone(), entry.text.replace(&dat, bad)).is_err());
+        }
+    }
+
+    #[test]
+    fn unverified_sources_and_missing_blobs_leave_the_resident_action_intact() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = FileCache { root: temp.path() };
+        let source = temp.path().join("blob");
+        let bytes = b"original payload";
+        fs::write(&source, bytes).unwrap();
+        let hash = sha256_hex(bytes);
+        cache.publish_blob(&hash, &source).unwrap();
+        let key = sha256_hex("theory action");
+        let resident = theory_entry(&key, &hash, "none");
+        cache.put(&resident).unwrap();
+        let missing = sha256_hex("missing payload");
+        let strong = theory_entry(&key, &hash, "1.0");
+        let text = strong
+            .text
+            .replace(&format!("blob dat {hash}"), &format!("blob dat {missing}"));
+        let incoming = CacheEntry::theory(key.clone(), text).unwrap();
+        assert!(cache.publish_blob(&missing, &source).is_err());
+        assert!(!cache.blob(&missing).exists());
+        assert!(cache.put(&incoming).is_err());
+        assert_eq!(
+            fs::read_to_string(cache.action(&key).join("manifest")).unwrap(),
+            resident.text
+        );
     }
 }

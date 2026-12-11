@@ -537,6 +537,32 @@ compare theory-cache-publish . --skip-checkpoints
 compare theory-cache-restore . --skip-checkpoints
 compare theory-cache-disabled . --skip-checkpoints --no-cache
 compare theory-cache-force . --skip-checkpoints --force
+
+project remote-theory-cache
+write_action_theorem "$P" Cached "" cached "ACCEPT_TAC TRUTH"
+for side in base new; do
+  if [[ $side == base ]]; then bin=$BASE_BIN; else bin=$NEW_BIN; fi
+  start_remote_cache_server "$TMP/remote-store-$side" "$TMP/remote-stats-$side"
+  rm -rf "$P/.holbuild"
+  run "$side" "$bin" "$TMP/out/remote-cache-publish/$side" . \
+    --remote-cache "$remote_url" build --skip-checkpoints
+  rm -rf "$P/.holbuild" "$TMP/cache-$side/actions" "$TMP/cache-$side/blobs"
+  run "$side" "$bin" "$TMP/out/remote-cache-restore/$side" . \
+    --remote-cache "$remote_url" build --skip-checkpoints
+  cleanup_pids TERM "$server_pid"
+done
+verdict remote-cache-publish "$TMP/out/remote-cache-publish/base" "$TMP/out/remote-cache-publish/new"
+verdict remote-cache-restore "$TMP/out/remote-cache-restore/base" "$TMP/out/remote-cache-restore/new"
+
+project project-cache-clean
+for side in base new; do
+  if [[ $side == base ]]; then bin=$BASE_BIN; else bin=$NEW_BIN; fi
+  mkdir -p "$P/.holbuild/"{stage,logs,action-specs,run-specs}
+  touch -t 200001010000 "$P/.holbuild/"{stage,logs,action-specs,run-specs}/old
+  run "$side" "$bin" "$TMP/out/project-cache-clean/$side" . gc --clean-only --retention-days 1
+done
+verdict project-cache-clean "$TMP/out/project-cache-clean/base" "$TMP/out/project-cache-clean/new"
+
 theory_chain theory-manifest-timeouts
 cat >> "$P/holproject.toml" <<'TOML'
 tactic_timeout = 4.0

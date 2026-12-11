@@ -286,7 +286,7 @@ pub(crate) fn build_and_inspect(
         analysis: &analysis,
         sigobj: &sigobj,
         options: &execution,
-        cache: TheoryCache::new(&cache_root, remote.as_ref()),
+        cache: TheoryCache::new(&cache_root, remote.as_ref()).with_mode(execution.mode),
         cache_policy: BuildCache::read(invocation),
         workers,
         started,
@@ -545,6 +545,7 @@ impl LocalExecution<'_> {
             cache: &self.cache,
             cache_policy: &self.cache_policy,
             tactic_timeouts: &tactic_timeouts,
+            checkpoint_limit_gb: self.project.checkpoint_limit_gb,
             check_only: request.is_some() && self.options.kind == ExecutionKind::CheckOnly,
         };
         if let Some(request) = request {

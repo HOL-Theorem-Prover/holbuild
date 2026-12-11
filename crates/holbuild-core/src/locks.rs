@@ -94,6 +94,26 @@ impl RecordLock {
         Ok(self.0.metadata()?.len() > 0)
     }
 
+    /// Temporarily upgrades this shared lock using its existing descriptor.
+    /// Returns `None` if another process holds a shared lock.
+    ///
+    /// # Errors
+    /// The lock cannot be changed for a reason other than contention.
+    pub fn with_exclusive<T>(&self, action: impl FnOnce() -> T) -> io::Result<Option<T>> {
+        loop {
+            match fcntl_lock(&self.0, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => break,
+                Err(Errno::INTR) => {}
+                Err(Errno::AGAIN | Errno::ACCESS) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let restore = RestoreShared(&self.0);
+        let result = action();
+        drop(restore);
+        Ok(Some(result))
+    }
+
     /// Releases the lock before the file is closed.
     pub fn unlock(&self) {
         fcntl_lock(&self.0, FlockOperation::NonBlockingUnlock).ok();
@@ -258,4 +278,12 @@ fn open_lock(path: &Path) -> io::Result<File> {
         FileMode::RUSR | FileMode::WUSR,
     )?;
     Ok(File::from(fd))
+}
+
+struct RestoreShared<'a>(&'a File);
+
+impl Drop for RestoreShared<'_> {
+    fn drop(&mut self) {
+        while let Err(Errno::INTR) = fcntl_lock(self.0, FlockOperation::LockShared) {}
+    }
 }

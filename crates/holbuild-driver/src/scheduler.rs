@@ -8,8 +8,10 @@ use anyhow::{Result, anyhow};
 
 use crate::analysis::Analysis;
 use crate::cache_cli::BuildCache;
+use crate::cache_gc::Budget;
 use crate::cancellation::Cancellation;
 use crate::command_summary::Summary;
+use crate::deps_checkpoint::DepsCheckpoint;
 use crate::diagnostics::Failure;
 use crate::execution_options::{
     CheckpointMode, ExecutionOptions, HeapStore, OutputHashes, TacticBudget, metadata_timeout,
@@ -39,6 +41,7 @@ pub(crate) struct Build<'a> {
     pub(crate) cache_policy: &'a BuildCache,
     pub(crate) tactic_timeouts: &'a TacticTimeouts,
     pub(crate) check_only: bool,
+    pub(crate) checkpoint_limit_gb: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -121,6 +124,9 @@ impl Build<'_> {
         summary: &mut Summary,
         mode: Mode,
     ) -> Result<u64> {
+        let mut budget = (mode == Mode::Build && self.options.checkpoints == CheckpointMode::Save)
+            .then(|| Budget::start(self.holbuild, self.checkpoint_limit_gb))
+            .transpose()?;
         let nodes = &self.context.plan.nodes;
         let mut pending = DependencyQueue::new(nodes);
         for (index, node) in nodes.iter().enumerate() {
@@ -132,12 +138,11 @@ impl Build<'_> {
         let mut started = BTreeMap::new();
         let cancel = &Cancellation::default();
         let mut failure = None;
-        let mut active = 0;
         let mut work = 0;
         let (sender, receiver) = mpsc::channel();
-        thread::scope(|scope| {
+        let result = thread::scope(|scope| {
             loop {
-                while active < jobs && (failure.is_none() || !self.options.fail_fast) {
+                while started.len() < jobs && (failure.is_none() || !self.options.fail_fast) {
                     let Some(index) = pending.ready.pop_first() else {
                         break;
                     };
@@ -151,20 +156,25 @@ impl Build<'_> {
                         .unwrap_or_else(|_| Err(anyhow!("theory build thread panicked")));
                         report.send((index, outcome)).ok();
                     });
-                    active += 1;
                 }
-                if active == 0 {
+                if started.is_empty() {
                     break;
                 }
                 let (index, outcome) = receiver.recv()?;
-                active -= 1;
+                let start = started.remove(&index).expect("scheduled node");
                 match outcome {
                     Ok(outcome) => {
                         let source = nodes[index].source;
-                        status.finish_node(source, started[&index], outcome)?;
+                        status.finish_node(source, start, outcome)?;
                         summary.outcome(outcome);
                         if source.kind == Kind::TheoryScript && outcome != Outcome::Unchanged {
                             work += 1;
+                            self.maintain_checkpoints(
+                                &mut budget,
+                                index,
+                                outcome,
+                                started.keys().copied(),
+                            );
                         }
                         pending.complete(index);
                     }
@@ -182,11 +192,38 @@ impl Build<'_> {
                     }
                 }
             }
-            if mode == Mode::Build {
-                self.sweep_local_heaps();
-            }
             failure.map_or(Ok(work), Err)
-        })
+        });
+        if let Some(budget) = budget {
+            budget.finish(result.is_err());
+        }
+        if mode == Mode::Build {
+            self.sweep_local_heaps();
+        }
+        result
+    }
+
+    fn maintain_checkpoints(
+        &self,
+        budget: &mut Option<Budget>,
+        index: usize,
+        outcome: Outcome,
+        active: impl Iterator<Item = usize>,
+    ) {
+        let nodes = &self.context.plan.nodes;
+        let node = &nodes[index];
+        if outcome == Outcome::Built
+            && self.options.includes_package(node)
+            && let Some(budget) = budget
+        {
+            let protected = active
+                .map(|id| DepsCheckpoint::family(self.holbuild, nodes[id].source))
+                .collect();
+            budget.refresh(
+                &DepsCheckpoint::family(self.holbuild, node.source),
+                &protected,
+            );
+        }
     }
 
     fn report_failure(

@@ -259,12 +259,18 @@ pub(crate) fn sweep_toolchain_staging(path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn toolchain_replaced(path: &Path) -> PathBuf {
+    path.with_file_name(format!("{}replaced", toolchain_stage_prefix(path)))
+}
+
 fn toolchain_stage_prefix(path: &Path) -> String {
     format!(
         ".{}.restore-",
         path.file_name().unwrap_or_default().to_string_lossy()
     )
 }
+
+pub(crate) const TOOLCHAIN_MANIFEST: &str = ".holbuild-toolchain-archive-manifest";
 
 pub(crate) fn unpack_toolchain(path: &Path, root: &Path, destination: &Path) -> Result<()> {
     let process_path = destination
@@ -277,8 +283,19 @@ pub(crate) fn unpack_toolchain(path: &Path, root: &Path, destination: &Path) -> 
     for entry in tar.entries()? {
         let mut entry = entry?;
         let name = entry.path()?.into_owned();
-        let relative = checked_path(path, &name)?;
+        let relative = checked_path(path, &name).context("could not extract tar archive")?;
+        if let Some(top) = relative
+            .components()
+            .next()
+            .and_then(|part| part.as_os_str().to_str())
+            && matches!(top, "build.ok" | "last-used" | "archive-blob" | "analysers")
+        {
+            bail!("archive contains {top}");
+        }
         let kind = entry.header().entry_type();
+        if relative == Path::new(TOOLCHAIN_MANIFEST) && !kind.is_file() {
+            bail!("extracted toolchain archive manifest is missing");
+        }
         if kind.is_symlink() {
             let link = entry
                 .link_name()?
@@ -293,6 +310,9 @@ pub(crate) fn unpack_toolchain(path: &Path, root: &Path, destination: &Path) -> 
         }
         if !entry.unpack_in(root)? {
             bail!("could not extract tar archive: {}", path.display());
+        }
+        if relative == Path::new(TOOLCHAIN_MANIFEST) {
+            crate::files::test_signal("HOLBUILD_TEST_TOOLCHAIN_UNPACKING")?;
         }
     }
     Ok(())

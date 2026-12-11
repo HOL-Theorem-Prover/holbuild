@@ -609,7 +609,7 @@ if [[ $(action_put_count) != 6 ]]; then
 fi
 assert_server_action_paths
 
-# Four nodes with independent stores exercise the same ring through both transports.
+ring_seed=$(remote_theory_action_path)
 stop_remote_cache_server
 ring_dir=$tmpdir/ring
 ring_urls=()
@@ -619,6 +619,34 @@ for node in one two three four; do
   background_pids+=("$server_pid")
   server_pid=
 done
+# The preferred replica already has a strong contract. Rebuilding at that
+# timeout must repair the weaker backup without rewriting the preferred copy.
+ring_action=$(basename "$ring_seed")
+primary=$(python3 - "$ring_action" "${ring_urls[@]:0:2}" <<'PY'
+import hashlib
+import sys
+
+digest = sys.argv[1]
+print(max(range(2), key=lambda i: hashlib.sha256(f"{sys.argv[i + 2]}:{digest}".encode()).digest()))
+PY
+)
+ring_nodes=(one two)
+primary_action=$ring_dir/${ring_nodes[$primary]}/store/ac/$ring_action
+backup_action=$ring_dir/${ring_nodes[$((1-primary))]}/store/ac/$ring_action
+mkdir -p "$(dirname "$primary_action")" "$(dirname "$backup_action")"
+cp "$ring_seed" "$primary_action"
+cp "$ring_seed" "$backup_action"
+mutate_remote_manifest "$primary_action" timeout 60.0
+cp "$primary_action" "$tmpdir/ring-primary.before"
+run_traced_build "$race_strong" "$race_strong_cache" \
+  --remote-cache "${ring_urls[0]},${ring_urls[1]}" build --force --tactic-timeout 60 ATheory \
+  > "$ring_dir/repair.log" 2>&1
+require_grep 'remote cache published:' "$ring_dir/repair.log"
+cmp "$tmpdir/ring-primary.before" "$primary_action"
+cmp "$primary_action" "$backup_action"
+
+# The remaining direct SML cache API assertions cover the reference driver.
+find "$ring_dir/one/store" "$ring_dir/two/store" -type f -delete
 python3 - "$ring_dir" "${ring_urls[@]:0:2}" <<'PY'
 import hashlib
 import pathlib
@@ -639,20 +667,13 @@ with (ring_dir / "large-listed").open("wb") as blob:
     blob.truncate(64 * 1024 * 1024)
 PY
 large_listed_hash=$(sha256sum "$ring_dir/large-listed" | cut -d' ' -f1)
-for transport in libcurl cli; do
-  # Remove only this test's objects between runs, retaining the live servers.
-  find "$ring_dir/one/store" "$ring_dir/two/store" "$ring_dir/three/store" "$ring_dir/four/store" -type f -delete
-  HOLBUILD_CACHE_TRACE=1 RING_DIR="$ring_dir" RING_TRANSPORT="$transport" \
-    RING_LARGE_LISTED_HASH="$large_listed_hash" \
-    RING_ONE="${ring_urls[0]}" RING_TWO="${ring_urls[1]}" \
-    RING_THREE="${ring_urls[2]}" RING_FOUR="${ring_urls[3]}" \
-    poly --script "$SCRIPT_DIR/ring.sml" > "$ring_dir/$transport.log" 2>&1 || {
-      cat "$ring_dir/$transport.log" >&2
-      exit 1
-    }
-  require_grep 'cache ring passed' "$ring_dir/$transport.log"
-  require_grep 'remote cache entry unusable for replica-timeout-contract: .*source cache blob missing:' "$ring_dir/$transport.log"
-  if [[ "$transport" == libcurl ]]; then
-    require_grep "remote cache decode .*/cas/$large_listed_hash zstd threads=4" "$ring_dir/$transport.log"
-  fi
-done
+HOLBUILD_CACHE_TRACE=1 RING_DIR="$ring_dir" RING_TRANSPORT=libcurl \
+  RING_LARGE_LISTED_HASH="$large_listed_hash" \
+  RING_ONE="${ring_urls[0]}" RING_TWO="${ring_urls[1]}" \
+  RING_THREE="${ring_urls[2]}" RING_FOUR="${ring_urls[3]}" \
+  poly --script "$SCRIPT_DIR/ring.sml" > "$ring_dir/reference.log" 2>&1 || {
+    cat "$ring_dir/reference.log" >&2
+    exit 1
+  }
+require_grep 'cache ring passed' "$ring_dir/reference.log"
+require_grep 'remote cache entry unusable for replica-timeout-contract: .*source cache blob missing:' "$ring_dir/reference.log"

@@ -12,7 +12,8 @@ use tempfile::NamedTempFile;
 use crate::execution_options::timeout_text;
 use crate::files::{copy_atomic, read_optional, write_atomic};
 use crate::fs_cache::{CacheEntry, FileCache, retired, touch};
-use crate::theory_manifest::{DAT_TOKEN, TheoryManifest, extra_role};
+use crate::status::Mode;
+use crate::theory_manifest::{DAT_TOKEN, TheoryManifest, extra_role, transient_stage_mldep};
 
 use crate::theory_manifest::TheoryMetadata;
 
@@ -20,6 +21,7 @@ pub(crate) struct TheoryCache<'a> {
     local: FileCache<'a>,
     remote: Option<&'a CacheClient>,
     trace: bool,
+    mode: Mode,
     demand: Mutex<BTreeSet<String>>,
     remote_hits: Mutex<BTreeSet<String>>,
     restore_warned: AtomicBool,
@@ -47,14 +49,29 @@ pub(crate) struct TheoryPolicy {
 
 impl<'a> TheoryCache<'a> {
     pub(crate) fn new(root: &'a Path, remote: Option<&'a CacheClient>) -> Self {
-        let trace = std::env::var("HOLBUILD_CACHE_TRACE").is_ok_and(|value| value != "0");
+        let trace = matches!(
+            std::env::var("HOLBUILD_CACHE_TRACE").as_deref(),
+            Ok("1" | "true" | "yes")
+        );
         Self {
             local: FileCache { root },
             remote,
             trace,
+            mode: Mode::Normal,
             demand: Mutex::default(),
             remote_hits: Mutex::default(),
             restore_warned: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn with_mode(mut self, mode: Mode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    fn trace(&self, message: impl std::fmt::Display) {
+        if self.trace {
+            self.mode.message_stdout(message).ok();
         }
     }
 
@@ -153,12 +170,10 @@ impl<'a> TheoryCache<'a> {
             files.check(manifest)
         };
         let reject_parents = |entry: &CacheEntry| {
-            if self.trace {
-                eprintln!(
-                    "holbuild: cache miss: {subject} source/dependency key={key} (parent outputs differ)"
-                );
-            }
-            self.local.drop_if_unchanged(entry)?;
+            self.trace(format_args!(
+                "holbuild: cache miss: {subject} source/dependency key={key} (parent outputs differ)"
+            ));
+            self.local.drop_if_unchanged(key, &entry.text)?;
             self.retry_parent_mismatch(key, policy.required, choices, files, &validate)
         };
         let outcome = match self.checked(key, policy.required, choices) {
@@ -167,11 +182,9 @@ impl<'a> TheoryCache<'a> {
                 other => other.map(Some),
             },
             Ok(None) => {
-                if self.trace {
-                    eprintln!(
-                        "holbuild: cache miss: {subject} source/dependency key={key} (no manifest)"
-                    );
-                }
+                self.trace(format_args!(
+                    "holbuild: cache miss: {subject} source/dependency key={key} (no manifest)"
+                ));
                 Ok(None)
             }
             Err(error) if disk_full(&error) => Err(error),
@@ -186,9 +199,9 @@ impl<'a> TheoryCache<'a> {
         match outcome {
             Ok(Some(metadata)) => {
                 touch(&self.local.action(key).join("manifest")).ok();
-                if self.trace {
-                    eprintln!("holbuild: cache hit: {subject} source/dependency key={key}");
-                }
+                self.trace(format_args!(
+                    "holbuild: cache hit: {subject} source/dependency key={key}"
+                ));
                 Ok(Some(metadata))
             }
             Ok(None) => Ok(None),
@@ -252,7 +265,7 @@ impl<'a> TheoryCache<'a> {
         };
         match self.install_entry(&entry, files, validate) {
             Err(error) if error.is::<ParentMismatch>() => {
-                self.local.drop_if_unchanged(&entry)?;
+                self.local.drop_if_unchanged(key, &entry.text)?;
                 Ok(None)
             }
             result => result.map(Some),
@@ -278,6 +291,16 @@ impl<'a> TheoryCache<'a> {
     ) -> Result<Option<CacheEntry>> {
         crate::fs_cache::require_digest(key)?;
         let local = read_optional(&self.local.action(key).join("manifest"))?;
+        if let Some(text) = local.as_deref()
+            && let Some(dep) = transient_stage_mldep(text)
+        {
+            let change = if self.local.drop_if_unchanged(key, text)? {
+                "deleted cache manifest"
+            } else {
+                "cache manifest not deleted because manifest changed"
+            };
+            bail!("cache manifest contains transient stage mldep: {dep}; {change}");
+        }
         let local = local
             .filter(|text| !retired(key, text))
             .map(|text| checked_entry(key, text, &accept))
@@ -297,6 +320,16 @@ impl<'a> TheoryCache<'a> {
         match self.hydrate(remote, key, policy, valid, false) {
             Ok(Some(entry)) => Ok(Some(entry)),
             Err(error) if required || disk_full(&error) => Err(error),
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::InvalidData) =>
+            {
+                eprintln!(
+                    "holbuild: warning: remote cache entry unusable for {key}: Error \"{error:#}\""
+                );
+                local
+            }
             Err(error) => {
                 self.warn_restore(&error);
                 local
@@ -313,10 +346,7 @@ impl<'a> TheoryCache<'a> {
         accept: impl Fn(&RemoteAction) -> bool,
         prefetch: bool,
     ) -> Result<Option<CacheEntry>> {
-        let Some(record) = remote
-            .get_action(key, policy, &accept)
-            .inspect_err(|error| self.warn_restore(error))?
-        else {
+        let Some(record) = remote.get_action_reporting_outages(key, policy, &accept)? else {
             return Ok(None);
         };
         let entry = CacheEntry::theory(key.to_owned(), record.manifest)?;
@@ -506,8 +536,8 @@ impl<'a> TheoryCache<'a> {
             revalidate: true,
             required: false,
         };
-        let mut resident = remote.get_action(key, policy, |_| true)?;
-        let mut publish_action = needs_remote_action(key, &local, &manifest, resident.as_ref())?;
+        let resident = remote.get_action(key, policy, |_| true)?;
+        needs_remote_action(key, &local, &manifest, resident.as_ref())?;
         let mut blobs = Vec::new();
         for digest in manifest.blobs.values().collect::<BTreeSet<_>>() {
             let path = self.local.blob(digest);
@@ -521,34 +551,82 @@ impl<'a> TheoryCache<'a> {
             manifest: local,
             blobs,
         };
-        for _ in 0..3 {
-            if !publish_action {
-                if self.trace {
-                    eprintln!("holbuild: remote cache published: {key}");
-                }
-                return Ok(());
-            }
-            if !remote.put_action(key, &record)? {
-                return Ok(());
-            }
-            resident = remote.get_action(
-                key,
-                CacheRead {
-                    required: true,
-                    ..policy
-                },
-                |_| true,
-            )?;
-            publish_action =
-                needs_remote_action(key, &record.manifest, &manifest, resident.as_ref())?;
-        }
-        if publish_action {
-            bail!("weaker proof-timeout observed after publication");
-        }
-        if self.trace {
+        if self.publish_remote_action(remote, key, &record, &manifest, resident, policy)?
+            && self.trace
+        {
             eprintln!("holbuild: remote cache published: {key}");
         }
         Ok(())
+    }
+
+    fn publish_remote_action(
+        &self,
+        remote: &CacheClient,
+        key: &str,
+        record: &RemoteAction,
+        manifest: &TheoryManifest,
+        mut resident: Option<RemoteAction>,
+        policy: CacheRead,
+    ) -> Result<bool> {
+        let repair = resident.is_some() && manifest.metadata.proof_timeout.is_some();
+        let required = CacheRead {
+            required: true,
+            ..policy
+        };
+        if resident
+            .as_ref()
+            .is_some_and(|entry| retired(key, &entry.manifest))
+        {
+            eprintln!(
+                "holbuild: warning: replacing remote cache entry {key}: it uses a retired format"
+            );
+            self.repair_replicas(remote, key, record, |entry| {
+                Ok(retired(key, &entry.manifest))
+            });
+            resident = remote.get_action(key, required, |_| true)?;
+            if resident
+                .as_ref()
+                .is_some_and(|entry| retired(key, &entry.manifest))
+            {
+                bail!(
+                    "could not replace remote cache entry {key}, which still uses a retired format"
+                );
+            }
+        }
+        for attempt in 0..=3 {
+            if !needs_remote_action(key, &record.manifest, manifest, resident.as_ref())? {
+                if repair {
+                    self.repair_replicas(remote, key, record, |entry| {
+                        needs_remote_action(key, &record.manifest, manifest, Some(entry))
+                            .map_err(io::Error::other)
+                    });
+                }
+                return Ok(true);
+            }
+            if attempt == 3 {
+                if resident.is_none() {
+                    bail!("action missing after publication");
+                }
+                bail!("weaker proof-timeout observed after publication");
+            }
+            if !remote.put_action(key, record)? {
+                return Ok(false);
+            }
+            resident = remote.get_action(key, required, |_| true)?;
+        }
+        Ok(false)
+    }
+
+    fn repair_replicas(
+        &self,
+        remote: &CacheClient,
+        key: &str,
+        record: &RemoteAction,
+        should_replace: impl Fn(&RemoteAction) -> io::Result<bool>,
+    ) {
+        if let Some(error) = remote.repair_action_replicas(key, record, should_replace) {
+            self.warn_restore(&error);
+        }
     }
 }
 

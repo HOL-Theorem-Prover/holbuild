@@ -56,28 +56,22 @@ fun refused name =
   (decode name 4; fail (name ^ " decoded")) handle HolbuildZstd.Error _ => ()
 
 val _ =
-  case OS.Process.getEnv "ZSTD_DECODE_EXPECT" of
-      SOME "unavailable" =>
-        if HolbuildZstd.available () then fail "libzstd loaded" else refused "small"
-    | _ =>
-        (List.app (fn (name, threads) =>
-           (decode name threads;
-            if HolbuildHash.read_binary_all (path name) = HolbuildHash.read_binary_all (path (name ^ ".out"))
-            then ()
-            else fail (name ^ " decoded wrongly with " ^ Int.toString threads ^ " threads")))
-           [("empty", 4), ("small", 4), ("frames", 1), ("frames", 4), ("frames", 16)];
-         refused "unsized";
-         refused "plain")
+  (List.app (fn name =>
+     (decode name 4;
+      if HolbuildHash.read_binary_all (path name) = HolbuildHash.read_binary_all (path (name ^ ".out"))
+      then ()
+      else fail (name ^ " decoded wrongly")))
+     ["empty", "small", "frames"];
+   refused "unsized";
+   refused "plain")
 val _ = print "zstd decode test passed\n"
 SML
 
-run_check() {
-  ZSTD_DECODE_DIR="$tmpdir" "${HOLBUILD_POLY:-poly}" < "$tmpdir/zstd-decode.sml" > "$tmpdir/$1.log" 2>&1 || {
-    cat "$tmpdir/$1.log" >&2
-    exit 1
-  }
-  require_grep "zstd decode test passed" "$tmpdir/$1.log"
+# The Rust cache checks the equivalent frames and streamed unsized frames in
+# its workspace tests. This leg still runs the SML reference decoder.
+log=$tmpdir/libzstd.log
+ZSTD_DECODE_DIR="$tmpdir" "${HOLBUILD_POLY:-poly}" < "$tmpdir/zstd-decode.sml" > "$log" 2>&1 || {
+  cat "$log" >&2
+  exit 1
 }
-
-run_check libzstd
-HOLBUILD_TEST_LIBZSTD=libholbuild-test-no-such-zstd.so ZSTD_DECODE_EXPECT=unavailable run_check without-libzstd
+require_grep "zstd decode test passed" "$log"

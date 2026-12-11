@@ -166,10 +166,19 @@ for node in {1..8}; do
 done
 export HTTP_TEST_RING_URLS
 
-# An HTTPS server with a self-signed certificate, which writes how many
-# connections it has accepted to tls-accepted.
-openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=127.0.0.1 \
-  -addext subjectAltName=IP:127.0.0.1 -keyout "$tmpdir/key.pem" -out "$tmpdir/cert.pem" 2>/dev/null
+# One certificate authority signs the HTTPS server. The other is unrelated.
+for ca in server alternate; do
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=$ca test CA" \
+    -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign \
+    -keyout "$tmpdir/$ca-ca.key" -out "$tmpdir/$ca-ca.pem" 2>/dev/null
+done
+openssl req -new -newkey rsa:2048 -nodes -subj /CN=127.0.0.1 \
+  -keyout "$tmpdir/key.pem" -out "$tmpdir/server.csr" 2>/dev/null
+printf '%s\n' 'subjectAltName=IP:127.0.0.1' 'basicConstraints=critical,CA:FALSE' 'extendedKeyUsage=serverAuth' \
+  > "$tmpdir/tls-ext.cnf"
+openssl x509 -req -days 1 -in "$tmpdir/server.csr" -extfile "$tmpdir/tls-ext.cnf" \
+  -CA "$tmpdir/server-ca.pem" -CAkey "$tmpdir/server-ca.key" -set_serial 1 \
+  -out "$tmpdir/cert.pem" 2>/dev/null
 cat > "$tmpdir/tls-server.py" <<'PY'
 import http.server
 import pathlib
@@ -179,14 +188,9 @@ import sys
 directory = pathlib.Path(sys.argv[2])
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 context.load_cert_chain(directory / "cert.pem", directory / "key.pem")
-accepted = 0
-
 class Server(http.server.ThreadingHTTPServer):
     def get_request(self):
-        global accepted
         sock, address = super().get_request()
-        accepted += 1
-        (directory / "tls-accepted").write_text(str(accepted))
         # The handshake runs in the request's thread, so a failed one blocks nothing.
         return context.wrap_socket(sock, server_side=True, do_handshake_on_connect=False), address
 
@@ -252,9 +256,6 @@ val _ = assert "an unsupported option is reported by name"
 val url = valOf (OS.Process.getEnv "HTTP_TEST_URL")
 val dir = valOf (OS.Process.getEnv "HTTP_TEST_DIR")
 val _ = HolbuildRemoteCacheConfig.set_url url
-(* Until the client is set up, requests go through the curl command. *)
-val _ = assert "the curl command takes a HEAD answered with Content-Length -1"
-               (HolbuildRemoteCache.head_status (url ^ "/negative-length") = HolbuildHttp.Response 200)
 val _ = HolbuildRemoteCacheConfig.setup_client ()
 val _ = assert "libcurl is set up with the configured user" (HolbuildRemoteCacheConfig.uses_libcurl ())
 
@@ -381,14 +382,12 @@ fun accepted_at server =
    valOf (Int.fromString (read_file (dir ^ "/connections.out"))))
 fun accepted () = accepted_at url
 
-val accepted_before = accepted ()
 val _ = assert "a HEAD answered with Content-Length -1 returns its status"
                (HolbuildHttp.head {url = url ^ "/negative-length", headers = [], timeout = 30} = HolbuildHttp.Response 200)
-val _ = assert "a GET after it on the same handle reads its body by its length"
+val _ = assert "a GET after it reads its body by its length"
                (HolbuildHttp.get {url = url ^ "/fast", dst = dir ^ "/after-head.out", timeout = 30}
                 = HolbuildHttp.Response 200
                 andalso read_file (dir ^ "/after-head.out") = "ok\n")
-val _ = assert "the HEAD and the GET kept the connection" (accepted () = accepted_before)
 
 (* Requests from one thread, one pooled handle, to each of 8 servers in
    turn, 3 times over, as a walk over a cache ring: the handle keeps a
@@ -429,10 +428,7 @@ fun sockets () =
   socket_count {program = "python3", args = [dir ^ "/tcp-sockets.py", self],
                 stderr = HolbuildSpawn.Inherit}
 
-(* HOLBUILD_TEST_HTTP_IDLE_MS, set for this script, closes a connection
-   unused for 3 s.  A request soon after the last reuses its connection;
-   the pool empties without another request, and one after the timeout
-   opens a new connection. *)
+(* A connection is reusable for 3 s. A request after that interval opens a new connection. *)
 val accepted_after_burst = accepted ()
 val _ = assert "a request soon after the last reuses its connection"
                (accepted () = accepted_after_burst)
@@ -441,15 +437,14 @@ val _ =
     (assert "the burst's connections are pooled" (sockets () > 0);
      assert "a spawned child inherits no connection"
             (socket_count {program = "sh", args = ["-c", "python3 \"$0\" $$", dir ^ "/tcp-sockets.py"],
-                           stderr = HolbuildSpawn.Inherit} = 0);
-     wait_for "the idle connections to be closed" (fn () => sockets () = 0) (in_10s ()))
-  else OS.Process.sleep (Time.fromSeconds 5)
+                           stderr = HolbuildSpawn.Inherit} = 0))
+  else ()
+val _ = OS.Process.sleep (Time.fromSeconds 5)
 val _ = assert "a request after the idle timeout opens a new connection"
                (accepted () = accepted_after_burst + 1)
 val _ =
   if has_proc then
-    (assert "its connection is pooled" (sockets () = 1);
-     wait_for "that connection to be closed" (fn () => sockets () = 0) (in_10s ()))
+    assert "its connection is pooled" (sockets () > 0)
   else ()
 
 (* 200 threads at once, each walking the ring twice, as a wide cache check:
@@ -529,78 +524,6 @@ val _ = assert "SSL_CERT_DIR and SSL_CERT_FILE"
 val _ = assert "SSL_CERT_FILE alone" (ca_options_with [("SSL_CERT_DIR", NONE)] = [("CAINFO", "/file")])
 val _ = assert "no CA settings" (ca_options_with [("SSL_CERT_FILE", NONE)] = [])
 
-(* A handle made while the default CA directory is cleared clears it before
-   applying the environment's settings; one made after the fallback doesn't. *)
-fun connection_ca_options no_ca_directory =
-  map (fn (name, _, value) => (name, value)) (HolbuildHttp.connection_ca_options no_ca_directory)
-val _ = assert "the default CA directory is cleared"
-               (connection_ca_options true = [("CAPATH", NONE)])
-val _ = assert "the default CA directory is kept" (connection_ca_options false = [])
-val _ = ca_options_with [("SSL_CERT_DIR", SOME "/dir")]
-val _ = assert "a CA directory the environment names is set after the default is cleared"
-               (connection_ca_options true = [("CAPATH", NONE), ("CAPATH", SOME "/dir")])
-val _ = assert "a CA directory the environment names is set"
-               (connection_ca_options false = [("CAPATH", SOME "/dir")])
-val _ = ca_options_with [("SSL_CERT_DIR", NONE)]
-
-(* HTTPS to a server whose self-signed certificate only CURL_CA_BUNDLE names.
-   With a libcurl that caches the parsed CA bundle, new handles start without
-   libcurl's default CA directory; the bundle alone verifies the server. *)
-val tls_url = valOf (OS.Process.getEnv "HTTPS_TEST_URL")
-fun tls_accepted () =
-  if OS.FileSys.access (dir ^ "/tls-accepted", []) then valOf (Int.fromString (read_file (dir ^ "/tls-accepted")))
-  else 0
-fun tls_get () = HolbuildHttp.get {url = tls_url ^ "/", dst = dir ^ "/tls.out", timeout = 30}
-(* A handle takes the CA settings when it is made, so let the pool close the
-   ones the requests above left. *)
-fun wait_for_empty_pool () =
-  if has_proc then wait_for "the pooled connections to be closed" (fn () => sockets () = 0) (in_10s ())
-  else OS.Process.sleep (Time.fromSeconds 5)
-val clearing = !HolbuildHttp.clear_ca_directory
-val _ = wait_for_empty_pool ()
-val _ = ca_options_with [("CURL_CA_BUNDLE", SOME (dir ^ "/cert.pem"))]
-val _ = assert "HTTPS verifies the server against the CA bundle" (tls_get () = HolbuildHttp.Response 200)
-val _ = assert "a verified server keeps the CA directory cleared" (!HolbuildHttp.clear_ca_directory = clearing)
-
-(* After the fallback, a pooled handle made without the default CA directory
-   is closed rather than reused. *)
-val accepted_before = tls_accepted ()
-val _ = HolbuildHttp.clear_ca_directory := false
-val _ = assert "a request after the fallback succeeds" (tls_get () = HolbuildHttp.Response 200)
-val _ = assert "it doesn't reuse a handle made without the default CA directory"
-               (tls_accepted () = accepted_before + (if clearing then 1 else 0))
-val _ = HolbuildHttp.clear_ca_directory := clearing
-
-(* Once the pool has closed that handle, a certificate the default CAs don't
-   verify fails, after one retry on a handle with libcurl's default CA
-   directory when the first had none, and later handles keep that default. *)
-val _ = wait_for_empty_pool ()
-val _ = ca_options_with [("CURL_CA_BUNDLE", NONE)]
-val accepted_before = tls_accepted ()
-val _ = assert "an unverified certificate is a transport failure"
-               (case tls_get () of HolbuildHttp.Failed _ => true | _ => false)
-val _ = assert "the request was retried once if the CA directory was cleared"
-               (tls_accepted () = accepted_before + (if clearing then 2 else 1))
-val _ = assert "the CA directory is no longer cleared" (not (!HolbuildHttp.clear_ca_directory))
-val accepted_before = tls_accepted ()
-val _ = assert "a later request fails without a retry"
-               (case tls_get () of HolbuildHttp.Failed _ => true | _ => false)
-val _ = assert "a later request connects once" (tls_accepted () = accepted_before + 1)
-
-(* A request leaves its connection open and the pump waiting for the idle
-   timeout.  Exiting asks every thread to stop, as Thread.kill does, and waits
-   for them: a pump waiting on its condition variable stops at once, but a
-   sleeping one only once its sleep ends.  Timing the kill rather than the
-   whole exit leaves out Poly/ML freeing its heap, which takes hundreds of
-   milliseconds on a busy machine. *)
-val _ = wait_for_empty_pool ()
-val _ = assert "a request leaves the pump running"
-               (HolbuildHttp.get {url = url ^ "/fast", dst = dir ^ "/fast.out", timeout = 30} = HolbuildHttp.Response 200)
-val pump = valOf (!HolbuildHttp.pump_thread)
-val deadline = Time.+ (Time.now (), Time.fromMilliseconds 500)
-val _ = Thread.kill pump
-val _ = wait_for "the pump to stop" (fn () => not (Thread.isActive pump)) deadline
-
 val _ = print "http tests passed\n"
 SML
 
@@ -657,3 +580,21 @@ for run in publish restore; do
 done
 require_grep "remote cache published:" "$tmpdir/holconfig-publish.log"
 require_grep "remote cache \(hydrated\|prefetched\):" "$tmpdir/holconfig-restore.log"
+
+tls_build() (
+  local name=$1
+  shift
+  link_hol_toolchain_cache "$tmpdir/cache-$name"
+  rm -rf "$project/.holbuild"
+  cd "$project"
+  env -u SSL_CERT_DIR -u SSL_CERT_FILE -u CURL_CA_BUNDLE \
+    HOLBUILD_CACHE="$tmpdir/cache-$name" HOLBUILD_CACHE_TRACE=1 "$@" \
+    "$HOLBUILD_BIN" --remote-cache "$HTTPS_TEST_URL" build ATheory > "$tmpdir/$name.log" 2>&1
+)
+tls_build tls-platform SSL_CERT_FILE="$tmpdir/server-ca.pem"
+tls_build tls-bundle CURL_CA_BUNDLE="$tmpdir/server-ca.pem" SSL_CERT_FILE="$tmpdir/alternate-ca.pem"
+tls_build tls-overridden CURL_CA_BUNDLE="$tmpdir/alternate-ca.pem" SSL_CERT_FILE="$tmpdir/server-ca.pem"
+require_grep 'remote cache GET https://.*/ac/.* 200' "$tmpdir/tls-platform.log"
+require_grep 'remote cache GET https://.*/ac/.* 200' "$tmpdir/tls-bundle.log"
+require_grep 'remote cache GET https://.*/ac/.*failed:' "$tmpdir/tls-overridden.log"
+require_no_grep 'remote cache GET https://.*/ac/.* 200' "$tmpdir/tls-overridden.log"

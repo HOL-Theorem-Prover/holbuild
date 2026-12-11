@@ -1,6 +1,7 @@
 mod checkpoints;
 mod worker;
 
+pub(crate) use checkpoints::Budget;
 pub(crate) use worker::WorkerCap;
 
 use std::collections::BTreeSet;

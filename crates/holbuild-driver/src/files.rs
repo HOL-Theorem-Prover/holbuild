@@ -73,6 +73,16 @@ pub(crate) fn remove_if_present(path: &Path) -> io::Result<()> {
     }
 }
 
+pub(crate) fn test_signal(variable: &str) -> io::Result<()> {
+    if let Some(path) = std::env::var_os(variable) {
+        fs::write(path, "observed\n")?;
+    }
+    if let Some(path) = std::env::var_os(format!("{variable}_GATE")) {
+        fs::read(path)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn remove_tree(path: &Path) -> anyhow::Result<()> {
     if ["", ".", "/"]
         .into_iter()
