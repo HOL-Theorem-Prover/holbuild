@@ -197,10 +197,14 @@ impl TheoryKeys<'_> {
 }
 
 pub(crate) fn dat_parent_names(path: &Path) -> io::Result<Vec<String>> {
+    Ok(dat_parents(path)?.into_keys().collect())
+}
+
+pub(crate) fn dat_parents(path: &Path) -> io::Result<BTreeMap<String, String>> {
     let header = dat_header(path)?;
     Ok(parse_dat_parent_hashes(&header)
-        .keys()
-        .map(|&name| name.to_owned())
+        .into_iter()
+        .map(|(name, hash)| (name.to_owned(), hash.to_owned()))
         .collect())
 }
 
@@ -258,13 +262,14 @@ fn quoted_hash(text: &str) -> Option<&str> {
 pub(crate) fn dat_parents_match<'a>(
     dat: &Path,
     parents: impl Iterator<Item = (&'a str, std::path::PathBuf)>,
+    hash: impl Fn(&Path) -> io::Result<String>,
 ) -> io::Result<bool> {
     let header = dat_header(dat)?;
     let records = parse_dat_parent_hashes(&header);
     Ok(parents.into_iter().all(|(name, path)| {
         records
             .get(name)
-            .is_none_or(|recorded| dat_hash(&path).is_ok_and(|hash| hash == *recorded))
+            .is_none_or(|recorded| hash(&path).is_ok_and(|found| found == *recorded))
     }))
 }
 

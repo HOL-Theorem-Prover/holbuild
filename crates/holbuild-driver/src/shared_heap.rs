@@ -164,7 +164,7 @@ impl SharedHeap<'_> {
         let hash = blob.digest();
         let family = StateFamily::open(&self.store, hash)?;
         let path = family.blob(hash);
-        if file_sha256(&path).is_ok_and(|actual| actual == hash) {
+        if path.is_file() {
             phases.store_hit();
         } else {
             let fetched = phases.measure(Step::Fetch, || {

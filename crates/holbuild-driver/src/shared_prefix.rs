@@ -284,7 +284,7 @@ impl<'a> SharedPrefix<'a> {
     }
 
     fn fetch(&self, key: &str, blob: &CacheBlob, destination: &Path) -> Result<()> {
-        if file_sha256(destination).is_ok_and(|hash| hash == blob.digest()) {
+        if destination.is_file() {
             self.phases.store_hit();
             return Ok(());
         }

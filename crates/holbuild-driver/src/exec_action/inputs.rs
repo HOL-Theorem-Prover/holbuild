@@ -1,11 +1,17 @@
+mod light;
+
+pub(super) use self::light::LightInputs;
+
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use anyhow::Result;
 use holbuild_core::{
     ActionSpec, LibraryObject, SpecDirective, SpecFile, SpecFileRole, SpecLoad, SpecTheory,
-    file_sha256,
+    file_sha256, sha256_hex,
 };
 
 use crate::cancellation::Cancellation;
@@ -18,7 +24,8 @@ use crate::plan::LoadOrder;
 use crate::remote::CacheClient;
 use crate::theory_cache::{TheoryCache, TheoryFiles, TheoryPolicy};
 
-use super::path::hex_digest;
+use super::path::{hex_digest, safe_relative};
+use super::resident::Resident;
 use super::{missing, missing_theory, reject};
 
 pub(super) struct WorkerFiles<'a> {
@@ -26,6 +33,7 @@ pub(super) struct WorkerFiles<'a> {
     pub(super) cache: &'a CacheClient,
     pub(super) local: FileCache<'a>,
     pub(super) cancel: &'a Cancellation,
+    pub(super) resident: &'a Mutex<Resident>,
 }
 
 impl<'a> WorkerFiles<'a> {
@@ -34,12 +42,14 @@ impl<'a> WorkerFiles<'a> {
         cache: &'a CacheClient,
         cache_dir: &'a Path,
         cancel: &'a Cancellation,
+        resident: &'a Mutex<Resident>,
     ) -> Self {
         Self {
             root,
             cache,
             local: FileCache { root: cache_dir },
             cancel,
+            resident,
         }
     }
 
@@ -51,7 +61,24 @@ impl<'a> WorkerFiles<'a> {
     }
 
     pub(super) fn install_file(&self, file: &SpecFile, destination: &Path) -> Result<()> {
-        self.install_blob(&file.sha256, Some(file.size), destination)
+        let kept = destination.starts_with(self.root.join(".holbuild/action-src"));
+        if kept
+            && self
+                .resident
+                .lock()
+                .expect("action resident")
+                .keep_file(destination, &file.sha256)
+        {
+            return Ok(());
+        }
+        self.install_blob(&file.sha256, Some(file.size), destination)?;
+        if kept {
+            self.resident
+                .lock()
+                .expect("action resident")
+                .file(destination.to_owned(), file.sha256.clone());
+        }
+        Ok(())
     }
 
     fn install_blob(&self, hash: &str, size: Option<u64>, path: &Path) -> Result<()> {
@@ -131,20 +158,56 @@ impl<'a> WorkerFiles<'a> {
         Ok(())
     }
 
+    pub(super) fn prepare_theory(
+        &self,
+        source: PathBuf,
+        dependencies: &[&SpecTheory],
+        directives: &[&SpecDirective],
+    ) -> Result<()> {
+        let mut wanted = BTreeSet::from([source]);
+        wanted.extend(dependencies.iter().map(|dep| self.stem(dep)));
+        wanted.extend(directives.iter().filter_map(|line| match line {
+            SpecDirective::File(SpecFileRole::Library, file) => Some(self.root.join(&file.path)),
+            SpecDirective::Library { stem, object, .. } => {
+                Some(self.library_manifest(stem, *object))
+            }
+            _ => None,
+        }));
+        self.resident
+            .lock()
+            .expect("action resident")
+            .prepare(&wanted)?;
+        Ok(())
+    }
+
     pub(super) fn restore_dependencies(
         &self,
         cache: &TheoryCache<'_>,
         dependencies: &[&SpecTheory],
         directives: &[&SpecDirective],
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let policy = TheoryPolicy {
             timeout: None,
             allow_timeout_discrepancy: true,
             require_trace: false,
             required: true,
         };
+        let mut installed = 0;
         for dep in dependencies {
             let stem = self.stem(dep);
+            let manifest = self.local.action(&dep.key).join("manifest");
+            if self.resident.lock().expect("action resident").keep_theory(
+                &stem,
+                &dep.target,
+                &dep.key,
+                &manifest,
+            )? {
+                continue;
+            }
+            self.resident
+                .lock()
+                .expect("action resident")
+                .forget(&stem)?;
             let sig = stem.with_added_extension("sig");
             let sml = stem.with_added_extension("sml");
             let files = TheoryFiles {
@@ -154,38 +217,52 @@ impl<'a> WorkerFiles<'a> {
                 trace: &stem.with_added_extension("tr.gz"),
                 extra: None,
             };
-            let metadata = cache
-                .restore(&dep.key, &dep.target, &policy, &files, |_| Ok(()))?
+            let entry = cache
+                .restore_entry(&dep.key, &dep.target, &policy, &files, |_| Ok(()))?
                 .ok_or_else(|| missing_theory(dep.key.clone()))?;
-            self.theory_objects(&stem, &sig, &sml, dependencies, directives, &metadata)?;
+            let metadata = &entry.manifest.metadata;
+            for (path, text) in self.theory_objects(&stem, dependencies, directives, metadata)? {
+                write_atomic(&path, &text)?;
+                write_atomic(&hol_objs_copy(&path), &text)?;
+            }
+            let extras = self.root.join(".holbuild/action-extra").join(&dep.key);
+            for (role, digest) in &entry.manifest.blobs {
+                if let Some(name) = role.strip_prefix("extra:") {
+                    let name = crate::analysis::unescape(name);
+                    safe_relative(&name)?;
+                    copy_atomic(&self.local.blob(digest), &extras.join(name))?;
+                }
+            }
+            installed += 1;
+            self.resident.lock().expect("action resident").theory(
+                stem,
+                &dep.target,
+                &dep.key,
+                entry.source,
+                metadata,
+            )?;
         }
-        Ok(())
+        Ok(installed)
     }
 
     fn theory_objects(
         &self,
         stem: &Path,
-        sig: &Path,
-        sml: &Path,
         dependencies: &[&SpecTheory],
         directives: &[&SpecDirective],
         metadata: &crate::theory_manifest::TheoryMetadata,
-    ) -> Result<()> {
+    ) -> Result<[(PathBuf, String); 2]> {
         let mut stems = resolve_generated_loads(metadata.load_names(), |name| {
             self.resolve_load(name, dependencies, directives)
         })?;
-        stems.push(sml.display().to_string());
-        for (path, text) in [
+        stems.push(stem.with_added_extension("sml").display().to_string());
+        Ok([
             (
                 stem.with_added_extension("ui"),
-                format!("{}\n", sig.display()),
+                format!("{}\n", stem.with_added_extension("sig").display()),
             ),
             (stem.with_added_extension("uo"), kv::render(&stems)),
-        ] {
-            write_atomic(&path, &text)?;
-            write_atomic(&hol_objs_copy(&path), &text)?;
-        }
-        Ok(())
+        ])
     }
 
     fn resolve_load(
@@ -246,23 +323,39 @@ impl<'a> WorkerFiles<'a> {
                     loads,
                     ..
                 } => {
-                    let extension = match object {
-                        LibraryObject::Implementation => "uo",
-                        LibraryObject::Signature => "ui",
-                    };
                     let paths = loads
                         .iter()
                         .map(|load| self.resolve(load))
                         .collect::<Vec<_>>();
                     let text = kv::render(&paths);
-                    let path = self.root.join(stem).with_added_extension(extension);
-                    write_atomic(&path, &text)?;
-                    write_atomic(&hol_objs_copy(&path), &text)?;
+                    let path = self.library_manifest(stem, *object);
+                    let hash = sha256_hex(&text);
+                    if !self
+                        .resident
+                        .lock()
+                        .expect("action resident")
+                        .keep_manifest(&path, &hash)
+                    {
+                        write_atomic(&path, &text)?;
+                        write_atomic(&hol_objs_copy(&path), &text)?;
+                        self.resident
+                            .lock()
+                            .expect("action resident")
+                            .manifest(path, hash);
+                    }
                 }
                 _ => {}
             }
         }
         Ok(())
+    }
+
+    fn library_manifest(&self, stem: &str, object: LibraryObject) -> PathBuf {
+        let extension = match object {
+            LibraryObject::Implementation => "uo",
+            LibraryObject::Signature => "ui",
+        };
+        self.root.join(stem).with_added_extension(extension)
     }
 
     pub(super) fn load_names<'b>(

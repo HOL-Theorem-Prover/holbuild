@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::io;
 use std::path::Path;
 
 use anyhow::Result;
@@ -11,6 +12,7 @@ use crate::kv;
 use crate::theory_cache::TheoryCache;
 use crate::theory_keys::{dat_hash, dat_parents_match};
 
+use super::super::inputs::LightInputs;
 use super::super::path::hex_digest;
 use super::policy::WorkerPolicy;
 use super::spec::TheorySpec;
@@ -23,7 +25,12 @@ pub(super) struct Cutoff {
 }
 
 impl Cutoff {
-    pub(super) fn observe(action: &ActionSpec, plan: &TheorySpec<'_>, root: &Path) -> Result<Self> {
+    pub(super) fn observe(
+        action: &ActionSpec,
+        plan: &TheorySpec<'_>,
+        root: &Path,
+        light: Option<&LightInputs>,
+    ) -> Result<Self> {
         let own = action.key_text.lines().map(unkeyed_dep);
         let self_key = sha256_hex(kv::render(
             &std::iter::once("holbuild-remote-self-input-v1")
@@ -36,7 +43,7 @@ impl Cutoff {
             lines.push(format!(
                 "theory-file {} {}",
                 path.display(),
-                dat_hash(&path)?
+                input_hash(light, &path, dat_hash)?
             ));
         }
         for dependency in &plan.deps {
@@ -46,7 +53,7 @@ impl Cutoff {
                 lines.push(format!(
                     "theory-file {} {}",
                     path.display(),
-                    file_sha256(&path)?
+                    input_hash(light, &path, file_sha256)?
                 ));
             }
         }
@@ -122,6 +129,7 @@ impl Cutoff {
         plan: &TheorySpec<'_>,
         policy: &WorkerPolicy,
         root: &Path,
+        light: Option<&LightInputs>,
     ) -> Result<bool> {
         let method = CacheRead::default();
         let Some(record) = remote.get_action(&self.pair, method, |_| true)? else {
@@ -161,8 +169,11 @@ impl Cutoff {
             return Ok(false);
         }
         let manifest = crate::theory_manifest::TheoryManifest::parse(&entry.text, prior)?;
-        let dat = cache.blob(&manifest.blobs["dat"]);
-        if !dat_parents_match(&dat, plan.deps.iter().map(|dep| parent(root, dep)))? {
+        if !dat_parents_match(
+            &cache.blob(&manifest.blobs["dat"]),
+            plan.deps.iter().map(|dep| parent(root, dep)),
+            |path| input_hash(light, path, dat_hash),
+        )? {
             return Ok(false);
         }
         if policy.check_only {
@@ -190,6 +201,16 @@ impl Cutoff {
     }
 }
 
+fn input_hash(
+    light: Option<&LightInputs>,
+    path: &Path,
+    hash: impl FnOnce(&Path) -> io::Result<String>,
+) -> io::Result<String> {
+    light
+        .and_then(|light| light.hash(path))
+        .map_or_else(|| hash(path), |known| Ok(known.to_owned()))
+}
+
 fn unkeyed_dep(line: &str) -> &str {
     if line.starts_with("dep=") {
         line.split_once('@').map_or(line, |(target, _)| target)
@@ -198,7 +219,7 @@ fn unkeyed_dep(line: &str) -> &str {
     }
 }
 
-fn parent<'a>(root: &Path, dependency: &'a SpecTheory) -> (&'a str, std::path::PathBuf) {
+pub(super) fn parent<'a>(root: &Path, dependency: &'a SpecTheory) -> (&'a str, std::path::PathBuf) {
     let name = dependency
         .target
         .rsplit_once(':')

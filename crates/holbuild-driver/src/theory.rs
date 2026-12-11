@@ -73,6 +73,7 @@ pub(crate) struct WorkerChild<'a> {
     pub(crate) capture: Option<Capture>,
     pub(crate) prefix: Option<&'a SharedPrefix<'a>>,
     pub(crate) restore: &'a RestorePhases,
+    pub(crate) hydrate: &'a (dyn Fn() -> Result<()> + Sync),
     pub(crate) phases: &'a WorkerPhases,
 }
 
@@ -185,6 +186,15 @@ impl<'a> Theory<'a> {
 
     pub(crate) fn stage_root(&self) -> &Path {
         &self.stage_root
+    }
+
+    pub(crate) fn peak_rss_mb(&self) -> Option<u64> {
+        let report = fs::read_to_string(self.stage.join("holbuild-peak-rss.txt")).ok()?;
+        let fields: Vec<_> = report.split_whitespace().collect();
+        if let ["VmHWM:", kb, "kB"] = fields.as_slice() {
+            return kb.parse::<u64>().ok().map(|kb| kb / 1024);
+        }
+        None
     }
 
     pub(crate) fn build(
@@ -765,6 +775,9 @@ impl<'a> Theory<'a> {
     }
 
     fn run_fresh(&self, run: &TheoryRun<'_>) -> Result<i32> {
+        if let Some(worker) = self.worker {
+            (worker.hydrate)()?;
+        }
         let checkpoint = if run.checkpoint_mode.saves_deps() {
             Some([
                 run.checkpoint.path.display().to_string(),

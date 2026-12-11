@@ -1,4 +1,5 @@
 mod cutoff;
+mod hydrate;
 mod policy;
 mod preloads;
 mod shared;
@@ -27,6 +28,7 @@ use crate::toolchain::Toolchain;
 use crate::worker_phases::WorkerPhases;
 
 use self::cutoff::Cutoff;
+use self::hydrate::Hydration;
 use self::policy::WorkerPolicy;
 use self::spec::TheorySpec;
 use super::inputs::WorkerFiles;
@@ -79,25 +81,38 @@ impl Execution<'_, '_> {
         let remote = inputs.cache;
         let cache = TheoryCache::new(cache_dir, Some(remote));
         let forced = policy.force || policy.execution.tracing.steps;
-        if !policy.check_only && !forced && cached(remote, plan, policy)? {
+        let path = root
+            .join(".holbuild/action-src")
+            .join(plan.package)
+            .join(&plan.source.path);
+        inputs.prepare_theory(path, &plan.deps, &plan.files)?;
+        let source = stage_source(plan, root, inputs)?;
+        inputs.library_inputs(&plan.files)?;
+        let hydration = Hydration::new(inputs, &cache, plan, policy.check_only)?;
+        if !forced && action_cached(inputs, &cache, plan, policy)? {
+            hydration.install()?;
+            hydration.record(self.result);
             return Ok(ResultStatus::Cached);
         }
         let toolchain = toolchain(action, cache_dir, remote)?;
-        let source = stage_source(plan, root, inputs)?;
-        inputs.library_inputs(&plan.files)?;
-        inputs.restore_dependencies(&cache, &plan.deps, &plan.files)?;
-        if policy.check_only && !forced && cached(remote, plan, policy)? {
-            return Ok(ResultStatus::Cached);
-        }
-        let cutoff = Cutoff::observe(action, plan, root)
+        let cutoff = Cutoff::observe(action, plan, root, hydration.light.as_ref())
             .map_err(|error| {
                 eprintln!("holbuild: warning: no early cutoff: {error:#}");
             })
             .ok();
-        if !forced && reuse_cutoff(cutoff.as_ref(), &cache, inputs, plan, policy) {
+        if !forced && reuse_cutoff(cutoff.as_ref(), &cache, inputs, plan, policy, &hydration) {
+            hydration.install()?;
+            hydration.record(self.result);
             return Ok(ResultStatus::Cached);
         }
-        let status = self.build(&cache, &source, &toolchain, cutoff.as_ref())?;
+        let status = self.build(&cache, &source, &toolchain, cutoff.as_ref(), &hydration);
+        hydration.record(self.result);
+        inputs
+            .resident
+            .lock()
+            .expect("action resident")
+            .scratch(&root.join(plan.stem), plan.key.to_owned())?;
+        let status = status?;
         if status == ResultStatus::Built
             && !policy.check_only
             && let Some(cutoff) = cutoff
@@ -113,6 +128,7 @@ impl Execution<'_, '_> {
         source: &Source,
         toolchain: &Toolchain,
         cutoff: Option<&Cutoff>,
+        hydration: &Hydration<'_, '_>,
     ) -> Result<ResultStatus> {
         let inputs = self.inputs;
         let plan = self.plan;
@@ -120,6 +136,7 @@ impl Execution<'_, '_> {
         let root = inputs.root;
         let cache_dir = inputs.local.root;
         let restore = RestorePhases::default();
+        let install = || hydration.install();
         let phases = WorkerPhases::default();
         let mut worker = WorkerChild {
             env: super::private_environment(root)?,
@@ -127,6 +144,7 @@ impl Execution<'_, '_> {
             capture: None,
             prefix: None,
             restore: &restore,
+            hydrate: &install,
             phases: &phases,
         };
         let (loads, context) = self.context(cutoff, toolchain, &worker);
@@ -218,16 +236,49 @@ impl Execution<'_, '_> {
     }
 }
 
+fn action_cached(
+    inputs: &WorkerFiles<'_>,
+    cache: &TheoryCache<'_>,
+    plan: &TheorySpec<'_>,
+    policy: &WorkerPolicy,
+) -> Result<bool> {
+    if !policy.check_only
+        && cache.repair_worker_entry(
+            plan.key,
+            |manifest| acceptable(plan, policy, manifest),
+            |dat| {
+                let parents = plan.deps.iter().map(|dep| cutoff::parent(inputs.root, dep));
+                Ok(crate::theory_keys::dat_parents_match(
+                    dat,
+                    parents,
+                    crate::theory_keys::dat_hash,
+                )?)
+            },
+        )?
+    {
+        return Ok(true);
+    }
+    cached(inputs.cache, plan, policy)
+}
+
 fn reuse_cutoff(
     cutoff: Option<&Cutoff>,
     cache: &TheoryCache<'_>,
     inputs: &WorkerFiles<'_>,
     plan: &TheorySpec<'_>,
     policy: &WorkerPolicy,
+    hydration: &Hydration<'_, '_>,
 ) -> bool {
     cutoff.is_some_and(|cutoff| {
         cutoff
-            .reuse(cache, inputs.cache, plan, policy, inputs.root)
+            .reuse(
+                cache,
+                inputs.cache,
+                plan,
+                policy,
+                inputs.root,
+                hydration.light.as_ref(),
+            )
             .unwrap_or_else(|error| {
                 eprintln!("holbuild: warning: early cutoff failed, building: {error:#}");
                 false
@@ -292,6 +343,7 @@ fn evaluate(
         inputs.stage_theory_inputs(stage, plan.source, &plan.files, &plan.extra_outputs)
     });
     let finished = now_ms();
+    result.peak_rss_mb = theory.peak_rss_mb();
     result.phases_ms.insert("holend".to_owned(), finished);
     result
         .phases_ms
@@ -344,19 +396,25 @@ fn cached(remote: &CacheClient, plan: &TheorySpec<'_>, policy: &WorkerPolicy) ->
         revalidate: false,
     };
     let Some(entry) = remote.get_action(plan.key, read, |entry| {
-        TheoryManifest::parse(&entry.manifest, plan.key).is_ok_and(|manifest| {
-            policy.budget.step.is_none_or(|timeout| {
-                manifest
-                    .metadata
-                    .proof_timeout
-                    .is_some_and(|built| built <= timeout)
-            })
-        })
+        TheoryManifest::parse(&entry.manifest, plan.key)
+            .is_ok_and(|manifest| acceptable(plan, policy, &manifest))
     })?
     else {
         return Ok(false);
     };
     Ok(remote.has_blobs(&entry, read)?)
+}
+
+fn acceptable(plan: &TheorySpec<'_>, policy: &WorkerPolicy, manifest: &TheoryManifest) -> bool {
+    manifest
+        .check_extra_outputs(plan.extra_outputs.iter().copied())
+        .is_ok()
+        && policy.budget.step.is_none_or(|timeout| {
+            manifest
+                .metadata
+                .proof_timeout
+                .is_some_and(|built| built <= timeout)
+        })
 }
 
 fn stage_source(plan: &TheorySpec<'_>, root: &Path, inputs: &WorkerFiles<'_>) -> Result<Source> {

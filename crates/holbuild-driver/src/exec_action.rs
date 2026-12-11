@@ -2,6 +2,7 @@ mod child;
 mod diagnostics;
 mod inputs;
 mod path;
+mod resident;
 mod run;
 mod spec;
 mod theory;
@@ -14,7 +15,7 @@ use std::io::{self, Write as _};
 use std::num::NonZeroU32;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -38,6 +39,7 @@ use crate::shared_prefix::PrefixUpload;
 use crate::toolchain::Toolchain;
 use child::now_ms;
 use inputs::WorkerFiles;
+use resident::Resident;
 use run::RunStage;
 use spec::RunPlan;
 
@@ -176,7 +178,7 @@ fn run(options: Options) -> Result<()> {
     let cache = open_cache("exec-action", options.cache_url.as_deref());
     let outcome = match &cache {
         Ok(cache) => {
-            let files = WorkerFiles::new(&root.path, cache, cache_dir, &cancel);
+            let files = WorkerFiles::new(&root.path, cache, cache_dir, &cancel, &root.resident);
             let mut outcome = execute(&options, &files, &mut result, &mut publications);
             if interrupt.stopped() {
                 outcome = Err(fail(ActionFailure::Unavailable, "interrupted"));
@@ -281,6 +283,7 @@ fn action_lock(cache: &Path) -> Result<RecordLock> {
 
 struct ActionRoot {
     path: PathBuf,
+    resident: Mutex<Resident>,
     _lock: RecordLock,
 }
 
@@ -289,17 +292,26 @@ impl ActionRoot {
         let lock = action_lock(cache)?;
         let path = cache.join("action");
         let checkpoints = cache.join("checkpoints");
-        remove_worker_tree(&path)?;
+        let resident = Mutex::new(Resident::take(&path)?);
         remove_worker_tree(&checkpoints)?;
-        fs::create_dir(&path)?;
         fs::create_dir(checkpoints)?;
-        Ok(Self { path, _lock: lock })
+        Ok(Self {
+            path,
+            resident,
+            _lock: lock,
+        })
     }
 }
 
 impl Drop for ActionRoot {
     fn drop(&mut self) {
-        if let Err(error) = clear_action_root(&self.path) {
+        let resident = self.resident.get_mut().expect("action resident");
+        let cleared = if resident.kept() {
+            resident.clear_writable()
+        } else {
+            remove_worker_tree(&self.path)
+        };
+        if let Err(error) = cleared {
             eprintln!(
                 "holbuild: warning: could not remove action root {}: {error}",
                 self.path.display()
@@ -384,6 +396,11 @@ fn execute(
         result.phases_ms.insert("rebuilt".to_owned(), 0);
         return theory::execute(&spec, options, files, result, publications);
     };
+    files
+        .resident
+        .lock()
+        .expect("action resident")
+        .discard_root()?;
     let plan = RunPlan::read(&spec, run_key)?;
     if cached_run(cache, run_key, &plan.outputs)? {
         return Ok(ResultStatus::Cached);

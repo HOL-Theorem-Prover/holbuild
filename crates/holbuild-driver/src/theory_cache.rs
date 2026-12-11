@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
-use holbuild_core::{CacheBlob, CacheClient, CacheRead, RemoteAction, file_sha256};
+use holbuild_core::{CacheBlob, CacheClient, CacheRead, RemoteAction, file_sha256, sha256_hex};
 use tempfile::NamedTempFile;
 
 use crate::execution_options::timeout_text;
@@ -30,6 +30,11 @@ pub(crate) struct TheoryCache<'a> {
 pub(crate) struct ExtraOutput<'a> {
     pub(crate) declaration: &'a str,
     pub(crate) path: &'a Path,
+}
+
+pub(crate) struct RestoredTheory {
+    pub(crate) source: String,
+    pub(crate) manifest: TheoryManifest,
 }
 
 pub(crate) struct TheoryFiles<'a> {
@@ -196,6 +201,19 @@ impl<'a> TheoryCache<'a> {
         files: &TheoryFiles<'_>,
         validate: impl Fn(&Path) -> Result<()>,
     ) -> Result<Option<TheoryMetadata>> {
+        Ok(self
+            .restore_entry(key, subject, policy, files, validate)?
+            .map(|entry| entry.manifest.metadata))
+    }
+
+    pub(crate) fn restore_entry(
+        &self,
+        key: &str,
+        subject: &str,
+        policy: &TheoryPolicy,
+        files: &TheoryFiles<'_>,
+        validate: impl Fn(&Path) -> Result<()>,
+    ) -> Result<Option<RestoredTheory>> {
         self.demand
             .lock()
             .expect("cache demand")
@@ -278,7 +296,7 @@ impl<'a> TheoryCache<'a> {
         accept: impl Fn(&TheoryManifest) -> Result<()>,
         files: &TheoryFiles<'_>,
         validate: impl Fn(&Path) -> Result<()>,
-    ) -> Result<Option<TheoryMetadata>> {
+    ) -> Result<Option<RestoredTheory>> {
         let entry = read_optional(&self.local.action(key).join("manifest"))?
             .map(|text| checked_entry(key, text, &accept))
             .transpose()?;
@@ -316,10 +334,13 @@ impl<'a> TheoryCache<'a> {
         entry: &CacheEntry,
         files: &TheoryFiles<'_>,
         validate: impl FnOnce(&Path) -> Result<()>,
-    ) -> Result<TheoryMetadata> {
-        let parsed = TheoryManifest::parse(&entry.text, &entry.key)?;
-        files.install(&self.local, &parsed, validate)?;
-        Ok(parsed.metadata)
+    ) -> Result<RestoredTheory> {
+        let manifest = TheoryManifest::parse(&entry.text, &entry.key)?;
+        files.install(&self.local, &manifest, validate)?;
+        Ok(RestoredTheory {
+            source: sha256_hex(&entry.text),
+            manifest,
+        })
     }
 
     pub(crate) fn checked(
@@ -576,6 +597,52 @@ impl<'a> TheoryCache<'a> {
         available()
     }
 
+    pub(crate) fn repair_worker_entry(
+        &self,
+        key: &str,
+        accept: impl FnOnce(&TheoryManifest) -> bool,
+        parents_match: impl FnOnce(&Path) -> Result<bool>,
+    ) -> Result<bool> {
+        let Some(remote) = self.remote else {
+            return Ok(false);
+        };
+        let Some(text) = read_optional(&self.local.action(key).join("manifest"))? else {
+            return Ok(false);
+        };
+        let Ok(parsed) = TheoryManifest::parse(&text, key) else {
+            return Ok(false);
+        };
+        if !accept(&parsed)
+            || !parsed.blobs.values().all(|digest| {
+                file_sha256(&self.local.blob(digest)).is_ok_and(|hash| hash == *digest)
+            })
+            || !parents_match(&self.local.blob(&parsed.blobs["dat"]))?
+        {
+            return Ok(false);
+        }
+        let policy = CacheRead {
+            revalidate: true,
+            required: true,
+        };
+        let resident = remote.get_action(key, policy, |_| true)?;
+        if resident
+            .as_ref()
+            .is_some_and(|entry| !without_timeout(&text).eq(without_timeout(&entry.manifest)))
+        {
+            return Ok(false);
+        }
+        let stage = tempfile::tempdir_in(self.local.root)?;
+        let probe = stage.path().join("blob");
+        let Some(record) = self.upload_entry_blobs(text, &parsed, |digest, size, path| {
+            let present = resident.is_some() && remote.fetch_blob(digest, Some(size), &probe)?;
+            Ok(present || remote.put_blob(digest, path)?)
+        })?
+        else {
+            return Ok(false);
+        };
+        self.publish_remote_action(remote, key, &record, &parsed, resident, policy)
+    }
+
     fn publish_remote(&self, remote: &CacheClient, key: &str, local: String) -> Result<()> {
         let manifest = TheoryManifest::parse(&local, key)?;
         let policy = CacheRead {
@@ -584,18 +651,11 @@ impl<'a> TheoryCache<'a> {
         };
         let resident = remote.get_action(key, policy, |_| true)?;
         needs_remote_action(key, &local, &manifest, resident.as_ref())?;
-        let mut blobs = Vec::new();
-        for digest in manifest.blobs.values().collect::<BTreeSet<_>>() {
-            let path = self.local.blob(digest);
-            if !remote.put_blob(digest, &path)? {
-                return Ok(());
-            }
-            let size = fs::metadata(path)?.len();
-            blobs.push(CacheBlob::new(digest.clone(), size)?);
-        }
-        let record = RemoteAction {
-            manifest: local,
-            blobs,
+        let Some(record) = self.upload_entry_blobs(local, &manifest, |digest, _, path| {
+            Ok(remote.put_blob(digest, path)?)
+        })?
+        else {
+            return Ok(());
         };
         if self.publish_remote_action(remote, key, &record, &manifest, resident, policy)?
             && self.trace
@@ -603,6 +663,27 @@ impl<'a> TheoryCache<'a> {
             eprintln!("holbuild: remote cache published: {key}");
         }
         Ok(())
+    }
+
+    fn upload_entry_blobs(
+        &self,
+        text: String,
+        manifest: &TheoryManifest,
+        upload: impl Fn(&str, u64, &Path) -> Result<bool>,
+    ) -> Result<Option<RemoteAction>> {
+        let mut blobs = Vec::new();
+        for digest in manifest.blobs.values().collect::<BTreeSet<_>>() {
+            let path = self.local.blob(digest);
+            let size = fs::metadata(&path)?.len();
+            if !upload(digest, size, &path)? {
+                return Ok(None);
+            }
+            blobs.push(CacheBlob::new(digest.clone(), size)?);
+        }
+        Ok(Some(RemoteAction {
+            manifest: text,
+            blobs,
+        }))
     }
 
     fn publish_remote_action(
