@@ -23,6 +23,12 @@ pub(crate) enum HeapStore {
     Disabled,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutputHashes {
+    Omit,
+    Emit,
+}
+
 #[derive(Clone, Copy)]
 enum ProofScope {
     Plain,
@@ -75,7 +81,6 @@ pub(crate) enum ExecutionKind {
 pub(crate) struct OutputTracing {
     pub(crate) steps: bool,
     pub(crate) theories: bool,
-    pub(crate) hashes: bool,
 }
 
 pub(crate) struct ExecutionOptions {
@@ -89,6 +94,7 @@ pub(crate) struct ExecutionOptions {
     force: Force,
     pub(crate) all_checkpoints: bool,
     pub(crate) tracing: OutputTracing,
+    pub(crate) output_hashes: OutputHashes,
     pub(crate) kind: ExecutionKind,
     pub(crate) retain_debug_artifacts: bool,
     pub(crate) fail_fast: bool,
@@ -181,7 +187,11 @@ impl ExecutionOptions {
             tracing: OutputTracing {
                 steps: invocation.flag("trace-steps"),
                 theories: traces,
-                hashes: invocation.flag("emit-output-hashes"),
+            },
+            output_hashes: if invocation.flag("emit-output-hashes") {
+                OutputHashes::Emit
+            } else {
+                OutputHashes::Omit
             },
             kind: if repl_on_failure {
                 ExecutionKind::ReplOnFailure
@@ -288,17 +298,23 @@ pub(crate) fn cooperation(
 }
 
 pub(crate) fn timeout_satisfies(requested: Option<f64>, metadata: &str) -> bool {
+    metadata_timeout(metadata)
+        .is_ok_and(|built| requested.is_none_or(|want| built.is_some_and(|built| built <= want)))
+}
+
+pub(crate) fn metadata_timeout(metadata: &str) -> Result<Option<f64>> {
     let mut fields = metadata
         .lines()
         .filter(|line| line.starts_with("proof_timeout"));
     match (fields.next(), fields.next()) {
-        (None, _) => requested.is_none_or(|seconds| 2.5 <= seconds),
-        (Some("proof_timeout=none"), None) => requested.is_none(),
-        (Some(line), None) => line.strip_prefix("proof_timeout=").is_some_and(|text| {
-            text.parse::<f64>().is_ok_and(|built| {
-                built.is_finite() && built > 0.0 && requested.is_none_or(|seconds| built <= seconds)
-            })
-        }),
-        (_, Some(_)) => false,
+        (None, _) => Ok(Some(2.5)),
+        (Some("proof_timeout=none"), None) => Ok(None),
+        (Some(line), None) => line
+            .strip_prefix("proof_timeout=")
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .map(Some)
+            .ok_or_else(|| anyhow::anyhow!("metadata invalid proof_timeout")),
+        (_, Some(_)) => bail!("metadata invalid proof_timeout"),
     }
 }

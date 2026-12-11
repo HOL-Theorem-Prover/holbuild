@@ -731,4 +731,17 @@ mod tests {
             assert!(io::copy(&mut input, &mut io::sink()).is_err());
         }
     }
+
+    #[test]
+    fn zstd_decoder_accepts_a_stream_without_a_content_size() {
+        let data = b"no content size";
+        let encoded = zstd::stream::encode_all(data.as_slice(), 1).unwrap();
+        let mut output = tempfile::NamedTempFile::new().unwrap();
+        let input = zstd::stream::read::Decoder::new(encoded.as_slice()).unwrap();
+        assert_eq!(
+            decode(input, None, output.as_file_mut()).unwrap(),
+            data.len() as u64
+        );
+        assert_eq!(fs::read(output.path()).unwrap(), data);
+    }
 }

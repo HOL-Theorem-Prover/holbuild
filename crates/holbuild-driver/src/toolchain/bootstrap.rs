@@ -83,7 +83,10 @@ impl Drop for BuildLock {
 
 pub(super) fn signal(variable: &str) -> io::Result<()> {
     if let Some(path) = env::var_os(variable) {
-        write_atomic(Path::new(&path), "observed\n")?;
+        fs::write(path, "observed\n")?;
+    }
+    if let Some(path) = env::var_os(format!("{variable}_GATE")) {
+        fs::read(path)?;
     }
     Ok(())
 }

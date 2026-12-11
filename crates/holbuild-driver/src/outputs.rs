@@ -2,7 +2,9 @@ use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 use anyhow::Result;
+use holbuild_core::file_sha256;
 
+use crate::execution_options::OutputHashes;
 use crate::files::{remove_if_present, write_atomic};
 use crate::kv;
 use crate::plan::{Load, Node, Plan};
@@ -74,7 +76,7 @@ impl<'a> Outputs<'a> {
         node: &Node<'_>,
         key: &str,
         metadata: Vec<String>,
-        emit_hashes: bool,
+        hashes: OutputHashes,
     ) -> Result<()> {
         let source = node.source;
         let mut lines = vec![
@@ -89,8 +91,14 @@ impl<'a> Outputs<'a> {
         lines.extend(metadata);
         lines.extend(node.policy.lines());
         lines.extend(node.extra_lines.iter().cloned());
-        if emit_hashes {
-            lines.extend(outputs.output_hashes()?);
+        if hashes == OutputHashes::Emit {
+            for path in outputs.hash_paths() {
+                lines.push(format!(
+                    "output-sha256={} {}",
+                    path.display(),
+                    file_sha256(&path)?
+                ));
+            }
         }
         write_atomic(&outputs.record, &kv::render(&lines))?;
         Ok(())
@@ -106,6 +114,37 @@ impl NodeOutputs {
         fs::read_to_string(&self.record)
             .ok()
             .filter(|text| kv::find(text, "input_key") == Some(key))
+    }
+
+    fn hash_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        let mut append = |group: &[&PathBuf]| {
+            paths.extend(group.iter().map(|&path| path.clone()));
+            paths.extend(group.iter().map(|path| hol_objs_copy(path)));
+        };
+        if let Some(theory) = &self.theory {
+            append(&[&theory.sig, &theory.sml]);
+            append(&[&theory.script_uo, &theory.theory_ui, &theory.theory_uo]);
+            append(&[&theory.dat]);
+            if theory.trace.is_file() {
+                append(&[&theory.trace]);
+            }
+        } else {
+            let mut objects: Vec<_> = self
+                .objects
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|[(path, _), _]| path)
+                .collect();
+            if let Some([signature, _]) = &self.signature_objects {
+                objects.push(signature);
+            }
+            objects.sort_unstable();
+            append(&objects);
+        }
+        paths.extend(self.extra_outputs.iter().cloned());
+        paths
     }
 
     pub(crate) fn metadata(&self, require_trace: bool) -> Option<String> {
@@ -130,26 +169,6 @@ impl NodeOutputs {
         } else {
             None
         }
-    }
-
-    fn output_hashes(&self) -> Result<Vec<String>> {
-        let objects = self.objects.iter().map(|(path, _)| path);
-        let signature = self.signature_objects.iter().flatten();
-        let theory = self
-            .theory
-            .iter()
-            .flat_map(TheoryPaths::output_paths)
-            .flat_map(|path| [path.to_owned(), hol_objs_copy(path)]);
-        objects
-            .chain(signature)
-            .chain(&self.extra_outputs)
-            .cloned()
-            .chain(theory)
-            .map(|path| {
-                let hash = holbuild_core::file_sha256(&path)?;
-                Ok(format!("output-sha256={} {hash}", path.display()))
-            })
-            .collect()
     }
 
     pub(crate) fn write_objects(&self) -> Result<()> {
@@ -226,19 +245,6 @@ impl TheoryPaths {
             theory_uo: suffix("uo"),
             script_uo: script.with_added_extension("uo"),
         }
-    }
-
-    fn output_paths(&self) -> impl Iterator<Item = &PathBuf> {
-        [
-            &self.sig,
-            &self.sml,
-            &self.theory_ui,
-            &self.theory_uo,
-            &self.script_uo,
-            &self.dat,
-        ]
-        .into_iter()
-        .chain(self.trace.is_file().then_some(&self.trace))
     }
 
     pub(crate) fn present(&self, require_trace: bool) -> bool {

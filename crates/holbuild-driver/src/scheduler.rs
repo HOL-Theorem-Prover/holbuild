@@ -12,7 +12,7 @@ use crate::cancellation::Cancellation;
 use crate::command_summary::Summary;
 use crate::diagnostics::Failure;
 use crate::execution_options::{
-    CheckpointMode, ExecutionOptions, HeapStore, TacticBudget, timeout_satisfies,
+    CheckpointMode, ExecutionOptions, HeapStore, OutputHashes, TacticBudget, metadata_timeout,
 };
 use crate::kv;
 use crate::local_heap::LocalHeap;
@@ -195,9 +195,11 @@ impl Build<'_> {
                 !self.forced(node)
                     && !node.policy.always_reexecute
                     && (!theory
-                        || ((self.cache_policy.allow_timeout_discrepancy
-                            || timeout_satisfies(timeout, text))
-                            && self.context.outputs_match(node, text)))
+                        || (metadata_timeout(text).is_ok_and(|built| {
+                            self.cache_policy.allow_timeout_discrepancy
+                                || timeout
+                                    .is_none_or(|want| built.is_some_and(|built| built <= want))
+                        }) && self.context.outputs_match(node, text)))
             });
         if let Some(text) = existing
             .as_deref()
@@ -206,11 +208,11 @@ impl Build<'_> {
             if !check_only && self.outputs_need_metadata(theory, text) {
                 let metadata = if theory {
                     self.context
-                        .metadata(node, self.keys, self.retained_timeout(text, timeout))?
+                        .metadata(node, self.keys, self.reused_timeout(text, timeout)?)?
                 } else {
                     Vec::new()
                 };
-                outputs.record(&files, node, key, metadata, self.options.tracing.hashes)?;
+                outputs.record(&files, node, key, metadata, self.options.output_hashes)?;
             }
             return Ok(Outcome::Unchanged);
         }
@@ -231,7 +233,7 @@ impl Build<'_> {
         let (outcome, metadata) = if theory {
             let (outcome, built_timeout) = if let Some(text) = cutoff {
                 self.reuse_cutoff(node, key, text);
-                (Outcome::Unchanged, self.retained_timeout(text, timeout))
+                (Outcome::Unchanged, self.reused_timeout(text, timeout)?)
             } else {
                 self.run_theory(node, key, budget, cancel, false)?
             };
@@ -243,7 +245,7 @@ impl Build<'_> {
             files.write_objects()?;
             (Outcome::Built, Vec::new())
         };
-        outputs.record(&files, node, key, metadata, self.options.tracing.hashes)?;
+        outputs.record(&files, node, key, metadata, self.options.output_hashes)?;
         Ok(outcome)
     }
 
@@ -262,10 +264,19 @@ impl Build<'_> {
     }
 
     fn outputs_need_metadata(&self, theory: bool, text: &str) -> bool {
-        (self.options.tracing.hashes && kv::find(text, "output-sha256").is_none())
+        self.options.output_hashes == OutputHashes::Emit
+            || kv::find(text, "output-sha256").is_some()
             || (theory
                 && (kv::find(text, "parent_hashes") != Some("v1")
                     || kv::find(text, "theory_dat").is_none()))
+    }
+
+    fn reused_timeout(&self, metadata: &str, requested: Option<f64>) -> Result<Option<f64>> {
+        if self.cache_policy.allow_timeout_discrepancy {
+            metadata_timeout(metadata)
+        } else {
+            Ok(requested)
+        }
     }
 
     fn run_theory(
@@ -296,16 +307,12 @@ impl Build<'_> {
         let policy = self.policy(budget.step);
         let enabled = self.cache_enabled(node);
         let validate = |dat: &Path| self.context.check_cache_parents(node, dat);
-        if check_only
-            && enabled
-            && !self.forced(node)
-            && self.cache.local_verdict(key, &policy, &files, validate)
-        {
+        let can_restore = enabled && !self.forced(node);
+        if check_only && can_restore && self.cache.local_verdict(key, &policy, &files, validate) {
             return Ok((Outcome::RestoredLocal, budget.step));
         }
         if !check_only
-            && enabled
-            && !self.forced(node)
+            && can_restore
             && let Some(metadata) = self
                 .cache
                 .restore(key, subject, &policy, &files, validate)?
@@ -317,7 +324,12 @@ impl Build<'_> {
             } else {
                 Outcome::RestoredLocal
             };
-            return Ok((outcome, metadata.proof_timeout));
+            let timeout = if policy.allow_timeout_discrepancy {
+                metadata.proof_timeout
+            } else {
+                policy.timeout
+            };
+            return Ok((outcome, timeout));
         }
         cancel.check()?;
         let context = self.context.output_context(node, self.keys);
@@ -408,14 +420,6 @@ impl Build<'_> {
             eprintln!("holbuild: warning: could not find the host store's deps heap: {error:#}");
         })
         .ok()
-    }
-
-    fn retained_timeout(&self, text: &str, requested: Option<f64>) -> Option<f64> {
-        if self.cache_policy.allow_timeout_discrepancy {
-            kv::find(text, "proof_timeout").and_then(|value| value.parse().ok())
-        } else {
-            requested
-        }
     }
 
     fn unchanged_inputs(&self, node: &Node<'_>, text: &str) -> bool {
