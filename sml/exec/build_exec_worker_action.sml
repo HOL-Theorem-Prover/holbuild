@@ -1515,7 +1515,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                  it fails, so that the retry runs the action. *)
               (if #probe_points spec andalso (uploaded_before_publication := true; published_log := phase "log" upload_log; not (Option.isSome (!published_log)))
                then
-                 (ignore (Cache.drop_cache_manifest_if_unchanged (Cache.cache_root ()) (#input_key spec)
+                 (ignore (Cache.drop_cache_manifest_if_unchanged (Cache.cache_root ()) HolbuildCacheBackend.Drop (#input_key spec)
                             (Inputs.local_entry_manifest (#input_key spec)));
                   raise Inputs.ActionFailed (log_failure_kind (), "could not upload the required build log"))
                else ());
