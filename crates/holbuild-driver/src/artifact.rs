@@ -49,19 +49,9 @@ pub(crate) fn run(invocation: &Invocation, summary: &mut Summary) -> Result<()> 
     if image.objects.is_empty() {
         bail!("{command} target has no objects: {name}");
     }
-    if invocation
-        .options
-        .get_one::<String>("remote-exec")
-        .is_some()
-    {
-        bail!("holbuild {command} --remote-exec: not supported by this build yet");
-    }
-    if invocation.options.get_flag("remote-only") {
-        bail!("--remote-only needs --remote-exec URL");
-    }
     crate::build_and_inspect(
         invocation,
-        &image.objects,
+        crate::RequestedTargets::Build(&image.objects),
         summary,
         |project, plan, toolchain| export(invocation, project, toolchain, image, plan),
     )

@@ -8,8 +8,8 @@ use crate::Resolved;
 use crate::analysis::Analysis;
 use crate::cli::Invocation;
 use crate::project::Project;
-use crate::sources::{Kind, Source};
-use crate::targets::did_you_mean;
+use crate::sources::Source;
+use crate::targets::{describe_source, did_you_mean, find_theory};
 
 pub(crate) fn run(invocation: &Invocation) -> Result<()> {
     let [raw] = invocation.targets.as_slice() else {
@@ -17,19 +17,32 @@ pub(crate) fn run(invocation: &Invocation) -> Result<()> {
     };
     let selector = Selector::parse(raw)?;
     let project = Project::discover(invocation.source_dir.clone())?;
-    let sources = project.own_sources()?;
-    let source = selector.source(&sources)?;
     let cache = invocation.cache_root()?;
-    let toolchain = Resolved::new(invocation, &project, &cache)?.toolchain;
+    let Resolved {
+        graph, toolchain, ..
+    } = Resolved::new(invocation, &project, &cache)?;
+    let sources = graph.sources(&toolchain)?;
+    let source = &sources[find_theory("execution-plan", &sources, selector.theory)?];
     let analysis = Analysis::new(
         &toolchain,
         &cache,
         invocation.jobs.map_or(1, NonZeroUsize::get),
     );
     let file = source.path.to_string_lossy();
-    let mut file_record: Vec<&str> = vec!["file", "1", &file];
-    file_record.extend_from_slice(selector.wants());
-    let records = analysis.inspect("analyse", &file_record, &source.path)?;
+    let scan = |want| analysis.inspect("analyse", &["file", "1", &file, want], &source.path);
+    let mut records = scan(if selector.kind == Some("termination") {
+        "terminations-strict"
+    } else {
+        "boundaries"
+    })?;
+    if selector.kind.is_none()
+        && !records
+            .iter()
+            .filter_map(|fields| Unit::read(fields))
+            .any(|unit| !unit.local && unit.name == selector.name)
+    {
+        records.extend(scan("terminations-strict")?);
+    }
     let unit = selector.unit(raw, source, &records)?;
     let plan = analysis.inspect(
         "proof-ir-plan",
@@ -74,41 +87,6 @@ impl<'a> Selector<'a> {
         Ok(Self { theory, name, kind })
     }
 
-    fn wants(&self) -> &'static [&'static str] {
-        match self.kind {
-            Some("termination") => &["terminations-strict"],
-            Some("theorem") => &["boundaries"],
-            _ => &["boundaries", "terminations-strict"],
-        }
-    }
-
-    fn source<'s>(&self, sources: &'s [Source]) -> Result<&'s Source> {
-        let theories = sources
-            .iter()
-            .filter(|source| source.kind == Kind::TheoryScript);
-        let matches = theories
-            .clone()
-            .filter(|source| source.logical == self.theory)
-            .collect::<Vec<_>>();
-        match matches.as_slice() {
-            [source] => Ok(source),
-            [] => bail!(
-                "theory not found for execution-plan: {}{}",
-                self.theory,
-                did_you_mean(self.theory, theories.map(|source| source.logical.as_str())),
-            ),
-            _ => bail!(
-                "ambiguous theory for execution-plan: {} in {}",
-                self.theory,
-                matches
-                    .into_iter()
-                    .map(describe)
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            ),
-        }
-    }
-
     fn unit<'r>(&self, raw: &str, source: &Source, records: &'r [Vec<String>]) -> Result<Unit<'r>> {
         let units: Vec<_> = records
             .iter()
@@ -140,7 +118,11 @@ impl<'a> Selector<'a> {
                 } else {
                     "theorem"
                 };
-                bail!("duplicate {label} in {}: {}", describe(source), self.name);
+                bail!(
+                    "duplicate {label} in {}: {}",
+                    describe_source(source),
+                    self.name
+                );
             }
             return Ok(*unit);
         }
@@ -149,13 +131,6 @@ impl<'a> Selector<'a> {
             did_you_mean(self.name, units.iter().map(|unit| unit.name)),
         )
     }
-}
-
-fn describe(source: &Source) -> String {
-    format!(
-        "{}:{} ({})",
-        source.package.name, source.relative_path, source.logical
-    )
 }
 
 #[derive(Clone, Copy)]

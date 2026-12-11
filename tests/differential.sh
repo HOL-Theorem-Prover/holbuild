@@ -128,8 +128,13 @@ compare_cli deprecated-proof-flag-order build --skip-goalfrag --new-ir A
 compare_cli archive-modes export --closure --sources-only -o out.hbx
 compare_cli archive-import-usage import
 compare_cli check-selector check --fingerprint MissingTheory:theorem
+compare_cli check-option-after-theory check MissingTheory --fingerprint
+compare_cli check-remote-only-needs-url check --remote-only MissingTheory
+compare_cli check-remote-no-detach check --detach MissingTheory
 compare_cli execution-plan-usage execution-plan
 compare_cli artifact-image-usage heap
+compare_cli artifact-remote-only-needs-url heap --remote-only NAME
+compare_cli artifact-remote-no-attach executable --attach batch NAME
 compare_cli mistyped-cache-command cache gcc
 compare_cli cached-buildhol buildhol
 printf 'val _ = print "session ok\\n";\n' > "$P/session.sml"
@@ -851,6 +856,38 @@ for row in actions:
 PY
 }
 
+fleet_prebuild() {
+  local side=$1 bin=$2 dir=$TMP/fleet-prebuild-$1 result=$TMP/out/fleet-prebuild/$1
+  mkdir -p "$result"
+  rm -rf "$P/.holbuild"
+  rm -f "$P/image.heap" "$P/program.exe"
+  if ! (cd "$P" && "$ROOT/remote-exec/local-fleet" \
+      --workers 1 --dir "$dir" --toolchain "$FLEET_TOOLCHAIN" \
+      --client "$bin" --coordinator "$ROOT" --worker "$ROOT" \
+      --release-fixture "$ROOT" -- sh -ec '
+        build() {
+          log=$1
+          theory=$2
+          shift 2
+          holbuild -j1 --max-heap 768 "$@" --remote-only --remote-exec "$LOCAL_FLEET_URL" > "$log"
+          grep -q "^$theory restored from cache" "$log"
+        }
+        build "$1/audit" StemTheory check StemTheory:stem
+        build "$1/fingerprints" LeafTheory check --fingerprint LeafTheory
+        build "$1/heap" ImageTheory heap image
+        test -s image.heap
+        build "$1/executable" ProgramTheory executable program
+        test -x program.exe
+        ./program.exe
+      ' sh "$dir/logs") > "$result/executable" 2> "$dir.log"; then
+    cat "$dir.log" "$dir/logs"/{audit,fingerprints,heap,executable} 2>/dev/null
+    return 1
+  fi
+  grep '^StemTheory\.stem: clean (1 theorem)$' "$dir/logs/audit" > "$result/audit" &&
+    grep $'^fingerprint\tLeafTheory\ttheorem\tleaf\t' "$dir/logs/fingerprints" > "$result/fingerprints" &&
+    grep -qx 'hello from the executable' "$result/executable"
+}
+
 if [[ -n "$FLEET_TOOLCHAIN" ]]; then
   FLEET_TOOLCHAIN=$(realpath "$FLEET_TOOLCHAIN")
   project fleet-parity
@@ -944,6 +981,27 @@ SML
     verdict fleet-project-exec "$TMP/out/fleet/project-base" "$TMP/out/fleet/project-rust-exec"
   fi
 
+  theory_chain fleet-prebuild
+  write_action_theorem "$P" Image "bool" image "simp[]"
+  write_action_theorem "$P" Program "bool" program "simp[]"
+  printf 'fun main () = print "hello from the executable\\n"\n' > "$P/src/Main.sml"
+  cat >> "$P/holproject.toml" <<'TOML'
+
+[[heap]]
+name = "image"
+output = "image.heap"
+objects = ["ImageTheory"]
+
+[[executable]]
+name = "program"
+output = "program.exe"
+objects = ["ProgramTheory", "Main"]
+TOML
+  if fleet_prebuild base "$BASE_BIN" && fleet_prebuild new "$NEW_BIN"; then
+    verdict fleet-command-prebuild "$TMP/out/fleet-prebuild/base" "$TMP/out/fleet-prebuild/new"
+  else
+    failed=1
+  fi
 fi
 
 echo "refused by NEW: $refused"

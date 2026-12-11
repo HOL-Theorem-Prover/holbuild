@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Result, bail};
-use holbuild_core::{ChildOutput, ChildSpec, Supervised};
+use holbuild_core::{ChildOutput, ChildSpec};
 
 use crate::Resolved;
 use crate::cli::Invocation;
@@ -18,7 +18,7 @@ use crate::project::Project;
 use crate::project_inputs::ProjectInputs;
 use crate::status::Mode;
 
-use self::checkpoint::Start;
+pub(crate) use self::checkpoint::Start;
 
 pub(crate) fn run(invocation: &Invocation, summary: &mut Summary) -> Result<()> {
     let remote = invocation.value("remote-exec").is_some();
@@ -39,7 +39,12 @@ pub(crate) fn run(invocation: &Invocation, summary: &mut Summary) -> Result<()> 
         targets.push(target);
     }
     if !targets.is_empty() {
-        crate::build_and_inspect(invocation, &targets, summary, |_, _, _| Ok(()))?;
+        crate::build_and_inspect(
+            invocation,
+            crate::RequestedTargets::Build(&targets),
+            summary,
+            |_, _, _| Ok(()),
+        )?;
     }
     let start = Start::select(
         invocation,
@@ -66,7 +71,7 @@ pub(crate) fn run(invocation: &Invocation, summary: &mut Summary) -> Result<()> 
         Command::new(executable).args(args).status()?.success()
     } else {
         let lease = reserve(invocation)?;
-        Supervised::spawn_with_reservation(
+        crate::timing::run(
             &ChildSpec {
                 program: executable.into(),
                 args,
@@ -78,7 +83,6 @@ pub(crate) fn run(invocation: &Invocation, summary: &mut Summary) -> Result<()> 
             },
             lease.as_ref(),
         )?
-        .wait()?
         .code
             == 0
     };

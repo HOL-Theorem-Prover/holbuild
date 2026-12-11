@@ -176,13 +176,15 @@ impl<'a> DraftPlan<'a> {
                 },
             )?;
         }
-        let nodes = order(
-            self.sources,
-            &self.targets,
-            self.found,
-            declarations,
-            record,
-        )?;
+        let nodes = crate::timing::phase("dependency.toposort", || {
+            order(
+                self.sources,
+                &self.targets,
+                self.found,
+                declarations,
+                record,
+            )
+        })?;
         crate::extra_outputs::validate_owners(&nodes)?;
         Ok(Plan { nodes })
     }
