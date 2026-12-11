@@ -59,24 +59,30 @@ val _ = assert "action referencing a missing blob replaced the resident manifest
 
 (* Only replacing or dropping a manifest changes the host's generation. *)
 val generation = HolbuildFSCacheBackend.manifest_generation;
+fun bumps cause =
+  case List.find (fn (counted, _) => counted = cause) (HolbuildFSCacheBackend.manifest_bumps ()) of
+      SOME (_, n) => n
+    | NONE => 0;
 val initial = generation cache;
 val _ = HolbuildFSCacheBackend.write_action cache {key = "generation", text = "first\n"};
 val first = generation cache;
+val replaces_before = bumps HolbuildCacheBackend.Replace;
 val _ = HolbuildFSCacheBackend.write_action cache {key = "generation", text = "first\n"};
 val replaced = generation cache;
-val bumps_before_drop = !HolbuildFSCacheBackend.manifest_bumps;
-val _ = HolbuildFSCacheBackend.remove_action cache "generation";
+val replaces_after = bumps HolbuildCacheBackend.Replace;
+val _ = HolbuildFSCacheBackend.remove_action cache HolbuildCacheBackend.Outline "generation";
 val dropped = generation cache;
-val bumps_after_drop = !HolbuildFSCacheBackend.manifest_bumps;
-val _ = HolbuildFSCacheBackend.remove_action cache "generation";
-val _ = HolbuildFSCacheBackend.remove_action cache "never-written";
+val bumps_after_drop = HolbuildFSCacheBackend.manifest_bumps ();
+val _ = HolbuildFSCacheBackend.remove_action cache HolbuildCacheBackend.Outline "generation";
+val _ = HolbuildFSCacheBackend.remove_action cache HolbuildCacheBackend.Rerun "never-written";
 val _ = assert "a fresh cache had a generation" (initial = NONE);
 val _ = assert "a first manifest write changed the generation" (first = initial);
 val _ = assert "a manifest replacement kept the generation" (isSome replaced);
 val _ = assert "a manifest drop kept the generation" (dropped <> replaced);
-val _ = assert "a manifest drop did not bump once" (bumps_after_drop = bumps_before_drop + 1);
+val _ = assert "the replacement and the drop were not counted by cause"
+  (replaces_after = replaces_before + 1 andalso bumps HolbuildCacheBackend.Outline = 1);
 val _ = assert "dropping an absent manifest changed the generation"
-  (generation cache = dropped andalso !HolbuildFSCacheBackend.manifest_bumps = bumps_after_drop);
+  (generation cache = dropped andalso HolbuildFSCacheBackend.manifest_bumps () = bumps_after_drop);
 val _ = assert "manifests stayed unsettled after a mutation" (HolbuildFSCacheBackend.manifests_settled cache);
 
 (* A fetch result is trusted by generic cache transfer callers, so a corrupt
@@ -309,7 +315,7 @@ echo token > "$full/action-locks/manifests.generation"
 cat > "$tmpdir/full-disk.sml" <<'SML'
 val _ = OS.FileSys.chDir (valOf (OS.Process.getEnv "HOLBUILD_ROOT"));
 use "sml/holbuild-script.sml";
-val _ = HolbuildFSCacheBackend.remove_action (HolbuildFSCacheBackend.filesystem (valOf (OS.Process.getEnv "FULL_DISK_CACHE"))) "full"
+val _ = HolbuildFSCacheBackend.remove_action (HolbuildFSCacheBackend.filesystem (valOf (OS.Process.getEnv "FULL_DISK_CACHE"))) HolbuildCacheBackend.Drop "full"
   handle e => (TextIO.output (TextIO.stdErr, General.exnMessage e ^ "\n"); OS.Process.exit OS.Process.failure);
 val _ = OS.Process.exit OS.Process.success;
 SML

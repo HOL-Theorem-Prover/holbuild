@@ -350,10 +350,9 @@ inside the declared source discovery boundary. If `roots` is omitted, no-target
 roots are configured, no-target `build` warns about discoverable theory scripts
 that are outside the roots' dependency closure.
 `[build].exclude` is an explicit package-root-relative path/subtree filter
-applied during source discovery. For backwards compatibility, glob entries are
-accepted with a deprecation warning and treated as `[build].exclude_globs`;
-new manifests should use that explicit package-root-relative glob filter for
-excluding tests, examples, or platform variants from a package boundary.
+applied during source discovery. Use the package-root-relative glob filter
+`[build].exclude_globs` for wildcard patterns that exclude tests, examples, or
+platform variants.
 Neither setting adds search paths or changes dependency resolution. Generated
 theory artifacts matching `*Theory.sml` and `*Theory.sig` are ignored by source
 discovery by default.
@@ -1270,9 +1269,8 @@ When proof steps are enabled, holbuild applies a tactic timeout to each
 executable proof step, including attributed proofs, and to the whole-tactic path
 for declarations with no parsed tactic body. The proof-step engine is holbuild's proof IR: it still
 uses HOLSource parser recovery, but lowers `HOLSourceAST.exp` directly.
-`--goalfrag` and `goalfrag-plan` have been removed. The old `--new-ir` build flag is
-accepted as a deprecated no-op because proof IR is now the default. The CLI default is
-2.5 seconds per tactic step;
+`--goalfrag` and `goalfrag-plan` have been removed. The CLI default is 2.5 seconds
+per tactic step;
 `--tactic-timeout SECONDS` overrides all manifest timeout policy for the invocation, and
 `--tactic-timeout 0` disables it. Without a CLI override, `[build].tactic_timeout` sets
 the package default and `[build.root_tactic_timeouts]` may set per-entry-point timeout

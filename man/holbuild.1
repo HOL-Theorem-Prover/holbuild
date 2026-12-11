@@ -240,10 +240,8 @@ theory from the beginning, run
 and then
 .BR "build \-\-force=theory" .
 .TP
-.B export \fR[\fB\-\-build\fR [\fB\-\-remote\-exec \fIURL\fR [\fB\-\-remote\-only\fR]]] [\fB\-\-closure\fR | \fB\-\-sources\-only\fR] \fB\-o \fIFILE\fR [\fB\-\-metadata\-out \fIFILE\fR] [\fITARGET\fR ...]
-Write the root package as an hbx capsule: its source snapshot and the cached
-build outputs of its own theories among the targets.
-Targets in other packages are left out.
+.B export \fR[\fB\-\-build\fR [\fB\-\-remote\-exec \fIURL\fR [\fB\-\-remote\-only\fR]]] [\fB\-\-closure\fR] \fB\-o \fIFILE\fR [\fB\-\-metadata\-out \fIFILE\fR] [\fITARGET\fR ...]
+Write the cached outputs of the selected targets and their dependencies.
 .RS
 .TP
 .B \-o \fIFILE\fR, \-\-output \fIFILE\fR
@@ -262,12 +260,7 @@ as
 does.
 .TP
 .B \-\-closure
-Write the cached outputs of the whole target closure, dependencies included,
-and no source snapshot.
-.TP
-.B \-\-sources\-only
-Write the source snapshot only.
-Takes no targets and builds no theories.
+Accepted for compatibility. Export always includes dependencies.
 .RE
 .TP
 .BI import " FILE"
@@ -859,9 +852,6 @@ satisfy the requested one.
 Project metadata keeps the artifact's recorded timeout, so a later build
 without the flag applies the strict check.
 .TP
-.B \-\-no\-stat\-cache
-Deprecated; accepted and ignored.
-.TP
 .B \-\-skip\-checkpoints
 Do not create checkpoints.
 .TP
@@ -1095,9 +1085,6 @@ Deprecated; warns and behaves like
 .B \-\-goalfrag\-trace
 Deprecated; warns and behaves like
 .BR \-\-trace\-steps .
-.TP
-.B \-\-new\-ir
-Deprecated; accepted and ignored.
 .TP
 .BR \-\-goalfrag ", " \-\-goalfrag\-plan
 Removed: proof steps are on by default, and

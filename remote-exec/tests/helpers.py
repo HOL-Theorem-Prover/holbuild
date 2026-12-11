@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 
 import httpx
 from pydantic import BaseModel, Field, SecretStr, TypeAdapter
-from sqlalchemy import Executable, TextClause, event, text
+from sqlalchemy import DateTime, Executable, TextClause, event, func, select, text
 
 from remote_exec.coordinator import Coordinator, HostReport, Settings
 
@@ -31,6 +31,12 @@ D2 = "e" * 64
 
 SqlScalar = str | int | float | UUID | datetime | timedelta | None
 SqlParameter = SqlScalar | Sequence[SqlScalar | tuple[SqlScalar, ...]]
+
+
+async def database_now(engine: AsyncEngine) -> datetime:
+    async with engine.connect() as conn:
+        result = await conn.execute(select(func.clock_timestamp(type_=DateTime(timezone=True))))
+        return result.scalar_one()
 
 
 class ExplainNode(BaseModel):
@@ -271,6 +277,18 @@ async def build(http: httpx.AsyncClient, cache: FakeCache, name: str) -> None:
     token = await claim_named(http, name)
     cache.keys.add(ac_key(name))
     assert (await complete(http, token, result(name, "built", peak_rss_mb="100"))).status_code == 200
+
+
+async def wait_for_backend(observer: AsyncConnection, query: TextClause) -> int:
+    """Poll for a backend PID in autocommit so each query sees fresh activity."""
+    while (pid := await observer.scalar(query)) is None:
+        await asyncio.sleep(0.01)
+    return pid
+
+
+async def blocked_by(observer: AsyncConnection, pid: int) -> int:
+    query = text("SELECT pid FROM pg_stat_activity WHERE :pid = ANY(pg_blocking_pids(pid))").bindparams(pid=pid)
+    return await wait_for_backend(observer, query)
 
 
 async def wait_until(condition: Callable[[], bool], timeout: float | None = None) -> None:

@@ -705,7 +705,23 @@ check_statement_failure statement-type invalid_statement
 # to a caller that cannot launch holbuild. Start with a two-action failure.
 project=$tmpdir/marked
 write_simple_project "$project" marked
-write_action_theorem "$project" A bool a_thm 'simp[]'
+cat > "$project/src/AScript.sml" <<'SML'
+Theory A
+Ancestors integer
+Libs intLib
+
+Theorem arithmetic:
+  (1 : int) + 1 = 2
+Proof
+  intLib.ARITH_TAC
+QED
+
+Theorem a_thm:
+  T
+Proof
+  simp[]
+QED
+SML
 mkdir "$project/src/lib"
 echo 'structure CheckoutLib = struct end' > "$project/src/lib/CheckoutLib.sml"
 echo original > "$project/src/input.txt"
@@ -802,7 +818,21 @@ can_trace_poly() {
   [[ -z $loader_env && ! -e /etc/ld.so.preload && ! -L /etc/ld.so.preload ]] || return 1
   [[ $(head -c 4 "$configured_poly") == $'\x7fELF' ]] || return 1
   LD_DEBUG=libs "$configured_poly" -v >/dev/null 2>"$tmpdir/poly-loader.log" || return 1
-  grep -Eq 'calling init: .*/libpolyml[.]so[.]' "$tmpdir/poly-loader.log"
+  awk '
+    /^[ \t]*[0-9]+:\t[ \t]*search path=/ {
+      sub(/^[ \t]*[0-9]+:\t[ \t]*search path=/, "")
+      sub(/\t.*/, "")
+      count = split($0, directories, ":")
+      if (!count) bad = 1
+      for (i = 1; i <= count; i++) if (directories[i] !~ /^\//) bad = 1
+    }
+    /^[ \t]*[0-9]+:\t[ \t]*(calling init: |trying file=|search cache=)/ {
+      sub(/^[ \t]*[0-9]+:\t[ \t]*(calling init: |trying file=|search cache=)/, "")
+      if ($0 !~ /^\//) bad = 1
+    }
+    END { exit bad }
+  ' "$tmpdir/poly-loader.log" &&
+    grep -Eq 'calling init: .*/libpolyml[.]so[.]' "$tmpdir/poly-loader.log"
 }
 
 if ! can_trace_poly; then
@@ -856,7 +886,7 @@ reject_marked() {
 }
 
 for damage in T z a x stamp-time stamp-device stamp-inode stamp-size file-digest input-digest deps-digest runtime-digest \
-    missing-script duplicate-N missing-executable missing-poly missing-poly-runtime wrong-poly-runtime input-path \
+    missing-script duplicate-N missing-executable missing-poly missing-poly-runtime wrong-poly-runtime input-path empty-target \
     legacy-row blank-line missing-tag no-final-newline; do
   reset_marked_record
   python3 - "${record[0]}" "$damage" "$project/src/input.txt" <<'PY'
@@ -881,11 +911,13 @@ elif damage == "missing-tag":
     lines.insert(-2, b"\x01untagged")
 elif damage == "no-final-newline":
     lines.pop()
-elif damage in ("deps-digest", "runtime-digest"):
+elif damage in ("deps-digest", "runtime-digest", "empty-target"):
     index = row_index(b"p")
     fields = lines[index].split(b"\x01")
     if damage == "runtime-digest":
         fields[0] = b"pinvalid"
+    elif damage == "empty-target":
+        fields[3] = b""
     else:
         fields[2] = b"invalid"
     lines[index] = b"\x01".join(fields)

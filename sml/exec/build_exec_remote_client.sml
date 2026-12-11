@@ -81,13 +81,17 @@ fun remote_proof_error policy (action : Base.theory_action) log
   end
 
 (* Diagnose from the worker log without running HOL. Save it where a local
-   build would. A missing log yields NONE. *)
+   build would. A missing log, or a marked target's log without its handle
+   block, yields NONE. *)
 fun remote_proof_failure (options : ProofSetup.build_options) tc project plan keys toolchain_key node spans {kind, log_sha256} =
   let
     fun diagnose node =
       case Base.detail_time_phase "build.remote_failure.log" (fn () => Scheduling.fetch_remote_build_log project node log_sha256) of
           NONE => NONE
         | SOME log =>
+            if Scheduling.marked_node options project node andalso not (Option.isSome (Base.probe_handle_block (Base.read_text log)))
+            then NONE
+            else
             SOME (remote_proof_error (TheoryActions.checkpoint_policy_for_node options project node)
                     (TheoryActions.theory_action (Base.project_artifact_root project) plan keys toolchain_key "" node) log
                     (case spans of
@@ -647,14 +651,14 @@ fun drop_local_copy_if_stale remote key =
               NONE => false
             | SOME theirs =>
                 not (TheoryCache.cache_manifest_outputs_equal key mine theirs handle _ => false) andalso
-                TheoryCache.drop_cache_manifest_if_unchanged cache key mine
+                TheoryCache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Mismatch key mine
   end
 
 fun drop_local_cache_entries keys =
   let val root = HolbuildCache.cache_root ()
   in
     List.app (fn key => HolbuildCache.with_action_publish_lock_wait root key
-                          (fn () => HolbuildCache.remove_action root key))
+                          (fn () => HolbuildCache.remove_action root HolbuildCacheBackend.Drop key))
              keys
   end
 
