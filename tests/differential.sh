@@ -503,11 +503,12 @@ worker_cutoff() (
   local side=$1 bin=$2 result=$TMP/out/worker-cutoff/$1
   local pass spec target server_pid=
   mkdir -p "$result"
-  trap 'cleanup_pids TERM "${server_pid:-}"' EXIT
+  cp "$P/src/LeafScript.sml" "$result/LeafScript.original"
+  trap 'cp "$result/LeafScript.original" "$P/src/LeafScript.sml"; cleanup_pids TERM "${server_pid:-}"' EXIT
   start_remote_cache_server "$TMP/cutoff-remote-$side" "$TMP/cutoff-server-$side" || exit
   use_case_cache "$TMP/cutoff-worker-$side"
   cd "$P" || exit
-  for pass in original moved changed; do
+  for pass in original moved changed edited; do
     case $pass in
       original)
         write_action_theorem "$P" Stem bool stem "simp[]" ;;
@@ -524,21 +525,28 @@ Proof
 QED
 SML
         ;;
+      edited)
+        sed -i '/then ACCEPT_TAC StemTheory.stem/s/$/ (* edit the proof *)/' src/LeafScript.sml
+        rm -rf "$TMP/cutoff-worker-$side/checkpoint-store"
+        ;;
     esac
     rm -rf "$P/.holbuild"
-    "$BASE_BIN" -j1 --remote-cache "$remote_url" action-spec --upload --skip-checkpoints LeafTheory \
+    "$BASE_BIN" -j1 --remote-cache "$remote_url" action-spec --upload LeafTheory \
       > "$result/$pass.batch" || exit
     while read -r spec target; do
       HOLBUILD_EXEC_TRUSTED_HOL_REPOSITORIES='*' "$bin" --max-heap 768 \
-        --remote-cache "$remote_url" exec-action "$spec" --cache-limit-gb 1000 \
+        --remote-cache "$remote_url" exec-action "$spec" --share-deps-heap --cache-limit-gb 1000 \
         --result "$result/$pass.result" > "$result/$pass.log" 2>&1 ||
         { cat "$result/$pass.log" "$result/$pass.result" >&2; exit 1; }
       printf '%s %s %s\n' "$pass" "$target" "$(sed -n 's/^status=//p' "$result/$pass.result")"
     done < <(awk '$1 == "action" {print $4, $5}' "$result/$pass.batch")
   done > "$result/verdicts"
+  require_grep 'restored shared deps-loaded heap' "$result/edited.log" || exit
+  require_grep 'from: deps-loaded checkpoint' "$result/edited.log" || exit
   printf '%s\n' 'original worker-cutoff:StemTheory built' 'original worker-cutoff:LeafTheory built' \
     'moved worker-cutoff:StemTheory built' 'moved worker-cutoff:LeafTheory cached' \
     'changed worker-cutoff:StemTheory built' 'changed worker-cutoff:LeafTheory built' \
+    'edited worker-cutoff:LeafTheory built' \
     | diff -u - "$result/verdicts"
 )
 

@@ -1,5 +1,7 @@
 mod cutoff;
 mod policy;
+mod preloads;
+mod shared;
 mod spec;
 
 use std::collections::BTreeMap;
@@ -15,6 +17,7 @@ use crate::analysis::Analysis;
 use crate::files::copy_atomic;
 use crate::module_store::ModuleStore;
 use crate::project::{GeneratorDiagnostics, Generators, GitDependency};
+use crate::shared_prefix::SharedPrefix;
 use crate::sources::{Kind, Package, Source};
 use crate::theory::{Theory, TheoryRequest, WorkerChild};
 use crate::theory_cache::{ExtraOutput, TheoryCache, TheoryFiles};
@@ -25,84 +28,184 @@ use self::cutoff::Cutoff;
 use self::policy::WorkerPolicy;
 use self::spec::TheorySpec;
 use super::inputs::WorkerFiles;
-use super::{Failure, Options, RUN_LOG, diagnostics, fail, now_ms, reject};
+use super::{
+    Failure, HeapSharing, Options, RUN_LOG, WorkerPublications, diagnostics, fail, now_ms, reject,
+};
 
 pub(super) fn execute(
     action: &ActionSpec,
     options: &Options,
     inputs: &WorkerFiles<'_>,
     result: &mut ActionResult,
+    publications: &mut WorkerPublications,
 ) -> Result<ResultStatus> {
-    let root = inputs.root;
-    let cache_dir = inputs.local.root;
-    let remote = inputs.cache;
     let bundle = inputs.dependency_bundle(action)?;
     let plan = TheorySpec::read(action, &bundle)?;
     let policy = WorkerPolicy::read(&plan.policies, options)?;
-    let cache = TheoryCache::new(cache_dir, Some(remote));
-    let forced = policy.force || policy.execution.tracing.steps;
-    if !policy.check_only && !forced && cached(remote, &plan, &policy)? {
-        return Ok(ResultStatus::Cached);
-    }
-    let toolchain = toolchain(action, cache_dir, remote)?;
-    let source = stage_source(&plan, root, inputs)?;
-    let worker = WorkerChild {
-        env: super::private_environment(root)?,
-    };
-    let analysis = Analysis::new(&toolchain, cache_dir, 1).on_worker(&worker.env);
-    let theory = Theory::new(
-        &root.join(".holbuild"),
-        &source,
-        plan.key,
-        inputs.cancel,
-        policy.budget,
-        ModuleStore::new(cache_dir, &toolchain.holdir, toolchain.exact_key()?),
-        policy.check_only,
-    )
-    .on_worker(&worker, &root.join(RUN_LOG));
-    let loads = inputs.load_names(action.directives.iter().chain(&bundle));
-    let extra_inputs_key = crate::plan::extra_inputs_key(action.key_text.lines());
-    let request = TheoryRequest {
-        loads: &loads,
-        source_name: plan.source_name,
-        toolchain: &toolchain,
-        analysis: &analysis,
-        context: plan.deps_key,
-        options: &policy.execution,
-        instrument: policy.proof,
-        checkpoint: policy.checkpoint,
-        extra_inputs_key: extra_inputs_key.as_deref(),
-        has_extra_outputs: !plan.extra_outputs.is_empty(),
-    };
-    inputs.library_inputs(&plan.files)?;
-    inputs.restore_dependencies(&cache, &plan.deps, &plan.files)?;
-    if policy.check_only && !forced && cached(remote, &plan, &policy)? {
-        return Ok(ResultStatus::Cached);
-    }
-    let cutoff = Cutoff::observe(action, &plan, root)
-        .map_err(|error| {
-            eprintln!("holbuild: warning: no early cutoff: {error:#}");
-        })
-        .ok();
-    if !forced && reuse_cutoff(cutoff.as_ref(), &cache, inputs, &plan, &policy) {
-        return Ok(ResultStatus::Cached);
-    }
-    let Some(metadata) = evaluate(
-        &theory,
-        &request,
+    let mut execution = Execution {
+        action,
+        bundle: &bundle,
+        options,
         inputs,
-        &plan,
-        &root.join(RUN_LOG),
+        plan: &plan,
+        policy: &policy,
         result,
-    )?
-    else {
-        return Ok(ResultStatus::Built);
+        publications,
     };
-    publish(&cache, &plan, &policy, &theory, inputs, &metadata, result)?;
-    if let Some(cutoff) = cutoff {
-        cutoff.publish(remote, plan.key);
+    execution.run()
+}
+
+struct Execution<'a, 'cache> {
+    action: &'a ActionSpec,
+    bundle: &'a [holbuild_core::SpecDirective],
+    options: &'a Options,
+    inputs: &'a WorkerFiles<'cache>,
+    plan: &'a TheorySpec<'a>,
+    policy: &'a WorkerPolicy,
+    result: &'a mut ActionResult,
+    publications: &'a mut WorkerPublications,
+}
+
+impl Execution<'_, '_> {
+    fn run(&mut self) -> Result<ResultStatus> {
+        let action = self.action;
+        let inputs = self.inputs;
+        let plan = self.plan;
+        let policy = self.policy;
+        let root = inputs.root;
+        let cache_dir = inputs.local.root;
+        let remote = inputs.cache;
+        let cache = TheoryCache::new(cache_dir, Some(remote));
+        let forced = policy.force || policy.execution.tracing.steps;
+        if !policy.check_only && !forced && cached(remote, plan, policy)? {
+            return Ok(ResultStatus::Cached);
+        }
+        let toolchain = toolchain(action, cache_dir, remote)?;
+        let source = stage_source(plan, root, inputs)?;
+        inputs.library_inputs(&plan.files)?;
+        inputs.restore_dependencies(&cache, &plan.deps, &plan.files)?;
+        if policy.check_only && !forced && cached(remote, plan, policy)? {
+            return Ok(ResultStatus::Cached);
+        }
+        let cutoff = Cutoff::observe(action, plan, root)
+            .map_err(|error| {
+                eprintln!("holbuild: warning: no early cutoff: {error:#}");
+            })
+            .ok();
+        if !forced && reuse_cutoff(cutoff.as_ref(), &cache, inputs, plan, policy) {
+            return Ok(ResultStatus::Cached);
+        }
+        let status = self.build(&cache, &source, &toolchain, cutoff.as_ref())?;
+        if status == ResultStatus::Built
+            && !policy.check_only
+            && let Some(cutoff) = cutoff
+        {
+            cutoff.publish(remote, plan.key);
+        }
+        Ok(status)
     }
-    Ok(ResultStatus::Built)
+
+    fn build(
+        &mut self,
+        cache: &TheoryCache<'_>,
+        source: &Source,
+        toolchain: &Toolchain,
+        cutoff: Option<&Cutoff>,
+    ) -> Result<ResultStatus> {
+        let inputs = self.inputs;
+        let plan = self.plan;
+        let policy = self.policy;
+        let root = inputs.root;
+        let cache_dir = inputs.local.root;
+        let mut worker = WorkerChild {
+            env: super::private_environment(root)?,
+            checkpoint_root: cache_dir.to_owned(),
+            capture: None,
+            prefix: None,
+        };
+        let (loads, context) = self.context(cutoff, toolchain, &worker);
+        let context = context.as_deref().unwrap_or(plan.deps_key);
+        let mut shared = (self.options.heaps != super::HeapSharing::Off
+            && policy.checkpoint != crate::theory::TheoryCheckpoint::None)
+            .then(|| shared::Run::new(plan, inputs, toolchain, &loads, context))
+            .flatten();
+        if let Some(shared) = &mut shared {
+            worker.capture = shared.restore(inputs, toolchain, source, context, policy);
+        }
+        let prefix = shared
+            .as_ref()
+            .filter(|_| self.options.heaps == HeapSharing::All)
+            .map(|shared| shared.prefix(inputs, plan));
+        worker.prefix = prefix.as_ref();
+        let analysis = Analysis::new(toolchain, cache_dir, 1).on_worker(&worker.env);
+        let theory = Theory::new(
+            &root.join(".holbuild"),
+            source,
+            plan.key,
+            inputs.cancel,
+            policy.budget,
+            ModuleStore::new(cache_dir, &toolchain.holdir, toolchain.exact_key()?),
+            policy.check_only,
+        )
+        .on_worker(&worker, &root.join(RUN_LOG));
+        let extra_inputs_key = crate::plan::extra_inputs_key(self.action.key_text.lines());
+        let request = TheoryRequest {
+            loads: &loads,
+            source_name: plan.source_name,
+            toolchain,
+            analysis: &analysis,
+            context,
+            options: &policy.execution,
+            instrument: policy.proof,
+            checkpoint: policy.checkpoint,
+            extra_inputs_key: extra_inputs_key.as_deref(),
+            has_extra_outputs: !plan.extra_outputs.is_empty(),
+        };
+        let evaluated = evaluate(
+            &theory,
+            &request,
+            inputs,
+            plan,
+            &root.join(RUN_LOG),
+            self.result,
+        );
+        self.publications.prefix = prefix.as_ref().and_then(SharedPrefix::publication);
+        if let Some(shared) = &shared {
+            self.publications.heap = shared.captured(worker.capture.as_ref(), policy);
+        }
+        let Some(metadata) = evaluated? else {
+            return Ok(ResultStatus::Built);
+        };
+        publish(cache, plan, policy, &theory, inputs, &metadata, self.result)?;
+        Ok(ResultStatus::Built)
+    }
+
+    fn context(
+        &self,
+        cutoff: Option<&Cutoff>,
+        toolchain: &Toolchain,
+        worker: &WorkerChild<'_>,
+    ) -> (Vec<String>, Option<String>) {
+        let directives = self.action.directives.iter().chain(self.bundle);
+        let skipped = if self.options.heaps == super::HeapSharing::Off || cutoff.is_none() {
+            Vec::new()
+        } else {
+            preloads::skipped(
+                directives.clone(),
+                self.inputs,
+                toolchain,
+                self.options,
+                &worker.env,
+            )
+        };
+        let loads = self.inputs.load_names(directives.filter(|line| {
+            !matches!(line, holbuild_core::SpecDirective::Load(kind, name) if skipped.contains(&(*kind, name.as_str())))
+        }));
+        let context = cutoff
+            .filter(|_| self.options.heaps != super::HeapSharing::Off)
+            .map(|cutoff| cutoff.context(self.action, self.plan, &skipped));
+        (loads, context)
+    }
 }
 
 fn reuse_cutoff(

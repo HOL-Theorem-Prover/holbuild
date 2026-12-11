@@ -34,11 +34,13 @@ use crate::proof_checkpoints::{ProofCheckpoints, remove_checkpoint, remove_incom
 use crate::proof_deferrals::Deferrals;
 use crate::proof_script::{ProofScript, ScriptPolicy};
 use crate::saved_state::supports_module_heaps;
+use crate::shared_heap::Capture;
+use crate::shared_prefix::SharedPrefix;
 use crate::sources::Source;
 use crate::statement_diagnostic;
 use crate::status::Mode;
 use crate::theory_manifest::TheoryMetadata;
-use crate::toolchain::Toolchain;
+use crate::toolchain::{Toolchain, hol_run_args};
 
 pub(crate) struct Theory<'a> {
     stage_root: PathBuf,
@@ -48,7 +50,7 @@ pub(crate) struct Theory<'a> {
     source: &'a Source,
     cancel: &'a Cancellation,
     budget: TacticBudget,
-    worker: Option<&'a WorkerChild>,
+    worker: Option<&'a WorkerChild<'a>>,
     module_store: ModuleStore,
     check_only: bool,
 }
@@ -63,8 +65,11 @@ pub(crate) struct PipelineRun<'a> {
     pub(crate) on_outline: &'a (dyn Fn(Result<Arc<Outline>, String>) + Sync),
 }
 
-pub(crate) struct WorkerChild {
+pub(crate) struct WorkerChild<'a> {
     pub(crate) env: Vec<(OsString, OsString)>,
+    pub(crate) checkpoint_root: PathBuf,
+    pub(crate) capture: Option<Capture>,
+    pub(crate) prefix: Option<&'a SharedPrefix<'a>>,
 }
 
 pub(crate) struct TheoryRequest<'a> {
@@ -84,6 +89,7 @@ pub(crate) struct TheoryRequest<'a> {
 pub(crate) enum TheoryCheckpoint {
     None,
     Existing,
+    SaveDeps,
     SaveTheorems,
     SaveContext,
 }
@@ -112,6 +118,10 @@ impl TheoryCheckpoint {
 
     fn saves(self) -> bool {
         matches!(self, Self::SaveTheorems | Self::SaveContext)
+    }
+
+    pub(crate) fn saves_deps(self) -> bool {
+        matches!(self, Self::SaveDeps | Self::SaveContext)
     }
 }
 
@@ -163,7 +173,7 @@ impl<'a> Theory<'a> {
         }
     }
 
-    pub(crate) fn on_worker(mut self, worker: &'a WorkerChild, log: &Path) -> Self {
+    pub(crate) fn on_worker(mut self, worker: &'a WorkerChild<'a>, log: &Path) -> Self {
         self.worker = Some(worker);
         log.clone_into(&mut self.log);
         self
@@ -285,7 +295,7 @@ impl<'a> Theory<'a> {
             ),
             toolchain_source_name: source_name,
             source_text,
-            checkpoint: DepsCheckpoint::new(&self.holbuild_dir, source, context),
+            checkpoint: DepsCheckpoint::new(self.checkpoint_root(), source, context),
             base_state,
             timeout_marker: self.stage.join("holbuild-tactic-timeout.txt"),
         };
@@ -424,7 +434,7 @@ impl<'a> Theory<'a> {
         if let Some(scan) = scan {
             let source = self.source;
             let checkpoints = ProofCheckpoints::new(
-                &self.holbuild_dir,
+                self.checkpoint_root(),
                 source,
                 context,
                 run.extra_inputs_key,
@@ -444,6 +454,15 @@ impl<'a> Theory<'a> {
                 &checkpoints,
                 staged,
             );
+            let prefix = self
+                .worker
+                .and_then(|worker| worker.prefix)
+                .filter(|_| !run.checkpoint.marked());
+            if let Some(prefix) = prefix
+                && let Err(error) = prefix.restore(&script, &run.base_state)
+            {
+                eprintln!("holbuild: warning: could not restore shared checkpoint: {error:#}");
+            }
             if run.checkpoint_mode.saves() {
                 script.prepare_for_save()?;
             }
@@ -452,8 +471,14 @@ impl<'a> Theory<'a> {
                 Deferrals::new(&run.source_text, &proofs, pipeline.pruning)
             });
             let status = self.run_selected(run, Some(&script), deferrals.as_ref())?;
-            if status == 0 && run.checkpoint_mode.saves() {
-                script.clear_failed_prefixes()?;
+            if run.checkpoint_mode.saves() {
+                if status == 0 {
+                    script.clear_failed_prefixes()?;
+                } else if let Some(prefix) = prefix
+                    && !run.checkpoint.marked()
+                {
+                    prefix.capture(&script, &run.base_state);
+                }
             }
             Ok(status)
         } else if let Some(pipeline) = run.pipeline {
@@ -702,8 +727,13 @@ impl<'a> Theory<'a> {
         Ok(())
     }
 
+    fn checkpoint_root(&self) -> &Path {
+        self.worker
+            .map_or(&self.holbuild_dir, |worker| &worker.checkpoint_root)
+    }
+
     fn run_fresh(&self, run: &TheoryRun<'_>) -> Result<i32> {
-        let checkpoint = if run.checkpoint_mode == TheoryCheckpoint::SaveContext {
+        let checkpoint = if run.checkpoint_mode.saves_deps() {
             Some([
                 run.checkpoint.path.display().to_string(),
                 run.checkpoint.prepare_for_save()?.to_owned(),
@@ -719,7 +749,9 @@ impl<'a> Theory<'a> {
                     .map(|work| Ahead::new(work, pipeline.plan, &self.holbuild_dir.join("outline")))
             })
             .transpose()?;
-        let modules = (run.checkpoint_mode == TheoryCheckpoint::SaveContext || ahead.is_some())
+        let capture = self.worker.and_then(|worker| worker.capture.as_ref());
+        let modules = capture.is_none()
+            && (run.checkpoint_mode == TheoryCheckpoint::SaveContext || ahead.is_some())
             && supports_module_heaps(&run.base_state)?;
         let mut loads = run.loads.to_vec();
         if let Some(pipeline) = run.pipeline {
@@ -728,15 +760,23 @@ impl<'a> Theory<'a> {
                 None => map_loads(pipeline.view, loads),
             };
         }
-        let text = prelude::preload(
+        let mut text = prelude::preload(
             &loads,
             checkpoint.as_ref(),
             modules,
             run.pipeline.is_some(),
             ahead.as_ref().map(Ahead::dir),
         );
+        if let Some(capture) = capture {
+            text.push_str(&capture.script());
+        }
         write_atomic(&self.stage.join("holbuild-preload.sml"), &text)?;
-        self.run(run, &run.base_state, true, ahead.as_ref())
+        let run_child = || self.run(run, &run.base_state, true, ahead.as_ref());
+        if let Some(capture) = capture {
+            capture.run(self.cancel, run_child)
+        } else {
+            run_child()
+        }
     }
 
     fn proof_analysis(&self, analysis: &Analysis<'_>, text: &str) -> Result<ProofAnalysis> {
@@ -830,18 +870,9 @@ impl<'a> Theory<'a> {
         preload: bool,
         ahead: Option<&Ahead<'_>>,
     ) -> Result<i32> {
-        let mut args = vec![OsString::from("--gcthreads=1")];
         let options = run.options;
-        if let Some(heap) = options.max_heap {
-            args.extend(["--maxheap".into(), heap.to_string().into()]);
-        }
-        args.extend([
-            "run".into(),
-            "--noconfig".into(),
-            "--holstate".into(),
-            state.into(),
-            "holbuild-child-policy.sml".into(),
-        ]);
+        let mut args = hol_run_args(state, options.max_heap);
+        args.push("holbuild-child-policy.sml".into());
         if preload {
             args.push("holbuild-preload.sml".into());
         }

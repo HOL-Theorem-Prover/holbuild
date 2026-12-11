@@ -6,6 +6,7 @@ pub(crate) use source_manifest::read_package_manifest;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -475,6 +476,20 @@ impl TheoryToolchain {
             hol_source: hol_source.to_owned(),
         })
     }
+}
+
+pub(crate) fn hol_run_args(state: &Path, max_heap: Option<NonZeroU32>) -> Vec<OsString> {
+    let mut args = vec!["--gcthreads=1".into()];
+    if let Some(heap) = max_heap {
+        args.extend(["--maxheap".into(), heap.to_string().into()]);
+    }
+    args.extend([
+        "run".into(),
+        "--noconfig".into(),
+        "--holstate".into(),
+        state.into(),
+    ]);
+    args
 }
 
 /// The holbuild cache directory.

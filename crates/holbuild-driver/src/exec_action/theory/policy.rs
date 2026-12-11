@@ -4,7 +4,7 @@ use holbuild_core::{SpecOption, SpecSwitch};
 use crate::execution_options::{CheckpointMode, ExecutionOptions, TacticBudget};
 use crate::theory::TheoryCheckpoint;
 
-use super::super::{Options, reject};
+use super::super::{HeapSharing, Options, reject};
 
 pub(super) struct WorkerPolicy {
     pub(super) execution: ExecutionOptions,
@@ -35,16 +35,24 @@ impl WorkerPolicy {
             return Err(reject("the spec's proof-steps and new-ir options disagree"));
         }
         let check_only = switch(SpecSwitch::CheckOnly)?.unwrap_or(false);
-        let checkpoint = if switch(SpecSwitch::SkipCheckpoints)? == Some(true) {
+        let checkpoint = if switch(SpecSwitch::SkipCheckpoints)? == Some(true)
+            || worker.heaps == HeapSharing::Off
+        {
             TheoryCheckpoint::None
         } else if switch(SpecSwitch::NoCheckpointSaves)? == Some(true) {
             TheoryCheckpoint::Existing
         } else if switch(SpecSwitch::CheckpointTarget)? == Some(true) && !check_only {
-            TheoryCheckpoint::SaveContext
-        } else if switch(SpecSwitch::TheoremCheckpoints)? != Some(false) {
+            if worker.heaps == HeapSharing::Deps {
+                TheoryCheckpoint::SaveDeps
+            } else {
+                TheoryCheckpoint::SaveContext
+            }
+        } else if worker.heaps == HeapSharing::All
+            && switch(SpecSwitch::TheoremCheckpoints)? != Some(false)
+        {
             TheoryCheckpoint::SaveTheorems
         } else {
-            TheoryCheckpoint::None
+            TheoryCheckpoint::Existing
         };
         let seconds = unique(
             options,
@@ -61,7 +69,9 @@ impl WorkerPolicy {
         let mode = match checkpoint {
             TheoryCheckpoint::None => CheckpointMode::Skip,
             TheoryCheckpoint::Existing => CheckpointMode::ReadOnly,
-            TheoryCheckpoint::SaveContext | TheoryCheckpoint::SaveTheorems => CheckpointMode::Save,
+            TheoryCheckpoint::SaveDeps
+            | TheoryCheckpoint::SaveContext
+            | TheoryCheckpoint::SaveTheorems => CheckpointMode::Save,
         };
         let execution = ExecutionOptions::for_action(
             worker.cooperation.clone(),

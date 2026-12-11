@@ -12,6 +12,7 @@ use holbuild_core::{
 
 use crate::diagnostics::log_tail;
 use crate::remote::{CacheBlob, CacheClient, CacheRead, RemoteAction};
+use crate::toolchain::hol_run_args;
 
 use super::child::Observation;
 use super::diagnostics::{Diagnostic, child_failure, oom_kills};
@@ -124,18 +125,8 @@ impl RunStage {
         log: &Path,
         prelude: &Path,
     ) -> ChildSpec {
-        let mut args = vec!["--gcthreads=1".into()];
-        if let Some(max_heap) = max_heap {
-            args.extend(["--maxheap".into(), max_heap.to_string().into()]);
-        }
-        args.extend([
-            "run".into(),
-            "--noconfig".into(),
-            "--holstate".into(),
-            holdir.join("bin/hol.state").into_os_string(),
-            prelude.as_os_str().to_owned(),
-            SCRIPT_NAME.into(),
-        ]);
+        let mut args = hol_run_args(&holdir.join("bin/hol.state"), max_heap);
+        args.extend([prelude.as_os_str().to_owned(), SCRIPT_NAME.into()]);
         let source = match plan.theory {
             RunContext::Hol(context) => theory_script(holdir, context.trim_start_matches("HOL:")),
             RunContext::Project(_) => plan

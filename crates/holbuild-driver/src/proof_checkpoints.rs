@@ -109,6 +109,20 @@ impl Checkpoint {
         let Ok(found) = fs::read_to_string(self.path.with_added_extension("ok")) else {
             return false;
         };
+        self.accepts_marker(&found)
+    }
+
+    pub(crate) fn shared_key(&self) -> String {
+        sha256_hex(kv::render(
+            &self
+                .marker
+                .lines()
+                .filter(|line| !line.starts_with("proof_timeout="))
+                .collect::<Vec<_>>(),
+        ))
+    }
+
+    pub(crate) fn accepts_marker(&self, found: &str) -> bool {
         let matching = |reference: &str| {
             reference
                 .lines()
@@ -116,11 +130,11 @@ impl Checkpoint {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        if matching(&found) != matching(&self.marker) {
+        if matching(found) != matching(&self.marker) {
             return false;
         }
         let requested = kv::find(&self.marker, "proof_timeout").and_then(|text| text.parse().ok());
-        timeout_satisfies(requested, &found)
+        timeout_satisfies(requested, found)
     }
 
     pub(crate) fn prepare_for_save(&self) -> io::Result<()> {

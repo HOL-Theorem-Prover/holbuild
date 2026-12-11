@@ -268,7 +268,7 @@ impl<'a> ProofScript<'a> {
             )
     }
 
-    pub(crate) fn failed_replays(&self) -> Vec<FailedReplay<'_>> {
+    fn failed_steps(&self) -> impl Iterator<Item = (FailedStep<'_>, &Checkpoint)> {
         let proofs = self
             .analysis
             .proofs
@@ -287,8 +287,16 @@ impl<'a> ProofScript<'a> {
                     checkpoint.as_ref()?.failed.as_ref()?,
                 ))
             });
-        let mut replays: Vec<_> = proofs
-            .chain(terminations)
+        proofs.chain(terminations)
+    }
+
+    pub(crate) fn failed_candidates(&self) -> impl Iterator<Item = &Checkpoint> {
+        self.failed_steps().map(|(_, checkpoint)| checkpoint)
+    }
+
+    pub(crate) fn failed_replays(&self) -> Vec<FailedReplay<'_>> {
+        let mut replays: Vec<_> = self
+            .failed_steps()
             .filter_map(|(step, checkpoint)| {
                 Some(FailedReplay {
                     step,

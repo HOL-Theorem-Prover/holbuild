@@ -1,9 +1,10 @@
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::Result;
 use holbuild_core::{
-    ActionSpec, CacheClient, CacheRead, RemoteAction, SpecDirective, SpecFileRole, SpecTheory,
-    file_sha256, sha256_hex,
+    ActionSpec, CacheClient, CacheRead, RemoteAction, SpecDirective, SpecFileRole, SpecLoad,
+    SpecTheory, file_sha256, sha256_hex,
 };
 
 use crate::kv;
@@ -18,17 +19,12 @@ const HEADER: &str = "holbuild-early-cutoff-v1";
 
 pub(super) struct Cutoff {
     pair: String,
+    deps: String,
 }
 
 impl Cutoff {
     pub(super) fn observe(action: &ActionSpec, plan: &TheorySpec<'_>, root: &Path) -> Result<Self> {
-        let own = action.key_text.lines().map(|line| {
-            if line.starts_with("dep=") {
-                line.split_once('@').map_or(line, |(label, _)| label)
-            } else {
-                line
-            }
-        });
+        let own = action.key_text.lines().map(unkeyed_dep);
         let self_key = sha256_hex(kv::render(
             &std::iter::once("holbuild-remote-self-input-v1")
                 .chain(own)
@@ -68,7 +64,55 @@ impl Cutoff {
         );
         let deps = sha256_hex(kv::render(&lines));
         let pair = sha256_hex(format!("{HEADER}\nself={self_key}\ndeps-output={deps}\n"));
-        Ok(Self { pair })
+        Ok(Self { pair, deps })
+    }
+
+    pub(super) fn context(
+        &self,
+        action: &ActionSpec,
+        plan: &TheorySpec<'_>,
+        skipped: &[(SpecLoad, &str)],
+    ) -> String {
+        let stems: BTreeSet<_> = skipped
+            .iter()
+            .filter_map(|(kind, name)| (*kind == SpecLoad::Object).then_some(*name))
+            .collect();
+        let mut removed: BTreeSet<_> = skipped
+            .iter()
+            .filter_map(|(kind, name)| match kind {
+                SpecLoad::Theory => Some(format!("dep=HOL:{name}")),
+                SpecLoad::Library => Some(format!("dep=HOLLIB:{name}")),
+                SpecLoad::Object => None,
+            })
+            .collect();
+        for row in &plan.deps {
+            if stems.contains(row.stem.as_str()) {
+                removed.insert(format!("dep={}", row.target));
+            }
+        }
+        for row in &plan.files {
+            if let SpecDirective::Library { stem, target, .. } = row
+                && stems.contains(stem.as_str())
+            {
+                removed.insert(format!("dep={target}"));
+            }
+        }
+        let toolchain = kv::find(&action.key_text, "toolchain").unwrap_or_default();
+        let mut lines = vec![
+            "holbuild-remote-dependency-context-v2".to_owned(),
+            format!("toolchain={toolchain}"),
+            format!("deps-output={}", self.deps),
+        ];
+        lines.extend(
+            action
+                .key_text
+                .lines()
+                .filter(|line| line.starts_with("dep="))
+                .map(unkeyed_dep)
+                .filter(|line| !removed.contains(*line))
+                .map(str::to_owned),
+        );
+        sha256_hex(kv::render(&lines))
     }
 
     pub(super) fn reuse(
@@ -143,6 +187,14 @@ impl Cutoff {
         if let Err(error) = cache.put_action(&self.pair, &record) {
             eprintln!("holbuild: warning: could not publish the early cutoff entry: {error}");
         }
+    }
+}
+
+fn unkeyed_dep(line: &str) -> &str {
+    if line.starts_with("dep=") {
+        line.split_once('@').map_or(line, |(target, _)| target)
+    } else {
+        line
     }
 }
 

@@ -32,6 +32,8 @@ use crate::machine_memory::Cooperation;
 use crate::project::GitDependency;
 use crate::remote::{CacheClient, open_cache};
 use crate::run_action::cached_run;
+use crate::shared_heap::HeapPublication;
+use crate::shared_prefix::PrefixUpload;
 use crate::toolchain::Toolchain;
 use child::now_ms;
 use inputs::WorkerFiles;
@@ -50,10 +52,47 @@ struct Options {
     cached_spec: Option<PathBuf>,
     blobs: Vec<PathBuf>,
     inline_log: bool,
+    heaps: HeapSharing,
     cache_root: PathBuf,
     cache_url: Option<String>,
     max_heap: Option<NonZeroU32>,
     cooperation: Option<Cooperation>,
+}
+
+#[derive(Default)]
+struct WorkerPublications {
+    heap: Option<HeapPublication>,
+    prefix: Option<PrefixUpload>,
+}
+
+impl WorkerPublications {
+    fn publish_prefix(&mut self, cache: &CacheClient, result: &mut ActionResult) {
+        let Some(prefix) = self.prefix.take() else {
+            return;
+        };
+        let started = Instant::now();
+        match prefix.publish(cache) {
+            Ok(published) => {
+                result
+                    .phases_ms
+                    .insert("pubcheckpointn".to_owned(), u64::from(published));
+            }
+            Err(error) => {
+                eprintln!(
+                    "holbuild: warning: could not publish the shared failed prefix: {error:#}"
+                );
+            }
+        }
+        let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        result.phases_ms.insert("share".to_owned(), elapsed);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeapSharing {
+    Off,
+    Deps,
+    All,
 }
 
 pub(crate) fn invoke(invocation: &Invocation) -> Result<()> {
@@ -91,6 +130,13 @@ impl Options {
                 .map(PathBuf::from)
                 .collect(),
             inline_log: invocation.flag("inline-log"),
+            heaps: if invocation.flag("share-deps-heap") {
+                HeapSharing::Deps
+            } else if invocation.flag("share-heaps") {
+                HeapSharing::All
+            } else {
+                HeapSharing::Off
+            },
             cache_root,
             cache_url: invocation.value("remote-cache").cloned(),
             max_heap,
@@ -111,18 +157,25 @@ fn run(options: Options) -> Result<()> {
     let mut result = ActionResult::new(options.spec.clone(), None, ResultStatus::Built);
     result.phases_ms.insert("started".to_owned(), started_ms);
     options.cap.sweep(cache_dir, false);
-    let outcome = open_cache("exec-action", options.cache_url.as_deref()).and_then(|cache| {
-        let files = WorkerFiles::new(&root.path, &cache, cache_dir, &cancel);
-        let mut outcome = execute(&options, &files, &mut result);
-        if interrupt.stopped() {
-            outcome = Err(fail(ActionFailure::Unavailable, "interrupted"));
-        }
-        if log_path.is_file() {
-            publish_action_log(&options, &cache, &log_path, &mut result, outcome)
-        } else {
+    let mut publications = WorkerPublications::default();
+    let cache = open_cache("exec-action", options.cache_url.as_deref());
+    let outcome = match &cache {
+        Ok(cache) => {
+            let files = WorkerFiles::new(&root.path, cache, cache_dir, &cancel);
+            let mut outcome = execute(&options, &files, &mut result, &mut publications);
+            if interrupt.stopped() {
+                outcome = Err(fail(ActionFailure::Unavailable, "interrupted"));
+            }
+            if log_path.is_file() {
+                outcome = publish_action_log(&options, cache, &log_path, &mut result, outcome);
+            }
+            if !interrupt.stopped() {
+                publications.publish_prefix(cache, &mut result);
+            }
             outcome
         }
-    });
+        Err(error) => Err(anyhow::anyhow!("{error:#}")),
+    };
     result.status = match outcome {
         Ok(status) => status,
         Err(error) => {
@@ -150,10 +203,13 @@ fn run(options: Options) -> Result<()> {
     } else {
         print!("{result}");
     }
-    let checkpoints = cache_dir.join("checkpoints");
-    if fs::symlink_metadata(&checkpoints).is_ok_and(|metadata| metadata.is_dir()) {
-        fs::remove_dir_all(&checkpoints)?;
+    if let Ok(cache) = &cache {
+        publications.publish_prefix(cache, &mut result);
+        if let Some(heap) = publications.heap {
+            heap.publish(cache);
+        }
     }
+    remove_worker_tree(&cache_dir.join("checkpoints"))?;
     options.cap.sweep(cache_dir, true);
     match result.status {
         ResultStatus::Built | ResultStatus::Cached => Ok(()),
@@ -175,12 +231,11 @@ impl ActionRoot {
     fn new(cache: &Path) -> Result<Self> {
         let lock = action_lock(cache)?;
         let path = cache.join("action");
-        match clear_action_root(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+        let checkpoints = cache.join("checkpoints");
+        remove_worker_tree(&path)?;
+        remove_worker_tree(&checkpoints)?;
         fs::create_dir(&path)?;
+        fs::create_dir(checkpoints)?;
         Ok(Self { path, _lock: lock })
     }
 }
@@ -193,6 +248,15 @@ impl Drop for ActionRoot {
                 self.path.display()
             );
         }
+    }
+}
+
+fn remove_worker_tree(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => clear_action_root(path),
+        Ok(_) => fs::remove_file(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -225,7 +289,7 @@ fn private_environment(root: &Path) -> Result<Vec<(OsString, OsString)>> {
     let home = root.join(".holbuild/sandbox-home");
     let tmp = home.join("tmp");
     fs::create_dir_all(&tmp)?;
-    Ok([
+    let mut environment: Vec<_> = [
         ("HOLBUILD_ACTION_ROOT", root),
         ("HOME", &home),
         ("XDG_CACHE_HOME", &home),
@@ -235,13 +299,18 @@ fn private_environment(root: &Path) -> Result<Vec<(OsString, OsString)>> {
     ]
     .into_iter()
     .map(|(name, path)| (name.into(), path.as_os_str().to_owned()))
-    .collect())
+    .collect();
+    if let Some(value) = std::env::var_os("HOLBUILD_CHECKPOINT_EVERY_CONTEXT") {
+        environment.push(("HOLBUILD_CHECKPOINT_EVERY_CONTEXT".into(), value));
+    }
+    Ok(environment)
 }
 
 fn execute(
     options: &Options,
     files: &WorkerFiles<'_>,
     result: &mut ActionResult,
+    publications: &mut WorkerPublications,
 ) -> Result<ResultStatus> {
     let cache = files.cache;
     let cache_dir = files.local.root;
@@ -256,7 +325,7 @@ fn execute(
     trust::require(&spec.toolchain, cache_dir)?;
     let holbuild_core::SpecIdentity::Run { run_key } = &spec.identity else {
         result.phases_ms.insert("rebuilt".to_owned(), 0);
-        return theory::execute(&spec, options, files, result);
+        return theory::execute(&spec, options, files, result, publications);
     };
     let plan = RunPlan::read(&spec, run_key)?;
     if cached_run(cache, run_key, &plan.outputs)? {
