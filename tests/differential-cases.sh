@@ -35,7 +35,7 @@ mkdir -p "$HOLBUILD_TEST_GLOBAL_CACHE/hol-toolchains"
 cp -a --reflink=auto "$entry" "$HOLBUILD_TEST_GLOBAL_CACHE/hol-toolchains/$entry_name"
 holdir="$HOLBUILD_TEST_GLOBAL_CACHE/hol-toolchains/$entry_name/$(basename "$holdir")"
 
-unset HOLBUILD_CACHE
+unset HOLBUILD_CACHE HOLBUILD_DUMP_KEYS HOLBUILD_DUMP_KEYS_TOOLCHAIN_KEY
 for name in $(compgen -e HOLBUILD_REMOTE_) $(compgen -e HOLBUILD_TEST_LIVE_REMOTE_); do
   unset "$name"
 done
@@ -58,18 +58,23 @@ for arg; do
     exit
   fi
 done
-if [[ -z ${HOLBUILD_CASE_STABLE_KEY:-} ]]; then
-  HOLBUILD_DUMP_KEYS=$result
-  exec "$HOLBUILD_CASE_BINARY" "$@"
+if [[ -z ${HOLBUILD_DUMP_KEYS:-} ]]; then
+  if [[ $HOLBUILD_CASE_KEY_MODE == portable ]]; then
+    export HOLBUILD_DUMP_KEYS_TOOLCHAIN_KEY=${HOLBUILD_DUMP_KEYS_TOOLCHAIN_KEY:-golden-toolchain-v1}
+  fi
+  if [[ -z ${HOLBUILD_CASE_STABLE_KEY:-} ]]; then
+    HOLBUILD_DUMP_KEYS=$result
+    exec "$HOLBUILD_CASE_BINARY" "$@"
+  fi
+  # Plan-record cases assert reuse. The SML planner fingerprints this path.
+  HOLBUILD_DUMP_KEYS=$HOLBUILD_CASE_STABLE_KEY
+  rm -f "$HOLBUILD_DUMP_KEYS"
 fi
-# The plan-record cases run their builds serially and assert reuse across
-# commands. The SML planner fingerprints HOLBUILD_DUMP_KEYS itself.
-HOLBUILD_DUMP_KEYS=$HOLBUILD_CASE_STABLE_KEY
-rm -f "$HOLBUILD_DUMP_KEYS"
+# Preserve dumps a fixture reads in its assertions and compare a copy.
 status=0
 "$HOLBUILD_CASE_BINARY" "$@" || status=$?
 if [[ -f $HOLBUILD_DUMP_KEYS ]]; then
-  mv "$HOLBUILD_DUMP_KEYS" "$result"
+  cp -- "$HOLBUILD_DUMP_KEYS" "$result"
 fi
 exit "$status"
 WRAPPER
@@ -100,20 +105,23 @@ run_case() {
   local cache="$tmp/case-cache"
   rm -rf "$fixtures" "$cache"
   mkdir -p "$output/keys" "$fixtures"
+  case "$case_name" in
+    # These cases use the default cache. Share the private toolchain bytes
+    # across drivers so the exact dependency context key is comparable.
+    check-orphaned-objects|gc) link_hol_toolchain_cache "$cache/holbuild" ;;
+  esac
   ln -sfn "$checkout" "$runtime"
   local status=0
   (
     export HOLBUILD_ROOT="$runtime" TMPDIR="$fixtures" XDG_CACHE_HOME="$cache" BASH_ENV="$fixture_env"
     export HOLBUILD_CASE_KEYS="$output/keys" HOLBUILD_CASE_BINARY="$binary"
     case "$case_name" in
-      check-run-loads|plan-record|plan-record-builds) export HOLBUILD_CASE_STABLE_KEY="$output/live.keys" ;;
+      check-run-loads|plan-record|plan-record-builds|shared-dependency-checkouts)
+        export HOLBUILD_CASE_STABLE_KEY="$output/live.keys"
+        ;;
     esac
     export REAL_HOLBUILD_BIN="$binary"
-    if [[ $mode == portable ]]; then
-      export HOLBUILD_DUMP_KEYS_TOOLCHAIN_KEY=golden-toolchain-v1
-    else
-      unset HOLBUILD_DUMP_KEYS_TOOLCHAIN_KEY
-    fi
+    export HOLBUILD_CASE_KEY_MODE="$mode"
     bash "$runtime/tests/cases/$case_name/test.sh" "$wrapper" "$holdir"
   ) > "$output/case.log" 2>&1 || status=$?
   printf '%s\n' "$status" > "$output/status"

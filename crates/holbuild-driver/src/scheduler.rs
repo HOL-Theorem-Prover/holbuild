@@ -31,7 +31,9 @@ use crate::plan::Node;
 use crate::project::TacticTimeouts;
 use crate::sources::Kind;
 use crate::status::{Outcome, Status};
-use crate::theory::{PipelineRun, Theory, TheoryCheckpoint, TheoryRequest, install_load_objects};
+use crate::theory::{
+    PipelineRun, SourceLoadScope, Theory, TheoryCheckpoint, TheoryRequest, install_load_objects,
+};
 use crate::theory_cache::{ExtraOutput, TheoryCache, TheoryFiles, TheoryPolicy};
 use crate::theory_keys::TheoryKeys;
 use crate::theory_manifest::TheoryMetadata;
@@ -304,6 +306,7 @@ impl<'a> Build<'a> {
             options: self.options,
             instrument: self.options.proof_enabled(node),
             checkpoint: TheoryCheckpoint::for_node(self.options, node, check_only),
+            source_load_scope: SourceLoadScope::for_local(self.options, node, check_only),
             extra_inputs_key: node.extra_inputs_key.as_deref(),
             has_extra_outputs: !node.extra_outputs.is_empty(),
         }

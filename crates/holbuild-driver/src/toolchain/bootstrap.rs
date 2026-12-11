@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsString;
-use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -117,9 +116,12 @@ impl Entry {
         }
         let mut sources = BTreeMap::new();
         hash_sources(&self.holdir, Path::new(""), &mut sources)?;
-        let mut source_material = String::new();
+        let mut source_material = Vec::new();
         for (path, hash) in sources {
-            writeln!(source_material, "{}\t{hash}", path.display())?;
+            source_material.extend(path.into_encoded_bytes());
+            source_material.push(b'\t');
+            source_material.extend(hash);
+            source_material.push(b'\n');
         }
         let hol_source = sha256_hex(source_material);
         let git_dir = self.holdir.join(".git");
@@ -320,7 +322,7 @@ impl Entry {
     }
 }
 
-fn hash_sources(hol: &Path, dir: &Path, sources: &mut BTreeMap<PathBuf, String>) -> Result<()> {
+fn hash_sources(hol: &Path, dir: &Path, sources: &mut BTreeMap<OsString, Vec<u8>>) -> Result<()> {
     for entry in fs::read_dir(hol.join(dir))? {
         let entry = entry?;
         let name = entry.file_name();
@@ -330,16 +332,17 @@ fn hash_sources(hol: &Path, dir: &Path, sources: &mut BTreeMap<PathBuf, String>)
         let relative = dir.join(name);
         let path = entry.path();
         let kind = entry.file_type()?;
-        if kind.is_symlink() {
-            sources.insert(
-                relative,
-                format!("symlink:{}", fs::read_link(path)?.display()),
-            );
-        } else if kind.is_dir() {
+        if kind.is_dir() {
             hash_sources(hol, &relative, sources)?;
-        } else {
-            sources.insert(relative, file_sha256(&path)?);
+            continue;
         }
+        let hash = if kind.is_symlink() {
+            let target = fs::read_link(path)?;
+            [b"symlink:", target.as_os_str().as_encoded_bytes()].concat()
+        } else {
+            file_sha256(&path)?.into_bytes()
+        };
+        sources.insert(relative.into_os_string(), hash);
     }
     Ok(())
 }

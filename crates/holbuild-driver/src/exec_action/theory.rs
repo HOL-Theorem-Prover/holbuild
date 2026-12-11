@@ -205,6 +205,7 @@ impl Execution<'_, '_> {
             options: &policy.execution,
             instrument: policy.proof,
             checkpoint: policy.checkpoint,
+            source_load_scope: None,
             extra_inputs_key: extra_inputs_key.as_deref(),
             has_extra_outputs: !plan.extra_outputs.is_empty(),
         };

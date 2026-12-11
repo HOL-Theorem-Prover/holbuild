@@ -2,8 +2,8 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -106,8 +106,51 @@ pub(crate) struct TheoryRequest<'a> {
     pub(crate) options: &'a ExecutionOptions,
     pub(crate) instrument: bool,
     pub(crate) checkpoint: TheoryCheckpoint,
+    pub(crate) source_load_scope: Option<SourceLoadScope>,
     pub(crate) extra_inputs_key: Option<&'a str>,
     pub(crate) has_extra_outputs: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SourceLoadScope {
+    Target,
+    Nontarget,
+}
+
+impl SourceLoadScope {
+    pub(crate) fn for_local(
+        options: &ExecutionOptions,
+        node: &Node<'_>,
+        check_only: bool,
+    ) -> Option<Self> {
+        static ENABLED: LazyLock<bool> = LazyLock::new(|| {
+            std::env::var_os("HOLBUILD_TIMING_SOURCE_LOADS").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+        });
+        (*ENABLED).then(|| {
+            if options.checkpoint_target(node, check_only) {
+                Self::Target
+            } else {
+                Self::Nontarget
+            }
+        })
+    }
+
+    fn for_launch(self, preload: bool, deps_loaded: bool, pipelined: bool) -> String {
+        let scope = if matches!(self, Self::Target) && !pipelined {
+            "target"
+        } else {
+            "nontarget"
+        };
+        let start = if preload {
+            "cold"
+        } else if deps_loaded {
+            "deps"
+        } else {
+            "prefix"
+        };
+        format!("{scope}-{start}")
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -129,12 +172,7 @@ impl TheoryCheckpoint {
             }
             CheckpointMode::Skip => Self::None,
             CheckpointMode::ReadOnly => Self::Existing,
-            CheckpointMode::Save
-                if !check_only
-                    && (node.target
-                        || options.all_checkpoints
-                        || options.kind == ExecutionKind::ReplOnFailure) =>
-            {
+            CheckpointMode::Save if options.checkpoint_target(node, check_only) => {
                 Self::SaveContext
             }
             CheckpointMode::Save => Self::SaveTheorems,
@@ -164,6 +202,7 @@ struct TheoryRun<'a> {
     extra_inputs_key: Option<&'a str>,
     has_extra_outputs: bool,
     checkpoint_mode: TheoryCheckpoint,
+    source_load_scope: Option<SourceLoadScope>,
 }
 
 impl<'a> Theory<'a> {
@@ -315,6 +354,7 @@ impl<'a> Theory<'a> {
             options,
             instrument,
             checkpoint,
+            source_load_scope,
             extra_inputs_key,
             has_extra_outputs,
         } = *request;
@@ -322,6 +362,7 @@ impl<'a> Theory<'a> {
         self.prepare(
             &base_state,
             pipeline.map(|run| run.settings().0),
+            source_load_scope.is_some(),
             install_inputs,
         )?;
         let source_text = fs::read_to_string(&source.path)?;
@@ -336,6 +377,7 @@ impl<'a> Theory<'a> {
             pipeline,
             extra_inputs_key,
             has_extra_outputs,
+            source_load_scope,
             checkpoint_mode: if pipeline.is_some() {
                 TheoryCheckpoint::None
             } else {
@@ -768,12 +810,21 @@ impl<'a> Theory<'a> {
         &self,
         base: &Path,
         proof_threads: Option<usize>,
+        time_source_loads: bool,
         install_inputs: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<()> {
         remove_tree(&self.stage_root)?;
         let mut child_policy = prelude::child_policy(&self.stage);
         if proof_threads.is_none() {
             child_policy.push_str(&self.module_store.child_policy(base));
+        }
+        if time_source_loads {
+            child_policy.push('\n');
+            child_policy.push_str(&prelude::if_structure_has(
+                "HolbuildRuntime",
+                &["timing_source_loads"],
+                "val _ = HolbuildRuntime.timing_source_loads ();",
+            ));
         }
         let source = self.source;
         let basename = source
@@ -1005,6 +1056,21 @@ impl<'a> Theory<'a> {
             oom_score: Some(if ahead.is_some() { 700 } else { 200 }),
             mutation_lease: None,
         };
+        if let Some(scope) = run.source_load_scope {
+            spec.env.extend([
+                ("HOLBUILD_TIMING_SOURCE_LOADS".into(), "1".into()),
+                (
+                    "HOLBUILD_SOURCE_LOAD_CONTEXT".into(),
+                    scope
+                        .for_launch(
+                            preload,
+                            state == run.checkpoint.path,
+                            run.pipeline.is_some(),
+                        )
+                        .into(),
+                ),
+            ]);
+        }
         let started = self.worker.map(|_| SystemTime::now());
         let (child, guard) = self.cancel.launch(&self.stage_root, || {
             if let Some(worker) = self.worker {

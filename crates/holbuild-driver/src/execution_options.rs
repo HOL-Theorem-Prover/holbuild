@@ -180,6 +180,11 @@ impl ExecutionOptions {
         self.uses_proof_steps() && self.includes_package(node)
     }
 
+    pub(crate) fn checkpoint_target(&self, node: &Node<'_>, check_only: bool) -> bool {
+        !check_only
+            && (node.target || self.all_checkpoints || self.kind == ExecutionKind::ReplOnFailure)
+    }
+
     pub(crate) fn forces(&self, node: &Node<'_>) -> bool {
         match self.force {
             Force::None => false,
