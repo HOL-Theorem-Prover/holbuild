@@ -1,14 +1,18 @@
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from typing import cast
 from uuid import UUID
 
 import httpx
+import pytest
 import pytest_asyncio
 import sqlalchemy as sa
 from sqlalchemy.engine import Connection, ExecutionContext
 from sqlalchemy.engine.interfaces import DBAPICursor
 from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.pool import AsyncAdaptedQueuePool
 
 from helpers import (
     CLIENT,
@@ -23,6 +27,7 @@ from helpers import (
     result,
     sql_listener,
     submit,
+    watch_batch_turn,
 )
 from remote_exec.app import create_app
 from remote_exec.coordinator import Coordinator
@@ -52,8 +57,77 @@ async def fleet(coordinator: Coordinator, cache: FakeCache) -> AsyncIterator[Fle
         await fleet.aclose()
 
 
+@dataclass(frozen=True)
+class PausedCompletion:
+    reached: asyncio.Event
+    resume: asyncio.Event
+
+
+@contextmanager
+def hold_built(coordinator: Coordinator, *names: str, until: int = 1) -> Iterator[PausedCompletion]:
+    reached, resume = asyncio.Event(), asyncio.Event()
+    keys = {input_key(name) for name in names}
+    remaining = until
+
+    def before_execute(
+        conn: Connection,
+        _cursor: DBAPICursor,
+        statement: str,
+        params: tuple[str, ...],
+        _context: ExecutionContext,
+        _executemany: bool,
+    ) -> None:
+        nonlocal remaining
+        if "ORDER BY a.input_key FOR UPDATE OF a" in statement and keys.intersection(params):
+            remaining -= 1
+            if remaining == 0:
+                reached.set()
+            conn.connection.dbapi_connection.run_async(lambda _: resume.wait())
+
+    with sql_listener(coordinator.engine.sync_engine, "before_cursor_execute", before_execute):
+        try:
+            yield PausedCompletion(reached, resume)
+        finally:
+            resume.set()
+
+
+@pytest.mark.parametrize("reply", ["claim", "heartbeat"])
+async def test_unheld_cleanup_does_not_hide_a_committed_reply(fleet: Fleet, cache: FakeCache, reply: str) -> None:
+    coordinator, http = fleet.coordinator, fleet.http
+    hot = await submit(http, ["a", "b"])
+    old = await coordinator.claim(["standard"], "returning")
+    blocker = await coordinator.claim(["standard"], "building")
+    assert old is not None and blocker is not None
+    unrelated = await submit(http, ["other"])
+    name = blocker.theory.removeprefix("pkg:")
+    cache.keys.add(ac_key(name))
+    with hold_built(coordinator, name) as paused:
+        async with asyncio.timeout(8), asyncio.TaskGroup() as tasks:
+            tasks.create_task(coordinator.complete(blocker.attempt_token, parse_result(result(name, "built"))))
+            await paused.reached.wait()
+            try:
+                if reply == "claim":
+                    response = await post_claim(http, {"tier": "standard", "worker": "returning"})
+                    assert response.status_code == 200 and response.json()["batch_id"] == unrelated
+                else:
+                    held = await coordinator.claim(["standard"], "returning")
+                    assert held is not None and str(held.batch_id) == unrelated
+                    response = await http.post(f"/v1/work/{held.attempt_token}/heartbeat", headers=WORKER)
+                    assert response.status_code == 200
+            finally:
+                paused.resume.set()
+    await coordinator.released()
+    status = await coordinator.get(UUID(hot))
+    assert status is not None
+    (returned,) = [action for action in status.actions if action.theory == old.theory]
+    assert (returned.state, returned.attempts) == ("ready", 0)
+
+
 async def test_batch_waiters_leave_connections_for_other_work_and_cancel(
-    fleet: Fleet, remote_exec_engine: AsyncEngine, cache: FakeCache
+    fleet: Fleet,
+    remote_exec_engine: AsyncEngine,
+    cache: FakeCache,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     coordinator, http = fleet.coordinator, fleet.http
     roots = [f"root-{i}" for i in range(90)]
@@ -101,12 +175,25 @@ async def test_batch_waiters_leave_connections_for_other_work_and_cancel(
                 holder = tasks.create_task(complete(http, claims[0]["attempt_token"], result(roots[0], "built")))
                 await locking_children.wait()
 
-            for grant in claims[1:41]:
-                name = grant["theory"].removeprefix("pkg:")
-                tasks.create_task(complete(http, grant["attempt_token"], result(name, "failed", "internal")))
-            for i in range(41, 60):
-                tasks.create_task(post_claim(http, {"tier": "standard", "worker": f"worker-{i}"}))
-            cancel = tasks.create_task(http.post(f"/v1/batches/{batch}/cancel", headers=CLIENT))
+            batch_id = UUID(batch)
+            with watch_batch_turn(coordinator, batch_id, monkeypatch, requests=40) as waiting:
+                for grant in claims[1:41]:
+                    name = grant["theory"].removeprefix("pkg:")
+                    tasks.create_task(complete(http, grant["attempt_token"], result(name, "failed", "internal")))
+                await waiting.wait()
+            with watch_batch_turn(coordinator, batch_id, monkeypatch) as waiting:
+                cancel = tasks.create_task(http.post(f"/v1/batches/{batch}/cancel", headers=CLIENT))
+                await waiting.wait()
+            pool = cast(AsyncAdaptedQueuePool, coordinator.engine.pool)
+            assert pool.checkedout() == 1
+            with watch_batch_turn(coordinator, batch_id, monkeypatch, requests=19) as waiting:
+                polls = [
+                    tasks.create_task(post_claim(http, {"tier": "standard", "worker": f"worker-{i}"}))
+                    for i in range(41, 60)
+                ]
+                await waiting.wait()
+                assert all(response.status_code in {200, 204} for response in await asyncio.gather(*polls))
+            assert pool.checkedout() == 1
 
             other = await claim(http, "high", worker="unrelated-worker")
             assert other is not None and other["theory"] == "pkg:unrelated"
@@ -123,7 +210,11 @@ async def test_batch_waiters_leave_connections_for_other_work_and_cancel(
     assert (await http.post(f"/v1/work/{claims[-1]['attempt_token']}/heartbeat", headers=WORKER)).status_code == 409
 
 
-async def test_cancel_runs_before_later_successful_completions(fleet: Fleet, cache: FakeCache) -> None:
+async def test_cancel_runs_before_later_successful_completions(
+    fleet: Fleet,
+    cache: FakeCache,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     coordinator, http = fleet.coordinator, fleet.http
     names = ["first", "parallel", "late"]
     batch = UUID(await submit(http, names))
@@ -134,42 +225,24 @@ async def test_cancel_runs_before_later_successful_completions(fleet: Fleet, cac
         grants[grant["theory"].removeprefix("pkg:")] = UUID(grant["attempt_token"])
     cache.keys.update(ac_key(name) for name in names)
 
-    first_holds_batch = asyncio.Event()
-    release_first = asyncio.Event()
-    cancel_started = asyncio.Event()
-
-    def before_execute(
-        conn: Connection,
-        _cursor: DBAPICursor,
-        statement: str,
-        params: tuple[str, ...],
-        _context: ExecutionContext,
-        _executemany: bool,
-    ) -> None:
-        if "ORDER BY a.input_key FOR UPDATE OF a" in statement and input_key("first") in params:
-            first_holds_batch.set()
-            conn.connection.dbapi_connection.run_async(lambda _: release_first.wait())
-
-    async def cancel_batch() -> str | None:
-        cancel_started.set()
-        return await coordinator.cancel(batch)
-
     async def built(name: str) -> bool:
         return await coordinator.complete(grants[name], parse_result(result(name, "built")))
 
-    with sql_listener(coordinator.engine.sync_engine, "before_cursor_execute", before_execute):
+    with hold_built(coordinator, "first") as paused:
         async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
             first = tasks.create_task(built("first"))
-            await first_holds_batch.wait()
-            assert await built("parallel")
-            cancel = tasks.create_task(cancel_batch())
-            await cancel_started.wait()
-            late = tasks.create_task(built("late"))
+            await paused.reached.wait()
             try:
-                done, _ = await asyncio.wait({late}, timeout=0.25)
-                assert not done
+                assert await built("parallel")
+                with watch_batch_turn(coordinator, batch, monkeypatch) as waiting:
+                    cancel = tasks.create_task(coordinator.cancel(batch))
+                    await waiting.wait()
+                with watch_batch_turn(coordinator, batch, monkeypatch) as waiting:
+                    late = tasks.create_task(built("late"))
+                    await waiting.wait()
+                    assert not late.done()
             finally:
-                release_first.set()
+                paused.resume.set()
     assert first.result()
     assert cancel.result() == "cancelled"
     status = await coordinator.get(batch)
@@ -179,3 +252,40 @@ async def test_cancel_runs_before_later_successful_completions(fleet: Fleet, cac
         "pkg:parallel": "done",
         "pkg:late": "cancelled",
     }
+
+
+async def test_contended_batches_leave_half_the_pool_available(
+    fleet: Fleet,
+    cache: FakeCache,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator, http = fleet.coordinator, fleet.http
+    limit = coordinator.settings.database_pool_size // 2
+    names = [f"action-{i}" for i in range(limit + 2)]
+    grants = []
+    for name in names:
+        batch_id = await submit(http, [name])
+        grant = await coordinator.claim(["standard"], name)
+        assert grant is not None and str(grant.batch_id) == batch_id
+        grants.append(grant)
+    cache.keys.update(ac_key(name) for name in names)
+    pool = cast(AsyncAdaptedQueuePool, coordinator.engine.pool)
+    blocked, extra, held = grants[:limit], grants[-2], grants[-1]
+    with hold_built(coordinator, *names[:limit], until=limit) as paused:
+        async with asyncio.timeout(12), asyncio.TaskGroup() as tasks:
+            for name, grant in zip(names[:limit], blocked, strict=True):
+                tasks.create_task(complete(http, str(grant.attempt_token), result(name, "built")))
+            await paused.reached.wait()
+            try:
+                with watch_batch_turn(coordinator, extra.batch_id, monkeypatch) as waiting:
+                    queued = tasks.create_task(complete(http, str(extra.attempt_token), result(names[-2], "built")))
+                    await waiting.wait()
+                assert pool.checkedout() == limit
+                assert (await http.post(f"/v1/work/{held.attempt_token}/heartbeat", headers=WORKER)).status_code == 200
+                elapsed = coordinator.settings.database_pool_timeout_s + 0.1
+                done, _ = await asyncio.wait({queued}, timeout=elapsed)
+                assert not done
+                assert pool.checkedout() == limit
+            finally:
+                paused.resume.set()
+    assert queued.result().status_code == 200

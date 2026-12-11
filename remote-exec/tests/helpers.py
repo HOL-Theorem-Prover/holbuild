@@ -99,15 +99,19 @@ def sql_listener(engine: Engine, name: str, callback: Callable[..., None]) -> It
 
 @contextmanager
 def watch_batch_turn(
-    coordinator: Coordinator, batch_id: UUID, monkeypatch: pytest.MonkeyPatch,
+    coordinator: Coordinator, batch_id: UUID, monkeypatch: pytest.MonkeyPatch, *, requests: int = 1,
 ) -> Iterator[asyncio.Event]:
     enter = coordinator.batch_turns.enter
     requested = asyncio.Event()
+    remaining = requests
 
-    def observe(batch: UUID, *, shared: bool = False, wait: bool = False) -> AbstractAsyncContextManager[None]:
+    def observe(batch: UUID, *, shared: bool = False) -> AbstractAsyncContextManager[None]:
+        nonlocal remaining
         if batch == batch_id:
-            requested.set()
-        return enter(batch, shared=shared, wait=wait)
+            remaining -= 1
+            if remaining == 0:
+                requested.set()
+        return enter(batch, shared=shared)
 
     with monkeypatch.context() as patch:
         patch.setattr(coordinator.batch_turns, "enter", observe)

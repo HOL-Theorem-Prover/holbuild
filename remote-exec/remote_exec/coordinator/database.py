@@ -12,21 +12,16 @@ import sqlalchemy as sa
 from sqlalchemy.engine import AdaptedConnection, ExceptionContext
 from sqlalchemy.event import listen
 from sqlalchemy.exc import InvalidatePoolError
-from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.pool import ConnectionPoolEntry, PoolProxiedConnection
 
 from .models import Settings
 
-__all__ = ["BatchBusy", "BatchTurns", "create_database_engine"]
+__all__ = ["BatchTurns", "create_database_engine"]
 
 _CONNECT_TIMEOUT_S = 5.0
 _PROBE_TIMEOUT_S = 2.0
 _COMMAND_TIMEOUT_MARGIN_S = 5.0
-
-
-class BatchBusy(PoolTimeout):
-    """A batch write could not be admitted within the pool's wait budget."""
 
 
 @dataclass
@@ -43,26 +38,25 @@ class BatchTurns:
         slots = max(1, settings.database_pool_size // 2)
         self._shared_limit = min(8, slots)
         self._slots = asyncio.Semaphore(slots)
-        self._timeout = settings.database_pool_timeout_s
         self._turns: dict[UUID, _BatchTurn] = {}
 
+    def busy(self, batch_id: UUID) -> bool:
+        """Whether a writer would queue for this batch or a pool permit."""
+        return batch_id in self._turns or self._slots.locked()
+
     @asynccontextmanager
-    async def enter(self, batch_id: UUID, *, shared: bool = False, wait: bool = False) -> AsyncGenerator[None, None]:
+    async def enter(self, batch_id: UUID, *, shared: bool = False) -> AsyncGenerator[None, None]:
         turn = self._turns.get(batch_id)
         if turn is None:
             turn = self._turns[batch_id] = _BatchTurn(asyncio.Semaphore(self._shared_limit))
         turn.users += 1
         try:
             async with AsyncExitStack() as permits:
-                try:
-                    async with asyncio.timeout(None if wait else self._timeout):
-                        # A waiting writer stops admitting readers while the current readers drain.
-                        async with turn.admission:
-                            for _ in range(1 if shared else self._shared_limit):
-                                await permits.enter_async_context(turn.shared_slots)
-                        await permits.enter_async_context(self._slots)
-                except TimeoutError as error:
-                    raise BatchBusy(f"timed out waiting for a write turn on batch {batch_id}") from error
+                # A waiting writer stops admitting readers while the current readers drain.
+                async with turn.admission:
+                    for _ in range(1 if shared else self._shared_limit):
+                        await permits.enter_async_context(turn.shared_slots)
+                await permits.enter_async_context(self._slots)
                 yield
         finally:
             turn.users -= 1
