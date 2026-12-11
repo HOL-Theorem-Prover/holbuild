@@ -1075,8 +1075,7 @@ async def test_the_copies_of_a_build_are_done_by_a_release_and_no_claim_takes_on
     monkeypatch.setattr(coordinator, "request_release", lambda batch_id=None: None)
 
     run_id = "0123456789ABCDEF"
-    cache.keys.add(ac_key("a"))
-    assert (await complete(http, token, result("a", "built", proof_attempt=run_id))).status_code == 200
+    await complete_built(http, cache, token, "a", proof_attempt=run_id)
     assert [await states(http, copy) for copy in copies] == [{"a": "ready", "c": "waiting"}] * 3
     assert await claim(http) is None
     await coordinator.release()

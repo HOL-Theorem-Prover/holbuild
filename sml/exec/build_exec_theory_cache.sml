@@ -71,17 +71,12 @@ fun finalize_current_log src NONE = src
 
 fun child_log_detail path =
   if Storage.file_exists path then
-    if HolbuildStatus.json_mode () then
+    let
+      val location = if HolbuildStatus.json_mode () then [] else ["child log: " ^ path]
+    in
       String.concatWith "\n"
-        ["--- child log tail ---",
-         tail_text path,
-         "--- end child log tail ---"]
-    else
-      String.concatWith "\n"
-        ["--- child log tail ---",
-         tail_text path,
-         "--- end child log tail ---",
-         "child log: " ^ path]
+        (["--- child log tail ---", tail_text path, "--- end child log tail ---"] @ location)
+    end
   else if HolbuildStatus.json_mode () then
     "child log was not created"
   else

@@ -83,10 +83,11 @@ class ProofRun:
         start = result_log.rfind(marker)
         if start < 0:
             return None
-        body = result_log[start + len(marker):]
-        rows, end, _ = body.partition("holbuild proof-executions-end\n\nholbuild probe-points:\n")
-        if not end:
+        start += len(marker)
+        end = result_log.find("holbuild proof-executions-end\n\nholbuild probe-points:\n", start)
+        if end < 0:
             raise ValueError("incomplete proof execution block")
+        rows = result_log[start:end]
         executions = []
         for row in rows.splitlines():
             label, first, last, began, ended, probe, outcome = row.split("\t")

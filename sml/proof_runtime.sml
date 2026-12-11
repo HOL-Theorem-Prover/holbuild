@@ -474,14 +474,13 @@ fun measure_execution measurement retrying f x =
             in if Time.< (first, last) then Time.+ (total, Time.- (last, first)) else total end
           val outcome =
             case result of
-                TimeoutResult _ => HolbuildProbePoints.Finished
+                TimeoutResult _ => if finished then SOME HolbuildProbePoints.Finished else NONE
               | TimeoutException FunctionTimeout =>
-                  if retrying () then HolbuildProbePoints.Retried else HolbuildProbePoints.Failed
-              | TimeoutException _ => HolbuildProbePoints.Failed
-          val record = finished orelse (case result of TimeoutResult _ => false | TimeoutException _ => true)
+                  SOME (if retrying () then HolbuildProbePoints.Retried else HolbuildProbePoints.Failed)
+              | TimeoutException _ => SOME HolbuildProbePoints.Failed
         in
-          if record then HolbuildProbePoints.record_execution span began ended
-            (List.foldl overlap Time.zeroTime (!(#probes clock))) outcome else ();
+          Option.app (fn status => HolbuildProbePoints.record_execution span began ended
+            (List.foldl overlap Time.zeroTime (!(#probes clock))) status) outcome;
           release_timeout result
         end
 
@@ -1532,10 +1531,9 @@ fun probe_construction_failure reported path proof_step =
       val end_pos = HolbuildProofIr.step_end proof_step
       val application = HolbuildProofIr.step_label proof_step ^ " " ^ step_source (start_pos, end_pos)
     in
-      Option.app HolbuildProbePoints.report_failed_execution reported;
-      failed_point_emitted_ref := true;
-      probe_point "failed" path (SOME (start_pos, end_pos)) "construction"
-        (SOME (probe_state_here path application (length goals))) (length goals) goals
+      probe_failed_step "construction" NONE
+        {path = path, span = SOME (start_pos, end_pos), goals = goals,
+         application = application, reported = reported}
     end
 
 (* A leaf of a proof inside `local` that a factory holds is built in the

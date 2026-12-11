@@ -283,10 +283,9 @@ fun read_probe_sidecar path limit =
             | part => if size part > remaining then raise Error "the proof timing and probe points exceed the retained log tail"
                       else chunks (remaining - size part) (part :: parts)
       in
-        ((if identity expected = identity opened andalso identity opened = identity (regular (Posix.FileSys.lstat path))
+        HolbuildFileUtil.with_input_stream input (fn _ =>
+          if identity expected = identity opened andalso identity opened = identity (regular (Posix.FileSys.lstat path))
           then chunks limit [] else raise invalid)
-         before TextIO.closeIn input)
-        handle e => ((TextIO.closeIn input handle _ => ()); raise e)
       end
     val status = SOME (regular (Posix.FileSys.lstat path))
       handle e as OS.SysErr (_, code) => if code = SOME Posix.Error.noent then NONE else raise e
@@ -402,7 +401,7 @@ fun probe_block handles =
   String.concat (map (fn line => "\n" ^ line) (probe_block_marker :: handles @ [probe_block_end]))
 
 fun proof_execution_block run_id rows =
-  "\nholbuild proof-executions-v1\t" ^ run_id ^ "\n" ^ rows ^ "holbuild proof-executions-end\n"
+  String.concat ["\nholbuild proof-executions-v1\t", run_id, "\n", rows, "holbuild proof-executions-end\n"]
 
 fun probe_handle_block log =
   let
