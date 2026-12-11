@@ -114,6 +114,12 @@ class _Invocation:
     env_skip: tuple[str, ...]
     env_names: tuple[str, ...]
     env: str
+    poly_runtime: str
+
+    def runtime_row_valid(self, input_paths: set[str]) -> bool:
+        return not self.poly_runtime or (
+            Path(self.poly_runtime).is_absolute() and self.poly_runtime in input_paths
+        )
 
     def matches(
         self,
@@ -131,7 +137,9 @@ class _Invocation:
         entries = (
             f"{name}={value}"
             for name, value in environment.items()
-            if name in self.env_names or name.startswith("HOLBUILD_")
+            if name in self.env_names
+            or name.startswith(("HOLBUILD_", "LD_"))
+            or name == "GLIBC_TUNABLES"
         )
         if self.env != _digest(
             sorted(
@@ -325,7 +333,19 @@ class _Record:
                     raise _Decline("record entry")
         (fingerprint,) = single["F"]
         (identity,) = single["I"]
-        (cwd, executable, _, poly, argv, env_skip, env_names, env) = single["C"]
+        (cwd, executable, _, poly, argv, env_skip, env_names, env, poly_runtime) = (
+            single["C"]
+        )
+        invocation = _Invocation(
+            Path(cwd),
+            Path(executable),
+            Path(poly),
+            argv,
+            tuple(_items(env_skip)),
+            tuple(_items(env_names)),
+            env,
+            poly_runtime,
+        )
         (absent, bindings) = single["N"]
         (script, _, _, _, _, _, _) = single["S"]
         (theory, _) = single["n"]
@@ -351,19 +371,12 @@ class _Record:
             or single.keys() != set("FITSnapxzCN")
             or script not in file_paths
             or not {executable, poly} <= input_paths
+            or not invocation.runtime_row_valid(input_paths)
         ):
             raise _Decline("record identity")
         return cls(
             CheckoutRecord(path, fingerprint, theory, Path(script), deps_key),
-            _Invocation(
-                Path(cwd),
-                Path(executable),
-                Path(poly),
-                argv,
-                tuple(_items(env_skip)),
-                tuple(_items(env_names)),
-                env,
-            ),
+            invocation,
             tuple(map(Path, _items(absent))),
             tuple(map(_Binding.parse, _items(bindings))),
             tuple(members),
@@ -377,7 +390,8 @@ class _Record:
         kept = {file.path for file in self.files}
         checked_script = self.checkout.script
         return (
-            checked_script.resolve(strict=True) == script
+            bool(self.invocation.poly_runtime)
+            and checked_script.resolve(strict=True) == script
             and script.is_file()
             and _readable(script)
             and all(_absent(path) for path in self.absent)
@@ -413,6 +427,7 @@ def validate_checkout(
     Pass the actual build executable, arguments (without argv[0]), working
     directory and environment used for the marked build. Paths can be absolute
     or relative to that working directory. None means to build normally.
+    In-process validation requires evidence of the native Poly/ML runtime.
     The edited script's dependency declarations still need checking by the
     build or edit-check request that consumes this record.
     """

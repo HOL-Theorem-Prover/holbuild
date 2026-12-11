@@ -808,7 +808,8 @@ reject_marked() {
 }
 
 for damage in T z a x stamp-time stamp-device stamp-inode stamp-size file-digest input-digest deps-digest runtime-digest \
-    missing-script duplicate-N missing-executable missing-poly input-path legacy-row blank-line missing-tag no-final-newline; do
+    missing-script duplicate-N missing-executable missing-poly missing-poly-runtime input-path \
+    legacy-row blank-line missing-tag no-final-newline; do
   reset_marked_record
   python3 - "${record[0]}" "$damage" "$project/src/input.txt" <<'PY'
 import os
@@ -846,9 +847,10 @@ elif damage == "duplicate-N":
 elif damage == "missing-script":
     script = lines[row_index(b"S")][1:].split(b"\x01", 1)[0]
     del lines[row_index(b"f" + script + b"\x01")]
-elif damage in ("missing-executable", "missing-poly", "input-digest", "input-path"):
+elif damage in ("missing-executable", "missing-poly", "missing-poly-runtime", "input-digest", "input-path"):
     invocation = lines[row_index(b"C")].split(b"\x01")
-    index = row_index(b"u" + invocation[3 if damage == "missing-poly" else 1] + b"\x01")
+    field = {"missing-poly": 3, "missing-poly-runtime": 8}.get(damage, 1)
+    index = row_index(b"u" + invocation[field] + b"\x01")
     if damage == "input-digest":
         fields = lines[index].split(b"\x01")
         lines[index] = b"\x01".join([*fields[:2], b"0", b"invalid"])
@@ -890,6 +892,20 @@ PY
   reject_marked "invalid-record-$damage"
   resubmit "marked-invalid-record-$damage" declined "no matching re-submit record"
 done
+reset_marked_record
+
+python3 - "${record[0]}" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+rows = path.read_bytes().split(b"\n")
+index, = (i for i, row in enumerate(rows) if row.startswith(b"C"))
+rows[index] = rows[index].rsplit(b"\x01", 1)[0] + b"\x01"
+path.write_bytes(b"\n".join(rows))
+PY
+reject_marked no-runtime
+resubmit marked-no-runtime declined "cannot confirm the Poly/ML runtime"
 reset_marked_record
 
 # Exercise a tenth size digit in a stored stamp without allocating a GB file.
@@ -1150,6 +1166,30 @@ rm -f "$record_dir"/*
   python_marked decline
   check marked-poly-retarget 75 "${marked_options[@]}"
   require_grep 'toolchain' "$tmpdir/marked-poly-retarget.log"
+)
+
+# A library change can leave both the executable and its version output
+# unchanged. Keep this install private to the test.
+rm -f "$record_dir"/*
+(
+  poly=$(command -v "${HOLBUILD_POLY:-poly}")
+  read -r soname library < <(ldd "$poly" | awk '$1 ~ /^libpolyml[.]so[.]/ && $2 == "=>" {print $1, $3}')
+  mkdir "$tmpdir/selected-lib" "$tmpdir/earlier-lib"
+  cp "$library" "$tmpdir/selected-lib/$soname"
+  export LD_LIBRARY_PATH="$tmpdir/earlier-lib:$tmpdir/selected-lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  check marked-shared-runtime 1 "${marked_options[@]}"
+  python_marked accept
+  runtime_record=("$record_dir"/*)
+  cp "${runtime_record[0]}" "$tmpdir/runtime-record"
+  cp "$library" "$tmpdir/earlier-lib/$soname"
+  reject_marked runtime-shadowed
+  rm "$tmpdir/earlier-lib/$soname"
+  cp "$tmpdir/runtime-record" "${runtime_record[0]}"
+  python_marked accept
+  cp "$library" "$tmpdir/new-runtime"
+  printf '\0' >> "$tmpdir/new-runtime"
+  mv "$tmpdir/new-runtime" "$tmpdir/selected-lib/$soname"
+  reject_marked runtime-replaced
 )
 
 # A cold generator must not prevent a record for the theory that loaded it.
