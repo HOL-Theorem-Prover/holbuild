@@ -136,8 +136,11 @@ fun decode text : record =
     val plan_size = ref NONE
     val invocation = ref NONE val absent = ref NONE val identity_files = ref []
     val complete = ref false
+    val duplicate = ref false
     val members = ref [] val dirs = ref [] val files = ref [] val input_dirs = ref []
     val split = PR.split_items
+    fun set field value =
+      (if isSome (!field) then duplicate := true else (); field := SOME value)
     fun watch_entries text =
       let val entries = split text
       in if List.all (fn entry => size entry > 1 andalso
@@ -153,26 +156,26 @@ fun decode text : record =
           if !complete then PR.bad "text after the end marker"
           else
             case (String.sub (first, 0), String.extract (first, 1, NONE) :: rest) of
-                (#"F", [value]) => fingerprint := SOME value
-              | (#"I", [values]) => identity := SOME (split values)
+                (#"F", [value]) => set fingerprint value
+              | (#"I", [values]) => set identity (split values)
               | (#"T", [hol, state, racy]) =>
-                  toolchain := SOME {hol = PR.parse_stamp hol, state = PR.parse_stamp state, racy = PR.parse_bool racy}
+                  set toolchain {hol = PR.parse_stamp hol, state = PR.parse_stamp state, racy = PR.parse_bool racy}
               | (#"S", path :: cache_path :: facts) =>
-                  script := SOME {path = path, cache_path = cache_path, deps = deps facts}
-              | (#"n", [value, path]) => (name := SOME value; metadata := SOME path)
-              | (#"a", [head, tail]) => action := SOME {head = split head, tail = split tail}
+                  set script {path = path, cache_path = cache_path, deps = deps facts}
+              | (#"n", [value, path]) => (set name value; metadata := SOME path)
+              | (#"a", [head, tail]) => set action {head = split head, tail = split tail}
               | (#"p", [runtime, toolchain_line, deps_key, target, body, options, timing, spec_files]) =>
-                  spec := SOME {runtime = runtime, toolchain_line = toolchain_line, deps_key = deps_key,
+                  set spec {runtime = runtime, toolchain_line = toolchain_line, deps_key = deps_key,
                                 target = split target, body = split body, options = split options,
                                 timing = split timing, files = split spec_files}
-              | (#"x", [values]) => scratch := SOME (split values)
+              | (#"x", [values]) => set scratch (split values)
               | (#"z", [selected, universe]) =>
-                  plan_size := SOME {selected = PR.parse_int selected, universe = PR.parse_int universe}
+                  set plan_size {selected = PR.parse_int selected, universe = PR.parse_int universe}
               | (#"C", [cwd, executable, holdir, poly, argv, env_skip, env_names, env]) =>
-                  invocation := SOME {cwd = cwd, executable = executable, holdir = holdir, poly = poly, argv = argv, env_skip = split env_skip,
+                  set invocation {cwd = cwd, executable = executable, holdir = holdir, poly = poly, argv = argv, env_skip = split env_skip,
                                       env_names = split env_names, env = env}
               | (#"N", [paths, bindings]) =>
-                  absent := SOME (split paths, map (fn item =>
+                  set absent (split paths, map (fn item =>
                     case PR.split_parts item of [path, real] => (path, real) | _ => PR.bad "checkout path")
                     (split bindings))
               | (#"M", [path, kind]) => members := (path, kind) :: !members
@@ -201,7 +204,14 @@ fun decode text : record =
        checkout = (case (!invocation, !absent) of
                        (NONE, NONE) => NONE
                      | (SOME invocation, SOME (absent, bindings)) =>
-                         SOME {invocation = invocation, absent = absent, bindings = bindings, files = rev (!identity_files)}
+                         let
+                           val inputs = rev (!identity_files)
+                           fun stamped path = List.exists (fn (file : PR.file) => #path file = path) inputs
+                         in
+                           if !duplicate orelse not (stamped (#executable invocation) andalso stamped (#poly invocation))
+                           then PR.bad "checkout stamps"
+                           else SOME {invocation = invocation, absent = absent, bindings = bindings, files = inputs}
+                         end
                      | _ => PR.bad "checkout stamps"),
        toolchain = get (!toolchain),
        members = rev (!members), dirs = rev (!dirs), files = rev (!files), input_dirs = rev (!input_dirs),

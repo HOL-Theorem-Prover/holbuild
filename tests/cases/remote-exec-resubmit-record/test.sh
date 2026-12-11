@@ -807,22 +807,53 @@ reject_marked() {
   resubmit "marked-$name" declined
 }
 
-for field in T z; do
+for damage in T z duplicate-N missing-executable missing-poly; do
   reset_marked_record
-  python3 - "${record[0]}" "$field" <<'PY'
+  python3 - "${record[0]}" "$damage" <<'PY'
 import sys
 from pathlib import Path
 
-path, field = Path(sys.argv[1]), sys.argv[2].encode()
+path, damage = Path(sys.argv[1]), sys.argv[2]
 lines = path.read_bytes().split(b"\n")
-index, = (i for i, line in enumerate(lines) if line.startswith(field))
-_, tail = lines[index].split(b"\x01", 1)
-lines[index] = field + b"invalid\x01" + tail
+if damage == "duplicate-N":
+    row, = (line for line in lines if line.startswith(b"N"))
+    lines.insert(-2, row)
+elif damage.startswith("missing-"):
+    invocation, = (line[1:].split(b"\x01") for line in lines if line.startswith(b"C"))
+    prefix = b"u" + invocation[1 if damage == "missing-executable" else 3] + b"\x01"
+    index, = (i for i, line in enumerate(lines) if line.startswith(prefix))
+    del lines[index]
+else:
+    field = damage.encode()
+    index, = (i for i, line in enumerate(lines) if line.startswith(field))
+    _, tail = lines[index].split(b"\x01", 1)
+    lines[index] = field + b"invalid\x01" + tail
 path.write_bytes(b"\n".join(lines))
 PY
-  reject_marked "invalid-record-$field"
-  resubmit "marked-invalid-record-$field" declined "no matching re-submit record"
+  reject_marked "invalid-record-$damage"
+  resubmit "marked-invalid-record-$damage" declined "no matching re-submit record"
 done
+reset_marked_record
+
+# Exercise a tenth size digit in a stored stamp without allocating a GB file.
+python3 - "${record[0]}" "$project/src/input.txt" <<'PY'
+import os
+import sys
+from pathlib import Path
+
+path, watched = Path(sys.argv[1]), os.fsencode(sys.argv[2])
+lines = path.read_bytes().split(b"\n")
+index, = (i for i, line in enumerate(lines) if line.startswith(b"f" + watched + b"\x01"))
+entry = lines[index].split(b"\x01")
+stamp = entry[1].split(b"\x03")
+stamp[2] = b"1000000000"
+entry[1] = b"\x03".join(stamp)
+lines[index] = b"\x01".join(entry)
+path.write_bytes(b"\n".join(lines))
+PY
+python_marked accept
+check marked-large-stamp 1 "${marked_options[@]}"
+resubmit marked-large-stamp submitted
 reset_marked_record
 
 cp "$project/src/AScript.sml" "$tmpdir/marked-A"
@@ -932,6 +963,18 @@ local_code=0
   > "$tmpdir/marked-local-top-level.log" 2>&1 || local_code=$?
 [[ $local_code -eq 1 ]] || { cat "$tmpdir/marked-local-top-level.log" >&2; exit 1; }
 require_grep 'marked local top-level failure' "$tmpdir/marked-local-top-level.log"
+validate_marked accept build "${marked_options[@]}" BTheory
+
+rm -f "$record_dir"/*
+sed -i '/^val _ = raise Fail /,$d' "$project/src/BScript.sml"
+cat >> "$project/src/BScript.sml" <<'SML'
+val _ = (print "marked nonzero exit\n"; TextIO.flushOut TextIO.stdOut; Posix.Process.exit 0w2)
+SML
+local_code=0
+(cd "$project" && "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" build "${marked_options[@]}" BTheory) \
+  > "$tmpdir/marked-local-exit.log" 2>&1 || local_code=$?
+[[ $local_code -eq 1 ]] || { cat "$tmpdir/marked-local-exit.log" >&2; exit 1; }
+require_grep 'marked nonzero exit' "$tmpdir/marked-local-exit.log"
 validate_marked accept build "${marked_options[@]}" BTheory
 write_marked scratch 'FAIL_TAC "marked scratch failure"'
 
