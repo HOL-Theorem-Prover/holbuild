@@ -55,6 +55,7 @@ impl Server {
         http.send(
             request,
             HttpTimeout {
+                connect: None,
                 total: Some(Duration::from_secs(5)),
                 stall: None,
             },
@@ -236,6 +237,7 @@ fn a_progressing_response_outlives_the_stall_window() {
             .send(
                 request,
                 HttpTimeout {
+                    connect: None,
                     stall: Some(Duration::from_millis(300)),
                     total: Some(Duration::from_secs(5)),
                 },

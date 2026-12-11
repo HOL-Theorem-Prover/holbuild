@@ -1428,9 +1428,8 @@ downgrade removes only the summary indexes.
 
 ## Local test fleet
 
-`local-fleet` runs a command against a private fleet built from one holbuild
-checkout, to try an unreleased coordinator, worker or `exec-action` on real
-builds before it lands:
+`local-fleet` runs a command against a private fleet to test the client,
+coordinator, worker and `exec-action` on real builds:
 
 ```bash
 make bin/holbuild    # in the checkout to try
@@ -1438,20 +1437,27 @@ remote-exec/local-fleet --workers 8 --toolchain ~/.cache/holbuild/hol-toolchains
   sh -c 'cd ~/project && holbuild build FooTheory --remote-exec "$LOCAL_FLEET_URL" --remote-only'
 ```
 
+The positional checkout supplies defaults. Choose individual implementations
+with `--client FILE`, `--coordinator PATH`, `--worker PATH` and
+`--release-fixture DIR`. The coordinator and worker take a Python checkout
+or a service executable. The release fixture contains `bin/holbuild` and
+its runtime, and its executable's `--version` names the baked release.
+Supply all four inputs to run without a positional checkout.
+
 It starts a fresh Postgres database (`initdb`, `pg_ctl`, `createdb` and `psql`
 on `PATH`; password authentication, since other accounts can reach its port),
-that checkout's coordinator, the test suite's cache server
+the selected coordinator, the test suite's cache server
 (`tests/fixtures/remote_cache_server.py`, which takes only requests carrying a
 generated credential, for the same reason) and N workers, each with its own
-cache, whose baked-releases root holds the checkout under its own version. An
-action runs the checkout's holbuild when the client that submitted it is that
-checkout's `bin/holbuild`, as `holbuild` on the command's `PATH` is; a client of
-another version makes the workers fetch and build that release. The command runs in a process group of its own with `LOCAL_FLEET_URL`,
+cache, whose baked-releases root holds the fixture under its own version. An
+action requesting that version uses the fixture's holbuild and runtime. A
+request for another version makes a worker fetch and build that release.
+The command runs in a process group of its own with `LOCAL_FLEET_URL`,
 `HOLBUILD_REMOTE_CACHE_URL`, `HOLBUILD_REMOTE_CACHE_CURL_CONFIG`,
 `HOLBUILD_REMOTE_EXEC_CURL_CONFIG` and `HOLBUILD_CACHE` pointing at the fleet,
 `HOLBUILD_COOPERATE_DIR` at the memory budget it shares with the workers,
 every other `HOLBUILD_REMOTE_CACHE_*` and `HOLBUILD_REMOTE_EXEC_*` variable
-unset, and the checkout's `bin/` first on `PATH`; it keeps the rest of the
+unset, and the selected client as `holbuild` first on `PATH`. It keeps the rest of the
 caller's environment but bash's `SHELLOPTS` and `BASHOPTS`. Don't pass `--remote-cache`
 to it: a command-line cache wins over the environment. Theory cache keys don't
 include the holbuild version, so a development build's outputs must never

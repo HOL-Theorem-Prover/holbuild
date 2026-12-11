@@ -53,15 +53,15 @@ impl fmt::Display for Report {
     }
 }
 
-fn gigabytes(bytes: u64) -> String {
+pub(super) fn gigabytes(bytes: u64) -> String {
     let tenths = (u128::from(bytes) * 10 + u128::from(GB / 2)) / u128::from(GB);
     format!("{}.{}", tenths / 10, tenths % 10)
 }
 
 #[derive(Clone, Copy)]
-struct Family {
-    mtime: SystemTime,
-    bytes: u64,
+pub(super) struct Family {
+    pub(super) mtime: SystemTime,
+    pub(super) bytes: u64,
 }
 
 pub(super) fn collect_project(
@@ -70,8 +70,7 @@ pub(super) fn collect_project(
     cutoff: SystemTime,
     max_gb: u64,
 ) -> Result<Report> {
-    let mut families = BTreeMap::new();
-    scan(dir, None, &mut families)?;
+    let mut families = families(dir)?;
     let mut report = Report {
         initial: total(&families),
         limit: max_gb.saturating_mul(GB),
@@ -111,6 +110,16 @@ pub(super) fn collect_project(
     }
     write_index(dir, &families)?;
     Ok(report)
+}
+
+pub(super) fn families(dir: &Path) -> Result<BTreeMap<PathBuf, Family>> {
+    let mut families = BTreeMap::new();
+    scan(dir, None, &mut families)?;
+    Ok(families)
+}
+
+pub(super) fn evict_private(base: &Path) -> Result<()> {
+    remove_family(base, &mut BTreeSet::new())
 }
 
 fn scan(
@@ -231,14 +240,20 @@ fn collect_store_if(cache: &Path, eligible: impl Fn(&Path) -> bool) -> Result<us
         {
             continue;
         }
-        let lease = with_suffix(&family, ".lease");
-        if let Some(_lease) = FamilyLease::try_exclusive(&lease)?
-            && eligible(&family)
-        {
-            removed += usize::from(remove(&family)?);
-        }
+        removed += usize::from(evict_store(&family, &eligible)?);
     }
     Ok(removed)
+}
+
+pub(super) fn evict_store(family: &Path, eligible: impl FnOnce(&Path) -> bool) -> Result<bool> {
+    let lease = with_suffix(family, ".lease");
+    if let Some(_lease) = FamilyLease::try_exclusive(&lease)?
+        && !fs::metadata(family.join(HEAP)).is_ok_and(|info| info.nlink() > 1)
+        && eligible(family)
+    {
+        return remove(family);
+    }
+    Ok(false)
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {

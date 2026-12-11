@@ -3,7 +3,7 @@ mod record;
 
 pub(crate) use record::{PlanningInputs, Session as PlanRecord, start_plan_record};
 
-pub(crate) use inputs::StagedInput;
+pub(crate) use inputs::{StagedInput, extra_inputs_key};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -51,12 +51,6 @@ pub(crate) struct Node<'a> {
 }
 
 impl Node<'_> {
-    pub(crate) fn dependencies(&self) -> &[usize] {
-        &self.dependencies
-    }
-}
-
-impl Node<'_> {
     pub(crate) fn preloads(&self) -> impl Iterator<Item = &Load> {
         self.loads.iter().filter(|load| match load {
             Load::Node(index) => self.preload_nodes.contains(index),
@@ -70,6 +64,10 @@ impl Node<'_> {
 
     pub(crate) fn source_hash(&self) -> &str {
         &self.source_hash
+    }
+
+    pub(crate) fn dependencies(&self) -> &[usize] {
+        &self.dependencies
     }
 }
 
@@ -270,6 +268,17 @@ impl<'a> Plan<'a> {
             config.splice(CONFIG.len() + range.start..CONFIG.len() + range.end, [line]);
         }
         node.action_text(toolchain_key, &config, &deps).self_key()
+    }
+
+    pub(crate) fn render_action_text(
+        &self,
+        node: &Node<'_>,
+        toolchain_key: &str,
+        keys: &[String],
+    ) -> String {
+        let deps = self.action_deps(node, Some(keys));
+        let config = node.config();
+        node.action_text(toolchain_key, &config, &deps).render()
     }
 
     fn action_deps(&self, node: &Node<'_>, keys: Option<&[String]>) -> Vec<ActionDep> {

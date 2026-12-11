@@ -185,6 +185,19 @@ impl CacheClient {
         Ok(true)
     }
 
+    /// Checks that every blob named by an action is available.
+    ///
+    /// # Errors
+    /// Returns transport or metadata errors when the read policy requires it.
+    pub fn has_blobs(&self, action: &RemoteAction, policy: CacheRead) -> io::Result<bool> {
+        for blob in &action.blobs {
+            if !self.head_blob(blob.digest(), policy)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// # Errors
     /// HTTP errors or an invalid digest.
     pub fn head_blob(&self, digest: &str, policy: CacheRead) -> io::Result<bool> {
@@ -203,6 +216,29 @@ impl CacheClient {
     /// # Errors
     /// HTTP errors, I/O errors or a source with a different digest.
     pub fn put_blob(&self, digest: &str, src: &Path) -> io::Result<bool> {
+        self.write_blob(digest, src, || false)
+    }
+
+    /// Sends a blob even when the cache already has it, waiting for transient write failures.
+    /// Returns false if the caller stops waiting or the cache circuit is open.
+    ///
+    /// # Errors
+    /// HTTP, transport or source file errors.
+    pub fn put_blob_wait(
+        &self,
+        digest: &str,
+        src: &Path,
+        keep_waiting: impl Fn() -> bool,
+    ) -> io::Result<bool> {
+        self.write_blob(digest, src, keep_waiting)
+    }
+
+    fn write_blob(
+        &self,
+        digest: &str,
+        src: &Path,
+        keep_waiting: impl Fn() -> bool,
+    ) -> io::Result<bool> {
         check_digest(digest)?;
         let actual = file_sha256(src)?;
         if actual != digest {
@@ -220,9 +256,14 @@ impl CacheClient {
             CONTENT_LENGTH,
             &compressed.as_file().metadata()?.len().to_string(),
         )?;
-        self.put(&Object::blob(digest, None), &headers, || {
-            File::open(compressed.path())
-        })
+        let object = Object::blob(digest, None);
+        loop {
+            let outcome = self.put(&object, &headers, || File::open(compressed.path()));
+            if !outcome.retryable_write() || !keep_waiting() {
+                return Ok(outcome.value()?.is_some());
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
     }
 
     /// Writes a remote envelope. The caller decides which existing records may be replaced.
@@ -231,11 +272,12 @@ impl CacheClient {
     /// HTTP or transport errors.
     pub fn put_action(&self, key: &str, action: &RemoteAction) -> io::Result<bool> {
         let text = action.render();
-        self.put(
+        let outcome = self.put(
             &Object::action(&remote_action_key(key)),
             &HeaderMap::new(),
             || Ok(text.as_bytes()),
-        )
+        );
+        Ok(outcome.value()?.is_some())
     }
 
     fn nodes(&self) -> Vec<CacheNode> {
@@ -316,6 +358,9 @@ impl CacheClient {
             outcome.transport_error(),
             Instant::now(),
         );
+        if !policy.required && outcome.retryable_write() {
+            return Ok(None);
+        }
         outcome.value()
     }
 
@@ -324,14 +369,14 @@ impl CacheClient {
         object: &Object<'_>,
         headers: &HeaderMap,
         body: impl Fn() -> io::Result<B>,
-    ) -> io::Result<bool> {
+    ) -> Attempt<()> {
         let Some(ticket) = self
             .breaker
             .lock()
             .expect("cache breaker")
             .admit(Instant::now())
         else {
-            return Ok(false);
+            return Attempt::Miss;
         };
         let nodes = self.nodes();
         let routes = self.ring.ranked(&nodes, object.digest);
@@ -354,7 +399,7 @@ impl CacheClient {
             outcome.transport_error(),
             Instant::now(),
         );
-        Ok(outcome.value()?.is_some())
+        outcome
     }
 
     fn request(
@@ -366,10 +411,9 @@ impl CacheClient {
         body: impl AsSendBody,
     ) -> io::Result<Response<Body>> {
         let url = object.url(node);
-        self.config
-            .as_ref()
-            .unwrap_or(&CurlConfig::default())
-            .apply(&mut headers, node.userinfo())?;
+        let defaults = CurlConfig::default();
+        let config = self.config.as_ref().unwrap_or(&defaults);
+        config.apply(&mut headers, node.userinfo())?;
         let upload_bytes = content_length(&headers);
         let mut request = Request::builder()
             .method(method.clone())
@@ -382,10 +426,11 @@ impl CacheClient {
             .http
             .send(
                 request,
-                HttpTimeout {
+                config.timeouts(HttpTimeout {
+                    connect: None,
                     total: Some(TOTAL),
                     stall: Some(object.stall),
-                },
+                }),
             )
             .map_err(io::Error::other);
         if self.trace {
@@ -438,6 +483,10 @@ impl<T> Attempt<T> {
 
     fn transient_http(&self) -> bool {
         matches!(self, Self::Transient(_))
+    }
+
+    fn retryable_write(&self) -> bool {
+        matches!(self, Self::Miss | Self::Transport(_) | Self::Transient(_))
     }
 
     fn value(self) -> io::Result<Option<T>> {

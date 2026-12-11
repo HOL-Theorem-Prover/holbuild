@@ -412,14 +412,14 @@ for phase in hydrate hydclaim hydsetup hydfiles hyddeps hydcheck hydinst hydstal
   grep -qE "^phase-ms=(.*,)?$phase:[0-9]+(,|\$)" "$tmpdir/b.result" || {
     echo "b's record lacks phase $phase:" >&2; cat "$tmpdir/b.result" >&2; exit 1; }
 done
-PYTHONPATH="$HOLBUILD_ROOT/remote-exec" python3 - "$tmpdir/b.result" <<'PY'
-import pathlib,sys
-from remote_exec.formats import parse_result
-timings=parse_result(pathlib.Path(sys.argv[1]).read_text()).timings
+python3 - "$(exec_action_phases b)" <<'PY'
+import sys
+
+timings = {name: int(value) for name, value in (line.split(':') for line in sys.argv[1].splitlines())}
 assert timings['started'] <= timings['holstart'] <= timings['holend'] <= timings['publishstart']
 assert timings['publishstart'] <= timings['publishend'] <= timings['finished']
 assert timings['started'] <= timings['logstart'] <= timings['logend'] <= timings['finished']
-assert timings['rebuilt']==1
+assert timings['rebuilt'] == 1
 assert timings['holload'] <= timings['holend'] - timings['holstart']
 assert timings['holscript'] + timings['holexport'] <= timings['holend'] - timings['holstart']
 PY
@@ -884,9 +884,8 @@ assert 'handled diagnostic' not in summary, summary
 PY
 # The summary leaves out the runtime's phases line, and the record counts the
 # phases lines of the child's output (the preload's and the runtime's) once.
-PYTHONPATH="$HOLBUILD_ROOT/remote-exec" python3 - "$tmpdir/d-action.log" "$tmpdir/d.result" <<'PY'
+python3 - "$tmpdir/d-action.log" "$(exec_action_phases d)" <<'PY'
 import collections, pathlib, sys
-from remote_exec.formats import parse_result
 
 raw, summary = pathlib.Path(sys.argv[1]).read_text().split('\nholbuild: exec-action failed: ', 1)
 prefix = 'holbuild hol-phases '
@@ -900,7 +899,7 @@ for line in lines:
         if name not in ('holloadend', 'holscriptstart', 'holscriptend', 'holexportend', 'holpartend', 'holexitmark'):
             expected[name] += int(value)
 assert expected['holcompiledn'] > 0, lines
-timings = parse_result(pathlib.Path(sys.argv[2]).read_text()).timings
+timings = {name: int(value) for name, value in (line.split(':') for line in sys.argv[2].splitlines())}
 for name, value in expected.items():
     assert timings[name] == value, (name, value, timings)
 PY

@@ -567,11 +567,14 @@ admitted admit-free
 held_admitted admit-held
 rm -rf "$shared/toolchain-base-loaded"
 held_admitted admit-probe
-PYTHONPATH="$HOLBUILD_ROOT/remote-exec" python3 - "$tmpdir/admit-free.result" "$tmpdir/admit-held.result" \
-  "$tmpdir/admit-probe.result" <<'PY'
-import pathlib,sys
-from remote_exec.formats import parse_result
-free,held,probe=(parse_result(pathlib.Path(p).read_text()).timings for p in sys.argv[1:])
+python3 - "$(exec_action_phases admit-free)" "$(exec_action_phases admit-held)" \
+  "$(exec_action_phases admit-probe)" <<'PY'
+import sys
+
+free, held, probe = (
+    {name: int(value) for name, value in (line.split(':') for line in phases.splitlines())}
+    for phases in sys.argv[1:]
+)
 assert free['holadmit'] < 2000, free
 assert held['holadmit'] >= 5000, held
 assert held['holload'] < held['holadmit'], held

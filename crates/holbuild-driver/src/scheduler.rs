@@ -17,12 +17,12 @@ use crate::execution_options::{
 use crate::kv;
 use crate::local_heap::LocalHeap;
 use crate::module_store::ModuleStore;
-use crate::outputs::{Outputs, TheoryPaths};
+use crate::outputs::{Outputs, TheoryPaths, preload_names};
 use crate::plan::Node;
 use crate::project::TacticTimeouts;
 use crate::sources::Kind;
 use crate::status::{Outcome, Status};
-use crate::theory::{Theory, install_load_objects};
+use crate::theory::{Theory, TheoryCheckpoint, TheoryRequest, install_load_objects};
 use crate::theory_cache::{ExtraOutput, TheoryCache, TheoryFiles, TheoryPolicy};
 use crate::theory_keys::TheoryKeys;
 use crate::toolchain::Toolchain;
@@ -41,6 +41,27 @@ pub(crate) struct Build<'a> {
     pub(crate) check_only: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Build,
+    Restore,
+}
+
+#[derive(Debug)]
+pub(crate) struct RestoreMiss(String);
+
+impl std::fmt::Display for RestoreMiss {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            out,
+            "{} is not in the remote cache, and --remote-only builds nothing locally",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for RestoreMiss {}
+
 impl Build<'_> {
     pub(crate) fn run(
         &self,
@@ -49,7 +70,7 @@ impl Build<'_> {
         summary: &mut Summary,
     ) -> Result<u64> {
         if !self.cache.has_remote() || self.cache_policy.disabled {
-            return self.schedule(jobs, status, summary);
+            return self.schedule(jobs, status, summary, Mode::Build);
         }
         let width = self
             .cache_policy
@@ -61,7 +82,7 @@ impl Build<'_> {
             &candidates,
             width,
             |index| self.prefetch(index),
-            || self.schedule(jobs, status, summary),
+            || self.schedule(jobs, status, summary, Mode::Build),
         )
     }
 
@@ -84,7 +105,22 @@ impl Build<'_> {
             .prefetch(key, &self.policy(self.budget(node).step));
     }
 
-    fn schedule(&self, jobs: usize, status: &mut Status, summary: &mut Summary) -> Result<u64> {
+    pub(crate) fn restore_only(
+        &self,
+        jobs: usize,
+        status: &mut Status,
+        summary: &mut Summary,
+    ) -> Result<u64> {
+        self.schedule(jobs, status, summary, Mode::Restore)
+    }
+
+    fn schedule(
+        &self,
+        jobs: usize,
+        status: &mut Status,
+        summary: &mut Summary,
+        mode: Mode,
+    ) -> Result<u64> {
         let nodes = &self.context.plan.nodes;
         let mut pending = DependencyQueue::new(nodes);
         for (index, node) in nodes.iter().enumerate() {
@@ -110,7 +146,7 @@ impl Build<'_> {
                     let check_only = self.check_only(&nodes[index], &pending.dependents[index]);
                     scope.spawn(move || {
                         let outcome = catch_unwind(AssertUnwindSafe(|| {
-                            self.run_node(index, cancel, check_only)
+                            self.run_node(index, cancel, mode, check_only)
                         }))
                         .unwrap_or_else(|_| Err(anyhow!("theory build thread panicked")));
                         report.send((index, outcome)).ok();
@@ -146,7 +182,9 @@ impl Build<'_> {
                     }
                 }
             }
-            self.sweep_local_heaps();
+            if mode == Mode::Build {
+                self.sweep_local_heaps();
+            }
             failure.map_or(Ok(work), Err)
         })
     }
@@ -179,7 +217,13 @@ impl Build<'_> {
             && dependents.is_empty()
     }
 
-    fn run_node(&self, index: usize, cancel: &Cancellation, check_only: bool) -> Result<Outcome> {
+    fn run_node(
+        &self,
+        index: usize,
+        cancel: &Cancellation,
+        mode: Mode,
+        check_only: bool,
+    ) -> Result<Outcome> {
         cancel.check()?;
         let plan = self.context.plan;
         let node = &plan.nodes[index];
@@ -192,7 +236,7 @@ impl Build<'_> {
         let existing = files
             .metadata(self.options.tracing.theories)
             .filter(|text| {
-                !self.forced(node)
+                (mode == Mode::Restore && !self.options.tracing.steps || !self.forced(node))
                     && !node.policy.always_reexecute
                     && (!theory
                         || (self.cache_policy.accepts_build_timeout(text, timeout)
@@ -215,13 +259,13 @@ impl Build<'_> {
         }
         let cutoff = existing
             .as_deref()
-            .filter(|text| theory && self.unchanged_inputs(node, text));
+            .filter(|text| mode == Mode::Build && theory && self.unchanged_inputs(node, text));
         if check_only {
             if cutoff.is_some() {
                 return Ok(Outcome::Unchanged);
             }
             return self
-                .run_theory(node, key, budget, cancel, true)
+                .run_theory(node, key, budget, cancel, mode, true)
                 .map(|(outcome, _)| outcome);
         }
         if cutoff.is_none() {
@@ -232,7 +276,7 @@ impl Build<'_> {
                 self.reuse_cutoff(node, key, text);
                 (Outcome::Unchanged, self.reused_timeout(text, timeout)?)
             } else {
-                self.run_theory(node, key, budget, cancel, false)?
+                self.run_theory(node, key, budget, cancel, mode, false)?
             };
             (
                 outcome,
@@ -282,6 +326,7 @@ impl Build<'_> {
         key: &str,
         budget: TacticBudget,
         cancel: &Cancellation,
+        mode: Mode,
         check_only: bool,
     ) -> Result<(Outcome, Option<f64>)> {
         let plan = self.context.plan;
@@ -299,12 +344,17 @@ impl Build<'_> {
             sml: &paths.sml,
             dat: &paths.dat,
             trace: &paths.trace,
-            extra: &extra,
+            extra: Some(&extra),
         };
-        let policy = self.policy(budget.step);
+        let policy = TheoryPolicy {
+            required: mode == Mode::Restore,
+            require_trace: self.options.tracing.theories
+                || mode == Mode::Restore && self.options.tracing.steps,
+            ..self.policy(budget.step)
+        };
         let enabled = self.cache_enabled(node);
         let validate = |dat: &Path| self.context.check_cache_parents(node, dat);
-        let can_restore = enabled && !self.forced(node);
+        let can_restore = enabled && (mode == Mode::Restore || !self.forced(node));
         if check_only && can_restore && self.cache.local_verdict(key, &policy, &files, validate) {
             return Ok((Outcome::RestoredLocal, budget.step));
         }
@@ -329,30 +379,10 @@ impl Build<'_> {
             return Ok((outcome, timeout));
         }
         cancel.check()?;
-        let context = self.context.output_context(node, self.keys);
-        let heap = (!check_only).then(|| self.local_heap(node)).flatten();
-        let modules = ModuleStore::new(
-            self.cache_root,
-            &self.toolchain.holdir,
-            self.context.toolchain,
-        );
-        let metadata = Theory::new(
-            self.holbuild,
-            node,
-            key,
-            cancel,
-            budget,
-            &modules,
-            check_only,
-        )
-        .build(
-            plan,
-            self.toolchain,
-            self.analysis,
-            &context,
-            self.options,
-            heap.as_ref(),
-        )?;
+        if mode == Mode::Restore {
+            return Err(RestoreMiss(subject.clone()).into());
+        }
+        let metadata = self.evaluate_theory(node, key, budget, cancel, check_only)?;
         let Some(metadata) = metadata else {
             return Ok((Outcome::Built, budget.step));
         };
@@ -363,6 +393,45 @@ impl Build<'_> {
             })?;
         }
         Ok((Outcome::Built, metadata.proof_timeout))
+    }
+
+    fn evaluate_theory(
+        &self,
+        node: &Node<'_>,
+        key: &str,
+        budget: TacticBudget,
+        cancel: &Cancellation,
+        check_only: bool,
+    ) -> Result<Option<crate::theory_manifest::TheoryMetadata>> {
+        let plan = self.context.plan;
+        let context = self.context.output_context(node, self.keys);
+        let heap = (!check_only).then(|| self.local_heap(node)).flatten();
+        let modules = ModuleStore::new(
+            self.cache_root,
+            &self.toolchain.holdir,
+            self.context.toolchain,
+        );
+        let request = TheoryRequest {
+            loads: &preload_names(plan, node),
+            toolchain: self.toolchain,
+            analysis: self.analysis,
+            context: &context,
+            options: self.options,
+            instrument: self.options.proof_enabled(node),
+            checkpoint: TheoryCheckpoint::for_node(self.options, node, check_only),
+            extra_inputs_key: node.extra_inputs_key.as_deref(),
+            has_extra_outputs: !node.extra_outputs.is_empty(),
+        };
+        Theory::new(
+            self.holbuild,
+            node.source,
+            key,
+            cancel,
+            budget,
+            &modules,
+            check_only,
+        )
+        .build(plan, node, &request, heap.as_ref())
     }
 
     fn forced(&self, node: &Node<'_>) -> bool {

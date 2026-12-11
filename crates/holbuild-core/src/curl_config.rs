@@ -1,6 +1,9 @@
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::time::Duration;
+
+use crate::HttpTimeout;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -11,6 +14,7 @@ use ureq::http::header::{AUTHORIZATION, HeaderName, HeaderValue};
 #[derive(Clone, Default)]
 pub struct CurlConfig {
     user: Option<HeaderValue>,
+    connect: Option<Duration>,
     headers: HeaderMap,
 }
 
@@ -26,6 +30,14 @@ impl CurlConfig {
         })?;
         text.parse()
             .map_err(|error| invalid(format!("curl config {}: {error}", path.display())))
+    }
+
+    #[must_use]
+    pub fn timeouts(&self, desired: HttpTimeout) -> HttpTimeout {
+        HttpTimeout {
+            connect: self.connect.or(desired.connect),
+            ..desired
+        }
     }
 
     /// Adds configured headers. URL credentials override the `user` option.
@@ -57,9 +69,6 @@ impl std::str::FromStr for CurlConfig {
             }
             let (name, remaining) = line.split_at(line.find(separator).unwrap_or(line.len()));
             let option = name.strip_prefix("--").unwrap_or(name);
-            if !matches!(option, "user" | "header") {
-                return Err(invalid(format!("unsupported option {option}")));
-            }
             let remaining = remaining.trim_start();
             if name.starts_with("--") && remaining.starts_with(['=', ':']) {
                 return Err(invalid(format!(
@@ -67,11 +76,22 @@ impl std::str::FromStr for CurlConfig {
                 )));
             }
             let value = parse_value(remaining.trim_start_matches(separator))?;
-            if option == "user" {
-                config.user = Some(basic_authorization(&value)?);
-            } else {
-                let (name, value) = parse_header(&value)?;
-                config.headers.append(name, value);
+            match option {
+                "user" => config.user = Some(basic_authorization(&value)?),
+                "header" => {
+                    let (name, value) = parse_header(&value)?;
+                    config.headers.append(name, value);
+                }
+                "connect-timeout" => {
+                    config.connect = Some(
+                        value
+                            .parse::<f64>()
+                            .ok()
+                            .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+                            .ok_or_else(|| invalid("invalid connect-timeout option"))?,
+                    );
+                }
+                _ => return Err(invalid(format!("unsupported option {option}"))),
             }
         }
         Ok(config)

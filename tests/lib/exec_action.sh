@@ -91,11 +91,11 @@ expect_exec_action() {
 # the log it names, as uploaded.
 expect_exec_action_inline_log() {
   local result=$tmpdir/$1.result
-  PYTHONPATH="$HOLBUILD_ROOT/remote-exec" python3 - "$result" "$tmpdir/remote/cas/$(result_log_hash "$result")" <<'PY'
+  python3 - "$result" "$tmpdir/remote/cas/$(result_log_hash "$result")" <<'PY'
 import pathlib, sys
-from remote_exec.formats import parse_result
 result_path, log_path = map(pathlib.Path, sys.argv[1:])
-assert parse_result(result_path.read_text()).log_inline == log_path.read_bytes()
+(inline,) = (line.removeprefix("log-inline=") for line in result_path.read_text().splitlines() if line.startswith("log-inline="))
+assert bytes.fromhex(inline) == log_path.read_bytes()
 PY
 }
 

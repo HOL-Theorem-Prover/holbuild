@@ -12,6 +12,7 @@ mod process;
 mod ring;
 mod spec;
 mod version;
+mod wire;
 
 pub use cache_client::{CacheClient, CacheRead};
 pub use cache_discovery::CacheDiscovery;
@@ -28,6 +29,15 @@ pub use process::{
     run_supervisor_if_requested,
 };
 pub use ring::{CacheNode, CacheRing};
-pub use spec::{ActionDep, ActionPolicy, ActionText};
-pub use ureq::{Body as HttpBody, http as http_types};
+pub use spec::{
+    ActionDep, ActionFailure, ActionPolicy, ActionResult, ActionSpec, ActionText, BatchAction,
+    BatchEdge, BatchSubmission, InlineBlob, LibraryObject, MissingInput, MissingKind, Publication,
+    ResultLog, ResultStartMemory, ResultStatus, SpecDirective, SpecFile, SpecFileRole, SpecHead,
+    SpecIdentity, SpecLoad, SpecOption, SpecOutput, SpecSwitch, SpecTheory, SpecToolchain,
+};
+pub use ureq::{AsSendBody as HttpSendBody, Body as HttpBody, http as http_types};
 pub use version::ReleaseVersion;
+pub use wire::{
+    ActionEvent, ActionState, BatchEvent, BatchEventReader, BatchReply, BatchState,
+    BatchStreamEvent, CancelReply, SubmitReply,
+};

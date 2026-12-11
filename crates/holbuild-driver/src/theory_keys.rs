@@ -60,7 +60,8 @@ impl TheoryKeys<'_> {
 
     pub(crate) fn outputs_match(&self, node: &Node<'_>, metadata: &str) -> bool {
         let paths = TheoryPaths::new(node);
-        Self::installed_output_matches(node, metadata)
+        crate::extra_outputs::paths(node).all(|path| path.is_file())
+            && Self::installed_output_matches(node, metadata)
             && dat_header(&paths.dat)
                 .is_ok_and(|header| self.parents_match(node, metadata, &header))
     }

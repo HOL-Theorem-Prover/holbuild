@@ -117,10 +117,49 @@ impl Toolchain {
         jobs: Option<usize>,
         remote: Option<&CacheClient>,
     ) -> Result<Self> {
+        Self::open(hol, cache_root, kernel, |entry, analyser| {
+            entry.ensure_ready(hol, analyser, jobs, remote, LocalToolchain::Allowed)
+        })
+    }
+
+    pub(crate) fn restore(
+        hol: &GitDependency,
+        cache_root: &Path,
+        kernel: Kernel,
+        remote: Option<&CacheClient>,
+    ) -> Result<Self> {
+        Self::open(hol, cache_root, kernel, |entry, analyser| {
+            entry.ensure_ready(hol, analyser, None, remote, LocalToolchain::Forbidden)
+        })
+    }
+
+    pub(crate) fn cached_for_run(hol: &GitDependency, cache_root: &Path) -> Result<Self> {
+        Self::open(hol, cache_root, Kernel::Standard, |entry, _| {
+            if entry.validate(hol)?
+                && entry.manifest_built()
+                && let Some(theory) = TheoryToolchain::read(&entry.dir.join("theory-toolchain"))
+            {
+                return Ok(theory);
+            }
+            bail!(
+                "HOL toolchain {} at {} is not built in {}; this holbuild cannot build HOL toolchains yet",
+                hol.git,
+                hol.rev,
+                entry.dir.display()
+            )
+        })
+    }
+
+    fn open(
+        hol: &GitDependency,
+        cache_root: &Path,
+        kernel: Kernel,
+        prepare: impl FnOnce(&Entry, &Analyser) -> Result<TheoryToolchain>,
+    ) -> Result<Self> {
         let entry = Entry::new(hol, cache_root, kernel)?;
         let analyser = Analyser::new(&entry.dir)?;
         let usage = entry.hold_usage()?;
-        let theory = entry.ensure_ready(hol, &analyser, jobs, remote)?;
+        let theory = prepare(&entry, &analyser)?;
         fs::write(entry.dir.join("last-used"), "").ok();
         let action_key = match kernel {
             Kernel::Standard => theory.key,
@@ -152,6 +191,23 @@ impl Toolchain {
         Ok(self.exact_key.get_or_init(|| key))
     }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalToolchain {
+    Allowed,
+    Forbidden,
+}
+
+#[derive(Debug)]
+pub(crate) struct NotRestored;
+
+impl std::fmt::Display for NotRestored {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("HOL toolchain could not be restored from a cache, and --remote-only builds nothing locally")
+    }
+}
+
+impl std::error::Error for NotRestored {}
 
 struct Entry {
     dir: PathBuf,
@@ -195,6 +251,7 @@ impl Entry {
         analyser: &Analyser,
         jobs: Option<usize>,
         remote: Option<&CacheClient>,
+        local: LocalToolchain,
     ) -> Result<TheoryToolchain> {
         let theory_path = self.dir.join("theory-toolchain");
         if self.validate(hol)?
@@ -215,7 +272,7 @@ impl Entry {
             bootstrap::signal("HOLBUILD_TEST_TOOLCHAIN_REVALIDATED")?;
             theory
         } else {
-            self.restore_or_build(hol, jobs, remote)?
+            self.restore_or_build(hol, jobs, remote, local)?
         };
         if !self.manifest_built() {
             source_manifest::generate(self)?;
@@ -229,7 +286,11 @@ impl Entry {
         hol: &GitDependency,
         jobs: Option<usize>,
         remote: Option<&CacheClient>,
+        local: LocalToolchain,
     ) -> Result<TheoryToolchain> {
+        if local == LocalToolchain::Forbidden && remote.is_none() {
+            return Err(NotRestored.into());
+        }
         require_online(&format!(
             "prepare HOL toolchain {} at {}",
             hol.rev,
@@ -246,11 +307,15 @@ impl Entry {
             fs::remove_dir_all(&self.dir)?;
         }
         let key = sha256_hex(&self.material);
-        ToolchainArchive::new(remote, &self.dir, &key)?.prepare(
-            &self.dir,
-            |digest| self.finish_restore(digest),
-            build,
-        )
+        let archive = ToolchainArchive::new(remote, &self.dir, &key)?;
+        if local == LocalToolchain::Forbidden {
+            return match archive.restore_required(&self.dir, |digest| self.finish_restore(digest)) {
+                Ok(Some(theory)) => Ok(theory),
+                Ok(None) => Err(NotRestored.into()),
+                Err(error) => Err(error.context(NotRestored)),
+            };
+        }
+        archive.prepare(&self.dir, |digest| self.finish_restore(digest), build)
     }
 
     fn finish_restore(&self, digest: &str) -> Result<TheoryToolchain> {

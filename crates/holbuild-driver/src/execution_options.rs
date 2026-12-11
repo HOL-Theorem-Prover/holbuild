@@ -104,6 +104,37 @@ pub(crate) struct ExecutionOptions {
 }
 
 impl ExecutionOptions {
+    pub(crate) fn for_action(
+        cooperation: Option<Cooperation>,
+        max_heap: Option<NonZeroU32>,
+        checkpoints: CheckpointMode,
+        checkpoint_seconds: f64,
+        trace_steps: bool,
+    ) -> Self {
+        Self {
+            cooperation,
+            environment: ActionEnvironment::default(),
+            mode: Mode::Quiet,
+            max_heap,
+            heap_store: HeapStore::Disabled,
+            checkpoints,
+            scope: ProofScope::Plain,
+            force: Force::None,
+            all_checkpoints: false,
+            tracing: OutputTracing {
+                steps: trace_steps,
+                theories: false,
+            },
+            output_hashes: OutputHashes::Omit,
+            kind: ExecutionKind::Build,
+            retain_debug_artifacts: true,
+            fail_fast: false,
+            checkpoint_seconds,
+            tactic_timeout: TimeoutOverride::Inherit,
+            heavy_tactic_timeout: TimeoutOverride::Inherit,
+        }
+    }
+
     pub(crate) fn tactic_budget(&self, node: &Node<'_>, manifest: Option<f64>) -> TacticBudget {
         let step = if self.proof_enabled(node) {
             self.tactic_timeout.or(manifest)
@@ -210,7 +241,7 @@ impl ExecutionOptions {
 }
 
 fn proof_scope(invocation: &Invocation) -> Result<ProofScope> {
-    if invocation.command != "build" {
+    if !matches!(invocation.command.as_str(), "build" | "action-spec") {
         return Ok(ProofScope::Plain);
     }
     let scope = match invocation.value("proof-scope").map(String::as_str) {

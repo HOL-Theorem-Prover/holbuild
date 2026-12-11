@@ -18,13 +18,14 @@ use crate::files::{copy_atomic, remove_if_present, remove_tree, write_atomic};
 use crate::kv;
 use crate::local_heap::{FileStamp, LocalHeap};
 use crate::module_store::ModuleStore;
-use crate::outputs::{TheoryPaths, hol_objs_copy, load_stem, ordered_load_names, preload_names};
+use crate::outputs::{TheoryPaths, hol_objs_copy, load_stem, ordered_load_names};
 use crate::plan::{Node, Plan};
 use crate::prelude;
 use crate::proof_analysis::ProofAnalysis;
 use crate::proof_checkpoints::{ProofCheckpoints, remove_checkpoint, remove_incomplete_residue};
 use crate::proof_script::{ProofScript, ScriptPolicy};
 use crate::saved_state::supports_module_heaps;
+use crate::sources::Source;
 use crate::statement_diagnostic;
 use crate::status::Mode;
 use crate::theory_manifest::TheoryMetadata;
@@ -35,15 +36,63 @@ pub(crate) struct Theory<'a> {
     stage: PathBuf,
     log: PathBuf,
     holbuild_dir: PathBuf,
-    node: &'a Node<'a>,
+    source: &'a Source,
     cancel: &'a Cancellation,
     budget: TacticBudget,
+    worker: Option<&'a WorkerChild>,
     module_store: &'a ModuleStore,
     check_only: bool,
 }
 
+pub(crate) struct WorkerChild {
+    pub(crate) env: Vec<(OsString, OsString)>,
+}
+
+pub(crate) struct TheoryRequest<'a> {
+    pub(crate) loads: &'a [String],
+    pub(crate) toolchain: &'a Toolchain,
+    pub(crate) analysis: &'a Analysis<'a>,
+    pub(crate) context: &'a str,
+    pub(crate) options: &'a ExecutionOptions,
+    pub(crate) instrument: bool,
+    pub(crate) checkpoint: TheoryCheckpoint,
+    pub(crate) extra_inputs_key: Option<&'a str>,
+    pub(crate) has_extra_outputs: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TheoryCheckpoint {
+    None,
+    Existing,
+    SaveTheorems,
+    SaveContext,
+}
+
+impl TheoryCheckpoint {
+    pub(crate) fn for_node(options: &ExecutionOptions, node: &Node<'_>, check_only: bool) -> Self {
+        match options.checkpoints {
+            _ if !options.includes_package(node) => Self::None,
+            CheckpointMode::Skip => Self::None,
+            CheckpointMode::ReadOnly => Self::Existing,
+            CheckpointMode::Save
+                if !check_only
+                    && (node.target
+                        || options.all_checkpoints
+                        || options.kind == ExecutionKind::ReplOnFailure) =>
+            {
+                Self::SaveContext
+            }
+            CheckpointMode::Save => Self::SaveTheorems,
+        }
+    }
+
+    fn saves(self) -> bool {
+        matches!(self, Self::SaveTheorems | Self::SaveContext)
+    }
+}
+
 struct TheoryRun<'a> {
-    plan: &'a Plan<'a>,
+    loads: &'a [String],
     toolchain: &'a Toolchain,
     options: &'a ExecutionOptions,
     source_name: String,
@@ -51,15 +100,15 @@ struct TheoryRun<'a> {
     checkpoint: DepsCheckpoint,
     base_state: PathBuf,
     timeout_marker: PathBuf,
-    in_scope: bool,
-    saves: bool,
-    saves_contexts: bool,
+    extra_inputs_key: Option<&'a str>,
+    has_extra_outputs: bool,
+    checkpoint_mode: TheoryCheckpoint,
 }
 
 impl<'a> Theory<'a> {
     pub(crate) fn new(
         holbuild_dir: &Path,
-        node: &'a Node<'a>,
+        source: &'a Source,
         key: &str,
         cancel: &'a Cancellation,
         budget: TacticBudget,
@@ -67,7 +116,7 @@ impl<'a> Theory<'a> {
         check_only: bool,
     ) -> Self {
         let stage_root = holbuild_dir.join("stage").join(key);
-        let relative = node.source.relative_dir();
+        let relative = source.relative_dir();
         let stage = if relative.is_empty() {
             stage_root.clone()
         } else {
@@ -75,55 +124,109 @@ impl<'a> Theory<'a> {
         };
         let log = holbuild_dir
             .join("logs/current")
-            .join(&node.source.package.name)
-            .join(&node.source.logical)
+            .join(&source.package.name)
+            .join(&source.logical)
             .join("build.log");
         Self {
             stage_root,
             stage,
             log,
             holbuild_dir: holbuild_dir.to_owned(),
-            node,
+            source,
             cancel,
             budget,
+            worker: None,
             module_store,
             check_only,
         }
     }
 
+    pub(crate) fn on_worker(mut self, worker: &'a WorkerChild, log: &Path) -> Self {
+        self.worker = Some(worker);
+        log.clone_into(&mut self.log);
+        self
+    }
+
+    pub(crate) fn stage_root(&self) -> &Path {
+        &self.stage_root
+    }
+
     pub(crate) fn build(
         &self,
         plan: &Plan<'_>,
-        toolchain: &Toolchain,
-        analysis: &Analysis<'_>,
-        context: &str,
-        options: &ExecutionOptions,
+        node: &Node<'_>,
+        request: &TheoryRequest<'_>,
         heap: Option<&LocalHeap>,
     ) -> Result<Option<TheoryMetadata>> {
+        let metadata = self.evaluate(request, heap, |root| {
+            for input in &node.staged_inputs {
+                if let Some(relative) = &input.relative {
+                    copy_atomic(&input.from, &root.join(relative))?;
+                }
+            }
+            for output in &node.extra_outputs {
+                let staged = self.stage.join(output);
+                fs::create_dir_all(staged.parent().expect("a staged output has a parent"))?;
+            }
+            Ok(())
+        })?;
+        if std::env::var("HOLBUILD_ECHO_CHILD_LOGS").as_deref() == Ok("1") {
+            io::stdout().write_all(&fs::read(&self.log)?)?;
+        }
+        if request.options.tracing.steps && request.instrument {
+            let trace_log = self.log.with_file_name("proof-trace.log");
+            fs::copy(&self.log, &trace_log)?;
+            println!("proof step trace log: {}", trace_log.display());
+        }
+        self.cancel.check()?;
+        if let Some(metadata) = &metadata {
+            crate::extra_outputs::Registry::new(&self.holbuild_dir, self.source)
+                .install(node, &self.stage)?;
+            self.install(plan, node, metadata, request.options.tracing.theories)?;
+        }
+        drop(fs::remove_file(
+            self.log.with_file_name("instrumented-failure.log"),
+        ));
+        self.cleanup(
+            request.options.mode == Mode::Json && !request.options.retain_debug_artifacts,
+        )?;
+        Ok(metadata)
+    }
+
+    pub(crate) fn evaluate(
+        &self,
+        request: &TheoryRequest<'_>,
+        heap: Option<&LocalHeap>,
+        install_inputs: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<Option<TheoryMetadata>> {
+        let source = self.source;
+        let TheoryRequest {
+            loads,
+            toolchain,
+            analysis,
+            context,
+            options,
+            instrument,
+            checkpoint,
+            extra_inputs_key,
+            has_extra_outputs,
+        } = *request;
         let base_state = toolchain.holdir.join("bin/hol.state");
-        self.prepare(&base_state)?;
-        let source = self.node.source;
-        let in_scope = options.includes_package(self.node);
-        let saves = in_scope && options.checkpoints == CheckpointMode::Save;
+        self.prepare(&base_state, install_inputs)?;
         let run = TheoryRun {
-            plan,
+            loads,
             toolchain,
             options,
-            in_scope,
-            saves,
-            saves_contexts: saves
-                && !self.check_only
-                && (self.node.target
-                    || options.all_checkpoints
-                    || options.kind == ExecutionKind::ReplOnFailure),
+            extra_inputs_key,
+            has_extra_outputs,
+            checkpoint_mode: checkpoint,
             source_name: format!("$({})/{}", source.package.name, source.relative_path),
             source_text: fs::read_to_string(&source.path)?,
             checkpoint: DepsCheckpoint::new(&self.holbuild_dir, source, context),
             base_state,
             timeout_marker: self.stage.join("holbuild-tactic-timeout.txt"),
         };
-        let mut scan = options
-            .proof_enabled(self.node)
+        let mut scan = instrument
             .then(|| self.proof_analysis(analysis, &run.source_text))
             .transpose()?;
         let placed = heap.and_then(|heap| {
@@ -152,35 +255,14 @@ impl<'a> Theory<'a> {
             }
             return Err(failure.into());
         }
-        self.install_after_run(plan, options)
-    }
-
-    fn install_after_run(
-        &self,
-        plan: &Plan<'_>,
-        options: &ExecutionOptions,
-    ) -> Result<Option<TheoryMetadata>> {
-        if std::env::var("HOLBUILD_ECHO_CHILD_LOGS").as_deref() == Ok("1") {
-            io::stdout().write_all(&fs::read(&self.log)?)?;
+        if self.check_only {
+            return Ok(None);
         }
-        if options.tracing.steps && options.proof_enabled(self.node) {
-            let trace_log = self.log.with_file_name("proof-trace.log");
-            fs::copy(&self.log, &trace_log)?;
-            println!("proof step trace log: {}", trace_log.display());
-        }
-        self.cancel.check()?;
-        let metadata = if self.check_only {
-            None
-        } else {
-            crate::extra_outputs::Registry::new(&self.holbuild_dir, self.node.source)
-                .install(self.node, &self.stage)?;
-            Some(self.install(plan, self.budget.step, options.tracing.theories)?)
-        };
-        drop(fs::remove_file(
-            self.log.with_file_name("instrumented-failure.log"),
-        ));
-        self.cleanup(options.mode == Mode::Json && !options.retain_debug_artifacts)?;
-        Ok(metadata)
+        Ok(Some(TheoryMetadata {
+            parents: report_lines(&self.stage, "holbuild-theory-parents.txt")?,
+            mldeps: report_lines(&self.stage, "holbuild-theory-mldeps.txt")?,
+            proof_timeout: self.budget.step,
+        }))
     }
 
     fn cleanup(&self, remove_log: bool) -> Result<()> {
@@ -204,12 +286,12 @@ impl<'a> Theory<'a> {
         context: &str,
     ) -> Result<i32> {
         if let Some(scan) = scan {
-            let source = self.node.source;
+            let source = self.source;
             let checkpoints = ProofCheckpoints::new(
                 &self.holbuild_dir,
                 source,
                 context,
-                self.node.extra_inputs_key.as_deref(),
+                run.extra_inputs_key,
                 self.budget.step,
             )?;
             let staged = fs::read_to_string(
@@ -225,11 +307,11 @@ impl<'a> Theory<'a> {
                 &checkpoints,
                 staged,
             );
-            if run.saves {
+            if run.checkpoint_mode.saves() {
                 script.prepare_for_save()?;
             }
             let status = self.run_selected(run, Some(&script))?;
-            if status == 0 && run.saves {
+            if status == 0 && run.checkpoint_mode.saves() {
                 script.clear_failed_prefixes()?;
             }
             Ok(status)
@@ -239,17 +321,17 @@ impl<'a> Theory<'a> {
     }
 
     fn run_selected(&self, run: &TheoryRun<'_>, script: Option<&ProofScript<'_>>) -> Result<i32> {
-        let resume = run.in_scope && run.options.checkpoints != CheckpointMode::Skip;
+        let resume = run.checkpoint_mode != TheoryCheckpoint::None;
         let policy = ScriptPolicy {
             options: run.options,
             budget: self.budget,
-            save: run.saves,
-            contexts: run.saves_contexts,
+            save: run.checkpoint_mode.saves(),
+            contexts: run.checkpoint_mode == TheoryCheckpoint::SaveContext,
             share: false,
             timeout_marker: &run.timeout_marker,
         };
         if resume {
-            if run.saves {
+            if run.checkpoint_mode.saves() {
                 remove_incomplete_residue(&run.checkpoint.path)?;
                 if let Some(script) = script {
                     script.remove_incomplete_residue()?;
@@ -258,7 +340,7 @@ impl<'a> Theory<'a> {
             if let Some((loaded, status)) = self.resume(run, script, &policy)? {
                 return self.finish_run(run, script, Some(&loaded), status);
             }
-            if run.saves {
+            if run.checkpoint_mode.saves() {
                 run.checkpoint.remove_descendants()?;
                 if let Some(script) = script {
                     script.prepare_for_save()?;
@@ -266,7 +348,8 @@ impl<'a> Theory<'a> {
             }
         }
         let policy = ScriptPolicy {
-            share: run.saves && !run.saves_contexts,
+            share: run.checkpoint_mode.saves()
+                && (run.checkpoint_mode != TheoryCheckpoint::SaveContext),
             ..policy
         };
         self.write_script(script, &policy, &run.source_name, &run.source_text, 0)?;
@@ -305,7 +388,7 @@ impl<'a> Theory<'a> {
         script: Option<&ProofScript<'_>>,
         policy: &ScriptPolicy<'_>,
     ) -> Result<Option<(PathBuf, i32)>> {
-        let action = if run.saves {
+        let action = if run.checkpoint_mode.saves() {
             "discarding"
         } else {
             "not resuming from"
@@ -316,7 +399,7 @@ impl<'a> Theory<'a> {
                 "holbuild: warning: {action} invalid checkpoint after HOL state load failure: {}",
                 path.display()
             );
-            if run.saves {
+            if run.checkpoint_mode.saves() {
                 remove_checkpoint(path)?;
                 run.checkpoint.remove_descendants()?;
             }
@@ -337,7 +420,7 @@ impl<'a> Theory<'a> {
             let Some(failure) = self.checkpoint_load_failure(failed_prefix)? else {
                 return Ok(Some((path, status)));
             };
-            if run.saves {
+            if run.checkpoint_mode.saves() {
                 remove_checkpoint(&path)?;
                 if !failed_prefix {
                     run.checkpoint.remove_descendants()?;
@@ -347,7 +430,7 @@ impl<'a> Theory<'a> {
                 }
             }
             eprintln!("holbuild: warning: {action} {failure}: {}", path.display());
-            if !run.saves {
+            if !run.checkpoint_mode.saves() {
                 break;
             }
         }
@@ -361,9 +444,9 @@ impl<'a> Theory<'a> {
         deps: Option<&Path>,
         policy: &ScriptPolicy<'_>,
     ) -> Result<Option<(PathBuf, i32)>> {
-        let source = self.node.source;
+        let source = self.source;
         if let Some(script) =
-            script.filter(|_| !run.options.tracing.steps && self.node.extra_outputs.is_empty())
+            script.filter(|_| !run.options.tracing.steps && !run.has_extra_outputs)
         {
             let contexts = deps.map_or_else(Vec::new, |_| script.context_replays());
             let context = contexts.last();
@@ -419,9 +502,9 @@ impl<'a> Theory<'a> {
         Ok(Some((path.to_owned(), code)))
     }
 
-    fn prepare(&self, base: &Path) -> Result<()> {
+    fn prepare(&self, base: &Path, install_inputs: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
         remove_tree(&self.stage_root)?;
-        let source = self.node.source;
+        let source = self.source;
         let basename = source
             .path
             .file_name()
@@ -442,14 +525,8 @@ impl<'a> Theory<'a> {
             ),
         ];
         fs::create_dir_all(self.stage.join(".hol/objs"))?;
-        for input in &self.node.staged_inputs {
-            copy_atomic(&input.from, &self.stage_root.join(&input.relative))?;
-        }
+        install_inputs(&self.stage_root)?;
         copy_atomic(&source.path, &self.stage.join(basename.as_ref()))?;
-        for output in &self.node.extra_outputs {
-            let path = self.stage.join(output);
-            fs::create_dir_all(path.parent().unwrap_or(&self.stage))?;
-        }
         for (name, text) in files {
             write_atomic(&self.stage.join(name), &text)?;
         }
@@ -457,7 +534,7 @@ impl<'a> Theory<'a> {
     }
 
     fn run_fresh(&self, run: &TheoryRun<'_>) -> Result<i32> {
-        let checkpoint = if run.saves_contexts {
+        let checkpoint = if run.checkpoint_mode == TheoryCheckpoint::SaveContext {
             Some([
                 run.checkpoint.path.display().to_string(),
                 run.checkpoint.prepare_for_save()?.to_owned(),
@@ -465,19 +542,16 @@ impl<'a> Theory<'a> {
         } else {
             None
         };
-        let modules = run.saves_contexts && supports_module_heaps(&run.base_state)?;
-        let text = prelude::preload(
-            &preload_names(run.plan, self.node),
-            checkpoint.as_ref(),
-            modules,
-        );
+        let modules = run.checkpoint_mode == TheoryCheckpoint::SaveContext
+            && supports_module_heaps(&run.base_state)?;
+        let text = prelude::preload(run.loads, checkpoint.as_ref(), modules);
         write_atomic(&self.stage.join("holbuild-preload.sml"), &text)?;
         self.run(run.toolchain, run.options, &run.base_state, true)
     }
 
     fn proof_analysis(&self, analysis: &Analysis<'_>, text: &str) -> Result<ProofAnalysis> {
-        let logical = &self.node.source.logical;
-        let mut result = match ProofAnalysis::scan(analysis, &self.node.source.path) {
+        let logical = &self.source.logical;
+        let mut result = match ProofAnalysis::scan(analysis, &self.source.path) {
             Ok(scan) => scan,
             Err(error) => {
                 if let Some(seconds) = self.budget.step {
@@ -494,7 +568,7 @@ impl<'a> Theory<'a> {
             }
         };
         if let Some(error) = &mut result.termination_error {
-            diagnostics::annotate_analysed_error(&self.node.source.path, text, error);
+            diagnostics::annotate_analysed_error(&self.source.path, text, error);
             eprintln!(
                 "holbuild: warning: could not safely instrument termination diagnostics for {logical}; \
                 building without termination goal diagnostics for this theory\n{error}"
@@ -502,7 +576,7 @@ impl<'a> Theory<'a> {
             result.terminations.clear();
         }
         for error in &mut result.errors {
-            diagnostics::annotate_analysed_error(&self.node.source.path, text, error);
+            diagnostics::annotate_analysed_error(&self.source.path, text, error);
         }
         if !result.errors.is_empty() {
             eprintln!(
@@ -594,27 +668,26 @@ impl<'a> Theory<'a> {
             .map(|cooperation| {
                 cooperation.reserve_until(
                     || self.cancel.stopped(),
-                    |detail| {
-                        options
-                            .mode
-                            .waiting_for_memory(Some(self.node.source), detail)
-                    },
+                    |detail| options.mode.waiting_for_memory(Some(self.source), detail),
                 )
             })
             .transpose()?;
         self.cancel.check()?;
-        let child = Supervised::spawn_with_reservation(
-            &ChildSpec {
-                program: toolchain.holdir.join("bin/hol").into_os_string(),
-                args,
-                env: options.environment.child_variables(),
-                dir: self.stage.clone(),
-                output: ChildOutput::File(staged_log.clone()),
-                oom_score: Some(200),
-                mutation_lease: None,
-            },
-            reservation.as_ref(),
-        )?;
+        let mut spec = ChildSpec {
+            program: toolchain.holdir.join("bin/hol").into_os_string(),
+            args,
+            env: options.environment.child_variables(),
+            dir: self.stage.clone(),
+            output: ChildOutput::File(staged_log.clone()),
+            oom_score: Some(200),
+            mutation_lease: None,
+        };
+        let child = if let Some(worker) = self.worker {
+            spec.env.extend(worker.env.iter().cloned());
+            Supervised::spawn_isolated(&spec, reservation.as_ref())?
+        } else {
+            Supervised::spawn_with_reservation(&spec, reservation.as_ref())?
+        };
         drop(reservation);
         let guard = self.cancel.register(&self.stage_root, child.canceller());
         let status = crate::timing::detail("build.exec.node.child_run", || child.wait())?.code;
@@ -638,7 +711,7 @@ impl<'a> Theory<'a> {
         let text = String::from_utf8_lossy(&contents);
         let timeout = fs::read_to_string(&run.timeout_marker).ok();
         Ok(diagnostics::FailureReport {
-            source: self.node.source,
+            source: self.source,
             source_text: &run.source_text,
             source_name: &run.source_name,
             path: &log,
@@ -652,20 +725,20 @@ impl<'a> Theory<'a> {
         .render())
     }
 
-    fn staged(&self, suffix: &str) -> PathBuf {
+    pub(crate) fn staged(&self, suffix: &str) -> PathBuf {
         self.stage
             .join(".hol/objs")
-            .join(format!("{}.{suffix}", self.node.source.logical))
+            .join(format!("{}.{suffix}", self.source.logical))
     }
 
     fn install(
         &self,
         plan: &Plan<'_>,
-        proof_timeout: Option<f64>,
+        node: &Node<'_>,
+        metadata: &TheoryMetadata,
         traces: bool,
-    ) -> Result<TheoryMetadata> {
-        let paths = TheoryPaths::new(self.node);
-        let source = self.node.source;
+    ) -> Result<()> {
+        let paths = TheoryPaths::new(node);
         if traces {
             let trace = self.staged("tr.gz");
             if !trace.is_file() {
@@ -678,17 +751,23 @@ impl<'a> Theory<'a> {
         }
         copy_atomic(&self.staged("dat"), &paths.dat)?;
         copy_atomic(&self.staged("sig"), &paths.sig)?;
-        let sml = fs::read_to_string(self.staged("sml"))?;
-        let stage_dat = self.stage.join(format!("{}.dat", source.logical));
-        let sml = relocate_dat(sml, &stage_dat, &paths.dat);
-        write_atomic(&paths.sml, &sml)?;
-        let metadata = TheoryMetadata {
-            parents: report_lines(&self.stage, "holbuild-theory-parents.txt")?,
-            mldeps: report_lines(&self.stage, "holbuild-theory-mldeps.txt")?,
-            proof_timeout,
+        self.install_sml(&paths.sml, &paths.dat)?;
+        let files = crate::theory_cache::TheoryFiles {
+            dat: &paths.dat,
+            sig: &paths.sig,
+            sml: &paths.sml,
+            trace: &paths.trace,
+            extra: None,
         };
-        install_load_objects(plan, self.node, &paths, &metadata)?;
-        Ok(metadata)
+        files.mirror()?;
+        install_load_objects(plan, node, &paths, metadata)
+    }
+
+    pub(crate) fn install_sml(&self, sml: &Path, dat: &Path) -> Result<()> {
+        let text = fs::read_to_string(self.staged("sml"))?;
+        let stage_dat = self.stage.join(format!("{}.dat", self.source.logical));
+        write_atomic(sml, &relocate_dat(text, &stage_dat, dat))?;
+        Ok(())
     }
 }
 
@@ -716,11 +795,6 @@ pub(crate) fn install_load_objects(
     paths: &TheoryPaths,
     metadata: &TheoryMetadata,
 ) -> Result<()> {
-    for path in [&paths.dat, &paths.sig, &paths.sml, &paths.trace] {
-        if path != &paths.trace || path.is_file() {
-            copy_atomic(path, &hol_objs_copy(path))?;
-        }
-    }
     let mut theory_loads = generated_loads(plan, metadata);
     theory_loads.push(paths.sml.display().to_string());
     let mut script_loads = ordered_load_names(plan, node);
