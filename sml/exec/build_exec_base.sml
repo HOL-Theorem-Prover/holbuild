@@ -309,7 +309,7 @@ fun read_proof_executions path =
     val invalid = Error "invalid proof execution row"
     val report_prefix = "holbuild proof-report\t"
     val max_digits = 20
-    val max_row_size = size "holbuild proof-execution" + 6 + 5 * max_digits + size "reported-failure"
+    val max_row_size = size "holbuild proof-execution" + 6 + 5 * max_digits + size "finished"
     fun natural text =
       if size text > max_digits then raise invalid
       else
@@ -320,7 +320,7 @@ fun read_proof_executions path =
       case String.fields (fn c => c = #"\t") row of
           ["holbuild proof-execution", first, last, began, ended, excluded, status] =>
             if natural first <= natural last andalso natural ended - natural began >= natural excluded andalso
-               List.exists (fn state => status = state) ["finished", "failed", "reported-failure", "retried"]
+               List.exists (fn state => status = state) ["finished", "failed", "retried"]
             then status else raise invalid
         | _ => raise invalid
     val text = read_probe_sidecar path proof_log_footer_limit
