@@ -33,6 +33,38 @@ fun read_text_and_close input =
 
 fun read_text path = read_text_and_close (TextIO.openIn path)
 
+fun open_regular path =
+  let val fd = Posix.FileSys.openf (path, Posix.FileSys.O_RDONLY, Posix.FileSys.O.nonblock)
+  in
+    (let val st = Posix.FileSys.fstat fd
+     in
+       if Posix.FileSys.ST.isReg st then
+         (TextIO.mkInstream (TextIO.StreamIO.mkInstream
+           (Posix.IO.mkTextReader {fd = fd, name = path, initBlkMode = true}, "")), st)
+       else raise OS.SysErr ("not a regular file: " ^ path, NONE)
+     end)
+    handle e => ((Posix.IO.close fd handle OS.SysErr _ => ()); raise e)
+  end
+  handle e as OS.SysErr _ => raise IO.Io {name = path, function = "open_regular", cause = e}
+
+fun read_regular_text path = read_text_and_close (#1 (open_regular path))
+
+fun hash_regular path =
+  let
+    fun produce feed =
+      with_input_stream (#1 (open_regular path)) (fn input =>
+        let
+          fun read () =
+            case TextIO.inputN (input, 65536) of
+                "" => ()
+              | chunk => (feed chunk; read ())
+        in read () end)
+  in
+    case HolbuildHash.native_stream_sha256 produce of
+        SOME hash => hash
+      | NONE => HolbuildHash.string_sha256_large (read_regular_text path)
+  end
+
 (* Read linewise and keep close failures from masking read failures. *)
 fun read_text_by_line path =
   let

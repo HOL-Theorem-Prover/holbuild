@@ -213,7 +213,7 @@ fun parse_builtin_holdir_at args =
     val cached_manifest = HolbuildHolSharedCache.hol_source_manifest_for_holdir (#root args)
     val table =
       if readable cached_manifest then
-        HolbuildManifestUtil.observed_table cached_manifest (HolbuildFileUtil.read_text cached_manifest)
+        HolbuildManifestUtil.read_observed_table cached_manifest
       else
         (HolbuildManifestUtil.checkout_read cached_manifest NONE;
          TOML.fromString HolbuildBuiltinManifests.empty_hol_manifest_text)

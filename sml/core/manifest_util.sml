@@ -157,10 +157,15 @@ fun observed_table path text =
   ((case !checkout_state of ReadFacts _ => checkout_read path (SOME (HolbuildHash.string_sha256 text)) | _ => ());
    TOML.fromString text)
 
+fun read_observed_table path =
+  case !checkout_state of
+      Untracked => TOML.fromString (HolbuildFileUtil.read_text path)
+    | _ => observed_table path (HolbuildFileUtil.read_regular_text path)
+
 fun read_table path =
   case !checkout_state of
       Untracked => TOML.fromFile path
-    | _ => observed_table path (HolbuildFileUtil.read_text path)
+    | _ => read_observed_table path
 
 fun env_name_char c = Char.isAlphaNum c orelse c = #"_"
 fun env_value context name =
