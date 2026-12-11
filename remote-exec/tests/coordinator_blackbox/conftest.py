@@ -184,3 +184,12 @@ async def wait_for_blocked_backend(conn: AsyncConnection, timeout: float = 4) ->
     async with asyncio.timeout(timeout):
         while not await blocked_count(conn):
             await asyncio.sleep(0.01)
+
+
+async def expect_span(engine: AsyncEngine, state: str, worker: str | None, *, ended: bool, timeout: float = 7) -> None:
+    spans = sa.table("fleet_spans", sa.column("state"), sa.column("worker"), sa.column("ended_at"))
+    end = spans.c.ended_at.is_not(None) if ended else spans.c.ended_at.is_(None)
+    span = sa.select(spans.c.state).where(spans.c.state == state, spans.c.worker == worker, end).limit(1)
+    async with engine.connect() as conn, asyncio.timeout(timeout):
+        while await conn.scalar(span) is None:
+            await asyncio.sleep(0.05)

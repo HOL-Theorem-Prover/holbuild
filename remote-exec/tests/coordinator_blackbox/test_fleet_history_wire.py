@@ -3,7 +3,6 @@
 import asyncio
 
 import httpx
-import sqlalchemy as sa
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -11,13 +10,7 @@ from helpers import CLIENT, WORKER, make_host_report, post_claim, submit
 from remote_exec.app import ClaimRequest, HeartbeatRequest, ReportRequest
 
 
-async def expect_span(engine: AsyncEngine, state: str, worker: str | None, *, ended: bool, timeout: float = 7) -> None:
-    spans = sa.table("fleet_spans", sa.column("state"), sa.column("worker"), sa.column("ended_at"))
-    end = spans.c.ended_at.is_not(None) if ended else spans.c.ended_at.is_(None)
-    span = sa.select(spans.c.state).where(spans.c.state == state, spans.c.worker == worker, end).limit(1)
-    async with engine.connect() as conn, asyncio.timeout(timeout):
-        while await conn.scalar(span) is None:
-            await asyncio.sleep(0.05)
+from .conftest import expect_span
 
 
 async def test_worker_wait_quiet_and_disk_quarantine_in_fleet_history(

@@ -8,7 +8,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::Work;
-use super::hosts::Hosts;
+use super::hosts::{Hosts, Saver};
 
 const HOLD: TimeDelta = TimeDelta::milliseconds(500);
 const PREFIX_CAP: TimeDelta = TimeDelta::seconds(11);
@@ -30,11 +30,17 @@ struct State {
     refused: HashMap<(Uuid, String), String>,
     publications: HashMap<Uuid, Pending>,
     builds: HashMap<(Uuid, String), BuildHold>,
+    held_publications: HashMap<(Uuid, String), DateTime<Utc>>,
 }
 
 struct BuildHold {
     theory: String,
     since: DateTime<Utc>,
+}
+
+enum BuildOffer {
+    Local,
+    Publishing(DateTime<Utc>),
 }
 
 struct Pending {
@@ -64,6 +70,8 @@ pub(super) struct Route {
     pub(super) saver: Option<String>,
     hosts: HashSet<String>,
     unavailable: Option<&'static str>,
+    prefer_check: bool,
+    publication_since: Option<DateTime<Utc>>,
 }
 
 impl Route {
@@ -74,7 +82,8 @@ impl Route {
     pub(super) fn offers(&self, host: Option<&str>, kind: WorkerKind) -> bool {
         match kind {
             WorkerKind::Ordinary => {
-                self.hosts.is_empty() || host.is_some_and(|host| self.hosts.contains(host))
+                !self.prefer_check
+                    && (self.hosts.is_empty() || host.is_some_and(|host| self.hosts.contains(host)))
             }
             WorkerKind::Check => {
                 host.is_some() && self.saver.as_deref() == host && self.unavailable.is_none()
@@ -129,10 +138,13 @@ impl Work {
             saver,
             hosts: HashSet::new(),
             unavailable: None,
+            prefer_check: false,
+            publication_since: None,
         };
         if !check.marked {
             if self.settings.locality {
-                route.hosts = locality.build_holders(check, &theory, &hosts, tier, now);
+                (route.hosts, route.publication_since) =
+                    locality.build_holders(check, &theory, &hosts, tier, now);
             }
             return route;
         }
@@ -141,14 +153,22 @@ impl Work {
                 .refused
                 .get(&(check.batch, check.input_key.to_owned()))
                 == Some(saver);
-            route.unavailable = if refused {
-                Some("memory_refused")
+            let availability = if refused {
+                Saver::Unavailable("memory_refused")
             } else {
-                hosts.saver_unavailable(saver, tier, self.settings.extra_checks, Instant::now())
+                hosts.saver(saver, tier, self.settings.extra_checks, Instant::now())
             };
+            if let Saver::Unavailable(reason) = availability {
+                route.unavailable = Some(reason);
+            }
             let until = check.claimable.filter(|_| !refused).and_then(|at| {
                 let pending = locality.pending_until(&theory, saver, at);
+                if pending.is_some_and(|until| until > now) {
+                    route.publication_since = Some(at);
+                }
                 let initial = route.unavailable.is_none().then_some(at + HOLD);
+                route.prefer_check = initial.is_some_and(|until| until > now)
+                    && matches!(availability, Saver::Waiting);
                 pending
                     .into_iter()
                     .chain(initial)
@@ -181,7 +201,21 @@ impl Work {
         if host.is_none() && !self.hosts.lock().expect("host mutex").has_check_hosts() {
             return kind == WorkerKind::Ordinary;
         }
-        self.route(check).offers(host, kind)
+        let route = self.route(check);
+        let allowed = route.offers(host, kind);
+        if !allowed
+            && kind == WorkerKind::Ordinary
+            && let Some(since) = route.publication_since
+        {
+            self.locality
+                .state
+                .lock()
+                .expect("locality mutex")
+                .held_publications
+                .entry((check.batch, check.input_key.to_owned()))
+                .or_insert(since);
+        }
+        allowed
     }
 
     pub(super) fn local_build_level(&self, check: &Check<'_>, host: &str) -> u8 {
@@ -263,18 +297,18 @@ impl Work {
     }
 
     pub(super) fn prune_locality(&self) {
+        let now = Utc::now();
         let mut state = self.locality.state.lock().expect("locality mutex");
         let before = state.publications.len();
-        state
-            .publications
-            .retain(|_, pending| pending.until > Utc::now());
+        state.publications.retain(|_, pending| pending.until > now);
         state.host_keys.retain(|_, keys| {
-            keys.retain(|_, observed| Utc::now() - *observed < HOST_CONTEXT_TTL);
+            keys.retain(|_, observed| now - *observed < HOST_CONTEXT_TTL);
             !keys.is_empty()
         });
+        state.builds.retain(|_, hold| now - hold.since < DEPS_CAP);
         state
-            .builds
-            .retain(|_, hold| Utc::now() - hold.since < DEPS_CAP);
+            .held_publications
+            .retain(|_, since| now - *since < HOST_CONTEXT_TTL);
         self.telemetry
             .locality
             .lock()
@@ -282,40 +316,44 @@ impl Work {
             .pending_expired += difference(before, state.publications.len());
     }
 
-    pub(super) fn record_local_claim(&self, key: &str, host: Option<&str>) -> bool {
-        let state = self.locality.state.lock().expect("locality mutex");
-        let Some(saver) = state.savers.get(key) else {
+    pub(super) fn record_local_claim(&self, check: &Check<'_>, host: Option<&str>) -> bool {
+        let mut state = self.locality.state.lock().expect("locality mutex");
+        let waited = state
+            .held_publications
+            .remove(&(check.batch, check.input_key.to_owned()));
+        let mut counts = self
+            .telemetry
+            .locality
+            .lock()
+            .expect("locality counters mutex");
+        if let Some(since) = waited {
+            counts.pending_held += 1;
+            counts.pending_held_ms_total += (Utc::now() - since)
+                .num_milliseconds()
+                .max(0)
+                .unsigned_abs();
+        }
+        let key = check.key();
+        let Some(saver) = state.savers.get(&key) else {
             if host.is_some() {
-                let mut counts = self
-                    .telemetry
-                    .locality
-                    .lock()
-                    .expect("locality counters mutex");
                 counts.last_unknown += 1;
                 counts.unheld += 1;
             }
             return false;
         };
         let hit = host == Some(saver);
-        if host.is_some() {
-            let mut counts = self
-                .telemetry
-                .locality
-                .lock()
-                .expect("locality counters mutex");
-            if hit {
-                counts.last_hit += 1;
-                counts.hit_theory += 1;
-                if state
-                    .publications
-                    .values()
-                    .any(|entry| entry.host == *saver && entry.key == key)
-                {
-                    counts.pending_hit += 1;
-                }
-            } else {
-                counts.last_unheld += 1;
+        if hit {
+            counts.last_hit += 1;
+            counts.hit_theory += 1;
+            if state
+                .publications
+                .values()
+                .any(|entry| entry.host == *saver && entry.key == key)
+            {
+                counts.pending_hit += 1;
             }
+        } else if host.is_some() {
+            counts.last_unheld += 1;
         }
         hit
     }
@@ -407,7 +445,7 @@ impl State {
         hosts: &Hosts,
         tier: WorkerTier,
         now: DateTime<Utc>,
-    ) -> HashSet<String> {
+    ) -> (HashSet<String>, Option<DateTime<Utc>>) {
         let mut best = 0;
         let mut holders = HashSet::new();
         for host in self.host_keys.keys() {
@@ -421,8 +459,16 @@ impl State {
             }
             holders.insert(host.clone());
         }
-        holders.retain(|host| self.holds_build(check, theory, host, now));
-        holders
+        let mut publication_since = None;
+        holders.retain(|host| match self.holds_build(check, theory, host, now) {
+            Some(BuildOffer::Publishing(since)) => {
+                publication_since = Some(since);
+                true
+            }
+            Some(BuildOffer::Local) => true,
+            None => false,
+        });
+        (holders, publication_since)
     }
 
     fn holds_build(
@@ -431,7 +477,7 @@ impl State {
         theory: &str,
         saver: &str,
         now: DateTime<Utc>,
-    ) -> bool {
+    ) -> Option<BuildOffer> {
         if self.builds.len() >= MAX_HOLDS
             && let Some(oldest) = self
                 .builds
@@ -455,10 +501,14 @@ impl State {
             };
         }
         let since = hold.since;
-        now < since + HOLD
-            || self
-                .pending_until(theory, saver, since)
-                .is_some_and(|until| until > now)
+        if self
+            .pending_until(theory, saver, since)
+            .is_some_and(|until| until > now)
+        {
+            Some(BuildOffer::Publishing(since))
+        } else {
+            (now < since + HOLD).then_some(BuildOffer::Local)
+        }
     }
 
     fn pending_until(

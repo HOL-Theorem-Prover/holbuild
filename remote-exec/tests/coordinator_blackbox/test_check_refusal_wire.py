@@ -29,6 +29,8 @@ from helpers import (
 from remote_exec.app import ClaimRequest, ReportRequest
 from remote_exec.coordinator import CheckSummary, HostReport
 
+from .conftest import expect_span
+
 
 async def read_summary(http: httpx.AsyncClient, since: datetime) -> CheckSummary:
     response = await http.get(
@@ -38,14 +40,6 @@ async def read_summary(http: httpx.AsyncClient, since: datetime) -> CheckSummary
     )
     assert response.is_success, response.text
     return TypeAdapter(CheckSummary).validate_json(response.content)
-
-
-async def wait_for_sibling(engine: AsyncEngine) -> None:
-    spans = sa.table("fleet_spans", sa.column("state"), sa.column("worker"), sa.column("ended_at"))
-    waiting = sa.select(spans.c.state).where(spans.c.worker == "check-1", spans.c.ended_at.is_(None))
-    async with engine.connect() as conn, asyncio.timeout(7):
-        while await conn.scalar(waiting) != "waiting":
-            await asyncio.sleep(0.05)
 
 
 @pytest.mark.parametrize("retry_host", ("home", "away"))
@@ -80,7 +74,7 @@ async def test_memory_refusal_skips_a_parked_sibling_even_after_room_frees(
     sibling = check.model_copy(update={"worker": "check-1", "wait_s": 12})
     waiting = asyncio.create_task(post_claim(http, sibling.model_dump(mode="json"), timeout=15))
     try:
-        await wait_for_sibling(remote_exec_engine)
+        await expect_span(remote_exec_engine, "waiting", "check-1", ended=False)
         refused = await complete(http, token, result("edit", "failed", "memory_refused"))
         assert refused.is_success, refused.text
         await expect_states(http, str(recheck), {"repeat": "ready"})

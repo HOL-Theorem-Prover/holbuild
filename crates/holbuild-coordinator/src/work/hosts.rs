@@ -26,6 +26,12 @@ pub(super) struct Hosts {
     leases: HashMap<Uuid, HostedLease>,
 }
 
+pub(super) enum Saver {
+    Waiting,
+    Available,
+    Unavailable(&'static str),
+}
+
 struct Report {
     host: WorkerHost,
     at: Instant,
@@ -336,34 +342,25 @@ impl Hosts {
         })
     }
 
-    pub(super) fn saver_unavailable(
-        &self,
-        host: &str,
-        tier: WorkerTier,
-        extra: u32,
-        now: Instant,
-    ) -> Option<&'static str> {
+    pub(super) fn saver(&self, host: &str, tier: WorkerTier, extra: u32, now: Instant) -> Saver {
         let Some(report) = self.reports.get(host) else {
-            return Some("target_down");
+            return Saver::Unavailable("target_down");
         };
         if self.quarantined(host, WorkerKind::Check, now).is_some() {
-            return Some("target_down");
+            return Saver::Unavailable("target_down");
         }
         let checks = report
             .workers
             .iter()
             .filter(|(_, seen)| seen.kind == WorkerKind::Check);
         if checks.clone().next().is_none() {
-            return Some("no_check_worker");
+            return Saver::Unavailable("no_check_worker");
         }
-        let eligible: Vec<_> = checks
-            .filter(|(_, seen)| {
-                !seen.draining && now - seen.at < HOST_TTL && seen.tiers.contains(&tier)
-            })
-            .map(|(worker, _)| worker)
-            .collect();
-        if eligible.is_empty() {
-            return Some("target_down");
+        let eligible = checks.filter(|(_, seen)| {
+            !seen.draining && now - seen.at < HOST_TTL && seen.tiers.contains(&tier)
+        });
+        if eligible.clone().next().is_none() {
+            return Saver::Unavailable("target_down");
         }
         if now - report.at >= HOST_TTL
             || report
@@ -371,20 +368,28 @@ impl Hosts {
                 .mem_available
                 .is_none_or(|bytes| bytes < MIN_CHECK_MEMORY)
         {
-            return Some("target_short");
+            return Saver::Unavailable("target_short");
         }
         if self
             .room(host, WorkerKind::Check, extra, now)
             .is_some_and(|room| room.refused)
         {
-            return Some("target_full");
+            return Saver::Unavailable("target_full");
         }
-        let busy = eligible.iter().all(|worker| {
-            self.leases
+        let mut free = eligible.filter(|(worker, _)| {
+            !self
+                .leases
                 .values()
                 .any(|lease| lease.host == host && &lease.worker == *worker && lease.until > now)
         });
-        busy.then_some("target_busy")
+        let Some((_, first)) = free.next() else {
+            return Saver::Unavailable("target_busy");
+        };
+        if first.claims > 0 || free.any(|(_, seen)| seen.claims > 0) {
+            Saver::Waiting
+        } else {
+            Saver::Available
+        }
     }
 
     pub(super) fn first_check_hosts(&self, tier: WorkerTier, now: Instant) -> HashSet<String> {

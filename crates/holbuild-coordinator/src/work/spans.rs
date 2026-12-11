@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, SubsecRound, TimeDelta, Utc};
 use holbuild_core::WorkerTier;
 use serde::Serialize;
 use sqlx::types::Json;
@@ -166,7 +166,7 @@ impl Work {
 
     pub(crate) async fn flush_spans(&self, stopping: bool) -> Result<(), sqlx::Error> {
         let _flushing = self.spans.flushing.lock().await;
-        let now = Utc::now();
+        let now = Utc::now().trunc_subsecs(6);
         if !stopping {
             self.hosts
                 .lock()

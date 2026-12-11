@@ -463,7 +463,7 @@ impl Work {
             self.ready.notify_one();
         }
         let last_host = pick.class == "build"
-            && self.record_local_claim(&action.check(pick.batch, pick.tier).key(), poll.host());
+            && self.record_local_claim(&action.check(pick.batch, pick.tier), poll.host());
         let action = pick.action;
         let reply = WorkerClaim {
             attempt_token: token.to_string(),
