@@ -71,7 +71,8 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
     fun restore_carried () =
       let val logs = carried_logs ()
       in logs before (if null logs then () else
-           (HolbuildBuildExecScheduling.restore_remote_build_logs build_options tc project plan keys toolchain_key logs (!runs) (!reported);
+           ((HolbuildBuildExecScheduling.restore_remote_build_logs build_options tc project plan keys toolchain_key logs (!runs) (!reported)
+             handle HolbuildBuildExecBase.MarkedLog reason => raise HolbuildBuildExecBase.Error reason);
             resubmitted_logs := []))
       end
 

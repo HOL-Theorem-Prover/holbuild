@@ -182,7 +182,7 @@ fun carry stack previous decl word =
    which follows a `#`, nor a record label, which after `{` or a comma is
    followed by `=`. *)
 fun is_cheat stack previous rest (word, _, _) =
-  word = "cheat" andalso not (in_type stack previous) andalso not (String.isSuffix "#" previous) andalso
+  word = "cheat" andalso not (in_type stack previous) andalso previous <> "#" andalso
   not (case (stack, rest) of
            (("{", _) :: _, ("=", _, _) :: _) => previous = "{" orelse previous = ","
          | _ => false)
@@ -209,13 +209,14 @@ fun binds_cheat tokens =
     val pattern_marks = ["(", ")", ",", "{", "}", "[", "]", ":", "::", "->", "*", "~", "#"]
     val words = Vector.fromList (map #1 tokens)
     fun opens_field i = i >= 0 andalso member (Vector.sub (words, i)) ["{", ","]
+    fun is_label word = is_name word orelse Char.isDigit (String.sub (word, 0))
     fun field_label i = (i >= 1 andalso opens_field (i - 1)) orelse
-                        (i >= 2 andalso is_name (Vector.sub (words, i - 1)) andalso opens_field (i - 2))
+                        (i >= 2 andalso is_label (Vector.sub (words, i - 1)) andalso opens_field (i - 2))
     fun pattern_start i =
       i >= 0 andalso
       (let val word = Vector.sub (words, i)
        in member word starts orelse
-          ((member word pattern_marks orelse (is_name word andalso not (member word reserved)) orelse
+          ((member word pattern_marks orelse is_label word andalso not (member word reserved) orelse
             (word = "=" andalso field_label i)) andalso
            pattern_start (i - 1))
        end)

@@ -423,14 +423,15 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                     (HolbuildToolchain.time_phase "remote_exec.logs" (fn () =>
                        Scheduling.restore_remote_build_logs build_options tc project plan keys toolchain_key logs (runs ()) (reported ()));
                      NONE)
-                    handle Base.Error reason => SOME reason
-                         | HolbuildRemoteCache.Unavailable reason => SOME reason
+                    handle Base.MarkedLog reason => SOME (true, reason)
+                         | Base.Error reason => SOME (false, reason)
+                         | HolbuildRemoteCache.Unavailable reason => SOME (false, reason)
                          | Thread.Interrupt => raise Thread.Interrupt
-                         | e => SOME (General.exnMessage e)
+                         | e => SOME (false, General.exnMessage e)
                 in
                   case log_error of
-                      SOME reason =>
-                        if !Base.show_probe_handles
+                      SOME (marked, reason) =>
+                        if marked
                         then (settle_logs true logs [] []; raise Base.Error reason)
                         else fall_back reason
                     | NONE =>

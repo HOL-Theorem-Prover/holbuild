@@ -551,6 +551,8 @@ for line in open(path).read().split("\n"):
         value["goal"] += "\\q"
     elif sys.argv[2] == "cr":
         value["goal"] += "\r"
+    elif sys.argv[2] == "span":
+        value["span"] = "0-80"
     elif sys.argv[2] != "blank":
         value["path"] = "" if sys.argv[2] == "empty" else value["path"] + "/try"
     value["point"] = sha("\n".join([value[n] for n in names] + [sha(unescape(value["goal"])), value["runtime"]]))
@@ -558,7 +560,7 @@ for line in open(path).read().split("\n"):
 open(path, "w").write("\n".join(lines) + ("\n\n" if sys.argv[2] == "blank" else "\n"))
 PY
 
-for forged in BadPath:try EmptyPath:empty BadGoal:goal RawCr:cr Blank:blank; do
+for forged in BadPath:try EmptyPath:empty BadGoal:goal RawCr:cr Blank:blank SpanPast:span; do
 cat > "$project/src/${forged%%:*}Script.sml" <<SML
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "${forged%%:*}";
@@ -1125,7 +1127,7 @@ grep -q 'not one the runtime could have written' "$tmpdir/t.log"
 require_no_grep '^holbuild probe-point' "$tmpdir/t.log"
 build "$tmpdir/renamed.log" --probes-may-follow RenamedTheory && { echo "expected a handle with another point name to fail the build" >&2; exit 1; }
 grep -q 'not one the runtime could have written' "$tmpdir/renamed.log"
-for case in Retheory:retheory Junk:junk Dangling:dangling Linked:linked BadPath:badpath EmptyPath:emptypath BadGoal:badgoal RawCr:rawcr Blank:blank; do
+for case in Retheory:retheory Junk:junk Dangling:dangling Linked:linked BadPath:badpath EmptyPath:emptypath BadGoal:badgoal RawCr:rawcr Blank:blank SpanPast:spanpast; do
   build "$tmpdir/${case#*:}.log" --probes-may-follow "${case%%:*}Theory" && { echo "expected ${case%%:*} to fail the build" >&2; exit 1; }
   grep -q 'could have written\|no handle\|not a regular file' "$tmpdir/${case#*:}.log"
   require_no_grep '^holbuild probe-point' "$tmpdir/${case#*:}.log"

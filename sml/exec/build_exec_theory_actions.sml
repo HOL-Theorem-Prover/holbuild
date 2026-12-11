@@ -1061,7 +1061,11 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
             then OS.FileSys.setTime (Path.concat (probe_store, family), NONE) else ());
            f ()))
     fun refresh_current_log () =
-      ignore (TheoryCache.finalize_current_log build_log (SOME (Storage.current_build_log log_dir)))
+      let val current = Storage.current_build_log log_dir
+      in
+        ignore (TheoryCache.finalize_current_log build_log (SOME current));
+        Base.copy_probe_rejection build_log current
+      end
     fun neutralize_script_output () =
       if ProofSetup.probe_points_enabled policy
       then (Base.neutralize_probe_log build_log; refresh_current_log ())
@@ -1076,6 +1080,10 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
        (a worker's failure line may follow, which is bounded).  A state that
        cannot be stored fails the build before any handle is out, and so do
        handles over the limit that cut keeps. *)
+    fun tactic_length name start =
+      Option.map (fn ({tactic_start, tactic_end, ...} : HolbuildTheoryCheckpoints.boundary) => tactic_end - tactic_start)
+        (List.find (fn ({name = n, theorem_start, ...} : HolbuildTheoryCheckpoints.boundary) => n = name andalso theorem_start = start)
+                   boundaries)
     fun expected_handle_fields () =
       [("theory", String.substring (#logical action, 0, size (#logical action) - size "Theory")),
        ("family", family), ("file", source_hash), ("deps", deps_key), ("runtime", ProofSetup.runtime_identity ()),
@@ -1096,7 +1104,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
                  if Base.path_present handles_path then Base.probe_handles_of_file (Base.read_probe_handles handles_path) else []
                val saved = List.filter (fn line => Base.probe_handle_field "state" line = "saved") handles
              in
-               if List.all (Base.valid_probe_handle (expected_handle_fields ()) (size original_source)) handles andalso
+               if List.all (Base.valid_probe_handle (expected_handle_fields ()) (size original_source) tactic_length) handles andalso
                   not (Base.has_duplicate_points handles) then ()
                else raise Base.Error "a handle the build left is not one the runtime could have written";
                publish_probe_points (probe_root, deps_loaded, probe_store, FS.fullPath (HolbuildToolchain.base_state tc))

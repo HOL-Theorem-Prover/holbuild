@@ -273,6 +273,9 @@ val probe_handles_limit = 32 * 1024 * 1024
 (* Whether this build prints the handles it finds in worker logs: a marked one. *)
 val show_probe_handles = ref false
 
+(* A required log of a marked target that could not be fetched. *)
+exception MarkedLog of string
+
 (* The attempt a worker's action runs as, which its handles name; a local
    build has none and gives each theory's build its own. *)
 val probe_attempt = ref (NONE : string option)
@@ -370,9 +373,9 @@ fun has_duplicate_points handles =
 (* Whether LINE, a handle a script's build left, is one this build's runtime
    could have written: the runtime's fields in its order, those this attempt
    configured (EXPECTED: its family, file, dependencies, runtime, action and
-   attempt) with their values, a declaration and span inside a source of SOURCE_SIZE bytes, SHA-256 digests as point and generation names
+   attempt) with their values, a declaration and span inside a source of SOURCE_SIZE bytes (a span inside the tactic text TACTIC_LENGTH gives for a theorem, by name and start), SHA-256 digests as point and generation names
    and a state that is saved or none. *)
-fun valid_probe_handle expected source_size line =
+fun valid_probe_handle expected source_size tactic_length line =
   let
     (* A number as Int.toString writes it. *)
     fun number text =
@@ -460,7 +463,10 @@ fun valid_probe_handle expected source_size line =
     (case number (value "decl_start") of SOME start => start <= source_size | NONE => false) andalso
     (case String.fields (fn c => c = #"-") (value "span") of
          [_, b] => (case (number (value "decl_start"), number b) of
-                        (SOME start, SOME stop) => start + stop <= source_size
+                        (SOME start, SOME stop) =>
+                          (case tactic_length (value "decl") start of
+                               SOME length => stop <= length
+                             | NONE => start + stop <= source_size)
                       | _ => false)
        | _ => true) andalso
     (case number (value "visit") of SOME visit => visit >= 1 | NONE => false) andalso
@@ -543,6 +549,17 @@ fun create_child_log path =
 
 fun probe_log_rejected path =
   with_marked_logs (fn () => List.exists (fn (p, _) => p = path) (!rejected_logs))
+
+(* DST holds a copy of the log at SRC: it is rejected when SRC is. *)
+fun copy_probe_rejection src dst =
+  with_marked_logs (fn () =>
+    let val rest = List.filter (fn (p, _) => p <> dst) (!rejected_logs)
+    in
+      rejected_logs :=
+        (case List.find (fn (p, _) => p = src) rest of
+             SOME (_, reason) => (dst, reason) :: rest
+           | NONE => rest)
+    end)
 
 (* Whether the child that writes the marked log at PATH was started. *)
 fun child_log_created path =
