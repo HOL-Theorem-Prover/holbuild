@@ -158,6 +158,13 @@ impl Source {
         )
     }
 
+    pub(crate) fn toolchain_source_name(&self) -> Option<String> {
+        self.package.toolchain_dir.as_ref().map(|directory| {
+            let path = crate::project::under(directory, &self.relative_path);
+            format!("$(HOLDIR)/{}", path.display())
+        })
+    }
+
     pub(crate) fn label(&self) -> String {
         format!("{}:{}", self.package.name, self.relative_path)
     }

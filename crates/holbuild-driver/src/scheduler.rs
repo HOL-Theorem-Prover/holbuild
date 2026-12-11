@@ -131,13 +131,13 @@ impl Build<'_> {
         }
         let mut started = BTreeMap::new();
         let cancel = &Cancellation::default();
-        let mut failure = None;
+        let mut failures = Vec::new();
         let mut active = 0;
         let mut work = 0;
         let (sender, receiver) = mpsc::channel();
         thread::scope(|scope| {
             loop {
-                while active < jobs && (failure.is_none() || !self.options.fail_fast) {
+                while active < jobs && (failures.is_empty() || !self.options.fail_fast) {
                     let Some(index) = pending.ready.pop_first() else {
                         break;
                     };
@@ -170,22 +170,24 @@ impl Build<'_> {
                     }
                     Err(error) => {
                         if self.options.fail_fast {
-                            if failure.is_some() {
+                            if !failures.is_empty() {
                                 continue;
                             }
                             cancel.stop();
                         }
                         self.report_failure(status, nodes, &mut pending, index, &error)?;
-                        if failure.is_none() {
-                            failure = Some(error);
-                        }
+                        failures.push((nodes[index].source.logical.as_str(), error));
                     }
                 }
             }
             if mode == Mode::Build {
                 self.sweep_local_heaps();
             }
-            failure.map_or(Ok(work), Err)
+            if failures.is_empty() {
+                Ok(work)
+            } else {
+                Err(build_failures(failures))
+            }
         })
     }
 
@@ -413,6 +415,7 @@ impl Build<'_> {
         );
         let request = TheoryRequest {
             loads: &preload_names(plan, node),
+            source_name: node.source_name.as_deref(),
             toolchain: self.toolchain,
             analysis: self.analysis,
             context: &context,
@@ -498,6 +501,21 @@ impl Build<'_> {
                 .dependency_outputs(node)
                 .is_ok_and(|digest| kv::find(text, "deps_output_key") == Some(digest.as_str()))
     }
+}
+
+fn build_failures(mut failures: Vec<(&str, anyhow::Error)>) -> anyhow::Error {
+    if failures.len() == 1 {
+        return failures.remove(0).1;
+    }
+    let causes = failures
+        .into_iter()
+        .map(|(name, error)| format!("{name}: {error:#}"))
+        .collect::<Vec<_>>();
+    anyhow!(
+        "{} build failures:\n\n{}",
+        causes.len(),
+        causes.join("\n\n")
+    )
 }
 
 struct DependencyQueue {

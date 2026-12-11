@@ -176,7 +176,16 @@ impl Session {
                 hash: node.source_hash().to_owned(),
                 key: String::new(),
                 extra_key: node.extra_inputs_key.clone(),
-                config: node.config().into_iter().map(str::to_owned).collect(),
+                config: node
+                    .config()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .chain(
+                        node.source_name
+                            .as_ref()
+                            .map(|name| format!("source-name={name}")),
+                    )
+                    .collect(),
                 deps,
                 edges,
             },

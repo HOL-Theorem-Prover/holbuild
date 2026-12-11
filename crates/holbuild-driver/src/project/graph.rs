@@ -462,7 +462,13 @@ impl<'a> Graph<'a> {
     }
 
     pub(crate) fn sources(&self, toolchain: &Toolchain) -> Result<Vec<Source>> {
-        let mut all = self.package_sources(self.root, &self.root.holbuild_dir(), None, None)?;
+        let toolchain_dir = self.root.root.strip_prefix(&toolchain.holdir).ok();
+        let mut all = self.package_sources(
+            self.root,
+            &self.root.holbuild_dir(),
+            toolchain_dir.map(Path::to_owned),
+            None,
+        )?;
         let hol = self.implicit_hol(toolchain.holdir.clone())?;
         all.extend(self.package_sources(
             &hol,

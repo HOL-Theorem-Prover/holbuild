@@ -527,9 +527,6 @@ impl LocalExecution<'_> {
             toolchain: self.toolchain.exact_key()?,
             heap_runtime: self.heap_runtime,
         };
-        if request.is_some() {
-            dump_keys_if_requested(&theory_keys, keys)?;
-        }
         summary.observe(self.project, plan, sources.len());
         let tactic_timeouts = TacticTimeouts::for_project(
             self.project,
@@ -538,6 +535,9 @@ impl LocalExecution<'_> {
             self.sigobj,
             self.options.uses_proof_steps(),
         )?;
+        if request.is_some() {
+            dump_keys_if_requested(&theory_keys, keys)?;
+        }
         let build = scheduler::Build {
             holbuild: self.holbuild,
             cache_root: self.cache_root,

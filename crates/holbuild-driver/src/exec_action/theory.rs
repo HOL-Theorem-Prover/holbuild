@@ -64,6 +64,7 @@ pub(super) fn execute(
     let extra_inputs_key = crate::plan::extra_inputs_key(action.key_text.lines());
     let request = TheoryRequest {
         loads: &loads,
+        source_name: crate::kv::find(&action.key_text, "source-name"),
         toolchain: &toolchain,
         analysis: &analysis,
         context: plan.deps_key,
@@ -157,9 +158,10 @@ fn evaluate(
                         .unwrap_or(Path::new("")),
                 )
                 .join("holbuild-tactic-timeout.txt");
+            let proof = error.downcast_ref::<crate::diagnostics::Failure>();
             let kind = if marker.is_file() {
                 ActionFailure::TacticTimeout
-            } else if error.is::<crate::diagnostics::Failure>() {
+            } else if proof.is_some() {
                 ActionFailure::Proof
             } else {
                 ActionFailure::Internal
@@ -171,7 +173,7 @@ fn evaluate(
                 memory_cause,
             } = diagnostics::Diagnostic::from_failure(
                 kind,
-                error.to_string(),
+                proof.map_or_else(|| error.to_string(), |failure| failure.detail.clone()),
                 log,
                 before,
                 child_failed,

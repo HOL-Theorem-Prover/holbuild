@@ -39,6 +39,7 @@ pub(crate) struct Node<'a> {
     pub(crate) policy: ActionPolicy,
     pub(crate) target: bool,
     source_hash: String,
+    pub(crate) source_name: Option<String>,
     pub(crate) extra_lines: Vec<String>,
     input_lines: Range<usize>,
     pub(crate) staged_inputs: Vec<StagedInput>,
@@ -372,6 +373,7 @@ impl Node<'_> {
             logical: &self.source.logical,
             source: &self.source.relative_path,
             source_sha256: &self.source_hash,
+            source_name: self.source_name.as_deref(),
             policy: self.policy,
             config,
             deps,
@@ -783,6 +785,9 @@ fn order<'a>(
                 target: targets.contains(index),
                 source_hash,
                 extra_lines: inputs.lines,
+                source_name: (sources[*index].kind == Kind::TheoryScript)
+                    .then(|| sources[*index].toolchain_source_name())
+                    .flatten(),
                 input_lines: inputs.input_lines,
                 staged_inputs: inputs.staged,
                 extra_inputs_key: inputs.key,
