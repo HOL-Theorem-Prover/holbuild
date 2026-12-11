@@ -2,7 +2,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use rustix::fs::{FlockOperation, flock};
@@ -24,6 +24,14 @@ fn shell(script: &str) -> [&str; 3] {
     ["/bin/sh", "-c", script]
 }
 
+fn wait_for_ready(child: &mut Child, expected: &str) -> BufReader<ChildStdout> {
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut ready = String::new();
+    output.read_line(&mut ready).unwrap();
+    assert_eq!(ready, expected);
+    output
+}
+
 /// Waits with the parent pipe held open, as a live driver does.
 fn finish(mut child: Child) -> i32 {
     let parent = child.stdin.take();
@@ -40,11 +48,7 @@ fn hold_lease(dir: &Path, lease: &Path) -> Child {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut held = String::new();
-    BufReader::new(child.stdout.take().unwrap())
-        .read_line(&mut held)
-        .unwrap();
-    assert_eq!(held, "held\n");
+    wait_for_ready(&mut child, "held\n");
     child
 }
 
@@ -113,10 +117,7 @@ fn cancel_kills_a_term_ignoring_group_and_releases_the_lease() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut output = BufReader::new(child.stdout.take().unwrap());
-    let mut ready = String::new();
-    output.read_line(&mut ready).unwrap();
-    assert_eq!(ready, "ready\n");
+    let mut output = wait_for_ready(&mut child, "ready\n");
     let cancelled = Instant::now();
     drop(child.stdin.take());
     assert_eq!(child.wait().unwrap().code(), Some(137));
@@ -138,11 +139,7 @@ fn cancel_is_scoped_and_a_completed_handle_can_close_safely() {
         .spawn()
         .unwrap();
     for child in [&mut first, &mut second] {
-        let mut ready = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut ready)
-            .unwrap();
-        assert_eq!(ready, "ready\n");
+        wait_for_ready(child, "ready\n");
     }
     drop(first.stdin.take());
     assert_eq!(first.wait().unwrap().code(), Some(137));
@@ -165,4 +162,36 @@ fn cancel_is_scoped_and_a_completed_handle_can_close_safely() {
     assert!(second.try_wait().unwrap().is_none());
     drop(second.stdin.take());
     assert_eq!(second.wait().unwrap().code(), Some(137));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn captured_output_keeps_an_exited_leaders_group_cancellable_without_ps() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ps = dir.path().join("ps");
+    fs::write(&ps, "#!/bin/sh\nprintf called > ps-calls\nexit 127\n").unwrap();
+    fs::set_permissions(&ps, fs::Permissions::from_mode(0o700)).unwrap();
+    let script = r#"
+        leader=$$
+        (
+            trap '' TERM
+            while read -r pid comm state rest < "/proc/$leader/stat" 2>/dev/null &&
+                [ "$state" != Z ]; do /bin/sleep 0.02; done
+            echo ready
+            /bin/sleep 8
+            echo survived
+        ) &
+    "#;
+    let mut child = supervisor(dir.path(), &["--capture"], &shell(script))
+        .env("PATH", dir.path())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = wait_for_ready(&mut child, "ready\n");
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    assert_eq!(output.read_to_string(&mut String::new()).unwrap(), 0);
+    assert!(!dir.path().join("ps-calls").exists());
 }

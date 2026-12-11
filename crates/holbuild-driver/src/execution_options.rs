@@ -23,11 +23,20 @@ enum ProofScope {
     All,
 }
 
+#[derive(Clone, Copy)]
+enum Force {
+    None,
+    Targets,
+    Project,
+    All,
+}
+
 pub(crate) struct ExecutionOptions {
     pub(crate) cooperation: Option<Cooperation>,
     pub(crate) max_heap: Option<NonZeroU32>,
     pub(crate) checkpoints: CheckpointMode,
     scope: ProofScope,
+    force: Force,
     pub(crate) all_checkpoints: bool,
     pub(crate) trace_steps: bool,
     pub(crate) fail_fast: bool,
@@ -38,7 +47,7 @@ pub(crate) struct ExecutionOptions {
 
 impl ExecutionOptions {
     pub(crate) fn args(command: Command) -> Command {
-        command
+        Force::args(command)
             .arg(
                 Arg::new("cooperate-dir")
                     .long("cooperate-dir")
@@ -131,6 +140,15 @@ impl ExecutionOptions {
         !matches!(self.scope, ProofScope::Plain) && self.includes_package(node)
     }
 
+    pub(crate) fn forces(&self, node: &Node<'_>) -> bool {
+        match self.force {
+            Force::None => false,
+            Force::Targets => node.target,
+            Force::Project => node.source.package.tier == 1,
+            Force::All => true,
+        }
+    }
+
     pub(crate) fn read(matches: &ArgMatches) -> Result<Self> {
         let max_heap = matches.get_one::<NonZeroU32>("max-heap").copied();
         let cooperation = Cooperation::configure(
@@ -164,6 +182,7 @@ impl ExecutionOptions {
             } else {
                 ProofScope::Root
             },
+            force: Force::read(matches)?,
             all_checkpoints: matches.get_flag("all-checkpoints"),
             trace_steps: matches.get_flag("trace-steps"),
             fail_fast: matches.get_flag("fail-fast"),
@@ -174,6 +193,56 @@ impl ExecutionOptions {
                 && heavy_tactic_timeout.is_finite())
             .then_some(heavy_tactic_timeout),
         })
+    }
+}
+
+fn force_alias(name: &'static str, overrides: [&'static str; 3]) -> Arg {
+    Arg::new(name)
+        .long(name)
+        .hide(true)
+        .action(ArgAction::SetTrue)
+        .overrides_with_all(overrides)
+}
+
+impl Force {
+    fn args(command: Command) -> Command {
+        command
+            .arg(
+                Arg::new("force")
+                    .long("force")
+                    .num_args(0..=1)
+                    .require_equals(true)
+                    .default_missing_value("full")
+                    .value_name("LEVEL")
+                    .overrides_with_all(["force-theory", "force-project", "force-full"]),
+            )
+            .arg(force_alias(
+                "force-theory",
+                ["force", "force-project", "force-full"],
+            ))
+            .arg(force_alias(
+                "force-project",
+                ["force", "force-theory", "force-full"],
+            ))
+            .arg(force_alias(
+                "force-full",
+                ["force", "force-theory", "force-project"],
+            ))
+    }
+
+    fn read(matches: &ArgMatches) -> Result<Self> {
+        let force = match matches.get_one::<String>("force").map(String::as_str) {
+            Some("none") => Self::None,
+            Some("target" | "theory") => Self::Targets,
+            Some("project") => Self::Project,
+            Some("all" | "full") => Self::All,
+            Some(_) => bail!("--force must be one of: theory, project, full"),
+            None if matches.get_flag("force-theory") => Self::Targets,
+            None if matches.get_flag("force-project") => Self::Project,
+            None if matches.get_flag("force-full") => Self::All,
+            None => Self::None,
+        };
+        Ok(force)
     }
 }
 
