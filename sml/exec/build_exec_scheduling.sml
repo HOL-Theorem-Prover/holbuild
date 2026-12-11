@@ -1907,7 +1907,7 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
         if ran then
           (TheoryCache.note_remote_run key;
            if HolbuildStatus.json_mode () andalso TheoryCache.echo_child_logs ()
-           then HolbuildStatus.message_stdout (Base.read_text path) else ())
+           then HolbuildStatus.message_stdout (Base.echoed_log (Base.read_text path)) else ())
         else TheoryCache.forget_remote_run key
       end
     fun report (node, traced, path, _) =

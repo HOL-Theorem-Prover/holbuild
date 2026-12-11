@@ -50,5 +50,6 @@ require_no_grep '^log=' "$tmpdir/cached.result"
 
 worker failed "$spec_b" --inline-log
 expect_exec_action failed 1 "status=failed" "failure=proof"
+[[ $(log_of failed | tail -n 1) == "holbuild probe-points-end" ]]
 [[ $(block_of failed | grep -c $'^holbuild probe-point\t.*\tkind=failed\t.*\tstate=saved\t') == 1 ]]
 [[ $(block_of failed | wc -l) == 1 ]]

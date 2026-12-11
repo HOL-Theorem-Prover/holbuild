@@ -145,6 +145,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     val published_log = ref NONE
     val uploaded_before_publication = ref false
     val log_required = ref false
+    val marked_action = ref false
     val fallback = ref NONE
     (* The records of the dependencies a light hydrate didn't install,
        until they are. *)
@@ -477,7 +478,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       if !HolbuildActionSandbox.child_completed then upload_log_from false (build_log ()) else NONE
     fun log_failure_kind () =
       if Option.isSome (!log_unavailable) then Inputs.UnavailableFailure else Inputs.PublishFailure
+    (* A marked action's log ends with its block of handles. *)
     fun append_to_log path line =
+      if !marked_action then () else
       let
         val _ = Base.ensure_parent path
         val out = TextIO.openAppend path
@@ -692,6 +695,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val _ = Base.source_load_timing_option := #source_load_timing spec
         val forced = #force spec orelse #trace_steps spec
         val _ = log_required := (forced orelse #probe_points spec)
+        val _ = marked_action := #probe_points spec
         val _ = Base.probe_attempt := SOME attempt_id
         val _ = Base.probe_storage_failed := false
         val _ = Cache.publish_builds_remotely := false
