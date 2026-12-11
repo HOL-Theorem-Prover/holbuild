@@ -281,7 +281,8 @@ fun probe_handles text = List.filter (fn line => line <> "") (String.fields (fn 
 
 (* The block the host writes at the end of a marked action's log, always, even
    with no handle: the marker line, the handles it stored, the end line.  A
-   client takes handles only from the last complete block. *)
+   client takes handles only from the last complete block, which a truncated
+   log's cut through the block is not. *)
 val probe_block_marker = "holbuild probe-points:"
 val probe_block_end = "holbuild probe-points-end"
 
@@ -292,6 +293,7 @@ fun probe_handle_block log =
   let
     fun step (line, (open_block, done)) =
       if line = probe_block_marker then (SOME [], done)
+      else if String.isPrefix "... [holbuild: truncated" line then (NONE, done)
       else if line = probe_block_end then (NONE, case open_block of SOME block => SOME (rev block) | NONE => done)
       else
         (case open_block of

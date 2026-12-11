@@ -436,11 +436,11 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                         if proof_failure then
                           proof_failed reason failures (#spans failure_spans) early restore_finished_logs deferred_errors
                         else
-                          (List.app report_failed_log failures;
+                          (restore_finished_logs ();
+                           List.app report_failed_log failures;
                            List.app (fn (_, e) => HolbuildStatus.message_stderr
                                        ("holbuild: remote execution: " ^ Scheduling.build_error_message e ^ "\n"))
                              (deferred_errors ());
-                           restore_finished_logs ();
                            if remote_only then List.app report_failed_theory failures else ();
                            fall_back reason)
                       end

@@ -607,3 +607,19 @@ rev = "$dep_rev"
 TOML
 build "$tmpdir/scope.log" --probes-may-follow HTheory && { echo "expected a target outside the proof scope to be refused" >&2; exit 1; }
 grep -q 'cannot mark HTheory, outside the proof scope' "$tmpdir/scope.log"
+
+# A log cut through its handle block (a worker caps a log over 64 MiB) has no
+# complete block, so a client fails the build instead of printing a gap.
+cat > "$tmpdir/block.sml" <<'SML'
+val root = valOf (OS.Process.getEnv "HOLBUILD_ROOT");
+val _ = OS.FileSys.chDir root;
+use "sml/holbuild-script.sml";
+structure B = HolbuildBuildExecBase;
+val whole = "log\nholbuild probe-points:\nholbuild probe-point\tdecl=a\nholbuild probe-points-end";
+val cut = "log\nholbuild probe-points:\nholbuild probe-point\tdecl=a\n\n... [holbuild: truncated 9 bytes of 99-byte build log] ...\nholbuild probe-points-end";
+val _ = if B.probe_handle_block whole = SOME ["holbuild probe-point\tdecl=a"] then () else raise Fail "whole block";
+val _ = if B.probe_handle_block cut = NONE then () else raise Fail "cut block accepted";
+val _ = print "probe block tests passed\n";
+SML
+"${HOLBUILD_POLY:-poly}" --error-exit --gcthreads=1 < "$tmpdir/block.sml" > "$tmpdir/block.log" 2>&1 || { tail -50 "$tmpdir/block.log" >&2; exit 1; }
+require_grep 'probe block tests passed' "$tmpdir/block.log"
