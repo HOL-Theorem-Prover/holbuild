@@ -13,6 +13,8 @@ use crate::status::Mode;
 use crate::targets::{COMMANDS, did_you_mean};
 use crate::toolchain::Kernel;
 
+pub(crate) const CONTEXT_USAGE: &str = "usage: holbuild context [--trknl]";
+
 pub(crate) struct Invocation {
     pub(crate) jobs: Option<NonZeroUsize>,
     pub(crate) source_dir: Option<PathBuf>,
@@ -278,6 +280,7 @@ fn diagnostic(error: &clap::Error, command: &str, words: &[String]) -> String {
         );
     }
     match error.kind() {
+        ErrorKind::UnknownArgument if command == "context" => CONTEXT_USAGE.to_owned(),
         ErrorKind::UnknownArgument => {
             let option = words.iter().find(|word| {
                 word.as_str() == invalid

@@ -6,12 +6,12 @@ use anyhow::{Result, bail};
 use std::collections::BTreeSet;
 use std::fmt;
 
-use crate::RequestedTargets;
 use crate::cli::Invocation;
 use crate::command_summary::Summary;
 use crate::project::Project;
 use crate::project_inputs::ProjectInputs;
 use crate::toolchain::Toolchain;
+use crate::{AutomaticGc, RequestedTargets};
 
 pub(crate) fn run(invocation: &Invocation, summary: &mut Summary) -> Result<()> {
     let args = &invocation.options;
@@ -44,6 +44,7 @@ pub(crate) fn run(invocation: &Invocation, summary: &mut Summary) -> Result<()> 
     crate::build_and_inspect(
         invocation,
         RequestedTargets::Check(&targets),
+        AutomaticGc::Skip,
         summary,
         |project, plan, toolchain| {
             let inspect = Inspection {
@@ -67,6 +68,7 @@ pub(crate) fn run(invocation: &Invocation, summary: &mut Summary) -> Result<()> 
         crate::build_and_inspect(
             invocation,
             RequestedTargets::Build(run_loads),
+            AutomaticGc::Skip,
             summary,
             |project, plan, toolchain| {
                 let _stage = inspect

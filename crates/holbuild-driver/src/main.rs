@@ -183,7 +183,7 @@ fn dispatch_command(invocation: &Invocation, summary: &mut Summary) -> Result<()
 
 fn context(invocation: &Invocation) -> Result<()> {
     if !invocation.targets.is_empty() {
-        bail!("usage: holbuild context [--trknl]");
+        bail!(cli::CONTEXT_USAGE);
     }
     let project = Project::discover(invocation.source_dir.clone())?;
     Graph::resolve(&project, &invocation.cache_root()?, invocation.kernel())?.write_context()
@@ -206,9 +206,18 @@ fn buildhol(invocation: &Invocation) -> Result<()> {
 }
 
 pub(crate) fn build(invocation: &Invocation, summary: &mut Summary) -> Result<()> {
+    let gc = if invocation.flag("no-checkpoint-saves")
+        || invocation.flag("watch")
+        || invocation.flag("detach")
+    {
+        AutomaticGc::Skip
+    } else {
+        AutomaticGc::Run
+    };
     build_and_inspect(
         invocation,
         RequestedTargets::Build(&invocation.targets),
+        gc,
         summary,
         |_, _, _| Ok(()),
     )
@@ -251,10 +260,16 @@ impl<'a> Resolved<'a> {
     }
 }
 
+pub(crate) enum AutomaticGc {
+    Run,
+    Skip,
+}
+
 /// Builds REQUESTED, then hands the built plan to INSPECT.
 pub(crate) fn build_and_inspect(
     invocation: &Invocation,
     requested: RequestedTargets<'_>,
+    gc: AutomaticGc,
     summary: &mut Summary,
     inspect: impl FnOnce(&Project, &Plan<'_>, &Toolchain) -> Result<()>,
 ) -> Result<()> {
@@ -326,11 +341,9 @@ pub(crate) fn build_and_inspect(
         warn_unreachable: requested.names().is_empty() && invocation.flag("warn-unreachable"),
         dry_run,
     };
-    if let Some(work) = run.build(&targets, summary, inspect)?
-        && !invocation.flag("no-checkpoint-saves")
-        && !invocation.flag("watch")
-    {
-        cache_gc::automatic(&project, lock, &cache_root, work);
+    if let (Some(work), AutomaticGc::Run) = (run.build(&targets, summary, inspect)?, gc) {
+        let collection = cache_gc::ProjectWork::build(&project, lock, work);
+        cache_gc::automatic(&cache_root, execution.mode, Some(collection));
     }
     Ok(())
 }

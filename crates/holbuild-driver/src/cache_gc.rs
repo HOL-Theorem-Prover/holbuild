@@ -18,10 +18,12 @@ use anyhow::{Context, Result, bail};
 use holbuild_core::RecordLock;
 
 use crate::archive_cli::GcScope;
+use crate::cache_config::GcConfig;
 use crate::files::{children, read_optional, remove_obsolete_lock_dir, write_atomic};
 use crate::fs_cache::{FileCache, blob_refs, touch};
 use crate::lock::ProjectLock;
 use crate::project::Project;
+use crate::status::Mode;
 
 pub(crate) const DEFAULT_DAYS: u64 = 7;
 
@@ -357,17 +359,43 @@ fn result_removed(result: io::Result<()>, path: &Path) -> Result<bool> {
     }
 }
 
-pub(crate) fn automatic(project: &Project, lock: ProjectLock, root: &Path, work: u64) {
-    if !project.gc.auto || env::var("HOLBUILD_AUTO_GC").as_deref() == Ok("0") {
+pub(crate) struct ProjectWork<'a> {
+    project: &'a Project,
+    lock: Option<ProjectLock>,
+    count: u64,
+}
+
+impl<'a> ProjectWork<'a> {
+    pub(crate) fn build(project: &'a Project, lock: ProjectLock, count: u64) -> Self {
+        Self {
+            project,
+            lock: Some(lock),
+            count,
+        }
+    }
+
+    pub(crate) fn import(project: &'a Project) -> Self {
+        Self {
+            project,
+            lock: None,
+            count: 0,
+        }
+    }
+}
+
+pub(crate) fn automatic(root: &Path, mode: Mode, work: Option<ProjectWork<'_>>) {
+    let defaults = GcConfig::default();
+    let config = work.as_ref().map_or(&defaults, |work| &work.project.gc);
+    if !config.auto || env::var("HOLBUILD_AUTO_GC").as_deref() == Ok("0") {
         return;
     }
-    let collection = Collection::new(DEFAULT_DAYS, false);
-    let project_result = collection.automatic_project(project, root, work);
-    drop(lock);
-    if let Err(error) = project_result.and_then(|()| {
-        collection.automatic_cache(root, project.gc.cache_gb.get().saturating_mul(1 << 30))
-    }) {
-        eprintln!("holbuild: warning: automatic gc failed: {error:#}");
+    let collection = Collection::new(DEFAULT_DAYS, matches!(mode, Mode::Quiet | Mode::Json));
+    let project = work.map_or(Ok(()), |work| collection.automatic_project(work, root));
+    let cache = collection.automatic_cache(root, config.cache_gb.get().saturating_mul(1 << 30));
+    for error in [project, cache].into_iter().filter_map(Result::err) {
+        let _ = mode.message_stderr(&format!(
+            "holbuild: warning: automatic gc failed: {error:#}\n"
+        ));
     }
 }
 
@@ -380,26 +408,40 @@ impl Collection {
         if let Some(mut lock) = GcLock::acquire(root)? {
             let result = self.collect(&cache, &mut lock.record)?;
             let removed = checkpoints::collect_store(root, self.cutoff)?;
-            if result.removed() || removed > 0 {
+            if !self.quiet && (result.removed() || removed > 0) {
                 eprintln!("holbuild: automatic cache gc: {result} checkpoint-families={removed}");
             }
         }
         Ok(())
     }
 
-    fn automatic_project(&self, project: &Project, root: &Path, work: u64) -> Result<()> {
+    fn automatic_project(&self, work: ProjectWork<'_>, root: &Path) -> Result<()> {
+        let ProjectWork {
+            project,
+            lock,
+            count: built,
+        } = work;
         let dir = project.holbuild_dir();
-        let count = read_optional(&dir.join("gc.state"))?
+        let state = dir.join("gc.state");
+        let lock = match lock {
+            Some(_) => lock,
+            None if state.try_exists()? => ProjectLock::try_acquire(&dir, "automatic gc")?,
+            None => None,
+        };
+        let Some(_lock) = lock else {
+            return Ok(());
+        };
+        let count = read_optional(&state)?
             .and_then(|text| text.trim().parse::<u64>().ok())
             .unwrap_or_default();
-        let count = count.saturating_add(work);
+        let count = count.saturating_add(built);
         if count >= project.gc.project_builds.get() {
             let result = self.clean_project(&dir, root, project.checkpoint_limit_gb)?;
-            if result.removed() {
+            if !self.quiet && result.removed() {
                 eprintln!("holbuild: automatic project gc: {result}");
             }
-        } else if work > 0 {
-            write_atomic(&dir.join("gc.state"), &format!("{count}\n"))?;
+        } else if built > 0 {
+            write_atomic(&state, &format!("{count}\n"))?;
         }
         Ok(())
     }

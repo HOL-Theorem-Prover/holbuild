@@ -4,7 +4,7 @@ use anyhow::{Result, bail};
 
 use crate::analysis::Analysis;
 use crate::archive_export;
-use crate::cache_gc::{Collection, DEFAULT_DAYS};
+use crate::cache_gc::{self, Collection, DEFAULT_DAYS, ProjectWork};
 use crate::cli::Invocation;
 use crate::command_summary::Summary;
 use crate::plan::{Plan, Sigobj};
@@ -16,7 +16,18 @@ pub(crate) fn import(invocation: &Invocation) -> Result<()> {
     if invocation.targets.len() != 1 {
         bail!("usage: holbuild import FILE");
     }
-    crate::archive::import(Path::new(&invocation.targets[0]), &invocation.cache_root()?)
+    let root = invocation.cache_root()?;
+    crate::archive::import(Path::new(&invocation.targets[0]), &root)?;
+    let mode = crate::status::Mode::for_matches(&invocation.options);
+    match Project::discover_optional(invocation.source_dir.clone()) {
+        Ok(project) => cache_gc::automatic(&root, mode, project.as_ref().map(ProjectWork::import)),
+        Err(error) => {
+            let _ = mode.message_stderr(&format!(
+                "holbuild: warning: automatic gc skipped: {error:#}\n"
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn export(invocation: &Invocation, summary: &mut Summary) -> Result<()> {

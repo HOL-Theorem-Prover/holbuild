@@ -13,6 +13,10 @@ pub(super) fn tree() -> Command {
                 .help("Print version"),
         )
         .about("Project-aware build frontend for HOL4")
+        .override_usage(concat!(
+            "holbuild [GLOBAL OPTIONS] [build] [TARGET ...]\n",
+            "       holbuild [GLOBAL OPTIONS] COMMAND [OPTIONS]",
+        ))
         .after_help(
             "Omit the build command to build targets by name. Full reference: man holbuild.",
         )
@@ -20,7 +24,12 @@ pub(super) fn tree() -> Command {
         .args(globals())
         .subcommands([
             build(),
-            command("context", "Show resolved project context").arg(flag("trknl")),
+            command(
+                "context",
+                "Show resolved project context. This command does not build the toolchain.",
+            )
+            .override_usage("holbuild [GLOBAL OPTIONS] context [--trknl]")
+            .arg(flag("trknl")),
             session("repl", "Start a HOL REPL with project context"),
             session("run", "Run HOL with project context"),
             command("execution-plan", "Inspect a proof-step execution plan")
@@ -132,7 +141,7 @@ fn force() -> Arg {
         .default_missing_value("full")
         .value_parser(["none", "target", "theory", "project", "all", "full"])
         .overrides_with_all(["force-theory", "force-project", "force-full"])
-        .help("Bypass cached outputs within the selected scope")
+        .help("Bypass cached outputs with --force[=theory|project|full]")
 }
 
 fn build_policy() -> Vec<Arg> {
@@ -183,6 +192,7 @@ fn build_policy() -> Vec<Arg> {
 
 fn build() -> Command {
     remote(command("build", "Build project targets"))
+        .override_usage("holbuild [GLOBAL OPTIONS] [build] [OPTIONS] [TARGET ...]")
         .args(build_policy())
         .args([
             flag("watch").help("Rebuild when project inputs change"),

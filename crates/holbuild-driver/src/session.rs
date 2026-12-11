@@ -42,6 +42,7 @@ pub(crate) fn run(invocation: &Invocation, summary: &mut Summary) -> Result<()> 
         crate::build_and_inspect(
             invocation,
             crate::RequestedTargets::Build(&targets),
+            crate::AutomaticGc::Skip,
             summary,
             |_, _, _| Ok(()),
         )?;
