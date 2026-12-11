@@ -3872,16 +3872,20 @@ class Coordinator:
             ):
                 self._queue_effects.get().refusals[(batch_id, action.input_key)] = origin.host
         self.hosts.finish_room(token, self.clock(), spawned=not gave_back)
+        self._settle_result(batch_id, token, completion, result, leased)
         with self._reading_check_wakes() as read:
-            peers = await self._settle_result(batch_id, token, completion, result, leased)
-            await self._wake_revocation_peers(batch_id, revoked)
-            self._refresh_check_wakes()
-            if origin is not None:
-                self._wake_freed_room(origin.host)
-            self._batch_changed(batch_id)
-            self.request_release(batch_id)
-            if completion.unblocked:
-                self._ahead_changed()
+            try:
+                peers = await self._read_completion_followups(batch_id, completion, built=built)
+                await self._wake_revocation_peers(batch_id, revoked)
+            finally:
+                # The result has committed even if a follow-up read fails.
+                self._refresh_check_wakes()
+                if origin is not None:
+                    self._wake_freed_room(origin.host)
+                self._batch_changed(batch_id)
+                self.request_release(batch_id)
+                if completion.unblocked:
+                    self._ahead_changed()
             self._share_result(self._peers_from_read(peers, read), action, result)
         return True
 
@@ -4083,9 +4087,9 @@ class Coordinator:
         if completion.state in ("failed", "cancelled"):
             await self._finish_failed_action(conn, batch_id, completion.batch_failure)
 
-    async def _settle_result(
+    def _settle_result(
         self, batch_id: UUID, token: UUID, completion: _Completion, result: Result, leased: HostLease | None
-    ) -> Iterable[sa.RowMapping]:
+    ) -> None:
         action = completion.action
         if action.action_class == "run":
             self._runs_changed()  # a run slot came free, or the run is ready again
@@ -4100,7 +4104,6 @@ class Coordinator:
             token,
             counted=completion.counted == "attempt",
         )
-        peers = await self._read_completion_followups(batch_id, completion, built=result.status != "failed")
         self._forget_lease(token)
         if leased is not None:
             # Seen now, so its host keeps the worker's slot on the scale-in line until it claims again.
@@ -4115,7 +4118,6 @@ class Coordinator:
                 build=action.action_class == "build",
                 kind=leased.kind,
             )
-        return peers
 
     def _share_result(
         self,

@@ -416,7 +416,9 @@ async def mixed_lease_herd(http: httpx.AsyncClient) -> None:
     theories = [f"recheck-{i}" for i in range(len(hosts))]
     read_lease = TypeAdapter(LeaseReply)
     names: dict[str, str] = {}
-    claims: list[float] = []
+    ordinary_claims: list[float] = []
+    check_grants: list[float] = []
+    edit_submitted_at: dict[str, float] = {}
     completions: list[float] = []
 
     async def claim_mixed(worker: ClaimRequest, *, timed: bool = True) -> LeaseReply | None:
@@ -424,13 +426,19 @@ async def mixed_lease_herd(http: httpx.AsyncClient) -> None:
         response = await http.post("/v1/work/claim", headers=WORKER, json=worker.model_dump(mode="json"),
                                    timeout=worker.wait_s + 4)
         assert response.status_code in (200, 204), response.text
+        received = time.monotonic()
+        if worker.kind == "check":
+            assert received - started < worker.wait_s + 2, f"check poll took {received - started:.3f}s"
+        if response.status_code == 204:
+            return None
+        lease = read_lease.validate_json(response.content)
         if timed:
-            elapsed = time.monotonic() - started
-            if worker.kind == "ordinary":
-                claims.append(elapsed)
+            if worker.kind == "check":
+                # The edit cannot be ready before its submission starts.
+                check_grants.append(received - edit_submitted_at[lease.input_key])
             else:
-                assert elapsed < worker.wait_s + 2, f"check poll took {elapsed:.3f}s"
-        return read_lease.validate_json(response.content) if response.status_code == 200 else None
+                ordinary_claims.append(received - started)
+        return lease
 
     async def finish(lease: LeaseReply, *, built: bool = False, save: bool = False) -> None:
         name = names[lease.input_key]
@@ -480,18 +488,19 @@ async def mixed_lease_herd(http: httpx.AsyncClient) -> None:
                   for i, name in enumerate(large_batch[len(roots):]) for j in range(11)]
     gate = batch_text(large_batch, gate_edges)
 
-    async def recheck(i: int) -> bool:
+    async def recheck(i: int) -> None:
         worker = ClaimRequest(tier="high", also_claim=["standard"], worker=f"mixed-check-{i}", kind="check",
                               host=hosts[i % len(hosts)], host_workers=24, wait_s=8)
         lease = await claim_mixed(worker)
         if lease is not None:
             await finish(lease)
-        return lease is not None
 
     async def edit(i: int) -> None:
         await asyncio.sleep(i / 6)
         name = f"edit-{i}"
-        names[input_key(name)] = name
+        key = input_key(name)
+        names[key] = name
+        edit_submitted_at[key] = time.monotonic()
         await submit_as(http, name, theories[i % len(theories)], priority=1)
 
     async def recycle(i: int, worker: ClaimRequest, lease: LeaseReply) -> None:
@@ -502,19 +511,29 @@ async def mixed_lease_herd(http: httpx.AsyncClient) -> None:
         await finish(lease, built=True)
         await claim_mixed(worker)
 
+    recycled = leases[::4]
     async with asyncio.TaskGroup() as group:
-        checks = [group.create_task(recheck(i)) for i in range(210)]
+        for i in range(210):
+            group.create_task(recheck(i))
         group.create_task(submit_text(http, gate, params={"priority": 2, "speculative_loading": 8}))
         for i in range(48):
             group.create_task(edit(i))
-        for i, (worker, lease) in enumerate(leases[::4]):
+        for i, (worker, lease) in enumerate(recycled):
             group.create_task(recycle(i, worker, lease))
-    assert sum(check.result() for check in checks) >= len(hosts)
-    for endpoint, durations in (("ready claim", claims), ("complete", completions)):
+    assert 4 * len(ordinary_claims) >= 3 * len(recycled), f"{len(ordinary_claims)}/{len(recycled)} ordinary reclaims"
+    assert len(check_grants) >= len(hosts), f"{len(check_grants)} check grants"
+    for endpoint, durations, mean_limit in (
+        ("ordinary reclaim", ordinary_claims, 0.3),
+        ("check grant from edit submission", check_grants, None),
+        ("complete", completions, 0.3),
+    ):
         mean = sum(durations) / len(durations)
         maximum = max(durations)
-        print(f"mixed room: {len(leases)} initial leases, {endpoint} mean={mean:.3f}s max={maximum:.3f}s", flush=True)
-        assert mean < 0.3 and maximum < 2, f"{endpoint}: mean={mean:.3f}s max={maximum:.3f}s"
+        print(f"mixed room: {len(leases)} initial leases, {endpoint} n={len(durations)}, "
+              f"mean={mean:.3f}s max={maximum:.3f}s", flush=True)
+        assert maximum < 2, f"{endpoint}: max={maximum:.3f}s"
+        if mean_limit is not None:
+            assert mean < mean_limit, f"{endpoint}: mean={mean:.3f}s"
 
 
 async def herd(http: httpx.AsyncClient) -> None:
