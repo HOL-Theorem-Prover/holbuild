@@ -780,6 +780,13 @@ require_grep "UseLib built" "$tmpdir/generated-restore.log"
 require_file "$tmpdir/generated-copy/src/GenML.sml"
 require_no_grep "^POST /v1/batches\\|^GET /v1/batches" "$state/requests.log"
 
+copy_project_sources "$generated" "$tmpdir/generated-marked"
+rm -f "$tmpdir/generated-marked/src/GenML.sml"
+project=$tmpdir/generated-marked run generated-marked 0 build --remote-exec "$coordinator" --remote-only --probes-may-follow UseLib
+require_grep "GenTheory restored from cache" "$tmpdir/generated-marked.log"
+require_grep "UseLib built" "$tmpdir/generated-marked.log"
+[[ ! -e "$tmpdir/generated-marked/.holbuild/resubmit" ]]
+
 # A theory the batch finishes is copied into the local cache while the
 # batch still runs: the stub holds the stream after ATheory's final event.
 write_theories streaming
