@@ -55,7 +55,8 @@ awk '\$1 == "action" { print \$2, \$4, \$5 }' "\$1" | while read -r key spec the
   if [[ -e "$state/bad-status" ]]; then
     result="$state/result-\$key"
     manifest="$remote_root/cas/\$(result_log_hash "\$result")"
-    sed '/^status=exit /s/\$/junk/' "\$manifest" > "$state/bad-manifest"
+    code=\$(cat "$state/bad-status")
+    sed "s/^status=.*/status=exit \$code/" "\$manifest" > "$state/bad-manifest"
     read -r hash _ < <(sha256sum "$state/bad-manifest")
     bytes=\$(wc -c < "$state/bad-manifest")
     mv "$state/bad-manifest" "$remote_root/cas/\$hash"
@@ -78,7 +79,8 @@ extra_inputs = ["src/check-input.txt"]
 TOML
 printf 'declared check input\n' > "$project/src/check-input.txt"
 sed -i '/^Ancestors A$/a Libs ReplayOutput' "$project/src/CScript.sml"
-cat > "$project/src/ReplayOutput.sml" <<'SML'
+mkdir "$project/src/replay@2"
+cat > "$project/src/replay@2/ReplayOutput.sml" <<'SML'
 structure ReplayOutput = struct
   val _ = print "replayed ancestor stdout\n"
   val _ = TextIO.output (TextIO.stdErr, "replayed ancestor stderr\n")
@@ -423,11 +425,13 @@ rm "$state/drop-stderr"
 line no-stderr HOL:boolTheory missing > /dev/null
 require_no_file "$stream_dir/STATUS"
 
-touch "$state/bad-status"
-streams bad-status 75 --script "$runner/exit-0.sml"
+for code in 0junk 100000000000000000000; do
+  printf '%s\n' "$code" > "$state/bad-status"
+  streams "bad-status-$code" 75 --script "$runner/exit-0.sml"
+  line "bad-status-$code" HOL:boolTheory missing > /dev/null
+  require_no_file "$stream_dir/STATUS"
+done
 rm "$state/bad-status"
-line bad-status HOL:boolTheory missing > /dev/null
-require_no_file "$stream_dir/STATUS"
 
 cat > "$runner/oom.sml" <<'SML'
 val _ = TextIO.output (TextIO.stdErr, "Run out of store - interrupting threads\n");
@@ -594,6 +598,15 @@ end
 SML
 check_case load-error 1 --with-fingerprints CTheory:c_thm
 grep -q 'observer load error' "$tmpdir/load-error.fleet.out" "$tmpdir/load-error.fleet.err"
+
+cat > "$project/src/Observer.sml" <<'SML'
+structure Observer = struct
+  val _ = print "configured load from a separate artifact directory\n"
+end
+SML
+mkdir "$tmpdir/artifacts"
+check_cwd="$tmpdir/artifacts" HOLBUILD_SOURCE_DIR="$project" check_case artifact-dir 0 --fingerprint CTheory
+require_grep '^configured load from a separate artifact directory$' "$tmpdir/artifact-dir.fleet.out"
 
 dep=$tmpdir/fingerprint-dependency
 write_simple_project "$dep" fingerprint-dependency

@@ -1036,7 +1036,8 @@ fun parse_stream_manifest run_key text =
                (SOME status, SOME stdout, SOME stderr) =>
                  if HolbuildHash.valid_sha256 stdout andalso HolbuildHash.valid_sha256 stderr then
                    let val parsed = case String.tokens Char.isSpace status of
-                         ["exit", code] =>
+                       ["exit", code] =>
+                           if size code > 3 then NONE else
                            (case Int.fromString code of
                                 SOME n =>
                                   if n >= 0 andalso n <= 255 andalso code = Int.toString n
@@ -1396,7 +1397,7 @@ fun plan_runs tc project planned jobs {keep_specs}
       if isSome check andalso not (null loads) then
         let
           val cwd = Path.mkRelative {path = FS.getDir (), relativeTo = FS.realPath (#root project)}
-          val _ = if escapes_root cwd then raise Base.Error "check: working directory is outside the project" else ()
+          val cwd = if escapes_root cwd then "." else cwd
           val cwd = Base.normalize_path
             (Path.concat (package_input_dir (HolbuildProject.root_package_name project), cwd))
           val plan = #plan (the_plan ())

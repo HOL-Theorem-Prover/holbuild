@@ -382,10 +382,9 @@ fun bound_theory text =
     | _ => WorkerInputs.reject_spec ("invalid run theory " ^ text)
 
 fun startup_load text =
-  case String.fields (fn c => c = #"@") text of
-      ["object", stem] => Base.LoadObject stem
-    | ["hol", name] => Base.LoadLibrary name
-    | _ => WorkerInputs.reject_spec ("invalid startup load " ^ text)
+  if String.isPrefix "object@" text then Base.LoadObject (String.extract (text, size "object@", NONE))
+  else if String.isPrefix "hol@" text then Base.LoadLibrary (String.extract (text, size "hol@", NONE))
+  else WorkerInputs.reject_spec ("invalid startup load " ^ text)
 
 type run_spec =
   {version : string, runtime : string,
