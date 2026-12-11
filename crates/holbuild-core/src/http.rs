@@ -26,6 +26,7 @@ pub struct HttpClient {
 /// Request lifetime and read/write progress limits.
 #[derive(Clone, Copy, Default)]
 pub struct HttpTimeout {
+    pub connect: Option<Duration>,
     pub total: Option<Duration>,
     pub stall: Option<Duration>,
 }
@@ -85,6 +86,7 @@ impl HttpClient {
         };
         let mut config = agent
             .configure_request(request)
+            .timeout_connect(timeout.connect.or(Some(CONNECT_TIMEOUT)))
             .timeout_per_call(timeout.total)
             .timeout_per_read(timeout.stall)
             .timeout_per_write(timeout.stall);

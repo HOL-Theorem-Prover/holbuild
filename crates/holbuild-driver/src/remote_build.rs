@@ -4,15 +4,17 @@ mod recovery;
 pub(crate) use options::{RemoteMode, RemoteOptions};
 
 use anyhow::{Result, bail};
-use holbuild_core::{ActionState, BatchState, CacheClient};
+use holbuild_core::{ActionState, BatchState, CacheClient, sha256_hex};
 
-use crate::command_summary::Summary;
+use crate::files::write_atomic;
+
+use crate::command_summary::{FleetSummary, Summary};
 use crate::execution_options::CheckpointMode;
 use crate::remote::{BatchOutcome, BuildRequest, Coordinator, SubmitKind, SubmitOptions};
 use crate::run_action::NeedsRemote;
 use crate::scheduler::Build;
 use crate::status::Status;
-use crate::theory_specs::SpecExport;
+use crate::theory_specs::{SpecExport, SpecUpload};
 use options::checkout_id;
 use recovery::Recovery;
 
@@ -34,25 +36,55 @@ impl RemoteBuild<'_> {
         summary: &mut Summary,
     ) -> Result<u64> {
         let detach = matches!(self.options.mode, RemoteMode::Detach);
-        match self.submit() {
-            Ok(()) if detach => Ok(0),
-            Ok(()) => build.restore_only(workers, status, summary),
-            Err(error)
-                if self.options.remote_only || detach || error.to_string() == "interrupted" =>
-            {
-                Err(error)
-            }
-            Err(error) => {
-                eprintln!("holbuild: warning: {error:#}; building locally");
-                build.run(workers, status, summary)
-            }
+        let outcome = self.submit(&mut summary.fleet);
+        match outcome {
+            Ok(_) if detach => Ok(0),
+            Ok(None) => self.restore(build, workers, status, summary),
+            Ok(Some(batch)) => self.finish(build, workers, status, summary, &batch),
+            Err(error) if detach || error.to_string() == "interrupted" => Err(error),
+            Err(error) => self.fallback(build, workers, status, summary, &error.to_string()),
         }
     }
 
-    fn submit(&self) -> Result<()> {
+    fn fallback(
+        &self,
+        build: &Build<'_>,
+        workers: usize,
+        status: &mut Status,
+        summary: &mut Summary,
+        reason: &str,
+    ) -> Result<u64> {
+        if self.options.remote_only {
+            return Err(NeedsRemote(format!("remote execution: {reason}")).into());
+        }
+        eprintln!("holbuild: warning: remote execution: {reason}; building locally");
+        build.run(workers, status, summary)
+    }
+
+    fn restore(
+        &self,
+        build: &Build<'_>,
+        workers: usize,
+        status: &mut Status,
+        summary: &mut Summary,
+    ) -> Result<u64> {
+        if self.options.remote_only {
+            build.restore_only(workers, status, summary)
+        } else {
+            build.run(workers, status, summary)
+        }
+    }
+
+    fn submit(&self, summary: &mut FleetSummary) -> Result<Option<BatchOutcome>> {
+        let reattach = self
+            .options
+            .remote_only
+            .then(|| self.options.reattach_args());
         if let RemoteMode::Attach(batch) = &self.options.mode {
-            let outcome = self.coordinator.attach(batch).map_err(needs_remote)?;
-            return self.check_outcome(&outcome);
+            return self
+                .coordinator
+                .attach(batch, summary, reattach.as_deref())
+                .map(Some);
         }
         let checkout = checkout_id(&self.specs.project.root);
         let execution = self.specs.options;
@@ -64,9 +96,15 @@ impl RemoteBuild<'_> {
                 self.specs
                     .uncached(self.cache, self.probes, self.quiet, recovery.theories())?;
             if include.is_empty() {
-                return Ok(());
+                eprintln!("holbuild: remote execution: nothing to build remotely");
+                return Ok(None);
             }
-            let batch = self.specs.batch(&include, Some(self.cache), stage.path())?;
+            let upload = SpecUpload {
+                cache: self.cache,
+                width: self.probes,
+                quiet: self.quiet,
+            };
+            let batch = self.specs.batch(&include, Some(upload), stage.path())?;
             let submit = SubmitOptions {
                 kind: SubmitKind::Build(BuildRequest {
                     checkout: &checkout,
@@ -81,12 +119,19 @@ impl RemoteBuild<'_> {
                 }),
                 max_heap: execution.max_heap.map(std::num::NonZeroU32::get),
                 wait_unreachable: self.options.remote_only || detach,
+                reattach: reattach.clone(),
                 detach,
             };
             let outcome = self
                 .coordinator
-                .run_batch(&batch, &submit)
-                .map_err(needs_remote)?;
+                .run_batch(&batch, &submit, summary)
+                .map_err(|error| {
+                    if detach && error.to_string() != "interrupted" {
+                        anyhow::anyhow!("remote execution: {error:#}")
+                    } else {
+                        error
+                    }
+                })?;
             if let Some(reason) = outcome
                 .verdict
                 .as_ref()
@@ -96,39 +141,135 @@ impl RemoteBuild<'_> {
                 eprintln!("holbuild: remote execution: {reason}; resubmitting");
                 continue;
             }
-            return self.check_outcome(&outcome);
+            return Ok(Some(outcome));
         }
     }
 
-    fn check_outcome(&self, outcome: &BatchOutcome) -> Result<()> {
-        let Some(verdict) = &outcome.verdict else {
-            return Ok(());
+    fn finish(
+        &self,
+        build: &Build<'_>,
+        workers: usize,
+        status: &mut Status,
+        summary: &mut Summary,
+        batch: &BatchOutcome,
+    ) -> Result<u64> {
+        let verdict = batch
+            .verdict
+            .as_ref()
+            .expect("a followed batch has an outcome");
+        let progress = batch.progress();
+        if verdict.state == BatchState::Done {
+            eprintln!("holbuild: remote execution: {progress}");
+            let result = self.restore(build, workers, status, summary);
+            self.restore_logs(batch);
+            return result;
+        }
+        let id = &batch.id;
+        let failure = verdict
+            .failure
+            .as_ref()
+            .map_or_else(String::new, |reason| format!(": {reason}"));
+        let state = match verdict.state {
+            BatchState::Cancelled => "cancelled",
+            BatchState::Failed => "failed",
+            BatchState::Running => "running",
+            BatchState::Done => unreachable!(),
         };
-        match verdict.state {
-            BatchState::Done => Ok(()),
-            BatchState::Cancelled => bail!("remote execution: batch cancelled"),
-            BatchState::Failed | BatchState::Running => {
-                let reason = verdict.failure.as_deref().unwrap_or("batch failed");
-                for key in self.specs.keys {
-                    if let Some(event) = outcome.action(key)
-                        && event.state == ActionState::Failed
-                        && let Some(message) = event
-                            .failure_detail
-                            .as_deref()
-                            .or(event.last_failure.as_deref())
-                    {
-                        eprintln!("{} failed:\n{message}", event.theory);
-                    }
-                }
-                bail!("remote execution: {reason}");
+        let reason = format!("batch {id} {state}{failure}; {progress}");
+        if self.options.remote_only && verdict.state == BatchState::Cancelled {
+            self.restore_logs(batch);
+            bail!("remote execution: {reason}");
+        }
+        let proof = batch.actions().find(|action| {
+            action.state == ActionState::Failed
+                && matches!(
+                    action.last_failure.as_deref(),
+                    Some("proof" | "tactic-timeout")
+                )
+        });
+        if let Some(action) = proof {
+            eprintln!("holbuild: remote execution: {reason}");
+            return self.proof_failed(build, workers, status, summary, batch, action);
+        }
+        self.restore_logs(batch);
+        self.fallback(build, workers, status, summary, &reason)
+    }
+
+    fn proof_failed(
+        &self,
+        build: &Build<'_>,
+        workers: usize,
+        status: &mut Status,
+        summary: &mut Summary,
+        batch: &BatchOutcome,
+        action: &holbuild_core::ActionEvent,
+    ) -> Result<u64> {
+        let name = action
+            .theory
+            .rsplit_once(':')
+            .map_or(action.theory.as_str(), |(_, leaf)| leaf);
+        let kind = action
+            .last_failure
+            .as_deref()
+            .expect("a proof or timeout failure");
+        let retained = self.fetch_log(action).ok().flatten();
+        if let Some(path) = retained {
+            let text = std::fs::read_to_string(path)?;
+            let _ = build.restore_only(workers, status, summary);
+            self.restore_logs(batch);
+            bail!("{name} failed on a remote worker: {kind}\n{text}");
+        }
+        let missing = "could not fetch the failed theory's build log";
+        if self.options.remote_only {
+            let _ = build.restore_only(workers, status, summary);
+            self.restore_logs(batch);
+            return Err(NeedsRemote(format!("{missing}: {name} ({kind})")).into());
+        }
+        eprintln!("holbuild: warning: remote execution: {missing}; building {name} locally");
+        build.run(workers, status, summary)?;
+        self.restore_logs(batch);
+        bail!("{name} failed remotely: {kind}");
+    }
+
+    fn restore_logs(&self, batch: &BatchOutcome) {
+        for action in batch.actions().filter(|action| action.log_sha256.is_some()) {
+            if let Err(error) = self.fetch_log(action) {
+                eprintln!(
+                    "holbuild: warning: could not fetch the build log of {}: {error:#}",
+                    action.theory
+                );
             }
         }
     }
-}
 
-fn needs_remote(error: anyhow::Error) -> anyhow::Error {
-    if error.to_string() == "interrupted" {
-        return error;
+    fn fetch_log(&self, action: &holbuild_core::ActionEvent) -> Result<Option<std::path::PathBuf>> {
+        let Some(hash) = &action.log_sha256 else {
+            return Ok(None);
+        };
+        let Some(index) = self
+            .specs
+            .keys
+            .iter()
+            .position(|key| key == &action.input_key)
+        else {
+            return Ok(None);
+        };
+        let source = self.specs.plan.nodes[index].source;
+        let path = self
+            .specs
+            .project
+            .holbuild_dir()
+            .join("logs/current")
+            .join(&source.package.name)
+            .join(&source.logical)
+            .join("build.log");
+        if let Some(text) = &action.log_inline
+            && sha256_hex(text) == *hash
+        {
+            write_atomic(&path, text)?;
+        } else if !self.cache.fetch_blob(hash, None, &path)? {
+            return Ok(None);
+        }
+        Ok(Some(path))
     }
-    NeedsRemote(format!("remote execution: {error:#}")).into()
 }

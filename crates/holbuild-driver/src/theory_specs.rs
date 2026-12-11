@@ -1,7 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use holbuild_core::{
@@ -84,7 +88,15 @@ impl SpecExport<'_> {
         let directory = self.project.holbuild_dir().join("action-specs");
         print!(
             "{}",
-            self.batch(&include, upload_now.then_some(cache), &directory)?
+            self.batch(
+                &include,
+                upload_now.then_some(SpecUpload {
+                    cache,
+                    width: probes,
+                    quiet
+                }),
+                &directory,
+            )?
         );
         Ok(())
     }
@@ -153,10 +165,7 @@ impl SpecExport<'_> {
             return Ok(false);
         }
         let timeout = self.budget(node).step;
-        let policy = CacheRead {
-            required: true,
-            revalidate: false,
-        };
+        let policy = CacheRead::default();
         let Some(entry) = cache.get_action(key, policy, |entry| {
             TheoryManifest::parse(&entry.manifest, key).is_ok_and(|manifest| {
                 self.allow_timeout_discrepancy
@@ -171,13 +180,19 @@ impl SpecExport<'_> {
         else {
             return Ok(false);
         };
-        Ok(cache.has_blobs(&entry, policy)?)
+        Ok(cache.has_blobs(
+            &entry,
+            CacheRead {
+                required: true,
+                ..policy
+            },
+        )?)
     }
 
     pub(crate) fn batch(
         &self,
         include: &BTreeSet<usize>,
-        cache: Option<&CacheClient>,
+        upload: Option<SpecUpload<'_>>,
         directory: &Path,
     ) -> Result<BatchSubmission> {
         let runtime = crate::runtime::action_identity()?;
@@ -204,8 +219,8 @@ impl SpecExport<'_> {
                 });
             });
         }
-        if let Some(cache) = cache {
-            upload(cache, &files)?;
+        if let Some(upload) = upload {
+            upload.send(&files)?;
         }
         Ok(batch)
     }
@@ -644,13 +659,80 @@ pub(crate) fn take_file(
     })
 }
 
-fn upload(cache: &CacheClient, files: &BTreeMap<String, PathBuf>) -> Result<()> {
-    for (digest, path) in files {
-        if !cache.put_blob(digest, path)? {
-            bail!("could not upload remote blob {digest}");
+pub(crate) struct SpecUpload<'a> {
+    pub(crate) cache: &'a CacheClient,
+    pub(crate) width: usize,
+    pub(crate) quiet: bool,
+}
+
+impl SpecUpload<'_> {
+    fn send(&self, files: &BTreeMap<String, PathBuf>) -> Result<()> {
+        if files.is_empty() {
+            return Ok(());
         }
+        let start = Instant::now();
+        let result = self.transfer(files);
+        if let Some(path) = std::env::var_os("HOLBUILD_TIMING_LOG")
+            && let Ok(mut log) = fs::OpenOptions::new().append(true).create(true).open(path)
+        {
+            let status = if result.is_ok() { "ok" } else { "fail" };
+            let _ = writeln!(
+                log,
+                "phase name=action_spec.upload ms={} status={status}",
+                start.elapsed().as_millis()
+            );
+        }
+        result
     }
-    Ok(())
+
+    fn transfer(&self, files: &BTreeMap<String, PathBuf>) -> Result<()> {
+        let total = files.len();
+        if !self.quiet {
+            eprintln!("uploading to remote cache: 0/{total} files");
+        }
+        let remaining = Mutex::new(files.iter());
+        let stopped = AtomicBool::new(false);
+        let work = || {
+            while let Some((digest, path)) = next_file(&remaining, &stopped) {
+                let elapsed = Instant::now();
+                let sent = self.cache.put_blob_wait(digest, path, || {
+                    !stopped.load(Ordering::Acquire) && elapsed.elapsed() < Duration::from_secs(180)
+                });
+                if !matches!(sent, Ok(true)) && !stopped.swap(true, Ordering::AcqRel) {
+                    let message = || format!("could not upload {}", path.display());
+                    sent.with_context(message)?;
+                    bail!("{}: skipped", message());
+                }
+            }
+            Ok(())
+        };
+        thread::scope(|scope| {
+            let workers: Vec<_> = (0..total.min(self.width))
+                .map(|_| scope.spawn(work))
+                .collect();
+            for worker in workers {
+                worker
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("remote cache upload thread panicked"))??;
+            }
+            Ok::<_, anyhow::Error>(())
+        })?;
+        if !self.quiet {
+            eprintln!("uploading to remote cache: {total}/{total} files");
+        }
+        Ok(())
+    }
+}
+
+fn next_file<'a>(
+    remaining: &Mutex<impl Iterator<Item = (&'a String, &'a PathBuf)>>,
+    stopped: &AtomicBool,
+) -> Option<(&'a String, &'a PathBuf)> {
+    let mut files: MutexGuard<'_, _> = remaining.lock().expect("upload files");
+    if stopped.load(Ordering::Acquire) {
+        return None;
+    }
+    files.next()
 }
 
 fn token(value: &str) -> Result<String> {

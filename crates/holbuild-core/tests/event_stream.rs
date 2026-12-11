@@ -36,6 +36,7 @@ fn cancelling_a_quiet_stream_disconnects_the_socket() {
     let reader = thread::spawn(move || {
         let request = Request::get(endpoint).body(()).unwrap();
         let timeout = HttpTimeout {
+            connect: None,
             total: None,
             stall: Some(Duration::from_secs(30)),
         };

@@ -8,10 +8,12 @@ mod theory;
 mod trust;
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::io::{self, Write as _};
 use std::num::NonZeroU32;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -128,6 +130,10 @@ fn run(options: Options) -> Result<()> {
             ResultStatus::Failed(kind)
         }
     };
+    result.phases_ms.insert(
+        "rebuilt".to_owned(),
+        u64::from(result.status == ResultStatus::Built),
+    );
     result.max_heap_mb = options.max_heap.map(|heap| u64::from(heap.get()));
     result.wall_ms = u64::try_from(started.elapsed().as_millis()).ok();
     result.phases_ms.insert("finished".to_owned(), now_ms());
@@ -159,7 +165,7 @@ impl ActionRoot {
     fn new(cache: &Path) -> Result<Self> {
         let lock = action_lock(cache)?;
         let path = cache.join("action");
-        match fs::remove_dir_all(&path) {
+        match clear_action_root(&path) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
@@ -171,8 +177,55 @@ impl ActionRoot {
 
 impl Drop for ActionRoot {
     fn drop(&mut self) {
-        fs::remove_dir_all(&self.path).ok();
+        if let Err(error) = clear_action_root(&self.path) {
+            eprintln!(
+                "holbuild: warning: could not remove action root {}: {error}",
+                self.path.display()
+            );
+        }
     }
+}
+
+fn clear_action_root(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            make_owner_accessible(path)?;
+            fs::remove_dir_all(path)
+        }
+        result => result,
+    }
+}
+
+fn make_owner_accessible(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() {
+        return Ok(());
+    }
+    let mode = metadata.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700))?;
+    }
+    for entry in fs::read_dir(path)? {
+        make_owner_accessible(&entry?.path())?;
+    }
+    Ok(())
+}
+
+fn private_environment(root: &Path) -> Result<Vec<(OsString, OsString)>> {
+    let home = root.join(".holbuild/sandbox-home");
+    let tmp = home.join("tmp");
+    fs::create_dir_all(&tmp)?;
+    Ok([
+        ("HOLBUILD_ACTION_ROOT", root),
+        ("HOME", &home),
+        ("XDG_CACHE_HOME", &home),
+        ("TMPDIR", &tmp),
+        ("TMP", &tmp),
+        ("TEMP", &tmp),
+    ]
+    .into_iter()
+    .map(|(name, path)| (name.into(), path.as_os_str().to_owned()))
+    .collect())
 }
 
 fn execute(
@@ -188,6 +241,7 @@ fn execute(
     let spec = read_spec(options, cache, root)?;
     result.input_key = Some(spec::key(&spec).to_owned());
     spec::validate(&spec)?;
+    trust::require(&spec.toolchain, cache_dir)?;
     let holbuild_core::SpecIdentity::Run { run_key } = &spec.identity else {
         return theory::execute(&spec, options, cache, cache_dir, root, result);
     };
@@ -195,7 +249,6 @@ fn execute(
     if cached_run(cache, run_key, &plan.outputs)? {
         return Ok(ResultStatus::Cached);
     }
-    trust::require(&spec.toolchain, cache_dir)?;
     let dependency = GitDependency {
         git: spec.toolchain.git.clone(),
         rev: spec.toolchain.rev.clone(),

@@ -16,6 +16,7 @@ use anyhow::{Context, Result, bail};
 use holbuild_core::{ActionState, BatchState, BatchSubmission};
 
 use crate::analysis::Analysis;
+use crate::command_summary::FleetSummary;
 use crate::files::write_atomic;
 use crate::lock::ProjectLock;
 use crate::plan::{Plan, Sigobj};
@@ -38,7 +39,7 @@ impl fmt::Display for NeedsRemote {
 
 impl std::error::Error for NeedsRemote {}
 
-pub(crate) fn run(mut options: Options) -> Result<()> {
+pub(crate) fn run(mut options: Options, summary: &mut FleetSummary) -> Result<()> {
     if crate::project::offline() {
         bail!(
             "offline: cannot run a remote action; run once without --offline (and unset HOLBUILD_OFFLINE) to prepare it"
@@ -72,27 +73,26 @@ pub(crate) fn run(mut options: Options) -> Result<()> {
     drop(lock);
     let remote = &cache;
     let cache = crate::theory_cache::TheoryCache::new(cache_root, Some(remote));
+    let held = options.held.as_ref().map(fs::read_to_string).transpose()?;
+    let held = held
+        .as_deref()
+        .into_iter()
+        .flat_map(str::split_ascii_whitespace)
+        .collect();
     match &options.mode {
         Mode::Export => export(&project, remote, &cache, &inputs, &specs),
-        Mode::Fetch => fetch(
-            &options,
-            remote,
-            &specs,
-            &BTreeSet::new(),
-            &BTreeSet::new(),
-            None,
-        ),
+        Mode::Fetch => fetch(&options, remote, &specs, &held, &BTreeSet::new(), None),
         Mode::Run {
             coordinator,
             profile,
         } => run_remote(
             &options,
             remote,
-            &cache,
             &inputs,
             &specs,
-            coordinator,
-            profile.as_deref(),
+            (coordinator, profile.as_deref()),
+            &held,
+            summary,
         ),
     }
 }
@@ -178,18 +178,14 @@ fn export(
 fn run_remote(
     options: &Options,
     cache: &CacheClient,
-    theory_cache: &crate::theory_cache::TheoryCache<'_>,
     inputs: &RunInputs,
     specs: &[RunSpec],
-    endpoint: &str,
-    profile: Option<&str>,
+    service: (&str, Option<&str>),
+    held: &BTreeSet<&str>,
+    summary: &mut FleetSummary,
 ) -> Result<()> {
-    let held = options.held.as_ref().map(fs::read_to_string).transpose()?;
-    let held: BTreeSet<_> = held
-        .as_deref()
-        .into_iter()
-        .flat_map(str::split_ascii_whitespace)
-        .collect();
+    let (endpoint, profile) = service;
+    let theory_cache = crate::theory_cache::TheoryCache::new(&options.cache_root, Some(cache));
     let mut uncached = Vec::new();
     for spec in specs {
         if !held.contains(spec.action.input_key.as_str())
@@ -199,11 +195,11 @@ fn run_remote(
         }
     }
     if uncached.is_empty() {
-        return fetch(options, cache, specs, &held, &BTreeSet::new(), None);
+        return fetch(options, cache, specs, held, &BTreeSet::new(), None);
     }
     let mut exported = Vec::new();
     for spec in &uncached {
-        if ready(theory_cache, spec)? {
+        if ready(&theory_cache, spec)? {
             exported.push(*spec);
         }
     }
@@ -213,7 +209,7 @@ fn run_remote(
         .map(|spec| spec.action.input_key.as_str())
         .collect();
     if exported.is_empty() {
-        fetch(options, cache, specs, &held, &pending, None)?;
+        fetch(options, cache, specs, held, &pending, None)?;
         bail!("run-action: some targets aren't built; see above");
     }
     let batch = export_batch(cache, inputs, &exported)?;
@@ -222,13 +218,14 @@ fn run_remote(
         kind: SubmitKind::Run { profile },
         max_heap: options.max_heap,
         wait_unreachable: true,
+        reattach: Some(String::new()),
         detach: false,
     };
-    match coordinator.run_batch(&batch, &submit) {
-        Ok(outcome) => fetch(options, cache, specs, &held, &pending, Some(&outcome))?,
+    match coordinator.run_batch(&batch, &submit, summary) {
+        Ok(outcome) => fetch(options, cache, specs, held, &pending, Some(&outcome))?,
         Err(error) if error.to_string() == "interrupted" => return Err(error),
         Err(error) => {
-            fetch(options, cache, specs, &held, &pending, None).ok();
+            fetch(options, cache, specs, held, &pending, None).ok();
             return Err(NeedsRemote(format!("remote execution: {error:#}")).into());
         }
     }

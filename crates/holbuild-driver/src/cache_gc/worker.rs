@@ -168,3 +168,40 @@ impl WorkerCap {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, File, FileTimes};
+    use std::os::unix::fs::symlink;
+    use std::time::SystemTime;
+
+    use super::WorkerCap;
+
+    #[test]
+    fn sweep_leaves_linked_toolchains_and_trash_under_pressure() {
+        let scratch = tempfile::tempdir().unwrap();
+        let external = scratch.path().join("external");
+        let cache = scratch.path().join("worker");
+        let blob = cache.join("blobs/old");
+        let toolchain = external.join("toolchain/sentinel");
+        let trash = external.join(".trash/retired/sentinel");
+        for path in [&blob, &toolchain, &trash] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"sentinel").unwrap();
+            File::open(path)
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
+                .unwrap();
+        }
+        symlink(&external, cache.join("hol-toolchains")).unwrap();
+        let cap = WorkerCap {
+            limit: 1,
+            reserve: 0,
+            floor: 0,
+        };
+        cap.try_sweep(&cache, false).unwrap();
+        assert!(!blob.exists());
+        assert_eq!(fs::read(toolchain).unwrap(), b"sentinel");
+        assert_eq!(fs::read(trash).unwrap(), b"sentinel");
+    }
+}

@@ -195,6 +195,9 @@ impl RunStage {
             })
             .collect::<Result<Vec<_>>>()?;
         let mut manifest = format!("holbuild-cache-action-v4\ninput_key={key}\nkind=run\n");
+        if let RunContext::Project(dependency) = plan.theory {
+            writeln!(manifest, "parent {}", dependency.key)?;
+        }
         let mut blobs = Vec::new();
         for (name, path) in files {
             let hash = file_sha256(&path)?;

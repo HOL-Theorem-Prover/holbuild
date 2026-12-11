@@ -57,6 +57,6 @@ impl Endpoint {
             .transpose()?
             .unwrap_or_default();
         config.apply(request.headers_mut(), self.user.as_deref())?;
-        Ok(client.send(request, timeout)?)
+        Ok(client.send(request, config.timeouts(timeout))?)
     }
 }

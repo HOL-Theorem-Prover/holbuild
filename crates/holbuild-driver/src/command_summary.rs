@@ -1,3 +1,7 @@
+mod fleet;
+
+pub(crate) use fleet::{FleetSummary, now as fleet_now};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt::Write as _;
@@ -19,6 +23,7 @@ pub(crate) struct Summary {
     path: Option<PathBuf>,
     plans: Vec<PlanRecord>,
     local_outcomes: Outcomes,
+    pub(crate) fleet: FleetSummary,
 }
 
 #[derive(Serialize)]
@@ -31,12 +36,8 @@ struct Record<'a> {
     plans: &'a [PlanRecord],
     local_outcomes: &'a Outcomes,
     fleet_history_complete: bool,
-    fleet_submissions: [(); 0],
-    client_phases: [(); 0],
-    fleet_follows: [(); 0],
-    fleet_batches: [(); 0],
-    fleet_actions: [(); 0],
-    failures: [(); 0],
+    #[serde(flatten)]
+    fleet: &'a FleetSummary,
 }
 
 #[derive(Default, Serialize)]
@@ -82,6 +83,7 @@ impl Summary {
             path,
             plans: Vec::new(),
             local_outcomes: Outcomes::default(),
+            fleet: FleetSummary::default(),
         }
     }
 
@@ -117,13 +119,8 @@ impl Summary {
                 exit_code,
                 plans: &self.plans,
                 local_outcomes: &self.local_outcomes,
-                fleet_history_complete: true,
-                fleet_submissions: [],
-                client_phases: [],
-                fleet_follows: [],
-                fleet_batches: [],
-                fleet_actions: [],
-                failures: [],
+                fleet_history_complete: self.fleet.complete(),
+                fleet: &self.fleet,
             };
             if let Ok(text) = serde_json::to_string(&record) {
                 let _ = write_atomic(path, &format!("{text}\n"));

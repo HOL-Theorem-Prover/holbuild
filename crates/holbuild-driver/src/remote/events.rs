@@ -16,6 +16,22 @@ struct Seen {
 }
 
 impl Events {
+    pub(super) fn actions(&self) -> impl Iterator<Item = &ActionEvent> {
+        self.actions.values().map(|seen| &seen.event)
+    }
+
+    pub(super) fn progress(&self) -> String {
+        let total = self.actions.len();
+        if total == 0 {
+            return "the coordinator reported no theories".to_owned();
+        }
+        let done = self
+            .actions()
+            .filter(|action| action.state == ActionState::Done)
+            .count();
+        format!("remote workers finished {done} of {total} theories")
+    }
+
     pub(super) fn changes(&self) -> usize {
         self.changed
     }

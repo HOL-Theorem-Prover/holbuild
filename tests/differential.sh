@@ -597,27 +597,36 @@ verdict up-to-date "$TMP/out/up-to-date/base" "$TMP/out/up-to-date/new"
 # Observe the action that actually reached the coordinator and ran on its
 # worker. Each driver gets a cold cache and the same Python fleet and release.
 fleet_run() {
-  local side=$1 bin=$2 release=$3 dir=$TMP/fleet-$1 result=$TMP/out/fleet/$1
+  local side=$1 bin=$2 release=$3 target=${4:-hol:boolTheory} dir=$TMP/fleet-$1 result=$TMP/out/fleet/$1
+  local context=$target
+  if [[ $target == hol:boolTheory ]]; then context=HOL:boolTheory; fi
   mkdir -p "$result"
   if ! (cd "$P" && "$ROOT/remote-exec/local-fleet" --workers 1 --keep --dir "$dir" \
       --toolchain "$FLEET_TOOLCHAIN" --client "$bin" --coordinator "$ROOT" \
       --worker "$ROOT" --release-fixture "$release" -- \
-      sh -c 'holbuild --max-heap 768 run-action --remote-only --remote-exec "$LOCAL_FLEET_URL" \
-        --script run.sml --output result --outputs-dir "$1/outputs" hol:boolTheory' sh "$dir/run") \
+      sh -c '
+        if [ "$2" != hol:boolTheory ]; then
+          mkdir -p "$1" || exit
+          holbuild -j1 --max-heap 768 build --skip-checkpoints "${2#*:}" > "$1/build.log" || exit
+        fi
+        holbuild --max-heap 768 run-action --remote-only --remote-exec "$LOCAL_FLEET_URL" \
+          --script run.sml --output result --outputs-dir "$1/outputs" "$2"
+      ' sh "$dir/run" "$target") \
       > "$result/stdout" 2> "$dir.log"; then
     cat "$dir.log" >&2
     return 1
   fi
-  python3 - "$dir" "$result" <<'PY'
+  python3 - "$dir" "$result" "$context" <<'PY'
 import csv
 import hashlib
 from pathlib import Path
 import sys
 
-fleet, result = map(Path, sys.argv[1:])
+fleet, result = map(Path, sys.argv[1:3])
+context = sys.argv[3]
 with (fleet / "tables" / "actions.csv").open(newline="") as stream:
     (action,) = csv.DictReader(stream)
-assert action["theory"] == "HOL:boolTheory", action["theory"]
+assert action["theory"] == context, action["theory"]
 assert action["state"] == "done" and action["attempts"] == "1", {
     field: action[field] for field in ("state", "attempts", "last_failure")
 }
@@ -626,10 +635,13 @@ text = (fleet / "remote" / "cas" / spec).read_bytes()
 assert hashlib.sha256(text).hexdigest() == spec
 (result / "action-keys").write_text(f"{key} {ac_key} {spec}\n")
 (result / "action-spec").write_bytes(text)
-outputs = fleet / "run" / "outputs" / "HOL" / "boolTheory"
+outputs = fleet / "run" / "outputs" / Path(*context.split(":"))
 assert (outputs / "result").read_bytes() == b"remote parity\n"
 assert (outputs / "KEY").read_text().strip() == key
-assert (outputs / "CONTEXT").read_text().strip() == action["theory"]
+context_record = (outputs / "CONTEXT").read_text().strip()
+assert context_record.split("@")[0] == context
+(result / "context").write_text(context_record)
+(result / "result").write_bytes((outputs / "result").read_bytes())
 PY
 }
 
@@ -719,6 +731,29 @@ SML
   else
     failed=1
   fi
+  theory_chain fleet-run-project
+  cat > "$P/run.sml" <<'SML'
+val _ = load "LeafTheory";
+val dir = valOf (OS.Process.getEnv "HOLBUILD_RUN_OUTPUT_DIR");
+val out = TextIO.openOut (OS.Path.concat (dir, "result"));
+val _ = (TextIO.output (out, "remote parity\n"); TextIO.closeOut out);
+SML
+  for side in base new rust-exec; do
+    rm -rf "$P/.holbuild"
+    case $side in
+      base) bin=$BASE_BIN; fixture=$ROOT ;;
+      new) bin=$NEW_BIN; fixture=$ROOT ;;
+      rust-exec) bin=$BASE_BIN; fixture=$release ;;
+    esac
+    fleet_run "project-$side" "$bin" "$fixture" fleet-run-project:LeafTheory || failed=1
+  done
+  if [[ -f $TMP/out/fleet/project-base/result && -f $TMP/out/fleet/project-new/result ]]; then
+    verdict fleet-project-run "$TMP/out/fleet/project-base" "$TMP/out/fleet/project-new"
+  fi
+  if [[ -f $TMP/out/fleet/project-base/result && -f $TMP/out/fleet/project-rust-exec/result ]]; then
+    verdict fleet-project-exec "$TMP/out/fleet/project-base" "$TMP/out/fleet/project-rust-exec"
+  fi
+
 fi
 
 echo "refused by NEW: $refused"

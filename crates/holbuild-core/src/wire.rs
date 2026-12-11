@@ -70,13 +70,15 @@ pub struct ActionEvent {
     pub log_inline: Option<String>,
     pub held_by: Option<String>,
     pub held_since: Option<String>,
+    /// Latest attempt's timestamps, phase durations and peak metadata.
+    pub timings: Option<std::collections::BTreeMap<String, u64>>,
 }
 
 /// A nonempty line from GET /v1/batches/{id}/events.
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BatchStreamEvent {
-    Action(ActionEvent),
+    Action(Box<ActionEvent>),
     Batch(BatchEvent),
 }
 

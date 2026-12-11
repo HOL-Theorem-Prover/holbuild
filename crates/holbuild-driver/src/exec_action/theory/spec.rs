@@ -107,6 +107,7 @@ impl<'a> TheorySpec<'a> {
                 self.files.push(directive);
             }
             SpecDirective::File(role, file) => {
+                check(hex_digest(&file.sha256), "a file's SHA-256 is malformed")?;
                 if *role == SpecFileRole::Library {
                     check(
                         safe_relative(&file.path).is_ok(),

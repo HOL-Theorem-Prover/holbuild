@@ -139,7 +139,9 @@ fn dispatch_command(invocation: &Invocation, summary: &mut Summary) -> Result<()
         }
         "build" | "action-spec" => build(invocation, summary),
         "exec-action" => exec_action::invoke(invocation),
-        "run-action" => run_action::run(run_action::Options::parse(invocation)?),
+        "run-action" => {
+            run_action::run(run_action::Options::parse(invocation)?, &mut summary.fleet)
+        }
         "sandbox-check" => exec_action::sandbox_check(),
         "context" => context(invocation),
         "buildhol" => buildhol(invocation),

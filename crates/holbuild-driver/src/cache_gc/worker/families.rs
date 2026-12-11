@@ -57,25 +57,7 @@ impl<'a> Inventory<'a> {
         for path in shared_children(&modules)? {
             inventory.push(path, Family::Module, None)?;
         }
-        let toolchains = root.join("hol-toolchains");
-        for path in children(&toolchains)? {
-            if path.ends_with(".trash") {
-                for retired in children(&path)? {
-                    inventory.push(
-                        retired,
-                        Family::ToolchainTrash,
-                        Some(SystemTime::UNIX_EPOCH),
-                    )?;
-                }
-            } else if path.is_dir()
-                && !path.is_symlink()
-                && name(&path).is_some_and(|entry| !entry.starts_with('.'))
-            {
-                let time =
-                    modified(&path.join("last-used")).or_else(|| modified(&path.join("build.ok")));
-                inventory.push(path, Family::Toolchain, time)?;
-            }
-        }
+        inventory.read_toolchains(&root.join("hol-toolchains"))?;
         for (path, family) in checkpoints::families(&roots.private)? {
             inventory.entries.push(Entry {
                 family: Family::Private,
@@ -94,6 +76,31 @@ impl<'a> Inventory<'a> {
             .entries
             .sort_unstable_by_key(|entry| (entry.young, entry.time));
         Ok(inventory)
+    }
+
+    fn read_toolchains(&mut self, root: &Path) -> Result<()> {
+        if root.is_symlink() {
+            return Ok(());
+        }
+        for path in children(root)? {
+            if path.ends_with(".trash") {
+                for retired in children(&path)? {
+                    self.push(
+                        retired,
+                        Family::ToolchainTrash,
+                        Some(SystemTime::UNIX_EPOCH),
+                    )?;
+                }
+            } else if path.is_dir()
+                && !path.is_symlink()
+                && name(&path).is_some_and(|entry| !entry.starts_with('.'))
+            {
+                let time =
+                    modified(&path.join("last-used")).or_else(|| modified(&path.join("build.ok")));
+                self.push(path, Family::Toolchain, time)?;
+            }
+        }
+        Ok(())
     }
 
     fn read_actions(&mut self, started: SystemTime) -> Result<()> {
@@ -167,6 +174,11 @@ impl<'a> Inventory<'a> {
 
     fn remove(&mut self, entry: &Entry) -> Result<u64> {
         let path = &entry.path;
+        if matches!(entry.family, Family::Toolchain | Family::ToolchainTrash)
+            && self.root.join("hol-toolchains").is_symlink()
+        {
+            return Ok(0);
+        }
         let removed = match &entry.family {
             Family::Action(blobs) => return self.remove_action(entry, blobs),
             Family::Orphan => self.remove_blob(path)?,
@@ -203,9 +215,12 @@ impl<'a> Inventory<'a> {
         fs::create_dir_all(lock.parent().expect("action lock shard"))?;
         let cache = FileCache { root: self.root };
         {
-            let Some(_action) = RecordLock::try_exclusive(&lock)? else {
+            let Some(action) = RecordLock::try_exclusive(&lock)? else {
                 return Ok(0);
             };
+            if !action.at_path(&lock) {
+                return Ok(0);
+            }
             let removed = cache.mutate(|| {
                 if action_time(&entry.path) != Some(entry.time) {
                     return Ok(false);

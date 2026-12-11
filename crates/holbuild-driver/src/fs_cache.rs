@@ -173,7 +173,12 @@ impl FileCache<'_> {
 
     pub(crate) fn inventory<T>(&self, body: impl FnOnce() -> Result<T>) -> Result<T> {
         let _threads = MUTATING_MANIFEST.lock().expect("cache mutation lock");
-        let _commit = RecordLock::exclusive(&self.locks()?.join("commit.lock"))?;
+        let path = self.locks()?.join("commit.lock");
+        let _commit = if let Some(lock) = RecordLock::try_exclusive(&path)? {
+            lock
+        } else {
+            RecordLock::exclusive(&path)?
+        };
         body()
     }
 

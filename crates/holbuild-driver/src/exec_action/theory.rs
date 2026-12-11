@@ -2,7 +2,6 @@ mod policy;
 mod spec;
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -24,7 +23,7 @@ use crate::toolchain::{Kernel, Toolchain};
 use self::policy::WorkerPolicy;
 use self::spec::TheorySpec;
 use super::inputs::WorkerFiles;
-use super::{Failure, Options, RUN_LOG, diagnostics, fail, now_ms, reject, trust};
+use super::{Failure, Options, RUN_LOG, diagnostics, fail, now_ms, reject};
 
 pub(super) fn execute(
     action: &ActionSpec,
@@ -46,13 +45,9 @@ pub(super) fn execute(
     let source = stage_source(&plan, root, &inputs)?;
     let analysis = Analysis::new(&toolchain, cache_dir, 1);
     let cancel = Cancellation::default();
-    let mut env = Vec::new();
-    let home = root.join(".holbuild/home");
-    fs::create_dir_all(&home)?;
-    for var in ["HOME", "XDG_CACHE_HOME"] {
-        env.push((var.into(), home.clone().into_os_string()));
-    }
-    let worker = WorkerChild { env };
+    let worker = WorkerChild {
+        env: super::private_environment(root)?,
+    };
     let theory = Theory::new(
         &root.join(".holbuild"),
         &source,
@@ -103,7 +98,6 @@ pub(super) fn execute(
 }
 
 fn toolchain(action: &ActionSpec, cache_dir: &Path, remote: &CacheClient) -> Result<Toolchain> {
-    trust::require(&action.toolchain, cache_dir)?;
     let toolchain = Toolchain::ensure(
         &GitDependency {
             git: action.toolchain.git.clone(),

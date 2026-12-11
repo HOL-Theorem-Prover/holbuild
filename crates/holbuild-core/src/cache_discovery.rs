@@ -97,6 +97,7 @@ impl CacheDiscovery {
             .map_err(io::Error::other)?;
         self.config.apply(request.headers_mut(), None)?;
         let timeout = HttpTimeout {
+            connect: None,
             total: Some(Duration::from_secs(5)),
             stall: Some(Duration::from_secs(2)),
         };

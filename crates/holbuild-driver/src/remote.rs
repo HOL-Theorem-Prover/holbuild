@@ -21,6 +21,8 @@ use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::{Handle, Signals};
 use uuid::Uuid;
 
+use crate::command_summary::{FleetSummary, fleet_now};
+
 use self::endpoint::Endpoint;
 use self::events::Events;
 
@@ -40,6 +42,7 @@ pub(crate) struct SubmitOptions<'a> {
     pub(crate) kind: SubmitKind<'a>,
     pub(crate) max_heap: Option<u32>,
     pub(crate) wait_unreachable: bool,
+    pub(crate) reattach: Option<String>,
     pub(crate) detach: bool,
 }
 
@@ -76,7 +79,6 @@ impl SubmitKind<'_> {
                 if let Some(limit) = build.speculative_loading {
                     query.append_pair("speculative_loading", &limit.to_string());
                 }
-                query.append_pair("probe", if build.probe { "true" } else { "false" });
             }
         }
     }
@@ -104,11 +106,17 @@ impl Coordinator {
         &self,
         batch: &BatchSubmission,
         options: &SubmitOptions<'_>,
+        summary: &mut FleetSummary,
     ) -> Result<BatchOutcome> {
         let stream = HttpClient::new();
         let interrupt = Interrupt::install(stream.clone())?;
         let request_id = Uuid::new_v4().to_string();
+        let start = fleet_now();
         let submitted = self.submit(batch, options, &request_id, &stream, &interrupt);
+        if let Ok(id) = &submitted {
+            summary.submitted(id);
+        }
+        summary.phase("remote_exec.submit", start);
         let id = submitted
             .as_ref()
             .map_or(request_id.as_str(), String::as_str);
@@ -116,11 +124,15 @@ impl Coordinator {
             eprintln!("holbuild: remote batch {id}");
             if options.detach {
                 Ok(BatchOutcome {
+                    id: id.clone(),
                     verdict: None,
                     events: Events::default(),
                 })
             } else {
-                self.follow(id, &stream, &interrupt)
+                let reattach = options.reattach.as_deref();
+                summary.followed(id, |summary| {
+                    self.follow(id, &stream, &interrupt, summary, reattach)
+                })
             }
         });
         if interrupt.stopped() {
@@ -133,10 +145,17 @@ impl Coordinator {
         result.expect("a submitted batch was handled")
     }
 
-    pub(crate) fn attach(&self, id: &str) -> Result<BatchOutcome> {
+    pub(crate) fn attach(
+        &self,
+        id: &str,
+        summary: &mut FleetSummary,
+        reattach: Option<&str>,
+    ) -> Result<BatchOutcome> {
         let stream = HttpClient::new();
         let interrupt = Interrupt::install(stream.clone())?;
-        let result = self.follow(id, &stream, &interrupt);
+        let result = summary.followed(id, |summary| {
+            self.follow(id, &stream, &interrupt, summary, reattach)
+        });
         if interrupt.stopped() {
             self.interrupted(id);
             bail!("interrupted");
@@ -158,6 +177,10 @@ impl Coordinator {
         if let Some(max) = options.max_heap {
             url.query_pairs_mut()
                 .append_pair("max_heap_mb", &max.to_string());
+        }
+        if let SubmitKind::Build(build) = &options.kind {
+            url.query_pairs_mut()
+                .append_pair("probe", if build.probe { "true" } else { "false" });
         }
         let mut delays = retry_delays().into_iter();
         loop {
@@ -206,7 +229,14 @@ impl Coordinator {
         }
     }
 
-    fn follow(&self, id: &str, client: &HttpClient, interrupt: &Interrupt) -> Result<BatchOutcome> {
+    fn follow(
+        &self,
+        id: &str,
+        client: &HttpClient,
+        interrupt: &Interrupt,
+        summary: &mut FleetSummary,
+        reattach: Option<&str>,
+    ) -> Result<BatchOutcome> {
         let url = self.service.route(&["v1", "batches", id, "events"]);
         let mut delays = retry_delays().into_iter();
         let mut events = Events::default();
@@ -216,6 +246,7 @@ impl Coordinator {
                 client,
                 request,
                 HttpTimeout {
+                    connect: None,
                     total: None,
                     stall: Some(STREAM_STALL),
                 },
@@ -223,15 +254,16 @@ impl Coordinator {
             let before = events.changes();
             let problem = match response {
                 Ok(response) if response.status().is_success() => {
-                    match read_stream(response, &mut events) {
+                    match read_stream(response, &mut events, |action| summary.action(id, action)) {
                         Ok(verdict) => {
                             events.report_end(id, verdict.state);
                             return Ok(BatchOutcome {
+                                id: id.to_owned(),
                                 verdict: Some(verdict),
                                 events,
                             });
                         }
-                        Err(error) => format!("lost the event stream for batch {id}: {error:#}"),
+                        Err(_) => format!("lost the event stream for batch {id}"),
                     }
                 }
                 Ok(response) if response.status().is_server_error() => format!(
@@ -254,12 +286,21 @@ impl Coordinator {
                 bail!("interrupted");
             }
             let delay = if before == events.changes() {
-                delays
-                    .next()
-                    .with_context(|| format!("{problem}; batch {id} is left running"))?
+                delays.next()
             } else {
                 delays = retry_delays().into_iter();
-                Duration::from_secs(1)
+                Some(Duration::from_secs(1))
+            };
+            let Some(delay) = delay else {
+                let progress = events.progress();
+                let suffix = if let Some(args) = reattach {
+                    format!("; reattach with --attach {id}{args}")
+                } else if self.cancel(id, REQUEST_TIME) {
+                    ", cancelled the batch".to_owned()
+                } else {
+                    String::new()
+                };
+                bail!("{problem}; {progress}{suffix}");
             };
             eprintln!("holbuild: {problem}; reattaching");
             interrupt.delay(delay)?;
@@ -299,21 +340,37 @@ impl Coordinator {
 }
 
 pub(crate) struct BatchOutcome {
+    pub(crate) id: String,
     pub(crate) verdict: Option<BatchEvent>,
     events: Events,
 }
 
 impl BatchOutcome {
+    pub(crate) fn progress(&self) -> String {
+        self.events.progress()
+    }
+
+    pub(crate) fn actions(&self) -> impl Iterator<Item = &holbuild_core::ActionEvent> {
+        self.events.actions()
+    }
+
     pub(crate) fn action(&self, key: &str) -> Option<&holbuild_core::ActionEvent> {
         self.events.action(key)
     }
 }
 
-fn read_stream(response: Response<HttpBody>, events: &mut Events) -> Result<BatchEvent> {
+fn read_stream(
+    response: Response<HttpBody>,
+    events: &mut Events,
+    mut observe: impl FnMut(&holbuild_core::ActionEvent),
+) -> Result<BatchEvent> {
     let mut reader = BatchEventReader::new(BufReader::new(response.into_body().into_reader()));
     while let Some(event) = reader.read()? {
         match event {
-            BatchStreamEvent::Action(action) => events.update(action),
+            BatchStreamEvent::Action(action) => {
+                observe(&action);
+                events.update(*action);
+            }
             BatchStreamEvent::Batch(verdict) => return Ok(verdict),
         }
     }
@@ -322,6 +379,7 @@ fn read_stream(response: Response<HttpBody>, events: &mut Events) -> Result<Batc
 
 fn request_timeout(time: Duration) -> HttpTimeout {
     HttpTimeout {
+        connect: None,
         total: Some(time),
         stall: Some(time),
     }

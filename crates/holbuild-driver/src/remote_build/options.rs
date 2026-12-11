@@ -20,6 +20,18 @@ pub(crate) enum RemoteMode {
 }
 
 impl RemoteOptions {
+    pub(super) fn reattach_args(&self) -> String {
+        use std::fmt::Write as _;
+        let mut args = String::new();
+        if self.priority != 0 {
+            let _ = write!(args, " --priority {}", self.priority);
+        }
+        if let Some(loading) = self.speculative_loading {
+            let _ = write!(args, " --speculative-loading={loading}");
+        }
+        args
+    }
+
     pub(crate) fn read(invocation: &Invocation) -> Result<Option<Self>> {
         let Some(coordinator) = invocation.value("remote-exec") else {
             return Ok(None);
