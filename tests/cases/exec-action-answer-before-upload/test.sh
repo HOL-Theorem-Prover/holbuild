@@ -1051,3 +1051,71 @@ expect_exec_action cold-upload-fails 1 "status=failed" "failure=proof"
 published cold-upload-fails failed
 require_grep 'shared-heap publish .* result=failed checkpoints=0$' "$tmpdir/cold-upload-fails.log"
 require_no_file "$marker"
+
+# The marked worker's early result carries timings and handles while the
+# saved checkpoints are still waiting to upload.
+write_marked_t() {
+  write_t "$@"
+  sed -i '/^Theorem t1:/e cat' "$project/src/TScript.sml" <<'SML'
+val goal_clock_armed = ref false
+fun arm_goal_clock g = (goal_clock_armed := true; ALL_TAC g)
+val _ = temp_add_user_printer ("proof-step-clock", ``(1:num)``,
+  fn _ => fn _ => fn _ => fn (ppfns : term_pp_types.ppstream_funs) =>
+  fn _ => fn _ => fn _ =>
+    (if !goal_clock_armed then
+       TextIO.output (TextIO.stdErr, "\nproof-step-printer-us=" ^
+         LargeInt.toString (Time.toMicroseconds (Time.now ())) ^ "\n")
+     else ();
+     #add_string ppfns "1"))
+SML
+}
+write_marked_t 2 "marked seed"
+export_t marked-seed --probes-may-follow
+worker marked-seed a1
+expect_exec_action marked-seed 1 "status=failed" "failure=proof"
+
+extra_step='arm_goal_clock >> (fn g => (ignore (cheat g); ALL_TAC g)) >> ' write_marked_t 3 "marked early"
+export_t marked-early --probes-may-follow
+start marked-early a1 --last-host --inline-log
+pending marked-early
+failed marked-early "marked early"
+early_log="$tmpdir/remote/cas/$(result_log_hash "$tmpdir/marked-early.result")"
+require_grep '^holbuild probe-points-end$' "$early_log"
+expect_exec_action_inline_log marked-early
+
+PYTHONPATH="$HOLBUILD_ROOT/python" python3 - "$early_log" \
+  "$project/src/TScript.sml" "$tmpdir/host-a-store" "$fresh_log" "$tmpdir/marked-early.result" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+from holbuild_checkout import ProofExecutionOutcome, ProofRun, deducted_proof_time_us
+
+text = Path(sys.argv[1]).read_text()
+source = Path(sys.argv[2]).read_bytes()
+assert ProofRun.from_log(Path(sys.argv[4]).read_text(), run_id=None) is None
+result = Path(sys.argv[5]).read_text()
+run_id = re.search(r"^proof-attempt=(.+)$", result, re.MULTILINE).group(1)
+run = ProofRun.from_log(text, run_id=run_id)
+assert run is not None
+points = [line for line in text.splitlines() if line.startswith("holbuild probe-point\t")]
+assert len(points) == 2 and all(f"\tattempt={run.run_id}" in point for point in points)
+failed_point, = [point for point in points if "\tkind=failed\t" in point]
+point_fields = dict(field.split("=", 1) for field in failed_point.split("\t")[1:])
+family = Path(sys.argv[3]) / point_fields["family"]
+generation = family / f"{point_fields['point']}.{point_fields['gen']}.gen"
+saved_state = generation.read_text().splitlines()[0].split()[1]
+saved_us = (family / saved_state).stat().st_mtime_ns // 1000
+failure, = [step for step in run.executions if step.outcome is ProofExecutionOutcome.REPORTED_FAILURE]
+assert source[failure.start_byte:failure.end_byte] == b'FAIL_TAC "marked early failure"'
+assert deducted_proof_time_us(run.executions, failure.start_byte) == failure.ended_us - failure.began_us
+printing = tuple(map(int, re.findall(r"^proof-step-printer-us=(\d+)$", text, re.MULTILINE)))
+nested, = [step for step in run.executions if step.probe_us > 0]
+assert any(nested.began_us <= timestamp <= nested.ended_us for timestamp in printing)
+assert deducted_proof_time_us((nested,), nested.start_byte) == nested.ended_us - nested.began_us - nested.probe_us
+printing_us = min(timestamp for timestamp in printing if timestamp >= failure.ended_us)
+assert max(step.ended_us for step in run.executions) <= printing_us <= saved_us
+PY
+
+finish marked-early
+expect_exec_action marked-early 1 "status=failed" "failure=proof"

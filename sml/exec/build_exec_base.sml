@@ -263,7 +263,50 @@ fun checkpoint_ok_path path = HolbuildCheckpointStore.ok_path path
    probe_points_runtime.sml's). *)
 val probe_config_file = ".holbuild/probe-points"
 val probe_handles_file = "handles"
+val proof_executions_file = "executions"
 val probe_failed_file = "failed"
+
+(* Worker uploads retain the last 48 MiB, including this entire footer. *)
+val proof_log_footer_limit = 47 * 1024 * 1024
+
+fun read_proof_executions path =
+  let
+    val invalid = Error "invalid proof execution file"
+    fun regular status = if Posix.FileSys.ST.isReg status then status else raise invalid
+    fun identity status = (Posix.FileSys.ST.dev status, Posix.FileSys.ST.ino status)
+    fun read expected =
+      let
+        val (input, opened) = HolbuildFileUtil.open_regular path
+        fun chunks remaining parts =
+          case TextIO.inputN (input, Int.min (65536, remaining + 1)) of
+              "" => String.concat (rev parts)
+            | part => if size part > remaining then raise Error "proof execution file exceeds the retained log tail"
+                      else chunks (remaining - size part) (part :: parts)
+      in
+        ((if identity expected = identity opened andalso identity opened = identity (regular (Posix.FileSys.lstat path))
+          then chunks proof_log_footer_limit [] else raise invalid)
+         before TextIO.closeIn input)
+        handle e => ((TextIO.closeIn input handle _ => ()); raise e)
+      end
+    fun natural text =
+      case LargeInt.fromString text of
+          SOME n => if n >= 0 andalso LargeInt.toString n = text then n else raise invalid
+        | NONE => raise invalid
+    fun valid row =
+      case String.fields (fn c => c = #"\t") row of
+          ["holbuild proof-execution", first, last, began, ended, excluded, status] =>
+            natural first <= natural last andalso natural ended - natural began >= natural excluded andalso
+            List.exists (fn state => status = state) ["finished", "failed", "reported-failure", "retried"]
+        | _ => false
+    val status = SOME (regular (Posix.FileSys.lstat path))
+      handle e as OS.SysErr (_, code) => if code = SOME Posix.Error.noent then NONE else raise e
+    val text = case status of NONE => "" | SOME status => read status
+    val lines = String.fields (fn c => c = #"\n") text
+  in
+    case rev lines of
+        "" :: rows => if List.all valid rows then text else raise invalid
+      | _ => raise invalid
+  end
 
 (* Whether this build prints the handles it finds in worker logs: a marked one. *)
 val show_probe_handles = ref false
@@ -276,6 +319,7 @@ fun probe_attempt_id () = getOpt (!probe_attempt, HolbuildTempPath.new_token ())
 (* Whether storing a marked action's states or handles failed: the host's
    failure, whatever the child's status. *)
 val probe_storage_failed = ref false
+val proof_footer_written = ref false
 
 fun probe_handles text = List.filter (fn line => line <> "") (String.fields (fn c => c = #"\n") text)
 
@@ -287,6 +331,9 @@ val probe_block_end = "holbuild probe-points-end"
 
 fun probe_block handles =
   String.concat (map (fn line => "\n" ^ line) (probe_block_marker :: handles @ [probe_block_end]))
+
+fun proof_execution_block run_id rows =
+  "\nholbuild proof-executions-v1\t" ^ run_id ^ "\n" ^ rows ^ "holbuild proof-executions-end\n"
 
 fun probe_handle_block log =
   let
@@ -306,7 +353,8 @@ fun probe_handle_block log =
 fun echoed_log text =
   if not (!show_probe_handles) then text
   else String.concatWith "\n"
-    (List.filter (fn line => not (String.isPrefix "holbuild probe-point" line))
+    (List.filter (fn line => not (String.isPrefix "holbuild probe-point" line orelse
+                                  String.isPrefix "holbuild proof-execution" line))
                  (String.fields (fn c => c = #"\n") text))
 
 fun remove_checkpoint path = HolbuildCheckpointStore.remove_checkpoint path
