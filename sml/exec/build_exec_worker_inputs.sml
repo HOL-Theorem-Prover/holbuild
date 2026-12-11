@@ -1197,12 +1197,15 @@ fun action_already_done known remote root (spec : action_spec) =
   let
     val {sig_path, sml_path, data_path} = #outputs spec
     val stem = Base.drop_suffix ".dat" data_path
-    (* SOME fits once restored, NONE when the restore fails. *)
     fun restored () =
-      (restore_spec_theory remote root (spec_resolver (theory_spec_deps spec))
-         {key = #input_key spec, subject = #package spec ^ ":" ^ #logical spec, stem = stem,
-          extra_outputs = SOME (#extra_outputs spec), requested_timeout = #tactic_timeout spec};
-       SOME (spec_parent_hashes_match known root (theory_spec_deps spec) (Base.in_root root data_path)))
+      let
+        val deps = theory_spec_deps spec
+        val () = ignore (restore_spec_theory remote root (spec_resolver deps)
+          {key = #input_key spec, subject = #package spec ^ ":" ^ #logical spec, stem = stem,
+           extra_outputs = SOME (#extra_outputs spec), requested_timeout = #tactic_timeout spec})
+      in
+        SOME (spec_parent_hashes_match known root deps (Base.in_root root data_path))
+      end
       handle e as HolbuildRemoteCache.Unavailable _ => raise e
            | Actions.DatParentHeaderError msg => (Cache.cache_trace ("cache miss: " ^ #logical spec ^ " (" ^ msg ^ ")"); NONE)
            | _ => NONE

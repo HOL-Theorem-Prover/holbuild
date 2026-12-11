@@ -40,10 +40,19 @@ check-vendored-hol:
 # links one input, so both objects go in an archive, from which the linker takes
 # that main before reaching libpolymain's. Merging them with ld -r instead made
 # GNU ld's LTO plugin crash in some final links.
-bin/holbuild: $(NON_RUNTIME_SOURCES) $(RUNTIME_SOURCES) sml/driver_main.c vendor/hol/REV vendor/hol/FILES $(VENDORED_HOL_FILES) | check-vendored-hol
+# Poly/ML's --error-exit leaves warnings nonfatal. Driver files are loaded
+# by relative sml/ paths, and vendored files by absolute paths.
+bin/holbuild: Makefile $(NON_RUNTIME_SOURCES) $(RUNTIME_SOURCES) sml/driver_main.c vendor/hol/REV vendor/hol/FILES $(VENDORED_HOL_FILES) | check-vendored-hol
 	@mkdir -p bin
-	echo 'val () = use "sml/holbuild-script.sml"; val () = PolyML.export("$@.ml.o", main);' | \
-		HOLBUILD_COMPILE_DATADIR="$(abspath $(DATADIR))" $(POLY) -q --error-exit --gcthreads=1
+	@status=0; output=$$(printf '%s\n' \
+		'val () = PolyML.Compiler.reportDiscardNonUnit := true;' \
+		'val () = use "sml/holbuild-script.sml"; val () = PolyML.export("$@.ml.o", main);' | \
+		HOLBUILD_COMPILE_DATADIR="$(abspath $(DATADIR))" $(POLY) -q --error-exit --gcthreads=1 2>&1) || status=$$?; \
+	if [ -n "$$output" ]; then printf '%s\n' "$$output"; fi; \
+	test "$$status" -eq 0 || exit "$$status"; \
+	if printf '%s\n' "$$output" | grep -Eq '^sml/.*:[0-9]+(\.[0-9]+-[0-9]+)?: warning:'; then \
+		rm -f $@.ml.o; exit 1; \
+	fi
 	$(CC) -c -o $@.main.o sml/driver_main.c
 	rm -f $@.o
 	$(AR) rcs $@.o $@.ml.o $@.main.o
