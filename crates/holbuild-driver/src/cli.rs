@@ -20,8 +20,14 @@ pub(crate) struct BuildInvocation {
     pub(crate) source_dir: Option<PathBuf>,
     pub(crate) targets: Vec<String>,
     pub(crate) execution: ExecutionOptions,
+    pub(crate) mode: BuildMode,
     /// The first word, when `build` was left out and it may be a mistyped command.
     pub(crate) first_word: Option<String>,
+}
+
+pub(crate) enum BuildMode {
+    Local,
+    ActionSpec { upload: bool, cache: Option<String> },
 }
 
 pub(crate) fn parse() -> Result<Invocation> {
@@ -53,14 +59,28 @@ pub(crate) fn parse() -> Result<Invocation> {
         )
         .subcommand(crate::run_action::command())
         .subcommand(crate::exec_action::command())
+        .subcommand(action_spec())
         .subcommand(Command::new("sandbox-check").hide(true))
         .disable_help_subcommand(true);
-    let matches = ExecutionOptions::args(command).get_matches();
+    let matches = ExecutionOptions::args(ExecutionOptions::global_args(command)).get_matches();
     if let Some(command) = matches.subcommand_matches("run-action") {
         return crate::run_action::Options::parse(command).map(Invocation::Run);
     }
     if let Some(command) = matches.subcommand_matches("exec-action") {
         return crate::exec_action::Options::parse(command).map(Invocation::Exec);
+    }
+    if let Some(command) = matches.subcommand_matches("action-spec") {
+        let action = BuildMode::ActionSpec {
+            upload: command.get_flag("upload"),
+            cache: command.get_one::<String>("remote-cache").cloned(),
+        };
+        let targets = command
+            .get_many::<String>("targets")
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        return invocation(&matches, command, targets, None, action);
     }
     if matches.subcommand_matches("sandbox-check").is_some() {
         return Ok(Invocation::SandboxCheck);
@@ -81,11 +101,40 @@ pub(crate) fn parse() -> Result<Invocation> {
         }
         _ => targets.first().cloned(),
     };
+    invocation(&matches, &matches, targets, first_word, BuildMode::Local)
+}
+
+fn invocation(
+    outer: &clap::ArgMatches,
+    options: &clap::ArgMatches,
+    targets: Vec<String>,
+    first_word: Option<String>,
+    mode: BuildMode,
+) -> Result<Invocation> {
     Ok(Invocation::Build(BuildInvocation {
-        jobs: matches.get_one::<NonZeroUsize>("jobs").copied(),
-        source_dir: matches.get_one::<PathBuf>("source-dir").cloned(),
+        jobs: outer.get_one::<NonZeroUsize>("jobs").copied(),
+        source_dir: options.get_one::<PathBuf>("source-dir").cloned(),
         targets,
-        execution: ExecutionOptions::read(&matches)?,
+        execution: ExecutionOptions::read(options)?,
         first_word,
+        mode,
     }))
+}
+
+fn action_spec() -> Command {
+    ExecutionOptions::args(
+        Command::new("action-spec")
+            .about("Export the action specifications of a build without running it")
+            .arg(Arg::new("upload").long("upload").action(ArgAction::SetTrue))
+            .arg(
+                Arg::new("remote-only")
+                    .long("remote-only")
+                    .action(ArgAction::SetTrue),
+            )
+            .arg(
+                Arg::new("targets")
+                    .value_name("TARGET")
+                    .action(ArgAction::Append),
+            ),
+    )
 }

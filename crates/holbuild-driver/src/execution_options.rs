@@ -37,7 +37,7 @@ pub(crate) struct ExecutionOptions {
 }
 
 impl ExecutionOptions {
-    pub(crate) fn args(command: Command) -> Command {
+    pub(crate) fn global_args(command: Command) -> Command {
         command
             .arg(
                 Arg::new("cooperate-dir")
@@ -47,6 +47,17 @@ impl ExecutionOptions {
                     .value_parser(value_parser!(OsString)),
             )
             .arg(
+                Arg::new("max-heap")
+                    .long("max-heap")
+                    .global(true)
+                    .value_name("MB")
+                    .value_parser(value_parser!(NonZeroU32)),
+            )
+    }
+
+    pub(crate) fn args(command: Command) -> Command {
+        command
+            .arg(
                 Arg::new("machine-max-mem")
                     .long("machine-max-mem")
                     .value_name("MB")
@@ -55,13 +66,6 @@ impl ExecutionOptions {
             .arg(
                 Arg::new("child-charge")
                     .long("child-charge")
-                    .value_name("MB")
-                    .value_parser(value_parser!(NonZeroU32)),
-            )
-            .arg(
-                Arg::new("max-heap")
-                    .long("max-heap")
-                    .global(true)
                     .value_name("MB")
                     .value_parser(value_parser!(NonZeroU32)),
             )

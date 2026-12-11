@@ -35,6 +35,10 @@ pub(crate) struct Node<'a> {
 }
 
 impl Node<'_> {
+    pub(crate) fn source_hash(&self) -> &str {
+        &self.source_hash
+    }
+
     pub(crate) fn dependencies(&self) -> &[usize] {
         &self.dependencies
     }
@@ -126,6 +130,16 @@ impl<'a> Plan<'a> {
     pub(crate) fn self_key(&self, node: &Node<'_>, toolchain_key: &str) -> String {
         let deps = self.action_deps(node, None);
         node.action_text(toolchain_key, &deps).self_key()
+    }
+
+    pub(crate) fn render_action_text(
+        &self,
+        node: &Node<'_>,
+        toolchain_key: &str,
+        keys: &[String],
+    ) -> String {
+        let deps = self.action_deps(node, Some(keys));
+        node.action_text(toolchain_key, &deps).render()
     }
 
     fn action_deps(&self, node: &Node<'_>, keys: Option<&[String]>) -> Vec<ActionDep> {

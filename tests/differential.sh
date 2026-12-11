@@ -22,7 +22,7 @@ BASE_BIN=$(realpath "$1")
 NEW_BIN=$(realpath "$2")
 FLEET_TOOLCHAIN=${4:-}
 TMP=$(make_temp_dir)
-trap 'cleanup_temp_dir "$TMP"' EXIT
+trap 'cleanup_pids TERM "${server_pid:-}"; cleanup_temp_dir "$TMP"' EXIT
 UNSUPPORTED="not supported by this build yet"
 failed=0
 refused=0
@@ -205,6 +205,44 @@ theory_chain theory-chain-plain
 compare theory-chain-plain . --skip-checkpoints --skip-proof-steps
 theory_chain theory-chain-proof-ir
 compare theory-chain-proof-ir . --skip-checkpoints
+
+theory_spec() {
+  local side=$1 bin=$2 result=$TMP/out/theory-spec/$1
+  shift 2
+  mkdir -p "$result"
+  rm -rf "$P/.holbuild"
+  (
+    use_case_cache "$TMP/cache-$side"
+    cd "$P" || exit
+    "$bin" -j1 --remote-cache "$remote_url" action-spec "$@" > "$result/batch" || exit
+    python3 - "$result" <<'PY'
+from hashlib import sha256
+from pathlib import Path
+import sys
+
+result = Path(sys.argv[1])
+spec_dir = Path(".holbuild/action-specs")
+for row in (result / "batch").read_text().splitlines()[1:]:
+    kind, *fields = row.split()
+    if kind == "action":
+        key, ac_key, spec, label = fields
+        data = (spec_dir / spec).read_bytes()
+        assert sha256(data).hexdigest() == spec
+        assert sha256(data.split(b"\naction-text\n", 1)[1]).hexdigest() == key
+        assert sha256(f"holbuild-remote-ac-v1\n{key}\n".encode()).hexdigest() == ac_key
+        (result / f"{label}.spec").write_bytes(data)
+assert len(list(result.glob("*.spec"))) == 2
+PY
+  )
+}
+
+start_remote_cache_server "$TMP/theory-spec-remote" "$TMP/theory-spec-server" || exit 1
+if theory_spec base "$BASE_BIN" --skip-checkpoints LeafTheory &&
+   theory_spec new "$NEW_BIN" --skip-checkpoints LeafTheory; then
+  verdict theory-spec "$TMP/out/theory-spec/base" "$TMP/out/theory-spec/new"
+else
+  failed=1
+fi
 
 project theory-static-error
 write_action_theorem "$P" Fail "" fails "unknown_tactic"

@@ -25,6 +25,7 @@ mod sources;
 mod targets;
 mod theory;
 mod theory_keys;
+mod theory_specs;
 mod toolchain;
 
 use std::env;
@@ -37,7 +38,7 @@ use std::time::Instant;
 use anyhow::Result;
 
 use crate::analysis::Analysis;
-use crate::cli::{BuildInvocation, Invocation};
+use crate::cli::{BuildInvocation, BuildMode, Invocation};
 use crate::files::write_atomic;
 use crate::lock::ProjectLock;
 use crate::plan::{Plan, Sigobj};
@@ -72,7 +73,11 @@ fn build(invocation: BuildInvocation) -> Result<()> {
     let started = Instant::now();
     let project = Project::discover(invocation.source_dir)?;
     let holbuild_dir = project.holbuild_dir();
-    let _lock = ProjectLock::acquire(&holbuild_dir, "build")?;
+    let locked_for = match invocation.mode {
+        BuildMode::Local => "build",
+        BuildMode::ActionSpec { .. } => "action-spec",
+    };
+    let _lock = ProjectLock::acquire(&holbuild_dir, locked_for)?;
     let cache_root = toolchain::cache_root()?;
     let toolchain = Toolchain::cached(&project.hol, &cache_root)?;
     let package = Package::of_project(&project);
@@ -92,6 +97,18 @@ fn build(invocation: BuildInvocation) -> Result<()> {
     let plan = Plan::new(&sources, &targets, &analysis, &Sigobj(&sigobj))?;
     let keys = plan.input_keys(&toolchain.action_key);
     let heap_runtime = plan::heap_runtime_key()?;
+    if let BuildMode::ActionSpec { upload, cache } = invocation.mode {
+        return theory_specs::SpecExport {
+            project: &project,
+            plan: &plan,
+            keys: &keys,
+            toolchain_key: &toolchain.action_key,
+            heap_runtime: &heap_runtime,
+            options: &invocation.execution,
+            named_targets: !invocation.targets.is_empty(),
+        }
+        .print(cache.as_deref(), upload);
+    }
     let theory_keys = TheoryKeys {
         plan: &plan,
         toolchain: toolchain.exact_key()?,

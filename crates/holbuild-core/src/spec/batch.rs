@@ -117,6 +117,13 @@ pub struct BatchSubmission {
 impl fmt::Display for BatchSubmission {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(out, "{HEADER}")?;
+        let mut parents: HashMap<&str, Vec<&str>> = HashMap::new();
+        for edge in &self.edges {
+            parents
+                .entry(&edge.input_key)
+                .or_default()
+                .push(&edge.parent);
+        }
         for action in &self.actions {
             let BatchAction {
                 input_key,
@@ -125,9 +132,11 @@ impl fmt::Display for BatchSubmission {
                 theory,
             } = action;
             writeln!(out, "action {input_key} {ac_key} {spec_sha256} {theory}")?;
-        }
-        for edge in &self.edges {
-            writeln!(out, "edge {} {}", edge.input_key, edge.parent)?;
+            if let Some(keys) = parents.get(input_key.as_str()) {
+                for parent in keys {
+                    writeln!(out, "edge {input_key} {parent}")?;
+                }
+            }
         }
         for blob in &self.inline {
             writeln!(out, "inline {} {}", blob.sha256, hex::encode(blob.bytes()))?;
