@@ -11,6 +11,7 @@ source "$SCRIPT_DIR/../../lib/remote_exec.sh"
 
 # Every spec names its dependency lines as a blob of their own.
 export HOLBUILD_TEST_DEPS_BUNDLE_BYTES=0
+export HOLBUILD_NO_BLOB_HARDLINKS=0
 
 # check's own switch, never the caller's.
 unset REMOTE_ONLY
@@ -170,6 +171,8 @@ resubmit memory submitted
 # The fast path sends one batch before planning and skips export.
 batches_before=$(ls "$state"/*.batch | wc -l)
 write_b 2u
+# The next no-op must be able to trust the recorded source stat.
+sleep 1.1
 requests_before=$(wc -l < "$state/requests.log")
 connections_before=$(wc -l < "$state/connections.log")
 touch "$tmpdir/control/overlap-gets-next"
@@ -195,6 +198,23 @@ plan_at=$(grep -o 'name=[a-z_.]*' "$tmpdir/fast.timing" | grep -n -m1 -x 'name=p
 [[ $(ls "$state"/*.batch | wc -l) -eq $((batches_before + 1)) ]] || { echo "not one batch sent" >&2; exit 1; }
 # What the restore would find up to date was checked while the batch ran.
 require_grep "name=remote_exec.settled" "$tmpdir/fast.timing"
+
+sibling=$tmpdir/sibling
+mkdir "$sibling"
+cp -R "$project/holproject.toml" "$project/src" "$sibling/"
+a_dat=$project/.holbuild/obj/src/ATheory.dat
+a_mtime=$(stat -c %y "$a_dat")
+project=$sibling check sibling-restore 0
+require_grep 'ATheory restored from cache' "$tmpdir/sibling-restore.log"
+[[ "$a_dat" -ef "$sibling/.holbuild/obj/src/ATheory.dat" && $(stat -c %y "$a_dat") > "$a_mtime" ]] || {
+  echo "the sibling restore did not refresh the shared theory inode" >&2
+  exit 1
+}
+(cd "$project" && "$HOLBUILD_BIN" gc) > "$tmpdir/gc.log" 2>&1
+require_grep 'cache gc: removed' "$tmpdir/gc.log"
+check after-sibling-gc 0 --verbose
+require_grep 'from record (0 files rehashed, 0 keys changed)' "$tmpdir/after-sibling-gc.log"
+
 write_b 3u A 'FAIL_TAC "edit 3u"'
 # The plan, made while the batch runs, is held at a gate nobody opens: the
 # failure is reported without it.
@@ -244,6 +264,7 @@ import json, sys
 from pathlib import Path
 
 record = json.load(open(sys.argv[1]))
+assert record["local_hol_starts"] == 0, record
 assert {"resubmit.fast", "remote_exec.submit", "remote_exec.report"} <= {p["name"] for p in record["client_phases"]}, record
 [plan] = record["plans"]
 changed = [source["path"] for source in plan["changed_sources"]]
@@ -256,7 +277,6 @@ assert failure["source_path"] == str(Path(sys.argv[3]).resolve()), failure
 PY
 # An ancestor's output lost here stays lost through such a failure, and a
 # passing check restores it.
-a_dat=$project/.holbuild/obj/src/ATheory.dat
 require_file "$a_dat"
 rm "$a_dat"
 write_b 3v A 'FAIL_TAC "edit 3v"'
