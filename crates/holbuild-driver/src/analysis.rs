@@ -9,8 +9,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use holbuild_core::{ChildOutput, ChildSpec, Supervised};
 
+use crate::cancellation::Cancellation;
 use crate::files::write_atomic;
 use crate::kv;
+use crate::machine_memory::MemoryEvents;
 use crate::toolchain::Toolchain;
 use holbuild_core::sha256_hex;
 
@@ -78,6 +80,7 @@ pub(crate) struct Request {
 /// Dependency facts from the project's cache, the shared cache or the analyser.
 pub(crate) struct Analysis<'a> {
     toolchain: &'a Toolchain,
+    worker_env: Option<&'a [(OsString, OsString)]>,
     shared_dir: PathBuf,
     jobs: usize,
 }
@@ -86,9 +89,15 @@ impl<'a> Analysis<'a> {
     pub(crate) fn new(toolchain: &'a Toolchain, cache_root: &Path, jobs: usize) -> Self {
         Self {
             toolchain,
+            worker_env: None,
             shared_dir: cache_root.join("analysis"),
             jobs,
         }
+    }
+
+    pub(crate) fn on_worker(mut self, env: &'a [(OsString, OsString)]) -> Self {
+        self.worker_env = Some(env);
+        self
     }
 
     /// The facts of each request, in order.
@@ -210,10 +219,15 @@ impl<'a> Analysis<'a> {
     }
 
     fn run(&self, files: &[&Path]) -> Result<Vec<Facts>> {
-        parse_response(&self.request(files, &["deps"])?, files)
+        parse_response(&self.request(files, &["deps"], None)?, files)
     }
 
-    pub(crate) fn request(&self, files: &[&Path], wants: &[&str]) -> Result<String> {
+    pub(crate) fn request(
+        &self,
+        files: &[&Path],
+        wants: &[&str],
+        cancel: Option<&Cancellation>,
+    ) -> Result<String> {
         let mut request = ProtocolRequest::new("analyse");
         for (index, file) in files.iter().enumerate() {
             let id = (index + 1).to_string();
@@ -222,7 +236,7 @@ impl<'a> Analysis<'a> {
             fields.extend_from_slice(wants);
             request.line(&fields);
         }
-        self.response(request)
+        self.response(request, cancel)
     }
 
     pub(crate) fn inspect(
@@ -233,7 +247,7 @@ impl<'a> Analysis<'a> {
     ) -> Result<Vec<Vec<String>>> {
         let mut request = ProtocolRequest::new(command);
         request.line(record);
-        let text = self.response(request).map_err(|error| {
+        let text = self.response(request, None).map_err(|error| {
             let mut message = error.to_string();
             if let Ok(text) = fs::read_to_string(source) {
                 crate::diagnostics::annotate_analysed_error(source, &text, &mut message);
@@ -254,12 +268,19 @@ impl<'a> Analysis<'a> {
         Ok(lines.collect())
     }
 
-    fn response(&self, mut request: ProtocolRequest) -> Result<String> {
+    fn response(
+        &self,
+        mut request: ProtocolRequest,
+        cancel: Option<&Cancellation>,
+    ) -> Result<String> {
         request.line(&["end"]);
         for attempt in 0..=KILL_RETRIES {
-            match self.attempt(&request.0)? {
+            if let Some(cancel) = cancel {
+                cancel.check()?;
+            }
+            match self.attempt(&request.0, cancel)? {
                 Ok(text) => return Ok(text),
-                Err(failure) if failure.code == SIGKILL_STATUS && attempt < KILL_RETRIES => {
+                Err(failure) if failure.killed() && attempt < KILL_RETRIES => {
                     eprintln!(
                         "{failure}\nretrying analyser ({}/{KILL_RETRIES})",
                         attempt + 1
@@ -272,7 +293,12 @@ impl<'a> Analysis<'a> {
         bail!("holbuild-hol-analyser failed after {KILL_RETRIES} retries")
     }
 
-    fn attempt(&self, request: &str) -> Result<std::result::Result<String, AttemptFailure>> {
+    fn attempt(
+        &self,
+        request: &str,
+        cancel: Option<&Cancellation>,
+    ) -> Result<std::result::Result<String, AttemptFailure>> {
+        let before = MemoryEvents::read();
         let dir = tempfile::Builder::new()
             .prefix("holbuild-analyser")
             .tempdir()?;
@@ -299,24 +325,49 @@ impl<'a> Analysis<'a> {
             response_path.clone().into_os_string(),
         ])
         .collect();
-        let finished = Supervised::spawn(&ChildSpec {
+        let spec = ChildSpec {
             program: self.toolchain.analyser.clone().into_os_string(),
             args,
-            env: Vec::new(),
+            env: self.worker_env.unwrap_or_default().to_vec(),
             dir: dir.path().to_path_buf(),
-            output: ChildOutput::File(log.clone()),
+            output: ChildOutput::CaptureSeparate {
+                stderr: log.clone(),
+                wait_status: dir.path().join("wait-status"),
+            },
             oom_score: None,
             mutation_lease: None,
-        })?
-        .wait()?;
-        let output = fs::read(&log).unwrap_or_default();
+        };
+        let spawn = || {
+            if self.worker_env.is_some() {
+                Supervised::spawn_isolated(&spec, None)
+            } else {
+                Supervised::spawn(&spec)
+            }
+        };
+        let (child, registration) = if let Some(cancel) = cancel {
+            let (child, registration) = cancel.launch(dir.path(), spawn)?;
+            (child, Some(registration))
+        } else {
+            (spawn()?, None)
+        };
+        let finished = child.wait()?;
+        drop(registration);
+        if let Some(cancel) = cancel {
+            cancel.check()?;
+        }
+        std::io::stdout().write_all(&finished.output).ok();
+        let stderr = fs::read(&log).unwrap_or_default();
         if finished.code != 0 {
             return Ok(Err(AttemptFailure {
                 code: finished.code,
-                detail: String::from_utf8_lossy(&output).into_owned(),
+                signal: finished.signal,
+                pressure: before.change(&MemoryEvents::read()),
+                detail: String::from_utf8_lossy(&stderr).into_owned(),
             }));
         }
-        std::io::stderr().write_all(&output).ok();
+        if cancel.is_none() {
+            std::io::stderr().write_all(&stderr).ok();
+        }
         let response = fs::read_to_string(&response_path).context("analyser wrote no response")?;
         Ok(Ok(response))
     }
@@ -324,22 +375,35 @@ impl<'a> Analysis<'a> {
 
 struct AttemptFailure {
     code: i32,
+    signal: Option<i32>,
+    pressure: String,
     detail: String,
+}
+
+impl AttemptFailure {
+    fn killed(&self) -> bool {
+        self.code == SIGKILL_STATUS
+    }
 }
 
 impl std::fmt::Display for AttemptFailure {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            out,
-            "holbuild-hol-analyser failed: exit status {}",
-            self.code
-        )?;
-        if self.code == SIGKILL_STATUS {
-            write!(
-                out,
-                " (SIGKILL-compatible shell status); kill cause unknown"
-            )?;
+        write!(out, "holbuild-hol-analyser failed: ")?;
+        if let Some(signal) = self.signal {
+            write!(out, "signal {signal}")?;
+            if self.killed() {
+                write!(out, " (SIGKILL)")?;
+            }
+        } else {
+            write!(out, "exit status {}", self.code)?;
+            if self.killed() {
+                write!(out, " (SIGKILL-compatible shell status)")?;
+            }
         }
+        if self.killed() {
+            write!(out, "; kill cause unknown")?;
+        }
+        write!(out, "\n{}", self.pressure)?;
         if !self.detail.is_empty() {
             write!(out, "\n{}", self.detail)?;
         }

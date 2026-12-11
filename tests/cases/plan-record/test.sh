@@ -129,6 +129,17 @@ edit_with_restored_mtime() {
   expect_plan "from record (1 files rehashed, 4 keys changed)" "$p"
 }
 
+warm_edit_skips_discovery() {
+  local p=$tmpdir/warm-edit timing=$tmpdir/warm-edit-timing.log
+  recorded_project "$p"
+  same_stat_edit "$p/src/AScript.sml" a_thm b_thm
+  HOLBUILD_PLAN_RECORD=on HOLBUILD_TIMING_DETAIL=fine HOLBUILD_TIMING_LOG=$timing \
+    expect_plan "from record (1 files rehashed, 4 keys changed)" "$p"
+  require_grep 'name=plan.record' "$timing"
+  require_no_grep 'name=build.inventory.construct' "$timing"
+  require_no_grep 'name=build.plan' "$timing"
+}
+
 rename_over_edit() {
   local p=$tmpdir/rename-over
   recorded_project "$p"
@@ -197,6 +208,20 @@ source_added() {
   expect_plan "full (sources added, removed or renamed in $p/src)" "$p"
 }
 
+source_added_to_empty_directory() {
+  local p=$tmpdir/empty-directory
+  make_project "$p"
+  mkdir -p "$p/src/empty"
+  touch -r "$p/src/empty" "$tmpdir/directory-stamp"
+  sleep 1.1
+  expect_plan "full (no plan record for these inputs)" "$p"
+  expect_plan "from record (0 files rehashed, 0 keys changed)" "$p"
+  theory "$p/src/empty/EScript.sml" E D
+  touch -r "$tmpdir/directory-stamp" "$p/src/empty"
+  expect_plan "full (sources added, removed or renamed in $p/src/empty)" "$p"
+  require_grep 'ETheory' "$tmpdir/plan.log"
+}
+
 source_removed() {
   local p=$tmpdir/source-removed
   recorded_project "$p"
@@ -209,6 +234,18 @@ source_renamed() {
   recorded_project "$p"
   mv "$p/src/Lib.sml" "$p/src/Lib2.sml"
   expect_plan "full (sources added, removed or renamed in $p/src)" "$p"
+}
+
+member_changes_kind() {
+  local p=$tmpdir/member-kind
+  make_project "$p"
+  sed -i 's/members = \["src"\]/members = ["src", "optional"]/' "$p/holproject.toml"
+  touch "$p/optional"
+  expect_plan "full (no plan record for these inputs)" "$p"
+  expect_plan "from record (0 files rehashed, 0 keys changed)" "$p"
+  rm "$p/optional"
+  mkdir "$p/optional"
+  expect_plan "full (a package member appeared or vanished)" "$p"
 }
 
 backup_file_in_source_dir() {
@@ -851,14 +888,17 @@ TOML
 noop
 racy_entries_are_rehashed
 edit_with_restored_mtime
+warm_edit_skips_discovery
 rename_over_edit
 mention_added
 mention_removed
 mention_selects_source
 mention_drops_sources
 source_added
+source_added_to_empty_directory
 source_removed
 source_renamed
+member_changes_kind
 backup_file_in_source_dir
 extra_output_in_source_dir
 hidden_sml_outputs

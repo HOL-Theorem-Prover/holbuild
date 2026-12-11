@@ -7,7 +7,7 @@ use holbuild_core::file_sha256;
 use crate::execution_options::OutputHashes;
 use crate::files::{remove_if_present, write_atomic};
 use crate::kv;
-use crate::plan::{Load, Node, Plan};
+use crate::plan::{Load, LoadOrder, Node, Plan, source_order};
 use crate::sources::{Artifacts, Kind, Source};
 use crate::toolchain::Toolchain;
 
@@ -271,4 +271,57 @@ impl TheoryPaths {
             })
         })
     }
+}
+
+pub(crate) fn relocate_dat(mut sml: String, stage: &Path, installed: &Path) -> String {
+    let installed = installed.to_string_lossy();
+    sml = sml.replace(stage.to_string_lossy().as_ref(), &installed);
+    for ancestor in stage.ancestors().skip(1) {
+        if let Ok(marker) = fs::read_to_string(ancestor.join(".holpath")) {
+            let name = marker.trim_end_matches('\n');
+            if !name.is_empty()
+                && !name.chars().any(char::is_whitespace)
+                && let Ok(relative) = stage.strip_prefix(ancestor)
+            {
+                let name = format!("$({name})/{}", relative.display());
+                sml = sml.replace(&name, &installed);
+            }
+        }
+    }
+    sml
+}
+
+pub(crate) fn ordered_generated_loads(
+    plan: &Plan<'_>,
+    names: impl IntoIterator<Item = String>,
+) -> Result<Vec<String>> {
+    resolve_generated_loads(names, |name| {
+        Ok(plan
+            .nodes
+            .iter()
+            .find(|node| node.source.logical == name)
+            .map(|node| {
+                let source = node.source;
+                (
+                    source_order(source),
+                    load_stem(source).display().to_string(),
+                )
+            }))
+    })
+}
+
+pub(crate) fn resolve_generated_loads(
+    names: impl IntoIterator<Item = String>,
+    resolve: impl Fn(&str) -> Result<Option<(LoadOrder, String)>>,
+) -> Result<Vec<String>> {
+    let mut loads = names
+        .into_iter()
+        .map(|name| {
+            Ok(resolve(&name)?
+                .unwrap_or_else(|| ((0, String::new(), "sigobj".to_owned(), name.clone()), name)))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    loads.sort();
+    loads.dedup();
+    Ok(loads.into_iter().map(|(_, stem)| stem).collect())
 }

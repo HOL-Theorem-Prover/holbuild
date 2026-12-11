@@ -51,11 +51,11 @@ impl Observation {
                 )
             })
             .transpose()?;
-        cancel.check()?;
         self.driver = millis(self.started.instant.elapsed());
-        let child = Supervised::spawn_isolated(spec, lease.as_ref())?;
+        let (child, _registration) = cancel.launch(&spec.dir, || {
+            Supervised::spawn_isolated(spec, lease.as_ref())
+        })?;
         drop(lease);
-        let _registration = cancel.register(&spec.dir, child.canceller());
         let deadline =
             timeout.and_then(|seconds| Instant::now().checked_add(Duration::from_secs(seconds)));
         let (code, timed_out) = if let Some(deadline) = deadline {

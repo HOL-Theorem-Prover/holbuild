@@ -1,9 +1,12 @@
+mod inventory;
+
+pub(crate) use inventory::Inventory;
+
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use indexmap::IndexMap;
@@ -13,7 +16,7 @@ use super::description::{Provenance, fields};
 use super::git::{GitCache, display_git};
 use super::{GeneratorDiagnostics, LocalConfig, MANIFEST_PARSES, Project, manifest_in, under};
 use crate::plan::Plan;
-use crate::sources::{self, Kind, OutputRoot, Package, Source};
+use crate::sources::{Kind, OutputRoot, Source};
 use crate::targets::Selection;
 use crate::toolchain::{self, Kernel, Toolchain};
 
@@ -459,69 +462,6 @@ impl<'a> Graph<'a> {
             settings.push(entry.provenance.output_identity(&entry.project.root));
         }
         Ok(settings)
-    }
-
-    pub(crate) fn sources(&self, toolchain: &Toolchain) -> Result<Vec<Source>> {
-        let toolchain_dir = self.root.root.strip_prefix(&toolchain.holdir).ok();
-        let mut all = self.package_sources(
-            self.root,
-            &self.root.holbuild_dir(),
-            toolchain_dir.map(Path::to_owned),
-            None,
-        )?;
-        let hol = self.implicit_hol(toolchain.holdir.clone())?;
-        all.extend(self.package_sources(
-            &hol,
-            &hol.artifact_root,
-            Some(PathBuf::new()),
-            Some(&self.hol_provenance(toolchain)?),
-        )?);
-        for package in self.packages.values() {
-            all.extend(self.package_sources(
-                &package.project,
-                &package.project.artifact_root,
-                package.toolchain_dir.clone(),
-                Some(&package.provenance),
-            )?);
-        }
-        sources::order(&mut all)?;
-        Ok(all)
-    }
-
-    fn package_sources(
-        &self,
-        project: &Project,
-        artifacts: &Path,
-        toolchain_dir: Option<PathBuf>,
-        provenance: Option<&Provenance>,
-    ) -> Result<Vec<Source>> {
-        let extra_outputs =
-            provenance.map(|from| OutputRoot::new(artifacts, from.output_identity(&project.root)));
-        let package = Arc::new(Package {
-            name: project.name.clone(),
-            root: project.root.clone(),
-            obj_dir: artifacts.join("obj"),
-            actions: Arc::clone(&project.actions),
-            generators: Arc::clone(&project.generators),
-            generator_diagnostics: self.generator_diagnostics,
-            tier: self.tier(project, &mut BTreeSet::new()),
-            is_project_root: project.name == self.root.name,
-            toolchain_dir,
-            extra_outputs,
-        });
-        let mut sources = sources::discover(&project.sources, &package)?;
-        if let Some(outputs) = &package.extra_outputs {
-            outputs.admit(&project.sources, &package, &mut sources)?;
-        }
-        for name in project.actions.keys() {
-            if !sources.iter().any(|source| &source.logical == name) {
-                bail!(
-                    "action policy references unknown target {}:{name}",
-                    project.name
-                );
-            }
-        }
-        Ok(sources)
     }
 
     pub(crate) fn warn_unreachable(&self, sources: &[Source], plan: &Plan<'_>) {

@@ -1,6 +1,14 @@
+mod stamp;
+
+pub(crate) use stamp::{Stamp, Stamped, now as start_observations};
+
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+
+pub(crate) fn readable(path: &Path) -> bool {
+    rustix::fs::access(path, rustix::fs::Access::READ_OK).is_ok()
+}
 
 /// Replaces PATH with TEXT so readers see the old or the new file whole.
 pub(crate) fn write_atomic(path: &Path, text: &str) -> io::Result<()> {

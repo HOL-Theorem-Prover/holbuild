@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use holbuild_core::{SpecFile, file_sha256};
 
-use crate::file_stamp::{Stamp, now};
+use crate::files::{Stamp, start_observations};
 
 pub(crate) struct ExportHashes {
     started_ns: i128,
@@ -19,7 +19,7 @@ struct Fingerprint {
 impl Default for ExportHashes {
     fn default() -> Self {
         Self {
-            started_ns: now(),
+            started_ns: start_observations(),
             by_path: BTreeMap::new(),
         }
     }
@@ -76,7 +76,7 @@ mod tests {
 
     use holbuild_core::sha256_hex;
 
-    use super::{ExportHashes, Stamp, now};
+    use super::{ExportHashes, Stamp, start_observations};
 
     #[test]
     fn stable_identity_reuses_a_hash_and_preserved_mtime_does_not_hide_edits() {
@@ -87,7 +87,7 @@ mod tests {
         let mtime = path.metadata().unwrap().modified().unwrap();
         let before = Stamp::read(&path).unwrap();
         let mut hashes = ExportHashes {
-            started_ns: now() + 2_000_000_000,
+            started_ns: start_observations() + 2_000_000_000,
             ..ExportHashes::default()
         };
         assert_eq!(hashes.digest(&path, before).unwrap(), sha256_hex(&text));

@@ -1,4 +1,6 @@
 mod action_environment;
+mod ahead;
+mod ahead_prediction;
 mod analysis;
 mod archive;
 mod archive_cli;
@@ -20,15 +22,16 @@ mod execution_options;
 mod execution_plan;
 mod extra_outputs;
 mod failure_repl;
-mod file_stamp;
 mod files;
 mod fs_cache;
 mod goal_diagnostic;
 mod kv;
 mod local_heap;
+mod local_pipeline;
 mod lock;
 mod machine_memory;
 mod module_store;
+mod outline;
 mod outputs;
 mod plan;
 mod prelude;
@@ -36,6 +39,7 @@ mod project;
 mod project_inputs;
 mod proof_analysis;
 mod proof_checkpoints;
+mod proof_deferrals;
 mod proof_script;
 mod remote;
 mod remote_build;
@@ -53,6 +57,7 @@ mod theory;
 mod theory_cache;
 mod theory_keys;
 mod theory_manifest;
+mod theory_numbering;
 mod theory_specs;
 mod timing;
 mod toolchain;
@@ -78,7 +83,7 @@ use crate::execution_options::{ExecutionKind, ExecutionOptions};
 use crate::files::write_atomic;
 use crate::fs_cache::FileCache;
 use crate::lock::ProjectLock;
-use crate::plan::{DraftPlan, Plan, PlanRecord, PlanningInputs, Sigobj, start_plan_record};
+use crate::plan::{DraftPlan, Plan, PlanRecord, PlanningInputs, Sigobj};
 use crate::project::{GeneratorDiagnostics, Graph, Project, TacticTimeouts};
 use crate::remote::Coordinator;
 use crate::remote_build::{RemoteBuild, RemoteMode, RemoteOptions};
@@ -339,28 +344,28 @@ impl LocalExecution<'_> {
         summary: &mut Summary,
         inspect: impl FnOnce(&Project, &Plan<'_>, &Toolchain) -> Result<()>,
     ) -> Result<Option<u64>> {
-        let discover = || {
-            let sources = timing::detail("build.inventory.construct", || {
-                graph.sources(self.toolchain)
-            })?;
-            let targets = graph
-                .targets(&sources, request.requested, request.first_word)
-                .inspect_err(|_| PlanRecord::target_error(self.options.mode))?;
-
+        let start = files::start_observations();
+        let fingerprint = graph.planning_inputs(self.toolchain)?;
+        let inventory = graph.inventory(self.toolchain)?;
+        let resolve = |sources: &[sources::Source]| {
+            graph.targets(sources, request.requested, request.first_word)
+        };
+        let discover = |record: &mut PlanRecord| {
+            let sources = record.discover(&inventory)?;
+            let targets = resolve(&sources).inspect_err(|_| record.explain_full())?;
             Ok::<_, anyhow::Error>((sources, targets))
         };
-        let start_ns = start_plan_record();
-        let fingerprint = graph.planning_inputs(self.toolchain)?;
-        let (mut sources, mut targets) = discover()?;
-        let inputs = PlanningInputs {
-            sources: &sources,
-            targets: &targets,
-            target_args: request.requested,
-            settings: &fingerprint,
-            start_ns,
-        };
-        let mut record = PlanRecord::new(self.holbuild, self.options.mode, &inputs)?;
-        let draft = self.draft(&inputs, &mut record)?;
+        let mut record = PlanRecord::new(
+            self.holbuild,
+            self.options.mode,
+            &fingerprint,
+            request.requested,
+            start,
+        )?;
+        let (mut sources, mut targets) = record
+            .restore(&inventory, resolve)
+            .map_or_else(|| discover(&mut record), Ok)?;
+        let draft = self.draft(&sources, &targets, &mut record)?;
         let owners = self.stale_source_owners(&sources, draft.owners())?;
         let plan = if owners.is_empty() || request.dry_run {
             if let Some(owner) = owners.first() {
@@ -373,84 +378,112 @@ impl LocalExecution<'_> {
             let plan = Plan::new(&sources, &owners, self.analysis, self.sigobj)?;
             let keys = plan.input_keys(&self.toolchain.action_key);
             self.execute(&sources, &plan, &keys, None, summary, || {})?;
-            (sources, targets) = discover()?;
-            record.restart(&sources, "theories that write SML sources ran");
+            record.restart("theories that write SML sources ran");
+            (sources, targets) = discover(&mut record)?;
             self.full_plan(&sources, &targets, &mut record)?
         };
-        let plan = self.check_record_roots_and_outputs(&sources, &targets, plan, &mut record)?;
+        let rediscovered =
+            if let Some(reason) = self.record_fallback_reason(&plan, &sources, &record)? {
+                record.restart(&reason);
+                Some(discover(&mut record)?)
+            } else {
+                None
+            };
+        let (sources, targets, plan) = if let Some((sources, targets)) = &rediscovered {
+            (
+                sources,
+                targets,
+                self.full_plan(sources, targets, &mut record)?,
+            )
+        } else {
+            (&sources, &targets, plan)
+        };
         let inputs = PlanningInputs {
-            sources: &sources,
-            targets: &targets,
+            sources,
+            targets,
             target_args: request.requested,
-            settings: &fingerprint,
-            start_ns,
         };
         let keys = timing::value("build.keys", || record.keys(&plan, self.toolchain));
         record.explain(&plan, &keys);
         if record.check() {
             record.say("full (checking the plan record)");
-            let full = timing::phase("build.plan", || {
-                Plan::new(&sources, &targets, self.analysis, self.sigobj)
-            })?;
-            plan.compare_record(&full, &keys, &self.toolchain.action_key)?;
+            self.verify_record(&inventory, sources, &plan, &keys, resolve)?;
         }
         record.remember_toolchain(self.toolchain);
         let record = record.prepare(&plan, &keys, self.toolchain, &inputs);
         if request.warn_unreachable {
-            graph.warn_unreachable(&sources, &plan);
+            graph.warn_unreachable(sources, &plan);
         }
         if request.dry_run {
             record();
             plan.describe(&keys);
             return Ok(None);
         }
-        let work = self.execute(&sources, &plan, &keys, Some(request), summary, record)?;
+        let work = self.execute(sources, &plan, &keys, Some(request), summary, record)?;
         if work.is_some() {
             inspect(self.project, &plan, self.toolchain)?;
         }
         Ok(work)
     }
 
-    fn check_record_roots_and_outputs<'a>(
+    fn verify_record(
         &self,
-        sources: &'a [crate::sources::Source],
-        targets: &[usize],
-        plan: Plan<'a>,
-        record: &mut PlanRecord,
-    ) -> Result<Plan<'a>> {
-        let reason = if let Some(reason) = record.fallback_reason(&plan) {
-            Some(reason)
-        } else if record.restoring()
-            && self.options.uses_proof_steps()
-            && !TacticTimeouts::covers_roots(self.project, sources, &plan)?
-        {
-            Some("a root with its own tactic timeout is not selected".to_owned())
-        } else {
-            None
-        };
-        if let Some(reason) = reason {
-            record.restart(sources, &reason);
-            self.full_plan(sources, targets, record)
-        } else {
-            Ok(plan)
+        inventory: &project::Inventory,
+        sources: &[sources::Source],
+        plan: &Plan<'_>,
+        keys: &[String],
+        resolve: impl Fn(&[sources::Source]) -> Result<Vec<usize>>,
+    ) -> Result<()> {
+        let full_sources = timing::detail("build.inventory.construct", || {
+            inventory.scan(&mut sources::Observations::new(None))
+        })?;
+        let same = sources.len() == full_sources.len()
+            && sources.iter().zip(&full_sources).all(|(a, b)| {
+                a.path == b.path
+                    && a.package.name == b.package.name
+                    && a.relative_path == b.relative_path
+                    && a.logical == b.logical
+                    && a.kind == b.kind
+            });
+        if !same {
+            bail!("plan record check failed: source inventory differs");
         }
+        let full_targets = resolve(&full_sources)?;
+        let full = timing::phase("build.plan", || {
+            Plan::new(&full_sources, &full_targets, self.analysis, self.sigobj)
+        })?;
+        plan.compare_record(&full, keys, &self.toolchain.action_key)
+    }
+
+    fn record_fallback_reason(
+        &self,
+        plan: &Plan<'_>,
+        sources: &[sources::Source],
+        record: &PlanRecord,
+    ) -> Result<Option<String>> {
+        if let Some(reason) = record.fallback_reason(plan) {
+            return Ok(Some(reason));
+        }
+        if record.restoring()
+            && self.options.uses_proof_steps()
+            && !TacticTimeouts::covers_roots(self.project, sources, plan)?
+        {
+            return Ok(Some(
+                "a root with its own tactic timeout is not selected".to_owned(),
+            ));
+        }
+        Ok(None)
     }
 
     fn draft<'a>(
         &self,
-        inputs: &PlanningInputs<'a>,
+        sources: &'a [sources::Source],
+        targets: &[usize],
         record: &mut PlanRecord,
     ) -> Result<DraftPlan<'a>> {
         let restored = record.restoring();
-        let mut draft = || {
-            DraftPlan::with_record(
-                inputs.sources,
-                inputs.targets,
-                self.analysis,
-                self.sigobj,
-                Some(record),
-            )
-        };
+        let mut draft =
+            || DraftPlan::with_record(sources, targets, self.analysis, self.sigobj, Some(record));
         if restored {
             draft()
         } else {
@@ -538,7 +571,7 @@ impl LocalExecution<'_> {
             self.sigobj,
             self.options.uses_proof_steps(),
         )?;
-        if request.is_some() {
+        if request.is_some() && self.invocation.command != "action-spec" {
             dump_keys_if_requested(&theory_keys, keys)?;
         }
         let build = scheduler::Build {

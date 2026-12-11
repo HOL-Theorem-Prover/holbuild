@@ -1,5 +1,7 @@
+mod observations;
 mod overlay;
 
+pub(crate) use observations::{Observation, Observations};
 pub(crate) use overlay::{OutputRoot, discoverable_generated_source};
 
 use std::collections::BTreeMap;
@@ -171,11 +173,17 @@ impl Source {
 }
 
 /// The sources of the project's package, sorted by package and path.
-pub(crate) fn discover(selection: &SourceSelection, package: &Arc<Package>) -> Result<Vec<Source>> {
+pub(crate) fn discover(
+    selection: &SourceSelection,
+    package: &Arc<Package>,
+    observed: &mut Observations,
+    fixed: bool,
+) -> Result<Vec<Source>> {
     let filter = Filter {
         selection,
         package,
         root: &package.root,
+        fixed,
     };
     let mut sources = Vec::new();
     let generated: Vec<_> = package
@@ -187,7 +195,7 @@ pub(crate) fn discover(selection: &SourceSelection, package: &Arc<Package>) -> R
         let path = project::under(&package.root, member);
         let declared = generated.iter().filter(|output| output.starts_with(&path));
         if path.is_dir() {
-            filter.scan(&path, &mut sources)?;
+            filter.scan(&path, &mut sources, observed)?;
         } else if File::open(&path).is_ok() {
             filter.add(&path, &mut sources);
         } else if declared.clone().next().is_none() {
@@ -212,10 +220,17 @@ struct Filter<'a> {
     selection: &'a SourceSelection,
     package: &'a Arc<Package>,
     root: &'a Path,
+    fixed: bool,
 }
 
 impl Filter<'_> {
-    fn scan(&self, dir: &Path, sources: &mut Vec<Source>) -> Result<()> {
+    fn scan(
+        &self,
+        dir: &Path,
+        sources: &mut Vec<Source>,
+        observed: &mut Observations,
+    ) -> Result<()> {
+        let stamp = observed.stamp(dir, self.fixed);
         let entries = match fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return Ok(()),
@@ -223,23 +238,33 @@ impl Filter<'_> {
                 return Err(error).with_context(|| format!("cannot read {}", dir.display()));
             }
         };
+        let mut classified = Vec::new();
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name();
             let hidden = name.as_encoded_bytes().starts_with(b".");
             let file_type = entry.file_type()?;
             let path = entry.path();
+            if stamp.is_some() {
+                classified.extend(observations::classified(&entry, file_type));
+            }
             if file_type.is_symlink() || hidden {
                 continue;
             }
             if file_type.is_dir() {
-                let skip = name == "_build" || project::has_manifest(&path) || self.excluded(&path);
-                if !skip {
-                    self.scan(&path, sources)?;
+                if name != "_build" {
+                    if project::has_manifest(&path) {
+                        observed.boundary(&path, self.fixed);
+                    } else if !self.excluded(&path) {
+                        self.scan(&path, sources, observed)?;
+                    }
                 }
             } else if name.to_str().and_then(classify).is_some() && File::open(&path).is_ok() {
                 self.add(&path, sources);
             }
+        }
+        if let Some(stamp) = stamp {
+            observed.record(dir, stamp, classified);
         }
         Ok(())
     }

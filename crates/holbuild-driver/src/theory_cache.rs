@@ -136,6 +136,26 @@ impl<'a> TheoryCache<'a> {
         }
     }
 
+    pub(crate) fn available(
+        &self,
+        key: &str,
+        policy: &TheoryPolicy,
+        files: &TheoryFiles<'_>,
+    ) -> bool {
+        self.checked(key, policy.required, |manifest| {
+            policy.check(manifest)?;
+            files.check(manifest)
+        })
+        .is_ok_and(|entry| {
+            entry.is_some_and(|entry| {
+                entry
+                    .blobs
+                    .iter()
+                    .all(|blob| self.local.blob(blob).is_file())
+            })
+        })
+    }
+
     pub(crate) fn restore(
         &self,
         key: &str,

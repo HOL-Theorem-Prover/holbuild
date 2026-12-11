@@ -13,9 +13,9 @@ use crate::files::{copy_atomic, write_atomic};
 use crate::fs_cache::{FileCache, touch};
 use crate::kv;
 use crate::outputs::hol_objs_copy;
+use crate::outputs::resolve_generated_loads;
 use crate::plan::LoadOrder;
 use crate::remote::CacheClient;
-use crate::theory::generated_loads;
 use crate::theory_cache::{TheoryCache, TheoryFiles, TheoryPolicy};
 
 use super::path::hex_digest;
@@ -171,7 +171,7 @@ impl<'a> WorkerFiles<'a> {
         directives: &[&SpecDirective],
         metadata: &crate::theory_manifest::TheoryMetadata,
     ) -> Result<()> {
-        let mut stems = generated_loads(metadata, |name| {
+        let mut stems = resolve_generated_loads(metadata.load_names(), |name| {
             self.resolve_load(name, dependencies, directives)
         })?;
         stems.push(sml.display().to_string());

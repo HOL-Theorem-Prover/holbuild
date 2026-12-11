@@ -102,6 +102,10 @@ struct TheoryToolchain {
 }
 
 impl Toolchain {
+    pub(crate) fn tracing(&self) -> bool {
+        matches!(self.kernel, Kernel::Tracing)
+    }
+
     pub(crate) fn holdir_for(
         hol: &GitDependency,
         cache_root: &Path,

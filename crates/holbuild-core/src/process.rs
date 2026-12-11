@@ -27,6 +27,11 @@ pub enum ChildOutput {
     File(PathBuf),
     /// The child's stdout is returned in [`Finished::output`].
     Capture,
+    /// Captures stdout, writes stderr and records the raw wait status.
+    CaptureSeparate {
+        stderr: PathBuf,
+        wait_status: PathBuf,
+    },
 }
 
 pub struct ChildSpec {
@@ -44,6 +49,7 @@ pub struct ChildSpec {
 pub struct Finished {
     /// The child's exit code, 128 plus its signal, or [`SETUP_FAILED`].
     pub code: i32,
+    pub signal: Option<i32>,
     pub output: Vec<u8>,
 }
 
@@ -67,6 +73,7 @@ impl Canceller {
 /// stops the child's process group when cancelled or when this process dies.
 pub struct Supervised {
     supervisor: Child,
+    wait_status: Option<PathBuf>,
     canceller: Canceller,
 }
 
@@ -106,7 +113,12 @@ impl Supervised {
             .args(supervisor_args(spec))
             .envs(spec.env.iter().map(|(name, value)| (name, value)))
             .stdin(Stdio::piped());
-        if matches!(spec.output, ChildOutput::Capture) {
+        let wait_status = if let ChildOutput::CaptureSeparate { wait_status, .. } = &spec.output {
+            Some(wait_status.clone())
+        } else {
+            None
+        };
+        if wait_status.is_some() || matches!(spec.output, ChildOutput::Capture) {
             command.stdout(Stdio::piped());
         }
         let mut supervisor = {
@@ -119,6 +131,7 @@ impl Supervised {
         let parent = supervisor.stdin.take();
         Ok(Self {
             supervisor,
+            wait_status,
             canceller: Canceller(Arc::new(Mutex::new(parent))),
         })
     }
@@ -135,8 +148,19 @@ impl Supervised {
         if let Some(mut stdout) = self.supervisor.stdout.take() {
             stdout.read_to_end(&mut output)?;
         }
-        let code = exit_code(self.supervisor.wait()?);
-        Ok(Finished { code, output })
+        let supervisor_status = self.supervisor.wait()?;
+        let status = self
+            .wait_status
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+            .map_or(supervisor_status, |bytes| {
+                ExitStatus::from_raw(i32::from_ne_bytes(bytes))
+            });
+        Ok(Finished {
+            code: exit_code(status),
+            signal: status.signal(),
+            output,
+        })
     }
 
     /// Waits until the child finishes or cancels its group at the deadline.
@@ -179,11 +203,20 @@ fn spawn_inheriting(command: &mut Command, lease: &File) -> io::Result<Child> {
 
 fn supervisor_args(spec: &ChildSpec) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["--dir".into(), spec.dir.clone().into()];
-    if let ChildOutput::File(log) = &spec.output {
-        args.extend(["--log".into(), log.clone().into()]);
-    }
-    if matches!(spec.output, ChildOutput::Capture) {
-        args.push("--capture".into());
+    match &spec.output {
+        ChildOutput::File(log) => args.extend(["--log".into(), log.clone().into()]),
+        ChildOutput::Capture => args.push("--capture".into()),
+        ChildOutput::CaptureSeparate {
+            stderr,
+            wait_status,
+        } => args.extend([
+            "--capture".into(),
+            "--stderr".into(),
+            stderr.clone().into(),
+            "--wait-status".into(),
+            wait_status.clone().into(),
+        ]),
+        ChildOutput::Inherit => (),
     }
     if let Some(score) = spec.oom_score {
         args.extend(["--oom-score".into(), score.to_string().into()]);
@@ -214,6 +247,8 @@ struct SupervisorRequest {
     dir: PathBuf,
     log: Option<PathBuf>,
     capture: bool,
+    stderr: Option<PathBuf>,
+    wait_status: Option<PathBuf>,
     oom_score: Option<OsString>,
     lease: Option<PathBuf>,
     program: OsString,
@@ -223,6 +258,7 @@ struct SupervisorRequest {
 impl SupervisorRequest {
     fn parse(mut args: impl Iterator<Item = OsString>) -> io::Result<Self> {
         let (mut dir, mut log, mut oom_score, mut lease) = (None, None, None, None);
+        let (mut stderr, mut wait_status) = (None, None);
         let mut capture = false;
         loop {
             let flag = args.next().ok_or_else(|| invalid("missing --"))?;
@@ -237,6 +273,8 @@ impl SupervisorRequest {
             match flag.to_str() {
                 Some("--dir") => dir = Some(PathBuf::from(value)),
                 Some("--log") => log = Some(PathBuf::from(value)),
+                Some("--stderr") => stderr = Some(PathBuf::from(value)),
+                Some("--wait-status") => wait_status = Some(PathBuf::from(value)),
                 Some("--oom-score") => oom_score = Some(value),
                 Some("--lease") => lease = Some(PathBuf::from(value)),
                 _ => return Err(invalid("unknown flag")),
@@ -246,6 +284,8 @@ impl SupervisorRequest {
             dir: dir.ok_or_else(|| invalid("missing --dir"))?,
             log,
             capture,
+            stderr,
+            wait_status,
             oom_score,
             lease,
             program: args.next().ok_or_else(|| invalid("missing program"))?,
@@ -275,7 +315,11 @@ impl SupervisorRequest {
             supervision.finish(child)?;
             return Err(error);
         }
-        supervision.finish(child)
+        let status = supervision.finish(child)?;
+        if let Some(path) = self.wait_status {
+            std::fs::write(path, status.into_raw().to_ne_bytes())?;
+        }
+        Ok(exit_code(status))
     }
 
     fn command(&self) -> io::Result<Command> {
@@ -289,6 +333,9 @@ impl SupervisorRequest {
             command.stdout(file.try_clone()?).stderr(file);
         } else if self.capture {
             command.stdout(Stdio::piped()).stdin(Stdio::null());
+            if let Some(stderr) = &self.stderr {
+                command.stderr(File::create(stderr)?);
+            }
         }
         Ok(command)
     }
@@ -335,7 +382,7 @@ impl Supervision {
         self.changed.notify_all();
     }
 
-    fn finish(&self, mut child: Child) -> io::Result<i32> {
+    fn finish(&self, mut child: Child) -> io::Result<ExitStatus> {
         let pid = Pid::from_child(&child);
         waitid(
             WaitId::Pid(pid),
@@ -350,7 +397,7 @@ impl Supervision {
         }
         state.reaped = true;
         drop(state);
-        Ok(exit_code(child.wait()?))
+        child.wait()
     }
 }
 
@@ -397,6 +444,7 @@ mod tests {
         let child = Supervised {
             canceller: Canceller(Arc::new(Mutex::new(supervisor.stdin.take()))),
             supervisor,
+            wait_status: None,
         };
         let finished = child
             .wait_until(Instant::now() + Duration::from_millis(10))

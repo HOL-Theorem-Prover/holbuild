@@ -68,3 +68,9 @@ pub(crate) fn now() -> i128 {
         .unwrap_or(Duration::ZERO);
     i128::from(time.as_secs()) * SECOND + i128::from(time.subsec_nanos())
 }
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Stamped {
+    pub(crate) stamp: Stamp,
+    pub(crate) racy: bool,
+}

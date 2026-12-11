@@ -1,7 +1,7 @@
 mod inputs;
 mod record;
 
-pub(crate) use record::{PlanningInputs, Session as PlanRecord, start_plan_record};
+pub(crate) use record::{PlanningInputs, Session as PlanRecord};
 
 pub(crate) use inputs::{StagedInput, extra_inputs_key};
 
@@ -766,6 +766,7 @@ fn order<'a>(
                 .iter()
                 .filter(|fact| fact.reason != Reason::DeclaredDependency)
                 .flat_map(ResolvedFact::nodes)
+                .filter(|&id| sources[id].kind != Kind::Sig)
                 .map(|id| position[&id])
                 .collect();
             let loads = node_loads(sources, &sorted, &position, &facts);

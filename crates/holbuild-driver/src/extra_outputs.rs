@@ -63,11 +63,18 @@ pub(crate) fn validate_owners(nodes: &[Node<'_>]) -> Result<()> {
 }
 
 pub(crate) fn declarations(source: &Source) -> impl Iterator<Item = PathBuf> {
-    fs::read_to_string(&source.path)
+    read_declarations(&source.path)
         .into_iter()
-        .flat_map(|text| crate::source_directives::extra_outputs(&text))
-        .filter(|path| declaration_problem(path).is_none())
+        .flatten()
         .map(|path| under(Path::new(source.relative_dir()), &path))
+}
+
+pub(crate) fn read_declarations(path: &Path) -> io::Result<Vec<String>> {
+    let text = fs::read_to_string(path)?;
+    Ok(crate::source_directives::extra_outputs(&text)
+        .into_iter()
+        .filter(|path| declaration_problem(path).is_none())
+        .collect())
 }
 
 fn declaration_problem(declaration: &str) -> Option<&'static str> {
