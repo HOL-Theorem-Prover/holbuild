@@ -634,7 +634,7 @@ echo rx:BTheory > "$state/log-outage"
 run passed-log-outage 1 build --remote-exec "$coordinator" --probes-may-follow BTheory
 rm "$state/log-outage"
 require_grep "could not fetch the remote build log" "$tmpdir/passed-log-outage.log"
-require_no_grep "building locally" "$tmpdir/passed-log-outage.log"
+require_no_grep "building.*locally" "$tmpdir/passed-log-outage.log"
 write_theories cut
 
 # With --remote-only, a HOL toolchain that no cache holds is an error (exit
@@ -2373,7 +2373,7 @@ in_copy marked-failures --remote-cache "$remote_url" build --remote-exec "$coord
 rm "$state/keep-going" "$state/log-outage"
 expect_exit marked-good-outage 1 "$status"
 require_grep "could not fetch the remote build log for rxmarkedfailures:GoodTheory" "$tmpdir/marked-good-outage.log"
-require_no_grep "building locally" "$tmpdir/marked-good-outage.log"
+require_no_grep "building.*locally" "$tmpdir/marked-good-outage.log"
 
 # The same for a passing target whose log holds no block.
 echo rxmarkedfailures:GoodTheory > "$state/strip-probe-block"
@@ -2385,7 +2385,21 @@ in_copy marked-failures --remote-cache "$remote_url" build --remote-exec "$coord
 rm "$state/keep-going" "$state/strip-probe-block"
 expect_exit marked-good-unchecked 1 "$status"
 require_grep "has no probe-points block" "$tmpdir/marked-good-unchecked.log"
-require_no_grep "building locally" "$tmpdir/marked-good-unchecked.log"
+require_no_grep "building.*locally" "$tmpdir/marked-good-unchecked.log"
+
+# The failed proof's own log being out of reach doesn't start its local rerun
+# before the passing target's block is checked.
+echo "(* again *)" >> "$tmpdir/marked-failures/src/GoodScript.sml"
+echo rxmarkedfailures:Bad1Theory > "$state/log-outage"
+echo rxmarkedfailures:GoodTheory > "$state/strip-probe-block"
+: > "$state/keep-going"
+status=0
+in_copy marked-failures --remote-cache "$remote_url" build --remote-exec "$coordinator" \
+  --probes-may-follow Bad1Theory GoodTheory > "$tmpdir/marked-bad-nolog.log" 2>&1 || status=$?
+rm "$state/keep-going" "$state/strip-probe-block" "$state/log-outage"
+expect_exit marked-bad-nolog 1 "$status"
+require_grep "has no probe-points block" "$tmpdir/marked-bad-nolog.log"
+require_no_grep "building.*locally" "$tmpdir/marked-bad-nolog.log"
 
 # Two independent proof failures retain both logs and restore the healthy
 # branch; descendants are skipped rather than reported as extra failures.
