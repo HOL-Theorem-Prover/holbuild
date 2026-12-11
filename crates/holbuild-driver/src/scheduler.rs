@@ -14,6 +14,7 @@ use crate::kv;
 use crate::local_heap::LocalHeap;
 use crate::outputs::Outputs;
 use crate::plan::Node;
+use crate::project::TacticTimeouts;
 use crate::sources::Kind;
 use crate::theory::Theory;
 use crate::theory_keys::TheoryKeys;
@@ -26,6 +27,7 @@ pub(crate) struct Build<'a> {
     pub(crate) context: &'a TheoryKeys<'a>,
     pub(crate) analysis: &'a Analysis<'a>,
     pub(crate) options: &'a ExecutionOptions,
+    pub(crate) tactic_timeouts: &'a TacticTimeouts,
     pub(crate) verbose: bool,
 }
 
@@ -105,7 +107,11 @@ impl Build<'_> {
         let outputs = Outputs::new(self.holbuild, self.toolchain);
         let files = outputs.of(plan, node);
         let theory = node.source.kind == Kind::TheoryScript;
-        let timeout = self.options.proof_timeout(node);
+        let manifest_timeout = self
+            .tactic_timeouts
+            .of(node.source, node.source.package.is_project_root);
+        let budget = self.options.tactic_budget(node, manifest_timeout);
+        let timeout = budget.step;
         let existing = files.metadata().filter(|text| {
             !(self.options.forces(node)
                 || node.policy.always_reexecute
@@ -134,7 +140,7 @@ impl Build<'_> {
             if !cutoff {
                 let context = self.context.output_context(node, self.keys);
                 let heap = self.local_heap(node);
-                Theory::new(self.holbuild, node, key, cancel).build(
+                Theory::new(self.holbuild, node, key, cancel, budget).build(
                     plan,
                     self.toolchain,
                     self.analysis,

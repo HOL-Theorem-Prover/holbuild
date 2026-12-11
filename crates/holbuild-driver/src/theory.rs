@@ -10,7 +10,7 @@ use crate::analysis::Analysis;
 use crate::cancellation::Cancellation;
 use crate::deps_checkpoint::DepsCheckpoint;
 use crate::diagnostics;
-use crate::execution_options::{CheckpointMode, ExecutionOptions, real_text};
+use crate::execution_options::{CheckpointMode, ExecutionOptions, TacticBudget, real_text};
 use crate::files::write_atomic;
 use crate::kv;
 use crate::local_heap::{FileStamp, LocalHeap};
@@ -31,6 +31,7 @@ pub(crate) struct Theory<'a> {
     holbuild_dir: PathBuf,
     node: &'a Node<'a>,
     cancel: &'a Cancellation,
+    budget: TacticBudget,
 }
 
 struct TheoryRun<'a> {
@@ -53,6 +54,7 @@ impl<'a> Theory<'a> {
         node: &'a Node<'a>,
         key: &str,
         cancel: &'a Cancellation,
+        budget: TacticBudget,
     ) -> Self {
         let stage_root = holbuild_dir.join("stage").join(key);
         let relative = node.source.relative_dir();
@@ -73,6 +75,7 @@ impl<'a> Theory<'a> {
             holbuild_dir: holbuild_dir.to_owned(),
             node,
             cancel,
+            budget,
         }
     }
 
@@ -104,7 +107,7 @@ impl<'a> Theory<'a> {
         };
         let scan = options
             .proof_enabled(self.node)
-            .then(|| self.proof_analysis(analysis, options))
+            .then(|| self.proof_analysis(analysis))
             .transpose()?;
         let placed = heap.and_then(|heap| {
             heap.restore(&run.checkpoint, &run.base_state).inspect_err(|error| {
@@ -142,9 +145,8 @@ impl<'a> Theory<'a> {
     ) -> Result<i32> {
         if let Some(scan) = scan {
             let source = self.node.source;
-            let options = run.options;
             let checkpoints =
-                ProofCheckpoints::new(&self.holbuild_dir, source, context, options.tactic_timeout)?;
+                ProofCheckpoints::new(&self.holbuild_dir, source, context, self.budget.step)?;
             let staged = fs::read_to_string(
                 run.toolchain
                     .holdir
@@ -175,6 +177,7 @@ impl<'a> Theory<'a> {
         let resume = run.in_scope && run.options.checkpoints != CheckpointMode::Skip;
         let policy = ScriptPolicy {
             options: run.options,
+            budget: self.budget,
             save: run.saves,
             contexts: run.saves_contexts,
             share: false,
@@ -377,16 +380,12 @@ impl<'a> Theory<'a> {
         self.run(run.toolchain, run.options, &run.base_state, true)
     }
 
-    fn proof_analysis(
-        &self,
-        analysis: &Analysis<'_>,
-        options: &ExecutionOptions,
-    ) -> Result<ProofAnalysis> {
+    fn proof_analysis(&self, analysis: &Analysis<'_>) -> Result<ProofAnalysis> {
         let logical = &self.node.source.logical;
         let mut result = match ProofAnalysis::scan(analysis, &self.node.source.path) {
             Ok(scan) => scan,
             Err(error) => {
-                if let Some(seconds) = options.tactic_timeout {
+                if let Some(seconds) = self.budget.step {
                     bail!(
                         "cannot enforce requested tactic timeout of {}s while building {logical} because theorem instrumentation is unavailable\n{error}",
                         real_text(seconds)

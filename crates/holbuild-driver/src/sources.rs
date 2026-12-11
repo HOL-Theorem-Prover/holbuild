@@ -86,6 +86,7 @@ pub(crate) struct Package {
     pub(crate) generators: Arc<Generators>,
     /// Loads sort by tier first; HOL's own objects come before every package's.
     pub(crate) tier: usize,
+    pub(crate) is_project_root: bool,
     pub(crate) toolchain_dir: Option<PathBuf>,
 }
 

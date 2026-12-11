@@ -6,6 +6,7 @@ mod git;
 mod graph;
 #[cfg(test)]
 mod snapshot;
+mod tactic_timeouts;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -26,6 +27,7 @@ use dependency::{Dependency, DependencyFields, Override, OverrideFields};
 pub(crate) use generators::Generators;
 pub(crate) use git::{display_git, offline, require_online};
 pub(crate) use graph::Graph;
+pub(crate) use tactic_timeouts::TacticTimeouts;
 
 const MANIFEST_NAMES: [&str; 2] = ["holbuild.toml", "holproject.toml"];
 const SUPPORTED_SCHEMA: i64 = 2;

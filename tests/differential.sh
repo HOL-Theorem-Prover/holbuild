@@ -348,6 +348,19 @@ compare theory-chain-plain . --skip-checkpoints --skip-proof-steps
 theory_chain theory-chain-proof-ir
 compare theory-chain-proof-ir . --skip-checkpoints
 
+theory_chain theory-manifest-timeouts
+cat >> "$P/holproject.toml" <<'TOML'
+tactic_timeout = 4.0
+
+[build.root_tactic_timeouts]
+"src/LeafScript.sml" = 1.5
+
+[build.theory_tactic_timeouts]
+StemTheory = 0.6
+TOML
+compare theory-manifest-timeouts . --skip-checkpoints --no-cache
+compare theory-cli-timeout-override . --skip-checkpoints --no-cache --tactic-timeout 2
+
 project theory-static-error
 write_action_theorem "$P" Fail "" fails "unknown_tactic"
 compare theory-static-error . --skip-checkpoints

@@ -37,6 +37,33 @@ enum Force {
     All,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct TacticBudget {
+    pub(crate) step: Option<f64>,
+    pub(crate) heavy: Option<f64>,
+}
+
+#[derive(Clone, Copy)]
+enum TimeoutOverride {
+    Inherit,
+    Set(Option<f64>),
+}
+
+impl TimeoutOverride {
+    fn parse(matches: &ArgMatches, flag: &str) -> Result<Self> {
+        Ok(seconds(matches, flag)?.map_or(Self::Inherit, |value| {
+            Self::Set((value > 0.0).then_some(value))
+        }))
+    }
+
+    fn or(self, default: Option<f64>) -> Option<f64> {
+        match self {
+            Self::Inherit => default,
+            Self::Set(value) => value,
+        }
+    }
+}
+
 pub(crate) struct ExecutionOptions {
     pub(crate) cooperation: Option<Cooperation>,
     pub(crate) max_heap: Option<NonZeroU32>,
@@ -48,8 +75,8 @@ pub(crate) struct ExecutionOptions {
     pub(crate) trace_steps: bool,
     pub(crate) fail_fast: bool,
     pub(crate) checkpoint_seconds: f64,
-    pub(crate) tactic_timeout: Option<f64>,
-    pub(crate) heavy_tactic_timeout: Option<f64>,
+    tactic_timeout: TimeoutOverride,
+    heavy_tactic_timeout: TimeoutOverride,
 }
 
 impl ExecutionOptions {
@@ -136,27 +163,37 @@ impl ExecutionOptions {
             )
     }
 
-    pub(crate) fn proof_timeout(&self, node: &Node<'_>) -> Option<f64> {
-        if self.proof_enabled(node) {
-            self.tactic_timeout
+    pub(crate) fn tactic_budget(&self, node: &Node<'_>, manifest: Option<f64>) -> TacticBudget {
+        let step = if self.proof_enabled(node) {
+            self.tactic_timeout.or(manifest)
         } else {
             None
-        }
+        };
+        let heavy = step.and_then(|seconds| {
+            let doubled = seconds * 2.0;
+            self.heavy_tactic_timeout
+                .or(doubled.is_finite().then_some(doubled))
+        });
+        TacticBudget { step, heavy }
+    }
+
+    pub(crate) fn uses_proof_steps(&self) -> bool {
+        !matches!(self.scope, ProofScope::Plain)
     }
 
     pub(crate) fn includes_package(&self, node: &Node<'_>) -> bool {
-        matches!(self.scope, ProofScope::All) || node.source.package.tier == 1
+        matches!(self.scope, ProofScope::All) || node.source.package.is_project_root
     }
 
     pub(crate) fn proof_enabled(&self, node: &Node<'_>) -> bool {
-        !matches!(self.scope, ProofScope::Plain) && self.includes_package(node)
+        self.uses_proof_steps() && self.includes_package(node)
     }
 
     pub(crate) fn forces(&self, node: &Node<'_>) -> bool {
         match self.force {
             Force::None => false,
             Force::Targets => node.target,
-            Force::Project => node.source.package.tier == 1,
+            Force::Project => node.source.package.is_project_root,
             Force::All => true,
         }
     }
@@ -171,9 +208,6 @@ impl ExecutionOptions {
             matches.get_one("child-charge").copied(),
             max_heap,
         )?;
-        let tactic_timeout = seconds(matches, "tactic-timeout")?.unwrap_or(2.5);
-        let heavy_tactic_timeout =
-            seconds(matches, "heavy-tactic-timeout")?.unwrap_or(tactic_timeout * 2.0);
         Ok(Self {
             cooperation,
             max_heap,
@@ -204,11 +238,8 @@ impl ExecutionOptions {
             trace_steps: matches.get_flag("trace-steps"),
             fail_fast: matches.get_flag("fail-fast"),
             checkpoint_seconds: seconds(matches, "checkpoint-seconds")?.unwrap_or(2.0),
-            tactic_timeout: (tactic_timeout > 0.0).then_some(tactic_timeout),
-            heavy_tactic_timeout: (tactic_timeout > 0.0
-                && heavy_tactic_timeout > 0.0
-                && heavy_tactic_timeout.is_finite())
-            .then_some(heavy_tactic_timeout),
+            tactic_timeout: TimeoutOverride::parse(matches, "tactic-timeout")?,
+            heavy_tactic_timeout: TimeoutOverride::parse(matches, "heavy-tactic-timeout")?,
         })
     }
 }

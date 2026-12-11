@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, anyhow};
 use holbuild_core::prefix_sha256s;
 
-use crate::execution_options::{ExecutionOptions, real_text};
+use crate::execution_options::{ExecutionOptions, TacticBudget, real_text};
 use crate::prelude::{script_source, sml_string};
 use crate::proof_analysis::{Proof, ProofAnalysis, ProofPosition, Step, Termination};
 use crate::proof_checkpoints::{
@@ -30,6 +30,7 @@ pub(crate) struct ProofScript<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct ScriptPolicy<'a> {
     pub(crate) options: &'a ExecutionOptions,
+    pub(crate) budget: TacticBudget,
     pub(crate) save: bool,
     pub(crate) contexts: bool,
     pub(crate) share: bool,
@@ -738,8 +739,8 @@ fn runtime_install(policy: &ScriptPolicy<'_>) -> String {
         policy.contexts,
         policy.share,
         real_text(options.checkpoint_seconds),
-        real(options.tactic_timeout),
-        real(options.heavy_tactic_timeout),
+        real(policy.budget.step),
+        real(policy.budget.heavy),
         sml_string(&policy.timeout_marker.to_string_lossy()),
         options.trace_steps,
     )
