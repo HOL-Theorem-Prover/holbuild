@@ -877,8 +877,10 @@ fn load_order(
     }
 }
 
+pub(crate) type LoadOrder = (usize, String, String, String);
+
 /// Where Holmake puts a project source among a node's loads.
-pub(crate) fn source_order(source: &Source) -> (usize, String, String, String) {
+pub(crate) fn source_order(source: &Source) -> LoadOrder {
     if source.package.name == "hol" {
         return (
             0,

@@ -21,24 +21,25 @@ use crate::status::Mode;
 use self::checkpoint::Start;
 
 pub(crate) fn run(invocation: &Invocation, summary: &mut Summary) -> Result<()> {
+    let remote = invocation.value("remote-exec").is_some();
+    if invocation.flag("remote-only") && !remote {
+        bail!("--remote-only needs --remote-exec URL");
+    }
     let inputs = ProjectInputs::discover(invocation.source_dir.as_deref())?;
     let project = Project::discover(invocation.source_dir.clone())?;
     let cache_root = invocation.cache_root()?;
     let resolved = Resolved::new(invocation, &project, &cache_root)?;
     let command = invocation.command.as_str();
-    if invocation
-        .options
-        .get_one::<String>("remote-exec")
-        .is_some()
-    {
-        bail!("holbuild {command} --remote-exec: not supported by this build yet");
-    }
-    if invocation.options.get_flag("remote-only") {
-        bail!("--remote-only needs --remote-exec URL");
-    }
     let settings = inputs.run();
-    if !settings.loads.is_empty() {
-        crate::build_and_inspect(invocation, &settings.loads, summary, |_, _, _| Ok(()))?;
+    let mut targets = settings.loads.clone();
+    if remote
+        && let Some(target) = Start::remote_target(invocation, &project, &resolved, &cache_root)?
+        && !targets.contains(&target)
+    {
+        targets.push(target);
+    }
+    if !targets.is_empty() {
+        crate::build_and_inspect(invocation, &targets, summary, |_, _, _| Ok(()))?;
     }
     let start = Start::select(
         invocation,

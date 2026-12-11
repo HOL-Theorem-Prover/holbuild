@@ -7,7 +7,7 @@ use anyhow::{Result, bail};
 
 use crate::cli::Invocation;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ActionEnvironment {
     tools: Option<PathBuf>,
     scratch: Vec<PathBuf>,

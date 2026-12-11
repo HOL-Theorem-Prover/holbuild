@@ -2,11 +2,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use holbuild_core::{ChildSpec, Supervised};
 
+use crate::cancellation::Cancellation;
 use crate::machine_memory::Cooperation;
+use crate::status::Mode;
 
 pub(super) struct Observation {
     started: Stamp,
     outcome: Option<Outcome>,
+    driver: u64,
 }
 
 struct Stamp {
@@ -29,6 +32,7 @@ impl Observation {
         Self {
             started: Stamp { epoch, instant },
             outcome: None,
+            driver: 0,
         }
     }
 
@@ -37,11 +41,20 @@ impl Observation {
         spec: &ChildSpec,
         cooperation: Option<&Cooperation>,
         timeout: Option<u64>,
+        cancel: &Cancellation,
     ) -> anyhow::Result<Outcome> {
         let lease = cooperation
-            .map(|cooperation| cooperation.reserve_until(|| false, |_| Ok(())))
+            .map(|cooperation| {
+                cooperation.reserve_until(
+                    || cancel.stopped(),
+                    |detail| Mode::Normal.waiting_for_memory(None, detail),
+                )
+            })
             .transpose()?;
-        let child = Supervised::spawn_isolated(spec, lease.as_ref())?;
+        self.driver = millis(self.started.instant.elapsed());
+        let (child, _registration) = cancel.launch(&spec.dir, || {
+            Supervised::spawn_isolated(spec, lease.as_ref())
+        })?;
         drop(lease);
         let deadline =
             timeout.and_then(|seconds| Instant::now().checked_add(Duration::from_secs(seconds)));
@@ -73,6 +86,7 @@ impl Observation {
                 [
                     ("holend".to_owned(), outcome.end),
                     ("hol".to_owned(), outcome.wall),
+                    ("holdriver".to_owned(), self.driver),
                 ]
             }),
         )

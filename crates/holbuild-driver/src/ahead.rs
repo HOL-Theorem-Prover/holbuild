@@ -145,7 +145,7 @@ impl<'a> Ahead<'a> {
         let source = fs::read_to_string(&node.source.path)?;
         let loads = self.loads(view, ordered_load_names(plan, node));
         let names = predictor.load_names(&parent.name, loads, &source)?;
-        let ordered = self.loads(view, ordered_generated_loads(plan, names));
+        let ordered = self.loads(view, ordered_generated_loads(plan, names)?);
         parent.write_stand_in(self.dir(), ordered)?;
         Ok(())
     }

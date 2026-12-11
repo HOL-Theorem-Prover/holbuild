@@ -28,6 +28,10 @@ impl Stamp {
         })
     }
 
+    pub(crate) fn size(self) -> u64 {
+        self.size
+    }
+
     pub(crate) fn render(self) -> String {
         format!(
             "{:X}\x03{:X}\x03{}\x03{}\x03{}",

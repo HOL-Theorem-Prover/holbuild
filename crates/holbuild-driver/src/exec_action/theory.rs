@@ -11,7 +11,6 @@ use holbuild_core::{
 };
 
 use crate::analysis::Analysis;
-use crate::cancellation::Cancellation;
 use crate::files::copy_atomic;
 use crate::module_store::ModuleStore;
 use crate::project::{GeneratorDiagnostics, Generators, GitDependency};
@@ -29,22 +28,22 @@ use super::{Failure, Options, RUN_LOG, diagnostics, fail, now_ms, reject};
 pub(super) fn execute(
     action: &ActionSpec,
     options: &Options,
-    remote: &CacheClient,
-    cache_dir: &Path,
-    root: &Path,
+    inputs: &WorkerFiles<'_>,
     result: &mut ActionResult,
 ) -> Result<ResultStatus> {
-    let inputs = WorkerFiles::from_inputs(root, remote, &options.blobs)?;
+    let root = inputs.root;
+    let cache_dir = inputs.local.root;
+    let remote = inputs.cache;
     let bundle = inputs.dependency_bundle(action)?;
     let plan = TheorySpec::read(action, &bundle)?;
     let policy = WorkerPolicy::read(&plan.policies, options)?;
     let cache = TheoryCache::new(cache_dir, Some(remote));
-    if !policy.force && cached(remote, &plan, &policy)? {
+    let forced = policy.force || policy.execution.tracing.steps;
+    if !policy.check_only && !forced && cached(remote, &plan, &policy)? {
         return Ok(ResultStatus::Cached);
     }
     let toolchain = toolchain(action, cache_dir, remote)?;
-    let source = stage_source(&plan, root, &inputs)?;
-    let cancel = Cancellation::default();
+    let source = stage_source(&plan, root, inputs)?;
     let worker = WorkerChild {
         env: super::private_environment(root)?,
     };
@@ -53,17 +52,17 @@ pub(super) fn execute(
         &root.join(".holbuild"),
         &source,
         plan.key,
-        &cancel,
+        inputs.cancel,
         policy.budget,
         ModuleStore::new(cache_dir, &toolchain.holdir, toolchain.exact_key()?),
-        false,
+        policy.check_only,
     )
     .on_worker(&worker, &root.join(RUN_LOG));
     let loads = inputs.load_names(action.directives.iter().chain(&bundle));
     let extra_inputs_key = crate::plan::extra_inputs_key(action.key_text.lines());
     let request = TheoryRequest {
         loads: &loads,
-        source_name: crate::kv::find(&action.key_text, "source-name"),
+        source_name: plan.source_name,
         toolchain: &toolchain,
         analysis: &analysis,
         context: plan.deps_key,
@@ -75,14 +74,20 @@ pub(super) fn execute(
     };
     inputs.library_inputs(&plan.files)?;
     inputs.restore_dependencies(&cache, &plan.deps, &plan.files)?;
-    let metadata = evaluate(
+    if policy.check_only && !forced && cached(remote, &plan, &policy)? {
+        return Ok(ResultStatus::Cached);
+    }
+    let Some(metadata) = evaluate(
         &theory,
         &request,
-        &inputs,
+        inputs,
         &plan,
         &root.join(RUN_LOG),
         result,
-    )?;
+    )?
+    else {
+        return Ok(ResultStatus::Built);
+    };
     let paths = WorkerOutputs::new(root, &plan, &theory)?;
     result.phases_ms.insert("publishstart".to_owned(), now_ms());
     let extra: Vec<_> = plan
@@ -131,7 +136,7 @@ fn evaluate(
     plan: &TheorySpec<'_>,
     log: &Path,
     result: &mut ActionResult,
-) -> Result<crate::theory_manifest::TheoryMetadata> {
+) -> Result<Option<crate::theory_manifest::TheoryMetadata>> {
     let before = diagnostics::oom_kills();
     let started = now_ms();
     result.phases_ms.insert("holstart".to_owned(), started);
@@ -143,48 +148,46 @@ fn evaluate(
     result
         .phases_ms
         .insert("hol".to_owned(), finished.saturating_sub(started));
-    evaluated
-        .map(|metadata| metadata.expect("a worker theory build installs outputs"))
-        .map_err(|error| {
-            if error.is::<Failure>() {
-                return error;
-            }
-            let marker = theory
-                .stage_root()
-                .join(
-                    Path::new(&plan.source.path)
-                        .parent()
-                        .unwrap_or(Path::new("")),
-                )
-                .join("holbuild-tactic-timeout.txt");
-            let proof = error.downcast_ref::<crate::diagnostics::Failure>();
-            let kind = if marker.is_file() {
-                ActionFailure::TacticTimeout
-            } else if proof.is_some() {
-                ActionFailure::Proof
-            } else {
-                ActionFailure::Internal
-            };
-            let child_failed = matches!(kind, ActionFailure::Proof | ActionFailure::TacticTimeout);
-            let diagnostics::Diagnostic {
-                kind,
-                message,
-                memory_cause,
-            } = diagnostics::Diagnostic::from_failure(
-                kind,
-                proof.map_or_else(|| error.to_string(), |failure| failure.detail.clone()),
-                log,
-                before,
-                child_failed,
-            );
-            Failure {
-                kind,
-                message,
-                memory_cause,
-                missing: None,
-            }
-            .into()
-        })
+    evaluated.map_err(|error| {
+        if error.is::<Failure>() {
+            return error;
+        }
+        let marker = theory
+            .stage_root()
+            .join(
+                Path::new(&plan.source.path)
+                    .parent()
+                    .unwrap_or(Path::new("")),
+            )
+            .join("holbuild-tactic-timeout.txt");
+        let proof = error.downcast_ref::<crate::diagnostics::Failure>();
+        let kind = if marker.is_file() {
+            ActionFailure::TacticTimeout
+        } else if proof.is_some() {
+            ActionFailure::Proof
+        } else {
+            ActionFailure::Internal
+        };
+        let child_failed = matches!(kind, ActionFailure::Proof | ActionFailure::TacticTimeout);
+        let diagnostics::Diagnostic {
+            kind,
+            message,
+            memory_cause,
+        } = diagnostics::Diagnostic::from_failure(
+            kind,
+            proof.map_or_else(|| error.to_string(), |failure| failure.detail.clone()),
+            log,
+            before,
+            child_failed,
+        );
+        Failure {
+            kind,
+            message,
+            memory_cause,
+            missing: None,
+        }
+        .into()
+    })
 }
 
 fn cached(remote: &CacheClient, plan: &TheorySpec<'_>, policy: &WorkerPolicy) -> Result<bool> {

@@ -385,7 +385,7 @@ impl<'a> Theory<'a> {
             sig: self.staged("sig"),
             sml: self.staged("sml"),
             dat: self.staged("dat"),
-            loads: generated_loads(plan, &self.export_metadata()?),
+            loads: generated_loads(plan, &self.export_metadata()?)?,
         })
     }
 
@@ -401,7 +401,7 @@ impl<'a> Theory<'a> {
             sig: published.join(format!("{logical}.sig")),
             sml: published.join(format!("{logical}.sml")),
             dat: published.join(format!("{logical}.dat")),
-            loads: generated_loads(pipeline.plan, &self.export_metadata()?),
+            loads: generated_loads(pipeline.plan, &self.export_metadata()?)?,
         };
         let outline = Outline::publish(
             &self.holbuild_dir.join("outline"),
@@ -1048,7 +1048,7 @@ pub(crate) fn install_load_objects(
     paths: &TheoryPaths,
     metadata: &TheoryMetadata,
 ) -> Result<()> {
-    let mut theory_loads = generated_loads(plan, metadata);
+    let mut theory_loads = generated_loads(plan, metadata)?;
     theory_loads.push(paths.sml.display().to_string());
     let mut script_loads = ordered_load_names(plan, node);
     script_loads.push(node.source.path.display().to_string());
@@ -1058,13 +1058,8 @@ pub(crate) fn install_load_objects(
     Ok(())
 }
 
-fn generated_loads(plan: &Plan<'_>, metadata: &TheoryMetadata) -> Vec<String> {
-    let names = metadata
-        .parents
-        .iter()
-        .map(|name| format!("{name}Theory"))
-        .chain(metadata.mldeps.iter().cloned());
-    ordered_generated_loads(plan, names)
+fn generated_loads(plan: &Plan<'_>, metadata: &TheoryMetadata) -> Result<Vec<String>> {
+    ordered_generated_loads(plan, metadata.load_names())
 }
 
 fn report_lines(stage: &Path, name: &str) -> Result<Vec<String>> {

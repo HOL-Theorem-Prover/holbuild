@@ -11,6 +11,7 @@ pub(super) struct WorkerPolicy {
     pub(super) proof: bool,
     pub(super) budget: TacticBudget,
     pub(super) force: bool,
+    pub(super) check_only: bool,
     pub(super) checkpoint: TheoryCheckpoint,
 }
 
@@ -33,11 +34,12 @@ impl WorkerPolicy {
         if proof != new_ir {
             return Err(reject("the spec's proof-steps and new-ir options disagree"));
         }
+        let check_only = switch(SpecSwitch::CheckOnly)?.unwrap_or(false);
         let checkpoint = if switch(SpecSwitch::SkipCheckpoints)? == Some(true) {
             TheoryCheckpoint::None
         } else if switch(SpecSwitch::NoCheckpointSaves)? == Some(true) {
             TheoryCheckpoint::Existing
-        } else if switch(SpecSwitch::CheckpointTarget)? == Some(true) {
+        } else if switch(SpecSwitch::CheckpointTarget)? == Some(true) && !check_only {
             TheoryCheckpoint::SaveContext
         } else if switch(SpecSwitch::TheoremCheckpoints)? != Some(false) {
             TheoryCheckpoint::SaveTheorems
@@ -71,6 +73,7 @@ impl WorkerPolicy {
         Ok(Self {
             execution,
             proof,
+            check_only,
             budget: budget(options)?,
             force: switch(SpecSwitch::Force)?.unwrap_or(false),
             checkpoint,

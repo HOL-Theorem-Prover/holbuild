@@ -422,7 +422,7 @@ require_no_grep "BTheory built\|building locally" "$tmpdir/forced.log"
 write_theories cut
 touch "$state/cut"
 run cut 0 build --remote-exec "$coordinator" BTheory
-require_grep 'lost the event stream for batch b[0-9]*: {"type": "action", "input_key"curl: (18) .*; reattaching' "$tmpdir/cut.log"
+require_grep 'lost the event stream for batch b[0-9]*: truncated remote event.*; reattaching' "$tmpdir/cut.log"
 require_grep "remote execution: remote workers finished 2 of 2 theories" "$tmpdir/cut.log"
 require_no_grep "remote ?" "$tmpdir/cut.log"
 
@@ -432,7 +432,7 @@ require_no_grep "remote ?" "$tmpdir/cut.log"
 write_theories replay
 echo 10 > "$state/replay"
 run replay 0 build --remote-exec "$coordinator" BTheory
-require_grep_count 5 "lost the event stream for batch b[0-9]*: curl: (18) .*; reattaching" "$tmpdir/replay.log"
+require_grep_count 5 "lost the event stream for batch b[0-9]*: .*; reattaching" "$tmpdir/replay.log"
 require_grep "remote workers finished 0 of 1 theories, cancelled the batch; building locally" "$tmpdir/replay.log"
 require_grep "BTheory built" "$tmpdir/replay.log"
 rm "$state/replay"
@@ -3145,7 +3145,7 @@ for agent in "${agents[@]}"; do
   HOLBUILD_REMOTE_EXEC_CURL_CONFIG=$tmpdir/transport.curl \
     run_cached_transport "cut-$agent"
   through "$agent" "cut-$agent"
-  require_grep 'lost the event stream for batch b[0-9]*: {"type": "action", "input_key"curl: (18) .*; reattaching' "$tmpdir/cut-$agent.log"
+  require_grep 'lost the event stream for batch b[0-9]*: truncated remote event.*; reattaching' "$tmpdir/cut-$agent.log"
   # A token replaced while a submission backs off, or before a reattach, is
   # the one the next request sends, as the curl command reads its config.
   for refusal in unavailable restarting; do

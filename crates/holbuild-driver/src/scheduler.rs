@@ -34,6 +34,7 @@ use crate::theory_keys::TheoryKeys;
 use crate::theory_manifest::TheoryMetadata;
 use crate::toolchain::Toolchain;
 
+#[derive(Clone, Copy)]
 pub(crate) struct Build<'a> {
     pub(crate) holbuild: &'a Path,
     pub(crate) cache_root: &'a Path,
@@ -46,6 +47,8 @@ pub(crate) struct Build<'a> {
     pub(crate) cache_policy: &'a BuildCache,
     pub(crate) tactic_timeouts: &'a TacticTimeouts,
     pub(crate) check_only: bool,
+    pub(crate) remote_settled: &'a BTreeSet<usize>,
+    pub(crate) remote_checks: &'a BTreeSet<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -347,6 +350,14 @@ impl<'a> Build<'a> {
             && dependents.is_empty()
     }
 
+    pub(crate) fn settled(&self, index: usize) -> bool {
+        let theory = self.context.plan.nodes[index].source.kind == Kind::TheoryScript;
+        self.existing(index, Mode::Restore).is_some_and(|text| {
+            kv::find(&text, "input_key") == Some(self.keys[index].as_str())
+                && !self.outputs_need_metadata(theory, &text)
+        })
+    }
+
     fn modules(&self) -> ModuleStore {
         ModuleStore::new(
             self.cache_root,
@@ -363,6 +374,9 @@ impl<'a> Build<'a> {
         check_only: bool,
     ) -> Result<Outcome> {
         cancel.check()?;
+        if self.remote_settled.contains(&index) {
+            return Ok(Outcome::Unchanged);
+        }
         let plan = self.context.plan;
         let node = &plan.nodes[index];
         let key = &self.keys[index];
@@ -391,6 +405,9 @@ impl<'a> Build<'a> {
             .as_deref()
             .filter(|text| mode == Mode::Build && theory && self.unchanged_inputs(node, text));
         if check_only {
+            if self.remote_checks.contains(key) {
+                return Ok(Outcome::RestoredRemote);
+            }
             if cutoff.is_some() {
                 return Ok(Outcome::Unchanged);
             }
