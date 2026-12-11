@@ -493,8 +493,8 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
         (* An attached build can't retry a restore miss without starting a batch of its own. *)
         and restore skip logs settled =
           let
-            fun restore_all () = HolbuildToolchain.time_phase "build.execute"
-              (fn () => build_checked settled [] (restore_options (#restore_only build_options)))
+            fun restore_all () = observe_local_verdict (fn () => HolbuildToolchain.time_phase "build.execute"
+              (fn () => build_checked settled [] (restore_options (#restore_only build_options))))
           in
             if Option.isSome attach orelse not remote_only orelse not (can_retry ())
             then (restore_all (); run_pending pending_resubmit_record)
