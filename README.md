@@ -812,9 +812,7 @@ allow_empty = false
 - `exclude` removes concrete package-root-relative paths from discovery; a
   directory entry excludes its subtree, and a file entry excludes just that file.
 - `exclude_globs` removes package-root-relative glob matches from discovery.
-  For backwards compatibility, glob patterns in `exclude` are accepted with a
-  deprecation warning and treated as `exclude_globs`; new manifests should use
-  the explicit field.
+  Put patterns containing `*` or `?` in `exclude_globs`. The `exclude` field rejects them.
 - `roots` are the default entry points when `holbuild build` is run with no
   target. Entries may be logical names (`MainTheory`), package-root-relative
   source paths, or `@name` build group references. Logical-name and source-path
@@ -2962,6 +2960,7 @@ a cache GC, `project_builds` the theories built, restored or exported that
 trigger a project GC; the values shown are the defaults. The cache thresholds
 come from the configuration of the project the command runs in, or the
 defaults outside a project. Local `exclude` and `exclude_globs` apply only to the root package.
+Put local wildcard patterns in `exclude_globs`.
 Dependency discovery is controlled by each dependency's committed manifest.
 
 `[overrides.NAME]` maps a declared dependency to local workstation source. Use
