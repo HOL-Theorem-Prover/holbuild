@@ -1040,6 +1040,7 @@ class OverdueBatch(BaseModel):
     deadline_s: float | None
     elapsed_s: float
     global_due: bool
+    failure: str | None
 
 
 _batch_global_due = batch_created < sa.func.now() - sa.bindparam("limit", type_=sa.Interval())
@@ -1048,6 +1049,7 @@ OVERDUE_BATCHES = sa.select(
     sa.extract("epoch", batch_deadline - batch_created).label("deadline_s"),
     sa.extract("epoch", sa.func.now() - batch_created).label("elapsed_s"),
     _batch_global_due.label("global_due"),
+    batch_failure,
 ).where(
     batch_state == sa.literal("running", literal_execute=True),
     sa.or_(_batch_global_due, batch_deadline <= sa.func.now()),
@@ -1057,6 +1059,9 @@ OVERDUE_BATCHES = sa.select(
 async def overdue_batches(conn: AsyncConnection, limit: timedelta) -> list[OverdueBatch]:
     rows = await conn.execute(OVERDUE_BATCHES, {"limit": limit})
     return [OverdueBatch.model_validate(row) for row in rows.mappings()]
+
+
+BATCH_FAILURE = sa.select(batch_failure).where(batch_id == sa.bindparam("batch_id", type_=uuid))
 
 
 class DeadlineSnapshot(BaseModel):

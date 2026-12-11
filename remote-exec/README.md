@@ -828,7 +828,9 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   counts, elapsed time and whether the first claim missed the deadline.
   Enable `REMOTE_EXEC_ENFORCE_BATCH_DEADLINES=true` to apply cancellation
   on the coordinator sweep. The first overdue pass also runs before an
-  enforcing coordinator accepts worker requests after startup.
+  enforcing coordinator accepts worker requests after startup. A cancellation
+  already recorded finishes after its leases drain even if enforcement is
+  disabled in the meantime.
 
 - **Starvation.** The coordinator logs `ready_starved` while it sees claimable
   builds for at least 600 seconds with no successful worker grants in the

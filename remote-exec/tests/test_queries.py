@@ -607,6 +607,7 @@ STATEMENTS = [
     ),
     # sweeps
     Statement(r.OVERDUE_BATCHES, lambda f: {"limit": timedelta(hours=12)}, 100),
+    Statement(r.BATCH_FAILURE, lambda f: {"batch_id": f.fresh}, 100),
     Statement(r.DEADLINE_SNAPSHOT, lambda f: {"batch_id": f.fresh}, 15_000),
     Statement(r.CLAIMED_WITHIN, lambda f: {"window": timedelta(minutes=10)}, 100),
     Statement("DELETE FROM batches WHERE id IN", lambda f: {"hours": 168}, 100),
@@ -669,7 +670,6 @@ STATEMENTS = [
     Statement(sql.REFRESH_REQUEUED_CHILDREN, lambda f: {"batch_id": f.fresh, "keys": f.arrival.keys("running")[:1]}, 14_000),
     # deadline
     Statement("SELECT EXISTS (SELECT 1 FROM leases WHERE batch_id = :id)", lambda f: {"id": f.fresh}, 100),
-    Statement("SELECT failure IS NULL FROM batches WHERE id = :id", lambda f: {"id": f.fresh}, 100),
     Statement("UPDATE batches SET failure = :failure WHERE id = :id", lambda f: {"id": f.fresh, "failure": "d"}, 100),
     Statement(
         "UPDATE actions SET last_failure = 'deadline'", lambda f: {"id": f.fresh, "detail": "still running"}, 1_000

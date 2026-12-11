@@ -4628,7 +4628,7 @@ class Coordinator:
             if not enforce:
                 await self._report_deadline_shadow(conn, overdue)
         for batch in overdue:
-            if not batch.global_due and not enforce:
+            if batch.failure is None and not batch.global_due and not enforce:
                 continue
             batch_id = batch.id
             deadline = batch.deadline_s
@@ -4641,13 +4641,14 @@ class Coordinator:
             async with self._revoking_transaction(batch_id) as (conn, revoked):
                 if await self._lock_batch(conn, batch_id) != "running":
                     continue
+                recorded_failure = await conn.scalar(records.BATCH_FAILURE, {"batch_id": batch_id})
                 if await self._finish_if_done(conn, batch_id):
                     pass  # Its last build committed but it wasn't ended yet (see _finish_when_done): done, not overdue.
                 elif not await conn.scalar(
                     sa.text("SELECT EXISTS (SELECT 1 FROM leases WHERE batch_id = :id)"), {"id": batch_id}
                 ):
-                    await self._end_batch(conn, batch_id, "failed", failure)
-                elif await conn.scalar(sa.text("SELECT failure IS NULL FROM batches WHERE id = :id"), {"id": batch_id}):
+                    await self._end_batch(conn, batch_id, "failed", recorded_failure or failure)
+                elif recorded_failure is None:
                     # The batch stays running until its workers report the logs of the actions they stop, or their
                     # leases go, so the client following it gets those logs.
                     await conn.execute(

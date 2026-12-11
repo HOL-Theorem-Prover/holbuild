@@ -4310,8 +4310,9 @@ async def test_batch_deadline_default_shadows_ready_and_running_batches_without_
     assert (await http.post(f"/v1/work/{token}/heartbeat", headers=WORKER)).status_code == 200
 
 
+@pytest.mark.parametrize("rollback", [False, True])
 async def test_enforced_batch_deadline_revokes_a_lease_and_cancels_an_interrupted_retry_at_startup(
-    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch,
+    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch, rollback: bool,
 ) -> None:
     batch_id = await submit(http, ["a", "b"], deadline_s=60)
     running = await claim_named(http, "a")
@@ -4340,6 +4341,15 @@ async def test_enforced_batch_deadline_revokes_a_lease_and_cancels_an_interrupte
         assert await claim(after, tier="high", also_claim=["standard"]) is None
         assert (await after.post(f"/v1/work/{running}/heartbeat", headers=WORKER)).status_code == 409
         assert await states(after, batch_id) == {"a": "cancelled", "b": "cancelled"}
+        if rollback:
+            shadow_settings = settings.model_copy(update={"enforce_batch_deadlines": False})
+            shadow = Coordinator(coordinator.engine, coordinator.cache, shadow_settings)
+            await shadow.record_startup()
+            sweep = shadow.sweep
+            await sweep()
+            cancelling = await batch(after, batch_id)
+            assert cancelling["state"] == "running"
+            assert cancelling["failure"] == "deadline: still running after 60 s"
         async with restarted.engine.begin() as conn:
             await conn.execute(records.leases.update().values(expires_at=sa.func.now() - timedelta(seconds=120)))
         await sweep()
