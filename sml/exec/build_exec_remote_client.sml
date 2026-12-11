@@ -623,14 +623,14 @@ fun drop_local_copy_if_stale remote key =
               NONE => false
             | SOME theirs =>
                 not (TheoryCache.cache_manifest_outputs_equal key mine theirs handle _ => false) andalso
-                TheoryCache.drop_cache_manifest_if_unchanged cache key mine
+                TheoryCache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Mismatch key mine
   end
 
 fun drop_local_cache_entries keys =
   let val root = HolbuildCache.cache_root ()
   in
     List.app (fn key => HolbuildCache.with_action_publish_lock_wait root key
-                          (fn () => HolbuildCache.remove_action root key))
+                          (fn () => HolbuildCache.remove_action root HolbuildCacheBackend.Drop key))
              keys
   end
 

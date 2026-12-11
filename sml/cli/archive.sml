@@ -56,39 +56,27 @@ fun hbx_export_metadata project =
      hol_rev = hol_rev} : HolbuildCacheArchive.metadata
   end
 
-datatype export_mode = PackageCut | Closure | SourcesOnly
-
 fun parse_export_args args =
   let
-    val usage = "usage: holbuild export [--build] [--closure | --sources-only] -o FILE [--metadata-out FILE] [TARGET ...]"
-    fun parse (state as (build_first, closure, sources_only, output, metadata_out)) (name, value, arg) =
+    val usage = "usage: holbuild export [--build] [--closure] -o FILE [--metadata-out FILE] [TARGET ...]"
+    fun parse (state as (build_first, output, metadata_out)) (name, value, arg) =
       case (name, value) of
-          ("--build", NONE) => Options.Consume (true, closure, sources_only, output, metadata_out)
-        | ("--closure", NONE) => Options.Consume (build_first, true, sources_only, output, metadata_out)
-        | ("--sources-only", NONE) => Options.Consume (build_first, closure, true, output, metadata_out)
+          ("--build", NONE) => Options.Consume (true, output, metadata_out)
+        | ("--closure", NONE) => Options.Consume state
         | ("-o", NONE) =>
-            Options.ReadValue ("export -o requires FILE", fn path => (build_first, closure, sources_only, SOME path, metadata_out))
+            Options.ReadValue ("export -o requires FILE", fn path => (build_first, SOME path, metadata_out))
         | ("--output", _) =>
-            Options.ReadValue ("export --output requires FILE", fn path => (build_first, closure, sources_only, SOME path, metadata_out))
+            Options.ReadValue ("export --output requires FILE", fn path => (build_first, SOME path, metadata_out))
         | ("--metadata-out", _) =>
-            Options.ReadValue ("export --metadata-out requires FILE", fn path => (build_first, closure, sources_only, output, SOME path))
+            Options.ReadValue ("export --metadata-out requires FILE", fn path => (build_first, output, SOME path))
         | _ =>
             if String.isPrefix "--" arg then raise Error ("unknown export option: " ^ arg)
             else Options.Keep state
-    val ((build_first, closure, sources_only, output, metadata_out), targets) =
-      Options.split_options parse (false, false, false, NONE, NONE) args
-    val mode =
-      if closure andalso sources_only then raise Error "export --closure and --sources-only are exclusive"
-      else if closure then Closure
-      else if sources_only then SourcesOnly
-      else PackageCut
-    val _ =
-      if sources_only andalso build_first then raise Error "export --sources-only does not build; drop --build"
-      else if sources_only andalso not (null targets) then raise Error "export --sources-only takes no targets"
-      else ()
+    val ((build_first, output, metadata_out), targets) =
+      Options.split_options parse (false, NONE, NONE) args
   in
     case output of
-        SOME path => {build_first = build_first, mode = mode, output = path,
+        SOME path => {build_first = build_first, output = path,
                       metadata_out = metadata_out, targets = targets}
       | NONE => raise Error usage
   end
@@ -123,57 +111,24 @@ fun export_entry_for_node project root keys node =
      root = package = HolbuildProject.root_package_name project}
   end
 
-(* The theory outputs an export of the selected targets carries.  A capsule
-   keeps the root package's own theories; the others are dropped before their
-   keys are asked for, so an unbuilt dependency does not fail it. *)
-fun export_entries project mode plan keys =
+fun export_entries project plan keys =
   let
     val root = HolbuildCache.cache_root ()
     val theory_nodes = List.filter (HolbuildNames.is_theory_source o HolbuildBuildPlan.source_of)
                                   (HolbuildBuildPlan.selected_nodes plan)
-    val _ = if null theory_nodes then raise Error "export found no theory build outputs in the selected targets" else ()
-    val kept =
-      case mode of
-          Closure => theory_nodes
-        | _ => List.filter (fn node => HolbuildBuildPlan.package node = HolbuildProject.root_package_name project) theory_nodes
   in
-    map (export_entry_for_node project root keys) kept
+    if null theory_nodes then raise Error "export found no theory build outputs in the selected targets"
+    else map (export_entry_for_node project root keys) theory_nodes
   end
   handle HolbuildBuildExecBase.Error msg => raise Error msg
 
-(* The requested targets a capsule keeps: those naming a root-package node. *)
-fun root_package_targets project plan targets =
-  List.filter
-    (fn target =>
-        List.exists (fn node => HolbuildBuildPlan.package node = HolbuildProject.root_package_name project)
-                    (HolbuildBuildPlan.lookup plan target))
-    targets
+fun json_string text = "\"" ^ HolbuildStatus.json_escape text ^ "\""
 
-fun file_size_string path = Position.toString (OS.FileSys.fileSize path)
+fun json_raw_field name value = json_string name ^ ": " ^ value
+fun json_string_field name value = json_raw_field name (json_string value)
 
-fun json_escape text =
-  let
-    fun escape_char c =
-      case c of
-          #"\\" => "\\\\"
-        | #"\"" => "\\\""
-        | #"\n" => "\\n"
-        | #"\r" => "\\r"
-        | #"\t" => "\\t"
-        | _ => if Char.ord c < 32 then "" else str c
-  in
-    "\"" ^ String.translate escape_char text ^ "\""
-  end
+val optional_json_string_field = HolbuildStatus.json_optional_field json_string_field
 
-fun json_raw_field name value = json_escape name ^ ": " ^ value
-fun json_string_field name value = json_raw_field name (json_escape value)
-
-fun optional_json_string_field name value =
-  case value of
-      SOME text => [json_string_field name text]
-    | NONE => []
-
-(* What a sidecar says about the root package, whichever parts the archive has. *)
 type package_info =
   {name : string,
    version : string option,
@@ -196,23 +151,22 @@ fun dependency_json (HolbuildPackageDefinition.Dependency {name, source, ...}) =
              json_string_field "path" path,
              json_string_field "manifest" manifest]))
 
-fun export_metadata_json {archive_path, targets, action_count, metadata, package, has_cache, has_package} =
+fun export_metadata_json {archive_path, targets, action_count, metadata, package} =
   let
     val sha256 = HolbuildHash.file_sha256 archive_path
     val {created_at, source_repo, source_rev, hol_repo, hol_rev} : HolbuildCacheArchive.metadata = metadata
     val {name, version, toolchain_key, dependencies} : package_info = package
     val fields =
-      [json_string_field "format" "holbuild-hbx-metadata-v1"] @
-      (if has_cache then [json_string_field "archive_format" HolbuildCacheArchive.format] else []) @
-      (if has_package then [json_string_field "capsule_format" HolbuildCacheArchive.capsule_format] else []) @
-      [json_string_field "archive" (OS.Path.file archive_path),
+      [json_string_field "format" "holbuild-hbx-metadata-v1",
+       json_string_field "archive_format" HolbuildCacheArchive.format,
+       json_string_field "archive" (OS.Path.file archive_path),
        json_string_field "sha256" sha256,
-       json_raw_field "size" (file_size_string archive_path),
+       json_raw_field "size" (Position.toString (OS.FileSys.fileSize archive_path)),
        json_string_field "name" name] @
       optional_json_string_field "version" version @
       [json_string_field "toolchain_key" toolchain_key,
        json_raw_field "dependencies" ("[" ^ String.concatWith ", " (map dependency_json dependencies) ^ "]"),
-       json_raw_field "targets" ("[" ^ String.concatWith ", " (map json_escape targets) ^ "]"),
+       json_raw_field "targets" ("[" ^ String.concatWith ", " (map json_string targets) ^ "]"),
        json_raw_field "action_count" (Int.toString action_count),
        json_string_field "holbuild_version" HolbuildVersion.version] @
       optional_json_string_field "created_at" created_at @
@@ -227,7 +181,7 @@ fun export_metadata_json {archive_path, targets, action_count, metadata, package
 fun export identity_prefix tc jobs args =
   let
     val ({url, remote_only}, args) = BuildOptions.split_remote_prebuild_flags "export" args
-    val {build_first, mode, output, metadata_out, targets = requested_targets} = parse_export_args args
+    val {build_first, output, metadata_out, targets = requested_targets} = parse_export_args args
     val _ =
       if Option.isSome url andalso not build_first then
         raise Error "export --remote-exec requires --build"
@@ -244,50 +198,22 @@ fun export identity_prefix tc jobs args =
        toolchain_key = HolbuildToolchain.action_toolchain_key tc HolbuildToolchain.toolchain_key,
        dependencies = HolbuildPackageDefinition.dependencies (HolbuildProject.package_definition project)} : package_info
     val metadata = hbx_export_metadata project
-    (* The cache part: the entries of the selected targets, none for --sources-only. *)
-    val cache_part =
-      case mode of
-          SourcesOnly => NONE
-        | _ =>
-            let
-              val resolution = Project.resolution_for_toolchain tc
-              val {index, components} = Project.prepare_source_index "export" resolution project
-              val {targets, plan} = Project.prepare_targets resolution components (#holdir tc) project index requested_targets
-              val keys = Build.default_build_input_keys tc project index components plan
-              val entries = export_entries project mode plan keys
-              val cache = HolbuildFSCacheBackend.default () handle HolbuildFSCacheBackend.Error msg => raise Error msg
-              val kept_targets = if mode = Closure then targets else root_package_targets project plan targets
-            in
-              SOME {source = HolbuildCacheArchive.fs_source cache, entries = entries, targets = kept_targets, metadata = metadata}
-            end
-    (* The package part: the root package's source snapshot, none for --closure. *)
-    val package_part =
-      case mode of
-          Closure => NONE
-        | _ =>
-            SOME {name = #name package_info,
-                  version = #version package_info,
-                  toolchain_key = #toolchain_key package_info,
-                  root = #root project,
-                  directories = HolbuildPackageSnapshot.directories (HolbuildProject.project_package project)
-                                handle HolbuildPackageSnapshot.Error msg => raise Error msg,
-                  files = HolbuildPackageSnapshot.files (HolbuildProject.project_package project)
-                          handle HolbuildPackageSnapshot.Error msg => raise Error msg}
-    val entries = case cache_part of SOME {entries, ...} => entries | NONE => []
-    val targets = case cache_part of SOME {targets, ...} => targets | NONE => []
+    val resolution = Project.resolution_for_toolchain tc
+    val {index, components} = Project.prepare_source_index "export" resolution project
+    val {targets, plan} = Project.prepare_targets resolution components (#holdir tc) project index requested_targets
+    val keys = Build.default_build_input_keys tc project index components plan
+    val entries = export_entries project plan keys
+    val cache = HolbuildFSCacheBackend.default () handle HolbuildFSCacheBackend.Error msg => raise Error msg
+    val action_count = length entries
   in
-    HolbuildCacheArchive.create_capsule {archive_path = output, cache = cache_part, package = package_part};
+    HolbuildCacheArchive.create_export
+      {archive_path = output, source = HolbuildCacheArchive.fs_source cache,
+       entries = entries, targets = targets, metadata = metadata};
     Option.app (fn path =>
       HolbuildFileUtil.write_text path
-        (export_metadata_json {archive_path = output, targets = targets, action_count = length entries,
-                               metadata = metadata, package = package_info,
-                               has_cache = Option.isSome cache_part,
-                               has_package = Option.isSome package_part})) metadata_out;
-    print ("exported " ^
-           String.concatWith " and "
-             ((if Option.isSome cache_part then [Int.toString (length entries) ^ " cache action(s)"] else []) @
-              (if Option.isSome package_part then ["the source snapshot of " ^ #name package_info] else [])) ^
-           " to " ^ output ^ "\n")
+        (export_metadata_json {archive_path = output, targets = targets, action_count = action_count,
+                               metadata = metadata, package = package_info})) metadata_out;
+    print ("exported " ^ Int.toString action_count ^ " cache action(s) to " ^ output ^ "\n")
   end
 
 fun import args =

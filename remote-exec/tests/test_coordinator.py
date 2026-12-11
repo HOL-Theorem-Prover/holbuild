@@ -36,6 +36,7 @@ from helpers import (
     backdate_leases,
     batch,
     batch_text,
+    blocked_by,
     build,
     claim,
     claim_all,
@@ -131,16 +132,6 @@ async def test_a_submission_slow_to_upload_is_logged(
     assert response.status_code == 201, response.text
 
     assert f"POST /v1/batches of {len(body)} bytes (1 actions, 0 edges; batch id new)" in caplog.text
-
-
-async def blocked_by(observer: AsyncConnection, pid: int) -> int:
-    """The backend that waits on a lock ``pid`` holds, once one does; ``observer`` runs in autocommit, since
-    pg_stat_activity holds still within a transaction."""
-    while (waiter := await observer.scalar(
-        sa.text("SELECT pid FROM pg_stat_activity WHERE :pid = ANY(pg_blocking_pids(pid))"), {"pid": pid}
-    )) is None:
-        await asyncio.sleep(0.01)
-    return waiter
 
 
 @contextlib.asynccontextmanager

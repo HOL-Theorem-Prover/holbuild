@@ -363,16 +363,16 @@ expect_context_failure absolute_member "build.members must be package-root-relat
 write_manifest absolute_exclude <<'TOML'
 
 [build]
-exclude = ["/tmp/generated/*"]
+exclude = ["/tmp/generated"]
 TOML
-expect_context_failure absolute_exclude "build.exclude must be package-root-relative: /tmp/generated/\*"
+expect_context_failure absolute_exclude "build.exclude must be package-root-relative: /tmp/generated"
 
 write_manifest parent_exclude <<'TOML'
 
 [build]
-exclude = ["../generated/*"]
+exclude = ["../generated"]
 TOML
-expect_context_failure parent_exclude "build.exclude must be package-root-relative: ../generated/\*"
+expect_context_failure parent_exclude "build.exclude must be package-root-relative: ../generated"
 
 write_manifest no_paths_includes <<'TOML'
 

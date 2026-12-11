@@ -12,6 +12,26 @@ datatype action_publish_policy = PutIfAbsent | PutIfAbsentOrSame
 
 datatype fetch_result = Hit | Miss | Corrupt of string
 
+datatype manifest_bump =
+    Evict | Replace | Stale | Outline | OutlinePublish | Rerun | Mismatch | BlobMissing | BadParent | Retired
+  | Transient | Rejected | Settle | Forget | Drop
+
+fun manifest_bump_name Evict = "evict"
+  | manifest_bump_name Replace = "replace"
+  | manifest_bump_name Stale = "stale"
+  | manifest_bump_name Outline = "outline"
+  | manifest_bump_name OutlinePublish = "outlinepub"
+  | manifest_bump_name Rerun = "rerun"
+  | manifest_bump_name Mismatch = "mismatch"
+  | manifest_bump_name BlobMissing = "blobmiss"
+  | manifest_bump_name BadParent = "badparent"
+  | manifest_bump_name Retired = "retired"
+  | manifest_bump_name Transient = "transient"
+  | manifest_bump_name Rejected = "rejected"
+  | manifest_bump_name Settle = "settle"
+  | manifest_bump_name Forget = "forget"
+  | manifest_bump_name Drop = "drop"
+
 end
 
 signature HOLBUILD_CACHE_BACKEND =
@@ -73,7 +93,7 @@ sig
      put_action acquires that lock itself and must not be nested inside it. *)
   val write_action : t -> {key : string, text : string} -> unit
   val write_action_repair : t -> (string -> string option) -> {key : string, text : string} -> unit
-  val remove_action : t -> string -> unit
+  val remove_action : t -> HolbuildCacheBackend.manifest_bump -> string -> unit
   (* The host's manifest generation, which every manifest replacement, drop
      and eviction changes, under one host-wide lock, before it mutates (or
      removes, when there's no space for a new one); NONE when there's none
@@ -83,9 +103,9 @@ sig
   val manifests_settled : t -> bool
   (* Runs a manifest replacement, drop or eviction under that lock, the
      generation changed first. *)
-  val with_manifest_mutation : t -> (unit -> 'a) -> 'a
-  (* The generation bumps this process made. *)
-  val manifest_bumps : int ref
+  val with_manifest_mutation : t -> HolbuildCacheBackend.manifest_bump -> (unit -> 'a) -> 'a
+  (* The generation bumps this process made, by cause, in first-bump order. *)
+  val manifest_bumps : unit -> (HolbuildCacheBackend.manifest_bump * int) list
   val touch_action : t -> string -> unit
   val with_action_publish_lock : t -> string -> (unit -> 'a) -> (unit -> 'a) -> 'a
   (* Waits for a concurrent publisher before running the callback. *)

@@ -655,6 +655,8 @@ coned cone-contradicted hit
 [[ $(generation) != "$before" ]] || { echo "the contradicted record's generation survived" >&2; exit 1; }
 exec_action_phases cone-contradicted | grep -qx 'manifestbumps:[1-9][0-9]*' ||
   { echo "the contradicted record's bump wasn't counted" >&2; exit 1; }
+exec_action_phases cone-contradicted | grep -qx 'bumpforget:1' ||
+  { echo "the contradicted record's bump wasn't counted as a forget" >&2; exit 1; }
 grep -q 'exec-action after the result (ms): .* manifestbumps=[1-9]' "$tmpdir/cone-contradicted.log" ||
   { echo "the contradicted record's bump wasn't in the after-result line" >&2; exit 1; }
 run_spec cone-retried keep
