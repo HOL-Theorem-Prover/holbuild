@@ -38,7 +38,8 @@ pub(super) fn execute(
     let plan = TheorySpec::read(action, &bundle)?;
     let policy = WorkerPolicy::read(&plan.policies, options)?;
     let cache = TheoryCache::new(cache_dir, Some(remote));
-    if !policy.check_only && !policy.force && cached(remote, &plan, &policy)? {
+    let forced = policy.force || policy.execution.tracing.steps;
+    if !policy.check_only && !forced && cached(remote, &plan, &policy)? {
         return Ok(ResultStatus::Cached);
     }
     let toolchain = toolchain(action, cache_dir, remote)?;
@@ -74,7 +75,7 @@ pub(super) fn execute(
     };
     inputs.library_inputs(&plan.files)?;
     inputs.restore_dependencies(&cache, &plan.deps, &plan.files)?;
-    if policy.check_only && !policy.force && cached(remote, &plan, &policy)? {
+    if policy.check_only && !forced && cached(remote, &plan, &policy)? {
         return Ok(ResultStatus::Cached);
     }
     let Some(metadata) = evaluate(

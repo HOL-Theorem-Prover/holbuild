@@ -21,6 +21,26 @@ pub(super) struct Start {
 }
 
 impl Start {
+    pub(super) fn remote_target(
+        invocation: &Invocation,
+        project: &Project,
+        resolved: &Resolved<'_>,
+        cache: &Path,
+    ) -> Result<Option<String>> {
+        let explicit = invocation.value("from");
+        let scripts = scripts(invocation);
+        if explicit.is_none() && scripts.is_empty() {
+            return Ok(None);
+        }
+        let choice = Choice::new(project, resolved, cache);
+        let target = |plan: &Plan<'_>, index: usize| plan.nodes[index].source.logical.clone();
+        if explicit.is_some() {
+            choice.with_selected(explicit, &[], target)
+        } else {
+            Ok(choice.with_selected(None, &scripts, target).ok().flatten())
+        }
+    }
+
     pub(super) fn select(
         invocation: &Invocation,
         project: &Project,
@@ -45,26 +65,11 @@ impl Start {
             checkpoint: false,
         };
         let explicit = invocation.value("from");
-        let scripts = invocation
-            .targets
-            .iter()
-            .map(Path::new)
-            .filter(|path| {
-                path.extension().is_some_and(|ext| ext == "sml") && fs::File::open(path).is_ok()
-            })
-            .collect::<Vec<_>>();
+        let scripts = scripts(invocation);
         if explicit.is_none() && scripts.is_empty() {
             return Ok(fallback);
         }
-        let choice = Choice {
-            project,
-            resolved,
-            analysis: Analysis::new(
-                &resolved.toolchain,
-                cache,
-                resolved.jobs.unwrap_or_else(crate::default_jobs),
-            ),
-        };
+        let choice = Choice::new(project, resolved, cache);
         let found = match explicit {
             Some(label) => choice.find(Some(label), &[])?,
             None => match choice.find(None, &scripts) {
@@ -108,18 +113,67 @@ impl Start {
     }
 }
 
+fn scripts(invocation: &Invocation) -> Vec<&Path> {
+    invocation
+        .targets
+        .iter()
+        .map(Path::new)
+        .filter(|path| {
+            path.extension().is_some_and(|ext| ext == "sml") && fs::File::open(path).is_ok()
+        })
+        .collect()
+}
+
 struct Choice<'a> {
     project: &'a Project,
     resolved: &'a Resolved<'a>,
     analysis: Analysis<'a>,
 }
 
-impl Choice<'_> {
+impl<'a> Choice<'a> {
+    fn new(project: &'a Project, resolved: &'a Resolved<'a>, cache: &'a Path) -> Self {
+        Self {
+            project,
+            resolved,
+            analysis: Analysis::new(
+                &resolved.toolchain,
+                cache,
+                resolved.jobs.unwrap_or_else(crate::default_jobs),
+            ),
+        }
+    }
+
     fn find(
         &self,
         explicit: Option<&String>,
         scripts: &[&Path],
     ) -> Result<Option<(String, Checkpoint)>> {
+        self.with_selected(explicit, scripts, |plan, index| {
+            let toolchain = &self.resolved.toolchain;
+            let heap_runtime = plan::heap_runtime_key()?;
+            let context = TheoryKeys {
+                plan,
+                toolchain: toolchain.exact_key()?,
+                heap_runtime: &heap_runtime,
+            };
+            let keys = plan.input_keys(&toolchain.action_key);
+            let holbuild = self.project.holbuild_dir();
+            let outputs = Outputs::new(&holbuild, toolchain);
+            let label = explicit
+                .cloned()
+                .unwrap_or_else(|| plan.nodes[index].source.logical.clone());
+            let checkpoint = Checkpoint::find(&context, &keys, index, &outputs, &holbuild);
+            Ok((label, checkpoint))
+        })?
+        .transpose()
+    }
+
+    fn with_selected<T>(
+        &self,
+        explicit: Option<&String>,
+        scripts: &[&Path],
+        selected: impl FnOnce(&Plan<'_>, usize) -> T,
+    ) -> Result<Option<T>> {
         let toolchain = &self.resolved.toolchain;
         let sources = self.resolved.graph.sources(toolchain)?;
         let targets = match explicit {
@@ -140,7 +194,7 @@ impl Choice<'_> {
         } else {
             planned?
         };
-        let selected = match explicit {
+        let node = match explicit {
             Some(_) => {
                 let mut selected = plan
                     .nodes
@@ -176,22 +230,7 @@ impl Choice<'_> {
                         .count()
                 }),
         };
-        let Some((index, node)) = selected else {
-            return Ok(None);
-        };
-        let context = TheoryKeys {
-            plan: &plan,
-            toolchain: toolchain.exact_key()?,
-            heap_runtime: &plan::heap_runtime_key()?,
-        };
-        let keys = plan.input_keys(&toolchain.action_key);
-        let holbuild = self.project.holbuild_dir();
-        let outputs = Outputs::new(&holbuild, toolchain);
-        let label = explicit
-            .cloned()
-            .unwrap_or_else(|| node.source.logical.clone());
-        let checkpoint = Checkpoint::find(&context, &keys, index, &outputs, &holbuild);
-        Ok(Some((label, checkpoint)))
+        Ok(node.map(|(index, _)| selected(&plan, index)))
     }
 
     fn infer_targets(

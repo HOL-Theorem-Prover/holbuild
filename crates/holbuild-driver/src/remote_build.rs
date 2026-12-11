@@ -1,3 +1,4 @@
+mod logs;
 mod options;
 mod recovery;
 mod settled;
@@ -7,9 +8,7 @@ pub(crate) use options::{RemoteMode, RemoteOptions};
 use std::collections::BTreeSet;
 
 use anyhow::{Result, bail};
-use holbuild_core::{ActionState, BatchState, CacheClient, sha256_hex};
-
-use crate::files::write_atomic;
+use holbuild_core::{ActionState, BatchState, CacheClient};
 
 use crate::command_summary::{FleetSummary, Summary};
 use crate::execution_options::CheckpointMode;
@@ -210,15 +209,16 @@ impl RemoteBuild<'_> {
         };
         let progress = batch.progress();
         if verdict.state == BatchState::Done {
+            if let Err(error) = self.restore_completed_logs(batch) {
+                return self.fallback(build, workers, status, summary, &error.to_string());
+            }
             eprintln!("holbuild: remote execution: {progress}");
             let options = build.options.for_remote_restore(self.options.remote_only);
             let restored = Build {
                 options: &options,
                 ..*build
             };
-            let result = self.restore(&restored, workers, status, summary);
-            self.restore_logs(batch);
-            return result;
+            return self.restore(&restored, workers, status, summary);
         }
         let reason = batch.verdict_message(verdict);
         if self.options.remote_only && verdict.state == BatchState::Cancelled {
@@ -274,47 +274,5 @@ impl RemoteBuild<'_> {
         build.run(workers, status, summary)?;
         self.restore_logs(batch);
         bail!("{name} failed remotely: {kind}");
-    }
-
-    fn restore_logs(&self, batch: &BatchOutcome) {
-        for action in batch.actions().filter(|action| action.log_sha256.is_some()) {
-            if let Err(error) = self.fetch_log(action) {
-                eprintln!(
-                    "holbuild: warning: could not fetch the build log of {}: {error:#}",
-                    action.theory
-                );
-            }
-        }
-    }
-
-    fn fetch_log(&self, action: &holbuild_core::ActionEvent) -> Result<Option<std::path::PathBuf>> {
-        let Some(hash) = &action.log_sha256 else {
-            return Ok(None);
-        };
-        let Some(index) = self
-            .specs
-            .keys
-            .iter()
-            .position(|key| key == &action.input_key)
-        else {
-            return Ok(None);
-        };
-        let source = self.specs.plan.nodes[index].source;
-        let path = self
-            .specs
-            .project
-            .holbuild_dir()
-            .join("logs/current")
-            .join(&source.package.name)
-            .join(&source.logical)
-            .join("build.log");
-        if let Some(text) = &action.log_inline
-            && sha256_hex(text) == *hash
-        {
-            write_atomic(&path, text)?;
-        } else if !self.cache.fetch_blob(hash, None, &path)? {
-            return Ok(None);
-        }
-        Ok(Some(path))
     }
 }

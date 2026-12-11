@@ -461,6 +461,12 @@ fn write_termination_heading(
     write_span(output, path, text, definition.tactic.clone());
 }
 
+pub(crate) fn summarize_trace(text: &str) -> String {
+    let mut output = String::new();
+    append_trace(&mut output, &text.lines().collect::<Vec<_>>());
+    output
+}
+
 fn append_trace(output: &mut String, lines: &[&str]) {
     let events = || {
         lines
