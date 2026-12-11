@@ -114,7 +114,8 @@ fun local_cache_families_at cache action_scan_start scanned_at =
     val cutoff = Time.-(Time.now (), Time.fromSeconds 300)
     val (young, old) = List.partition (fn path => Time.>=(Checkpoints.modified_time path, cutoff)) orphans
   in
-    (List.map orphan_family old @ List.map entry_family entries, List.map orphan_family young)
+    {entries = List.map entry_family entries, old_orphans = List.map orphan_family old,
+     young_orphans = List.map orphan_family young}
   end
 in
 fun local_cache_families cache action_scan_start =
@@ -127,7 +128,7 @@ fun local_cache_families cache action_scan_start =
   in
     case cutoff of
         SOME scanned_at => local_cache_families_at cache action_scan_start scanned_at
-      | NONE => ([], [])
+      | NONE => {entries = [], old_orphans = [], young_orphans = []}
   end
 end
 
@@ -380,7 +381,7 @@ fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes
            | _ => (kind, 1, freed) :: !evicted)
     fun kind name : cache_family list -> cache_family list =
       map (fn {mtime, evict} =>
-             {mtime = mtime, evict = fn () => let val freed = evict () in Option.app (note name) freed; freed end})
+             {mtime = mtime, evict = fn () => let val freed = evict () in Option.app (fn bytes => if bytes > 0 then note name bytes else ()) freed; freed end})
     fun measure_shared () =
       let
         val measured = Time.toNanoseconds (Time.now ())
@@ -418,13 +419,13 @@ fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes
                                  sizes = #sizes shared}
                 val families =
                   timed "families" (fn () =>
-                    let val (local_families, young_orphans) = local_cache_families cache (Time.now ())
+                    let val {entries, old_orphans, young_orphans} = local_cache_families cache (Time.now ())
                     in
                       by_age (kind "toolchain" (if toolchains_owned_by_cache () then
                                                   toolchain_trash_family () :: toolchain_cache_families () else []) @
                               kind "checkpoint" (checkpoint_cache_families (Checkpoints.collect_checkpoint_families checkpoint_root)) @
                               kind "store" (store_cache_families cache) @ kind "module" (module_cache_families cache) @
-                              kind "local" local_families) @ by_age (kind "orphan" young_orphans)
+                              kind "orphan" old_orphans @ kind "local" entries) @ by_age (kind "orphan" young_orphans)
                     end)
                 (* Hard links and sparse files can leave the disk below the
                    free-space floor even after the byte estimate reaches the goal. *)
@@ -462,7 +463,7 @@ fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes
               ("holbuild: worker cache sweep (ms): " ^
                String.concatWith " " (map (fn (name, ms) => name ^ "=" ^ LargeInt.toString ms) (!steps)) ^
                (if null (!evicted) then ""
-                else "; evicted (families/bytes): " ^
+                else "; evicted (families/apparent bytes): " ^
                      String.concatWith " " (map (fn (kind, families, bytes) =>
                                                    kind ^ "=" ^ Int.toString families ^ "/" ^ Position.toString bytes)
                                                 (rev (!evicted)))) ^
