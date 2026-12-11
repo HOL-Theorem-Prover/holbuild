@@ -993,9 +993,10 @@ fail instead of building locally, with exit status 75.
 The batch's priority with the coordinator (default 0).
 .TP
 .BI \-\-batch\-deadline " SECONDS"
-Request a shorter lifetime for each newly submitted remote build batch.
+Request a shorter lifetime for each new remote build batch the client follows.
 The value is a positive integer and overrides
 .BR HOLBUILD_BATCH_DEADLINE_SECONDS .
+Detached builds ignore the variable and reject this option.
 The coordinator caps the value at its global batch lifetime and controls
 whether it is logged or enforced.
 .TP

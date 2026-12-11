@@ -171,6 +171,7 @@ fun command_text "build" =
     \submitted by --attach defaults to --no-probe.\n\
     \--batch-deadline sends a positive number of whole seconds from the\n\
     \new batch's submission. Overrides HOLBUILD_BATCH_DEADLINE_SECONDS.\n\
+    \Detached builds ignore the variable and reject this option.\n\
     \The options have no effect on local builds.\n\
     \--speculative-loading starts loading a\n\
     \theory's ancestors on a worker before its parents are built, at most N\n\

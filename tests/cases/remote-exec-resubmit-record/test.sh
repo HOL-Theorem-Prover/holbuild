@@ -476,9 +476,10 @@ echo "PASS fast path declines on an action a cache holds"
 # With --json or a batch priority, as without them: neither changes the
 # action, so the record of a plain check serves.
 write_b 21 'A bool'
-check json 0 --json
+HOLBUILD_BATCH_DEADLINE_SECONDS=80 check json 0 --json
 resubmit json submitted
 require_grep '"event"' "$tmpdir/json.log"
+require_grep '^POST /v1/batches?deadline_s=80&probe=' "$state/requests.log"
 write_b 21p 'A bool'
 check priority 0 --priority 3 --batch-deadline 75
 resubmit priority submitted

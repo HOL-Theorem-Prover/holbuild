@@ -889,7 +889,12 @@ DEADLINE_SNAPSHOT = (
         _unfinished_counts.c.waiting + _unfinished_counts.c.ready + _unfinished_counts.c.running > 0,
     )
 )
-CLAIMED_SINCE = sa.select(sa.exists().where(attempt_leased > sa.bindparam("since", type_=ts), _successful_claim))
+CLAIMED_WITHIN = sa.select(
+    sa.exists().where(
+        attempt_leased > sa.func.now() - sa.bindparam("window", type_=sa.Interval()),
+        _successful_claim,
+    )
+)
 
 
 async def deadline_snapshot(conn: AsyncConnection, batch: UUID) -> DeadlineSnapshot | None:
@@ -897,8 +902,8 @@ async def deadline_snapshot(conn: AsyncConnection, batch: UUID) -> DeadlineSnaps
     return None if row is None else DeadlineSnapshot.model_validate(row)
 
 
-async def claimed_since(conn: AsyncConnection, since: datetime) -> bool:
-    return bool(await conn.scalar(CLAIMED_SINCE, {"since": since}))
+async def claimed_within(conn: AsyncConnection, window: timedelta) -> bool:
+    return bool(await conn.scalar(CLAIMED_WITHIN, {"window": window}))
 
 
 def store_batch(

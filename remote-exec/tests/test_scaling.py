@@ -724,6 +724,8 @@ async def test_ready_starvation_requires_backlog_and_no_recent_claims(
     http: httpx.AsyncClient, coordinator: Coordinator, queue: str, caplog: pytest.LogCaptureFixture,
 ) -> None:
     now = datetime.now(UTC)
+    if queue == "healthy":
+        now += timedelta(minutes=20)
     first_sample = now - timedelta(seconds=601)
     coordinator.clock = lambda: first_sample
     await submit(http, ["a"] if queue == "busy" else ["a", "b", "c"])
@@ -735,10 +737,8 @@ async def test_ready_starvation_requires_backlog_and_no_recent_claims(
     assert not any(line.startswith("ready_starved ") for line in caplog.messages)
 
     if queue == "healthy":
-        assert await claim(http) is not None
-        assert await claim(http) is not None
-        async with coordinator.engine.begin() as conn:
-            await conn.execute(records.attempts.update().values(leased_at=first_sample + timedelta(seconds=300)))
+        assert await claim(http, worker="warm-1") is not None
+        assert await claim(http, worker="warm-2") is not None
     coordinator.clock = lambda: first_sample + timedelta(seconds=600)
     await coordinator.scale()
     warnings = [line for line in caplog.messages if line.startswith("ready_starved ")]

@@ -4311,7 +4311,7 @@ async def test_batch_deadline_default_shadows_ready_and_running_batches_without_
 
 
 async def test_enforced_batch_deadline_revokes_a_lease_and_cancels_an_interrupted_retry_at_startup(
-    http: httpx.AsyncClient, coordinator: Coordinator,
+    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     batch_id = await submit(http, ["a", "b"], deadline_s=60)
     running = await claim_named(http, "a")
@@ -4329,6 +4329,9 @@ async def test_enforced_batch_deadline_revokes_a_lease_and_cancels_an_interrupte
 
     settings = coordinator.settings.model_copy(update={"enforce_batch_deadlines": True})
     restarted = Coordinator(coordinator.engine, coordinator.cache, settings)
+    sweep = restarted.sweep
+    pause_sweep = asyncio.Event()
+    monkeypatch.setattr(restarted, "sweep", pause_sweep.wait)
     app = create_app(restarted, settings)
     async with (
         app.router.lifespan_context(app),
@@ -4339,7 +4342,7 @@ async def test_enforced_batch_deadline_revokes_a_lease_and_cancels_an_interrupte
         assert await states(after, batch_id) == {"a": "cancelled", "b": "cancelled"}
         async with restarted.engine.begin() as conn:
             await conn.execute(records.leases.update().values(expires_at=sa.func.now() - timedelta(seconds=120)))
-        await restarted.sweep()
+        await sweep()
         final = await batch(after, batch_id)
         assert final["state"] == "failed"
         assert final["failure"] == "deadline: still running after 60 s"

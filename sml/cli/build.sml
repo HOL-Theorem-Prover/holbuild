@@ -590,6 +590,8 @@ fun run identity_prefix tc cli_jobs args =
         raise Error "--priority needs --remote-exec URL"
       else if Option.isSome batch_deadline andalso not (Option.isSome url) then
         raise Error "--batch-deadline needs --remote-exec URL"
+      else if detach andalso Option.isSome batch_deadline then
+        raise Error "--batch-deadline cannot be used with --detach"
       else if Option.isSome speculative_loading andalso not (Option.isSome url) then
         raise Error "--speculative-loading needs --remote-exec URL"
       else if not (Option.isSome url) andalso (remote_only orelse detach orelse Option.isSome attach) then
@@ -612,7 +614,8 @@ fun run identity_prefix tc cli_jobs args =
         SOME url =>
           let
             val deadline =
-              case batch_deadline of SOME _ => batch_deadline | NONE => BuildOptions.default_batch_deadline ()
+              if detach then NONE
+              else case batch_deadline of SOME _ => batch_deadline | NONE => BuildOptions.default_batch_deadline ()
           in
             execute (RemoteExec {url = url, remote_only = remote_only, detach = detach, attach = attach,
                                  priority = priority, batch_deadline = deadline, speculative_loading = speculative_loading,

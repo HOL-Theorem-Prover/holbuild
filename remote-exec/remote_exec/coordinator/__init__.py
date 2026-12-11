@@ -3839,7 +3839,7 @@ class Coordinator:
             self._claimable_since = now
         wait = now - self._claimable_since
         window = timedelta(seconds=600)
-        if wait >= window and not await records.claimed_since(conn, now - window):
+        if wait >= window and not await records.claimed_within(conn, window):
             logger.warning(
                 "ready_starved wait_s=%.0f window_s=600 claimable_standard=%d claimable_high=%d successful_claims=0",
                 wait.total_seconds(), counts.claimable_standard, counts.claimable_high,

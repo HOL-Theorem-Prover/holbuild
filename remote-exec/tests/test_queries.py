@@ -608,7 +608,7 @@ STATEMENTS = [
     # sweeps
     Statement(r.OVERDUE_BATCHES, lambda f: {"limit": timedelta(hours=12)}, 100),
     Statement(r.DEADLINE_SNAPSHOT, lambda f: {"batch_id": f.fresh}, 15_000),
-    Statement(r.CLAIMED_SINCE, lambda f: {"since": now() - timedelta(minutes=10)}, 100),
+    Statement(r.CLAIMED_WITHIN, lambda f: {"window": timedelta(minutes=10)}, 100),
     Statement("DELETE FROM batches WHERE id IN", lambda f: {"hours": 168}, 100),
     Statement(
         "WITH locked AS (SELECT package, theory, profile FROM peak_hints WHERE updated_at",
@@ -928,8 +928,9 @@ async def test_observation_queries_finish_under_the_statement_timeout_at_a_week_
             result = await explain(conn, statement, {}, buffers=True)
             rows = round(result.plan.rows_handled())
             assert 0 < rows <= budget, f"{rows} rows handled, budget {budget}"
+        db_now = await conn.scalar(sa.select(sa.func.now()))
         for boundary in (until - timedelta(minutes=10), until + timedelta(minutes=10)):
-            result = await explain(conn, r.CLAIMED_SINCE, {"since": boundary}, buffers=True)
+            result = await explain(conn, r.CLAIMED_WITHIN, {"window": db_now - boundary}, buffers=True)
             assert 0 < result.plan.rows_handled() <= 100
         assert await conn.scalar(
             sa.select(r.attempts.c.ready_at).where(r.attempt_token == token)
