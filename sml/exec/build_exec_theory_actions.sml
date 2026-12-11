@@ -87,9 +87,8 @@ fun touch_dir dir = Posix.FileSys.utime (dir, NONE) handle OS.SysErr _ => ()
 
 (* Only Poly/ML states are linked: the run writes a failed prefix's .meta and
    .prefix in place. *)
-fun store_add store heap {sha, src, save} =
+fun store_put store heap {sha, src, save} =
   let
-    val _ = Storage.lease_store_family store heap
     val dst = store_path store heap sha
   in
     if Storage.file_exists dst then ()
@@ -102,6 +101,8 @@ fun store_add store heap {sha, src, save} =
         handle e => (Base.remove_file tmp; raise e)
       end
   end
+
+fun store_add store heap entry = (Storage.lease_store_family store heap; store_put store heap entry)
 
 val noted_store_mount = ref false
 
@@ -145,6 +146,121 @@ fun module_file_has_id (id, path) =
       SOME found => found = id
     | NONE => Storage.file_exists path
 
+fun module_id_hex id =
+  String.concat (map (fn c => StringCvt.padLeft #"0" 2 (Int.fmt StringCvt.HEX (ord c))) (explode id))
+
+(* Probe points (probe_points_runtime.sml).  A marked build's points of one
+   source and its deps heap share a store family, which the store evicts as
+   a whole.  A point's state goes there as its own file and its whole parent
+   chain, hard-linked and named by content, since a later build replaces the
+   tree's checkpoints, whose files a saved state names as its parents.  A
+   generation is the file POINT.GENERATION.gen naming the states that chain from
+   its first and the theory modules (id, digest, name) they load, from which a
+   loader can restore a module the worker's store evicted; a point visited again in the same generation adds no state. *)
+fun probe_family deps_key file_hash =
+  Storage.probe_family_prefix ^
+  HolbuildHash.string_sha256
+    (HolbuildKVCodec.render ["holbuild-probe-points-v1", "deps=" ^ deps_key, "file=" ^ file_hash,
+                             "runtime=" ^ ProofSetup.runtime_identity ()])
+
+(* The state of a point and every state it chains from, down to the
+   toolchain's base state. *)
+fun saved_chain point =
+  let val real = FS.fullPath point
+  in real :: (case PolyML.SaveState.showParent real of SOME parent => saved_chain parent | NONE => []) end
+
+fun publish_probe_point store family sidecar =
+  let
+    val base = Base.drop_suffix ".point" sidecar
+    val generation = Path.concat (Path.concat (store, family), Path.file base ^ ".gen")
+    val chain = saved_chain (base ^ ".save")
+    val shas = map HolbuildHash.file_sha256 chain
+    val loaded = List.concat (map saved_module_ids chain)
+    val modules =
+      Redblackset.listItems
+        (Redblackset.addList (Redblackset.empty String.compare,
+           map (fn (id, path) => String.concatWith " " ["module", module_id_hex id, HolbuildHash.file_sha256 path, Path.file path])
+               loaded))
+  in
+    (* A generation, once recorded, names its states for good: a handle already
+       printed for it must keep resolving to them.  Of two builds that record
+       it at once, one holds its lock and stores the states, and the other
+       finds it recorded. *)
+    if OS.FileSys.access (generation, []) then ()
+    else
+      let
+        val lock_path = generation ^ ".lock"
+        val _ = Base.ensure_parent lock_path
+        val lock = HolbuildFileLock.acquire_exclusive_path_wait {path = lock_path}
+      in
+        ((if OS.FileSys.access (generation, []) then ()
+          else
+            (ListPair.app (fn (src, sha) => store_put store family {sha = sha, src = src, save = true}) (chain, shas);
+             let val pending = generation ^ "." ^ HolbuildTempPath.new_token () ^ ".tmp"
+             in
+               Base.write_text pending (KV.render (map (fn sha => "state " ^ sha) shas @ modules));
+               FS.rename {old = pending, new = generation}
+             end))
+         handle e => (HolbuildFileLock.release lock; raise e));
+        HolbuildFileLock.release lock
+      end;
+    Base.remove_checkpoint (base ^ ".save");
+    Base.remove_file sidecar
+  end
+
+fun publish_probe_points store family points_dir =
+  List.app (publish_probe_point store family)
+           (List.filter (Base.has_suffix ".point") (Storage.children points_dir))
+
+(* The files under DIR with their contents' hashes, in name order; a link is
+   named with its target text and followed to the contents it resolves to
+   (a directory once, so a loop ends), and a special file is only named. *)
+fun tree_digest dir =
+  let
+    fun files seen rel =
+      List.concat
+        (map (fn path =>
+                 let
+                   val name = if rel = "" then Path.file path else Path.concat (rel, Path.file path)
+                   val label = HolbuildSha256.string_hex name
+                   val link = Posix.FileSys.ST.isLink (Posix.FileSys.lstat path)
+                   val target = if link then " -> " ^ HolbuildSha256.string_hex (Posix.FileSys.readlink path) else ""
+                   val kind = Posix.FileSys.stat path handle OS.SysErr _ => Posix.FileSys.lstat path
+                   val real = OS.FileSys.fullPath path handle OS.SysErr _ => path
+                 in
+                   if Posix.FileSys.ST.isDir kind then
+                     (label ^ target ^ "/") ::
+                     (if List.exists (fn p => p = real) seen then [] else files (real :: seen) name)
+                   else if Posix.FileSys.ST.isReg kind then [label ^ target ^ " " ^ HolbuildHash.file_sha256 path]
+                   else [label ^ target ^ " other"]
+                 end)
+             (Storage.children (if rel = "" then dir else Path.concat (dir, rel))))
+  in
+    Redblackset.listItems (Redblackset.addList (Redblackset.empty String.compare, files [OS.FileSys.fullPath dir] ""))
+  end
+
+(* What the script can read of its run, besides its environment: the
+   action's declared extra inputs, the contents of its scratch inputs and of
+   the tool cache it sees, and that cache's name.  The child digests its own
+   environment but for the variables listed here: those that name a path of
+   this run or are read only to run a build.  Poly stamps every save, so
+   equal runs never give equal bytes; a point is one generation for as long
+   as this is the same. *)
+fun probe_inputs (action : Base.theory_action) =
+  String.concatWith ","
+    (Option.getOpt (#inputs_key action, "") ::
+     Option.getOpt (!TheoryCache.tool_cache_name, "") ::
+     String.concatWith ";" (case !TheoryCache.tool_cache_dir of SOME dir => tree_digest dir | NONE => []) ::
+     map HolbuildHash.file_sha256 (!TheoryCache.scratch_input_paths))
+
+(* HOME is the host's own only where the action runs in a private home. *)
+fun probe_plumbing () =
+  ["TMPDIR=", "TMP=", "TEMP=", "PWD=", "OLDPWD=", "_=", "HOLBUILD_ACTION_ROOT=",
+   "HOLBUILD_TOOL_CACHE_DIR=", "HOLBUILD_SCRATCH_INPUT=", "HOLBUILD_EARLY_FAILURE=",
+   "HOLBUILD_SOURCE_LOAD_CONTEXT=", Base.report_missing_loads_env ^ "="] @
+  (if HolbuildActionSandbox.active () then ["HOME="] else []) @
+  HolbuildPlanRecord.execution_env_prefixes
+
 (* The local heap store checks for missing modules and module ids. The
    shared store also has a digest for each module in its heap manifest. *)
 fun missing_saved_modules path =
@@ -154,9 +270,11 @@ fun missing_saved_modules path =
 (* Whether a run may start from a context or failed-prefix checkpoint.  Saved
    ML state does not include files written by the script, so a theory with
    declared outputs replays the whole script to recreate them in the fresh
-   stage; a traced run replays it too. *)
+   stage; a traced run replays it too, as does a marked one, which reports
+   every point of the proofs it runs. *)
 fun resumes_from_checkpoints policy (action : Base.theory_action) =
-  null (#extra_outputs action) andalso not (ProofSetup.trace_steps policy)
+  null (#extra_outputs action) andalso not (ProofSetup.trace_steps policy) andalso
+  not (ProofSetup.probe_points_enabled policy)
 
 (* What the last theory script written resumes from, as result phases: a
    count of 1 for its kind (failed prefix, theorem or definition context,
@@ -565,9 +683,6 @@ fun test_pause var =
           Base.write_text (Path.concat (dir, "reached")) ""; wait ()
         end
 
-fun module_id_hex id =
-  String.concat (map (fn c => StringCvt.padLeft #"0" 2 (Int.fmt StringCvt.HEX (ord c))) (explode id))
-
 (* Runs F, the theory child's run, taking the deps heap when the preload
    asks (write_preload): its SHA-256, if it is a plain file, goes in
    captured_deps_heap, its modules in STORE in captured_heap_modules, and
@@ -721,6 +836,27 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
         ensure_theorem_checkpoint_parents theorem_checkpoints
       else ()
     val _ = Base.remove_file timeout_marker
+    val probe_config = Path.concat(stage, Base.probe_config_file)
+    val probe_store = Storage.share_store (HolbuildCache.cache_root ())
+    val probe_points_dir = checkpoint_base ^ ".points"
+    val source_hash = HolbuildHash.string_sha256 original_source
+    val family = probe_family deps_key source_hash
+    val probe_attempt = if ProofSetup.probe_points_enabled policy then Base.probe_attempt_id () else ""
+    val _ =
+      if ProofSetup.probe_points_enabled policy then
+        (Base.remove_tree probe_points_dir;
+         Base.ensure_parent (Path.concat(probe_points_dir, "point"));
+         Base.ensure_parent probe_config;
+         Base.write_text probe_config
+           (KV.render ["points_dir=" ^ probe_points_dir,
+                       "generations_dir=" ^ Path.concat (probe_store, family),
+                       "family=" ^ family,
+                       "file=" ^ source_hash, "deps=" ^ deps_key,
+                       "runtime=" ^ ProofSetup.runtime_identity (), "inputs=" ^ probe_inputs action,
+                       "plumbing=" ^ String.concatWith "," (probe_plumbing ()),
+                       "action=" ^ input_key,
+                       "attempt=" ^ probe_attempt]))
+      else ()
     val termination_repl = ProofSetup.termination_repl_output policy (SOME timeout_marker)
     fun clear_termination_repl () = Option.app Base.remove_checkpoint termination_repl
     val _ = clear_termination_repl ()
@@ -854,6 +990,38 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
       end
     val build_log = Path.concat(stage, "holbuild-build.log")
     val failure_message = "hol run failed while building theory script"
+    (* The run holds the lease of its point family from the child's start to
+       the handles' printing, and refreshes the family's age, since a reused
+       generation saves nothing. *)
+    fun leased f =
+      if not (ProofSetup.probe_points_enabled policy) then f ()
+      else
+        Storage.with_store_family_lease probe_store family (fn () =>
+          ((if OS.FileSys.access (Path.concat (probe_store, family), [])
+            then OS.FileSys.setTime (Path.concat (probe_store, family), NONE) else ());
+           f ()))
+    fun refresh_current_log () =
+      ignore (TheoryCache.finalize_current_log build_log (SOME (Storage.current_build_log log_dir)))
+    (* Stores the states the build saved, then prints its probe-point handles
+       and ends the build's log with them. *)
+    fun store_probe_points () =
+      if not (ProofSetup.probe_points_enabled policy) then ()
+      else
+        let
+          val _ = if Storage.file_exists (Path.concat (probe_points_dir, Base.probe_failed_file))
+                  then raise Base.Error "the build could not record or save a probe point" else ()
+          val handles_path = Path.concat (probe_points_dir, Base.probe_handles_file)
+          val handles =
+            (let val handles = if Storage.file_exists handles_path then Base.probe_handles (Base.read_text handles_path) else []
+             in publish_probe_points probe_store family probe_points_dir; handles end
+             handle e => raise Base.Error ("could not store probe points: " ^ General.exnMessage e))
+        in
+          Base.remove_file handles_path;
+          List.app (fn line => HolbuildStatus.message_stdout (line ^ "\n")) handles;
+          let val out = TextIO.openAppend build_log
+          in (HolbuildBoundedOutput.text (out, Base.probe_block handles); TextIO.closeOut out; refresh_current_log ()) end
+        end
+    fun finish_probe_points () = store_probe_points () handle e => (Base.probe_storage_failed := true; raise e)
     fun describe_failure msg =
       if Storage.file_exists timeout_marker then tactic_timeout_error ()
       else if null boundaries andalso null termination_diagnostics andalso
@@ -863,7 +1031,8 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
     (* Only a normal child on a checkpoint is eligible. A cold child can
        be waiting for the deps-heap capture during the same run. *)
     val on_ready =
-      if fresh_preload orelse speculative orelse ProofSetup.repl_on_failure policy orelse not (ProofSetup.checkpoint_saves_enabled policy)
+      if fresh_preload orelse speculative orelse ProofSetup.repl_on_failure policy orelse not (ProofSetup.checkpoint_saves_enabled policy) orelse
+         ProofSetup.probe_points_enabled policy
       then NONE
       else early_failure
     fun observed_admission () = (TheoryCache.admission_totals (), (!TheoryCache.hol_children_admitted, !TheoryCache.hol_children_admission_ms))
@@ -945,6 +1114,8 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
           end)
     (* Only a fresh preload saves the deps heap, and waits to hand it over. *)
     val captures = capture andalso fresh_preload
+    val _ = leased (fn () =>
+    let
     val _ =
       (check_cancelled ();
        TheoryCache.validate_hol_context (#context run_spec);
@@ -954,7 +1125,9 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
               before remove_promote_scratch ())
              handle e => (remove_promote_scratch (); raise e)))
       handle Base.Error msg =>
-        (check_cancelled ();
+        ((if Storage.file_exists build_log then finish_probe_points () else ())
+          handle Base.Error reason => raise Base.Error (msg ^ "\n" ^ reason);
+        check_cancelled ();
         if TheoryCache.invalid_checkpoint_retryable base_context (#context run_spec) msg then
           let
             val invalid = TheoryCache.hol_context_path (#context run_spec)
@@ -981,12 +1154,13 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
           in
             raise failure_error
           end)
-    val _ = check_cancelled ()
+    val _ = check_cancelled () handle e => (finish_probe_points (); raise e)
     val _ = !Base.after_child_passed build_log
+    in finish_probe_points () end)
     val _ =
       if ProofSetup.trace_steps policy then
         if HolbuildStatus.json_mode () then
-          HolbuildStatus.message_stdout (Base.read_text build_log handle _ => "")
+          HolbuildStatus.message_stdout (Base.echoed_log (Base.read_text build_log handle _ => ""))
         else
           (case TheoryCache.retained_or_ephemeral_output (HolbuildStatus.retain_debug_artifacts ())
                   (TheoryCache.stage_build_output stage) (Storage.current_proof_trace_log log_dir) of
@@ -1448,6 +1622,23 @@ fun checkpoint_target_node (options as {all_checkpoints, repl_on_failure, checkp
   (all_checkpoints orelse repl_on_failure orelse force_target_node checkpoint_targets node) andalso
   not (check_only_node options node)
 
+(* Probes may follow only the build's targets and the check-only ones.  A
+   state saved for an action that reads a clock would stand for later runs,
+   so an impure target, or one outside the proof scope, can't be marked. *)
+fun probe_target (options : ProofSetup.build_options) node =
+  #probes_may_follow options andalso
+  (force_target_node (#checkpoint_targets options) node orelse check_only_node options node)
+
+fun probe_points_node options node =
+  probe_target options node andalso
+  (not (Base.impure node) orelse
+   raise Base.Error ("--probes-may-follow cannot mark the impure action " ^ Base.logical_name node))
+
+fun reject_unmarked_target options node =
+  if probe_target options node
+  then raise Base.Error ("--probes-may-follow cannot mark " ^ Base.logical_name node ^ ", outside the proof scope")
+  else ()
+
 (* An impure action never replays checkpoints: its script may compute
    different values on each run (a timestamp, a version string), and
    resuming past that code would restore the values of an earlier run. *)
@@ -1468,7 +1659,8 @@ fun checkpoint_policy_for_node (options as {skip_checkpoints, no_checkpoint_save
                       repl_on_failure = repl_on_failure,
                       trknl = trknl,
                       promote_preload = promote_preload,
-                      check_only = check_only_node options node}
+                      check_only = check_only_node options node,
+                      probe_points = probe_points_node options node}
     end
   else
     ProofSetup.CheckpointPolicy {checkpoint = false,
@@ -1483,7 +1675,8 @@ fun checkpoint_policy_for_node (options as {skip_checkpoints, no_checkpoint_save
                       repl_on_failure = false,
                       trknl = trknl,
                       promote_preload = promote_preload,
-                      check_only = check_only_node options node}
+                      check_only = check_only_node options node,
+                      probe_points = (reject_unmarked_target options node; false)}
 
 fun node_cache_usable (options : ProofSetup.build_options) project node =
   TheoryCache.manifest_timeout_satisfies (#allow_cache_timeout_discrepancy options)

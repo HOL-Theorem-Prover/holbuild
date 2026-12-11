@@ -194,6 +194,10 @@ fun termination_proof_plans_for_action policy (action : Base.theory_action) plan
    again, which would fail or be killed the same way. *)
 fun source_spans_unavailable policy (action : Base.theory_action) msg =
   (reject_unenforced_tactic_timeout policy action msg;
+   if ProofSetup.probe_points_enabled policy
+   then raise Base.Error ("cannot report probe points while building " ^ #logical action ^
+                          " because theorem instrumentation is unavailable\n" ^ msg)
+   else ();
    Base.warn ("could not safely instrument theorem boundaries for " ^ #logical action ^
          "; building without proof steps/checkpoints for this theory\n" ^ msg);
    {source_boundaries = NONE, termination_diagnostics = []})
@@ -396,13 +400,13 @@ fun sweep_local_heap_store () =
     val cutoff = Time.-(Time.now (), Time.fromSeconds 86400)
     val max_bytes = Checkpoints.gb_to_bytes Checkpoints.default_max_checkpoints_gb
     fun step (dir, remaining) =
-      if Checkpoints.store_heap_links dir <> 1 then remaining
+      if not (Checkpoints.unlinked_store_family dir) then remaining
       else
         let val mtime = Checkpoints.modified_time dir
         in
           if Time.<(Checkpoints.modified_time dir, cutoff) andalso Option.isSome (Checkpoints.try_evict_unlinked_store_family dir) then
             remaining
-          else if Checkpoints.store_heap_links dir = 1 then
+          else if Checkpoints.unlinked_store_family dir then
             {dir = dir, mtime = mtime, bytes = Checkpoints.tree_bytes dir} :: remaining
           else remaining
         end
@@ -1202,7 +1206,7 @@ fun pipelinable (options : ProofSetup.build_options) project plan node =
   in
     (not (ProofSetup.theorem_checkpoints_enabled policy) orelse
      not (#all_checkpoints options orelse TheoryActions.force_target_node (#force_targets options) node)) andalso
-    not (ProofSetup.trace_steps policy) andalso
+    not (ProofSetup.trace_steps policy) andalso not (ProofSetup.probe_points_enabled policy) andalso
     not (ProofSetup.repl_on_failure policy) andalso not (ProofSetup.trknl_enabled policy) andalso not (ProofSetup.checks_only policy) andalso
     null (Base.source_extra_output_declarations plan node) andalso not (Base.always_reexecute node)
   end
@@ -1641,7 +1645,7 @@ fun speculative_policy (ProofSetup.CheckpointPolicy {proof_steps, tactic_timeout
                     tactic_timeout = tactic_timeout,
                     heavy_tactic_timeout = heavy_tactic_timeout,
                     trace_steps = false, repl_on_failure = false, trknl = false,
-                    promote_preload = promote_preload, check_only = false}
+                    promote_preload = promote_preload, check_only = false, probe_points = false}
 
 (* An exec-action's checkpoint tree starts empty and is emptied after it,
    so a checkpoint nothing shares would only cost the child time: under
@@ -1650,14 +1654,14 @@ fun speculative_policy (ProofSetup.CheckpointPolicy {proof_steps, tactic_timeout
 fun unshared_checkpoints_policy save_heap
       (ProofSetup.CheckpointPolicy {checkpoint, checkpoint_saves, checkpoint_target, checkpoint_seconds,
          proof_steps, tactic_timeout, heavy_tactic_timeout, trace_steps, repl_on_failure,
-         trknl, promote_preload, check_only, ...}) =
+         trknl, promote_preload, check_only, probe_points, ...}) =
   ProofSetup.CheckpointPolicy {checkpoint = checkpoint andalso save_heap, theorem_checkpoints = false,
                     checkpoint_saves = checkpoint_saves, checkpoint_target = checkpoint_target,
                     checkpoint_seconds = checkpoint_seconds, proof_steps = proof_steps,
                     tactic_timeout = tactic_timeout,
                     heavy_tactic_timeout = heavy_tactic_timeout,
                     trace_steps = trace_steps, repl_on_failure = repl_on_failure, trknl = trknl,
-                    promote_preload = promote_preload, check_only = check_only}
+                    promote_preload = promote_preload, check_only = check_only, probe_points = probe_points}
 
 fun signature_companion plan node =
   List.find

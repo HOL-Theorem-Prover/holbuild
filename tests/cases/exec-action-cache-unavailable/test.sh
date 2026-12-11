@@ -269,6 +269,24 @@ require_grep '^status=built$' "$tmpdir/traced-log.result"
 require_grep '^log=[0-9a-f]* ' "$tmpdir/traced-log.result"
 spec=$spec_a
 
+# A marked action's log holds its handles, so one that cannot be uploaded
+# fails the action before its entry is published, and a retry runs it again.
+write_action_theorem "$project" C bool c_thm 'cheat'
+exec_action_client action-spec --probes-may-follow --upload CTheory > "$tmpdir/batch-marked.txt"
+spec=$(action_field "$tmpdir/batch-marked.txt" worker:CTheory 4)
+marked_ac=$(action_field "$tmpdir/batch-marked.txt" worker:CTheory 3)
+[[ -n "$spec" && -n "$marked_ac" ]] || { cat "$tmpdir/batch-marked.txt" >&2; exit 1; }
+printf 'holbuild probe-points:' > "$control/cas-put-reject-text"
+worker marked-log
+expect marked-log 3 unavailable "could not upload the required build log"
+[[ ! -e "$remote_root/ac/$marked_ac" ]] || { echo "the entry was published" >&2; exit 1; }
+rm "$control/cas-put-reject-text"
+worker marked-log
+[[ "$worker_status" == 0 ]] || { cat "$tmpdir/marked-log.log" >&2; exit 1; }
+require_grep '^status=built$' "$tmpdir/marked-log.result"
+require_grep '^log=[0-9a-f]* ' "$tmpdir/marked-log.result"
+spec=$spec_a
+
 # sig_entry PATH TEXT TIMEOUT: writes at PATH the worker's own entry for A
 # with the .sig blob TEXT, which the cache holds only if the case put it
 # there, and proof-timeout TIMEOUT.

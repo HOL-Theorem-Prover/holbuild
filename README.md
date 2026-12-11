@@ -344,6 +344,48 @@ the check saves. It excludes `--emit-output-hashes`,
 `--trknl` and `--repl-on-failure`, and with `--remote-exec`, `--detach` and
 `--attach`: a check takes its verdicts from the batch it submits and follows.
 
+`build --probes-may-follow` marks the build's targets as ones whose proofs are
+probed afterwards, for a caller that checks an edited file and then runs
+tactics at its failing steps and holes. Each failing step and each hole, an
+unqualified `cheat`, prints a handle on standard output: a line starting with
+`holbuild probe-point` of tab-separated `key=value` fields (theory,
+declaration, proof path, hole span as offsets in the declaration's tactic
+text, visit, focused goal and the number of focused goals, file hash, deps heap
+key, runtime identity, generation, whether a state was saved). A failing step
+and a hole that is a step of the proof save a state, whatever the proof's
+attributes: the failing step's is the state its failed-prefix checkpoint would
+hold, a hole's is the state just before it, saved on every visit. A hole inside
+a tactic the proof plan does not split has a handle and no state. A timeout
+inside `TRY` saves the state where the outermost combinator started its body,
+and the handle says so. A step applied to several goals (`ALLGOALS`) shows the first of them in its handle, and its state holds them all. A failure inside a choice that restores its state saves the state where the
+choice started, as the failed-prefix checkpoint does, and its handle describes the
+failing step. A hole in a proof inside `local`, whose tactics are built in the
+local scope, is not marked. Nor is a proof given to an ML call such as
+`store_thm` or `prove` at the top of a script: only `Theorem`, `Resume` and
+termination proofs are planned, so a hole or failure there reports no point.
+
+The states go into the host's checkpoint store, in one family per source file,
+deps heap and runtime: each is its own file and its whole parent chain,
+hard-linked and named by content, and `POINT.GENERATION.gen` names the states a
+generation is and the theory modules they load. A generation is a digest of the
+action's declared extra inputs, its tool cache and scratch inputs and the
+process environment the script ran in, so a rerun with the same ones adds no
+state and one with others is a second generation of the same point. The build's
+later checks do not delete them, and the store's eviction removes a family at a
+time. A marked build replays every proof it runs, so it reports every point; a
+theory served whole from a cache runs no proof and reports none.
+
+Handles print after the states they name are stored, and the build's log ends
+with a block of them (the line `holbuild probe-points:`, the handles, the line
+`holbuild probe-points-end`). With `--remote-exec` the workers store the states
+and upload that log, and the client prints the handles from the logs of the
+targets that ran and of a failed proof; a marked target whose log or block is
+missing fails the build instead of building locally. A worker keeps only the first 16 MiB and last 48 MiB of a log over 64 MiB, so a block of more than 48 MiB of handles is cut and fails the build the same way. A marked build refuses
+`--no-checkpoint-saves`, `--skip-proof-steps`, the tracing kernel, `--attach`
+and `--detach`, a target that is not pure and a target outside the proof scope, and fails when the analysis of a theory's proofs is unavailable.
+The switch is off by default and in no cache key; a build without it prints no
+handle and saves no extra state.
+
 Keep-going applies within a resolved build plan. Setup or dependency-planning
 errors still stop the command. A theory that generates SML sources must finish
 before those sources and their consumers can be planned: if that preliminary

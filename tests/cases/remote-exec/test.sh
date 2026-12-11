@@ -120,6 +120,13 @@ awk '\$1 == "action" { print \$2, \$4, \$5 }' "\$1" | while read -r key spec the
   else
     "\${worker[@]}" >> "$tmpdir/worker.log" 2>&1 || status=\$?
   fi
+  if [[ -e "$state/strip-probe-block" && ( ! -s "$state/strip-probe-block" || "\$(< "$state/strip-probe-block")" == "\$theory" ) ]]; then
+    old_log=\$(result_log_hash "$tmpdir/worker.result")
+    sed '/^holbuild probe-point/d' "$remote_root/cas/\$old_log" > "$tmpdir/stripped.log"
+    new_log=\$(sha256sum "$tmpdir/stripped.log" | cut -d' ' -f1)
+    cp "$tmpdir/stripped.log" "$remote_root/cas/\$new_log"
+    sed -i "s/^log=\$old_log [0-9]*/log=\$new_log \$(wc -c < "$tmpdir/stripped.log")/" "$tmpdir/worker.result"
+  fi
   echo "\$theory \$(grep '^status=' "$tmpdir/worker.result")" >> "$state/results"
   cp "$tmpdir/worker.result" "$state/result-\$key"
   [[ "\$(cat "$state/memory-failure" 2>/dev/null)" != "\$theory" ]] ||
@@ -127,7 +134,8 @@ awk '\$1 == "action" { print \$2, \$4, \$5 }' "\$1" | while read -r key spec the
   if [[ -e "$state/drop-log" ]] || { [[ -e "$state/drop-success-log" ]] && [[ \$status -eq 0 ]]; }; then
     rm -f "$remote_root/cas/\$(result_log_hash "$tmpdir/worker.result")"
   fi
-  if [[ -e "$state/optional-log-outage" && \$theory == *:ATheory ]]; then
+  if [[ -e "$state/optional-log-outage" && \$theory == *:ATheory ]] ||
+     { [[ -e "$state/log-outage" ]] && [[ \$theory == "\$(< "$state/log-outage")" ]]; }; then
     echo 500 > "$tmpdir/cache-control/cas-get-status-\$(result_log_hash "$tmpdir/worker.result")"
   fi
   fail_if_missing "$state/fail-missing-built" "\$theory"
@@ -605,6 +613,29 @@ require_grep "attach requires BATCH-ID" "$tmpdir/id-missing.log"
 run trace 0 build --remote-exec "$coordinator" --remote-only --trace-steps BTheory
 require_grep "proof step trace log:" "$tmpdir/trace.log"
 require_grep "holbuild proof-ir trace:" "$tmpdir/trace.log"
+
+# A marked build prints the handles of what the workers ran.
+write_theories marked
+write_action_theorem "$project" B A b_thm "cheat (* marked *)"
+run marked 0 build --remote-exec "$coordinator" --remote-only --probes-may-follow BTheory
+require_grep "remote execution: remote workers finished" "$tmpdir/marked.log"
+require_grep_count 1 "holbuild probe-point.*decl=b_thm" "$tmpdir/marked.log"
+require_no_grep "building locally" "$tmpdir/marked.log"
+# A worker whose log holds no block did not check for points.
+write_action_theorem "$project" B A b_thm "cheat (* unchecked *)"
+: > "$state/strip-probe-block"
+run unchecked 1 build --remote-exec "$coordinator" --remote-only --probes-may-follow BTheory
+rm "$state/strip-probe-block"
+require_grep "has no probe-points block" "$tmpdir/unchecked.log"
+# A passing marked target whose own log can't be fetched fails the build
+# instead of falling back to a local build that would run no proof.
+write_theories passed-log-outage
+echo rx:BTheory > "$state/log-outage"
+run passed-log-outage 1 build --remote-exec "$coordinator" --probes-may-follow BTheory
+rm "$state/log-outage"
+require_grep "could not fetch the remote build log" "$tmpdir/passed-log-outage.log"
+require_no_grep "building.*locally" "$tmpdir/passed-log-outage.log"
+write_theories cut
 
 # With --remote-only, a HOL toolchain that no cache holds is an error (exit
 # status 75) rather than a local HOL build.
@@ -2301,6 +2332,88 @@ batch=$(batch_ids local-cas-detach)
 require_grep '^action .* rxlocalcas:LocalDetachedTheory$' "$state/$batch.batch"
 run_remote_copy local-cas-attach local-cas --remote-cache "$remote_url" build --remote-exec "$coordinator" \
   --remote-only --attach "$batch" LocalDetachedTheory
+
+# A failed marked batch prints the handle of each failing step.
+copy_nondet marked-failures rxmarkedfailures
+for name in Bad1 Bad2; do
+  lower=$(echo "$name" | tr 'A-Z' 'a-z')
+  cat > "$tmpdir/marked-failures/src/${name}Script.sml" <<SML
+Theory $name
+Ancestors bool
+Theorem $lower: F
+Proof
+  ACCEPT_TAC TRUTH
+QED
+SML
+done
+: > "$state/keep-going"
+status=0
+in_copy marked-failures --remote-cache "$remote_url" build --remote-exec "$coordinator" \
+  --probes-may-follow Bad1Theory Bad2Theory > "$tmpdir/marked-failures.log" 2>&1 || status=$?
+rm "$state/keep-going"
+expect_exit marked-failures 1 "$status"
+require_grep_count 1 "holbuild probe-point.*decl=bad1" "$tmpdir/marked-failures.log"
+require_grep_count 1 "holbuild probe-point.*decl=bad2" "$tmpdir/marked-failures.log"
+
+# A target that passed in the same batch needs its log too: the failure
+# can't fall back to a local build that would run none of its proofs.
+cat > "$tmpdir/marked-failures/src/GoodScript.sml" <<'SML'
+Theory Good
+Ancestors bool
+Theorem good: T
+Proof
+  ACCEPT_TAC TRUTH
+QED
+SML
+echo rxmarkedfailures:GoodTheory > "$state/log-outage"
+: > "$state/keep-going"
+status=0
+in_copy marked-failures --remote-cache "$remote_url" build --remote-exec "$coordinator" \
+  --probes-may-follow Bad1Theory GoodTheory > "$tmpdir/marked-good-outage.log" 2>&1 || status=$?
+rm "$state/keep-going" "$state/log-outage"
+expect_exit marked-good-outage 1 "$status"
+require_grep "could not fetch the remote build log for rxmarkedfailures:GoodTheory" "$tmpdir/marked-good-outage.log"
+require_no_grep "building.*locally" "$tmpdir/marked-good-outage.log"
+
+# The same for a passing target whose log holds no block.
+echo rxmarkedfailures:GoodTheory > "$state/strip-probe-block"
+echo "(* stripped *)" >> "$tmpdir/marked-failures/src/GoodScript.sml"
+: > "$state/keep-going"
+status=0
+in_copy marked-failures --remote-cache "$remote_url" build --remote-exec "$coordinator" \
+  --probes-may-follow Bad1Theory GoodTheory > "$tmpdir/marked-good-unchecked.log" 2>&1 || status=$?
+rm "$state/keep-going" "$state/strip-probe-block"
+expect_exit marked-good-unchecked 1 "$status"
+require_grep "has no probe-points block" "$tmpdir/marked-good-unchecked.log"
+require_no_grep "building.*locally" "$tmpdir/marked-good-unchecked.log"
+require_no_grep "Failed to prove theorem" "$tmpdir/marked-good-unchecked.log"
+
+# The failed proof's own log being out of reach doesn't start its local rerun
+# before the passing target's block is checked.
+echo "(* again *)" >> "$tmpdir/marked-failures/src/GoodScript.sml"
+echo rxmarkedfailures:Bad1Theory > "$state/log-outage"
+echo rxmarkedfailures:GoodTheory > "$state/strip-probe-block"
+: > "$state/keep-going"
+status=0
+in_copy marked-failures --remote-cache "$remote_url" build --remote-exec "$coordinator" \
+  --probes-may-follow Bad1Theory GoodTheory > "$tmpdir/marked-bad-nolog.log" 2>&1 || status=$?
+rm "$state/keep-going" "$state/strip-probe-block" "$state/log-outage"
+expect_exit marked-bad-nolog 1 "$status"
+require_grep "has no probe-points block" "$tmpdir/marked-bad-nolog.log"
+require_no_grep "building.*locally" "$tmpdir/marked-bad-nolog.log"
+
+# A failed proof whose log has no handle block is rerun locally, as one whose
+# log is missing is, and the rerun prints the handle.
+echo rxmarkedfailures:Bad1Theory > "$state/strip-probe-block"
+echo "(* cut *)" >> "$tmpdir/marked-failures/src/Bad1Script.sml"
+: > "$state/keep-going"
+status=0
+in_copy marked-failures --remote-cache "$remote_url" build --remote-exec "$coordinator" \
+  --probes-may-follow Bad1Theory > "$tmpdir/marked-bad-cut.log" 2>&1 || status=$?
+rm "$state/keep-going" "$state/strip-probe-block"
+expect_exit marked-bad-cut 1 "$status"
+require_grep_count 1 "holbuild probe-point.*decl=bad1" "$tmpdir/marked-bad-cut.log"
+require_grep "building.*locally" "$tmpdir/marked-bad-cut.log"
 
 # Two independent proof failures retain both logs and restore the healthy
 # branch; descendants are skipped rather than reported as extra failures.

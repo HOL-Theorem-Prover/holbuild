@@ -90,9 +90,9 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                    case error of SOME e => e | NONE => without_log (),
                    Option.isSome previous andalso not (HolbuildStatus.json_mode ()))
                 end
+        val _ = restore_finished_logs ()
         val diagnosed = map diagnose failures
         val later_errors = later ()
-        val _ = restore_finished_logs ()
         fun report (SOME identity, _, e, _) =
               HolbuildStatus.report_remote_failure identity (Scheduling.build_error_message e)
                 (Scheduling.build_error_debug_artifacts e)
@@ -194,7 +194,7 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                   {name = "remote_exec.first_failure", status = "ok",
                    ms = Time.toMilliseconds (Time.- (Time.now (), follow_start)), fields = []}))
         fun queue_failure (key, kind, sha) =
-          if is_proof_failure kind andalso
+          if is_proof_failure kind andalso not (!Base.show_probe_handles) andalso
              not (Redblackset.member (!early_queued, key))
           then (early_queued := Redblackset.add (!early_queued, key); #add early_pool (key, kind, sha))
           else ()
