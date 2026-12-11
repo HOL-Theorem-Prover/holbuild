@@ -85,12 +85,19 @@ val _ = HolbuildFSCacheBackend.write_action cache {key = "generation", text = "f
 val first = generation cache;
 val _ = HolbuildFSCacheBackend.write_action cache {key = "generation", text = "first\n"};
 val replaced = generation cache;
+val bumps_before_drop = !HolbuildFSCacheBackend.manifest_bumps;
 val _ = HolbuildFSCacheBackend.remove_action cache "generation";
 val dropped = generation cache;
+val bumps_after_drop = !HolbuildFSCacheBackend.manifest_bumps;
+val _ = HolbuildFSCacheBackend.remove_action cache "generation";
+val _ = HolbuildFSCacheBackend.remove_action cache "never-written";
 val _ = assert "a fresh cache had a generation" (initial = NONE);
 val _ = assert "a first manifest write changed the generation" (first = initial);
 val _ = assert "a manifest replacement kept the generation" (isSome replaced);
 val _ = assert "a manifest drop kept the generation" (dropped <> replaced);
+val _ = assert "a manifest drop did not bump once" (bumps_after_drop = bumps_before_drop + 1);
+val _ = assert "dropping an absent manifest changed the generation"
+  (generation cache = dropped andalso !HolbuildFSCacheBackend.manifest_bumps = bumps_after_drop);
 val _ = assert "manifests stayed unsettled after a mutation" (HolbuildFSCacheBackend.manifests_settled cache);
 
 (* A fetch result is trusted by generic cache transfer callers, so a corrupt
