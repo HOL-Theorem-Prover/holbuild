@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use crate::{kv, runtime};
+use crate::{kv, runtime, statement_diagnostic};
 
 pub(crate) fn sml_string(text: &str) -> String {
     let mut quoted = String::with_capacity(text.len() + 2);
@@ -19,11 +19,11 @@ pub(crate) fn sml_string(text: &str) -> String {
     quoted
 }
 
-fn sml_path(path: &Path) -> String {
+pub(crate) fn sml_path(path: &Path) -> String {
     sml_string(&path.to_string_lossy())
 }
 
-fn if_structure_has(name: &str, values: &[&str], code: &str) -> String {
+pub(crate) fn if_structure_has(name: &str, values: &[&str], code: &str) -> String {
     let values = values
         .iter()
         .map(|value| sml_string(value))
@@ -106,15 +106,26 @@ pub(crate) fn child_policy(stage: &Path) -> String {
          (String.isSubstring \"/.holbuild/stage/\" (dir ^ \"/\"))) (!Meta.loadPath);\n{}\n",
         if_structure_has("HFS_NameMunge", &["configure"], &config),
     );
+    policy.push_str(&child_traces("set_trace", " 0"));
+    policy.push('\n');
+    policy.push_str(&statement_diagnostic::child_policy());
+    policy
+}
+
+pub(crate) fn reset_child_traces() -> String {
+    child_traces("reset_trace", "")
+}
+
+fn child_traces(action: &str, value: &str) -> String {
+    let mut policy = String::new();
     for trace in ["TheoryPP.include_docs", "TheoryPP.include_html_docs"] {
-        let call = sml_string(&format!(".set_trace \"{trace}\" 0 handle _ => ());"));
+        let call = sml_string(&format!(".{action} \"{trace}\"{value} handle _ => ());"));
         writeln!(
             policy,
             "val _ = CompilerSpecific.quietbind (\"val _ = (\" ^ \
              (if Option.isSome (#lookupStruct PolyML.globalNameSpace \"HOLFlags\") then \"HOLFlags\" else \"Feedback\") ^ {call});",
         ).ok();
     }
-    policy.push('\n');
     policy
 }
 

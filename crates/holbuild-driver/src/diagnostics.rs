@@ -2,8 +2,11 @@ use std::fmt::{self, Write as _};
 use std::ops::Range;
 use std::path::Path;
 
+use crate::delimiters::{Position, append_note};
+use crate::goal_diagnostic::{append_branch_note, append_goal};
 use crate::proof_analysis::{ProofAnalysis, ProofPosition};
 use crate::sources::Source;
+use crate::statement_diagnostic;
 
 const FAILED: &str = "hol run failed while building theory script";
 
@@ -15,6 +18,7 @@ pub(crate) struct Failure {
 pub(crate) struct FailureReport<'a> {
     pub(crate) source: &'a Source,
     pub(crate) source_text: &'a str,
+    pub(crate) source_name: &'a str,
     pub(crate) path: &'a Path,
     pub(crate) log: &'a str,
     pub(crate) timeout: Option<&'a str>,
@@ -47,29 +51,24 @@ impl FailureReport<'_> {
         if let Some(position) = marker(&lines, "holbuild plan position: ") {
             writeln!(detail, "plan position: {position}").ok();
         }
-        append_goals(&mut detail, &lines);
+        append_goal(&mut detail, self.log);
+        if !is_static && let Some(scan) = self.scan {
+            statement_diagnostic::append_location(
+                &mut detail,
+                &self.source.path,
+                self.source_text,
+                self.source_name,
+                scan,
+                &lines,
+            );
+        }
         let has_child_failure = !is_static && append_child_failure(&mut detail, &lines);
         if self.timeout.is_none() && !has_child_failure {
             writeln!(detail, "{FAILED}").ok();
-            if self.log.is_empty() {
-                writeln!(
-                    detail,
-                    "HOL exited without output (exit status {})",
-                    self.code
-                )
-                .ok();
-            }
         }
-        if self.log.len() > 65536 {
-            writeln!(
-                detail,
-                "instrumented log warning: log is {} bytes (>64 KiB); do not read the whole log. \
-                 Use the summary above; only read targeted ranges if explicitly needed.",
-                self.log.len(),
-            )
-            .ok();
-        }
-        writeln!(detail, "instrumented log: {}", self.path.display()).ok();
+        let exit = exit_detail(self.code, self.log);
+        detail.push_str(&exit);
+        append_retained_log(&mut detail, self.path, self.log.len());
         Failure { detail }
     }
 }
@@ -103,23 +102,79 @@ fn timeout_heading(text: &str, theory: &str) -> String {
     }
 }
 
+pub(crate) fn annotate_analysed_error(path: &Path, source: &str, text: &mut String) {
+    let source_prefix = format!("source: {}:", path.display());
+    let lines: Vec<_> = text.lines().collect();
+    if let Some((source_position, message)) = lines.windows(2).find_map(|pair| {
+        let [header, location] = pair else {
+            return None;
+        };
+        let message = header.strip_prefix("HOL source parse error: ")?;
+        if !location.starts_with(&source_prefix) {
+            return None;
+        }
+        let position = Position::parse(location.strip_prefix("source: ")?)?;
+        Some((position, message))
+    }) {
+        let mut note = String::new();
+        append_note(&mut note, path, source, message, &source_position);
+        if !note.is_empty() {
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(note.trim_start_matches('\n'));
+        }
+    }
+}
+
+fn child_parse_error<'a>(path: &Path, line: &'a str) -> Option<(Position<'a>, &'a str)> {
+    let (location, message) = line.split_once(": parse error: ")?;
+    let position = Position::parse(location)?;
+    (Path::new(position.path).file_name() == path.file_name()).then_some((position, message))
+}
+
 fn static_error(path: &Path, source: &str, lines: &[&str]) -> Option<String> {
     let index = lines
         .iter()
-        .position(|line| error_location(line).is_some())?;
-    let block = lines[index..]
+        .take_while(|line| {
+            !line.starts_with("holbuild: pipeline: building plain:")
+                && !line.starts_with("holbuild: exec-action failed:")
+        })
+        .position(|line| error_marker(line).is_some())?;
+    let block = &lines[index..];
+    let end = block
         .iter()
-        .take_while(|line| !line.starts_with("Uncaught exception"));
+        .position(|line| line.starts_with("Uncaught exception"))
+        .unwrap_or(block.len());
+    let block = &block[..end];
     let mut text = "static error:\n".to_owned();
     for line in block {
         writeln!(text, "{line}").ok();
     }
-    let (file, number) = error_location(lines[index])?;
-    if Path::new(file).file_name() == path.file_name()
-        && (1..=source.lines().count()).contains(&number)
-    {
+    let max = source.lines().count();
+    let location = error_location(lines[index])
+        .filter(|(file, line)| {
+            Path::new(file).file_name() == path.file_name() && (1..=max).contains(line)
+        })
+        .map(|(_, line)| line)
+        .or_else(|| {
+            block.iter().find_map(|line| {
+                let (_, rest) = line.split_once("(*#loc ")?;
+                let end = rest
+                    .find(|character: char| !character.is_ascii_digit())
+                    .unwrap_or(rest.len());
+                rest[..end]
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|line| (1..=max).contains(line))
+            })
+        });
+    if let Some(number) = location {
         writeln!(text, "source: {}:{number}", path.display()).ok();
         excerpt(&mut text, source, number, number, None);
+    }
+    if let Some((position, message)) = child_parse_error(path, lines[index]) {
+        append_note(&mut text, path, source, message, &position);
     }
     Some(text)
 }
@@ -128,6 +183,7 @@ struct Fragment<'a> {
     unit: &'static str,
     name: &'a str,
     label: &'a str,
+    branch_close: bool,
     declaration: usize,
     tactic: Range<usize>,
     span: Range<usize>,
@@ -179,6 +235,15 @@ impl<'a> Fragment<'a> {
             unit,
             name,
             label,
+            branch_close: label == "branch close"
+                && marker(lines, "holbuild failed fragment span: ").is_some()
+                && marker(lines, "holbuild plan position: ").is_some_and(|position| {
+                    position
+                        .split_ascii_whitespace()
+                        .skip(1)
+                        .take(3)
+                        .eq(["end", ">-", "solved"])
+                }),
             declaration,
             tactic,
             span,
@@ -193,6 +258,9 @@ impl<'a> Fragment<'a> {
         writeln!(output, "{}: {} (line {header})", self.unit, self.name).ok();
         writeln!(output, "proof: line {proof}\nfragment: {}", self.label).ok();
         write_span(output, path, text, first..end);
+        if self.branch_close {
+            append_branch_note(output, text, first..end.max(first + 1), self.tactic.end);
+        }
     }
 }
 
@@ -230,7 +298,7 @@ fn fragment_span(lines: &[&str], max: usize) -> Range<usize> {
     start..start + 1
 }
 
-fn locate(text: &str, offset: usize) -> (usize, usize) {
+pub(crate) fn locate(text: &str, offset: usize) -> (usize, usize) {
     let before = &text.as_bytes()[..offset.min(text.len())];
     let line = before.split(|&byte| byte == b'\n').count();
     let column = before
@@ -240,7 +308,7 @@ fn locate(text: &str, offset: usize) -> (usize, usize) {
     (line, column)
 }
 
-fn excerpt(
+pub(crate) fn excerpt(
     output: &mut String,
     source: &str,
     first: usize,
@@ -273,10 +341,13 @@ fn excerpt(
     }
 }
 
+fn error_marker(line: &str) -> Option<(&str, &str)> {
+    line.split_once(": error: ")
+        .or_else(|| line.split_once(": parse error: "))
+}
+
 fn error_location(line: &str) -> Option<(&str, usize)> {
-    let (location, _) = line
-        .split_once(": error: ")
-        .or_else(|| line.split_once(": parse error: "))?;
+    let (location, _) = error_marker(line)?;
     let (path, line) = location.rsplit_once(':')?;
     let number = line.parse().ok()?;
     match path.rsplit_once(':') {
@@ -287,31 +358,6 @@ fn error_location(line: &str) -> Option<(&str, usize)> {
 
 fn marker<'a>(lines: &[&'a str], marker: &str) -> Option<&'a str> {
     lines.iter().find_map(|line| line.strip_prefix(marker))
-}
-
-fn append_goals(output: &mut String, lines: &[&str]) {
-    const START: &str = "holbuild failed tactic top input goal:";
-    let Some(index) = lines.iter().position(|line| line.starts_with(START)) else {
-        return;
-    };
-    let goals = marker(lines, "holbuild failed tactic input goal count: ");
-    writeln!(output, "failed tactic top input goal:").ok();
-    if let Some(goals) = goals {
-        writeln!(output, "failed tactic input goals: {goals}").ok();
-        if goals.parse::<usize>().is_ok_and(|count| count > 1) {
-            writeln!(
-                output,
-                "all failed tactic input goals are in the instrumented log"
-            )
-            .ok();
-        }
-    }
-    for line in lines[index + 1..]
-        .iter()
-        .take_while(|line| !line.starts_with("holbuild "))
-    {
-        writeln!(output, "{line}").ok();
-    }
 }
 
 fn append_termination(
@@ -404,4 +450,74 @@ fn append_child_failure(output: &mut String, lines: &[&str]) -> bool {
         writeln!(output, "{line}").ok();
     }
     true
+}
+
+fn exit_detail(status: i32, log: &str) -> String {
+    if status > 128 {
+        let signal = status - 128;
+        let name = match signal {
+            2 => " (SIGINT)",
+            6 => " (SIGABRT)",
+            7 => " (SIGBUS)",
+            9 => " (SIGKILL)",
+            11 => " (SIGSEGV)",
+            15 => " (SIGTERM)",
+            _ => "",
+        };
+        format!("HOL was killed by signal {signal}{name}\n")
+    } else if log.is_empty() {
+        format!("HOL exited without output (exit status {status})\n")
+    } else {
+        String::new()
+    }
+}
+
+fn append_retained_log(output: &mut String, path: &Path, size: usize) {
+    if size > 65_536 {
+        writeln!(output, "instrumented log warning: log is {size} bytes (>64 KiB); do not read the whole log.              Use the summary above; only read targeted ranges if explicitly needed.").ok();
+    }
+    writeln!(output, "instrumented log: {}", path.display()).ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{append_retained_log, marker, static_error};
+
+    #[test]
+    fn displays_static_errors_raised_by_compiling_an_ir_fragment() {
+        let output = static_error(
+            Path::new("AScript.sml"),
+            "tactic",
+            &[
+                "poly: : error: Value or constructor (missing) has not been declared",
+                "Found near missing",
+                "Uncaught exception while compiling tactic",
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            output,
+            "static error:\npoly: : error: Value or constructor (missing) has not been declared\nFound near missing\n"
+        );
+    }
+
+    #[test]
+    fn late_plan_position_and_large_log_reference() {
+        let log = format!(
+            "{}holbuild plan position: 3 tactic simp []\n",
+            "metis: r[+0+12]+0+0+0+0+1+2+3+4+5#\n".repeat(3_000)
+        );
+        let lines: Vec<_> = log.lines().collect();
+        assert_eq!(
+            marker(&lines, "holbuild plan position: "),
+            Some("3 tactic simp []")
+        );
+        let mut reference = String::new();
+        append_retained_log(&mut reference, Path::new("instrumented.log"), log.len());
+        assert!(reference.contains("instrumented log warning: log is "));
+        assert!(reference.contains("do not read the whole log"));
+        assert!(reference.contains("only read targeted ranges if explicitly needed"));
+    }
 }

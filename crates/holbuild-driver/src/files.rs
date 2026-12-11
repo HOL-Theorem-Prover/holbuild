@@ -1,4 +1,4 @@
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::path::Path;
 
@@ -35,5 +35,14 @@ pub(crate) fn remove_obsolete_lock_dir(path: &Path, kind: &str) -> io::Result<()
             Err(error) => return Err(error),
         }
     }
+    Ok(())
+}
+
+pub(crate) fn copy_atomic(from: &Path, to: &Path) -> io::Result<()> {
+    let directory = to.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(directory)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+    io::copy(&mut File::open(from)?, &mut temporary)?;
+    temporary.persist(to)?;
     Ok(())
 }

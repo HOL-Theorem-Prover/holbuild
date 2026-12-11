@@ -7,6 +7,7 @@ use crate::cli::Invocation;
 
 use crate::machine_memory::Cooperation;
 use crate::plan::Node;
+use crate::status::Mode;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CheckpointMode {
@@ -65,6 +66,7 @@ impl TimeoutOverride {
 
 pub(crate) struct ExecutionOptions {
     pub(crate) cooperation: Option<Cooperation>,
+    pub(crate) mode: Mode,
     pub(crate) max_heap: Option<NonZeroU32>,
     pub(crate) heap_store: HeapStore,
     pub(crate) checkpoints: CheckpointMode,
@@ -115,15 +117,19 @@ impl ExecutionOptions {
     }
 
     pub(crate) fn read(invocation: &Invocation) -> Result<Self> {
+        let scope = proof_scope(invocation)?;
+        let force = Force::read(invocation)?;
+        if matches!(scope, ProofScope::All)
+            && (!matches!(force, Force::All) || !invocation.flag("no-cache"))
+        {
+            eprintln!(
+                "holbuild: warning: proof-scope=all only checks actions that execute; up-to-date and cache-restored actions are not checked; use --force=full --no-cache for a full audit"
+            );
+        }
         let max_heap = positive(invocation, "max-heap")?;
-        let cooperation = Cooperation::configure(
-            invocation.value("cooperate-dir").map(PathBuf::from),
-            positive(invocation, "machine-max-mem")?,
-            positive(invocation, "child-charge")?,
-            max_heap,
-        )?;
         Ok(Self {
-            cooperation,
+            cooperation: cooperation(invocation, max_heap)?,
+            mode: Mode::for_matches(&invocation.options),
             max_heap,
             heap_store: if invocation.flag("no-cache") {
                 HeapStore::Disabled
@@ -137,17 +143,8 @@ impl ExecutionOptions {
             } else {
                 CheckpointMode::Save
             },
-            scope: if invocation.flag("skip-proof-steps") {
-                ProofScope::Plain
-            } else if invocation
-                .value("proof-scope")
-                .is_some_and(|scope| scope == "all")
-            {
-                ProofScope::All
-            } else {
-                ProofScope::Root
-            },
-            force: Force::read(invocation)?,
+            scope,
+            force,
             all_checkpoints: invocation.flag("all-checkpoints"),
             trace_steps: invocation.flag("trace-steps"),
             fail_fast: invocation.flag("fail-fast"),
@@ -156,6 +153,33 @@ impl ExecutionOptions {
             heavy_tactic_timeout: TimeoutOverride::parse(invocation, "heavy-tactic-timeout")?,
         })
     }
+}
+
+fn proof_scope(invocation: &Invocation) -> Result<ProofScope> {
+    let scope = match invocation.value("proof-scope").map(String::as_str) {
+        None | Some("root") => ProofScope::Root,
+        Some("all") => ProofScope::All,
+        Some(text) => bail!("--proof-scope must be root or all, got {text:?}"),
+    };
+    if !invocation.flag("skip-proof-steps") {
+        return Ok(scope);
+    }
+    let conflicting = [
+        (
+            invocation.value("tactic-timeout").is_some(),
+            "tactic-timeout",
+        ),
+        (
+            invocation.value("heavy-tactic-timeout").is_some(),
+            "heavy-tactic-timeout",
+        ),
+        (matches!(scope, ProofScope::All), "proof-scope=all"),
+        (invocation.flag("trace-steps"), "trace-steps"),
+    ];
+    if let Some((_, flag)) = conflicting.into_iter().find(|(set, _)| *set) {
+        bail!("--{flag} requires proof steps; remove --skip-proof-steps");
+    }
+    Ok(ProofScope::Plain)
 }
 
 impl Force {
@@ -201,4 +225,32 @@ pub(crate) fn real_text(value: f64) -> String {
 
 pub(crate) fn timeout_text(timeout: Option<f64>) -> String {
     timeout.map_or_else(|| "none".to_owned(), real_text)
+}
+
+pub(crate) fn cooperation(
+    invocation: &Invocation,
+    max_heap: Option<NonZeroU32>,
+) -> Result<Option<Cooperation>> {
+    Cooperation::configure(
+        invocation.value("cooperate-dir").map(PathBuf::from),
+        positive(invocation, "machine-max-mem")?,
+        positive(invocation, "child-charge")?,
+        max_heap,
+    )
+}
+
+pub(crate) fn timeout_satisfies(requested: Option<f64>, metadata: &str) -> bool {
+    let mut fields = metadata
+        .lines()
+        .filter(|line| line.starts_with("proof_timeout"));
+    match (fields.next(), fields.next()) {
+        (None, _) => requested.is_none_or(|seconds| 2.5 <= seconds),
+        (Some("proof_timeout=none"), None) => requested.is_none(),
+        (Some(line), None) => line.strip_prefix("proof_timeout=").is_some_and(|text| {
+            text.parse::<f64>().is_ok_and(|built| {
+                built.is_finite() && built > 0.0 && requested.is_none_or(|seconds| built <= seconds)
+            })
+        }),
+        (_, Some(_)) => false,
+    }
 }

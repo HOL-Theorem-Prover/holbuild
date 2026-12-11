@@ -289,6 +289,9 @@ fn diagnostic(error: &clap::Error, command: &str, words: &[String]) -> String {
                 option.map_or(invalid, String::as_str)
             )
         }
+        ErrorKind::ArgumentConflict if invalid == "--from" => {
+            "--from given more than once".to_owned()
+        }
         ErrorKind::InvalidValue if invalid == "--verbosity" => {
             "--verbosity must be one of: quiet, normal, verbose".to_owned()
         }
@@ -343,6 +346,9 @@ fn validate(invocation: &Invocation) -> Result<()> {
         {
             bail!("--offline conflicts with explicit --remote-exec");
         }
+    }
+    if matches!(command, "run" | "repl") && invocation.value("from").is_some_and(String::is_empty) {
+        bail!("--from requires THEORY");
     }
     if command == "build" {
         validate_build(args)?;

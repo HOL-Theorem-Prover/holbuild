@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -218,22 +217,13 @@ impl<'a> ProofScript<'a> {
         Ok(())
     }
 
-    pub(crate) fn context_replays(&self, parent: &Path) -> Vec<ContextReplay<'_>> {
+    pub(crate) fn context_replays(&self) -> Vec<ContextReplay<'_>> {
         let mut candidates: Vec<_> = self.contexts().collect();
         candidates.sort_unstable_by_key(|(_, context)| context.boundary);
-        let mut parents = BTreeSet::from([parent]);
-        let mut valid = Vec::new();
-        for (checkpoint, replay) in candidates {
-            if checkpoint.usable_marker()
-                && checkpoint
-                    .parent()
-                    .is_some_and(|path| parents.contains(path.as_path()))
-            {
-                parents.insert(replay.path);
-                valid.push(replay);
-            }
-        }
-        valid
+        candidates
+            .into_iter()
+            .filter_map(|(checkpoint, replay)| checkpoint.usable_marker().then_some(replay))
+            .collect()
     }
 
     fn contexts(&self) -> impl Iterator<Item = (&Checkpoint, ContextReplay<'_>)> {

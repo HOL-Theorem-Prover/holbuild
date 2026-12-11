@@ -5,15 +5,19 @@ mod cancellation;
 mod check;
 mod cli;
 mod command_summary;
+mod delimiters;
 mod deps_checkpoint;
 mod diagnostics;
 mod execution_options;
 mod execution_plan;
+mod extra_outputs;
 mod files;
+mod goal_diagnostic;
 mod kv;
 mod local_heap;
 mod lock;
 mod machine_memory;
+mod module_store;
 mod outputs;
 mod plan;
 mod prelude;
@@ -28,6 +32,7 @@ mod scheduler;
 mod session;
 mod source_directives;
 mod sources;
+mod statement_diagnostic;
 mod status;
 mod targets;
 mod theory;
@@ -175,6 +180,8 @@ pub(crate) fn build_and_inspect(
     summary: &mut Summary,
     inspect: impl FnOnce(&Project, &Plan<'_>, &Toolchain) -> Result<()>,
 ) -> Result<()> {
+    let execution = ExecutionOptions::read(invocation)?;
+    goal_diagnostic::validate_limits()?;
     let started = Instant::now();
     let project = Project::discover(invocation.source_dir.clone())?;
     let cache_root = invocation.cache_root()?;
@@ -207,7 +214,6 @@ pub(crate) fn build_and_inspect(
     }
     dump_keys_if_requested(&theory_keys, &keys)?;
     summary.observe(&project, &plan, sources.len());
-    let execution = ExecutionOptions::read(invocation)?;
     let tactic_timeouts = TacticTimeouts::for_project(
         &project,
         &sources,
@@ -222,6 +228,7 @@ pub(crate) fn build_and_inspect(
         workers,
     );
     let result = scheduler::Build {
+        cache_root: &cache_root,
         tactic_timeouts: &tactic_timeouts,
         holbuild: &holbuild_dir,
         toolchain: &toolchain,

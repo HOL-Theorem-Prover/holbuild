@@ -10,9 +10,10 @@ use crate::analysis::Analysis;
 use crate::cancellation::Cancellation;
 use crate::command_summary::Summary;
 use crate::diagnostics::Failure;
-use crate::execution_options::{CheckpointMode, ExecutionOptions, HeapStore};
+use crate::execution_options::{CheckpointMode, ExecutionOptions, HeapStore, timeout_satisfies};
 use crate::kv;
 use crate::local_heap::LocalHeap;
+use crate::module_store::ModuleStore;
 use crate::outputs::Outputs;
 use crate::plan::Node;
 use crate::project::TacticTimeouts;
@@ -24,6 +25,7 @@ use crate::toolchain::Toolchain;
 
 pub(crate) struct Build<'a> {
     pub(crate) holbuild: &'a Path,
+    pub(crate) cache_root: &'a Path,
     pub(crate) toolchain: &'a Toolchain,
     pub(crate) keys: &'a [String],
     pub(crate) context: &'a TheoryKeys<'a>,
@@ -40,6 +42,9 @@ impl Build<'_> {
         summary: &mut Summary,
     ) -> Result<()> {
         let nodes = &self.context.plan.nodes;
+        for node in nodes.iter().filter(|node| !node.extra_outputs.is_empty()) {
+            crate::extra_outputs::Registry::new(self.holbuild, node.source).claim(node)?;
+        }
         let mut started = BTreeMap::new();
         let cancel = &Cancellation::default();
         let mut pending = DependencyQueue::new(nodes);
@@ -80,20 +85,21 @@ impl Build<'_> {
                             }
                             cancel.stop();
                         }
-                        if let Some(detail) = error.downcast_ref::<Failure>() {
-                            eprintln!("{} failed:\n{}", nodes[index].source.logical, detail.detail);
-                        }
+                        let detail = error.downcast_ref::<Failure>();
+                        let message = detail
+                            .map_or_else(|| format!("{error:#}"), |failure| failure.detail.clone());
+                        self.options
+                            .mode
+                            .node_failed(nodes[index].source, &message)?;
                         if failure.is_none() {
                             failure = Some(error);
-                        } else {
-                            eprintln!("holbuild: {error:#}");
                         }
                     }
                 }
             }
             if self.options.heap_store == HeapStore::Enabled
                 && self.options.checkpoints == CheckpointMode::Save
-                && let Err(error) = LocalHeap::sweep()
+                && let Err(error) = LocalHeap::sweep(self.cache_root)
             {
                 eprintln!("holbuild: warning: could not sweep the host deps heap store: {error:#}");
             }
@@ -137,11 +143,19 @@ impl Build<'_> {
             && existing
                 .as_deref()
                 .is_some_and(|text| self.unchanged_inputs(node, text));
+        if !cutoff {
+            files.invalidate()?;
+        }
         let metadata = if theory {
             if !cutoff {
                 let context = self.context.output_context(node, self.keys);
                 let heap = self.local_heap(node);
-                Theory::new(self.holbuild, node, key, cancel, budget).build(
+                let modules = ModuleStore::new(
+                    self.cache_root,
+                    &self.toolchain.holdir,
+                    self.context.toolchain,
+                );
+                Theory::new(self.holbuild, node, key, cancel, budget, &modules).build(
                     plan,
                     self.toolchain,
                     self.analysis,
@@ -178,6 +192,7 @@ impl Build<'_> {
             return None;
         }
         LocalHeap::for_node(
+            self.cache_root,
             self.holbuild.parent().unwrap_or(Path::new(".")),
             node,
             self.keys,
@@ -231,15 +246,5 @@ impl DependencyQueue {
                 self.ready.insert(dependent);
             }
         }
-    }
-}
-
-fn timeout_satisfies(requested: Option<f64>, metadata: &str) -> bool {
-    match kv::find(metadata, "proof_timeout") {
-        None => requested.is_none_or(|seconds| 2.5 <= seconds),
-        Some("none") => requested.is_none(),
-        Some(text) => text.parse::<f64>().is_ok_and(|built| {
-            built.is_finite() && built > 0.0 && requested.is_none_or(|seconds| built <= seconds)
-        }),
     }
 }

@@ -1,5 +1,7 @@
 mod inputs;
 
+pub(crate) use inputs::StagedInput;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::path::{Path, PathBuf};
@@ -33,6 +35,9 @@ pub(crate) struct Node<'a> {
     pub(crate) target: bool,
     source_hash: String,
     pub(crate) extra_lines: Vec<String>,
+    pub(crate) staged_inputs: Vec<StagedInput>,
+    pub(crate) extra_inputs_key: Option<String>,
+    pub(crate) extra_outputs: Vec<String>,
     /// In Holmake's load order.
     pub(crate) loads: Vec<Load>,
     dependencies: Vec<usize>,
@@ -54,7 +59,7 @@ impl Node<'_> {
 struct Found {
     artifacts: Artifacts,
     source_hash: String,
-    extra_lines: Vec<String>,
+    inputs: inputs::Inputs,
     facts: Vec<ResolvedFact>,
 }
 
@@ -108,14 +113,14 @@ impl<'a> Plan<'a> {
             {
                 let source = &sources[*index];
                 let graph_facts = resolver.resolve(*index, &facts)?;
-                let extra_lines = inputs::lines(source, &facts)?;
+                let inputs = inputs::collect(source, &facts)?;
                 next.extend(graph_facts.iter().flat_map(ResolvedFact::nodes));
                 found.insert(
                     *index,
                     Found {
                         artifacts,
                         source_hash,
-                        extra_lines,
+                        inputs,
                         facts: graph_facts,
                     },
                 );
@@ -123,9 +128,9 @@ impl<'a> Plan<'a> {
             frontier = next;
         }
         report_graph(sources, &found)?;
-        Ok(Self {
-            nodes: order(sources, targets, found)?,
-        })
+        let nodes = order(sources, targets, found)?;
+        crate::extra_outputs::validate_owners(&nodes)?;
+        Ok(Self { nodes })
     }
 
     pub(crate) fn describe(&self, keys: &[String]) {
@@ -540,7 +545,7 @@ fn order<'a>(
             let Found {
                 artifacts,
                 source_hash,
-                extra_lines,
+                inputs,
                 facts,
             } = found.remove(index).unwrap_or_else(|| unreachable!());
             let dependencies = facts
@@ -567,7 +572,10 @@ fn order<'a>(
                     .map_or(ActionPolicy::DEFAULT, |rule| rule.execution),
                 target: targets.contains(index),
                 source_hash,
-                extra_lines,
+                extra_lines: inputs.lines,
+                staged_inputs: inputs.staged,
+                extra_inputs_key: inputs.key,
+                extra_outputs: inputs.extra_outputs,
                 loads,
                 dependencies,
             }

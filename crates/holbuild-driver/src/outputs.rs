@@ -1,9 +1,9 @@
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use anyhow::Result;
 
-use crate::files::write_atomic;
+use crate::files::{remove_if_present, write_atomic};
 use crate::kv;
 use crate::plan::{Load, Node, Plan};
 use crate::sources::{Artifacts, Kind, Source};
@@ -24,6 +24,7 @@ pub(crate) struct NodeOutputs {
     record: PathBuf,
     signature_objects: Option<[PathBuf; 2]>,
     theory: Option<TheoryPaths>,
+    extra_outputs: Vec<PathBuf>,
 }
 
 impl<'a> Outputs<'a> {
@@ -58,6 +59,7 @@ impl<'a> Outputs<'a> {
             objects,
             signature_objects,
             theory: (node.source.kind == Kind::TheoryScript).then(|| TheoryPaths::new(node)),
+            extra_outputs: crate::extra_outputs::paths(node).collect(),
             record: self
                 .holbuild_dir
                 .join("dep")
@@ -92,6 +94,16 @@ impl<'a> Outputs<'a> {
 }
 
 impl NodeOutputs {
+    pub(crate) fn invalidate(&self) -> io::Result<()> {
+        remove_if_present(&self.record)
+    }
+
+    pub(crate) fn current_input_metadata(&self, key: &str) -> Option<String> {
+        fs::read_to_string(&self.record)
+            .ok()
+            .filter(|text| kv::find(text, "input_key") == Some(key))
+    }
+
     pub(crate) fn metadata(&self) -> Option<String> {
         let objects_current = self
             .objects
@@ -102,7 +114,8 @@ impl NodeOutputs {
                 .signature_objects
                 .as_ref()
                 .is_none_or(|paths| paths.iter().all(|path| path.is_file()))
-            && self.theory.as_ref().is_none_or(TheoryPaths::present);
+            && self.theory.as_ref().is_none_or(TheoryPaths::present)
+            && self.extra_outputs.iter().all(|path| path.is_file());
         if present {
             fs::read_to_string(&self.record)
                 .ok()
