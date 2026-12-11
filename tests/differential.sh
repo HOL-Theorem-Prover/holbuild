@@ -379,6 +379,19 @@ PY
   )
 }
 
+# Use both declaration sites so their staged paths and order are checked.
+printf 'source input\n' > "$P/src/data.txt"
+printf 'manifest input\n' > "$P/config.txt"
+sed -i '/^Libs Helper$/r /dev/stdin' "$P/src/LeafScript.sml" <<'SML'
+fun holbuild_extra_deps (_ : string list) = ()
+val _ = holbuild_extra_deps ["data.txt"]
+SML
+cat >> "$P/holproject.toml" <<'TOML'
+
+[actions.LeafTheory]
+extra_inputs = ["config.txt"]
+TOML
+
 start_remote_cache_server "$TMP/theory-spec-remote" "$TMP/theory-spec-server" || exit 1
 if theory_spec base "$BASE_BIN" --skip-checkpoints LeafTheory &&
    theory_spec new "$NEW_BIN" --skip-checkpoints LeafTheory; then

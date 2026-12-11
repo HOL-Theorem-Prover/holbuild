@@ -1,5 +1,7 @@
 mod inputs;
 
+pub(crate) use inputs::PlannedInput;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::path::{Path, PathBuf};
@@ -33,6 +35,8 @@ pub(crate) struct Node<'a> {
     pub(crate) target: bool,
     source_hash: String,
     pub(crate) extra_lines: Vec<String>,
+    pub(crate) extra_inputs: Vec<PlannedInput>,
+    pub(crate) extra_outputs: Vec<String>,
     /// In Holmake's load order.
     pub(crate) loads: Vec<Load>,
     dependencies: Vec<usize>,
@@ -52,7 +56,7 @@ impl Node<'_> {
 struct Found {
     artifacts: Artifacts,
     source_hash: String,
-    extra_lines: Vec<String>,
+    inputs: inputs::Inputs,
     facts: Vec<ResolvedFact>,
 }
 
@@ -106,14 +110,14 @@ impl<'a> Plan<'a> {
             {
                 let source = &sources[*index];
                 let graph_facts = resolver.resolve(*index, &facts)?;
-                let extra_lines = inputs::lines(source, &facts)?;
+                let inputs = inputs::collect(source, &facts)?;
                 next.extend(graph_facts.iter().flat_map(ResolvedFact::nodes));
                 found.insert(
                     *index,
                     Found {
                         artifacts,
                         source_hash,
-                        extra_lines,
+                        inputs,
                         facts: graph_facts,
                     },
                 );
@@ -549,7 +553,7 @@ fn order<'a>(
             let Found {
                 artifacts,
                 source_hash,
-                extra_lines,
+                inputs,
                 facts,
             } = found.remove(index).unwrap_or_else(|| unreachable!());
             let dependencies = facts
@@ -576,7 +580,9 @@ fn order<'a>(
                     .map_or(ActionPolicy::DEFAULT, |rule| rule.execution),
                 target: targets.contains(index),
                 source_hash,
-                extra_lines,
+                extra_lines: inputs.lines,
+                extra_inputs: inputs.files,
+                extra_outputs: inputs.extra_outputs,
                 loads,
                 dependencies,
             }

@@ -8,9 +8,23 @@ use crate::analysis::Facts;
 use crate::project::{under, wildcard_match};
 use crate::sources::Source;
 
-pub(super) fn lines(source: &Source, facts: &Facts) -> Result<Vec<String>> {
+pub(crate) struct PlannedInput {
+    pub(crate) path: PathBuf,
+    pub(crate) target: String,
+    pub(crate) sha256: String,
+}
+
+pub(super) struct Inputs {
+    pub(super) lines: Vec<String>,
+    pub(super) files: Vec<PlannedInput>,
+    pub(super) extra_outputs: Vec<String>,
+}
+
+pub(super) fn collect(source: &Source, facts: &Facts) -> Result<Inputs> {
     let rules = source.rules();
     let mut lines = Vec::new();
+    let mut manifest_files = Vec::new();
+    let mut source_files = Vec::new();
     if let Some(rules) = rules {
         lines.extend(rules.deps.iter().map(|name| format!("declared_dep={name}")));
         lines.extend(
@@ -26,7 +40,7 @@ pub(super) fn lines(source: &Source, facts: &Facts) -> Result<Vec<String>> {
                 path: input,
                 label: "extra_dep",
             }
-            .append(&mut lines)?;
+            .append(&mut lines, &mut manifest_files)?;
         }
     }
     for input in &facts.extra_deps {
@@ -36,7 +50,7 @@ pub(super) fn lines(source: &Source, facts: &Facts) -> Result<Vec<String>> {
             path: input,
             label: "source_extra_dep",
         }
-        .append(&mut lines)?;
+        .append(&mut lines, &mut source_files)?;
     }
     lines.extend(
         facts
@@ -44,7 +58,12 @@ pub(super) fn lines(source: &Source, facts: &Facts) -> Result<Vec<String>> {
             .iter()
             .map(|path| format!("source_extra_output={path}")),
     );
-    Ok(lines)
+    source_files.extend(manifest_files);
+    Ok(Inputs {
+        lines,
+        files: source_files,
+        extra_outputs: facts.extra_outputs.iter().cloned().collect(),
+    })
 }
 
 struct Input<'a> {
@@ -55,7 +74,7 @@ struct Input<'a> {
 }
 
 impl Input<'_> {
-    fn append(&self, lines: &mut Vec<String>) -> Result<()> {
+    fn append(&self, lines: &mut Vec<String>, staged: &mut Vec<PlannedInput>) -> Result<()> {
         let root = &self.source.package.root;
         let base = root.join(self.dir);
         let path = under(&base, self.path);
@@ -85,12 +104,29 @@ impl Input<'_> {
         }
         let label = self.label;
         lines.push(format!("{label}_decl={}", self.path));
-        let mut hashed = files
-            .into_iter()
-            .map(|(relative, path)| Ok(format!("{label}={relative}@{}", file_sha256(&path)?)))
-            .collect::<Result<Vec<_>>>()?;
-        hashed.sort();
-        lines.extend(hashed);
+        files.sort_by(|left, right| left.0.cmp(&right.0));
+        for (relative, path) in files {
+            let hash = file_sha256(&path)?;
+            lines.push(format!("{label}={relative}@{hash}"));
+            let target = if Path::new(&relative).is_absolute() || self.dir.is_empty() {
+                relative
+            } else {
+                path.strip_prefix(root).map_or_else(
+                    |_| {
+                        Path::new(self.dir)
+                            .join(&relative)
+                            .to_string_lossy()
+                            .into_owned()
+                    },
+                    |relative| relative.to_string_lossy().into_owned(),
+                )
+            };
+            staged.push(PlannedInput {
+                path,
+                target,
+                sha256: hash,
+            });
+        }
         Ok(())
     }
 }

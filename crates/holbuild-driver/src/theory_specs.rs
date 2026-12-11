@@ -238,6 +238,16 @@ impl SpecExport<'_> {
                 file,
             },
         ];
+        for input in &node.extra_inputs {
+            let file = take_file(&input.path, &input.target, files)?;
+            if file.sha256 != input.sha256 {
+                bail!(
+                    "extra input files changed since the build was planned: {}",
+                    input.path.display()
+                );
+            }
+            directives.push(SpecDirective::File(SpecFileRole::Input, file));
+        }
         let deps = self.plan.dependency_order(node);
         let mut deps_lines = self.dependencies(&deps, files)?;
         deps_lines.extend(self.loads(node, false)?);
@@ -377,6 +387,12 @@ impl SpecExport<'_> {
         ] {
             lines.push(SpecDirective::Output(role, self.relative(&path)?));
         }
+        lines.extend(
+            node.extra_outputs
+                .iter()
+                .cloned()
+                .map(|path| SpecDirective::Output(SpecOutput::Extra, path)),
+        );
         let config = self.options.for_node(node);
         let proof = config.proof_enabled(node);
         let timeout = config.tactic_timeout;
@@ -405,6 +421,9 @@ impl SpecExport<'_> {
             lines.push(SpecDirective::Option(SpecOption::CheckpointSeconds(
                 config.checkpoint_seconds,
             )));
+        }
+        if config.forces(node) {
+            lines.push(switch(SpecSwitch::Force, true));
         }
         if trace {
             lines.push(switch(SpecSwitch::TraceSteps, true));
@@ -468,10 +487,41 @@ fn check_remote(node: &Node<'_>) -> Result<()> {
     {
         "its script lies outside its package root"
     } else {
-        return Ok(());
+        return check_remote_loads(node);
     };
     let name = label(node.source);
     bail!("action-spec: {name} can't run remotely: {reason}")
+}
+
+fn check_remote_loads(node: &Node<'_>) -> Result<()> {
+    for input in &node.extra_inputs {
+        if escapes_package(&input.target) {
+            bail!(
+                "action-spec: {} can't run remotely: its extra input {} lies outside its package root",
+                label(node.source),
+                input.target
+            );
+        }
+    }
+    for load in &node.loads {
+        if let Load::Theory(name) | Load::Library(name) = load
+            && name.contains('/')
+        {
+            bail!(
+                "action-spec: {} can't run remotely: it loads {name} by path",
+                label(node.source)
+            );
+        }
+    }
+    Ok(())
+}
+
+fn escapes_package(path: &str) -> bool {
+    let path = Path::new(path);
+    path.is_absolute()
+        || path
+            .components()
+            .any(|component| component == std::path::Component::ParentDir)
 }
 
 fn label(src: &Source) -> String {
