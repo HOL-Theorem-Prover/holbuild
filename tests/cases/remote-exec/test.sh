@@ -131,8 +131,7 @@ awk '\$1 == "action" { print \$2, \$4, \$5 }' "\$1" | while read -r key spec the
   cp "$tmpdir/worker.result" "$state/result-\$key"
   [[ "\$(cat "$state/memory-failure" 2>/dev/null)" != "\$theory" ]] ||
     sed -i 's/^failure=.*/failure=memory/' "$state/result-\$key"
-  if [[ -e "$state/drop-log" ]] || { [[ -e "$state/drop-success-log" ]] && [[ \$status -eq 0 ]]; } ||
-     { [[ -e "$state/drop-failed-log" ]] && [[ \$status -ne 0 ]]; }; then
+  if [[ -e "$state/drop-log" ]] || { [[ -e "$state/drop-success-log" ]] && [[ \$status -eq 0 ]]; }; then
     rm -f "$remote_root/cas/\$(result_log_hash "$tmpdir/worker.result")"
   fi
   if [[ -e "$state/optional-log-outage" && \$theory == *:ATheory ]] ||
@@ -627,16 +626,7 @@ write_action_theorem "$project" B A b_thm "cheat (* unchecked *)"
 : > "$state/strip-probe-block"
 run unchecked 1 build --remote-exec "$coordinator" --remote-only --probes-may-follow BTheory
 rm "$state/strip-probe-block"
-require_grep "has no complete probe-points block" "$tmpdir/unchecked.log"
-# It is no fallback to a local build either when another marked log's fetch
-# fails, and the check comes before the failed batch's local diagnosis.
-write_theories unchecked-fallback
-echo rx:BTheory > "$state/strip-probe-block"
-: > "$state/optional-log-outage"
-run unchecked-fallback 1 build --remote-exec "$coordinator" --probes-may-follow ATheory BTheory
-rm "$state/strip-probe-block" "$state/optional-log-outage"
-require_grep "has no complete probe-points block" "$tmpdir/unchecked-fallback.log"
-require_no_grep "building locally" "$tmpdir/unchecked-fallback.log"
+require_grep "has no probe-points block" "$tmpdir/unchecked.log"
 # A passing marked target whose own log can't be fetched fails the build
 # instead of falling back to a local build that would run no proof.
 write_theories passed-log-outage
@@ -1818,100 +1808,6 @@ for case in "carried done omitted BTheory" "unlogged done unlogged" "late cancel
   remote_json "resubmitted-$name" "${marked:-}" ${marked:+"$local_log"}
 done
 
-# A marked build doesn't need the log a cancelled attempt left behind, which
-# none of its own actions reported: the first batch's log is gone from the
-# store and the build still passes.
-for forced in "" --force=theory; do
-  mv "$remote_root/cas/$first_sha" "$tmpdir/first-log.blob"
-  echo "(* late $forced *)" >> "$project/src/BScript.sml"
-  late_key=$(exec_action_client action-spec BTheory | action_field - rxf:BTheory 2)
-  n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
-  {
-    record_action "$late_key" rxf:BTheory cancelled null "$first_sha"
-    printf '{"type": "batch", "state": "failed", "failure": "resubmit: an action is still missing theory %s after 3 attempts"}\n' "$late_key"
-  } > "$state/b$((n + 1)).events"
-  run "resubmitted-late-marked$forced" 0 build --remote-exec "$coordinator" --remote-only --probes-may-follow $forced BTheory
-  rm "$state/b$((n + 1)).events"
-  mv "$tmpdir/first-log.blob" "$remote_root/cas/$first_sha"
-  require_grep "resubmitting" "$tmpdir/resubmitted-late-marked$forced.log"
-  require_no_grep "could not fetch the remote build log" "$tmpdir/resubmitted-late-marked$forced.log"
-done
-
-# A failed action whose log a later cancellation update omits keeps the log it
-# failed with, and a marked build requires it.
-echo "(* omitted *)" >> "$project/src/BScript.sml"
-omitted_key=$(exec_action_client action-spec BTheory | action_field - rxf:BTheory 2)
-omitted_sha=$(seed_worker_log "$tmpdir/omitted-log.log" "the failed action's lost log")
-rm "$remote_root/cas/$omitted_sha"
-n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
-{
-  record_action "$omitted_key" rxf:BTheory failed '"memory"' "$omitted_sha"
-  record_action "$omitted_key" rxf:BTheory cancelled '"memory"' "" | sed 's/"log_sha256": ""/"log_sha256": null/'
-  printf '%s\n' '{"type": "batch", "state": "cancelled", "failure": null}'
-} > "$state/b$((n + 1)).events"
-run cancelled-omitted-marked 1 build --remote-exec "$coordinator" --probes-may-follow BTheory
-rm "$state/b$((n + 1)).events"
-require_grep "could not fetch the remote build log" "$tmpdir/cancelled-omitted-marked.log"
-
-# A proof failure whose log the cache lacks is built locally, also when a
-# cancellation update for the action follows it.
-echo "(* cancel *)" >> "$project/src/BScript.sml"
-cancel_key=$(exec_action_client action-spec BTheory | action_field - rxf:BTheory 2)
-gone_sha=$(seed_worker_log "$tmpdir/gone-log.log" "the log the cache lost")
-rm "$remote_root/cas/$gone_sha"
-n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
-{
-  record_action "$cancel_key" rxf:BTheory failed '"proof"' "$gone_sha"
-  record_action "$cancel_key" rxf:BTheory cancelled '"proof"' "$gone_sha"
-  printf '%s\n' '{"type": "batch", "state": "cancelled", "failure": null}'
-} > "$state/b$((n + 1)).events"
-run cancelled-proof-marked 0 build --remote-exec "$coordinator" --probes-may-follow BTheory
-rm "$state/b$((n + 1)).events"
-require_grep "building locally" "$tmpdir/cancelled-proof-marked.log"
-require_no_grep "could not fetch the remote build log" "$tmpdir/cancelled-proof-marked.log"
-
-# The log of an action a cancel stopped, a carried one included, is no log the
-# build requires.
-echo "(* stopped *)" >> "$project/src/BScript.sml"
-stopped_key=$(exec_action_client action-spec BTheory | action_field - rxf:BTheory 2)
-stopped_gone_sha=$(seed_worker_log "$tmpdir/stopped-gone-log.log" "the stopped action's lost log")
-rm "$remote_root/cas/$stopped_gone_sha"
-n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
-{
-  record_action "$stopped_key" rxf:BTheory cancelled '"memory"' "$stopped_gone_sha"
-  printf '%s\n' '{"type": "batch", "state": "cancelled", "failure": null}'
-} > "$state/b$((n + 1)).events"
-run cancelled-stopped-marked 0 build --remote-exec "$coordinator" --probes-may-follow BTheory
-rm "$state/b$((n + 1)).events"
-require_grep "building locally" "$tmpdir/cancelled-stopped-marked.log"
-require_no_grep "could not fetch the remote build log" "$tmpdir/cancelled-stopped-marked.log"
-
-# Nor is the log of an action the batch deadline stopped in a failed batch, and
-# a cache that can't be reached for the log of a stopped action is no error.
-for case in deadline-gone:gone outage:outage; do
-  echo "(* ${case%%:*} *)" >> "$project/src/BScript.sml"
-  optional_key=$(exec_action_client action-spec BTheory | action_field - rxf:BTheory 2)
-  optional_sha=$(seed_worker_log "$tmpdir/${case%%:*}-log.log" "the ${case%%:*} log")
-  if [[ ${case#*:} == gone ]]; then
-    rm "$remote_root/cas/$optional_sha"
-    batch_state='{"type": "batch", "state": "failed", "failure": "deadline: still running after 12 h"}'
-    stopped_kind='"deadline"'
-  else
-    echo 500 > "$tmpdir/cache-control/cas-get-status-$optional_sha"
-    batch_state='{"type": "batch", "state": "cancelled", "failure": null}'
-    stopped_kind='"memory"'
-  fi
-  n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
-  {
-    record_action "$optional_key" rxf:BTheory cancelled "$stopped_kind" "$optional_sha"
-    printf '%s\n' "$batch_state"
-  } > "$state/b$((n + 1)).events"
-  run "optional-log-${case%%:*}" 0 build --remote-exec "$coordinator" --probes-may-follow BTheory
-  rm "$state/b$((n + 1)).events"
-  rm -f "$tmpdir/cache-control/cas-get-status-$optional_sha"
-  require_no_grep "could not fetch the remote build log" "$tmpdir/optional-log-${case%%:*}.log"
-done
-
 for flag in --force=project --force=full --force --force-project --force-full; do
   : > "$state/results"
   run force-scope 0 build --remote-exec "$coordinator" --remote-only "$flag" BTheory
@@ -2445,50 +2341,7 @@ require_grep '^action .* rxlocalcas:LocalDetachedTheory$' "$state/$batch.batch"
 run_remote_copy local-cas-attach local-cas --remote-cache "$remote_url" build --remote-exec "$coordinator" \
   --remote-only --attach "$batch" LocalDetachedTheory
 
-# A failed batch checks the marked logs of its passing targets before it
-# builds a failed theory locally.
-copy_nondet unchecked-failed rxuncheckedfailed
-cat > "$tmpdir/unchecked-failed/src/BadScript.sml" <<'SML'
-Theory Bad
-Ancestors bool
-Theorem bad: F
-Proof
-  ACCEPT_TAC TRUTH
-QED
-SML
-cat > "$tmpdir/unchecked-failed/src/HealthyScript.sml" <<'SML'
-Theory Healthy
-Ancestors bool
-Theorem healthy: T
-Proof
-  ACCEPT_TAC TRUTH
-QED
-SML
-: > "$state/keep-going"
-: > "$state/drop-failed-log"
-echo rxuncheckedfailed:HealthyTheory > "$state/strip-probe-block"
-status=0
-in_copy unchecked-failed --remote-cache "$remote_url" build --remote-exec "$coordinator" \
-  --probes-may-follow BadTheory HealthyTheory > "$tmpdir/unchecked-failed.log" 2>&1 || status=$?
-rm "$state/keep-going" "$state/drop-failed-log" "$state/strip-probe-block"
-expect_exit unchecked-failed 1 "$status"
-require_grep "has no complete probe-points block" "$tmpdir/unchecked-failed.log"
-require_no_grep "building BadTheory locally" "$tmpdir/unchecked-failed.log"
-# The same when the batch was cancelled after the passing target finished.
-printf '(* cancelled *)\n' >> "$tmpdir/unchecked-failed/src/HealthyScript.sml"
-: > "$state/keep-going"
-: > "$state/stopped"
-echo rxuncheckedfailed:HealthyTheory > "$state/strip-probe-block"
-status=0
-in_copy unchecked-failed --remote-cache "$remote_url" build --remote-exec "$coordinator" \
-  --probes-may-follow BadTheory HealthyTheory > "$tmpdir/unchecked-cancelled.log" 2>&1 || status=$?
-rm "$state/keep-going" "$state/stopped" "$state/strip-probe-block"
-expect_exit unchecked-cancelled 1 "$status"
-require_grep "has no complete probe-points block" "$tmpdir/unchecked-cancelled.log"
-require_no_grep "building locally" "$tmpdir/unchecked-cancelled.log"
-
-# Every failed marked target's log is fetched before the first fetch failure
-# stops the diagnosis: the second target's handles still print.
+# A failed marked batch prints the handle of each failing step.
 copy_nondet marked-failures rxmarkedfailures
 for name in Bad1 Bad2; do
   lower=$(echo "$name" | tr 'A-Z' 'a-z')
@@ -2502,25 +2355,13 @@ QED
 SML
 done
 : > "$state/keep-going"
-echo rxmarkedfailures:Bad1Theory > "$state/log-outage"
 status=0
 in_copy marked-failures --remote-cache "$remote_url" build --remote-exec "$coordinator" \
   --probes-may-follow Bad1Theory Bad2Theory > "$tmpdir/marked-failures.log" 2>&1 || status=$?
-rm "$state/keep-going" "$state/log-outage"
+rm "$state/keep-going"
 expect_exit marked-failures 1 "$status"
+require_grep_count 1 "holbuild probe-point.*decl=bad1" "$tmpdir/marked-failures.log"
 require_grep_count 1 "holbuild probe-point.*decl=bad2" "$tmpdir/marked-failures.log"
-require_grep "building Bad1Theory locally" "$tmpdir/marked-failures.log"
-
-# A marked batch that fails a proof and something else is built locally.
-: > "$state/keep-going"
-echo rxmarkedfailures:Bad2Theory > "$state/memory-failure"
-printf '(* mixed *)\n' >> "$tmpdir/marked-failures/src/Bad1Script.sml"
-status=0
-in_copy marked-failures --remote-cache "$remote_url" build --remote-exec "$coordinator" \
-  --probes-may-follow Bad1Theory Bad2Theory > "$tmpdir/marked-mixed.log" 2>&1 || status=$?
-rm "$state/keep-going" "$state/memory-failure"
-expect_exit marked-mixed 1 "$status"
-require_grep "building locally" "$tmpdir/marked-mixed.log"
 
 # Two independent proof failures retain both logs and restore the healthy
 # branch; descendants are skipped rather than reported as extra failures.

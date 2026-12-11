@@ -14,10 +14,6 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
     (* (input_key, log) of each action whose latest state in a batch was done
        with its own log; a later batch's other state revokes it. *)
     val runs = ref ([] : (string * string) list)
-    (* (input_key, log) of each action a batch reported a log of, kept when a
-       later batch serves it from a cache, which a carried log of a cancelled
-       attempt is not: a marked passing one holds a probe-points block. *)
-    val reported = ref ([] : (string * string) list)
     (* An expired dependency cone can take one retry per layer. *)
     fun can_retry () = length (!attempts) < 32
     fun force missing =
@@ -38,16 +34,11 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
       case !resubmitted_from of
           NONE => !resubmitted_logs
         | SOME (batch_id, seen) =>
-            let val held = !resubmitted_logs
-            in
-              resubmitted_from := NONE;
-              held @
-              List.mapPartial (fn (key, sha) =>
-                if List.exists (fn entry => entry = (key, SOME sha)) seen
-                   orelse List.exists (fn (k, log) => k = key andalso Option.isSome log) held
-                then NONE else SOME (key, SOME sha))
-                (HolbuildRemoteExec.late_logs url batch_id)
-            end
+            (resubmitted_from := NONE;
+             !resubmitted_logs @
+             List.mapPartial (fn (key, sha) =>
+               if List.exists (fn entry => entry = (key, SOME sha)) seen then NONE else SOME (key, SOME sha))
+               (HolbuildRemoteExec.late_logs url batch_id))
     fun note_runs batch_logs seen =
       let
         val seen_keys = Redblackset.addList (Redblackset.empty String.compare, map (fn (key, _) => key) seen)
@@ -58,8 +49,6 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
     fun collect_logs batch_logs seen failed =
       let
         val _ = note_runs batch_logs seen
-        val own = List.mapPartial (fn (key, log) => Option.map (fn sha => (key, sha)) log) batch_logs
-        val _ = reported := List.filter (fn (key, _) => not (List.exists (fn (k, _) => k = key) own)) (!reported) @ own
         fun put ((key, log), table) =
           if Option.isSome log orelse not (Redblackmap.inDomain (table, key))
           then Redblackmap.insert (table, key, log) else table
@@ -71,8 +60,7 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
     fun restore_carried () =
       let val logs = carried_logs ()
       in logs before (if null logs then () else
-           ((HolbuildBuildExecScheduling.restore_remote_build_logs build_options tc project plan keys toolchain_key logs (!runs) (!reported)
-             handle HolbuildBuildExecBase.MarkedLog reason => raise HolbuildBuildExecBase.Error reason);
+           (HolbuildBuildExecScheduling.restore_remote_build_logs build_options tc project plan keys toolchain_key logs (!runs);
             resubmitted_logs := []))
       end
 
@@ -125,7 +113,7 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
             end) (novel items)
         end
   in
-    {collect_logs = collect_logs, restore_carried = restore_carried, runs = fn () => !runs, reported = fn () => !reported,
+    {collect_logs = collect_logs, restore_carried = restore_carried, runs = fn () => !runs,
      can_retry = can_retry, retry_batch = retry_batch, retry_restore = retry_restore}
   end
 

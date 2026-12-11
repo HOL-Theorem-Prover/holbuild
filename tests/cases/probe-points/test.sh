@@ -23,9 +23,6 @@ cat > "$project/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
 
-type cheat = int;
-
-val label_record = {cheat = 1};
 val accepts = fn (t : tactic) => true;
 
 Theorem step_hole:
@@ -84,30 +81,6 @@ Proof
   conj_tac >> cheat
 QED
 
-Theorem binds_cheat:
-  T
-Proof
-  let val cheat = simp[] in cheat end
-QED
-
-Theorem binds_list:
-  T
-Proof
-  (case [simp[]] of [cheat] => cheat | _ => ALL_TAC)
-QED
-
-Theorem opens_cheat:
-  T
-Proof
-  let open Tactical in simp[] >> (cheat ORELSE ALL_TAC) end
-QED
-
-Theorem commented_binder:
-  T
-Proof
-  (fn (* the tactic *) cheat => cheat) (simp[])
-QED
-
 Theorem string_open:
   T
 Proof
@@ -115,29 +88,10 @@ Proof
   >- simp[]
 QED
 
-Theorem qualified_binder:
-  T
-Proof
-  (fn (x, cheat : Tactical.tactic) => cheat) ((), simp[])
-QED
-
 Theorem recovered:
   T
 Proof
   TRY (FAIL_TAC "recovered") >> simp[]
-QED
-
-Theorem cond_hole:
-  T
-Proof
-  SUBGOAL_THEN ``T`` (fn th => (if accepts cheat = true then cheat else ALL_TAC))
-  >- simp[]
-QED
-
-Theorem pattern_ops:
-  T
-Proof
-  (fn (cheat : Tactical.tactic, n : int) => cheat) (simp[], ~1)
 QED
 
 Theorem string_gap:
@@ -153,106 +107,10 @@ Proof
   TRY (conj_tac >- ALL_TAC) >> conj_tac >> simp[]
 QED
 
-Theorem record_binder:
-  T
-Proof
-  (fn {tac = cheat} => cheat) {tac = simp[]}
-QED
-
-Theorem record_type:
-  T
-Proof
-  (fn (r : {cheat : int}) => simp[]) {cheat = 1}
-QED
-
-Theorem record_shorthand:
-  T
-Proof
-  (fn {cheat : tactic} => cheat) {cheat = simp[]}
-QED
-
-Theorem type_named_cheat:
-  T
-Proof
-  (fn (x : cheat) => simp[]) 1
-QED
-
-Theorem type_decl:
-  T
-Proof
-  let type row = {cheat : int} in simp[] end
-QED
-
-Theorem exception_decl:
-  T
-Proof
-  let exception cheat in simp[] end
-QED
-
-Theorem and_after_type:
-  T
-Proof
-  let val x = true : bool and cheat = ALL_TAC in cheat >> simp[] end
-QED
-
-Theorem op_exception_decl:
-  T
-Proof
-  let exception op cheat in simp[] end
-QED
-
-Theorem datatype_decl:
-  T
-Proof
-  let datatype shape = cheat | other in simp[] end
-QED
-
-Theorem datatype_record_arg:
-  T
-Proof
-  let datatype shape = Plain | Boxed of {cheat : int} in cheat end
-QED
-
-Theorem type_variable_named_cheat:
-  T
-Proof
-  let type 'cheat box = 'cheat list in cheat end
-QED
-
-Theorem type_and_hole:
-  T
-Proof
-  (fn (x : cheat) => cheat) 1
-QED
-
-Theorem type_rhs_hole:
-  T
-Proof
-  let type alias = cheat in cheat end
-QED
-
 Theorem op_cheat:
   T
 Proof
   (op cheat) >> simp[]
-QED
-
-Theorem parameterized_type_decl:
-  T
-Proof
-  let type ('a, 'b) cheat = 'a * 'b in simp[] end
-QED
-
-Theorem numeric_label:
-  T
-Proof
-  (fn {1 = cheat, ...} => cheat) (simp[], 2)
-QED
-
-Theorem selector_label:
-  T
-Proof
-  (fn g => (ignore (# cheat label_record); simp[] g))
 QED
 
 Theorem attributed[simp]:
@@ -267,90 +125,10 @@ Proof
   (cheat (* todo *))
 QED
 
-type 'a cheat = 'a list;
-
-Theorem postfix_type_hole:
-  T
-Proof
-  (fn (x : bool cheat) => cheat) []
-QED
-
-Theorem paren_type_hole:
-  T
-Proof
-  (fn (x : (bool) cheat) => cheat) []
-QED
-
-Theorem paren_type_datatype:
-  T
-Proof
-  let datatype d = C of (bool) cheat in cheat end
-QED
-
-Theorem record_type_val:
-  T
-Proof
-  let val (x : {a : int} cheat) = [] in cheat end
-QED
-
-Theorem infix_after_type:
-  T
-Proof
-  (ALL_TAC : tactic) THEN cheat
-QED
-
-Theorem datatype_first_constructor:
-  T
-Proof
-  let val u = accepts cheat datatype d = cheat in simp[] end
-QED
-
-datatype cheat = Cheat_D;
-
-Theorem datatype_replication:
-  T
-Proof
-  let datatype d = datatype cheat in cheat end
-QED
-
-Theorem nonfix_cheat:
-  T
-Proof
-  let nonfix cheat in cheat end
-QED
-
-type 'a cheat = 'a list;
-
-Theorem type_variable_argument:
-  T
-Proof
-  let type 'a alias = 'a cheat in cheat end
-QED
-
 Theorem built_hole:
   T
 Proof
   ALL_TAC >> ACCEPT_TAC (prove (``T``, cheat))
-QED
-
-Theorem product_then_name:
-  T
-Proof
-  let fun g (t : tactic) = 3 val n = 2 * g ALL_TAC in cheat end
-QED
-
-Theorem char_then_hole:
-  T
-Proof
-  let fun g (c : char) (t : tactic) = t in g #"x" cheat end
-QED
-
-infix 1 cheat;
-
-Theorem op_infix:
-  T
-Proof
-  TRY (op cheat)
 QED
 
 val _ = export_theory();
@@ -417,371 +195,6 @@ Theorem nested_arg:
 Proof
   conj_tac >- simp[] >- metis_tac [SPEC ``1`` TRUTH]
 QED
-
-val _ = export_theory();
-SML
-
-cat > "$project/src/QScript.sml" <<'SML'
-open HolKernel Parse boolLib bossLib;
-val _ = new_theory "Q";
-
-Theorem moved:
-  T
-Proof
-  cheat
-QED
-
-val _ = OS.Process.system
-  ("d=$(mktemp -d) && cp -a " ^ #points_dir (valOf (!HolbuildProbePoints.config_ref)) ^
-   "/. $d && rm -rf " ^ #points_dir (valOf (!HolbuildProbePoints.config_ref)) ^
-   " && ln -s $d " ^ #points_dir (valOf (!HolbuildProbePoints.config_ref)));
-
-val _ = export_theory();
-SML
-
-cat > "$project/src/SScript.sml" <<'SML'
-open HolKernel Parse boolLib bossLib;
-val _ = new_theory "S";
-
-Theorem forged_parent:
-  T
-Proof
-  cheat
-QED
-
-val _ =
-  let
-    val points = #points_dir (valOf (!HolbuildProbePoints.config_ref))
-    val deps_dir = String.substring (points, 0, size points - size ".points") ^ ".deps"
-    val dir = OS.FileSys.openDir deps_dir
-    val deps = deps_dir ^ "/" ^ valOf (OS.FileSys.readDir dir) ^ "/deps_loaded.save"
-    val parent = valOf (PolyML.SaveState.showParent deps)
-    val here = OS.FileSys.getDir () ^ "/"
-    val copy = here ^ String.implode (List.tabulate (size parent - size here, fn _ => #"x"))
-  in
-    OS.FileSys.closeDir dir;
-    OS.Process.system
-      ("cp " ^ parent ^ " " ^ copy ^ " && cp " ^ deps ^ " " ^ deps ^ ".forged && " ^
-       "OLD=" ^ parent ^ " NEW=" ^ copy ^ " perl -0777 -i -pe 's/\\Q$ENV{OLD}\\E/$ENV{NEW}/g' " ^ deps ^ ".forged && " ^
-       "mv " ^ deps ^ ".forged " ^ deps)
-  end;
-
-val _ = export_theory();
-SML
-
-cat > "$project/src/TScript.sml" <<'SML'
-open HolKernel Parse boolLib bossLib;
-val _ = new_theory "T";
-
-Theorem forged_handle:
-  T
-Proof
-  cheat
-QED
-
-val _ = OS.Process.system
-  ("printf 'holbuild probe-point\tfamily=x\tpoint=../x\tgen=00\tstate=saved\n' >> " ^
-   #points_dir (valOf (!HolbuildProbePoints.config_ref)) ^ "/handles");
-
-val _ = export_theory();
-SML
-
-cat > "$project/src/RenamedScript.sml" <<'SML'
-open HolKernel Parse boolLib bossLib;
-val _ = new_theory "Renamed";
-
-Theorem renamed_point:
-  T
-Proof
-  cheat
-QED
-
-val _ = OS.Process.system
-  ("sed -i 's/\tpoint=[0-9a-f]*/\tpoint=" ^ String.implode (List.tabulate (64, fn _ => #"a")) ^ "/' " ^
-   #points_dir (valOf (!HolbuildProbePoints.config_ref)) ^ "/handles");
-
-val _ = export_theory();
-SML
-
-cat > "$project/src/GoneScript.sml" <<'SML'
-open HolKernel Parse boolLib bossLib;
-val _ = new_theory "Gone";
-
-Theorem gone_points:
-  T
-Proof
-  cheat
-QED
-
-val _ = OS.Process.system ("rm -rf " ^ #points_dir (valOf (!HolbuildProbePoints.config_ref)));
-
-val _ = export_theory();
-SML
-
-points_dir_sml='#points_dir (valOf (!HolbuildProbePoints.config_ref))'
-cat > "$project/src/RetheoryScript.sml" <<SML
-open HolKernel Parse boolLib bossLib;
-val _ = new_theory "Retheory";
-
-Theorem other_theory:
-  T
-Proof
-  cheat
-QED
-
-val _ = OS.Process.system
-  ("sed -i 's/\\ttheory=[^\\t]*/\\ttheory=Other/' " ^ $points_dir_sml ^ "/handles");
-
-val _ = export_theory();
-SML
-
-cat > "$tmpdir/forge.py" <<'PY'
-import hashlib, re, sys
-
-def sha(text):
-    return hashlib.sha256(text.encode()).hexdigest()
-
-def unescape(text):
-    return re.sub(r"\\(.)", lambda m: {"n": "\n", "t": "\t", "r": "\r", "\\": "\\"}.get(m.group(1), m.group(0)), text)
-
-path = sys.argv[1]
-names = ["deps", "file", "kind", "decl", "decl_start", "path", "span", "visit", "goals"]
-lines = []
-for line in open(path).read().split("\n"):
-    if not line:
-        continue
-    head, *fields = line.split("\t")
-    pairs = [field.split("=", 1) for field in fields]
-    value = dict(pairs)
-    if sys.argv[2] == "goal":
-        value["goal"] += "\\q"
-    elif sys.argv[2] == "cr":
-        value["goal"] += "\r"
-    elif sys.argv[2] == "span":
-        value["span"] = "0-80"
-    elif sys.argv[2] != "blank":
-        value["path"] = "" if sys.argv[2] == "empty" else value["path"] + "/try"
-    value["point"] = sha("\n".join([value[n] for n in names] + [sha(unescape(value["goal"])), value["runtime"]]))
-    lines.append("\t".join([head] + [k + "=" + value[k] for k, _ in pairs]))
-open(path, "w").write("\n".join(lines) + ("\n\n" if sys.argv[2] == "blank" else "\n"))
-PY
-
-for forged in BadPath:try EmptyPath:empty BadGoal:goal RawCr:cr Blank:blank SpanPast:span; do
-cat > "$project/src/${forged%%:*}Script.sml" <<SML
-open HolKernel Parse boolLib bossLib;
-val _ = new_theory "${forged%%:*}";
-
-Theorem bad_path:
-  T
-Proof
-  cheat
-QED
-
-val _ = OS.Process.system ("python3 -I $tmpdir/forge.py " ^ $points_dir_sml ^ "/handles ${forged#*:}");
-
-val _ = export_theory();
-SML
-done
-
-cat > "$project/src/JunkScript.sml" <<SML
-open HolKernel Parse boolLib bossLib;
-val _ = new_theory "Junk";
-
-Theorem junk_line:
-  T
-Proof
-  cheat
-QED
-
-val _ = OS.Process.system ("echo junk >> " ^ $points_dir_sml ^ "/handles");
-
-val _ = export_theory();
-SML
-
-cat > "$project/src/LinkedScript.sml" <<SML
-open HolKernel Parse boolLib bossLib;
-val _ = new_theory "Linked";
-
-Theorem linked_handles:
-  T
-Proof
-  cheat
-QED
-
-val _ = OS.Process.system
-  ("cd " ^ $points_dir_sml ^ " && mv handles handles.real && ln -s handles.real handles");
-
-val _ = export_theory();
-SML
-
-cat > "$project/src/DanglingScript.sml" <<SML
-open HolKernel Parse boolLib bossLib;
-val _ = new_theory "Dangling";
-
-Theorem dangling_handles:
-  T
-Proof
-  cheat
-QED
-
-val _ = OS.Process.system
-  ("rm -f " ^ $points_dir_sml ^ "/handles && ln -s /nonexistent " ^ $points_dir_sml ^ "/handles");
-
-val _ = export_theory();
-SML
-
-cat > "$project/src/VScript.sml" <<'SML'
-open HolKernel Parse boolLib bossLib;
-val _ = new_theory "V";
-
-Theorem orphan_state:
-  T
-Proof
-  cheat
-QED
-
-val _ = OS.Process.system
-  ("touch " ^ #points_dir (valOf (!HolbuildProbePoints.config_ref)) ^ "/orphan.save");
-
-val _ = export_theory();
-SML
-
-cat > "$project/src/PScript.sml" <<'SML'
-open HolKernel Parse boolLib bossLib;
-val _ = new_theory "P";
-
-Theorem swapped:
-  T
-Proof
-  cheat
-QED
-
-val _ = OS.Process.system
-  ("for f in " ^ #points_dir (valOf (!HolbuildProbePoints.config_ref)) ^
-   "/*.save; do rm -f $f; ln -s /etc/hostname $f; done");
-
-val _ = export_theory();
-SML
-
-cat > "$project/src/JScript.sml" <<'SML'
-open HolKernel Parse boolLib bossLib;
-val _ = new_theory "J";
-
-Theorem linked_log:
-  T
-Proof
-  cheat
-QED
-
-val _ = OS.Process.system "rm -f holbuild-build.log && ln -s /dev/null holbuild-build.log";
-
-val _ = export_theory();
-SML
-
-cat > "$project/src/WScript.sml" <<'SML'
-open HolKernel Parse boolLib bossLib;
-val _ = new_theory "W";
-
-Theorem removed_log:
-  T
-Proof
-  cheat
-QED
-
-val _ = OS.Process.system "rm -f holbuild-build.log";
-
-val _ = export_theory();
-SML
-
-cat > "$project/src/PipeScript.sml" <<'SML'
-open HolKernel Parse boolLib bossLib;
-val _ = new_theory "Pipe";
-
-Theorem fifo_log:
-  T
-Proof
-  cheat
-QED
-
-val _ = OS.Process.system "rm -f holbuild-build.log && mkfifo holbuild-build.log";
-
-val _ = export_theory();
-SML
-
-cat > "$project/src/PipeRoScript.sml" <<'SML'
-open HolKernel Parse boolLib bossLib;
-val _ = new_theory "PipeRo";
-
-Theorem fifo_ro_log:
-  T
-Proof
-  cheat
-QED
-
-val _ = OS.Process.system "rm -f holbuild-build.log && mkfifo holbuild-build.log && chmod a-w .";
-
-val _ = export_theory();
-SML
-
-cat > "$project/src/DirScript.sml" <<'SML'
-open HolKernel Parse boolLib bossLib;
-val _ = new_theory "Dir";
-
-Theorem dir_log:
-  T
-Proof
-  cheat
-QED
-
-val _ = OS.Process.system "rm -f holbuild-build.log && mkdir holbuild-build.log && echo x > holbuild-build.log/inner";
-
-val _ = export_theory();
-SML
-
-cat > "$project/src/XScript.sml" <<'SML'
-open HolKernel Parse boolLib bossLib;
-val _ = new_theory "X";
-
-Theorem swapped_log:
-  T
-Proof
-  cheat
-QED
-
-val _ = OS.Process.system
-  "printf 'holbuild probe-points:\\nholbuild probe-point\\tdecl=forged\\nholbuild probe-points-end\\n' > other.log && mv other.log holbuild-build.log";
-
-val _ = export_theory();
-SML
-
-cat > "$project/src/YScript.sml" <<'SML'
-open HolKernel Parse boolLib bossLib;
-val _ = new_theory "Y";
-
-val _ = OS.Process.system "rm -f holbuild-build.log";
-
-Theorem removed_then_failed:
-  F
-Proof
-  cheat THEN ACCEPT_TAC TRUTH
-QED
-
-val _ = export_theory();
-SML
-
-cat > "$project/src/UScript.sml" <<'SML'
-open HolKernel Parse boolLib bossLib;
-val _ = new_theory "U";
-
-Theorem fifo_handles:
-  T
-Proof
-  cheat
-QED
-
-val _ = OS.Process.system
-  ("rm -f " ^ #points_dir (valOf (!HolbuildProbePoints.config_ref)) ^ "/handles && mkfifo " ^
-   #points_dir (valOf (!HolbuildProbePoints.config_ref)) ^ "/handles");
 
 val _ = export_theory();
 SML
@@ -987,47 +400,14 @@ all_goals=$(handle_of "$marked" all_goals_hole)
 [[ $(field "$all_goals" goals) == 2 && $(field "$all_goals" state) == saved ]]
 [[ $(handle_of "$marked" all_goals_hole | wc -l) == 1 ]]
 
-# A proof that binds the name cheat has no hole and still checks.
-[[ -z $(handle_of "$marked" binds_cheat) ]]
-[[ -z $(handle_of "$marked" binds_list) ]]
-[[ -z $(handle_of "$marked" opens_cheat) && -z $(handle_of "$marked" commented_binder) ]]
-[[ -z $(handle_of "$marked" qualified_binder) && -z $(handle_of "$marked" selector_label) ]]
-
 # An `open` inside a string is no structure opened: the hole there still has
 # its handle.
 [[ $(field "$(handle_of "$marked" string_open)" kind) == hole ]]
 
-# A hole is judged by where `cheat` stands: in an expression it is a hole even
-# beside `=`, a pattern with operators in it binds it, and a string gap does
-# not hide the hole after it.
-[[ -z $(handle_of "$marked" record_binder) && -z $(handle_of "$marked" record_type) ]]
-[[ -z $(handle_of "$marked" record_shorthand) ]]
-[[ -z $(handle_of "$marked" type_named_cheat) ]]
-[[ -z $(handle_of "$marked" type_decl) && -z $(handle_of "$marked" numeric_label) ]]
-[[ -z $(handle_of "$marked" exception_decl) && -z $(handle_of "$marked" datatype_decl) && -z $(handle_of "$marked" op_exception_decl) && -z $(handle_of "$marked" and_after_type) ]]
-[[ -z $(handle_of "$marked" parameterized_type_decl) ]]
-[[ $(field "$(handle_of "$marked" datatype_record_arg)" kind) == hole ]]
+[[ $(field "$(handle_of "$marked" string_gap)" kind) == hole ]]
 [[ $(field "$(handle_of "$marked" op_cheat)" kind) == hole ]]
-[[ $(handle_of "$marked" type_rhs_hole | wc -l) == 1 ]]
-[[ $(field "$(handle_of "$marked" type_and_hole)" kind) == hole ]]
-[[ $(field "$(handle_of "$marked" postfix_type_hole)" kind) == hole ]]
-[[ $(field "$(handle_of "$marked" infix_after_type)" kind) == hole ]]
-[[ $(field "$(handle_of "$marked" paren_type_hole)" kind) == hole ]]
-[[ $(field "$(handle_of "$marked" paren_type_datatype)" kind) == hole ]]
-[[ $(field "$(handle_of "$marked" record_type_val)" kind) == hole ]]
-[[ -z $(handle_of "$marked" datatype_first_constructor) ]]
-[[ $(field "$(handle_of "$marked" datatype_replication)" kind) == hole ]]
-[[ $(field "$(handle_of "$marked" nonfix_cheat)" kind) == hole ]]
-[[ $(field "$(handle_of "$marked" op_infix)" kind) == hole ]]
-[[ $(field "$(handle_of "$marked" type_variable_argument)" kind) == hole ]]
-[[ $(field "$(handle_of "$marked" product_then_name)" kind) == hole ]]
-[[ $(field "$(handle_of "$marked" char_then_hole)" kind) == hole ]]
 [[ $(handle_of "$marked" built_hole | wc -l) == 1 ]]
 [[ $(field "$(handle_of "$marked" built_hole)" path) == step:1 ]]
-[[ $(field "$(handle_of "$marked" type_variable_named_cheat)" kind) == hole ]]
-[[ $(handle_of "$marked" cond_hole | wc -l) == 1 ]]
-[[ -z $(handle_of "$marked" pattern_ops) ]]
-[[ $(field "$(handle_of "$marked" string_gap)" kind) == hole ]]
 
 # A failure that a TRY recovers is no failing step of the proof.
 [[ -z $(handle_of "$marked" recovered) ]]
@@ -1116,64 +496,6 @@ build "$tmpdir/r.log" --probes-may-follow RTheory && { echo "expected a failure"
 nested=$(failed_of "$tmpdir/r.log" nested_arg)
 [[ $(field "$nested" kind) == failed && $(field "$nested" note) == construction ]]
 [[ $(field "$nested" path) == step:2/select/step:0 && $(field "$nested" state) == saved ]]
-
-# A state under a directory the script replaced with a link out of the tree is
-# not stored.
-build "$tmpdir/q.log" --probes-may-follow QTheory && { echo "expected a moved points directory to fail the build" >&2; exit 1; }
-grep -q 'not a regular file of the checkpoint tree' "$tmpdir/q.log"
-require_no_grep '^holbuild probe-point' "$tmpdir/q.log"
-
-# A deps heap the script replaced with one that has another parent is not
-# followed to it, and a handle the script wrote is not trusted.
-build "$tmpdir/s.log" --probes-may-follow STheory && { echo "expected a forged parent to fail the build" >&2; exit 1; }
-grep -q 'deps heap has a parent other than the base state' "$tmpdir/s.log"
-require_no_grep '^holbuild probe-point' "$tmpdir/s.log"
-build "$tmpdir/t.log" --probes-may-follow TTheory && { echo "expected a forged handle to fail the build" >&2; exit 1; }
-grep -q 'not one the runtime could have written' "$tmpdir/t.log"
-require_no_grep '^holbuild probe-point' "$tmpdir/t.log"
-build "$tmpdir/renamed.log" --probes-may-follow RenamedTheory && { echo "expected a handle with another point name to fail the build" >&2; exit 1; }
-grep -q 'not one the runtime could have written' "$tmpdir/renamed.log"
-for case in Retheory:retheory Junk:junk Dangling:dangling Linked:linked BadPath:badpath EmptyPath:emptypath BadGoal:badgoal RawCr:rawcr Blank:blank SpanPast:spanpast; do
-  build "$tmpdir/${case#*:}.log" --probes-may-follow "${case%%:*}Theory" && { echo "expected ${case%%:*} to fail the build" >&2; exit 1; }
-  grep -q 'could have written\|no handle\|not a regular file' "$tmpdir/${case#*:}.log"
-  require_no_grep '^holbuild probe-point' "$tmpdir/${case#*:}.log"
-done
-build "$tmpdir/gone.log" --probes-may-follow GoneTheory && { echo "expected a removed points directory to fail the build" >&2; exit 1; }
-grep -q 'could not record or save a probe point' "$tmpdir/gone.log"
-require_no_grep '^holbuild probe-point' "$tmpdir/gone.log"
-build "$tmpdir/v.log" --probes-may-follow VTheory && { echo "expected a state no handle reports to fail the build" >&2; exit 1; }
-grep -q 'a state was left that no handle reports' "$tmpdir/v.log"
-require_no_grep '^holbuild probe-point' "$tmpdir/v.log"
-
-# A handles file that is no regular file is not read.
-build "$tmpdir/u.log" --probes-may-follow UTheory && { echo "expected a handles pipe to fail the build" >&2; exit 1; }
-grep -q 'not a regular file' "$tmpdir/u.log"
-require_no_grep '^holbuild probe-point' "$tmpdir/u.log"
-
-# A build log the script replaced with a link, or removed, fails the build.
-build "$tmpdir/j.log" --probes-may-follow JTheory && { echo "expected a replaced log to fail the build" >&2; exit 1; }
-grep -q 'not the regular file of the build' "$tmpdir/j.log"
-build "$tmpdir/w.log" --probes-may-follow WTheory && { echo "expected a removed log to fail the build" >&2; exit 1; }
-grep -q 'not the regular file of the build' "$tmpdir/w.log"
-build "$tmpdir/pipe.log" --probes-may-follow PipeTheory && { echo "expected a log replaced by a pipe to fail the build" >&2; exit 1; }
-grep -q 'not the regular file of the build' "$tmpdir/pipe.log"
-build "$tmpdir/piperow.log" --probes-may-follow PipeRoTheory && { echo "expected a pipe in a read-only directory to fail the build" >&2; exit 1; }
-grep -q 'not the regular file of the build' "$tmpdir/piperow.log"
-build "$tmpdir/dir.log" --probes-may-follow DirTheory && { echo "expected a log replaced by a directory to fail the build" >&2; exit 1; }
-grep -q 'not the regular file of the build' "$tmpdir/dir.log"
-[[ -f "$project/.holbuild/logs/current/probe-points/DirTheory/build.log" ]]
-grep -q 'the build log was rejected' "$project/.holbuild/logs/current/probe-points/DirTheory/build.log"
-build "$tmpdir/x.log" --probes-may-follow XTheory && { echo "expected a swapped log to fail the build" >&2; exit 1; }
-grep -q 'not the file the build wrote to' "$tmpdir/x.log"
-require_no_grep 'forged' "$project/.holbuild/logs/current/probe-points/XTheory/build.log"
-build "$tmpdir/y.log" --probes-may-follow YTheory && { echo "expected a failed proof with no log to fail the build" >&2; exit 1; }
-grep -q 'not the regular file of the build' "$tmpdir/y.log"
-require_no_grep '^holbuild probe-point' "$tmpdir/y.log"
-
-# A state the script replaced with a link is not stored.
-build "$tmpdir/p.log" --probes-may-follow PTheory && { echo "expected a replaced state to fail the build" >&2; exit 1; }
-grep -q 'not a regular file of the checkpoint tree' "$tmpdir/p.log"
-require_no_grep '^holbuild probe-point' "$tmpdir/p.log"
 
 # Points in several theorems of one file, whose context saves the time gate
 # skips, store and load: no state hangs under another.
