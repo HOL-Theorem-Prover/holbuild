@@ -773,6 +773,24 @@ reject_marked() {
   resubmit "marked-$name" declined
 }
 
+for field in T z; do
+  reset_marked_record
+  python3 - "${record[0]}" "$field" <<'PY'
+import sys
+from pathlib import Path
+
+path, field = Path(sys.argv[1]), sys.argv[2].encode()
+lines = path.read_bytes().split(b"\n")
+index, = (i for i, line in enumerate(lines) if line.startswith(field))
+_, tail = lines[index].split(b"\x01", 1)
+lines[index] = field + b"invalid\x01" + tail
+path.write_bytes(b"\n".join(lines))
+PY
+  reject_marked "invalid-record-$field"
+  resubmit "marked-invalid-record-$field" declined "no matching re-submit record"
+done
+reset_marked_record
+
 cp "$project/src/AScript.sml" "$tmpdir/marked-A"
 echo '(* changed ancestor *)' >> "$project/src/AScript.sml"
 reject_marked ancestor
