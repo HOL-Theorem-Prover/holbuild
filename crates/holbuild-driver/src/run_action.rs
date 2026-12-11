@@ -16,9 +16,9 @@ use anyhow::{Result, bail};
 use holbuild_core::{ActionState, BatchState, BatchSubmission};
 
 use crate::files::write_atomic;
-use crate::project::Project;
+use crate::project::{Graph, Project};
 use crate::remote::{BatchOutcome, CacheClient, Coordinator, SubmitOptions, open_cache};
-use crate::toolchain::{self, Toolchain};
+use crate::toolchain::{self, Kernel, Toolchain};
 use options::Mode;
 use specs::{RunInputs, RunSpec};
 
@@ -40,10 +40,13 @@ pub(crate) fn run(mut options: Options) -> Result<()> {
         );
     }
     let project = Project::discover(options.source_dir.take())?;
-    let tc = Toolchain::cached_for_run(&project.hol, &toolchain::cache_root()?)?;
+    let cache_root = toolchain::cache_root()?;
+    let graph = Graph::resolve(&project, &cache_root, Kernel::Standard)?;
+    let hol = graph.hol()?;
+    let tc = Toolchain::cached_for_run(hol, &cache_root)?;
     let cache = open_cache("run-action", options.cache_url.as_deref())?;
     let inputs = RunInputs::read(&options, &tc.holdir.join("sigobj"))?;
-    let specs = inputs.specs(&tc, &project.hol, &options)?;
+    let specs = inputs.specs(&tc, hol, &options)?;
     match &options.mode {
         Mode::Export => export(&project, &cache, &inputs, &specs),
         Mode::Fetch => fetch(

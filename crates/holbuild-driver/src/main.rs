@@ -35,16 +35,15 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 
 use crate::analysis::Analysis;
 use crate::cli::{BuildInvocation, BuildMode, Invocation};
 use crate::files::write_atomic;
 use crate::lock::ProjectLock;
 use crate::plan::{Plan, Sigobj};
-use crate::project::Project;
-use crate::sources::{Kind, Package};
-use crate::targets::Selection;
+use crate::project::{Graph, Project};
+use crate::sources::Kind;
 use crate::theory_keys::TheoryKeys;
 use crate::toolchain::Toolchain;
 
@@ -69,37 +68,77 @@ fn main() -> ExitCode {
     }
 }
 
-fn build(invocation: BuildInvocation) -> Result<()> {
+fn build(mut invocation: BuildInvocation) -> Result<()> {
     let started = Instant::now();
-    let project = Project::discover(invocation.source_dir)?;
-    let holbuild_dir = project.holbuild_dir();
-    let locked_for = match invocation.mode {
-        BuildMode::Local => "build",
-        BuildMode::ActionSpec(_) => "action-spec",
-    };
-    let _lock = ProjectLock::acquire(&holbuild_dir, locked_for)?;
-    let cache_root = toolchain::cache_root()?;
-    let toolchain = Toolchain::cached(&project.hol, &cache_root)?;
-    let package = Package::of_project(&project);
-    let sources = sources::discover(&project, &package)?;
-    let targets = Selection {
-        sources: &sources,
-        package: &package,
-        roots: &project.sources.roots,
+    let project = Project::discover(invocation.source_dir.take())?;
+    if invocation.holdir.is_some() {
+        bail!("--holdir is no longer supported; declare dependencies.hol");
     }
-    .resolve(&invocation.targets, invocation.first_word.as_deref())?;
-    let jobs = invocation
-        .jobs
-        .or(project.jobs)
-        .map_or_else(default_jobs, NonZeroUsize::get);
-    let analysis = Analysis::new(&toolchain, &cache_root, jobs);
+    let cache_root = invocation
+        .cache_dir
+        .as_ref()
+        .map_or_else(toolchain::cache_root, |path| Ok(std::path::absolute(path)?))?;
+    let graph = Graph::resolve(&project, &cache_root, invocation.kernel)?;
+    if matches!(invocation.mode, BuildMode::Context) {
+        if !invocation.targets.is_empty() {
+            bail!("usage: holbuild context [--trknl]");
+        }
+        return graph.write_context();
+    }
+    let jobs = invocation.jobs.or(project.jobs).map(NonZeroUsize::get);
+    let hol = graph.hol()?;
+    let toolchain = Toolchain::ensure(hol, &cache_root, invocation.kernel, jobs)?;
+    if matches!(invocation.mode, BuildMode::BuildHol) {
+        if !invocation.targets.is_empty() {
+            bail!("usage: holbuild buildhol [--trknl]");
+        }
+        println!("{}", toolchain.holdir.display());
+        return Ok(());
+    }
+    build_plan(
+        invocation,
+        &project,
+        &graph,
+        &toolchain,
+        &cache_root,
+        jobs.unwrap_or_else(default_jobs),
+        started,
+    )
+}
+
+fn build_plan(
+    invocation: BuildInvocation,
+    project: &Project,
+    graph: &Graph<'_>,
+    toolchain: &Toolchain,
+    cache_root: &std::path::Path,
+    workers: usize,
+    started: Instant,
+) -> Result<()> {
+    let holbuild_dir = project.holbuild_dir();
+    let operation = if invocation.dry_run {
+        "dry-run"
+    } else if matches!(invocation.mode, BuildMode::ActionSpec(_)) {
+        "action-spec"
+    } else {
+        "build"
+    };
+    let _lock = ProjectLock::acquire(&holbuild_dir, operation)?;
+    let sources = graph.sources(toolchain)?;
+    let targets = graph.targets(
+        &sources,
+        &invocation.targets,
+        invocation.first_word.as_deref(),
+    )?;
+    let analysis = Analysis::new(toolchain, cache_root, workers);
     let sigobj = toolchain.holdir.join("sigobj");
     let plan = Plan::new(&sources, &targets, &analysis, &Sigobj(&sigobj))?;
     let keys = plan.input_keys(&toolchain.action_key);
     let heap_runtime = plan::heap_runtime_key()?;
     if let BuildMode::ActionSpec(options) = invocation.mode {
         return theory_specs::SpecExport {
-            project: &project,
+            project,
+            hol: graph.hol()?,
             plan: &plan,
             keys: &keys,
             toolchain_key: &toolchain.action_key,
@@ -115,15 +154,20 @@ fn build(invocation: BuildInvocation) -> Result<()> {
         heap_runtime: &heap_runtime,
     };
     dump_keys_if_requested(&theory_keys, &keys)?;
+    if invocation.dry_run {
+        plan.describe(&keys);
+        return Ok(());
+    }
     let result = scheduler::Build {
         holbuild: &holbuild_dir,
-        toolchain: &toolchain,
+        toolchain,
         keys: &keys,
         context: &theory_keys,
         analysis: &analysis,
         options: &invocation.execution,
+        verbose: invocation.verbose,
     }
-    .run(jobs);
+    .run(workers);
     println!(
         "holbuild finished in {:.3}s",
         started.elapsed().as_secs_f64()

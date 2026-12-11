@@ -7,7 +7,7 @@ mod spec;
 mod version;
 mod wire;
 
-pub use hash::{file_sha256, prefix_sha256s, sha256_hex};
+pub use hash::{file_sha256, prefix_sha256s, sha1_hex, sha256_hex};
 pub use http::{HttpClient, HttpTimeout, read_http_text};
 pub use locks::RecordLock;
 pub use memory::{

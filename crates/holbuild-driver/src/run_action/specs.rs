@@ -10,7 +10,7 @@ use holbuild_core::{
 };
 
 use super::Options;
-use crate::project::HolDependency;
+use crate::project::GitDependency;
 use crate::toolchain::Toolchain;
 
 pub(super) struct RunSpec {
@@ -75,7 +75,7 @@ impl RunInputs {
     pub(super) fn specs(
         &self,
         tc: &Toolchain,
-        hol: &HolDependency,
+        hol: &GitDependency,
         options: &Options,
     ) -> Result<Vec<RunSpec>> {
         let contexts = contexts(&tc.holdir.join("sigobj"), &options.targets)?;

@@ -14,12 +14,13 @@ use crate::execution_options::{CheckpointMode, ExecutionOptions};
 use crate::files::write_atomic;
 use crate::outputs::{TheoryPaths, load_stem};
 use crate::plan::{Load, Node, Plan};
-use crate::project::Project;
+use crate::project::{GitDependency, Project};
 use crate::remote::{CacheClient, CacheRead, open_cache};
 use crate::sources::{Kind, Source};
 
 pub(crate) struct SpecExport<'a> {
     pub(crate) project: &'a Project,
+    pub(crate) hol: &'a GitDependency,
     pub(crate) plan: &'a Plan<'a>,
     pub(crate) keys: &'a [String],
     pub(crate) toolchain_key: &'a str,
@@ -246,8 +247,8 @@ impl SpecExport<'_> {
             version: ReleaseVersion::CURRENT,
             runtime: runtime.to_owned(),
             toolchain: SpecToolchain {
-                git: self.project.hol.git.clone(),
-                rev: self.project.hol.rev.clone(),
+                git: self.hol.git.clone(),
+                rev: self.hol.rev.clone(),
                 kernel: "stdknl".to_owned(),
             },
             identity: SpecIdentity::Theory {
@@ -492,7 +493,7 @@ fn order(src: &Source) -> SpecDirective {
         .unwrap_or(Path::new("."));
     SpecDirective::Order {
         target: label(src),
-        tier: u64::from(src.package.tier),
+        tier: src.package.tier as u64,
         package: src.package.name.clone(),
         dir: dir.display().to_string(),
     }

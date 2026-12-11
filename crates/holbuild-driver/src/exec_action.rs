@@ -24,7 +24,7 @@ use holbuild_core::{
 
 use crate::files::write_atomic;
 use crate::machine_memory::Cooperation;
-use crate::project::HolDependency;
+use crate::project::GitDependency;
 use crate::remote::{CacheClient, open_cache};
 use crate::run_action::cached_run;
 use crate::toolchain::{self, Toolchain};
@@ -236,7 +236,7 @@ fn execute(
         return Ok(ResultStatus::Cached);
     }
     trust::require(&spec.toolchain, cache_dir)?;
-    let dependency = HolDependency {
+    let dependency = GitDependency {
         git: spec.toolchain.git.clone(),
         rev: spec.toolchain.rev.clone(),
     };

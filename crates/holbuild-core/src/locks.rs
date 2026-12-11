@@ -24,13 +24,25 @@ impl RecordLock {
         }
     }
 
+    /// Takes a shared whole-file lock, waiting for an exclusive holder.
+    ///
+    /// # Errors
+    /// Fails if the file cannot be opened or locked.
+    pub fn shared(path: &Path) -> io::Result<Self> {
+        Self::acquire(path, FlockOperation::LockShared)
+    }
+
     /// Takes an exclusive whole-file lock, waiting for existing holders.
     ///
     /// # Errors
     /// Fails if the file cannot be opened or locked.
     pub fn exclusive(path: &Path) -> io::Result<Self> {
+        Self::acquire(path, FlockOperation::LockExclusive)
+    }
+
+    fn acquire(path: &Path, operation: FlockOperation) -> io::Result<Self> {
         let file = Self::open(path)?;
-        fcntl_lock(&file, FlockOperation::LockExclusive)?;
+        fcntl_lock(&file, operation)?;
         Ok(Self(file))
     }
 
