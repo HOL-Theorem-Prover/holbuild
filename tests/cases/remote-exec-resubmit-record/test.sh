@@ -773,7 +773,7 @@ reject_marked() {
   resubmit "marked-$name" declined
 }
 
-for damage in T z duplicate-N missing-executable missing-poly; do
+for damage in T z a x stamp-time duplicate-N missing-executable missing-poly; do
   reset_marked_record
   python3 - "${record[0]}" "$damage" <<'PY'
 import sys
@@ -789,6 +789,17 @@ elif damage.startswith("missing-"):
     prefix = b"u" + invocation[1 if damage == "missing-executable" else 3] + b"\x01"
     index, = (i for i, line in enumerate(lines) if line.startswith(prefix))
     del lines[index]
+elif damage == "stamp-time":
+    index, = (i for i, line in enumerate(lines) if line.startswith(b"T"))
+    fields = lines[index].split(b"\x01")
+    stamp = fields[0].split(b"\x03")
+    stamp[3] = b"1_000"
+    fields[0] = b"\x03".join(stamp)
+    lines[index] = b"\x01".join(fields)
+elif damage in ("a", "x"):
+    field = damage.encode()
+    index, = (i for i, line in enumerate(lines) if line.startswith(field))
+    lines[index] += b"\x01extra"
 else:
     field = damage.encode()
     index, = (i for i, line in enumerate(lines) if line.startswith(field))
