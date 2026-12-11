@@ -233,7 +233,7 @@ if ! (cd "$conflict" && "$HOLBUILD_BIN" build BTheory) > "$tmpdir/takeover-b.log
 fi
 require_grep "^B$" "$conflict/src/owned.nsv"
 mv "$conflict/src/BScript.sml" "$tmpdir/BScript.sml"
-mv "$tmpdir/AScript.sml" "$conflict/src/AScript.sml"
+cp "$tmpdir/AScript.sml" "$conflict/src/AScript.sml"
 (cd "$conflict" && "$HOLBUILD_BIN" build ATheory) > "$tmpdir/takeover-a-again.log" 2>&1
 require_grep "^A$" "$conflict/src/owned.nsv"
 
@@ -242,6 +242,14 @@ printf 'Theory A\n' > "$conflict/src/AScript.sml"
 mv "$tmpdir/BScript.sml" "$conflict/src/BScript.sml"
 (cd "$conflict" && "$HOLBUILD_BIN" -j2 build ATheory BTheory) > "$tmpdir/takeover-removed-declaration.log" 2>&1
 require_grep "^B$" "$conflict/src/owned.nsv"
+
+mv "$tmpdir/AScript.sml" "$conflict/src/AScript.sml"
+printf 'Theory B\nval _ = holbuild_extra_deps [variable]\n' > "$conflict/src/BScript.sml"
+if ! (cd "$conflict" && "$HOLBUILD_BIN" build ATheory) > "$tmpdir/takeover-malformed-owner.log" 2>&1; then
+  cat "$tmpdir/takeover-malformed-owner.log" >&2
+  exit 1
+fi
+require_grep "^A$" "$conflict/src/owned.nsv"
 
 # A theory can write an SML source as an extra output, as EmitML code does. In
 # a fresh checkout the source does not exist when the build is planned, so the
