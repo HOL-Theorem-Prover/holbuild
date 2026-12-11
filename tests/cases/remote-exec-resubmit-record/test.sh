@@ -759,6 +759,12 @@ check_deadline=60 check marked-fifo-record 1 "${marked_options[@]}"
 resubmit marked-fifo-record declined "no matching re-submit record"
 mv "$tmpdir/marked-saved-record" "${record[0]}"
 
+mkfifo "$project/.holconfig.toml"
+python_marked decline
+check_deadline=60 check marked-fifo-config 1 "${marked_options[@]}"
+require_grep 'not a regular file' "$tmpdir/marked-fifo-config.log"
+rm "$project/.holconfig.toml"
+
 write_marked edit 'FAIL_TAC "marked edit"'
 python_marked accept
 check marked-edit 1 "${marked_options[@]}"
