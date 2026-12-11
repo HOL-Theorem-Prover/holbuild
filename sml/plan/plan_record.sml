@@ -690,7 +690,7 @@ fun build dir ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, m
       case Binarymap.peek (cached, path) of
           SOME (saved, hash) => if SC.same_ident (st, saved) andalso not (racy st) then SOME hash else NONE
         | NONE => NONE
-    val generators = map (HolbuildGenerators.settled_files cached_hash) generator_packages
+    val generators = map (HolbuildGenerators.settled_files {marked = marked} cached_hash) generator_packages
     val _ =
       case List.find (fn path => Option.isSome (Binarymap.peek (known_hashes, path)))
              (List.concat (map #unsettled_outputs generators)) of
@@ -730,11 +730,12 @@ fun build dir ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, m
         known_hashes
         generator_entries
     (* Restore also checks the generated SML source hashes. *)
+    val hash_generated = if marked then HolbuildFileUtil.hash_regular else HolbuildHash.file_sha256
     val file_hashes =
       List.foldl
         (fn (path, hashes) =>
            if Option.isSome (Binarymap.peek (hashes, path)) then hashes
-           else Binarymap.insert (hashes, path, HolbuildHash.file_sha256 path
+           else Binarymap.insert (hashes, path, hash_generated path
                                                handle _ => raise Unrecordable ("cannot read " ^ path)))
         known_and_generator_hashes
         (List.concat (map (BP.generated_sources plan) (BP.generated_source_owner_nodes plan)))
