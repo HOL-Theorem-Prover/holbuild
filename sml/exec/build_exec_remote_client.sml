@@ -208,8 +208,10 @@ fun export_file_hash seed =
             let
               val cached = locked (fn () => Redblackmap.peek (!hashes, path))
               fun compute () =
-                let val digest = HolbuildFileUtil.hash_regular path
-                                 handle IO.Io {cause, ...} => raise Base.Error (General.exnMessage cause)
+                let val (opened, digest) = HolbuildFileUtil.hash_regular_with_stat path
+                          handle IO.Io {cause, ...} => raise Base.Error (General.exnMessage cause)
+                    val _ = if HolbuildStatCache.same_ident (ident, HolbuildStatCache.ident_of_stat opened) then ()
+                            else raise Base.Error ("file changed while opening for export: " ^ path)
                 in
                   case HolbuildStatCache.regular_ident path of
                       SOME final_ident =>

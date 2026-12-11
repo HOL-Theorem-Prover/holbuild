@@ -99,22 +99,28 @@ fun memo_by cache arg f () =
       | NONE => compute ()
   end
 
-val poly_executable_path = memo_by (ref NONE) poly_command (fn poly =>
+fun resolve_poly_executable poly =
   let val path = trim (command_output ("command -v " ^ quote poly))
-  in FS.fullPath path end)
+  in FS.fullPath path end
+
+val poly_executable_path = memo_by (ref NONE) poly_command resolve_poly_executable
 
 local
 val track_poly = ref false
 val version_probe = memo_by (ref NONE) poly_command (fn poly =>
   let
-    val program = if !track_poly then poly_executable_path () else poly
-    val stamp = if !track_poly then HolbuildStatCache.regular_ident program else NONE
-    val run = HolbuildSpawn.run {program = program, args = ["-v"], stderr = HolbuildSpawn.Merge}
+    val observed = if !track_poly then
+        let val path = poly_executable_path ()
+        in Option.map (fn stamp => (path, stamp)) (HolbuildStatCache.regular_ident path) end
+      else NONE
+    val run = HolbuildSpawn.run {program = poly, args = ["-v"], stderr = HolbuildSpawn.Merge}
+    val selection = Option.mapPartial (fn (path, stamp) =>
+      if resolve_poly_executable poly = path andalso HolbuildStatCache.regular_ident path = SOME stamp
+      then SOME (path, stamp) else NONE) observed
+      handle Error _ => NONE | OS.SysErr _ => NONE
   in
     if HolbuildSpawn.succeeded run then
-      {version = trim (#output run), selection =
-         if !track_poly andalso HolbuildStatCache.regular_ident program = stamp
-         then Option.map (fn st => (program, st)) stamp else NONE}
+      {version = trim (#output run), selection = selection}
     else die ("command failed: " ^ quote poly ^ " -v\n" ^ #output run)
   end)
 in
