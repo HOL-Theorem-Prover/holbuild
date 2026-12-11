@@ -38,7 +38,7 @@ pub(super) fn execute(
     let plan = TheorySpec::read(action, &bundle)?;
     let policy = WorkerPolicy::read(&plan.policies, options)?;
     let cache = TheoryCache::new(cache_dir, Some(remote));
-    if !policy.force && cached(remote, &plan, &policy)? {
+    if !policy.check_only && !policy.force && cached(remote, &plan, &policy)? {
         return Ok(ResultStatus::Cached);
     }
     let toolchain = toolchain(action, cache_dir, remote)?;
@@ -55,7 +55,7 @@ pub(super) fn execute(
         inputs.cancel,
         policy.budget,
         &modules,
-        false,
+        policy.check_only,
     )
     .on_worker(&worker, &root.join(RUN_LOG));
     let loads = inputs.load_names(action.directives.iter().chain(&bundle));
@@ -74,14 +74,20 @@ pub(super) fn execute(
     };
     inputs.library_inputs(&plan.files)?;
     inputs.restore_dependencies(&cache, &plan.deps, &plan.files)?;
-    let metadata = evaluate(
+    if policy.check_only && !policy.force && cached(remote, &plan, &policy)? {
+        return Ok(ResultStatus::Cached);
+    }
+    let Some(metadata) = evaluate(
         &theory,
         &request,
         inputs,
         &plan,
         &root.join(RUN_LOG),
         result,
-    )?;
+    )?
+    else {
+        return Ok(ResultStatus::Built);
+    };
     let paths = WorkerOutputs::new(root, &plan, &theory)?;
     result.phases_ms.insert("publishstart".to_owned(), now_ms());
     let extra: Vec<_> = plan
@@ -130,7 +136,7 @@ fn evaluate(
     plan: &TheorySpec<'_>,
     log: &Path,
     result: &mut ActionResult,
-) -> Result<crate::theory_manifest::TheoryMetadata> {
+) -> Result<Option<crate::theory_manifest::TheoryMetadata>> {
     let before = diagnostics::oom_kills();
     let started = now_ms();
     result.phases_ms.insert("holstart".to_owned(), started);
@@ -142,48 +148,46 @@ fn evaluate(
     result
         .phases_ms
         .insert("hol".to_owned(), finished.saturating_sub(started));
-    evaluated
-        .map(|metadata| metadata.expect("a worker theory build installs outputs"))
-        .map_err(|error| {
-            if error.is::<Failure>() {
-                return error;
-            }
-            let marker = theory
-                .stage_root()
-                .join(
-                    Path::new(&plan.source.path)
-                        .parent()
-                        .unwrap_or(Path::new("")),
-                )
-                .join("holbuild-tactic-timeout.txt");
-            let proof = error.downcast_ref::<crate::diagnostics::Failure>();
-            let kind = if marker.is_file() {
-                ActionFailure::TacticTimeout
-            } else if proof.is_some() {
-                ActionFailure::Proof
-            } else {
-                ActionFailure::Internal
-            };
-            let child_failed = matches!(kind, ActionFailure::Proof | ActionFailure::TacticTimeout);
-            let diagnostics::Diagnostic {
-                kind,
-                message,
-                memory_cause,
-            } = diagnostics::Diagnostic::from_failure(
-                kind,
-                proof.map_or_else(|| error.to_string(), |failure| failure.detail.clone()),
-                log,
-                before,
-                child_failed,
-            );
-            Failure {
-                kind,
-                message,
-                memory_cause,
-                missing: None,
-            }
-            .into()
-        })
+    evaluated.map_err(|error| {
+        if error.is::<Failure>() {
+            return error;
+        }
+        let marker = theory
+            .stage_root()
+            .join(
+                Path::new(&plan.source.path)
+                    .parent()
+                    .unwrap_or(Path::new("")),
+            )
+            .join("holbuild-tactic-timeout.txt");
+        let proof = error.downcast_ref::<crate::diagnostics::Failure>();
+        let kind = if marker.is_file() {
+            ActionFailure::TacticTimeout
+        } else if proof.is_some() {
+            ActionFailure::Proof
+        } else {
+            ActionFailure::Internal
+        };
+        let child_failed = matches!(kind, ActionFailure::Proof | ActionFailure::TacticTimeout);
+        let diagnostics::Diagnostic {
+            kind,
+            message,
+            memory_cause,
+        } = diagnostics::Diagnostic::from_failure(
+            kind,
+            proof.map_or_else(|| error.to_string(), |failure| failure.detail.clone()),
+            log,
+            before,
+            child_failed,
+        );
+        Failure {
+            kind,
+            message,
+            memory_cause,
+            missing: None,
+        }
+        .into()
+    })
 }
 
 fn cached(remote: &CacheClient, plan: &TheorySpec<'_>, policy: &WorkerPolicy) -> Result<bool> {

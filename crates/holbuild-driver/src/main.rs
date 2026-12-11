@@ -552,7 +552,9 @@ impl LocalExecution<'_> {
             cache: &self.cache,
             cache_policy: &self.cache_policy,
             tactic_timeouts: &tactic_timeouts,
-            check_only: request.is_some() && self.options.kind == ExecutionKind::CheckOnly,
+            check_only: request.is_some_and(|request| !request.requested.is_empty())
+                && self.options.kind == ExecutionKind::CheckOnly,
+            remote_checks: &std::collections::BTreeSet::new(),
         };
         if let Some(request) = request {
             let specs = SpecExport::for_build(

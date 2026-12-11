@@ -27,6 +27,7 @@ use crate::theory_cache::{ExtraOutput, TheoryCache, TheoryFiles, TheoryPolicy};
 use crate::theory_keys::TheoryKeys;
 use crate::toolchain::Toolchain;
 
+#[derive(Clone, Copy)]
 pub(crate) struct Build<'a> {
     pub(crate) holbuild: &'a Path,
     pub(crate) cache_root: &'a Path,
@@ -39,6 +40,7 @@ pub(crate) struct Build<'a> {
     pub(crate) cache_policy: &'a BuildCache,
     pub(crate) tactic_timeouts: &'a TacticTimeouts,
     pub(crate) check_only: bool,
+    pub(crate) remote_checks: &'a BTreeSet<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -263,6 +265,9 @@ impl Build<'_> {
             .as_deref()
             .filter(|text| mode == Mode::Build && theory && self.unchanged_inputs(node, text));
         if check_only {
+            if self.remote_checks.contains(key) {
+                return Ok(Outcome::RestoredRemote);
+            }
             if cutoff.is_some() {
                 return Ok(Outcome::Unchanged);
             }

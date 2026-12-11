@@ -172,6 +172,15 @@ impl RemoteBuild<'_> {
             .verdict
             .as_ref()
             .expect("a followed batch has an outcome");
+        let completed = batch
+            .actions()
+            .filter(|action| action.state == ActionState::Done)
+            .map(|action| action.input_key.clone())
+            .collect();
+        let build = &Build {
+            remote_checks: &completed,
+            ..*build
+        };
         let progress = batch.progress();
         if verdict.state == BatchState::Done {
             eprintln!("holbuild: remote execution: {progress}");

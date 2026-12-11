@@ -737,7 +737,7 @@ PY
 }
 
 fleet_theory() {
-  local side=$1 bin=$2 release=$3 target=${4:-LeafTheory}
+  local side=$1 bin=$2 release=$3 target=${4:-LeafTheory} policy=${5:-}
   local dir=$TMP/fleet-theory-$1 result=$TMP/out/fleet-theory/$1
   mkdir -p "$result"
   rm -rf "$P/.holbuild"
@@ -746,7 +746,7 @@ fleet_theory() {
       --client "$bin" --coordinator "$ROOT" --worker "$ROOT" \
       --release-fixture "$release" -- \
       sh -c 'holbuild -j1 --max-heap 768 build --remote-exec "$LOCAL_FLEET_URL" \
-        --remote-only --skip-checkpoints "$1"' sh "$target") > "$dir.stdout" 2> "$dir.log"; then
+        --remote-only --skip-checkpoints "$@"' sh ${policy:+"$policy"} "$target") > "$dir.stdout" 2> "$dir.log"; then
     cat "$dir.stdout" "$dir.log" >&2
     return 1
   fi
@@ -757,11 +757,15 @@ fleet_theory() {
   fi
   for stem in "${stems[@]}"; do
     for extension in sig sml dat; do
-      test -s "$P/.holbuild/obj/$stem.$extension" || return 1
-      cp "$P/.holbuild/obj/$stem.$extension" "$result/"
+      if [[ $policy == --check-only && $stem == src/LeafTheory ]]; then
+        test ! -e "$P/.holbuild/obj/$stem.$extension" || return 1
+      else
+        test -s "$P/.holbuild/obj/$stem.$extension" || return 1
+        cp "$P/.holbuild/obj/$stem.$extension" "$result/"
+      fi
     done
   done
-  python3 - "$dir" "$result" "$target" <<'PY'
+  python3 - "$dir" "$result" "$target" "$policy" <<'PY'
 import csv
 import hashlib
 from pathlib import Path
@@ -769,6 +773,7 @@ import sys
 
 fleet, result = map(Path, sys.argv[1:3])
 target = sys.argv[3]
+check_only = sys.argv[4] == "--check-only"
 with (fleet / "tables" / "actions.csv").open(newline="") as stream:
     actions = sorted(csv.DictReader(stream), key=lambda row: row["theory"])
 names = [row["theory"] for row in actions]
@@ -785,6 +790,9 @@ for row in actions:
     key, ac_key, spec = (row[field] for field in ("input_key", "ac_key", "spec_sha256"))
     data = (fleet / "remote" / "cas" / spec).read_bytes()
     assert hashlib.sha256(data).hexdigest() == spec
+    if check_only and label.endswith(":LeafTheory"):
+        assert b"option check-only=true\n" in data
+        assert not (fleet / "remote" / "ac" / ac_key).exists()
     (result / f"{label}.spec").write_bytes(data)
     rows.append(f"{label} {key} {ac_key} {spec}\n")
 (result / "action-keys").write_text("".join(rows))
@@ -830,6 +838,14 @@ SML
   fi
   if fleet_theory rust-exec "$BASE_BIN" "$release"; then
     verdict fleet-theory-exec-action "$TMP/out/fleet-theory/base" "$TMP/out/fleet-theory/rust-exec"
+  else
+    failed=1
+  fi
+  if fleet_theory check-base "$BASE_BIN" "$ROOT" LeafTheory --check-only \
+     && fleet_theory check-new "$NEW_BIN" "$ROOT" LeafTheory --check-only \
+     && fleet_theory check-exec "$BASE_BIN" "$release" LeafTheory --check-only; then
+    verdict fleet-check-only "$TMP/out/fleet-theory/check-base" "$TMP/out/fleet-theory/check-new"
+    verdict fleet-check-only-exec "$TMP/out/fleet-theory/check-base" "$TMP/out/fleet-theory/check-exec"
   else
     failed=1
   fi

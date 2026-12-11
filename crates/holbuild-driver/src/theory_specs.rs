@@ -38,6 +38,7 @@ pub(crate) struct SpecExport<'a> {
     pub(crate) tactic_timeouts: &'a TacticTimeouts,
     pub(crate) allow_timeout_discrepancy: bool,
     pub(crate) named_targets: bool,
+    check_targets: BTreeSet<usize>,
 }
 
 impl<'a> SpecExport<'a> {
@@ -58,6 +59,11 @@ impl<'a> SpecExport<'a> {
             tactic_timeouts: build.tactic_timeouts,
             allow_timeout_discrepancy: build.cache_policy.allow_timeout_discrepancy,
             named_targets,
+            check_targets: if build.check_only {
+                check_targets(build.context.plan)
+            } else {
+                BTreeSet::new()
+            },
         }
     }
 }
@@ -165,7 +171,10 @@ impl SpecExport<'_> {
     fn cached(&self, cache: &CacheClient, index: usize) -> Result<bool> {
         let key = &self.keys[index];
         let node = &self.plan.nodes[index];
-        if self.options.forces(node) || self.options.tracing.steps {
+        if self.options.forces(node)
+            || self.options.tracing.steps
+            || self.check_targets.contains(&node.source_index())
+        {
             return Ok(false);
         }
         let timeout = self.budget(node).step;
@@ -345,7 +354,8 @@ impl SpecExport<'_> {
         let budget = self.budget(node);
         let proof = config.proof_enabled(node);
         let trace = proof && config.tracing.steps;
-        let checkpoint = config.all_checkpoints || node.target;
+        let check_only = self.check_targets.contains(&node.source_index());
+        let checkpoint = !check_only && (config.all_checkpoints || node.target);
         lines.extend([
             switch(SpecSwitch::ProofSteps, proof),
             SpecDirective::Option(SpecOption::TacticTimeout(budget.step)),
@@ -361,6 +371,9 @@ impl SpecExport<'_> {
         }
         if matches!(config.checkpoints, CheckpointMode::Skip) {
             lines.push(switch(SpecSwitch::SkipCheckpoints, true));
+        }
+        if check_only {
+            lines.push(switch(SpecSwitch::CheckOnly, true));
         }
         if matches!(config.checkpoints, CheckpointMode::ReadOnly) {
             lines.push(switch(SpecSwitch::NoCheckpointSaves, true));
@@ -378,7 +391,7 @@ impl SpecExport<'_> {
         }
         let theorem_checkpoints =
             config.includes_package(node) && !matches!(config.checkpoints, CheckpointMode::Skip);
-        if !(trace || config.all_checkpoints && theorem_checkpoints)
+        if !(check_only || trace || config.all_checkpoints && theorem_checkpoints)
             && std::env::var("HOLBUILD_PIPELINE").as_deref() != Ok("off")
         {
             lines.push(switch(SpecSwitch::Pipeline, true));
@@ -424,6 +437,23 @@ impl SpecExport<'_> {
         }
         Ok(())
     }
+}
+
+fn check_targets(plan: &Plan<'_>) -> BTreeSet<usize> {
+    let prerequisites: BTreeSet<_> = plan
+        .nodes
+        .iter()
+        .flat_map(Node::dependencies)
+        .copied()
+        .collect();
+    plan.nodes
+        .iter()
+        .enumerate()
+        .filter(|(index, node)| {
+            node.target && node.source.kind == Kind::TheoryScript && !prerequisites.contains(index)
+        })
+        .map(|(_, node)| node.source_index())
+        .collect()
 }
 
 pub(crate) struct SpecDependencies<'a> {
