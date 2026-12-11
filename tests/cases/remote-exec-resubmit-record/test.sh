@@ -766,9 +766,11 @@ require_grep 'not a regular file' "$tmpdir/marked-fifo-config.log"
 rm "$project/.holconfig.toml"
 
 write_marked edit 'FAIL_TAC "marked edit"'
+ln -s missing-record "$record_dir/dangling-record"
 python_marked accept
 check marked-edit 1 "${marked_options[@]}"
 resubmit marked-edit submitted
+rm "$record_dir/dangling-record"
 marked_batch=$(awk '/^holbuild: remote batch / {print $NF; exit}' "$tmpdir/marked-edit.log")
 marked_spec=$(awk '$1 == "action" {print $4; exit}' "$state/$marked_batch.batch")
 require_grep '^deps-bundle ' "$tmpdir/remote/cas/$marked_spec"
