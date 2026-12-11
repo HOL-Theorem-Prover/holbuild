@@ -9,6 +9,7 @@ from collections import defaultdict
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import UUID
 
 import asyncpg
 import httpx
@@ -18,10 +19,10 @@ import uvicorn
 from pydantic import TypeAdapter
 
 from remote_exec import coordinator as coordinator_module
-from remote_exec.app import ReportRequest, create_app
+from remote_exec.app import ClaimRequest, HeartbeatRequest, ReportRequest, create_app
 from remote_exec.coordinator import Coordinator, sql
 from helpers import (
-    CLIENT, WORKER, FakeCache, ac_key, batch_text, complete, input_key, make_settings, post_claim, result,
+    CLIENT, WORKER, FakeCache, ac_key, batch_text, complete, input_key, make_host_report, make_settings, post_claim, result,
     sql_listener, submit, submit_as, submit_text, wait_until,
 )
 
@@ -46,8 +47,10 @@ class CheckLoad:
     held: bool
 
 
-@pytest.mark.parametrize("check_workers", [False, True], ids=["400-ordinary", "160-check"])
-async def test_claimers_keep_http_live(coordinator: Coordinator, check_workers: bool) -> None:
+@pytest.mark.parametrize("workload", ["400-ordinary", "160-check", "mixed-leases"])
+async def test_claimers_keep_http_live(coordinator: Coordinator, workload: str) -> None:
+    check_workers = workload == "160-check"
+    mixed = workload == "mixed-leases"
     # A timeout on the server loop cannot interrupt a non-yielding completed-task retry.
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("REMOTE_EXEC_", "HOLBUILD_REMOTE_CACHE_"))}
@@ -60,14 +63,17 @@ async def test_claimers_keep_http_live(coordinator: Coordinator, check_workers: 
     communicating = None
     try:
         # This watchdog runs outside the server process, including when its loop stops yielding.
-        async with asyncio.timeout(18):
+        async with asyncio.timeout(45 if mixed else 18):
             assert process.stdout is not None
             address = (await process.stdout.readline()).decode().strip()
             communicating = asyncio.create_task(process.communicate())
             assert address.startswith("http://127.0.0.1:"), address
-            limits = httpx.Limits(max_connections=490, max_keepalive_connections=490)
-            async with httpx.AsyncClient(base_url=address, limits=limits, timeout=4, trust_env=False) as http:
-                await (check_worker_herd if check_workers else herd)(http)
+            connections = 600 if mixed else 490
+            limits = httpx.Limits(max_connections=connections, max_keepalive_connections=connections)
+            async with httpx.AsyncClient(base_url=address, limits=limits, timeout=8 if mixed else 4,
+                                         trust_env=False) as http:
+                run = {"400-ordinary": herd, "160-check": check_worker_herd, "mixed-leases": mixed_lease_herd}[workload]
+                await run(http)
                 response = await http.get("/_test/database-load")
                 response.raise_for_status()
                 load = TypeAdapter(DatabaseLoad).validate_json(response.content)
@@ -78,7 +84,7 @@ async def test_claimers_keep_http_live(coordinator: Coordinator, check_workers: 
             process.kill()
         output, _ = await communicating if communicating else await process.communicate()
         print(output.decode(), end="")
-    if not check_workers:
+    if workload == "400-ordinary":
         assert b"400 HTTP waiters" in output and b"completed stale ranking installed" in output, output.decode()
 
 
@@ -397,6 +403,118 @@ async def check_worker_herd(http: httpx.AsyncClient) -> None:
             assert leased["batch_id"] == str(target) and leased["last_host"]
         for task in [*workers, *ordinary]:
             task.cancel()
+
+
+@dataclass(frozen=True)
+class LeaseReply:
+    attempt_token: UUID
+    input_key: str
+
+
+async def mixed_lease_herd(http: httpx.AsyncClient) -> None:
+    hosts = [make_host_report(f"mixed-{i}", rank=1) for i in range(30)]
+    theories = [f"recheck-{i}" for i in range(len(hosts))]
+    read_lease = TypeAdapter(LeaseReply)
+    names: dict[str, str] = {}
+    claims: list[float] = []
+    completions: list[float] = []
+
+    async def claim_mixed(worker: ClaimRequest, *, timed: bool = True) -> LeaseReply | None:
+        started = time.monotonic()
+        response = await http.post("/v1/work/claim", headers=WORKER, json=worker.model_dump(mode="json"),
+                                   timeout=worker.wait_s + 4)
+        assert response.status_code in (200, 204), response.text
+        if timed:
+            elapsed = time.monotonic() - started
+            if worker.kind == "ordinary":
+                claims.append(elapsed)
+            else:
+                assert elapsed < worker.wait_s + 2, f"check poll took {elapsed:.3f}s"
+        return read_lease.validate_json(response.content) if response.status_code == 200 else None
+
+    async def finish(lease: LeaseReply, *, built: bool = False, save: bool = False) -> None:
+        name = names[lease.input_key]
+        if built:
+            response = await http.put(f"/_test/cache/{ac_key(name)}")
+            assert response.status_code == 200, response.text
+        started = time.monotonic()
+        if save:
+            body = result(name, "failed", "proof", publication="pending")
+        else:
+            body = result(name, "built") if built else result(name, "failed", "proof")
+        response = await complete(http, str(lease.attempt_token), body)
+        assert response.status_code == 200, response.text
+        if not save:
+            completions.append(time.monotonic() - started)
+
+    for i, (host, theory) in enumerate(zip(hosts, theories, strict=True)):
+        name = f"save-{i}"
+        names[input_key(name)] = name
+        await submit_as(http, name, theory)
+        lease = await claim_mixed(ClaimRequest(tier="standard", worker=name, host=host), timed=False)
+        assert lease is not None
+        await finish(lease, save=True)
+        published = await http.post(f"/v1/work/{lease.attempt_token}/published", headers=WORKER, json={"ok": True})
+        assert published.status_code == 204, published.text
+
+    ordinary = [ClaimRequest(tier="high", also_claim=["standard"], worker=f"mixed-ordinary-{i}",
+                             host=hosts[i % len(hosts)], ahead=True) for i in range(540)]
+    for i in range(24):
+        actions = [f"mixed-dag-{i}-{j}" for j in range(64)]
+        names.update((input_key(name), name) for name in actions)
+        edges = [(action, actions[j % 32]) for j, action in enumerate(actions[32:])]
+        await submit(http, actions, edges, speculative_loading=8)
+    leases: list[tuple[ClaimRequest, LeaseReply]] = []
+    for first in range(0, len(ordinary), 30):
+        workers = ordinary[first:first + 30]
+        answers = await asyncio.gather(*(
+            claim_mixed(worker.model_copy(update={"wait_s": 2}), timed=False) for worker in workers
+        ))
+        leases.extend((worker, lease) for worker, lease in zip(workers, answers, strict=True) if lease is not None)
+    assert len(leases) >= 480
+
+    large_batch = [f"gate-{i}" for i in range(7529)]
+    names.update((input_key(name), name) for name in large_batch)
+    roots = large_batch[:320]
+    gate_edges = [(name, roots[(i + j) % len(roots)])
+                  for i, name in enumerate(large_batch[len(roots):]) for j in range(11)]
+    gate = batch_text(large_batch, gate_edges)
+
+    async def recheck(i: int) -> bool:
+        worker = ClaimRequest(tier="high", also_claim=["standard"], worker=f"mixed-check-{i}", kind="check",
+                              host=hosts[i % len(hosts)], host_workers=24, wait_s=8)
+        lease = await claim_mixed(worker)
+        if lease is not None:
+            await finish(lease)
+        return lease is not None
+
+    async def edit(i: int) -> None:
+        await asyncio.sleep(i / 6)
+        name = f"edit-{i}"
+        names[input_key(name)] = name
+        await submit_as(http, name, theories[i % len(theories)], priority=1)
+
+    async def recycle(i: int, worker: ClaimRequest, lease: LeaseReply) -> None:
+        await asyncio.sleep(i / 16)
+        beat = await http.post(f"/v1/work/{lease.attempt_token}/heartbeat", headers=WORKER,
+                               json=HeartbeatRequest(host=worker.host).model_dump(mode="json"))
+        assert beat.status_code == 200, beat.text
+        await finish(lease, built=True)
+        await claim_mixed(worker)
+
+    async with asyncio.TaskGroup() as group:
+        checks = [group.create_task(recheck(i)) for i in range(210)]
+        group.create_task(submit_text(http, gate, params={"priority": 2, "speculative_loading": 8}))
+        for i in range(48):
+            group.create_task(edit(i))
+        for i, (worker, lease) in enumerate(leases[::4]):
+            group.create_task(recycle(i, worker, lease))
+    assert sum(check.result() for check in checks) >= len(hosts)
+    for endpoint, durations in (("ready claim", claims), ("complete", completions)):
+        mean = sum(durations) / len(durations)
+        maximum = max(durations)
+        print(f"mixed room: {len(leases)} initial leases, {endpoint} mean={mean:.3f}s max={maximum:.3f}s", flush=True)
+        assert mean < 0.3 and maximum < 2, f"{endpoint}: mean={mean:.3f}s max={maximum:.3f}s"
 
 
 async def herd(http: httpx.AsyncClient) -> None:
