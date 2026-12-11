@@ -140,7 +140,8 @@ require_grep "artifact-root: $tmpdir" "$source_dir_context_log"
 
 source_dir_env_log=$tmpdir/source-dir-env.log
 rm -rf "$tmpdir/.holbuild"
-(cd "$tmpdir" && HOLBUILD_CACHE_TRACE=1 HOLBUILD_SOURCE_DIR="$project" "$HOLBUILD_BIN" build ATheory) > "$source_dir_env_log"
+(cd "$tmpdir" && HOLBUILD_NO_BLOB_HARDLINKS=0 HOLBUILD_CACHE_TRACE=1 HOLBUILD_SOURCE_DIR="$project" \
+  "$HOLBUILD_BIN" build ATheory) > "$source_dir_env_log"
 require_grep "cache hit: ATheory source/dependency key=" "$source_dir_env_log"
 require_grep "ATheory restored from cache" "$source_dir_env_log"
 require_file "$tmpdir/.holbuild/obj/src/ATheory.dat"

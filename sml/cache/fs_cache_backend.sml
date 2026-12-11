@@ -217,9 +217,13 @@ fun refresh_resident_blob cache hash =
       fun protect () =
         if Stat.isReg (Posix.FileSys.lstat blob) then Posix.FileSys.chmod (blob, blob_mode)
         else ()
+      fun refresh () =
+        refresh_mtime blob
+        handle e as OS.SysErr (_, SOME err) =>
+          if err = Posix.Error.acces orelse err = Posix.Error.perm then true else raise e
   in
     verify_blob cache hash andalso
-    ((protect () handle OS.SysErr _ => ()); refresh_mtime blob)
+    ((protect () handle OS.SysErr _ => ()); refresh ())
   end
 
 fun install_blob cache hash (request as {old, ...}) =

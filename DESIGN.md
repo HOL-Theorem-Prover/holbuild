@@ -939,8 +939,8 @@ Cache-to-cache transfers verify a resident filesystem blob before fetching it
 again. The source backend verifies a missing or corrupt blob in a transfer-owned
 temporary file before the destination cache consumes it. Publication makes the
 temporary file read-only and links it into the cache. It retains a valid
-resident inode and refreshes its mtime. If the link cannot be made and no
-valid resident remains, publication atomically renames the file into place,
+resident inode and refreshes its mtime when permitted. If the link cannot be
+made and no valid resident remains, publication atomically renames the file into place,
 replacing any corrupt resident. A cross-filesystem transfer first makes a
 verified copy on the destination filesystem. Ordinary publication validates
 its input too.

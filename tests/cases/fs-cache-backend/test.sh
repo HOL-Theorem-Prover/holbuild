@@ -7,6 +7,8 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
 
+export HOLBUILD_NO_BLOB_HARDLINKS=0
+
 tmpdir=$(make_temp_dir)
 xdev=
 cleanup() {
@@ -73,6 +75,9 @@ fun denied_links () =
     let val resident = inode blob
     in
       write_text src bytes;
+      assert "permission-denied timestamp refresh prevented verified blob reuse"
+        (Backend.publish_blob cache {hash = hash, src = src} = AlreadyPresent andalso
+         inode blob = resident);
       assert "permission-denied consumption replaced a valid resident"
         (Backend.consume_verified_blob cache {hash = hash, src = src} = AlreadyPresent andalso
          inode blob = resident andalso not (OS.FileSys.access (src, [])))
@@ -395,14 +400,18 @@ if [[ $(uname -s) == Linux ]]; then
   mkdir "$tmpdir/denied-links"
   (
     umask 022
-    unset HOLBUILD_NO_BLOB_HARDLINKS
     export FS_CACHE_BACKEND_TEST_DENIED_LINKS=1 FS_CACHE_BACKEND_TEST_TMP="$tmpdir/denied-links"
-    strace -f -qq -e trace=chmod,fchmodat,link,linkat \
+    strace -f -qq -e trace=chmod,fchmodat,link,linkat,utime,utimes,utimensat \
       -e inject=chmod,fchmodat:error=EPERM:when=1 -e inject=link,linkat:error=EPERM \
+      -e inject=utime,utimes,utimensat:error=EACCES:when=3+2 \
       -o "$tmpdir/denied-links.trace" "${HOLBUILD_POLY:-poly}" --script "$tmpdir/fs-cache-backend-test.sml"
   ) > "$tmpdir/denied-links.log" 2>&1 || { cat "$tmpdir/denied-links.log" >&2; exit 1; }
   require_grep 'chmod.*blobs/.*EPERM.*INJECTED' "$tmpdir/denied-links.trace"
   require_grep 'link.*restored.*EPERM.*INJECTED' "$tmpdir/denied-links.trace"
+  [[ $(grep -c 'utime.*blobs/.*EACCES.*INJECTED' "$tmpdir/denied-links.trace") == 2 ]] || {
+    cat "$tmpdir/denied-links.trace" >&2
+    exit 1
+  }
 fi
 
 # With no space for a new generation, a manifest drop still goes ahead and
