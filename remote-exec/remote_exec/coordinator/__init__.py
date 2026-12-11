@@ -5530,17 +5530,18 @@ class Coordinator:
     ) -> Iterable[sa.RowMapping]:
         if not built and not completion.peaks and completion.action.action_class != "build":
             return ()
-        async with self.engine.connect() as conn:
-            for peak in completion.peaks:
-                async with conn.begin():
-                    await self._record_peak(conn, peak)
-            done = built and await conn.scalar(sql.FIRST_UNFINISHED, {"id": batch_id}) is None
-            peers = await self._read_peers(conn, batch_id, completion.action)
-        # A completion can end its batch only after its own shared write committed. Drop the
-        # read connection before waiting for the exclusive batch turn.
-        if done:
-            await self._finish_with_batch_lock(batch_id)
-        return peers
+        done = False
+        try:
+            async with self.engine.connect() as conn:
+                for peak in completion.peaks:
+                    async with conn.begin():
+                        await self._record_peak(conn, peak)
+                done = built and await conn.scalar(sql.FIRST_UNFINISHED, {"id": batch_id}) is None
+                return await self._read_peers(conn, batch_id, completion.action)
+        finally:
+            # Finish outside the read checkout even if the peer query failed.
+            if done:
+                await self._finish_with_batch_lock(batch_id)
 
     async def _finish_with_batch_lock(self, batch_id: UUID) -> None:
         async with self._revoking_transaction(batch_id) as (conn, _):

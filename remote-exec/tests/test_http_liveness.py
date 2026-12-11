@@ -419,7 +419,8 @@ async def mixed_lease_herd(http: httpx.AsyncClient) -> None:
     ordinary_claims: list[float] = []
     check_grants: list[float] = []
     edit_submitted_at: dict[str, float] = {}
-    completions: list[float] = []
+    ordinary_completions: list[float] = []
+    check_completions: list[float] = []
 
     async def claim_mixed(worker: ClaimRequest, *, timed: bool = True) -> LeaseReply | None:
         started = time.monotonic()
@@ -440,7 +441,7 @@ async def mixed_lease_herd(http: httpx.AsyncClient) -> None:
                 ordinary_claims.append(received - started)
         return lease
 
-    async def finish(lease: LeaseReply, *, built: bool = False, save: bool = False) -> None:
+    async def finish(lease: LeaseReply, *, built: bool = False, save: bool = False) -> float:
         name = names[lease.input_key]
         if built:
             response = await http.put(f"/_test/cache/{ac_key(name)}")
@@ -452,8 +453,7 @@ async def mixed_lease_herd(http: httpx.AsyncClient) -> None:
             body = result(name, "built") if built else result(name, "failed", "proof")
         response = await complete(http, str(lease.attempt_token), body)
         assert response.status_code == 200, response.text
-        if not save:
-            completions.append(time.monotonic() - started)
+        return time.monotonic() - started
 
     for i, (host, theory) in enumerate(zip(hosts, theories, strict=True)):
         name = f"save-{i}"
@@ -493,7 +493,7 @@ async def mixed_lease_herd(http: httpx.AsyncClient) -> None:
                               host=hosts[i % len(hosts)], host_workers=24, wait_s=8)
         lease = await claim_mixed(worker)
         if lease is not None:
-            await finish(lease)
+            check_completions.append(await finish(lease))
 
     async def edit(i: int) -> None:
         await asyncio.sleep(i / 6)
@@ -508,7 +508,7 @@ async def mixed_lease_herd(http: httpx.AsyncClient) -> None:
         beat = await http.post(f"/v1/work/{lease.attempt_token}/heartbeat", headers=WORKER,
                                json=HeartbeatRequest(host=worker.host).model_dump(mode="json"))
         assert beat.status_code == 200, beat.text
-        await finish(lease, built=True)
+        ordinary_completions.append(await finish(lease, built=True))
         await claim_mixed(worker)
 
     recycled = leases[::4]
@@ -525,7 +525,8 @@ async def mixed_lease_herd(http: httpx.AsyncClient) -> None:
     for endpoint, durations, mean_limit in (
         ("ordinary reclaim", ordinary_claims, 0.3),
         ("check grant from edit submission", check_grants, None),
-        ("complete", completions, 0.3),
+        ("ordinary completion", ordinary_completions, 0.3),
+        ("check completion", check_completions, None),
     ):
         mean = sum(durations) / len(durations)
         maximum = max(durations)

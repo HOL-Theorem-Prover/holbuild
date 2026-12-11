@@ -2741,6 +2741,25 @@ async def test_the_last_builds_of_a_batch_finishing_at_once_end_it(http: httpx.A
     assert (await batch(http, batch_id))["state"] == "done"
 
 
+async def test_the_last_completion_ends_its_batch_even_if_reading_peers_fails(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+) -> None:
+    batch_id = await submit(http, ["a"])
+    token = await claim_named(http, "a")
+    cache.keys.add(ac_key("a"))
+
+    def fail_peer_read(
+        _conn: sa.Connection, _cursor: sa.engine.interfaces.DBAPICursor, _statement: str,
+        _params: tuple[str, ...], context: sa.engine.ExecutionContext, _executemany: bool,
+    ) -> None:
+        if context.compiled is not None and context.compiled.statement is sql.PEERS:
+            raise sa.exc.TimeoutError("reading peer actions")
+
+    with sql_listener(coordinator.engine.sync_engine, "before_cursor_execute", fail_peer_read):
+        assert (await complete(http, token, result("a", "built"))).status_code == 503
+    assert (await batch(http, batch_id))["state"] == "done"
+
+
 async def test_a_batch_left_running_with_nothing_unfinished_is_ended_by_the_sweep(
     http: httpx.AsyncClient, coordinator: Coordinator, remote_exec_engine: Any
 ) -> None:
