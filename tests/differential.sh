@@ -244,6 +244,42 @@ else
   failed=1
 fi
 
+project run-memory-result
+cat > "$P/run.sml" <<'SML'
+val padding = CharVector.tabulate (65536, fn _ => #"x");
+val _ = List.app (fn _ => TextIO.output (TextIO.stdErr, padding)) [(), (), ()];
+val _ = TextIO.output (TextIO.stdErr, "Run out of store - interrupting threads\n");
+val _ = raise Fail "nested HOL child failed";
+SML
+if exported=$(
+  use_case_cache "$TMP/cache-base"
+  cd "$P" || exit
+  "$BASE_BIN" --remote-cache "$remote_url" run-action --export-only \
+    --script run.sml --output result hol:boolTheory
+); then
+  spec=${exported##* }
+  for side in base new; do
+    case $side in base) bin=$BASE_BIN ;; new) bin=$NEW_BIN ;; esac
+    out=$TMP/out/run-memory-result/$side
+    mkdir -p "$out"
+    (
+      use_case_cache "$TMP/memory-$side"
+      cd "$P" || exit
+      HOLBUILD_EXEC_TRUSTED_HOL_REPOSITORIES='*' "$bin" --remote-cache "$remote_url" \
+        exec-action "$spec" --cache-limit-gb 1000 --result "$out/result" > "$out/stdout" 2> "$out/stderr"
+      status=$?
+      [[ $status == 2 ]] &&
+        require_grep '^status=failed$' "$out/result" &&
+        require_grep '^failure=memory$' "$out/result" &&
+        require_grep '^memory-cause=poly-out-of-store$' "$out/result" &&
+        require_grep 'Run out of store - interrupting threads' "$out/stderr" &&
+        (( $(wc -c < "$out/stderr") < 70000 ))
+    ) || { head -c 2048 "$out/stderr" >&2; failed=1; }
+  done
+else
+  failed=1
+fi
+
 project theory-static-error
 write_action_theorem "$P" Fail "" fails "unknown_tactic"
 compare theory-static-error . --skip-checkpoints

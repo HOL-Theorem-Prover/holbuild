@@ -1,3 +1,4 @@
+mod diagnostics;
 mod run;
 mod spec;
 mod trust;
@@ -7,6 +8,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
+use std::io;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -15,8 +17,8 @@ use std::time::Instant;
 use anyhow::{Result, bail};
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use holbuild_core::{
-    ActionFailure, ActionResult, ActionSpec, InlineBlob, MissingInput, MissingKind, ResultLog,
-    ResultStatus, file_sha256, sha256_hex,
+    ActionFailure, ActionResult, ActionSpec, InlineBlob, MissingInput, MissingKind, RecordLock,
+    ResultLog, ResultStatus, file_sha256, sha256_hex,
 };
 
 use crate::files::write_atomic;
@@ -129,18 +131,15 @@ impl Options {
 pub(crate) fn run(options: Options) -> Result<ExitCode> {
     let started = Instant::now();
     let cache_dir = toolchain::cache_root()?;
-    fs::create_dir_all(&cache_dir)?;
-    let root = tempfile::Builder::new()
-        .prefix("exec-action-")
-        .tempdir_in(&cache_dir)?;
-    let log_path = root.path().join(".holbuild/run.log");
+    let root = ActionRoot::new(&cache_dir)?;
+    let log_path = root.path.join(".holbuild/run.log");
     let mut result = ActionResult::new(options.spec.clone(), None, ResultStatus::Built);
     let outcome = open_cache("exec-action", options.cache_url.as_deref()).and_then(|cache| {
         let outcome = execute(
             &options,
             &cache,
             &cache_dir,
-            root.path(),
+            &root.path,
             &log_path,
             &mut result,
         );
@@ -165,6 +164,9 @@ pub(crate) fn run(options: Options) -> Result<ExitCode> {
         Err(error) => {
             let known = error.downcast_ref::<Failure>();
             let kind = known.map_or(ActionFailure::Internal, |failure| failure.kind);
+            result.memory_cause = known
+                .and_then(|failure| failure.memory_cause)
+                .map(str::to_owned);
             if let Some(key) = known.and_then(|failure| failure.missing.as_ref()) {
                 result.missing.push(MissingInput {
                     kind: MissingKind::Blob,
@@ -182,6 +184,32 @@ pub(crate) fn run(options: Options) -> Result<ExitCode> {
         write_atomic(&path, &result.to_string())?;
     }
     Ok(exit_status(result.status))
+}
+
+struct ActionRoot {
+    path: PathBuf,
+    _lock: RecordLock,
+}
+
+impl ActionRoot {
+    fn new(cache: &Path) -> Result<Self> {
+        fs::create_dir_all(cache)?;
+        let lock = RecordLock::exclusive(&cache.join("action.lock"))?;
+        let path = cache.join("action");
+        match fs::remove_dir_all(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        fs::create_dir(&path)?;
+        Ok(Self { path, _lock: lock })
+    }
+}
+
+impl Drop for ActionRoot {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.path).ok();
+    }
 }
 
 fn execute(
@@ -287,6 +315,7 @@ struct Failure {
     kind: ActionFailure,
     message: String,
     missing: Option<String>,
+    memory_cause: Option<&'static str>,
 }
 
 impl fmt::Display for Failure {
@@ -302,6 +331,7 @@ fn fail(kind: ActionFailure, message: impl Into<String>) -> anyhow::Error {
         kind,
         message: message.into(),
         missing: None,
+        memory_cause: None,
     }
     .into()
 }
@@ -315,6 +345,7 @@ fn missing(key: String) -> anyhow::Error {
         kind: ActionFailure::InputMissing,
         message: format!("missing blob {key}"),
         missing: Some(key),
+        memory_cause: None,
     }
     .into()
 }

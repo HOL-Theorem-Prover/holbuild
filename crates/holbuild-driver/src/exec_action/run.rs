@@ -15,8 +15,9 @@ use holbuild_core::{
 
 use crate::remote::{CacheBlob, CacheClient, CacheRead, RemoteAction};
 
+use super::diagnostics::{Diagnostic, child_failure, log_tail, oom_kills};
 use super::spec::{RunPlan, SCRIPT_NAME};
-use super::{Options, fail, missing};
+use super::{Failure, Options, fail, missing};
 use crate::machine_memory::Cooperation;
 
 pub(super) struct RunStage {
@@ -61,6 +62,7 @@ impl RunStage {
         let prelude = self.root.join(".holbuild/run-prelude.sml");
         fs::write(&prelude, prelude_text(&plan.loads))?;
         let child = self.child(plan, holdir, options.max_heap, log, &prelude);
+        let oom_before = oom_kills();
         let code = run_hol(&child, options.cooperation.as_ref(), plan.timeout)?;
         if code == SETUP_FAILED {
             return Err(fail(
@@ -69,10 +71,19 @@ impl RunStage {
             ));
         }
         if code != 0 {
-            return Err(fail(
-                ActionFailure::Script,
-                format!("the script failed\nexit status {code}"),
-            ));
+            let (default, message) = child_failure(code, log);
+            let Diagnostic {
+                kind,
+                message,
+                memory_cause,
+            } = Diagnostic::from_failure(default, message, log, oom_before);
+            return Err(Failure {
+                kind,
+                message: format!("{message}\n{}", log_tail(log)),
+                memory_cause,
+                missing: None,
+            }
+            .into());
         }
         Ok(())
     }
