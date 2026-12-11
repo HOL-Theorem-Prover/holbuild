@@ -1096,7 +1096,8 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
     fun script_failed msg =
       Storage.file_exists script_active andalso not (probe_abort msg) andalso
       (case Option.mapPartial (fn child => #outcome (!child)) (!running_child) of
-           SOME {status, ...} => Posix.Process.fromStatus status = Posix.Process.W_EXITSTATUS 0w1
+           SOME {status, ...} =>
+             (case Posix.Process.fromStatus status of Posix.Process.W_EXITSTATUS code => code <> 0w0 | _ => false)
          | NONE => false)
     fun run_child () =
       case attached of

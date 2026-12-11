@@ -81,13 +81,16 @@ fun split_parts text = fields_on sep_part text
 fun bad what = raise Error ("malformed plan record: " ^ what)
 
 fun int_text n = Int.toString n
-fun parse_int text =
-  if text = "" orelse size text > 9 then bad ("expected a number, found " ^ text)
+fun bad_number text = bad ("expected a number, found " ^ text)
+fun parse_decimal text =
+  if text = "" then bad_number text
   else
     CharVector.foldl
       (fn (c, n) => if Char.isDigit c then 10 * n + (ord c - ord #"0")
-                    else bad ("expected a number, found " ^ text))
+                    else bad_number text)
       0 text
+    handle Overflow => bad_number text
+fun parse_int text = if size text > 9 then bad_number text else parse_decimal text
 fun large_text n = LargeInt.toString n
 fun parse_large text =
   case LargeInt.fromString text of
@@ -108,7 +111,7 @@ fun stamp_text ({dev, ino, size, mtime_ns, ctime_ns} : stamp) =
 fun parse_stamp text : stamp =
   case split_parts text of
       [dev, ino, size, mtime, ctime] =>
-        {dev = dev, ino = ino, size = parse_int size,
+        {dev = dev, ino = ino, size = parse_decimal size,
          mtime_ns = parse_large mtime, ctime_ns = parse_large ctime}
     | _ => bad "stamp"
 

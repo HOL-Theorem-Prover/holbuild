@@ -2580,7 +2580,7 @@ batch, and the worker takes them from the coordinator instead of the remote
 cache. A coordinator that refuses the batch with a client error, as an older
 one does, gets the batch sent again without them, once. A coordinator too busy
 to take it (429) gets no second send: the build takes the full path.
-When the theory's proof fails there, and the batch built nothing else, the
+For an unmarked build, when the theory's proof fails there and the batch built nothing else, the
 build reports the failure from the record alone, as a local build would,
 without planning or restoring anything; it plans as usual when
 `.holbuild/command-sources` doesn't know the theory yet. The plan, and the
