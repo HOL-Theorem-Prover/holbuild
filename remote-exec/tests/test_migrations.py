@@ -285,12 +285,23 @@ async def test_batch_deadline_column_preserves_existing_batches_and_old_inserts(
         await asyncio.to_thread(migrate, remote_exec_engine, "0021")
         new = await legacy_batch(remote_exec_engine)
         ids = sa.select(batches.c.id).where(batches.c.id.in_((existing, new)))
+        columns = sa.table(
+            "columns", sa.column("table_schema"), sa.column("table_name"), sa.column("column_name"),
+            sa.column("data_type"), sa.column("is_nullable"), schema="information_schema",
+        )
+        deadline_column = sa.select(columns.c.data_type, columns.c.is_nullable).where(
+            columns.c.table_schema == sa.func.current_schema(),
+            columns.c.table_name == "batches", columns.c.column_name == "deadline_at",
+        )
         async with remote_exec_engine.connect() as conn:
+            column = (await conn.execute(deadline_column)).one()
+            assert column.data_type == "timestamp with time zone" and column.is_nullable == "YES"
             assert {row.id: row.deadline_at for row in await conn.execute(ids.add_columns(batches.c.deadline_at))} == {
                 existing: None, new: None,
             }
         await asyncio.to_thread(migrate, remote_exec_engine, "0020", downgrade=True)
         async with remote_exec_engine.connect() as conn:
+            assert (await conn.execute(deadline_column)).one_or_none() is None
             assert set(await conn.scalars(ids)) == {existing, new}
         assert await version(remote_exec_engine) == "0020"
     finally:
