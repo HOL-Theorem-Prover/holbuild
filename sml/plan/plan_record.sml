@@ -483,7 +483,7 @@ fun fingerprint {project : HolbuildProject.t, graph, holdir, kernel_variant, tar
         ([format, HolbuildVersion.version, OS.FileSys.getDir (), holdir,
           HolbuildHolToolchainConfig.kernel_variant_name kernel_variant,
           manifest (OS.Path.concat (#root project, ".holconfig.toml"))] @
-         (if marked_checkout () then ["marked-checkout"] else []) @
+         (if marked_checkout () then ["marked-checkout-with-hol-sources"] else []) @
          BP.canonical_list "env" (BP.sort_strings (List.filter recorded_env_var (Posix.ProcEnv.environ ()))) @
          List.concat (map (fn package => BP.canonical_list "package" (package_text package))
                           (HolbuildProjectGraph.packages graph))))
@@ -662,7 +662,7 @@ fun build dir ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, m
       List.mapPartial
         (fn node =>
            let val path = #source_path (BP.source_of node)
-           in if in_hol path then NONE else SOME (path, BP.source_hash plan node) end)
+           in if in_hol path andalso not marked then NONE else SOME (path, BP.source_hash plan node) end)
         selected
     val expansions = BP.input_expansions plan
     val input_files = BP.input_hashes plan

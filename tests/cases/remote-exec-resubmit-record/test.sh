@@ -705,7 +705,23 @@ check_statement_failure statement-type invalid_statement
 # to a caller that cannot launch holbuild. Start with a two-action failure.
 project=$tmpdir/marked
 write_simple_project "$project" marked
-write_action_theorem "$project" A bool a_thm 'simp[]'
+cat > "$project/src/AScript.sml" <<'SML'
+Theory A
+Ancestors integer
+Libs intLib
+
+Theorem arithmetic:
+  (1 : int) + 1 = 2
+Proof
+  intLib.ARITH_TAC
+QED
+
+Theorem a_thm:
+  T
+Proof
+  simp[]
+QED
+SML
 mkdir "$project/src/lib"
 echo 'structure CheckoutLib = struct end' > "$project/src/lib/CheckoutLib.sml"
 echo original > "$project/src/input.txt"
