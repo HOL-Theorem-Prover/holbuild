@@ -224,27 +224,20 @@ for cache in "$first_cache" "$second_cache" "$third_cache" "$fourth_cache" \
   link_hol_toolchain_cache "$cache"
 done
 
-zstd_shim=$tmpdir/zstd-shim
-zstd_args=$tmpdir/zstd-args
-mkdir -p "$zstd_shim"
-cat > "$zstd_shim/zstd" <<SH
+mkdir -p "$tmpdir/no-zstd"
+cat > "$tmpdir/no-zstd/zstd" <<'SH'
 #!/usr/bin/env bash
-printf '%s\\n' "\$*" >> "$zstd_args"
-exec "$(command -v zstd)" "\$@"
+echo 'unexpected zstd command' >&2
+exit 99
 SH
-chmod +x "$zstd_shim/zstd"
+chmod +x "$tmpdir/no-zstd/zstd"
 
 first_log=$tmpdir/first.log
-HOLBUILD_TEST_LIBZSTD="$tmpdir/missing-libzstd" PATH="$zstd_shim:$PATH" run_traced_build "$first" "$first_cache" \
+PATH="$tmpdir/no-zstd:$PATH" run_traced_build "$first" "$first_cache" \
   --remote-cache "$remote_url" build --tactic-timeout 0 ATheory > "$first_log" 2>&1
-require_grep "^-1 -vv " "$zstd_args"
-if grep -Ev "^-1 .* -T1 " "$zstd_args"; then
-  echo "remote cache ran fallback zstd without -1 -T1" >&2
-  exit 1
-fi
+require_no_grep 'unexpected zstd command' "$first_log"
 require_grep "ATheory built" "$first_log"
 require_grep "remote cache published:" "$first_log"
-require_grep "remote cache zstd .*/cas/[0-9a-f]* Completed in" "$first_log"
 require_grep "remote cache PUT .*/cas/[0-9a-f]* wall=[0-9]*ms 20[014] bytes=[0-9]*" "$first_log"
 if [[ -r /proc/pressure/cpu ]]; then
   require_grep "system cpu pressure some delta: [0-9]*us" "$first_log"
@@ -254,9 +247,9 @@ weak_action=$tmpdir/weak-action
 cp "$(remote_theory_action_path)" "$weak_action"
 
 second_log=$tmpdir/second.log
-: > "$zstd_args"
-PATH="$zstd_shim:$PATH" run_traced_build "$second" "$second_cache" \
+PATH="$tmpdir/no-zstd:$PATH" run_traced_build "$second" "$second_cache" \
   --remote-cache "$remote_url" build --tactic-timeout 180 ATheory > "$second_log" 2>&1
+require_no_grep 'unexpected zstd command' "$second_log"
 require_grep "entry passed over" "$second_log"
 if grep -q "remote cache \(hydrated\|prefetched\):\|insufficient tactic-timeout contract" "$second_log"; then
   echo "a build copied a remote entry too weak for it" >&2
@@ -265,8 +258,6 @@ if grep -q "remote cache \(hydrated\|prefetched\):\|insufficient tactic-timeout 
 fi
 require_grep "ATheory built" "$second_log"
 require_grep "remote cache published:" "$second_log"
-require_grep "remote cache zstd .*/cas/[0-9a-f]* libzstd" "$second_log"
-[[ ! -s "$zstd_args" ]] || { cat "$zstd_args" >&2; exit 1; }
 assert_remote_proof_timeout 180.0
 
 # The cache still serves the weak entry after the store has replaced it.

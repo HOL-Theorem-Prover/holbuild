@@ -178,6 +178,7 @@ pub(crate) struct Slot<'a> {
     pub(crate) saved: Saved<'a>,
     pub(crate) outline: Option<Arc<Outline>>,
     pub(crate) no_ahead: bool,
+    pub(crate) cache_candidate: bool,
     pub(crate) invalidated: bool,
 }
 
@@ -187,6 +188,7 @@ impl Slot<'_> {
             saved: Saved::Pending,
             outline: None,
             no_ahead: false,
+            cache_candidate: false,
             invalidated: false,
         }
     }

@@ -234,6 +234,27 @@ module src/Skip.sml Skip
 printf '[build]\nexclude = ["src/Skip.sml"]\n' > "$P/.holconfig.toml"
 compare local-config
 
+project remote-cache-local-config
+module src/A.sml A
+cat > "$P/.holconfig.toml" <<'TOML'
+[remote_cache]
+url = "http://127.0.0.1:9"
+curl_config = "not-read-offline.conf"
+[gc]
+auto = false
+cache_gb = 2
+project_builds = 5
+TOML
+compare offline-project-cache-config . --offline
+
+for side in base new; do
+  bin=$BASE_BIN
+  if [[ $side == new ]]; then bin=$NEW_BIN; fi
+  run "$side" "$bin" "$TMP/out/offline-explicit-cache/$side" . \
+    --offline --remote-cache http://127.0.0.1:9 build
+done
+verdict offline-explicit-cache "$TMP/out/offline-explicit-cache/base" "$TMP/out/offline-explicit-cache/new"
+
 project symlink
 module src/A.sml A
 ln -s "$P" "$TMP/symlink-link"
@@ -399,6 +420,14 @@ compare theory-chain-proof-ir . --skip-checkpoints
 theory_chain theory-chain-pipelined
 replace_once "$P/src/StemScript.sml" 'simp[]' '(OS.Process.sleep (Time.fromSeconds 1); ACCEPT_TAC TRUTH)'
 BUILD_JOBS=4 HOLBUILD_PIPELINE=on compare theory-chain-pipelined . --skip-checkpoints --skip-proof-steps
+
+# Both runs use the same source and per-side cache. Each starts without outputs.
+project theory-cache
+write_action_theorem "$P" Cached "" cached "ACCEPT_TAC TRUTH"
+compare theory-cache-publish . --skip-checkpoints
+compare theory-cache-restore . --skip-checkpoints
+compare theory-cache-disabled . --skip-checkpoints --no-cache
+compare theory-cache-force . --skip-checkpoints --force
 
 theory_chain theory-manifest-timeouts
 cat >> "$P/holproject.toml" <<'TOML'

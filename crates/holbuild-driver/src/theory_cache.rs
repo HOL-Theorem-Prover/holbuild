@@ -1,0 +1,663 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, Write as _};
+use std::path::Path;
+use std::sync::Mutex;
+
+use anyhow::{Context, Result, bail};
+use holbuild_core::{CacheBlob, CacheClient, CacheRead, RemoteAction, file_sha256};
+use tempfile::NamedTempFile;
+
+use crate::execution_options::timeout_text;
+use crate::files::{copy_atomic, write_atomic};
+use crate::fs_cache::{CacheEntry, FileCache, read_optional, retired, touch};
+use crate::theory_manifest::{DAT_TOKEN, TheoryManifest, extra_role};
+
+use crate::theory_manifest::TheoryMetadata;
+
+pub(crate) struct TheoryCache<'a> {
+    local: FileCache<'a>,
+    remote: Option<&'a CacheClient>,
+    trace: bool,
+    demand: Mutex<BTreeSet<String>>,
+    remote_hits: Mutex<BTreeSet<String>>,
+}
+
+pub(crate) struct ExtraOutput<'a> {
+    pub(crate) declaration: &'a str,
+    pub(crate) path: &'a Path,
+}
+
+pub(crate) struct TheoryFiles<'a> {
+    pub(crate) sig: &'a Path,
+    pub(crate) sml: &'a Path,
+    pub(crate) dat: &'a Path,
+    pub(crate) trace: &'a Path,
+    pub(crate) extra: &'a [ExtraOutput<'a>],
+}
+
+pub(crate) struct TheoryPolicy {
+    pub(crate) timeout: Option<f64>,
+    pub(crate) allow_timeout_discrepancy: bool,
+    pub(crate) require_trace: bool,
+    pub(crate) required: bool,
+}
+
+impl<'a> TheoryCache<'a> {
+    pub(crate) fn new(root: &'a Path, remote: Option<&'a CacheClient>) -> Self {
+        let trace = std::env::var("HOLBUILD_CACHE_TRACE").is_ok_and(|value| value != "0");
+        Self {
+            local: FileCache { root },
+            remote,
+            trace,
+            demand: Mutex::default(),
+            remote_hits: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn blob(&self, digest: &str) -> std::path::PathBuf {
+        self.local.blob(digest)
+    }
+
+    pub(crate) fn was_hydrated(&self, key: &str) -> bool {
+        self.remote_hits
+            .lock()
+            .expect("remote cache hits")
+            .contains(key)
+    }
+
+    pub(crate) fn has_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    pub(crate) fn with_cpu_pressure<T>(&self, build: impl FnOnce() -> T) -> T {
+        let before = self.trace.then(cpu_pressure).flatten();
+        let result = build();
+        if let Some(before) = before
+            && let Some(after) = cpu_pressure()
+        {
+            let delta = after.saturating_sub(before);
+            eprintln!("holbuild: system cpu pressure some delta: {delta}us");
+        }
+        result
+    }
+
+    pub(crate) fn prefetch_started(&self, count: usize) {
+        if self.trace {
+            eprintln!("holbuild: remote cache prefetch threads: {count}");
+        }
+    }
+
+    pub(crate) fn prefetch(&self, key: &str, policy: &TheoryPolicy) {
+        let Some(remote) = self.remote else {
+            return;
+        };
+        let claimed = || self.demand.lock().expect("cache demand").contains(key);
+        if claimed() || self.local.action(key).join("manifest").is_file() {
+            return;
+        }
+        let accept = |record: &RemoteAction| {
+            TheoryManifest::parse(&record.manifest, key)
+                .is_ok_and(|manifest| policy.check(&manifest).is_ok())
+        };
+        if self
+            .hydrate(remote, key, CacheRead::default(), accept, true)
+            .is_ok_and(|entry| entry.is_some())
+            && self.trace
+        {
+            eprintln!("holbuild: remote cache prefetched: {key}");
+        }
+    }
+
+    pub(crate) fn available(
+        &self,
+        key: &str,
+        policy: &TheoryPolicy,
+        files: &TheoryFiles<'_>,
+    ) -> bool {
+        self.checked(key, policy.required, |manifest| {
+            policy.check(manifest)?;
+            files.check(manifest)
+        })
+        .is_ok_and(|entry| {
+            entry.is_some_and(|entry| {
+                entry
+                    .blobs
+                    .iter()
+                    .all(|blob| self.local.blob(blob).is_file())
+            })
+        })
+    }
+
+    pub(crate) fn restore(
+        &self,
+        key: &str,
+        subject: &str,
+        policy: &TheoryPolicy,
+        files: &TheoryFiles<'_>,
+        validate: impl Fn(&Path) -> Result<()>,
+    ) -> Result<Option<TheoryMetadata>> {
+        self.demand
+            .lock()
+            .expect("cache demand")
+            .insert(key.to_owned());
+        let choices = |manifest: &TheoryManifest| {
+            policy.check(manifest)?;
+            files.check(manifest)
+        };
+        let entry = match self.checked(key, policy.required, choices) {
+            Ok(Some(entry)) => entry,
+            Ok(None) => {
+                if self.trace {
+                    eprintln!(
+                        "holbuild: cache miss: {subject} source/dependency key={key} (no manifest)"
+                    );
+                }
+                return Ok(None);
+            }
+            Err(error) if disk_full(&error) || policy.required => return Err(error),
+            Err(error) => {
+                eprintln!("holbuild: warning: cache entry unusable for {subject}: {error:#}");
+                return Ok(None);
+            }
+        };
+        let outcome = self.install_entry(&entry, files, &validate);
+        let outcome = match outcome {
+            Err(error) if error.is::<ParentMismatch>() => {
+                if self.trace {
+                    eprintln!(
+                        "holbuild: cache miss: {subject} source/dependency key={key} (parent outputs differ)"
+                    );
+                }
+                self.local.drop_if_unchanged(&entry)?;
+                self.retry_parent_mismatch(key, policy.required, choices, files, validate)
+            }
+            other => other.map(Some),
+        };
+        match outcome {
+            Ok(Some(metadata)) => {
+                touch(&self.local.action(key).join("manifest")).ok();
+                if self.trace {
+                    eprintln!("holbuild: cache hit: {subject} source/dependency key={key}");
+                }
+                Ok(Some(metadata))
+            }
+            Ok(None) => Ok(None),
+            Err(error) if disk_full(&error) || policy.required => Err(error),
+            Err(error) => {
+                eprintln!("holbuild: warning: cache entry unusable for {subject}: {error:#}");
+                Ok(None)
+            }
+        }
+    }
+
+    fn retry_parent_mismatch(
+        &self,
+        key: &str,
+        required: bool,
+        accept: impl Fn(&TheoryManifest) -> Result<()>,
+        files: &TheoryFiles<'_>,
+        validate: impl Fn(&Path) -> Result<()>,
+    ) -> Result<Option<TheoryMetadata>> {
+        let entry = read_optional(&self.local.action(key).join("manifest"))?
+            .map(|text| checked_entry(key, text, &accept))
+            .transpose()?;
+        let entry = if entry.is_some() {
+            entry
+        } else if let Some(remote) = self.remote {
+            let read = CacheRead {
+                revalidate: true,
+                required,
+            };
+            self.hydrate(
+                remote,
+                key,
+                read,
+                |record| checked_entry(key, record.manifest.clone(), &accept).is_ok(),
+                false,
+            )?
+        } else {
+            None
+        };
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+        match self.install_entry(&entry, files, validate) {
+            Err(error) if error.is::<ParentMismatch>() => {
+                self.local.drop_if_unchanged(&entry)?;
+                Ok(None)
+            }
+            result => result.map(Some),
+        }
+    }
+
+    fn install_entry(
+        &self,
+        entry: &CacheEntry,
+        files: &TheoryFiles<'_>,
+        validate: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<TheoryMetadata> {
+        let parsed = TheoryManifest::parse(&entry.text, &entry.key)?;
+        files.install(&self.local, &parsed, validate)?;
+        Ok(parsed.metadata)
+    }
+
+    pub(crate) fn checked(
+        &self,
+        key: &str,
+        required: bool,
+        accept: impl Fn(&TheoryManifest) -> Result<()>,
+    ) -> Result<Option<CacheEntry>> {
+        crate::fs_cache::require_digest(key)?;
+        let local = read_optional(&self.local.action(key).join("manifest"))?;
+        let local = local
+            .filter(|text| !retired(key, text))
+            .map(|text| checked_entry(key, text, &accept))
+            .transpose();
+        if matches!(local, Ok(Some(_))) {
+            return local;
+        }
+        let Some(remote) = self.remote else {
+            return local;
+        };
+        let valid =
+            |record: &RemoteAction| checked_entry(key, record.manifest.clone(), &accept).is_ok();
+        let policy = CacheRead {
+            required,
+            revalidate: false,
+        };
+        match self.hydrate(remote, key, policy, valid, false) {
+            Ok(Some(entry)) => Ok(Some(entry)),
+            Err(error) if required || disk_full(&error) => Err(error),
+            Err(error) => {
+                eprintln!("holbuild: warning: remote cache entry unusable for {key}: {error:#}");
+                local
+            }
+            Ok(None) => local,
+        }
+    }
+
+    fn hydrate(
+        &self,
+        remote: &CacheClient,
+        key: &str,
+        policy: CacheRead,
+        accept: impl Fn(&RemoteAction) -> bool,
+        prefetch: bool,
+    ) -> Result<Option<CacheEntry>> {
+        let Some(record) = remote.get_action(key, policy, &accept)? else {
+            return Ok(None);
+        };
+        let entry = CacheEntry::theory(key.to_owned(), record.manifest)?;
+        let tmp = self.local.root.join("blobs");
+        fs::create_dir_all(&tmp)?;
+        for digest in &entry.blobs {
+            let path = self.local.blob(digest);
+            if file_sha256(&path).is_ok_and(|hash| hash == *digest) {
+                touch(&path)?;
+                continue;
+            }
+            let size = record
+                .blobs
+                .iter()
+                .find(|blob| blob.digest() == digest)
+                .map(CacheBlob::size);
+            let staged = NamedTempFile::new_in(&tmp)?.into_temp_path();
+            if !remote.fetch_blob(digest, size, &staged)? {
+                if !policy.revalidate {
+                    return self.hydrate(
+                        remote,
+                        key,
+                        CacheRead {
+                            revalidate: true,
+                            ..policy
+                        },
+                        accept,
+                        prefetch,
+                    );
+                }
+                bail!("source cache blob missing: {digest}");
+            }
+            self.local.publish_blob(digest, &staged)?;
+        }
+        let active = || {
+            if prefetch && self.demand.lock().expect("cache demand").contains(key) {
+                return false;
+            }
+            self.remote_hits
+                .lock()
+                .expect("remote cache hits")
+                .insert(key.to_owned());
+            true
+        };
+        if !self.local.put_if(&entry, active)? {
+            return Ok(None);
+        }
+        if self.trace && !prefetch {
+            eprintln!("holbuild: remote cache hydrated: {key}");
+        }
+        Ok(Some(entry))
+    }
+
+    pub(crate) fn publish(
+        &self,
+        key: &str,
+        subject: &str,
+        files: &TheoryFiles<'_>,
+        metadata: &TheoryMetadata,
+    ) -> Result<()> {
+        let stable = self.store(key, subject, files, metadata);
+        if let Err(error) = stable {
+            if disk_full(&error) {
+                return Err(error);
+            }
+            eprintln!("holbuild: warning: could not publish cache entry for {subject}: {error:#}");
+            return Ok(());
+        }
+        if let Some(remote) = self.remote
+            && let Err(error) = self.publish_remote(remote, key)
+        {
+            eprintln!("holbuild: warning: could not publish remote cache entry {key}: {error:#}");
+        }
+        Ok(())
+    }
+
+    fn store(
+        &self,
+        key: &str,
+        subject: &str,
+        files: &TheoryFiles<'_>,
+        metadata: &TheoryMetadata,
+    ) -> Result<()> {
+        let tmp = self.local.root.join("blobs");
+        fs::create_dir_all(&tmp)?;
+        let mut sml = NamedTempFile::new_in(tmp)?;
+        let path = files.dat.to_string_lossy();
+        let code = fs::read_to_string(files.sml)?.replace(path.as_ref(), DAT_TOKEN);
+        sml.write_all(code.as_bytes())?;
+        let mut blobs = BTreeMap::new();
+        let regular = [("sig", files.sig), ("sml", sml.path()), ("dat", files.dat)];
+        for (role, path) in regular
+            .into_iter()
+            .chain(files.trace.is_file().then_some(("trace", files.trace)))
+        {
+            blobs.insert(role.to_owned(), self.store_blob(path)?);
+        }
+        for extra in files.extra {
+            blobs.insert(extra_role(extra.declaration), self.store_blob(extra.path)?);
+        }
+        let manifest = TheoryManifest {
+            metadata: TheoryMetadata {
+                parents: metadata.parents.clone(),
+                mldeps: metadata.mldeps.clone(),
+                proof_timeout: metadata.proof_timeout,
+            },
+            blobs,
+        };
+        self.local.publish_theory(
+            &CacheEntry::theory(key.to_owned(), manifest.render(key))?,
+            subject,
+        )
+    }
+
+    fn store_blob(&self, path: &Path) -> Result<String> {
+        let digest = file_sha256(path)?;
+        self.local.publish_blob(&digest, path)?;
+        Ok(digest)
+    }
+
+    fn publish_remote(&self, remote: &CacheClient, key: &str) -> Result<()> {
+        let local = fs::read_to_string(self.local.action(key).join("manifest"))?;
+        let manifest = TheoryManifest::parse(&local, key)?;
+        let policy = CacheRead {
+            revalidate: true,
+            required: false,
+        };
+        let mut resident = remote.get_action(key, policy, |_| true)?;
+        let mut publish_action = needs_remote_action(key, &local, &manifest, resident.as_ref())?;
+        let mut blobs = Vec::new();
+        for digest in manifest.blobs.values().collect::<BTreeSet<_>>() {
+            let path = self.local.blob(digest);
+            if !remote.put_blob(digest, &path)? {
+                return Ok(());
+            }
+            let size = fs::metadata(path)?.len();
+            blobs.push(CacheBlob::new(digest.clone(), size)?);
+        }
+        let record = RemoteAction {
+            manifest: local,
+            blobs,
+        };
+        for _ in 0..3 {
+            if !publish_action {
+                if self.trace {
+                    eprintln!("holbuild: remote cache published: {key}");
+                }
+                return Ok(());
+            }
+            if !remote.put_action(key, &record)? {
+                return Ok(());
+            }
+            resident = remote.get_action(
+                key,
+                CacheRead {
+                    required: true,
+                    ..policy
+                },
+                |_| true,
+            )?;
+            publish_action =
+                needs_remote_action(key, &record.manifest, &manifest, resident.as_ref())?;
+        }
+        if publish_action {
+            bail!("weaker proof-timeout observed after publication");
+        }
+        if self.trace {
+            eprintln!("holbuild: remote cache published: {key}");
+        }
+        Ok(())
+    }
+}
+
+fn needs_remote_action(
+    key: &str,
+    local: &str,
+    incoming: &TheoryManifest,
+    resident: Option<&RemoteAction>,
+) -> Result<bool> {
+    let Some(resident) = resident else {
+        return Ok(true);
+    };
+    if retired(key, &resident.manifest) {
+        return Ok(true);
+    }
+    let existing = TheoryManifest::parse(&resident.manifest, key)?;
+    if !without_timeout(local).eq(without_timeout(&resident.manifest)) {
+        bail!("resident manifest differs outside proof-timeout");
+    }
+    Ok(incoming.metadata.proof_timeout.unwrap_or(f64::INFINITY)
+        < existing.metadata.proof_timeout.unwrap_or(f64::INFINITY))
+}
+
+fn without_timeout(text: &str) -> impl Iterator<Item = &str> {
+    text.split_inclusive('\n')
+        .filter(|line| !line.starts_with("proof-timeout="))
+}
+
+impl TheoryPolicy {
+    fn check(&self, manifest: &TheoryManifest) -> Result<()> {
+        let built = manifest.metadata.proof_timeout;
+        if !self.allow_timeout_discrepancy
+            && self
+                .timeout
+                .is_some_and(|want| built.is_none_or(|built| built > want))
+        {
+            bail!(
+                "cache entry built with insufficient tactic-timeout contract: built {}, requested {}",
+                timeout_text(built),
+                timeout_text(self.timeout)
+            );
+        }
+        if self.require_trace && !manifest.blobs.contains_key("trace") {
+            bail!("cache manifest missing blob role: trace");
+        }
+        Ok(())
+    }
+}
+
+impl TheoryFiles<'_> {
+    fn check(&self, manifest: &TheoryManifest) -> Result<()> {
+        let required = self.extra.iter().map(|extra| extra_role(extra.declaration));
+        let present = manifest
+            .blobs
+            .keys()
+            .filter(|role| role.starts_with("extra:"));
+        if !present.eq(required.collect::<std::collections::BTreeSet<_>>().iter()) {
+            bail!("cache manifest extra outputs do not match the action declaration");
+        }
+        Ok(())
+    }
+
+    fn install(
+        &self,
+        cache: &FileCache<'_>,
+        manifest: &TheoryManifest,
+        validate: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<()> {
+        let mut sources = BTreeMap::new();
+        for (role, digest) in &manifest.blobs {
+            let source = cache.blob(digest);
+            let found =
+                file_sha256(&source).with_context(|| format!("cache blob missing: {digest}"))?;
+            if found != *digest {
+                bail!("cache blob missing or corrupt: {digest} (local blob SHA256 mismatch)");
+            }
+            touch(&source).ok();
+            sources.insert(role.as_str(), source);
+        }
+        validate(&sources["dat"]).context(ParentMismatch)?;
+        let path = self.dat.to_string_lossy();
+        let code = fs::read_to_string(&sources["sml"])?.replace(DAT_TOKEN, path.as_ref());
+        copy_atomic(&sources["dat"], self.dat)?;
+        copy_atomic(&sources["sig"], self.sig)?;
+        write_atomic(self.sml, &code)?;
+        if let Some(trace) = sources.get("trace") {
+            copy_atomic(trace, self.trace)?;
+        }
+        for extra in self.extra {
+            copy_atomic(&sources[extra_role(extra.declaration).as_str()], extra.path)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct ParentMismatch;
+
+impl std::fmt::Display for ParentMismatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("parent outputs differ")
+    }
+}
+
+fn cpu_pressure() -> Option<u64> {
+    fs::read_to_string("/proc/pressure/cpu")
+        .ok()?
+        .lines()
+        .next()?
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("total="))?
+        .parse()
+        .ok()
+}
+
+fn checked_entry(
+    key: &str,
+    text: String,
+    accept: impl Fn(&TheoryManifest) -> Result<()>,
+) -> Result<CacheEntry> {
+    accept(&TheoryManifest::parse(&text, key)?)?;
+    CacheEntry::theory(key.to_owned(), text)
+}
+
+fn disk_full(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == io::ErrorKind::StorageFull)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use holbuild_core::sha256_hex;
+
+    use super::{TheoryCache, TheoryFiles, TheoryMetadata, TheoryPolicy};
+
+    #[test]
+    fn large_initializer_restores_with_relocated_data_path() {
+        let scratch = tempfile::tempdir().unwrap();
+        let cache_dir = scratch.path().join("cache");
+        let cache = TheoryCache::new(&cache_dir, None);
+        let key = sha256_hex("large theory");
+        let original = tempfile::tempdir_in(scratch.path()).unwrap();
+        let relocated = scratch.path().join("restored");
+        let padding = "x".repeat(8_000_000);
+        let initializer = |path: &Path| {
+            let path = path.display();
+            format!("{path}{path}{padding}{path}")
+        };
+        let signature = original.path().join("LargeTheory.sig");
+        let source = original.path().join("LargeTheory.sml");
+        let data = original.path().join("LargeTheory.dat");
+        fs::write(&signature, "signature").unwrap();
+        fs::write(&source, initializer(&data)).unwrap();
+        fs::write(&data, "data").unwrap();
+        cache
+            .publish(
+                &key,
+                "LargeTheory",
+                &TheoryFiles {
+                    sig: &signature,
+                    sml: &source,
+                    dat: &data,
+                    trace: &original.path().join("trace"),
+                    extra: &[],
+                },
+                &TheoryMetadata {
+                    parents: Vec::new(),
+                    mldeps: Vec::new(),
+                    proof_timeout: None,
+                },
+            )
+            .unwrap();
+        drop(original);
+        let destination = relocated.join("LargeTheory.dat");
+        let restored = TheoryFiles {
+            sig: &relocated.join("LargeTheory.sig"),
+            sml: &relocated.join("LargeTheory.sml"),
+            dat: &destination,
+            trace: &relocated.join("trace"),
+            extra: &[],
+        };
+        let policy = TheoryPolicy {
+            timeout: None,
+            allow_timeout_discrepancy: false,
+            require_trace: false,
+            required: false,
+        };
+        assert!(
+            cache
+                .restore(&key, "LargeTheory", &policy, &restored, |_| Ok(()))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            fs::read_to_string(restored.sml).unwrap(),
+            initializer(&destination)
+        );
+    }
+}

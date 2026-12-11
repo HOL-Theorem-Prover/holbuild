@@ -1,8 +1,14 @@
 mod ahead;
 mod ahead_prediction;
 mod analysis;
+mod archive;
 mod archive_cli;
+mod archive_export;
 mod artifact;
+mod cache_cli;
+mod cache_config;
+mod cache_gc;
+mod cache_prefetch;
 mod cancellation;
 mod check;
 mod cli;
@@ -13,6 +19,7 @@ mod diagnostics;
 mod execution_options;
 mod execution_plan;
 mod files;
+mod fs_cache;
 mod kv;
 mod local_heap;
 mod local_pipeline;
@@ -37,9 +44,12 @@ mod sources;
 mod status;
 mod targets;
 mod theory;
+mod theory_cache;
 mod theory_keys;
+mod theory_manifest;
 mod theory_numbering;
 mod toolchain;
+mod toolchain_archive;
 mod watch;
 
 use std::env;
@@ -51,16 +61,20 @@ use std::thread;
 use std::time::Instant;
 
 use anyhow::{Result, bail};
+use holbuild_core::CacheClient;
 
 use crate::analysis::Analysis;
+use crate::cache_cli::BuildCache;
 use crate::cli::Invocation;
 use crate::command_summary::Summary;
 use crate::execution_options::ExecutionOptions;
 use crate::files::write_atomic;
+use crate::fs_cache::FileCache;
 use crate::lock::ProjectLock;
 use crate::plan::{Plan, Sigobj};
 use crate::project::{Graph, Project, TacticTimeouts};
 use crate::sources::Kind;
+use crate::theory_cache::TheoryCache;
 use crate::theory_keys::TheoryKeys;
 use crate::toolchain::Toolchain;
 
@@ -98,6 +112,14 @@ fn broken_pipe(error: &anyhow::Error) -> bool {
 }
 
 fn dispatch(invocation: &Invocation, summary: &mut Summary) -> Result<()> {
+    crate::project::configure_offline(invocation.flag("offline"));
+    let root = invocation.cache_root()?;
+    let result = dispatch_command(invocation, summary);
+    FileCache { root: &root }.flush_growth().ok();
+    result
+}
+
+fn dispatch_command(invocation: &Invocation, summary: &mut Summary) -> Result<()> {
     match invocation.command.as_str() {
         "build" if invocation.flag("watch") => {
             watch::build(invocation, |invocation| build(invocation, summary))
@@ -110,11 +132,8 @@ fn dispatch(invocation: &Invocation, summary: &mut Summary) -> Result<()> {
         "check" => check::run(invocation, summary),
         "execution-plan" => execution_plan::run(invocation),
         "import" => archive_cli::import(invocation),
-        "export" => archive_cli::export(invocation),
-        "cache" => match invocation.options.subcommand() {
-            None => bail!("cache command requires subcommand: gc"),
-            Some(_) => bail!("holbuild cache gc: not supported by this build yet"),
-        },
+        "export" => archive_cli::export(invocation, summary),
+        "cache" | "gc" => archive_cli::gc(invocation),
         command => bail!("holbuild {command}: not supported by this build yet"),
     }
 }
@@ -143,7 +162,7 @@ fn buildhol(invocation: &Invocation) -> Result<()> {
     Ok(())
 }
 
-fn build(invocation: &Invocation, summary: &mut Summary) -> Result<()> {
+pub(crate) fn build(invocation: &Invocation, summary: &mut Summary) -> Result<()> {
     if invocation.value("remote-exec").is_some() {
         bail!("holbuild build --remote-exec: not supported by this build yet");
     }
@@ -152,9 +171,10 @@ fn build(invocation: &Invocation, summary: &mut Summary) -> Result<()> {
 
 /// The project's dependency graph and its HOL toolchain, built if missing.
 pub(crate) struct Resolved<'a> {
-    graph: Graph<'a>,
+    pub(crate) graph: Graph<'a>,
     pub(crate) toolchain: Toolchain,
-    jobs: Option<usize>,
+    pub(crate) jobs: Option<usize>,
+    pub(crate) remote: Option<CacheClient>,
 }
 
 impl<'a> Resolved<'a> {
@@ -166,11 +186,16 @@ impl<'a> Resolved<'a> {
         let kernel = invocation.kernel();
         let graph = Graph::resolve(project, cache_root, kernel)?;
         let jobs = invocation.jobs.or(project.jobs).map(NonZeroUsize::get);
-        let toolchain = Toolchain::ensure(graph.hol()?, cache_root, kernel, jobs)?;
+        let remote = project.remote_cache.client(
+            invocation.value("remote-cache").map(String::as_str),
+            crate::project::offline(),
+        )?;
+        let toolchain = Toolchain::ensure(graph.hol()?, cache_root, kernel, jobs, remote.as_ref())?;
         Ok(Self {
             graph,
             toolchain,
             jobs,
+            remote,
         })
     }
 }
@@ -189,11 +214,12 @@ pub(crate) fn build_and_inspect(
         graph,
         toolchain,
         jobs,
+        remote,
     } = Resolved::new(invocation, &project, &cache_root)?;
     let holbuild_dir = project.holbuild_dir();
     let dry_run = invocation.flag("dry-run");
     let operation = if dry_run { "dry-run" } else { "build" };
-    let _lock = ProjectLock::acquire(&holbuild_dir, operation)?;
+    let lock = ProjectLock::acquire(&holbuild_dir, operation)?;
     let sources = graph.sources(&toolchain)?;
     let targets = graph.targets(&sources, requested, invocation.first_word.as_deref())?;
     let workers = jobs.unwrap_or_else(default_jobs);
@@ -222,25 +248,33 @@ pub(crate) fn build_and_inspect(
         &sigobj,
         execution.uses_proof_steps(),
     )?;
+    let cache_policy = BuildCache::read(invocation);
+    let cache = TheoryCache::new(&cache_root, remote.as_ref());
     let mut status = status::Status::new(
         status::Mode::for_matches(&invocation.options),
         started,
         plan.nodes.len(),
         workers,
     );
-    let result = scheduler::Build {
-        tactic_timeouts: &tactic_timeouts,
-        holbuild: &holbuild_dir,
-        toolchain: &toolchain,
-        keys: &keys,
-        context: &theory_keys,
-        analysis: &analysis,
-        options: &execution,
-    }
-    .run(workers, &mut status, summary);
+    let result = cache.with_cpu_pressure(|| {
+        scheduler::Build {
+            holbuild: &holbuild_dir,
+            toolchain: &toolchain,
+            keys: &keys,
+            context: &theory_keys,
+            analysis: &analysis,
+            options: &execution,
+            cache: &cache,
+            cache_policy: &cache_policy,
+            tactic_timeouts: &tactic_timeouts,
+        }
+        .run(workers, &mut status, summary)
+    });
     status.finish()?;
-    result?;
-    inspect(&project, &plan, &toolchain)
+    let work = result?;
+    inspect(&project, &plan, &toolchain)?;
+    cache_gc::automatic(&project, lock, &cache_root, work);
+    Ok(())
 }
 
 fn default_jobs() -> usize {

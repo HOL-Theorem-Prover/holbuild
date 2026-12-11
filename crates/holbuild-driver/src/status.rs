@@ -169,9 +169,11 @@ struct BuildFinished {
     from_remote: usize,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Built,
+    RestoredLocal,
+    RestoredRemote,
     Unchanged,
 }
 
@@ -182,6 +184,8 @@ pub(crate) struct Status {
     jobs: usize,
     built: usize,
     unchanged: usize,
+    from_cache: usize,
+    from_remote: usize,
 }
 
 impl Status {
@@ -193,6 +197,8 @@ impl Status {
             jobs,
             built: 0,
             unchanged: 0,
+            from_cache: 0,
+            from_remote: 0,
         }
     }
 
@@ -221,6 +227,11 @@ impl Status {
                 self.built += 1;
                 "built"
             }
+            Outcome::RestoredLocal | Outcome::RestoredRemote => {
+                self.from_cache += 1;
+                self.from_remote += usize::from(outcome == Outcome::RestoredRemote);
+                "restored from cache"
+            }
             Outcome::Unchanged => {
                 self.unchanged += 1;
                 "is up to date"
@@ -242,8 +253,8 @@ impl Status {
                 source.logical,
                 start.elapsed().as_secs_f64()
             ))?,
-            Mode::Normal if matches!(outcome, Outcome::Built) => {
-                output(format_args!("{} built\n", source.logical))?;
+            Mode::Normal if outcome != Outcome::Unchanged => {
+                output(format_args!("{} {description}\n", source.logical))?;
             }
             _ => (),
         }
@@ -258,8 +269,8 @@ impl Status {
                 total: self.total,
                 built: self.built,
                 unchanged: self.unchanged,
-                from_cache: 0,
-                from_remote: 0,
+                from_cache: self.from_cache,
+                from_remote: self.from_remote,
             })?,
             Mode::Redraw => self.redraw(None, true)?,
             _ => output(format_args!(
@@ -271,18 +282,20 @@ impl Status {
     }
 
     fn done(&self) -> usize {
-        self.built + self.unchanged
+        self.built + self.unchanged + self.from_cache
     }
 
     fn redraw(&self, target: Option<&str>, final_line: bool) -> io::Result<()> {
         let running = usize::from(target.is_some());
         let mut line = format!(
-            "holbuild done={}/{total} running={running}/{jobs} built={built} from_cache=0 unchanged={unchanged} from_remote=0",
+            "holbuild done={}/{total} running={running}/{jobs} built={built} from_cache={from_cache} unchanged={unchanged} from_remote={from_remote}",
             self.done(),
             total = self.total,
             jobs = self.jobs,
             built = self.built,
-            unchanged = self.unchanged
+            unchanged = self.unchanged,
+            from_cache = self.from_cache,
+            from_remote = self.from_remote,
         );
         if let Some(target) = target {
             line.push_str(" :: ");

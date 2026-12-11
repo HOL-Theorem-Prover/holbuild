@@ -10,6 +10,7 @@ use anyhow::{Result, anyhow};
 
 use crate::ahead::{Abandoned, AheadWork, Arrival};
 use crate::analysis::Analysis;
+use crate::cache_cli::BuildCache;
 use crate::cancellation::Cancellation;
 use crate::command_summary::Summary;
 use crate::deps_checkpoint::DepsCheckpoint;
@@ -24,8 +25,10 @@ use crate::plan::Node;
 use crate::project::TacticTimeouts;
 use crate::sources::Kind;
 use crate::status::{Outcome, Status};
-use crate::theory::{PipelineRun, Theory, TheoryInput};
+use crate::theory::{PipelineRun, Theory, TheoryInput, install_load_objects};
+use crate::theory_cache::{TheoryCache, TheoryFiles, TheoryPolicy};
 use crate::theory_keys::TheoryKeys;
+use crate::theory_manifest::TheoryMetadata;
 use crate::toolchain::Toolchain;
 
 pub(crate) struct Build<'a> {
@@ -35,6 +38,8 @@ pub(crate) struct Build<'a> {
     pub(crate) context: &'a TheoryKeys<'a>,
     pub(crate) analysis: &'a Analysis<'a>,
     pub(crate) options: &'a ExecutionOptions,
+    pub(crate) cache: &'a TheoryCache<'a>,
+    pub(crate) cache_policy: &'a BuildCache,
     pub(crate) tactic_timeouts: &'a TacticTimeouts,
 }
 
@@ -44,7 +49,44 @@ impl<'a> Build<'a> {
         jobs: usize,
         status: &mut Status,
         summary: &mut Summary,
-    ) -> Result<()> {
+    ) -> Result<u64> {
+        if !self.cache.has_remote() || self.cache_policy.disabled {
+            return self.schedule(jobs, status, summary);
+        }
+        let width = self
+            .cache_policy
+            .prefetch
+            .unwrap_or_else(|| (2 * jobs).max(50));
+        let candidates: Vec<usize> = (0..self.keys.len()).collect();
+        self.cache.prefetch_started(width.min(candidates.len()));
+        crate::cache_prefetch::while_running(
+            &candidates,
+            width,
+            |index| self.prefetch(index),
+            || self.schedule(jobs, status, summary),
+        )
+    }
+
+    fn prefetch(&self, index: usize) {
+        let plan = self.context.plan;
+        let node = &plan.nodes[index];
+        if node.source.kind != Kind::TheoryScript || !self.cache_enabled(node) || self.forced(node)
+        {
+            return;
+        }
+        let key = &self.keys[index];
+        let files = Outputs::new(self.holbuild, self.toolchain).of(plan, node);
+        if files
+            .metadata()
+            .is_some_and(|text| kv::find(&text, "input_key") == Some(key))
+        {
+            return;
+        }
+        self.cache
+            .prefetch(key, &self.policy(self.budget(node).step));
+    }
+
+    fn schedule(&self, jobs: usize, status: &mut Status, summary: &mut Summary) -> Result<u64> {
         let cancel = &Cancellation::default();
         let mut schedule = Schedule::new(self, jobs, status, summary)?;
         let (sender, receiver) = mpsc::channel();
@@ -75,14 +117,9 @@ impl<'a> Build<'a> {
                     return Err(error);
                 }
             }
-            if self.options.heap_store == HeapStore::Enabled
-                && self.options.checkpoints == CheckpointMode::Save
-                && let Err(error) = LocalHeap::sweep()
-            {
-                eprintln!("holbuild: warning: could not sweep the host deps heap store: {error:#}");
-            }
+            self.sweep_local_heaps();
             schedule.pipeline.summary();
-            schedule.failure.map_or(Ok(()), Err)
+            schedule.failure.map_or(Ok(schedule.work), Err)
         })
     }
 
@@ -134,12 +171,24 @@ impl<'a> Build<'a> {
         index: usize,
         cancel: &'run Cancellation,
         pipeline: &PipelineRun<'_>,
-    ) -> Result<Theory<'run>>
+    ) -> Result<Option<Theory<'run>>>
     where
         'a: 'run,
     {
         let plan = self.context.plan;
         let node = &plan.nodes[index];
+        let budget = self.budget(node);
+        cancel.check()?;
+        if self.cache_enabled(node)
+            && !self.forced(node)
+            && self.cache.available(
+                &self.keys[index],
+                &self.policy(budget.step),
+                &cache_files(&TheoryPaths::new(node)),
+            )
+        {
+            return Ok(None);
+        }
         let context = self.context.output_context(node, self.keys);
         let input = self.input(&context);
         Theory::new(
@@ -147,9 +196,10 @@ impl<'a> Build<'a> {
             node,
             &self.speculative_key(index),
             cancel,
-            self.budget(node),
+            budget,
         )
         .speculative(&input, pipeline)
+        .map(Some)
     }
 
     fn speculative_key(&self, index: usize) -> String {
@@ -169,12 +219,13 @@ impl<'a> Build<'a> {
     fn commit_attempt(&self, index: usize, stage: &Theory<'_>) -> Result<Outcome> {
         let plan = self.context.plan;
         let node = &plan.nodes[index];
-        stage.commit(plan)?;
+        let manifest = stage.commit(plan)?;
+        self.publish(node, &self.keys[index], &manifest)?;
         let outputs = Outputs::new(self.holbuild, self.toolchain);
         let files = outputs.of(plan, node);
         let metadata = self
             .context
-            .metadata(node, self.keys, self.budget(node).step)?;
+            .metadata(node, self.keys, manifest.proof_timeout)?;
         outputs.record(&files, node, &self.keys[index], metadata)?;
         Ok(Outcome::Built)
     }
@@ -183,16 +234,14 @@ impl<'a> Build<'a> {
         let plan = self.context.plan;
         let node = &plan.nodes[index];
         let theory = node.source.kind == Kind::TheoryScript;
-        if self.options.forces(node)
-            || node.policy.always_reexecute
-            || theory && self.options.trace_steps
-        {
+        if self.forced(node) || node.policy.always_reexecute {
             return None;
         }
         let outputs = Outputs::new(self.holbuild, self.toolchain);
         outputs.of(plan, node).metadata().filter(|text| {
             !theory
-                || (timeout_satisfies(self.budget(node).step, text)
+                || ((self.cache_policy.allow_timeout_discrepancy
+                    || timeout_satisfies(self.budget(node).step, text))
                     && self.context.outputs_match(node, text))
         })
     }
@@ -208,6 +257,7 @@ impl<'a> Build<'a> {
     }
 
     fn run_node(&self, index: usize, cancel: &Cancellation) -> Result<Outcome> {
+        cancel.check()?;
         let plan = self.context.plan;
         let node = &plan.nodes[index];
         let key = &self.keys[index];
@@ -234,17 +284,19 @@ impl<'a> Build<'a> {
             && existing
                 .as_deref()
                 .is_some_and(|text| self.unchanged_inputs(node, text));
-        let metadata = if theory {
-            if !cutoff {
-                let context = self.context.output_context(node, self.keys);
-                let heap = self.local_heap(node);
-                Theory::new(self.holbuild, node, key, cancel, budget)
-                    .build(&self.input(&context), heap.as_ref())?;
-            }
-            self.context.metadata(node, self.keys, timeout)?
+        let (outcome, metadata) = if theory {
+            let (outcome, built_timeout) = if cutoff {
+                (Outcome::Unchanged, timeout)
+            } else {
+                self.run_theory(node, key, budget, cancel)?
+            };
+            (
+                outcome,
+                self.context.metadata(node, self.keys, built_timeout)?,
+            )
         } else {
             files.write_objects()?;
-            Vec::new()
+            (Outcome::Built, Vec::new())
         };
         outputs.record(&files, node, key, metadata)?;
         if cutoff && std::env::var("HOLBUILD_CACHE_TRACE").as_deref() == Ok("1") {
@@ -253,18 +305,90 @@ impl<'a> Build<'a> {
                 node.source.logical
             );
         }
-        Ok(if cutoff {
-            Outcome::Unchanged
-        } else {
-            Outcome::Built
-        })
+        Ok(outcome)
+    }
+
+    fn run_theory(
+        &self,
+        node: &Node<'_>,
+        key: &str,
+        budget: TacticBudget,
+        cancel: &Cancellation,
+    ) -> Result<(Outcome, Option<f64>)> {
+        let plan = self.context.plan;
+        let subject = &node.source.logical;
+        let paths = TheoryPaths::new(node);
+        let files = cache_files(&paths);
+        let policy = self.policy(budget.step);
+        if self.cache_enabled(node)
+            && !self.forced(node)
+            && let Some(metadata) = self.cache.restore(key, subject, &policy, &files, |dat| {
+                self.context.check_cache_parents(node, dat)
+            })?
+        {
+            install_load_objects(plan, node, &paths, &metadata)?;
+            let outcome = if self.cache.was_hydrated(key) {
+                Outcome::RestoredRemote
+            } else {
+                Outcome::RestoredLocal
+            };
+            return Ok((outcome, metadata.proof_timeout));
+        }
+        cancel.check()?;
+        let context = self.context.output_context(node, self.keys);
+        let heap = self.local_heap(node);
+        let metadata = Theory::new(self.holbuild, node, key, cancel, budget)
+            .build(&self.input(&context), heap.as_ref())?;
+        self.publish(node, key, &metadata)?;
+        Ok((Outcome::Built, metadata.proof_timeout))
+    }
+
+    fn publish(&self, node: &Node<'_>, key: &str, metadata: &TheoryMetadata) -> Result<()> {
+        if self.cache_enabled(node) {
+            let source = node.source;
+            let subject = format!("{} ({})", source.logical, source.path.display());
+            self.cache.publish(
+                key,
+                &subject,
+                &cache_files(&TheoryPaths::new(node)),
+                metadata,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn forced(&self, node: &Node<'_>) -> bool {
+        self.options.forces(node)
+            || (node.source.kind == Kind::TheoryScript && self.options.trace_steps)
     }
 
     fn budget(&self, node: &Node<'_>) -> TacticBudget {
-        let manifest_timeout = self
+        let manifest = self
             .tactic_timeouts
             .of(node.source, node.source.package.is_project_root);
-        self.options.tactic_budget(node, manifest_timeout)
+        self.options.tactic_budget(node, manifest)
+    }
+
+    fn sweep_local_heaps(&self) {
+        if self.options.heap_store == HeapStore::Enabled
+            && self.options.checkpoints == CheckpointMode::Save
+            && let Err(error) = LocalHeap::sweep()
+        {
+            eprintln!("holbuild: warning: could not sweep the host deps heap store: {error:#}");
+        }
+    }
+
+    fn cache_enabled(&self, node: &Node<'_>) -> bool {
+        !self.cache_policy.disabled && !node.policy.always_reexecute && node.policy.cache
+    }
+
+    fn policy(&self, timeout: Option<f64>) -> TheoryPolicy {
+        TheoryPolicy {
+            timeout,
+            allow_timeout_discrepancy: self.cache_policy.allow_timeout_discrepancy,
+            require_trace: false,
+            required: false,
+        }
     }
 
     fn local_heap(&self, node: &Node<'_>) -> Option<LocalHeap> {
@@ -324,7 +448,7 @@ enum Report<'a> {
     Built(Result<Outcome>),
     Waiting(usize),
     Outline(Result<Arc<Outline>, String>),
-    Speculated(Result<Theory<'a>>),
+    Speculated(Result<Option<Theory<'a>>>),
 }
 
 struct Schedule<'b, 'a, 'run> {
@@ -334,6 +458,7 @@ struct Schedule<'b, 'a, 'run> {
     started: BTreeMap<usize, Instant>,
     jobs: usize,
     active: usize,
+    work: u64,
     failure: Option<anyhow::Error>,
     slots: Vec<Slot<'run>>,
     pending: DependencyQueue,
@@ -361,6 +486,7 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
             started: BTreeMap::new(),
             jobs,
             active: 0,
+            work: 0,
             failure: None,
             slots: nodes.iter().map(|_| Slot::new()).collect(),
             pending,
@@ -622,6 +748,7 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
 
     fn can_speculate(&self, index: usize) -> bool {
         self.pipeline.allows(index, &self.build.keys[index])
+            && !self.slots[index].cache_candidate
             && !self.focus.resuming.contains(&index)
             && !self.build.up_to_date(index)
     }
@@ -695,20 +822,20 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
     fn finish_attempt(
         &mut self,
         index: usize,
-        result: Result<Theory<'run>>,
+        result: Result<Option<Theory<'run>>>,
         cancel: &Cancellation,
     ) -> Result<()> {
         let name = &self.build.context.plan.nodes[index].source.logical;
         let key = &self.build.keys[index];
         if self.stopping() || self.slots[index].invalidated {
-            if let Ok(stage) = result {
+            if let Ok(Some(stage)) = result {
                 stage.discard();
             }
             self.reset(index);
             return Ok(());
         }
         match result {
-            Ok(stage) => {
+            Ok(Some(stage)) => {
                 if let Some(reason) = stage.withheld_reason() {
                     self.pipeline.withheld(name, &reason);
                 }
@@ -719,6 +846,10 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
                     stage: Box::new(stage),
                     loaded,
                 };
+            }
+            Ok(None) => {
+                self.slots[index].cache_candidate = true;
+                self.reset(index);
             }
             Err(error) if error.is::<Abandoned>() => {
                 self.pipeline
@@ -821,6 +952,9 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
                 self.status
                     .finish_node(source, self.started[&index], outcome)?;
                 self.summary.outcome(outcome);
+                if source.kind == Kind::TheoryScript && outcome != Outcome::Unchanged {
+                    self.work += 1;
+                }
                 self.slots[index].saved = Saved::Installed;
                 self.pending.complete(index);
             }
@@ -994,6 +1128,16 @@ impl DependencyQueue {
                 self.ready.insert(dependent);
             }
         }
+    }
+}
+
+fn cache_files(paths: &TheoryPaths) -> TheoryFiles<'_> {
+    TheoryFiles {
+        sig: &paths.sig,
+        sml: &paths.sml,
+        dat: &paths.dat,
+        trace: &paths.trace,
+        extra: &[],
     }
 }
 
