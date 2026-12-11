@@ -1,68 +1,80 @@
-use std::collections::BTreeMap;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use holbuild_core::{
     ActionSpec, LibraryObject, SpecDirective, SpecFile, SpecFileRole, SpecLoad, SpecTheory,
+    file_sha256,
 };
 
-use crate::files::write_atomic;
+use crate::cancellation::Cancellation;
+use crate::files::{copy_atomic, write_atomic};
+use crate::fs_cache::{FileCache, touch};
 use crate::kv;
 use crate::outputs::hol_objs_copy;
+use crate::outputs::resolve_generated_loads;
+use crate::plan::LoadOrder;
 use crate::remote::CacheClient;
 use crate::theory_cache::{TheoryCache, TheoryFiles, TheoryPolicy};
 
+use super::path::hex_digest;
 use super::{missing, missing_theory, reject};
 
 pub(super) struct WorkerFiles<'a> {
-    root: &'a Path,
-    cache: &'a CacheClient,
-    inline: BTreeMap<String, &'a Path>,
+    pub(super) root: &'a Path,
+    pub(super) cache: &'a CacheClient,
+    pub(super) local: FileCache<'a>,
+    pub(super) cancel: &'a Cancellation,
 }
 
 impl<'a> WorkerFiles<'a> {
-    pub(super) fn with_inline(
+    pub(super) fn new(
         root: &'a Path,
         cache: &'a CacheClient,
-        inline: BTreeMap<String, &'a Path>,
+        cache_dir: &'a Path,
+        cancel: &'a Cancellation,
     ) -> Self {
         Self {
             root,
             cache,
-            inline,
+            local: FileCache { root: cache_dir },
+            cancel,
         }
     }
 
-    pub(super) fn from_inputs(
-        root: &'a Path,
-        cache: &'a CacheClient,
-        paths: &'a [PathBuf],
-    ) -> Result<Self> {
-        let inline = paths
-            .iter()
-            .map(|path| Ok((holbuild_core::file_sha256(path)?, path.as_path())))
-            .collect::<Result<_>>()?;
-        Ok(Self::with_inline(root, cache, inline))
+    pub(super) fn seed(&self, paths: &[PathBuf]) -> Result<()> {
+        for path in paths {
+            self.local.publish_blob(&file_sha256(path)?, path)?;
+        }
+        Ok(())
     }
 
     pub(super) fn install_file(&self, file: &SpecFile, destination: &Path) -> Result<()> {
-        if let Some(path) = self.inline.get(&file.sha256) {
-            if fs::metadata(path)?.len() != file.size {
-                return Err(reject(format!(
-                    "inline blob {} has the wrong size",
-                    file.sha256
-                )));
+        self.install_blob(&file.sha256, Some(file.size), destination)
+    }
+
+    fn install_blob(&self, hash: &str, size: Option<u64>, path: &Path) -> Result<()> {
+        self.cancel.check()?;
+        let local = self.local.blob(hash);
+        match copy_atomic(&local, path) {
+            Ok(()) if file_sha256(path)? == hash => {
+                if let Some(size) = size
+                    && fs::metadata(path)?.len() != size
+                {
+                    return Err(reject(format!("blob {hash} has the wrong size")));
+                }
+                touch(&local).ok();
+                return Ok(());
             }
-            fs::create_dir_all(destination.parent().expect("a staged file has a parent"))?;
-            fs::copy(path, destination)?;
-        } else if !self
-            .cache
-            .fetch_blob(&file.sha256, Some(file.size), destination)?
-        {
-            return Err(missing(file.sha256.clone()));
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
-        Ok(())
+        if !self.cache.fetch_blob(hash, size, path)? {
+            return Err(missing(hash.to_owned()));
+        }
+        self.local.publish_blob(hash, path)
     }
 
     pub(super) fn dependency_bundle(&self, action: &ActionSpec) -> Result<Vec<SpecDirective>> {
@@ -73,19 +85,28 @@ impl<'a> WorkerFiles<'a> {
         let Some(hash) = bundles.next() else {
             return Ok(Vec::new());
         };
+        if !hex_digest(hash) {
+            return Err(reject("deps-bundle is not a SHA-256"));
+        }
         if bundles.next().is_some() {
             return Err(reject("the spec has more than one deps-bundle"));
         }
         let path = self.root.join(".holbuild/deps-bundle");
-        if let Some(inline) = self.inline.get(hash) {
-            fs::create_dir_all(path.parent().expect("deps bundle has a parent"))?;
-            fs::copy(inline, &path)?;
-        } else if !self.cache.fetch_blob(hash, None, &path)? {
-            return Err(missing(hash.clone()));
-        }
+        self.install_blob(hash, None, &path)?;
         let text = fs::read_to_string(path)?;
         text.lines()
-            .map(|line| line.parse().map_err(reject))
+            .map(|line| match line.parse() {
+                Ok(
+                    directive @ (SpecDirective::File(SpecFileRole::Library, _)
+                    | SpecDirective::Theory(_)
+                    | SpecDirective::Library { .. }
+                    | SpecDirective::Order { .. }
+                    | SpecDirective::Load(_, _)),
+                ) => Ok(directive),
+                _ => Err(reject(format!(
+                    "not a dependency line in deps-bundle: {line}"
+                ))),
+            })
             .collect()
     }
 
@@ -150,30 +171,9 @@ impl<'a> WorkerFiles<'a> {
         directives: &[&SpecDirective],
         metadata: &crate::theory_manifest::TheoryMetadata,
     ) -> Result<()> {
-        let parent_loads = metadata.parents.iter().map(|name| format!("{name}Theory"));
-        let loads = parent_loads.chain(metadata.mldeps.iter().cloned());
-        let mut stems: Vec<_> = loads
-            .map(|name| {
-                let theory = dependencies.iter().find(|dep| {
-                    dep.target
-                        .rsplit_once(':')
-                        .is_some_and(|(_, logical)| logical == name)
-                });
-                if let Some(dep) = theory {
-                    return self.stem(dep).display().to_string();
-                }
-                for line in directives {
-                    if let SpecDirective::Library { target, stem, .. } = line
-                        && target
-                            .rsplit_once(':')
-                            .is_some_and(|(_, logical)| logical == name)
-                    {
-                        return self.resolve(stem);
-                    }
-                }
-                name
-            })
-            .collect();
+        let mut stems = resolve_generated_loads(metadata.load_names(), |name| {
+            self.resolve_load(name, dependencies, directives)
+        })?;
         stems.push(sml.display().to_string());
         for (path, text) in [
             (
@@ -186,6 +186,52 @@ impl<'a> WorkerFiles<'a> {
             write_atomic(&hol_objs_copy(&path), &text)?;
         }
         Ok(())
+    }
+
+    fn resolve_load(
+        &self,
+        name: &str,
+        dependencies: &[&SpecTheory],
+        directives: &[&SpecDirective],
+    ) -> Result<Option<(LoadOrder, String)>> {
+        let libraries = directives.iter().filter_map(|line| match line {
+            SpecDirective::Library { target, stem, .. } => Some((target.as_str(), stem.as_str())),
+            _ => None,
+        });
+        let Some((target, stem)) = dependencies
+            .iter()
+            .map(|dep| (dep.target.as_str(), dep.stem.as_str()))
+            .chain(libraries)
+            .find(|(target, _)| {
+                target
+                    .rsplit_once(':')
+                    .is_some_and(|(_, logical)| logical == name)
+            })
+        else {
+            return Ok(None);
+        };
+        let (tier, package, dir) = directives
+            .iter()
+            .find_map(|line| match line {
+                SpecDirective::Order {
+                    target: ordered,
+                    tier,
+                    package,
+                    dir,
+                } if ordered == target => Some((*tier, package, dir)),
+                _ => None,
+            })
+            .ok_or_else(|| reject(format!("spec has no load order for {name}")))?;
+        let tier = usize::try_from(tier).map_err(|_| reject("invalid load order tier"))?;
+        let field = |text: &str| {
+            if text == "." {
+                String::new()
+            } else {
+                text.to_owned()
+            }
+        };
+        let order = (tier, field(package), field(dir), name.to_owned());
+        Ok(Some((order, self.resolve(stem))))
     }
 
     pub(super) fn library_inputs(&self, directives: &[&SpecDirective]) -> Result<()> {

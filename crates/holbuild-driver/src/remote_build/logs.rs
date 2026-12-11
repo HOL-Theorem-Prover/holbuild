@@ -1,0 +1,122 @@
+use std::fs;
+use std::path::PathBuf;
+
+use anyhow::{Result, anyhow};
+use holbuild_core::{ActionEvent, sha256_hex};
+
+use crate::files::{copy_atomic, remove_if_present, write_atomic};
+use crate::plan::Node;
+use crate::remote::BatchOutcome;
+use crate::sources::Kind;
+use crate::theory_specs::label;
+
+use super::RemoteBuild;
+
+impl RemoteBuild<'_> {
+    pub(super) fn restore_completed_logs(&self, batch: &BatchOutcome) -> Result<()> {
+        let requested: Vec<_> = self
+            .specs
+            .plan
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| node.source.kind == Kind::TheoryScript && self.required_log(node))
+            .collect();
+        for (_, node) in &requested {
+            let path = self.log_path(node);
+            remove_if_present(&path)?;
+            remove_if_present(&path.with_file_name("proof-trace.log"))?;
+        }
+        let mut traces = Vec::new();
+        for (index, node) in requested {
+            let action = batch.action(&self.specs.keys[index]).ok_or_else(|| {
+                anyhow!(
+                    "remote batch did not execute the required theory {}",
+                    label(node.source)
+                )
+            })?;
+            let path = self.fetch_log(action)?.ok_or_else(|| {
+                anyhow!(
+                    "could not fetch the remote build log for {}",
+                    label(node.source)
+                )
+            })?;
+            if self.traced(node) {
+                traces.push(path);
+            }
+        }
+        for (index, node) in self.specs.plan.nodes.iter().enumerate() {
+            if !self.required_log(node)
+                && let Some(action) = batch.action(&self.specs.keys[index])
+                && action.log_sha256.is_some()
+                && !self.fetch_log(action).is_ok_and(|path| path.is_some())
+            {
+                eprintln!(
+                    "holbuild: warning: could not fetch the remote build log for {}",
+                    label(node.source)
+                );
+            }
+        }
+        for path in traces {
+            let trace = path.with_file_name("proof-trace.log");
+            copy_atomic(&path, &trace)?;
+            if let Ok(text) = fs::read_to_string(&path) {
+                print!("{}", crate::diagnostics::summarize_trace(&text));
+            }
+            println!("proof step trace log: {}", trace.display());
+        }
+        Ok(())
+    }
+
+    fn traced(&self, node: &Node<'_>) -> bool {
+        self.specs.options.tracing.steps && self.specs.options.proof_enabled(node)
+    }
+
+    fn required_log(&self, node: &Node<'_>) -> bool {
+        self.specs.options.forces(node) || self.traced(node)
+    }
+
+    fn log_path(&self, node: &Node<'_>) -> PathBuf {
+        self.specs
+            .project
+            .holbuild_dir()
+            .join("logs/current")
+            .join(&node.source.package.name)
+            .join(&node.source.logical)
+            .join("build.log")
+    }
+
+    pub(super) fn restore_logs(&self, batch: &BatchOutcome) {
+        for action in batch.actions().filter(|action| action.log_sha256.is_some()) {
+            if let Err(error) = self.fetch_log(action) {
+                eprintln!(
+                    "holbuild: warning: could not fetch the build log of {}: {error:#}",
+                    action.theory
+                );
+            }
+        }
+    }
+
+    pub(super) fn fetch_log(&self, action: &ActionEvent) -> Result<Option<PathBuf>> {
+        let Some(hash) = &action.log_sha256 else {
+            return Ok(None);
+        };
+        let Some(index) = self
+            .specs
+            .keys
+            .iter()
+            .position(|key| key == &action.input_key)
+        else {
+            return Ok(None);
+        };
+        let path = self.log_path(&self.specs.plan.nodes[index]);
+        if let Some(text) = &action.log_inline
+            && sha256_hex(text) == *hash
+        {
+            write_atomic(&path, text)?;
+        } else if !self.cache.fetch_blob(hash, None, &path)? {
+            return Ok(None);
+        }
+        Ok(Some(path))
+    }
+}

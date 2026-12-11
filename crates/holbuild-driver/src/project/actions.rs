@@ -23,7 +23,7 @@ pub(crate) struct ActionRules {
     pub(crate) loads: Vec<String>,
     pub(crate) inputs: Vec<String>,
     pub(crate) execution: ActionPolicy,
-    pub(super) impure: bool,
+    pub(crate) impure: bool,
     pub(super) cache: bool,
     pub(super) always_reexecute: bool,
 }

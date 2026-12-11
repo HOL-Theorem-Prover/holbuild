@@ -103,6 +103,7 @@ pub struct ActionText<'a> {
     pub logical: &'a str,
     pub source: &'a str,
     pub source_sha256: &'a str,
+    pub source_name: Option<&'a str>,
     pub policy: ActionPolicy,
     /// Build-wide configuration lines, the same for every action.
     pub config: &'a [&'a str],
@@ -126,6 +127,9 @@ impl ActionText<'_> {
             format!("source={}", self.source),
             format!("source-sha256={}", self.source_sha256),
         ];
+        if let Some(name) = self.source_name {
+            lines.push(format!("source-name={name}"));
+        }
         lines.extend(self.policy.lines());
         lines.extend(self.config.iter().map(|line| (*line).to_owned()));
         lines.extend(self.deps.iter().map(|dep| dep.line(keyed)));
@@ -191,6 +195,7 @@ mod tests {
             logical: "A",
             source: "src/A.sml",
             source_sha256: "h",
+            source_name: None,
             policy: ActionPolicy::DEFAULT,
             config: &["theory_manifest_version=5"],
             deps: &deps,

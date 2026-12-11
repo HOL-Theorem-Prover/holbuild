@@ -1,7 +1,7 @@
 mod inputs;
 mod record;
 
-pub(crate) use record::{PlanningInputs, Session as PlanRecord, start_plan_record};
+pub(crate) use record::{PlanningInputs, Session as PlanRecord};
 
 pub(crate) use inputs::{StagedInput, extra_inputs_key};
 
@@ -39,6 +39,7 @@ pub(crate) struct Node<'a> {
     pub(crate) policy: ActionPolicy,
     pub(crate) target: bool,
     source_hash: String,
+    pub(crate) source_name: Option<String>,
     pub(crate) extra_lines: Vec<String>,
     input_lines: Range<usize>,
     pub(crate) staged_inputs: Vec<StagedInput>,
@@ -372,6 +373,7 @@ impl Node<'_> {
             logical: &self.source.logical,
             source: &self.source.relative_path,
             source_sha256: &self.source_hash,
+            source_name: self.source_name.as_deref(),
             policy: self.policy,
             config,
             deps,
@@ -396,7 +398,7 @@ pub(crate) fn heap_runtime_key() -> Result<String> {
 }
 
 /// `<obj>/<dir>/<name>.uo.deps`, the package's copy of a source's facts.
-fn deps_cache_path(source: &Source) -> PathBuf {
+pub(crate) fn deps_cache_path(source: &Source) -> PathBuf {
     source.package.obj_dir.join(format!(
         "{}.{}.deps",
         source.relative_stem(),
@@ -764,6 +766,7 @@ fn order<'a>(
                 .iter()
                 .filter(|fact| fact.reason != Reason::DeclaredDependency)
                 .flat_map(ResolvedFact::nodes)
+                .filter(|&id| sources[id].kind != Kind::Sig)
                 .map(|id| position[&id])
                 .collect();
             let loads = node_loads(sources, &sorted, &position, &facts);
@@ -783,6 +786,9 @@ fn order<'a>(
                 target: targets.contains(index),
                 source_hash,
                 extra_lines: inputs.lines,
+                source_name: (sources[*index].kind == Kind::TheoryScript)
+                    .then(|| sources[*index].toolchain_source_name())
+                    .flatten(),
                 input_lines: inputs.input_lines,
                 staged_inputs: inputs.staged,
                 extra_inputs_key: inputs.key,
@@ -871,8 +877,10 @@ fn load_order(
     }
 }
 
+pub(crate) type LoadOrder = (usize, String, String, String);
+
 /// Where Holmake puts a project source among a node's loads.
-pub(crate) fn source_order(source: &Source) -> (usize, String, String, String) {
+pub(crate) fn source_order(source: &Source) -> LoadOrder {
     if source.package.name == "hol" {
         return (
             0,

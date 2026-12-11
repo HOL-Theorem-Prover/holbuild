@@ -74,6 +74,17 @@ impl<'a> Object<'a> {
 
 impl CacheClient {
     #[must_use]
+    pub fn endpoint_key(&self) -> String {
+        let endpoints: Vec<_> = self
+            .ring
+            .permanent()
+            .iter()
+            .map(CacheNode::identity)
+            .collect();
+        crate::sha256_hex(endpoints.join(","))
+    }
+
+    #[must_use]
     pub fn new(
         ring: CacheRing,
         config: Option<CurlConfig>,

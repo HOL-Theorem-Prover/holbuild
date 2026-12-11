@@ -105,7 +105,7 @@ impl<'a> Inventory<'a> {
 
     fn read_actions(&mut self, started: SystemTime) -> Result<()> {
         let cache = FileCache { root: self.root };
-        self.cutoff = cache.inventory(|| Ok(SystemTime::now()))?;
+        self.cutoff = cache.blob_inventory_time()?;
         for dir in shared_children(&self.root.join("actions"))? {
             let time = action_time(&dir);
             let text = read_optional(&dir.join("manifest"))?;

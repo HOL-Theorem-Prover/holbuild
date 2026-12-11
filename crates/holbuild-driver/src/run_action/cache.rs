@@ -8,7 +8,7 @@ use holbuild_core::{ActionEvent, InlineBlob};
 
 use crate::remote::{CacheBlob, CacheClient, CacheRead, RemoteAction};
 
-use super::specs::RunSpec;
+use super::specs::RunTarget;
 
 pub(crate) fn cached_run(
     cache: &CacheClient,
@@ -30,14 +30,14 @@ pub(crate) fn cached_run(
 pub(super) fn fetch(
     cache: &CacheClient,
     dir: &Path,
-    run: &RunSpec,
+    run: &RunTarget<'_>,
     outputs: &[String],
     required: bool,
 ) -> Result<bool> {
-    let Some(action) = get(cache, &run.action.input_key, outputs, required)? else {
+    let Some(action) = get(cache, &run.key, outputs, required)? else {
         return Ok(false);
     };
-    let files = manifest_outputs(&action, &run.action.input_key)
+    let files = manifest_outputs(&action, &run.key)
         .context("run action manifest changed during restore")?;
     let (stage, final_dir) = stage(dir, run)?;
     for (output, blob) in files {
@@ -52,7 +52,7 @@ pub(super) fn fetch(
 pub(super) fn fetch_failed(
     cache: &CacheClient,
     dir: &Path,
-    run: &RunSpec,
+    run: &RunTarget<'_>,
     event: &ActionEvent,
 ) -> Result<()> {
     let (stage, final_dir) = stage(dir, run)?;
@@ -67,7 +67,7 @@ pub(super) fn fetch_failed(
         } else if !cache.fetch_blob(sha, None, &log).unwrap_or(false) {
             eprintln!(
                 "holbuild: warning: could not fetch the log of failed run {}",
-                run.action.theory
+                run.name
             );
         }
     }
@@ -121,21 +121,19 @@ fn manifest_outputs<'a>(
     Some(outputs)
 }
 
-fn stage(dir: &Path, run: &RunSpec) -> Result<(tempfile::TempDir, PathBuf)> {
+fn stage(dir: &Path, run: &RunTarget<'_>) -> Result<(tempfile::TempDir, PathBuf)> {
     let (package, theory) = run
-        .action
-        .theory
+        .name
         .split_once(':')
         .context("run context has no package")?;
     let parent = dir.join(package);
-    fs::create_dir_all(&parent)?;
+    let cannot_create = || format!("run-action: could not create {}", parent.display());
+    fs::create_dir_all(&parent).with_context(cannot_create)?;
     let stage = tempfile::Builder::new()
         .prefix(".fetch-")
-        .tempdir_in(&parent)?;
-    fs::write(
-        stage.path().join("KEY"),
-        format!("{}\n", run.action.input_key),
-    )?;
+        .tempdir_in(&parent)
+        .with_context(cannot_create)?;
+    fs::write(stage.path().join("KEY"), format!("{}\n", run.key))?;
     fs::write(stage.path().join("CONTEXT"), format!("{}\n", run.context))?;
     Ok((stage, parent.join(theory)))
 }

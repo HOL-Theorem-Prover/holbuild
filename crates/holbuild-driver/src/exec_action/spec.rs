@@ -169,22 +169,9 @@ impl<'a> RunFields<'a> {
                     fields.dependencies.push(dependency);
                 }
                 SpecDirective::File(
-                    SpecFileRole::Input | SpecFileRole::Script | SpecFileRole::Library,
+                    role @ (SpecFileRole::Input | SpecFileRole::Script | SpecFileRole::Library),
                     file,
-                ) => {
-                    safe_relative(&file.path)?;
-                    check(
-                        file.path.starts_with(".holbuild/action-src/"),
-                        "a file is not a canonical action-src path",
-                    )?;
-                    check(hex_digest(&file.sha256), "a file's SHA-256 is malformed")?;
-                    fields.staged.push(file);
-                    if matches!(directive, SpecDirective::File(SpecFileRole::Script, _))
-                        && fields.context_source.is_none()
-                    {
-                        fields.context_source = Some(file);
-                    }
-                }
+                ) => fields.source_file(*role, file)?,
                 SpecDirective::Library {
                     target,
                     stem,
@@ -198,20 +185,24 @@ impl<'a> RunFields<'a> {
                 }
                 SpecDirective::Order { target, .. } => {
                     qualified(target)?;
+                    fields.files.push(directive);
                 }
                 SpecDirective::Load(kind, name) => match kind {
                     holbuild_core::SpecLoad::Object => object(name)?,
                     _ => safe_relative(name)?,
                 },
-                SpecDirective::Script { sha256, size } => set(
-                    &mut fields.script,
-                    SpecFile {
-                        path: SCRIPT_NAME.to_owned(),
-                        sha256: sha256.clone(),
-                        size: *size,
-                    },
-                    "script",
-                )?,
+                SpecDirective::Script { sha256, size } => {
+                    check(hex_digest(sha256), "a file's SHA-256 is malformed")?;
+                    set(
+                        &mut fields.script,
+                        SpecFile {
+                            path: SCRIPT_NAME.to_owned(),
+                            sha256: sha256.clone(),
+                            size: *size,
+                        },
+                        "script",
+                    )?;
+                }
                 SpecDirective::File(SpecFileRole::Support, file) => fields.support.push(file),
                 SpecDirective::RunLoad(name) => fields.loads.push(name),
                 SpecDirective::RunOutput(name) => fields.outputs.push(name),
@@ -223,11 +214,32 @@ impl<'a> RunFields<'a> {
                 }
             }
         }
-        fields.validate()?;
+        fields.validate(directives)?;
         Ok(fields)
     }
 
-    fn validate(&mut self) -> Result<()> {
+    fn source_file(&mut self, role: SpecFileRole, file: &'a SpecFile) -> Result<()> {
+        check(
+            file.path
+                .strip_prefix(".holbuild/action-src/")
+                .is_some_and(|path| path.contains('/') && safe_relative(path).is_ok()),
+            "a file is not a canonical action-src path",
+        )?;
+        check(hex_digest(&file.sha256), "a file's SHA-256 is malformed")?;
+        self.staged.push(file);
+        if role == SpecFileRole::Script && self.context_source.is_none() {
+            self.context_source = Some(file);
+        }
+        Ok(())
+    }
+
+    fn validate(&mut self, directives: &[SpecDirective]) -> Result<()> {
+        let mut inputs = BTreeSet::new();
+        for directive in directives {
+            if let SpecDirective::File(SpecFileRole::Input, file) = directive {
+                check(inputs.insert(&file.path), "duplicate input paths")?;
+            }
+        }
         let mut paths = BTreeSet::new();
         for file in &self.support {
             safe_relative(&file.path)?;

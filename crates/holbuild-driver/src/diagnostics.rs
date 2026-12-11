@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -30,10 +31,26 @@ pub(crate) struct FailureReport<'a> {
 }
 
 impl FailureReport<'_> {
-    pub(crate) fn render(&self) -> Failure {
+    pub(crate) fn render(&self, child_log: Option<&Path>) -> Failure {
         let lines: Vec<_> = self.log.lines().collect();
         let static_error = static_error(&self.source.path, self.source_text, &lines);
         let is_static = static_error.is_some();
+        if let Some(path) = child_log
+            && self.timeout.is_none()
+            && !is_static
+            && self
+                .scan
+                .is_none_or(|scan| scan.proofs.is_empty() && scan.terminations.is_empty())
+        {
+            return Failure {
+                detail: format!(
+                    "{FAILED}\n{}{}",
+                    exit_detail(self.code, self.log),
+                    log_tail(path)
+                ),
+                retained_log: Some(path.to_owned()),
+            };
+        }
         let failure = if let Some(timeout) = self.timeout {
             timeout_heading(timeout, &self.source.logical)
         } else {
@@ -92,20 +109,62 @@ impl FailureReport<'_> {
 impl fmt::Display for Failure {
     fn fmt(&self, writer: &mut fmt::Formatter<'_>) -> fmt::Result {
         let heading = self.detail.lines().next().unwrap_or(FAILED);
-        let additional = self
-            .detail
-            .lines()
-            .find(|line| line.contains("error:"))
-            .unwrap_or(heading);
-        if additional == heading {
-            write!(writer, "{heading} (full diagnostic above)")
-        } else {
-            write!(writer, "{heading}: {additional} (full diagnostic above)")
+        writer.write_str(heading)?;
+        if !heading.starts_with("theorem: ")
+            && let Some(theorem) = self
+                .detail
+                .lines()
+                .find_map(|line| line.strip_prefix("theorem: "))
+        {
+            write!(writer, ": theorem {theorem}")?;
         }
+        let additional = failure_excerpt(&self.detail);
+        if additional != heading {
+            write!(writer, ": {}", shorten_error(additional))?;
+        }
+        writer.write_str(" (full diagnostic above)")
     }
 }
 
 impl std::error::Error for Failure {}
+
+pub(crate) fn failure_error(detail: &str) -> String {
+    let detail = detail.strip_prefix("static error:\n").unwrap_or(detail);
+    shorten_error(failure_excerpt(detail)).into_owned()
+}
+
+fn failure_excerpt(detail: &str) -> Cow<'_, str> {
+    let excerpt = detail
+        .lines()
+        .skip_while(|line| *line != "child failure:")
+        .skip(1)
+        .take_while(|line| {
+            !line.is_empty()
+                && *line != "preceding HOL output:"
+                && !line.starts_with("instrumented log")
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if excerpt.is_empty() {
+        Cow::Borrowed(
+            detail
+                .lines()
+                .find(|line| line.contains("error:"))
+                .or_else(|| detail.lines().next())
+                .unwrap_or(FAILED),
+        )
+    } else {
+        Cow::Owned(excerpt)
+    }
+}
+
+fn shorten_error(error: Cow<'_, str>) -> Cow<'_, str> {
+    if error.len() > 300 {
+        Cow::Owned(format!("{}...", &error[..error.floor_char_boundary(297)]))
+    } else {
+        error
+    }
+}
 
 fn timeout_heading(text: &str, theory: &str) -> String {
     let mut words = text.split_whitespace().collect::<Vec<_>>();
@@ -430,6 +489,12 @@ fn write_termination_heading(
     write_span(output, path, text, definition.tactic.clone());
 }
 
+pub(crate) fn summarize_trace(text: &str) -> String {
+    let mut output = String::new();
+    append_trace(&mut output, &text.lines().collect::<Vec<_>>());
+    output
+}
+
 fn append_trace(output: &mut String, lines: &[&str]) {
     let events = || {
         lines
@@ -524,6 +589,34 @@ fn append_retained_log(output: &mut String, path: &Path, size: usize) {
         writeln!(output, "instrumented log warning: log is {size} bytes (>64 KiB); do not read the whole log.              Use the summary above; only read targeted ranges if explicitly needed.").ok();
     }
     writeln!(output, "instrumented log: {}", path.display()).ok();
+}
+
+pub(crate) fn log_tail(path: &Path) -> String {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let contents = (|| {
+        let mut file = std::fs::File::open(path)?;
+        let bytes = file.metadata()?.len();
+        file.seek(SeekFrom::Start(bytes.saturating_sub(65_536)))?;
+        let mut tail = Vec::new();
+        file.take(65_536).read_to_end(&mut tail)?;
+        Ok::<_, std::io::Error>(tail)
+    })();
+    let Ok(tail) = contents else {
+        return format!("child log was not created: {}", path.display());
+    };
+    let prefix = tail.strip_suffix(b"\n").unwrap_or(&tail);
+    let start = prefix
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, byte)| **byte == b'\n')
+        .nth(79)
+        .map_or(0, |(index, _)| index + 1);
+    format!(
+        "--- child log tail ---\n{}\n--- end child log tail ---\nchild log: {}",
+        String::from_utf8_lossy(&tail[start..]),
+        path.display()
+    )
 }
 
 #[cfg(test)]

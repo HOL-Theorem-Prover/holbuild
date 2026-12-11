@@ -12,6 +12,18 @@ cleanup() { rm -rf "$tmpdir"; }
 trap cleanup EXIT
 use_case_cache "$tmpdir/cache"
 
+(
+  cd "$HOLBUILD_ROOT"
+  "${HOLBUILD_POLY:-poly}" --error-exit --gcthreads=1 <<'SML'
+use "sml/analyser/analysis_protocol.sml";
+structure P = HolbuildAnalysisProtocol;
+val recovered = ["boundary", "theorem", "marker", "marker", "29", "64", "64",
+                 "64", "64", P.encode_proof_attrs [], "prefix", "false", ""];
+val _ = if P.split (P.join recovered) = recovered then ()
+        else raise Fail "recovered boundary lost its empty tactic field";
+SML
+) > "$tmpdir/protocol.log" 2>&1 || { cat "$tmpdir/protocol.log" >&2; exit 1; }
+
 project=$tmpdir/project
 write_simple_project "$project" analyser-response-parser
 

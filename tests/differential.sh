@@ -54,10 +54,11 @@ run() {
     use_case_cache "$TMP/cache-$side"
     cd "$P/$sub" || exit
     HOLBUILD_DUMP_KEYS="$out/portable.keys" HOLBUILD_DUMP_KEYS_TOOLCHAIN_KEY=golden-toolchain-v1 \
-      "$bin" -j1 "$@" > "$out/stdout" 2> "$out/stderr"
+      "$bin" -j"${BUILD_JOBS:-1}" "$@" > "$out/stdout" 2> "$out/stderr"
     echo "exit=$?" > "$out/status"
   )
   sed -i -E 's/finished in [0-9.]+s/finished/; s/"elapsed_ms":[0-9]+/"elapsed_ms":0/; s/elapsed=[0-9.]+s/elapsed=0s/' "$out/stdout"
+  sed -i -E 's/^(holbuild hol-phases [a-z]+)=[0-9]+$/\1=TIME/' "$out/stderr"
   sed -i -e "s|$P|PROJECT|g" -e "s|$TMP/cache-$side|CACHE|g" "$out/stdout" "$out/stderr"
   for dir in obj dep generate; do
     if [[ -d "$P/.holbuild/$dir" ]]; then cp -R "$P/.holbuild/$dir" "$out/$dir"; fi
@@ -92,12 +93,12 @@ compare() {
   rm -rf "$P/.holbuild"
   run base "$BASE_BIN" "$out/base" "$sub" build "$@"
   if [[ $(cat "$out/base/status") == exit=0 ]]; then
-    (use_case_cache "$TMP/cache-base"; cd "$P/$sub" && HOLBUILD_DUMP_KEYS="$out/base/real.keys" "$BASE_BIN" -j1 build "$@" > /dev/null 2>&1)
+    (use_case_cache "$TMP/cache-base"; cd "$P/$sub" && HOLBUILD_DUMP_KEYS="$out/base/real.keys" "$BASE_BIN" -j"${BUILD_JOBS:-1}" build "$@" > /dev/null 2>&1)
   fi
   rm -rf "$P/.holbuild"
   run new "$NEW_BIN" "$out/new" "$sub" build "$@"
   if [[ $(cat "$out/new/status") == exit=0 ]]; then
-    (use_case_cache "$TMP/cache-new"; cd "$P/$sub" && HOLBUILD_DUMP_KEYS="$out/new/real.keys" "$NEW_BIN" -j1 build "$@" > /dev/null 2>&1)
+    (use_case_cache "$TMP/cache-new"; cd "$P/$sub" && HOLBUILD_DUMP_KEYS="$out/new/real.keys" "$NEW_BIN" -j"${BUILD_JOBS:-1}" build "$@" > /dev/null 2>&1)
   fi
   verdict "$name" "$out/base" "$out/new"
 }
@@ -419,6 +420,9 @@ theory_chain theory-chain-plain
 compare theory-chain-plain . --skip-checkpoints --skip-proof-steps
 theory_chain theory-chain-proof-ir
 compare theory-chain-proof-ir . --skip-checkpoints
+theory_chain theory-chain-with-signature
+printf 'signature Helper = sig val marker : bool end\n' > "$P/src/Helper.sig"
+compare theory-chain-with-signature . --skip-checkpoints
 
 theory_spec() {
   local side=$1 bin=$2 result=$TMP/out/theory-spec/$1
@@ -560,6 +564,10 @@ printf '\n[dependencies.overlay-input-dep]\ngit = "%s"\nrev = "%s"\n' \
 write_action_theorem "$P" Overlay "Reader" overlay "ACCEPT_TAC ReaderTheory.reader"
 compare theory-dependency-input-overlay . --skip-checkpoints OverlayTheory
 
+theory_chain theory-chain-pipelined
+replace_once "$P/src/StemScript.sml" 'simp[]' '(OS.Process.sleep (Time.fromSeconds 1); ACCEPT_TAC TRUTH)'
+BUILD_JOBS=4 HOLBUILD_PIPELINE=on compare theory-chain-pipelined . --skip-checkpoints --skip-proof-steps
+
 # Both runs use the same source and per-side cache. Each starts without outputs.
 project theory-cache
 write_action_theorem "$P" Cached "" cached "ACCEPT_TAC TRUTH"
@@ -567,6 +575,7 @@ compare theory-cache-publish . --skip-checkpoints
 compare theory-cache-restore . --skip-checkpoints
 compare theory-cache-disabled . --skip-checkpoints --no-cache
 compare theory-cache-force . --skip-checkpoints --force
+
 theory_chain theory-manifest-timeouts
 cat >> "$P/holproject.toml" <<'TOML'
 tactic_timeout = 4.0
@@ -611,6 +620,15 @@ compare_cli theory-local-missing-scratch build --scratch-input "$P/missing.txt" 
 project theory-static-error
 write_action_theorem "$P" Fail "" fails "unknown_tactic"
 compare theory-static-error . --skip-checkpoints
+
+project theory-uncaught-exception
+cat > "$P/src/FailScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "Fail";
+val _ = print "child failure debug marker\n";
+val _ = raise Fail "forced child failure";
+SML
+compare theory-uncaught-exception
 
 project command-word
 module src/A.sml A
@@ -739,34 +757,50 @@ PY
 }
 
 fleet_theory() {
-  local side=$1 bin=$2 release=$3 dir=$TMP/fleet-theory-$1 result=$TMP/out/fleet-theory/$1
+  local side=$1 bin=$2 release=$3 target=${4:-LeafTheory} policy=${5:-}
+  local dir=$TMP/fleet-theory-$1 result=$TMP/out/fleet-theory/$1
   mkdir -p "$result"
   rm -rf "$P/.holbuild"
-  if ! (cd "$P" && "$ROOT/remote-exec/local-fleet" --workers 1 --keep --dir "$dir" \
-      --toolchain "$FLEET_TOOLCHAIN" --client "$bin" --coordinator "$ROOT" \
-      --worker "$ROOT" --release-fixture "$release" -- \
+  if ! (cd "$P" && HOLBUILD_PIPELINE=off "$ROOT/remote-exec/local-fleet" \
+      --workers 1 --keep --dir "$dir" --toolchain "$FLEET_TOOLCHAIN" \
+      --client "$bin" --coordinator "$ROOT" --worker "$ROOT" \
+      --release-fixture "$release" -- \
       sh -c 'holbuild -j1 --max-heap 768 build --remote-exec "$LOCAL_FLEET_URL" \
-        --remote-only --skip-checkpoints LeafTheory') > "$dir.stdout" 2> "$dir.log"; then
-    cat "$dir.log" >&2
+        --remote-only --skip-checkpoints "$@"' sh ${policy:+"$policy"} "$target") > "$dir.stdout" 2> "$dir.log"; then
+    cat "$dir.stdout" "$dir.log" >&2
     return 1
   fi
-  local theory extension
-  for theory in StemTheory LeafTheory; do
+  local stem extension
+  local -a stems=(src/StemTheory src/LeafTheory)
+  if [[ $target == useTheory ]]; then
+    stems=(src/a/yTheory src/b/bTheory src/top/useTheory)
+  fi
+  for stem in "${stems[@]}"; do
     for extension in sig sml dat; do
-      test -s "$P/.holbuild/obj/src/$theory.$extension" || return 1
-      cp "$P/.holbuild/obj/src/$theory.$extension" "$result/"
+      if [[ $policy == --check-only && $stem == src/LeafTheory ]]; then
+        test ! -e "$P/.holbuild/obj/$stem.$extension" || return 1
+      else
+        test -s "$P/.holbuild/obj/$stem.$extension" || return 1
+        cp "$P/.holbuild/obj/$stem.$extension" "$result/"
+      fi
     done
   done
-  python3 - "$dir" "$result" <<'PY'
+  python3 - "$dir" "$result" "$target" "$policy" <<'PY'
 import csv
 import hashlib
 from pathlib import Path
 import sys
 
-fleet, result = map(Path, sys.argv[1:])
+fleet, result = map(Path, sys.argv[1:3])
+target = sys.argv[3]
+check_only = sys.argv[4] == "--check-only"
 with (fleet / "tables" / "actions.csv").open(newline="") as stream:
     actions = sorted(csv.DictReader(stream), key=lambda row: row["theory"])
-assert [row["theory"] for row in actions] == ["fleet-theory:LeafTheory", "fleet-theory:StemTheory"]
+names = [row["theory"] for row in actions]
+if target == "useTheory":
+    assert "order:useTheory" in names, names
+else:
+    assert names == ["fleet-theory:LeafTheory", "fleet-theory:StemTheory"], names
 rows = []
 for row in actions:
     assert row["state"] == "done" and row["attempts"] == "1", {
@@ -776,6 +810,9 @@ for row in actions:
     key, ac_key, spec = (row[field] for field in ("input_key", "ac_key", "spec_sha256"))
     data = (fleet / "remote" / "cas" / spec).read_bytes()
     assert hashlib.sha256(data).hexdigest() == spec
+    if check_only and label.endswith(":LeafTheory"):
+        assert b"option check-only=true\n" in data
+        assert not (fleet / "remote" / "ac" / ac_key).exists()
     (result / f"{label}.spec").write_bytes(data)
     rows.append(f"{label} {key} {ac_key} {spec}\n")
 (result / "action-keys").write_text("".join(rows))
@@ -821,6 +858,34 @@ SML
   fi
   if fleet_theory rust-exec "$BASE_BIN" "$release"; then
     verdict fleet-theory-exec-action "$TMP/out/fleet-theory/base" "$TMP/out/fleet-theory/rust-exec"
+  else
+    failed=1
+  fi
+  if fleet_theory check-base "$BASE_BIN" "$ROOT" LeafTheory --check-only \
+     && fleet_theory check-new "$NEW_BIN" "$ROOT" LeafTheory --check-only \
+     && fleet_theory check-exec "$BASE_BIN" "$release" LeafTheory --check-only; then
+    verdict fleet-check-only "$TMP/out/fleet-theory/check-base" "$TMP/out/fleet-theory/check-new"
+    verdict fleet-check-only-exec "$TMP/out/fleet-theory/check-base" "$TMP/out/fleet-theory/check-exec"
+  else
+    failed=1
+  fi
+  # shellcheck source=cases/holmake-load-order/fixture.sh
+  source "$ROOT/tests/cases/holmake-load-order/fixture.sh"
+  write_load_order_fixture "$TMP/load-order"
+  P=$TMP/load-order/project
+  if fleet_theory order-base "$BASE_BIN" "$ROOT" useTheory; then
+    for side in driver exec both; do
+      bin=$BASE_BIN
+      fixture=$ROOT
+      if [[ $side != exec ]]; then bin=$NEW_BIN; fi
+      if [[ $side != driver ]]; then fixture=$release; fi
+      if fleet_theory "order-$side" "$bin" "$fixture" useTheory; then
+        verdict "fleet-holmake-load-order-$side" "$TMP/out/fleet-theory/order-base" \
+          "$TMP/out/fleet-theory/order-$side"
+      else
+        failed=1
+      fi
+    done
   else
     failed=1
   fi

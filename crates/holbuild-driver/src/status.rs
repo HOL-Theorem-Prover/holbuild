@@ -169,14 +169,14 @@ struct DebugArtifacts<'a> {
 }
 
 #[derive(Serialize)]
-struct Failure<'a> {
-    kind: &'static str,
+pub(crate) struct Failure<'a> {
+    pub(crate) kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    theorem: Option<&'a str>,
+    pub(crate) theorem: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     source_file: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    source_line: Option<usize>,
+    pub(crate) source_line: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     plan_position: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -190,7 +190,7 @@ struct Failure<'a> {
 }
 
 impl<'a> Failure<'a> {
-    fn read(detail: &'a str, source: Option<&'a str>) -> Self {
+    pub(crate) fn read(detail: &'a str, source: Option<&'a str>) -> Self {
         let lines = || {
             detail.lines().filter(|line| {
                 let numbered = line

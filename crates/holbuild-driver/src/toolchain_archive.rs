@@ -28,15 +28,23 @@ pub(crate) struct ToolchainArchive<'a> {
 
 impl<'a> ToolchainArchive<'a> {
     pub(crate) fn new(remote: &'a CacheClient, final_dir: &Path, key: &str) -> Result<Self> {
+        let identity = Self::identity(final_dir, key)?;
+        Ok(Self { remote, identity })
+    }
+
+    pub(crate) fn identity(final_dir: &Path, key: &str) -> Result<String> {
         let holdir = physical_holdir(final_dir)?;
         let os = platform_value("uname", "-s");
         let arch = platform_value("uname", "-m");
         let libc = platform_value("getconf", "GNU_LIBC_VERSION");
-        let identity = format!(
+        Ok(format!(
             "{FORMAT}\ntoolchain-key={key}\nholdir={}\nplatform-os={os}\nplatform-arch={arch}\nplatform-libc={libc}",
             holdir.display(),
-        );
-        Ok(Self { remote, identity })
+        ))
+    }
+
+    pub(crate) fn remote_key(&self) -> String {
+        holbuild_core::remote_action_key(&self.identity)
     }
 
     pub(crate) fn prepare<T>(

@@ -107,7 +107,16 @@ impl<R: BufRead> BatchEventReader<R> {
                 .body
                 .by_ref()
                 .take(EVENT_BYTES + 1)
-                .read_until(b'\n', &mut self.line)?;
+                .read_until(b'\n', &mut self.line);
+            if let Err(error) = &read
+                && !self.line.is_empty()
+            {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("truncated remote event: {error}"),
+                ));
+            }
+            let read = read?;
             if read == 0 {
                 return Ok(None);
             }
