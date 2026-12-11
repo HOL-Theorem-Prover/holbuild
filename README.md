@@ -395,7 +395,10 @@ Install the standalone Python module with `pip install ./python`. Its
 same build invocation and the current checkout without starting a process.
 Marked records require the exact argument list, including any
 submission-only flags, so a caller need not reparse holbuild's command line.
-It returns no record when the inputs cannot be verified. The build or probe
+It returns no record when the inputs cannot be verified. Both readers require
+evidence of the selected Poly/ML runtime. Currently that evidence is captured
+for direct, dynamically linked Poly/ML launches on glibc. Wrappers and other
+unverified installations use the ordinary build path. The build or probe
 request still needs to check the edited script's own dependency declarations.
 Like a plan record, it checks the files planning read in pinned HOL and git
 dependency checkouts, but does not detect files added there by hand.
