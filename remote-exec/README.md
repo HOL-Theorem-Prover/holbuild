@@ -1448,7 +1448,7 @@ the migration-only image before deploying a coordinator that uses the column.
 That coordinator can roll back to the migration-only image with `0021` still
 applied. To start an older image that runs migrations at startup, first
 downgrade to `0020` using the migration image, after stopping coordinators
-that use the column.
+that use the column. The schema downgrade discards any stored deadlines.
 
 ## Local test fleet
 
