@@ -437,6 +437,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                  phases := ("scratchcopyn", LargeInt.fromInt (!copied)) :: !phases))
       end
     val run_log = ref NONE
+    val run_stream_log = ref NONE
     fun build_log () =
       case !run_log of
           SOME path => path
@@ -523,7 +524,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         fun count (name, n) = if !n > 0 then [(name, LargeInt.fromInt (!n))] else []
         val drops = count ("rstdropn", Actions.dropped_checkpoints) @ count ("rstmodrejn", Actions.rejected_heap_modules) @
                     count ("pubckptn", Actions.published_checkpoints) @ count ("pubgetn", Actions.publish_remote_reads) @
-                    count ("pubrecwhy", Actions.published_record)
+                    count ("pubrecwhy", Actions.published_record) @ count ("manifestbumps", HolbuildCache.manifest_bumps)
         val admission = if admitted = 0 then [] else [("holadmit", admission_ms)]
         val active =
           case if early then !hol_phase_start else NONE of
@@ -658,16 +659,21 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       in
         (* The coordinator may have checked the cache already; a run that
            another worker finished since needs no HOL. *)
-        if Remote.run_already_done remote (#run_key spec) (#outputs spec) then "cached"
+        if not (#streams spec) andalso null (#staged spec) andalso Remote.run_already_done remote (#run_key spec) (#outputs spec)
+        then "cached"
         else
           let
             val _ = check_cancelled ()
             val tc = verified_toolchain
               (fn () => toolchain (#toolchain spec)) (fn () => Run.run_text_value spec "toolchain") "run"
             val log = OS.Path.concat(root, ".holbuild/run.log")
+            fun record_usage {cpu_ms, peak_mb} =
+              (peak := SOME peak_mb; phases := ("holcpu", cpu_ms) :: !phases)
           in
             run_log := SOME log;
-            Run.exec_run ((fn f => phase "hol" f), (fn f => phase "publish" f)) check_cancelled remote root tc spec log;
+            Run.exec_run (phase "hol", phase "publish")
+              check_cancelled remote root tc spec log
+              {set_stream_log = fn result => run_stream_log := SOME result, record_usage = record_usage};
             "built"
           end
       end
@@ -738,11 +744,17 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
            leaves the dependencies' records unread until they are wanted. *)
         val cone_record = if cone_records andalso light_hydrate then Option.map (Run.cone_record_path cache root tc) (#deps_bundle spec) else NONE
         val generation = Option.mapPartial (fn _ => Run.cone_generation cache) cone_record
+        fun mark_cone_phase name = phases := (name, 1) :: !phases
         val known_cone =
           case (cone_record, generation) of
-              (SOME path, SOME settled) => Run.read_cone_record cache path settled
+              (SOME path, SOME settled) =>
+                (case Run.read_cone_record cache path settled of
+                     Run.ConeRecorded cone => (mark_cone_phase "conehit"; SOME cone)
+                   | Run.ConeStale => (mark_cone_phase "conestale"; NONE)
+                   | Run.ConeUnsettled => (mark_cone_phase "coneskip"; NONE)
+                   | Run.ConeAbsent => NONE)
+            | (SOME _, NONE) => (mark_cone_phase "coneskip"; NONE)
             | _ => NONE
-        val _ = if isSome known_cone then phases := ("conehit", 1) :: !phases else ()
         (* The saved state starts loading once the source is in place: on a
            recorded cone, before the light hydrate's dependency walk. *)
         fun start_preload () =
@@ -862,10 +874,12 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                               (SOME path, SOME settled, SOME cone, SOME {hints, ...}) =>
                                 (* An empty base list is the probe's fallback, not the toolchain's. *)
                                 if not disk_manifest andalso Binarymap.numItems (hints ()) = 0 andalso
-                                   not (null (!base_loaded)) andalso
-                                   (Actions.test_pause "HOLBUILD_TEST_CONE_WRITE_PAUSE";
-                                    Run.write_cone_record cache path settled cone)
-                                then phases := ("conewrite", 1) :: !phases else ()
+                                   not (null (!base_loaded))
+                                then
+                                  (Actions.test_pause "HOLBUILD_TEST_CONE_WRITE_PAUSE";
+                                   phases := (if Run.write_cone_record cache path settled cone then "conewrite"
+                                              else "coneskip", 1) :: !phases)
+                                else ()
                             | _ => ()
                       in
                         (cutoff, if disk_manifest then NONE
@@ -1073,6 +1087,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val key = Modules.outline_action_key (#input_key action)
         fun file name = OS.Path.concat (outline_snapshot, name)
         val _ = Modules.snapshot_outline stage logical outline_snapshot
+        val dat = file (logical ^ ".dat")
+        val _ = Actions.read_dat_parent_hashes dat
         val published_sml = file "published.sml"
         val _ = Base.copy_rewriting_path {src = file (logical ^ ".sml"), dst = published_sml,
                                      replacements = Checkpoints.stage_dat_replacements stage logical
@@ -1084,7 +1100,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         (* An entry left from an earlier outline would stay in its place. *)
         HolbuildCache.remove_action cache key;
         Cache.publish_theory_cache (Cache.cache_warning_subject logical (#source_file action)) key (ProofSetup.tactic_timeout policy)
-          (file (logical ^ ".sig")) published_sml (file (logical ^ ".dat")) NONE [] metadata;
+          (file (logical ^ ".sig")) published_sml dat NONE [] metadata;
         let val manifest = Inputs.local_entry_manifest key
         in
           ignore (Inputs.upload_entry_blobs remote (fn _ => false) manifest);
@@ -1469,7 +1485,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         if ProofSetup.checks_only policy then () else
           (phase "check" (fn () =>
              (* The retry restores the remote's parents when local copies are stale. *)
-             (if Inputs.drop_stale_dep_copies false remote (Inputs.theory_spec_deps spec) (Inputs.dat_records_parent (Base.in_root root (#data_path (#outputs spec))))
+             (if Inputs.drop_stale_dep_copies false remote (Inputs.theory_spec_deps spec)
+                   (Inputs.dat_records_parent (Base.in_root root (#data_path (#outputs spec))))
               then raise Inputs.ActionFailed (Inputs.PublishFailure, "built against out-of-date local copies of its parents")
               else ();
               phase "publish" (fn () => Inputs.check_remote_publication remote root spec);
@@ -1690,7 +1707,12 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                    | e => raise Inputs.action_failed (Inputs.InputMissing ["theory " ^ key])
                                   ("dependency " ^ target ^ " (" ^ key ^ ") is not restorable from the cache: " ^
                                    General.exnMessage e)
-            val recorded = Actions.parse_dat_parent_hashes (Actions.read_dat_header (staged ^ ".dat"))
+            val recorded = Actions.read_dat_parent_hashes (staged ^ ".dat")
+              handle Actions.DatParentHeaderError msg =>
+                if dir = outline_staging then
+                  (Cache.cache_trace ("ignoring outline for " ^ target ^ ": " ^ msg);
+                   raise Inputs.ActionFailed (Inputs.InputMissing ["theory " ^ key], msg))
+                else abandon ("dependency " ^ target ^ ": " ^ msg)
           in
             List.all
               (fn dep =>
@@ -1913,6 +1935,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val result =
           ((run (), NONE)
            handle Inputs.ActionFailed failure => ("failed", SOME failure)
+                | Actions.DatParentHeaderError msg => ("failed", SOME (Inputs.PublishFailure, msg))
                 | HolbuildRemoteCache.Unavailable msg => ("failed", SOME (Inputs.classify_failure Inputs.UnavailableFailure msg))
                 | e => ("failed", SOME (Diagnostics.exception_failure e)))
       in
@@ -1950,7 +1973,11 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           if reported orelse not (!HolbuildActionSandbox.child_completed) then () else
           (Option.app (fn msg => append_to_log (build_log ()) ("holbuild: pipeline: building plain: " ^ msg)) (!fallback);
            Option.app (fn (_, msg) => append_to_log (build_log ()) ("holbuild: exec-action failed: " ^ msg)) failure)
-        val log = if reported then NONE else phase "log" upload_log
+        val log =
+          if reported then NONE
+          else case !run_stream_log of
+                   SOME result => SOME result
+                 | NONE => phase "log" upload_log
         (* The share pause holds after log upload and before staging.
            Upload the log before checkpoints can trip the cache breaker.
            Interrupted actions report before sharing because the worker
@@ -2073,7 +2100,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
          " modules_ms=" ^ LargeInt.toString ms ^
          " modules_installed=" ^ Int.toString installed ^ "/" ^ Int.toString missing ^
          " modules_probed=" ^ Int.toString probed ^ " modules_fetched=" ^ Int.toString fetched ^
-         " modules_published=" ^ Int.toString published ^ trace ^ "\n")
+         " modules_published=" ^ Int.toString published ^
+         " manifestbumps=" ^ Int.toString (!HolbuildCache.manifest_bumps) ^ trace ^ "\n")
   in
     case failure of
         NONE => 0
@@ -2114,7 +2142,7 @@ fun export_heap tc (project : HolbuildProject.t) plan output heap_kind =
     val argv = base_args @ exe_args @ ["-o", output] @ buildheap_args heap_kind plan
     val _ = Base.ensure_dir stage
     val _ = Base.ensure_parent output
-    val status = HolbuildToolchain.run_in_dir_to_file (#root project) argv log
+    val status = HolbuildToolchain.run_hol_in_dir_to_file (#root project) argv log
                  handle HolbuildToolchain.Error msg => raise Base.Error msg
   in
     if HolbuildToolchain.success status then

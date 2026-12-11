@@ -28,7 +28,7 @@ from remote_exec.membership import Membership, check_plain_http
 from . import client, runner, telemetry
 from .client import COORDINATOR_ERRORS, Coordinator
 from .lifecycle import Drain, DrainStopped
-from .protection import Protection
+from .protection import MAX_PROTECTION_MINUTES, MIN_PROTECTION_MINUTES, PROTECTION_MINUTES, Protection
 from .releases import MIN_SANDBOX_RELEASE, RELEASE, Releases
 from .telemetry import Phases, child_charge
 
@@ -110,6 +110,13 @@ def ahead_wait_seconds(text: str) -> int:
     if seconds <= 0:
         raise argparse.ArgumentTypeError(f"{text} must be a positive whole number of seconds")
     return seconds
+
+
+def protection_minutes(text: str) -> int:
+    minutes = int(text)
+    if not MIN_PROTECTION_MINUTES <= minutes <= MAX_PROTECTION_MINUTES:
+        raise argparse.ArgumentTypeError(f"{text} must be between {MIN_PROTECTION_MINUTES} and {MAX_PROTECTION_MINUTES}")
+    return minutes
 
 
 def drain_seconds(text: str) -> float:
@@ -238,6 +245,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "at exit, to keep a scaler from stopping a busy worker",
     )
     parser.add_argument(
+        "--protection-minutes", type=protection_minutes,
+        default=os.environ.get("REMOTE_EXEC_PROTECTION_MINUTES") or PROTECTION_MINUTES,
+        help="how long each ECS scale-in protection grant lasts; ECS refuses renewals while a scale-in or rolling "
+        "deployment wants the task, so a busy task holds it at most this long after the last accepted renewal "
+        f"(default: $REMOTE_EXEC_PROTECTION_MINUTES, else {PROTECTION_MINUTES})",
+    )
+    parser.add_argument(
         "--name", default=worker_name(os.environ.get("REMOTE_EXEC_IMAGE")),
         help="worker name in leases (default: the host's boot id's first 8 characters and /, then host:pid, then @ "
         "and the image digest's first 12 hex digits when REMOTE_EXEC_IMAGE names the image as "
@@ -308,7 +322,8 @@ def main() -> None:
                 memory.initialize_budget(args.cooperate_margin_gib)
             except (OSError, ValueError) as error:
                 sys.exit(f"initializing {args.cooperate_dir}/budget: {error}")
-    runner.LEGACY_MANIFESTS.retire_records(os.environ["HOLBUILD_CACHE"])
+    if not args.cone_records:
+        runner.LEGACY_MANIFESTS.retire_records(os.environ["HOLBUILD_CACHE"])
     charge = child_charge(args.max_heap)
     try:
         host: telemetry.HostTelemetry | None = telemetry.HostTelemetry(
@@ -335,6 +350,7 @@ def main() -> None:
     protection = Protection(
         None if args.checks_only else args.protection_cmd,
         None if args.checks_only else os.environ.get("ECS_AGENT_URI"),
+        minutes=args.protection_minutes,
     )
     tiers = list(dict.fromkeys([args.tier, *args.also_claim]))
     phases = Phases()

@@ -54,8 +54,8 @@ datatype build_mode =
   | RunAction of HolbuildCliRunAction.mode
   | RemoteExec of HolbuildRemoteBuild.request
 
-fun remote_prebuild_mode url remote_only =
-  RemoteExec {url = url, remote_only = remote_only, detach = false, attach = NONE, priority = 0,
+fun remote_prebuild_mode url remote_only priority =
+  RemoteExec {url = url, remote_only = remote_only, detach = false, attach = NONE, priority = priority,
               speculative_loading = NONE, probe = NONE, resubmit_args = "prebuild" :: CommandLine.arguments ()}
 
 fun default_node_timeouts proof_scope (project : HolbuildProject.t) index entry_plan plan =
@@ -482,8 +482,23 @@ fun action_spec_command tc cli_jobs args =
   end
 
 fun run_action_command tc cli_jobs args =
-  let val (mode, parsed) = HolbuildCliRunAction.parse tc args
-  in prebuild (RunAction mode) tc cli_jobs parsed end
+  let
+    val (mode, (flags, targets)) = HolbuildCliRunAction.parse tc args
+    val request =
+      case mode of HolbuildCliRunAction.Export request => request
+                 | HolbuildCliRunAction.Remote {request, ...} => request
+  in
+    if null (#stages request) then prebuild (RunAction mode) tc cli_jobs (flags, targets)
+    else
+      let
+        val project = Project.load ()
+        val {index, components} = Project.prepare_source_index "run-action" (Project.resolution_for_toolchain tc) project
+        val targets = BP.unique_strings (targets @ HolbuildBuildExecRemoteClient.run_stage_targets request index)
+      in
+        run_once (RunAction mode) tc cli_jobs (SOME {project = project, index = index, components = components})
+          (flags, targets)
+      end
+  end
 
 fun build_iteration_error_message exn =
   case exn of

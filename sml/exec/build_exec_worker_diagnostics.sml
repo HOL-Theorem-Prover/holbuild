@@ -138,7 +138,7 @@ val memory_cause : string option ref = ref NONE
    raised lost a process to the OOM killer, which the child can't report
    itself.  The peak is that of the largest child this process waited for so
    far, which a killed child, unlike the exporter's report, still has. *)
-fun classify_run_failure_with_status (child_failed, signal) stage log_path oom_before msg =
+fun classify_run_failure_with_logs (child_failed, signal) stage logs oom_before msg =
   let
     (* The victim need not be the child itself: a process it started (a
        nested HOL, a prover) can be killed while the child catches the error
@@ -163,8 +163,8 @@ fun classify_run_failure_with_status (child_failed, signal) stage log_path oom_b
        else [])
     val diagnostic = HolbuildStatus.without_source_excerpts msg
     val out_of_store = String.isSubstring "Run out of store" diagnostic orelse
-                       log_contains_with_tail (size "Run out of store")
-                         (fn _ => String.isSubstring "Run out of store") log_path
+                       List.exists (log_contains_with_tail (size "Run out of store")
+                         (fn _ => String.isSubstring "Run out of store")) logs
     val _ =
       memory_cause :=
         (case (Option.isSome oom_kills, out_of_store) of
@@ -176,7 +176,7 @@ fun classify_run_failure_with_status (child_failed, signal) stage log_path oom_b
     val failure =
       if Option.isSome oom_kills orelse out_of_store then
         (if tactic_timed_out then Inputs.TacticTimeoutFailure else Inputs.MemoryFailure)
-      else if (if child_failed then child_reports_no_space log_path orelse Inputs.disk_full stage
+      else if (if child_failed then List.exists child_reports_no_space logs orelse Inputs.disk_full stage
                else String.isSubstring Inputs.no_space diagnostic) then Inputs.DiskFailure
       else if tactic_timed_out then Inputs.TacticTimeoutFailure
       else if not child_failed orelse Option.isSome signal then Inputs.InternalFailure
@@ -184,6 +184,9 @@ fun classify_run_failure_with_status (child_failed, signal) stage log_path oom_b
   in
     (failure, String.concatWith "\n" (msg :: kill_notes))
   end
+
+fun classify_run_failure_with_status status stage log_path oom_before msg =
+  classify_run_failure_with_logs status stage [log_path] oom_before msg
 
 fun classify_run_failure child_status stage log_path oom_before msg =
   let

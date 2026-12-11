@@ -46,6 +46,7 @@ fun remove_action root key = HolbuildFSCacheBackend.remove_action (filesystem_ca
 fun manifest_generation root = HolbuildFSCacheBackend.manifest_generation (filesystem_cache root)
 fun manifests_settled root = HolbuildFSCacheBackend.manifests_settled (filesystem_cache root)
 fun with_manifest_mutation root f = HolbuildFSCacheBackend.with_manifest_mutation (filesystem_cache root) f
+val manifest_bumps = HolbuildFSCacheBackend.manifest_bumps
 fun touch_action root key = HolbuildFSCacheBackend.touch_action (filesystem_cache root) key
 fun has_blob root hash = HolbuildFSCacheBackend.has_blob (filesystem_cache root) hash
 fun verify_blob root hash = HolbuildFSCacheBackend.verify_blob (filesystem_cache root) hash
@@ -263,9 +264,8 @@ fun action_modified action_dir =
   handle OS.SysErr _ => (SOME (FS.modTime action_dir) handle OS.SysErr _ => NONE)
 
 fun entry_exists path =
-  ((Posix.FileSys.lstat path; true)
-   handle e as OS.SysErr (_, SOME err) =>
-            if err = Posix.Error.noent then false else raise e)
+  ((ignore (Posix.FileSys.lstat path); true)
+   handle e => if missing_entry e then false else raise e)
 
 fun collect_live_actions cutoff root candidates =
   let

@@ -74,6 +74,43 @@ cp "${action_files[0]}" "$original_action"
 cp "${cas_files[0]}" "$original_archive"
 published_put_count=$(grep -c '^PUT ' "$request_log")
 
+restore_only() {
+  local name=$1 expected=$2
+  shift 2
+  local status=0
+  (
+    cd "$project" || exit
+    export HOLBUILD_COMMAND_RECORD="$tmpdir/$name.json" HOLBUILD_COMMAND_RECORD_PID="$BASHPID"
+    exec "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$@" buildhol --remote-only
+  ) > "$tmpdir/$name.out" 2> "$tmpdir/$name.err" || status=$?
+  [[ $status == "$expected" ]] || { cat "$tmpdir/$name.err" >&2; return 1; }
+  require_grep '"local_hol_starts":[[:space:]]*0,' "$tmpdir/$name.json"
+  if [[ $expected == 75 ]]; then
+    require_grep 'seed this cache with holbuild buildhol' "$tmpdir/$name.err"
+  fi
+}
+
+requests_before=$(wc -l < "$request_log")
+restore_only ready 0 --remote-cache "$remote_url"
+[[ $(< "$tmpdir/ready.out") == "$published_holdir" ]]
+entry=$(dirname "$published_holdir")
+heap=$published_holdir/bin/hol.state
+mv "$heap" "$tmpdir/hidden-heap"
+restore_only no-heap 75 --remote-cache "$remote_url"
+require_no_file "$heap"
+mv "$tmpdir/hidden-heap" "$heap"
+mv "$entry/analysers" "$tmpdir/hidden-analysers"
+restore_only no-analyser 75 --remote-cache "$remote_url"
+require_no_file "$entry/analysers"
+mv "$tmpdir/hidden-analysers" "$entry/analysers"
+mv "$entry" "$tmpdir/hidden-entry"
+restore_only archive-only 75 --remote-cache "$remote_url"
+restore_only absent 75
+require_no_file "$entry"
+mv "$tmpdir/hidden-entry" "$entry"
+[[ $(wc -l < "$request_log") == "$requests_before" ]]
+[[ $(wc -l < "$build_count") -eq 1 ]]
+
 rm "$(dirname "$published_holdir")/theory-toolchain"
 restore_log=$tmpdir/restore.log
 (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" buildhol) > "$restore_log" 2>&1

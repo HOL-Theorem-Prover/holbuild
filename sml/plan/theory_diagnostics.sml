@@ -997,14 +997,24 @@ fun statement_error_source source_path source_text boundaries {source_name, stat
                      else ""
                  | _ => "")
       end
+    fun origin_location origin following =
+      case (String.fields (fn c => c = #":") origin, following) of
+          ([_, ""], line :: _) =>
+            if String.isSuffix ":" line andalso
+               List.exists (fn prefix => String.isPrefix prefix line)
+                 ["  at ", "  on ", "  between ", "  roughly "]
+            then String.substring (line, 2, size line - 3)
+            else ""
+        | (_ :: location :: _, _) => location
+        | _ => ""
   in
     case (excerpt, Option.map (String.fields (fn c => c = #"\t")) statement_location) of
-        (header :: origin :: _, SOME [file, binding, line, marked_origin]) =>
+        (header :: origin :: following, SOME [file, binding, line, marked_origin]) =>
           if header = statement_error_header andalso file = String.toString source_name
              andalso marked_origin = String.toString origin then
-            (case (String.fields (fn c => c = #":") origin, decimal line) of
-                 (_ :: location :: _, SOME line) => locate binding line location
-               | _ => "")
+            (case decimal line of
+                 SOME line => locate binding line (origin_location origin following)
+               | NONE => "")
           else ""
       | _ => ""
   end

@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractAsyncContextManager, contextmanager
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
@@ -18,6 +18,8 @@ if TYPE_CHECKING:
     import pytest
     from sqlalchemy.engine import Engine
     from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+
+    from remote_exec.coordinator import _RankingRead
 
 CLIENT_TOKEN = "client-secret"
 WORKER_TOKEN = "worker-secret"
@@ -54,6 +56,21 @@ class ExplainResult(BaseModel):
 _EXPLAIN_RESULTS = TypeAdapter(list[ExplainResult])
 
 
+def pause_first_empty_ranking(
+    coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch, ranked: asyncio.Event, resume: asyncio.Event,
+) -> None:
+    current_ranking = coordinator._current_ranking
+
+    async def pause_first_read(tiers: tuple[str, ...], *, after: float = 0) -> _RankingRead:
+        reading = await current_ranking(tiers, after=after)
+        if not ranked.is_set():
+            assert not reading.ranking.heap
+            ranked.set()
+            await resume.wait()
+        return reading
+
+    monkeypatch.setattr(coordinator, "_current_ranking", pause_first_read)
+
 async def explain(
     connection: AsyncConnection, statement: Executable, parameters: Mapping[str, SqlParameter], *,
     buffers: bool = False,
@@ -78,6 +95,27 @@ def sql_listener(engine: Engine, name: str, callback: Callable[..., None]) -> It
         yield
     finally:
         event.remove(engine, name, callback)
+
+
+@contextmanager
+def watch_batch_turn(
+    coordinator: Coordinator, batch_id: UUID, monkeypatch: pytest.MonkeyPatch, *, requests: int = 1,
+) -> Iterator[asyncio.Event]:
+    enter = coordinator.batch_turns.enter
+    requested = asyncio.Event()
+    remaining = requests
+
+    def observe(batch: UUID, *, shared: bool = False) -> AbstractAsyncContextManager[None]:
+        nonlocal remaining
+        if batch == batch_id:
+            remaining -= 1
+            if remaining == 0:
+                requested.set()
+        return enter(batch, shared=shared)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(coordinator.batch_turns, "enter", observe)
+        yield requested
 
 
 def input_key(name: str) -> str:

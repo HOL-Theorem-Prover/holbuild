@@ -1110,7 +1110,7 @@ def scripted_main(
     monkeypatch.setattr(cli, "IDLE_EXIT_SECONDS", idle_exit)
     events: list[str] = []
     protection = ScriptedProtection(events, fresh, clears, spells=spells)
-    monkeypatch.setattr(cli, "Protection", lambda *_: protection)
+    monkeypatch.setattr(cli, "Protection", lambda *_, **__: protection)
     works = [True] * claims if isinstance(claims, int) else claims
     left = [ClaimResult(action=claim()) if work else ClaimResult(timed_out=not failed) for work in works]
 
@@ -1673,6 +1673,15 @@ def test_worker_logs_the_action_it_runs_with_its_batch(
 
     assert server.completed == [RECORD]
     assert line in capsys.readouterr().err.splitlines()
+
+
+@pytest.mark.parametrize(("args", "bumped"), [((), True), (("--cone-records",), False)])
+def test_only_a_worker_without_cone_records_bumps_the_generation_as_it_starts(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch, args: tuple[str, ...], bumped: bool,
+) -> None:
+    monkeypatch.setattr(runner, "LEGACY_MANIFESTS", runner.LegacyManifests())
+    scripted_main(tmp_path, server, monkeypatch, [True], 0, args=args)
+    assert (tmp_path / "cache" / "action-locks" / "manifests.generation").exists() == bumped
 
 
 def test_an_action_with_cone_records_off_still_retries_an_owed_generation_bump(

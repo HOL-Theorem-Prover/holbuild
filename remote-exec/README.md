@@ -187,7 +187,7 @@ A worker:
 docker run -e REMOTE_EXEC_WORKER_TOKEN=... -e HOLBUILD_REMOTE_CACHE_CURL_CONFIG_CONTENT='user = "user:pass"' \
   holbuild-remote-exec worker --coordinator https://exec.example.org --remote-cache https://cache.example.org \
   --cache-limit-gb 200 [--cache-min-free-gb 16] [--tier standard|high] [--also-claim standard] [--max-heap MB] [--cooperate-dir DIR] \
-  [--share-heaps | --share-deps-heap] [--holbuild-releases-dir DIR] [--protection-cmd COMMAND] [--claim-wait-seconds 20] \
+  [--share-heaps | --share-deps-heap] [--holbuild-releases-dir DIR] [--protection-cmd COMMAND] [--protection-minutes 180] [--claim-wait-seconds 20] \
   [--drain-seconds 20] [--host-rank 0]
 ```
 
@@ -642,6 +642,11 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   Refreshing an exhausted ranking waits outside the claim transaction.
   Shared reads publish their result and clear their slot before completing:
   a stale completed task must not keep callers spinning while its cleanup waits.
+  When an ordinary slot opens, only workers on that host recheck for room.
+  Pending grants count when choosing who to wake. The packing cutoff uses
+  committed room. A worker that cannot use a wake at poll entry passes it on.
+  A build poll opens a transaction only if the ranking offers eligible work
+  and selects again after checking out a connection.
   Ahead-only notifications wake capable claims without making ordinary idle
   workers retry, and peer batches invalidate ahead reads only when they opted in.
   Claims select with `FOR UPDATE SKIP LOCKED`,
@@ -980,15 +985,20 @@ change. The worker passes the flag only with `REMOTE_EXEC_CONE_RECORDS=1`
 (or `--cone-records`), off by default: a worker image without the guard below
 changes manifests unseen through older releases, so set the variable only once
 every worker sharing a host's cache runs a guarded image, and unset it before
-rolling back to one without the guard. Use the variable rather than the flag,
-which an older image would refuse.
+rolling back to one without the guard. Coming back from such a rollback, start
+the guarded workers with the variable unset first, and set it only once every
+worker sharing a host's cache logged `cone records: generation bumped as a
+worker without cone records started`. Use the
+variable rather than the flag, which an older image would refuse.
 
 The guard is always on. While a release older than 0.15.53 runs (an action,
 or the cache sweep), the worker holds
 `<HOLBUILD_CACHE>/action-locks/legacy-manifests.lock` shared, so no record
 is read or written meanwhile, and changes the generation as the first one
-starts and after the last one exits. The worker also changes the generation as it starts, since one without
-this guard may have run older releases on the cache. A change that fails, say
+starts and after the last one exits. A worker started without cone records also changes the generation as it
+starts, since one without this guard may have run older releases on the cache; one started with them doesn't,
+so a host's records outlive worker restarts. Each change logs `cone records: generation bumped` and its cause.
+A change that fails, say
 on a full disk, keeps the lock held and records off until a retry before a
 later action succeeds; with no space for a new token it removes the old one
 instead, which leaves records off until a check starts a fresh one. An older
@@ -1005,10 +1015,19 @@ action. With `--protection-cmd COMMAND`, the worker runs `COMMAND on` when it
 takes an action and on each heartbeat, and `COMMAND off` once it is idle.
 Without it, when `ECS_AGENT_URI` is set (as on Amazon ECS), it sets the task's
 scale-in protection through the agent's `task-protection/v1/state` endpoint,
-for 180 minutes at a time. ECS refuses protection with `DEPLOYMENT_BLOCKED`
-while the service has more protected tasks than it wants, as in a scale-in or
-a rolling deployment, so the window set when the action is claimed has to
-outlast the longest action. Protection stays on from one action into the next
+for `--protection-minutes` at a time (5 to 2880, else
+`$REMOTE_EXEC_PROTECTION_MINUTES`, else 180). Heartbeats renew it, so keep it
+longer than the coordinator's lease (`REMOTE_EXEC_LEASE_SECONDS`): a shorter
+window can lapse while a heartbeat is late and the action still runs. ECS refuses protection with
+`DEPLOYMENT_BLOCKED` while the service has more protected tasks than it wants,
+as in a scale-in or a rolling deployment, so the window set when the action
+is claimed has to outlast the longest action that such a stop shouldn't
+interrupt. A shorter window suits a service whose count only changes in a
+deployment: once a deployment refuses renewals, a busy task's protection
+lapses within that window of its last accepted renewal, and ECS stops it. The
+task drains, and an action that doesn't finish in the drain time comes back
+`unavailable`. A deployment that accepts renewals takes the task at the gap
+described below. Protection stays on from one action into the next
 claim, so a worker going straight from one action to the next is never
 unprotected; the worker clears it once a claim finds nothing (or fails),
 before it waits for disk or memory, after an `unavailable` result or an error
@@ -1023,7 +1042,7 @@ protect an unprotected worker for an action it just claimed, the task is
 about to be stopped: the worker gives the action back as `declined` without
 starting it, even one it would have refused or given up for another reason, so
 another worker takes it at once, and claims again only once
-ECS protects it; past the 180 minutes of the last window ECS applied, the
+ECS protects it; past the last window ECS applied, the
 worker takes protection for lapsed. With ECS protection, a worker that has gone from action to
 action for an hour clears protection at its next action's end, waits a minute
 and likewise claims again only once ECS protects it anew, so a scale-in or
@@ -1415,6 +1434,13 @@ that uses the indexes. That coordinator can then roll back to the
 migration-only image with `0020` still applied. To start an image predating
 `0020`, first run `alembic downgrade 0019` with the migration image. The
 downgrade removes only the summary indexes.
+
+Migration `0021` adds nullable `batches.deadline_at`. Deploy and qualify
+the migration-only image before deploying a coordinator that uses the column.
+That coordinator can roll back to the migration-only image with `0021` still
+applied. To start an older image that runs migrations at startup, first
+downgrade to `0020` using the migration image, after stopping coordinators
+that use the column. The schema downgrade discards any stored deadlines.
 
 ## Local test fleet
 

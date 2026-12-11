@@ -250,7 +250,7 @@ async def test_hosts_keep_their_contexts_through_a_quiet_spell_and_count_those_n
         coordinator.report_worker(host, f"{host}-w", ["standard"])
     coordinator.locality_index.host_keys = {"host-0": {D1: None}, "host-9": {D1: None, D2: None}}
     gone = coordinator.clock() - timedelta(seconds=hosts_module.HOST_REPORT_SECONDS + 1)
-    coordinator.hosts.workers["host-9"] = {"host-9-w": WorkerSighting(gone, ("high", "standard"))}
+    coordinator.hosts.workers["host-9"] = {"host-9-w": WorkerSighting(gone, gone, ("high", "standard"))}
 
     queue = (await http.get("/v1/queue", headers=CLIENT)).json()
 
@@ -600,18 +600,30 @@ async def test_a_holder_claiming_unwoken_during_a_hold_takes_its_build_before_be
     assert locality_counts(coordinator, "hit_theory", "held_waits") == {"hit_theory": 1, "held_waits": 1}
 
 
-async def test_a_claim_passing_over_a_held_build_wakes_a_holder_that_began_waiting_after_the_hold(
-    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator
+@pytest.mark.parametrize("with_other_build", [False, True])
+async def test_a_claim_passing_over_a_held_build_wakes_one_holder(
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch,
+    with_other_build: bool,
 ) -> None:
+    monkeypatch.setattr(holds_module, "LOCALITY_HOLD_SECONDS", 30)
     coordinator.settings.warm_workers = 3
     await run_on(http, cache, "c", "b0", "b", D1)
-    batch_id = await submit_as(http, "b1", "b")
+    batch_id = await submit_as(http, "b1", "b", priority=1)
     assert await claim_on(http, "a") is None  # the hold begins; nobody waits on c yet
+    if with_other_build:
+        await submit_as(http, "a1", "a")
     wake = standard_waiters(coordinator, "c")["c"]
+    second = asyncio.get_running_loop().create_future()
+    coordinator.claim_waiters.append(ClaimWaiter(["standard"], _claim_rank(["standard"], "c"), second, False))
 
-    assert await claim_on(http, "a") is None
+    claimed = await claim_on(http, "a")
 
     assert wake.result() == Wake("standard", False, batch_id, "pkg:b")
+    if not with_other_build:
+        assert not second.done()
+    elif second.done():
+        assert second.result() != wake.result()
+    assert (claimed["theory"] if claimed else None) == ("pkg:a" if with_other_build else None)
 
 
 async def test_the_end_of_a_hold_wakes_a_waiting_claim_for_the_build_left(
@@ -870,7 +882,7 @@ async def test_a_hint_only_claim_whose_held_build_a_claim_ahead_goes_before_leav
     monkeypatch.setattr(coordinator, "_claim_ahead", claim_ahead)
     outranked = SimpleNamespace(above=lambda *_: [], deepest={}, deeper=lambda batch, *_: batch == held)
     coordinator.settings.claim_ranking_seconds = 3600
-    ranking = await coordinator._current_ranking(("high",))
+    ranking, _ = await coordinator._current_ranking(("high",))
 
     ctx = ClaimCtx("w", host_id="host-1", hint_only=frozenset({"high"}), held_tiers=frozenset({"high"}))
     claimed, _ = await coordinator._claim(["high"], ctx, outranked)
@@ -942,7 +954,7 @@ async def test_a_hold_ends_only_for_the_build_it_held(http: httpx.AsyncClient, c
     """An ended hold of another theory, left after another process's claim took the held build, doesn't keep claims
     from passing over the batch's next build."""
     key = (await submit_as(http, "b1", "b"), "standard")
-    ranking = await coordinator._current_ranking(("standard",))
+    ranking, _ = await coordinator._current_ranking(("standard",))
     now = asyncio.get_running_loop().time()
 
     coordinator.holds.builds[key] = Hold(now - 1, now - 0.5, "pkg:gone")

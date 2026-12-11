@@ -300,6 +300,7 @@ fun finish () = best_effort (fn () =>
            J.json_string_field "version" HolbuildVersion.version,
            timestamp "started_at_ms" (!started), timestamp "ended_at_ms" ended,
            J.json_int_field "exit_code" (!exit_code),
+           J.json_int_field "local_hol_starts" (HolbuildHolSharedCache.local_hol_starts ()),
            "\"plans\":" ^ array (rev (!plans)),
            "\"fleet_submissions\":" ^ array (rev (!submissions)),
            "\"client_phases\":" ^ array phases,

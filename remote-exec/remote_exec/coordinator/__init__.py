@@ -31,7 +31,7 @@ from remote_exec.cache import cache_nodes, node_identity, ranked_nodes
 from remote_exec.formats import PHASE_FIELDS, AheadParent, Batch, Result, WorkerKind
 
 from . import records, sql
-from .database import create_database_engine
+from .database import BatchTurns, create_database_engine
 from .holds import CheckRouting, Holds, publication_cap
 from .hosts import HOST_REPORT_SECONDS, RESULT_ROOM_TTL, FinishingAction, HostLease, HostTracker, revoked_room_ttl
 from .locality import LocalityIndex, theory_key
@@ -44,7 +44,7 @@ from .models import (
     Hint, Hold, HostReport, HostStatus, MemoryAttempt, MissingInputResolution, Quarantine as Quarantine,
     PhaseReport, PhaseTotals, Publication, PublicationEnd,
     Claim, ClaimCtx, ClaimObservation, Claimed, Priority, RankEntry, Ranking, ReadyCheck,
-    AheadRead, AheadTurn, Outranking,
+    AheadRead, Outranking,
     Competitor, Contention,
 )
 
@@ -65,6 +65,7 @@ logger = logging.getLogger(__name__)
 claims_logger = logging.getLogger("uvicorn.claims")
 # Each memory failure's attempt, and what became of the retries; see _log_memory.
 memory_logger = logging.getLogger("uvicorn.memory")
+scaling_logger = logging.getLogger("uvicorn.scaling")
 
 CLAIM_RECHECK_SECONDS = 5  # how often a waiting claim looks for actions another coordinator process made ready
 # How long a cache entry found is taken to still be there without asking the cache again.
@@ -265,6 +266,19 @@ class _BuildSelection(NamedTuple):
     chosen: tuple[int, bool]
 
 
+@dataclass(frozen=True)
+class _BuildAttempt:
+    row: Claimed | None = None
+    held_until: float | None = None
+    stopped: RankEntry | None = None
+    needs_connection: bool = False
+
+
+class _RankingRead(NamedTuple):
+    ranking: Ranking
+    published: bool
+
+
 class ClaimRank(NamedTuple):
     """How a waiting claim ranks for wakes and deferral, least first: standard work packs onto warm workers first,
     then reported hosts of lower rank, then fuller burst hosts, so a partly drained one loses work to full ones and
@@ -355,12 +369,14 @@ class Coordinator:
         # and whether it was for a claim ahead) and whether they may claim ahead, oldest first (the tie-breaker
         # within a host); see claim.
         self.made_ready = 0
+        self.ordinary_ready: Counter[str] = Counter()
+        self.waiting_for_room: dict[str, int] = {}  # free slots already announced to ordinary waiters
         self.check_ready: Counter[str] = Counter()
         self.claim_waiters: list[ClaimWaiter] = []
         self.claiming: Counter[tuple[str, str]] = Counter()  # the claims under way, by host and worker
         self.ahead_workers: set[tuple[str, str]] = set()  # the workers, by host, whose last claim could claim ahead
         self.rankings: dict[tuple[str, ...], Ranking] = {}  # the build claims' shared rankings, by tiers
-        self.ranking_reads: dict[tuple[str, ...], asyncio.Task[Ranking]] = {}
+        self.ranking_reads: dict[tuple[str, ...], asyncio.Task[_RankingRead]] = {}
         self.run_admission = asyncio.Lock()  # wait before checkout; the DB advisory lock still spans replicas
         # When a run claim of (tiers, slots) last found none to take: every claim asks, so a "no" is reused for as
         # long as a ranking read is, until a run is made ready or a run lease ends (_runs_changed).
@@ -371,7 +387,7 @@ class Coordinator:
         self.ahead_read: AheadRead | None = None
         self.ahead_lock = asyncio.Lock()
         self.ahead_changes = 0
-        self.ahead_turns: dict[UUID, AheadTurn] = {}  # by batch; see _claim_ahead_in
+        self.batch_turns = BatchTurns(settings)
         # When each cache entry was last found, the checks of the cache under way, and how many times
         # input-missing results forgot both; see _in_cache.
         self.found_in_cache: dict[str, float] = {}
@@ -381,6 +397,7 @@ class Coordinator:
         # run them, one for every batch's and one for single batches'; see request_release.
         self.release_pending: set[UUID | None] = set()
         self.releasers: dict[bool, asyncio.Task[None]] = {}
+        self.unheld_releases: dict[UUID, asyncio.Task[None]] = {}
         # The copies other batches' workers built that releases are to mark done, by batch and key, with the
         # builder's log and whether the copy's batch loads ahead; see complete. Claims here pass over them meanwhile.
         self.peers_done: dict[UUID, dict[str, tuple[str | None, bool]]] = {}
@@ -397,6 +414,7 @@ class Coordinator:
         self.missing_inputs: dict[UUID, dict[str, list[str]]] = {}
         # Live burst slots sampled over the demand replay window, oldest first.
         self.live_slots: deque[tuple[datetime, int]] = deque()
+        self.shadow_demands: dict[tuple[datetime, int], int] = {}
         self.locality_index = LocalityIndex()
         self.holds = Holds()
         self.check_routes: dict[tuple[UUID, str], CheckRouting] = {}
@@ -444,8 +462,10 @@ class Coordinator:
             timer.cancel()
         if self.scale_task is not None:
             await self.scale_task
-        for task in [*self.releasers.values(), *self.contention_logs]:
+        tasks = [*self.releasers.values(), *self.unheld_releases.values(), *self.contention_logs]
+        for task in tasks:
             task.cancel()
+        for task in tasks:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         await self.cache.aclose()
@@ -607,7 +627,7 @@ class Coordinator:
     async def cancel(self, batch_id: UUID) -> str | None:
         """Cancel a running batch; its leases are revoked, so its workers' heartbeats are refused and their
         completions keep only the logs of the actions they stop."""
-        async with self._revoking_transaction() as (conn, revoked):
+        async with self._revoking_transaction(batch_id) as (conn, revoked):
             state = await self._lock_batch(conn, batch_id)
             if state != "running":
                 return state
@@ -647,7 +667,7 @@ class Coordinator:
             while True:
                 if host_id is not None and (quarantine := self.hosts.quarantine(host_id, self.clock, kind=kind)) is not None:
                     # Quarantined hosts wait outside the claim queue so they cannot delay other waiters.
-                    self._pass_wake(woken)
+                    self._pass_wake(woken, reading, ahead=ahead)
                     woken = loop.create_future()
                     now = self.clock()
                     if (
@@ -669,37 +689,45 @@ class Coordinator:
                     continue
                 seen = self._claim_generation(kind, host_id, ahead=ahead)
                 # Refresh ahead candidates before evaluating the scale-in line.
-                read = await self._ahead_candidates() if ahead else None
-                if ahead and disconnected is not None and await disconnected():
+                read = await self._ahead_candidates() if ahead and self._has_claim_room(host_id, kind, self.clock()) else None
+                if read is not None and disconnected is not None and await disconnected():
                     return None
                 rank = self._waiter_rank(tiers, host_id, host_rank)
                 wake = woken.result() if woken.done() else None
-                claim_tiers, ahead_tiers, ctx = self._claim_eligibility(
+                eligible = self._claim_eligibility(
                     tiers, rank, wake, worker, host_id, disconnected, ahead=ahead, observation=tracking, kind=kind,
                 )
+                if eligible is None:
+                    self._pass_wake(woken, reading, ahead=ahead)
+                    woken = None
+                    claimed, held_until = None, None
+                else:
+                    claim_tiers, ahead_tiers, ctx = eligible
 
-                # The line can move during the lock wait.
-                def kept(tier: str) -> bool:
-                    return not self._above_line(rank, tier, ahead=True)
+                    # The line can move during the lock wait.
+                    def kept(tier: str) -> bool:
+                        return not self._above_line(rank, tier, ahead=True)
 
-                outranked = (
-                    self._outranked_by_ahead(read, ahead_tiers, kept)
-                    if read is not None and ahead_tiers and claim_tiers else None
-                )
-                claimed, held_until = await self._claim(claim_tiers, ctx, outranked) if claim_tiers else (None, None)
-                # Builds left for their holders still rank before claims ahead.
-                if claimed is None and read is not None and ahead_tiers and held_until is None:
-                    if disconnected is not None and await disconnected():
-                        return None
-                    claimed = await self._claim_ahead(read, ahead_tiers, ctx, kept=kept)
+                    outranked = (
+                        self._outranked_by_ahead(read, ahead_tiers, kept)
+                        if read is not None and ahead_tiers and claim_tiers else None
+                    )
+                    claimed, held_until = await self._claim(claim_tiers, ctx, outranked) if claim_tiers else (None, None)
+                    # Builds left for their holders still rank before claims ahead.
+                    if claimed is None and read is not None and ahead_tiers and held_until is None:
+                        if disconnected is not None and await disconnected():
+                            return None
+                        claimed = await self._claim_ahead(read, ahead_tiers, ctx, kept=kept)
                 if claimed is None and disconnected is not None and await disconnected():
                     return None
+                woken = None
                 remaining = deadline - loop.time()
                 if claimed is not None or remaining <= 0:
-                    woken = None
                     return await self._answer_claim(claimed, disconnected, tracking)
                 woken = loop.create_future()
-                if self._claim_generation(kind, host_id, ahead=ahead) == seen:
+                if self._claim_generation(kind, host_id, ahead=ahead) == seen or (
+                    not self._has_claim_room(host_id, kind, self.clock())
+                ):
                     waiter = ClaimWaiter(tiers, rank, woken, ahead, worker, kind)
                     self.claim_waiters.append(waiter)
                     try:
@@ -721,23 +749,31 @@ class Coordinator:
             if not self.claiming[claiming]:
                 del self.claiming[claiming]
             if woken is not None:
-                self._pass_wake(woken)
+                self._pass_wake(woken, reading, ahead=ahead)
 
     def _claim_generation(self, kind: WorkerKind, host_id: str | None, *, ahead: bool) -> tuple[int, int]:
         if kind == "check":
             return self.check_ready[host_id] if host_id is not None else 0, 0
-        return self.made_ready, self.ahead_changes if ahead else 0
+        local = self.ordinary_ready[host_id] if host_id is not None else 0
+        return self.made_ready + local, self.ahead_changes if ahead else 0
+
+    def _has_claim_room(self, host: str | None, kind: WorkerKind, now: datetime) -> bool:
+        if host is None or self.hosts.has_room(host, kind, now):
+            return True
+        if kind == "ordinary":
+            self.waiting_for_room[host] = 0
+        return False
 
     def _claim_eligibility(
         self, tiers: list[str], rank: ClaimRank, wake: Wake | None, worker: str, host_id: str | None,
         disconnected: Callable[[], Awaitable[bool]] | None, *, ahead: bool, observation: ClaimObservation,
         kind: WorkerKind,
-    ) -> tuple[list[str], list[str], ClaimCtx]:
+    ) -> tuple[list[str], list[str], ClaimCtx] | None:
         if host_id is not None and (
             (kind == "check" and self.hosts.draining(host_id, worker))
-            or not self.hosts.has_room(host_id, kind, self.clock())
+            or not self._has_claim_room(host_id, kind, self.clock())
         ):
-            return [], [], ClaimCtx(worker)
+            return None
         if kind == "check":
             return tiers, [], ClaimCtx(
                 worker, host_id=host_id, worker_tiers=tiers, disconnected=disconnected, observation=observation, kind=kind,
@@ -828,39 +864,49 @@ class Coordinator:
             return None, None
         started = asyncio.get_running_loop().time()
         key = tuple(tiers)
-        ranking = await self._current_ranking(key)
+        ranking, published = await self._current_ranking(key)
         run_tiers = [] if ctx.kind == "check" else [t for t in tiers if t not in ctx.hint_only]
         floor = min(self.settings.run_floor, self.settings.run_slots)
         if floor > 0 and run_tiers:
             claimed, _ = await self._claim_run(run_tiers, ctx, floor)
             if claimed is not None:
                 return claimed, None
+        notified_holds: dict[tuple[UUID, str], Hold] = {}
         while True:
             if disconnected is not None and await disconnected():
                 return None, None
-            if ctx.kind == "check" and self._check_preference(ranking, ctx, self.clock()) is None:
-                return None, None
-            row = None
-            try:
-                async with self.engine.begin() as conn:
-                    # Never lock a batch after an action: batch writers take those locks in the opposite order.
-                    row, held_until, stopped = await self._claim_build(conn, ranking, ctx, outranked)
-                    if row is not None:
-                        last_host = host_id is not None and self.locality_index.level(
-                            host_id, theory_key(row.theory, row.checkout)
-                        ) == 3
-                        claimed = await self._lease(conn, row, ctx, last_host=last_host)
-            except BaseException:
-                if row is not None and row.hold is not None:  # the build stays ready
-                    ranking.theories.setdefault(row.hold[0], theory_key(row.theory, row.checkout))
-                    self._put_back_hold(*row.hold)
-                raise
-            if row is not None and claimed is None:
-                self._forget_rankings(None, {row.tier})
-                if row.hold is not None:
-                    self._put_back_hold(*row.hold)
-                return None, None
-            if row is not None:
+            attempt = await self._claim_build(None, ranking, ctx, notified_holds, outranked)
+            if attempt.needs_connection:
+                try:
+                    async with self.engine.begin() as conn:
+                        current = self.rankings.get(key)
+                        if current is not None:
+                            published = True
+                        elif not published:
+                            # A read invalidated before publication may serve its original claim once.
+                            current = ranking
+                        if current is not None:
+                            ranking = current
+                            attempt = await self._claim_build(conn, ranking, ctx, notified_holds, outranked)
+                            if (row := attempt.row) is not None:
+                                last_host = host_id is not None and self.locality_index.level(
+                                    host_id, theory_key(row.theory, row.checkout)
+                                ) == 3
+                                claimed = await self._lease(conn, row, ctx, last_host=last_host)
+                except BaseException:
+                    if (row := attempt.row) is not None and row.hold is not None:  # the build stays ready
+                        ranking.theories.setdefault(row.hold[0], theory_key(row.theory, row.checkout))
+                        self._put_back_hold(*row.hold)
+                    raise
+                if current is None:
+                    ranking, published = await self._current_ranking(key)
+                    continue
+            if (row := attempt.row) is not None:
+                if claimed is None:
+                    self._forget_rankings(None, {row.tier})
+                    if row.hold is not None:
+                        self._put_back_hold(*row.hold)
+                    return None, None
                 if row.hold is not None and self.holds.consume_extension(row.hold[0]):
                     if row.hold[1][2] == theory_key(row.theory, row.checkout):
                         waited = asyncio.get_running_loop().time() - row.hold[1][0]
@@ -885,6 +931,7 @@ class Coordinator:
                 if row.contention is not None:
                     self._log_contention(row.contention)
                 return claimed, None
+            held_until, stopped = attempt.held_until, attempt.stopped
             if held_until is not None:
                 return None, held_until
             if stopped is not None and (not ranking.ranked or ranking.at >= started):
@@ -944,7 +991,7 @@ class Coordinator:
             # Refresh outside the transaction: waiting here with a connection could starve the shared read.
             if self.rankings.get(key) is ranking:
                 self.rankings.pop(key)
-            ranking = await self._current_ranking(key, after=started)
+            ranking, published = await self._current_ranking(key, after=started)
 
     async def _claim_run(
         self, tiers: list[str], ctx: ClaimCtx, slots: int, *, builds_first: bool = False,
@@ -1039,8 +1086,13 @@ class Coordinator:
                 ), now,
             )
             if not admission.allowed:
+                if ctx.kind == "ordinary":
+                    self.waiting_for_room[reading.host] = 0
                 return None
             room = admission.observation
+            announced = self.waiting_for_room.get(reading.host, 0)
+            if announced > 0 and (vacant := self.hosts.free_room(reading.host, "ordinary", now)) is not None:
+                self.waiting_for_room[reading.host] = min(announced, vacant)
         if ctx.observation is not None:
             ctx.observation.token = token
             ctx.observation.held_check = (
@@ -1090,6 +1142,7 @@ class Coordinator:
         host = lease.host
         full = not self.hosts.has_room(host, "check", now)
         del self.hosts.pending[token]
+        self._wake_freed_room(host)
         if not full or not self.hosts.has_room(host, "check", now):
             return
         # A check may have become ready while the rolled-back grant blocked its saver.
@@ -1149,8 +1202,7 @@ class Coordinator:
         deeper_than: tuple[int, int] | None = None,
     ) -> Claim | None:
         disconnected = ctx.disconnected
-        # Serialize per batch before checking out a connection so one batch's claims can't fill the pool.
-        async with self._ahead_turn(batch_id):
+        async with self.batch_turns.enter(batch_id):
             if disconnected is not None and await disconnected():
                 return None
             if (batch_id, tier) in read.exhausted or not kept(tier):
@@ -1240,21 +1292,6 @@ class Coordinator:
         if (depth is None or max(p.generation or 0 for p in parents) < depth) and waiting < batch.ahead_cap:
             self._ahead_changed()
         return claimed
-
-    @contextlib.asynccontextmanager
-    async def _ahead_turn(self, batch_id: UUID) -> AsyncIterator[None]:
-        """Hold ``batch_id``'s claims ahead in this process to one at a time; see _claim_ahead_in."""
-        turn = self.ahead_turns.get(batch_id)
-        if turn is None:
-            turn = self.ahead_turns[batch_id] = AheadTurn(asyncio.Lock())
-        turn.claims += 1
-        try:
-            async with turn.lock:
-                yield
-        finally:
-            turn.claims -= 1
-            if not turn.claims:
-                del self.ahead_turns[batch_id]
 
     async def _ahead_candidates(self) -> AheadRead:
         """The last read of AHEAD_CANDIDATES if it began after this call, or if it is younger than
@@ -1351,7 +1388,7 @@ class Coordinator:
     def _first_check_hosts(self, tier: str, now: datetime) -> frozenset[str]:
         kept = self._kept_hosts(1, tier, include_full_check_hosts=True)
         hosts = sorted(
-            self._waiter_rank(["high"], host, self.hosts.reports[host][1].rank)
+            self._waiter_rank(["high"], host, self.hosts.reports[host].report.rank)
             for host in kept & self.hosts.host_bases.keys() & self.hosts.reports.keys()
             if not self.hosts.memory_short(host, self.clock) and self.hosts.first_check_workers_present(host, tier, now)
         )
@@ -1392,8 +1429,10 @@ class Coordinator:
         return min(preferred, default=None)
 
     async def _claim_build(
-        self, conn: AsyncConnection, ranking: "Ranking", ctx: ClaimCtx, outranked: Outranking | None = None,
-    ) -> tuple[Claimed | None, float | None, RankEntry | None]:
+        self, conn: AsyncConnection | None, ranking: "Ranking", ctx: ClaimCtx,
+        notified_holds: dict[tuple[UUID, str], Hold],
+        outranked: Outranking | None = None,
+    ) -> _BuildAttempt:
         host_id, hint = ctx.host_id, ctx.hint
         hint_only, held_tiers = ctx.hint_only, ctx.held_tiers
 
@@ -1468,7 +1507,7 @@ class Coordinator:
                 heapq.heappush(ranking.heap, entry)
                 put_back_held()
                 # Held builds rank before claims ahead too, so a claim that left some waits for their holds to end.
-                return None, held_until, entry
+                return _BuildAttempt(held_until=held_until, stopped=entry)
             passed = None
             local = None
             if check is None:
@@ -1484,25 +1523,31 @@ class Coordinator:
             only_held = check is None and (tier in hint_only or (
                 local is not None and self._held_here(ranking, local.key, host_id, kept)
             ))
-            if local is not None:
-                ranking.heap[ranking.heap.index(local)] = entry
-                heapq.heapify(ranking.heap)
-                self._wake_holders(ranking, entry, host_id, kept)
-                passed, entry = key, local
-            elif check is None and (until := self._held(ranking, entry, host_id, kept)) is not None:
+            if local is None and check is None and (until := self._held(ranking, entry, host_id, kept)) is not None:
+                self._wake_holders(ranking, entry, host_id, kept, notified_holds)
                 held.append(entry)
                 held_until = until if held_until is None else min(held_until, until)
                 continue
+            if conn is None:
+                # Checkout may change the room, routing and ranking. Select again before charging the lock.
+                held.append(entry)
+                put_back_held()
+                return _BuildAttempt(needs_connection=True)
+            if local is not None:
+                ranking.heap[ranking.heap.index(local)] = entry
+                heapq.heapify(ranking.heap)
+                self._wake_holders(ranking, entry, host_id, kept, notified_holds)
+                passed, entry = key, local
             competitor = self._competitor(ranking, entry.batch_id, host_id, hint_only, competitor_kept)
             selection = _BuildSelection(entry, passed, only_held, competitor, (ranking.running_priority, ranking.capped))
             put_back_held()
             if (claimed := await self._try_lock_build(conn, ranking, ctx, kept, selection)) is not None:
-                return claimed, None, None
+                return _BuildAttempt(row=claimed)
             if ctx.kind == "check":
                 now = self.clock()
                 preferred = self._check_preference(ranking, ctx, now)
         put_back_held()
-        return None, held_until, None
+        return _BuildAttempt(held_until=held_until)
 
     async def _try_lock_build(
         self, conn: AsyncConnection, ranking: Ranking, ctx: ClaimCtx,
@@ -1519,6 +1564,7 @@ class Coordinator:
         # Take the hold before the lock can yield to another claim.
         hold = self.holds.take(key)
         try:
+            # Never lock a batch after an action: batch writers take those locks in the opposite order.
             locked = await self._lock_unleased(
                 conn, sql.CLAIM_ACTION, {"batch_id": batch_id, "class": "build", "tier": tier},
             )
@@ -1615,12 +1661,13 @@ class Coordinator:
         hosts = []
         at = self.clock()
         for kept_id in sorted(kept(tier)):
-            report = self.hosts.reports.get(kept_id)
-            short = "?" if report is None else int(report[1].memory_short)
-            idle = "?" if report is None or report[1].cpu_idle_pct is None else report[1].cpu_idle_pct
+            observation = self.hosts.reports.get(kept_id)
+            report = observation.report if observation is not None else None
+            short = "?" if report is None else int(report.memory_short)
+            idle = "?" if report is None or report.cpu_idle_pct is None else report.cpu_idle_pct
             live = sum(
-                (at - seen).total_seconds() < HOST_REPORT_SECONDS
-                for seen, *_ in self.hosts.workers.get(kept_id, {}).values()
+                (at - sighting.at).total_seconds() < HOST_REPORT_SECONDS
+                for sighting in self.hosts.workers.get(kept_id, {}).values()
             )
             hosts.append(f"{kept_id[:8]}:{short}:{idle}:{live}")
         other = None
@@ -1742,7 +1789,6 @@ class Coordinator:
             loop.call_at(hold.until, self._wake_at_hold_end, head, hold)
         if now >= hold.until:
             return None
-        self._wake_holders(ranking, entry, host_id, kept)
         return hold.until
 
     def _leaves(
@@ -1842,31 +1888,39 @@ class Coordinator:
             self._wake_at_hold_end(key, hold)
 
     def _wake_holders(
-        self, ranking: "Ranking", entry: RankEntry, host_id: str | None, kept: Callable[[str], set[str]]
+        self, ranking: "Ranking", entry: RankEntry, host_id: str | None, kept: Callable[[str], set[str]],
+        notified_holds: dict[tuple[UUID, str], Hold],
     ) -> None:
         head = entry.key
         hold, theory = self.holds.builds.get(head), ranking.theories.get(head)
-        if hold is None or asyncio.get_running_loop().time() >= hold[1] or theory != hold[2]:
+        if hold is None or hold == notified_holds.get(head) or (
+            asyncio.get_running_loop().time() >= hold.until or theory != hold.theory
+        ):
             return
         # The most any kept host holds, this one's included: a build held for this host is held for no other.
-        if (best := self._best_level(theory, entry.tier, "", kept)) > 0:
-            holders = {h for h in kept(entry.tier) if h != host_id and self.locality_index.level(h, theory) == best}
-            self._wake_holder(entry.tier, head[0], theory, holders)
+        best = self._best_level(theory, entry.tier, "", kept)
+        if best <= 0:
+            return
+        holders = {h for h in kept(entry.tier) if h != host_id and self.locality_index.level(h, theory) == best}
+        if self._wake_holder(entry.tier, head[0], theory, holders):
+            notified_holds[head] = hold
 
-    def _wake_holder(self, tier: str, batch_id: UUID, theory: str, holders: set[str]) -> None:
+    def _wake_holder(self, tier: str, batch_id: UUID, theory: str, holders: set[str]) -> bool:
         waiter = min(
             (
                 w for w in self.claim_waiters
                 if w.kind == "ordinary" and tier in w.tiers and not w.wake.done() and w.rank.host_id in holders
                 and self._waiter_has_room(w, self.clock())
             ),
-            key=lambda w: w[1],
+            key=lambda w: w.rank,
             default=None,
         )
-        if waiter is not None:
-            waiter[2].set_result(Wake(tier, False, batch_id, theory))
-            self.claim_waiters.remove(waiter)
-            self.locality.wakes += 1
+        if waiter is None:
+            return False
+        waiter.wake.set_result(Wake(tier, False, batch_id, theory))
+        self.claim_waiters.remove(waiter)
+        self.locality.wakes += 1
+        return True
 
     def _best_level(self, theory: str, tier: str, host_id: str, kept: Callable[[str], set[str]]) -> int:
         """Compute the scale-in line only if another host has locality for the theory."""
@@ -2070,12 +2124,13 @@ class Coordinator:
             ]
             if not fresh or self.hosts.quarantine(host_id, self.clock) is not None:
                 continue
-            report = self.hosts.reports.get(host_id)
-            rank = ranks.get(host_id, 0 if report is None else report[1].rank)
+            observation = self.hosts.reports.get(host_id)
+            report = observation.report if observation is not None else None
+            rank = ranks.get(host_id, 0 if report is None else report.rank)
             # A host reports its leases of all tiers.
-            reported = report[1].leases if report is not None and report[1].leases is not None and not burst_only else 0
+            reported = (report.leases or 0) if report is not None and not burst_only else 0
             busy = leases[host_id] + waiting[host_id]
-            short = report is not None and bool(report[1].memory_short)
+            short = report is not None and bool(report.memory_short)
             free, claiming = 0, 0
             if host_id not in full:
                 for worker, sighting in self.hosts.ordinary_workers(host_id):
@@ -2111,7 +2166,7 @@ class Coordinator:
             before += slots
         return kept
 
-    async def _current_ranking(self, key: tuple[str, ...], *, after: float = 0) -> "Ranking":
+    async def _current_ranking(self, key: tuple[str, ...], *, after: float = 0) -> _RankingRead:
         """Share one read per tier key, fresh enough for invalidations seen on entry and ``after``.
 
         An empty ranking stays valid for the TTL, until a release invalidates it. An exhausted nonempty ranking
@@ -2126,16 +2181,19 @@ class Coordinator:
                 and asyncio.get_running_loop().time() - ranking.at < self.settings.claim_ranking_seconds
                 and (ranking.heap or not ranking.ranked) and ranking.at >= after
             ):
-                return ranking
+                return _RankingRead(ranking, published=True)
             read = self.ranking_reads.get(key)
             if read is None or read.done():
 
-                async def rank() -> Ranking:
+                async def rank() -> _RankingRead:
                     try:
                         async with self.engine.connect() as conn:
                             ranking = await self._rank(conn, key)
-                        self._keep_ranking(key, ranking)
-                        return ranking
+                        # The snapshot may predate a release that invalidated this read.
+                        published = ranking.forgotten == self.rankings_forgotten
+                        if published:
+                            self.rankings[key] = ranking
+                        return _RankingRead(ranking, published)
                     finally:
                         # Clear before completion: awaiting a done stale read never yields to a cleanup callback.
                         if self.ranking_reads.get(key) is asyncio.current_task():
@@ -2144,16 +2202,16 @@ class Coordinator:
                 read = asyncio.get_running_loop().create_task(rank())
                 self.ranking_reads[key] = read
 
-                def done(task: asyncio.Task[Ranking]) -> None:
+                def done(task: asyncio.Task[_RankingRead]) -> None:
                     # Observe failures even when every shielded caller was cancelled.
                     if not task.cancelled():
                         task.exception()
 
                 read.add_done_callback(done)
             # Cancellation belongs to the caller; the read still serves other claims.
-            ranking = await asyncio.shield(read)
-            if ranking.forgotten >= forgotten and ranking.at >= after:
-                return ranking
+            result = await asyncio.shield(read)
+            if result.ranking.forgotten >= forgotten and result.ranking.at >= after:
+                return result
 
     async def _rank(self, conn: AsyncConnection, key: tuple[str, ...]) -> "Ranking":
         at = asyncio.get_running_loop().time()
@@ -2183,12 +2241,6 @@ class Coordinator:
         )
         ranking.cap_priorities(self.settings.priority_cap)
         return ranking
-
-    def _keep_ranking(self, key: tuple[str, ...], ranking: "Ranking") -> None:
-        """Share ``ranking`` with later claims, unless a release dropped a ranking while it was read, since its
-        snapshot may predate the actions that release made ready."""
-        if ranking.forgotten == self.rankings_forgotten:
-            self.rankings[key] = ranking
 
     def _runs_changed(self) -> None:
         """Drop the run claims' cached "no": a run was made ready or a run slot came free."""
@@ -2220,16 +2272,17 @@ class Coordinator:
 
     def _waiter_available(self, waiter: ClaimWaiter, full: set[str]) -> bool:
         host = waiter.rank.host_id
-        return (
-            host not in full and self.hosts.quarantine(host, self.clock, kind=waiter.kind) is None
-        )
+        if host in full:
+            self.waiting_for_room[host] = 0
+            return False
+        return self.hosts.quarantine(host, self.clock, kind=waiter.kind) is None
 
     def _waiter_has_room(self, waiter: ClaimWaiter, now: datetime) -> bool:
         host = waiter.rank.host_id
         return (
             not self.hosts.draining(host, waiter.worker)
             and self.hosts.quarantine(host, self.clock, kind=waiter.kind) is None
-            and self.hosts.has_room(host, waiter.kind, now)
+            and self._has_claim_room(host, waiter.kind, now)
         )
 
     def _clear_check_wake(self, key: tuple[UUID, str]) -> None:
@@ -2256,14 +2309,23 @@ class Coordinator:
         if (check := self.holds.checks.get(key)) is not None:
             self._wake_check(check)
 
-    def _wake_check(self, check: ReadyCheck, *, new_ready: bool = True, changed_only: bool = False) -> bool:
+    def _wake_check(
+        self, check: ReadyCheck, *, changed_only: bool = False, new_ready: bool = False,
+    ) -> bool:
         now = self.clock()
         route = self._route_check(check, now)
-        if changed_only and route == self.check_routes.get(check.key):
+        previous = self.check_routes.get(check.key)
+        if changed_only and route == previous:
             return False
         if not self._remember_check_route(check, route, now):
             return False
-        if new_ready:
+        if route.hosts:
+            for host in route.hosts:
+                if new_ready or previous is None or not previous.offers(host, "ordinary") or (
+                    route.ordinary_bypass(host) and not previous.ordinary_bypass(host)
+                ):
+                    self.ordinary_ready[host] += 1
+        elif new_ready or previous is None or previous.hosts:
             self.made_ready += 1
         return self._offer_check(check, route, now)
 
@@ -2298,30 +2360,38 @@ class Coordinator:
     def _wake_ready(self, batch_id: UUID, row: sa.Row[Any], ready: int) -> None:
         theory = theory_key(row.theory, row.checkout)
         if self.hosts.host_bases and row.check_mark is not None:
-            self._wake_check(ReadyCheck(batch_id, row.tier, row.input_key, theory, row.claimable_at, row.last_claimed_at))
+            self._wake_check(
+                ReadyCheck(batch_id, row.tier, row.input_key, theory, row.claimable_at, row.last_claimed_at),
+                new_ready=True,
+            )
         else:
             self._wake_claim(row.tier, batch_id=batch_id, theory=theory, ready=ready)
 
     def _wake_freed_room(self, host: str | None) -> None:
-        if (
-            host is None or host not in self.hosts.host_bases
-            or not self.hosts.has_room(host, "ordinary", self.clock())
-            or self.hosts.quarantine(host, self.clock) is not None
-        ):
+        if host is None or host not in self.waiting_for_room:
             return
-        self.made_ready += 1
-        repolled: set[tuple[tuple[str, ...], bool]] = set()
+        announced = self.waiting_for_room[host]
+        vacant = self.hosts.free_room(host, "ordinary", self.clock())
+        if vacant is not None and vacant <= announced:
+            self.waiting_for_room[host] = vacant
+            return
+        if self.hosts.quarantine(host, self.clock) is not None:
+            return
+        del self.waiting_for_room[host]
+        self.ordinary_ready[host] += 1
+        newly_vacant = None if vacant is None else vacant - announced
+        repolled: Counter[tuple[tuple[str, ...], bool]] = Counter()
         for waiter in self.claim_waiters[:]:
-            if (
-                waiter.kind != "ordinary" or waiter.rank.host_id != host or waiter.wake.done()
-            ):
+            if waiter.kind != "ordinary" or waiter.rank.host_id != host or waiter.wake.done():
                 continue
             profile = (tuple(waiter.tiers), waiter.ahead)
-            if profile not in repolled:
-                # Recheck all the worker's tiers without giving it a build wake's priority.
-                waiter.wake.set_result(None)
-                self.claim_waiters.remove(waiter)
-                repolled.add(profile)
+            if newly_vacant is not None and repolled[profile] >= newly_vacant:
+                self.waiting_for_room[host] = vacant
+                continue
+            # Recheck all the worker's tiers without giving it a build wake's priority.
+            waiter.wake.set_result(None)
+            self.claim_waiters.remove(waiter)
+            repolled[profile] += 1
 
     def _forget_ranked_check(self, key: tuple[UUID, str]) -> None:
         batch_id, input_key = key
@@ -2339,7 +2409,7 @@ class Coordinator:
         """Wake the best compatible waiter, using locality only inside the scale-in line."""
         if new_ready and not ahead:
             self.made_ready += 1
-        full = self.hosts.hosts_at_base(self.clock())
+        full = self.hosts.hosts_at_base(self.clock(), include_pending=True)
         compatible = [
             w for w in self.claim_waiters
             if w.kind == "ordinary" and tier in w.tiers and not w.wake.done() and (w.ahead or not ahead)
@@ -2378,7 +2448,7 @@ class Coordinator:
         if self._above_line(rank, tier, ahead=ahead_only):
             return True
         enough = 1 if ahead_only else max(1, self.claimable.get(tier, 0))
-        full = self.hosts.hosts_at_base(self.clock())
+        full = self.hosts.hosts_at_base(self.clock(), include_pending=True)
         better = 0
         for waiter in self.claim_waiters:
             if (
@@ -2433,9 +2503,9 @@ class Coordinator:
                 "high" in sighting.tiers for _, sighting in self.hosts.ordinary_workers(host_id)
                 if (now - sighting.at).total_seconds() < HOST_REPORT_SECONDS
             ]
-            report = self.hosts.reports.get(host_id)
+            observation = self.hosts.reports.get(host_id)
             if (
-                fresh and all(fresh) and report is not None and report[1].rank == 0
+                fresh and all(fresh) and observation is not None and observation.report.rank == 0
                 and self.hosts.quarantine(host_id, self.clock) is None
             ):
                 on_demand.append((-len(fresh), host_id))
@@ -2499,21 +2569,37 @@ class Coordinator:
     def _build_leases(self, tier: str) -> int:
         return self.leased["high"] if tier == "high" else self.leased.total()
 
-    def _pass_wake(self, woken: asyncio.Future[Wake | None]) -> None:
+    def _pass_wake(
+        self, woken: asyncio.Future[Wake | None], reading: records.ClaimReading | None = None, *, ahead: bool = False,
+    ) -> None:
         """Hand the wake of a claim leaving without trying, if it got one, to the next claim it was for."""
-        if woken.done() and not woken.cancelled():
-            wake = woken.result()
-            if wake is None:
+        if not woken.done() or woken.cancelled():
+            return
+        wake = woken.result()
+        if wake is None:
+            if reading is not None and reading.host is not None:
+                self._pass_room_wake(reading, ahead=ahead)
+            return
+        if wake.check is not None:
+            if (check := self.holds.checks.get(wake.check.key)) is not None:
+                self._wake_check(check)
+            return
+        taken = self._build_leases(wake.tier) - wake.leases_at_dispatch
+        self._wake_claim(
+            wake.tier, ahead=wake.ahead, batch_id=wake.batch_id, theory=wake.theory,
+            ready=max(1, wake.ready - taken), new_ready=False,
+        )
+
+    def _pass_room_wake(self, reading: records.ClaimReading, *, ahead: bool) -> None:
+        now = self.clock()
+        for waiter in self.claim_waiters:
+            if (
+                waiter.kind == "ordinary" and waiter.rank.host_id == reading.host and waiter.tiers == reading.tiers
+                and waiter.ahead == ahead and not waiter.wake.done() and self._waiter_has_room(waiter, now)
+            ):
+                waiter.wake.set_result(None)
+                self.claim_waiters.remove(waiter)
                 return
-            if wake.check is not None:
-                if (check := self.holds.checks.get(wake.check.key)) is not None:
-                    self._wake_check(check, new_ready=False)
-                return
-            taken = self._build_leases(wake.tier) - wake.leases_at_dispatch
-            self._wake_claim(
-                wake.tier, ahead=wake.ahead, batch_id=wake.batch_id, theory=wake.theory,
-                ready=max(1, wake.ready - taken), new_ready=False,
-            )
 
     @contextlib.contextmanager
     def _reading_check_wakes(self) -> Iterator[_CheckWakeRead]:
@@ -2552,11 +2638,20 @@ class Coordinator:
             self._ahead_changed()
 
     @contextlib.asynccontextmanager
-    async def _revoking_transaction(self) -> AsyncIterator[tuple[AsyncConnection, set[records.BuildRelease]]]:
+    async def _batch_transaction(
+        self, batch_id: UUID, *, shared: bool = False,
+    ) -> AsyncIterator[AsyncConnection]:
+        async with self.batch_turns.enter(batch_id, shared=shared), self.engine.begin() as conn:
+            yield conn
+
+    @contextlib.asynccontextmanager
+    async def _revoking_transaction(
+        self, batch_id: UUID, *, shared: bool = False,
+    ) -> AsyncIterator[tuple[AsyncConnection, set[records.BuildRelease]]]:
         effects = _QueueEffects()
         token = self._queue_effects.set(effects)
         try:
-            async with self.engine.begin() as conn:
+            async with self._batch_transaction(batch_id, shared=shared) as conn:
                 yield conn, effects.builds
                 self.holds.pending_refusals.update(effects.refusals)
             self._apply_queue_effects(effects)
@@ -2568,7 +2663,7 @@ class Coordinator:
         self.holds.refusing_hosts.update(
             (key, host) for key, host in effects.refusals.items() if key in self.holds.pending_refusals
         )
-        self.hosts.mark_revoked(effects.revoked)
+        affected_hosts = self.hosts.mark_revoked(effects.revoked)
         self._forget_outlined(effects.revoked)
         for batch_id in effects.closed:
             self.missing_inputs.pop(batch_id, None)
@@ -2587,6 +2682,8 @@ class Coordinator:
             self.holds.checks.pop(key, None)
             self._clear_check_wake(key)
             self._forget_ranked_check(key)
+        for host in affected_hosts:
+            self._wake_freed_room(host)
 
     async def _wake_revocation_peers(self, batch_id: UUID, releases: set[records.BuildRelease]) -> None:
         if releases and self.hosts.host_bases:
@@ -2607,7 +2704,7 @@ class Coordinator:
         if not queued:
             return
         done: list[str] = []
-        async with transactions, self._revoking_transaction() as (conn, _):
+        async with transactions, self._revoking_transaction(batch_id) as (conn, _):
             if await self._lock_batch(conn, batch_id) == "running":
                 done = list(
                     await conn.scalars(
@@ -2641,16 +2738,15 @@ class Coordinator:
                 if upload.host == report.id:
                     self._release_holds(upload)
         self._refresh_check_wakes()
+        self._wake_freed_room(report.id)
 
     def report_worker(
         self, host_id: str, worker: str, tiers: list[str], *, idle: bool = False, ahead: bool | None = None,
         kind: WorkerKind = "ordinary", host_workers: int | None = None, draining: bool = False,
     ) -> None:
         """An idle worker has released its previous action root or stopped the driver."""
-        finished: list[UUID] = []
-        cleared_room = False
         if idle:
-            cleared_room = self.hosts.worker_idle(host_id, worker)
+            self.hosts.worker_idle(host_id, worker)
             finished = [
                 token for leases in (self.hosts.leases, self.hosts.restored_leases)
                 for token, lease in leases.items() if lease.host == host_id and lease.worker == worker
@@ -2665,17 +2761,16 @@ class Coordinator:
             elif ahead is not None:
                 self.ahead_workers.discard((host_id, worker))
         self._refresh_check_wakes()
-        if finished or cleared_room:
-            self._wake_freed_room(host_id)
+        self._wake_freed_room(host_id)
 
-    def _burst_demand(self, counts: QueueCounts) -> int:
-        """Exclude quarantined capacity while keeping the burst slots for running ahead work."""
-        warm, burst = self.hosts.quarantined_workers(self.clock)
+    def _burst_demand(self, counts: QueueCounts, unavailable_warm: int, unavailable_burst: int) -> int:
+        """Exclude unavailable capacity while keeping the burst slots for running ahead work."""
         demand = burst_demand(
-            counts, max(0, self.settings.warm_workers - warm), self.settings.max_burst_workers, self.settings.run_slots
+            counts, max(0, self.settings.warm_workers - unavailable_warm),
+            self.settings.max_burst_workers, self.settings.run_slots,
         )
         ahead = counts.waiting_ahead_standard + counts.waiting_ahead_high
-        return min(self.settings.max_burst_workers, demand + burst) if demand > ahead else demand
+        return min(self.settings.max_burst_workers, demand + unavailable_burst) if demand > ahead else demand
 
     def report_phases(self, report: PhaseReport) -> None:
         """Take a worker's report of where its time went."""
@@ -2722,7 +2817,7 @@ class Coordinator:
         restored = self.hosts.restored_leases.get(token)
         if renewed is not None and restored is not None:
             restored.expires_at = renewed.expires_at
-        await self._end_unheld(unheld)
+        await self._end_unheld(unheld, best_effort=True)
         # A worker running one long action claims nothing meanwhile: its heartbeats keep it counted on its host.
         if renewed is not None and (lease := self.hosts.leases.get(token)) is not None:
             self.report_worker(lease.host, lease.worker, lease.tiers, kind=lease.kind, draining=draining)
@@ -2837,11 +2932,12 @@ class Coordinator:
         batch_failure = None
         arrived = arrived or self.clock()
         peaks: list[tuple[str, str, str, int, bool]] = []  # and whether each may lower the hint; see _record_peak
-        async with self._revoking_transaction() as (conn, revoked):
+        async with self.engine.begin() as conn:
             batch_id = await conn.scalar(sql.LEASE_BATCH, {"token": token})
             if batch_id is None:
                 await self._finish_revoked_result(conn, token, origin, spawned=not gave_back)
                 return False
+        async with self._revoking_transaction(batch_id, shared=built) as (conn, revoked):
             if await self._lock_batch(conn, batch_id, shared=built) != "running" or await conn.scalar(
                 sa.text("SELECT failure IS NOT NULL FROM batches WHERE id = :id"), {"id": batch_id}
             ):
@@ -3054,8 +3150,8 @@ class Coordinator:
         host_id = "-" if leased is None else leased.host
         worker = "-" if leased is None else leased.worker
         tiers = [] if leased is None else leased.tiers
-        report = self.hosts.reports.get(host_id)
-        host = report[1] if report is not None else None
+        observation = self.hosts.reports.get(host_id)
+        host = observation.report if observation is not None else None
 
         def mb(amount: int | None) -> str:
             return "-" if amount is None else str(amount // (1 << 20))
@@ -3069,7 +3165,7 @@ class Coordinator:
             batch_id, theory, input_key, attempt, self.settings.max_attempts, int(retried), tier,
             ",".join(tiers) or "-", current.cause or "-",
             "-" if current.max_heap_mb is None else current.max_heap_mb, host_id[:8], worker,
-            "-" if report is None else round((self.clock() - report[0]).total_seconds()),
+            "-" if observation is None else round((self.clock() - observation.at).total_seconds()),
             mb(host.mem_available if host else None), mb(host.mem_total if host else None),
             "-" if leases is None else leases, mb(host.reserved if host else None),
             "-" if host is None else int(bool(host.memory_short)),
@@ -3133,8 +3229,10 @@ class Coordinator:
                     logger.exception("releasing %s failed", "every batch" if batch_id is None else batch_id)
 
     async def released(self) -> None:
-        """Wait until no release asked for is pending or running."""
-        while running := [releaser for releaser in self.releasers.values() if not releaser.done()]:
+        """Wait until all requested releases and deferred unheld leases are handled."""
+        while running := [
+            task for task in (*self.releasers.values(), *self.unheld_releases.values()) if not task.done()
+        ]:
             await asyncio.shield(asyncio.gather(*running))
 
     async def release(self, batch_id: UUID | None = None) -> None:
@@ -3204,7 +3302,7 @@ class Coordinator:
         if ready:
             # Taking the batch's lock before its actions', as every other writer does.
             with self._reading_check_wakes() as read:
-                async with transactions, self.engine.begin() as conn:
+                async with transactions, self._batch_transaction(batch_id) as conn:
                     if await self._lock_batch(conn, batch_id) != "running":
                         return False
                     # Completion requests another release once it has applied the refusal.
@@ -3260,24 +3358,50 @@ class Coordinator:
     async def release_unheld(self, worker: str, held: str | None, before: datetime) -> None:
         """End the live leases of ``worker`` claimed ``before`` the claim that just ``held`` one arrived: it claims
         only while it runs nothing, so it holds none of them. The answer to the claim that took each never reached it
-        (it gave up waiting for a slow coordinator), or it gave up reporting the result. Each action goes back at once
-        and, as an ``unavailable`` result does, doesn't count the attempt. A lease claimed since may be one the worker
-        runs: it gave up on this claim and claimed again before this ran."""
-        async with self.engine.connect() as conn:
-            unheld = list(await conn.execute(sql.UNHELD_LEASES, {"worker": worker, "held": held, "before": before}))
-        await self._end_unheld(unheld)
+        (it gave up waiting for a slow coordinator), or it gave up reporting the result. Cleanup is deferred when
+        the batch's write turn is busy or no pool permit is available. An unheld lease uses the same interruption
+        allowance as an ``unavailable`` result. A lease claimed since may be one the worker runs: it gave up on
+        this claim and claimed again before this ran."""
+        try:
+            async with self.engine.connect() as conn:
+                unheld = list(await conn.execute(sql.UNHELD_LEASES, {"worker": worker, "held": held, "before": before}))
+        except DATABASE_UNAVAILABLE:
+            if held is None:
+                raise
+            logger.warning("could not find unheld leases for worker %s", worker, exc_info=True)
+            return
+        await self._end_unheld(unheld, best_effort=held is not None)
 
-    async def _end_unheld(self, unheld: list[sa.Row[Any]]) -> None:
+    async def _end_unheld(self, unheld: list[sa.Row[tuple[UUID, UUID]]], *, best_effort: bool) -> None:
         for token, batch_id in unheld:
+            if token in self.unheld_releases:
+                continue
+            if self.batch_turns.busy(batch_id):
+                self.unheld_releases[token] = asyncio.create_task(self._finish_unheld_in_background(token, batch_id))
+            else:
+                await self._finish_unheld(token, batch_id, best_effort=best_effort)
+
+    async def _finish_unheld_in_background(self, token: UUID, batch_id: UUID) -> None:
+        try:
+            await self._finish_unheld(token, batch_id, best_effort=True)
+        finally:
+            del self.unheld_releases[token]
+
+    async def _finish_unheld(self, token: UUID, batch_id: UUID, *, best_effort: bool) -> None:
+        try:
             await self._end_lease(token, batch_id, unheld=True)
-            self.request_release(batch_id)
+        except DATABASE_UNAVAILABLE:
+            if not best_effort:
+                raise
+            logger.warning("could not release unheld lease %s", token, exc_info=True)
+        self.request_release(batch_id)
 
     async def _end_lease(
         self, token: UUID, batch_id: UUID, *, unheld: bool = False, given_back: bool = False
     ) -> None:
         """Only an unheld or unanswered claim can end a lease that is still live."""
         placement = self.hosts.leases.get(token) or self.hosts.restored_leases.get(token)
-        async with self._revoking_transaction() as (conn, revoked):
+        async with self._revoking_transaction(batch_id) as (conn, revoked):
             await self._lock_batch(conn, batch_id)
             lease = (
                 await conn.execute(
@@ -3400,7 +3524,7 @@ class Coordinator:
             )
         failure = f"deadline: still running after {hours:g} h"
         for batch_id in overdue:
-            async with self._revoking_transaction() as (conn, revoked):
+            async with self._revoking_transaction(batch_id) as (conn, revoked):
                 if await self._lock_batch(conn, batch_id) != "running":
                     continue
                 if await self._finish_if_done(conn, batch_id):
@@ -3483,17 +3607,18 @@ class Coordinator:
             counts = await self._read_counts(conn, sql.COUNT_UNFINISHED)
         now = self.clock()
         self._forget_silent_hosts(now)
-        samples.append((now, self._burst_demand(counts)))
+        warm, burst = self.hosts.quarantined_workers(lambda: now)
+        samples.append((now, self._burst_demand(counts, warm, burst)))
         desired = self._held_burst_target(samples, now)
         hosts = [
             HostStatus(
-                report,
-                round((now - at).total_seconds(), 1),
+                observation.report,
+                round((now - observation.at).total_seconds(), 1),
                 self.hosts.quarantine(host_id, self.clock),
                 len(self.hosts.workers.get(host_id, ())),
                 self.hosts.check_status(host_id),
             )
-            for host_id, (at, report) in self.hosts.reports.items()
+            for host_id, observation in self.hosts.reports.items()
         ]
         return QueueStatus(
             counts,
@@ -3509,6 +3634,10 @@ class Coordinator:
         if forgotten:
             for host in self.check_ready.keys() - self.hosts.check_workers.keys():
                 del self.check_ready[host]
+            for host in self.waiting_for_room.keys() - self.hosts.host_bases.keys():
+                self._wake_freed_room(host)
+            for host in self.ordinary_ready.keys() - self.hosts.host_bases.keys() - self.hosts.workers.keys():
+                del self.ordinary_ready[host]
         self.ahead_workers = {(h, w) for h, w in self.ahead_workers if w in self.hosts.workers.get(h, ())}
         index = self.locality_index
         gone = index.expired_hosts(now, self.hosts.workers.keys() | self.hosts.check_workers.keys())
@@ -3637,7 +3766,11 @@ class Coordinator:
                 counts = await self._read_counts(conn, sql.COUNT_ACTIVE)
             now = self.clock()
             self._forget_silent_hosts(now)
-            demand = self._burst_demand(counts)
+            warm, burst = self.hosts.quarantined_workers(lambda: now)
+            demand = self._burst_demand(counts, warm, burst)
+            scale_cmd = self.settings.scale_cmd
+            blocked = self.hosts.memory_blocked_warm_workers(now, self.claiming.keys()) if scale_cmd is not None else 0
+            shadow_demand = self._burst_demand(counts, warm + blocked, burst) if blocked else demand
             async with self.engine.begin() as conn:
                 await conn.execute(
                     sa.text("DELETE FROM burst_demand WHERE at < CAST(:now AS timestamptz) - make_interval(secs => :hold)"),
@@ -3649,11 +3782,18 @@ class Coordinator:
                 )
                 samples = await self._burst_samples(conn, now)
             desired = self._held_burst_target(samples, now)
+            if scale_cmd is None:
+                return
+            shadow = self._shadow_burst_target(samples, now, demand, shadow_demand)
+            scaling_logger.info(
+                "would-target=%d target=%d candidate-demand=%d demand=%d blocked-warm=%d ready-standard=%d",
+                desired if shadow is None else shadow, desired, shadow_demand, demand, blocked, counts.ready_standard,
+            )
             last = self.scaler
-            if self.settings.scale_cmd is None or (last is not None and last.error is None and last.workers == desired):
+            if last is not None and last.error is None and last.workers == desired:
                 return
             try:
-                await self._scale(self.settings.scale_cmd, desired)
+                await self._scale(scale_cmd, desired)
             except (OSError, ScaleCommandError) as error:
                 logger.warning("scaling to %d burst workers failed: %s", desired, error)
                 self.scaler = ScaleRun(desired, now, str(error))
@@ -3678,6 +3818,22 @@ class Coordinator:
         since = now - timedelta(seconds=self._burst_demand_history_s)
         while self.live_slots[0][0] < since:
             self.live_slots.popleft()
+        return self._replay_burst_target(samples, now)
+
+    def _shadow_burst_target(
+        self, samples: list[tuple[datetime, int]], now: datetime, demand: int, shadow_demand: int,
+    ) -> int | None:
+        # Use the durable live sample for any time this process did not observe.
+        since = now - timedelta(seconds=self._burst_demand_history_s)
+        self.shadow_demands = {sample: value for sample, value in self.shadow_demands.items() if sample[0] >= since}
+        if shadow_demand != demand:
+            self.shadow_demands[now, demand] = shadow_demand
+        if not self.shadow_demands:
+            return None
+        shadow = ((at, self.shadow_demands.get((at, workers), workers)) for at, workers in samples)
+        return self._replay_burst_target(shadow, now)
+
+    def _replay_burst_target(self, samples: Iterable[tuple[datetime, int]], now: datetime) -> int:
         return held_target(
             samples,
             now,
@@ -3786,7 +3942,7 @@ class Coordinator:
 
     async def _requeue_evicted(self, batch_id: UUID, parent: str) -> bool:
         """Re-queue a done parent whose key the cache no longer holds; True when it was."""
-        async with self._revoking_transaction() as (conn, revoked):
+        async with self._revoking_transaction(batch_id) as (conn, revoked):
             batch = (
                 await conn.execute(
                     sa.text("SELECT state, ahead_cap FROM batches WHERE id = :id FOR NO KEY UPDATE"), {"id": batch_id}
@@ -4111,7 +4267,10 @@ class Coordinator:
         async with self.engine.connect() as conn:
             if await conn.scalar(sql.FIRST_UNFINISHED, {"id": batch_id}) is not None:
                 return
-        async with self._revoking_transaction() as (conn, _):
+        await self._finish_with_batch_lock(batch_id)
+
+    async def _finish_with_batch_lock(self, batch_id: UUID) -> None:
+        async with self._revoking_transaction(batch_id) as (conn, _):
             if await self._lock_batch(conn, batch_id) == "running":
                 await self._finish_if_done(conn, batch_id)
         self._batch_changed(batch_id)
@@ -4122,10 +4281,7 @@ class Coordinator:
         async with self.engine.connect() as conn:
             finished = list(await conn.scalars(sql.FINISHED_RUNNING))
         for batch_id in finished:
-            async with self._revoking_transaction() as (conn, _):
-                if await self._lock_batch(conn, batch_id) == "running":
-                    await self._finish_if_done(conn, batch_id)
-            self._batch_changed(batch_id)
+            await self._finish_with_batch_lock(batch_id)
 
     async def _fail(
         self, conn: AsyncConnection, batch_id: UUID, input_key: str, action_class: str, failure: str,
