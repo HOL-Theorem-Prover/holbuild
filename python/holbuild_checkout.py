@@ -38,7 +38,15 @@ def _items(text: str) -> list[str]:
 def _valid_action_target(text: str) -> bool:
     match tuple(line.split(" ") for line in _items(text)):
         case (["target", name], ["source", package, path]):
-            return bool(name and package and path)
+            target_package, separator, logical = name.partition(":")
+            return bool(
+                separator
+                and target_package
+                and target_package == package
+                and logical
+                and ":" not in logical
+                and path
+            )
         case _:
             return False
 

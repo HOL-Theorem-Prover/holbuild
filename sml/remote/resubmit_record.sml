@@ -31,6 +31,7 @@ structure PR = HolbuildPlanRecord
 structure Base = HolbuildBuildExecBase
 structure File = HolbuildFileUtil
 structure RemoteClient = HolbuildBuildExecRemoteClient
+structure WorkerInputs = HolbuildBuildExecWorkerInputs
 structure TheoryActions = HolbuildBuildExecTheoryActions
 structure TheoryCache = HolbuildBuildExecTheoryCache
 structure BP = HolbuildBuildPlan
@@ -144,8 +145,7 @@ fun decode {marked} text : record =
     val duplicate = ref false
     val members = ref [] val dirs = ref [] val files = ref [] val input_dirs = ref []
     val split = PR.split_items
-    fun valid_digest value =
-      size value = 64 andalso CharVector.all (fn c => Char.isHexDigit c andalso not (Char.isUpper c)) value
+    val valid_digest = WorkerInputs.sha256_text
     fun valid_fingerprint value =
       case PR.fields_on #"-" value of
           [head, tail] => valid_digest head andalso valid_digest tail
@@ -163,7 +163,11 @@ fun decode {marked} text : record =
     fun valid_action_target [target, source] =
           (case (PR.fields_on #" " target, PR.fields_on #" " source) of
                (["target", name], ["source", package, path]) =>
-                 name <> "" andalso package <> "" andalso path <> ""
+                 path <> "" andalso
+                 (case PR.fields_on #":" name of
+                      [target_package, logical] =>
+                        target_package <> "" andalso target_package = package andalso logical <> ""
+                    | _ => false)
              | _ => false)
       | valid_action_target _ = false
     fun require condition field = if marked andalso not (condition ()) then PR.bad field else ()
@@ -303,9 +307,12 @@ local
   exception Unobserved
   fun require ok = if ok then () else raise Unobserved
 
-  fun trace_poly poly =
+  fun trace_loader version executable =
     let
-      val text = Cache.command_output ("LD_DEBUG=libs " ^ Cache.quote poly ^ " -v")
+      val command =
+        if version then "LD_DEBUG=libs " ^ Cache.quote executable ^ " -v"
+        else "LD_TRACE_LOADED_OBJECTS=1 LD_DEBUG=libs " ^ Cache.quote executable
+      val text = Cache.command_output command
       val lines = String.tokens (fn c => c = #"\n") text
       fun message line =
         let val (pid, rest) = Substring.position ":\t" (Substring.full (Cache.trim line))
@@ -315,7 +322,15 @@ local
       fun after prefix =
         List.mapPartial (fn line => if String.isPrefix prefix line
           then SOME (String.extract (line, size prefix, NONE)) else NONE) trace
-      val loaded = after "calling init: "
+      fun mapped_file line =
+        let
+          val (name, address) = Substring.position " (0x" (Substring.full (Cache.trim line))
+          val (_, mapped) = Substring.position " => " name
+          val path = Substring.string (if Substring.isEmpty mapped then name else Substring.triml 4 mapped)
+        in
+          if not (Substring.isEmpty address) andalso OS.Path.isAbsolute path then SOME path else NONE
+        end
+      val loaded = if version then after "calling init: " else List.mapPartial mapped_file lines
       val library =
         case List.filter poly_runtime_library loaded of
             [path] => path
@@ -325,21 +340,32 @@ local
         (List.concat (map (String.fields (fn c => c = #":") o
                            Substring.string o Substring.takel (fn c => c <> #"\t") o Substring.full)
                           (after "search path=")))
-      val _ = require (after "transferring control: " = [poly] andalso
-                       List.exists (fn line => Cache.trim line = Cache.poly_version ()) lines andalso
+      val _ = require ((if version then after "transferring control: " = [executable] andalso
+                                       List.exists (fn line => Cache.trim line = Cache.poly_version ()) lines
+                       else not (List.exists (String.isSuffix " => not found" o Cache.trim) lines)) andalso
                        List.all OS.Path.isAbsolute (paths @ directories))
     in (library, loaded, paths, directories) end
 in
 (* The native loader witnesses the runtime selection and the paths that
    could shadow it. Launcher bytes alone cannot identify a wrapper's runtime. *)
-fun poly_runtime_evidence poly =
+fun poly_runtime_evidence poly hol =
   let
     val _ = require (not (List.exists (fn entry => String.isPrefix "GLIBC_TUNABLES=" entry orelse
                                 (String.isPrefix "LD_" entry andalso not (String.isPrefix "LD_LIBRARY_PATH=" entry)))
                        (Posix.ProcEnv.environ ())) andalso not (present poly_preload))
-    val _ = require (File.with_input_stream (#1 (File.open_regular poly))
-                       (fn input => TextIO.inputN (input, 4)) = "\127ELF")
-    val observation as (library, loaded, paths, directories) = trace_poly poly
+    fun native path = File.with_input_stream (#1 (File.open_regular path))
+                        (fn input => TextIO.inputN (input, 4)) = "\127ELF"
+    val _ = require (native poly andalso native hol)
+    fun observe () =
+      let
+        val (_, poly_loaded, poly_paths, poly_dirs) = trace_loader true poly
+        val (library, hol_loaded, hol_paths, hol_dirs) = trace_loader false hol
+      in
+        (library, SI.sort_unique_strings (poly_loaded @ hol_loaded),
+         SI.sort_unique_strings (poly :: hol :: poly_paths @ hol_paths),
+         SI.sort_unique_strings (hol :: poly_dirs @ hol_dirs))
+      end
+    val observation as (library, loaded, paths, directories) = observe ()
     val (present_paths, missing) = List.partition present paths
     fun stamp path =
       case HolbuildStatCache.regular_ident path of
@@ -348,7 +374,7 @@ fun poly_runtime_evidence poly =
     val files = map (fn path => (path, stamp path)) present_paths
     val bindings = map (fn path => (path, resolved_path path)) directories
     val absent = poly_preload :: missing
-    val _ = require (List.all present loaded andalso observation = trace_poly poly andalso
+    val _ = require (List.all present loaded andalso observation = observe () andalso
                      List.all (fn (path, st) => HolbuildStatCache.same_ident (st, stamp path)) files andalso
                      List.all (not o present) absent andalso
                      List.all (fn (path, real) => resolved_path path = real) bindings)
@@ -379,7 +405,8 @@ fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments
       case HolbuildHolSharedCache.selected_poly () of
           SOME observed => observed
         | NONE => raise PR.Unrecordable "the Poly/ML executable changed since selecting the toolchain"
-    val (poly_runtime, loader_files, loader_absent, loader_bindings) = poly_runtime_evidence poly
+    val (poly_runtime, loader_files, loader_absent, loader_bindings) =
+      poly_runtime_evidence poly (HolbuildToolchain.hol tc)
     val cwd = OS.FileSys.getDir ()
     val env_skip = PR.execution_env_prefixes
     val env_names =
@@ -549,8 +576,9 @@ fun checkout_for_plan targets plan node (plan_record : PR.t) ({invocation, absen
      files = inputs @ List.filter (fn {path = input, ...} => input <> path orelse keep_scratch) files, bindings = bindings}
   end
 
-fun prepare_checkout project tc argv targets last_plan_record snapshot options plan keys toolchain_key =
-  recording ignore (fn () =>
+fun prepare_checkout project tc argv targets last_plan_record snapshot (options : HolbuildBuildExecProofSetup.build_options) plan keys toolchain_key =
+  if not (#use_cache options) then ignore
+  else recording ignore (fn () =>
     case (last_plan_record, snapshot, BP.root_nodes plan) of
         (SOME plan_record, SOME snapshot, [node]) =>
           if not (RemoteClient.is_theory_node node) orelse Option.isSome (RemoteClient.excluded_reason plan node)
