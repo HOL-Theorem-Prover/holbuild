@@ -1,5 +1,6 @@
 [package]
 name = "holbuild-coordinator"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

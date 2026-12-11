@@ -32,6 +32,22 @@ fn finish(mut child: Child) -> i32 {
     status.code().unwrap()
 }
 
+/// Holds `lease` from another process: a lock fd in this one would leak into
+/// children that concurrent tests fork, keeping the lease held after release.
+fn hold_lease(dir: &Path, lease: &Path) -> Child {
+    let flags = ["--lease", lease.to_str().unwrap()];
+    let mut child = supervisor(dir, &flags, &shell("echo held; exec sleep 600"))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut held = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut held)
+        .unwrap();
+    assert_eq!(held, "held\n");
+    child
+}
+
 fn lease_is_free(lease: &Path) -> bool {
     let file = File::open(lease).unwrap();
     flock(&file, FlockOperation::NonBlockingLockExclusive).is_ok()
@@ -73,8 +89,7 @@ fn parent_death_while_waiting_for_the_lease_starts_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let lease = dir.path().join("lease");
     let marker = dir.path().join("started");
-    let holder = File::create(&lease).unwrap();
-    flock(&holder, FlockOperation::LockExclusive).unwrap();
+    let mut holder = hold_lease(dir.path(), &lease);
     let script = format!("touch '{}'", marker.display());
     let flags = ["--lease", lease.to_str().unwrap()];
     let mut child = supervisor(dir.path(), &flags, &shell(&script))
@@ -83,7 +98,8 @@ fn parent_death_while_waiting_for_the_lease_starts_nothing() {
     drop(child.stdin.take());
     assert_eq!(child.wait().unwrap().code(), Some(125));
     assert!(!marker.exists());
-    drop(holder);
+    drop(holder.stdin.take());
+    assert_eq!(holder.wait().unwrap().code(), Some(143));
     assert!(lease_is_free(&lease));
 }
 
