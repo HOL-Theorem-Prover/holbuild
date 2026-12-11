@@ -92,7 +92,7 @@ impl Supervised {
         spec: &ChildSpec,
         reservation: Option<&File>,
     ) -> io::Result<Self> {
-        Self::launch(spec, reservation, true)
+        Self::launch(spec, reservation, true, None)
     }
 
     /// Starts a child with only the environment in `spec`.
@@ -100,26 +100,52 @@ impl Supervised {
     /// # Errors
     /// Fails if the supervisor cannot start or the reservation cannot be inherited.
     pub fn spawn_isolated(spec: &ChildSpec, reservation: Option<&File>) -> io::Result<Self> {
-        Self::launch(spec, reservation, false)
+        Self::launch(spec, reservation, false, None)
     }
 
-    fn launch(spec: &ChildSpec, reservation: Option<&File>, inherit: bool) -> io::Result<Self> {
+    /// Starts an isolated child and publishes its PID in the observation directory.
+    ///
+    /// # Errors
+    /// As in `spawn_isolated`. The caller owns the observation directory.
+    pub fn spawn_observed(spec: &ChildSpec, directory: &Path) -> io::Result<Self> {
+        Self::launch(spec, None, false, Some(directory))
+    }
+
+    /// The supervisor's PID and, after it has started its child, their session ID.
+    #[must_use]
+    pub fn pid(&self) -> Pid {
+        Pid::from_child(&self.supervisor)
+    }
+
+    fn launch(
+        spec: &ChildSpec,
+        reservation: Option<&File>,
+        inherit: bool,
+        observe: Option<&Path>,
+    ) -> io::Result<Self> {
         let mut command = Command::new(std::env::current_exe()?);
         if !inherit {
             command.env_clear();
         }
         command
             .arg0(SUPERVISOR_NAME)
-            .args(supervisor_args(spec))
+            .args(supervisor_args(spec, observe))
             .envs(spec.env.iter().map(|(name, value)| (name, value)))
             .stdin(Stdio::piped());
-        let wait_status = if let ChildOutput::CaptureSeparate { wait_status, .. } = &spec.output {
+        let mut wait_status = if let ChildOutput::CaptureSeparate { wait_status, .. } = &spec.output
+        {
             Some(wait_status.clone())
         } else {
             None
         };
-        if wait_status.is_some() || matches!(spec.output, ChildOutput::Capture) {
+        if matches!(
+            spec.output,
+            ChildOutput::Capture | ChildOutput::CaptureSeparate { .. }
+        ) {
             command.stdout(Stdio::piped());
+        }
+        if let Some(directory) = observe {
+            wait_status = Some(directory.join("wait-status"));
         }
         let mut supervisor = {
             let _launch = lock(&LAUNCH);
@@ -201,7 +227,7 @@ fn spawn_inheriting(command: &mut Command, lease: &File) -> io::Result<Child> {
     child
 }
 
-fn supervisor_args(spec: &ChildSpec) -> Vec<OsString> {
+fn supervisor_args(spec: &ChildSpec, observe: Option<&Path>) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["--dir".into(), spec.dir.clone().into()];
     match &spec.output {
         ChildOutput::File(log) => args.extend(["--log".into(), log.clone().into()]),
@@ -223,6 +249,9 @@ fn supervisor_args(spec: &ChildSpec) -> Vec<OsString> {
     }
     if let Some(lease) = &spec.mutation_lease {
         args.extend(["--lease".into(), lease.clone().into()]);
+    }
+    if let Some(directory) = observe {
+        args.extend(["--observe".into(), directory.as_os_str().to_owned()]);
     }
     args.push("--".into());
     args.push(spec.program.clone());
@@ -253,12 +282,13 @@ struct SupervisorRequest {
     lease: Option<PathBuf>,
     program: OsString,
     args: Vec<OsString>,
+    observe: Option<PathBuf>,
 }
 
 impl SupervisorRequest {
     fn parse(mut args: impl Iterator<Item = OsString>) -> io::Result<Self> {
         let (mut dir, mut log, mut oom_score, mut lease) = (None, None, None, None);
-        let (mut stderr, mut wait_status) = (None, None);
+        let (mut stderr, mut wait_status, mut observe) = (None, None, None);
         let mut capture = false;
         loop {
             let flag = args.next().ok_or_else(|| invalid("missing --"))?;
@@ -275,6 +305,7 @@ impl SupervisorRequest {
                 Some("--log") => log = Some(PathBuf::from(value)),
                 Some("--stderr") => stderr = Some(PathBuf::from(value)),
                 Some("--wait-status") => wait_status = Some(PathBuf::from(value)),
+                Some("--observe") => observe = Some(PathBuf::from(value)),
                 Some("--oom-score") => oom_score = Some(value),
                 Some("--lease") => lease = Some(PathBuf::from(value)),
                 _ => return Err(invalid("unknown flag")),
@@ -290,6 +321,7 @@ impl SupervisorRequest {
             lease,
             program: args.next().ok_or_else(|| invalid("missing program"))?,
             args: args.collect(),
+            observe,
         })
     }
 
@@ -306,17 +338,27 @@ impl SupervisorRequest {
         });
         let _lease = self.lease.as_deref().map(lock_exclusive).transpose()?;
         let mut child = supervision.start(self.command()?)?;
+        if let Some(directory) = &self.observe
+            && let Err(error) = std::fs::write(directory.join("child-pid"), child.id().to_string())
+        {
+            supervision.cancel();
+            supervision.finish(child, true)?;
+            return Err(error);
+        }
         // A descendant can keep stdout open after its leader exits. Keep
         // the leader unreaped and its group cancellable until that pipe ends.
         if let Some(mut output) = child.stdout.take()
             && let Err(error) = io::copy(&mut output, &mut io::stdout().lock())
         {
             supervision.cancel();
-            supervision.finish(child)?;
+            supervision.finish(child, self.observe.is_some())?;
             return Err(error);
         }
-        let status = supervision.finish(child)?;
-        if let Some(path) = self.wait_status {
+        let status = supervision.finish(child, self.observe.is_some())?;
+        if let Some(path) = self
+            .wait_status
+            .or_else(|| self.observe.map(|dir| dir.join("wait-status")))
+        {
             std::fs::write(path, status.into_raw().to_ne_bytes())?;
         }
         Ok(exit_code(status))
@@ -383,12 +425,15 @@ impl Supervision {
         self.changed.notify_all();
     }
 
-    fn finish(&self, mut child: Child) -> io::Result<ExitStatus> {
+    fn finish(&self, mut child: Child, stop_group: bool) -> io::Result<ExitStatus> {
         let pid = Pid::from_child(&child);
         waitid(
             WaitId::Pid(pid),
             WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
         )?;
+        if stop_group {
+            self.cancel();
+        }
         let mut state = lock(&self.state);
         while state.killing {
             state = self
