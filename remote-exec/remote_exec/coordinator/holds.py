@@ -1,4 +1,4 @@
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from uuid import UUID
@@ -74,7 +74,7 @@ class Holds:
 
     def route_check(
         self, check: ReadyCheck, host_tracker: HostTracker, saver: str | None,
-        first_hosts: frozenset[str], now: datetime, tick: float, *, deps: str | None = None,
+        first_hosts: Callable[[], frozenset[str]], now: datetime, tick: float, *, deps: str | None = None,
         include_pending: bool = False,
     ) -> CheckRouting:
         refused = self.refusing_hosts.get(check.key)
@@ -97,16 +97,16 @@ class Holds:
             return replace(route, released=cause)
         if unavailable is not None:
             return replace(route, released=unavailable)
-        return self._check_hold(check, frozenset({saver}), now, route)
+        return self._check_hold(check, lambda: frozenset({saver}), now, route)
 
     @staticmethod
     def _check_hold(
-        check: ReadyCheck, hosts: frozenset[str], now: datetime, route: CheckRouting,
+        check: ReadyCheck, hosts: Callable[[], frozenset[str]], now: datetime, route: CheckRouting,
     ) -> CheckRouting:
-        if hosts and check.at is not None:
+        if check.at is not None:
             until = check.at + timedelta(seconds=LOCALITY_HOLD_SECONDS)
-            if until > now:
-                return replace(route, hosts=hosts, until=until)
+            if until > now and (available := hosts()):
+                return replace(route, hosts=available, until=until)
         return route
 
     def after_last_grant(self, check: ReadyCheck) -> bool:

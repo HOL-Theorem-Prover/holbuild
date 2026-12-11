@@ -1912,13 +1912,12 @@ class Coordinator:
 
     def _route_check(self, check: ReadyCheck, now: datetime, *, include_pending: bool = False) -> CheckRouting:
         saver = self.locality_index.last_host.get(check.theory)
-        first = self._first_check_hosts(check.tier, now) if saver is None else frozenset[str]()
         loop = asyncio.get_running_loop()
         return self.holds.route_check(
             check,
             self.hosts,
             saver,
-            first,
+            lambda: self._first_check_hosts(check.tier, now),
             now,
             loop.time(),
             deps=self.locality_index.deps_key(check.theory),
