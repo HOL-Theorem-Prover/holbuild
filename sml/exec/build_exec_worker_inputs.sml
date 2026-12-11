@@ -1356,9 +1356,16 @@ fun publish_action_entry remote root (spec : action_spec) =
                          replace "its recorded parents differ from the cache's"
                        else SOME resident)
                       handle Actions.DatParentHeaderError msg =>
-                        (Base.warn ("replacing remote cache entry " ^ key ^ ": " ^ msg);
-                         HolbuildRemoteCache.revalidating (fn () =>
-                           repair_and_read (fn text => text = resident))))
+                        let
+                          val _ = Base.warn ("replacing remote cache entry " ^ key ^ ": " ^ msg)
+                          val observed = HolbuildRemoteCache.revalidating (fn () =>
+                            repair_and_read (fn text => text = resident))
+                        in
+                          if observed = SOME resident then
+                            raise HolbuildRemoteCache.Unavailable
+                              ("could not replace remote cache entry " ^ key ^ ": " ^ msg)
+                          else observed
+                        end)
                  end
              | NONE => NONE)
           {key = key, text = manifest}
