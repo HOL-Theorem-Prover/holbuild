@@ -1,0 +1,8 @@
+[package]
+name = "holbuild-coordinator-sqlx-spike"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+sqlx = { version = "=0.9.1", default-features = false, features = ["postgres", "macros", "runtime-tokio", "chrono", "uuid"] }

@@ -1,0 +1,48 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE actions c SET (remaining_deps, state, ready_at) = (\n    SELECT n.remaining, CASE WHEN n.remaining > 0 THEN 'waiting' ELSE c.state END,\n    CASE WHEN n.remaining > 0 AND c.state = 'ready' THEN NULL ELSE c.ready_at END\n    FROM (\n        SELECT count(*) AS remaining FROM edges e\n        WHERE e.batch_id = c.batch_id AND e.input_key = c.input_key AND (\n            SELECT p.state FROM actions p WHERE p.batch_id = e.batch_id AND p.input_key = e.parent_key\n        ) <> 'done'\n    ) n\n)\nWHERE c.batch_id = $1 AND c.input_key = ANY(ARRAY(SELECT input_key FROM edges WHERE batch_id = $1 AND parent_key = ANY($2))) AND c.state IN ('waiting', 'ready')\nRETURNING c.input_key, c.state, (\n    SELECT old.state FROM actions old WHERE old.batch_id = c.batch_id AND old.input_key = c.input_key\n) AS old_state\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "input_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "input_key"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "old_state",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "5493a1422f04a1d21229654cb2282942177b02c56dccde2e249c166257bce570"
+}

@@ -1,0 +1,143 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT locked_action.input_key, locked_action.spec_sha256, locked_action.theory, locked_action.critical_depth, locked_action.batch_id, locked_action.action_class, locked_action.ready_at, locked_action.last_claimed_at, locked_action.check_mark, locked_action.checkout, locked_action.ready_s, CASE WHEN (locked_action.action_class = 'build') THEN greatest(locked_action.ready_at, (SELECT max(build_releases.released_at) AS max_1\nFROM build_releases\nWHERE build_releases.input_key = locked_action.input_key AND build_releases.spec_sha256 = locked_action.spec_sha256 AND build_releases.batch_id != locked_action.batch_id), (SELECT max(leases.expires_at) AS max_2\nFROM leases\nWHERE leases.input_key = locked_action.input_key AND leases.batch_id != locked_action.batch_id AND leases.expires_at <= now() AND (SELECT actions.spec_sha256\nFROM actions\nWHERE actions.batch_id = leases.batch_id AND actions.input_key = leases.input_key) = locked_action.spec_sha256)) ELSE locked_action.ready_at END AS claimable_at\nFROM (\nSELECT input_key, spec_sha256, theory, critical_depth, batch_id, class AS action_class, ready_at, last_claimed_at,\n(SELECT check_mark FROM batches WHERE id = actions.batch_id) AS check_mark,\n(SELECT checkout FROM batches WHERE id = actions.batch_id) AS checkout,\nCASE WHEN class = 'build' AND critical_depth > 0 AND last_claimed_at IS NULL THEN (\n    SELECT CAST(extract(epoch FROM now() - CASE\n        WHEN count(*) = 0 THEN (SELECT created_at FROM batches WHERE id = actions.batch_id)\n        WHEN count(p.finished_at) = count(*) THEN max(p.finished_at)\n    END) AS double precision)\n    FROM edges e JOIN actions p ON p.batch_id = e.batch_id AND p.input_key = e.parent_key\n    WHERE e.batch_id = actions.batch_id AND e.input_key = actions.input_key\n) END AS ready_s\nFROM actions\nWHERE batch_id = $1 AND state = 'ready' AND class = $2 AND tier = $3\nAND (class = 'run' OR (input_key, spec_sha256) NOT IN (SELECT l.input_key, (SELECT la.spec_sha256 FROM actions la WHERE la.batch_id = l.batch_id AND la.input_key = l.input_key) FROM leases l WHERE l.expires_at > now()))\nAND input_key <> ALL(CAST($4 AS text[]))\nORDER BY critical_depth DESC, descendant_count DESC, theory, input_key\nLIMIT 1 FOR UPDATE SKIP LOCKED\n) AS locked_action\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "input_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "input_key"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "spec_sha256",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "spec_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "theory",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "theory"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "critical_depth",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "critical_depth"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "batch_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "batch_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "action_class",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "class"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "ready_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "ready_at"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "last_claimed_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "actions",
+            "name": "last_claimed_at"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "check_mark",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "checkout",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "ready_s",
+        "type_info": "Float8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "claimable_at",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "3009f99b0758f1ad6de05db6e85ff77703c5feb79c4fc4f4de7dc86471dda5ed"
+}

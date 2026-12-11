@@ -1,0 +1,47 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH RECURSIVE walk(batch_id, root, input_key, distance, generation, outlined) AS (\n    SELECT k.batch_id, k.input_key, e.parent_key, 1, 1, (SELECT coalesce(bool_or(l.attempt_token = ANY(CAST($1 AS uuid[]))), false) FROM leases l\n WHERE l.batch_id = k.batch_id AND l.input_key = e.parent_key AND l.expires_at > now())\n    FROM (SELECT (SELECT CAST($2 AS uuid)) AS batch_id, unnest(CAST($3 AS text[])) AS input_key) k\n    CROSS JOIN LATERAL unnest(ARRAY(\n        SELECT e.parent_key FROM edges e WHERE e.batch_id = k.batch_id AND e.input_key = k.input_key\n    )) AS e(parent_key)\n    UNION\n    SELECT w.batch_id, w.root, e.parent_key, w.distance + 1,\n        CASE WHEN NOT w.outlined THEN w.generation + 1 END, (SELECT coalesce(bool_or(l.attempt_token = ANY(CAST($1 AS uuid[]))), false) FROM leases l\n WHERE l.batch_id = w.batch_id AND l.input_key = e.parent_key AND l.expires_at > now())\n    FROM walk w\n    CROSS JOIN LATERAL unnest(ARRAY(\n        SELECT e.parent_key FROM edges e WHERE e.batch_id = w.batch_id AND e.input_key = w.input_key\n    )) AS e(parent_key)\n    WHERE (CAST($4 AS integer) IS NULL OR w.outlined OR w.generation IS NULL OR w.generation < $4) AND (\n        SELECT p.state = 'running' AND p.remaining_deps > 0 FROM actions p\n        WHERE p.batch_id = w.batch_id AND p.input_key = w.input_key\n    )\n), walked AS MATERIALIZED (\n    SELECT w.root, w.input_key, w.distance, w.generation, w.outlined, (\n        SELECT p FROM actions p WHERE p.batch_id = w.batch_id AND p.input_key = w.input_key\n    ) AS p\n    FROM walk w\n), ancestors AS MATERIALIZED (\n    SELECT root, input_key, distance, generation, outlined, (p).spec_sha256, (p).state, (p).remaining_deps\n    FROM walked WHERE (p).state <> 'done'\n)\nSELECT input_key, spec_sha256, max(distance) AS distance, max(generation) AS generation FROM ancestors\nGROUP BY input_key, spec_sha256 ORDER BY max(distance) DESC, input_key\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "input_key",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "spec_sha256",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "distance",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "generation",
+        "type_info": "Int4",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "Uuid",
+        "TextArray",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "85a2f69db762f0f54495fe7e6ce4387a50b68fa7ef4f82d1cbfe7bb5fc85336b"
+}
