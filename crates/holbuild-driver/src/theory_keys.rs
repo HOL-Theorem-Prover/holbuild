@@ -1,11 +1,9 @@
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 
-use holbuild_core::{file_sha256, sha256_hex};
-use sha1::{Digest, Sha1};
+use holbuild_core::{file_sha1, file_sha256, sha256_hex};
 
 use crate::execution_options::timeout_text;
 use crate::kv;
@@ -167,7 +165,15 @@ impl TheoryKeys<'_> {
     }
 }
 
-pub(crate) fn dat_header(path: &Path) -> io::Result<String> {
+pub(crate) fn dat_parent_names(path: &Path) -> io::Result<Vec<String>> {
+    let header = dat_header(path)?;
+    Ok(parse_dat_parent_hashes(&header)
+        .keys()
+        .map(|&name| name.to_owned())
+        .collect())
+}
+
+fn dat_header(path: &Path) -> io::Result<String> {
     const CORE: &[u8] = b"(core-data";
     let mut reader = BufReader::with_capacity(65_536, fs::File::open(path)?);
     let mut header: Vec<u8> = Vec::new();
@@ -198,22 +204,7 @@ pub(crate) fn dat_hash(dat: &Path) -> io::Result<String> {
     {
         return Ok(hash.to_owned());
     }
-    let mut reader = BufReader::new(fs::File::open(dat)?);
-    let mut hash = Sha1::new();
-    loop {
-        let chunk = reader.fill_buf()?;
-        if chunk.is_empty() {
-            break;
-        }
-        hash.update(chunk);
-        let size = chunk.len();
-        reader.consume(size);
-    }
-    let mut digest = String::with_capacity(40);
-    for byte in hash.finalize() {
-        write!(digest, "{byte:02x}").ok();
-    }
-    Ok(digest)
+    file_sha1(dat)
 }
 
 pub(crate) fn theory_digest(source: &str) -> Option<&str> {
@@ -233,7 +224,7 @@ fn quoted_hash(text: &str) -> Option<&str> {
         .then_some(value)
 }
 
-pub(crate) fn parse_dat_parent_hashes(header: &str) -> BTreeMap<&str, &str> {
+fn parse_dat_parent_hashes(header: &str) -> BTreeMap<&str, &str> {
     let mut parents = BTreeMap::new();
     for pair in header.split("(\"").skip(1) {
         if let Some((name, tail)) = pair.split_once('"')

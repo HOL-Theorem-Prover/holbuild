@@ -145,6 +145,7 @@ dependencies = [
  "rustix",
  "sha1",
  "sha2",
+ "tempfile",
 ]
 
 [[package]]
@@ -157,7 +158,6 @@ dependencies = [
  "indexmap",
  "rustix",
  "serde",
- "sha1",
  "strsim",
  "tempfile",
  "toml",

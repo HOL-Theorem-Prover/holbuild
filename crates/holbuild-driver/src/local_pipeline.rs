@@ -44,6 +44,7 @@ impl Pipeline {
         let enabled = jobs > 1
             && std::env::var("HOLBUILD_PIPELINE").as_deref() != Ok("off")
             && !options.trace_steps
+            && !toolchain.tracing()
             && fs::read_to_string(toolchain.holdir.join("src/1/Tactical.sig"))
                 .is_ok_and(|text| text.contains("val TAC_PROOF_in"));
         let threads = std::env::var("HOLBUILD_PROOF_THREADS")
@@ -77,7 +78,8 @@ impl Pipeline {
                 enabled
                     && node.source.kind == Kind::TheoryScript
                     && !node.policy.always_reexecute
-                    && !(options.checkpoints == CheckpointMode::Save
+                    && !node.has_extra_outputs
+                    && !(options.checkpoints != CheckpointMode::Skip
                         && options.includes_package(node)
                         && (node.target || options.all_checkpoints))
             })
@@ -175,7 +177,6 @@ pub(crate) enum Saved<'a> {
 pub(crate) struct Slot<'a> {
     pub(crate) saved: Saved<'a>,
     pub(crate) outline: Option<Arc<Outline>>,
-    pub(crate) no_speculation: bool,
     pub(crate) no_ahead: bool,
     pub(crate) invalidated: bool,
 }
@@ -185,7 +186,6 @@ impl Slot<'_> {
         Self {
             saved: Saved::Pending,
             outline: None,
-            no_speculation: false,
             no_ahead: false,
             invalidated: false,
         }

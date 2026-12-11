@@ -10,13 +10,16 @@ use anyhow::{Result, anyhow};
 use crate::ahead::{Abandoned, AheadWork, Arrival};
 use crate::analysis::Analysis;
 use crate::cancellation::Cancellation;
+use crate::deps_checkpoint::DepsCheckpoint;
 use crate::diagnostics::Failure;
-use crate::execution_options::ExecutionOptions;
+use crate::execution_options::{CheckpointMode, ExecutionOptions, HeapStore, TacticBudget};
 use crate::kv;
+use crate::local_heap::LocalHeap;
 use crate::local_pipeline::{Pipeline, Saved, Slot};
 use crate::outline::{Export, Outline, OutlineView};
 use crate::outputs::{Outputs, TheoryPaths};
 use crate::plan::Node;
+use crate::project::TacticTimeouts;
 use crate::sources::Kind;
 use crate::theory::{PipelineRun, Theory, TheoryInput};
 use crate::theory_keys::TheoryKeys;
@@ -29,6 +32,7 @@ pub(crate) struct Build<'a> {
     pub(crate) context: &'a TheoryKeys<'a>,
     pub(crate) analysis: &'a Analysis<'a>,
     pub(crate) options: &'a ExecutionOptions,
+    pub(crate) tactic_timeouts: &'a TacticTimeouts,
     pub(crate) verbose: bool,
 }
 
@@ -57,6 +61,12 @@ impl<'a> Build<'a> {
                     cancel.stop();
                     return Err(error);
                 }
+            }
+            if self.options.heap_store == HeapStore::Enabled
+                && self.options.checkpoints == CheckpointMode::Save
+                && let Err(error) = LocalHeap::sweep()
+            {
+                eprintln!("holbuild: warning: could not sweep the host deps heap store: {error:#}");
             }
             schedule.pipeline.summary();
             schedule.failure.map_or(Ok(()), Err)
@@ -119,8 +129,14 @@ impl<'a> Build<'a> {
         let node = &plan.nodes[index];
         let context = self.context.output_context(node, self.keys);
         let input = self.input(&context);
-        Theory::new(self.holbuild, node, &self.speculative_key(index), cancel)
-            .speculative(&input, pipeline)
+        Theory::new(
+            self.holbuild,
+            node,
+            &self.speculative_key(index),
+            cancel,
+            self.budget(node),
+        )
+        .speculative(&input, pipeline)
     }
 
     fn speculative_key(&self, index: usize) -> String {
@@ -145,7 +161,7 @@ impl<'a> Build<'a> {
         let files = outputs.of(plan, node);
         let metadata = self
             .context
-            .metadata(node, self.keys, self.options.proof_timeout(node))?;
+            .metadata(node, self.keys, self.budget(node).step)?;
         outputs.record(&files, node, &self.keys[index], metadata)?;
         Ok(true)
     }
@@ -163,7 +179,7 @@ impl<'a> Build<'a> {
         let outputs = Outputs::new(self.holbuild, self.toolchain);
         outputs.of(plan, node).metadata().filter(|text| {
             !theory
-                || (timeout_satisfies(self.options.proof_timeout(node), text)
+                || (timeout_satisfies(self.budget(node).step, text)
                     && self.context.outputs_match(node, text))
         })
     }
@@ -185,7 +201,8 @@ impl<'a> Build<'a> {
         let outputs = Outputs::new(self.holbuild, self.toolchain);
         let files = outputs.of(plan, node);
         let theory = node.source.kind == Kind::TheoryScript;
-        let timeout = self.options.proof_timeout(node);
+        let budget = self.budget(node);
+        let timeout = budget.step;
         let existing = self.existing(index);
         if let Some(text) = existing
             .as_deref()
@@ -207,7 +224,9 @@ impl<'a> Build<'a> {
         let metadata = if theory {
             if !cutoff {
                 let context = self.context.output_context(node, self.keys);
-                Theory::new(self.holbuild, node, key, cancel).build(&self.input(&context))?;
+                let heap = self.local_heap(node);
+                Theory::new(self.holbuild, node, key, cancel, budget)
+                    .build(&self.input(&context), heap.as_ref())?;
             }
             self.context.metadata(node, self.keys, timeout)?
         } else {
@@ -222,6 +241,34 @@ impl<'a> Build<'a> {
             );
         }
         Ok(!cutoff)
+    }
+
+    fn budget(&self, node: &Node<'_>) -> TacticBudget {
+        let manifest_timeout = self
+            .tactic_timeouts
+            .of(node.source, node.source.package.is_project_root);
+        self.options.tactic_budget(node, manifest_timeout)
+    }
+
+    fn local_heap(&self, node: &Node<'_>) -> Option<LocalHeap> {
+        if self.options.heap_store == HeapStore::Disabled
+            || !node.policy.cache
+            || !self.options.includes_package(node)
+            || self.options.checkpoints != CheckpointMode::Save
+        {
+            return None;
+        }
+        LocalHeap::for_node(
+            self.holbuild.parent().unwrap_or(Path::new(".")),
+            node,
+            self.keys,
+            self.context,
+            self.toolchain,
+        )
+        .inspect_err(|error| {
+            eprintln!("holbuild: warning: could not find the host store's deps heap: {error:#}");
+        })
+        .ok()
     }
 
     fn unchanged_inputs(&self, node: &Node<'_>, text: &str) -> bool {
@@ -272,6 +319,7 @@ struct Schedule<'b, 'a, 'run> {
     pending: DependencyQueue,
     pipeline: Pipeline,
     rank: Ranking,
+    focus: FailureFocus,
     ahead: BTreeMap<usize, LateParents>,
     candidates: BTreeSet<usize>,
 }
@@ -296,6 +344,7 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
                 jobs,
             )?,
             rank,
+            focus: FailureFocus::new(build.holbuild, nodes),
             ahead: BTreeMap::new(),
             candidates: BTreeSet::new(),
         })
@@ -305,14 +354,19 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
         if self.active == self.jobs || self.stopping() {
             return None;
         }
+        let focused = !self.focus.remaining.is_empty();
         let ready = self
             .pending
             .ready
             .iter()
             .copied()
-            .filter(|&id| matches!(self.slots[id].saved, Saved::Pending))
+            .filter(|&id| {
+                matches!(self.slots[id].saved, Saved::Pending)
+                    && (!focused || self.focus.remaining.contains(&id))
+            })
             .max_by_key(|&id| self.rank.key(id));
-        if let Some(attempt) = self.best_attempt()
+        if (!focused || ready.is_none())
+            && let Some(attempt) = self.best_attempt()
             && ready.is_none_or(|id| self.rank.depth[attempt.index] > self.rank.depth[id])
         {
             return Some(self.dispatch_attempt(attempt));
@@ -462,6 +516,7 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
                 arrivals: sender,
             },
         );
+        self.slots[index].no_ahead = true;
         self.start(
             index,
             Some(view),
@@ -532,8 +587,8 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
     }
 
     fn can_speculate(&self, index: usize) -> bool {
-        !self.slots[index].no_speculation
-            && self.pipeline.allows(index, &self.build.keys[index])
+        self.pipeline.allows(index, &self.build.keys[index])
+            && !self.focus.resuming.contains(&index)
             && !self.build.up_to_date(index)
     }
 
@@ -636,9 +691,6 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
                     .trace(format_args!("ahead abandoned: {name} ({error})"));
                 self.drop_consumers(index, cancel);
                 self.reset(index);
-                self.slots[index].no_ahead = true;
-                self.slots[index].no_speculation = false;
-                self.candidates.insert(index);
             }
             Err(error) => {
                 let detail = error.downcast_ref::<Failure>().map_or_else(
@@ -721,6 +773,8 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
     }
 
     fn finish(&mut self, index: usize, result: Result<bool>, cancel: &Cancellation) {
+        self.focus
+            .finish(index, result.is_err(), &self.pending.dependents);
         match result {
             Ok(built) => {
                 if built {
@@ -753,7 +807,7 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
 
     fn drop_consumers(&mut self, parent: usize, cancel: &Cancellation) {
         for index in 0..self.slots.len() {
-            if !self.slots[index].used(parent) {
+            if self.slots[index].invalidated || !self.slots[index].used(parent) {
                 continue;
             }
             self.pipeline
@@ -783,15 +837,56 @@ impl<'b, 'a, 'run> Schedule<'b, 'a, 'run> {
         let slot = &mut self.slots[index];
         slot.saved = Saved::Pending;
         slot.outline = None;
-        slot.no_speculation = true;
         slot.invalidated = false;
         if self.pending.remaining[index] == 0 {
             self.pending.ready.insert(index);
+        } else {
+            self.candidates.insert(index);
         }
     }
 
     fn name(&self, index: usize) -> &str {
         &self.build.context.plan.nodes[index].source.logical
+    }
+}
+
+struct FailureFocus {
+    resuming: BTreeSet<usize>,
+    remaining: BTreeSet<usize>,
+}
+
+impl FailureFocus {
+    fn new(holbuild: &Path, nodes: &[Node<'_>]) -> Self {
+        let resuming: BTreeSet<_> = nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(id, node)| {
+                (node.source.kind == Kind::TheoryScript
+                    && DepsCheckpoint::retained_failure(holbuild, node.source))
+                .then_some(id)
+            })
+            .collect();
+        let mut remaining = resuming.clone();
+        for (index, node) in nodes.iter().enumerate().rev() {
+            if remaining.contains(&index) {
+                remaining.extend(node.dependencies());
+            }
+        }
+        Self {
+            resuming,
+            remaining,
+        }
+    }
+
+    fn finish(&mut self, index: usize, failed: bool, dependents: &[Vec<usize>]) {
+        if self.remaining.remove(&index) && failed {
+            let mut blocked = dependents[index].clone();
+            while let Some(node) = blocked.pop() {
+                if self.remaining.remove(&node) {
+                    blocked.extend(&dependents[node]);
+                }
+            }
+        }
     }
 }
 

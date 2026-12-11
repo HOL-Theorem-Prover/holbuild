@@ -33,6 +33,7 @@ pub(crate) struct Node<'a> {
     pub(crate) target: bool,
     source_hash: String,
     pub(crate) extra_lines: Vec<String>,
+    pub(crate) has_extra_outputs: bool,
     /// In Holmake's load order.
     pub(crate) loads: Vec<Load>,
     dependencies: Vec<usize>,
@@ -49,6 +50,7 @@ struct Found {
     artifacts: Artifacts,
     source_hash: String,
     extra_lines: Vec<String>,
+    has_extra_outputs: bool,
     facts: Vec<ResolvedFact>,
 }
 
@@ -110,6 +112,7 @@ impl<'a> Plan<'a> {
                         artifacts,
                         source_hash,
                         extra_lines,
+                        has_extra_outputs: !facts.extra_outputs.is_empty(),
                         facts: graph_facts,
                     },
                 );
@@ -535,6 +538,7 @@ fn order<'a>(
                 artifacts,
                 source_hash,
                 extra_lines,
+                has_extra_outputs,
                 facts,
             } = found.remove(index).unwrap_or_else(|| unreachable!());
             let dependencies = facts
@@ -562,6 +566,7 @@ fn order<'a>(
                 target: targets.contains(index),
                 source_hash,
                 extra_lines,
+                has_extra_outputs,
                 loads,
                 dependencies,
             }

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, anyhow};
 
 use crate::outputs::hol_objs_copy;
-use crate::theory_keys::{dat_header, parse_dat_parent_hashes};
+use crate::theory_keys::dat_parent_names;
 
 pub(crate) struct Predictor<'a> {
     cwd: &'a Path,
@@ -141,13 +141,11 @@ impl<'a> Predictor<'a> {
     fn theory_parents(&self, stem: &str) -> Vec<String> {
         self.manifest(stem, "uo")
             .and_then(|path| path.canonicalize().ok())
-            .and_then(|path| dat_header(&path.with_extension("dat")).ok())
-            .map_or_else(Vec::new, |header| {
-                parse_dat_parent_hashes(&header)
-                    .into_keys()
-                    .map(|name| format!("{name}Theory"))
-                    .collect()
-            })
+            .and_then(|path| dat_parent_names(&path.with_extension("dat")).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|name| format!("{name}Theory"))
+            .collect()
     }
 
     fn ancestors<'b>(

@@ -1,11 +1,11 @@
 use std::ffi::OsString;
+use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read as _, Seek as _, SeekFrom};
 use std::os::unix::ffi::OsStringExt as _;
 use std::path::{Path, PathBuf};
 
 type Unreadable = io::Error;
-type ModuleId = [u8; 8];
 
 struct Reader {
     file: BufReader<File>,
@@ -69,27 +69,28 @@ impl Reader {
     }
 }
 
-struct ModuleReference {
-    id: ModuleId,
-    path: PathBuf,
-}
+#[derive(Debug)]
+pub(crate) struct MissingModule(PathBuf);
 
-impl ModuleReference {
-    fn matches(&self) -> Result<bool, Unreadable> {
-        let mut module = Reader::open(&self.path)?;
-        if &module.header[..8] != b"POLYMODU" || word(&module.header, 8) != 4 {
-            return Ok(false);
-        }
-        let id = &module.header[36..44];
-        if id != self.id {
-            return Ok(false);
-        }
-        module.check_dependencies()
+impl fmt::Display for MissingModule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.display().fmt(f)
     }
 }
 
+impl std::error::Error for MissingModule {}
+
+fn checked_module(path: PathBuf, id: &[u8]) -> Result<Reader, Unreadable> {
+    let checked = Reader::open(&path).ok().filter(|module| {
+        &module.header[..8] == b"POLYMODU"
+            && word(&module.header, 8) == 4
+            && module.header[36..44] == *id
+    });
+    checked.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, MissingModule(path)))
+}
+
 impl Reader {
-    fn check_dependencies(&mut self) -> Result<bool, Unreadable> {
+    fn check_dependencies(&mut self) -> Result<(), Unreadable> {
         let table = offset(&self.header, 72);
         let count = u64::from(word(&self.header, 80));
         self.check_range(table, count * 12)?;
@@ -102,15 +103,9 @@ impl Reader {
                 offset(&self.header, 64),
                 word(&entry, 0),
             )?;
-            let dependency = Reader::open(&name)?;
-            if &dependency.header[..8] != b"POLYMODU"
-                || word(&dependency.header, 8) != 4
-                || dependency.header[36..44] != entry[4..12]
-            {
-                return Ok(false);
-            }
+            checked_module(name, &entry[4..12])?;
         }
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -153,13 +148,7 @@ fn validate_modules(reader: &mut Reader) -> Result<(), Unreadable> {
         let mut name = vec![0; length as usize];
         reader.file.read_exact(&mut name)?;
         position += u64::from(length);
-        let reference = ModuleReference {
-            id: entry[..8].try_into().unwrap(),
-            path: OsString::from_vec(name).into(),
-        };
-        if !reference.matches()? {
-            return Err(unreadable("required Poly/ML module missing or changed"));
-        }
+        checked_module(OsString::from_vec(name).into(), &entry[..8])?.check_dependencies()?;
     }
     Ok(())
 }

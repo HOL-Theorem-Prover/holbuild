@@ -9,6 +9,7 @@ mod diagnostics;
 mod execution_options;
 mod files;
 mod kv;
+mod local_heap;
 mod local_pipeline;
 mod lock;
 mod machine_memory;
@@ -45,7 +46,7 @@ use crate::cli::{Invocation, Mode};
 use crate::files::write_atomic;
 use crate::lock::ProjectLock;
 use crate::plan::{Plan, Sigobj};
-use crate::project::{Graph, Project};
+use crate::project::{Graph, Project, TacticTimeouts};
 use crate::sources::Kind;
 use crate::theory_keys::TheoryKeys;
 use crate::toolchain::Toolchain;
@@ -101,8 +102,9 @@ fn build(invocation: Invocation) -> Result<()> {
     )?;
     let workers = jobs.unwrap_or_else(default_jobs);
     let analysis = Analysis::new(&toolchain, &cache_root, workers);
-    let sigobj = toolchain.holdir.join("sigobj");
-    let plan = Plan::new(&sources, &targets, &analysis, &Sigobj(&sigobj))?;
+    let sigobj_dir = toolchain.holdir.join("sigobj");
+    let sigobj = Sigobj(&sigobj_dir);
+    let plan = Plan::new(&sources, &targets, &analysis, &sigobj)?;
     let keys = plan.input_keys(&toolchain.action_key);
     let heap_runtime = plan::heap_runtime_key()?;
     let theory_keys = TheoryKeys {
@@ -110,12 +112,20 @@ fn build(invocation: Invocation) -> Result<()> {
         toolchain: toolchain.exact_key()?,
         heap_runtime: &heap_runtime,
     };
+    let tactic_timeouts = TacticTimeouts::for_project(
+        &project,
+        &sources,
+        &analysis,
+        &sigobj,
+        invocation.execution.uses_proof_steps(),
+    )?;
     dump_keys_if_requested(&theory_keys, &keys)?;
     if invocation.dry_run {
         plan.describe(&keys);
         return Ok(());
     }
     let result = scheduler::Build {
+        tactic_timeouts: &tactic_timeouts,
         holbuild: &holbuild_dir,
         toolchain: &toolchain,
         keys: &keys,
