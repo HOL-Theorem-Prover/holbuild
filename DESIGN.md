@@ -429,9 +429,13 @@ These paths are part of the action identity and owned output set: successful
 execution must produce them, local up-to-date checks require them, action caches
 publish and restore them as named blobs, and target cleaning removes them. A
 lazy registry under `.holbuild/extra-outputs` records path claims and each
-materialized action's last output set. It prevents separately requested actions
-from overwriting one another and lets cleaning or a changed declaration remove
-previously owned files without eagerly analysing unrelated sources.
+materialized action's last output set. A conflicting claim is checked against
+the previous owner's current declarations. As in source discovery, a script
+whose declarations cannot be parsed contributes none. If reading an indexed
+owner fails, its claim stays in place. A missing theory or declaration allows
+takeover and invalidates the previous owner's local build metadata.
+Cleanup removes files still owned by the action. Matching claims never need
+to read another script.
 Absolute paths, `.`/`..` components, directories, and globs are deliberately not
 part of the initial contract.
 A dependency's theories write theirs under the consuming project's

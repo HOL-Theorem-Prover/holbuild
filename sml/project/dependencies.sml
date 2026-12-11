@@ -234,6 +234,10 @@ fun extract_textual path =
      holdep_mentions = []}
   end
 
+fun textual_extra_outputs path =
+  let val text = read_all path
+  in sort_unique (#extra_outputs (scan_dependencies text)) handle Error _ => [] end
+
 fun empty_deps () =
   {loads = [], uses = [], extra_deps = [], extra_outputs = [], holdep_mentions = []} : t
 

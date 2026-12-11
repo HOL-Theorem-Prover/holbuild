@@ -1107,7 +1107,7 @@ fun materialize_theory_cache keep_checkpoints allow_timeout_discrepancy project 
     val {sig_path, sml_path, data_path, ...} = Base.theory_outputs node
     val copy_blob = install_blob (HolbuildCache.fetch_blob root)
     val extra_output_paths = Base.source_extra_output_paths plan node
-    val _ = Base.claim_extra_outputs project node extra_output_paths
+    val _ = Base.claim_extra_outputs project plan node extra_output_paths
     fun install_extra (declaration, hash) =
       let val destination = HolbuildBuildPlan.extra_output_path node declaration
       in
@@ -1140,13 +1140,9 @@ fun materialize_theory_cache keep_checkpoints allow_timeout_discrepancy project 
                Base.warn ("cache entry unusable for " ^ Base.logical_name node ^ ": " ^ General.exnMessage e);
                CacheMiss)
 
-fun metadata_path (project : HolbuildProject.t) node =
-  let
-    val source = HolbuildBuildPlan.source_of node
-    val base = Path.concat(Path.concat(Base.project_artifact_root project, ".holbuild/dep"), #package source)
-  in
-    Path.concat(base, #relative_path source ^ ".key")
-  end
+fun metadata_path project node =
+  Base.build_metadata_path project
+    {package = Base.package node, source = HolbuildBuildPlan.relative_path node}
 
 end
 end
