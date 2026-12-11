@@ -52,6 +52,15 @@ awk '\$1 == "action" { print \$2, \$4, \$5 }' "\$1" | while read -r key spec the
     manifest="$remote_root/cas/\$(result_log_hash "$state/result-\$key")"
     rm "$remote_root/cas/\$(sed -n 's/^stderr=//p' "\$manifest")"
   fi
+  if [[ -e "$state/bad-status" ]]; then
+    result="$state/result-\$key"
+    manifest="$remote_root/cas/\$(result_log_hash "\$result")"
+    sed '/^status=exit /s/\$/junk/' "\$manifest" > "$state/bad-manifest"
+    read -r hash _ < <(sha256sum "$state/bad-manifest")
+    bytes=\$(wc -c < "$state/bad-manifest")
+    mv "$state/bad-manifest" "$remote_root/cas/\$hash"
+    sed -i "s/^log=.*/log=\$hash \$bytes/" "\$result"
+  fi
 done
 SH
 chmod +x "$tmpdir/run-batch"
@@ -62,6 +71,12 @@ project=$tmpdir/project
 write_simple_project "$project" rr
 write_action_theorem "$project" A bool a_thm 'simp[]'
 write_action_theorem "$project" C A c_thm 'ACCEPT_TAC a_thm'
+cat >> "$project/holproject.toml" <<'TOML'
+
+[actions.CTheory]
+extra_inputs = ["src/check-input.txt"]
+TOML
+printf 'declared check input\n' > "$project/src/check-input.txt"
 sed -i '/^Ancestors A$/a Libs ReplayOutput' "$project/src/CScript.sml"
 cat > "$project/src/ReplayOutput.sml" <<'SML'
 structure ReplayOutput = struct
@@ -408,6 +423,12 @@ rm "$state/drop-stderr"
 line no-stderr HOL:boolTheory missing > /dev/null
 require_no_file "$stream_dir/STATUS"
 
+touch "$state/bad-status"
+streams bad-status 75 --script "$runner/exit-0.sml"
+rm "$state/bad-status"
+line bad-status HOL:boolTheory missing > /dev/null
+require_no_file "$stream_dir/STATUS"
+
 cat > "$runner/oom.sml" <<'SML'
 val _ = TextIO.output (TextIO.stdErr, "Run out of store - interrupting threads\n");
 val _ = Posix.Process.exit 0w1;
@@ -481,7 +502,7 @@ check_case() {
   shift 2
   local status=0
   (
-    cd "$project" || exit
+    cd "${check_cwd:-$project}" || exit
     export HOLBUILD_COMMAND_RECORD="$tmpdir/$name.local.json" HOLBUILD_COMMAND_RECORD_PID="$BASHPID"
     exec "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --quiet check "$@"
   ) > "$tmpdir/$name.local.out" 2> "$tmpdir/$name.local.err" || status=$?
@@ -493,7 +514,7 @@ check_remote() {
   shift 2
   local status=0
   (
-    cd "$project" || exit
+    cd "${check_cwd:-$project}" || exit
     export HOLBUILD_COMMAND_RECORD="$tmpdir/$name.json" HOLBUILD_COMMAND_RECORD_PID="$BASHPID"
     exec "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --quiet --remote-cache "$remote_url" \
       check "$@" --remote-exec "$coordinator" --remote-only --priority 5
@@ -552,15 +573,19 @@ loads = ["Observer"]
 TOML
 cat > "$project/src/Observer.sml" <<'SML'
 structure Observer = struct
+  val input = TextIO.openIn "check-input.txt"
+  val _ = print (TextIO.inputAll input)
+  val _ = TextIO.closeIn input
   val _ = print ("C already loaded: " ^
     Bool.toString (isSome (#lookupStruct PolyML.globalNameSpace "CTheory")) ^ "\n")
-  val _ = TextIO.output (TextIO.stdErr, "unterminated stderr")
+  val _ = TextIO.output (TextIO.stdErr, "error in load " ^ OS.FileSys.getDir () ^ "/check-input.txt")
 end
 SML
-check_case checkpoint 0 --fingerprint CTheory
+check_cwd="$project/src" check_case checkpoint 0 --fingerprint CTheory
+require_grep '^declared check input$' "$tmpdir/checkpoint.fleet.out"
 require_grep '^C already loaded: true$' "$tmpdir/checkpoint.fleet.out"
 mv "$project/.holbuild/checkpoints" "$tmpdir/saved-checkpoints"
-check_case base 0 --fingerprint CTheory
+check_cwd="$project/src" check_case base 0 --fingerprint CTheory
 require_grep '^C already loaded: false$' "$tmpdir/base.fleet.out"
 cat > "$project/src/Observer.sml" <<'SML'
 structure Observer = struct

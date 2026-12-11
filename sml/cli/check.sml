@@ -233,15 +233,15 @@ fun with_check_targets tc cli_jobs build_mode theories inspect =
 
 val hash_runtime = ["sml/spawn.sml", "sml/temp_path.sml", "sml/hash.sml"]
 
-fun hash_runtime_script root =
-  String.concat (map (fn path => "use " ^
-    HolbuildToolchain.sml_string (if root = "" then path else OS.Path.concat (root, path)) ^ ";\n") hash_runtime)
+fun hash_runtime_script path_expression =
+  String.concat (map (fn path => "use " ^ path_expression path ^ ";\n") hash_runtime)
 
 fun local_check tc {project, index, components, logical_names = _} from body =
   let
     val script = HolbuildToolchain.invocation_sml_file project "holbuild-check"
     val _ = HolbuildFileUtil.write_text script
-              (hash_runtime_script (HolbuildRuntimePaths.runtime_root ()) ^ body)
+              (hash_runtime_script (fn path => HolbuildToolchain.sml_string
+                 (OS.Path.concat (HolbuildRuntimePaths.runtime_root (), path))) ^ body)
     fun cleanup () = HolbuildFileUtil.remove_file script
   in
     (HolbuildToolchain.success (HolbuildCliSession.run_check tc project {index = index, components = components} from script)
@@ -289,7 +289,10 @@ fun remote_check tc {project, index, components, logical_names = _} cli_jobs {ur
           else "local\n" ^ open_output "report" ^ open_output "fingerprints" ^ "in\n" ^
                make_script load "report" "fingerprints" ^
                "val _ = (TextIO.closeOut report; TextIO.closeOut fingerprints);\nend;\n"
-      in HolbuildFileUtil.write_text script (hash_runtime_script "" ^ body) end
+        val runtime = hash_runtime_script (fn path =>
+          "(OS.Path.concat (valOf (OS.Process.getEnv \"HOLBUILD_RUN_ROOT\"), " ^
+          HolbuildToolchain.sml_string (OS.Path.concat (".holbuild/run-src", path)) ^ "))")
+      in HolbuildFileUtil.write_text script (runtime ^ body) end
     fun display reader output name run =
       let val path = OS.Path.concat (Client.run_output_dir dir (#name (run : Client.run)), name)
           val read = reader path
@@ -321,7 +324,7 @@ fun remote_check tc {project, index, components, logical_names = _} cli_jobs {ur
             let val count = Position.fromInt (size line)
             in
               (* inputLine synthesizes a newline at EOF. *)
-              if Position.> (count, !remaining) then String.substring (line, 0, size line - 1)
+              if Position.> (count, !remaining) then rewrite (String.substring (line, 0, size line - 1))
               else (remaining := Position.- (!remaining, count); rewrite line)
             end)
           (TextIO.inputLine input)

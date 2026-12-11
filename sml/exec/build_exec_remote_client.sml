@@ -1038,7 +1038,9 @@ fun parse_stream_manifest run_key text =
                    let val parsed = case String.tokens Char.isSpace status of
                          ["exit", code] =>
                            (case Int.fromString code of
-                                SOME n => if n >= 0 andalso n <= 255 then SOME (Exited n) else NONE
+                                SOME n =>
+                                  if n >= 0 andalso n <= 255 andalso code = Int.toString n
+                                  then SOME (Exited n) else NONE
                               | NONE => NONE)
                        | ["timeout"] => SOME TimedOut
                        | _ => NONE
@@ -1367,13 +1369,52 @@ fun plan_runs tc project planned jobs {keep_specs}
       in
         unique_nodes (List.concat (map cone (required @ staged)))
       end
+    fun package_input_dir pkg = Path.concat (".holbuild/action-src", pkg)
+    fun planned_inputs node inputs =
+      let
+        val plan = #plan (the_plan ())
+        val expected = List.concat
+          (map (fn decl => map #2 (#files (HolbuildBuildPlan.planned_input_expansion plan node decl)))
+               (HolbuildBuildPlan.extra_input_decls plan node))
+        fun ordered paths = Storage.sort_strings (Base.unique_strings paths)
+        val _ =
+          if ordered expected = ordered (map #from inputs) then ()
+          else raise Base.Error ("extra input files changed since the build was planned: " ^ node_name node)
+        val hashes = HolbuildBuildPlan.input_hashes plan
+        fun entry {path, from} =
+          let
+            val _ = if escapes_root path then raise Base.Error ("extra input lies outside its package root: " ^ from)
+                    else ()
+            val hash =
+              case List.find (fn (path, _) => path = from) hashes of
+                  SOME (_, hash) => hash
+                | NONE => raise Base.Error ("extra input was not hashed by the plan: " ^ from)
+          in {path = Base.normalize_path (Path.concat (package_input_dir (Base.package node), path)),
+              from = from, hash = hash} end
+      in map entry inputs end
+    val (check_inputs, check_workspace) =
+      if isSome check andalso not (null loads) then
+        let
+          val cwd = Path.mkRelative {path = FS.getDir (), relativeTo = FS.realPath (#root project)}
+          val _ = if escapes_root cwd then raise Base.Error "check: working directory is outside the project" else ()
+          val cwd = Base.normalize_path
+            (Path.concat (package_input_dir (HolbuildProject.root_package_name project), cwd))
+          val plan = #plan (the_plan ())
+          val inputs = List.concat (map (fn node =>
+            planned_inputs node (#inputs (TheoryActions.theory_inputs plan node)))
+            (List.filter (fn node => not (null (HolbuildBuildPlan.extra_input_decls plan node))) (load_closure ())))
+        in
+          (inputs, ("check-cwd=" ^ cwd) :: Storage.sort_strings (Base.unique_strings
+            (map (fn {path, hash, ...} => "check-input=" ^ path ^ "@" ^ hash) inputs)))
+        end
+      else ([], [])
     val run_text_tail =
       ["script=" ^ script_sha256] @
       map (fn {rel, path} => "support=" ^ rel ^ "@" ^ hash_file path) supports @
       map load_key_line loads @
       map (fn name => "output=" ^ name) outputs @
       map (fn (name, staged) => (if Option.isSome staged then "stage=" else "stage-omitted=") ^ name) stages @
-      map (fn node => "target=" ^ bind node) targets @ startup @
+      map (fn node => "target=" ^ bind node) targets @ startup @ check_workspace @
       (case check of NONE => [] | SOME _ => ["run-runtime=" ^ HolbuildToolchain.run_runtime_hash ()]) @
       (if streams then ["streams=true"] else [])
     val spec_dir = Path.concat (root, ".holbuild/run-specs")
@@ -1424,7 +1465,7 @@ fun plan_runs tc project planned jobs {keep_specs}
                           SOME {plan, keys, ...} =>
                             ("context " ^ name,
                              dependency_spec_lines hash_file root plan keys (spec_token name) extras, [],
-                             List.filter is_theory_node extras, [])
+                             List.filter is_theory_node extras, check_inputs)
                         | NONE =>
                             ("context " ^ name,
                              {library_lines = [], dep_lines = [], lib_lines = [], library_files = []}, [], [], [])
@@ -1440,18 +1481,6 @@ fun plan_runs tc project planned jobs {keep_specs}
                         case excluded_reason plan node of
                             SOME reason => raise Base.Error ("run-action: " ^ name ^ " can't run remotely: " ^ reason)
                           | NONE => ()
-                      val planned_inputs = List.concat
-                        (map (fn decl => map #2 (#files (HolbuildBuildPlan.planned_input_expansion plan node decl)))
-                             (HolbuildBuildPlan.extra_input_decls plan node))
-                      val _ =
-                        if Storage.sort_strings (Base.unique_strings planned_inputs) =
-                           Storage.sort_strings (Base.unique_strings (map #from (#inputs action))) then ()
-                        else raise Base.Error ("extra input files changed since the build was planned: " ^ name)
-                      val planned_hashes = HolbuildBuildPlan.input_hashes plan
-                      fun planned_hash from =
-                        case List.find (fn (path, _) => path = from) planned_hashes of
-                            SOME (_, hash) => hash
-                          | NONE => raise Base.Error ("extra input was not hashed by the plan: " ^ from)
                       val deps = HolbuildBuildPlan.transitive_project_deps plan node
                       val closure = node :: deps
                       val in_closure = Binaryset.addList (Binaryset.empty String.compare, map HolbuildBuildPlan.key closure)
@@ -1467,11 +1496,7 @@ fun plan_runs tc project planned jobs {keep_specs}
                         library_files = #library_files context_lines @ #library_files extra_lines},
                        map (theory_load_spec_line token) (#loads action),
                        node :: List.filter is_theory_node (deps @ extras),
-                       map (fn {path, from} =>
-                              {path = Base.normalize_path (String.concatWith "/"
-                                        [".holbuild/action-src", Base.package node, path]),
-                               from = from, hash = planned_hash from})
-                           (#inputs action))
+                       planned_inputs node (#inputs action))
                     end
             fun write () =
               let

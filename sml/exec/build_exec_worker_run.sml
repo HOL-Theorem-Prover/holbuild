@@ -399,7 +399,8 @@ type run_spec =
    supports : WorkerInputs.spec_file list,
    run_loads : string list, outputs : string list, timeout : int option, streams : bool,
    staged : bound_theory list, targets : bound_theory list,
-   startup : startup option, startup_loads : Base.theory_load list, run_text : string}
+   startup : startup option, startup_loads : Base.theory_load list,
+   check_cwd : string option, run_text : string}
 
 fun parse_run_spec text : run_spec =
   let
@@ -479,6 +480,11 @@ fun parse_run_spec text : run_spec =
               else WorkerInputs.reject_spec ("invalid run startup " ^ line)
             end
         | _ => WorkerInputs.reject_spec "more than one run startup"
+    val check_cwd =
+      case text_values "check-cwd=" of
+          [] => NONE
+        | [path] => SOME path
+        | _ => WorkerInputs.reject_spec "more than one check working directory"
   in
     {version = value "holbuild-version", runtime = value "holbuild-runtime",
      toolchain = (case !toolchain of SOME t => t | NONE => WorkerInputs.reject_spec "spec has no toolchain"),
@@ -489,7 +495,8 @@ fun parse_run_spec text : run_spec =
      supports = rev (!supports), run_loads = rev (!run_loads), outputs = rev (!outputs),
      timeout = !timeout, streams = Option.getOpt (!streams, false),
      staged = map bound_theory (text_values "stage="), targets = map bound_theory (text_values "target="),
-     startup = startup, startup_loads = map startup_load (text_values "start-load="), run_text = run_text}
+     startup = startup, startup_loads = map startup_load (text_values "start-load="),
+     check_cwd = check_cwd, run_text = run_text}
   end
 
 val run_script_name = "holbuild-run-script.sml"
@@ -553,10 +560,11 @@ fun verify_run_spec (spec : run_spec) =
     val omitted = text_values "stage-omitted="
     val support_paths = map #path (#supports spec)
     val input_paths = map #path (#inputs spec)
-    fun source_path path =
+    fun source_path allow_package_root path =
       path = Base.normalize_path path andalso
       case String.fields (fn c => c = #"/") path of
-          ".holbuild" :: "action-src" :: pkg :: relative => pkg <> "" andalso not (null relative)
+          ".holbuild" :: "action-src" :: pkg :: relative =>
+            pkg <> "" andalso (allow_package_root orelse not (null relative))
         | _ => false
     fun check_file ({path, sha256, ...} : WorkerInputs.spec_file, seen) =
       case Binarymap.peek (seen, path) of
@@ -565,7 +573,7 @@ fun verify_run_spec (spec : run_spec) =
             if previous = sha256 then seen
             else WorkerInputs.reject_spec ("conflicting files at " ^ path)
   in
-    check (List.all source_path input_paths) "an input is not a canonical action-src path";
+    check (List.all (source_path false) input_paths) "an input is not a canonical action-src path";
     check (length (Base.unique_strings input_paths) = length input_paths) "duplicate input paths";
     ignore (List.foldl check_file (Binarymap.mkDict String.compare)
               (libraries @ #context_scripts spec @ #inputs spec));
@@ -591,11 +599,20 @@ fun verify_run_spec (spec : run_spec) =
       "staged runs require the HOL:boolTheory context";
     List.app verify_theory staged;
     (case #startup spec of
-         NONE => check (null (#targets spec) andalso null (#startup_loads spec) andalso null (text_values "run-runtime="))
-                   "fingerprint inputs have no startup case"
+         NONE =>
+           check (null (#targets spec) andalso null (#startup_loads spec) andalso
+                  null (text_values "run-runtime=") andalso not (isSome (#check_cwd spec)) andalso
+                  null (text_values "check-input="))
+             "fingerprint inputs have no startup case"
        | SOME start =>
            (check (not (null (#targets spec))) "fingerprint run has no targets";
             check (single "run-runtime" = HolbuildToolchain.run_runtime_hash ()) "run prelude runtime files differ";
+            check (isSome (#check_cwd spec) = not (null (#run_loads spec)) andalso
+                   Option.getOpt (Option.map (source_path true) (#check_cwd spec), true))
+              "configured check loads need a canonical action-src working directory";
+            check (Storage.sort_strings (text_values "check-input=") =
+                   Storage.sort_strings (map (fn {path, sha256, ...} => path ^ "@" ^ sha256) (#inputs spec)))
+              "the check inputs do not match the run text";
             List.app verify_theory (#targets spec);
             case start of
                 BaseStart => check (null (#startup_loads spec)) "base startup has ancestor loads"
@@ -650,6 +667,10 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
     val output_dir = Base.in_root root ".holbuild/run-output"
     val scratch = Base.in_root root ".holbuild/run-scratch"
     val script = Path.concat (src, run_script_name)
+    val (cwd, script_arg) =
+      case #check_cwd spec of
+          SOME path => (Base.in_root root path, script)
+        | NONE => (src, run_script_name)
     val files =
       {hash = #sha256 (#script spec), dst = script} ::
       map (fn {path, sha256, ...} => {hash = sha256, dst = Path.concat (src, path)}) (#supports spec) @
@@ -671,7 +692,7 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
           if RemoteClient.sigobj_has (#holdir tc) name then ()
           else raise WorkerInputs.ActionFailed (WorkerInputs.ToolchainFailure, "toolchain has no theory " ^ name)
     val _ = List.app verify_hydrated (#staged spec @ #targets spec)
-    val _ = (Base.ensure_dir output_dir; Base.ensure_dir scratch)
+    val _ = (Base.ensure_dir cwd; Base.ensure_dir output_dir; Base.ensure_dir scratch)
     fun load name =
       if String.isPrefix "HOLLIB:" name then String.extract (name, size "HOLLIB:", NONE)
       else
@@ -735,7 +756,7 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
        "HOLBUILD_RUN_SCRATCH=" ^ scratch]
     val argv =
       HolbuildToolchain.hol_subcommand_argv tc "run" @
-      ["--noconfig", "--holstate", HolbuildToolchain.base_state tc, prelude, run_script_name]
+      ["--noconfig", "--holstate", HolbuildToolchain.base_state tc, prelude, script_arg]
     val stdout = Base.in_root root ".holbuild/run-stdout"
     val streams = #streams spec
     val oom_before = Diagnostics.cgroup_oom_kills ()
@@ -745,7 +766,7 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
         if streams orelse isSome (#startup spec) then
           Option.map (fn {status, cpu_ms, peak_mb} =>
                          (record_usage {cpu_ms = cpu_ms, peak_mb = peak_mb}; status))
-            (HolbuildToolchain.run_tracked_in_dir src env argv
+            (HolbuildToolchain.run_tracked_in_dir cwd env argv
               {stdout = if streams then stdout else log, stderr = if streams then SOME log else NONE,
                status_file = Base.in_root root ".holbuild/run-status",
                timeout = Option.map (Time.fromSeconds o LargeInt.fromInt) (#timeout spec)})
