@@ -2354,8 +2354,7 @@ runs are scanned live. This is a housekeeping limit: shared growth during
 that interval is accounted for at the next scan, rather than reserved on each
 write. Each cached root's device and inode must match the measurement; roots
 that differ are sized live, so partial directory sharing remains safe without
-repeatedly replacing a sibling's measurement. Eviction lists are built only
-when the measured cache exceeds its target.
+repeatedly replacing a sibling's measurement.
 Unreferenced blobs younger than five minutes are evicted after other families,
 and are still removable if needed to reach the target.
 
