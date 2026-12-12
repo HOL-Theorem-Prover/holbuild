@@ -367,14 +367,14 @@ termination proofs are planned, so a hole or failure there reports no point.
 The states go into the host's checkpoint store, in one family per source file,
 deps heap and runtime: each is its own file and its whole parent chain,
 hard-linked and named by content. `POINT.GENERATION.gen` names the states and
-theory modules, records the parent theory hashes and proof timeout, and says
-whether a failed proof can continue from this state. A continuation requires a
-saved timeout at least as strict as the requested timeout. The hashes, timeout
-and continuation flag go into the generation digest alongside the action's
-extra inputs, its tool cache and scratch inputs, and the script's process
-environment. The build's
-later checks do not delete them, and the store's eviction removes a family at a
-time. A marked build replays every proof it runs, so it reports every point; a
+theory modules, records the parent theory hashes, source-name digest and proof
+timeout, and says whether a failed proof can continue from this state.
+Continuation requires the same source name, preceding script and theorem header
+including the statement, and a saved timeout at least as strict as requested.
+The generation digest includes these bindings along with the action's extra
+inputs, its tool cache and scratch inputs, and the script's process environment.
+States remain after later checks. The store evicts a family at a time.
+A marked build replays every proof it runs, so it reports every point; a
 theory served whole from a cache runs no proof and reports none.
 
 Handles print after the states they name are stored, and the build's log ends

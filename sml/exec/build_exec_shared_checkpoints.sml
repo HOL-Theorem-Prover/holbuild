@@ -694,13 +694,13 @@ struct
               val _ = if HolbuildHash.valid_sha256 identity andalso HolbuildHash.valid_sha256 generation
                       then () else raise Base.Error "invalid probe generation reference"
               val reference = identity ^ "." ^ generation
-              val {continuable, proof_timeout, source_name_key, parents} =
+              val {continuation_ok, proof_timeout, source_name_key, parents} =
                 TheoryActions.probe_generation store family reference
               val _ = if source_name_key = expected_source_name then ()
                       else raise Base.Error "probe point generation has a different source name"
               val kind =
                 if required fields "kind" = "hole" then Hole
-                else if continuable then FailedStep proof_timeout else FailedPoint proof_timeout
+                else if isSome continuation_ok then FailedStep proof_timeout else FailedPoint proof_timeout
             in
               SOME {start = start, boundary = start, prefix = "", reference = reference, kind = kind,
                     deps_key = #deps_key action, deps_output_key = deps_output_key,

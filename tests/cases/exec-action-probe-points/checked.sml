@@ -77,9 +77,10 @@ fun resume_point slot inputs (state : Checked.state) proof_timeout (hole : Check
         fun path line = Option.map (fn sha => Path.concat (blobs, sha)) (HolbuildKVCodec.strip_prefix "state " line)
       in List.mapPartial path (HolbuildKVCodec.lines (Base.read_text generation)) end
     val saved_chain = chain state
-    val {source_name_key, ...} = Actions.probe_generation store family (#reference state)
+    val {source_name_key, continuation_ok, ...} = Actions.probe_generation store family (#reference state)
     fun resume start chain =
-      {start = start, chain = chain, proof_timeout = proof_timeout, source_name_key = source_name_key}
+      {start = start, chain = chain, proof_timeout = proof_timeout, source_name_key = source_name_key,
+       continuation_ok = valOf continuation_ok}
     val point = resume (#start state) saved_chain
     val deps_output_key = #deps_output_key state
     fun run policy (action : Base.theory_action) text (point : Actions.failed_point_resume) observe =
@@ -103,22 +104,32 @@ fun resume_point slot inputs (state : Checked.state) proof_timeout (hole : Check
       strict_policy passing_action source point
     val _ = check_from_source "a different source name requires replaying the source"
       policy (with_context_identity passing_action deps_key (#inputs_key passing_action) "moved.sml") source point
+    fun replace text from to =
+      let val pos = valOf (HolbuildBuildExecTheoryCache.find_substring from text)
+      in String.substring (text, 0, pos) ^ to ^ String.extract (text, pos + size from, NONE) end
+    val changed_statement = replace source "Theorem tail_thm:\n  T\n" "Theorem tail_thm:\n  F\n"
+    val checked_changed_statement = ref false
+    val _ =
+      (ignore (run policy passing_action changed_statement point (SOME (fn {resume_before, ...} =>
+         checked_changed_statement := resume_before = 0)));
+       raise Fail "the changed theorem passed using the old goal")
+      handle Base.Error _ =>
+        assert "the changed theorem was checked from source" (!checked_changed_statement)
+    val _ = check_from_source "a changed declaration above the point requires replaying the source"
+      policy passing_action (replace source "val tail_value = 1;" "val tail_value = 2;") point
     val _ = check_from_source "an unusable point retries from source" policy passing_action source
       (resume (#start state) (chain hole))
     val _ = check_from_source "a point whose state vanished retries from source" policy passing_action source
       (resume (#start state) [Path.concat (replay, "missing-point.save")])
     val _ =
       let
-        val write = "val _ = TextIO.closeOut (TextIO.openOut \"kept-extra.txt\");\n"
-        val start = #start state
-        val text = String.substring (source, 0, start) ^ write ^ String.extract (source, start, NONE)
+        val text = source ^ "\nval _ = TextIO.closeOut (TextIO.openOut \"kept-extra.txt\");\n"
         val header_end = size (hd (HolbuildKVCodec.lines passing)) + 1
         val spec = Inputs.parse_action_spec blob
           (String.substring (passing, 0, header_end) ^ "output extra kept-extra.txt\n" ^
            String.extract (passing, header_end, NONE))
         val action = Inputs.spec_theory_action replay spec {deps_key = deps_key, loads = []}
-      in check_from_source "a declared output requires replaying the source" policy action text
-           (resume (start + size write) saved_chain) end
+      in check_from_source "a declared output requires replaying the source" policy action text point end
     val still_failing = failed_source ^ "\nval after_failure = ();\n"
     val edited_hash = HolbuildHash.string_sha256 still_failing
     val {spec = edited_spec_text, ...} = Checked.assemble inputs

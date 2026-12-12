@@ -26,6 +26,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
+mkdir "$tmpdir/declaration-timing"
+if ! (cd "$tmpdir/declaration-timing" && "$HOLDIR/bin/hol" run --noconfig "$SCRIPT_DIR/declaration-timing.sml") \
+  > "$tmpdir/declaration-timing.log" 2>&1; then
+  cat "$tmpdir/declaration-timing.log" >&2
+  exit 1
+fi
+
 control=$tmpdir/cache-control
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server" "$control"
 use_case_cache "$tmpdir/cache"

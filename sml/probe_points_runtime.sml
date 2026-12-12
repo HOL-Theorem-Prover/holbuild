@@ -10,7 +10,7 @@
    Each point is reported as a handle line in the points directory's list,
    which the host prints. A saved point leaves `GEN.save`, `GEN.ok` and
    `GEN.point` in the points directory. `GEN.point` binds the saved state to
-   its source, timeout, parent hashes and continuation flag, ending in
+   its source, timeout, parent hashes and optional continuation binding, ending in
    `complete`. Nothing here runs without a marked build's config file. *)
 structure HolbuildProbePoints =
 struct
@@ -327,7 +327,7 @@ fun in_forked_process f =
              (_, Posix.Process.W_EXITED) => ()
            | _ => raise Fail "the process saving a probe point's state failed")
 
-fun record config (point : point) {save, continuable} =
+fun record config (point : point) {save, continuation_ok} =
   let
     val visit =
       next_visit (String.concatWith "\n"
@@ -335,8 +335,9 @@ fun record config (point : point) {save, continuable} =
                      span_option (#span point), #kind point])
     val identity = identity config point visit
     val metadata =
-      ["continuation=" ^ Bool.toString continuable, "proof_timeout=" ^ #proof_timeout config,
+      ["continuation=" ^ Bool.toString (isSome continuation_ok), "proof_timeout=" ^ #proof_timeout config,
        "source_name_key=" ^ #source_name_key config] @
+      (case continuation_ok of SOME ok => ["continuation_ok=" ^ String.toString ok] | NONE => []) @
       map (fn parent => "parent " ^ parent) (Listsort.sort String.compare (parents ()))
     val gen = HolbuildSha256.string_hex (String.concatWith "\n" (#generation config :: metadata))
     val base = identity ^ "." ^ gen

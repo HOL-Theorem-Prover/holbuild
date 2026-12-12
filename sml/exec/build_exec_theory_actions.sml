@@ -259,8 +259,18 @@ fun parse_probe_metadata path lines =
               case KV.value "source_name_key" source_name of
                   SOME key => if HolbuildHash.valid_sha256 key then key else invalid ()
                 | NONE => invalid ()
-          in {continuable = continuable, proof_timeout = proof_timeout,
-              source_name_key = source_name_key, parents = map parent bindings} end
+            val (continuation_ok, parents) =
+              case bindings of
+                  line :: rest =>
+                    (case KV.value "continuation_ok" line of
+                         SOME text =>
+                           (case String.fromString text of
+                                SOME ok => if continuable then (SOME ok, rest) else invalid ()
+                              | NONE => invalid ())
+                       | NONE => (NONE, bindings))
+                | [] => (NONE, [])
+          in {continuation_ok = continuation_ok, proof_timeout = proof_timeout,
+              source_name_key = source_name_key, parents = map parent parents} end
       | _ => invalid ()
   end
 
@@ -271,14 +281,11 @@ fun publish_probe_point store family restored sidecar =
     fun publish () =
       let
         val text = Base.read_probe_sidecar sidecar Base.probe_metadata_limit "probe point metadata exceeds 16 MiB"
-        val {continuable, proof_timeout, source_name_key, parents} =
+        val metadata =
           if String.isSuffix "\ncomplete\n" text then
-            parse_probe_metadata sidecar (KV.lines (Base.drop_suffix "complete\n" text))
+            KV.lines (Base.drop_suffix "complete\n" text)
           else raise Base.Error ("incomplete probe point metadata: " ^ Path.file sidecar)
-        val metadata = [KV.field ("continuation", Bool.toString continuable),
-                        KV.field ("proof_timeout", TheoryCache.timeout_text proof_timeout),
-                        KV.field ("source_name_key", source_name_key)] @
-                       map (fn (name, hash) => String.concatWith " " ["parent", name, hash]) parents
+        val _ = ignore (parse_probe_metadata sidecar metadata)
         val chain = saved_chain restored (base ^ ".save")
         val shas = map HolbuildHash.file_sha256 chain
         val modules =
@@ -469,7 +476,8 @@ fun ensure_theorem_checkpoint_parents (checkpoints : HolbuildTheoryCheckpoints.c
        Base.ensure_parent failed_prefix_path))
     checkpoints
 
-type failed_point_resume = {start : int, chain : string list, proof_timeout : real option, source_name_key : string}
+type failed_point_resume = {start : int, chain : string list, proof_timeout : real option,
+                            source_name_key : string, continuation_ok : string}
 
 fun write_theory_script capture defer_proofs policy root checkpoint_root base_context (action : Base.theory_action) source_text checkpoints declaration_checkpoints terminations declarations script_start preload timeout_marker (point : failed_point_resume option) =
   let
@@ -1443,10 +1451,12 @@ fun run_theory_action check_cancelled observe_child observe_checked early_failur
       run_theory_action_once check_cancelled observe_child observe_checked early_failure speculative_log cache_allowed policy
         tc root checkpoint_root base_context point action
         sources boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations
-    fun usable ({start, chain, proof_timeout, source_name_key} : failed_point_resume) =
+    fun usable ({start, chain, proof_timeout, source_name_key, continuation_ok} : failed_point_resume) =
       not (null chain) andalso
       source_name_key = point_source_name_key action andalso
-      List.exists (fn c => #theorem_start c = start) theorem_checkpoints andalso
+      List.exists (fn c => #theorem_start c = start andalso
+        ProofSetup.without_proof_timeout (#failed_prefix_ok c) = ProofSetup.without_proof_timeout continuation_ok)
+        theorem_checkpoints andalso
       checkpoint_source_reusable policy action andalso
       ProofSetup.checkpoint_enabled policy andalso ProofSetup.proof_steps_enabled policy andalso
       TheoryCache.timeout_satisfies (ProofSetup.tactic_timeout policy) proof_timeout
