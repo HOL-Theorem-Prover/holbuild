@@ -586,11 +586,8 @@ fun cache_conflict_warning cache_key manifest_path subject old_manifest new_mani
     Base.warn ("cache entry already exists with different outputs for " ^ subject ^ ": " ^ cache_key ^
           "\n  existing cache entry: " ^ manifest_path)
 
-(* The filesystem cache backend verifies the source blob and its materialized
-   destination before reporting Hit.  Do not repeat those full-file hashes here:
-   cache restoration can otherwise hash each blob four times. *)
-fun copy_blob _ root hash dst =
-  case HolbuildCache.fetch_blob root {hash = hash, dst = dst} of
+fun install_blob fetch hash dst =
+  case fetch {hash = hash, dst = dst} of
       HolbuildCacheBackend.Hit => ()
     | HolbuildCacheBackend.Miss => raise Base.Error ("cache blob missing: " ^ hash)
     | HolbuildCacheBackend.Corrupt detail => raise Base.Error ("cache blob missing or corrupt: " ^ hash ^ " (" ^ detail ^ ")")
@@ -1071,15 +1068,15 @@ val checked_cache_entry = checked_cache_entry_with NONE
 
 (* The `sml_text` callback may return the blob's text without writing it
    to the destination. *)
-fun install_cache_entry {copy, sml_text, object, refresh} input_key subject
+fun install_cache_entry {theory_blob, sml_text, object, refresh} input_key subject
                         {blobs = {sig_hash, sml_hash, dat_hash, trace_hash, extra_hashes, parents, mldeps},
                          proof_timeout, manifest_text = _}
                         {outputs = {sig_path, sml_path, data_path}, install_extra, write_manifests} =
   let
     val trace_path = Base.drop_suffix ".dat" data_path ^ ".tr.gz"
-    val _ = copy dat_hash data_path
+    val _ = theory_blob dat_hash data_path
     val _ = object data_path
-    val _ = copy sig_hash sig_path
+    val _ = theory_blob sig_hash sig_path
     val _ = object sig_path
     val text = Base.replace_all cache_sml_token data_path (sml_text sml_hash sml_path)
   in
@@ -1088,7 +1085,7 @@ fun install_cache_entry {copy, sml_text, object, refresh} input_key subject
     (case trace_hash of
          NONE => ()
        | SOME hash =>
-           (copy hash trace_path;
+           (theory_blob hash trace_path;
             object trace_path));
     List.app install_extra extra_hashes;
     write_manifests {parents = parents, mldeps = mldeps};
@@ -1097,7 +1094,7 @@ fun install_cache_entry {copy, sml_text, object, refresh} input_key subject
     {proof_timeout = proof_timeout, sml_text = text}
   end
 
-fun materialize_theory_cache keep_checkpoints verify_cache allow_timeout_discrepancy project plan input_key requested_timeout require_trace node =
+fun materialize_theory_cache keep_checkpoints allow_timeout_discrepancy project plan input_key requested_timeout require_trace node =
   let
     val root = cache_root ()
     val subject = Base.logical_name node
@@ -1107,13 +1104,14 @@ fun materialize_theory_cache keep_checkpoints verify_cache allow_timeout_discrep
          expected_extra_outputs = SOME (Base.source_extra_output_declarations plan node),
          requested_timeout = requested_timeout, require_trace = require_trace}
     val {sig_path, sml_path, data_path, ...} = Base.theory_outputs node
+    val copy_blob = install_blob (HolbuildCache.fetch_blob root)
     val extra_output_paths = Base.source_extra_output_paths plan node
     val _ = Base.claim_extra_outputs project plan node extra_output_paths
     fun install_extra (declaration, hash) =
       let val destination = HolbuildBuildPlan.extra_output_path node declaration
       in
         if Base.existing_extra_output_hash destination <> SOME hash then
-          copy_blob verify_cache root hash destination
+          copy_blob hash destination
         else if HolbuildCache.verify_blob root hash then ()
         else raise Base.Error ("cache blob missing or corrupt: " ^ hash)
       end
@@ -1124,10 +1122,9 @@ fun materialize_theory_cache keep_checkpoints verify_cache allow_timeout_discrep
     CacheRestored
       (#proof_timeout
         (install_cache_entry
-           {copy = copy_blob verify_cache root,
-            sml_text = fn hash => fn dst => (copy_blob verify_cache root hash dst; Base.read_text dst),
+           {theory_blob = install_blob (HolbuildCache.restore_blob root),
+            sml_text = fn hash => fn dst => (copy_blob hash dst; Base.read_text dst),
             object = fn path => Base.link_or_copy_file path (Base.hfs_remapped_path path),
-            (* copy_blob doesn't refresh the blobs it copies. *)
             refresh = fn () => HolbuildCache.touch_action root input_key}
            input_key subject entry
            {outputs = {sig_path = sig_path, sml_path = sml_path, data_path = data_path},

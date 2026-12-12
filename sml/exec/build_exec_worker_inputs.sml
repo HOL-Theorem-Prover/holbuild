@@ -579,7 +579,7 @@ fun restore_spec_theory_using preferred remote {files, named} resolver
          (theory_uo resolve (Base.in_root named stem) metadata))
     val {sml_text, ...} =
       Cache.install_cache_entry
-        {copy = fn hash => fn dst => fetch_spec_blob remote {hash = hash, dst = dst},
+        {theory_blob = fn hash => fn dst => fetch_spec_blob remote {hash = hash, dst = dst},
          sml_text = fn hash => fn dst => fetch_spec_text remote {hash = hash, dst = dst},
          object = Base.place_root_object,
          (* The fetches refreshed every blob the entry names. *)

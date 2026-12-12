@@ -35,10 +35,9 @@ fun unique_blobs manifest_text =
 val ensure_dir = HolbuildFileUtil.ensure_dir
 val remove_file = HolbuildFileUtil.remove_file
 
-(* Beside the blob it becomes, so publishing is a rename: from another
-   filesystem (a fleet worker's tmp/ is in its container, blobs/ on the host)
-   the publisher must copy and re-hash it.  Unique per copy: concurrent copies
-   of one blob share stage_dir. *)
+(* Stage beside the cache blobs for hard-link publication. A cross-filesystem
+   transfer needs a verified copy on the cache filesystem. Each transfer gets
+   a unique path because concurrent copies of a blob share stage_dir. *)
 fun temp_blob_path stage_dir hash =
   HolbuildTempPath.near (Path.concat(stage_dir, hash)) ".tmp"
 

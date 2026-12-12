@@ -77,6 +77,7 @@ sig
 
   val copy_binary : string -> string -> unit
   val link_or_copy : {src : string, dst : string} -> unit
+  val restore_blob : t -> {hash : string, dst : string} -> HolbuildCacheBackend.fetch_result
   val verify_blob : t -> string -> bool
   (* Return the hashes whose resident blobs pass content verification. *)
   val verified_blobs : t -> string list -> string list

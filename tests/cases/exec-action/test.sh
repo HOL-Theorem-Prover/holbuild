@@ -461,9 +461,11 @@ PY
 # A corrupt local payload is fetched by the same verified path.
 link_hol_toolchain_cache "$tmpdir/worker-c"
 cp -r "$tmpdir/worker-b/actions" "$tmpdir/worker-b/blobs" "$tmpdir/worker-c/"
+rm "$tmpdir/worker-c/blobs/$dep_dat"
 printf 'corrupt dependency\n' > "$tmpdir/worker-c/blobs/$dep_dat"
 dep_sml=$(awk '$1 == "blob" && $2 == "sml" { print $3 }' "$tmpdir/worker-c/actions/$key_a/manifest")
 cp "$tmpdir/worker-c/blobs/$dep_sml" "$tmpdir/dep.sml"
+rm "$tmpdir/worker-c/blobs/$dep_sml"
 printf 'corrupt dependency\n' > "$tmpdir/worker-c/blobs/$dep_sml"
 # Installing a dependency refreshes its entry and every blob it names, for
 # the cache's LRU.
