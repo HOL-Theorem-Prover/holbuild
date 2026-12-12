@@ -10,13 +10,14 @@
    Each point is reported as a handle line in the points directory's list,
    which the host prints. A saved point leaves `GEN.save`, `GEN.ok` and
    `GEN.point` in the points directory. `GEN.point` binds the saved state to
-   its source, timeout, parent hashes and optional continuation binding, ending in
+   its source, timeouts, parent hashes and optional continuation binding, ending in
    `complete`. Nothing here runs without a marked build's config file. *)
 structure HolbuildProbePoints =
 struct
 
 type config = {points_dir : string, generations_dir : string, family : string, file_hash : string, source_name_key : string,
-               deps_key : string, runtime : string, generation : string, action : string, attempt : string, proof_timeout : string,
+               deps_key : string, runtime : string, generation : string, action : string, attempt : string,
+               proof_timeout : string, heavy_tactic_timeout : string,
                standalone_failed_prefix_depth : int option, tactic_spans : (int, int * int) Binarymap.dict}
 
 val config_ref : config option ref = ref NONE
@@ -77,6 +78,7 @@ fun load stage_dir =
               file_hash = field "file", deps_key = field "deps", runtime = field "runtime", source_name_key = field "source_name_key",
               generation = generation (field "inputs") (String.fields (fn c => c = #",") (field "plumbing")),
               action = field "action", attempt = field "attempt", proof_timeout = field "proof_timeout",
+              heavy_tactic_timeout = field "heavy_tactic_timeout",
               standalone_failed_prefix_depth = Int.fromString (field "standalone_failed_prefix_depth"),
               tactic_spans = List.foldl add_span (Binarymap.mkDict Int.compare)
                 (String.tokens (fn c => c = #",") (field "tactic_spans"))}
@@ -336,7 +338,7 @@ fun record config (point : point) {save, continuation_ok} =
     val identity = identity config point visit
     val metadata =
       ["continuation=" ^ Bool.toString (isSome continuation_ok), "proof_timeout=" ^ #proof_timeout config,
-       "source_name_key=" ^ #source_name_key config] @
+       "source_name_key=" ^ #source_name_key config, "heavy_tactic_timeout=" ^ #heavy_tactic_timeout config] @
       (case continuation_ok of SOME ok => ["continuation_ok=" ^ String.toString ok] | NONE => []) @
       map (fn parent => "parent " ^ parent) (Listsort.sort String.compare (parents ()))
     val gen = HolbuildSha256.string_hex (String.concatWith "\n" (#generation config :: metadata))

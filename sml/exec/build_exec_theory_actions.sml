@@ -259,6 +259,15 @@ fun parse_probe_metadata path lines =
               case KV.value "source_name_key" source_name of
                   SOME key => if HolbuildHash.valid_sha256 key then key else invalid ()
                 | NONE => invalid ()
+            val (heavy, bindings) =
+              case bindings of
+                  line :: rest =>
+                    (case KV.value "heavy_tactic_timeout" line of
+                         SOME value => (case TheoryCache.parse_timeout_text value of
+                                            SOME timeout => (timeout, rest)
+                                          | NONE => invalid ())
+                       | NONE => (NONE, bindings))
+                | [] => (NONE, [])
             val (continuation_ok, parents) =
               case bindings of
                   line :: rest =>
@@ -269,7 +278,7 @@ fun parse_probe_metadata path lines =
                               | NONE => invalid ())
                        | NONE => (NONE, bindings))
                 | [] => (NONE, [])
-          in {continuation_ok = continuation_ok, proof_timeout = proof_timeout,
+          in {continuation_ok = continuation_ok, timeouts = {normal = proof_timeout, heavy = heavy} : ProofSetup.proof_timeouts,
               source_name_key = source_name_key, parents = map parent parents} end
       | _ => invalid ()
   end
@@ -327,10 +336,10 @@ fun probe_generation store family reference =
     val path = store_path store family (reference ^ ".gen")
     val lines = KV.lines (Base.read_text path)
     fun stored_blob line = String.isPrefix "state " line orelse String.isPrefix "module " line
-    val {continuation_ok, proof_timeout, source_name_key, parents} =
+    val {continuation_ok, timeouts, source_name_key, parents} =
       parse_probe_metadata path (List.filter (not o stored_blob) lines)
   in
-    {continuation_ok = continuation_ok, proof_timeout = proof_timeout, source_name_key = source_name_key,
+    {continuation_ok = continuation_ok, timeouts = timeouts, source_name_key = source_name_key,
      parents = parents, states = List.mapPartial (KV.strip_prefix "state ") lines}
   end
 
@@ -482,7 +491,7 @@ fun ensure_theorem_checkpoint_parents (checkpoints : HolbuildTheoryCheckpoints.c
        Base.ensure_parent failed_prefix_path))
     checkpoints
 
-type failed_point_resume = {start : int, chain : string list, proof_timeout : real option,
+type failed_point_resume = {start : int, chain : string list, timeouts : ProofSetup.proof_timeouts,
                             source_name_key : string, continuation_ok : string}
 
 fun write_theory_script capture defer_proofs policy root checkpoint_root base_context (action : Base.theory_action) source_text checkpoints declaration_checkpoints terminations declarations script_start preload timeout_marker (point : failed_point_resume option) =
@@ -1011,6 +1020,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked early_f
                        "plumbing=" ^ String.concatWith "," (probe_plumbing ()),
                        "action=" ^ input_key,
                        "proof_timeout=" ^ TheoryCache.timeout_text (ProofSetup.tactic_timeout policy),
+                       "heavy_tactic_timeout=" ^ TheoryCache.timeout_text (ProofSetup.heavy_tactic_timeout policy),
                        "standalone_failed_prefix_depth=" ^
                          (if ProofSetup.checks_only policy then
                             Int.toString (state_depth (TheoryCache.hol_context_path base_context) 1)
@@ -1207,37 +1217,41 @@ fun run_theory_action_once check_cancelled observe_child observe_checked early_f
       if not (ProofSetup.probe_points_enabled policy) then ()
       else
         let
-          val _ = if Storage.file_exists probe_failure
-                  then raise Base.Error "the build could not record or save a probe point" else ()
           val handles_path = Path.concat (probe_points_dir, Base.probe_handles_file)
           val execution_path = Path.concat (probe_points_dir, Base.proof_executions_file)
-          val execution_block = Base.proof_execution_block probe_attempt (Base.read_proof_executions execution_path)
-          val handles_limit = Base.proof_log_footer_limit - size execution_block - size (Base.probe_block [])
-          val _ = if handles_limit < 0 then
-                    raise Base.Error Base.proof_log_footer_overflow
-                  else ()
           val point_saves =
-            if Option.isSome observe_checked then
-              length (List.filter (Base.has_suffix ".point") (Storage.children probe_points_dir))
+            if isSome observe_checked then
+              length (List.filter (fn path => Base.has_suffix ".save" path andalso Storage.checkpoint_exists path)
+                        (Storage.children probe_points_dir))
             else 0
-          val handles =
-            (let val handles =
-                   Base.probe_handles (Base.read_probe_sidecar handles_path handles_limit Base.proof_log_footer_overflow)
-             in publish_probe_points probe_store family resumed_chain probe_points_dir; handles end
-             handle e => raise Base.Error ("could not store probe points: " ^ General.exnMessage e))
-          val footer = execution_block ^ Base.probe_block handles
-          val _ = if not checked then () else
-            Option.app (fn observe => observe
-            {context_paths = List.mapPartial (fn (entry, previous) =>
-                 if wrote_checkpoint (#path entry) previous andalso Storage.checkpoint_exists (#path entry)
-                 then SOME entry else NONE) previous_contexts,
-             resumed_chain = resumed_chain, handles = handles, resume_before = #resume_before run_spec,
-             source_hash = source_hash,
-             declaration_path = Path.concat (probe_points_dir, "declarations"),
-             saves_before_contexts = point_saves +
-               (if fresh_preload andalso Storage.checkpoint_exists deps_loaded then 1 else 0) +
-               length (List.filter (fn (path, previous) => wrote_checkpoint path previous) previous_prefixes)})
-            observe_checked
+          fun observe publishable handles =
+            Option.app (fn record => record
+              {publishable = publishable, context_paths = List.mapPartial (fn (entry, previous) =>
+                   if wrote_checkpoint (#path entry) previous andalso Storage.checkpoint_exists (#path entry)
+                   then SOME entry else NONE) previous_contexts,
+               resumed_chain = resumed_chain, handles = handles, resume_before = #resume_before run_spec,
+               source_hash = source_hash,
+               declaration_path = Path.concat (probe_points_dir, "declarations"),
+               saves_before_contexts = point_saves +
+                 (if fresh_preload andalso Storage.checkpoint_exists deps_loaded then 1 else 0) +
+                 length (List.filter (fn (path, previous) => wrote_checkpoint path previous andalso
+                                                             Storage.checkpoint_exists path) previous_prefixes)})
+              observe_checked
+          fun prepare () =
+            let
+              val _ = if Storage.file_exists probe_failure
+                      then raise Base.Error "the build could not record or save a probe point" else ()
+              val execution_block = Base.proof_execution_block probe_attempt (Base.read_proof_executions execution_path)
+              val handles_limit = Base.proof_log_footer_limit - size execution_block - size (Base.probe_block [])
+              val _ = if handles_limit < 0 then raise Base.Error Base.proof_log_footer_overflow else ()
+              val handles =
+                (let val handles =
+                       Base.probe_handles (Base.read_probe_sidecar handles_path handles_limit Base.proof_log_footer_overflow)
+                 in publish_probe_points probe_store family resumed_chain probe_points_dir; handles end
+                 handle e => raise Base.Error ("could not store probe points: " ^ General.exnMessage e))
+            in (handles, execution_block ^ Base.probe_block handles) end
+          val (handles, footer) = prepare () handle e => (observe false []; raise e)
+          val _ = observe checked handles
         in
           Base.remove_file handles_path;
           List.app (fn line => HolbuildStatus.message_stdout (line ^ "\n")) handles;
@@ -1460,7 +1474,7 @@ fun run_theory_action check_cancelled observe_child observe_checked early_failur
       run_theory_action_once check_cancelled observe_child observe_checked early_failure speculative_log cache_allowed policy
         tc root checkpoint_root base_context point action
         sources boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations
-    fun usable ({start, chain, proof_timeout, source_name_key, continuation_ok} : failed_point_resume) =
+    fun usable ({start, chain, timeouts, source_name_key, continuation_ok} : failed_point_resume) =
       not (null chain) andalso
       source_name_key = point_source_name_key action andalso
       List.exists (fn c => #theorem_start c = start andalso
@@ -1468,7 +1482,7 @@ fun run_theory_action check_cancelled observe_child observe_checked early_failur
         theorem_checkpoints andalso
       checkpoint_source_reusable policy action andalso
       ProofSetup.checkpoint_enabled policy andalso ProofSetup.proof_steps_enabled policy andalso
-      TheoryCache.timeout_satisfies (ProofSetup.tactic_timeout policy) proof_timeout
+      ProofSetup.proof_timeouts_satisfy (ProofSetup.proof_timeouts policy) timeouts
   in
     case point of
         SOME saved =>

@@ -406,7 +406,8 @@ structure Checked :
 sig
   type slot
   type inputs
-  datatype state_kind = Context of real option | FailedStep of real option | FailedPoint of real option | Hole
+  datatype state_kind = Context of ProofSetup.proof_timeouts | FailedStep of ProofSetup.proof_timeouts |
+                        FailedPoint of ProofSetup.proof_timeouts | Hole
   type state = {start : int, boundary : int, prefix : string, reference : string,
                 kind : state_kind, deps_key : string, deps_output_key : string, parents : (string * string) list,
                 files : (string * string) list, modules : TheoryActions.module_reference list}
@@ -429,12 +430,12 @@ sig
   val with_retained_paths : slot -> (string list -> 'a) -> 'a option
   val select_context : slot -> record ->
     {action : Base.theory_action, source : string, first_changed : int, deps_output_key : string,
-     heap_key : string, declaration_ends : int list, requested_timeout : real option} -> state option
+     heap_key : string, declaration_ends : int list, requested_timeouts : ProofSetup.proof_timeouts} -> state option
   val write : slot -> {generation : string, attempt : string, inputs : inputs, action : Base.theory_action, source : string, source_hash : string,
                        context_paths : {start : int, boundary : int, path : string} list,
                        resumed_chain : string list, resume_before : int, declaration_ends : int list,
                        evidence : evidence, points : state list,
-                       deps_output_key : string, heap_key : string, proof_timeout : real option, preload_family : string option} -> unit
+                       deps_output_key : string, heap_key : string, timeouts : ProofSetup.proof_timeouts, preload_family : string option} -> unit
 end =
 struct
   structure Protocol = HolbuildAnalysisProtocol
@@ -445,7 +446,8 @@ struct
   type slot = {store : string, path : string, high_water : string}
   type inputs = {action_parts : {head : string list, tail : string list}, spec_parts : Remote.spec_parts,
                  scratch_hashes : string list, deps : Deps.t}
-  datatype state_kind = Context of real option | FailedStep of real option | FailedPoint of real option | Hole
+  datatype state_kind = Context of ProofSetup.proof_timeouts | FailedStep of ProofSetup.proof_timeouts |
+                        FailedPoint of ProofSetup.proof_timeouts | Hole
   type state = {start : int, boundary : int, prefix : string, reference : string,
                 kind : state_kind, deps_key : string, deps_output_key : string, parents : (string * string) list,
                 files : (string * string) list, modules : TheoryActions.module_reference list}
@@ -537,8 +539,12 @@ struct
            parents = unpack parse_parent parents, files = unpack parse_parent files,
            modules = unpack module_reference modules} : state
           | state _ _ = raise Base.Error "invalid checked state"
-        fun timed_state kind (timeout :: fields) =
-              state (kind (valOf (TheoryCache.parse_timeout_text timeout))) fields
+        fun parse_timeout timeout = valOf (TheoryCache.parse_timeout_text timeout)
+        fun timed_state kind (timeouts :: fields) =
+              (case String.fields (fn c => c = #":") timeouts of
+                   [normal, heavy] => state (kind {normal = parse_timeout normal, heavy = parse_timeout heavy}) fields
+                 | [normal] => state (kind {normal = parse_timeout normal, heavy = NONE}) fields
+                 | _ => raise Base.Error "invalid checked state timeouts")
           | timed_state _ _ = raise Base.Error "invalid checked state"
         fun kind key parse =
           List.mapPartial (fn line =>
@@ -599,7 +605,7 @@ struct
     ProofSetup.script_prefix_key (#inputs_key action) (ProofSetup.nondefault_source_name action)
 
   fun matching_contexts store ({contexts, inputs, family, heap_key = saved_heap_key, ...} : record)
-                        {action, source, first_changed, deps_output_key, heap_key, declaration_ends, requested_timeout} =
+                        {action, source, first_changed, deps_output_key, heap_key, declaration_ends, requested_timeouts} =
     if saved_heap_key <> SOME heap_key orelse #runtime (#spec_parts inputs) <> ProofSetup.runtime_identity () then []
     else
     let
@@ -608,7 +614,7 @@ struct
         List.filter (fn (context : state) =>
           #boundary context <= first_changed andalso Redblackset.member (ends, #boundary context) andalso
           #deps_key context = #deps_key action andalso #deps_output_key context = deps_output_key andalso
-          (case #kind context of Context timeout => TheoryCache.timeout_satisfies requested_timeout timeout
+          (case #kind context of Context timeouts => ProofSetup.proof_timeouts_satisfy requested_timeouts timeouts
                                | _ => false)) contexts
       val hashes = HolbuildHash.prefix_sha256s source (map #boundary candidates)
       fun available (_, sha) = CheckpointStorage.file_exists (TheoryActions.store_path store family sha)
@@ -628,11 +634,13 @@ struct
 
   fun state_row (state : state) =
     let
+      fun timed kind ({normal, heavy} : ProofSetup.proof_timeouts) =
+        (kind, [TheoryCache.timeout_text normal ^ ":" ^ TheoryCache.timeout_text heavy])
       val (kind, timeout) =
         case #kind state of
-            Context proof_timeout => ("context", [TheoryCache.timeout_text proof_timeout])
-          | FailedStep proof_timeout => ("failed-step", [TheoryCache.timeout_text proof_timeout])
-          | FailedPoint proof_timeout => ("failed-point", [TheoryCache.timeout_text proof_timeout])
+            Context timeouts => timed "context" timeouts
+          | FailedStep timeouts => timed "failed-step" timeouts
+          | FailedPoint timeouts => timed "failed-point" timeouts
           | Hole => ("hole", [])
     in
       row kind (timeout @
@@ -702,13 +710,13 @@ struct
               val _ = if HolbuildHash.valid_sha256 identity andalso HolbuildHash.valid_sha256 generation
                       then () else raise Base.Error "invalid probe generation reference"
               val reference = identity ^ "." ^ generation
-              val {continuation_ok, proof_timeout, source_name_key, parents, states} =
+              val {continuation_ok, timeouts, source_name_key, parents, states} =
                 TheoryActions.probe_generation store family reference
               val _ = if source_name_key = expected_source_name then ()
                       else raise Base.Error "probe point generation has a different source name"
               val kind =
                 if required fields "kind" = "hole" then Hole
-                else if isSome continuation_ok then FailedStep proof_timeout else FailedPoint proof_timeout
+                else if isSome continuation_ok then FailedStep timeouts else FailedPoint timeouts
             in
               SOME {start = start, boundary = start, prefix = "", reference = reference, kind = kind,
                     deps_key = #deps_key action, deps_output_key = deps_output_key,
@@ -720,18 +728,18 @@ struct
 
   fun write (slot as {store, path, high_water} : slot)
             {generation, attempt, inputs, action : Base.theory_action, source, source_hash, context_paths, resumed_chain,
-             resume_before, declaration_ends, evidence : evidence, points, deps_output_key, heap_key, proof_timeout, preload_family} =
+             resume_before, declaration_ends, evidence : evidence, points, deps_output_key, heap_key, timeouts, preload_family} =
     let
       val family = TheoryActions.probe_family (#deps_key action) source_hash
       val directory = Path.concat (store, family)
       val {declarations, context_parents, ...} = evidence
       fun context ({start, boundary, prefix, state, files, modules} : TheoryActions.context_reference) =
         {start = start, boundary = boundary, prefix = prefix_key action prefix, reference = state,
-         deps_key = #deps_key action, deps_output_key = deps_output_key, files = files, modules = modules, kind = Context proof_timeout,
+         deps_key = #deps_key action, deps_output_key = deps_output_key, files = files, modules = modules, kind = Context timeouts,
          parents = valOf (Binarymap.peek (context_parents, start))} : state
       fun publish previous =
         let
-          val _ = (Base.ensure_dir directory; Base.ensure_parent path)
+          val _ = Base.ensure_dir directory
           val completed = List.filter (fn {start, ...} => isSome (Binarymap.peek (context_parents, start))) context_paths
           val fresh = map context (TheoryActions.store_checked_contexts store family source resumed_chain completed)
           val fresh_boundaries = Redblackset.addList (Redblackset.empty Int.compare, map #boundary fresh)
@@ -742,7 +750,7 @@ struct
                     not (Redblackset.member (fresh_boundaries, #boundary state)))
                   (matching_contexts store prior {action = action, source = source,
                       first_changed = size source, deps_output_key = deps_output_key, heap_key = heap_key,
-                      declaration_ends = declaration_ends, requested_timeout = proof_timeout})
+                      declaration_ends = declaration_ends, requested_timeouts = timeouts})
                 val _ = List.app (fn (state : state) => List.app (fn (_, sha) =>
                   TheoryActions.link_store_blob store previous family sha) (#files state)) valid
               in valid end)
@@ -787,14 +795,13 @@ struct
           HolbuildFileUtil.write_text_atomic path index;
           TheoryActions.touch_dir directory
         end
+      fun stale () =
+        CheckpointStorage.file_exists high_water andalso Base.read_text high_water >= generation
       fun under_lease () =
+        if stale () then () else
         let
-          val _ = Base.ensure_parent high_water
-          val lock = HolbuildFileLock.acquire_exclusive_path_wait {path = high_water ^ ".lock"}
-          fun replace () =
-            if CheckpointStorage.file_exists high_water andalso Base.read_text high_water >= generation
-            then ()
-            else publish (read slot)
+          val lock = HolbuildFileLock.acquire_exclusive_path_wait {path = Path.concat (Path.dir path, ".write.lock")}
+          fun replace () = if stale () then () else publish (read slot)
         in
           (replace () handle e => (HolbuildFileLock.release lock; raise e));
           HolbuildFileLock.release lock

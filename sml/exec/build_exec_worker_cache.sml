@@ -190,7 +190,7 @@ fun retained_bytes paths =
 
 fun checked_store_bytes cache =
   retained_bytes (List.filter Checkpoints.checked_family
-                    (Checkpoints.store_families (Checkpoints.share_store cache)))
+                    (HolbuildCache.children (Checkpoints.share_store cache)))
 
 fun store_cache_families cache =
   List.map (fn dir => {mtime = Checkpoints.modified_time dir, evict = fn () => Checkpoints.evict_store_family dir})

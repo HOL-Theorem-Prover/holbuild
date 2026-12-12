@@ -466,6 +466,12 @@ fun checkpoint_seconds (CheckpointPolicy {checkpoint_seconds, ...}) = checkpoint
 fun proof_steps_enabled (CheckpointPolicy {proof_steps, ...}) = proof_steps
 fun tactic_timeout (CheckpointPolicy {tactic_timeout, ...}) = tactic_timeout
 fun heavy_tactic_timeout (CheckpointPolicy {heavy_tactic_timeout, ...}) = heavy_tactic_timeout
+type proof_timeouts = {normal : real option, heavy : real option}
+fun proof_timeouts policy : proof_timeouts =
+  {normal = tactic_timeout policy, heavy = heavy_tactic_timeout policy}
+fun proof_timeouts_satisfy (requested : proof_timeouts) (saved : proof_timeouts) =
+  TheoryCache.timeout_satisfies (#normal requested) (#normal saved) andalso
+  TheoryCache.timeout_satisfies (#heavy requested) (#heavy saved)
 fun trace_steps (CheckpointPolicy {trace_steps, ...}) = trace_steps
 fun repl_on_failure (CheckpointPolicy {repl_on_failure, ...}) = repl_on_failure
 fun trknl_enabled (CheckpointPolicy {trknl, ...}) = trknl

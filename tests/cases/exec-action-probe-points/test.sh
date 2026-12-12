@@ -176,12 +176,31 @@ log_of killed > "$tmpdir/killed-action.log"
 require_grep $'^holbuild proof-execution\t.*\tfinished$' "$tmpdir/killed-action.log"
 [[ $(grep -c $'^holbuild proof-execution\t.*\tfinished$' "$tmpdir/killed-action.log") == 1 ]]
 
-# Two edits use the same host and checkout. The first leaves a failed step,
-# and the second passes while leaving that step's immutable state in the store.
+# A stopped child reports completed saves but leaves the accepted index in place.
 cache=$tmpdir/worker-built
 cwd=$tmpdir/cwd-built
 source_file=$project/src/AScript.sml
 cp "$source_file" "$tmpdir/first.sml"
+edit_spec() {
+  local name=$1
+  shift
+  exec_action_client action-spec --upload --probes-may-follow "$@" ATheory > "$tmpdir/$name.batch"
+  action_field "$tmpdir/$name.batch" marked:ATheory 4
+}
+index=$(printf '%s\n' "$cache"/checkpoint-store/checked-*/current)
+cp "$index" "$tmpdir/built.index"
+sed -i '/^Theorem /i val before_stop = ();' "$source_file"
+sed -n '/^Theorem /,$p' "$project/src/CScript.sml" >> "$source_file"
+spec_stopped=$(edit_spec stopped)
+run_exec_action_worker stopped "$cache" "$spec_stopped" "$cwd" --checkout kept
+expect_exec_action stopped 3 "status=failed" "failure=internal"
+cmp "$tmpdir/built.index" "$index"
+[[ $(exec_action_phase_ms stopped keptfilebytes) == "$(exec_action_phase_ms built keptfilebytes)" ]]
+[[ $(exec_action_phase_ms stopped kepthostbytes) -ge $(exec_action_phase_ms built kepthostbytes) ]]
+[[ $(exec_action_phase_ms stopped checkpointsaves) -ge 2 ]]
+cp "$tmpdir/first.sml" "$source_file"
+
+# A failed edit leaves a failed step that outlives the following passing edit.
 cat >> "$source_file" <<'SML'
 
 val tail_value = 1;
@@ -191,12 +210,6 @@ Proof
   ALL_TAC >> FAIL_TAC "tail failure"
 QED
 SML
-edit_spec() {
-  local name=$1
-  shift
-  exec_action_client action-spec --upload --probes-may-follow "$@" ATheory > "$tmpdir/$name.batch"
-  action_field "$tmpdir/$name.batch" marked:ATheory 4
-}
 spec_failure=$(edit_spec edit-fail)
 run_exec_action_worker edit-fail "$cache" "$spec_failure" "$cwd" --checkout kept
 expect_exec_action edit-fail 1 "status=failed" "failure=proof"
@@ -209,11 +222,12 @@ cp "$cache/checkpoint-store/$failed_point" "$tmpdir/failed.gen"
 replace_once "$source_file" 'FAIL_TAC "tail failure"' 'ACCEPT_TAC TRUTH'
 spec_pass=$(edit_spec edit-pass)
 spec_strict_resume=$(edit_spec strict-resume --tactic-timeout 1)
+spec_heavy_resume=$(edit_spec heavy-resume --heavy-tactic-timeout 1)
 check_record() {
   local deps_key
   deps_key=$(block_of "$2" | awk -F '\t' 'NR == 1 {for (i = 1; i <= NF; i++) if ($i ~ /^deps=/) print substr($i, 6)}')
   HOLBUILD_CACHE=$cache CHECKED_TEST_DIR=$tmpdir CHECKED_SPEC_FAILURE=$spec_failure CHECKED_SPEC_PASS=$spec_pass \
-    CHECKED_DEPS_KEY=$deps_key CHECKED_SPEC_STRICT=$spec_strict_resume \
+    CHECKED_DEPS_KEY=$deps_key CHECKED_SPEC_STRICT=$spec_strict_resume CHECKED_SPEC_HEAVY=$spec_heavy_resume \
     CHECKED_PARENT=$(sha1sum "$HOLDIR/src/boss/.hol/objs/holTheory.dat" | cut -d' ' -f1) \
     CHECKED_HOLDIR=$HOLDIR CHECKED_VERDICT=$1 poly --script "$SCRIPT_DIR/checked.sml"
 }
@@ -406,14 +420,14 @@ run_exec_action_worker unlimited "$cache" "$spec_unlimited" "$cwd" --checkout pa
 expect_exec_action unlimited 1 "status=failed" "failure=proof"
 unlimited_point=$(point_generation unlimited failed)
 require_grep '^proof_timeout=none$' "$cache/checkpoint-store/$unlimited_point"
-require_grep '^failed-step none ' "$dependent_index"
+require_grep '^failed-step none:none ' "$dependent_index"
 spec_strict=$(dependent_spec --tactic-timeout 1)
 run_exec_action_worker strict "$cache" "$spec_strict" "$cwd" --checkout parent-check
 expect_exec_action strict 1 "status=failed" "failure=proof"
 strict_point=$(point_generation strict failed)
 [[ ${unlimited_point%%.*} == "${strict_point%%.*}" && $unlimited_point != "$strict_point" ]]
 require_grep '^proof_timeout=1\.0$' "$cache/checkpoint-store/$strict_point"
-require_grep '^failed-step 1\.0 ' "$dependent_index"
+require_grep '^failed-step 1\.0:2\.0 ' "$dependent_index"
 
 # A local theorem with the same safe name shares the failed-prefix path.
 cat > "$project/src/DScript.sml" <<'SML'
@@ -668,5 +682,6 @@ spec_truncated=$(dependent_spec)
 run_exec_action_worker truncated "$cache" "$spec_truncated" "$cwd" --checkout parent-check
 expect_exec_action truncated 3 "status=failed" "failure=internal"
 require_grep 'incomplete probe point metadata' "$tmpdir/truncated.log"
+[[ $(exec_action_phase_ms truncated checkpointsaves) -gt 0 ]]
 find "$cache/checkpoint-store" -name '*.gen' | LC_ALL=C sort > "$tmpdir/after.gen"
 cmp "$tmpdir/before.gen" "$tmpdir/after.gen"

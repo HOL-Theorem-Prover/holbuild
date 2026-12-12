@@ -395,7 +395,9 @@ handle and saves no extra state.
 A worker keeps the latest accepted marked check for its checkout, including
 declaration timings and any saved contexts that still end a declaration, match
 the script prefix and dependency outputs, and have a complete saved chain.
-A failure in the script or during export can keep contexts saved before it.
+Saved contexts and failed-step continuations require compatible ordinary and
+heavy tactic timeouts. A failure in the script or during export can keep
+contexts saved before it.
 Marked check-only runs keep their dependency
 heap and contexts on the worker. A new heap must match the one captured before
 the script ran. A later marked check with matching dependency outputs can load
@@ -406,7 +408,9 @@ the saved states' parents or record complete declaration evidence, it leaves
 the previous index in place. The file's retained-byte count follows the
 surviving index and includes the compatible dependency heap. The file and host
 totals each count hard-linked files once. The worker's checkpoint cache limit
-applies to these states.
+applies to these states. After index eviction, the worker keeps a 24-byte
+generation record for that checkout to prevent older actions from restoring
+an evicted index. The host total includes these records.
 
 A marked build of one theory eligible for remote execution also keeps the
 checkout's inputs in `.holbuild/resubmit/` when it reaches a verdict,
@@ -2645,7 +2649,9 @@ The PID check keeps inherited settings from overwriting a parent's record.
 Marked worker results also report `keptfilebytes` for the checkout's
 referenced checkpoint files, `kepthostbytes` for the worker's checked-state
 store, and `checkpointsaves` for fresh saves made by the action. A worker
-cache hit reports the current retained bytes and zero saves.
+cache hit reports the current retained bytes and zero saves. When the HOL
+child is stopped and the worker still returns a result, that result reports
+completed saves and the bytes retained by the surviving index.
 Worker phase sums overlap across actions and within nested phases; they
 are not command wall time or CPU time. Worker timestamp spans permit a
 wall-time analysis when clocks are synchronized. Deferred checkpoint

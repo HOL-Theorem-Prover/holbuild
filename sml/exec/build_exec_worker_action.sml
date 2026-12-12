@@ -153,7 +153,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     val published_log = ref NONE
     val uploaded_before_publication = ref false
     val log_required = ref false
-    val marked_action = ref false
+    val marked_checkout = ref (NONE : {package : string, relative_path : string} option)
     val marked_spec = ref ""
     val fallback = ref NONE
     (* The records of the dependencies a light hydrate didn't install,
@@ -490,7 +490,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       if Option.isSome (!log_unavailable) then Inputs.UnavailableFailure else Inputs.PublishFailure
     (* A marked action's log ends with its block of handles. *)
     fun append_to_log path line =
-      if !marked_action then () else
+      if isSome (!marked_checkout) then () else
       let
         val _ = Base.ensure_parent path
         val out = TextIO.openAppend path
@@ -508,19 +508,21 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       (Diagnostics.names_missing_file (dependency_file spec) msg orelse
        (Diagnostics.log_names_missing_file (dependency_file spec) log handle _ => false))
     val pending_checked = ref (fn (_ : bool) => ())
+    val checked_saves = ref 0
     fun finish_checked accepted =
       let val finish = !pending_checked
       in pending_checked := (fn _ => ()); finish accepted end
-    fun measure_checked identity before_read =
-      Shared.Checked.with_slot cache checkout identity (fn slot =>
-        (before_read slot; Option.getOpt (Shared.Checked.with_retained_paths slot WorkerCache.retained_bytes, 0)))
-      handle e => (Base.warn ("could not measure the retained checked index: " ^ General.exnMessage e); 0)
-    fun record_checked_bytes file_bytes saves =
-      let val host_bytes = WorkerCache.checked_store_bytes cache
+    fun record_checked_bytes identity =
+      let
+        val file_bytes =
+          Shared.Checked.with_slot cache checkout identity (fn slot =>
+            Option.getOpt (Shared.Checked.with_retained_paths slot WorkerCache.retained_bytes, 0))
+          handle e => (Base.warn ("could not measure the retained checked index: " ^ General.exnMessage e); 0)
+        val host_bytes = WorkerCache.checked_store_bytes cache
       in
         phases := ("keptfilebytes", Position.toLarge file_bytes) ::
                   ("kepthostbytes", Position.toLarge host_bytes) ::
-                  ("checkpointsaves", LargeInt.fromInt saves) :: !phases
+                  ("checkpointsaves", LargeInt.fromInt (!checked_saves)) :: !phases
       end
     fun final_failure kind =
       List.exists (fn final => kind = final)
@@ -727,8 +729,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val _ = Base.source_load_timing_option := #source_load_timing spec
         val forced = #force spec orelse #trace_steps spec
         val _ = log_required := (forced orelse #probe_points spec)
-        val _ = marked_action := #probe_points spec
-        val _ = if #probe_points spec then marked_spec := spec_text else ()
+        val _ = if #probe_points spec then
+                  (marked_checkout := SOME {package = #package spec, relative_path = #path (#source spec)};
+                   marked_spec := spec_text)
+                else ()
         val _ = Base.probe_attempt := SOME attempt_id
         val _ = Base.probe_storage_failed := false
         val _ = Cache.publish_builds_remotely := false
@@ -975,11 +979,6 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           phase "cutoff" (fn () =>
             Inputs.action_already_done known remote root spec orelse
             Run.reuse_earlier_build known remote root spec {alias = true} (earlier ()))
-        fun cached () =
-          (if #probe_points spec then
-             record_checked_bytes (measure_checked {package = #package spec, relative_path = #path (#source spec)} (fn _ => ())) 0
-           else ();
-           "cached")
       in
         if done then
           (* The entry may have come from the worker's local cache, so make
@@ -988,10 +987,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
              that each fits its parents, as no heap vouches for them here. *)
           (discard_preloaded [];
            install_light spec tc cutoff;
-           if #check_only spec then cached ()
+           if #check_only spec then "cached"
            else if restored_again () then
              (phase "check" (fn () => phase "publish" (fn () => Inputs.check_remote_publication remote root spec));
-              cached ())
+              "cached")
            else build spec tc forced cutoff NONE false)
         else if pipelined then
           or_plain (fn () => build spec tc forced cutoff NONE true)
@@ -1477,7 +1476,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                                             (Shared.local_record_path (#store ctx) heap (#record_key ctx)))
                     else NONE
                 | _ => NONE
-            fun observe_checked {context_paths, resumed_chain, declaration_path, handles, resume_before, source_hash, saves_before_contexts} =
+            fun observe_checked {publishable, context_paths, resumed_chain, declaration_path, handles, resume_before, source_hash, saves_before_contexts} =
+              (checked_saves := !checked_saves + length context_paths + saves_before_contexts;
+               finish_checked false;
+               if not publishable then () else
               let
                 val store = Checkpoints.share_store cache
                 val family = Actions.probe_family (#deps_key action) source_hash
@@ -1520,22 +1522,20 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                                    resumed_chain = resumed_chain, resume_before = resume_before,
                                    declaration_ends = map #2 (#declarations checkpoints), evidence = evidence,
                                    points = points, deps_output_key = deps_output_key, heap_key = checked_heap_key (),
-                                   proof_timeout = ProofSetup.tactic_timeout policy, preload_family = preload_family}
+                                   timeouts = ProofSetup.proof_timeouts policy, preload_family = preload_family}
                               | NONE => Base.warn "not retaining the deps-loaded heap or its checked index: it doesn't match the verified preload"
                           else ()
                         end
-                fun publish_checked slot =
-                  publish slot handle e => Base.warn ("could not retain checked states: " ^ General.exnMessage e)
                 fun finish false = ()
                   | finish true =
-                      record_checked_bytes (measure_checked identity publish_checked) (length context_paths + saves_before_contexts)
+                      (Shared.Checked.with_slot cache checkout identity publish
+                       handle e => Base.warn ("could not retain checked states: " ^ General.exnMessage e))
               in
-                finish_checked false;
                 Checkpoints.lease_store_family store family;
                 pending_checked := (fn accepted =>
                   (finish accepted before Checkpoints.release_store_family store family)
                   handle e => (Checkpoints.release_store_family store family; raise e))
-              end
+              end)
             fun reset_checked () =
               (finish_checked false; active_child := NONE; preload_timing := NONE;
                if retains_checked then (Actions.captured_deps_heap := NONE; Actions.preloaded_deps_heap := false) else ())
@@ -2164,6 +2164,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           not (!cancelled) andalso
           (case failure of NONE => status = "built" | SOME (kind, _) => final_failure kind)
         val _ = finish_checked accepted
+        val _ = Option.app record_checked_bytes (!marked_checkout)
         val _ = if Option.isSome failure orelse !cancelled then () else publish_tools_now ()
         val _ =
           if Option.isSome (!early_result) then ()

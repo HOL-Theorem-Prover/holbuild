@@ -20,7 +20,7 @@ val _ = Theory.new_theory "declarationTiming";
 val _ = HolbuildProbePoints.config_ref := SOME
   {points_dir = ".", generations_dir = ".", family = "", file_hash = "", source_name_key = "",
    deps_key = "", runtime = "", generation = "", action = "", attempt = "", proof_timeout = "none",
-   standalone_failed_prefix_depth = NONE, tactic_spans = Binarymap.mkDict Int.compare};
+   heavy_tactic_timeout = "none", standalone_failed_prefix_depth = NONE, tactic_spans = Binarymap.mkDict Int.compare};
 val _ = HolbuildProbePoints.begin_declaration 10 20;
 val _ = HolbuildProofRuntime.checkpoint_enabled_ref := true;
 val _ = HolbuildProofRuntime.context_checkpoints_ref := true;
