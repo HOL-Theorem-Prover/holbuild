@@ -366,13 +366,16 @@ termination proofs are planned, so a hole or failure there reports no point.
 
 The states go into the host's checkpoint store, in one family per source file,
 deps heap and runtime: each is its own file and its whole parent chain,
-hard-linked and named by content, and `POINT.GENERATION.gen` names the states a
-generation is and the theory modules they load. A generation is a digest of the
-action's declared extra inputs, its tool cache and scratch inputs and the
-process environment the script ran in, so a rerun with the same ones adds no
-state and one with others is a second generation of the same point. The build's
-later checks do not delete them, and the store's eviction removes a family at a
-time. A marked build replays every proof it runs, so it reports every point; a
+hard-linked and named by content. `POINT.GENERATION.gen` names the states and
+theory modules, records the parent theory hashes, source-name digest and proof
+timeout, and says whether a failed proof can continue from this state.
+Continuation requires the same source name, preceding script and theorem header
+including the statement, and a saved timeout at least as strict as requested.
+The generation digest includes these bindings along with the exact HOL toolchain
+and its directory, the action's extra inputs, its tool cache and scratch inputs,
+and the script's process environment.
+States remain after later checks. The store evicts a family at a time.
+A marked build replays every proof it runs, so it reports every point; a
 theory served whole from a cache runs no proof and reports none.
 
 Handles print after the states they name are stored, and the build's log ends
@@ -388,6 +391,28 @@ footer would exceed that limit. A marked build refuses
 and `--detach`, a target that is not pure and a target outside the proof scope, and fails when the analysis of a theory's proofs is unavailable.
 The switch is off by default and in no cache key; a build without it prints no
 handle and saves no extra state.
+
+A worker keeps the latest accepted marked check for its checkout, including
+declaration timings and any saved contexts that still end a declaration, match
+the script prefix and dependency outputs, and have a complete saved chain.
+Declaration timing hooks preserve source positions set by the script.
+The index can carry a failed-step state through a pass if its source prefix,
+theorem header and verified parents still match. Saved contexts and failed-step
+continuations require compatible ordinary and heavy tactic timeouts. A
+failure in the script or during export can keep contexts saved before it.
+Marked check-only runs keep their dependency
+heap and contexts on the worker. A new heap must match the one captured before
+the script ran. A later marked check with matching dependency outputs can load
+the heap even if the earlier run saved no context. A failed check can still
+share a standalone failed prefix. With `--answer-before-upload`, the worker
+reports the verdict before uploading that prefix. If the worker cannot verify
+the saved states' parents or record complete declaration evidence, it leaves
+the previous index in place. The file's retained-byte count follows the
+surviving index and includes the compatible dependency heap. The file and host
+totals each count hard-linked files once. The worker's checkpoint cache limit
+applies to these states. After index eviction, the worker keeps a 24-byte
+generation record for that checkout to prevent older actions from restoring
+an evicted index. The host total includes these records.
 
 A marked build of one theory eligible for remote execution also keeps the
 checkout's inputs in `.holbuild/resubmit/` when it reaches a verdict,
@@ -2086,8 +2111,12 @@ tool cache and load-ahead markers, which are emptied before and after each
 action. Without its records (`<cache root>/action-resident`), as after a
 worker stopped part way, or a release that keeps no records ran there, and
 before every script run, the action root is emptied first. Dependency heaps and checkpoints in `<cache root>/checkpoints`
-are private to the action and are also emptied before and after it; reuse
-across worker actions requires `--share-heaps`, or `--share-deps-heap` for the heaps alone (below); without either, the action saves none, though its proof steps and their timeouts run as the spec says. A saved heap records the absolute paths it was
+are private to each action and are emptied before and after it. Unmarked
+actions save heaps or checkpoints for reuse across actions with `--share-heaps`
+or, for heaps alone, `--share-deps-heap` (below). Marked actions can retain
+probe points and contexts on the worker without either flag. Marked check-only
+actions can also retain a verified dependency preload there. Proof steps and
+timeouts follow the spec in all cases. A saved heap records the absolute paths it was
 built at, so every worker should use the same cache root. One `exec-action`
 runs per cache root at a time; a second waits for the first. The cache root
 is the worker's own: other holbuild commands shouldn't share it, since the
@@ -2390,14 +2419,15 @@ Unreferenced blobs younger than five minutes are evicted after other families,
 and are still removable if needed to reach the target.
 
 With `--share-heaps`, workers share dependency heaps and checkpoints through
-the remote cache. Before the build, the worker restores the latest checkpoint
+the remote cache. For an unmarked build, the worker restores the latest checkpoint
 another worker published for the theory's source, the way a local build
 picks one: the last theorem or definition context whose source prefix is
 unchanged, or a failed proof's prefix, with a timeout at least as strict as
-the spec's. If there's none, it restores the dependency heap; if there's no
-heap either, it restores the theory's latest failed prefix that a theory saving
-no heap published (below), else it loads the dependencies cold. After the
-build, successful or not, it publishes its heap if no other worker's is, and
+the spec's. If there's no compatible checkpoint with that heap, it uses the
+dependency heap alone. If it restores neither a checkpoint nor a usable
+heap, it tries the theory's standalone failed prefix before loading
+dependencies cold. After the build, successful or not, it publishes
+its heap if no other worker's is, and
 then, when the heap under them is the published one, the checkpoints it
 saved. A passing action publishes them after reporting its result. A failed
 one publishes them after uploading its log but before its result, so the next
@@ -2411,6 +2441,11 @@ state, as the theory's one failed prefix. A heap is shared
 only between workers with the same toolchain bytes, cache root, action root,
 platform and holbuild runtime sources compiled into the heap, which is why
 every worker should use the same cache root.
+
+With `--probes-may-follow`, the worker can restore a shared dependency heap
+and replays the script without restoring shared script checkpoints. A marked
+check-only run keeps its verified preload and contexts on its worker. Its
+only shared publication is a standalone failed prefix with `--share-heaps`.
 
 The worker's output names the heap it looked up and what became of it, in
 `holbuild shared-heap lookup theory=<package>:<theory> heap=<key>
@@ -2622,6 +2657,18 @@ fast path's action, in milliseconds.
 Supervisors can set `HOLBUILD_COMMAND_RECORD` to a destination file and
 `HOLBUILD_COMMAND_RECORD_PID` to the process ID which will exec holbuild.
 The PID check keeps inherited settings from overwriting a parent's record.
+Marked worker results also report `keptfilebytes` for the checkout's
+referenced checkpoint files, `kepthostbytes` for the worker's checked-state
+store, and `checkpointsaves` for fresh saves made by the action. A worker
+cache hit with a verified dependency cutoff advances the checkout to the
+accepted text and carries compatible states and timings. It reports zero
+fresh saves. Checked indexes live under `checkpoint-store/checked-index.lease`
+so older workers sharing the store skip them during eviction. Index eviction
+leaves at most one 24-byte generation record per evicted checkout and theory
+identity for the lifetime of the checkpoint store. It prevents an older action
+from recreating the evicted index. When the HOL child is stopped and the worker
+still returns a result, it reports completed saves and the bytes retained by
+the surviving index.
 Worker phase sums overlap across actions and within nested phases; they
 are not command wall time or CPU time. Worker timestamp spans permit a
 wall-time analysis when clocks are synchronized. Deferred checkpoint

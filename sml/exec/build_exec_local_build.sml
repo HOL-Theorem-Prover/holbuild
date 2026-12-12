@@ -254,7 +254,7 @@ fun action_checkpoints_with early tc policy checkpoint_root (action : Base.theor
                           (fn () =>
                               case early of
                                   SOME wait => wait ()
-                                | NONE => HolbuildTheorySpans.scan_with_proof_ir_plans (#source_file action) source_text)))
+                                | NONE => HolbuildTheorySpans.scan_with_proof_ir_plans (ProofSetup.probe_points_enabled policy) (#source_file action) source_text)))
         in
           (SOME scanned,
            {source_boundaries = SOME {boundaries = boundaries, errors = errors},
@@ -282,21 +282,23 @@ fun action_checkpoints_with early tc policy checkpoint_root (action : Base.theor
     {boundaries = Option.getOpt (Option.map #boundaries (#source_boundaries source_spans), []),
      theorem_checkpoints = theorem_checkpoints @ termination_checkpoints,
      declaration_checkpoints = declaration_checkpoints,
-     termination_diagnostics = termination_diagnostics}
+     termination_diagnostics = termination_diagnostics,
+     declarations = getOpt (Option.map #declarations scanned, {spans = [], line_pragmas = []}),
+     deps = Option.mapPartial #deps scanned}
   end
 
 fun action_checkpoints tc policy checkpoint_root action source_text =
   action_checkpoints_with NONE tc policy checkpoint_root action source_text
 
 (* Failed-prefix checkpoints can have descendants created by a successful resume. *)
-fun run_theory_action_checkpoints check_cancelled retrying observe_child early_failure speculative_log cache_allowed policy
+fun run_theory_action_checkpoints check_cancelled retrying observe_child observe_checked early_failure speculative_log cache_allowed policy
                                  tc root checkpoint_root base_context (action : Base.theory_action) sources
-      {boundaries, theorem_checkpoints, declaration_checkpoints, termination_diagnostics} =
+      {boundaries, theorem_checkpoints, declaration_checkpoints, termination_diagnostics, declarations, deps = _} =
   let
     fun run_attempt failure policy =
-      TheoryActions.run_theory_action check_cancelled observe_child failure speculative_log cache_allowed policy
-        tc root checkpoint_root base_context action sources
-        boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics
+      TheoryActions.run_theory_action check_cancelled observe_child observe_checked failure speculative_log cache_allowed policy
+        tc root checkpoint_root base_context NONE action sources
+        boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations
     fun run retries_left =
       run_attempt early_failure policy
       handle Base.RetryInvalidCheckpoint =>
@@ -314,7 +316,7 @@ fun build_theory_action cache_allowed policy tc root checkpoint_root base_contex
     val source_text = Base.read_text (#source_file action)
     val checkpoints = action_checkpoints tc policy checkpoint_root action source_text
     val generated_metadata =
-      run_theory_action_checkpoints (fn () => ()) (fn () => ()) (fn _ => ()) NONE NONE cache_allowed policy tc root checkpoint_root base_context action
+      run_theory_action_checkpoints (fn () => ()) (fn () => ()) (fn _ => ()) NONE NONE NONE cache_allowed policy tc root checkpoint_root base_context action
         {original_source = source_text, script_source = source_text} checkpoints
   in
     if ProofSetup.checkpoint_saves_enabled policy then ProofSetup.remove_failed_prefix_checkpoints (#theorem_checkpoints checkpoints) else ();
@@ -355,13 +357,8 @@ fun local_heap_key tc heap_context (action : Base.theory_action) =
           "runtime=" ^ ProofSetup.heap_runtime_identity ()])
   end
 
-fun local_heap_location tc heap_context action =
-  let
-    val store = Checkpoints.share_store (HolbuildCache.cache_root ())
-    val heap = local_heap_key tc heap_context action
-  in
-    {store = store, heap = heap, stored = TheoryActions.store_path store heap "deps_loaded.save"}
-  end
+fun host_heap_location store heap =
+  {store = store, heap = heap, stored = TheoryActions.store_path store heap "deps_loaded.save"}
 
 (* An inode can be reused after a discard. Use mtime as well, since ctime
    changes when other worktrees link the heap. *)
@@ -373,13 +370,12 @@ fun file_stamp path =
 fun stamp_id stamp = Option.map (fn (dev, ino, _) => (dev, ino)) stamp
 
 (* A run that never touched the heap may have started from an older runtime. *)
-fun publish_local_heap tc heap_context (action : Base.theory_action) deps_loaded prior placed =
+fun publish_local_heap {store, heap, stored} deps_key deps_loaded prior placed =
   let
     val now = file_stamp deps_loaded
-    val {store, heap, stored} = local_heap_location tc heap_context action
   in
     if now = prior orelse stamp_id now = Checkpoints.file_id stored then ()
-    else if ProofSetup.deps_checkpoint_exists deps_loaded (#deps_key action) then
+    else if ProofSetup.deps_checkpoint_exists deps_loaded deps_key then
       let val tmp = TheoryActions.store_temp stored
       in
         (* rename leaves tmp in place when both name one file. *)
@@ -411,7 +407,7 @@ fun sweep_local_heap_store () =
           else remaining
         end
     val remaining =
-      List.foldl step [] (Checkpoints.store_families (Checkpoints.share_store (HolbuildCache.cache_root ())))
+      List.foldl step [] (Checkpoints.evictable_store_families (Checkpoints.share_store (HolbuildCache.cache_root ())))
     val total =
       List.foldl (fn ({bytes, ...}, sum) => sum + bytes) (0 : Position.int) remaining
   in
@@ -422,7 +418,7 @@ fun sweep_local_heap_store () =
   end
   handle e => Base.warn ("could not sweep the host deps heap store: " ^ General.exnMessage e)
 
-fun restore_local_heap tc heap_context base_context checkpoint_root (action : Base.theory_action) =
+fun restore_local_heap (location as {stored, ...}) base_context checkpoint_root (action : Base.theory_action) =
   let
     val base = TheoryActions.action_checkpoint_base checkpoint_root action
     val deps_key = #deps_key action
@@ -481,10 +477,7 @@ fun restore_local_heap tc heap_context base_context checkpoint_root (action : Ba
     if ProofSetup.deps_checkpoint_exists deps_loaded deps_key orelse
        Checkpoints.contains_failed_prefix_ok (Checkpoints.theorem_checkpoints_for_deps_root base deps_key) then NONE
     else
-      case (SOME (local_heap_location tc heap_context action)
-            handle e => (Base.warn ("could not find the host store's deps heap: " ^ General.exnMessage e); NONE)) of
-          SOME location => if Checkpoints.file_exists (#stored location) then place location else NONE
-        | NONE => NONE
+      if Checkpoints.file_exists stored then place location else NONE
   end
 
 val fill_modules_before_child =
@@ -500,14 +493,15 @@ fun build_theory dat_hash_cache cache_allowed policy tc project base_context pla
     val checkpoint_root = Checkpoints.default_checkpoint_root root
     (* Placing a stored heap writes the checkpoint tree, and publishing
        one replaces the store's: neither under --no-checkpoint-saves. *)
-    val heap_context =
+    val heap_location =
       if cache_allowed andalso ProofSetup.checkpoint_enabled policy andalso ProofSetup.checkpoint_saves_enabled policy then
-        local_heap_context dat_hash_cache toolchain_key plan keys node
+        (Option.map (fn context => host_heap_location (Checkpoints.share_store (HolbuildCache.cache_root ()))
+                        (local_heap_key tc context action))
+           (local_heap_context dat_hash_cache toolchain_key plan keys node)
+         handle e => (Base.warn ("could not find the host store's deps heap: " ^ General.exnMessage e); NONE))
       else NONE
     val placed =
-      Option.mapPartial
-        (fn heap_context => restore_local_heap tc heap_context base_context checkpoint_root action)
-        heap_context
+      Option.mapPartial (fn location => restore_local_heap location base_context checkpoint_root action) heap_location
     (* A fresh preload loads theory modules directly instead of importing their .dat files. *)
     fun fill () =
       !fill_modules_before_child
@@ -526,8 +520,7 @@ fun build_theory dat_hash_cache cache_allowed policy tc project base_context pla
     (* Also after a failure: a stored heap HOL couldn't resume from was
        replaced here by a fresh one, which the store takes in its place. *)
     fun publish_heap () =
-      Option.app (fn heap_context => publish_local_heap tc heap_context action deps_loaded prior placed)
-                 heap_context
+      Option.app (fn location => publish_local_heap location (#deps_key action) deps_loaded prior placed) heap_location
     val generated_metadata = run_action () handle e => (publish_heap (); raise e)
     val _ = publish_heap ()
     val stage = TheoryActions.action_stage root action

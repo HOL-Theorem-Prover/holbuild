@@ -126,15 +126,17 @@ fun children dir =
 
 fun file_size path = FS.fileSize path handle OS.SysErr _ => 0
 
-fun tree_bytes path =
+fun tree_bytes_with count path =
   let val st = Posix.FileSys.lstat path
   in
     if Posix.FileSys.ST.isLink st then 0
     else if Posix.FileSys.ST.isDir st then
-      List.foldl (fn (child, total) => total + tree_bytes child) (0 : Position.int) (children path)
-    else Posix.FileSys.ST.size st
+      List.foldl (fn (child, total) => total + tree_bytes_with count child) (0 : Position.int) (children path)
+    else count st
   end
   handle OS.SysErr _ => 0
+
+val tree_bytes = tree_bytes_with Posix.FileSys.ST.size
 
 fun modified_time path = FS.modTime path handle OS.SysErr _ => Time.zeroTime
 
@@ -199,6 +201,36 @@ fun with_store_family_lease store heap f =
    (f () handle e => (release_store_family store heap; raise e))
    before release_store_family store heap)
 
+val checked_index_prefix = "checked-"
+
+(* Older workers skip entries ending in .lease when evicting families. *)
+fun checked_index_store store = Path.concat (store, "checked-index.lease")
+
+fun checked_generation dir =
+  let val path = Path.concat (dir, "current")
+  in
+    if not (path_exists path) then NONE
+    else
+      let
+        val input = TextIO.openIn path
+        fun read () =
+          (ignore (TextIO.inputLine input);
+           Option.mapPartial (KV.value "run" o drop_trailing_newline) (TextIO.inputLine input))
+      in (read () before TextIO.closeIn input) handle e => (TextIO.closeIn input; raise e) end
+  end
+
+fun evicted_checked_generation dir =
+  let val path = dir ^ ".generation"
+  in if path_exists path then SOME (Base.read_text path) else NONE end
+
+fun remove_store_family dir =
+  (if String.isPrefix checked_index_prefix (Path.file dir) then
+     Option.app (fn generation =>
+       if Option.getOpt (evicted_checked_generation dir, "") < generation
+       then HolbuildFileUtil.write_text_atomic (dir ^ ".generation") generation else ()) (checked_generation dir)
+   else ();
+   Base.remove_tree dir)
+
 (* Removes a store family no process leases when ELIGIBLE () holds under the
    exclusive lease lock; the bytes freed, or NONE if kept. *)
 fun evict_store_family_if eligible dir =
@@ -216,7 +248,7 @@ fun evict_store_family_if eligible dir =
               else
                 let val bytes = tree_bytes dir
                 in
-                  (Base.remove_tree dir handle e => (HolbuildFileLock.release lock; raise e));
+                  (remove_store_family dir handle e => (HolbuildFileLock.release lock; raise e));
                   HolbuildFileLock.release lock;
                   if path_exists dir then NONE else SOME bytes
                 end)
@@ -232,22 +264,25 @@ fun store_families store =
   List.filter (fn path => not (Base.has_suffix ".lease" path) andalso
                           (FS.isDir path handle OS.SysErr _ => false)) (HolbuildCache.children store)
 
+fun evictable_store_families store = store_families store @ store_families (checked_index_store store)
+
 (* How many links a host deps heap family's heap has: the store's own, and
    one per tree that holds it.  0 for other families. *)
 fun store_heap_links dir =
   Posix.FileSys.ST.nlink (Posix.FileSys.stat (Path.concat(dir, "deps_loaded.save")))
   handle OS.SysErr _ => 0
 
-(* A marked build's probe points: a family named by this prefix, holding no
-   deps heap. *)
+(* Marked builds keep their probe points and private preloads under this prefix. *)
 val probe_family_prefix = "probe-"
+
+fun is_probe_family path = String.isPrefix probe_family_prefix (Path.file path)
 
 (* A family no tree holds: a deps heap only the store links, or a probe
    family, which has none. *)
 fun unlinked_store_family dir =
   case store_heap_links dir of
       1 => true
-    | 0 => String.isPrefix probe_family_prefix (Path.file dir)
+    | 0 => is_probe_family dir orelse String.isPrefix checked_index_prefix (Path.file dir)
     | _ => false
 
 fun try_evict_unlinked_store_family dir =
@@ -839,6 +874,9 @@ fun theory_sml_hash_literal text =
     else NONE
   end
 
+fun read_theory_sml_hash_literal path =
+  theory_sml_hash_literal (Base.read_prefix (Option.isSome o theory_sml_hash_literal) path)
+
 (* A theory's .dat is known by the hash its Theory.sml carries, which is
    what its children record for it and what HOL's link_parents compares:
    the digest of the data without its proof-dependent parts (the runtime's
@@ -848,8 +886,7 @@ fun hol_dat_hash path =
   let
     val literal =
       if Base.has_suffix ".dat" path then
-        theory_sml_hash_literal
-          (Base.read_prefix (Option.isSome o theory_sml_hash_literal) (Base.drop_suffix ".dat" path ^ ".sml"))
+        read_theory_sml_hash_literal (Base.drop_suffix ".dat" path ^ ".sml")
         handle IO.Io _ => NONE
       else NONE
   in
