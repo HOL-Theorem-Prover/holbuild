@@ -63,7 +63,7 @@ fun note_cone_bundle cache bundle =
   let val path = Path.concat (cone_bundles_dir cache, bundle)
   in
     if File.path_exists path then HolbuildCache.touch path
-    else (File.ensure_dir (Path.dir path); TextIO.closeOut (TextIO.openOut path))
+    else (File.ensure_parent path; TextIO.closeOut (TextIO.openOut path))
   end
   handle e as IO.Io _ => Base.warn ("cone bundle not marked: " ^ General.exnMessage e)
        | e as OS.SysErr _ => Base.warn ("cone bundle not marked: " ^ General.exnMessage e)
@@ -83,7 +83,8 @@ fun live_cone_bundles cache =
   in
     List.app File.remove_file old;
     {bundles = Redblackset.addList (Redblackset.empty String.compare, bundles),
-     keys = Redblackset.addList (Redblackset.empty String.compare, List.concat (map keys bundles))}
+     keys = List.foldl (fn (bundle, acc) => Redblackset.addList (acc, keys bundle))
+                       (Redblackset.empty String.compare) bundles}
   end
 
 (* Local cache entries, and a family of the blobs no entry names.  Evicting an
@@ -474,8 +475,9 @@ fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes
                    limit reuse it instead of waiting on gc.lock. Stamped
                    when the walk ends, so eviction gets the stamp's whole
                    life. *)
-                val _ = publish (deficit > 0) {measured = Time.toNanoseconds (Time.now ()), ids = #ids shared,
-                                 sizes = #sizes shared}
+                fun restamp () =
+                  {measured = Time.toNanoseconds (Time.now ()), ids = #ids shared, sizes = #sizes shared}
+                val _ = publish (deficit > 0) (restamp ())
                 (* Hard links and sparse files can leave the disk below the
                    free-space floor even after the byte estimate reaches the goal. *)
                 fun needs_eviction bytes =
@@ -503,10 +505,12 @@ fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes
                         timed "local_families" (fn () => local_cache_families cache (Time.now ()))
                     in
                       timed "local_evict" (fn () =>
-                        Checkpoints.evict_to_budget needs_eviction evict_family
-                          (Checkpoints.evict_to_budget needs_local evict_family routine
-                             (kind "orphan" old_orphans @ kind "local" entries))
-                          (kind "orphan" young_orphans))
+                        let
+                          val after_prune = Checkpoints.evict_to_budget needs_local evict_family routine
+                            (kind "orphan" old_orphans @ kind "local" entries)
+                        in
+                          Checkpoints.evict_to_budget needs_eviction evict_family after_prune (kind "orphan" young_orphans)
+                        end)
                     end
                 val unmet = needs_eviction after
               in
@@ -515,8 +519,7 @@ fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes
                    gc.lock reuses the result rather than repeating the scan.
                    Until then siblings keep reusing the pre-eviction walk. *)
                 if after <= target then
-                  (publish unmet (if !evicted_any then timed "rewalk" measure_shared
-                                  else {measured = Time.toNanoseconds (Time.now ()), ids = #ids shared, sizes = #sizes shared});
+                  (publish unmet (if !evicted_any then timed "rewalk" measure_shared else restamp ());
                    if unmet then
                      Base.warn ("the disk stays under the " ^ Checkpoints.gb_decimal_text min_free_bytes ^
                            " GB free-space floor with the worker cache down to " ^ Checkpoints.gb_decimal_text after ^

@@ -157,11 +157,14 @@ recent_orphan=$(printf 4 | sha256sum | cut -d' ' -f1)
 echo orphan > "$cache/blobs/$orphan"
 echo recent > "$cache/blobs/$recent_orphan"
 at 2000 "$cache/blobs/$orphan"
-python3 - "$cache/blobs/$recent_orphan" <<'RECENT'
+mark_young() {
+  python3 - "$1" <<'PY'
 import os, sys, time
 when = time.time() - 10
 os.utime(sys.argv[1], (when, when))
-RECENT
+PY
+}
+mark_young "$cache/blobs/$recent_orphan"
 mkdir -p "$cache/actions/entry1" "$cache/actions/entry2"
 printf 'blob sig %s\n' "$blob1" > "$cache/actions/entry1/manifest"
 printf 'blob sig %s\nblob dat %s\n' "$blob1" "$blob2" > "$cache/actions/entry2/manifest"
@@ -313,11 +316,7 @@ sparse "$cache3/blobs/$referenced" 2
 mkdir -p "$cache3/actions/newer"
 printf 'blob dat %s\n' "$referenced" > "$cache3/actions/newer/manifest"
 at 2000 "$cache3/actions/newer/manifest"
-python3 - "$cache3/blobs/$young" <<'YOUNG'
-import os, sys, time
-when = time.time() - 10
-os.utime(sys.argv[1], (when, when))
-YOUNG
+mark_young "$cache3/blobs/$young"
 set +e
 HOLBUILD_CACHE=$cache3 "$HOLBUILD_BIN" --remote-cache "$remote_url" exec-action "$absent" \
   --result "$tmpdir/result" --cache-limit-gb 2 --cache-reserve-gb 0 > "$tmpdir/young.log" 2>&1
@@ -397,11 +396,14 @@ grep -q 'stays under the 1000000.0 GB free-space floor' "$tmpdir/nothing.log" ||
   { echo "no floor warning from a sweep that evicted nothing" >&2; cat "$tmpdir/nothing.log" >&2; exit 1; }
 ! grep -q 'rewalk=' "$tmpdir/nothing.log" ||
   { echo "a sweep that evicted nothing measured again" >&2; exit 1; }
-python3 - "$cache13/locks/worker-cache-cap-v3.state" <<'NOTHING'
+assert_floor_handled() {
+  python3 - "$1/locks/worker-cache-cap-v3.state" <<'PY'
 import pathlib, sys
 floor = pathlib.Path(sys.argv[1]).read_text().split()[2]
 assert floor == "floor-handled", floor
-NOTHING
+PY
+}
+assert_floor_handled "$cache13"
 
 # Reuse a recent shared measurement within the current target.
 cache4=$tmpdir/cache4
@@ -884,11 +886,7 @@ sweep10 "$limit" --cache-min-free-gb 1000000
 evicted "$cache10/checkpoint-store/2003" "an evictable family below an unreachable floor"
 grep -q 'stays under the 1000000.0 GB free-space floor' "$tmpdir/floor.log" ||
   { echo "no warning that the floor stays unmet" >&2; cat "$tmpdir/floor.log" >&2; exit 1; }
-python3 - "$cache10/locks/worker-cache-cap-v3.state" <<'HANDLED'
-import pathlib, sys
-floor = pathlib.Path(sys.argv[1]).read_text().split()[2]
-assert floor == "floor-handled", floor
-HANDLED
+assert_floor_handled "$cache10"
 cp "$cache10/locks/worker-cache-cap-v3.state" "$tmpdir/handled-state"
 sparse "$cache10/checkpoint-store/2004/heap" 1
 at 2004 "$cache10/checkpoint-store/2004"
