@@ -63,7 +63,7 @@ async def test_claimers_keep_http_live(coordinator: Coordinator, workload: str) 
     communicating = None
     try:
         # This watchdog runs outside the server process, including when its loop stops yielding.
-        async with asyncio.timeout(45 if mixed else 18):
+        async with asyncio.timeout(60 if mixed else 18):
             assert process.stdout is not None
             address = (await process.stdout.readline()).decode().strip()
             communicating = asyncio.create_task(process.communicate())
@@ -130,6 +130,10 @@ async def serve(url: str, *, check_workers: bool) -> None:
     @app.get("/_test/database-load")
     async def database_load() -> DatabaseLoad:
         return load
+
+    @app.post("/_test/parked-checks")
+    async def parked_checks(count: int) -> None:
+        await wait_until(lambda: sum(waiter.kind == "check" for waiter in coordinator.claim_waiters) == count)
 
     if check_workers:
         coordinator_module.CLAIM_RECHECK_SECONDS = CHECK_RECHECK_SECONDS
@@ -489,13 +493,13 @@ async def mixed_lease_herd(http: httpx.AsyncClient) -> None:
 
     async def recheck(i: int) -> None:
         worker = ClaimRequest(tier="high", also_claim=["standard"], worker=f"mixed-check-{i}", kind="check",
-                              host=hosts[i % len(hosts)], host_workers=24, wait_s=8)
+                              host=hosts[i % len(hosts)], host_workers=24, wait_s=28)
         lease = await claim_mixed(worker)
         if lease is not None:
             check_completions.append(await finish(lease))
 
     async def edit(i: int) -> None:
-        await asyncio.sleep(i / 6)
+        await asyncio.sleep(i / 2.2)  # 132 submissions/minute, near the observed fleet peak.
         name = f"edit-{i}"
         key = input_key(name)
         names[key] = name
@@ -503,7 +507,7 @@ async def mixed_lease_herd(http: httpx.AsyncClient) -> None:
         await submit_as(http, name, theories[i % len(theories)], priority=1)
 
     async def recycle(i: int, worker: ClaimRequest, lease: LeaseReply) -> None:
-        await asyncio.sleep(i / 16)
+        await asyncio.sleep(i / 12)  # 720 heartbeats/minute, near the observed fleet peak.
         beat = await http.post(f"/v1/work/{lease.attempt_token}/heartbeat", headers=WORKER,
                                json=HeartbeatRequest(host=worker.host).model_dump(mode="json"))
         assert beat.status_code == 200, beat.text
@@ -511,16 +515,20 @@ async def mixed_lease_herd(http: httpx.AsyncClient) -> None:
         await claim_mixed(worker)
 
     recycled = leases[::4]
+    check_workers = 210
     async with asyncio.TaskGroup() as group:
-        for i in range(210):
+        for i in range(check_workers):
             group.create_task(recheck(i))
-        group.create_task(submit_text(http, gate, params={"priority": 2, "speculative_loading": 8}))
+        parked = await http.post("/_test/parked-checks", params={"count": check_workers})
+        assert parked.status_code == 200, parked.text
+        group.create_task(submit_text(http, gate, params={"priority": 2, "speculative_loading": 8}, timeout=30))
         for i in range(48):
             group.create_task(edit(i))
         for i, (worker, lease) in enumerate(recycled):
             group.create_task(recycle(i, worker, lease))
     assert 4 * len(ordinary_claims) >= 3 * len(recycled), f"{len(ordinary_claims)}/{len(recycled)} ordinary reclaims"
     assert len(check_grants) >= len(hosts), f"{len(check_grants)} check grants"
+    slow: list[str] = []
     for endpoint, durations, mean_limit in (
         ("ordinary reclaim", ordinary_claims, 0.3),
         ("check grant from edit submission", check_grants, None),
@@ -531,9 +539,11 @@ async def mixed_lease_herd(http: httpx.AsyncClient) -> None:
         maximum = max(durations)
         print(f"mixed room: {len(leases)} initial leases, {endpoint} n={len(durations)}, "
               f"mean={mean:.3f}s max={maximum:.3f}s", flush=True)
-        assert maximum < 2, f"{endpoint}: max={maximum:.3f}s"
-        if mean_limit is not None:
-            assert mean < mean_limit, f"{endpoint}: mean={mean:.3f}s"
+        if maximum >= 2:
+            slow.append(f"{endpoint} max={maximum:.3f}s")
+        if mean_limit is not None and mean >= mean_limit:
+            slow.append(f"{endpoint} mean={mean:.3f}s")
+    assert not slow, ", ".join(slow)
 
 
 async def herd(http: httpx.AsyncClient) -> None:
