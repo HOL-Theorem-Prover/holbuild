@@ -431,6 +431,7 @@ async def test_call_results_table_upgrades_and_downgrades(remote_exec_engine: As
     await asyncio.to_thread(migrate, remote_exec_engine, "0022", downgrade=True)
     try:
         existing = await legacy_batch(remote_exec_engine)
+        kept = await legacy_batch(remote_exec_engine)
         await asyncio.to_thread(migrate, remote_exec_engine, "0023")
         assert await version(remote_exec_engine) == "0023"
         metadata = sa.MetaData()
@@ -452,5 +453,6 @@ async def test_call_results_table_upgrades_and_downgrades(remote_exec_engine: As
         assert await version(remote_exec_engine) == "0022"
         async with remote_exec_engine.connect() as connection:
             assert "call_results" not in await connection.run_sync(lambda sync: sa.inspect(sync).get_table_names())
+            assert (await connection.scalars(sa.text("SELECT id FROM batches"))).all() == [kept]
     finally:
         await asyncio.to_thread(migrate, remote_exec_engine, "head")
