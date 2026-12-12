@@ -172,7 +172,7 @@ fun local_cache_families cache action_scan_start =
   end
 end
 
-fun checked_store_bytes cache =
+fun retained_bytes paths =
   let
     val seen = ref (Redblackset.empty (fn ((a, b), (c, d)) =>
       case SysWord.compare (a, c) of EQUAL => SysWord.compare (b, d) | order => order))
@@ -185,10 +185,12 @@ fun checked_store_bytes cache =
           else (seen := Redblackset.add (!seen, id); FileStat.size stat)
         end
   in
-    List.foldl (fn (dir, total) =>
-      if Checkpoints.checked_family dir then total + Checkpoints.tree_bytes_with count dir else total) 0
-      (Checkpoints.store_families (Checkpoints.share_store cache))
+    List.foldl (fn (path, total) => total + Checkpoints.tree_bytes_with count path) 0 paths
   end
+
+fun checked_store_bytes cache =
+  retained_bytes (List.filter Checkpoints.checked_family
+                    (Checkpoints.store_families (Checkpoints.share_store cache)))
 
 fun store_cache_families cache =
   List.map (fn dir => {mtime = Checkpoints.modified_time dir, evict = fn () => Checkpoints.evict_store_family dir})

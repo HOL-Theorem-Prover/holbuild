@@ -3,6 +3,7 @@ use "sml/holbuild-script.sml";
 
 structure Checked = HolbuildBuildExecSharedCheckpoints.Checked;
 structure Storage = HolbuildBuildExecCheckpointStorage;
+structure WorkerCache = HolbuildBuildExecWorkerCache;
 structure Inputs = HolbuildBuildExecWorkerInputs;
 structure Base = HolbuildBuildExecBase;
 structure Actions = HolbuildBuildExecTheoryActions;
@@ -261,6 +262,10 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
               Option.map #reference (Checked.select_context slot new
                 {action = action, source = failed_source, first_changed = edit, deps_output_key = cone_key, requested_timeout = timeout})) =
              SOME (SOME reference))
+          val carried_leaf = valOf (Checked.with_record slot (fn new =>
+            Path.concat (Path.concat (store, #family new), reference)))
+          val _ = assert "retained bytes count a context linked across families once"
+            (WorkerCache.retained_bytes [leaf, carried_leaf] = OS.FileSys.fileSize leaf)
           val strict = SOME 0.0001
           val _ = assert "a carried context keeps its original timeout compatibility"
             (Checked.with_record slot (fn new =>

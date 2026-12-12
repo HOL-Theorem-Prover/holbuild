@@ -431,7 +431,7 @@ sig
   val write : slot -> {generation : string, attempt : string, inputs : inputs, action : Base.theory_action, source : string, source_hash : string,
                        context_paths : {start : int, boundary : int, path : string} list,
                        resumed_chain : string list, resume_before : int, evidence : evidence, points : state list,
-                       deps_output_key : string, proof_timeout : real option} -> Position.int
+                       deps_output_key : string, proof_timeout : real option} -> unit
 end =
 struct
   structure Protocol = HolbuildAnalysisProtocol
@@ -766,9 +766,10 @@ struct
             if CheckpointStorage.file_exists high_water andalso Base.read_text high_water >= generation
             then ()
             else publish (read slot)
-          val _ = (replace () handle e => (HolbuildFileLock.release lock; raise e))
-          val _ = HolbuildFileLock.release lock
-        in CheckpointStorage.tree_bytes directory end
+        in
+          (replace () handle e => (HolbuildFileLock.release lock; raise e));
+          HolbuildFileLock.release lock
+        end
     in CheckpointStorage.with_store_family_lease store family under_lease end
 end
 

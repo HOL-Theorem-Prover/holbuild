@@ -418,6 +418,12 @@ expect_exec_action marked-check-only-failure 1 "status=failed" "failure=proof"
 require_grep '^ok$' "$tmpdir/marked-check-only-failure.result.published"
 require_grep "^source=$(sha256sum "$project/src/DScript.sml" | cut -d' ' -f1)$" "$dependent_index"
 require_grep '^context ' "$dependent_index"
+file_family=$cache/checkpoint-store/$(sed -n 's/^family=//p' "$dependent_index")
+heap_key=$(sed -n 's/^holbuild shared-heap publish .* heap=\([0-9a-f]*\) result=pending-standalone .*/\1/p' "$tmpdir/marked-check-only-failure.log")
+preload=$cache/checkpoint-store/probe-deps-$heap_key/deps_loaded.save
+require_file "$preload"
+file_bytes=$(find "$file_family" "$preload" -type f -printf '%D %i %s\n' | sort -u | awk '{bytes += $3} END {printf "%.0f\n", bytes}')
+[[ $(exec_action_phase_ms marked-check-only-failure keptfilebytes) == "$file_bytes" ]]
 standalone=$(grep -rl '^holbuild-shared-failed-prefix-v1$' "$tmpdir/remote/ac")
 diff -u <(printf '%s\n' leaf 'sidecar .meta' 'sidecar .ok' 'sidecar .prefix') \
   <(awk '/^blob=/ {if ($2 == "leaf") print $2; else print $2, $3}' "$standalone" | sort)
@@ -437,12 +443,15 @@ require_no_grep '^context ' "$dependent_index"
 worker empty-cold "$spec_empty" --checkout parent-check
 expect_exec_action empty-cold 0 "status=built"
 [[ $(exec_action_phase_ms empty-cold checkpointsaves) == 1 ]]
+heap_bytes=$(stat -c %s "$tmpdir"/worker-empty-cold/checkpoint-store/probe-deps-*/deps_loaded.save)
+[[ "$heap_bytes" -gt 0 && $(exec_action_phase_ms empty-cold keptfilebytes) == "$heap_bytes" ]]
 printf '\n(* Another comment. *)\n' >> "$project/src/DScript.sml"
 spec_empty_edit=$(dependent_spec)
 run_exec_action_worker empty-reused "$tmpdir/worker-empty-cold" "$spec_empty_edit" "$tmpdir/cwd-empty-cold" --checkout parent-check
 expect_exec_action empty-reused 0 "status=built"
 [[ $(exec_action_phase_ms empty-reused resdepsn) == 1 ]]
 [[ $(exec_action_phase_ms empty-reused checkpointsaves) == 0 ]]
+[[ $(exec_action_phase_ms empty-reused keptfilebytes) == "$heap_bytes" ]]
 
 # A partial staged sidecar must never become an immutable generation.
 write_action_theorem "$project" D P d_thm 'cheat'

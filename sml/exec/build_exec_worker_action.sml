@@ -1454,10 +1454,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                 val store = Checkpoints.share_store cache
                 val family = Actions.probe_family (#deps_key action) source_hash
                 val directory = OS.Path.concat (store, family)
-                fun bytes () = Checkpoints.tree_bytes directory
                 fun publish () =
                   case cutoff of
-                      NONE => bytes ()
+                      NONE => ()
                     | SOME {deps_output_key, ...} =>
                         let
                           val evidence = Shared.Checked.read_evidence declaration_path
@@ -1477,14 +1476,14 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                                resumed_chain = resumed_chain, resume_before = resume_before, evidence = evidence,
                                points = points, deps_output_key = deps_output_key,
                                proof_timeout = ProofSetup.tactic_timeout policy}))
-                          else bytes ()
+                          else ()
                         end
                 fun finish false = ()
                   | finish true =
                       let
-                        val file_bytes =
-                          publish ()
-                          handle e => (Base.warn ("could not retain checked states: " ^ General.exnMessage e); bytes ())
+                        val _ = publish () handle e => Base.warn ("could not retain checked states: " ^ General.exnMessage e)
+                        val paths = directory :: (case local_heap of SOME {stored, ...} => [stored] | NONE => [])
+                        val file_bytes = WorkerCache.retained_bytes paths
                         val host_bytes = WorkerCache.checked_store_bytes cache
                       in
                         phases := ("keptfilebytes", Position.toLarge file_bytes) ::
