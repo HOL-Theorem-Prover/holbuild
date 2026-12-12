@@ -434,7 +434,7 @@ sig
   val write : slot -> {generation : string, attempt : string, inputs : inputs, action : Base.theory_action, source : string, source_hash : string,
                        context_paths : {start : int, boundary : int, path : string} list,
                        resumed_chain : string list, resume_before : int, declaration_ends : int list,
-                       evidence : evidence, points : state list,
+                       theorem_checkpoints : HolbuildTheoryCheckpoints.checkpoint list, evidence : evidence, points : state list,
                        deps_output_key : string, heap_key : string, timeouts : ProofSetup.proof_timeouts, preload_family : string option} -> unit
 end =
 struct
@@ -692,9 +692,38 @@ struct
       {declarations = rev (!declarations), context_parents = !context_parents, parents = !recorded}
     end
 
-  fun recorded_parents ({parents, ...} : evidence) points =
-    Redblackset.listItems
-      (List.foldl (fn (point : state, all) => Redblackset.addList (all, #parents point)) parents points)
+  fun state_parents ({parents, ...} : evidence) points =
+    List.foldl (fn (point : state, all) => Redblackset.addList (all, #parents point)) parents points
+
+  fun recorded_parents evidence points = Redblackset.listItems (state_parents evidence points)
+
+  fun failed_step_start ({start, kind, ...} : state) =
+    case kind of FailedStep _ => SOME start | _ => NONE
+
+  fun carry_failed_steps store family prior action theorem_checkpoints timeouts points evidence =
+    let
+      val fresh_starts = Redblackset.addList (Redblackset.empty Int.compare, List.mapPartial failed_step_start points)
+      val parents = state_parents evidence points
+      fun compatible (point : state) =
+        case failed_step_start point of
+            NONE => false
+          | SOME start =>
+              let
+                val reference = #reference point
+                val blobs = reference ^ ".gen" :: map #2 (#files point)
+              in
+                not (Redblackset.member (fresh_starts, start)) andalso
+                List.all (fn binding => Redblackset.member (parents, binding)) (#parents point) andalso
+                List.all (CheckpointStorage.file_exists o TheoryActions.store_path store family) blobs andalso
+                (case TheoryActions.probe_generation store family reference of
+                     {continuation_ok = SOME ok, source_name_key, timeouts = saved, ...} =>
+                       TheoryActions.failed_point_matches action theorem_checkpoints timeouts
+                         {start = start, timeouts = saved, source_name_key = source_name_key, continuation_ok = ok}
+                   | _ => false)
+              end
+    in
+      if null (#extra_outputs (action : Base.theory_action)) then List.filter compatible prior else []
+    end
 
   fun read_points store family {action : Base.theory_action, deps_output_key, handles} =
     let
@@ -728,7 +757,7 @@ struct
 
   fun write (slot as {store, path, high_water} : slot)
             {generation, attempt, inputs, action : Base.theory_action, source, source_hash, context_paths, resumed_chain,
-             resume_before, declaration_ends, evidence : evidence, points, deps_output_key, heap_key, timeouts, preload_family} =
+             resume_before, declaration_ends, theorem_checkpoints, evidence : evidence, points, deps_output_key, heap_key, timeouts, preload_family} =
     let
       val family = TheoryActions.probe_family (#deps_key action) source_hash
       val directory = Path.concat (store, family)
@@ -751,10 +780,19 @@ struct
                 val valid = matching_contexts store prior {action = action, source = source,
                       first_changed = size source, deps_output_key = deps_output_key, heap_key = heap_key,
                       declaration_ends = remaining_ends, requested_timeouts = timeouts}
-                val _ = List.app (fn (state : state) => List.app (fn (_, sha) =>
-                  TheoryActions.link_store_blob store previous family sha) (#files state)) valid
-              in valid end)
-          val contexts = fresh @ Option.getOpt (Option.map carried previous, [])
+                val prior_points =
+                  if #heap_key prior = SOME heap_key andalso
+                     #runtime (#spec_parts (#inputs prior)) = ProofSetup.runtime_identity () andalso
+                     #deps_key prior = #deps_key action andalso #deps_output_key prior = deps_output_key
+                  then carry_failed_steps store previous (#points prior) action theorem_checkpoints timeouts points evidence
+                  else []
+                val link = TheoryActions.link_store_blob store previous family
+                val _ = List.app (fn state => List.app (link o #2) (#files state)) (valid @ prior_points)
+                val _ = List.app (fn point => link (#reference point ^ ".gen")) prior_points
+              in (valid, prior_points) end)
+          val (carried_contexts, carried_points) = Option.getOpt (Option.map carried previous, ([], []))
+          val contexts = fresh @ carried_contexts
+          val points = points @ carried_points
           val kept = Redblackset.addList (Redblackset.empty Int.compare, map #start contexts)
           val updated = Redblackset.addList (Redblackset.empty Int.compare, map #start declarations)
           val prefix_rows =

@@ -488,6 +488,14 @@ fun ensure_theorem_checkpoint_parents (checkpoints : HolbuildTheoryCheckpoints.c
 type failed_point_resume = {start : int, chain : string list, timeouts : ProofSetup.proof_timeouts,
                             source_name_key : string, continuation_ok : string}
 
+fun failed_point_matches action (checkpoints : HolbuildTheoryCheckpoints.checkpoint list) requested_timeouts
+                         {start, timeouts, source_name_key, continuation_ok} =
+  source_name_key = point_source_name_key action andalso
+  ProofSetup.proof_timeouts_satisfy requested_timeouts timeouts andalso
+  List.exists (fn c => #theorem_start c = start andalso
+    ProofSetup.without_proof_timeout (#failed_prefix_ok c) = ProofSetup.without_proof_timeout continuation_ok)
+    checkpoints
+
 fun write_theory_script capture defer_proofs policy root checkpoint_root base_context (action : Base.theory_action) source_text checkpoints declaration_checkpoints terminations declarations script_start preload timeout_marker (point : failed_point_resume option) =
   let
     val _ = resume_steps := []
@@ -1469,13 +1477,10 @@ fun run_theory_action check_cancelled observe_child observe_checked early_failur
         sources boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations
     fun usable ({start, chain, timeouts, source_name_key, continuation_ok} : failed_point_resume) =
       not (null chain) andalso
-      source_name_key = point_source_name_key action andalso
-      List.exists (fn c => #theorem_start c = start andalso
-        ProofSetup.without_proof_timeout (#failed_prefix_ok c) = ProofSetup.without_proof_timeout continuation_ok)
-        theorem_checkpoints andalso
       checkpoint_source_reusable policy action andalso
       ProofSetup.checkpoint_enabled policy andalso ProofSetup.proof_steps_enabled policy andalso
-      ProofSetup.proof_timeouts_satisfy (ProofSetup.proof_timeouts policy) timeouts
+      failed_point_matches action theorem_checkpoints (ProofSetup.proof_timeouts policy)
+        {start = start, timeouts = timeouts, source_name_key = source_name_key, continuation_ok = continuation_ok}
   in
     case point of
         SOME saved =>

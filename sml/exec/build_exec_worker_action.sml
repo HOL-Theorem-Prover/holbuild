@@ -1520,7 +1520,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                                    inputs = Shared.Checked.inputs (!marked_spec) spec (valOf (#deps checkpoints)),
                                    action = action, source = original_source, source_hash = source_hash, context_paths = context_paths,
                                    resumed_chain = resumed_chain, resume_before = resume_before,
-                                   declaration_ends = map #2 (#spans (#declarations checkpoints)), evidence = evidence,
+                                   declaration_ends = map #2 (#spans (#declarations checkpoints)),
+                                   theorem_checkpoints = #theorem_checkpoints checkpoints, evidence = evidence,
                                    points = points, deps_output_key = deps_output_key, heap_key = checked_heap_key (),
                                    timeouts = ProofSetup.proof_timeouts policy, preload_family = preload_family}
                               | NONE => Base.warn "not retaining the deps-loaded heap or its checked index: it doesn't match the verified preload"

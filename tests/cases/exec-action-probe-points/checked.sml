@@ -76,13 +76,12 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
     val policy = Inputs.spec_policy passing_spec
     val passing_action = Inputs.spec_theory_action replay passing_spec {deps_key = deps_key, loads = []}
     val checkpoint_root = Path.concat (replay, "checkpoints")
-    val blobs = OS.FileSys.fullPath (Path.concat (store, family))
-    fun chain (point : Checked.state) =
-      let
-        val generation = Path.concat (blobs, #reference point ^ ".gen")
-        fun path line = Option.map (fn sha => Path.concat (blobs, sha)) (HolbuildKVCodec.strip_prefix "state " line)
+    fun chain family (point : Checked.state) =
+      let val blobs = OS.FileSys.fullPath (Path.concat (store, family))
+          val generation = Path.concat (blobs, #reference point ^ ".gen")
+          fun path line = Option.map (fn sha => Path.concat (blobs, sha)) (HolbuildKVCodec.strip_prefix "state " line)
       in List.mapPartial path (HolbuildKVCodec.lines (Base.read_text generation)) end
-    val saved_chain = chain state
+    val saved_chain = chain family state
     val {source_name_key, continuation_ok, ...} = Actions.probe_generation store family (#reference state)
     fun resume start chain =
       {start = start, chain = chain, timeouts = saved_timeouts, source_name_key = source_name_key,
@@ -128,7 +127,7 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
     val _ = check_from_source "a changed declaration above the point requires replaying the source"
       policy passing_action (replace source "val tail_value = 1;" "val tail_value = 2;") point
     val _ = check_from_source "an unusable point retries from source" policy passing_action source
-      (resume (#start state) (chain hole))
+      (resume (#start state) (chain family hole))
     val _ = check_from_source "a point whose state vanished retries from source" policy passing_action source
       (resume (#start state) [Path.concat (replay, "missing-point.save")])
     val _ =
@@ -150,9 +149,10 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
     val edit_dir = Path.concat (store, Actions.probe_family deps_key edited_hash)
     val original_ancestor = valOf (PolyML.SaveState.showParent (List.nth (saved_chain, 1)))
     val resumed_failure = ref false
-    fun fail_again () =
-      (ignore (run policy edited_action still_failing point (SOME (fn {resume_before, resumed_chain, ...} =>
-         resumed_failure := (resume_before = #start state andalso resumed_chain = saved_chain))));
+    fun fail_again (point : Actions.failed_point_resume) =
+      (resumed_failure := false;
+       ignore (run policy edited_action still_failing point (SOME (fn {resume_before, resumed_chain, ...} =>
+         resumed_failure := (resume_before = #start point andalso resumed_chain = #chain point))));
        raise Fail "the resumed proof should fail again")
       handle Base.Error msg =>
         assert ("resuming must preserve the proof failure: " ^ msg)
@@ -164,13 +164,14 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
           fun restore () = OS.FileSys.rename {old = moved, new = original_ancestor}
         in
           OS.FileSys.rename {old = original_ancestor, new = moved};
-          (fail_again () before restore ()) handle e => (restore (); raise e)
+          (fail_again point before restore ()) handle e => (restore (); raise e)
         end
-      else fail_again ()
+      else fail_again point
     val _ = assert "the second failure came from the immutable state" (!resumed_failure)
     val _ = assert "a new failed point is stored from the restored ancestry"
       (List.exists (String.isSuffix ".gen") (Storage.children edit_dir))
     val ends = declaration_ends source
+    val {theorem_checkpoints, ...} = LocalBuild.action_checkpoints tc policy checkpoint_root passing_action source
     fun observe {publishable, context_paths, resumed_chain, declaration_path, handles, resume_before, source_hash, saves_before_contexts = _} =
       let val _ = assert "the completed continuation can update the index" publishable
           val points = Checked.read_points store (Actions.probe_family deps_key source_hash)
@@ -179,10 +180,19 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
         {generation = Actions.run_stamp (Time.now ()), attempt = "resumed", inputs = inputs, action = passing_action,
          source = source, source_hash = source_hash, context_paths = context_paths, resumed_chain = resumed_chain, evidence = Checked.read_evidence declaration_path,
          points = points, deps_output_key = deps_output_key, heap_key = heap_key, resume_before = resume_before,
-         declaration_ends = ends, timeouts = timeouts,
+         declaration_ends = ends, theorem_checkpoints = theorem_checkpoints, timeouts = timeouts,
          preload_family = NONE})
       end
     val boundary = run policy passing_action source point (SOME observe)
+    val (pass_family, kept) = valOf (Checked.with_record slot (fn record =>
+      (#family record, valOf (List.find (fn saved => #reference saved = #reference state) (#points record)))))
+    val kept_chain = chain pass_family kept
+    val generation = Path.concat (Path.concat (store, pass_family), #reference kept ^ ".gen")
+    val _ = assert "the passing index counts the carried generation and chain"
+      (Checked.with_retained_paths slot (fn paths =>
+        List.all (fn path => List.exists (fn retained => retained = path) paths) (generation :: kept_chain)) = SOME true)
+    val _ = fail_again (resume (#start kept) kept_chain)
+    val _ = assert "the next failure resumed from the point kept by the passing check" (!resumed_failure)
   in
     assert "the worker indexes a context after finishing an immutable failed point"
       (Checked.with_record slot (fn record =>
@@ -300,7 +310,7 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
           fun write generation heap new_timeouts text ends = ignore (Checked.write slot
             {generation = StringCvt.padLeft #"0" 24 generation, attempt = attempt, inputs = inputs, action = action,
              source = text, source_hash = HolbuildHash.string_sha256 text, context_paths = [], resumed_chain = [], resume_before = edit,
-             evidence = empty_evidence, declaration_ends = ends,
+             evidence = empty_evidence, declaration_ends = ends, theorem_checkpoints = [],
              points = [], deps_output_key = cone_key, heap_key = heap, timeouts = new_timeouts, preload_family = NONE})
           fun current () = valOf (Checked.with_record slot #source_hash)
           val _ = write "1" heap_key timeouts failed_source failure_ends
@@ -377,7 +387,7 @@ val _ =
           val _ = Checked.write slot
             {generation = "899999999999999999999999", attempt = "old", inputs = inputs, action = action,
              source = source, source_hash = HolbuildHash.string_sha256 source, context_paths = [], resumed_chain = [], resume_before = 0,
-             evidence = empty_evidence, declaration_ends = [],
+             evidence = empty_evidence, declaration_ends = [], theorem_checkpoints = [],
              points = [], deps_output_key = "unused", heap_key = "unused", timeouts = timeouts, preload_family = NONE}
         in
           assert "an older writer cannot recreate the evicted index family"

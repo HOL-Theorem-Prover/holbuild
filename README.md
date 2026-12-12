@@ -396,9 +396,10 @@ A worker keeps the latest accepted marked check for its checkout, including
 declaration timings and any saved contexts that still end a declaration, match
 the script prefix and dependency outputs, and have a complete saved chain.
 Declaration timing hooks preserve source positions set by the script.
-Saved contexts and failed-step continuations require compatible ordinary and
-heavy tactic timeouts. A failure in the script or during export can keep
-contexts saved before it.
+The index can carry a failed-step state through a pass if its source prefix,
+theorem header and verified parents still match. Saved contexts and failed-step
+continuations require compatible ordinary and heavy tactic timeouts. A
+failure in the script or during export can keep contexts saved before it.
 Marked check-only runs keep their dependency
 heap and contexts on the worker. A new heap must match the one captured before
 the script ran. A later marked check with matching dependency outputs can load

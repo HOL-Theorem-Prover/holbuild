@@ -261,7 +261,10 @@ fun advance_position source (position as {offset, ...} : position) target =
    HOL recognises declarations such as `Theory` only at the start of a line;
    for source line 1 that means claiming line 0 for the pragma. *)
 fun line_pragma ({line, col, ...} : position) =
-  "#(LINE=" ^ Int.toString (line - 1) ^ ")\n" ^ CharVector.tabulate(col - 1, fn _ => #" ")
+  if line = 0 then
+    let val pragma = "#(LINE=0)"
+    in pragma ^ CharVector.tabulate (Int.max (0, col - 1 - size pragma), fn _ => #" ") end
+  else "#(LINE=" ^ Int.toString (line - 1) ^ ")\n" ^ CharVector.tabulate (col - 1, fn _ => #" ")
 
 fun source_line_pragma source offset =
   line_pragma (advance_position source start_position offset)

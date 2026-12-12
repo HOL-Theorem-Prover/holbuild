@@ -74,7 +74,8 @@ Ancestors bool
 val first = #(LINE); val second = #(LINE);
 (* #(LINE=900) *)
 #(LINE=200,20); val third = #(LINE);
-val _ = print ("script-lines: " ^ String.concatWith "," (map Int.toString [first, second, third]) ^ "\n");
+#(LINE=0); val zero = #(LINE);
+val _ = print ("script-lines: " ^ String.concatWith "," (map Int.toString [first, second, third, zero]) ^ "\n");
 SML
 for mode in ordinary marked; do
   options=(--check-only)
@@ -82,7 +83,7 @@ for mode in ordinary marked; do
   exec_action_client action-spec --upload "${options[@]}" LocationTheory > "$tmpdir/location-$mode.batch"
   worker "location-$mode" "$(action_field "$tmpdir/location-$mode.batch" marked:LocationTheory 4)"
   expect_exec_action "location-$mode" 0 "status=built"
-  require_grep '^script-lines: 101,101,200$' <(log_of "location-$mode")
+  require_grep '^script-lines: 101,101,200,0$' <(log_of "location-$mode")
 done
 
 worker built "$spec_a" --checkout kept
@@ -255,6 +256,11 @@ check_record failed edit-fail
 run_exec_action_worker edit-pass "$cache" "$spec_pass" "$cwd" --checkout kept
 expect_exec_action edit-pass 0 "status=built"
 cmp "$tmpdir/failed.gen" "$cache/checkpoint-store/$failed_point"
+index=$(printf '%s\n' "$cache"/checkpoint-store/checked-*/current)
+pass_family=$(sed -n 's/^family=//p' "$index")
+point_file=${failed_point##*/}
+cmp "$tmpdir/failed.gen" "$cache/checkpoint-store/$pass_family/$point_file"
+require_grep '^failed-step ' "$index"
 
 file_bytes=$(exec_action_phase_ms edit-pass keptfilebytes)
 host_bytes=$(exec_action_phase_ms edit-pass kepthostbytes)
