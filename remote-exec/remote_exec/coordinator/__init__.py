@@ -3876,16 +3876,18 @@ class Coordinator:
         with self._reading_check_wakes() as read:
             try:
                 peers = await self._read_completion_followups(batch_id, completion, built=built)
-                await self._wake_revocation_peers(batch_id, revoked)
             finally:
                 # The result has committed even if a follow-up read fails.
-                self._refresh_check_wakes()
-                if origin is not None:
-                    self._wake_freed_room(origin.host)
-                self._batch_changed(batch_id)
-                self.request_release(batch_id)
-                if completion.unblocked:
-                    self._ahead_changed()
+                try:
+                    await self._wake_revocation_peers(batch_id, revoked)
+                finally:
+                    self._refresh_check_wakes()
+                    if origin is not None:
+                        self._wake_freed_room(origin.host)
+                    self._batch_changed(batch_id)
+                    self.request_release(batch_id)
+                    if completion.unblocked:
+                        self._ahead_changed()
             self._share_result(self._peers_from_read(peers, read), action, result)
         return True
 

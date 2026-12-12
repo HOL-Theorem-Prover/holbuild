@@ -2745,16 +2745,35 @@ async def test_the_last_completion_ends_its_batch_even_if_reading_peers_fails(
     token = await claim_named(http, "a")
     cache.keys.add(ac_key("a"))
 
-    def fail_peer_read(
-        _conn: sa.Connection, _cursor: sa.engine.interfaces.DBAPICursor, _statement: str,
-        _params: tuple[str, ...], context: sa.engine.ExecutionContext, _executemany: bool,
-    ) -> None:
-        if context.compiled is not None and context.compiled.statement is sql.PEERS:
-            raise sa.exc.TimeoutError("reading peer actions")
-
     with sql_listener(coordinator.engine.sync_engine, "before_cursor_execute", fail_peer_read):
         assert (await complete(http, token, result("a", "built"))).status_code == 503
     assert (await batch(http, batch_id))["state"] == "done"
+
+
+def fail_peer_read(
+    _conn: sa.Connection, _cursor: sa.engine.interfaces.DBAPICursor, _statement: str,
+    _params: tuple[str, ...], context: sa.engine.ExecutionContext, _executemany: bool,
+) -> None:
+    if context.compiled is not None and context.compiled.statement is sql.PEERS:
+        raise sa.exc.TimeoutError("reading peer actions")
+
+
+async def test_fail_fast_wakes_revoked_builds_peers_even_if_reading_result_peers_fails(
+    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", math.inf)
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=1)
+    await submit(http, ["a", "b"], fail_fast="true")
+    tokens = await claim_all(http, 2)
+    peer_id = UUID(await submit(http, ["b"]))
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        waiting = tasks.create_task(coordinator.claim(["standard"], "waiting", 30))
+        await wait_until(lambda: bool(coordinator.claim_waiters))
+        with sql_listener(coordinator.engine.sync_engine, "before_cursor_execute", fail_peer_read):
+            assert (await complete(http, tokens["a"], result("a", "failed", "proof"))).status_code == 503
+        lease = await waiting
+        assert lease is not None and lease.batch_id == peer_id and lease.theory == "pkg:b"
 
 
 async def test_a_batch_left_running_with_nothing_unfinished_is_ended_by_the_sweep(
