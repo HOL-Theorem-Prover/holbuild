@@ -2070,16 +2070,18 @@ class Coordinator:
     ) -> _BuildChoice | None:
         ranking, ctx = scan.ranking, scan.ctx
         check = ranking.checks.get(entry.key) if scan.check_enabled else None
-        route = None
-        if check is not None:
+        if check is None:
+            route = None
+            hinted, tried_hint = self._hint_build(scan, entry)
+            fits = tried_hint and self._held_here(ranking, (hinted or entry).key, ctx.host_id, scan.kept)
+        else:
             route = self._usable_check(check, ctx, scan.now)
             if route is None:
                 ranking.exhausted.add(entry.key)
                 return None
-        hinted, tried_hint = self._hint_build(scan, entry) if check is None else (None, False)
-        hint_only = entry.tier in ctx.hint_only
-        fits = self._fits_build_hint(scan, entry, hinted, route, tried_hint=tried_hint)
-        eligible = not hint_only or fits
+            hinted = None
+            fits = route.ordinary_bypass(ctx.host_id)
+        eligible = entry.tier not in ctx.hint_only or fits
         if eligible and rank_before is not None and self._build_ranks_after_ahead(ranking, entry, rank_before):
             heapq.heappush(ranking.heap, entry)
             scan.stopped = entry
@@ -2109,19 +2111,6 @@ class Coordinator:
             scan.check_held = False
             return self._held_entry(scan.ranking, entry, ctx.host_id, ctx.held_tiers, scan.kept), True
         return None, False
-
-    def _fits_build_hint(
-        self,
-        scan: _BuildScan,
-        entry: RankEntry,
-        hinted: RankEntry | None,
-        route: CheckRouting | None,
-        *,
-        tried_hint: bool,
-    ) -> bool:
-        if route is not None:
-            return route.ordinary_bypass(scan.ctx.host_id)
-        return tried_hint and self._held_here(scan.ranking, (hinted or entry).key, scan.ctx.host_id, scan.kept)
 
     @staticmethod
     def _build_ranks_after_ahead(ranking: Ranking, entry: RankEntry, outranked: Outranking) -> bool:

@@ -448,11 +448,13 @@ class Ranking:
     def forget_granted_heads(self, grants: dict[BuildSpec, int], sequence: int) -> None:
         if self.grants_seen == sequence:
             return
-        for key, spec in list(self.head_specs.items()):
-            if grants.get(spec, 0) > self.grants_seen:
-                del self.head_specs[key]
-                self.theories.pop(key, None)
-                self.depths.pop(key, None)
+        granted_keys = [
+            key for key, spec in self.head_specs.items() if grants.get(spec, 0) > self.grants_seen
+        ]
+        for key in granted_keys:
+            del self.head_specs[key]
+            self.theories.pop(key, None)
+            self.depths.pop(key, None)
         self.grants_seen = sequence
 
     def replace_entry(self, entry: RankEntry, by: RankEntry) -> None:
