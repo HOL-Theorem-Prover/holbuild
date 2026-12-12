@@ -696,6 +696,12 @@ LOWER_PEAK = sa.text(
     "UPDATE peak_hints SET peak_rss_mb = :peak, updated_at = now() "
     "WHERE package = :package AND theory = :theory AND profile = :profile AND peak_rss_mb >= :standard_tier_mb"
 )
+RAISE_PEAK = sa.text(
+    "INSERT INTO peak_hints (package, theory, profile, peak_rss_mb) "
+    "VALUES (:package, :theory, :profile, :peak) "
+    "ON CONFLICT (package, theory, profile) DO UPDATE "
+    "SET peak_rss_mb = GREATEST(peak_hints.peak_rss_mb, :peak), updated_at = now()"
+)
 
 # End a running batch that has no unfinished action left: done, or failed with its failed builds. Run after every
 # completion, so the check is one entry of actions_batch_unfinished however many actions the batch finished. It looks

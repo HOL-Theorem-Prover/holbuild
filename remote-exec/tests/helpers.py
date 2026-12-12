@@ -207,10 +207,12 @@ async def submit(
 
 
 async def submit_text(
-    http: httpx.AsyncClient, text: str, *, params: dict[str, str | int] | None = None, checkout: str | None = None
+    http: httpx.AsyncClient, text: str, *, params: dict[str, str | int] | None = None, checkout: str | None = None,
+    timeout: float | None = None,
 ) -> str:
     headers = CLIENT if checkout is None else {**CLIENT, "Holbuild-Checkout": checkout}
-    response = await http.post("/v1/batches", content=text, headers=headers, params=params)
+    response = await http.post("/v1/batches", content=text, headers=headers, params=params,
+                               timeout=httpx.USE_CLIENT_DEFAULT if timeout is None else timeout)
     assert response.status_code == 201, response.text
     return response.json()["batch_id"]
 
