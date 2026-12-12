@@ -24,7 +24,7 @@ from worker_server import server as server
 REMOTE_EXEC_DIR = Path(__file__).resolve().parents[1]
 _TRUNCATE = sa.text(
     "TRUNCATE batches, actions, edges, leases, peak_hints, burst_demand, "
-    "attempts, action_events, build_releases, fleet_spans, batch_blobs"
+    "attempts, action_events, build_releases, fleet_spans, batch_blobs, call_results"
 )
 
 
