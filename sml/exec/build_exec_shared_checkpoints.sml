@@ -823,6 +823,35 @@ fun local_heap_modules_present store heap =
   List.all (fn (id, path) => TheoryActions.store_module_file store path andalso TheoryActions.module_file_id path = SOME id)
            (TheoryActions.saved_module_ids heap)
 
+fun with_verified_deps_heap {deps_loaded, base_state, module_store, sha} file install =
+  let
+    val tmp = TheoryActions.store_temp file
+    fun plain_file () = Posix.FileSys.ST.isReg (Posix.FileSys.lstat deps_loaded) handle OS.SysErr _ => false
+    fun verify () =
+      if not (plain_file ()) then NONE
+      else
+        (Base.copy_binary deps_loaded tmp;
+         if HolbuildHash.file_sha256 tmp = sha andalso heap_parent_ok base_state tmp andalso
+            local_heap_modules_present module_store tmp
+         then SOME (install tmp)
+         else NONE)
+  in
+    (verify () before Base.remove_file tmp) handle e => (Base.remove_file tmp; raise e)
+  end
+
+fun retain_captured_deps_heap {store, heap, stored} {deps_loaded, deps_key, base_state, module_store} =
+  case !TheoryActions.captured_deps_heap of
+      SOME sha =>
+        if not (ProofSetup.deps_checkpoint_exists deps_loaded deps_key) then ()
+        else
+          CheckpointStorage.with_store_family_lease store heap (fn () =>
+            case with_verified_deps_heap {deps_loaded = deps_loaded, base_state = base_state,
+                     module_store = module_store, sha = sha} stored
+                     (fn tmp => Base.rename_replace {old = tmp, new = stored}) of
+                SOME () => ()
+              | NONE => Base.warn "not retaining the deps-loaded heap: it isn't the one the preload saved")
+    | NONE => ()
+
 (* The parent snapshots and checks the child's heap before trusting it.
    Lease the marker and verified bytes through publication and sibling restore, including across mounts. *)
 fun stage_deps_heap ({store, heap_key, deps_key, deps_loaded, base_state, module_store, ...} : shared_context) attempt =
@@ -834,23 +863,14 @@ fun stage_deps_heap ({store, heap_key, deps_key, deps_loaded, base_state, module
             val _ = CheckpointStorage.lease_store_family store heap_key
             val _ = CheckpointStorage.lease_store_family store sha
             val file = TheoryActions.store_path store sha sha
-            val tmp = TheoryActions.store_temp file
             val marker = Path.concat (staged_heap_dir store heap_key, attempt)
-            fun stage () =
-              (Base.copy_binary deps_loaded tmp;
-               if HolbuildHash.file_sha256 tmp = sha andalso heap_parent_ok base_state tmp andalso
-                  local_heap_modules_present module_store tmp
-               then
-                 let
-                   val text = sha ^ " " ^ LargeInt.toString (Time.toSeconds (Time.now ())) ^ "\n"
-                 in
-                   Base.rename_replace {old = tmp, new = file};
-                   Base.write_text marker text;
-                   SOME ({file = file, sha = sha}, fn () => Base.remove_file marker)
-                 end
-               else NONE)
+            fun stage tmp =
+              (Base.rename_replace {old = tmp, new = file};
+               Base.write_text marker (sha ^ " " ^ LargeInt.toString (Time.toSeconds (Time.now ())) ^ "\n");
+               ({file = file, sha = sha}, fn () => Base.remove_file marker))
           in
-            (stage () before Base.remove_file tmp) handle e => (Base.remove_file tmp; raise e)
+            with_verified_deps_heap {deps_loaded = deps_loaded, base_state = base_state,
+              module_store = module_store, sha = sha} file stage
           end
     | _ => NONE
 

@@ -245,6 +245,8 @@ expect_exec_action unwritable 0 "status=built"
 block_of unwritable > "$tmpdir/unwritable.points"
 [[ $(grep -c $'^holbuild probe-point\t.*\tstate=saved\t' "$tmpdir/unwritable.points") == 2 ]]
 cmp "$tmpdir/accepted.index" "$index"
+evicted_bytes=$(exec_action_phase_ms evicted keptfilebytes)
+[[ "$evicted_bytes" -gt 0 && $(exec_action_phase_ms unwritable keptfilebytes) == "$evicted_bytes" ]]
 
 # A marked dependent records the accepted remote parent's normalized HOL hash.
 write_action_theorem "$project" P bool p_thm 'ACCEPT_TAC TRUTH'
@@ -323,6 +325,8 @@ expect_exec_action stale-declaration 1 "status=failed" "failure=proof"
 [[ -z $(block_of stale-declaration) ]]
 require_grep "^$p_cache_key$" "$control/no-cache-gets"
 cmp "$tmpdir/dependent.index" "$dependent_index"
+dependent_bytes=$(exec_action_phase_ms dependent keptfilebytes)
+[[ "$dependent_bytes" -gt 0 && $(exec_action_phase_ms stale-declaration keptfilebytes) == "$dependent_bytes" ]]
 
 # A probe-only failure can still save a point. It cannot satisfy a later
 # request for a continuation of that same point.
@@ -428,6 +432,31 @@ standalone=$(grep -rl '^holbuild-shared-failed-prefix-v1$' "$tmpdir/remote/ac")
 diff -u <(printf '%s\n' leaf 'sidecar .meta' 'sidecar .ok' 'sidecar .prefix') \
   <(awk '/^blob=/ {if ($2 == "leaf") print $2; else print $2, $3}' "$standalone" | sort)
 [[ -z $(grep -rEl '^holbuild-shared-(heap|checkpoint)-v1$' "$tmpdir/remote/ac") ]]
+
+# The host store only retains dependency heaps that match the preload capture.
+damage_cache=$tmpdir/worker-damaged-preload
+damage_cwd=$tmpdir/cwd-damaged-preload
+damage_pause=$tmpdir/damaged-preload-pause
+link_hol_toolchain_cache "$damage_cache"
+mkdir -p "$damage_cwd" "$damage_pause"
+(cd "$damage_cwd" && HOLBUILD_TEST_SHARE_PAUSE=$damage_pause \
+  exec_action_worker damaged-preload "$damage_cache" "$spec_bad_definition" \
+    --checkout parent-check --share-deps-heap) &
+publish_pid=$!
+if ! wait_for_exec_action_marker "$damage_pause/reached" "$publish_pid"; then
+  cat "$tmpdir/damaged-preload.log" >&2
+  exit 1
+fi
+damaged=$(find "$damage_cache/checkpoints" -name deps_loaded.save -type f)
+require_file "$damaged"
+printf 'fixture corruption\n' >> "$damaged"
+touch "$damage_pause/release"
+worker_status=0
+wait "$publish_pid" || worker_status=$?
+publish_pid=""
+expect_exec_action damaged-preload 1 "status=failed" "failure=proof"
+require_grep 'not retaining the deps-loaded heap' "$tmpdir/damaged-preload.log"
+[[ -z $(find "$damage_cache/checkpoint-store" -path '*/probe-deps-*/deps_loaded.save') ]]
 
 # Removing all declarations still records the accepted marked check.
 cat > "$project/src/DScript.sml" <<'SML'
