@@ -346,7 +346,7 @@ def test_cleaning_removes_directories_it_cannot_read(tmp_path: Path, mode: int) 
     assert list(tmp_path.iterdir()) == []
 
 
-def test_the_cache_sweep_runs_the_newest_release_that_has_it(
+def test_the_cache_sweep_uses_the_newest_release_at_or_above_the_built_in_floor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     log = tmp_path / "argv"
@@ -360,26 +360,25 @@ def test_the_cache_sweep_runs_the_newest_release_that_has_it(
             (root / f"v{version}" / COMPLETE).touch()
 
     baked, built = tmp_path / "baked", tmp_path / "built"
-    release(baked, "0.14.58")
-    release(baked, "0.15.0")
-    release(built, "0.15.1", built=False)  # a build that didn't finish
-    release(built, "0.15.0")
-    release(built, "0.14.60")
-    releases = Releases(str(built), "unused", "http://cache.test", None, baked_root=str(baked))
+    release(baked, "0.15.40")
+    release(baked, "0.15.52")
+    release(built, "0.15.53", built=False)  # a build that didn't finish
+    release(built, "0.15.52")
+    release(built, "0.15.41")
+    releases = Releases(str(built), "unused", "http://cache.test", None, baked_root=str(baked), min_release=(0, 15, 53))
     monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
 
     runner.sweep_cache(releases, 200, 30)
 
-    assert log.read_text() == "0.15.0 exec-action --sweep-only --cache-limit-gb 200 --cache-min-free-gb 30\n"
+    assert log.read_text() == "0.15.52 exec-action --sweep-only --cache-limit-gb 200 --cache-min-free-gb 30\n"
     old = tmp_path / "old"
-    release(old, "0.14.59")  # released before --sweep-only
-    assert Releases(str(tmp_path / "none"), "unused", "", None, baked_root=str(old)).newest(
-        runner.MIN_SWEEP_ONLY_RELEASE
-    ) is None
+    release(old, "0.15.40")
+    runner.sweep_cache(Releases(str(tmp_path / "none"), "unused", "", None, baked_root=str(old)), 200, 30)
+    assert len(log.read_text().splitlines()) == 1
 
 
 def test_a_drain_stops_the_cache_sweep_at_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    executable = tmp_path / "baked" / "v0.15.0" / "bin" / "holbuild"
+    executable = tmp_path / "baked" / "v0.15.52" / "bin" / "holbuild"
     executable.parent.mkdir(parents=True)
     executable.write_text(f"#!/bin/sh\necho $$ > {tmp_path}/pid\nexec sleep 60\n")
     executable.chmod(0o755)
@@ -507,7 +506,7 @@ def test_an_older_release_runs_under_the_legacy_manifests_lock_with_the_generati
     first = legacy.spawn("0.15.52", ["sleep", "60"], env=env)
     started = generation(cache)
     assert started != "" and legacy_lock_state(cache) == "held"
-    second = legacy.spawn("0.14.92", ["sleep", "60"], env=env)
+    second = legacy.spawn("0.15.41", ["sleep", "60"], env=env)
     assert generation(cache) == started
     for process in (newer, first):
         process.kill()
@@ -556,7 +555,7 @@ def test_an_older_release_is_not_started_while_the_legacy_manifests_lock_cant_be
     started = tmp_path / "started"
 
     with pytest.raises(IsADirectoryError):
-        runner.LegacyManifests().spawn("0.15.0", ["touch", str(started)], env={**os.environ, "HOLBUILD_CACHE": str(cache)})
+        runner.LegacyManifests().spawn("0.15.41", ["touch", str(started)], env={**os.environ, "HOLBUILD_CACHE": str(cache)})
     assert not started.exists()
 
 
@@ -582,7 +581,7 @@ def test_an_older_release_is_not_started_while_its_generation_bump_fails(tmp_pat
     started = tmp_path / "started"
 
     with pytest.raises(OSError, match="manifest generation"):
-        runner.LegacyManifests().spawn("0.15.0", ["touch", str(started)], env={**os.environ, "HOLBUILD_CACHE": str(cache)})
+        runner.LegacyManifests().spawn("0.15.41", ["touch", str(started)], env={**os.environ, "HOLBUILD_CACHE": str(cache)})
     assert not started.exists() and legacy_lock_state(cache) == "held"
 
 
@@ -593,7 +592,7 @@ def test_the_legacy_manifests_lock_is_held_until_an_older_releases_whole_session
     legacy = runner.LegacyManifests()
 
     process = legacy.spawn(
-        "0.15.0", ["sh", "-c", f"cat {gate} > /dev/null & exit 0"], env={**os.environ, "HOLBUILD_CACHE": str(cache)},
+        "0.15.41", ["sh", "-c", f"cat {gate} > /dev/null & exit 0"], env={**os.environ, "HOLBUILD_CACHE": str(cache)},
     )
     process.wait()
     assert legacy_lock_state(cache) == "held"
@@ -608,7 +607,7 @@ def test_a_cache_sweep_by_an_older_release_runs_under_the_legacy_manifests_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cache = tmp_path / "cache"
-    executable = tmp_path / "baked" / "v0.15.0" / "bin" / "holbuild"
+    executable = tmp_path / "baked" / "v0.15.52" / "bin" / "holbuild"
     executable.parent.mkdir(parents=True)
     executable.write_text(
         "#!/bin/sh\n"

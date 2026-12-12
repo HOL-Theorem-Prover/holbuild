@@ -26,8 +26,8 @@ a container image with both.
 - **Worker loop** (`remote_exec/worker/`): claims an action, runs `holbuild
   exec-action` on it with the holbuild release that exported it, heartbeats
   while it runs, and reports the result record. It hands `exec-action` the
-  spec it fetched, once it has checked its digest (`--spec-file`, from
-  0.15.27), and waits for the record by inotify and the process's pidfd, so
+  spec it fetched, once it has checked its digest (`--spec-file`), and
+  waits for the record by inotify and the process's pidfd, so
   it reports as soon as the record is written or `exec-action` exits; where
   either is unavailable it polls. It runs one action at a time,
   under a name no other worker shares (`--name`, by default
@@ -269,9 +269,8 @@ reuse shared byte measurements for up to 60 seconds while shared and private
 sizes stay within the limit, while sizing private checkpoints on each call;
 the theory-modules store is a shared root like the others. Eviction still goes
 down to the target, after an action's result or once the measurement expires,
-so the reserve holds what arrives in between. For holbuild 0.14.57 and later
-the worker also passes `--cache-min-free-gb` (its own `--cache-min-free-gb`,
-16 by default), to actions and idle sweeps alike: while the disk has less free
+so the reserve holds what arrives in between. The worker passes
+`--cache-min-free-gb` (16 by default) to actions and idle sweeps alike: while the disk has less free
 than that, a sweep evicts below the target until the bytes it evicted cover
 the floor plus 8 GB and statvfs says the disk is back over the floor (a heap a
 checkpoint tree still links, or a sparse file, frees fewer blocks than its
@@ -309,8 +308,8 @@ empties the `action`, `parked`, `action-parked` and `tmp` directories of its
 `action-resident`, `parked-records` and `parked-stats`, the records of what
 `action` and `parked` held. While it still waits, each poll it runs the cache sweep an
 action would start with, `exec-action --sweep-only` with its cap and the 16 GB
-floor, using the newest release it has that takes it (0.14.60 and later), and
-reports its host to the coordinator with `POST /v1/work/report`.
+floor, using the newest local release at or above the built-in worker floor.
+It also reports its host to the coordinator with `POST /v1/work/report`.
 
 Each claim and heartbeat also reports the worker's host: its id (the kernel's
 `boot_id`, the same in every container on the host), the share of CPU time
@@ -364,9 +363,8 @@ workers do when they aren't running HOL:
   one whose result says `publication=pending`, which upload here) and emptying the
   action's directory, until it releases the action-root lock (`action.lock` in the
   worker's cache). It then refreshes the cache-cap measurement and writes
-  theory modules in the background while the worker claims its next action;
-  releases before 0.14.94 keep the lock, and the worker waits, until they
-  exit. The worker kills it 120 s after the result, and stops it when it
+  theory modules in the background while the worker claims its next action.
+  The worker kills it 120 s after the result, and stops it when it
   drains, when it is short of disk, and once it has reported the next
   action's result. One runs in the background at a time: the next
   `exec-action` waits for `post-result.lock`, which the previous one holds
@@ -376,13 +374,11 @@ workers do when they aren't running HOL:
 
 Workers require Linux on x86_64 or aarch64. `holbuild sandbox-check` runs
 before a release's first action, and workers reject a release whose check
-fails. Releases before 0.13.58 are rejected. Releases before 0.15.16 run HOL
-under their own Landlock and seccomp confinement, which needs Landlock ABI 1
-or newer, Python 3, pidfds, `/proc` child lists and `libseccomp.so.2` with
-notification support; the supplied image includes the userspace dependencies.
-Upgrade submitting clients before replacing workers with this version.
-`--min-release VERSION` (or `REMOTE_EXEC_MIN_RELEASE`) raises that floor for
-one deployment.
+fails. Workers reject actions from releases before 0.15.41 with
+`spec-rejected`. Upgrade submitting clients before replacing workers. Use
+`--min-release VERSION` or `REMOTE_EXEC_MIN_RELEASE` to raise the default minimum
+of 0.15.41 for submitted actions.
+Remove or raise any setting below 0.15.41 before starting the new worker.
 
 The worker and `exec-action` are trusted: they fetch inputs, manage memory
 leases and publish results. HOL and the programs it runs are not confined:
@@ -416,12 +412,10 @@ A heap an action saved is published only with the bytes its preload saved,
 hashed before the theory script ran, so a script can't replace it. Script
 checkpoints carry no such guarantee: a failed prefix's state, for one, holds
 what its failing step did, which its key doesn't cover. A worker that wants
-only the dependency heaps shared passes `--share-deps-heap` instead (actions
-of releases before 0.14.99 then share nothing). It restores whatever heap the
-remote cache holds under the key, and releases before 0.14.99 published
-whatever the script left: so such workers need a remote cache that no release
-before 0.14.99 has published heaps to, such as a new one, and no worker that
-passes `--share-heaps` to older releases may publish there. Neither mode makes
+only the dependency heaps shared passes `--share-deps-heap` instead. It restores
+whatever heap the remote cache holds under the key. Use a cache that no
+pre-0.14.99 release has published heaps to, since those releases could publish
+a heap changed by the script. Neither mode makes
 a worker safe for submitters who don't trust each other, neither provides
 tenant authorization for shared cache entries, and `build --tool-cache` directories
 are shared by name, dependency key and toolchain whatever the mode.
@@ -442,9 +436,7 @@ a branch history rewrite takes effect when the next unknown revision triggers
 a refresh. Use protected branches for these trust roots. The entry `*`
 accepts any `https://` repository at a full commit hash, with no branch
 check; such toolchains still cost worker time to build.
-The worker enables `*` only for clients from 0.14.0 onward. For older clients
-it removes `*`, preserving any explicit repository entries. If only `*` was configured, older clients use their
-canonical HOL defaults. Empty values remain invalid.
+Empty values are invalid.
 Trust is worker configuration, not an action spec option.
 
 None of this restricts network egress or replaces authorization on the
@@ -725,16 +717,11 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   wait for its parents (`exec-action --ahead-wait-seconds`; 4 h by default); past that it fails as
   `ahead-abandoned`, which frees the key for another batch's copy and builds the action plainly once
   its parents are done. Batches without the
-  parameter are never claimed ahead. An action runs the `exec-action` of the
-  holbuild release that exported it, and only 0.14.36 and later serve claims
-  more than one generation ahead: raise `REMOTE_EXEC_AHEAD_DEPTH` above 1 only
-  once the clients that submit `speculative_loading` batches run such a
-  release. An older one may abandon such a claim (`ahead-abandoned`), which is
-  then built plain.
+  parameter are never claimed ahead.
 - **Pipelining**: a claim of a build action of a batch that loads ahead
   carries `"pipeline": true` unless `REMOTE_EXEC_PIPELINE=0` or it is a plain
   claim of an action nothing in its batch depends on, and the worker
-  runs it with `exec-action --pipeline` (releases 0.14.75 and later). Such an
+  runs it with `exec-action --pipeline`. Such an
   action, when its spec allows it, publishes its theory's outline (its
   statements, with the proofs still to check) under a key of its own before
   proving, and a child claimed ahead of it may start on that outline; the
@@ -1326,10 +1313,10 @@ when that is under a second old)
   `batch_id` is the batch the action belongs to, which the worker names in its log; `ahead_parents` lists the ancestors still building when the action was claimed ahead of them, each after its
   own such ancestors, and is empty for any other claim; `pipeline` asks the worker to build the action
   pipelined (see "Pipelining"); `last_host` says the claiming host ran the theory's latest action that saved
-  checkpoints, so its worker passes `exec-action --last-host` (releases 0.15.32 and later) to try the failed
+  checkpoints, so its worker passes `exec-action --last-host` to try the failed
   prefix it recorded before the remote cache's checkpoint index and candidate entries; `checkout` is the
-  batch's `Holbuild-Checkout`, if any, which the worker passes as `exec-action --checkout` (releases
-  0.15.34 and later) so that the host keeps that record per checkout; `inline` lists the batch's inline
+  batch's `Holbuild-Checkout`, if any, which the worker passes as `exec-action --checkout`
+  so that the host keeps that record per checkout; `inline` lists the batch's inline
   files, empty when it has none
 - 204 when nothing became ready for the tier within `wait_s`, with
   `Holbuild-Spilled: 1` when the claim's first tier isn't `standard` and the
@@ -1377,7 +1364,7 @@ and holds builds of that theory in the same checkout. A failed record without
 `publication=pending` uploads first. Passing and interrupted actions publish
 after their result either way. The worker posts `published` (below) when the
 upload ends. Workers ask for that order
-(`exec-action --answer-before-upload`, releases 0.15.41 and later) unless
+(`exec-action --answer-before-upload`) unless
 started with `--upload-before-result` (`REMOTE_EXEC_UPLOAD_BEFORE_RESULT=1`),
 which keeps the upload before the result.
 A `log-inline=<lowercase hex>` line, which `exec-action --inline-log`

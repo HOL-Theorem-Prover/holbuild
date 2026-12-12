@@ -36,7 +36,7 @@ from remote_exec.worker import cli, client, lifecycle, runner
 from remote_exec.worker.cli import parse_args
 from remote_exec.worker.client import Claim, ClaimResult, Coordinator
 from remote_exec.worker.protection import Protection
-from remote_exec.worker.releases import SOLVER_ENV, CacheUnavailable, MissingSpec, Releases, Unreleased, exec_action_env
+from remote_exec.worker.releases import SOLVER_ENV, CacheUnavailable, MissingSpec, Releases, Unreleased
 from remote_exec.worker.runner import DRAINING, exec_action_command, failed_record, run_one
 from remote_exec.worker import telemetry as telemetry_module
 from remote_exec.worker.telemetry import HostTelemetry, Phases, free_bytes, runs_hol
@@ -205,14 +205,6 @@ def test_baked_release_needs_no_writable_cache_or_download(tmp_path: Path, serve
     assert release.holbuild("1.2.3") == str(baked)
     with pytest.raises(Unreleased):
         release.holbuild("../1.2.3")
-
-
-@pytest.mark.parametrize("version", ["0.13.52", "0.13.53", "0.13.54", "0.13.55", "0.13.56", "0.13.57"])
-def test_old_release_is_rejected_before_baked_lookup(tmp_path: Path, server: Server, version: str) -> None:
-    release = releases(tmp_path, server)
-    with pytest.raises(Unreleased, match="mandatory action isolation"):
-        release.holbuild(version)
-    assert not (tmp_path / "releases").exists()
 
 
 def test_baked_release_must_support_sandbox(tmp_path: Path, server: Server) -> None:
@@ -755,14 +747,11 @@ def test_only_releases_that_know_the_legacy_manifests_lock_keep_cone_records_and
     assert ("--cone-records" in command) == records
 
 
-@pytest.mark.parametrize(
-    ("version", "extra", "answers_first"),
-    [("0.15.41", (), True), ("0.15.40", (), False), ("0.15.41", ("--upload-before-result",), False)],
-)
-def test_the_worker_setting_and_older_releases_keep_the_upload_before_the_result(
-    tmp_path: Path, server: Server, version: str, extra: tuple[str, ...], answers_first: bool,
+@pytest.mark.parametrize(("extra", "answers_first"), [((), True), (("--upload-before-result",), False)])
+def test_the_worker_answers_before_upload_unless_configured_otherwise(
+    tmp_path: Path, server: Server, extra: tuple[str, ...], answers_first: bool,
 ) -> None:
-    command = exec_action_command(worker_args(tmp_path, server, *extra), "holbuild", version, SPEC, "result", None, [])
+    command = exec_action_command(worker_args(tmp_path, server, *extra), "holbuild", "0.15.41", SPEC, "result", None, [])
     assert ("--answer-before-upload" in command) == answers_first
 
 
@@ -1427,11 +1416,8 @@ def test_worker_runs_the_action_on_the_release_that_exported_it(
     assert len(held) >= 2  # renewed on a heartbeat
 
 
-@pytest.mark.parametrize(("version", "floor"), [("0.14.56", False), ("0.14.57", True)])
-def test_worker_passes_the_free_space_floor_only_to_releases_that_take_it(
-    tmp_path: Path, server: Server, logs: tuple[Path, Path], version: str, floor: bool
-) -> None:
-    stage_release(tmp_path, server, version)
+def test_worker_passes_the_free_space_floor(tmp_path: Path, server: Server, logs: tuple[Path, Path]) -> None:
+    stage_release(tmp_path, server, "0.15.41")
 
     run_one(
         Coordinator(server.url, "w"), worker_args(tmp_path, server, "--cache-min-free-gb", "30"),
@@ -1440,19 +1426,15 @@ def test_worker_passes_the_free_space_floor_only_to_releases_that_take_it(
 
     assert server.completed == [RECORD]
     words = logs[1].read_text().split()
-    assert ("--cache-min-free-gb" in words) == floor
-    if floor:
-        assert words[words.index("--cache-min-free-gb") + 1] == "30"
+    assert words[words.index("--cache-min-free-gb") + 1] == "30"
 
 
-@pytest.mark.parametrize(
-    ("version", "verified", "handed"), [("0.15.26", True, False), ("0.15.27", True, True), ("0.15.27", False, False)]
-)
-def test_worker_hands_the_spec_it_fetched_to_releases_that_take_it_if_it_has_its_digest(
-    tmp_path: Path, server: Server, logs: tuple[Path, Path], version: str, verified: bool, handed: bool
+@pytest.mark.parametrize("verified", [True, False])
+def test_worker_hands_off_the_fetched_spec_if_its_digest_matches(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], verified: bool,
 ) -> None:
-    release_tarball(tmp_path / f"holbuild-{version}.tar.gz", version)
-    text = f"holbuild-action-spec-v1\nholbuild-version={version}\n"
+    release_tarball(tmp_path / "holbuild-0.15.41.tar.gz", "0.15.41")
+    text = "holbuild-action-spec-v1\nholbuild-version=0.15.41\n"
     # Unverified: a corrupt body, which exec-action is left to fetch again.
     digest = hashlib.sha256(text.encode()).hexdigest() if verified else SPEC
     server.zstd_specs[digest] = text
@@ -1464,10 +1446,10 @@ def test_worker_hands_the_spec_it_fetched_to_releases_that_take_it_if_it_has_its
     )
 
     assert len(server.completed) == 1
-    assert ("--spec-file" in logs[1].read_text().split()) == handed
+    assert ("--spec-file" in logs[1].read_text().split()) == verified
     spec = Path(f"{logs[1]}.spec")
     # Decompressed: as exec-action would have fetched it.
-    assert (spec.read_text() if spec.exists() else None) == (text if handed else None)
+    assert (spec.read_text() if spec.exists() else None) == (text if verified else None)
 
 
 def inline(*contents: bytes) -> tuple[InlineBlob, ...]:
@@ -1751,117 +1733,31 @@ def test_worker_limits_only_an_ahead_claims_wait_for_its_parents(
         assert "--ahead-wait-seconds" not in args
 
 
-@pytest.mark.parametrize(
-    ("field", "value", "flag", "version", "passed"),
-    [
-        ("pipeline", True, "--pipeline", "0.14.74", False),
-        ("pipeline", True, "--pipeline", "0.14.75", True),
-        ("last_host", True, "--last-host", "0.15.31", False),
-        ("last_host", True, "--last-host", "0.15.32", True),
-        ("checkout", "c" * 64, "--checkout", "0.15.33", False),
-        ("checkout", "c" * 64, "--checkout", "0.15.34", True),
-    ],
-)
-def test_worker_passes_a_claim_s_flag_to_a_release_that_takes_it(
-    tmp_path: Path, server: Server, logs: tuple[Path, Path], field: str, value: object, flag: str, version: str,
-    passed: bool,
-) -> None:
-    stage_release(tmp_path, server, version)
-
-    run_one(
-        Coordinator(server.url, "w"),
-        worker_args(tmp_path, server),
-        releases(tmp_path, server),
-        Protection(None, None),
-        replace(claim(), **{field: value}),
-        Phases(),
-    )
-
-    assert server.completed == [RECORD]
-    words = logs[1].read_text().split()
-    assert (flag in words) == passed
-    if passed and value is not True:
-        assert words[words.index(flag) + 1] == value
-
-
-@pytest.mark.parametrize(("version", "passed"), [("0.14.98", False), ("0.14.99", True)])
-def test_a_deps_heap_only_worker_shares_nothing_with_a_release_without_that_mode(
-    tmp_path: Path, server: Server, logs: tuple[Path, Path], version: str, passed: bool
-) -> None:
-    stage_release(tmp_path, server, version)
+def test_worker_passes_claim_options(tmp_path: Path, server: Server, logs: tuple[Path, Path]) -> None:
+    stage_release(tmp_path, server, "0.15.41")
+    checkout = "c" * 64
     args = worker_args(tmp_path, server)
     args.share_heaps, args.share_deps_heap = False, True
-
     run_one(
         Coordinator(server.url, "w"),
         args,
         releases(tmp_path, server),
         Protection(None, None),
-        claim(),
+        replace(claim(), pipeline=True, last_host=True, checkout=checkout),
         Phases(),
     )
 
     assert server.completed == [RECORD]
-    args = logs[1].read_text().split()
-    assert ("--share-deps-heap" in args) == passed
-    assert "--share-heaps" not in args
+    words = logs[1].read_text().split()
+    assert {"--pipeline", "--last-host", "--share-deps-heap"} <= set(words)
+    assert "--share-heaps" not in words
+    assert words[words.index("--checkout") + 1] == checkout
 
 
-def test_an_ahead_claim_for_a_release_without_ahead_mode_is_abandoned_unrun(
-    tmp_path: Path, server: Server, logs: tuple[Path, Path]
-) -> None:
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=0.14.25\n"
-
-    run_one(
-        Coordinator(server.url, "w"),
-        worker_args(tmp_path, server),
-        releases(tmp_path, server),
-        Protection(None, None),
-        replace(claim(), ahead_parents=AHEAD_PARENTS),
-        Phases(),
-    )
-
-    [record] = server.completed
-    result = parse_result(record)
-    assert (result.failure, result.detail) == ("ahead-abandoned", "holbuild 0.14.25 predates loading ahead")
-    assert not logs[1].exists()
-
-
-@pytest.mark.parametrize("version", ["0.13.58", "0.13.68", "0.14.0", "0.14.1"])
-@pytest.mark.parametrize(
-    ("trusted", "legacy"),
-    [
-        (None, None),
-        ("*", None),
-        (" *\t* ", None),
-        ("https://example.org/HOL.git=main *", "https://example.org/HOL.git=main"),
-        ("https://example.org/HOL.git=main", "https://example.org/HOL.git=main"),
-        ("", ""),
-        ("   ", "   "),
-    ],
-)
-def test_action_trust_matches_the_client_version(
-    monkeypatch: pytest.MonkeyPatch, version: str, trusted: str | None, legacy: str | None
-) -> None:
-    name = "HOLBUILD_EXEC_TRUSTED_HOL_REPOSITORIES"
-    if trusted is None:
-        monkeypatch.delenv(name, raising=False)
-    else:
-        monkeypatch.setenv(name, trusted)
-    env = exec_action_env(version=version)
-    expected = legacy if version in ("0.13.58", "0.13.68") else trusted
-    if expected is None:
-        assert name not in env
-    else:
-        assert env[name] == expected
-
-
-@pytest.mark.parametrize(("version", "trusted"), [("0.13.68", None), ("0.14.0", "*")])
 def test_action_runs_without_the_worker_token(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
-    version: str, trusted: str | None,
 ) -> None:
-    stage_release(tmp_path, server, version)
+    stage_release(tmp_path, server, "0.15.41")
     monkeypatch.setenv("HOLBUILD_EXEC_TRUSTED_HOL_REPOSITORIES", "*")
     monkeypatch.setenv("REMOTE_EXEC_WORKER_TOKEN", "worker-secret")
     monkeypatch.setenv("HOLBUILD_REMOTE_CACHE_DISCOVERY_TOKEN", "worker-secret")
@@ -1878,14 +1774,13 @@ def test_action_runs_without_the_worker_token(
 
     sandbox_env = Path(f"{logs[1]}.sandbox-env").read_text().splitlines()
     assert "REMOTE_EXEC_WORKER_TOKEN=worker-secret" not in sandbox_env
-    trust = [line for line in sandbox_env if line.startswith("HOLBUILD_EXEC_TRUSTED_HOL_REPOSITORIES=")]
-    assert trust == ([] if trusted is None else [f"HOLBUILD_EXEC_TRUSTED_HOL_REPOSITORIES={trusted}"])
+    assert "HOLBUILD_EXEC_TRUSTED_HOL_REPOSITORIES=*" in sandbox_env
     env = dict(line.split("=", 1) for line in Path(f"{logs[1]}.env").read_text().splitlines() if "=" in line)
     assert "REMOTE_EXEC_WORKER_TOKEN" not in env
     assert "HOLBUILD_REMOTE_CACHE_DISCOVERY_TOKEN" not in env
     assert "HOLBUILD_REMOTE_CACHE_DISCOVERY_CURL_CONFIG" not in env
     assert "worker-secret" not in env.values()
-    assert env.get("HOLBUILD_EXEC_TRUSTED_HOL_REPOSITORIES") == trusted
+    assert env["HOLBUILD_EXEC_TRUSTED_HOL_REPOSITORIES"] == "*"
     assert "UNRELATED" not in env
     assert env["HTTPS_PROXY"] == "http://proxy.test:3128"
     assert env["HOLBUILD_CACHE"] == str(tmp_path / "cache")
@@ -2144,14 +2039,10 @@ def test_action_whose_release_does_not_build_is_reported_for_a_retry(
     assert not logs[1].exists()
 
 
-@pytest.mark.parametrize(
-    ("version", "reason"),
-    [("1.2.4", "holbuild 1.2.4 has no release at "), ("0.13.57", "holbuild 0.13.57 predates mandatory action isolation")],
-)
 def test_action_of_an_unreleased_holbuild_is_rejected_saying_why(
-    tmp_path: Path, server: Server, logs: tuple[Path, Path], version: str, reason: str
+    tmp_path: Path, server: Server, logs: tuple[Path, Path],
 ) -> None:
-    server.specs[SPEC] = f"holbuild-action-spec-v1\nholbuild-version={version}\n"
+    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.4\n"
 
     run_default_action(tmp_path, server)
 
@@ -2159,28 +2050,37 @@ def test_action_of_an_unreleased_holbuild_is_rejected_saying_why(
     assert record.startswith(failed_record(SPEC, "spec-rejected"))
     result = parse_result(record)
     assert (result.failure, result.log_sha256) == ("spec-rejected", None)
-    assert result.detail is not None and result.detail.startswith(f"the worker refuses the action: {reason}")
+    assert result.detail is not None and result.detail.startswith("the worker refuses the action: holbuild 1.2.4 has no release at ")
     assert not logs[1].exists()
 
 
+@pytest.mark.parametrize(
+    ("version", "floor", "ahead"),
+    [("0.15.40", None, False), ("0.14.25", None, True), ("1.2.3", (1, 2, 4), False)],
+)
 def test_action_of_a_release_below_the_workers_minimum_is_rejected(
-    tmp_path: Path, server: Server, logs: tuple[Path, Path]
+    tmp_path: Path, server: Server, logs: tuple[Path, Path],
+    version: str, floor: tuple[int, int, int] | None, ahead: bool,
 ) -> None:
-    server.specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=1.2.3\n"
+    server.specs[SPEC] = f"holbuild-action-spec-v1\nholbuild-version={version}\n"
 
+    worker_releases = releases(tmp_path, server)
+    if floor is not None:
+        worker_releases = replace(worker_releases, min_release=floor)
     run_one(
         Coordinator(server.url, "w"),
         worker_args(tmp_path, server),
-        replace(releases(tmp_path, server), min_release=(1, 2, 4)),
+        worker_releases,
         Protection(None, None),
-        claim(),
+        replace(claim(), ahead_parents=AHEAD_PARENTS) if ahead else claim(),
         Phases(),
     )
 
     [record] = server.completed
     result = parse_result(record)
     assert result.failure == "spec-rejected"
-    assert result.detail == "the worker refuses the action: holbuild 1.2.3 is older than this worker's minimum release 1.2.4"
+    expected = ".".join(map(str, floor)) if floor is not None else "0.15.41"
+    assert result.detail is not None and f"minimum release {expected}" in result.detail
     assert not logs[1].exists()
 
 

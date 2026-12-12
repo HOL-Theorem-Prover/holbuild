@@ -25,19 +25,10 @@ from . import lifecycle, telemetry
 from .client import COORDINATOR_ERRORS, Claim, Coordinator
 from .lifecycle import Drain, DrainStopped, stop_group
 from .protection import Protection
-from .releases import RELEASE, CacheUnavailable, MissingSpec, Releases, SpecHead, Unreleased, exec_action_env
+from .releases import MIN_SANDBOX_RELEASE, CacheUnavailable, MissingSpec, Releases, SpecHead, Unreleased, exec_action_env
 from .telemetry import MIB, ActionMemory, ExecSpans, HostMemory, Phases
 
 
-MIN_AHEAD_RELEASE = (0, 14, 26)
-MIN_SWEEP_ONLY_RELEASE = (0, 14, 60)
-MIN_FREE_FLOOR_RELEASE = (0, 14, 57)
-MIN_PIPELINE_RELEASE = (0, 14, 75)
-MIN_SHARE_DEPS_HEAP_RELEASE = (0, 14, 99)
-MIN_SPEC_FILE_RELEASE = (0, 15, 27)
-MIN_LAST_HOST_RELEASE = (0, 15, 32)
-MIN_CHECKOUT_RELEASE = (0, 15, 34)
-MIN_ANSWER_BEFORE_UPLOAD_RELEASE = (0, 15, 41)
 MIN_CONE_RECORD_RELEASE = (0, 15, 53)
 MIN_INLINE_RELEASE = (0, 15, 55)
 DRAINING = "the worker is draining"
@@ -499,23 +490,23 @@ def exec_action_command(
     command += ["--max-heap", str(effective_max_heap(args, max_heap_mb))]
     if args.cooperate_dir is not None:
         command += ["--cooperate-dir", args.cooperate_dir]
-    command += ["exec-action", spec, "--cache-limit-gb", str(args.cache_limit_gb)]
-    if release >= MIN_FREE_FLOOR_RELEASE:
-        command += ["--cache-min-free-gb", str(args.cache_min_free_gb)]
-    command += ["--result", result]
+    command += [
+        "exec-action", spec, "--cache-limit-gb", str(args.cache_limit_gb),
+        "--cache-min-free-gb", str(args.cache_min_free_gb), "--result", result,
+    ]
     if spec_file is not None:
         command += ["--spec-file", spec_file]
     if args.share_heaps:
         command.append("--share-heaps")
-    if args.share_deps_heap and release >= MIN_SHARE_DEPS_HEAP_RELEASE:
+    if args.share_deps_heap:
         command.append("--share-deps-heap")
-    if pipeline and release >= MIN_PIPELINE_RELEASE:
+    if pipeline:
         command.append("--pipeline")
-    if last_host and release >= MIN_LAST_HOST_RELEASE:
+    if last_host:
         command.append("--last-host")
-    if checkout is not None and release >= MIN_CHECKOUT_RELEASE:
+    if checkout is not None:
         command += ["--checkout", checkout]
-    if not args.upload_before_result and release >= MIN_ANSWER_BEFORE_UPLOAD_RELEASE:
+    if not args.upload_before_result:
         command.append("--answer-before-upload")
     if cone_records and release >= MIN_CONE_RECORD_RELEASE:
         command.append("--cone-records")
@@ -568,12 +559,9 @@ def execute(
         with phases.timed("release"):
             head = releases.read_spec(spec, claim.inline)
             lease.spec_head = head
-            version = head.version
             if drain.stop.is_set():
                 return failed_record(spec, "unavailable", DRAINING)
-            if claim.ahead_parents and RELEASE.fullmatch(version) and tuple(map(int, version.split("."))) < MIN_AHEAD_RELEASE:
-                return failed_record(spec, "ahead-abandoned", f"holbuild {version} predates loading ahead")
-            holbuild = releases.holbuild(version)
+            holbuild = releases.holbuild(head.version)
     except DrainStopped:
         return failed_record(spec, "unavailable", DRAINING)
     except Unreleased as error:
@@ -615,10 +603,7 @@ def _start_action(
     result = os.path.join(scratch, "result")
     # A corrupt body must go through exec-action's normal spec fetch and retry.
     spec_file: str | None = None
-    if (
-        tuple(map(int, version.split("."))) >= MIN_SPEC_FILE_RELEASE
-        and hashlib.sha256(head.text).hexdigest() == spec
-    ):
+    if hashlib.sha256(head.text).hexdigest() == spec:
         spec_file = os.path.join(scratch, "spec")
         with open(spec_file, "wb") as file:
             file.write(head.text)
@@ -638,7 +623,7 @@ def _start_action(
     max_heap_mb = claim.max_heap_mb
     heap_mb = effective_max_heap(args, max_heap_mb) or args.max_heap or DEFAULT_MAX_HEAP_MB
     stepped = time.monotonic()
-    env = exec_action_env(version=version, discovery_config=releases.discovery_config)
+    env = exec_action_env(discovery_config=releases.discovery_config)
 
     @contextlib.contextmanager
     def starting() -> Iterator[telemetry.PendingStart | None]:
@@ -914,14 +899,14 @@ def remove_children(directory: str) -> None:
 
 
 def sweep_cache(releases: Releases, cache_limit_gb: int, cache_min_free_gb: int = CACHE_MIN_FREE_GB) -> None:
-    """Sweep under the newest installed release that supports a standalone sweep."""
-    if (release := releases.newest(MIN_SWEEP_ONLY_RELEASE)) is None:
+    """Sweep with the newest local release at or above the built-in floor."""
+    if (release := releases.newest(MIN_SANDBOX_RELEASE)) is None:
         return
     version, holbuild = release
     command = [holbuild, "exec-action", "--sweep-only", "--cache-limit-gb", str(cache_limit_gb),
                "--cache-min-free-gb", str(cache_min_free_gb)]
     try:
-        process = LEGACY_MANIFESTS.spawn(version, command, env=exec_action_env(version=version), stdout=2)
+        process = LEGACY_MANIFESTS.spawn(version, command, env=exec_action_env(), stdout=2)
     except OSError as error:
         print(f"not sweeping the cache for disk space: {error}", file=sys.stderr)
         return
