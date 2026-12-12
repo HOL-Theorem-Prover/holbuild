@@ -68,6 +68,7 @@ from .models import (
     MemoryAttempt,
     MissingInputResolution,
     Outranking,
+    PeerResult,
     PhaseReport,
     PhaseTotals,
     Priority,
@@ -639,7 +640,7 @@ class Coordinator:
         self.unheld_releases: dict[UUID, asyncio.Task[None]] = {}
         # The copies other batches' workers built that releases are to mark done, by batch and key, with the
         # builder's log and whether the copy's batch loads ahead; see complete. Claims here pass over them meanwhile.
-        self.peers_done: dict[UUID, dict[str, tuple[str | None, bool]]] = {}
+        self.peers_done: dict[UUID, dict[str, PeerResult]] = {}
         self.hosts = HostTracker(settings.checks_above_base_per_32)
         # Also in memory, oldest first: each action's latest attempt that failed for memory, while it is retried, and
         # how many retries the shadow rule would have withheld (see _log_memory). Only logged: no retry depends on them.
@@ -3569,7 +3570,12 @@ class Coordinator:
                 done = list(
                     await conn.scalars(
                         sql.FINISH_PEERS,
-                        {"batch_id": batch_id, "keys": list(queued), "logs": [log for log, _ in queued.values()]},
+                        {
+                            "batch_id": batch_id,
+                            "keys": list(queued),
+                            "logs": [peer.log_sha256 for peer in queued.values()],
+                            "proof_attempts": [peer.proof_attempt for peer in queued.values()],
+                        },
                     )
                 )
                 if done:
@@ -3589,7 +3595,7 @@ class Coordinator:
             self.peers_done.pop(batch_id, None)
         if done:
             self._batch_changed(batch_id)
-            if any(ahead for _, ahead in queued.values()):
+            if any(peer.ahead_batch for peer in queued.values()):
                 self._ahead_changed()  # their children may now be claimed ahead
 
     def _apply_host_report(self, report: HostReport) -> bool:
@@ -3771,10 +3777,7 @@ class Coordinator:
         if input_key is None:
             return False
         kept = await conn.execute(
-            sa.text(
-                "UPDATE actions SET log_sha256 = COALESCE(:log, log_sha256) "
-                "WHERE batch_id = :batch_id AND input_key = :input_key AND spec_sha256 = :spec"
-            ),
+            sql.KEEP_REVOKED_LOG,
             {
                 "log": result.log_sha256,
                 "batch_id": batch_id,
@@ -3928,12 +3931,7 @@ class Coordinator:
         # evidence of why that one failed. A declined claim ran nothing, so it leaves the last attempt's record,
         # which the retry rules read, as it was.
         await conn.execute(
-            sa.text(
-                "UPDATE actions SET log_sha256 = CASE WHEN CAST(:failed AS boolean) "
-                "THEN COALESCE(:log, log_sha256) ELSE :log END, last_failure = :failure, failure_detail = :detail, "
-                "timings = CAST(CAST(:timings AS text) AS jsonb), finished_at = now(), display_log = :log_inline "
-                "WHERE batch_id = :batch_id AND input_key = :input_key"
-            ),
+            sql.COMPLETE_ACTION,
             {
                 "failed": result.status == "failed",
                 "log": result.log_sha256,
@@ -3990,7 +3988,12 @@ class Coordinator:
         else:
             detail = f": {result.detail}" if result.detail else ""
             completion.batch_failure = await self._fail(
-                conn, batch_id, action.input_key, action.action_class, f"{action.theory}: {result.failure}{detail}"
+                conn,
+                batch_id,
+                action.input_key,
+                action.action_class,
+                f"{action.theory}: {result.failure}{detail}",
+                proof_attempt=result.proof_attempt,
             )
 
     async def _promote_memory_failure(
@@ -4040,7 +4043,7 @@ class Coordinator:
         action = completion.action
         package, theory = action.theory.split(":", 1)
         completion.state = "done"
-        await self._set_state(conn, batch_id, action.input_key, "done")
+        await self._set_state(conn, batch_id, action.input_key, "done", proof_attempt=result.proof_attempt)
         if result.peak_rss_mb is not None:
             completion.peaks.append(
                 records.PeakHint(package, theory, action.profile, result.peak_rss_mb, self._demotes(action, result))
@@ -4135,7 +4138,9 @@ class Coordinator:
         # Marked done by a release, a transaction per batch for all the keys completed meanwhile: one per copy here
         # held the worker's request through up to a dozen batch locks, which the copies' releases also take.
         for peer in peers:
-            self.peers_done.setdefault(peer.batch_id, {})[action.input_key] = (result.log_sha256, peer.ahead_batch)
+            self.peers_done.setdefault(peer.batch_id, {})[action.input_key] = PeerResult(
+                result.log_sha256, result.proof_attempt, peer.ahead_batch
+            )
             self.request_release(peer.batch_id)
 
     def _log_memory(
@@ -5369,8 +5374,8 @@ class Coordinator:
         ahead of it lose their leases and wait, without the attempt counting (REVOKE_AHEAD)."""
         requeued = await conn.execute(
             sa.text(
-                "UPDATE actions SET state = 'waiting', ready_at = NULL WHERE batch_id = :batch_id AND input_key = :input_key "
-                "AND state = 'done'"
+                "UPDATE actions SET state = 'waiting', ready_at = NULL, display_timings = NULL "
+                "WHERE batch_id = :batch_id AND input_key = :input_key AND state = 'done'"
             ),
             {"batch_id": batch_id, "input_key": input_key},
         )
@@ -5514,8 +5519,13 @@ class Coordinator:
         state: str,
         *,
         preserve_ready: bool = False,
+        proof_attempt: str | None = None,
     ) -> None:
-        await conn.execute(records.set_action_state(batch_id, input_key, state, preserve_ready=preserve_ready))
+        await conn.execute(
+            records.set_action_state(
+                batch_id, input_key, state, preserve_ready=preserve_ready, proof_attempt=proof_attempt
+            )
+        )
         effects = self._queue_effects.get()
         (effects.unready if state == "waiting" else effects.terminal).add((batch_id, input_key))
 
@@ -5568,9 +5578,11 @@ class Coordinator:
         input_key: str,
         action_class: str,
         failure: str,
+        *,
+        proof_attempt: str | None = None,
     ) -> str | None:
         """Fail an action and skip its descendants, or return the fail-fast reason."""
-        await self._set_state(conn, batch_id, input_key, "failed")
+        await self._set_state(conn, batch_id, input_key, "failed", proof_attempt=proof_attempt)
         if action_class == "build":
             if await conn.scalar(sa.text("SELECT fail_fast FROM batches WHERE id = :id"), {"id": batch_id}):
                 return failure

@@ -505,6 +505,23 @@ build "$tmpdir/o.log" --probes-may-follow OTheory && { echo "expected a failure"
 unbuilt=$(failed_of "$tmpdir/o.log" bad_arg)
 [[ $(field "$unbuilt" kind) == failed && $(field "$unbuilt" note) == construction && $(field "$unbuilt" state) == saved ]]
 
+PYTHONPATH="$HOLBUILD_ROOT/python" python3 - "$project" "$(field "$unmatched" attempt)" "$(field "$unbuilt" attempt)" <<'PY'
+import sys
+from pathlib import Path
+
+from holbuild_checkout import ProofExecutionOutcome, ProofRun, deducted_proof_time_us
+
+project = Path(sys.argv[1])
+logs = project / ".holbuild/logs/current/probe-points"
+for theory, run_id, fragment in zip("NO", sys.argv[2:], (b"[`F`]", b"metis_tac [SPEC ``1`` TRUTH]"), strict=True):
+    run = ProofRun.from_log((logs / f"{theory}Theory/build.log").read_text(), run_id=run_id)
+    assert run is not None
+    failed, = (step for step in run.executions if step.outcome is ProofExecutionOutcome.REPORTED_FAILURE)
+    source = (project / "src" / f"{theory}Script.sml").read_bytes()
+    assert source[failed.start_byte:failed.end_byte] == fragment
+    assert deducted_proof_time_us(run.executions, failed.start_byte) == failed.ended_us - failed.began_us
+PY
+
 # A proof that ends with goals open is a failing point too, after its last step.
 build "$tmpdir/fin.log" --probes-may-follow FinTheory && { echo "expected a failure" >&2; exit 1; }
 unfinished=$(failed_of "$tmpdir/fin.log" unfinished)

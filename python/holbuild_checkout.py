@@ -1,4 +1,4 @@
-"""In-process validation of holbuild's marked re-submit records."""
+"""Checkout validation and proof timing for marked holbuild runs."""
 
 from __future__ import annotations
 
@@ -10,10 +10,18 @@ import stat
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from enum import StrEnum
 from io import BufferedReader
 from pathlib import Path
 
-__all__ = ["CheckoutRecord", "validate_checkout"]
+__all__ = [
+    "CheckoutRecord",
+    "ProofExecutionOutcome",
+    "ProofRun",
+    "ProofStepExecution",
+    "deducted_proof_time_us",
+    "validate_checkout",
+]
 
 _FORMAT = "holbuild-resubmit-record-v3"
 _DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -58,6 +66,74 @@ class CheckoutRecord:
     theory: str
     script: Path
     deps_key: str
+
+
+class ProofExecutionOutcome(StrEnum):
+    FINISHED = "finished"
+    DISCARDED = "discarded"
+    FAILED = "failed"
+    REPORTED_FAILURE = "reported-failure"
+    RETRIED = "retried"
+
+
+@dataclass(frozen=True)
+class ProofStepExecution:
+    start_byte: int
+    end_byte: int
+    began_us: int
+    ended_us: int
+    probe_us: int
+    outcome: ProofExecutionOutcome
+
+
+@dataclass(frozen=True)
+class ProofRun:
+    run_id: str
+    executions: tuple[ProofStepExecution, ...]
+
+    @classmethod
+    def from_log(cls, result_log: str, *, run_id: str | None) -> ProofRun | None:
+        """Read executions for the marked attempt named by the verdict."""
+        if run_id is None:
+            return None
+        marker = f"\nholbuild proof-executions-v1\t{run_id}\n"
+        start = result_log.rfind(marker)
+        if start < 0:
+            return None
+        start += len(marker)
+        end = result_log.find("holbuild proof-executions-end\n\nholbuild probe-points:\n", start)
+        if end < 0:
+            raise ValueError("incomplete proof execution block")
+        rows = result_log[start:end]
+        executions = []
+        for row in rows.splitlines():
+            label, first, last, began, ended, probe, outcome = row.split("\t")
+            if label != "holbuild proof-execution":
+                raise ValueError(f"invalid proof execution record: {label!r}")
+            executions.append(
+                ProofStepExecution(
+                    int(first),
+                    int(last),
+                    int(began),
+                    int(ended),
+                    int(probe),
+                    ProofExecutionOutcome(outcome),
+                )
+            )
+        return cls(run_id, tuple(executions))
+
+
+def deducted_proof_time_us(
+    executions: Sequence[ProofStepExecution], first_changed_byte: int
+) -> int:
+    """Use only the executions from the run whose verdict the caller used."""
+    return sum(
+        step.ended_us - step.began_us - step.probe_us
+        for step in executions
+        if step.end_byte > first_changed_byte
+        and step.outcome
+        in (ProofExecutionOutcome.FINISHED, ProofExecutionOutcome.REPORTED_FAILURE)
+    )
 
 
 @dataclass(frozen=True)

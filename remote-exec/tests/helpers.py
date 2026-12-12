@@ -267,9 +267,11 @@ async def complete(http: httpx.AsyncClient, token: str, record: str) -> httpx.Re
     return await http.post(f"/v1/work/{token}/complete", content=record, headers=WORKER)
 
 
-async def complete_built(http: httpx.AsyncClient, cache: FakeCache, token: str, name: str) -> None:
+async def complete_built(
+    http: httpx.AsyncClient, cache: FakeCache, token: str, name: str, **extra: str
+) -> None:
     cache.keys.add(ac_key(name))
-    assert (await complete(http, token, result(name, "built"))).status_code == 200
+    assert (await complete(http, token, result(name, "built", **extra))).status_code == 200
 
 
 async def build(http: httpx.AsyncClient, cache: FakeCache, name: str) -> None:

@@ -380,7 +380,10 @@ with a block of them (the line `holbuild probe-points:`, the handles, the line
 `holbuild probe-points-end`). With `--remote-exec` the workers store the states
 and upload that log, and the client prints the handles from the logs of the
 targets that ran and of a failed proof; a marked target whose log or block is
-missing fails the build instead of building locally. A worker keeps only the first 16 MiB and last 48 MiB of a log over 64 MiB, so a block of more than 48 MiB of handles is cut and fails the build the same way. A marked build refuses
+missing fails the build instead of building locally. A worker keeps the first
+16 MiB and last 48 MiB of a log over 64 MiB. The proof timing rows and probe
+handles share a 47 MiB footer limit. The worker fails the marked action if the
+footer would exceed that limit. A marked build refuses
 `--no-checkpoint-saves`, `--skip-proof-steps`, the tracing kernel, `--attach`
 and `--detach`, a target that is not pure and a target outside the proof scope, and fails when the analysis of a theory's proofs is unavailable.
 The switch is off by default and in no cache key; a build without it prints no
