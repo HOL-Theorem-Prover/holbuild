@@ -256,6 +256,7 @@ fun run_once mode tc cli_jobs prepared
       end
     val pending_plan_write = ref (fn () => ())
     val last_plan_record = ref (NONE : HolbuildPlanRecord.t option)
+    val last_checkout = ref (NONE : HolbuildResubmit.checkout option)
     val plan_dropped = ref false
     val planning_ahead = ref false
     fun write_pending_plan () =
@@ -278,8 +279,10 @@ fun run_once mode tc cli_jobs prepared
                              kernel_variant = #kernel_variant tc, targets = targets}
         fun say text = if HolbuildStatus.verbose_mode () then HolbuildStatus.message_stderr ("holbuild: plan: " ^ text ^ "\n") else ()
         val attempt =
-          case record_mode of
-              HolbuildPlanRecord.Off => HolbuildPlanRecord.Fallback "plan record is off"
+          case (record_mode, HolbuildManifestUtil.checkout_reads ()) of
+              (HolbuildPlanRecord.Off, _) => HolbuildPlanRecord.Fallback "plan record is off"
+            | (_, HolbuildManifestUtil.ConflictingRead path) =>
+                HolbuildPlanRecord.Fallback ("read different versions of " ^ path)
             | _ =>
               if after_owners then HolbuildPlanRecord.Fallback "theories that write SML sources ran"
               else time "plan.record" (fn () =>
@@ -296,7 +299,7 @@ fun run_once mode tc cli_jobs prepared
            toolchain = {hol = HolbuildToolchain.hol tc, state = HolbuildToolchain.base_state tc, key = toolchain_key},
            action_toolchain_key = HolbuildRemoteBuild.action_toolchain_key tc toolchain_key,
            graph = graph, members = members, dirs = dirs, stamps = stamps, index = index, targets = targets}
-        fun write context prior plan keys =
+        fun write runs context prior plan keys =
           let
             val (built, written) =
               time "plan.record.build" (fn () => HolbuildPlanRecord.writer record_dir context prior plan keys)
@@ -305,26 +308,37 @@ fun run_once mode tc cli_jobs prepared
                   HolbuildPlanRecord.Written => ()
                 | HolbuildPlanRecord.NotWritten reason => say ("plan record not written: " ^ reason)
           in
-            if generator_ran () then say "plan record not written: a generator ran"
-            else
-              (last_plan_record := built;
-               if defer_write andalso (record_mode <> HolbuildPlanRecord.Check orelse !planning_ahead)
-               then pending_plan_write := write_now
-               else write_now ())
+            case HolbuildManifestUtil.checkout_reads () of
+                HolbuildManifestUtil.ConflictingRead path => say ("plan record not written: read different versions of " ^ path)
+              | _ =>
+                  if runs <> !HolbuildGenerators.runs then say "plan record not written: a generator ran"
+                  else
+                    (last_plan_record := built;
+                     if record_mode = HolbuildPlanRecord.Off then ()
+                     else if defer_write andalso (record_mode <> HolbuildPlanRecord.Check orelse !planning_ahead)
+                     then pending_plan_write := write_now
+                     else write_now ())
           end
         fun full {reason, record} =
           let
             val _ = say ("full (" ^ reason ^ ")")
             val members = HolbuildPlanRecord.member_kinds graph
-            val planned as ({index, targets, plan, toolchain_key, ...}, _, keys) =
-              with_options (prepare_plan (Project.prepare_source_index "build" resolution project))
+            fun prepare () = with_options (prepare_plan (Project.prepare_source_index "build" resolution project))
+            val initial = prepare ()
+            val (planned as ({index, targets, plan, toolchain_key, ...}, _, keys), members, plan_runs) =
+              if probes_may_follow andalso generator_ran () then
+                let
+                  val runs = !HolbuildGenerators.runs
+                  val members = HolbuildPlanRecord.member_kinds graph
+                in (prepare (), members, runs) end
+              else (initial, members, generator_runs)
             fun record_plan () =
               case stale_source_owner planned of
                   SOME owner =>
                     say ("plan record not written: " ^ HolbuildBuildPlan.logical_name owner ^
                          " writes SML sources and is not up to date")
               | NONE =>
-                  write (context {members = members,
+                  write plan_runs (context {members = members,
                                   dirs = HolbuildPlanRecord.watched_dirs graph (rev (!HolbuildSourceIndex.observed_dirs)),
                                   stamps = Binarymap.mkDict String.compare, index = index,
                                   targets = targets, toolchain_key = toolchain_key})
@@ -359,7 +373,7 @@ fun run_once mode tc cli_jobs prepared
                          (if sliced then ", sliced from other targets' plan)" else ")"))
             val _ =
               if changed orelse changed_keys > 0 orelse sliced then
-                write (context {members = #members record,
+                write generator_runs (context {members = #members record,
                                 dirs = map (fn {path, entries, ...} =>
                                               (path, Binarymap.peek(stamps, path), entries)) (#dirs record),
                                 stamps = stamps, index = index, targets = targets,
@@ -374,16 +388,27 @@ fun run_once mode tc cli_jobs prepared
               | _ => ();
             planned
           end
-      in
-        case attempt of
-            HolbuildPlanRecord.Fallback reason => full {reason = reason, record = record_mode <> HolbuildPlanRecord.Off}
+        val planned = case attempt of
+            HolbuildPlanRecord.Fallback reason =>
+              full {reason = reason, record = probes_may_follow orelse record_mode <> HolbuildPlanRecord.Off}
           | HolbuildPlanRecord.Restored restored_plan =>
               restored restored_plan
               handle HolbuildPlanRecord.Fall reason => full {reason = reason, record = true}
+        val _ = if probes_may_follow then
+                  (last_checkout := NONE;
+                   Option.app (fn (record : HolbuildPlanRecord.t) =>
+                     HolbuildResubmit.recording () (fn () =>
+                       last_checkout := SOME (HolbuildResubmit.capture project tc targets
+                         {toolchain_key = #toolchain_key (#1 planned),
+                          action_toolchain_key = #action_toolchain_key record}))) (!last_plan_record))
+                else ()
+      in
+        planned
       end
     val prepared_or_watch = Option.isSome prepared orelse watch
+    val use_prepared = prepared_or_watch andalso not probes_may_follow
     fun plan_build_with defer_write =
-      with_unreachable_warning (if prepared_or_watch then with_options (prepare_plan (prepared_sources ()))
+      with_unreachable_warning (if use_prepared then with_options (prepare_plan (prepared_sources ()))
                                 else plan_with_record defer_write false)
     fun plan_after_source_owners defer_write build_owners
           (initial as ({index, entry_plan, plan, components, toolchain_key, ...} : HolbuildRemoteBuild.planned,
@@ -398,7 +423,7 @@ fun run_once mode tc cli_jobs prepared
             | NONE => false
       in
         (if rebuilt then with_unreachable_warning
-           (if prepared_or_watch then with_options (prepare_plan (Project.prepare_source_index "build" resolution project))
+           (if use_prepared then with_options (prepare_plan (Project.prepare_source_index "build" resolution project))
             else plan_with_record defer_write true)
          else initial, rebuilt)
       end
@@ -426,12 +451,20 @@ fun run_once mode tc cli_jobs prepared
           time "build.execute"
             (fn () => HolbuildBuildExecScheduling.build options tc project plan toolchain_key jobs)
         val initial as ({plan, ...}, _, _) = plan_build_with false
-        val (({plan = actual, toolchain_key = actual_key, ...}, actual_options, _), _) =
+        val (({plan = actual, toolchain_key = actual_key, ...}, actual_options, actual_keys), _) =
           plan_after_source_owners false execute initial
           handle e => (HolbuildCommandSummary.observe_plan project plan; raise e)
         val _ = HolbuildCommandSummary.observe_plan project actual
       in
-        execute (actual_options, actual, actual_key)
+        let fun run () = execute (actual_options, actual, actual_key)
+        in
+          if not probes_may_follow then run ()
+          else
+            let val write =
+              HolbuildResubmit.prepare_checkout project tc (CommandLine.arguments ()) targets (!last_plan_record) (!last_checkout)
+                actual_options actual (actual_keys ()) actual_key
+            in HolbuildResubmit.on_local_failure actual write run; write () end
+        end
       end
     fun export_action_specs upload () =
       let val ({plan, toolchain_key, ...}, build_options, keys) = plan_build_with false
@@ -465,7 +498,8 @@ fun run_once mode tc cli_jobs prepared
                  fail_fast = fail_fast, check_only = check_only, skip_checkpoints = skip_checkpoints,
                  prepared_or_watch = prepared_or_watch,
                  planning_ahead = planning_ahead, plan_dropped = plan_dropped, pending_plan_write = pending_plan_write,
-                 last_plan_record = last_plan_record, plan_build_with = plan_build_with,
+                 last_plan_record = last_plan_record, last_checkout = last_checkout,
+                 plan_build_with = plan_build_with,
                  plan_after_source_owners = plan_after_source_owners, build_theory_locally = build_theory_locally,
                  write_pending_plan = write_pending_plan, execute_build = execute_build} remote))
   end
@@ -548,14 +582,18 @@ fun current_watch_state resolution previous_paths =
       | (SOME msg, NONE) => raise Error ("could not compute watch set: " ^ msg)
       | (NONE, _) => raise exn
 
-fun build_watch tc cli_jobs parsed =
+fun build_watch tc cli_jobs (parsed as ({probes_may_follow, ...}, _)) =
   let
     val resolution = Project.resolution_for_toolchain tc
     val _ = HolbuildWatch.ensure_inotifywait ()
     (* Each build checks a check-only theory afresh. *)
     fun attempt prepared =
       (HolbuildBuildExecTheoryCache.forget_checked_verdicts ();
-       run_once BuildTargets tc cli_jobs prepared parsed; ())
+       if probes_may_follow then
+         (HolbuildManifestUtil.track_checkout_reads ();
+          run_once BuildTargets (Project.effective_toolchain (#kernel_variant tc) NONE (#maxheap tc) cli_jobs)
+            cli_jobs NONE parsed; ())
+       else (run_once BuildTargets tc cli_jobs prepared parsed; ()))
       handle exn =>
         case build_iteration_error_message exn of
             SOME msg => HolbuildBuildExecBase.warn ("build failed: " ^ msg)
@@ -582,7 +620,7 @@ fun build_watch tc cli_jobs parsed =
     loop NONE
   end
 
-fun run identity_prefix tc cli_jobs args =
+fun run identity_prefix toolchain cli_jobs args =
   let
     val _ = HolbuildDiagnosticLimits.validate ()
     val (batch_priority, args) = BuildOptions.split_build_priority args
@@ -595,6 +633,10 @@ fun run identity_prefix tc cli_jobs args =
     val ({url, remote_only, detach, attach}, args) = BuildOptions.split_remote_exec_flags args
     val parsed as ({dry_run, watch, repl_on_failure, trace_steps, check_only, no_checkpoint_saves, probes_may_follow, ...}, _) =
       BuildOptions.split_flags args
+    val _ = if probes_may_follow then
+              (HolbuildResubmit.track_executable (); HolbuildHolSharedCache.track_poly_selection ();
+               HolbuildManifestUtil.track_checkout_reads ()) else ()
+    val tc = toolchain ()
     (* Automatic GC evicts and reindexes checkpoints, which a build under
        --no-checkpoint-saves leaves as they were. *)
     val gc_after = not dry_run andalso not no_checkpoint_saves

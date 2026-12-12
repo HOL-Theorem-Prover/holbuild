@@ -955,7 +955,8 @@ async def test_room_observation_ends_when_completion_commits(
                 assert not await observer.scalar(
                     sa.text("SELECT EXISTS (SELECT 1 FROM leases WHERE attempt_token = :token)"), {"token": token}
                 )
-            assert (token in server.hosts.leases) == (not restored)
+            assert token not in server.hosts.leases
+            assert token not in server.hosts.restored_leases
             grant = await claim(new_http, worker="other", host={"id": "home"})
             assert grant is not None
             row = (await attempts(server))[UUID(grant["attempt_token"])]

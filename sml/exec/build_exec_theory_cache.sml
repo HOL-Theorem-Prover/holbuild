@@ -30,14 +30,21 @@ fun tail_text path =
   else
     let
       val tmp = HolbuildTempPath.temporary "log-tail"
-      (* A marked build's tail holds no handle or block line, and it is
-         filtered before the cut, which could leave half of one. *)
-      val clipped =
-        if !Base.show_probe_handles
-        then "grep -a -v '^holbuild probe-point' " ^ HolbuildToolchain.quote path ^ " | tail -c 65536"
-        else "tail -c 65536 " ^ HolbuildToolchain.quote path
-      val _ = OS.Process.system (clipped ^ " 2>/dev/null | tail -n 80 > " ^ HolbuildToolchain.quote tmp)
-      val text = Base.read_text tmp handle _ => ""
+      val quoted_path = HolbuildToolchain.quote path
+      fun clip command =
+        (ignore (OS.Process.system
+           (command ^ " 2>/dev/null | tail -n 80 > " ^ HolbuildToolchain.quote tmp));
+         Base.read_text tmp handle _ => "")
+      val tail = clip ("tail -c 65536 " ^ quoted_path)
+      val text =
+        if Base.may_have_proof_log_metadata tail then
+          let
+            fun pattern regex = " -e " ^ HolbuildToolchain.quote regex
+            val patterns = String.concat
+              (map (fn prefix => pattern ("^" ^ prefix)) Base.proof_log_row_prefixes @
+               map (fn delimiter => pattern ("^" ^ delimiter ^ "$")) Base.proof_log_delimiters)
+          in clip ("grep -a -v" ^ patterns ^ " " ^ quoted_path ^ " 2>/dev/null | tail -c 65536") end
+        else tail
       val _ = Base.remove_file tmp
     in
       text
@@ -67,17 +74,12 @@ fun finalize_current_log src NONE = src
 
 fun child_log_detail path =
   if Storage.file_exists path then
-    if HolbuildStatus.json_mode () then
+    let
+      val location = if HolbuildStatus.json_mode () then [] else ["child log: " ^ path]
+    in
       String.concatWith "\n"
-        ["--- child log tail ---",
-         Base.echoed_log (tail_text path),
-         "--- end child log tail ---"]
-    else
-      String.concatWith "\n"
-        ["--- child log tail ---",
-         Base.echoed_log (tail_text path),
-         "--- end child log tail ---",
-         "child log: " ^ path]
+        (["--- child log tail ---", tail_text path, "--- end child log tail ---"] @ location)
+    end
   else if HolbuildStatus.json_mode () then
     "child log was not created"
   else
@@ -163,6 +165,7 @@ val tool_cache_dir : string option ref = ref NONE
    omit them, so scratch contents must not affect build outputs.
    Children see the corresponding paths, staged on a worker, in HOLBUILD_SCRATCH_INPUT. *)
 val scratch_input_files : string list ref = ref []
+val scratch_input_bindings : (string * string) list ref = ref []
 val scratch_input_paths : string list ref = ref []
 
 fun source_load_context policy_target start =

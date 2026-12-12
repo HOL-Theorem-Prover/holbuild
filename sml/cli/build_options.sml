@@ -201,6 +201,7 @@ fun split_action_operands args =
                                     HolbuildHash.quote file)
               | NONE => ();
             TheoryCache.scratch_input_files := files;
+            TheoryCache.scratch_input_bindings := (file, path) :: !TheoryCache.scratch_input_bindings;
             TheoryCache.scratch_input_paths := files
           end
       end

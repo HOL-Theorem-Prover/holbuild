@@ -108,19 +108,24 @@ async def test_a_run_batch_with_inline_files_is_refused(http: httpx.AsyncClient)
 async def test_a_final_failures_log_shows_in_status_and_events(http: httpx.AsyncClient) -> None:
     batch_id = await submit(http, ["a"])
     token = await claim_named(http, "a")
-    assert (await complete(http, token, failed("a", "proof", LOG))).status_code == 200
+    run_id = "0123456789ABCDEF"
+    assert (await complete(http, token, failed("a", "proof", LOG, proof_attempt=run_id))).status_code == 200
 
-    assert (await batch(http, batch_id))["actions"][0]["log_inline"] == LOG.hex()
+    action = (await batch(http, batch_id))["actions"][0]
+    assert (action["log_inline"], action["proof_attempt"]) == (LOG.hex(), run_id)
     async with http.stream("GET", f"/v1/batches/{batch_id}/events", headers=CLIENT) as response:
         events = [json.loads(line) async for line in response.aiter_lines() if line]
-    assert [(e["state"], e["log_inline"]) for e in events if e["type"] == "action"] == [("failed", LOG.hex())]
+    assert [(e["state"], e["log_inline"], e["proof_attempt"]) for e in events if e["type"] == "action"] == [
+        ("failed", LOG.hex(), run_id)
+    ]
 
 
 @pytest.mark.parametrize("inline", [True, False])
 async def test_the_log_shown_is_the_last_attempts(http: httpx.AsyncClient, inline: bool) -> None:
     batch_id = await submit(http, ["a"])
     first = await claim_named(http, "a")
-    assert (await complete(http, first, result("a", "failed", "publish"))).status_code == 200
+    earlier_run = "0123456789ABCDEF"
+    assert (await complete(http, first, result("a", "failed", "publish", proof_attempt=earlier_run))).status_code == 200
     assert (await states(http, batch_id), (await batch(http, batch_id))["actions"][0]["log_inline"]) == (
         {"a": "ready"},
         None,
@@ -129,6 +134,7 @@ async def test_the_log_shown_is_the_last_attempts(http: httpx.AsyncClient, inlin
     last = await claim_named(http, "a")
     assert (await complete(http, last, failed("a", "proof", LOG, inline=inline))).status_code == 200
     action = (await batch(http, batch_id))["actions"][0]
+    assert "proof_attempt" not in action
     assert (action["log_sha256"], action["log_inline"]) == (
         hashlib.sha256(LOG).hexdigest(),
         LOG.hex() if inline else None,
