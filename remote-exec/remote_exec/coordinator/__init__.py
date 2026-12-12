@@ -2001,12 +2001,14 @@ class Coordinator:
         notified_holds: dict[tuple[UUID, str], Hold],
         outranked: Outranking | None = None,
     ) -> _BuildAttempt:
+        ranking.forget_granted_heads(self.recent_build_grants, self.build_grant_sequence)
         now = self.clock()
         check_enabled = bool(self.hosts.host_bases)
 
         def kept_lines(tier: str) -> set[str]:
             ready = sum(
                 (tier != "high" or entry.tier == "high")
+                and entry.key not in ranking.exhausted
                 and (not check_enabled or self._rank_reaches_fleet(ranking, entry, now))
                 for entry in ranking.heap
             )
@@ -2025,7 +2027,6 @@ class Coordinator:
         )
         competitor_kept = functools.cache(kept_lines)
         while True:
-            ranking.forget_granted_heads(self.recent_build_grants, self.build_grant_sequence)
             scan.held_until = None
             choice = self._choose_build(scan, notified_holds, outranked)
             if choice is None:
@@ -2039,8 +2040,9 @@ class Coordinator:
             scan.restore()
             if (claimed := await self._try_lock_build(conn, ranking, ctx, scan.kept, selection)) is not None:
                 return _BuildAttempt(row=claimed)
+            ranking.forget_granted_heads(self.recent_build_grants, self.build_grant_sequence)
+            now = scan.now = self.clock()
             if ctx.kind == "check":
-                now = scan.now = self.clock()
                 scan.preferred = self._check_preference(ranking, ctx, now)
 
     def _choose_build(
@@ -3195,8 +3197,7 @@ class Coordinator:
             for tier in tiers:
                 head = (batch_id, tier)
                 if (check := ranking.checks.get(head)) is not None and check.input_key == input_key:
-                    del ranking.checks[head]
-                    ranking.exhausted.add(head)
+                    ranking.forget_check(head)
 
     def _wake_claim(
         self,

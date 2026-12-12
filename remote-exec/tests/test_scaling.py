@@ -1346,6 +1346,65 @@ async def test_a_held_check_does_not_hide_higher_priority_ahead_work(
     assert saver is not None and saver["batch_id"] == str(repeat)
 
 
+async def test_a_leased_check_peer_does_not_hide_ahead_work(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(holds_module, "LOCALITY_HOLD_SECONDS", 30)
+    await save_repeat(http, cache)
+    coordinator.report_worker("home", "check", ["high", "standard"], kind="check", host_workers=16)
+    coordinator.report_worker("home", "spare", ["high", "standard"], kind="check", host_workers=16)
+    await submit(http, ["parent", "child"], [("child", "parent")], priority=2, speculative_loading=1)
+    parent = await claim(http)
+    assert parent is not None and parent["theory"] == "pkg:parent"
+    first = await submit_as(http, "edit", "repeat", priority=4)
+    peer = await submit_as(http, "edit", "repeat", priority=3)
+    await submit(http, ["low"])
+    granted = False
+
+    async def take_first() -> None:
+        saver = await coordinator.claim(["high", "standard"], "check", host_id="home", kind="check")
+        assert saver is not None and saver.batch_id == first
+
+    def after_ready_read(conn: sa.Connection, statement: sa.Executable, *_args: None) -> None:
+        nonlocal granted
+        if statement is sql.CLAIM_CANDIDATES and not granted:
+            granted = True
+            conn.connection.dbapi_connection.run_async(lambda _: take_first())
+
+    with sql_listener(coordinator.engine.sync_engine, "after_execute", after_ready_read):
+        picked = await coordinator.claim(["standard"], "ahead", host_id="away", ahead=True)
+    assert granted
+    assert picked is not None and picked.theory == "pkg:child"
+    assert await coordinator.cancel(first) == "cancelled"
+    saver = await coordinator.claim(["high", "standard"], "spare", host_id="home", kind="check")
+    assert saver is not None and saver.batch_id == peer
+
+
+async def test_an_expired_check_hold_is_reconsidered_after_a_failed_build_lock(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+) -> None:
+    await save_repeat(http, cache)
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
+    repeat = await submit_as(http, "edit", "repeat", priority=2)
+    blocked = await submit(http, ["blocked"], priority=1, probe="false")
+    now = await database_now(coordinator.engine)
+    coordinator.clock = lambda: now
+    expired = False
+
+    def after_ready_lock(_conn: sa.Connection, statement: sa.Executable, *_args: None) -> None:
+        nonlocal now, expired
+        if statement is sql.CLAIM_ACTION and not expired:
+            now += timedelta(seconds=1)
+            expired = True
+
+    async with coordinator.engine.begin() as conn:
+        assert await sql.lock_ready_action(conn, UUID(blocked), "standard", "build", []) is not None
+        with sql_listener(coordinator.engine.sync_engine, "after_execute", after_ready_lock):
+            picked = await coordinator.claim(["standard"], "cold", host_id="away")
+    assert expired
+    assert picked is not None and picked.batch_id == repeat
+
+
 @pytest.mark.parametrize(("state", "outcome"), [
     ("draining", "target_down"), ("draining-full", "target_down"),
     ("quarantined", "target_down"), ("lapsed", "target_down"),

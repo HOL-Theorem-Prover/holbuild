@@ -455,7 +455,12 @@ class Ranking:
             del self.head_specs[key]
             self.theories.pop(key, None)
             self.depths.pop(key, None)
+            self.forget_check(key)
         self.grants_seen = sequence
+
+    def forget_check(self, key: tuple[UUID, str]) -> None:
+        if self.checks.pop(key, None) is not None:
+            self.exhausted.add(key)
 
     def replace_entry(self, entry: RankEntry, by: RankEntry) -> None:
         if self.capped:
