@@ -54,6 +54,7 @@ from .models import (
     ActionStatus,
     AheadRead,
     BatchStatus,
+    BuildSpec,
     Claim,
     ClaimCtx,
     Claimed,
@@ -617,6 +618,8 @@ class Coordinator:
         self.ahead_workers: set[tuple[str, str]] = set()  # the workers, by host, whose last claim could claim ahead
         self.rankings: dict[tuple[str, ...], Ranking] = {}  # the build claims' shared rankings, by tiers
         self.ranking_reads: dict[tuple[str, ...], asyncio.Task[_RankingRead]] = {}
+        self.build_grant_sequence = 0
+        self.recent_build_grants: dict[BuildSpec, int] = {}
         self.run_admission = asyncio.Lock()  # wait before checkout; the DB advisory lock still spans replicas
         # When a run claim of (tiers, slots) last found none to take: every claim asks, so a "no" is reused for as
         # long as a ranking read is, until a run is made ready or a run lease ends (_runs_changed).
@@ -1241,9 +1244,11 @@ class Coordinator:
         if attempt.row is not None:
             self._settle_ready_grant(ranking, attempt.row, grant.claim, ctx)
             return _ClaimResult(grant.claim)
+        if attempt.stopped is not None and ranking.ranked and ranking.at < search.started:
+            return await self._after_build_search(search, ctx)
         if attempt.held_until is not None:
             return _ClaimResult(held_until=attempt.held_until)
-        if attempt.stopped is not None and (not ranking.ranked or ranking.at >= search.started):
+        if attempt.stopped is not None:
             assert search.outranked is not None
             ahead = await self._ahead_before_build(ranking, attempt.stopped, ctx, search.outranked)
             search.outranked = None
@@ -1313,7 +1318,7 @@ class Coordinator:
             return _BuildGrant(read, attempt, claimed)
         except BaseException:
             if (restored := attempt.row) is not None and (hold := restored.hold) is not None:
-                ranking.theories.setdefault(hold[0], theory_key(restored.theory, restored.checkout))
+                ranking.restore_build_theory(hold[0], theory_key(restored.theory, restored.checkout))
                 self._put_back_hold(*hold)
             raise
 
@@ -1331,6 +1336,7 @@ class Coordinator:
             waited = asyncio.get_running_loop().time() - row.hold[1].start
             self.locality.pending_held += 1
             self.locality.pending_held_ms_total += round(waited * 1000)
+        self._record_build_grant(row.input_key, row.spec_sha256)
         self._batch_changed(row.batch_id)
         self._track_grant(claimed.attempt_token)
         if row.check is not None:
@@ -1808,6 +1814,7 @@ class Coordinator:
         # A single-flight lease removes the key and spec from every batch in both the read used to claim
         # and a newer read published while it ran.
         key = (locked.action.input_key, locked.action.spec_sha256)
+        self._record_build_grant(*key)
         for shared in (read, self.ahead_read):
             if shared is not None:
                 shared.candidates = [c for c in shared.candidates if (c[1], c[6]) != key]
@@ -1815,6 +1822,15 @@ class Coordinator:
         if waiting >= locked.batch.ahead_cap:
             read.candidates = [c for c in read.candidates if c[0] != batch_id or c[5]]
         return waiting
+
+    def _record_build_grant(self, input_key: str, spec_sha256: str) -> None:
+        self.build_grant_sequence += 1
+        remember_recent(
+            self.recent_build_grants,
+            BuildSpec(input_key, spec_sha256),
+            self.build_grant_sequence,
+            limit=MAX_LEASE_HOSTS,
+        )
 
     async def _ahead_candidates(self) -> AheadRead:
         """The last read of AHEAD_CANDIDATES if it began after this call, or if it is younger than
@@ -1985,22 +2001,25 @@ class Coordinator:
         notified_holds: dict[tuple[UUID, str], Hold],
         outranked: Outranking | None = None,
     ) -> _BuildAttempt:
+        ranking.forget_granted_heads(self.recent_build_grants, self.build_grant_sequence)
         now = self.clock()
         check_enabled = bool(self.hosts.host_bases)
 
         def kept_lines(tier: str) -> set[str]:
             ready = sum(
                 (tier != "high" or entry.tier == "high")
+                and entry.key not in ranking.exhausted
                 and (not check_enabled or self._rank_reaches_fleet(ranking, entry, now))
                 for entry in ranking.heap
             )
             return self._kept_hosts(ready + 1, tier)
 
+        kept = functools.cache(kept_lines)
         scan = _BuildScan(
             ranking,
             ctx,
             now,
-            functools.cache(kept_lines),
+            kept,
             check_enabled,
             self._check_preference(ranking, ctx, now),
             ctx.hint,
@@ -2009,6 +2028,7 @@ class Coordinator:
         )
         competitor_kept = functools.cache(kept_lines)
         while True:
+            scan.held_until = None
             choice = self._choose_build(scan, notified_holds, outranked)
             if choice is None:
                 scan.restore()
@@ -2021,8 +2041,11 @@ class Coordinator:
             scan.restore()
             if (claimed := await self._try_lock_build(conn, ranking, ctx, scan.kept, selection)) is not None:
                 return _BuildAttempt(row=claimed)
+            ranking.forget_granted_heads(self.recent_build_grants, self.build_grant_sequence)
+            now = scan.now = self.clock()
+            kept.cache_clear()
+            competitor_kept.cache_clear()
             if ctx.kind == "check":
-                now = scan.now = self.clock()
                 scan.preferred = self._check_preference(ranking, ctx, now)
 
     def _choose_build(
@@ -2053,38 +2076,36 @@ class Coordinator:
     ) -> _BuildChoice | None:
         ranking, ctx = scan.ranking, scan.ctx
         check = ranking.checks.get(entry.key) if scan.check_enabled else None
-        route = None
-        if check is not None:
-            route = self._check_build_route(scan, entry, check)
+        if check is None:
+            route = None
+            hinted, tried_hint = self._hint_build(scan, entry)
+            fits = tried_hint and self._held_here(ranking, (hinted or entry).key, ctx.host_id, scan.kept)
+        else:
+            route = self._usable_check(check, ctx, scan.now)
             if route is None:
+                ranking.exhausted.add(entry.key)
                 return None
-        hinted, tried_hint = self._hint_build(scan, entry) if check is None else (None, False)
-        hint_only = entry.tier in ctx.hint_only
-        fits = self._fits_build_hint(scan, entry, hinted, route, tried_hint=tried_hint)
-        if hint_only and not fits:
+            hinted = None
+            fits = route.ordinary_bypass(ctx.host_id)
+        if entry.tier in ctx.hint_only and not fits:
             scan.defer(entry)
             return None
         if rank_before is not None and self._build_ranks_after_ahead(ranking, entry, rank_before):
             heapq.heappush(ranking.heap, entry)
             scan.stopped = entry
             return None
-        if check is not None:
+        if route is not None and not route.offers(ctx.host_id, ctx.kind):
+            self._defer_check(scan, entry, route)
+            return None
+        if route is not None:
             return _BuildChoice(entry, None, False)
         return self._choose_ordinary_build(scan, entry, hinted, notified_holds, outranked)
 
-    def _check_build_route(self, scan: _BuildScan, entry: RankEntry, check: ReadyCheck) -> CheckRouting | None:
-        ctx = scan.ctx
-        route = self._usable_check(check, ctx, scan.now)
-        if route is None:
-            scan.ranking.exhausted.add(entry.key)
-            return None
-        if route.offers(ctx.host_id, ctx.kind):
-            return route
+    def _defer_check(self, scan: _BuildScan, entry: RankEntry, route: CheckRouting) -> None:
         deadline = None
-        if ctx.kind == "ordinary" and route.until is not None:
+        if scan.ctx.kind == "ordinary" and route.until is not None:
             deadline = asyncio.get_running_loop().time() + max(0, (route.until - self.clock()).total_seconds())
         scan.defer(entry, deadline)
-        return None
 
     def _hint_build(self, scan: _BuildScan, entry: RankEntry) -> tuple[RankEntry | None, bool]:
         ctx = scan.ctx
@@ -2095,19 +2116,6 @@ class Coordinator:
             scan.check_held = False
             return self._held_entry(scan.ranking, entry, ctx.host_id, ctx.held_tiers, scan.kept), True
         return None, False
-
-    def _fits_build_hint(
-        self,
-        scan: _BuildScan,
-        entry: RankEntry,
-        hinted: RankEntry | None,
-        route: CheckRouting | None,
-        *,
-        tried_hint: bool,
-    ) -> bool:
-        if route is not None:
-            return route.ordinary_bypass(scan.ctx.host_id)
-        return tried_hint and self._held_here(scan.ranking, (hinted or entry).key, scan.ctx.host_id, scan.kept)
 
     @staticmethod
     def _build_ranks_after_ahead(ranking: Ranking, entry: RankEntry, outranked: Outranking) -> bool:
@@ -2191,7 +2199,7 @@ class Coordinator:
                 functools.partial(sql.lock_ready_action, conn, batch_id, tier, "build"),
             )
         except BaseException:
-            ranking.restore_build_theory(charge)
+            ranking.restore_build_theory(charge.entry.key, charge.theory)
             if hold is not None:
                 self._put_back_hold(key, hold)
             raise
@@ -2965,6 +2973,7 @@ class Coordinator:
     async def _rank(self, conn: AsyncConnection, key: tuple[str, ...]) -> "Ranking":
         at = asyncio.get_running_loop().time()
         forgotten = self.rankings_forgotten
+        grants_seen = self.build_grant_sequence
         params = {"tiers": list(key), "classes": ["build"], "run_slots": self.settings.run_slots}
         result = await conn.execute(sql.CLAIM_CANDIDATES, params)
         rows = [records.ClaimCandidate.model_validate(row) for row in result.mappings()]
@@ -3004,7 +3013,10 @@ class Coordinator:
                 for row in rows
                 if row.check_mark is not None
             },
+            head_specs={(row.batch_id, row.tier): BuildSpec(row.input_key, row.spec_sha256) for row in rows},
+            grants_seen=grants_seen,
         )
+        ranking.forget_granted_heads(self.recent_build_grants, self.build_grant_sequence)
         ranking.cap_priorities(self.settings.priority_cap)
         return ranking
 
@@ -3016,19 +3028,21 @@ class Coordinator:
     def _forget_rankings(self, batch_id: UUID | None, tiers: set[str]) -> None:
         """Drop rankings missing newly ready work. A count has no batch ID, so drop all rankings for its tiers.
         Discard stale in-flight results without starting another read until they finish."""
-        keys = {key for key in [*self.rankings, *self.ranking_reads] if tiers.intersection(key)}
-        stale = {
-            key
-            for key in keys
-            if batch_id is None
-            or key in self.ranking_reads
-            or (ranking := self.rankings.get(key)) is None
-            or not all(
+        stale: set[tuple[str, ...]] = set()
+        for key in self.rankings.keys() | self.ranking_reads.keys():
+            if tiers.isdisjoint(key):
+                continue
+            ranking = self.rankings.get(key)
+            if batch_id is None or key in self.ranking_reads or ranking is None:
+                stale.add(key)
+                continue
+            ranking.forget_granted_heads(self.recent_build_grants, self.build_grant_sequence)
+            if not all(
                 (batch_id, tier) in ranking.ranked and (batch_id, tier) not in ranking.exhausted
                 for tier in tiers
                 if tier in key
-            )
-        }
+            ):
+                stale.add(key)
         if stale:
             self.rankings_forgotten += 1
             for key in stale:
@@ -3188,8 +3202,7 @@ class Coordinator:
             for tier in tiers:
                 head = (batch_id, tier)
                 if (check := ranking.checks.get(head)) is not None and check.input_key == input_key:
-                    del ranking.checks[head]
-                    ranking.exhausted.add(head)
+                    ranking.forget_check(head)
 
     def _wake_claim(
         self,
