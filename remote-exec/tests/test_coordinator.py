@@ -1333,19 +1333,19 @@ async def test_an_action_made_ready_wakes_one_of_the_waiting_claims(
 
     monkeypatch.setattr(coordinator, "_claim", counted)
     waiting = [asyncio.create_task(coordinator.claim(["standard"], f"w{i}", 30)) for i in range(10)]
-    await asyncio.sleep(0.5)
-    assert attempts == 10
-
-    await submit(http, ["a"])
-    done, pending = await asyncio.wait(waiting, timeout=10, return_when=asyncio.FIRST_COMPLETED)
-    assert [task.result().theory for task in done] == ["pkg:a"]
-    await asyncio.sleep(0.5)
-    # The claim that took it woke one more, as the ranking doesn't know whether the batch has another; the other
-    # eight slept on.
-    assert attempts == 12
-    for task in pending:
-        task.cancel()
-    await asyncio.gather(*pending, return_exceptions=True)
+    try:
+        await wait_until(lambda: len(coordinator.claim_waiters) == len(waiting), 10)
+        assert attempts == 10
+        await submit(http, ["a"])
+        done, pending = await asyncio.wait(waiting, timeout=10, return_when=asyncio.FIRST_COMPLETED)
+        assert [task.result().theory for task in done] == ["pkg:a"]
+        await wait_until(lambda: len(coordinator.claim_waiters) == len(pending), 10)
+        # The grant wakes one more because the ranking doesn't know whether the batch has another action.
+        assert attempts == 12
+    finally:
+        for task in waiting:
+            task.cancel()
+        await asyncio.gather(*waiting, return_exceptions=True)
 
 
 async def test_an_action_made_ready_wakes_a_waiting_claim_that_takes_its_tier(
@@ -2750,6 +2750,64 @@ async def test_the_last_builds_of_a_batch_finishing_at_once_end_it(http: httpx.A
     )
     assert [r.status_code for r in responses] == [200] * len(names)
     assert (await batch(http, batch_id))["state"] == "done"
+
+
+async def test_an_ordinary_completion_with_a_peak_uses_at_most_three_checkouts(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+) -> None:
+    await submit(http, ["a", "b"])
+    token = await claim_named(http, "a")
+    cache.keys.add(ac_key("a"))
+    request = asyncio.current_task()
+    checkouts = 0
+
+    def count_checkout(*_args: object) -> None:
+        nonlocal checkouts
+        if asyncio.current_task() is request:
+            checkouts += 1
+
+    with sql_listener(coordinator.engine.sync_engine, "checkout", count_checkout):
+        response = await complete(http, token, result("a", "built", peak_rss_mb="4000"))
+    assert response.status_code == 200, response.text
+    assert 0 < checkouts <= 3
+
+
+async def test_the_last_completion_ends_its_batch_even_if_reading_peers_fails(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+) -> None:
+    batch_id = await submit(http, ["a"])
+    token = await claim_named(http, "a")
+    cache.keys.add(ac_key("a"))
+
+    with sql_listener(coordinator.engine.sync_engine, "before_cursor_execute", fail_peer_read):
+        assert (await complete(http, token, result("a", "built"))).status_code == 503
+    assert (await batch(http, batch_id))["state"] == "done"
+
+
+def fail_peer_read(
+    _conn: sa.Connection, _cursor: sa.engine.interfaces.DBAPICursor, _statement: str,
+    _params: tuple[str, ...], context: sa.engine.ExecutionContext, _executemany: bool,
+) -> None:
+    if context.compiled is not None and context.compiled.statement is sql.PEERS:
+        raise sa.exc.TimeoutError("reading peer actions")
+
+
+async def test_fail_fast_wakes_revoked_builds_peers_even_if_reading_result_peers_fails(
+    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", math.inf)
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=1)
+    await submit(http, ["a", "b"], fail_fast="true")
+    tokens = await claim_all(http, 2)
+    peer_id = UUID(await submit(http, ["b"]))
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        waiting = tasks.create_task(coordinator.claim(["standard"], "waiting", 30))
+        await wait_until(lambda: bool(coordinator.claim_waiters))
+        with sql_listener(coordinator.engine.sync_engine, "before_cursor_execute", fail_peer_read):
+            assert (await complete(http, tokens["a"], result("a", "failed", "proof"))).status_code == 503
+        lease = await waiting
+        assert lease is not None and lease.batch_id == peer_id and lease.theory == "pkg:b"
 
 
 async def test_a_batch_left_running_with_nothing_unfinished_is_ended_by_the_sweep(

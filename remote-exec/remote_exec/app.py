@@ -418,10 +418,9 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
         arrived = datetime.now(UTC)
         tiers = [body.tier, *(t for t in body.also_claim if t != body.tier)]
         if body.host is not None:
-            coordinator.report_host(body.host)
             coordinator.report_worker(
                 body.host.id, body.worker, tiers, idle=True, ahead=body.ahead,
-                kind=body.kind, host_workers=body.host_workers,
+                kind=body.kind, host_workers=body.host_workers, host_report=body.host,
             )
         if body.phases is not None:
             coordinator.report_phases(body.phases)
@@ -460,10 +459,9 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
     @app.post("/v1/work/report", status_code=204, dependencies=worker)
     async def report(body: ReportRequest) -> None:
         if body.host is not None:
-            coordinator.report_host(body.host)
             coordinator.report_worker(
                 body.host.id, body.worker, [body.tier, *body.also_claim], idle=body.idle,
-                kind=body.kind, host_workers=body.host_workers, draining=body.draining,
+                kind=body.kind, host_workers=body.host_workers, draining=body.draining, host_report=body.host,
             )
 
     @app.post("/v1/work/{attempt_token}/heartbeat", dependencies=worker)

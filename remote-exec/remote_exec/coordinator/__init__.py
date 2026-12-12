@@ -1913,13 +1913,12 @@ class Coordinator:
 
     def _route_check(self, check: ReadyCheck, now: datetime, *, include_pending: bool = False) -> CheckRouting:
         saver = self.locality_index.last_host.get(check.theory)
-        first = self._first_check_hosts(check.tier, now) if saver is None else frozenset[str]()
         loop = asyncio.get_running_loop()
         return self.holds.route_check(
             check,
             self.hosts,
             saver,
-            first,
+            lambda: self._first_check_hosts(check.tier, now),
             now,
             loop.time(),
             deps=self.locality_index.deps_key(check.theory),
@@ -3321,20 +3320,15 @@ class Coordinator:
     def _burst_ranks(self, now: datetime) -> dict[str, int]:
         """Keep baseline On-Demand hosts ahead of Spot and spillover hosts behind it."""
         on_demand: list[tuple[int, str]] = []
-        for host_id in self.hosts.workers:
+        for host_id, observation in self.hosts.reports.items():
+            if observation.report.rank != 0:
+                continue
             fresh = [
                 "high" in sighting.tiers
                 for _, sighting in self.hosts.ordinary_workers(host_id)
                 if (now - sighting.at).total_seconds() < HOST_REPORT_SECONDS
             ]
-            observation = self.hosts.reports.get(host_id)
-            if (
-                fresh
-                and all(fresh)
-                and observation is not None
-                and observation.report.rank == 0
-                and self.hosts.quarantine(host_id, self.clock) is None
-            ):
+            if fresh and all(fresh) and self.hosts.quarantine(host_id, self.clock) is None:
                 on_demand.append((-len(fresh), host_id))
         return {
             host_id: 0 if i < self.settings.on_demand_burst_hosts else 2
@@ -3463,11 +3457,22 @@ class Coordinator:
             return []
         with self._reading_check_wakes() as read:
             async with self.engine.connect() as conn:
-                peers = await conn.execute(
-                    sql.PEERS,
-                    {"batch_id": batch_id, "input_key": action.input_key, "spec_sha256": action.spec_sha256},
-                )
-            return self._peers_from_read(peers.mappings(), read)
+                peers = await self._read_peers(conn, batch_id, action)
+            return self._peers_from_read(peers, read)
+
+    @staticmethod
+    async def _read_peers(
+        conn: AsyncConnection,
+        batch_id: UUID,
+        action: records.ActionIdentity,
+    ) -> Iterable[sa.RowMapping]:
+        if action.action_class != "build":
+            return ()
+        peers = await conn.execute(
+            sql.PEERS,
+            {"batch_id": batch_id, "input_key": action.input_key, "spec_sha256": action.spec_sha256},
+        )
+        return peers.mappings()
 
     def _peers_from_read(
         self,
@@ -3593,16 +3598,20 @@ class Coordinator:
             if any(peer.ahead_batch for peer in queued.values()):
                 self._ahead_changed()  # their children may now be claimed ahead
 
-    def report_host(self, report: HostReport) -> None:
+    def _apply_host_report(self, report: HostReport) -> bool:
         if not self.hosts.report(report, self.clock):
-            return
+            return False
         self._end_quarantined_publications(report.id)
         if report.memory_short:
             for upload in self.holds.publication_attempts():
                 if upload.host == report.id:
                     self._release_holds(upload)
-        self._refresh_check_wakes()
-        self._wake_freed_room(report.id)
+        return True
+
+    def report_host(self, report: HostReport) -> None:
+        if self._apply_host_report(report):
+            self._refresh_check_wakes()
+            self._wake_freed_room(report.id)
 
     def report_worker(
         self,
@@ -3615,17 +3624,14 @@ class Coordinator:
         kind: WorkerKind = "ordinary",
         host_workers: int | None = None,
         draining: bool = False,
+        host_report: HostReport | None = None,
     ) -> None:
         """An idle worker has released its previous action root or stopped the driver."""
+        if host_report is not None:
+            self._apply_host_report(host_report)
         if idle:
             self.hosts.worker_idle(host_id, worker)
-            finished = [
-                token
-                for leases in (self.hosts.leases, self.hosts.restored_leases)
-                for token, lease in leases.items()
-                if lease.host == host_id and lease.worker == worker
-            ]
-            for token in finished:
+            for token in list(self.hosts.worker_leases(host_id, worker)):
                 self._forget_lease(token)
         if self.hosts.seen(
             host_id,
@@ -3869,16 +3875,25 @@ class Coordinator:
             ):
                 self._queue_effects.get().refusals[(batch_id, action.input_key)] = origin.host
         self.hosts.finish_room(token, self.clock(), spawned=not gave_back)
-        await self._settle_result(batch_id, token, completion, result, leased)
-        await self._wake_revocation_peers(batch_id, revoked)
-        self._refresh_check_wakes()
-        if origin is not None:
-            self._wake_freed_room(origin.host)
-        self._batch_changed(batch_id)
-        self.request_release(batch_id)
-        if completion.unblocked:
-            self._ahead_changed()
-        await self._share_result(batch_id, action, result)
+        self._settle_result(batch_id, token, completion, result, leased)
+        peer_read = self._reading_check_wakes() if action.action_class == "build" else contextlib.nullcontext()
+        with peer_read as read:
+            try:
+                peers = await self._read_completion_followups(batch_id, completion, built=built)
+            finally:
+                # The result has committed even if a follow-up read fails.
+                try:
+                    await self._wake_revocation_peers(batch_id, revoked)
+                finally:
+                    self._refresh_check_wakes()
+                    if origin is not None:
+                        self._wake_freed_room(origin.host)
+                    self._batch_changed(batch_id)
+                    self.request_release(batch_id)
+                    if completion.unblocked:
+                        self._ahead_changed()
+            if read is not None:
+                self._share_result(self._peers_from_read(peers, read), action, result)
         return True
 
     async def _completion_action(
@@ -4079,7 +4094,7 @@ class Coordinator:
         if completion.state in ("failed", "cancelled"):
             await self._finish_failed_action(conn, batch_id, completion.batch_failure)
 
-    async def _settle_result(
+    def _settle_result(
         self, batch_id: UUID, token: UUID, completion: _Completion, result: Result, leased: HostLease | None
     ) -> None:
         action = completion.action
@@ -4096,10 +4111,6 @@ class Coordinator:
             token,
             counted=completion.counted == "attempt",
         )
-        for peak in completion.peaks:
-            await self._record_peak(peak.package, peak.theory, peak.profile, peak.amount, lower=peak.lower)
-        if result.status != "failed":
-            await self._finish_when_done(batch_id)
         self._forget_lease(token)
         if leased is not None:
             # Seen now, so its host keeps the worker's slot on the scale-in line until it claims again.
@@ -4115,8 +4126,12 @@ class Coordinator:
                 kind=leased.kind,
             )
 
-    async def _share_result(self, batch_id: UUID, action: records.CompletingAction, result: Result) -> None:
-        peers = await self._peers(batch_id, action)
+    def _share_result(
+        self,
+        peers: list[records.PeerAction],
+        action: records.CompletingAction,
+        result: Result,
+    ) -> None:
         if result.status == "failed":
             self._wake_peers(peers)
             return
@@ -5520,14 +5535,27 @@ class Coordinator:
             self._queue_effects.get().closed.add(batch_id)
         return finished
 
-    async def _finish_when_done(self, batch_id: UUID) -> None:
-        """End ``batch_id`` once a build's result committed, if nothing is left unfinished. The builds of a batch
-        finish at once, each holding the batch shared and seeing the others unfinished, so the batch is ended after
-        their commits, under its lock alone: the last to commit sees every other done."""
-        async with self.engine.connect() as conn:
-            if await conn.scalar(sql.FIRST_UNFINISHED, {"id": batch_id}) is not None:
-                return
-        await self._finish_with_batch_lock(batch_id)
+    async def _read_completion_followups(
+        self,
+        batch_id: UUID,
+        completion: _Completion,
+        *,
+        built: bool,
+    ) -> Iterable[sa.RowMapping]:
+        if not built and not completion.peaks and completion.action.action_class != "build":
+            return ()
+        done = False
+        try:
+            async with self.engine.connect() as conn:
+                for peak in completion.peaks:
+                    async with conn.begin():
+                        await self._record_peak(conn, peak)
+                done = built and await conn.scalar(sql.FIRST_UNFINISHED, {"id": batch_id}) is None
+                return await self._read_peers(conn, batch_id, completion.action)
+        finally:
+            # Finish outside the read checkout even if the peer query failed.
+            if done:
+                await self._finish_with_batch_lock(batch_id)
 
     async def _finish_with_batch_lock(self, batch_id: UUID) -> None:
         async with self._revoking_transaction(batch_id) as (conn, _):
@@ -5537,7 +5565,7 @@ class Coordinator:
 
     async def finish_done(self) -> None:
         """End the running batches with nothing left unfinished: those whose last build's result committed before
-        the coordinator stopped and ended it (see _finish_when_done)."""
+        the coordinator could end them."""
         async with self.engine.connect() as conn:
             finished = records.BATCH_IDS.validate_python((await conn.scalars(sql.FINISHED_RUNNING)).all())
         for batch_id in finished:
@@ -5618,28 +5646,18 @@ class Coordinator:
             and (action.max_heap_mb is None or action.max_heap_mb >= self.settings.standard_tier_mb)
         )
 
-    async def _record_peak(self, package: str, theory: str, profile: str, peak: int, *, lower: bool = False) -> None:
+    async def _record_peak(self, conn: AsyncConnection, peak: records.PeakHint) -> None:
         """Raise the theory's peak hint to ``peak``; a run that took less, perhaps with a quieter neighbour, keeps it.
         A hint already as high is left unlocked and unwritten: submissions keep the hints they use fresh. With
         ``lower`` (see _demotes), a hint that places the theory on the high tier is set to ``peak`` instead, once:
         the hint it leaves no longer does."""
-        hint = {"package": package, "theory": theory, "profile": profile, "peak": peak}
-        async with self.engine.begin() as conn:
-            if (
-                lower
-                and (
-                    await conn.execute(sql.LOWER_PEAK, hint | {"standard_tier_mb": self.settings.standard_tier_mb})
-                ).rowcount
-            ):
-                return
-            if await conn.scalar(sql.PEAK_COVERED, hint):
-                return
-            await conn.execute(
-                sa.text(
-                    "INSERT INTO peak_hints (package, theory, profile, peak_rss_mb) "
-                    "VALUES (:package, :theory, :profile, :peak) "
-                    "ON CONFLICT (package, theory, profile) DO UPDATE "
-                    "SET peak_rss_mb = GREATEST(peak_hints.peak_rss_mb, :peak), updated_at = now()"
-                ),
-                hint,
-            )
+        hint = {"package": peak.package, "theory": peak.theory, "profile": peak.profile, "peak": peak.amount}
+        if (
+            peak.lower
+            and (
+                await conn.execute(sql.LOWER_PEAK, hint | {"standard_tier_mb": self.settings.standard_tier_mb})
+            ).rowcount
+        ):
+            return
+        if not await conn.scalar(sql.PEAK_COVERED, hint):
+            await conn.execute(sql.RAISE_PEAK, hint)

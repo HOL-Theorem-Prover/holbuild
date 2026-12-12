@@ -491,6 +491,9 @@ STATEMENTS = [
         lambda f: {"package": "pkg", "theory": "t0", "profile": "default", "peak": 2000, "standard_tier_mb": 1000},
         100,
     ),
+    Statement(
+        sql.RAISE_PEAK, lambda f: {"package": "pkg", "theory": "t0", "profile": "default", "peak": 2000}, 100
+    ),
     Statement(sql.COUNT_UNFINISHED, lambda f: count_params(f, f.outlined()), 93_000),
     Statement(sql.COUNT_UNFINISHED, lambda f: count_params(f, f.outlined_plain(), held=True), 93_000),
     Statement(sql.COUNT_ACTIVE, lambda f: count_params(f, f.outlined()), 18_000),
@@ -673,9 +676,6 @@ STATEMENTS = [
     Statement("UPDATE batches SET failure = :failure WHERE id = :id", lambda f: {"id": f.fresh, "failure": "d"}, 100),
     Statement(
         "UPDATE actions SET last_failure = 'deadline'", lambda f: {"id": f.fresh, "detail": "still running"}, 1_000
-    ),
-    Statement(
-        "INSERT INTO peak_hints", lambda f: {"package": "pkg", "theory": "t0", "profile": "default", "peak": 2000}, 100
     ),
 ]
 
