@@ -2423,10 +2423,10 @@ the remote cache. For an unmarked build, the worker restores the latest checkpoi
 another worker published for the theory's source, the way a local build
 picks one: the last theorem or definition context whose source prefix is
 unchanged, or a failed proof's prefix, with a timeout at least as strict as
-the spec's. If there's none, it restores the dependency heap; if there's no
-heap either, it restores the theory's latest failed prefix that a theory saving
-no heap published (below), else it loads the dependencies cold. After the
-build, successful or not, it publishes its heap if no other worker's is, and
+the spec's. If there's no compatible checkpoint with that heap, it tries the
+theory's standalone failed prefix, then uses the dependency heap alone or
+loads dependencies cold. After the build, successful or not, it publishes
+its heap if no other worker's is, and
 then, when the heap under them is the published one, the checkpoints it
 saved. A passing action publishes them after reporting its result. A failed
 one publishes them after uploading its log but before its result, so the next
@@ -2659,7 +2659,9 @@ The PID check keeps inherited settings from overwriting a parent's record.
 Marked worker results also report `keptfilebytes` for the checkout's
 referenced checkpoint files, `kepthostbytes` for the worker's checked-state
 store, and `checkpointsaves` for fresh saves made by the action. A worker
-cache hit reports the current retained bytes and zero saves. When the HOL
+cache hit with a verified dependency cutoff advances the checkout to the
+accepted text and carries compatible states and timings. It reports zero
+fresh saves. When the HOL
 child is stopped and the worker still returns a result, that result reports
 completed saves and the bytes retained by the surviving index.
 Worker phase sums overlap across actions and within nested phases; they

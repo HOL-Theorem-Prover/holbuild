@@ -979,6 +979,54 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           phase "cutoff" (fn () =>
             Inputs.action_already_done known remote root spec orelse
             Run.reuse_earlier_build known remote root spec {alias = true} (earlier ()))
+        fun cached_result () =
+          let
+            fun retain identity (cone : Run.early_cutoff) =
+              let
+                val generation = Actions.run_stamp start
+                val action = Inputs.spec_theory_action root spec (Run.cutoff_context spec (SOME cone))
+                val heap_key = Shared.shared_heap_key tc root action
+                val deps_output_key = #deps_output_key cone
+                fun refresh slot =
+                  if Shared.Checked.accept_cached slot
+                       {generation = generation, input_key = #input_key action,
+                        deps_output_key = deps_output_key, heap_key = heap_key} then ()
+                  else
+                    let
+                      val policy = Inputs.spec_policy spec
+                      val source_file = #source_file action
+                      val source = Base.read_text source_file
+                      val early = take_early_scan policy source_file source
+                      val checkpoints =
+                        phase "analyse" (fn () => LocalBuild.action_checkpoints_with early tc policy checkpoint_root action source)
+                      val parents = Binarymap.listItems
+                        (Actions.read_dat_parent_hashes (Base.in_root root (#data_path (#outputs spec))))
+                      val store = Checkpoints.share_store cache
+                      val {heap, stored, ...} = LocalBuild.host_heap_location store (Shared.checked_preload_family heap_key)
+                      fun publish deps preload_family =
+                        Shared.Checked.write slot
+                          {generation = generation, attempt = attempt_id, inputs = Shared.Checked.inputs (!marked_spec) spec deps,
+                           action = action, source = source, source_hash = #sha256 (#source spec), context_paths = [],
+                           resumed_chain = [], resume_before = size source, declaration_ends = map #2 (#spans (#declarations checkpoints)),
+                           theorem_checkpoints = #theorem_checkpoints checkpoints, evidence = Shared.Checked.cached_evidence parents,
+                           points = [], deps_output_key = deps_output_key, heap_key = heap_key, timeouts = ProofSetup.proof_timeouts policy,
+                           preload_family = preload_family}
+                    in
+                      Option.app (fn deps =>
+                        if !cancelled orelse not (Inputs.remote_parent_hashes_match remote (Inputs.theory_spec_deps spec) parents) then ()
+                        else if #check_only spec andalso Checkpoints.file_exists stored then
+                          Checkpoints.with_store_family_lease store heap
+                            (fn () => publish deps (if Checkpoints.file_exists stored then SOME heap else NONE))
+                        else publish deps NONE) (#deps checkpoints)
+                    end
+              in Shared.Checked.with_slot cache checkout identity refresh end
+          in
+            ((case (!marked_checkout, cutoff) of
+                  (SOME identity, SOME cone) => if !cancelled then () else retain identity cone
+                | _ => ())
+             handle e => Base.warn ("could not retain cached checked states: " ^ General.exnMessage e));
+            "cached"
+          end
       in
         if done then
           (* The entry may have come from the worker's local cache, so make
@@ -987,10 +1035,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
              that each fits its parents, as no heap vouches for them here. *)
           (discard_preloaded [];
            install_light spec tc cutoff;
-           if #check_only spec then "cached"
+           if #check_only spec then cached_result ()
            else if restored_again () then
              (phase "check" (fn () => phase "publish" (fn () => Inputs.check_remote_publication remote root spec));
-              "cached")
+              cached_result ())
            else build spec tc forced cutoff NONE false)
         else if pipelined then
           or_plain (fn () => build spec tc forced cutoff NONE true)
@@ -1265,7 +1313,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             val local_heap =
               if retains_checked andalso marked_check_only andalso ProofSetup.saves_progress policy then
                 SOME (LocalBuild.host_heap_location (Checkpoints.share_store cache)
-                        (Checkpoints.probe_family_prefix ^ "deps-" ^ checked_heap_key ()))
+                        (Shared.checked_preload_family (checked_heap_key ())))
               else NONE
             val placed = Option.mapPartial (fn location =>
               LocalBuild.restore_local_heap location base_context checkpoint_root action) local_heap

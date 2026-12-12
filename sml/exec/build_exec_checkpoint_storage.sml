@@ -201,6 +201,33 @@ fun with_store_family_lease store heap f =
    (f () handle e => (release_store_family store heap; raise e))
    before release_store_family store heap)
 
+val checked_index_prefix = "checked-"
+
+fun checked_generation dir =
+  let val path = Path.concat (dir, "current")
+  in
+    if not (path_exists path) then NONE
+    else
+      let
+        val input = TextIO.openIn path
+        fun read () =
+          (ignore (TextIO.inputLine input);
+           Option.mapPartial (KV.value "run" o drop_trailing_newline) (TextIO.inputLine input))
+      in (read () before TextIO.closeIn input) handle e => (TextIO.closeIn input; raise e) end
+  end
+
+fun evicted_checked_generation dir =
+  let val path = dir ^ ".generation"
+  in if path_exists path then SOME (Base.read_text path) else NONE end
+
+fun remove_store_family dir =
+  (if String.isPrefix checked_index_prefix (Path.file dir) then
+     Option.app (fn generation =>
+       if Option.getOpt (evicted_checked_generation dir, "") < generation
+       then HolbuildFileUtil.write_text_atomic (dir ^ ".generation") generation else ()) (checked_generation dir)
+   else ();
+   Base.remove_tree dir)
+
 (* Removes a store family no process leases when ELIGIBLE () holds under the
    exclusive lease lock; the bytes freed, or NONE if kept. *)
 fun evict_store_family_if eligible dir =
@@ -218,7 +245,7 @@ fun evict_store_family_if eligible dir =
               else
                 let val bytes = tree_bytes dir
                 in
-                  (Base.remove_tree dir handle e => (HolbuildFileLock.release lock; raise e));
+                  (remove_store_family dir handle e => (HolbuildFileLock.release lock; raise e));
                   HolbuildFileLock.release lock;
                   if path_exists dir then NONE else SOME bytes
                 end)
@@ -242,7 +269,6 @@ fun store_heap_links dir =
 
 (* Marked builds keep their probe points and private preloads under this prefix. *)
 val probe_family_prefix = "probe-"
-val checked_index_prefix = "checked-"
 
 fun checked_family dir =
   let val name = Path.file dir

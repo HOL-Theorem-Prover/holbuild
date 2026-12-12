@@ -337,6 +337,18 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
             (Option.map #reference (Checked.select_context slot record
               {action = action, source = extended, first_changed = stop, deps_output_key = cone_key, heap_key = heap_key,
                declaration_ends = extended_ends, requested_timeouts = timeouts}) <> SOME (#reference last))
+          val index_dir =
+            valOf (List.find (String.isPrefix Storage.checked_index_prefix o Path.file) (Storage.store_families store))
+          val mode = Posix.FileSys.ST.mode (Posix.FileSys.stat index_dir)
+          val _ = Posix.FileSys.chmod (index_dir, Posix.FileSys.S.flags [Posix.FileSys.S.irusr, Posix.FileSys.S.ixusr])
+          fun restore_mode () = Posix.FileSys.chmod (index_dir, mode)
+          val _ =
+            ((if OS.FileSys.access (index_dir, [OS.FileSys.A_WRITE]) then ()
+              else assert "an index write in a read-only directory fails without superseding the last record"
+                ((write "989999999999999999999999" heap_key unbounded extended extended_ends; false)
+                 handle IO.Io {cause = OS.SysErr (_, SOME error), ...} =>
+                   error = Posix.Error.acces andalso current () = HolbuildHash.string_sha256 appended))
+             before restore_mode ()) handle e => (restore_mode (); raise e)
           val _ = write "899999999999999999999999" heap_key unbounded extended extended_ends
           val _ = assert "a matching prefix without a declaration end cannot be carried"
             (Checked.with_record slot (fn new => not (List.exists (fn state => #boundary state = stop) (#contexts new))) = SOME true)

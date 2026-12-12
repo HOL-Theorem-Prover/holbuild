@@ -89,6 +89,8 @@ fun shared_heap_key tc root (action : Base.theory_action) =
       (KV.render (["holbuild-shared-heap-v1", "deps-key=" ^ #deps_key action, "preload=" ^ preload] @ rest))
   end
 
+fun checked_preload_family heap_key = CheckpointStorage.probe_family_prefix ^ "deps-" ^ heap_key
+
 fun shared_checkpoint_key heap_key kind checkpoint_key =
   HolbuildHash.string_sha256
     (KV.render ["holbuild-shared-checkpoint-v1", "heap=" ^ heap_key, "kind=" ^ kind,
@@ -418,6 +420,7 @@ sig
                  declarations : declaration list, contexts : state list, points : state list}
   type evidence
   val read_evidence : string -> evidence
+  val cached_evidence : (string * string) list -> evidence
   val recorded_parents : evidence -> state list -> (string * string) list
   val read_points : string -> string ->
     {action : Base.theory_action, deps_output_key : string, handles : string list} -> state list
@@ -431,6 +434,7 @@ sig
   val select_context : slot -> record ->
     {action : Base.theory_action, source : string, first_changed : int, deps_output_key : string,
      heap_key : string, declaration_ends : int list, requested_timeouts : ProofSetup.proof_timeouts} -> state option
+  val accept_cached : slot -> {generation : string, input_key : string, deps_output_key : string, heap_key : string} -> bool
   val write : slot -> {generation : string, attempt : string, inputs : inputs, action : Base.theory_action, source : string, source_hash : string,
                        context_paths : {start : int, boundary : int, path : string} list,
                        resumed_chain : string list, resume_before : int, declaration_ends : int list,
@@ -443,7 +447,7 @@ struct
   structure Plan = HolbuildBuildPlan
   structure Deps = HolbuildDependencies
 
-  type slot = {store : string, path : string, high_water : string}
+  type slot = {store : string, path : string}
   type inputs = {action_parts : {head : string list, tail : string list}, spec_parts : Remote.spec_parts,
                  scratch_hashes : string list, deps : Deps.t}
   datatype state_kind = Context of ProofSetup.proof_timeouts | FailedStep of ProofSetup.proof_timeouts |
@@ -464,9 +468,8 @@ struct
         (HolbuildHash.string_sha256 (KV.render ["package=" ^ package, "path=" ^ relative_path])) checkout
       val family = CheckpointStorage.checked_index_prefix ^ identity
       val path = Path.concat (Path.concat (store, family), "current")
-      val high_water = Path.concat (store, family ^ ".generation")
     in
-      CheckpointStorage.with_store_family_lease store family (fn () => f {store = store, path = path, high_water = high_water})
+      CheckpointStorage.with_store_family_lease store family (fn () => f {store = store, path = path})
     end
 
   fun inputs spec_text (spec : WorkerInputs.action_spec) deps : inputs =
@@ -664,14 +667,19 @@ struct
      context_parents : (int, (string * string) list) Binarymap.dict,
      parents : (string * string) Redblackset.set}
 
+  fun parent_compare ((a, b), (c, d)) =
+    case String.compare (a, c) of EQUAL => String.compare (b, d) | order => order
+
+  fun cached_evidence parents : evidence =
+    {declarations = [], context_parents = Binarymap.mkDict Int.compare,
+     parents = Redblackset.addList (Redblackset.empty parent_compare, parents)}
+
   fun read_evidence path : evidence =
     let
       val text = Base.read_probe_sidecar path Base.probe_metadata_limit "checked declaration evidence exceeds 16 MiB"
       val declarations = ref []
       val context_parents = ref (Binarymap.mkDict Int.compare)
-      fun compare_parent ((a, b), (c, d)) =
-        case String.compare (a, c) of EQUAL => String.compare (b, d) | order => order
-      val recorded = ref (Redblackset.empty compare_parent)
+      val recorded = ref (Redblackset.empty parent_compare)
       fun parents fields =
         let val pairs = map parse_parent fields
         in recorded := Redblackset.addList (!recorded, pairs); pairs end
@@ -755,7 +763,41 @@ struct
         end
     in List.mapPartial point handles end
 
-  fun write (slot as {store, path, high_water} : slot)
+  fun new_generation ({path, ...} : slot) generation replace =
+    let
+      val dir = Path.dir path
+      fun stale () =
+        Option.getOpt (CheckpointStorage.evicted_checked_generation dir, "") >= generation orelse
+        Option.getOpt (CheckpointStorage.checked_generation dir, "") >= generation
+    in
+      if stale () then NONE
+      else
+        let
+          val lock = HolbuildFileLock.acquire_exclusive_path_wait {path = Path.concat (dir, ".write.lock")}
+          fun update () = if stale () then NONE else SOME (replace ())
+        in
+          (update () before HolbuildFileLock.release lock)
+          handle e => (HolbuildFileLock.release lock; raise e)
+        end
+    end
+
+  fun accept_cached (slot as {path, ...} : slot) {generation, input_key, deps_output_key, heap_key} =
+    let
+      fun replace () =
+        if not (CheckpointStorage.file_exists path) then false
+        else
+          case KV.lines (Base.read_text path) of
+              header :: _ :: rows =>
+                if KV.find "input-key" rows = SOME input_key andalso
+                   KV.find "deps_output_key" rows = SOME deps_output_key andalso
+                   KV.find "heap_key" rows = SOME heap_key andalso
+                   KV.find "runtime" rows = SOME (ProofSetup.runtime_identity ())
+                then (HolbuildFileUtil.write_text_atomic path (KV.render (header :: ("run=" ^ generation) :: rows)); true)
+                else false
+            | _ => false
+    in Option.getOpt (new_generation slot generation replace, true) end
+
+  fun write (slot as {store, path} : slot)
             {generation, attempt, inputs, action : Base.theory_action, source, source_hash, context_paths, resumed_chain,
              resume_before, declaration_ends, theorem_checkpoints, evidence : evidence, points, deps_output_key, heap_key, timeouts, preload_family} =
     let
@@ -795,6 +837,7 @@ struct
           val points = points @ carried_points
           val kept = Redblackset.addList (Redblackset.empty Int.compare, map #start contexts)
           val updated = Redblackset.addList (Redblackset.empty Int.compare, map #start declarations)
+          val ends = Redblackset.addList (Redblackset.empty Int.compare, declaration_ends)
           val prefix_rows =
             case previous of
                 SOME prior =>
@@ -802,7 +845,8 @@ struct
                      #runtime (#spec_parts (#inputs prior)) = #runtime (#spec_parts inputs) andalso
                      #deps_key prior = #deps_key action andalso #deps_output_key prior = deps_output_key
                   then List.filter (fn (d : declaration) => #finished d andalso
-                         #boundary d <= resume_before andalso not (Redblackset.member (updated, #start d)))
+                         #boundary d <= resume_before andalso Redblackset.member (ends, #boundary d) andalso
+                         not (Redblackset.member (updated, #start d)))
                          (#declarations prior)
                   else []
               | NONE => []
@@ -829,22 +873,13 @@ struct
               input_rows inputs @ map state_row contexts @ map state_row points @
               prefix_rows @ declaration_rows)
         in
-          HolbuildFileUtil.write_text_atomic high_water generation;
           HolbuildFileUtil.write_text_atomic path index;
           TheoryActions.touch_dir directory
         end
-      fun stale () =
-        CheckpointStorage.file_exists high_water andalso Base.read_text high_water >= generation
-      fun under_lease () =
-        if stale () then () else
-        let
-          val lock = HolbuildFileLock.acquire_exclusive_path_wait {path = Path.concat (Path.dir path, ".write.lock")}
-          fun replace () = if stale () then () else publish (read slot)
-        in
-          (replace () handle e => (HolbuildFileLock.release lock; raise e));
-          HolbuildFileLock.release lock
-        end
-    in CheckpointStorage.with_store_family_lease store family under_lease end
+    in
+      CheckpointStorage.with_store_family_lease store family
+        (fn () => ignore (new_generation slot generation (fn () => publish (read slot))))
+    end
 end
 
 type shared_context =
@@ -1345,11 +1380,13 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
            | e => (lookup := (case e of HolbuildRemoteCache.Unavailable _ => "unavailable" | _ => "stale");
                    Base.warn ("could not restore the shared heap: " ^ General.exnMessage e);
                    wipe (); no_files)
-    fun or_standalone (restored as {files = [], ...}) =
-          (case (if resumes andalso not (#heap_only ctx) then try_standalone () else NONE) of
-               SOME standalone => standalone
-             | NONE => restored)
-      | or_standalone restored = restored
+    val standalone_pending =
+      ref (resumes andalso not (#heap_only ctx) andalso List.exists (fn c => #kind c = "failed_prefix") candidates)
+    fun standalone_or fallback =
+      if not (!standalone_pending) then fallback ()
+      else
+        (standalone_pending := false;
+         case try_standalone () of SOME restored => restored | NONE => fallback ())
     fun restore_record heap text =
       let
         val path = local_record_path store heap (#record_key ctx)
@@ -1446,7 +1483,7 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
                fun rest resumable =
                  case first_window heap resumable of
                      SOME restored => restored
-                   | NONE => if modules_given_up () then given_up () else try_heap heap
+                   | NONE => if modules_given_up () then given_up () else standalone_or (fn () => try_heap heap)
                fun leading_prefixes (c :: cs) =
                      if #kind c = "failed_prefix"
                      then let val (prefixes, others) = leading_prefixes cs in (c :: prefixes, others) end
@@ -1495,11 +1532,11 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
                 val _ = modules_ok := SOME true
                 val restored = case try_local_record heap of
                                    SOME restored => restored
-                                 | NONE => try_heap heap
+                                 | NONE => standalone_or (fn () => try_heap heap)
               in
                 if Option.isSome (#heap restored) then
                   (lookup := "staged"; add_restore_step "rststagedn" 1; SOME restored)
-                else (modules_ok := NONE; NONE)
+                else (modules_ok := NONE; if null (#files restored) then NONE else SOME restored)
               end
           end
         fun try_marker marker =
@@ -1535,7 +1572,8 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
                    case heap of NONE => no_files | SOME entry => restore_heap entry
                  end)
         | SOME entry => (lookup := "hit"; restore_heap entry)
-    val {heap, files} = or_standalone initial
+    val {heap, files} =
+      if null (#files initial) then standalone_or (fn () => initial) else initial
   in
     shared_heap_line "lookup" theory heap_key (!lookup);
     {heap = heap, files = files, stale = !stale, missing = !missing, poisoned = !poisoned,

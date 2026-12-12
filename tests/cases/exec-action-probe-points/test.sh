@@ -680,6 +680,26 @@ for share in share-heaps share-deps-heap; do
   [[ $(exec_action_phase_ms "$share-reused" keptfilebytes) == "$shared_bytes" ]]
 done
 
+# A standalone prefix written while using a shared heap is still discoverable.
+mv "$seed_cache" "$tmpdir/shared-prefix-seed-worker"
+link_hol_toolchain_cache "$seed_cache"
+write_action_theorem "$project" D P shared_preload_prefix 'ALL_TAC >> FAIL_TAC "shared preload prefix"'
+shared_failure_spec=$(dependent_spec --checkpoint-seconds 0)
+run_exec_action_worker shared-prefix-failure "$seed_cache" "$shared_failure_spec" "$seed_cwd" \
+  --checkout shared-prefix --share-heaps
+expect_exec_action shared-prefix-failure 1 "status=failed" "failure=proof"
+[[ $(exec_action_phase_ms shared-prefix-failure resdepsn) == 1 ]]
+require_grep 'checkpoints=1$' "$tmpdir/shared-prefix-failure.log"
+mv "$seed_cache" "$tmpdir/shared-prefix-failed-worker"
+link_hol_toolchain_cache "$seed_cache"
+replace_once "$project/src/DScript.sml" 'FAIL_TAC "shared preload prefix"' 'ACCEPT_TAC TRUTH'
+exec_action_client action-spec --upload --checkpoint-seconds 0 DTheory > "$tmpdir/shared-prefix-resume.batch"
+shared_resume_spec=$(action_field "$tmpdir/shared-prefix-resume.batch" marked:DTheory 4)
+run_exec_action_worker shared-prefix-resume "$seed_cache" "$shared_resume_spec" "$seed_cwd" --share-heaps
+expect_exec_action shared-prefix-resume 0 "status=built"
+[[ $(exec_action_phase_ms shared-prefix-resume resfpn) == 1 ]]
+require_grep 'restored shared standalone failed_prefix checkpoint' "$tmpdir/shared-prefix-resume.log"
+
 # A partial staged sidecar must never become an immutable generation.
 write_action_theorem "$project" D P d_thm 'cheat'
 cat >> "$project/src/DScript.sml" <<'SML'
@@ -711,3 +731,20 @@ require_grep 'incomplete probe point metadata' "$tmpdir/truncated.log"
 [[ $(exec_action_phase_ms truncated checkpointsaves) -gt 0 ]]
 find "$cache/checkpoint-store" -name '*.gen' | LC_ALL=C sort > "$tmpdir/after.gen"
 cmp "$tmpdir/before.gen" "$tmpdir/after.gen"
+
+# Returning to already cached text advances the same checkout without a new save.
+worker cache-cycle-a "$spec_cached_check" --checkout rewind
+expect_exec_action cache-cycle-a 0 "status=cached"
+cp "$tmpdir/first.sml" "$source_file"
+printf '\nval cache_cycle_b = ();\n' >> "$source_file"
+spec_cache_cycle_b=$(edit_spec cache-cycle-b --check-only --checkpoint-seconds 0)
+rewind_cache=$tmpdir/worker-cache-cycle-a
+rewind_cwd=$tmpdir/cwd-cache-cycle-a
+run_exec_action_worker cache-cycle-b "$rewind_cache" "$spec_cache_cycle_b" "$rewind_cwd" --checkout rewind
+expect_exec_action cache-cycle-b 0 "status=built"
+rewind_index=$(printf '%s\n' "$rewind_cache"/checkpoint-store/checked-*/current)
+require_grep "^source=$(sha256sum "$source_file" | cut -d' ' -f1)$" "$rewind_index"
+run_exec_action_worker cache-cycle-return "$rewind_cache" "$spec_cached_check" "$rewind_cwd" --checkout rewind
+expect_exec_action cache-cycle-return 0 "status=cached"
+[[ $(exec_action_phase_ms cache-cycle-return checkpointsaves) == 0 ]]
+require_grep "^source=$(sha256sum "$tmpdir/first.sml" | cut -d' ' -f1)$" "$rewind_index"
