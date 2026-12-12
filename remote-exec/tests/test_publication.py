@@ -3,27 +3,77 @@ from uuid import UUID
 
 import httpx
 import pytest
+import sqlalchemy as sa
 
 from helpers import (
     D1,
     D2,
     FakeCache,
+    WORKER,
     ac_key,
     claim_on,
     complete,
     locality_counts,
+    make_host_report,
+    post_claim,
     published,
     ran_on,
     result,
     run_on,
+    sql_listener,
     submit_as,
     wait_until,
 )
 from remote_exec import coordinator as coordinator_module
+from remote_exec.app import ClaimRequest
 from remote_exec.coordinator import Claim, Coordinator, HostReport, holds as holds_module
 from remote_exec.formats import FormatError, parse_result
 
 pytestmark = pytest.mark.usefixtures("fresh_rankings")
+
+
+async def test_committed_result_keeps_its_saver_when_followup_checkout_times_out(
+    http: httpx.AsyncClient, coordinator: Coordinator,
+) -> None:
+    host = make_host_report("saver")
+    await submit_as(http, "seed", "repeat")
+    builder = ClaimRequest(tier="standard", worker="builder", host=host)
+    source = await post_claim(http, builder.model_dump(mode="json"))
+    assert source.status_code == 200
+    token = source.json()["attempt_token"]
+    record = result("seed", "failed", "proof", publication="pending")
+    request = asyncio.current_task()
+    commits = 0
+
+    def committed(_conn: sa.Connection) -> None:
+        nonlocal commits
+        if asyncio.current_task() is request:
+            commits += 1
+
+    def checkout(
+        _conn: sa.engine.interfaces.DBAPIConnection,
+        _record: sa.pool.ConnectionPoolEntry,
+        _proxy: sa.pool.PoolProxiedConnection,
+    ) -> None:
+        if asyncio.current_task() is request and commits == 2:
+            raise sa.exc.TimeoutError("completion follow-up checkout")
+
+    with (
+        sql_listener(coordinator.engine.sync_engine, "commit", committed),
+        sql_listener(coordinator.engine.sync_engine, "checkout", checkout),
+    ):
+        response = await complete(http, token, record)
+    assert response.status_code == 503
+    assert (await complete(http, token, record)).status_code == 409
+    await published(http, token)
+
+    checker = ClaimRequest(tier="standard", kind="check", worker="checker", host_workers=16, host=host)
+    check = checker.model_dump(mode="json")
+    assert (await http.post("/v1/work/report", json=check, headers=WORKER)).status_code == 204
+    edit = await submit_as(http, "edit", "repeat")
+    granted = await post_claim(http, check)
+    assert granted.status_code == 200, granted.text
+    assert granted.json()["batch_id"] == str(edit)
 
 
 def test_a_result_says_whether_its_publication_is_pending() -> None:

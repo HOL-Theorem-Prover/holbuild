@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+from unittest.mock import Mock
 from uuid import UUID
 
 import pytest
@@ -42,15 +43,34 @@ def test_turnaround_release_survives_when_the_same_saver_returns() -> None:
         tracker.seen(host, "check", ["standard"], lambda: START, kind="check", host_workers=16)
     tracker.report(HostReport(id="b", memory_short=False, mem_available=18 << 30), lambda: START)
 
-    released = state.route_check(check, tracker, "a", frozenset(), START, 0)
+    released = state.route_check(check, tracker, "a", frozenset, START, 0)
     assert released.released == "target_short"
     assert state.track_check(check, released)
     halfway = START + timedelta(milliseconds=250)
-    moved = state.route_check(check, tracker, "b", frozenset(), halfway, 0.25)
+    moved = state.route_check(check, tracker, "b", frozenset, halfway, 0.25)
     assert moved.hosts == {"b"}
     assert state.track_check(check, moved)
 
     tracker.report(HostReport(id="a", memory_short=False, mem_available=18 << 30), lambda: halfway)
-    returned = state.route_check(check, tracker, "a", frozenset(), halfway, 0.25)
+    returned = state.route_check(check, tracker, "a", frozenset, halfway, 0.25)
     assert returned.offers("away", "ordinary")
     assert returned.dispatch("away") == "target_short"
+
+
+def test_first_check_placement_runs_only_while_the_hold_is_live() -> None:
+    state = holds.Holds()
+    tracker = HostTracker()
+    check = ReadyCheck(UUID(int=1), "standard", "input", "pkg:a", START)
+    first_hosts = Mock(return_value=frozenset({"host"}))
+    expiry = START + timedelta(seconds=holds.LOCALITY_HOLD_SECONDS)
+
+    route = state.route_check(check, tracker, None, first_hosts, START, 0)
+    assert route.hosts == {"host"}
+    assert route.until == expiry
+    first_hosts.assert_called_once_with()
+    first_hosts.reset_mock()
+
+    route = state.route_check(check, tracker, None, first_hosts, expiry, holds.LOCALITY_HOLD_SECONDS)
+    assert route.offers("away", "ordinary")
+    assert route.until is None
+    first_hosts.assert_not_called()

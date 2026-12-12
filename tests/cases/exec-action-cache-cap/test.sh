@@ -146,8 +146,8 @@ at 2001 "$checkpoints/OldScript.deps/key/deps_loaded.save"
 at 2005 "$checkpoints/NewScript.deps/key/deps_loaded.save"
 
 # Local cache entries: blob1 is shared, so it goes with entry2, its newest
-# user; a blob no entry names goes when it was last used, as an old one is
-# and a recent one isn't.
+# user. Past 5% of the limit, the entries and an old blob no entry names go,
+# but not one that may still be in flight.
 blob1=$(printf 1 | sha256sum | cut -d' ' -f1)
 blob2=$(printf 2 | sha256sum | cut -d' ' -f1)
 orphan=$(printf 3 | sha256sum | cut -d' ' -f1)
@@ -157,7 +157,14 @@ recent_orphan=$(printf 4 | sha256sum | cut -d' ' -f1)
 echo orphan > "$cache/blobs/$orphan"
 echo recent > "$cache/blobs/$recent_orphan"
 at 2000 "$cache/blobs/$orphan"
-at 2006 "$cache/blobs/$recent_orphan"
+mark_young() {
+  python3 - "$1" <<'PY'
+import os, sys, time
+when = time.time() - 10
+os.utime(sys.argv[1], (when, when))
+PY
+}
+mark_young "$cache/blobs/$recent_orphan"
 mkdir -p "$cache/actions/entry1" "$cache/actions/entry2"
 printf 'blob sig %s\n' "$blob1" > "$cache/actions/entry1/manifest"
 printf 'blob sig %s\nblob dat %s\n' "$blob1" "$blob2" > "$cache/actions/entry2/manifest"
@@ -168,8 +175,8 @@ printf 'old module\n' > "$cache/theory-modules/old.pmo"
 at 1999 "$cache/theory-modules/old.pmo"
 
 # 10 GB in all; a 6 GB cap with a 1 GB reserve leaves room for 5 GB, which
-# evicting everything but the pinned toolchain and the newest checkpoints
-# reaches (4 GB).
+# evicting the heaps but the pinned toolchain reaches; the 2 GB of entries
+# and blobs are over 5% of the cap, so they go too.
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
 absent=$(printf absent | sha256sum | cut -d' ' -f1)
 set +e
@@ -205,15 +212,26 @@ evicted "$cache/actions/entry2" "a cache entry needed to get under the cap"
 evicted "$cache/blobs/$blob1" "a blob whose entries were evicted"
 evicted "$cache/blobs/$blob2" "a blob whose entry was evicted"
 evicted "$cache/blobs/$orphan" "an old unreferenced blob"
-kept "$cache/blobs/$recent_orphan" "a recently used unreferenced blob"
+kept "$cache/blobs/$recent_orphan" "a young unreferenced blob"
 evicted "$cache/theory-modules/old.pmo" "an old compiled theory module"
-sweep=$(grep -E '^holbuild: worker cache sweep \(ms\): (wait=[0-9]+ )?walk=[0-9]+ families=[0-9]+ evict=[0-9]+ rewalk=[0-9]+; evicted \(families/apparent bytes\):( [a-z]+=[0-9]+/[0-9]+)+; resident \(apparent bytes\): store=[0-9]+ toolchain=[0-9]+ actions=[0-9]+ blobs=[0-9]+ modules=[0-9]+ action_entries=0 blob_entries=1$' \
+sweep=$(grep -E '^holbuild: worker cache sweep \(ms\): (wait=[0-9]+ )?walk=[0-9]+ families=[0-9]+ evict=[0-9]+ local_families=[0-9]+ local_evict=[0-9]+ rewalk=[0-9]+; evicted \(families/apparent bytes\):( [a-z]+=[0-9]+/[0-9]+)+; resident \(apparent bytes\): store=[0-9]+ toolchain=[0-9]+ actions=[0-9]+ blobs=[0-9]+ modules=[0-9]+ action_entries=0 blob_entries=1$' \
   "$tmpdir/exec.log") ||
   { echo "no step timing, eviction tally or resident sizes for the sweep" >&2; cat "$tmpdir/exec.log" >&2; exit 1; }
 for kind in toolchain checkpoint local module orphan; do
   grep -Eq " $kind=[1-9][0-9]*/[1-9][0-9]*" <<<"$sweep" ||
     { echo "the sweep's tally has no $kind eviction: $sweep" >&2; exit 1; }
 done
+# The resident sizes are the files' bytes after eviction.
+python3 - "$cache" "$sweep" <<'RESIDENT'
+import os, re, sys
+cache, line = sys.argv[1:]
+def files(root):
+    return sum(os.lstat(os.path.join(d, f)).st_size for d, _, fs in os.walk(root) for f in fs
+               if not os.path.islink(os.path.join(d, f)))
+logged = dict(re.findall(r" ([a-z]+)=([0-9]+)", line.split("; resident (apparent bytes):")[1]))
+for name, root in [("store", "checkpoint-store"), ("actions", "actions"), ("blobs", "blobs"), ("modules", "theory-modules")]:
+    assert int(logged[name]) == files(os.path.join(cache, root)), (name, logged[name], files(os.path.join(cache, root)))
+RESIDENT
 
 # Under the cap, the toolchain remains. Private checkpoints are still cleared
 # after the action, independently of the cap.
@@ -226,12 +244,13 @@ set -e
 evicted "$checkpoints/OldScript.deps" "private checkpoints under the cap"
 kept "$entry_pinned/weight" "an idle toolchain under the cap"
 
-# An evicted entry leaves the blobs a surviving entry still names.
+# Past 5% of the limit, entries and blobs are pruned to 2.5%, here the older
+# entry. An evicted entry leaves the blobs a surviving entry still names.
 cache2=$tmpdir/cache2
 shared=$(printf shared | sha256sum | cut -d' ' -f1)
 own=$(printf own | sha256sum | cut -d' ' -f1)
 sparse "$cache2/blobs/$shared" 1
-sparse "$cache2/blobs/$own" 1
+sparse "$cache2/blobs/$own" 2
 mkdir -p "$cache2/actions/older" "$cache2/actions/newer"
 printf 'blob sig %s\nblob dat %s\n' "$shared" "$own" > "$cache2/actions/older/manifest"
 printf 'blob sig %s\n' "$shared" > "$cache2/actions/newer/manifest"
@@ -242,11 +261,11 @@ mkdir -p "$cache2/action-locks/ol" "$cache2/action-locks/ne"
 : > "$cache2/action-locks/ne/newer.lock"
 set +e
 HOLBUILD_CACHE=$cache2 "$HOLBUILD_BIN" --remote-cache "$remote_url" exec-action "$absent" \
-  --result "$tmpdir/result" --cache-limit-gb 2 --cache-reserve-gb 0 > "$tmpdir/exec3.log" 2>&1
+  --result "$tmpdir/result" --cache-limit-gb 50 --cache-reserve-gb 0 > "$tmpdir/exec3.log" 2>&1
 set -e
 evicted "$cache2/actions/older" "the least recently used entry over the cap"
 evicted "$cache2/blobs/$own" "a blob only an evicted entry named"
-kept "$cache2/actions/newer" "an entry once the cache fits"
+kept "$cache2/actions/newer" "an entry once the prune got under 2.5% of the limit"
 kept "$cache2/blobs/$shared" "a blob a surviving entry names"
 evicted "$cache2/action-locks/ol/older.lock" "an evicted entry's action lock"
 kept "$cache2/action-locks/ne/newer.lock" "a surviving entry's action lock"
@@ -272,6 +291,7 @@ kept "$cache_sweep/actions/newer" "an entry once the cache fits"
 cache_blocked=$tmpdir/cache-blocked-commit
 mkdir -p "$cache_blocked/action-locks/commit.lock" "$cache_blocked/actions/older"
 sparse "$cache_blocked/checkpoints/OldScript.deps/key/deps_loaded.save" 2
+sparse "$cache_blocked/blobs/$own" 1
 printf 'blob dat %s\n' "$own" > "$cache_blocked/actions/older/manifest"
 at 2001 "$cache_blocked/actions/older/manifest"
 at 2002 "$cache_blocked/checkpoints/OldScript.deps/key/deps_loaded.save"
@@ -296,11 +316,7 @@ sparse "$cache3/blobs/$referenced" 2
 mkdir -p "$cache3/actions/newer"
 printf 'blob dat %s\n' "$referenced" > "$cache3/actions/newer/manifest"
 at 2000 "$cache3/actions/newer/manifest"
-python3 - "$cache3/blobs/$young" <<'YOUNG'
-import os, sys, time
-when = time.time() - 10
-os.utime(sys.argv[1], (when, when))
-YOUNG
+mark_young "$cache3/blobs/$young"
 set +e
 HOLBUILD_CACHE=$cache3 "$HOLBUILD_BIN" --remote-cache "$remote_url" exec-action "$absent" \
   --result "$tmpdir/result" --cache-limit-gb 2 --cache-reserve-gb 0 > "$tmpdir/young.log" 2>&1
@@ -316,9 +332,82 @@ HOLBUILD_CACHE=$cache3 "$HOLBUILD_BIN" --remote-cache "$remote_url" exec-action 
 set -e
 evicted "$cache3/blobs/$young" "a young orphan when nothing else could reach the target"
 
+# Over the cap with a heap and a small entry, the heap goes and the entry
+# stays unread, so no cone record on the host is invalidated.
+cache11=$tmpdir/cache11
+sparse "$cache11/checkpoint-store/family/heap" 2
+mkdir -p "$cache11/actions/small"
+printf 'blob sig %s\n' "$shared" > "$cache11/actions/small/manifest"
+generation=$cache11/action-locks/manifests.generation
+set +e
+HOLBUILD_CACHE=$cache11 "$HOLBUILD_BIN" --remote-cache "$remote_url" exec-action "$absent" \
+  --result "$tmpdir/result" --cache-limit-gb 1 --cache-reserve-gb 0 > "$tmpdir/heaps-first.log" 2>&1
+set -e
+evicted "$cache11/checkpoint-store/family" "a heap over the cap"
+kept "$cache11/actions/small" "a small entry while evicting a heap met the cap"
+[[ ! -e "$generation" ]] || { echo "evicting a heap bumped the manifest generation" >&2; exit 1; }
+grep -E '^holbuild: worker cache sweep \(ms\): (wait=[0-9]+ )?walk=[0-9]+ families=[0-9]+ evict=[0-9]+ rewalk=[0-9]+;' \
+  "$tmpdir/heaps-first.log" > /dev/null ||
+  { echo "the sweep read the cache entries to evict a heap" >&2; cat "$tmpdir/heaps-first.log" >&2; exit 1; }
+
+# A prune takes unmarked entries before those a cone marked within a day
+# depends on, and keeps the cone's bundle; a mark older than a day goes.
+cache12=$tmpdir/cache12
+bundle_text="dep theory t live/Live live"
+bundle=$(printf '%s\n' "$bundle_text" | sha256sum | cut -d' ' -f1)
+mkdir -p "$cache12/blobs" "$cache12/actions/live" "$cache12/actions/other" "$cache12/action-locks/cone-deps"
+printf '%s\n' "$bundle_text" > "$cache12/blobs/$bundle"
+live_blob=$(printf live | sha256sum | cut -d' ' -f1)
+other_blob=$(printf other | sha256sum | cut -d' ' -f1)
+stale_blob=$(printf stale | sha256sum | cut -d' ' -f1)
+sparse "$cache12/blobs/$live_blob" 1
+sparse "$cache12/blobs/$other_blob" 1
+sparse "$cache12/blobs/$stale_blob" 1
+sparse "$cache12/checkpoint-store/family/heap" 1
+printf 'blob dat %s\n' "$live_blob" > "$cache12/actions/live/manifest"
+printf 'blob dat %s\n' "$other_blob" > "$cache12/actions/other/manifest"
+: > "$cache12/action-locks/cone-deps/$bundle"
+: > "$cache12/action-locks/cone-deps/$stale_blob"
+at 2000 "$cache12/blobs/$bundle" "$cache12/action-locks/cone-deps/$stale_blob"
+at 2001 "$cache12/actions/live/manifest"
+at 2002 "$cache12/actions/other/manifest"
+at 2003 "$cache12/blobs/$stale_blob"
+set +e
+HOLBUILD_CACHE=$cache12 "$HOLBUILD_BIN" --remote-cache "$remote_url" exec-action "$absent" \
+  --result "$tmpdir/result" --cache-limit-gb 50 --cache-reserve-gb 0 > "$tmpdir/prune.log" 2>&1
+set -e
+evicted "$cache12/blobs/$stale_blob" "an old unreferenced blob in a prune"
+evicted "$cache12/actions/other" "an unmarked entry in a prune"
+kept "$cache12/actions/live" "an entry a marked cone depends on, once the prune got under 2.5%"
+kept "$cache12/blobs/$bundle" "a marked cone's bundle"
+kept "$cache12/checkpoint-store/family/heap" "a heap within the target in a prune"
+evicted "$cache12/action-locks/cone-deps/$stale_blob" "a cone mark older than a day"
+
+# A sweep that can evict nothing below an unreachable floor still says so and
+# marks its stamp, without measuring again.
+cache13=$tmpdir/cache13
+mkdir -p "$cache13"
+set +e
+HOLBUILD_CACHE=$cache13 "$HOLBUILD_BIN" --remote-cache "$remote_url" exec-action "$absent" \
+  --result "$tmpdir/result" --cache-limit-gb 1 --cache-reserve-gb 0 --cache-min-free-gb 1000000 \
+  > "$tmpdir/nothing.log" 2>&1
+set -e
+grep -q 'stays under the 1000000.0 GB free-space floor' "$tmpdir/nothing.log" ||
+  { echo "no floor warning from a sweep that evicted nothing" >&2; cat "$tmpdir/nothing.log" >&2; exit 1; }
+! grep -q 'rewalk=' "$tmpdir/nothing.log" ||
+  { echo "a sweep that evicted nothing measured again" >&2; exit 1; }
+assert_floor_handled() {
+  python3 - "$1/locks/worker-cache-cap-v3.state" <<'PY'
+import pathlib, sys
+floor = pathlib.Path(sys.argv[1]).read_text().split()[2]
+assert floor == "floor-handled", floor
+PY
+}
+assert_floor_handled "$cache13"
+
 # Reuse a recent shared measurement within the current target.
 cache4=$tmpdir/cache4
-sparse "$cache4/blobs/first" 1
+sparse "$cache4/checkpoint-store/first/heap" 1
 sweep4() {
   local status=0
   HOLBUILD_CACHE=$cache4 "$HOLBUILD_BIN" --remote-cache "$remote_url" exec-action "$absent" \
@@ -385,25 +474,25 @@ stamp_age 0
 cp "$state" "$tmpdir/small-state"
 mkdir -p "$cache4/checkpoint-store/family/nested"
 sparse "$cache4/checkpoint-store/family/nested/heap" 1
-sweep4 7 1
+sweep4 50 44
 cmp "$state" "$tmpdir/small-state" || { echo "small cap repeated a fresh shared scan" >&2; exit 1; }
 # Once the stamp expires, the scan counts apparent bytes, including nested
 # sparse growth.
 stamp_age 61
-sweep4 7 1
+sweep4 50 44
 python3 - "$state" <<'BYTES'
 import pathlib, sys
 assert sum(map(int, pathlib.Path(sys.argv[1]).read_text().split()[4::2])) >= 3 * 1024 ** 3
 BYTES
 # Private checkpoint bytes count towards the limit, so old shared data is
 # evicted; the private checkpoint itself is cleared after the action anyway.
-at 2000 "$cache4/blobs/first"
+at 2000 "$cache4/checkpoint-store/first"
 sparse "$cache4/checkpoints/pkg/PrivateScript.deps/key/deps_loaded.save" 98
 sweep4 100 1
 stamped_within "$state" 2 "private checkpoint growth caused eviction"
-evicted "$cache4/blobs/first" "old shared data before a new private checkpoint"
+evicted "$cache4/checkpoint-store/first" "old shared data before a new private checkpoint"
 evicted "$cache4/checkpoints/pkg/PrivateScript.deps" "private checkpoints after the action"
-sparse "$cache4/blobs/first" 1
+sparse "$cache4/checkpoint-store/first/heap" 1
 sparse "$cache4/checkpoint-store/family/nested/heap" 1
 sweep4 100 1
 # Expired, future-dated and malformed state must all fall back to a scan.
@@ -468,10 +557,10 @@ LOCK
 # A sibling's shared stamp must not omit modules in a store of this
 # container's own: a store not shared with the host's is measured live.
 cp "$state" "$tmpdir/pre-module-state"
-# Stamp an old 10 GB blob, so that the module takes the stamp past the limit
-# while evicting the blob alone gets back under the target.
-sparse "$cache4/blobs/first" 10
-at 2000 "$cache4/blobs/first"
+# Stamp an old 10 GB store family, so that the module takes the stamp past
+# the limit while evicting the family alone gets back under the target.
+sparse "$cache4/checkpoint-store/first/heap" 10
+at 2000 "$cache4/checkpoint-store/first"
 rm "$state"
 sweep4 200 1
 sparse "$cache5/theory-modules/large.pmo" 90
@@ -487,10 +576,10 @@ sizes = list(map(int, pathlib.Path(sys.argv[1]).read_text().split()[4::2]))
 assert sum(sizes[:4]) <= 2 * 1024 ** 3, f"the stamp after eviction holds {sizes[:4]} shared bytes"
 assert sizes[4] >= 90 * 1024 ** 3, f"the stamp's module root holds {sizes[4]} bytes, not this container's"
 OWN
-evicted "$cache4/blobs/first" "old shared data before a new private module"
+evicted "$cache4/checkpoint-store/first" "old shared data before a new private module"
 kept "$cache5/theory-modules/large.pmo" "private modules under the target"
 rm "$cache5/theory-modules/large.pmo"
-sparse "$cache4/blobs/first" 1
+sparse "$cache4/checkpoint-store/first/heap" 1
 # Refresh through the aliases, preserving coverage of their apparent bytes.
 python3 - "$state" <<'EXPIRE'
 import pathlib, sys
@@ -564,7 +653,7 @@ evicted "$cache7/blobs/old" "an oversized blob with a legacy GC lock"
 # GC may remove private modules while a cap sweep waits for its shared lock.
 cache8=$tmpdir/cache8
 sparse "$cache8/theory-modules/removed.pmo" 3
-sparse "$cache8/blobs/keep" 1
+sparse "$cache8/checkpoint-store/keep/heap" 1
 mkdir -p "$cache8/locks"
 python3 - "$HOLBUILD_BIN" "$cache8" "$remote_url" "$absent" "$tmpdir" <<'PRIVATE'
 import fcntl, os, pathlib, subprocess, sys
@@ -587,7 +676,7 @@ with open(pathlib.Path(cache) / "locks/gc.lock", "a") as lock:
             (pathlib.Path(cache) / "theory-modules/removed.pmo").unlink()
             fcntl.lockf(lock, fcntl.LOCK_UN)
             assert child.wait(timeout=30) == 4
-            assert (pathlib.Path(cache) / "blobs/keep").exists(), "stale private bytes caused eviction"
+            assert (pathlib.Path(cache) / "checkpoint-store/keep").exists(), "stale private bytes caused eviction"
         finally:
             if child.poll() is None:
                 child.kill()
@@ -659,10 +748,11 @@ done
 # An evicting sweep publishes its fresh walk before eviction, which can
 # outlast the stamp's life, so a sibling within the limit reuses it rather
 # than waiting on gc.lock. A FIFO manifest pauses the sweep as it reads the
-# cache entries to evict. The sibling has its own container root, as on a
+# cache entries to evict, here in a prune of blobs past 5% of the limit
+# while the heaps are within the target. The sibling has its own container root, as on a
 # host, so it doesn't wait on the evictor's action-root lock.
 evicting=$tmpdir/evicting
-sparse "$evicting/checkpoint-store/family/heap" 89
+sparse "$evicting/checkpoint-store/family/heap" 83
 sparse "$evicting/blobs/old" 6
 mkdir -p "$evicting/actions/held"
 mkfifo "$evicting/actions/held/manifest"
@@ -698,7 +788,7 @@ try:
     assert state.exists(), "the evicting sweep published no stamp before evicting"
     measured, total = stamp()
     assert time.time_ns() - measured < 60 * 10**9, "the stamp published before eviction is stale"
-    assert total >= 95 * gib, f"the stamp published before eviction holds {total} bytes, not the walk"
+    assert total >= 89 * gib, f"the stamp published before eviction holds {total} bytes, not the walk"
     argv, env = sweep("sibling", sibling)
     with open(pathlib.Path(tmp) / "sibling.log", "w") as log:
         try:
@@ -712,9 +802,9 @@ finally:
     if evictor.poll() is None:
         evictor.kill()
         evictor.wait()
-assert not (cache / "blobs/old").exists(), "the sweep kept old data over the target"
-assert (cache / "checkpoint-store/family/heap").exists(), "the sweep evicted past the target"
-assert stamp()[1] <= 90 * gib, "the stamp after eviction still holds the pre-eviction walk"
+assert not (cache / "blobs/old").exists(), "the prune kept an old blob past 5% of the limit"
+assert (cache / "checkpoint-store/family/heap").exists(), "the prune evicted a heap within the target"
+assert stamp()[1] <= 85 * gib, "the stamp after eviction still holds the pre-eviction walk"
 EVICTING
 
 # The host-shared theory-modules store is the stamp's fifth root, in a stamp
@@ -749,8 +839,8 @@ MODULES
 # over what's free with it, so evicting it is enough, with the rest as room
 # for other writers on the disk.
 rm -rf "$cache10/theory-modules"
-mkdir -p "$cache10/blobs"
-python3 - "$cache10/blobs/2002" <<'REAL'
+mkdir -p "$cache10/checkpoint-store/2002"
+python3 - "$cache10/checkpoint-store/2002/heap" <<'REAL'
 import os, sys
 fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT, 0o644)
 os.posix_fallocate(fd, 0, 2 * 1024 ** 3)
@@ -771,11 +861,11 @@ DISK
 }
 read -r floor family <<< "$(disk)"
 for year in 2001 2003; do
-  sparse "$cache10/blobs/$year" "$family"
+  sparse "$cache10/checkpoint-store/$year/heap" "$family"
 done
-at 2001 "$cache10/blobs/2001"
-at 2002 "$cache10/blobs/2002"
-at 2003 "$cache10/blobs/2003"
+at 2001 "$cache10/checkpoint-store/2001"
+at 2002 "$cache10/checkpoint-store/2002"
+at 2003 "$cache10/checkpoint-store/2003"
 limit=$((family * 2 + 100))
 # A fresh stamp without the floor is no reason to skip a sweep below it.
 sweep10 "$limit"
@@ -783,9 +873,9 @@ cp "$cache10/locks/worker-cache-cap-v3.state" "$tmpdir/floor-ok-state"
 sweep10 "$limit" --cache-min-free-gb "$floor"
 ! cmp -s "$cache10/locks/worker-cache-cap-v3.state" "$tmpdir/floor-ok-state" ||
   { echo "a stamp without the floor was reused below it" >&2; exit 1; }
-evicted "$cache10/blobs/2001" "the oldest family below the free-space floor"
-evicted "$cache10/blobs/2002" "the family that frees the disk when the evicted bytes freed none"
-kept "$cache10/blobs/2003" "a family once statvfs said the floor was met"
+evicted "$cache10/checkpoint-store/2001" "the oldest family below the free-space floor"
+evicted "$cache10/checkpoint-store/2002" "the family that frees the disk when the evicted bytes freed none"
+kept "$cache10/checkpoint-store/2003" "a family once statvfs said the floor was met"
 ! grep -q 'free-space floor' "$tmpdir/floor.log" ||
   { echo "a warning that a floor the sweep met stays unmet" >&2; cat "$tmpdir/floor.log" >&2; exit 1; }
 
@@ -793,17 +883,13 @@ kept "$cache10/blobs/2003" "a family once statvfs said the floor was met"
 # so in its stamp, and siblings neither sweep again nor wait on gc.lock for it
 # while the stamp is fresh.
 sweep10 "$limit" --cache-min-free-gb 1000000
-evicted "$cache10/blobs/2003" "an evictable family below an unreachable floor"
+evicted "$cache10/checkpoint-store/2003" "an evictable family below an unreachable floor"
 grep -q 'stays under the 1000000.0 GB free-space floor' "$tmpdir/floor.log" ||
   { echo "no warning that the floor stays unmet" >&2; cat "$tmpdir/floor.log" >&2; exit 1; }
-python3 - "$cache10/locks/worker-cache-cap-v3.state" <<'HANDLED'
-import pathlib, sys
-floor = pathlib.Path(sys.argv[1]).read_text().split()[2]
-assert floor == "floor-handled", floor
-HANDLED
+assert_floor_handled "$cache10"
 cp "$cache10/locks/worker-cache-cap-v3.state" "$tmpdir/handled-state"
-sparse "$cache10/blobs/2004" 1
-at 2004 "$cache10/blobs/2004"
+sparse "$cache10/checkpoint-store/2004/heap" 1
+at 2004 "$cache10/checkpoint-store/2004"
 python3 - "$HOLBUILD_BIN" "$cache10" "$remote_url" "$absent" "$tmpdir" "$limit" <<'CONVOY'
 import fcntl, os, pathlib, subprocess, sys
 binary, cache, remote, absent, tmp, limit = sys.argv[1:]
@@ -822,4 +908,4 @@ with open(pathlib.Path(cache) / "locks/gc.lock", "a") as lock:
 CONVOY
 cmp "$cache10/locks/worker-cache-cap-v3.state" "$tmpdir/handled-state" ||
   { echo "a sibling swept again below a floor already handled" >&2; exit 1; }
-kept "$cache10/blobs/2004" "a family while the floor was already handled"
+kept "$cache10/checkpoint-store/2004" "a family while the floor was already handled"

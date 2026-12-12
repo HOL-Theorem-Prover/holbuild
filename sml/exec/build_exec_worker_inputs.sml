@@ -266,6 +266,11 @@ fun parse_action_spec bundle text : action_spec =
      action_text = action_text}
   end
 
+fun bundle_theory_keys text =
+  List.mapPartial
+    (fn line => case String.tokens (fn c => c = #" ") line of ["dep", "theory", _, _, key] => SOME key | _ => NONE)
+    (KV.lines text)
+
 fun text_values text prefix =
   List.mapPartial (KV.strip_prefix prefix) (KV.lines text)
 

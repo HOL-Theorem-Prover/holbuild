@@ -1,10 +1,10 @@
 """Process-local host reports, worker sightings and quarantine state."""
 
 from collections import Counter
-from collections.abc import Callable, Iterator, Set
+from collections.abc import Callable, ItemsView, Iterator, MutableMapping, Set, ValuesView
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import Literal, Protocol
 from uuid import UUID
 
 from remote_exec.formats import DISK_FLOOR, POST_RESULT_SECONDS, PROCESS_STOP_GRACE_SECONDS, Result, WorkerKind
@@ -87,6 +87,52 @@ class RoomAdmission:
     observation: Room | None = None
 
 
+class _Hosted(Protocol):
+    @property
+    def host(self) -> str | None: ...
+
+
+class _HostEntries[K, V: _Hosted](MutableMapping[K, V]):
+    def __init__(self) -> None:
+        self._entries: dict[K, V] = {}
+        self._by_host: dict[str | None, dict[K, V]] = {}
+
+    def __getitem__(self, key: K) -> V:
+        return self._entries[key]
+
+    def __setitem__(self, key: K, entry: V) -> None:
+        old = self._entries.get(key)
+        if old is not None and old.host != entry.host:
+            del self[key]
+        self._entries[key] = entry
+        self._by_host.setdefault(entry.host, {})[key] = entry
+
+    def __delitem__(self, key: K) -> None:
+        entry = self._entries.pop(key)
+        entries = self._by_host[entry.host]
+        del entries[key]
+        if not entries:
+            del self._by_host[entry.host]
+
+    def __iter__(self) -> Iterator[K]:
+        return iter(self._entries)
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def items(self) -> ItemsView[K, V]:
+        return self._entries.items()
+
+    def values(self) -> ValuesView[V]:
+        return self._entries.values()
+
+    def on_host(self, host: str, /) -> ItemsView[K, V]:
+        return self._by_host.get(host, {}).items()
+
+    def values_for(self, host: str | None, /) -> ValuesView[V]:
+        return self.values() if host is None else self._by_host.get(host, {}).values()
+
+
 class HostTracker:
     def __init__(self, checks_above_base_per_32: int = 3) -> None:
         self.reports: dict[str, HostObservation] = {}
@@ -94,11 +140,11 @@ class HostTracker:
         self.check_workers: dict[str, dict[str, WorkerSighting]] = {}
         self.host_bases: dict[str, int] = {}
         self.checks_above_base_per_32 = checks_above_base_per_32
-        self.leases: dict[UUID, HostLease] = {}
-        self.restored_leases: dict[UUID, RestoredLease] = {}
-        self.finishing: dict[tuple[str, str], FinishingAction] = {}
+        self.leases = _HostEntries[UUID, HostLease]()
+        self.restored_leases = _HostEntries[UUID, RestoredLease]()
+        self.finishing = _HostEntries[tuple[str, str], FinishingAction]()
         self.restored_bases_until: dict[str, datetime] = {}
-        self.pending: dict[UUID, HostLease] = {}
+        self.pending = _HostEntries[UUID, HostLease]()
         self.revoked: set[UUID] = set()
         self.activity: dict[tuple[str, str], WorkerActivity] = {}
         self.spans = FleetSpans()
@@ -199,7 +245,8 @@ class HostTracker:
         self, leases: list[RestoredLease], recent: list[RecentRoomAttempt], check_hosts: list[CheckHostBase],
         now: datetime, revocation_ttl: timedelta,
     ) -> None:
-        self.restored_leases = {lease.attempt_token: lease for lease in leases}
+        self.restored_leases.clear()
+        self.restored_leases.update((lease.attempt_token, lease) for lease in leases)
         busy = {(lease.host, lease.worker) for lease in leases}
         for attempt in recent:
             stopping = attempt.outcome == "revoked" and attempt.received_at is None
@@ -293,20 +340,26 @@ class HostTracker:
         return {host for host, _ in expired}
 
     def _room_leases(
-        self, now: datetime, *, include_pending: bool = False,
+        self, now: datetime, *, host: str | None = None, include_pending: bool = False,
     ) -> Iterator[HostLease | RestoredLease]:
-        yield from (lease for lease in self.restored_leases.values() if lease.expires_at > now)
+        yield from (lease for lease in self.restored_leases.values_for(host) if lease.expires_at > now)
         for leases in ((self.leases, self.pending) if include_pending else (self.leases,)):
             yield from (
-                lease for lease in leases.values()
+                lease for lease in leases.values_for(host)
                 if lease.room_active and (lease.expires_at is None or lease.expires_at > now)
             )
 
     def _active_children(
-        self, now: datetime, *, include_pending: bool = False,
+        self, now: datetime, *, host: str | None = None, include_pending: bool = False,
     ) -> Iterator[HostLease | RestoredLease | FinishingAction]:
-        yield from self._room_leases(now, include_pending=include_pending)
-        yield from (action for action in self.finishing.values() if action.expires_at > now)
+        yield from self._room_leases(now, host=host, include_pending=include_pending)
+        yield from (action for action in self.finishing.values_for(host) if action.expires_at > now)
+
+    def worker_leases(self, host: str, worker: str) -> Iterator[UUID]:
+        return (
+            token for leases in (self.leases, self.restored_leases)
+            for token, lease in leases.on_host(host) if lease.worker == worker
+        )
 
     def _room_limit(self, host: str, kind: WorkerKind) -> int | None:
         base = self.host_bases.get(host)
@@ -327,7 +380,7 @@ class HostTracker:
         """Return None for a host without a room limit."""
         limit = self._room_limit(host, kind)
         return None if limit is None else max(
-            0, limit - sum(lease.host == host for lease in self._active_children(now, include_pending=True)),
+            0, limit - sum(1 for _ in self._active_children(now, host=host, include_pending=True)),
         )
 
     def admit(
@@ -336,7 +389,7 @@ class HostTracker:
         host = grant.host
         limit = self._room_limit(host, grant.kind)
         if limit is not None:
-            local = [lease for lease in self._active_children(now, include_pending=True) if lease.host == host]
+            local = list(self._active_children(now, host=host, include_pending=True))
             if len(local) >= limit:
                 return RoomAdmission(False)
             self.pending[token] = grant
@@ -361,7 +414,7 @@ class HostTracker:
         if not (workers := self.check_workers.get(host)):
             return "no_check_worker"
         active = Counter(
-            lease.worker for lease in self._active_children(now, include_pending=include_pending) if lease.host == host
+            lease.worker for lease in self._active_children(now, host=host, include_pending=include_pending)
         )
         live = {
             worker for worker, sighting in workers.items()
@@ -445,8 +498,8 @@ class HostTracker:
         leases = self._active_children if consult_drain else self._room_leases
         return (
             any(
-                lease.host == host and (not consult_drain or not self.draining(host, lease.worker))
-                for lease in leases(now, include_pending=include_pending)
+                not consult_drain or not self.draining(host, lease.worker)
+                for lease in leases(now, host=host, include_pending=include_pending)
             )
             or any(
                 self._active(host, worker, now, consult_drain=consult_drain)

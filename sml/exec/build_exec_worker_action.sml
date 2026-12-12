@@ -593,7 +593,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           Diagnostics.result_text (spec_sha256, !input_key)
             {status = status, failure = failure, memory_cause = !Diagnostics.memory_cause, wall_ms = wall_ms, phases = phases,
              peak = !peak, log = log, log_inline = inline_log_hex failure log log_path, log_error = !log_error,
-             fallback = !fallback, pending = pending}
+             fallback = !fallback, pending = pending,
+             proof_attempt = if !Base.proof_footer_written andalso Option.isSome log then SOME attempt_id else NONE}
       in
         (case failure of
              SOME (_, msg) => HolbuildStatus.message_stderr ("holbuild: exec-action failed: " ^ msg ^ "\n")
@@ -766,11 +767,12 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val cone_record = if cone_records andalso light_hydrate then Option.map (Run.cone_record_path cache root tc) (#deps_bundle spec) else NONE
         val generation = Option.mapPartial (fn _ => Run.cone_generation cache) cone_record
         fun mark_cone_phase name = phases := (name, 1) :: !phases
+        fun mark_cone_bundle () = Option.app (WorkerCache.note_cone_bundle cache) (#deps_bundle spec)
         val known_cone =
           case (cone_record, generation) of
               (SOME path, SOME settled) =>
                 (case Run.read_cone_record cache path settled of
-                     Run.ConeRecorded cone => (mark_cone_phase "conehit"; SOME cone)
+                     Run.ConeRecorded cone => (mark_cone_bundle (); mark_cone_phase "conehit"; SOME cone)
                    | Run.ConeStale => (mark_cone_phase "conestale"; NONE)
                    | Run.ConeUnsettled => (mark_cone_phase "coneskip"; NONE)
                    | Run.ConeAbsent => NONE)
@@ -898,8 +900,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                                    not (null (!base_loaded))
                                 then
                                   (Actions.test_pause "HOLBUILD_TEST_CONE_WRITE_PAUSE";
-                                   phases := (if Run.write_cone_record cache path settled cone then "conewrite"
-                                              else "coneskip", 1) :: !phases)
+                                   if Run.write_cone_record cache path settled cone
+                                   then (mark_cone_bundle (); mark_cone_phase "conewrite")
+                                   else mark_cone_phase "coneskip")
                                 else ()
                             | _ => ()
                       in

@@ -7,7 +7,7 @@ from uuid import UUID
 
 import sqlalchemy as sa
 from pydantic import BaseModel, TypeAdapter
-from sqlalchemy.dialects.postgresql import aggregate_order_by, insert
+from sqlalchemy.dialects.postgresql import JSONB, aggregate_order_by, insert
 from sqlalchemy.ext.asyncio import AsyncConnection
 from sqlalchemy.sql.dml import Insert, ReturningInsert, ReturningUpdate, Update
 from sqlalchemy.sql.elements import ColumnClause
@@ -84,6 +84,7 @@ actions = sa.table(
     action_depth,
     action_last_claimed,
     sa.column("finished_at", ts),
+    sa.column("display_timings", JSONB()),
     sa.column("worker", string),
     sa.column("descendant_count", integer),
 )
@@ -1242,11 +1243,27 @@ async def write_spans(conn: AsyncConnection, opened: list[FleetSpan], closed: li
         )
 
 
-def set_action_state(batch: UUID, key: str, state: str, *, preserve_ready: bool) -> Update:
+def set_action_state(
+    batch: UUID,
+    key: str,
+    state: str,
+    *,
+    preserve_ready: bool,
+    proof_attempt: str | None,
+) -> Update:
+    display_timings = (
+        sa.null()
+        if proof_attempt is None
+        else sa.func.jsonb_build_object(sa.cast("proof_attempt", string), sa.cast(proof_attempt, string))
+    )
     return (
         actions.update()
         .where(action_batch == batch, action_key == key)
-        .values(state=state, ready_at=action_ready if preserve_ready or state != "waiting" else None)
+        .values(
+            state=state,
+            ready_at=action_ready if preserve_ready or state != "waiting" else None,
+            display_timings=display_timings,
+        )
     )
 
 

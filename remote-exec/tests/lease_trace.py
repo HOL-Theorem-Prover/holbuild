@@ -69,7 +69,7 @@ NESTED = {
     ("_end_lease", "give_back"),
     ("_end_lease", "_end_unheld"),
     ("_end_lease", "_finish_unheld_in_background"),
-    ("_finish_with_batch_lock", "_finish_when_done"),
+    ("_finish_with_batch_lock", "_read_completion_followups"),
     ("_finish_with_batch_lock", "finish_done"),
 }
 CROSS_ACTION_HELPERS = ("_requeue", "_skip", "_end_batch", "_cancel_unfinished", "_finish_if_done", "_add_edge")
@@ -77,7 +77,8 @@ WORKER_REQUESTS = ("heartbeat", "complete", "outlined")
 COORDINATOR_METHODS = (
     "submit", "cancel", "give_back", "release_unheld", "_end_unheld", "_finish_unheld_in_background",
     "release", "_release_batch", "_run_releases",
-    "_finish_peers", "_requeue_evicted", "fail_overdue", "finish_done", "_finish_when_done", "delete_expired", "sweep",
+    "_finish_peers", "_requeue_evicted", "fail_overdue", "finish_done", "_read_completion_followups", "delete_expired",
+    "sweep",
     "scale", "_run_scales", "_record_peak", "_log_counted", "queue", "changes", "get",
 )  # fmt: skip
 # The text of REVOKE_AHEAD up to its first parameter, which compiling leaves as it is.

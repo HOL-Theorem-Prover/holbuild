@@ -271,7 +271,8 @@ real_sha256sum=$(command -v sha256sum)
 mkdir -p "$tmpdir/bin"
 cat > "$tmpdir/bin/sha256sum" <<SH
 #!/bin/sh
-if [ "\$#" = 1 ] && [ "\$1" = "$project/src/helperLib.sml" ]; then
+if { [ "\$#" -eq 1 ] && [ "\$1" -ef "$project/src/helperLib.sml" ]; } ||
+   { [ "\$#" -eq 0 ] && [ /dev/stdin -ef "$project/src/helperLib.sml" ]; }; then
   echo hash >> "$tmpdir/library-hashes"
 fi
 exec "$real_sha256sum" "\$@"
@@ -290,8 +291,9 @@ printf '%s\n' spec:CTheory spec:BTheory spec:ATheory > "$tmpdir/expected-order.t
 cmp "$tmpdir/expected-order.txt" "$tmpdir/order.txt"
 PATH="$tmpdir/bin:$PATH" run_export --closure --load helperLib --output result \
   spec:CTheory spec:BTheory spec:CTheory spec:ATheory > "$tmpdir/shared.txt"
-[[ $(wc -l < "$tmpdir/library-hashes") -eq 1 ]] || {
-  echo 'shared library was hashed more than once during export' >&2; exit 1;
+hashes=$(wc -l < "$tmpdir/library-hashes")
+[[ $hashes -eq 1 ]] || {
+  echo "expected one shared library hash during export, saw $hashes" >&2; exit 1;
 }
 unset HOLBUILD_TEST_LIBCRYPTO
 

@@ -207,10 +207,12 @@ async def submit(
 
 
 async def submit_text(
-    http: httpx.AsyncClient, text: str, *, params: dict[str, str | int] | None = None, checkout: str | None = None
+    http: httpx.AsyncClient, text: str, *, params: dict[str, str | int] | None = None, checkout: str | None = None,
+    timeout: float | None = None,
 ) -> str:
     headers = CLIENT if checkout is None else {**CLIENT, "Holbuild-Checkout": checkout}
-    response = await http.post("/v1/batches", content=text, headers=headers, params=params)
+    response = await http.post("/v1/batches", content=text, headers=headers, params=params,
+                               timeout=httpx.USE_CLIENT_DEFAULT if timeout is None else timeout)
     assert response.status_code == 201, response.text
     return response.json()["batch_id"]
 
@@ -265,9 +267,11 @@ async def complete(http: httpx.AsyncClient, token: str, record: str) -> httpx.Re
     return await http.post(f"/v1/work/{token}/complete", content=record, headers=WORKER)
 
 
-async def complete_built(http: httpx.AsyncClient, cache: FakeCache, token: str, name: str) -> None:
+async def complete_built(
+    http: httpx.AsyncClient, cache: FakeCache, token: str, name: str, **extra: str
+) -> None:
     cache.keys.add(ac_key(name))
-    assert (await complete(http, token, result(name, "built"))).status_code == 200
+    assert (await complete(http, token, result(name, "built", **extra))).status_code == 200
 
 
 async def build(http: httpx.AsyncClient, cache: FakeCache, name: str) -> None:

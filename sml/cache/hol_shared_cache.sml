@@ -99,17 +99,39 @@ fun memo_by cache arg f () =
       | NONE => compute ()
   end
 
-val poly_version = memo_by (ref NONE) poly_command (fn poly =>
+fun resolve_poly_executable poly =
+  let val path = trim (command_output ("command -v " ^ quote poly))
+  in FS.fullPath path end
+
+val poly_executable_path = memo_by (ref NONE) poly_command resolve_poly_executable
+
+local
+val track_poly = ref false
+val version_probe = memo_by (ref NONE) poly_command (fn poly =>
   let
+    val observed = if !track_poly then
+        let val path = poly_executable_path ()
+        in Option.map (fn stamp => (path, stamp)) (HolbuildStatCache.regular_ident path) end
+      else NONE
     val run = HolbuildSpawn.run {program = poly, args = ["-v"], stderr = HolbuildSpawn.Merge}
+    val selection = Option.mapPartial (fn (path, stamp) =>
+      if resolve_poly_executable poly = path andalso HolbuildStatCache.regular_ident path = SOME stamp
+      then SOME (path, stamp) else NONE) observed
+      handle Error _ => NONE | OS.SysErr _ => NONE
   in
-    if HolbuildSpawn.succeeded run then trim (#output run)
+    if HolbuildSpawn.succeeded run then
+      {version = trim (#output run), selection = selection}
     else die ("command failed: " ^ quote poly ^ " -v\n" ^ #output run)
   end)
-
-val poly_executable_path = memo_by (ref NONE) poly_command (fn poly =>
-  let val path = trim (command_output ("command -v " ^ quote poly))
-  in FS.fullPath path end)
+in
+fun track_poly_selection () = track_poly := true
+fun poly_version () = #version (version_probe ())
+fun selected_poly () =
+  case #selection (version_probe ()) of
+      SOME (path, stamp) =>
+        if HolbuildStatCache.regular_ident path = SOME stamp then SOME (path, stamp) else NONE
+    | NONE => NONE
+end
 
 (* poly -v prints "Poly/ML 5.9.2 Release    RTS version: Arm64-5.9.2 (Git
    version v5.9.2)".  release is the text before "RTS version:", without the
@@ -464,11 +486,13 @@ fun analyser_source_dir () =
       SOME path => path
     | NONE => Path.concat(HolbuildRuntimePaths.runtime_root (), "sml/analyser")
 
-val analyser_source_hash = memo_by (ref NONE) analyser_source_dir (fn dir =>
+fun analyser_source_hash_with hash dir =
   HolbuildHash.string_sha256
     (String.concatWith "\n"
-       (map (fn rel => rel ^ "=" ^ HolbuildHash.file_sha256 (Path.concat(dir, rel)))
-            analyser_source_files)))
+       (map (fn rel => rel ^ "=" ^ hash (Path.concat(dir, rel))) analyser_source_files))
+
+val analyser_source_hash = memo_by (ref NONE) analyser_source_dir
+  (analyser_source_hash_with HolbuildHash.file_sha256)
 
 fun analyser_key_material () =
   String.concatWith "\n"

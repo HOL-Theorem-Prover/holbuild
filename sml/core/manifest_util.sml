@@ -19,8 +19,11 @@ fun exists path =
   (FS.access(path, []) orelse FS.isLink path) handle OS.SysErr _ => false
 
 (* The manifest to use for the project rooted at dir, if it has one. *)
-fun select_manifest_in dir =
-  List.find exists (map (fn name => Path.concat(dir, name)) manifest_filenames)
+fun select_manifest_in_with absent dir =
+  List.find (fn path => exists path orelse (absent path; false))
+    (map (fn name => Path.concat(dir, name)) manifest_filenames)
+
+fun select_manifest_in dir = select_manifest_in_with (fn _ => ()) dir
 
 fun lookup table key = TOML.lookupInTable table key
 fun key_text key = String.concatWith "." key
@@ -118,11 +121,69 @@ fun required_string_array_field context table name =
              SOME xs => xs
            | NONE => die (context ^ "." ^ name ^ " must be a string array"))
 
+datatype checkout_observations =
+    Untracked
+  | ReadFacts of (string, string option) Binarymap.dict
+  | ConflictingRead of string
+
+val checkout_state = ref Untracked
+fun checkout_reads () = !checkout_state
+val path_env_names = ref (Binaryset.empty String.compare)
+
+fun track_checkout_reads () =
+  (checkout_state := ReadFacts (Binarymap.mkDict String.compare);
+   path_env_names := Binaryset.empty String.compare)
+
+fun checkout_read path text =
+  case !checkout_state of
+      ReadFacts reads =>
+        (case Binarymap.peek (reads, path) of
+             NONE => checkout_state := ReadFacts (Binarymap.insert (reads, path, text))
+           | SOME prior => if prior = text then () else checkout_state := ConflictingRead path)
+    | _ => ()
+
+fun forget_checkout_absence path =
+  case !checkout_state of
+      ReadFacts reads =>
+        (case Binarymap.peek (reads, path) of
+             SOME NONE => checkout_state := ReadFacts (#1 (Binarymap.remove (reads, path)))
+           | _ => ())
+    | _ => ()
+
+fun select_checkout_manifest_in dir = select_manifest_in_with (fn path => checkout_read path NONE) dir
+
+fun observed_table path text =
+  (checkout_read path (SOME text); TOML.fromString text)
+
+fun read_observed_table path =
+  case !checkout_state of
+      Untracked => TOML.fromString (HolbuildFileUtil.read_text path)
+    | _ => observed_table path (HolbuildFileUtil.read_regular_text path)
+
+fun read_table path =
+  case !checkout_state of
+      Untracked => TOML.fromFile path
+    | _ => read_observed_table path
+
+fun fingerprint_manifest path =
+  let fun optional read = SOME (read path) handle IO.Io _ => NONE
+  in
+    case !checkout_state of
+        Untracked => optional HolbuildFileUtil.read_text
+      | ConflictingRead _ => optional HolbuildFileUtil.read_regular_text
+      | ReadFacts reads =>
+          case Binarymap.peek (reads, path) of
+              SOME text => text
+            | NONE => optional HolbuildFileUtil.read_regular_text
+  end
+
 fun env_name_char c = Char.isAlphaNum c orelse c = #"_"
 fun env_value context name =
   if name = "" then die (context ^ " contains empty environment variable reference")
   else case OS.Process.getEnv name of
-           SOME value => value
+           SOME value =>
+             ((case !checkout_state of ReadFacts _ => path_env_names := Binaryset.add (!path_env_names, name) | _ => ());
+              value)
          | NONE => die (context ^ " references unset environment variable " ^ name)
 
 fun expand_env context text =

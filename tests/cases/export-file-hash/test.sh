@@ -13,6 +13,11 @@ mkdir -p "$tmpdir/bin"
 cat > "$tmpdir/bin/sha256sum" <<SH
 #!/bin/sh
 echo hash >> "$tmpdir/hashes"
+if [ -f "$tmpdir/replace" ]; then
+  path=\$(cat "$tmpdir/replace")
+  rm "$tmpdir/replace" "\$path"
+  mkfifo "\$path"
+fi
 exec "$real_sha256sum" "\$@"
 SH
 chmod +x "$tmpdir/bin/sha256sum"
@@ -25,18 +30,29 @@ use "sml/holbuild-script.sml";
 fun assert msg ok = if ok then () else raise Fail msg;
 fun write path char =
   let val out = TextIO.openOut path
-  in TextIO.output(out, CharVector.tabulate (70000, fn _ => char)); TextIO.closeOut out end;
+  in TextIO.output(out, CharVector.tabulate (256 * 1024, fn _ => char)); TextIO.closeOut out end;
 fun calls () =
   let val input = TextIO.openIn (tmp ^ "/hashes")
       val lines = TextIO.inputAll input before TextIO.closeIn input
   in length (String.tokens (fn c => c = #"\n") lines) end;
 val _ = (let
+  fun check_stream size =
+    let
+      val text = CharVector.tabulate (size, fn i => Char.chr (i mod 256))
+      fun produce feed =
+        let fun chunks i = if i < size then
+              let val count = Int.min (37, size - i)
+              in feed (String.substring (text, i, count)); chunks (i + count) end else ()
+        in chunks 0 end
+    in assert "streamed and direct SHA-256 differ" (HolbuildFileUtil.sml_stream_sha256 produce = HolbuildHash.string_sha256 text) end
+  val _ = List.app check_stream [0, 55, 56, 63, 64, 65, 4097]
   val path = tmp ^ "/library.sml"
   val _ = write path #"a"
   val old_time = OS.FileSys.modTime path
   val _ = OS.Process.sleep (Time.fromSeconds 2)
   val hash = #hash (HolbuildBuildExecRemoteClient.export_file_hash [])
   val first = hash path
+  val _ = assert "portable file hash differs" (first = HolbuildHash.string_sha256 (CharVector.tabulate (256 * 1024, fn _ => #"a")))
   val _ = assert "stable file was not reused" (hash path = first andalso calls () = 1)
   val _ = write path #"b"
   val _ = OS.FileSys.setTime(path, SOME old_time)
@@ -50,6 +66,9 @@ val _ = (let
   val _ = write path #"d"
   val _ = OS.FileSys.setTime(path, SOME old_time)
   val _ = assert "replacement file reused an old identity" (hash path <> first andalso calls () = 5)
+  val _ = HolbuildFileUtil.write_text (tmp ^ "/replace") fresh
+  val _ = (ignore (hash fresh); raise Fail "file replaced during hashing was accepted")
+          handle HolbuildBuildExecBase.Error _ => ()
 in print "export file hash tests passed\n" end)
 handle e => (TextIO.output(TextIO.stdErr, General.exnMessage e ^ "\n");
              OS.Process.exit OS.Process.failure);
@@ -57,7 +76,7 @@ SML
 
 # sha256sum calls count the hashes, so libcrypto is kept out.
 HOLBUILD_TEST_LIBCRYPTO=libholbuild-test-no-such-crypto.so \
-PATH="$tmpdir/bin:$PATH" EXPORT_HASH_TMP="$tmpdir" "${HOLBUILD_POLY:-poly}" \
+PATH="$tmpdir/bin:$PATH" EXPORT_HASH_TMP="$tmpdir" timeout -k 5 90 "${HOLBUILD_POLY:-poly}" \
   --gcthreads=1 --error-exit < "$tmpdir/check.sml" > "$tmpdir/check.log" 2>&1 || {
   cat "$tmpdir/check.log" >&2
   exit 1

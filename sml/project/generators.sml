@@ -345,17 +345,20 @@ fun run_selected package requested =
       end
   end
 
-fun settled_files cached_hash package =
+fun settled_files {marked} cached_hash package =
   let
     val root = HolbuildProject.package_root package
+    val stat = if marked then HolbuildStatCache.regular_ident else HolbuildStatCache.stat_ident
+    val read_metadata = if marked then File.read_regular_text else File.read_text_by_line
+    fun hash_file label path = if marked then File.hash_regular path else file_hash label path
     fun file_stamp path =
-      case HolbuildStatCache.stat_ident path of
+      case stat path of
           SOME stamp => stamp
         | NONE => die ("cannot stat generator file: " ^ path)
     fun read_stamped path stamp read =
       let val value = read path
       in
-        if HolbuildStatCache.stat_ident path = SOME stamp then value
+        if stat path = SOME stamp then value
         else die ("generator file changed while reading: " ^ path)
       end
     fun snapshot lookup path =
@@ -364,7 +367,7 @@ fun settled_files cached_hash package =
         val hash =
           case lookup path stamp of
               SOME hash => hash
-            | NONE => read_stamped path stamp (file_hash "generator file")
+            | NONE => read_stamped path stamp (hash_file "generator file")
       in
         (path, (stamp, hash))
       end
@@ -376,7 +379,7 @@ fun settled_files cached_hash package =
       in
         let
           val metadata_stamp = file_stamp metadata
-          val text = read_stamped metadata metadata_stamp File.read_text_by_line
+          val text = read_stamped metadata metadata_stamp read_metadata
           val lines = HolbuildKVCodec.lines text
           val paths = map (abs_under root) (HolbuildProject.generator_inputs generator) @ outputs
           fun verify lookup =
@@ -385,7 +388,7 @@ fun settled_files cached_hash package =
               fun hash_of label path =
                 case List.find (fn (p, _) => p = path) files of
                     SOME (_, (_, hash)) => hash
-                  | NONE => file_hash label path
+                  | NONE => hash_file label path
               val key = input_key_with hash_of package dep_results generator
             in
               if metadata_lines_up_to_date hash_of package generator key lines then SOME files else NONE

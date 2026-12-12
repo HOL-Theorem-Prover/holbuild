@@ -166,6 +166,7 @@ class Result:
     # The log of a final proof, tactic-timeout, script or timeout failure of at most INLINE_MAX_BYTES, hashing to
     # log_sha256, which exec-action --inline-log adds.
     log_inline: bytes | None = None
+    proof_attempt: str | None = None
 
 
 def sanitize_detail(text: str) -> str:
@@ -348,6 +349,13 @@ def _optional_pattern(fields: dict[str, str], name: str, pattern: re.Pattern[str
     return _expect(pattern, value, name) if value else None
 
 
+def _proof_attempt(fields: dict[str, str], log_sha256: str | None) -> str | None:
+    proof_attempt = _optional_pattern(fields, "proof-attempt", re.compile(r"[0-9A-F]{16}"))
+    if proof_attempt is not None and log_sha256 is None:
+        raise FormatError("proof-attempt requires a log")
+    return proof_attempt
+
+
 def parse_result(text: str) -> Result:
     """Parse the record written by holbuild exec-action --result."""
     fields = _result_fields(text)
@@ -386,4 +394,5 @@ def parse_result(text: str) -> Result:
         publication_deps=publication_scope == "deps",
         start_memory=_start_memory(fields["start-memory"]) if "start-memory" in fields else None,
         log_inline=_log_inline(fields["log-inline"], failure, log_sha256) if "log-inline" in fields else None,
+        proof_attempt=_proof_attempt(fields, log_sha256),
     )

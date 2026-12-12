@@ -798,6 +798,15 @@ fun start_in_background f =
    A speculative run (an outline or a proof on outlined parents) logs to
    speculative_log and leaves all outputs staged for the caller. It produces
    no theory module. *)
+val script_failure = ref (fn (_ : string * string * string) => ())
+
+fun observing_script_failure observe run =
+  let val previous = !script_failure
+  in
+    script_failure := observe;
+    (run () before script_failure := previous) handle e => (script_failure := previous; raise e)
+  end
+
 fun run_theory_action check_cancelled observe_child early_failure speculative_log cache_allowed policy tc root checkpoint_root base_context (action : Base.theory_action)
       {original_source, script_source = source_text} boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics =
   let
@@ -816,6 +825,7 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
     val parents_report = Path.concat(stage, "holbuild-theory-parents.txt")
     val mldeps_report = Path.concat(stage, "holbuild-theory-mldeps.txt")
     val timeout_marker = Path.concat(stage, "holbuild-tactic-timeout.txt")
+    val script_active = Path.concat(stage, Base.script_active_file)
     val log_dir = getOpt (speculative_log, Storage.current_log_dir root (#package action) logical)
     val checkpoint_base = action_checkpoint_base checkpoint_root action
     val deps_key = #deps_key action
@@ -836,12 +846,16 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
         ensure_theorem_checkpoint_parents theorem_checkpoints
       else ()
     val _ = Base.remove_file timeout_marker
+    val _ = if ProofSetup.probe_points_enabled policy then Base.remove_file script_active else ()
     val probe_config = Path.concat(stage, Base.probe_config_file)
     val probe_store = Storage.share_store (HolbuildCache.cache_root ())
     val probe_points_dir = checkpoint_base ^ ".points"
+    val probe_failure = Path.concat (probe_points_dir, Base.probe_failed_file)
     val source_hash = HolbuildHash.string_sha256 original_source
     val family = probe_family deps_key source_hash
     val probe_attempt = if ProofSetup.probe_points_enabled policy then Base.probe_attempt_id () else ""
+    val _ = Base.proof_footer_written := false
+    fun tactic_span decl first last = String.concatWith ":" (map Int.toString [decl, first, last])
     val _ =
       if ProofSetup.probe_points_enabled policy then
         (Base.remove_tree probe_points_dir;
@@ -855,6 +869,12 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
                        "runtime=" ^ ProofSetup.runtime_identity (), "inputs=" ^ probe_inputs action,
                        "plumbing=" ^ String.concatWith "," (probe_plumbing ()),
                        "action=" ^ input_key,
+                       "tactic_spans=" ^
+                         String.concatWith ","
+                           (map (fn ({theorem_start, tactic_start, tactic_end, ...} : HolbuildTheoryCheckpoints.boundary) =>
+                                   tactic_span theorem_start tactic_start tactic_end) boundaries @
+                            map (fn ({definition_start, tactic_start, tactic_end, ...} : HolbuildTheoryCheckpoints.termination) =>
+                                   tactic_span definition_start tactic_start tactic_end) termination_diagnostics),
                        "attempt=" ^ probe_attempt]))
       else ()
     val termination_repl = ProofSetup.termination_repl_output policy (SOME timeout_marker)
@@ -1008,18 +1028,33 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
       if not (ProofSetup.probe_points_enabled policy) then ()
       else
         let
-          val _ = if Storage.file_exists (Path.concat (probe_points_dir, Base.probe_failed_file))
+          val _ = if Storage.file_exists probe_failure
                   then raise Base.Error "the build could not record or save a probe point" else ()
           val handles_path = Path.concat (probe_points_dir, Base.probe_handles_file)
+          val execution_path = Path.concat (probe_points_dir, Base.proof_executions_file)
+          val execution_block = Base.proof_execution_block probe_attempt (Base.read_proof_executions execution_path)
+          val handles_limit = Base.proof_log_footer_limit - size execution_block - size (Base.probe_block [])
+          val _ = if handles_limit < 0 then
+                    raise Base.Error "the proof timing and probe points exceed the retained log tail"
+                  else ()
           val handles =
-            (let val handles = if Storage.file_exists handles_path then Base.probe_handles (Base.read_text handles_path) else []
+            (let val handles =
+                   Base.probe_handles (Base.read_probe_sidecar handles_path handles_limit)
              in publish_probe_points probe_store family probe_points_dir; handles end
              handle e => raise Base.Error ("could not store probe points: " ^ General.exnMessage e))
+          val footer = execution_block ^ Base.probe_block handles
         in
           Base.remove_file handles_path;
           List.app (fn line => HolbuildStatus.message_stdout (line ^ "\n")) handles;
           let val out = TextIO.openAppend build_log
-          in (HolbuildBoundedOutput.text (out, Base.probe_block handles); TextIO.closeOut out; refresh_current_log ()) end
+          in
+            (HolbuildBoundedOutput.text (out, footer);
+             TextIO.closeOut out;
+             refresh_current_log ();
+             Base.proof_footer_written := true;
+             Base.remove_file execution_path)
+            handle e => ((TextIO.closeOut out handle _ => ()); raise e)
+          end
         end
     fun finish_probe_points () = store_probe_points () handle e => (Base.probe_storage_failed := true; raise e)
     fun describe_failure msg =
@@ -1073,6 +1108,14 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
        ended while saving it. *)
     fun remove_promote_scratch () =
       if ProofSetup.promotes_preload policy then Base.remove_file (Base.promote_scratch_path preload) else ()
+    val running_child = ref (NONE : TheoryCache.child_observation ref option)
+    fun track_child observation = (running_child := SOME observation; observe_child observation)
+    fun script_failed () =
+      Storage.file_exists script_active andalso not (Storage.file_exists probe_failure) andalso
+      (case Option.mapPartial (fn child => #outcome (!child)) (!running_child) of
+           SOME {status, ...} =>
+             (case Posix.Process.fromStatus status of Posix.Process.W_EXITSTATUS code => code <> 0w0 | _ => false)
+         | NONE => false)
     fun run_child () =
       case attached of
           SOME join =>
@@ -1082,14 +1125,14 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
           (case preloaded of
                SOME {ready, release, admission, child, observation, ...} =>
                  (release ();
-                  observe_child observation;
+                  track_child observation;
                   case ready of
                       SOME ready => observe_failure ready on_ready admission child
                     | NONE => ignore (#wait child ()))
              | NONE =>
           let
             val observation = ref TheoryCache.unstarted_child
-            val _ = observe_child observation
+            val _ = track_child observation
             fun run ready =
               TheoryCache.run_hol_files_to_log_with_failure ready observation tc
               (TheoryCache.source_load_context (ProofSetup.checkpoint_target_enabled policy)
@@ -1145,6 +1188,9 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
         else
           let
             val failure_error = describe_failure msg
+            val _ = if ProofSetup.probe_points_enabled policy andalso
+                       (script_failed () orelse Storage.file_exists timeout_marker)
+                    then !script_failure (#package action, #relative_path action, logical) else ()
             val _ =
               (ProofSetup.run_failure_repl tc policy theorem_checkpoints (#failure_checkpoints run_spec) deps_loaded stage
                  (TheoryCache.checkpoint_failure_output log_dir stage)

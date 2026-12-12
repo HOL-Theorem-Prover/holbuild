@@ -80,19 +80,28 @@ fun split_parts text = fields_on sep_part text
 
 fun bad what = raise Error ("malformed plan record: " ^ what)
 
+fun marked_checkout () =
+  case HolbuildManifestUtil.checkout_reads () of HolbuildManifestUtil.Untracked => false | _ => true
+
 fun int_text n = Int.toString n
-fun parse_int text =
-  if text = "" orelse size text > 9 then bad ("expected a number, found " ^ text)
+fun bad_number text = bad ("expected a number, found " ^ text)
+fun parse_decimal text =
+  if text = "" then bad_number text
   else
     CharVector.foldl
       (fn (c, n) => if Char.isDigit c then 10 * n + (ord c - ord #"0")
-                    else bad ("expected a number, found " ^ text))
+                    else bad_number text)
       0 text
+    handle Overflow => bad_number text
+fun parse_int text = if size text > 9 then bad_number text else parse_decimal text
 fun large_text n = LargeInt.toString n
 fun parse_large text =
-  case LargeInt.fromString text of
-      SOME n => n
-    | NONE => bad ("expected a number, found " ^ text)
+  let val digits = if String.isPrefix "~" text then String.extract (text, 1, NONE) else text
+  in
+    if digits <> "" andalso CharVector.all Char.isDigit digits then
+      case LargeInt.fromString text of SOME n => n | NONE => bad_number text
+    else bad_number text
+  end
 
 fun bool_text true = "1"
   | bool_text false = "0"
@@ -108,7 +117,7 @@ fun stamp_text ({dev, ino, size, mtime_ns, ctime_ns} : stamp) =
 fun parse_stamp text : stamp =
   case split_parts text of
       [dev, ino, size, mtime, ctime] =>
-        {dev = dev, ino = ino, size = parse_int size,
+        {dev = dev, ino = ino, size = parse_decimal size,
          mtime_ns = parse_large mtime, ctime_ns = parse_large ctime}
     | _ => bad "stamp"
 
@@ -458,6 +467,7 @@ fun argument_text arg =
 fun fingerprint {project : HolbuildProject.t, graph, holdir, kernel_variant, targets} =
   let
     val target_args = map argument_text targets
+    fun manifest path = getOpt (HolbuildManifestUtil.fingerprint_manifest path, "\001")
     fun package_text package =
       [HolbuildProject.package_name package, HolbuildProject.package_root package,
        HolbuildProject.package_artifact_root package, HolbuildProject.package_manifest package,
@@ -466,13 +476,14 @@ fun fingerprint {project : HolbuildProject.t, graph, holdir, kernel_variant, tar
        String.concatWith "\002" (HolbuildProject.package_members package),
        String.concatWith "\002" (HolbuildProject.package_excludes package),
        String.concatWith "\002" (HolbuildProject.package_exclude_globs package),
-       getOpt (read_optional (HolbuildProject.package_manifest package), "\001")]
+       manifest (HolbuildProject.package_manifest package)]
   in
     HolbuildHash.string_sha256
       (BP.canonical_fields
         ([format, HolbuildVersion.version, OS.FileSys.getDir (), holdir,
           HolbuildHolToolchainConfig.kernel_variant_name kernel_variant,
-          getOpt (read_optional (OS.Path.concat (#root project, ".holconfig.toml")), "\001")] @
+          manifest (OS.Path.concat (#root project, ".holconfig.toml"))] @
+         (if marked_checkout () then ["marked-checkout-with-hol-sources"] else []) @
          BP.canonical_list "env" (BP.sort_strings (List.filter recorded_env_var (Posix.ProcEnv.environ ()))) @
          List.concat (map (fn package => BP.canonical_list "package" (package_text package))
                           (HolbuildProjectGraph.packages graph))))
@@ -482,15 +493,16 @@ fun fingerprint {project : HolbuildProject.t, graph, holdir, kernel_variant, tar
 fun inputs_part fingerprint =
   Substring.string (Substring.takel (fn c => c <> #"-") (Substring.full fingerprint))
 
+fun member_kind path =
+  if HolbuildFileUtil.is_dir path then "d"
+  else if HolbuildFileUtil.readable path then "f"
+  else "n"
+
 fun member_kinds graph =
   let
-    fun kind path =
-      if HolbuildFileUtil.is_dir path then "d"
-      else if HolbuildFileUtil.readable path then "f"
-      else "n"
     fun members package =
       map (fn member => let val path = HolbuildProject.abs_under (HolbuildProject.package_root package) member
-                        in (path, kind path) end)
+                        in (path, member_kind path) end)
         (HolbuildProject.package_members package)
   in
     List.concat (map members (List.filter (not o is_hol_package) (HolbuildProjectGraph.packages graph)))
@@ -565,6 +577,7 @@ val source_key = BP.source_key
 fun build dir ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, members, dirs,
                 stamps, index, targets} : context) prior plan keys : t * (unit -> unit) =
   let
+    val marked = marked_checkout ()
     val packages = HolbuildProjectGraph.packages graph
     val hol_roots = map HolbuildProject.package_root (List.filter is_hol_package packages)
     fun in_hol path = List.exists (fn root => under root path) hol_roots
@@ -649,12 +662,22 @@ fun build dir ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, m
       List.mapPartial
         (fn node =>
            let val path = #source_path (BP.source_of node)
-           in if in_hol path then NONE else SOME (path, BP.source_hash plan node) end)
+           in if in_hol path andalso not marked then NONE else SOME (path, BP.source_hash plan node) end)
         selected
     val expansions = BP.input_expansions plan
     val input_files = BP.input_hashes plan
+    val _ =
+      if marked then Option.app
+        (fn path => raise Unrecordable ("the plan read different versions of " ^ path)) (BP.changed_input plan)
+      else ()
+    fun insert_hash ((path, hash), map) =
+      case if marked then Binarymap.peek (map, path) else NONE of
+          SOME prior =>
+            if prior = hash then map
+            else raise Unrecordable ("the plan read different versions of " ^ path)
+        | NONE => Binarymap.insert (map, path, hash)
     val known_hashes =
-      List.foldl (fn ((path, hash), map) => Binarymap.insert(map, path, hash))
+      List.foldl insert_hash
         (Binarymap.mkDict String.compare) (source_files @ input_files)
     (* Do not record a graph that read an unsettled generator output or a file
        whose hash changed while planning. *)
@@ -671,7 +694,7 @@ fun build dir ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, m
       case Binarymap.peek (cached, path) of
           SOME (saved, hash) => if SC.same_ident (st, saved) andalso not (racy st) then SOME hash else NONE
         | NONE => NONE
-    val generators = map (HolbuildGenerators.settled_files cached_hash) generator_packages
+    val generators = map (HolbuildGenerators.settled_files {marked = marked} cached_hash) generator_packages
     val _ =
       case List.find (fn path => Option.isSome (Binarymap.peek (known_hashes, path)))
              (List.concat (map #unsettled_outputs generators)) of
@@ -711,24 +734,59 @@ fun build dir ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, m
         known_hashes
         generator_entries
     (* Restore also checks the generated SML source hashes. *)
+    val hash_generated = if marked then HolbuildFileUtil.hash_regular else HolbuildHash.file_sha256
     val file_hashes =
       List.foldl
         (fn (path, hashes) =>
            if Option.isSome (Binarymap.peek (hashes, path)) then hashes
-           else Binarymap.insert (hashes, path, HolbuildHash.file_sha256 path
+           else Binarymap.insert (hashes, path, hash_generated path
                                                handle _ => raise Unrecordable ("cannot read " ^ path)))
         known_and_generator_hashes
         (List.concat (map (BP.generated_sources plan) (BP.generated_source_owner_nodes plan)))
+    val prior_files =
+      List.foldl (fn (entry : file, map) => Binarymap.insert (map, #path entry, entry))
+        (Binarymap.mkDict String.compare)
+        (case prior of SOME (record : t) => if marked then #files record else [] | NONE => [])
+    fun verify path hash =
+      let val (opened, actual) = HolbuildFileUtil.hash_regular_with_stat path
+          handle IO.Io _ => raise Unrecordable ("cannot verify planned input: " ^ path)
+      in
+        if actual = hash then SC.ident_of_stat opened
+        else raise Unrecordable ("a planned input changed before recording: " ^ path)
+      end
+    fun file_stamp path hash =
+      if marked then
+        case (Binarymap.peek (prior_files, path), Binarymap.peek (stamps, path)) of
+            (SOME saved, SOME st) =>
+              if #hash saved = hash andalso SC.same_ident (#stamp saved, st) then st else verify path hash
+          | _ => verify path hash
+      else
+        case Binarymap.peek (generator_facts, path) of SOME (st, _) => st | NONE => stamp_of path
     val file_entries =
       map (fn (path, hash) =>
-             let val st = case Binarymap.peek (generator_facts, path) of
-                              SOME (st, _) => st
-                            | NONE => stamp_of path
+             let val st = file_stamp path hash
              in {path = path, stamp = st, racy = racy st, hash = hash} end)
         (Binarymap.listItems file_hashes)
+    fun note_input_dir ((path, observed), checked) =
+      let
+        val prior = Binarymap.peek (checked, path)
+        val st =
+          case prior of
+              SOME st => st
+            | NONE =>
+                if marked then
+                  (case stamp path of
+                       SOME st => st
+                     | NONE => raise Unrecordable ("cannot stat " ^ path))
+                else stamp_of path
+      in
+        if not marked orelse observed = SOME st then Binarymap.insert (checked, path, st)
+        else raise Unrecordable ("extra-input path changed after planning: " ^ path)
+      end
     val input_dir_entries =
-      map (fn path => let val st = stamp_of path in {path = path, stamp = st, racy = racy st} end)
-        (SI.sort_unique_strings (List.concat (map (fn (_, _, _, {dirs, ...}) => dirs) expansions)))
+      map (fn (path, st) => {path = path, stamp = st, racy = racy st})
+        (Binarymap.listItems (List.foldl note_input_dir (Binarymap.mkDict String.compare)
+          (List.concat (map (fn (_, _, _, {dirs, ...}) => dirs) expansions))))
     val dir_entries =
       map (fn (path, SOME st, entries) => {path = path, stamp = st, racy = racy st, entries = entries}
             | (path, NONE, _) => raise Unrecordable ("cannot stat " ^ path))
@@ -747,7 +805,7 @@ fun build dir ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, m
      generator_files = map #1 generator_entries,
      input_dirs = input_dir_entries,
      expansions = map (fn (package, base, decl, {files, dirs}) =>
-                         {package = package, base = base, decl = decl, files = files, dirs = dirs})
+                         {package = package, base = base, decl = decl, files = files, dirs = map #1 dirs})
                     expansions,
      sources = sources,
      roots = roots,
@@ -865,16 +923,21 @@ fun restore_record {graph, tc : HolbuildToolchain.t, fingerprint, start_ns} text
        generator made of it. *)
     val generator_files = Binaryset.addList (Binaryset.empty String.compare, #generator_files record)
     val rehashed = ref 0
+    fun hash_file path st =
+      case HolbuildManifestUtil.checkout_reads () of
+          HolbuildManifestUtil.Untracked => HolbuildHash.file_sha256 path
+        | _ => let val (opened, hash) = HolbuildFileUtil.hash_regular_with_stat path
+               in if same_stamp (st, SC.ident_of_stat opened) then hash else fall ("file changed while opening " ^ path) end
     val hashes =
       List.foldl
         (fn ({path, stamp = recorded, racy, hash} : file, map) =>
-           case stamp path of
-               NONE => fall ("file vanished: " ^ path)
+           case SC.regular_ident path of
+               NONE => fall ("not a regular file: " ^ path)
              | SOME st =>
                  (note_stamp path st;
                   if not racy andalso same_stamp (st, recorded) then Binarymap.insert(map, path, hash)
                   else
-                    let val now = HolbuildHash.file_sha256 path handle _ => fall ("cannot read " ^ path)
+                    let val now = hash_file path st handle IO.Io _ => fall ("cannot read " ^ path)
                     in
                       if now <> hash andalso Binaryset.member(generator_files, path)
                       then fall ("a generator's file changed: " ^ path)
@@ -994,7 +1057,8 @@ fun restore_record {graph, tc : HolbuildToolchain.t, fingerprint, start_ns} text
                 case recorded_expansion node decl of
                     NONE => ()
                   | SOME {package, base, decl, files, dirs} =>
-                      (BP.remember_input_expansion plan package base decl {files = files, dirs = dirs};
+                      (BP.remember_input_expansion plan package base decl
+                         {files = files, dirs = map (fn path => (path, Binarymap.peek (!stamps, path))) dirs};
                        List.app (fn (_, abs) => Option.app (BP.remember_input_hash plan abs) (hash_of abs)) files))
              (BP.extra_input_decls plan node))
         (BP.selected_nodes plan)

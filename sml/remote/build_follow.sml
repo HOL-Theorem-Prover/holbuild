@@ -45,7 +45,7 @@ fun note_done build_options node_with_input_key add key =
 fun is_proof_failure kind = kind = "proof" orelse kind = "tactic-timeout"
 
 fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, node_with_input_key,
-              prefetch_keys, deferred, record_pending, remote_only, build_theory_locally} =
+              prefetch_keys, deferred, record_pending, remote_only, record_proof_verdict, build_theory_locally} =
   let
     fun diagnose_proof node spans kind sha =
       HolbuildBuildExecRemoteClient.remote_proof_failure build_options tc project plan keys toolchain_key node
@@ -81,13 +81,16 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                       else if is_proof then
                         (warn_log ("; building " ^ name ^ " locally");
                          (HolbuildStatus.reporting_finished_only (fn () => build_theory_locally name);
+                          record_proof_verdict input_key;
                           Base.Error (name ^ " failed remotely: " ^ kind))
                          handle Thread.Interrupt => raise Thread.Interrupt | e => e)
                       else e
                     end
                 in
                   (SOME (Base.status_identity node), name,
-                   case error of SOME e => e | NONE => without_log (),
+                   case error of
+                       SOME e => (if is_proof then record_proof_verdict input_key else (); e)
+                     | NONE => without_log (),
                    Option.isSome previous andalso not (HolbuildStatus.json_mode ()))
                 end
         val _ = restore_finished_logs ()

@@ -16,7 +16,7 @@ export HOLBUILD_TEST_DEPS_BUNDLE_BYTES=0
 unset REMOTE_ONLY
 tmpdir=$(make_temp_dir)
 cleanup() {
-  rm -f "${state:-}/hang"
+  rm -f "${state:-$tmpdir}/hang" "${state:-$tmpdir}/hold"
   cleanup_pids TERM "${server_pid:-}" "${coordinator_pid:-}" "${held_pid:-}"
   cleanup_temp_dir "$tmpdir"
 }
@@ -52,6 +52,10 @@ awk '\$1 == "action" { print \$2, \$4, \$5 }' "\$1" | while read -r key spec the
     printf 'result\nstatus=failed\nfailure=%s\n' "\$(cut -d' ' -f2 "$state/fail-kind")" > "$state/result-\$key"
     rm "$state/fail-kind"
     exit 1
+  fi
+  if [[ -e "$state/skip-output" && "\$(cat "$state/skip-output")" == "\$theory" ]]; then
+    rm "$state/skip-output"
+    continue
   fi
   status=0
   HOLBUILD_CACHE="$tmpdir/worker-cache" "$HOLBUILD_BIN" --remote-cache "$remote_url" \
@@ -91,8 +95,15 @@ write_b() {
 check() {
   local name=$1 code=$2 status=0
   shift 2
-  (cd "$project" && echo "$BASHPID" > "$tmpdir/$name.pid" && HOLBUILD_COMMAND_RECORD="$tmpdir/$name.json" exec env HOLBUILD_COMMAND_RECORD_PID=$BASHPID \
-     "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --remote-cache "$remote_url" build --remote-exec "$coordinator" ${REMOTE_ONLY---remote-only} "$@" BTheory) \
+  local target=${build_target-BTheory}
+  local -a deadline=()
+  if [[ -n ${check_deadline:-} ]]; then deadline=(timeout -k 5 "$check_deadline"); fi
+  (cd "$project" && HOLBUILD_COMMAND_RECORD="$tmpdir/$name.json" exec "${deadline[@]}" bash -c '
+    echo "$BASHPID" > "$1"
+    shift
+    HOLBUILD_COMMAND_RECORD_PID=$BASHPID exec "$@"
+  ' _ "$tmpdir/$name.pid" "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --remote-cache "$remote_url" build \
+    --remote-exec "$coordinator" ${REMOTE_ONLY---remote-only} "$@" ${target:+"$target"}) \
     > "$tmpdir/$name.log" 2>&1 || status=$?
   if [[ $status -ne $code ]]; then
     echo "$name exited $status, wanted $code" >&2
@@ -689,3 +700,955 @@ require_grep '^Triviality replaced_statement:' "$project/src/BScript.sml"
 rm "$state/on-submit"
 sed -i 's/replaced_statement/invalid_statement/' "$project/src/BScript.sml"
 check_statement_failure statement-type invalid_statement
+
+# A marked verdict supplies the same checkout record to the quick route and
+# to a caller that cannot launch holbuild. Start with a two-action failure.
+project=$tmpdir/marked
+write_simple_project "$project" marked
+cat > "$project/src/AScript.sml" <<'SML'
+Theory A
+Ancestors integer
+Libs intLib
+
+Theorem arithmetic:
+  (1 : int) + 1 = 2
+Proof
+  intLib.ARITH_TAC
+QED
+
+Theorem a_thm:
+  T
+Proof
+  simp[]
+QED
+SML
+mkdir "$project/src/lib"
+echo 'structure CheckoutLib = struct end' > "$project/src/lib/CheckoutLib.sml"
+echo original > "$project/src/input.txt"
+mkdir -p "$tmpdir/script-target/sub"
+printf '(* not the checked script *)\n' > "$tmpdir/script-target/BScript.sml"
+ln -s "$tmpdir/script-target/sub" "$project/src/script-link"
+write_marked() {
+  write_b "$1" A "$2"
+  sed -i '/^Ancestors /a Libs CheckoutLib\n\nfun holbuild_extra_deps (_ : string list) = ()\nval _ = holbuild_extra_deps ["input.txt"]' "$project/src/BScript.sml"
+}
+validate_marked() {
+  PYTHONPATH="$HOLBUILD_ROOT/python" timeout 30 python3 - "$project" "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$@" <<'PY'
+import os
+import shutil
+import sys
+from contextlib import nullcontext
+from pathlib import Path
+from unittest.mock import patch
+
+from holbuild_checkout import validate_checkout
+
+project, executable, expected, *argv = sys.argv[1:]
+build_environment = dict(os.environ)
+os.environ["PATH"] = ""
+assert shutil.which("holbuild") is None
+alternate = os.environ.get("MARKED_OPEN_INPUT")
+watched = Path(project).resolve() / "src/input.txt"
+real_open = os.open
+redirected = False
+
+def open_input(path: str, flags: int) -> int:
+    global redirected
+    if alternate is not None and Path(path) == watched:
+        redirected = True
+        path = alternate
+    return real_open(path, flags)
+
+with patch("os.open", side_effect=open_input) if alternate else nullcontext():
+    record = validate_checkout(
+        Path(project), cwd=Path(project),
+        script=Path(os.environ.get("MARKED_SCRIPT", "src/BScript.sml")),
+        executable=Path(executable), argv=argv, environment=build_environment,
+    )
+assert not alternate or redirected, "extra-input open was not exercised"
+assert (record is not None) == (expected == "accept"), record
+if record:
+    assert record.theory == "marked:BTheory", record
+PY
+}
+marked_options=(--probes-may-follow)
+python_marked() {
+  local expected=$1
+  shift
+  validate_marked "$expected" --remote-cache "$remote_url" build --remote-exec "$coordinator" --remote-only \
+    "${marked_options[@]}" "$@" "${build_target:-BTheory}"
+}
+
+check_unverifiable_runtime() {
+  local name=$1
+  write_marked "$name" 'FAIL_TAC "unverifiable runtime verdict"'
+  check "$name-first" 1 "${marked_options[@]}"
+  require_grep 'unverifiable runtime verdict' "$tmpdir/$name-first.log"
+  local records=("$project/.holbuild/resubmit/"*)
+  [[ ${#records[@]} -eq 1 ]]
+  awk -F '\001' '/^C/ && NF == 9 && $9 == "" { found = 1 } END { exit !found }' "${records[0]}"
+  python_marked decline
+  check "$name-repeat" 1 "${marked_options[@]}"
+  resubmit "$name-repeat" declined "cannot confirm the Poly/ML runtime"
+}
+
+configured_poly=$(realpath "$(command -v "${HOLBUILD_POLY:-poly}")")
+(
+  cp -a "$project" "$tmpdir/opaque-checkout"
+  project=$tmpdir/opaque-checkout
+  export HOLBUILD_POLY=$tmpdir/opaque-poly HOLBUILD_CACHE=$tmpdir/opaque-cache
+  printf '#!/bin/sh\nexec "%s" "$@"\n' "$configured_poly" > "$HOLBUILD_POLY"
+  chmod +x "$HOLBUILD_POLY"
+  check marked-opaque-unseeded 75 "${marked_options[@]}"
+  key=$(sed -nE 's/.*toolchain key ([[:xdigit:]]{64}).*/\1/p' "$tmpdir/marked-opaque-unseeded.log")
+  [[ $key =~ ^[[:xdigit:]]{64}$ ]]
+  entry=$HOLBUILD_CACHE/hol-toolchains/$key
+  mkdir -p "$entry"
+  # The wrapper delegates to the original runtime. Reuse its prebuilt HOL
+  # images from a separate cache entry, leaving the shared cache untouched.
+  for file in hol build.ok theory-toolchain hol-source.manifest.toml hol-source.members analysers; do
+    ln -s "${HOLDIR%/*}/$file" "$entry/$file"
+  done
+  check_unverifiable_runtime marked-opaque
+)
+
+can_trace_poly() {
+  local loader_env loader
+  loader_env=$(compgen -e | awk '$0 == "GLIBC_TUNABLES" || ($0 ~ /^LD_/ && $0 != "LD_LIBRARY_PATH")')
+  [[ -z $loader_env && ! -e /etc/ld.so.preload && ! -L /etc/ld.so.preload ]] || return 1
+  [[ $(head -c 4 "$configured_poly") == $'\x7fELF' ]] || return 1
+  LD_DEBUG=libs "$configured_poly" -v >/dev/null 2>"$tmpdir/poly-loader.log" || return 1
+  awk '
+    /^[ \t]*[0-9]+:\t[ \t]*search path=/ {
+      sub(/^[ \t]*[0-9]+:\t[ \t]*search path=/, "")
+      sub(/\t.*/, "")
+      count = split($0, directories, ":")
+      if (!count) bad = 1
+      for (i = 1; i <= count; i++) if (directories[i] !~ /^\//) bad = 1
+    }
+    /^[ \t]*[0-9]+:\t[ \t]*(calling init: |trying file=|search cache=)/ {
+      sub(/^[ \t]*[0-9]+:\t[ \t]*(calling init: |trying file=|search cache=)/, "")
+      if ($0 !~ /^\//) bad = 1
+    }
+    END { exit bad }
+  ' "$tmpdir/poly-loader.log" || return 1
+  grep -Eq 'calling init: .*/libpolyml[.]so[.]' "$tmpdir/poly-loader.log" || return 1
+  loader=$(LC_ALL=C readelf -W -l -- "$HOLDIR/bin/hol" |
+    sed -n 's/^ *\[Requesting program interpreter: \([^]]*\)\]$/\1/p')
+  [[ $loader = /*/ld-linux* ]] &&
+    grep -Fq "calling init: $loader" "$tmpdir/poly-loader.log" &&
+    "$loader" --list "$HOLDIR/bin/hol" >"$tmpdir/hol-loader.log" 2>&1 &&
+    grep -Eq 'libpolyml[.]so[.][^ ]* => /' "$tmpdir/hol-loader.log"
+}
+
+if ! can_trace_poly; then
+  check_unverifiable_runtime marked-configured-poly
+  exit 0
+fi
+
+# A native executable with no interpreter must never run to obtain a trace.
+(
+  cp -a "$project" "$tmpdir/static-hol-project"
+  project=$tmpdir/static-hol-project
+  export HOLBUILD_CACHE=$tmpdir/static-hol-cache
+  built_entry=${HOLDIR%/*}
+  entry=$HOLBUILD_CACHE/hol-toolchains/${built_entry##*/}
+  mkdir -p "$entry/hol/bin"
+  shopt -s dotglob
+  for file in "$HOLDIR/"*; do
+    [[ ${file##*/} == bin ]] || ln -s "$file" "$entry/hol/"
+  done
+  for file in "$HOLDIR/bin/"*; do
+    [[ ${file##*/} == hol ]] || ln -s "$file" "$entry/hol/bin/"
+  done
+  for file in build.ok theory-toolchain hol-source.manifest.toml hol-source.members analysers; do
+    ln -s "$built_entry/$file" "$entry/$file"
+  done
+  cc -static -x c - -o "$entry/hol/bin/hol" \
+    "-DREAL_HOL=\"$HOLDIR/bin/hol\"" "-DTRACE_CALL=\"$tmpdir/static-hol-executed\"" <<'C'
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    (void)argc;
+    if (getenv("LD_TRACE_LOADED_OBJECTS") != NULL || getenv("LD_DEBUG") != NULL) {
+        FILE *marker = fopen(TRACE_CALL, "w");
+        if (marker != NULL) fclose(marker);
+        return 1;
+    }
+    execv(REAL_HOL, argv);
+    return 1;
+}
+C
+  check_unverifiable_runtime marked-static-hol
+  [[ ! -e "$tmpdir/static-hol-executed" ]]
+)
+
+# A prebuilt toolchain can still need to provision its HOL source manifest.
+(
+  cp -a "$project" "$tmpdir/cold-manifest-project"
+  project=$tmpdir/cold-manifest-project
+  export HOLBUILD_CACHE=$tmpdir/cold-manifest-cache
+  built_entry=${HOLDIR%/*}
+  entry=$HOLBUILD_CACHE/hol-toolchains/${built_entry##*/}
+  mkdir -p "$entry"
+  for file in hol build.ok theory-toolchain; do
+    ln -s "$built_entry/$file" "$entry/$file"
+  done
+  cp -a "$built_entry/analysers" "$entry/"
+  write_marked cold-manifest 'FAIL_TAC "first verdict with provisioned manifest"'
+  check marked-cold-manifest 1 "${marked_options[@]}"
+  require_grep 'first verdict with provisioned manifest' "$tmpdir/marked-cold-manifest.log"
+  require_file "$entry/hol-source.manifest.toml"
+  python_marked accept
+  check marked-cold-manifest-repeat 1 "${marked_options[@]}"
+  resubmit marked-cold-manifest-repeat submitted
+)
+
+write_marked first 'FAIL_TAC "marked first"'
+check marked-first 1 "${marked_options[@]}"
+resubmit marked-first declined "no re-submit record"
+python_marked accept
+MARKED_SCRIPT=src/script-link/../BScript.sml python_marked decline
+record_dir=$project/.holbuild/resubmit
+record=("$record_dir"/*)
+[[ ${#record[@]} -eq 1 ]]
+cp "${record[0]}" "$tmpdir/marked-original"
+
+mv "${record[0]}" "$tmpdir/marked-saved-record"
+mkfifo "${record[0]}"
+python_marked decline
+check_deadline=60 check marked-fifo-record 1 "${marked_options[@]}"
+resubmit marked-fifo-record declined "no matching re-submit record"
+mv "$tmpdir/marked-saved-record" "${record[0]}"
+
+mkfifo "$project/.holconfig.toml"
+python_marked decline
+check_deadline=60 check marked-fifo-config 1 "${marked_options[@]}"
+require_grep 'not a regular file' "$tmpdir/marked-fifo-config.log"
+rm "$project/.holconfig.toml"
+
+write_marked edit 'FAIL_TAC "marked edit"'
+ln -s missing-record "$record_dir/dangling-record"
+python_marked accept
+check marked-edit 1 "${marked_options[@]}"
+resubmit marked-edit submitted
+rm "$record_dir/dangling-record"
+marked_batch=$(awk '/^holbuild: remote batch / {print $NF; exit}' "$tmpdir/marked-edit.log")
+marked_spec=$(awk '$1 == "action" {print $4; exit}' "$state/$marked_batch.batch")
+require_grep '^deps-bundle ' "$tmpdir/remote/cas/$marked_spec"
+
+reset_marked_record() {
+  rm -f "$record_dir"/*
+  cp "$tmpdir/marked-original" "${record[0]}"
+}
+reject_marked() {
+  local name=$1
+  shift
+  python_marked decline "$@"
+  check "marked-$name" 1 "${marked_options[@]}" "$@"
+  resubmit "marked-$name" declined
+}
+
+for damage in T z a x stamp-time stamp-device stamp-inode stamp-size file-digest input-digest deps-digest runtime-digest \
+    missing-script duplicate-N missing-executable missing-poly missing-poly-runtime wrong-poly-runtime input-path \
+    empty-target missing-target-line unqualified-target wrong-source-package missing-preload \
+    legacy-row blank-line missing-tag no-final-newline; do
+  reset_marked_record
+  python3 - "${record[0]}" "$damage" "$project/src/input.txt" <<'PY'
+import os
+import sys
+from pathlib import Path
+
+path, damage = Path(sys.argv[1]), sys.argv[2]
+lines = path.read_bytes().split(b"\n")
+
+
+def row_index(prefix: bytes) -> int:
+    index, = (i for i, line in enumerate(lines) if line.startswith(prefix))
+    return index
+
+
+if damage == "legacy-row":
+    lines.insert(-2, b"bold\x01row")
+elif damage == "blank-line":
+    lines.insert(-2, b"")
+elif damage == "missing-tag":
+    lines.insert(-2, b"\x01untagged")
+elif damage == "no-final-newline":
+    lines.pop()
+elif damage in (
+    "deps-digest", "runtime-digest", "empty-target", "missing-target-line",
+    "unqualified-target", "wrong-source-package",
+):
+    index = row_index(b"p")
+    fields = lines[index].split(b"\x01")
+    if damage == "runtime-digest":
+        fields[0] = b"pinvalid"
+    elif damage == "empty-target":
+        fields[3] = b""
+    elif damage == "missing-target-line":
+        fields[3] = fields[3].split(b"\x02", 1)[1]
+    elif damage == "unqualified-target":
+        fields[3] = fields[3].replace(b"target marked:BTheory", b"target BTheory")
+    elif damage == "wrong-source-package":
+        fields[3] = fields[3].replace(b"source marked ", b"source other ")
+    else:
+        fields[2] = b"invalid"
+    lines[index] = b"\x01".join(fields)
+elif damage == "missing-preload":
+    index = row_index(b"N")
+    absent, bindings = lines[index][1:].split(b"\x01")
+    paths = absent.split(b"\x02")
+    paths.remove(b"/etc/ld.so.preload")
+    lines[index] = b"N" + b"\x01".join([b"\x02".join(paths), bindings])
+elif damage == "duplicate-N":
+    row, = (line for line in lines if line.startswith(b"N"))
+    lines.insert(-2, row)
+elif damage == "missing-script":
+    script = lines[row_index(b"S")][1:].split(b"\x01", 1)[0]
+    del lines[row_index(b"f" + script + b"\x01")]
+elif damage == "wrong-poly-runtime":
+    index = row_index(b"C")
+    invocation = lines[index].split(b"\x01")
+    del lines[row_index(b"u" + invocation[8] + b"\x01")]
+    invocation[8] = invocation[3]
+    lines[index] = b"\x01".join(invocation)
+elif damage in ("missing-executable", "missing-poly", "missing-poly-runtime", "input-digest", "input-path"):
+    invocation = lines[row_index(b"C")].split(b"\x01")
+    field = {"missing-poly": 3, "missing-poly-runtime": 8}.get(damage, 1)
+    index = row_index(b"u" + invocation[field] + b"\x01")
+    if damage == "input-digest":
+        fields = lines[index].split(b"\x01")
+        lines[index] = b"\x01".join([*fields[:2], b"0", b"invalid"])
+    elif damage == "input-path":
+        fields = lines[index].split(b"\x01")
+        fields[0] += b"/"
+        lines[index] = b"\x01".join(fields)
+    else:
+        del lines[index]
+elif damage in ("stamp-device", "stamp-inode", "stamp-size", "file-digest"):
+    index = row_index(b"f" + os.fsencode(sys.argv[3]) + b"\x01")
+    fields = lines[index].split(b"\x01")
+    if damage == "file-digest":
+        fields[2:] = [b"0", b"invalid"]
+    else:
+        stamp = fields[1].split(b"\x03")
+        if damage == "stamp-size":
+            stamp[2] = str(1 << 62).encode()
+        else:
+            stamp[1 if damage == "stamp-inode" else 0] = b"not-hex"
+        fields[1] = b"\x03".join(stamp)
+    lines[index] = b"\x01".join(fields)
+elif damage == "stamp-time":
+    index = row_index(b"T")
+    fields = lines[index].split(b"\x01")
+    stamp = fields[0].split(b"\x03")
+    stamp[3] = b"1_000"
+    fields[0] = b"\x03".join(stamp)
+    lines[index] = b"\x01".join(fields)
+elif damage in ("a", "x"):
+    lines[row_index(damage.encode())] += b"\x01extra"
+else:
+    field = damage.encode()
+    index = row_index(field)
+    _, tail = lines[index].split(b"\x01", 1)
+    lines[index] = field + b"invalid\x01" + tail
+path.write_bytes(b"\n".join(lines))
+PY
+  reject_marked "invalid-record-$damage"
+  resubmit "marked-invalid-record-$damage" declined "no matching re-submit record"
+done
+reset_marked_record
+
+python3 - "${record[0]}" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+rows = path.read_bytes().split(b"\n")
+index, = (i for i, row in enumerate(rows) if row.startswith(b"C"))
+rows[index] = rows[index].rsplit(b"\x01", 1)[0] + b"\x01"
+path.write_bytes(b"\n".join(rows))
+PY
+reject_marked no-runtime
+resubmit marked-no-runtime declined "cannot confirm the Poly/ML runtime"
+reset_marked_record
+
+# Exercise a tenth size digit in a stored stamp without allocating a GB file.
+python3 - "${record[0]}" "$project/src/input.txt" <<'PY'
+import os
+import sys
+from pathlib import Path
+
+path, watched = Path(sys.argv[1]), os.fsencode(sys.argv[2])
+lines = path.read_bytes().split(b"\n")
+index, = (i for i, line in enumerate(lines) if line.startswith(b"f" + watched + b"\x01"))
+entry = lines[index].split(b"\x01")
+stamp = entry[1].split(b"\x03")
+stamp[2] = b"1000000000"
+entry[1] = b"\x03".join(stamp)
+lines[index] = b"\x01".join(entry)
+path.write_bytes(b"\n".join(lines))
+PY
+python_marked accept
+check marked-large-stamp 1 "${marked_options[@]}"
+resubmit marked-large-stamp submitted
+reset_marked_record
+
+cp "$project/src/AScript.sml" "$tmpdir/marked-A"
+echo '(* changed ancestor *)' >> "$project/src/AScript.sml"
+reject_marked ancestor
+cp "$tmpdir/marked-A" "$project/src/AScript.sml"
+reset_marked_record
+
+cp "$project/src/lib/CheckoutLib.sml" "$project/src/CheckoutLib.sml"
+reject_marked shadow
+rm "$project/src/CheckoutLib.sml"
+reset_marked_record
+
+mv "$project/src/lib/CheckoutLib.sml" "$tmpdir/marked-lib"
+reject_marked removed
+mv "$tmpdir/marked-lib" "$project/src/lib/CheckoutLib.sml"
+reset_marked_record
+
+cp "$project/src/input.txt" "$tmpdir/original-input"
+echo changed > "$project/src/input.txt"
+# Python observes the changed input on stat but opens the original bytes
+# from another regular file. Both readers must decline this checkout.
+MARKED_OPEN_INPUT=$tmpdir/original-input reject_marked extra-input
+echo original > "$project/src/input.txt"
+reset_marked_record
+
+mv "$project/src/input.txt" "$tmpdir/marked-input"
+mkfifo "$project/src/input.txt"
+check_deadline=60 reject_marked fifo-input
+resubmit marked-fifo-input declined "not a regular file: $project/src/input.txt"
+require_grep "not a regular file: $project/src/input.txt" "$tmpdir/marked-fifo-input.log"
+rm "$project/src/input.txt"
+mv "$tmpdir/marked-input" "$project/src/input.txt"
+write_marked edit 'FAIL_TAC "marked edit"'
+reset_marked_record
+
+reject_marked option --tactic-timeout=4
+reset_marked_record
+
+chmod 000 "$project/src/BScript.sml"
+reject_marked unreadable-script
+chmod 644 "$project/src/BScript.sml"
+reset_marked_record
+
+# The worker read the staging inputs uploaded at submit, not the live file
+# present when the client wrote its verdict record.
+rm -f "$record_dir"/*
+write_marked input-race 'FAIL_TAC "marked input during submit"'
+printf 'printf "changed input of a different size\\n" > %q\n' "$project/src/input.txt" > "$state/on-submit"
+check marked-input-race 1 "${marked_options[@]}"
+rm "$state/on-submit"
+printf 'original\n' > "$project/src/input.txt"
+python_marked accept
+write_marked input-after-race 'FAIL_TAC "marked input restored"'
+check marked-input-after-race 1 "${marked_options[@]}"
+resubmit marked-input-after-race submitted
+reset_marked_record
+
+# Simulate a same-stat write during the scan's timestamp tick. Only the
+# digest disagrees, so accepting the racy stamp would miss the change.
+python3 - "${record[0]}" "$project/src/AScript.sml" <<'PY'
+import os
+import sys
+from pathlib import Path
+
+record, ancestor = Path(sys.argv[1]), Path(sys.argv[2])
+st = ancestor.stat()
+stamp = "\x03".join(map(str, (f"{st.st_dev:X}", f"{st.st_ino:X}", st.st_size, st.st_mtime_ns, st.st_ctime_ns)))
+lines = os.fsdecode(record.read_bytes()).split("\n")
+for i, line in enumerate(lines):
+    if line.startswith(f"f{ancestor}\x01"):
+        lines[i] = "\x01".join((f"f{ancestor}", stamp, "1", "0" * 64))
+        break
+else:
+    raise AssertionError("no ancestor stamp")
+record.write_bytes(os.fsencode("\n".join(lines)))
+PY
+reject_marked racy
+resubmit marked-racy declined "file changed: $project/src/AScript.sml"
+
+# A first passing build (even without a usable previous record) leaves one.
+rm -f "$record_dir"/*
+write_marked pass 'ACCEPT_TAC a_thm'
+check marked-pass 0 "${marked_options[@]}"
+python_marked accept
+echo "PASS marked verdict records and the in-process validator agree"
+
+rm -f "$record_dir"/*
+check marked-cached-pass 0 "${marked_options[@]}"
+python_marked accept
+
+rm -f "$record_dir"/*
+write_marked uncached 'FAIL_TAC "marked uncached local fallback"'
+REMOTE_ONLY= check marked-uncached 1 "${marked_options[@]}" --no-cache
+require_grep 'marked uncached local fallback' "$tmpdir/marked-uncached.log"
+[[ -z $(ls -A "$record_dir") ]]
+validate_marked decline --remote-cache "$remote_url" build --remote-exec "$coordinator" \
+  "${marked_options[@]}" --no-cache BTheory
+
+rm -f "$record_dir"/*
+write_marked local-failure 'FAIL_TAC "marked local failure"'
+local_code=0
+(cd "$project" && "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" build "${marked_options[@]}" BTheory) \
+  > "$tmpdir/marked-local.log" 2>&1 || local_code=$?
+[[ $local_code -eq 1 ]] || { cat "$tmpdir/marked-local.log" >&2; exit 1; }
+require_grep 'marked local failure' "$tmpdir/marked-local.log"
+validate_marked accept build "${marked_options[@]}" BTheory
+
+rm -f "$record_dir"/*
+sed -i '/^Theorem /,$d' "$project/src/BScript.sml"
+printf 'val _ = print "holbuild: could not record a probe point: script output\\n"\n' >> "$project/src/BScript.sml"
+printf 'val _ = raise Fail "marked local top-level failure"\n' >> "$project/src/BScript.sml"
+local_code=0
+(cd "$project" && "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" build "${marked_options[@]}" BTheory) \
+  > "$tmpdir/marked-local-top-level.log" 2>&1 || local_code=$?
+[[ $local_code -eq 1 ]] || { cat "$tmpdir/marked-local-top-level.log" >&2; exit 1; }
+require_grep 'marked local top-level failure' "$tmpdir/marked-local-top-level.log"
+validate_marked accept build "${marked_options[@]}" BTheory
+
+rm -f "$record_dir"/*
+sed -i '/^val _ = raise Fail /,$d' "$project/src/BScript.sml"
+cat >> "$project/src/BScript.sml" <<'SML'
+val _ = (print "marked nonzero exit\n"; TextIO.flushOut TextIO.stdOut; Posix.Process.exit 0w2)
+SML
+local_code=0
+(cd "$project" && "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" build "${marked_options[@]}" BTheory) \
+  > "$tmpdir/marked-local-exit.log" 2>&1 || local_code=$?
+[[ $local_code -eq 1 ]] || { cat "$tmpdir/marked-local-exit.log" >&2; exit 1; }
+require_grep 'marked nonzero exit' "$tmpdir/marked-local-exit.log"
+validate_marked accept build "${marked_options[@]}" BTheory
+write_marked scratch 'FAIL_TAC "marked scratch failure"'
+
+# The option spelling and the previous target's bytes can both stay the same
+# while another file becomes the one --scratch-input selects.
+rm -f "$record_dir"/*
+printf 'old scratch\n' > "$tmpdir/scratch-old"
+printf 'new scratch\n' > "$tmpdir/scratch-new"
+ln -s "$tmpdir/scratch-old" "$tmpdir/scratch-link"
+check marked-scratch 1 "${marked_options[@]}" --scratch-input "$tmpdir/scratch-link"
+python_marked accept --scratch-input "$tmpdir/scratch-link"
+ln -sfn "$tmpdir/scratch-new" "$tmpdir/scratch-link"
+reject_marked scratch-retarget --scratch-input "$tmpdir/scratch-link"
+resubmit marked-scratch-retarget declined "a checkout path changed"
+
+rm -f "$record_dir/"*
+ln -s "$project/src/BScript.sml" "$tmpdir/scratch-script"
+check marked-scratch-script 1 "${marked_options[@]}" --scratch-input "$tmpdir/scratch-script"
+python_marked accept --scratch-input "$tmpdir/scratch-script"
+write_marked scratch-script-edit 'FAIL_TAC "marked scratch script edit"'
+reject_marked scratch-script-edit --scratch-input "$tmpdir/scratch-script"
+resubmit marked-scratch-script-edit declined "file changed: $project/src/BScript.sml"
+
+# Replace the scratch file after its option was parsed, before capture.
+rm -f "$record_dir/"* "$project/.holbuild/plan/"*
+scratch_gate=$tmpdir/scratch-record-gate
+mkfifo "$scratch_gate"
+HOLBUILD_TEST_PLAN_RECORD_GENERATOR_GATE=$scratch_gate check marked-scratch-fifo 75 \
+  "${marked_options[@]}" --scratch-input "$tmpdir/scratch-new" &
+gated=$!
+timeout 120 bash -c 'exec 3>"$1"; mv "$2" "$2.saved"; mkfifo "$2"' _ "$scratch_gate" "$tmpdir/scratch-new"
+wait "$gated"
+require_grep "not a regular file: $tmpdir/scratch-new" "$tmpdir/marked-scratch-fifo.log"
+rm "$tmpdir/scratch-new"
+mv "$tmpdir/scratch-new.saved" "$tmpdir/scratch-new"
+python_marked decline --scratch-input "$tmpdir/scratch-new"
+
+# Turning off plan-cache writes still leaves a checkout record at a verdict.
+rm -f "$record_dir"/*
+rm -rf "$project/.holbuild/plan"
+HOLBUILD_PLAN_RECORD=off check marked-no-plan 1 "${marked_options[@]}"
+HOLBUILD_PLAN_RECORD=off python_marked accept
+[[ ! -e "$project/.holbuild/plan" ]]
+
+rm -f "$record_dir"/*
+cp "$project/src/input.txt" "$tmpdir/planned-input"
+gate=$tmpdir/checkout-file-record-gate
+mkfifo "$gate"
+(
+  cd "$project"
+  status=0
+  HOLBUILD_TEST_PLAN_RECORD_GENERATOR_GATE=$gate "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" \
+    build "${marked_options[@]}" --verbose BTheory || status=$?
+  [[ $status -eq 1 ]]
+) > "$tmpdir/marked-file-raced.log" 2>&1 &
+gated=$!
+timeout 120 bash -ec 'exec 3>"$1"; printf "edited after planning\n" > "$2"' _ "$gate" "$project/src/input.txt"
+wait "$gated"
+require_grep 'plan record not written: a planned input changed before recording:' "$tmpdir/marked-file-raced.log"
+[[ -z $(ls -A "$record_dir") ]]
+cp "$tmpdir/planned-input" "$project/src/input.txt"
+
+(
+  cp -a "$project" "$tmpdir/glob-race-project"
+  project=$tmpdir/glob-race-project
+  mkdir "$tmpdir/glob-before" "$tmpdir/glob-after"
+  printf 'first\n' > "$tmpdir/glob-before/a.txt"
+  cp "$tmpdir/glob-before/a.txt" "$tmpdir/glob-after/a.txt"
+  printf 'new match\n' > "$tmpdir/glob-after/b.txt"
+  ln -s "$tmpdir/glob-before" "$project/src/glob-input"
+  sed -i 's/"input.txt"/"input.txt", "glob-input\/*.txt"/' "$project/src/BScript.sml"
+  gate=$tmpdir/checkout-glob-record-gate
+  mkfifo "$gate"
+  HOLBUILD_TEST_PLAN_RECORD_GENERATOR_GATE=$gate REMOTE_ONLY= \
+    check marked-glob-race 1 "${marked_options[@]}" --verbose &
+  held_pid=$!
+  timeout 120 bash -ec 'exec 3>"$1"; ln -sfn "$2" "$3"' _ "$gate" "$tmpdir/glob-after" "$project/src/glob-input"
+  wait "$held_pid"
+  held_pid=
+  require_grep 'plan record not written: extra-input path changed after planning:' "$tmpdir/marked-glob-race.log"
+  [[ -z $(ls -A "$project/.holbuild/resubmit" 2>/dev/null) ]]
+)
+
+# Select a runtime through an installed path. Redirecting it must decline
+# even when the new root has an identical runtime marker and source files.
+rm -f "$record_dir"/*
+(
+  installed=$tmpdir/installed
+  mkdir -p "$installed/bin" "$installed/share" "$installed/sml" "$tmpdir/runtime-alt"
+  cp "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$installed/bin/holbuild"
+  export REAL_HOLBUILD_BIN=$installed/bin/holbuild
+  ln -s "$HOLBUILD_ROOT" "$installed/share/holbuild"
+  ln -s "$HOLBUILD_ROOT/sml" "$tmpdir/runtime-alt/sml"
+  ln -s "$tmpdir/absent-runtime-marker" "$installed/sml/holbuild_runtime.sml"
+  check marked-runtime 1 "${marked_options[@]}"
+  python_marked accept
+  ln -sfn "$tmpdir/runtime-alt" "$installed/share/holbuild"
+  reject_marked runtime-retarget
+  resubmit marked-runtime-retarget declined "a checkout path changed"
+)
+
+rm -f "$record_dir"/*
+(
+  mkdir "$tmpdir/targets" "$tmpdir/alternate"
+  build_target=$tmpdir/targets/BScript
+  cp "$project/src/BScript.sml" "$tmpdir/alternate/BScript.sml"
+  ln -s "$project/src/BScript.sml" "$build_target.sml"
+  check marked-path-target 1 "${marked_options[@]}"
+  python_marked accept
+  ln -sfn "$tmpdir/alternate/BScript.sml" "$build_target.sml"
+  reject_marked path-retarget
+  resubmit marked-path-retarget declined "a checkout path changed"
+  require_grep 'build target path is not a known source' "$tmpdir/marked-path-retarget.log"
+
+  rm -f "$record_dir/"* "$project/.holbuild/plan/"*
+  ln -sfn "$project/src/BScript.sml" "$build_target.sml"
+  gate=$tmpdir/target-record-gate
+  mkfifo "$gate"
+  HOLBUILD_TEST_PLAN_RECORD_GENERATOR_GATE=$gate check marked-path-raced 1 "${marked_options[@]}" &
+  gated=$!
+  timeout 120 bash -c 'exec 3>"$1"; ln -sfn "$2" "$3"' _ "$gate" "$tmpdir/alternate/BScript.sml" "$build_target.sml"
+  wait "$gated"
+  ln -sfn "$project/src/BScript.sml" "$build_target.sml"
+  python_marked decline
+)
+
+rm -f "$record_dir"/*
+(
+  poly=$(command -v "${HOLBUILD_POLY:-poly}")
+  export HOLBUILD_POLY=$tmpdir/poly-link
+  ln -s "$(realpath "$poly")" "$HOLBUILD_POLY"
+  check marked-poly 1 "${marked_options[@]}"
+  python_marked accept
+  printf '#!/bin/sh\nexec "%s" "$@"\n' "$(realpath "$poly")" > "$tmpdir/poly-other"
+  chmod +x "$tmpdir/poly-other"
+  ln -sfn "$tmpdir/poly-other" "$HOLBUILD_POLY"
+  python_marked decline
+  check marked-poly-retarget 75 "${marked_options[@]}"
+  require_grep 'toolchain' "$tmpdir/marked-poly-retarget.log"
+)
+
+# A library change can leave both the executable and its version output
+# unchanged. Keep this install private to the test.
+rm -f "$record_dir"/*
+(
+  library=$(awk -F '\001' '/^C/ { print $9 }' "$tmpdir/marked-original")
+  soname=${library##*/}
+  mkdir "$tmpdir/selected-lib" "$tmpdir/earlier-lib"
+  cp "$library" "$tmpdir/selected-lib/$soname"
+  export LD_LIBRARY_PATH="$tmpdir/earlier-lib:$tmpdir/selected-lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  # Give the version launcher its own rpath so it keeps loading a different
+  # library when the HOL executable's loader search changes.
+  mkdir "$tmpdir/version-lib"
+  cp "$library" "$tmpdir/version-lib/$soname"
+  export HOLBUILD_POLY=$tmpdir/version-poly HOLBUILD_CACHE=$tmpdir/version-cache
+  printf '%s\n' "$("$configured_poly" -v)" > "$tmpdir/version-text"
+  cc -x c - -x none -o "$HOLBUILD_POLY" -Wl,--disable-new-dtags,--no-as-needed \
+    "-Wl,-rpath,$tmpdir/version-lib" "$tmpdir/version-lib/$soname" \
+    "-DVERSION_TEXT=\"$tmpdir/version-text\"" "-DPOLY=\"$configured_poly\"" <<'C'
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "-v") == 0) {
+        FILE *input = fopen(VERSION_TEXT, "r");
+        char version[256];
+        if (input == NULL || fgets(version, sizeof version, input) == NULL) return 1;
+        fclose(input);
+        fputs(version, stdout);
+        return 0;
+    }
+    execv(POLY, argv);
+    return 1;
+}
+C
+  check marked-version-unseeded 75 "${marked_options[@]}"
+  key=$(sed -nE 's/.*toolchain key ([[:xdigit:]]{64}).*/\1/p' "$tmpdir/marked-version-unseeded.log")
+  [[ $key =~ ^[[:xdigit:]]{64}$ ]]
+  entry=$HOLBUILD_CACHE/hol-toolchains/$key
+  mkdir -p "$entry"
+  for file in hol build.ok theory-toolchain hol-source.manifest.toml hol-source.members analysers; do
+    ln -s "${HOLDIR%/*}/$file" "$entry/$file"
+  done
+  check marked-shared-runtime 1 "${marked_options[@]}"
+  python_marked accept
+  runtime_record=("$record_dir"/*)
+  awk -F '\001' -v hol="$tmpdir/selected-lib/$soname" -v poly="$tmpdir/version-lib/$soname" '
+    /^C/ && $9 == hol { hol_found = 1 }
+    $1 == ("u" poly) { poly_found = 1 }
+    END { exit !(hol_found && poly_found) }
+  ' "${runtime_record[0]}"
+  cp "${runtime_record[0]}" "$tmpdir/runtime-record"
+  cp "$library" "$tmpdir/earlier-lib/$soname"
+  reject_marked runtime-shadowed
+  rm "$tmpdir/earlier-lib/$soname"
+  cp "$tmpdir/runtime-record" "${runtime_record[0]}"
+  python_marked accept
+  cp "$library" "$tmpdir/new-runtime"
+  printf '\0' >> "$tmpdir/new-runtime"
+  mv "$tmpdir/new-runtime" "$tmpdir/selected-lib/$soname"
+  reject_marked runtime-replaced
+)
+
+# A cold generator must not prevent a record for the theory that loaded it.
+rm -f "$record_dir"/*
+[[ ! -e "$project/gen" ]]
+printf 'structure CheckoutGenerated = struct end\n' > "$project/generated.in"
+sed -i 's/^members = \["src"\]/members = ["src", "gen"]/' "$project/holproject.toml"
+cat >> "$project/holproject.toml" <<'TOML'
+
+[[generate]]
+name = "copy"
+command = ["cp", "generated.in", "gen/CheckoutGenerated.sml"]
+inputs = ["generated.in"]
+outputs = ["gen/CheckoutGenerated.sml"]
+TOML
+write_marked gen 'FAIL_TAC "marked generator"'
+sed -i 's/^Libs CheckoutLib$/Libs CheckoutLib CheckoutGenerated/' "$project/src/BScript.sml"
+check marked-generator 1 "${marked_options[@]}"
+require_file "$project/gen/CheckoutGenerated.sml"
+python_marked accept
+sed -i 's/marked generator/marked generator edit/' "$project/src/BScript.sml"
+check marked-generator-edit 1 "${marked_options[@]}"
+resubmit marked-generator-edit submitted
+
+cp "$project/holproject.toml" "$tmpdir/marked-before-extra-dep"
+cat >> "$project/holproject.toml" <<'TOML'
+
+[actions.BTheory]
+extra_deps = ["gen/CheckoutGenerated.sml"]
+TOML
+cp "$project/src/BScript.sml" "$tmpdir/marked-before-generator-race"
+sed -i 's/marked generator edit/marked verdict with changing generator/' "$project/src/BScript.sml"
+touch "$state/hold"
+check marked-generator-race 1 "${marked_options[@]}" &
+held_pid=$!
+for _ in {1..600}; do
+  grep -q '^holbuild: remote marked:BTheory: running' "$tmpdir/marked-generator-race.log" 2>/dev/null && break
+  sleep 0.1
+done
+require_grep '^holbuild: remote marked:BTheory: running' "$tmpdir/marked-generator-race.log"
+cp "$project/generated.in" "$tmpdir/marked-generator-input"
+printf '(* generator input changed while following the batch *)\n' >> "$project/generated.in"
+rm "$state/hold"
+wait "$held_pid"
+held_pid=
+require_grep 'marked verdict with changing generator' "$tmpdir/marked-generator-race.log"
+cmp "$tmpdir/marked-generator-input" "$project/gen/CheckoutGenerated.sml"
+python_marked decline
+cp "$tmpdir/marked-generator-input" "$project/generated.in"
+mv "$tmpdir/marked-before-extra-dep" "$project/holproject.toml"
+mv "$tmpdir/marked-before-generator-race" "$project/src/BScript.sml"
+
+rm -f "$record_dir"/*
+(
+  cp -a "$project" "$tmpdir/repeated-extra-input"
+  project=$tmpdir/repeated-extra-input
+  cat >> "$project/holproject.toml" <<'TOML'
+
+[actions.ATheory]
+extra_deps = ["src/input.txt"]
+TOML
+  rm -rf "$project/.holbuild"
+  export REPEATED_INPUT=$project/src/input.txt
+  truncate -s 65536 "$REPEATED_INPUT"
+  real_sha256sum=$(command -v sha256sum)
+  mkdir "$tmpdir/repeated-input-tools"
+  cat > "$tmpdir/repeated-input-tools/sha256sum" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ \$# -eq 0 && /proc/self/fd/0 -ef "\$REPEATED_INPUT" ]]; then
+  "$real_sha256sum"
+  if [[ ! -e "$tmpdir/repeated-input-edited" ]]; then
+    printf 'edited between input hashes\n' >> "\$REPEATED_INPUT"
+    touch "$tmpdir/repeated-input-edited"
+  fi
+else
+  exec "$real_sha256sum" "\$@"
+fi
+SH
+  chmod +x "$tmpdir/repeated-input-tools/sha256sum"
+  PATH="$tmpdir/repeated-input-tools:$PATH" HOLBUILD_TEST_LIBCRYPTO=libholbuild-test-no-such-crypto.so \
+    REMOTE_ONLY= check marked-repeated-input 1 "${marked_options[@]}" --verbose
+  require_file "$tmpdir/repeated-input-edited"
+  require_grep 'plan record not written: the plan read different versions of' "$tmpdir/marked-repeated-input.log"
+  [[ -z $(ls -A "$project/.holbuild/resubmit" 2>/dev/null) ]]
+)
+
+rm -f "$record_dir"/*
+mv "$project/holproject.toml" "$project/holbuild.toml"
+ln -s "$tmpdir/unused-manifest" "$project/holproject.toml"
+check marked-priority-one 1 "${marked_options[@]}" --priority=1
+check marked-priority-two 1 "${marked_options[@]}" --priority=2
+python_marked accept --priority=1
+python_marked accept --priority=2
+
+rm -f "$record_dir"/*
+sed -i 's/\["input.txt"\]/["input.txt", "BScript.sml"]/' "$project/src/BScript.sml"
+check marked-script-input 1 "${marked_options[@]}"
+python_marked accept
+sed -i 's/marked generator edit/marked script input edit/' "$project/src/BScript.sml"
+reject_marked script-as-input
+resubmit marked-script-as-input declined "file changed: $project/src/BScript.sml"
+
+python3 - "$record_dir" "$project/src" <<'PY'
+import os
+import sys
+from pathlib import Path
+
+record, = Path(sys.argv[1]).iterdir()
+prefix = f"D{sys.argv[2]}\x01"
+lines = os.fsdecode(record.read_bytes()).split("\n")
+for i, line in enumerate(lines):
+    if line.startswith(prefix):
+        path, stamp, _, entries = line.split("\x01")
+        lines[i] = "\x01".join((path, stamp, "0", entries + "\x02"))
+        break
+else:
+    raise AssertionError("no watched source directory")
+record.write_bytes(os.fsencode("\n".join(lines)))
+PY
+reject_marked bad-watch-entry
+resubmit marked-bad-watch-entry declined 'no matching re-submit record'
+
+rm -f "$record_dir"/*
+(
+  cp -a "$HOLBUILD_ROOT/sml" "$tmpdir/alternate-sml"
+  export HOLBUILD_ANALYSER_SRC=$tmpdir/alternate-sml/analyser
+  check marked-analyser 1 "${marked_options[@]}"
+  python_marked accept
+  printf '\n(* analyser source edit *)\n' >> "$HOLBUILD_ANALYSER_SRC/analyser_main.sml"
+  python_marked decline
+)
+
+rm -f "$record_dir"/*
+leaf=$tmpdir/leaf
+write_simple_project "$leaf" leaf
+mkdir -p "$leaf/shim/src"
+ln -s "$tmpdir/unused-shim-manifest" "$leaf/shim/holbuild.toml"
+cat >> "$project/holbuild.toml" <<'TOML'
+
+[dependencies.leaf]
+git = "https://example.invalid/leaf.git"
+rev = "1111111111111111111111111111111111111111"
+
+[dependencies.shim]
+from = "leaf"
+path = "shim"
+manifest = "named-shim.toml"
+TOML
+printf '[overrides.leaf]\npath = "%s"\n' "$leaf" > "$project/.holconfig.toml"
+cat > "$project/named-shim.toml" <<'TOML'
+[project]
+name = "shim"
+
+[build]
+members = ["src"]
+TOML
+check marked-shim 1 "${marked_options[@]}"
+python_marked accept
+
+rm -f "$record_dir"/*
+write_marked manifest-race-base 'FAIL_TAC "marked manifest race baseline"'
+check marked-manifest-race-base 1 "${marked_options[@]}" --verbose
+write_marked manifest-race 'ACCEPT_TAC a_thm'
+cp "$leaf/holproject.toml" "$tmpdir/race-manifest"
+gate=$tmpdir/manifest-plan-gate
+mkfifo "$gate"
+HOLBUILD_TEST_RESUBMIT_PLAN_GATE=$gate check marked-manifest-race 0 "${marked_options[@]}" --verbose &
+gated=$!
+timeout 120 bash -c 'exec 3>"$1"; printf "\n# edited during the quick route\n" >> "$2"; printf "new input\n" > "$3"' \
+  _ "$gate" "$leaf/holproject.toml" "$project/src/input.txt"
+wait "$gated"
+resubmit marked-manifest-race declined "the plan's input key differs"
+python_marked decline --verbose
+cp "$tmpdir/race-manifest" "$leaf/holproject.toml"
+python_marked decline --verbose
+check marked-after-manifest-race 0 "${marked_options[@]}" --verbose
+python_marked accept --verbose
+printf 'original\n' > "$project/src/input.txt"
+
+rm -f "$record_dir"/*
+write_marked preferred-manifest 'FAIL_TAC "marked preferred manifest"'
+check marked-before-preferred-manifest 1 "${marked_options[@]}"
+cp "$leaf/holproject.toml" "$leaf/holbuild.toml"
+reject_marked preferred-dependency-manifest
+resubmit marked-preferred-dependency-manifest declined 'a configuration file appeared'
+
+rm -f "$record_dir"/*
+echo 'marked:BTheory proof' > "$state/fail-kind"
+check marked-logless 75 "${marked_options[@]}"
+python_marked decline
+echo 'marked:BTheory proof' > "$state/fail-kind"
+REMOTE_ONLY= check marked-logless-local 1 "${marked_options[@]}"
+validate_marked accept --remote-cache "$remote_url" build --remote-exec "$coordinator" "${marked_options[@]}" BTheory
+
+rm -f "$record_dir"/* "$project/.holbuild/obj/src/BTheory.dat"
+write_marked logless-local-pass 'ACCEPT_TAC a_thm'
+echo 'marked:BTheory proof' > "$state/fail-kind"
+REMOTE_ONLY= check marked-logless-local-pass 1 "${marked_options[@]}"
+require_file "$project/.holbuild/obj/src/BTheory.dat"
+validate_marked accept --remote-cache "$remote_url" build --remote-exec "$coordinator" "${marked_options[@]}" BTheory
+
+rm -f "$record_dir"/*
+write_marked restore-miss 'FAIL_TAC "marked restore miss ran locally"'
+echo 'marked:BTheory' > "$state/skip-output"
+REMOTE_ONLY= check marked-restore-miss 1 "${marked_options[@]}"
+[[ ! -e $state/skip-output ]]
+require_grep 'marked restore miss ran locally' "$tmpdir/marked-restore-miss.log"
+validate_marked accept --remote-cache "$remote_url" build --remote-exec "$coordinator" "${marked_options[@]}" BTheory
+
+# The project supplies the only root. The record and export use its policy.
+sed -i '/^members = /a roots = ["src/BScript.sml"]' "$project/holbuild.toml"
+rm -f "$record_dir"/*
+write_marked implicit 'FAIL_TAC "marked implicit root"'
+build_target= check marked-implicit 1 "${marked_options[@]}"
+batch=$(awk '/^holbuild: remote batch / {print $NF; exit}' "$tmpdir/marked-implicit.log")
+spec=$(awk '$1 == "action" && $5 == "marked:BTheory" {print $4; exit}' "$state/$batch.batch")
+require_grep '^option install-dependencies-first=true$' "$tmpdir/remote/cas/$spec"
+python3 - "$record_dir" <<'PY'
+import sys
+from pathlib import Path
+
+record, = Path(sys.argv[1]).iterdir()
+spec, = [line for line in record.read_text().split("\n") if line.startswith("p")]
+assert "option install-dependencies-first=true" in spec.split("\x01")[5].split("\x02"), spec
+PY

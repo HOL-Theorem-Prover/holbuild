@@ -239,9 +239,6 @@ fun unique_strings values =
 
 fun skip_dir name = String.isPrefix "." name orelse name = "_build"
 
-fun contains_manifest path =
-  Option.isSome (HolbuildManifestUtil.select_manifest_in path)
-
 fun list_dir path =
   let
     val stream = FS.openDir path
@@ -280,7 +277,7 @@ fun classified_entry path name =
       if is_link path' then
         if source_or_manifest name then SOME ("l" ^ name) else NONE
       else if is_dir path' then
-        if name = "_build" then NONE
+        if skip_dir name then NONE
         else SOME ((if is_readable path' then "d" else "D") ^ name)
       else if source_or_manifest name andalso not (generated_theory_artifact name)
       then SOME ((if is_readable path' then "f" else "F") ^ name)
@@ -327,7 +324,12 @@ fun extra_output_decl_problem path =
 fun valid_extra_output_decl path = not (Option.isSome (extra_output_decl_problem path))
 
 fun extra_output_declarations path =
-  List.filter valid_extra_output_decl (HolbuildDependencies.textual_extra_outputs path)
+  let
+    val regular =
+      case HolbuildManifestUtil.checkout_reads () of HolbuildManifestUtil.Untracked => false | _ => true
+  in
+    List.filter valid_extra_output_decl (HolbuildDependencies.textual_extra_outputs {regular = regular} path)
+  end
 
 (* A common prefix preserves the declaration parser's sorted, unique order. *)
 fun declaration_entries path =
@@ -349,25 +351,30 @@ fun observe_boundary_dir package path =
 
 fun scan_dir package package_id source_root artifact_root policies generated_paths excludes exclude_globs path acc =
   let
-    val stamp = HolbuildStatCache.stat_ident path
-    fun scan_name (name, acc) =
-      let val path' = join path name
+    fun scan at_root path acc =
+      let
+        val stamp = HolbuildStatCache.stat_ident path
+        val entries = List.mapPartial (classified_entry path) (list_dir_if_readable path)
+        fun manifest entry =
+          List.exists (fn name => entry_name entry = name) HolbuildManifestUtil.manifest_filenames
+        fun scan_entry (entry, acc) =
+          let val child = join path (entry_name entry)
+          in
+            case String.sub (entry, 0) of
+                #"d" => scan false child acc
+              | #"f" => scan_file package package_id source_root artifact_root policies generated_paths excludes exclude_globs child acc
+              | _ => acc
+          end
       in
-        if is_link path' then acc
-        else if is_dir path' then
-          if skip_dir name orelse not (is_readable path') then acc
-          else if contains_manifest path' then (observe_boundary_dir package path'; acc)
-          else if excluded excludes exclude_globs (relative_path source_root path') then acc
-          else scan_dir package package_id source_root artifact_root policies generated_paths excludes exclude_globs path' acc
-        else if String.isPrefix "." name then acc
-        else if is_readable path' then scan_file package package_id source_root artifact_root policies generated_paths excludes exclude_globs path' acc
-        else acc
+        if not at_root andalso List.exists manifest entries
+        then (observe_dir package path stamp (sort_unique_strings entries); acc)
+        else if not at_root andalso excluded excludes exclude_globs (relative_path source_root path) then acc
+        else
+          let val result = List.foldl scan_entry acc entries
+          in observe_dir package path stamp (sort_unique_strings entries); result end
       end
-    val names = list_dir_if_readable path
-    val result = List.foldl scan_name acc names
   in
-    observe_dir package path stamp (classified_names path names);
-    result
+    scan true path acc
   end
 
 fun compare_source (a : source, b : source) =
@@ -913,11 +920,13 @@ fun is_path_target token =
 fun existing_full_path path =
   SOME (OS.FileSys.fullPath path) handle OS.SysErr _ => NONE
 
+fun path_target_candidates token =
+  if has_suffix ".sml" token orelse has_suffix ".sig" token then [token]
+  else [token, token ^ ".sml"]
+
 fun path_target_logical_name sources token =
   let
-    val candidates =
-      if has_suffix ".sml" token orelse has_suffix ".sig" token then [token]
-      else [token, token ^ ".sml"]
+    val candidates = path_target_candidates token
     val wanted = List.mapPartial existing_full_path candidates
     val wanted_files = map OS.Path.file candidates
     fun matches (source : source) =

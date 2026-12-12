@@ -190,7 +190,7 @@ fun export identity_prefix tc jobs args =
       case url of
           NONE => []
         | SOME u => "--remote-exec" :: u :: (if remote_only then ["--remote-only"] else [])
-    val _ = if build_first then Build.run identity_prefix tc jobs (remote_args @ requested_targets) else ()
+    val _ = if build_first then Build.run identity_prefix (fn () => tc) jobs (remote_args @ requested_targets) else ()
     val project = HolbuildToolchain.time_phase "project.discover" Project.load
     val package_info =
       {name = HolbuildProject.root_package_name project,

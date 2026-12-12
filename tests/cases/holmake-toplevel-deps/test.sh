@@ -81,16 +81,18 @@ cat > "$tmpdir/graph" <<JSON
 ]
 JSON
 cat > "$tmpdir/generate.sml" <<SML
+open Thread;
 use "$HOLBUILD_ROOT/vendor/hol/tools-poly/poly/Binarymap.sig";
 use "$HOLBUILD_ROOT/vendor/hol/tools-poly/poly/Binarymap.sml";
-structure HolbuildHash = struct fun quote s = "'" ^ s ^ "'" end;
-structure HolbuildProcessGroup = struct exception Error of string end;
+use "$HOLBUILD_ROOT/sml/sha256.sml";
 use "$HOLBUILD_ROOT/sml/bounded_output.sml";
+use "$HOLBUILD_ROOT/sml/spawn.sml";
+use "$HOLBUILD_ROOT/sml/temp_path.sml";
+use "$HOLBUILD_ROOT/sml/hash.sml";
+use "$HOLBUILD_ROOT/sml/core/process_group.sml";
+use "$HOLBUILD_ROOT/sml/core/file_util.sml";
 use "$HOLBUILD_ROOT/sml/cache/hol_toolchain_config.sml";
 use "$HOLBUILD_ROOT/sml/cache/builtin_manifests.sml";
-structure Mutex = Thread.Mutex;
-use "$HOLBUILD_ROOT/sml/temp_path.sml";
-use "$HOLBUILD_ROOT/sml/core/file_util.sml";
 use "$HOLBUILD_ROOT/sml/cache/hol_source_manifest.sml";
 val input = TextIO.openIn "$tmpdir/graph";
 val graph = TextIO.inputAll input before TextIO.closeIn input;

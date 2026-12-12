@@ -75,13 +75,17 @@ val runtime_source_files =
   map (fn file => Base.normalize_path (Path.concat("sml/analyser", file)))
       HolbuildHolSharedCache.analyser_source_files
 
-fun runtime_files_identity header files =
+fun runtime_files_identity hash_file header files =
   let
     fun line rel =
-      rel ^ " " ^ HolbuildHash.file_sha256 (Path.concat(HolbuildRuntimePaths.runtime_root (), rel))
+      rel ^ " " ^ hash_file (Path.concat(HolbuildRuntimePaths.runtime_root (), rel))
   in
     HolbuildToolchain.hash_text (KV.render (header :: map line (Storage.sort_strings (Base.unique_strings files))))
   end
+
+fun runtime_identity_with hash_file = runtime_files_identity hash_file "holbuild-runtime-v1" runtime_source_files
+
+fun heap_runtime_identity_with hash_file = runtime_files_identity hash_file "holbuild-heap-runtime-v5" heap_runtime_source_files
 
 val runtime_identity_memo : string option ref = ref NONE
 
@@ -89,7 +93,7 @@ fun runtime_identity () =
   case !runtime_identity_memo of
       SOME identity => identity
     | NONE =>
-        let val identity = runtime_files_identity "holbuild-runtime-v1" runtime_source_files
+        let val identity = runtime_identity_with HolbuildHash.file_sha256
         in runtime_identity_memo := SOME identity; identity end
 
 val heap_runtime_identity_memo : string option ref = ref NONE
@@ -98,8 +102,12 @@ fun heap_runtime_identity () =
   case !heap_runtime_identity_memo of
       SOME identity => identity
     | NONE =>
-        let val identity = runtime_files_identity "holbuild-heap-runtime-v5" heap_runtime_source_files
+        let val identity = heap_runtime_identity_with HolbuildHash.file_sha256
         in heap_runtime_identity_memo := SOME identity; identity end
+
+fun runtime_files_match hash_file =
+  runtime_identity () = runtime_identity_with hash_file andalso
+  heap_runtime_identity () = heap_runtime_identity_with hash_file
 
 (* Context checkpoints also hold the theorem numbering HOL assigned so far.
    States saved while termination goals were derived by a second Hol_defn

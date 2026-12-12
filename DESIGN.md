@@ -868,6 +868,13 @@ passing check-only run, which installs nothing, from the dependencies'
 records); a record that key contradicts fails the check as internal and is
 removed, and when the generation didn't move it changes, so no other record
 of it is used again.
+Each record write or hit also touches an empty mark named by the bundle
+(`action-locks/cone-deps/<bundle-hash>`). A worker cache sweep evicts the
+heaps (toolchains, checkpoints, store families, theory modules) by age, and
+reads the cache entries only when that can't reach its goal or the entries and
+blobs pass 5% of the limit, then pruning them to 2.5%: unreferenced blobs
+first, then entries by age, those a bundle marked within a day names last, and
+the marked bundles after them. So a host's sweeps seldom change the generation.
 
 ## Global cache
 
@@ -880,6 +887,7 @@ The global cache is optional and immutable:
   tmp/
   locks/                    gc.lock, GC bookkeeping
   action-locks/<xx>/<action-key>.lock, <xx>/cone-<hash> records
+  action-locks/cone-deps/<bundle-hash>   marks a cone's bundle, touched per record write or hit
   action-locks/             commit.lock, manifests.lock, manifests.generation,
                             legacy-manifests.lock
 ```

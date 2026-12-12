@@ -115,6 +115,14 @@ noop() {
   expect_plan "from record (0 files rehashed, 0 keys changed)" "$p"
 }
 
+flag_used_as_path() {
+  local plan_global=(--source-dir=--probes-may-follow)
+  make_project "$tmpdir/--probes-may-follow"
+  expect_plan "full (no plan record for these inputs)" "$tmpdir"
+  plan_global=(--source-dir --probes-may-follow)
+  expect_plan "from record (0 files rehashed, 0 keys changed)" "$tmpdir"
+}
+
 racy_entries_are_rehashed() {
   local p=$tmpdir/racy
   make_project "$p"
@@ -614,6 +622,16 @@ outputs = ["gen/G.sml"]'
       from=3 to=4
     fi
   done
+
+  gate=$tmpdir/generator-key-gate
+  mkfifo "$gate"
+  (cd "$p" && HOLBUILD_TEST_PLAN_RECORD_GENERATOR_GATE="$gate" timeout -k 5 120 \
+    "$HOLBUILD_BIN" --verbose build --dry-run --probes-may-follow DTheory) > "$tmpdir/plan.log" 2>&1 &
+  planning=$!
+  timeout 120 bash -ec 'exec > "$1"; mv "$2" "$2.saved"; mkfifo "$2"' _ "$gate" "$key"
+  wait "$planning" || { cat "$tmpdir/plan.log" >&2; return 1; }
+  require_grep "plan record not written: the plan read the output of a generator that would run" "$tmpdir/plan.log"
+  mv -f "$key.saved" "$key"
 }
 
 trace_generator_plan() {
@@ -953,6 +971,7 @@ TOML
 }
 
 noop
+flag_used_as_path
 racy_entries_are_rehashed
 edit_with_restored_mtime
 rename_over_edit

@@ -6,6 +6,7 @@ use "sml/bounded_output.sml";
 use "sml/spawn.sml";
 use "sml/temp_path.sml";
 use "sml/hash.sml";
+use "sml/core/process_group.sml";
 use "sml/core/file_util.sml";
 use "sml/core/stat_cache.sml";
 

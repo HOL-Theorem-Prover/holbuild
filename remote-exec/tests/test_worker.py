@@ -2580,13 +2580,17 @@ async def test_real_worker_keeps_host_room_until_the_action_root_unlocks(
 
                 unlock.touch()
                 await asyncio.wait_for(asyncio.shield(action), 5)
-                assert reaper.busy() and Path(f"/proc/{pid}").exists()
+                process_path = Path(f"/proc/{pid}")
+                if mode == "drain":
+                    await helpers.wait_until(lambda: not reaper.busy() and not process_path.exists(), 5)
+                else:
+                    assert reaper.busy() and process_path.exists()
                 await asyncio.to_thread(worker.report, ["standard"], "ordinary")
                 response = await helpers.post_claim(http, check)
                 assert response.status_code == 200 and response.json()["last_host"]
 
                 await asyncio.to_thread(reaper.stop)
-                assert not Path(f"/proc/{pid}").exists()
+                assert not process_path.exists()
                 assert (await helpers.complete(
                     http, response.json()["attempt_token"], helpers.result("first-edit", "failed", "memory_refused"),
                 )).is_success
