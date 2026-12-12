@@ -1104,7 +1104,8 @@ fun run_theory_action check_cancelled observe_child observe_checked early_failur
             (HolbuildBoundedOutput.text (out, footer);
              TextIO.closeOut out;
              refresh_current_log ();
-             Base.proof_footer_written := true)
+             Base.proof_footer_written := true;
+             Base.remove_file execution_path)
             handle e => ((TextIO.closeOut out handle _ => ()); raise e)
           end
         end

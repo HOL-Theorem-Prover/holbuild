@@ -2028,13 +2028,15 @@ fun runtime_state_snapshot () =
    resume_events = !resume_events_ref,
    branch_tail_counts = !branch_tail_count_ref,
    reverse_group_lengths = !reverse_group_lengths_ref,
-   history_step_count = !history_step_count_ref}
+   history_step_count = !history_step_count_ref,
+   execution_count = !HolbuildProbePoints.execution_count}
 
 fun restore_runtime_state {history, current_path, successful_path, current_frames,
                            successful_frames, resume_frames, successful_branch_tail_counts, successful_count,
                            successful_end, successful_leaf_snapshots, events, resume_events, branch_tail_counts,
-                           reverse_group_lengths, history_step_count} =
-  (set_history history;
+                           reverse_group_lengths, history_step_count, execution_count} =
+  (HolbuildProbePoints.discard_executions_since execution_count;
+   set_history history;
    current_path_ref := current_path;
    successful_path_ref := successful_path;
    current_frames_ref := current_frames;

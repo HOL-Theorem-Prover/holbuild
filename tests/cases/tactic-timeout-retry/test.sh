@@ -59,6 +59,13 @@ Proof
   ALL_TAC >>~- ( [\`T\`], simp[] )
 QED
 
+Theorem rollback:
+  T
+Proof
+  (TRY (warmup_tac >> NO_TAC) >> warmup_tac >> NO_TAC) ORELSE
+  (TRY (warmup_tac >> NO_TAC) >> simp[])
+QED
+
 val _ = export_theory();
 SML
 }
@@ -85,7 +92,8 @@ log = Path(sys.argv[2]).read_text()
 run_id = log.rsplit("\nholbuild proof-executions-v1\t", 1)[1].splitlines()[0]
 run = ProofRun.from_log(log, run_id=run_id)
 assert run is not None
-steps = run.executions
+rollback_start = script.index(b"Theorem rollback:")
+steps = tuple(step for step in run.executions if step.start_byte < rollback_start)
 assert len(steps) == 13, steps
 warmup, _, first, retry, *_ = steps
 assert script[warmup.start_byte:warmup.end_byte] == b"warmup_tac"
@@ -111,6 +119,17 @@ assert script[selector.start_byte:selector.end_byte] == b"[`T`]", selector
 edit = script.index(b"simp[]", script.index(b">>~-"))
 assert body.start_byte == edit
 assert deducted_proof_time_us(steps, edit) == body.ended_us - body.began_us
+
+rolled_back = [step for step in run.executions if step.start_byte >= rollback_start]
+fragments = [script[step.start_byte:step.end_byte] for step in rolled_back]
+assert fragments == [
+    b"warmup_tac", b"NO_TAC", b"warmup_tac", b"NO_TAC", b"warmup_tac", b"NO_TAC", b"simp[]",
+], fragments
+assert [step.outcome for step in rolled_back] == [
+    "discarded", "failed", "discarded", "failed", "discarded", "failed", "finished",
+], rolled_back
+winner = rolled_back[-1]
+assert deducted_proof_time_us(run.executions, rollback_start) == winner.ended_us - winner.began_us
 
 PY
 

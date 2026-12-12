@@ -70,6 +70,7 @@ class CheckoutRecord:
 
 class ProofExecutionOutcome(StrEnum):
     FINISHED = "finished"
+    DISCARDED = "discarded"
     FAILED = "failed"
     REPORTED_FAILURE = "reported-failure"
     RETRIED = "retried"

@@ -308,6 +308,8 @@ fun read_proof_executions path =
   let
     val invalid = Error "invalid proof execution row"
     val report_prefix = "holbuild proof-report\t"
+    val rollback_prefix = "holbuild proof-rollback\t"
+    val edit_prefixes = [report_prefix, rollback_prefix]
     val max_digits = 20
     val max_row_size = size "holbuild proof-execution" + 6 + 5 * max_digits + size "finished"
     fun natural text =
@@ -325,43 +327,57 @@ fun read_proof_executions path =
         | _ => raise invalid
     val text = read_probe_sidecar path proof_log_footer_limit
     val _ = if text = "" orelse String.isSuffix "\n" text then () else raise invalid
-    (* A diagnostic may select a failure after more executions were recorded. *)
+    (* Edits follow the rows they refer to. Rollbacks end at the next row index. *)
     val no_reports = Redblackset.empty Int.compare
-    fun selection (row, (index, reports)) =
+    fun edit_index prefix row index =
+      let
+        val number = Substring.triml (size prefix) row
+        val _ = if Substring.size number <= max_digits then () else raise invalid
+        val first = natural (Substring.string number)
+      in if first < LargeInt.fromInt index then LargeInt.toInt first else raise invalid end
+    fun add_rollback start stop [] = [(start, stop)]
+      | add_rollback start stop (prior as (first, last) :: rest) =
+          if start <= last then add_rollback (Int.min (start, first)) stop rest
+          else (start, stop) :: prior
+    fun collect_edits (row, (index, reports, rollbacks)) =
       if Substring.isPrefix report_prefix row then
-        let
-          val number = Substring.triml (size report_prefix) row
-          val _ = if Substring.size number <= max_digits then () else raise invalid
-          val reported = natural (Substring.string number)
-        in
-          if reported < LargeInt.fromInt index
-          then (index, Redblackset.add (reports, LargeInt.toInt reported))
-          else raise invalid
-        end
-      else (index + 1, reports)
-    val reports =
-      if String.isSubstring report_prefix text then #2 (fold_sidecar_lines selection (0, no_reports) text)
-      else no_reports
-    fun check (row, (index, from, parts)) =
+        (index, Redblackset.add (reports, edit_index report_prefix row index), rollbacks)
+      else if Substring.isPrefix rollback_prefix row then
+        (index, reports, add_rollback (edit_index rollback_prefix row index) index rollbacks)
+      else (index + 1, reports, rollbacks)
+    val (reports, rollbacks) =
+      if List.exists (fn prefix => String.isSubstring prefix text) edit_prefixes then
+        let val (_, reports, rollbacks) = fold_sidecar_lines collect_edits (0, no_reports, []) text
+        in (reports, rev rollbacks) end
+      else (no_reports, [])
+    fun check (row, (index, remaining, from, parts)) =
       let
         val (_, start, length) = Substring.base row
         fun before_edit position = Substring.substring (text, from, position - from) :: parts
       in
-        if Substring.isPrefix report_prefix row then (index, start + length + 1, before_edit start)
+        if List.exists (fn prefix => Substring.isPrefix prefix row) edit_prefixes then
+          (index, remaining, start + length + 1, before_edit start)
         else
           let
             val _ = if length <= max_row_size then () else raise invalid
             val status = status_of (Substring.string row)
+            val (discarded, next_ranges) =
+              case remaining of
+                  [] => (false, [])
+                | (first, last) :: rest => (first <= index, if index + 1 = last then rest else remaining)
+            val replacement =
+              if Redblackset.member (reports, index) then
+                if status = "failed" then SOME "reported-failure" else raise invalid
+              else if discarded andalso status = "finished" then SOME "discarded" else NONE
           in
-            if Redblackset.member (reports, index) then
-              if status = "failed" then
-                (index + 1, start + length,
-                 Substring.full "reported-failure" :: before_edit (start + length - size status))
-              else raise invalid
-            else (index + 1, from, parts)
+            case replacement of
+                NONE => (index + 1, next_ranges, from, parts)
+              | SOME value =>
+                  (index + 1, next_ranges, start + length,
+                   Substring.full value :: before_edit (start + length - size status))
           end
       end
-    val (_, from, parts) = fold_sidecar_lines check (0, 0, []) text
+    val (_, _, from, parts) = fold_sidecar_lines check (0, rollbacks, 0, []) text
   in
     if null parts then text
     else Substring.concat (rev (Substring.extract (text, from, NONE) :: parts))
