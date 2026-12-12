@@ -433,7 +433,7 @@ fun write_theory_script capture defer_proofs policy root checkpoint_root base_co
   if not (ProofSetup.checkpoint_enabled policy) then
     ((if ProofSetup.promotes_preload policy then Base.write_promoting_preload else Base.write_plain_preload) load_lines preload;
      Base.write_text generated_script (ProofSetup.instrumented_source defer_proofs policy false (SOME timeout_marker) source_name source_text 0 checkpoints [] terminations declarations);
-     {context = base_context, files = [preload, script_start], failure_checkpoints = [], failed_prefix_context = NONE})
+     {context = base_context, files = [preload, script_start], failure_checkpoints = [], failed_prefix_context = NONE, resume_before = 0})
   else
     let
       val base = action_checkpoint_base checkpoint_root action
@@ -450,7 +450,7 @@ fun write_theory_script capture defer_proofs policy root checkpoint_root base_co
          Base.write_text generated_script (ProofSetup.instrumented_source NONE policy false (SOME timeout_marker) source_name source_text 0 checkpoints declaration_checkpoints terminations declarations);
          ProofSetup.checkpoint_resume_message logical ["from: deps-loaded checkpoint"];
          resume_steps := [("resdepsn", 1)];
-         {context = TheoryCache.HolState deps_loaded, files = [script_start], failure_checkpoints = [deps_loaded], failed_prefix_context = NONE})
+         {context = TheoryCache.HolState deps_loaded, files = [script_start], failure_checkpoints = [deps_loaded], failed_prefix_context = NONE, resume_before = 0})
       (* A theory that isn't a target saves no deps heap: its failed
          prefix, if any, is then a child of the base state. *)
       fun run_from_fresh_preload () =
@@ -459,7 +459,7 @@ fun write_theory_script capture defer_proofs policy root checkpoint_root base_co
          if ProofSetup.saves_progress policy then Base.write_preload capture load_lines deps_loaded deps_ok preload
          else Base.write_plain_preload load_lines preload;
          Base.write_text generated_script (ProofSetup.instrumented_source NONE policy (not (ProofSetup.saves_progress policy)) (SOME timeout_marker) source_name source_text 0 checkpoints declaration_checkpoints terminations declarations);
-         {context = base_context, files = [preload, script_start], failure_checkpoints = [], failed_prefix_context = NONE})
+         {context = base_context, files = [preload, script_start], failure_checkpoints = [], failed_prefix_context = NONE, resume_before = 0})
       fun write_prefix_script origin contexts checkpoint =
         (ensure_source_checkpoint_parents ();
          Base.write_text generated_script (ProofSetup.failed_prefix_resume_source origin policy contexts timeout_marker source_name source_text checkpoints declaration_checkpoints terminations declarations checkpoint))
@@ -474,7 +474,8 @@ fun write_theory_script capture defer_proofs policy root checkpoint_root base_co
                                    ("resboundary", LargeInt.fromInt (#boundary checkpoint))] @
                                   first_changed_byte path checkpoint
         in
-          {context = TheoryCache.HolState path, files = [script_start], failure_checkpoints = [path, deps_loaded], failed_prefix_context = SOME (path, step_count)}
+          {context = TheoryCache.HolState path, files = [script_start], failure_checkpoints = [path, deps_loaded], failed_prefix_context = SOME (path, step_count),
+           resume_before = #theorem_start checkpoint}
         end
       fun run_from_replay {boundary, path, safe_name, kind, failure_checkpoints} =
         let
@@ -485,7 +486,7 @@ fun write_theory_script capture defer_proofs policy root checkpoint_root base_co
              "continuing at: " ^ ProofSetup.source_location_text (#source_file action) source_text boundary]
           val _ = resume_steps := [("resctxn", 1), ("resboundary", LargeInt.fromInt boundary)]
         in
-          {context = TheoryCache.HolState path, files = [script_start], failure_checkpoints = failure_checkpoints @ [deps_loaded], failed_prefix_context = NONE}
+          {context = TheoryCache.HolState path, files = [script_start], failure_checkpoints = failure_checkpoints @ [deps_loaded], failed_prefix_context = NONE, resume_before = boundary}
         end
       fun failed_prefix_at_least_as_late failed NONE = true
         | failed_prefix_at_least_as_late failed (SOME replay) =
@@ -506,7 +507,7 @@ fun write_theory_script capture defer_proofs policy root checkpoint_root base_co
               val checkpoint = valOf (List.find (fn c => #theorem_start c = start) checkpoints)
               val _ = write_prefix_script ProofSetup.ProbePoint true checkpoint
               val _ = resume_steps := [("resfpn", 1), ("resboundary", LargeInt.fromInt (#boundary checkpoint))]
-            in {context = base_context, files = [script_start], failure_checkpoints = [], failed_prefix_context = NONE} end
+            in {context = base_context, files = [script_start], failure_checkpoints = [], failed_prefix_context = NONE, resume_before = start} end
         | NONE => case failed_prefix of
           SOME failed =>
             if failed_prefix_at_least_as_late failed replay then run_from_failed_prefix failed
@@ -1141,7 +1142,7 @@ fun run_theory_action check_cancelled observe_child observe_checked early_failur
           val execution_block = Base.proof_execution_block probe_attempt (Base.read_proof_executions execution_path)
           val handles_limit = Base.proof_log_footer_limit - size execution_block - size (Base.probe_block [])
           val _ = if handles_limit < 0 then
-                    raise Base.Error "the proof timing and probe points exceed the retained log tail"
+                    raise Base.Error Base.proof_log_footer_overflow
                   else ()
           val point_saves =
             if Option.isSome observe_checked then
@@ -1149,17 +1150,18 @@ fun run_theory_action check_cancelled observe_child observe_checked early_failur
             else 0
           val handles =
             (let val handles =
-                   Base.probe_handles (Base.read_probe_sidecar handles_path handles_limit)
+                   Base.probe_handles (Base.read_probe_sidecar handles_path handles_limit Base.proof_log_footer_overflow)
              in publish_probe_points probe_store family resumed_chain probe_points_dir; handles end
              handle e => raise Base.Error ("could not store probe points: " ^ General.exnMessage e))
           val footer = execution_block ^ Base.probe_block handles
           val _ = if not checked then () else
             Option.app (fn observe => observe
             {context_paths = List.mapPartial (fn (entry, previous) =>
-                 if wrote_checkpoint (#path entry) previous then SOME entry else NONE) previous_contexts,
-             resumed_chain = resumed_chain, handles = handles,
-             evidence = KV.lines (Base.read_probe_sidecar (Path.concat (probe_points_dir, "declarations"))
-                                                   Base.proof_log_footer_limit),
+                 if wrote_checkpoint (#path entry) previous andalso Storage.checkpoint_exists (#path entry)
+                 then SOME entry else NONE) previous_contexts,
+             resumed_chain = resumed_chain, handles = handles, resume_before = #resume_before run_spec,
+             source_hash = source_hash,
+             declaration_path = Path.concat (probe_points_dir, "declarations"),
              saves_before_contexts = point_saves +
                (if fresh_preload andalso Storage.checkpoint_exists deps_loaded then 1 else 0) +
                length (List.filter (fn (path, previous) => wrote_checkpoint path previous) previous_prefixes)})

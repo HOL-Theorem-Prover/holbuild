@@ -269,7 +269,9 @@ val probe_failed_file = "failed"
 (* Worker uploads retain the last 48 MiB, including this entire footer. *)
 val proof_log_footer_limit = 47 * 1024 * 1024
 
-fun read_probe_sidecar path limit =
+val proof_log_footer_overflow = "the proof timing and probe points exceed the retained log tail"
+
+fun read_probe_sidecar path limit overflow =
   let
     val invalid = Error ("not a regular probe file: " ^ OS.Path.file path)
     fun regular status = if Posix.FileSys.ST.isReg status then status else raise invalid
@@ -280,7 +282,7 @@ fun read_probe_sidecar path limit =
         fun chunks remaining parts =
           case TextIO.inputN (input, Int.min (65536, remaining + 1)) of
               "" => String.concat (rev parts)
-            | part => if size part > remaining then raise Error "the proof timing and probe points exceed the retained log tail"
+            | part => if size part > remaining then raise Error overflow
                       else chunks (remaining - size part) (part :: parts)
       in
         HolbuildFileUtil.with_input_stream input (fn _ =>
@@ -325,7 +327,7 @@ fun read_proof_executions path =
                List.exists (fn state => status = state) ["finished", "failed", "retried"]
             then status else raise invalid
         | _ => raise invalid
-    val text = read_probe_sidecar path proof_log_footer_limit
+    val text = read_probe_sidecar path proof_log_footer_limit proof_log_footer_overflow
     val _ = if text = "" orelse String.isSuffix "\n" text then () else raise invalid
     (* Edits follow the rows they refer to. Rollbacks end at the next row index. *)
     val no_reports = Redblackset.empty Int.compare

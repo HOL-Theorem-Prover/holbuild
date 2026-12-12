@@ -507,6 +507,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       Option.isSome (!light_records) andalso
       (Diagnostics.names_missing_file (dependency_file spec) msg orelse
        (Diagnostics.log_names_missing_file (dependency_file spec) log handle _ => false))
+    val pending_checked = ref (fn (_ : bool option) => ())
+    fun finish_checked accepted =
+      let val finish = !pending_checked
+      in pending_checked := (fn _ => ()); finish accepted end
     fun final_failure kind =
       List.exists (fn final => kind = final)
         [Inputs.ProofFailure, Inputs.TacticTimeoutFailure, Inputs.ScriptFailure, Inputs.TimeoutFailure]
@@ -1428,39 +1432,61 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                                             (Shared.local_record_path (#store ctx) heap (#record_key ctx)))
                     else NONE
                 | _ => NONE
-            fun observe_checked checked {context_paths, resumed_chain, evidence, handles, saves_before_contexts} =
+            fun observe_checked {context_paths, resumed_chain, declaration_path, handles, resume_before, source_hash, saves_before_contexts} =
               let
-                val {file_bytes, saved_contexts} =
-                  case checked of
-                      SOME (slot, cone_key) =>
-                        Shared.Checked.write slot
-                          {generation = Actions.run_stamp start, attempt = attempt_id,
-                           inputs = Shared.Checked.inputs (!marked_spec) spec (valOf (#deps checkpoints)),
-                           action = action, source = original_source, context_paths = context_paths,
-                           resumed_chain = resumed_chain, evidence = evidence, handles = handles, deps_output_key = cone_key}
-                    | NONE =>
-                        let val family = Actions.probe_family (#deps_key action) (HolbuildHash.string_sha256 original_source)
-                        in {file_bytes = Checkpoints.tree_bytes (OS.Path.concat (Checkpoints.share_store cache, family)),
-                            saved_contexts = length context_paths} end
-                val host_bytes = WorkerCache.checked_store_bytes cache
+                val store = Checkpoints.share_store cache
+                val family = Actions.probe_family (#deps_key action) source_hash
+                val directory = OS.Path.concat (store, family)
+                fun bytes () = Checkpoints.tree_bytes directory
+                fun publish parents_validated =
+                  case cutoff of
+                      NONE => bytes ()
+                    | SOME {deps_output_key, ...} =>
+                        let
+                          val evidence = Shared.Checked.read_evidence declaration_path
+                          fun parent ({target, ...} : {target : string, stem : string, key : string}) =
+                            Shared.Checked.has_parent evidence (Actions.theory_name_from_logical (#2 (Inputs.target_name target)))
+                        in
+                          if not parents_validated andalso Inputs.drop_stale_dep_copies false remote (Inputs.theory_spec_deps spec) parent
+                          then bytes ()
+                          else Shared.Checked.with_slot cache checkout
+                            {package = #package action, relative_path = #relative_path action}
+                            (fn slot => Shared.Checked.write slot
+                              {generation = Actions.run_stamp start, attempt = attempt_id,
+                               inputs = Shared.Checked.inputs (!marked_spec) spec (valOf (#deps checkpoints)),
+                               action = action, source = original_source, source_hash = source_hash, context_paths = context_paths,
+                               resumed_chain = resumed_chain, resume_before = resume_before, evidence = evidence,
+                               handles = handles, deps_output_key = deps_output_key,
+                               proof_timeout = ProofSetup.tactic_timeout policy})
+                        end
+                fun finish NONE = ()
+                  | finish (SOME parents_validated) =
+                      let
+                        val file_bytes =
+                          publish (parents_validated andalso not (#check_only spec))
+                          handle e => (Base.warn ("could not retain checked states: " ^ General.exnMessage e); bytes ())
+                        val host_bytes = WorkerCache.checked_store_bytes cache
+                      in
+                        phases := ("keptfilebytes", Position.toLarge file_bytes) ::
+                                  ("kepthostbytes", Position.toLarge host_bytes) ::
+                                  ("checkpointsaves", LargeInt.fromInt (length context_paths + saves_before_contexts)) :: !phases
+                      end
               in
-                phases := ("keptfilebytes", Position.toLarge file_bytes) ::
-                          ("kepthostbytes", Position.toLarge host_bytes) ::
-                          ("checkpointsaves", LargeInt.fromInt (saved_contexts + saves_before_contexts)) :: !phases
+                finish_checked NONE;
+                Checkpoints.lease_store_family store family;
+                pending_checked := (fn accepted =>
+                  (finish accepted before Checkpoints.release_store_family store family)
+                  handle e => (Checkpoints.release_store_family store family; raise e))
               end
-            fun run_hol_with observe =
-              LocalBuild.run_theory_action_checkpoints check_cancelled
-                (fn () => (active_child := NONE; preload_timing := NONE)) observe_child observe
+            fun reset_checked () =
+              (finish_checked NONE; active_child := NONE; preload_timing := NONE)
+            fun run_hol () =
+              (finish_checked NONE;
+               LocalBuild.run_theory_action_checkpoints check_cancelled reset_checked observe_child
+                (if #probe_points spec then SOME observe_checked else NONE)
                 early_failure (if pipelined then SOME log_dir else NONE) true policy tc
                 root checkpoint_root (Cache.toolchain_base_context tc) action
-                {original_source = original_source, script_source = source_text} checkpoints
-            fun run_hol () =
-              case (#probe_points spec, cutoff) of
-                  (true, SOME {deps_output_key, ...}) => Shared.Checked.with_slot cache checkout
-                    {package = #package action, relative_path = #relative_path action}
-                    (fn slot => run_hol_with (SOME (observe_checked (SOME (slot, deps_output_key)))))
-                | (true, NONE) => run_hol_with (SOME (observe_checked NONE))
-                | _ => run_hol_with NONE
+                {original_source = original_source, script_source = source_text} checkpoints)
             val metadata =
               phase "hol" (fn () =>
                 if pipelined then LocalBuild.with_outline_watch stage (fn () => publish_outline action policy stage) run_hol
@@ -2075,6 +2101,12 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                 else NONE
             | _ => failure
         val status = if Option.isSome failure then "failed" else status
+        val accepted =
+          if !cancelled then NONE
+          else case failure of
+                   NONE => if status = "built" then SOME true else NONE
+                 | SOME (kind, _) => if final_failure kind then SOME false else NONE
+        val _ = finish_checked accepted
         val _ = if Option.isSome failure orelse !cancelled then () else publish_tools_now ()
         val _ =
           if Option.isSome (!early_result) then ()
@@ -2115,7 +2147,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       let
         val _ = phase "cap" (fn () => sweep checkpoint_root false)
         val (status, normal_failure) = attempt ()
-        val (failure, pending) = report_outcome status normal_failure
+        val (failure, pending) =
+          report_outcome status normal_failure handle e => (finish_checked NONE; raise e)
         val (t0, writer) = finish_publication pending
       in
         (failure, t0, writer)

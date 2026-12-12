@@ -23,7 +23,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
+control=$tmpdir/cache-control
+start_remote_cache_server "$tmpdir/remote" "$tmpdir/server" "$control"
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
@@ -135,6 +136,7 @@ edit_spec() {
 spec_failure=$(edit_spec edit-fail)
 run_exec_action_worker edit-fail "$cache" "$spec_failure" "$cwd" --checkout kept
 expect_exec_action edit-fail 1 "status=failed" "failure=proof"
+[[ $(exec_action_phase_ms edit-fail checkpointsaves) == 5 ]]
 cp "$source_file" "$tmpdir/failed.sml"
 failed_point=$(block_of edit-fail | awk -F '\t' '/\tkind=failed\t/ {
   for (i = 1; i <= NF; i++) {
@@ -165,15 +167,17 @@ cmp "$tmpdir/failed.gen" "$cache/checkpoint-store/$failed_point"
 file_bytes=$(exec_action_phase_ms edit-pass keptfilebytes)
 host_bytes=$(exec_action_phase_ms edit-pass kepthostbytes)
 saves=$(exec_action_phase_ms edit-pass checkpointsaves)
-(( file_bytes > 0 && host_bytes > file_bytes && saves >= 2 ))
+(( file_bytes > 0 && host_bytes > file_bytes && saves == 4 ))
 
 index=$(printf '%s\n' "$cache"/checkpoint-store/checked-*/current)
 before_family=$(sed -n 's/^family=//p' "$index")
-context_blob=$(awk '$1 == "context" {print $5; exit}' "$index")
+context_blob=$(awk '$1 == "context" {print $6; exit}' "$index")
 printf '\nval edit_after_saved_contexts = ();\n' >> "$source_file"
 spec_pass=$(edit_spec carried --checkpoint-seconds=3600)
 HOLBUILD_CHECKPOINT_EVERY_CONTEXT=0 run_exec_action_worker carried "$cache" "$spec_pass" "$cwd" --checkout kept
 expect_exec_action carried 0 "status=built"
+# The preload and probe point are new. No theorem context was saved.
+[[ $(exec_action_phase_ms carried checkpointsaves) == 2 ]]
 after_family=$(sed -n 's/^family=//p' "$index")
 [[ $before_family != "$after_family" && -n "$context_blob" ]]
 [[ "$cache/checkpoint-store/$before_family/$context_blob" -ef "$cache/checkpoint-store/$after_family/$context_blob" ]]
@@ -185,3 +189,15 @@ spec_check_only=$(action_field "$tmpdir/check-only.batch" marked:ATheory 4)
 run_exec_action_worker check-only "$cache" "$spec_check_only" "$cwd" --checkout check-only
 expect_exec_action check-only 0 "status=built"
 check_record check-only check-only
+
+# A child can pass before the worker rejects the result's required log.
+index=$(printf '%s\n' "$cache"/checkpoint-store/checked-*/current)
+cp "$index" "$tmpdir/accepted.index"
+printf '\nval rejected_edit = ();\n' >> "$source_file"
+spec_rejected=$(edit_spec rejected)
+printf 'holbuild probe-points:' > "$control/cas-put-reject-text"
+HOLBUILD_TEST_CACHE_RETRY_DELAYS= run_exec_action_worker rejected "$cache" "$spec_rejected" "$cwd" --checkout check-only
+rm "$control/cas-put-reject-text"
+expect_exec_action rejected 3 "status=failed" "failure=unavailable"
+require_grep 'could not upload the required build log' "$tmpdir/rejected.log"
+cmp "$tmpdir/accepted.index" "$index"
