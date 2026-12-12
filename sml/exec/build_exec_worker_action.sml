@@ -32,6 +32,14 @@ local
         [count "depsmissn" missing, Option.map (fn n => ("rstdepskb", n)) kb,
          count "modstoremissn" (!Modules.store_missing_modules)]
     end
+
+  (* The total first, then one per cause. *)
+  fun manifest_bump_phases () =
+    let val bumps = HolbuildCache.manifest_bumps ()
+    in
+      ("manifestbumps", LargeInt.fromInt (List.foldl (fn ((_, n), total) => n + total) 0 bumps)) ::
+      map (fn (cause, n) => ("bump" ^ HolbuildCacheBackend.manifest_bump_name cause, LargeInt.fromInt n)) bumps
+    end
 in
 (* Runs one ActionSpec, writes its result record and returns the exit code.
    `toolchain` ensures the spec's HOL toolchain and returns it; AHEAD_PARENTS are
@@ -141,7 +149,11 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         (f () before record ()) handle e => (record (); raise e)
       end
     val log_unavailable = ref NONE
+    (* The log a marked action uploaded before it published its entry. *)
+    val published_log = ref NONE
+    val uploaded_before_publication = ref false
     val log_required = ref false
+    val marked_action = ref false
     val fallback = ref NONE
     (* The records of the dependencies a light hydrate didn't install,
        until they are. *)
@@ -314,6 +326,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       in
         Base.ensure_dir dir;
         Cache.tool_cache_dir := SOME dir;
+        Cache.tool_cache_name := SOME name;
         dir
       end
     val tool_cache_restore = ref (NONE : {key : string, context_key : string option, files : int} option)
@@ -472,7 +485,11 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
            | e => log_failed (General.exnMessage e)
     fun upload_log () =
       if !HolbuildActionSandbox.child_completed then upload_log_from false (build_log ()) else NONE
+    fun log_failure_kind () =
+      if Option.isSome (!log_unavailable) then Inputs.UnavailableFailure else Inputs.PublishFailure
+    (* A marked action's log ends with its block of handles. *)
     fun append_to_log path line =
+      if !marked_action then () else
       let
         val _ = Base.ensure_parent path
         val out = TextIO.openAppend path
@@ -524,7 +541,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         fun count (name, n) = if !n > 0 then [(name, LargeInt.fromInt (!n))] else []
         val drops = count ("rstdropn", Actions.dropped_checkpoints) @ count ("rstmodrejn", Actions.rejected_heap_modules) @
                     count ("pubckptn", Actions.published_checkpoints) @ count ("pubgetn", Actions.publish_remote_reads) @
-                    count ("pubrecwhy", Actions.published_record) @ count ("manifestbumps", HolbuildCache.manifest_bumps)
+                    count ("pubrecwhy", Actions.published_record) @
+                    (if null (HolbuildCache.manifest_bumps ()) then [] else manifest_bump_phases ())
         val admission = if admitted = 0 then [] else [("holadmit", admission_ms)]
         val active =
           case if early then !hol_phase_start else NONE of
@@ -691,7 +709,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val _ = target := (#package spec, #logical spec)
         val _ = Base.source_load_timing_option := #source_load_timing spec
         val forced = #force spec orelse #trace_steps spec
-        val _ = log_required := forced
+        val _ = log_required := (forced orelse #probe_points spec)
+        val _ = marked_action := #probe_points spec
+        val _ = Base.probe_attempt := SOME attempt_id
+        val _ = Base.probe_storage_failed := false
         val _ = Cache.publish_builds_remotely := false
         val tc = verified_toolchain
           (fn () => phase "toolchain" (fn () => toolchain (#toolchain spec)))
@@ -699,7 +720,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         (* The client marks what only it knows (targets, --all-checkpoints);
            what the spec shows is checked here too, so an ineligible spec builds plain. *)
         val pipelined =
-          pipeline andalso #pipeline spec andalso not forced andalso null (#extra_outputs spec) andalso
+          pipeline andalso #pipeline spec andalso not forced andalso not (#probe_points spec) andalso null (#extra_outputs spec) andalso
           not (#check_only spec) andalso
           LocalBuild.has_context_tactics tc
         val _ = base_loaded := Run.base_loaded_modules tc
@@ -738,7 +759,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
            when it can, reads no dependency file then: they are installed
            only when it doesn't, or once it passes (build_light). *)
         val light_hydrate =
-          not forced andalso not pipelined andalso not (#install_dependencies_first spec) andalso
+          not forced andalso not pipelined andalso not (#install_dependencies_first spec) andalso not (#probe_points spec) andalso
           (#check_only spec orelse (#checkpoint_target spec andalso not (#skip_checkpoints spec) andalso share_heaps))
         (* A cone's cutoff the host recorded: the light hydrate then
            leaves the dependencies' records unread until they are wanted. *)
@@ -758,7 +779,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         (* The saved state starts loading once the source is in place: on a
            recorded cone, before the light hydrate's dependency walk. *)
         fun start_preload () =
-          if not last_host orelse not share_heaps orelse deps_heap_only orelse #skip_checkpoints spec
+          if not last_host orelse not share_heaps orelse deps_heap_only orelse #skip_checkpoints spec orelse #probe_points spec
           then ()
           else
             let val action = Inputs.spec_theory_action root spec (Run.cutoff_context spec NONE)
@@ -1098,7 +1119,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                                         mldeps_report = file "holbuild-theory-mldeps.txt"}
       in
         (* An entry left from an earlier outline would stay in its place. *)
-        HolbuildCache.remove_action cache key;
+        HolbuildCache.remove_action cache HolbuildCacheBackend.OutlinePublish key;
         Cache.publish_theory_cache (Cache.cache_warning_subject logical (#source_file action)) key (ProofSetup.tactic_timeout policy)
           (file (logical ^ ".sig")) published_sml dat NONE [] metadata;
         let val manifest = Inputs.local_entry_manifest key
@@ -1161,7 +1182,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val _ =
           case HolbuildCache.get_action cache (#input_key spec) of
               SOME _ =>
-                ((if forced andalso #check_only spec then () else HolbuildCache.remove_action cache (#input_key spec));
+                ((if forced andalso #check_only spec then () else HolbuildCache.remove_action cache HolbuildCacheBackend.Rerun (#input_key spec));
                  if forced orelse not (ProofSetup.checkpoint_saves_enabled policy) then ()
                  else (discard_preloaded []; Checkpoints.remove_checkpoint_family (Actions.action_checkpoint_base checkpoint_root action)))
             | NONE => ()
@@ -1447,7 +1468,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             (* The child's exporter may have recorded its peak before
                a later step failed. *)
             (peak := Diagnostics.peak_rss_mb stage;
-             if not (!HolbuildActionSandbox.child_completed) then
+             if not (!HolbuildActionSandbox.child_completed) orelse !Base.probe_storage_failed then
                raise Inputs.action_failed Inputs.InternalFailure msg
              else
              let
@@ -1489,6 +1510,15 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                    (Inputs.dat_records_parent (Base.in_root root (#data_path (#outputs spec))))
               then raise Inputs.ActionFailed (Inputs.PublishFailure, "built against out-of-date local copies of its parents")
               else ();
+              (* A marked action's log holds the handles: uploaded before the
+                 entry is published, and the worker's own entry dropped when
+                 it fails, so that the retry runs the action. *)
+              (if #probe_points spec andalso (uploaded_before_publication := true; published_log := phase "log" upload_log; not (Option.isSome (!published_log)))
+               then
+                 (ignore (Cache.drop_cache_manifest_if_unchanged (Cache.cache_root ()) HolbuildCacheBackend.Drop (#input_key spec)
+                            (Inputs.local_entry_manifest (#input_key spec)));
+                  raise Inputs.ActionFailed (log_failure_kind (), "could not upload the required build log"))
+               else ());
               phase "publish" (fn () => Inputs.check_remote_publication remote root spec);
               Option.app (fn {pair_key, ...} => Run.publish_early_cutoff remote pair_key (#input_key spec)) cutoff));
            set_write_modules ());
@@ -1512,6 +1542,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         if null late then run_plain spec tc false pipelined
         else if #check_only spec then
           raise Inputs.ActionFailed (Inputs.AheadAbandoned, "a check-only action does not load ahead of its parents")
+        else if #probe_points spec then
+          raise Inputs.ActionFailed (Inputs.AheadAbandoned, "a marked action does not load ahead of its parents")
         else load_ahead spec tc late pipelined
       end
     (* PIPELINED: the action builds pipelined, so it may load a late
@@ -1758,7 +1790,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           let val outline = Modules.outline_action_key key
           in
             (* A copy the host kept may be of an earlier outline. *)
-            HolbuildCache.remove_action cache outline;
+            HolbuildCache.remove_action cache HolbuildCacheBackend.Outline outline;
             if restore_late outline_staging dep outline then (arrive_from outline_staging dep; outlined := key :: !outlined)
             else ignored := key :: !ignored
           end
@@ -1962,8 +1994,6 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         publish_tools_now ();
         record_share t0
       end
-    fun log_failure_kind () =
-      if Option.isSome (!log_unavailable) then Inputs.UnavailableFailure else Inputs.PublishFailure
     fun report_outcome status normal_failure =
       let
         val reported = Option.isSome (!early_result)
@@ -1975,6 +2005,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
            Option.app (fn (_, msg) => append_to_log (build_log ()) ("holbuild: exec-action failed: " ^ msg)) failure)
         val log =
           if reported then NONE
+          else if !uploaded_before_publication then !published_log
           else case !run_stream_log of
                    SOME result => SOME result
                  | NONE => phase "log" upload_log
@@ -2101,7 +2132,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
          " modules_installed=" ^ Int.toString installed ^ "/" ^ Int.toString missing ^
          " modules_probed=" ^ Int.toString probed ^ " modules_fetched=" ^ Int.toString fetched ^
          " modules_published=" ^ Int.toString published ^
-         " manifestbumps=" ^ Int.toString (!HolbuildCache.manifest_bumps) ^ trace ^ "\n")
+         " " ^ Diagnostics.phases_text " " "=" (manifest_bump_phases ()) ^
+         trace ^ "\n")
   in
     case failure of
         NONE => 0

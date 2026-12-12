@@ -58,11 +58,13 @@ fun split_flags args =
     val fail_fast = ref false
     val check_only = ref false
     val no_checkpoint_saves = ref false
+    val probes_may_follow = ref false
     val args = Options.split_switches
       [("--emit-output-hashes", emit_output_hashes),
        ("--allow-cache-timeout-discrepancy", allow_cache_timeout_discrepancy),
        ("--all-checkpoints", all_checkpoints), ("--fail-fast", fail_fast),
-       ("--check-only", check_only), ("--no-checkpoint-saves", no_checkpoint_saves)] args
+       ("--check-only", check_only), ("--no-checkpoint-saves", no_checkpoint_saves),
+       ("--probes-may-follow", probes_may_follow)] args
     (* Early switches are removed even where a later scan would read a value. *)
     val (checkpoint_seconds, args) =
       Options.split_value "--checkpoint-seconds" "--checkpoint-seconds requires SECONDS"
@@ -77,7 +79,6 @@ fun split_flags args =
     val use_cache = ref true
     val skip_checkpoints = ref false
     val proof_steps = ref true
-    val new_ir = ref true
     val proof_scope = ref HolbuildTacticTimeoutPolicy.ProofRoot
     val tactic_timeout = ref NONE
     val tactic_timeout_set = ref false
@@ -86,7 +87,7 @@ fun split_flags args =
     val retain_debug_artifacts = ref false
     val warn_unreachable = ref false
     fun set_force level = (force := level; Options.Consume ())
-    fun skip_proof_steps () = (proof_steps := false; new_ir := false; Options.Consume ())
+    fun skip_proof_steps () = (proof_steps := false; Options.Consume ())
     fun parse () (name, value, arg) =
       case (name, value) of
           ("--dry-run", NONE) => Options.set_flag dry_run
@@ -97,15 +98,12 @@ fun split_flags args =
         | ("--force-project", NONE) => set_force ProofSetup.ForceProject
         | ("--force-full", NONE) => set_force ProofSetup.ForceAll
         | ("--no-cache", NONE) => (use_cache := false; Options.Consume ())
-        | ("--no-stat-cache", NONE) => Options.Consume ()
         | ("--skip-checkpoints", NONE) => Options.set_flag skip_checkpoints
         | ("--skip-proof-steps", NONE) => skip_proof_steps ()
         | ("--skip-goalfrag", NONE) =>
             (HolbuildBuildExecBase.warn "--skip-goalfrag is deprecated; use --skip-proof-steps"; skip_proof_steps ())
         | ("--goalfrag", NONE) =>
             raise Error removed_goalfrag
-        | ("--new-ir", NONE) =>
-            (HolbuildBuildExecBase.warn "--new-ir is deprecated and has no effect; proof IR is the default"; Options.set_flag new_ir)
         | ("--goalfrag-plan", _) =>
             raise Error removed_goalfrag_plan
         | ("--trace-steps", NONE) => Options.set_flag trace_steps
@@ -132,13 +130,14 @@ fun split_flags args =
       verify_cache = true, skip_checkpoints = !skip_checkpoints,
       no_checkpoint_saves = !no_checkpoint_saves, checkpoint_seconds = checkpoint_seconds,
       fail_fast = !fail_fast, all_checkpoints = !all_checkpoints,
-      proof_steps = !proof_steps, new_ir = !new_ir, proof_scope = !proof_scope,
+      proof_steps = !proof_steps, proof_scope = !proof_scope,
       tactic_timeout = !tactic_timeout, tactic_timeout_set = !tactic_timeout_set,
       heavy_tactic_timeout = heavy_tactic_timeout, trace_steps = !trace_steps,
       repl_on_failure = !repl_on_failure, retain_debug_artifacts = !retain_debug_artifacts,
       warn_unreachable = !warn_unreachable, emit_output_hashes = !emit_output_hashes,
       allow_cache_timeout_discrepancy = !allow_cache_timeout_discrepancy,
-      promote_preload = false, check_only = !check_only}, targets)
+      promote_preload = false, check_only = !check_only,
+      probes_may_follow = !probes_may_follow}, targets)
   end
 
 (* All prebuilds reuse entries without proof steps. Check moves large preloads out of
@@ -147,12 +146,13 @@ fun prebuild_request {for_check} targets =
   ({dry_run = false, watch = false, force = ProofSetup.ForceNone,
     use_cache = true, verify_cache = true,
     skip_checkpoints = for_check, no_checkpoint_saves = false, checkpoint_seconds = ProofSetup.default_checkpoint_seconds,
-    fail_fast = false, all_checkpoints = false, proof_steps = false, new_ir = false,
+    fail_fast = false, all_checkpoints = false, proof_steps = false,
     proof_scope = HolbuildTacticTimeoutPolicy.ProofRoot,
     tactic_timeout = NONE, tactic_timeout_set = false, heavy_tactic_timeout = NONE,
     trace_steps = false, repl_on_failure = false, retain_debug_artifacts = false,
     warn_unreachable = false, emit_output_hashes = false,
-    allow_cache_timeout_discrepancy = false, promote_preload = for_check, check_only = false},
+    allow_cache_timeout_discrepancy = false, promote_preload = for_check, check_only = false,
+    probes_may_follow = false},
    targets)
 
 fun execution_defaults {proof_steps, node_tactic_timeouts, trknl} =
@@ -163,7 +163,8 @@ fun execution_defaults {proof_steps, node_tactic_timeouts, trknl} =
    node_tactic_timeouts = node_tactic_timeouts, heavy_tactic_timeout = NONE,
    trace_steps = false, repl_on_failure = false, emit_output_hashes = false,
    allow_cache_timeout_discrepancy = false, trknl = trknl,
-   restore_only = false, fail_fast = false, all_checkpoints = false, promote_preload = false}
+   restore_only = false, fail_fast = false, all_checkpoints = false, promote_preload = false,
+   probes_may_follow = false}
 
 fun split_action_operands args =
   let

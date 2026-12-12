@@ -85,10 +85,10 @@ fun plan_entries (tc : HolbuildToolchain.t) components index entries =
 fun run_once mode tc cli_jobs prepared
     ({dry_run, watch, force, use_cache, verify_cache, skip_checkpoints,
       no_checkpoint_saves, checkpoint_seconds, fail_fast, all_checkpoints,
-      proof_steps, new_ir, proof_scope, tactic_timeout, tactic_timeout_set,
+      proof_steps, proof_scope, tactic_timeout, tactic_timeout_set,
       heavy_tactic_timeout, trace_steps, repl_on_failure, retain_debug_artifacts,
       warn_unreachable, emit_output_hashes, allow_cache_timeout_discrepancy,
-      promote_preload, check_only}, targets) =
+      promote_preload, check_only, probes_may_follow}, targets) =
   let
     val project =
       case prepared of
@@ -98,13 +98,13 @@ fun run_once mode tc cli_jobs prepared
     val trknl = HolbuildToolchain.kernel_variant_tracing (#kernel_variant tc)
     val debug_proof_steps = trace_steps orelse tactic_timeout_set orelse Option.isSome heavy_tactic_timeout orelse repl_on_failure orelse
                             proof_scope = HolbuildTacticTimeoutPolicy.ProofAll
-    val (skip_checkpoints, proof_steps, new_ir) =
+    val (skip_checkpoints, proof_steps) =
       if trknl then
         (skip_checkpoints orelse not repl_on_failure,
-         proof_steps andalso debug_proof_steps,
-         new_ir andalso debug_proof_steps)
-      else (skip_checkpoints, proof_steps, new_ir)
+         proof_steps andalso debug_proof_steps)
+      else (skip_checkpoints, proof_steps)
     val _ = HolbuildStatus.set_retain_debug_artifacts retain_debug_artifacts
+    val _ = HolbuildBuildExecBase.show_probe_handles := probes_may_follow
     val jobs = if repl_on_failure then 1 else Project.effective_jobs project cli_jobs
     val _ = HolbuildDependencies.set_analyser_jobs jobs
     val _ =
@@ -122,8 +122,6 @@ fun run_once mode tc cli_jobs prepared
         raise Error "--repl-on-failure requires checkpoints; remove --skip-checkpoints"
       else if no_checkpoint_saves andalso repl_on_failure then
         raise Error "--repl-on-failure starts from the checkpoints a failure saves; remove --no-checkpoint-saves"
-      else if not proof_steps andalso new_ir then
-        raise Error "proof steps are required for proof IR; remove --skip-proof-steps"
       else if not proof_steps andalso tactic_timeout_set then
         raise Error "--tactic-timeout requires proof steps; remove --skip-proof-steps"
       else if not proof_steps andalso Option.isSome heavy_tactic_timeout then
@@ -134,6 +132,12 @@ fun run_once mode tc cli_jobs prepared
         raise Error "--trace-steps requires proof steps; remove --skip-proof-steps"
       else if not proof_steps andalso repl_on_failure then
         raise Error "--repl-on-failure requires proof steps; remove --skip-proof-steps"
+      else if probes_may_follow andalso trknl then
+        raise Error "--probes-may-follow needs the standard kernel, not the tracing one"
+      else if probes_may_follow andalso not proof_steps then
+        raise Error "--probes-may-follow requires proof steps; remove --skip-proof-steps"
+      else if probes_may_follow andalso no_checkpoint_saves then
+        raise Error "--probes-may-follow saves the states it reports; remove --no-checkpoint-saves"
       else if check_only andalso emit_output_hashes then
         raise Error "--check-only writes no outputs to hash; remove --emit-output-hashes"
       else if check_only andalso trknl then
@@ -155,6 +159,7 @@ fun run_once mode tc cli_jobs prepared
        check_only_targets = check_only_targets,
        fail_fast = fail_fast,
        all_checkpoints = all_checkpoints,
+       probes_may_follow = probes_may_follow,
        skip_checkpoints = skip_checkpoints,
        no_checkpoint_saves = no_checkpoint_saves,
        checkpoint_seconds = checkpoint_seconds,
@@ -589,7 +594,7 @@ fun run identity_prefix tc cli_jobs args =
     val resubmit_args = identity_prefix @ args
     val args = BuildOptions.split_action_operands args
     val ({url, remote_only, detach, attach}, args) = BuildOptions.split_remote_exec_flags args
-    val parsed as ({dry_run, watch, repl_on_failure, trace_steps, check_only, no_checkpoint_saves, ...}, _) =
+    val parsed as ({dry_run, watch, repl_on_failure, trace_steps, check_only, no_checkpoint_saves, probes_may_follow, ...}, _) =
       BuildOptions.split_flags args
     (* Automatic GC evicts and reindexes checkpoints, which a build under
        --no-checkpoint-saves leaves as they were. *)
@@ -618,11 +623,22 @@ fun run identity_prefix tc cli_jobs args =
          only a batch this build submits and follows is known to match. *)
       else if check_only andalso (detach orelse Option.isSome attach) then
         raise Error "--check-only takes its verdicts from the batch it submits: remove --detach or --attach"
+      (* Whether a batch was submitted marked is known to the build that
+         submitted it, not to one that attaches. *)
+      else if probes_may_follow andalso Option.isSome attach then
+        raise Error "--probes-may-follow marks the batch it submits: remove --attach"
+      (* A detached build reports no log, so no handle. *)
+      else if probes_may_follow andalso detach then
+        raise Error "--probes-may-follow prints the handles from the batch it follows: remove --detach"
       else if detach andalso Option.isSome attach then
         raise Error "--detach and --attach exclude each other"
       else ()
     fun execute mode =
-      (prebuild mode tc cli_jobs parsed;
+      ((prebuild mode tc cli_jobs parsed;
+        HolbuildBuildExecScheduling.print_probe_logs ())
+       handle Thread.Interrupt => raise Thread.Interrupt
+            | e => ((HolbuildBuildExecScheduling.print_probe_logs () handle Thread.Interrupt => raise Thread.Interrupt | _ => ());
+                    raise e);
        if gc_after andalso not detach then HolbuildCliGc.automatic (SOME o Project.load) else ())
   in
     case url of

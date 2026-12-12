@@ -440,10 +440,14 @@ if (cd "$project" && "$HOLBUILD_BIN" build --skip-proof-steps --tactic-timeout 0
 fi
 require_grep "tactic-timeout requires proof steps; remove --skip-proof-steps" "$bad_flags_log"
 
-deprecated_new_ir_log=$tmpdir/deprecated-new-ir.log
-(cd "$project" && "$HOLBUILD_BIN" --verbose build --new-ir ATheory) > "$deprecated_new_ir_log" 2>&1
-require_grep "new-ir is deprecated and has no effect; proof IR is the default" "$deprecated_new_ir_log"
-require_grep "ATheory is up to date" "$deprecated_new_ir_log"
+retired_flags_log=$tmpdir/retired-flags.log
+for option in --new-ir --no-stat-cache; do
+  if (cd "$project" && "$HOLBUILD_BIN" build "$option" ATheory) > "$retired_flags_log" 2>&1; then
+    echo "expected retired option $option to fail" >&2
+    exit 1
+  fi
+  require_grep "unknown build option: $option" "$retired_flags_log"
+done
 
 removed_legacy_proof_steps_log=$tmpdir/removed-legacy-proof-steps.log
 if (cd "$project" && "$HOLBUILD_BIN" --verbose build --goalfrag ATheory) > "$removed_legacy_proof_steps_log" 2>&1; then

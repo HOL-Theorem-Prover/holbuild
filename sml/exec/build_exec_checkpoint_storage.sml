@@ -238,8 +238,20 @@ fun store_heap_links dir =
   Posix.FileSys.ST.nlink (Posix.FileSys.stat (Path.concat(dir, "deps_loaded.save")))
   handle OS.SysErr _ => 0
 
+(* A marked build's probe points: a family named by this prefix, holding no
+   deps heap. *)
+val probe_family_prefix = "probe-"
+
+(* A family no tree holds: a deps heap only the store links, or a probe
+   family, which has none. *)
+fun unlinked_store_family dir =
+  case store_heap_links dir of
+      1 => true
+    | 0 => String.isPrefix probe_family_prefix (Path.file dir)
+    | _ => false
+
 fun try_evict_unlinked_store_family dir =
-  try_evict_store_family_if (fn () => store_heap_links dir = 1) dir
+  try_evict_store_family_if (fn () => unlinked_store_family dir) dir
 
 fun evict_to_budget needs_space evict (total : Position.int) remaining =
   if not (needs_space total) then total

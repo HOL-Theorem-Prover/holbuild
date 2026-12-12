@@ -85,6 +85,11 @@ in memory, so a restart forgets it.
 Without the image, from this directory: `uv sync`, then `uv run alembic
 upgrade head` and `uv run uvicorn --factory remote_exec.app:app --port 8090`.
 
+Alembic upgrades and downgrades serialize on a PostgreSQL session lock.
+A second migrator fails if it cannot acquire the lock within 900 seconds.
+Set `REMOTE_EXEC_MIGRATION_LOCK_TIMEOUT_SECONDS` to a positive integer to
+override this wait. Older migrators without the lock must not overlap.
+
 Migration `0005` adds the action class and its indexes; run migrations with
 the coordinator stopped. To roll back to an image predating `0005`, first
 pause run admission (`REMOTE_EXEC_RUN_SLOTS=0`, then restart), let running

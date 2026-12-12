@@ -350,10 +350,9 @@ inside the declared source discovery boundary. If `roots` is omitted, no-target
 roots are configured, no-target `build` warns about discoverable theory scripts
 that are outside the roots' dependency closure.
 `[build].exclude` is an explicit package-root-relative path/subtree filter
-applied during source discovery. For backwards compatibility, glob entries are
-accepted with a deprecation warning and treated as `[build].exclude_globs`;
-new manifests should use that explicit package-root-relative glob filter for
-excluding tests, examples, or platform variants from a package boundary.
+applied during source discovery. Use the package-root-relative glob filter
+`[build].exclude_globs` for wildcard patterns that exclude tests, examples, or
+platform variants.
 Neither setting adds search paths or changes dependency resolution. Generated
 theory artifacts matching `*Theory.sml` and `*Theory.sig` are ignored by source
 discovery by default.
@@ -429,9 +428,13 @@ These paths are part of the action identity and owned output set: successful
 execution must produce them, local up-to-date checks require them, action caches
 publish and restore them as named blobs, and target cleaning removes them. A
 lazy registry under `.holbuild/extra-outputs` records path claims and each
-materialized action's last output set. It prevents separately requested actions
-from overwriting one another and lets cleaning or a changed declaration remove
-previously owned files without eagerly analysing unrelated sources.
+materialized action's last output set. A conflicting claim is checked against
+the previous owner's current declarations. As in source discovery, a script
+whose declarations cannot be parsed contributes none. If reading an indexed
+owner fails, its claim stays in place. A missing theory or declaration allows
+takeover and invalidates the previous owner's local build metadata.
+Cleanup removes files still owned by the action. Matching claims never need
+to read another script.
 Absolute paths, `.`/`..` components, directories, and globs are deliberately not
 part of the initial contract.
 A dependency's theories write theirs under the consuming project's
@@ -1266,9 +1269,8 @@ When proof steps are enabled, holbuild applies a tactic timeout to each
 executable proof step, including attributed proofs, and to the whole-tactic path
 for declarations with no parsed tactic body. The proof-step engine is holbuild's proof IR: it still
 uses HOLSource parser recovery, but lowers `HOLSourceAST.exp` directly.
-`--goalfrag` and `goalfrag-plan` have been removed. The old `--new-ir` build flag is
-accepted as a deprecated no-op because proof IR is now the default. The CLI default is
-2.5 seconds per tactic step;
+`--goalfrag` and `goalfrag-plan` have been removed. The CLI default is 2.5 seconds
+per tactic step;
 `--tactic-timeout SECONDS` overrides all manifest timeout policy for the invocation, and
 `--tactic-timeout 0` disables it. Without a CLI override, `[build].tactic_timeout` sets
 the package default and `[build.root_tactic_timeouts]` may set per-entry-point timeout

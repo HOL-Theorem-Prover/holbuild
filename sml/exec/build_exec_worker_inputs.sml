@@ -72,7 +72,7 @@ type action_spec =
    proof_steps : bool, tactic_timeout : real option,
    heavy_tactic_timeout : real option option,
    theorem_checkpoints : bool, checkpoint_target : bool, skip_checkpoints : bool, promote_preload : bool,
-   check_only : bool, no_checkpoint_saves : bool,
+   check_only : bool, no_checkpoint_saves : bool, probe_points : bool,
    checkpoint_seconds : real, force : bool, trace_steps : bool,
    pipeline : bool, tool_cache : string option, scratch_inputs : string list, source_load_timing : bool,
    install_dependencies_first : bool, action_text : string}
@@ -242,6 +242,7 @@ fun parse_action_spec bundle text : action_spec =
      promote_preload = optional_bool "promote-preload" false,
      check_only = optional_bool "check-only" false,
      no_checkpoint_saves = optional_bool "no-checkpoint-saves" false,
+     probe_points = optional_bool "probes-may-follow" false,
      checkpoint_seconds =
        (case find_option "checkpoint-seconds" of
             SOME v =>
@@ -315,6 +316,8 @@ fun verify_action_spec (spec : action_spec) =
     check (#runtime spec = ProofSetup.runtime_identity ()) "spec is for different holbuild runtime sources";
     check (#kernel (#toolchain spec) = "stdknl") "spec is for a tracing kernel";
     check (not (#trace_steps spec) orelse #proof_steps spec) "trace-steps requires proof-steps";
+    check (not (#probe_points spec) orelse (#proof_steps spec andalso not (#no_checkpoint_saves spec)))
+      "probes-may-follow requires proof-steps and checkpoint saves";
     check (sha256_text (#deps_key spec)) "deps-key is not a SHA-256";
     check (List.all (sha256_text o #key) (#deps spec)) "a dependency's key is not a SHA-256";
     (* File hashes name blobs in the cache, so they must not be paths. *)
@@ -455,7 +458,8 @@ fun spec_policy (spec : action_spec) =
                     repl_on_failure = false,
                     trknl = false,
                     promote_preload = #promote_preload spec,
-                    check_only = #check_only spec}
+                    check_only = #check_only spec,
+                    probe_points = #probe_points spec}
   end
 
 fun spec_action_here (spec : action_spec) source_file : Base.theory_action =
@@ -586,7 +590,7 @@ fun restore_spec_theory_using preferred remote {files, named} resolver
              in fetch_spec_blob remote {hash = hash, dst = Base.in_root files (Base.normalize_path path)} end,
          write_manifests = write_manifests}
       handle e as ActionFailed (InputMissing _, _) =>
-        (ignore (Cache.drop_cache_manifest_if_unchanged cache key manifest_text);
+        (ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.BlobMissing key manifest_text);
          raise e)
   in
     {manifest_text = manifest_text, metadata = !written,
@@ -865,7 +869,7 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
            HolbuildHash.string_sha256 (Base.manifest_text (uo_lines path metadata))]
         val dat_parents = Binarymap.listItems (Actions.read_dat_parent_hashes (path ^ ".dat"))
           handle Actions.DatParentHeaderError msg =>
-            (ignore (Cache.drop_cache_manifest_if_unchanged (Cache.cache_root ()) key source_text);
+            (ignore (Cache.drop_cache_manifest_if_unchanged (Cache.cache_root ()) HolbuildCacheBackend.BadParent key source_text);
              raise ActionFailed (InputMissing ["theory " ^ key], "dependency " ^ target ^ ": " ^ msg))
       in
         Resident.put resident path
@@ -983,7 +987,7 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
               case HolbuildCache.get_action cache key of
                   SOME text =>
                     if Manifest.retired_theory_manifest key text then
-                      (ignore (Cache.drop_cache_manifest_if_unchanged cache key text); read_remote ())
+                      (ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Retired key text); read_remote ())
                     else text
                 | NONE => read_remote ()
             (* As checked_cache_entry does, a manifest with a transient stage
@@ -1002,7 +1006,7 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
               Base.replace_all Cache.cache_sml_token (path ^ ".dat")
                 (fetch_spec_text remote {hash = sml_hash, dst = fetched} before Base.remove_file fetched)
               handle e as ActionFailed (InputMissing _, _) =>
-                (ignore (Cache.drop_cache_manifest_if_unchanged cache key source_text); raise e)
+                (ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.BlobMissing key source_text); raise e)
             val ui = [path ^ ".sig"]
             val uo = uo_lines path {parents = parents, mldeps = mldeps}
           in
@@ -1392,7 +1396,7 @@ fun check_remote_publication remote root (spec : action_spec) =
           if not (Cache.cache_manifest_outputs_equal key mine theirs) andalso
              not (resident_differs_only_in_dat remote root spec mine theirs) then
             (* The retry then restores the remote's entry, not this one. *)
-            (ignore (Cache.drop_cache_manifest_if_unchanged (Cache.cache_root ()) key mine);
+            (ignore (Cache.drop_cache_manifest_if_unchanged (Cache.cache_root ()) HolbuildCacheBackend.Mismatch key mine);
              fail ("the remote cache holds different outputs for the action" ^
                    "\n  existing outputs: " ^
                    Cache.cache_manifest_output_summary (Cache.cache_manifest_blobs_from_lines key (Cache.cache_manifest_lines theirs)) ^

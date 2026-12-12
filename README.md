@@ -344,6 +344,48 @@ the check saves. It excludes `--emit-output-hashes`,
 `--trknl` and `--repl-on-failure`, and with `--remote-exec`, `--detach` and
 `--attach`: a check takes its verdicts from the batch it submits and follows.
 
+`build --probes-may-follow` marks the build's targets as ones whose proofs are
+probed afterwards, for a caller that checks an edited file and then runs
+tactics at its failing steps and holes. Each failing step and each hole, an
+unqualified `cheat`, prints a handle on standard output: a line starting with
+`holbuild probe-point` of tab-separated `key=value` fields (theory,
+declaration, proof path, hole span as offsets in the declaration's tactic
+text, visit, focused goal and the number of focused goals, file hash, deps heap
+key, runtime identity, generation, whether a state was saved). A failing step
+and a hole that is a step of the proof save a state, whatever the proof's
+attributes: the failing step's is the state its failed-prefix checkpoint would
+hold, a hole's is the state just before it, saved on every visit. A hole inside
+a tactic the proof plan does not split has a handle and no state. A timeout
+inside `TRY` saves the state where the outermost combinator started its body,
+and the handle says so. A step applied to several goals (`ALLGOALS`) shows the first of them in its handle, and its state holds them all. A failure inside a choice that restores its state saves the state where the
+choice started, as the failed-prefix checkpoint does, and its handle describes the
+failing step. A hole in a proof inside `local`, whose tactics are built in the
+local scope, is not marked. Nor is a proof given to an ML call such as
+`store_thm` or `prove` at the top of a script: only `Theorem`, `Resume` and
+termination proofs are planned, so a hole or failure there reports no point.
+
+The states go into the host's checkpoint store, in one family per source file,
+deps heap and runtime: each is its own file and its whole parent chain,
+hard-linked and named by content, and `POINT.GENERATION.gen` names the states a
+generation is and the theory modules they load. A generation is a digest of the
+action's declared extra inputs, its tool cache and scratch inputs and the
+process environment the script ran in, so a rerun with the same ones adds no
+state and one with others is a second generation of the same point. The build's
+later checks do not delete them, and the store's eviction removes a family at a
+time. A marked build replays every proof it runs, so it reports every point; a
+theory served whole from a cache runs no proof and reports none.
+
+Handles print after the states they name are stored, and the build's log ends
+with a block of them (the line `holbuild probe-points:`, the handles, the line
+`holbuild probe-points-end`). With `--remote-exec` the workers store the states
+and upload that log, and the client prints the handles from the logs of the
+targets that ran and of a failed proof; a marked target whose log or block is
+missing fails the build instead of building locally. A worker keeps only the first 16 MiB and last 48 MiB of a log over 64 MiB, so a block of more than 48 MiB of handles is cut and fails the build the same way. A marked build refuses
+`--no-checkpoint-saves`, `--skip-proof-steps`, the tracing kernel, `--attach`
+and `--detach`, a target that is not pure and a target outside the proof scope, and fails when the analysis of a theory's proofs is unavailable.
+The switch is off by default and in no cache key; a build without it prints no
+handle and saves no extra state.
+
 Keep-going applies within a resolved build plan. Setup or dependency-planning
 errors still stop the command. A theory that generates SML sources must finish
 before those sources and their consumers can be planned: if that preliminary
@@ -812,9 +854,7 @@ allow_empty = false
 - `exclude` removes concrete package-root-relative paths from discovery; a
   directory entry excludes its subtree, and a file entry excludes just that file.
 - `exclude_globs` removes package-root-relative glob matches from discovery.
-  For backwards compatibility, glob patterns in `exclude` are accepted with a
-  deprecation warning and treated as `exclude_globs`; new manifests should use
-  the explicit field.
+  Put patterns containing `*` or `?` in `exclude_globs`. The `exclude` field rejects them.
 - `roots` are the default entry points when `holbuild build` is run with no
   target. Entries may be logical names (`MainTheory`), package-root-relative
   source paths, or `@name` build group references. Logical-name and source-path
@@ -941,9 +981,10 @@ SML sources a theory of the package currently declares there are discovered as
 the package's own, and the package's extra inputs that name its declared outputs,
 by path or through a directory or glob, read them there. The action must
 produce every declaration. Extra outputs participate in up-to-date checks and
-cache publication/restoration, and `holbuild clean TARGET` removes them. Holbuild records ownership lazily and
-rejects another action that attempts to materialize the same path. Holbuild
-takes ownership of an unclaimed file at a declared path. During a build or
+cache publication/restoration, and `holbuild clean TARGET` removes them. Holbuild
+records ownership lazily. A theory can take over a declared path if it is
+unclaimed or its previous owner no longer declares it in the project.
+Two theories that still declare the same path conflict. During a build or
 cache restore, an existing regular file with identical contents stays in
 place. Holbuild replaces symlinks with regular files. A normal build after
 cleaning may restore the outputs from cache. To require source execution, use
@@ -1309,13 +1350,14 @@ Compatibility aliases:
 
 - `--skip-goalfrag` warns and behaves like `--skip-proof-steps`.
 - `--goalfrag-trace` warns and behaves like `--trace-steps`.
-- `--new-ir` is accepted as a deprecated no-op.
 
 Removed legacy interfaces:
 
 - `goalfrag-plan`
 - `--goalfrag`
 - `--goalfrag-plan`
+- `--new-ir`
+- `--no-stat-cache`
 
 ### Pipelined builds
 
@@ -1729,51 +1771,24 @@ Portable build-output archives (`.hbx`) use the same cache representation:
 
 ```sh
 holbuild build MyTheory
-holbuild export -o my-build.hbx MyTheory
+holbuild export -o my-build.hbx --metadata-out my-build.hbx.json MyTheory
 holbuild --cache-dir /path/to/other/cache import my-build.hbx
 ```
 
-`export` writes the root package as a capsule, an archive of two parts. The
-package part (`holbuild-package/`) is the package's source snapshot: its
-manifest, the sources its manifest discovers (with the committed manifest's own
-`exclude` and `exclude_globs`), the extra inputs, `holbuild_extra_deps`
-files, generator inputs and shim manifests that it declares. It never holds
-`.git`, `.holbuild`, `.holconfig.toml` or generator outputs, so its bytes do
-not depend on the publisher's checkout, local configuration, or whether
-generators have run. A symlink in the snapshot, a declared file that is
-missing, or a declared path outside the package root fails the export. Beside
-the files, `holbuild-package/manifest` (`holbuild-hbx-capsule-v1`) names the
-package, its version if declared, the `toolchain_key` of the toolchain that
-exported it and the holbuild version. Dependencies are not stored beside the
-snapshot: they are the declarations in the snapshot's `holproject.toml`. The
-snapshot holds the files as committed, `holproject.toml` included, so a
-dependency URL in it must not carry credentials.
+`export` writes the cached theory outputs for the selected targets and their
+dependencies. The archive (`holbuild-cache/`, format `holbuild-hbx-v2`) holds
+deduplicated blobs and action manifests, with views for the root package under
+`project/` and dependencies under `deps/<package>/`. Pass `--build` to build
+the targets first. `--closure` is accepted for compatibility.
+`--metadata-out` writes a JSON sidecar with the archive's digest, size, targets
+and package metadata.
 
-The cache part (`holbuild-cache/`, format `holbuild-hbx-v2`) holds the cached
-build outputs of the root package's theories among the selected targets. Targets
-in other packages are left out, not an error, and an unbuilt dependency theory
-does not fail the export. It stores a global deduplicated blob area plus
-`project/` package views of the exported action manifests. `export` does not run
-a build unless `--build` is passed.
-
-- `--closure` writes the cache part of the whole selected target closure,
-  dependencies included (`deps/<package>/` views), and no package part.
-- `--sources-only` writes the package part alone. It takes no targets and builds
-  no theories.
-
-`import` hydrates the global cache from the cache part (a capsule without one
-imports no actions, which is not an error). It never unpacks the source
-snapshot. Before unpacking anything it lists the archive and refuses one that
-holds a member other than a regular file or directory (a symbolic or hard link,
-a device, a FIFO), a `..` component or an absolute path, naming the member. A
-later `holbuild build MyTheory` materialises outputs
-through the normal cache-restore path, offline too, when every needed output is
-in the archive (use `--closure` for that). Import HBX archives only from trusted
-publishers because those cached build outputs may later be loaded by Poly/ML.
-
-Use `holbuild export --metadata-out MyTheory.hbx.json` to write a registry
-metadata sidecar for static hosting or GitHub Releases; see
-[`docs/hbx-registry.md`](docs/hbx-registry.md).
+`import` hydrates the global cache. Before unpacking, it checks that every
+archive member is a regular file or directory with a relative path and no
+`..` component. It names any member it rejects. A later `holbuild build MyTheory`
+restores the outputs through the normal cache path, including offline when
+the required outputs and dependencies are available. Import archives only from
+trusted publishers because Poly/ML can load the cached outputs.
 
 ### Exporting theory actions for remote execution
 
@@ -2987,6 +3002,7 @@ a cache GC, `project_builds` the theories built, restored or exported that
 trigger a project GC; the values shown are the defaults. The cache thresholds
 come from the configuration of the project the command runs in, or the
 defaults outside a project. Local `exclude` and `exclude_globs` apply only to the root package.
+Put local wildcard patterns in `exclude_globs`.
 Dependency discovery is controlled by each dependency's committed manifest.
 
 `[overrides.NAME]` maps a declared dependency to local workstation source. Use
@@ -3085,7 +3101,7 @@ A release is breaking if, compared with the latest published release:
   schema in a way consumers must adapt to adds to one of its commits:
 
   ```text
-  Breaking-change: export writes a full source capsule unless given --closure
+  Breaking-change: switch scripts that export source snapshots to a source archive tool
   ```
 
   The value says what consumers must change; it goes in the release notes.

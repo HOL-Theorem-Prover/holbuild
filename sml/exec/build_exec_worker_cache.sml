@@ -92,7 +92,7 @@ fun local_cache_families_at cache action_scan_start scanned_at =
           else
             Option.map
               (fn freed => freed + evict_blobs (List.concat (map release (Redblackset.listItems blobs))))
-              (HolbuildCache.with_manifest_mutation cache (fn () => evict_path HolbuildRemoveTree.remove dir))
+              (HolbuildCache.with_manifest_mutation cache HolbuildCacheBackend.Evict (fn () => evict_path HolbuildRemoveTree.remove dir))
         fun evict () =
           (* An in-place refresh in the same timestamp tick may keep its stamp. *)
           if mtime_ns >= action_cutoff_ns then NONE
@@ -279,7 +279,7 @@ fun cache_root_id path =
 
 fun worker_cache_roots cache =
   let
-    fun tree path = {id = fn () => cache_root_id path, measure = fn () => cache_root_bytes path}
+    fun tree name path = {name = name, id = fn () => cache_root_id path, measure = fn () => cache_root_bytes path}
     fun toolchain_id () =
       let val path = HolbuildHolSharedCache.toolchains_dir ()
       in
@@ -293,9 +293,9 @@ fun worker_cache_roots cache =
         List.foldl (fn (k, total) => total + Checkpoints.tree_bytes (HolbuildHolSharedCache.entry_dir_for_key k))
                    (0 : Position.int) (HolbuildHolSharedCache.toolchain_keys ())
   in
-    [tree (Checkpoints.share_store cache), {id = toolchain_id, measure = toolchain_bytes},
-     tree (HolbuildCache.actions_dir cache), tree (HolbuildCache.blobs_dir cache),
-     tree (HolbuildCache.theory_modules_dir cache)]
+    [tree "store" (Checkpoints.share_store cache), {name = "toolchain", id = toolchain_id, measure = toolchain_bytes},
+     tree "actions" (HolbuildCache.actions_dir cache), tree "blobs" (HolbuildCache.blobs_dir cache),
+     tree "modules" (HolbuildCache.theory_modules_dir cache)]
   end
 
 (* Reuse a recent scan while the cache fits its limit. Background refresh
@@ -352,7 +352,7 @@ fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes
                       sum (ListPair.map
                              (* A private root can differ while its siblings
                                 are shared. Keep their hits without stamp churn. *)
-                             (fn (({id = identify, measure}), (id, bytes)) =>
+                             (fn (({id = identify, measure, ...}), (id, bytes)) =>
                                  if identify () = id then bytes else measure ())
                              (roots, entries)) + private_bytes () <= limit_bytes andalso
                       (floor_state = "floor-handled" orelse (floor_state = "floor-ok" andalso floor_deficit () = 0))
@@ -388,12 +388,17 @@ fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes
              | result as SOME bytes =>
                  (if bytes > 0 then note name bytes else ();
                   result)})
+    (* The last walk's sizes and action and blob entry counts, for the sweep line. *)
+    val resident : (Position.int list * int * int) option ref = ref NONE
+    fun entries dir = length (HolbuildCache.children dir) handle OS.SysErr _ => 0
     fun measure_shared () =
       let
         val measured = Time.toNanoseconds (Time.now ())
         val ids = root_ids ()
+        val sizes = map (fn {measure, ...} => measure ()) roots
       in
-        {measured = measured, ids = ids, sizes = map (fn {measure, ...} => measure ()) roots}
+        resident := SOME (sizes, entries (HolbuildCache.actions_dir cache), entries (HolbuildCache.blobs_dir cache));
+        {measured = measured, ids = ids, sizes = sizes}
       end
     fun publish floor_handled {measured, ids, sizes} =
       if ids <> root_ids () then File.remove_file state_path
@@ -473,6 +478,13 @@ fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes
                      String.concatWith " " (map (fn (kind, families, bytes) =>
                                                    kind ^ "=" ^ Int.toString families ^ "/" ^ Position.toString bytes)
                                                 (rev (!evicted)))) ^
+               (case !resident of
+                    NONE => ""
+                  | SOME (sizes, actions, blobs) =>
+                      "; resident (apparent bytes): " ^
+                      String.concatWith " " (ListPair.map (fn ({name, ...}, bytes) => name ^ "=" ^ Position.toString bytes)
+                                                          (roots, sizes)) ^
+                      " action_entries=" ^ Int.toString actions ^ " blob_entries=" ^ Int.toString blobs) ^
                "\n"))
   in
     if refresh then

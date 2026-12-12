@@ -50,7 +50,7 @@ holbuild proof-ir plan ATheory:thenl_literal_plan source=src/AScript.sml (7 step
 EXPECTED
 
 removed_plan_alias_log=$tmpdir/removed-plan-alias.log
-if (cd "$project" && "$HOLBUILD_BIN" goalfrag-plan --new-ir ATheory:thenl_literal_plan) > "$removed_plan_alias_log" 2>&1; then
+if (cd "$project" && "$HOLBUILD_BIN" goalfrag-plan ATheory:thenl_literal_plan) > "$removed_plan_alias_log" 2>&1; then
   echo "expected removed goalfrag-plan alias to fail" >&2
   exit 1
 fi

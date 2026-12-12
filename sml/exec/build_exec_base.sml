@@ -258,6 +258,59 @@ fun theory_load_line _ (LoadTheory name) = load_project_line name
 
 fun checkpoint_ok_path path = HolbuildCheckpointStore.ok_path path
 
+(* The file a marked build's host writes in the script's stage directory, and
+   the lines of a build log that are probe-point handles (both are
+   probe_points_runtime.sml's). *)
+val probe_config_file = ".holbuild/probe-points"
+val probe_handles_file = "handles"
+val probe_failed_file = "failed"
+
+(* Whether this build prints the handles it finds in worker logs: a marked one. *)
+val show_probe_handles = ref false
+
+(* The attempt a worker's action runs as, which its handles name; a local
+   build has none and gives each theory's build its own. *)
+val probe_attempt = ref (NONE : string option)
+fun probe_attempt_id () = getOpt (!probe_attempt, HolbuildTempPath.new_token ())
+
+(* Whether storing a marked action's states or handles failed: the host's
+   failure, whatever the child's status. *)
+val probe_storage_failed = ref false
+
+fun probe_handles text = List.filter (fn line => line <> "") (String.fields (fn c => c = #"\n") text)
+
+(* The block the host writes at the end of a marked action's log, always, even
+   with no handle: the marker line, the handles it stored, the end line.  A
+   client takes handles only from the last complete block, which a truncated
+   log's cut through the block is not. *)
+val probe_block_marker = "holbuild probe-points:"
+val probe_block_end = "holbuild probe-points-end"
+
+fun probe_block handles =
+  String.concat (map (fn line => "\n" ^ line) (probe_block_marker :: handles @ [probe_block_end]))
+
+fun probe_handle_block log =
+  let
+    fun step (line, (open_block, done)) =
+      if line = probe_block_marker then (SOME [], done)
+      else if String.isPrefix "... [holbuild: truncated" line then (NONE, done)
+      else if line = probe_block_end then (NONE, case open_block of SOME block => SOME (rev block) | NONE => done)
+      else
+        (case open_block of
+             SOME block => (SOME (line :: block), done)
+           | NONE => (open_block, done))
+  in
+    #2 (List.foldl step (NONE, NONE) (String.fields (fn c => c = #"\n") log))
+  end
+
+(* A marked build prints its handles itself, so a log it echoes carries none
+   of the host's marker, handle or end lines. *)
+fun echoed_log text =
+  if not (!show_probe_handles) then text
+  else String.concatWith "\n"
+    (List.filter (fn line => not (String.isPrefix "holbuild probe-point" line))
+                 (String.fields (fn c => c = #"\n") text))
+
 fun remove_checkpoint path = HolbuildCheckpointStore.remove_checkpoint path
 
 fun checkpoint_ok_text kind fields = HolbuildCheckpointStore.ok_text kind fields
@@ -881,6 +934,12 @@ fun theory_outputs node =
 
 fun project_artifact_root project = HolbuildProject.artifact_root project
 
+fun build_metadata_root project =
+  Path.concat(project_artifact_root project, ".holbuild/dep")
+
+fun build_metadata_path project {package, source} =
+  Path.concat(Path.concat(build_metadata_root project, package), source ^ ".key")
+
 datatype extra_output_owner = ExtraOutputOwner of
   {package : string, source : string, logical : string}
 
@@ -937,17 +996,15 @@ fun parse_extra_output_claim path text =
            | _ => raise Error ("invalid extra-output ownership record: " ^ path))
     | _ => raise Error ("invalid extra-output ownership record: " ^ path)
 
-fun read_extra_output_claim project output =
-  let val path = extra_output_claim_path project output
-  in
-    if extra_output_registry_path_exists path then
-      let val (owner, recorded_output) = parse_extra_output_claim path (read_text path)
+fun read_extra_output_claim path output =
+  case (SOME (read_text path) handle e => if HolbuildCache.missing_file e then NONE else raise e) of
+      NONE => NONE
+    | SOME text =>
+      let val (owner, recorded_output) = parse_extra_output_claim path text
       in
         if recorded_output = output then SOME owner
         else raise Error ("extra-output ownership record path mismatch: " ^ path)
       end
-    else NONE
-  end
 
 fun extra_output_action_text owner outputs =
   KV.render
@@ -989,47 +1046,97 @@ fun recorded_extra_outputs project node =
 
 fun member_string value values = List.exists (fn existing => existing = value) values
 
-(* A declared output with no claim is taken over, even if the file exists:
-   only this theory declares the path (validate_extra_output_ownership), and
-   a file there with no record is one the project's .holbuild no longer
-   knows, as after deleting .holbuild or copying the project. *)
-fun claim_extra_outputs project node outputs =
+local
+  val claim_mutex = Mutex.mutex ()
+
+  fun with_claim_lock f =
+    (Mutex.lock claim_mutex;
+     (f () handle e => (Mutex.unlock claim_mutex; raise e)) before Mutex.unlock claim_mutex)
+
+  fun owner_declares plan (owner as ExtraOutputOwner {logical, ...}) output =
+    List.exists
+      (fn node =>
+         same_extra_output_owner (owner, extra_output_owner node) andalso
+         #kind (HolbuildBuildPlan.source_of node) = HolbuildSourceIndex.TheoryScript andalso
+         List.exists (fn declaration => HolbuildBuildPlan.extra_output_path node declaration = output)
+           (HolbuildSourceIndex.extra_output_declarations (source_file node)))
+      (HolbuildBuildPlan.lookup plan logical)
+
+  (* Once another theory can replace these bytes, the old theory must restore
+     its outputs if it returns with the same input key. *)
+  fun invalidate_owner_metadata project (ExtraOutputOwner {package, source, ...}) =
+    let
+      val path = normalize_path (build_metadata_path project {package = package, source = source})
+      val root = normalize_path (build_metadata_root project)
+    in
+      if String.isPrefix (root ^ "/") path then
+        (FS.remove path handle e => if HolbuildCache.missing_entry e then () else raise e)
+      else raise Error ("extra-output owner has an invalid metadata path: " ^ path)
+    end
+in
+
+fun claim_extra_outputs project plan node outputs =
   let
     val owner = extra_output_owner node
-    val created = ref ([] : string list)
-    fun claim output =
+    fun change output =
       let val path = extra_output_claim_path project output
       in
-        case read_extra_output_claim project output of
-            NONE => (write_text path (extra_output_claim_text owner output);
-                     created := path :: !created)
+        case read_extra_output_claim path output of
+            NONE => SOME (path, output, NONE)
           | SOME existing =>
-              if same_extra_output_owner (owner, existing) then ()
-              else raise Error ("extra output is already owned: " ^ output ^ " by " ^
-                                extra_output_owner_text existing)
+              if same_extra_output_owner (owner, existing) then NONE
+              else if owner_declares plan existing output then
+                raise Error ("extra output is already owned: " ^ output ^ " by " ^
+                             extra_output_owner_text existing)
+              else SOME (path, output, SOME existing)
       end
+    fun update remaining =
+      let
+        val changes = List.mapPartial change remaining
+        val applied = ref []
+        fun apply (entry as (path, output, previous)) =
+          (Option.app (invalidate_owner_metadata project) previous;
+           write_text path (extra_output_claim_text owner output);
+           applied := entry :: !applied)
+        fun undo (path, _, NONE) = remove_file path
+          | undo (path, output, SOME previous) =
+              write_text path (extra_output_claim_text previous output)
+      in
+        List.app apply changes
+        handle e => (List.app (fn entry => undo entry handle Error _ => ()) (!applied);
+                     raise e)
+      end
+    fun scan [] = ()
+      | scan (remaining as output :: rest) =
+          let
+            val already_owned =
+              case read_extra_output_claim (extra_output_claim_path project output) output of
+                  SOME existing => same_extra_output_owner (owner, existing)
+                | NONE => false
+          in
+            if already_owned then scan rest
+            else with_claim_lock (fn () => update remaining)
+          end
   in
-    (List.app claim outputs)
-    handle e => (List.app remove_file (!created); raise e)
+    scan outputs
   end
 
 fun release_extra_output project owner strict output =
-  let val claim_path = extra_output_claim_path project output
-  in
-    case read_extra_output_claim project output of
-        SOME existing =>
-          if same_extra_output_owner (owner, existing) then
-            (remove_file output;
-             remove_file claim_path)
-          else if strict then
-            raise Error ("refusing to remove extra output owned by " ^
-                         extra_output_owner_text existing ^ ": " ^ output)
-          else ()
-      | NONE =>
-          if strict andalso extra_output_registry_path_exists output then
-            raise Error ("extra output has no ownership record; refusing to remove: " ^ output)
-          else ()
-  end
+  with_claim_lock (fn () =>
+    let val claim_path = extra_output_claim_path project output
+    in
+      case read_extra_output_claim claim_path output of
+          SOME existing =>
+            if same_extra_output_owner (owner, existing) then
+              (remove_file output; remove_file claim_path)
+            else ()
+        | NONE =>
+            if strict andalso extra_output_registry_path_exists output then
+              raise Error ("extra output has no ownership record; refusing to remove: " ^ output)
+            else ()
+    end)
+
+end
 
 fun record_materialized_extra_outputs project node outputs =
   let

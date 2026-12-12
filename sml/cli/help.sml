@@ -120,7 +120,6 @@ fun command_text "build" =
     \      Bypass cached outputs; valid checkpoints, including failed prefixes, may resume.\n\
     \  --no-cache\n\
     \  --allow-cache-timeout-discrepancy\n\
-    \  --no-stat-cache\n\
     \  --skip-checkpoints\n\
     \  --no-checkpoint-saves\n\
     \      Resume from checkpoints as usual, but save, remove and publish none, so\n\
@@ -141,6 +140,11 @@ fun command_text "build" =
     \      0 leaves them untimed.\n\
     \  --trace-steps\n\
     \  --repl-on-failure\n\
+    \  --probes-may-follow\n\
+    \      Print a handle for each failing step and each hole (an unqualified\n\
+    \      cheat) and save a state at those that are a step of the proof, in the\n\
+    \      host's checkpoint store. Replays every proof it runs, to report every\n\
+    \      point. No cache key depends on it.\n\
     \  --retain-debug-artifacts\n\
     \  --emit-output-hashes\n\
     \  --warn-unreachable\n\
@@ -259,13 +263,9 @@ fun command_text "build" =
     \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
   | command_text "export" =
     "Usage:\n\
-    \  holbuild [GLOBAL OPTIONS] export [--build [--remote-exec URL [--remote-only]]] [--closure | --sources-only] -o FILE [--metadata-out FILE] [TARGET ...]\n\n\
-    \Write the root package as a capsule: its source snapshot and the cached build\n\
-    \outputs of its own theories among the targets. Targets in other packages are\n\
-    \left out. With --build, build targets first.\n\n\
-    \  --closure       Write the cached outputs of the whole target closure, dependencies\n\
-    \                  included, and no source snapshot.\n\
-    \  --sources-only  Write the source snapshot only. Takes no targets and builds no theories.\n\n\
+    \  holbuild [GLOBAL OPTIONS] export [--build [--remote-exec URL [--remote-only]]] [--closure] -o FILE [--metadata-out FILE] [TARGET ...]\n\n\
+    \Write the cached outputs of the selected targets and their dependencies.\n\
+    \With --build, build the targets first. --closure is accepted for compatibility.\n\n\
     \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
   | command_text "action-spec" =
     "Usage:\n\

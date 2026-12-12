@@ -30,8 +30,13 @@ fun tail_text path =
   else
     let
       val tmp = HolbuildTempPath.temporary "log-tail"
-      val _ = OS.Process.system ("tail -c 65536 " ^ HolbuildToolchain.quote path ^
-                                 " 2>/dev/null | tail -n 80 > " ^ HolbuildToolchain.quote tmp)
+      (* A marked build's tail holds no handle or block line, and it is
+         filtered before the cut, which could leave half of one. *)
+      val clipped =
+        if !Base.show_probe_handles
+        then "grep -a -v '^holbuild probe-point' " ^ HolbuildToolchain.quote path ^ " | tail -c 65536"
+        else "tail -c 65536 " ^ HolbuildToolchain.quote path
+      val _ = OS.Process.system (clipped ^ " 2>/dev/null | tail -n 80 > " ^ HolbuildToolchain.quote tmp)
       val text = Base.read_text tmp handle _ => ""
       val _ = Base.remove_file tmp
     in
@@ -65,12 +70,12 @@ fun child_log_detail path =
     if HolbuildStatus.json_mode () then
       String.concatWith "\n"
         ["--- child log tail ---",
-         tail_text path,
+         Base.echoed_log (tail_text path),
          "--- end child log tail ---"]
     else
       String.concatWith "\n"
         ["--- child log tail ---",
-         tail_text path,
+         Base.echoed_log (tail_text path),
          "--- end child log tail ---",
          "child log: " ^ path]
   else if HolbuildStatus.json_mode () then
@@ -485,24 +490,15 @@ fun transient_stage_mldep_in_manifest text =
           | _ => NONE)
     (cache_manifest_lines text)
 
-fun drop_cache_manifest_if_unchanged root input_key old_text =
-  let
-    val dropped = ref false
-    fun drop () =
-      case HolbuildCache.get_action root input_key of
-          SOME current =>
-            if current = old_text then
-              (HolbuildCache.remove_action root input_key; dropped := true)
-            else ()
-        | NONE => ()
-    val _ = HolbuildCache.with_action_publish_lock_wait root input_key drop
-  in
-    !dropped
-  end
+fun drop_cache_manifest_if_unchanged root cause input_key old_text =
+  HolbuildCache.with_action_publish_lock_wait root input_key (fn () =>
+    if HolbuildCache.get_action root input_key = SOME old_text then
+      (HolbuildCache.remove_action root cause input_key; true)
+    else false)
 
 fun transient_cache_manifest_error root input_key manifest manifest_text dep =
   let
-    val dropped = drop_cache_manifest_if_unchanged root input_key manifest_text
+    val dropped = drop_cache_manifest_if_unchanged root HolbuildCacheBackend.Transient input_key manifest_text
     val action = if dropped then "; deleted cache manifest" else "; cache manifest not deleted because manifest changed"
   in
     raise Base.Error ("cache manifest contains transient stage mldep: " ^ dep ^ action)
@@ -1109,7 +1105,7 @@ fun materialize_theory_cache keep_checkpoints verify_cache allow_timeout_discrep
          requested_timeout = requested_timeout, require_trace = require_trace}
     val {sig_path, sml_path, data_path, ...} = Base.theory_outputs node
     val extra_output_paths = Base.source_extra_output_paths plan node
-    val _ = Base.claim_extra_outputs project node extra_output_paths
+    val _ = Base.claim_extra_outputs project plan node extra_output_paths
     fun install_extra (declaration, hash) =
       let val destination = HolbuildBuildPlan.extra_output_path node declaration
       in
@@ -1143,13 +1139,9 @@ fun materialize_theory_cache keep_checkpoints verify_cache allow_timeout_discrep
                Base.warn ("cache entry unusable for " ^ Base.logical_name node ^ ": " ^ General.exnMessage e);
                CacheMiss)
 
-fun metadata_path (project : HolbuildProject.t) node =
-  let
-    val source = HolbuildBuildPlan.source_of node
-    val base = Path.concat(Path.concat(Base.project_artifact_root project, ".holbuild/dep"), #package source)
-  in
-    Path.concat(base, #relative_path source ^ ".key")
-  end
+fun metadata_path project node =
+  Base.build_metadata_path project
+    {package = Base.package node, source = HolbuildBuildPlan.relative_path node}
 
 end
 end

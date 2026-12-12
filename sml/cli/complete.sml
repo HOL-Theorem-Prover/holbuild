@@ -29,9 +29,9 @@ val remote_valued = [("--remote-exec", Nothing)]
 
 val build_cache_flags =
   ["--fail-fast", "--check-only", "--force", "--force=theory", "--force=project", "--force=full", "--no-cache",
-   "--allow-cache-timeout-discrepancy", "--no-stat-cache", "--skip-checkpoints", "--no-checkpoint-saves",
+   "--allow-cache-timeout-discrepancy", "--skip-checkpoints", "--no-checkpoint-saves",
    "--all-checkpoints", "--skip-proof-steps", "--trace-steps", "--retain-debug-artifacts",
-   "--emit-output-hashes", "--warn-unreachable", "--trknl"]
+   "--emit-output-hashes", "--warn-unreachable", "--trknl", "--probes-may-follow"]
 val build_cache_valued =
   [("--proof-scope", Words ["root", "all"]), ("--tactic-timeout", Nothing), ("--heavy-tactic-timeout", Nothing),
    ("--checkpoint-seconds", Nothing),
@@ -59,7 +59,7 @@ fun command name : command =
     | "executable" => {flags = ["--remote-only"], valued = remote_valued, operands = Executables}
     | "clean" => {flags = [], valued = [], operands = Theories}
     | "export" =>
-        {flags = ["--build", "--closure", "--sources-only", "--remote-only"],
+        {flags = ["--build", "--closure", "--remote-only"],
          valued = [("-o", Nothing), ("--metadata-out", Nothing)] @ remote_valued, operands = Targets}
     | "import" => {flags = [], valued = [], operands = Nothing}
     | "gc" =>
