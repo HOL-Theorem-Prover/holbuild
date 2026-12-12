@@ -65,6 +65,26 @@ point_generation() {
   }'
 }
 
+# Timing hooks preserve the script's logical lines for either action mode.
+cat > "$project/src/LocationScript.sml" <<'SML'
+Theory Location
+Ancestors bool
+
+#(LINE=100)
+val first = #(LINE); val second = #(LINE);
+(* #(LINE=900) *)
+#(LINE=200,20); val third = #(LINE);
+val _ = print ("script-lines: " ^ String.concatWith "," (map Int.toString [first, second, third]) ^ "\n");
+SML
+for mode in ordinary marked; do
+  options=(--check-only)
+  if [[ $mode == marked ]]; then options+=(--probes-may-follow); fi
+  exec_action_client action-spec --upload "${options[@]}" LocationTheory > "$tmpdir/location-$mode.batch"
+  worker "location-$mode" "$(action_field "$tmpdir/location-$mode.batch" marked:LocationTheory 4)"
+  expect_exec_action "location-$mode" 0 "status=built"
+  require_grep '^script-lines: 101,101,200$' <(log_of "location-$mode")
+done
+
 worker built "$spec_a" --checkout kept
 expect_exec_action built 0 "status=built"
 [[ $(log_of built | tail -n 1) == "holbuild probe-points-end" ]]

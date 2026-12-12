@@ -395,6 +395,7 @@ handle and saves no extra state.
 A worker keeps the latest accepted marked check for its checkout, including
 declaration timings and any saved contexts that still end a declaration, match
 the script prefix and dependency outputs, and have a complete saved chain.
+Declaration timing hooks preserve source positions set by the script.
 Saved contexts and failed-step continuations require compatible ordinary and
 heavy tactic timeouts. A failure in the script or during export can keep
 contexts saved before it.

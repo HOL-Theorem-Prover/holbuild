@@ -283,7 +283,7 @@ fun action_checkpoints_with early tc policy checkpoint_root (action : Base.theor
      theorem_checkpoints = theorem_checkpoints @ termination_checkpoints,
      declaration_checkpoints = declaration_checkpoints,
      termination_diagnostics = termination_diagnostics,
-     declarations = getOpt (Option.map #declarations scanned, []),
+     declarations = getOpt (Option.map #declarations scanned, {spans = [], line_pragmas = []}),
      deps = Option.mapPartial #deps scanned}
   end
 

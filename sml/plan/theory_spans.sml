@@ -163,6 +163,11 @@ fun scan_with_proof_ir_plans record_declarations source_path source_text =
     val declarations = List.mapPartial
       (fn ["declaration", a, b] => SOME (int "declaration start" a, int "declaration end" b)
         | _ => NONE) records
+    val line_pragmas = List.mapPartial
+      (fn ["line-pragma", offset, line, col] =>
+            SOME {offset = int "line pragma offset" offset, line = int "line pragma line" line,
+                  col = if col = "" then NONE else SOME (int "line pragma column" col)}
+        | _ => NONE) records
     fun dependency ([kind, value], deps) =
           if List.exists (fn name => name = kind) ["load", "use", "extra-dep", "extra-output", "mention"]
           then HolbuildDependencies.add_response_field (fn () => source_path) kind value deps
@@ -190,7 +195,7 @@ fun scan_with_proof_ir_plans record_declarations source_path source_text =
          Int.toString (length terminations) ^ " terminations")
     else
       {boundaries = boundaries, errors = errors, terminations = terminations,
-       termination_error = termination_error records, declarations = declarations, deps = deps,
+       termination_error = termination_error records, declarations = {spans = declarations, line_pragmas = line_pragmas}, deps = deps,
        boundary_plans = map (plan "b") (numbered (List.take (plans, nb))),
        termination_plans = map (plan "t") (numbered (List.drop (plans, nb)))}
   end

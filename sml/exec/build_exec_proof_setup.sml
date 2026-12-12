@@ -1240,7 +1240,7 @@ fun failed_prefix_resume_source prefix_source policy contexts timeout_marker sou
               {label = "definition_context:" ^ #safe_name c, context_path = #context_path c, context_ok = #context_ok c}
           | NONE => ""
     val resumed_timing =
-      if null declarations then ("", "")
+      if null (#spans declarations) then ("", "")
       else ("val _ = HolbuildAbortDeclaration := HolbuildProbePoints.abort_declaration;\n" ^
             "val _ = HolbuildProbePoints.begin_declaration " ^ Int.toString (#theorem_start checkpoint) ^
             " " ^ Int.toString (#boundary checkpoint) ^ ";\n",

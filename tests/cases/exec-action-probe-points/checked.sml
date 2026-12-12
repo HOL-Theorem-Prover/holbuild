@@ -29,7 +29,7 @@ val _ = HolbuildDependencies.configure_analyser_for_holdir (env "CHECKED_HOLDIR"
 fun declaration_ends text =
   let val path = Path.concat (dir, "checked-declarations.sml")
       val _ = Base.write_text path text
-  in map #2 (#declarations (HolbuildTheorySpans.scan_with_proof_ir_plans true path text)) end;
+  in map #2 (#spans (#declarations (HolbuildTheorySpans.scan_with_proof_ir_plans true path text))) end;
 val original = if failed then failed_source else source;
 val edit = size (read "first.sml");
 val identity = {package = #package spec, relative_path = #path (#source spec)};

@@ -237,6 +237,8 @@ fun file_pragma source_name =
   "#(FILE=" ^ HolbuildToolchain.sml_string source_name ^ ")\n"
 
 type position = {offset : int, line : int, col : int}
+type declaration_scan =
+  {spans : (int * int) list, line_pragmas : {offset : int, line : int, col : int option} list}
 
 val start_position : position = {offset = 0, line = 1, col = 1}
 
@@ -293,10 +295,10 @@ datatype deferral =
    after the script has run, where later bindings would shadow the
    theorem's; a theorem without them is not deferred, nor is a group with
    a block without them (build_exec's checkpoint_deferral). *)
-fun instrument ({source, source_name, start_offset, checkpoints, declaration_checkpoints, terminations, declarations, probe_points, save_checkpoints, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, trace_all, runtime_installed, defer} :
+fun instrument ({source, source_name, start_offset, checkpoints, declaration_checkpoints, terminations, declarations = {spans, line_pragmas}, probe_points, save_checkpoints, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, trace_all, runtime_installed, defer} :
                 {source : string, source_name : string, start_offset : int, checkpoints : checkpoint list,
                  declaration_checkpoints : declaration_checkpoint list,
-                 terminations : termination list, declarations : (int * int) list, probe_points : bool, save_checkpoints : bool,
+                 terminations : termination list, declarations : declaration_scan, probe_points : bool, save_checkpoints : bool,
                  context_checkpoints : bool, share_failed_prefix : bool,
                  checkpoint_seconds : real,
                  tactic_timeout : real option, heavy_tactic_timeout : real option,
@@ -345,7 +347,7 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
          List.concat (map (fn (start, stop) =>
            if start < start_offset then [] else
            [DeclarationTimingEvent {start = start, boundary = stop, begin = true},
-            DeclarationTimingEvent {start = start, boundary = stop, begin = false}]) declarations)))
+            DeclarationTimingEvent {start = start, boundary = stop, begin = false}]) spans)))
     fun runtime_config () =
       {checkpoint_enabled = save_checkpoints,
        context_checkpoints = context_checkpoints,
@@ -356,7 +358,7 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
        timeout_marker = timeout_marker,
        termination_repl = termination_repl,
        trace_all = trace_all}
-    val proof_runtime = probe_points orelse not (null active_checkpoints andalso null active_terminations andalso null declarations)
+    val proof_runtime = probe_points orelse not (null active_checkpoints andalso null active_terminations andalso null spans)
     fun prelude () =
       (if runtime_installed then ""
        else if proof_runtime then runtime_prelude (runtime_config ())
@@ -367,9 +369,29 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
        else "") ^
       termination_runtime_prelude active_terminations
     val position = ref start_position
+    val timing_position = ref start_position
+    val pending_pragmas = ref line_pragmas
+    fun before_offset offset apply =
+      let
+        fun consume (remaining as (pragma as {offset = at, ...}) :: rest) =
+              if at < offset then (apply pragma; consume rest) else remaining
+          | consume [] = []
+      in pending_pragmas := consume (!pending_pragmas) end
     fun resume_at offset =
-      (position := advance_position source (!position) offset;
+      (before_offset offset (fn _ => ());
+       position := advance_position source (!position) offset;
+       timing_position := !position;
        line_pragma (!position))
+    (* Timing hooks keep the location that the script established since the
+       last restore from ordinary checkpoint instrumentation. *)
+    fun timing_at offset =
+      if null line_pragmas then resume_at offset
+      else
+        (before_offset offset (fn {offset, line, col} =>
+           let val prior = advance_position source (!timing_position) offset
+           in timing_position := {offset = offset, line = line, col = Option.getOpt (col, #col prior)} end);
+         timing_position := advance_position source (!timing_position) offset;
+         line_pragma (!timing_position))
     fun factories_arg factories = " (let\n" ^ code_pragma ^ "in " ^ factories_sml factories ^ " end)"
     fun staged_checkpoint_arg NONE _ = " NONE"
       | staged_checkpoint_arg (SOME cp) ({name, scope, ...} : termination) =
@@ -477,7 +499,7 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
                          else "end_declaration ()"
             in
               if offset < pos then loop pos rest acc
-              else loop offset rest (resume_at offset ::
+              else loop offset rest (timing_at offset ::
                   ("\nval _ = HolbuildProbePoints." ^ call ^ ";\n") :: source_slice pos offset :: acc)
             end
         | TerminationEvent (termination as {definition_start, boundary, tactic_start, tactic_end, ...}, checkpoint) :: rest =>
@@ -502,7 +524,7 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
                  acc)
               end
     val prelude_text = prelude () ^
-      (if runtime_installed orelse null declarations then ""
+      (if runtime_installed orelse null spans then ""
        else "val _ = HolbuildAbortDeclaration := HolbuildProbePoints.abort_declaration;\n")
     val start_pragma = resume_at start_offset
   in
