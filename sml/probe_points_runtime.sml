@@ -17,7 +17,7 @@ struct
 
 type config = {points_dir : string, generations_dir : string, family : string, file_hash : string, source_name_key : string,
                deps_key : string, runtime : string, generation : string, action : string, attempt : string,
-               proof_timeout : string, heavy_tactic_timeout : string,
+               proof_timeout : string, heavy_tactic_timeout : string, declaration_limit : int,
                standalone_failed_prefix_depth : int option, tactic_spans : (int, int * int) Binarymap.dict}
 
 val config_ref : config option ref = ref NONE
@@ -39,6 +39,7 @@ val executions_file = "executions"
 val declarations_file = "declarations"
 val declaration = ref (NONE : {start : int, boundary : int, began : Time.time} option)
 val declaration_evidence_closed = ref false
+val declaration_evidence_bytes = ref 0
 val saving_time = ref Time.zeroTime
 val visits_ref : (string, int) Binarymap.dict ref = ref (Binarymap.mkDict String.compare)
 
@@ -79,6 +80,7 @@ fun load stage_dir =
               generation = generation (field "inputs") (String.fields (fn c => c = #",") (field "plumbing")),
               action = field "action", attempt = field "attempt", proof_timeout = field "proof_timeout",
               heavy_tactic_timeout = field "heavy_tactic_timeout",
+              declaration_limit = valOf (Int.fromString (field "declaration_limit")),
               standalone_failed_prefix_depth = Int.fromString (field "standalone_failed_prefix_depth"),
               tactic_spans = List.foldl add_span (Binarymap.mkDict Int.compare)
                 (String.tokens (fn c => c = #",") (field "tactic_spans"))}
@@ -86,6 +88,7 @@ fun load stage_dir =
   in
     declaration := NONE;
     declaration_evidence_closed := false;
+    declaration_evidence_bytes := 0;
     visits_ref := Binarymap.mkDict String.compare;
     config_ref :=
       (case path of
@@ -267,8 +270,15 @@ fun append_file path text =
 fun declaration_row fields =
   if !declaration_evidence_closed then ()
   else
-    (Option.app (fn ({points_dir, ...} : config) =>
-       append_file (OS.Path.concat (points_dir, declarations_file)) (String.concatWith "\t" fields ^ "\n"))
+    (Option.app (fn ({points_dir, declaration_limit, ...} : config) =>
+       let
+         val text = String.concatWith "\t" (fields ()) ^ "\n"
+         val bytes = !declaration_evidence_bytes + size text
+       in
+         if bytes > declaration_limit then declaration_evidence_closed := true
+         else (append_file (OS.Path.concat (points_dir, declarations_file)) text;
+               declaration_evidence_bytes := bytes)
+       end)
        (!config_ref)
      handle IO.Io _ => declaration_evidence_closed := true
           | OS.SysErr _ => declaration_evidence_closed := true)
@@ -289,9 +299,9 @@ fun finish_declaration finished =
             Time.toMicroseconds began - Time.toMicroseconds (!saving_time))
         in
           declaration := NONE;
-          declaration_row ["declaration", Int.toString start, Int.toString boundary,
-                           LargeInt.toString elapsed, Bool.toString finished];
-          declaration_row ("parents" :: Int.toString start :: parents ())
+          declaration_row (fn () => ["declaration", Int.toString start, Int.toString boundary,
+                                     LargeInt.toString elapsed, Bool.toString finished]);
+          declaration_row (fn () => "parents" :: Int.toString start :: parents ())
         end
 
 fun end_declaration () = finish_declaration true
@@ -301,8 +311,8 @@ fun finish_declarations () =
   if not (enabled ()) orelse !declaration_evidence_closed then ()
   else
     (abort_declaration ();
-     declaration_row ("final-parents" :: parents ());
-     declaration_row ["complete"];
+     declaration_row (fn () => "final-parents" :: parents ());
+     declaration_row (fn () => ["complete"]);
      declaration_evidence_closed := true)
 
 fun record_save f =

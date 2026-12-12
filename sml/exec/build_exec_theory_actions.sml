@@ -1023,6 +1023,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked early_f
                        "action=" ^ input_key,
                        "proof_timeout=" ^ TheoryCache.timeout_text (ProofSetup.tactic_timeout policy),
                        "heavy_tactic_timeout=" ^ TheoryCache.timeout_text (ProofSetup.heavy_tactic_timeout policy),
+                       "declaration_limit=" ^ Int.toString Base.probe_metadata_limit,
                        "standalone_failed_prefix_depth=" ^
                          (if ProofSetup.checks_only policy then
                             Int.toString (state_depth (TheoryCache.hol_context_path base_context) 1)

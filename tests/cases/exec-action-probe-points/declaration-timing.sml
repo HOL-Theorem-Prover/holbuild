@@ -20,7 +20,8 @@ val _ = Theory.new_theory "declarationTiming";
 val _ = HolbuildProbePoints.config_ref := SOME
   {points_dir = ".", generations_dir = ".", family = "", file_hash = "", source_name_key = "",
    deps_key = "", runtime = "", generation = "", action = "", attempt = "", proof_timeout = "none",
-   heavy_tactic_timeout = "none", standalone_failed_prefix_depth = NONE, tactic_spans = Binarymap.mkDict Int.compare};
+   heavy_tactic_timeout = "none", standalone_failed_prefix_depth = NONE,
+   declaration_limit = 256, tactic_spans = Binarymap.mkDict Int.compare};
 val _ = HolbuildProbePoints.begin_declaration 10 20;
 val _ = HolbuildProofRuntime.checkpoint_enabled_ref := true;
 val _ = HolbuildProofRuntime.context_checkpoints_ref := true;
@@ -36,3 +37,12 @@ val elapsed = let val input = TextIO.openIn "declarations"
 val _ =
   if elapsed = SOME "declaration\t10\t20\t30\ttrue\n" then ()
   else raise Fail "declaration timing includes time spent saving a checkpoint";
+
+val _ = List.app (fn start => (HolbuildProbePoints.begin_declaration start (start + 1);
+                              HolbuildProbePoints.end_declaration ())) (List.tabulate (20, fn n => 30 + 2 * n));
+val _ = HolbuildProbePoints.finish_declarations ();
+val evidence = let val input = TextIO.openIn "declarations"
+               in TextIO.inputAll input before TextIO.closeIn input end;
+val _ =
+  if size evidence <= 256 andalso not (String.isSuffix "complete\n" evidence) then ()
+  else raise Fail "declaration evidence continued past its byte limit";

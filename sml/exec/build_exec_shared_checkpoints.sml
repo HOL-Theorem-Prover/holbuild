@@ -589,21 +589,23 @@ struct
               else NONE
             end)
 
+  fun with_record_paths store ({family, preload_family, contexts, points, ...} : record) f =
+    let
+      val names = map (fn point => #reference point ^ ".gen") points @
+                  List.concat (map (map #2 o #files) (contexts @ points))
+      val paths = map (TheoryActions.store_path store family)
+                    (Redblackset.listItems (Redblackset.addList (Redblackset.empty String.compare, names)))
+    in
+      case preload_family of
+          SOME heap =>
+            CheckpointStorage.with_store_family_lease store heap
+              (fn () => f (TheoryActions.store_path store heap "deps_loaded.save" :: paths))
+        | NONE => f paths
+    end
+
   fun with_retained_paths (slot as {store, ...} : slot) f =
-    Option.map (fn {family, preload_family, contexts, points, ...} =>
-      CheckpointStorage.with_store_family_lease store family (fn () =>
-        let
-          val names = map (fn point => #reference point ^ ".gen") points @
-                      List.concat (map (map #2 o #files) (contexts @ points))
-          val paths = map (TheoryActions.store_path store family)
-                        (Redblackset.listItems (Redblackset.addList (Redblackset.empty String.compare, names)))
-        in
-          case preload_family of
-              SOME heap =>
-                CheckpointStorage.with_store_family_lease store heap
-                  (fn () => f (TheoryActions.store_path store heap "deps_loaded.save" :: paths))
-            | NONE => f paths
-        end)) (read slot)
+    Option.map (fn record => CheckpointStorage.with_store_family_lease store (#family record)
+                              (fn () => with_record_paths store record f)) (read slot)
 
   fun prefix_key (action : Base.theory_action) =
     ProofSetup.script_prefix_key (#inputs_key action) (ProofSetup.nondefault_source_name action)
@@ -798,14 +800,16 @@ struct
         end
     end
 
-  fun accept_cached (slot as {path, ...} : slot) {generation, deps_output_key, heap_key} spec_text
+  fun accept_cached (slot as {store, path} : slot) {generation, deps_output_key, heap_key} spec_text
                     (spec : WorkerInputs.action_spec) =
     let
       fun replace () =
         Option.getOpt (with_record slot (fn prior =>
           #input_key prior = #input_key spec andalso #deps_output_key prior = deps_output_key andalso
           #heap_key prior = SOME heap_key andalso #runtime (#spec_parts (#inputs prior)) = #runtime spec andalso
-          (write_index path generation (inputs spec_text spec (dependency_facts (#inputs prior))) prior; true)), false)
+          with_record_paths store prior (fn paths =>
+            List.all CheckpointStorage.file_exists paths andalso
+            (write_index path generation (inputs spec_text spec (dependency_facts (#inputs prior))) prior; true))), false)
     in Option.getOpt (new_generation slot generation replace, true) end
 
   fun write (slot as {store, path} : slot)

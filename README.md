@@ -2661,8 +2661,10 @@ referenced checkpoint files, `kepthostbytes` for the worker's checked-state
 store, and `checkpointsaves` for fresh saves made by the action. A worker
 cache hit with a verified dependency cutoff advances the checkout to the
 accepted text and carries compatible states and timings. It reports zero
-fresh saves. When the HOL
-child is stopped and the worker still returns a result, that result reports
+fresh saves. Index eviction leaves at most one 24-byte generation record per
+evicted checkout and theory identity for the lifetime of the checkpoint
+store. It prevents an older action from recreating the evicted index. When
+the HOL child is stopped and the worker still returns a result, it reports
 completed saves and the bytes retained by the surviving index.
 Worker phase sums overlap across actions and within nested phases; they
 are not command wall time or CPU time. Worker timestamp spans permit a

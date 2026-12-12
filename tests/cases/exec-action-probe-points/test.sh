@@ -765,14 +765,19 @@ run_exec_action_worker cache-cycle-b "$rewind_cache" "$spec_cache_cycle_b" "$rew
 expect_exec_action cache-cycle-b 0 "status=built"
 rewind_index=$(printf '%s\n' "$rewind_cache"/checkpoint-store/checked-*/current)
 require_grep "^source=$(sha256sum "$source_file" | cut -d' ' -f1)$" "$rewind_index"
-run_exec_action_worker cache-cycle-return "$rewind_cache" "$spec_cached_check" "$rewind_cwd" --checkout rewind
+run_exec_action_worker cache-cycle-return "$rewind_cache" "$spec_a" "$rewind_cwd" --checkout rewind
 expect_exec_action cache-cycle-return 0 "status=cached"
 [[ $(exec_action_phase_ms cache-cycle-return checkpointsaves) == 0 ]]
 require_grep "^source=$(sha256sum "$tmpdir/first.sml" | cut -d' ' -f1)$" "$rewind_index"
+require_grep '^context ' "$rewind_index"
+assert_cached_spec "$rewind_cache" rewind "$spec_a"
 
-# A cache hit recreates the record's family after the store evicts its states.
+# Another checkout can recreate the family without the original checkout's states.
 rewind_family=$rewind_cache/checkpoint-store/$(sed -n 's/^family=//p' "$rewind_index")
 mv "$rewind_family" "$tmpdir/cached-evicted-family"
+run_exec_action_worker cached-recreated "$rewind_cache" "$spec_a" "$rewind_cwd" --checkout recreated
+expect_exec_action cached-recreated 0 "status=cached"
+[[ -d "$rewind_family" ]]
 run_exec_action_worker cached-evicted "$rewind_cache" "$spec_cached_check" "$rewind_cwd" --checkout rewind
 expect_exec_action cached-evicted 0 "status=cached"
 [[ $(exec_action_phase_ms cached-evicted checkpointsaves) == 0 ]]
