@@ -206,12 +206,45 @@ fun try_evict_action_blobs cache f =
 
 fun verify_blob cache hash = file_hash_matches (blob_path cache hash) hash
 
-(* A delayed rename must not replace a freshly referenced blob with an older timestamp. *)
-fun install_blob (request as {old, ...}) =
-  (Posix.FileSys.utime (old, NONE); FS.rename request)
+structure Mode = Posix.FileSys.S
+structure Stat = Posix.FileSys.ST
 
-fun commit_blob cache request =
-  with_shared_action_commit cache (fn () => install_blob request)
+val blob_mode = Mode.flags [Mode.irusr, Mode.irgrp, Mode.iroth]
+val write_bits = Mode.flags [Mode.iwusr, Mode.iwgrp, Mode.iwoth]
+
+fun refresh_resident_blob cache hash =
+  let val blob = blob_path cache hash
+      fun protect () =
+        if Stat.isReg (Posix.FileSys.lstat blob) then Posix.FileSys.chmod (blob, blob_mode)
+        else ()
+      fun refresh () =
+        refresh_mtime blob
+        handle e as OS.SysErr (_, SOME err) =>
+          if err = Posix.Error.acces orelse err = Posix.Error.perm then true else raise e
+  in
+    verify_blob cache hash andalso
+    ((protect () handle OS.SysErr _ => ()); refresh ())
+  end
+
+fun install_blob cache hash (request as {old, ...}) =
+  let
+    fun install () =
+      (Posix.FileSys.link request; remove_file old; HolbuildCacheBackend.Published)
+      handle e as OS.SysErr (_, err) =>
+        if err = SOME Posix.Error.xdev then raise e
+        else if refresh_resident_blob cache hash orelse
+                (* A concurrent repair may have replaced a corrupt resident. *)
+                (err = SOME Posix.Error.exist andalso refresh_resident_blob cache hash) then
+          (remove_file old; HolbuildCacheBackend.AlreadyPresent)
+        else (FS.rename request; HolbuildCacheBackend.Published)
+  in
+    Posix.FileSys.chmod (old, blob_mode);
+    Posix.FileSys.utime (old, NONE);
+    install ()
+  end
+
+fun commit_blob cache hash request =
+  with_shared_action_commit cache (fn () => install_blob cache hash request)
 
 (* src is a local filesystem path containing bytes to store under hash. *)
 fun publish_blob_using install cache {hash, src} =
@@ -221,12 +254,14 @@ fun publish_blob_using install cache {hash, src} =
       if file_hash_matches src hash then ()
       else raise Error ("blob SHA256 mismatch: expected " ^ hash)
   in
-    if verify_blob cache hash andalso refresh_mtime blob then HolbuildCacheBackend.AlreadyPresent
+    if refresh_resident_blob cache hash then HolbuildCacheBackend.AlreadyPresent
     else
-      (copy_binary_using install src blob;
-       if verify_blob cache hash then
-         (add_growth cache (FS.fileSize blob); HolbuildCacheBackend.Published)
-       else HolbuildCacheBackend.Conflict blob)
+      case copy_binary_using (install hash) src blob of
+          HolbuildCacheBackend.Published =>
+            if verify_blob cache hash then
+              (add_growth cache (FS.fileSize blob); HolbuildCacheBackend.Published)
+            else HolbuildCacheBackend.Conflict blob
+        | result => result
   end
   handle Error msg => HolbuildCacheBackend.Conflict msg
        | e => HolbuildCacheBackend.Conflict (General.exnMessage e)
@@ -317,7 +352,7 @@ fun write_action_repair cache repair {key, text} =
         case repair hash of
             NONE => raise Error ("cache blob missing: " ^ hash)
           | SOME src =>
-              (case publish_blob_using install_blob cache {hash = hash, src = src} of
+              (case publish_blob_using (install_blob cache) cache {hash = hash, src = src} of
                    HolbuildCacheBackend.Conflict msg => raise Error msg
                  | _ => ())
   in
@@ -460,16 +495,57 @@ fun fetch_blob cache {hash, dst} =
   handle Error msg => HolbuildCacheBackend.Corrupt msg
        | e => HolbuildCacheBackend.Corrupt (General.exnMessage e)
 
-(* Transfer owns src and its source backend verified it before returning Hit.
-   Rename preserves those bytes; a cross-filesystem copy uses the validating
-   publisher instead. Concurrent publishers install the same content hash. *)
+fun restore_blob cache (request as {hash, dst}) =
+  let
+    exception UseCopy
+    exception BlobMissing
+    fun from_blob f =
+      f () handle OS.SysErr (_, err) =>
+        if err = SOME Posix.Error.noent then raise BlobMissing else raise UseCopy
+    fun writable st = Mode.anySet (write_bits, Stat.mode st)
+    fun restore () =
+      let
+        val blob = blob_path cache hash
+        val st = from_blob (fn () => Posix.FileSys.lstat blob)
+        val _ =
+          if Stat.isReg st andalso writable st then
+            (Posix.FileSys.chmod (blob, blob_mode) handle OS.SysErr _ => raise UseCopy)
+          else ()
+        val _ = ensure_parent dst
+        val tmp = temp_near dst
+        fun install () =
+          let
+            val _ = from_blob (fn () => Posix.FileSys.link {old = blob, new = tmp})
+            val linked = Posix.FileSys.lstat tmp
+          in
+            if not (Stat.isReg linked) orelse writable linked then raise UseCopy
+            else if not (file_hash_matches tmp hash) then
+              HolbuildCacheBackend.Corrupt ("cache blob SHA256 mismatch: " ^ hash)
+            else (FS.rename {old = tmp, new = dst}; HolbuildCacheBackend.Hit)
+          end
+      in
+        (* A rename onto the same inode can leave the temporary link in place. *)
+        (install () before remove_file tmp)
+        handle e => (remove_file tmp; raise e)
+      end
+  in
+    (if OS.Process.getEnv "HOLBUILD_NO_BLOB_HARDLINKS" = SOME "1" then fetch_blob cache request
+     else restore ())
+    handle UseCopy => fetch_blob cache request
+         | BlobMissing => HolbuildCacheBackend.Miss
+         | OS.SysErr (msg, _) => HolbuildCacheBackend.Corrupt msg
+  end
+
+(* Transfer owns src and verified it before returning Hit. On another
+   filesystem the publisher copies and verifies it again. *)
 fun consume_verified_blob cache (request as {hash, src}) =
   let val blob = blob_path cache hash
   in
     (ensure_parent blob;
-     commit_blob cache {old = src, new = blob};
-     add_growth cache (FS.fileSize blob);
-     HolbuildCacheBackend.Published)
+     case commit_blob cache hash {old = src, new = blob} of
+         HolbuildCacheBackend.Published =>
+           (add_growth cache (FS.fileSize blob); HolbuildCacheBackend.Published)
+       | result => result)
     handle e as OS.SysErr (_, SOME err) =>
       if err = Posix.Error.xdev then publish_blob cache request
       else HolbuildCacheBackend.Conflict (General.exnMessage e)

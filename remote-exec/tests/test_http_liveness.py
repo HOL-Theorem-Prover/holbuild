@@ -8,7 +8,7 @@ import socket
 import sys
 import time
 from collections import defaultdict
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
@@ -23,9 +23,10 @@ from pydantic import TypeAdapter
 from remote_exec import coordinator as coordinator_module
 from remote_exec.app import ClaimRequest, HeartbeatRequest, ReportRequest, create_app
 from remote_exec.coordinator import Coordinator, sql
+from conftest import single_action_statistics
 from helpers import (
-    CLIENT, WORKER, FakeCache, ac_key, batch_text, complete, input_key, make_host_report, make_settings, post_claim, result,
-    sql_listener, submit, submit_as, submit_text, wait_until,
+    CLIENT, WORKER, FakeCache, ac_key, batch_text, complete, gate_dag, input_key, make_host_report, make_settings,
+    mixed_dags, post_claim, result, sql_listener, submit, submit_as, submit_text, wait_until,
 )
 
 
@@ -57,6 +58,12 @@ class ReportWork:
 
 @pytest.mark.parametrize("workload", ["400-ordinary", "160-check", "mixed-leases"])
 async def test_claimers_keep_http_live(coordinator: Coordinator, workload: str) -> None:
+    statistics = single_action_statistics(coordinator) if workload == "mixed-leases" else nullcontext()
+    async with statistics:
+        await run_claimers(coordinator, workload)
+
+
+async def run_claimers(coordinator: Coordinator, workload: str) -> None:
     check_workers = workload == "160-check"
     mixed = workload == "mixed-leases"
     # A timeout on the server loop cannot interrupt a non-yielding completed-task retry.
@@ -494,11 +501,9 @@ async def mixed_lease_herd(http: httpx.AsyncClient) -> None:
 
     ordinary = [ClaimRequest(tier="high", also_claim=["standard"], worker=f"mixed-ordinary-{i}",
                              host=hosts[i % len(hosts)], ahead=True) for i in range(540)]
-    for i in range(24):
-        actions = [f"mixed-dag-{i}-{j}" for j in range(64)]
-        names.update((input_key(name), name) for name in actions)
-        edges = list(zip(actions[32:], actions[:32], strict=True))
-        await submit(http, actions, edges, speculative_loading=8)
+    for dag in mixed_dags():
+        names.update((input_key(name), name) for name in dag.actions)
+        await submit(http, dag.actions, dag.edges, speculative_loading=8)
     leases: list[tuple[ClaimRequest, LeaseReply]] = []
     for first in range(0, len(ordinary), 30):
         workers = ordinary[first:first + 30]
@@ -508,12 +513,9 @@ async def mixed_lease_herd(http: httpx.AsyncClient) -> None:
         leases.extend((worker, lease) for worker, lease in zip(workers, answers, strict=True) if lease is not None)
     assert len(leases) >= 480
 
-    large_batch = [f"gate-{i}" for i in range(7529)]
-    names.update((input_key(name), name) for name in large_batch)
-    roots = large_batch[:320]
-    gate_edges = [(name, roots[(i + j) % len(roots)])
-                  for i, name in enumerate(large_batch[len(roots):]) for j in range(11)]
-    gate = batch_text(large_batch, gate_edges)
+    dag = gate_dag()
+    names.update((input_key(name), name) for name in dag.actions)
+    gate = batch_text(dag.actions, dag.edges)
 
     async def recheck(i: int) -> None:
         host = hosts[1 + i % (len(hosts) - 1)]

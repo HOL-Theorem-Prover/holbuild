@@ -261,8 +261,10 @@ its user, so the credentials can come from the environment. `HOLBUILD_CACHE`
 is `/var/cache/holbuild` in the image. It must be the worker's own cache root:
 `exec-action --cache-limit-gb` sweeps the whole root before each action, so a
 root shared with ordinary builds would lose their cache. Containers on one host
-may share cache directories, provided they also share `locks/` and
-`action-locks/`: cap sweeps and explicit cache GC use `locks/gc.lock`, and
+may share a writable cache when they run under the same user ID and share
+`locks/` and `action-locks/`. Manifest publication refreshes the timestamps of
+referenced blobs. Workers with different user IDs need separate writable caches.
+Cap sweeps and explicit cache GC use `locks/gc.lock`, and
 publishers of one action exclude each other through its lock in
 `action-locks/`. With a positive reserve, actions
 reuse shared byte measurements for up to 60 seconds while shared and private
@@ -1465,6 +1467,14 @@ That coordinator can roll back to the migration-only image with `0021` still
 applied. To start an older image that runs migrations at startup, first
 downgrade to `0020` using the migration image, after stopping coordinators
 that use the column. The schema downgrade discards any stored deadlines.
+
+Migration `0023` adds the table `call_results`, keyed by call (a batch id),
+attempt token and sequence number, deleted with its batch. Nothing reads or
+writes it yet. Deploy and qualify the migration-only image before any
+coordinator that uses the table, so that its rollback image already knows
+`0023`. To start an older image that runs migrations at startup, first
+downgrade to `0022` using the migration image. The downgrade drops the table
+and any rows in it.
 
 ## Local test fleet
 

@@ -1650,12 +1650,12 @@ fun build options tc project plan toolchain_key jobs =
        (HolbuildToolchain.action_toolchain_key tc (fn _ => toolchain_key)) plan)
     toolchain_key jobs
 
-fun remote_restore_options restore_only ({use_cache, verify_cache, force_targets, checkpoint_targets, skip_checkpoints, no_checkpoint_saves, checkpoint_seconds, proof_steps,
+fun remote_restore_options restore_only ({use_cache, force_targets, checkpoint_targets, skip_checkpoints, no_checkpoint_saves, checkpoint_seconds, proof_steps,
                            proof_scope, node_tactic_timeouts, heavy_tactic_timeout, repl_on_failure,
                            emit_output_hashes, allow_cache_timeout_discrepancy, trknl, fail_fast, all_checkpoints, promote_preload,
                            check_only_targets, probes_may_follow, ...} : ProofSetup.build_options)
     : ProofSetup.build_options =
-  {use_cache = use_cache, verify_cache = verify_cache, force = ProofSetup.ForceNone, force_targets = force_targets,
+  {use_cache = use_cache, force = ProofSetup.ForceNone, force_targets = force_targets,
    checkpoint_targets = checkpoint_targets, check_only_targets = check_only_targets, skip_checkpoints = skip_checkpoints,
    no_checkpoint_saves = no_checkpoint_saves, checkpoint_seconds = checkpoint_seconds,
    proof_steps = proof_steps, proof_scope = proof_scope,

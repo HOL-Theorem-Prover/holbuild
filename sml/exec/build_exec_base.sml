@@ -75,7 +75,6 @@ fun copy_binary src dst =
     handle e => (close_input (); close_output (); remove_file tmp; raise e)
   end
 
-(* Shared cache blobs still cross the filesystem backend's copying boundary. *)
 fun link_or_copy_file src dst =
   (ensure_parent dst;
    remove_file dst;

@@ -732,7 +732,7 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
                      | NONE => TheoryCache.CacheMiss
                  end)
           in
-            case TheoryCache.materialize_theory_cache (#no_checkpoint_saves options) (#verify_cache options) allow_timeout_discrepancy
+            case TheoryCache.materialize_theory_cache (#no_checkpoint_saves options) allow_timeout_discrepancy
                    project plan input_key (ProofSetup.tactic_timeout policy) (ProofSetup.trknl_enabled policy) node of
                 (* A replica may have a stronger timeout contract; keep the usable local entry while checking. *)
                 TheoryCache.CacheMiss =>

@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
@@ -12,7 +13,7 @@ import httpx
 from pydantic import BaseModel, Field, SecretStr, TypeAdapter
 from sqlalchemy import DateTime, Executable, TextClause, event, func, select, text
 
-from remote_exec.coordinator import Coordinator, HostReport, Settings
+from remote_exec.coordinator import Coordinator, HostReport, Settings, records
 
 if TYPE_CHECKING:
     import pytest
@@ -48,10 +49,17 @@ class ExplainNode(BaseModel):
     children: list[ExplainNode] = Field(default_factory=list, alias="Plans")
     hit_blocks: int = Field(0, alias="Shared Hit Blocks")
     read_blocks: int = Field(0, alias="Shared Read Blocks")
+    index_name: str | None = Field(None, alias="Index Name")
 
     def rows_handled(self) -> float:
         rows = self.actual_rows + self.filtered + self.join_filtered + self.rechecked
         return rows * self.loops + sum(child.rows_handled() for child in self.children)
+
+    def indexes(self) -> Iterator[str]:
+        if self.index_name is not None:
+            yield self.index_name
+        for child in self.children:
+            yield from child.indexes()
 
 
 class ExplainResult(BaseModel):
@@ -132,6 +140,15 @@ def ac_key(name: str) -> str:
     return hashlib.sha256(f"holbuild-remote-ac-v1\n{input_key(name)}\n".encode()).hexdigest()
 
 
+async def set_attempt_wait(engine: AsyncEngine, token: str, wait: timedelta) -> None:
+    async with engine.begin() as conn:
+        await conn.execute(
+            records.attempts.update()
+            .where(records.attempt_token == UUID(token))
+            .values(ready_at=records.attempt_leased - wait)
+        )
+
+
 async def backdate_leases(engine: AsyncEngine, name: str | None = None) -> None:
     sql = "UPDATE leases SET expires_at = now() - interval '1 second'"
     async with engine.begin() as conn:
@@ -184,6 +201,26 @@ def batch_text(
     lines += [f"action {input_key(n)} {ac_key(n)} {spec(n)} pkg:{theories.get(n, n)}" for n in names]
     lines += [f"edge {input_key(child)} {input_key(parent)}" for child, parent in edges or []]
     return "\n".join(lines) + "\n"
+
+
+@dataclass(frozen=True)
+class BatchGraph:
+    actions: list[str]
+    edges: list[tuple[str, str]]
+
+
+def mixed_dags() -> Iterator[BatchGraph]:
+    for i in range(24):
+        actions = [f"mixed-dag-{i}-{j}" for j in range(64)]
+        yield BatchGraph(actions, list(zip(actions[32:], actions[:32], strict=True)))
+
+
+def gate_dag() -> BatchGraph:
+    actions = [f"gate-{i}" for i in range(7529)]
+    roots = actions[:320]
+    edges = [(name, roots[(i + j) % len(roots)])
+             for i, name in enumerate(actions[len(roots):]) for j in range(11)]
+    return BatchGraph(actions, edges)
 
 
 def inline_line(content: bytes) -> str:

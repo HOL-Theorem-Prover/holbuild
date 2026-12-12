@@ -271,9 +271,9 @@ JSON parsing once the pinned HOL revision provides valid Holmake JSON output.
 $HOME/.cache/holbuild
 ```
 
-When workers share a writable cache across user IDs, grant each worker write
-access to the shared cache files and directories so it can refresh their
-timestamps.
+Workers sharing a writable cache should run under the same user ID so they
+can refresh timestamps on read-only blobs when publishing manifests. Use
+separate writable caches for workers running under different user IDs.
 
 Project builds do not use `HOLDIR`, `HOLBUILD_HOLDIR`, or `--holdir` to select
 HOL. If a command needs HOL, it uses `[dependencies.hol]` from the manifest.
@@ -1504,6 +1504,14 @@ $HOLBUILD_CACHE/hol-toolchains/       # built HOL toolchains and analysers
 $HOLBUILD_CACHE/git/checkouts/        # read-only dependency source checkouts
 $HOLBUILD_CACHE/analysis/             # sources' dependency analyses
 ```
+
+Restored theory data (`.dat`), signatures (`.sig`), and proof traces
+(`.tr.gz`) are hard-linked to verified, read-only cache blobs when the
+filesystem permits it. Set `HOLBUILD_NO_BLOB_HARDLINKS=1` to copy those
+files on future restores. Use a fresh worktree and a separate cache for
+builds outside your trust boundary. Existing hard links survive a cache
+change or opt-out, and a process running as you can change a shared
+inode's permissions.
 
 Planning analyses each source for its dependencies (its `load`s, `use`s,
 Holdep mentions and declared extra inputs and outputs) and keeps the result in
@@ -3080,8 +3088,8 @@ sizes, and `exec-action-share-heaps` checks that restored states are linked
 from the checkpoint store. The large-cache checks run in `verified-module-record`
 and `gc`. The `deps-heap-modules` case also checks large-cache behavior when
 `HOLBUILD_TEST_REQUIRE_THEORY_MODULES=1`.
-The `bounded-writes` case skips without OpenSSL 3's `libcrypto`, which holbuild
-uses to copy cached blobs instead of linking them.
+The `bounded-writes` case needs OpenSSL 3's `libcrypto` to exercise the
+in-memory copy path for its test blob.
 
 The runner sets `HOLBUILD_PLAN_RECORD=check` unless it is already set, so
 every build in the suite that plans from a plan record is also checked
