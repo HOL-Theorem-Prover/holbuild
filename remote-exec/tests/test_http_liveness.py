@@ -1,7 +1,9 @@
 """Bounded HTTP claimer herd against real Postgres and the coordinator's normal pool."""
 
 import asyncio
+import cProfile
 import os
+import pstats
 import socket
 import sys
 import time
@@ -45,6 +47,12 @@ class CheckLoad:
     ordinary_waiters: int
     checkouts: int
     held: bool
+
+
+@dataclass(frozen=True)
+class ReportWork:
+    saver_checks: int
+    room_steps: int
 
 
 @pytest.mark.parametrize("workload", ["400-ordinary", "160-check", "mixed-leases"])
@@ -134,6 +142,21 @@ async def serve(url: str, *, check_workers: bool) -> None:
     @app.post("/_test/parked-checks")
     async def parked_checks(count: int) -> None:
         await wait_until(lambda: sum(waiter.kind == "check" for waiter in coordinator.claim_waiters) == count)
+
+    @app.post("/_test/report-work")
+    async def report_work(body: ReportRequest) -> ReportWork:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as local:
+            with cProfile.Profile() as profile:
+                response = await local.post("/v1/work/report", json=body.model_dump(mode="json"), headers=WORKER)
+            response.raise_for_status()
+        stats = pstats.Stats(profile).stats
+        host_file = coordinator.hosts.saver_unavailable.__code__.co_filename
+        return ReportWork(
+            sum(calls for (path, _, name), (_, calls, *_) in stats.items()
+                if path == host_file and name == "saver_unavailable"),
+            sum(calls for (path, _, name), (_, calls, *_) in stats.items()
+                if path == host_file and name == "_active_children"),
+        )
 
     if check_workers:
         coordinator_module.CLAIM_RECHECK_SECONDS = CHECK_RECHECK_SECONDS
@@ -417,6 +440,7 @@ class LeaseReply:
 
 async def mixed_lease_herd(http: httpx.AsyncClient) -> None:
     hosts = [make_host_report(f"mixed-{i}", rank=1) for i in range(30)]
+    host_workers = 24
     theories = [f"recheck-{i}" for i in range(len(hosts))]
     read_lease = TypeAdapter(LeaseReply)
     names: dict[str, str] = {}
@@ -492,8 +516,9 @@ async def mixed_lease_herd(http: httpx.AsyncClient) -> None:
     gate = batch_text(large_batch, gate_edges)
 
     async def recheck(i: int) -> None:
+        host = hosts[1 + i % (len(hosts) - 1)]
         worker = ClaimRequest(tier="high", also_claim=["standard"], worker=f"mixed-check-{i}", kind="check",
-                              host=hosts[i % len(hosts)], host_workers=24, wait_s=28)
+                              host=host, host_workers=host_workers, wait_s=28)
         lease = await claim_mixed(worker)
         if lease is not None:
             check_completions.append(await finish(lease))
@@ -516,13 +541,26 @@ async def mixed_lease_herd(http: httpx.AsyncClient) -> None:
 
     recycled = leases[::4]
     check_workers = 210
+    reporting_checker = ReportRequest(tier="standard", worker="mixed-reporting-check", kind="check",
+                                      host=hosts[0], host_workers=host_workers).model_dump(mode="json")
+    response = await http.post("/v1/work/report", headers=WORKER, json=reporting_checker)
+    assert response.status_code == 204, response.text
     async with asyncio.TaskGroup() as group:
         for i in range(check_workers):
             group.create_task(recheck(i))
         parked = await http.post("/_test/parked-checks", params={"count": check_workers})
         assert parked.status_code == 200, parked.text
+        # The reporter's repeat stays ready while other hosts' checkers are polling.
+        await edit(0)
+        report = await http.post("/_test/report-work", json=reporting_checker)
+        assert report.status_code == 200, report.text
+        work = TypeAdapter(ReportWork).validate_json(report.content)
+        print(f"mixed report: {work.saver_checks} saver checks, {work.room_steps} room steps", flush=True)
+        assert work.saver_checks == 1, work
+        # The saver liveliness probe consumes one child before the full local room count.
+        assert 0 < work.room_steps <= host_workers + 2, work
         group.create_task(submit_text(http, gate, params={"priority": 2, "speculative_loading": 8}, timeout=30))
-        for i in range(48):
+        for i in range(1, 48):
             group.create_task(edit(i))
         for i, (worker, lease) in enumerate(recycled):
             group.create_task(recycle(i, worker, lease))
