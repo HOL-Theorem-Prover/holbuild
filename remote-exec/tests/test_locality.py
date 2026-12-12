@@ -550,6 +550,37 @@ async def test_a_ranking_does_not_hold_a_head_another_claim_just_leased(
     assert picked is not None and picked.theory == "pkg:next"
 
 
+async def test_a_claim_drops_a_hold_when_the_saver_claims_during_a_failed_lock(
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(holds_module, "LOCALITY_HOLD_SECONDS", 30)
+    await run_on(http, cache, "home", "saved", "held", D1)
+    await submit(http, ["parent", "child"], [("child", "parent")], priority=3, speculative_loading=1)
+    parent = await claim_on(http, "parent-host")
+    assert parent is not None and parent["theory"] == "pkg:parent"
+    await submit_as(http, "held", "held", priority=5)
+    blocked = await submit_as(http, "blocked", "blocked", priority=4)
+    await submit(http, ["low"])
+    claimed_held = False
+
+    async def take_held() -> None:
+        picked = await coordinator.claim(["high", "standard"], "saver", host_id="home")
+        assert picked is not None and picked.theory == "pkg:held"
+
+    def after_ready_lock(conn: sa.Connection, statement: sa.Executable, *_args: None) -> None:
+        nonlocal claimed_held
+        if statement is sql.CLAIM_ACTION and not claimed_held:
+            claimed_held = True
+            conn.connection.dbapi_connection.run_async(lambda _: take_held())
+
+    async with coordinator.engine.begin() as conn:
+        assert await sql.lock_ready_action(conn, blocked, "standard", "build", []) is not None
+        with sql_listener(coordinator.engine.sync_engine, "after_execute", after_ready_lock):
+            picked = await coordinator.claim(["standard"], "cold", host_id="away", ahead=True)
+    assert claimed_held
+    assert picked is not None and picked.theory == "pkg:child"
+
+
 async def test_a_release_wake_counts_the_build_it_made_ready_in_the_scale_in_line(coordinator: Coordinator) -> None:
     waiters = standard_waiters(coordinator, "host-0", "host-1")
     for host in waiters:

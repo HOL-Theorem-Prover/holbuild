@@ -2026,6 +2026,7 @@ class Coordinator:
         competitor_kept = functools.cache(kept_lines)
         while True:
             ranking.forget_granted_heads(self.recent_build_grants, self.build_grant_sequence)
+            scan.held_until = None
             choice = self._choose_build(scan, notified_holds, outranked)
             if choice is None:
                 scan.restore()
