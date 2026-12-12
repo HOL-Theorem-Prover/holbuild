@@ -3873,7 +3873,8 @@ class Coordinator:
                 self._queue_effects.get().refusals[(batch_id, action.input_key)] = origin.host
         self.hosts.finish_room(token, self.clock(), spawned=not gave_back)
         self._settle_result(batch_id, token, completion, result, leased)
-        with self._reading_check_wakes() as read:
+        peer_read = self._reading_check_wakes() if action.action_class == "build" else contextlib.nullcontext()
+        with peer_read as read:
             try:
                 peers = await self._read_completion_followups(batch_id, completion, built=built)
             finally:
@@ -3888,7 +3889,8 @@ class Coordinator:
                     self.request_release(batch_id)
                     if completion.unblocked:
                         self._ahead_changed()
-            self._share_result(self._peers_from_read(peers, read), action, result)
+            if read is not None:
+                self._share_result(self._peers_from_read(peers, read), action, result)
         return True
 
     async def _completion_action(

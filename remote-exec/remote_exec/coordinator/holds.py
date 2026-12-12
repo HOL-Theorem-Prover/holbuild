@@ -97,17 +97,21 @@ class Holds:
             return replace(route, released=cause)
         if unavailable is not None:
             return replace(route, released=unavailable)
-        return self._check_hold(check, lambda: frozenset({saver}), now, route)
+        return self._check_hold(check, first_hosts, now, route)
 
     @staticmethod
     def _check_hold(
-        check: ReadyCheck, hosts: Callable[[], frozenset[str]], now: datetime, route: CheckRouting,
+        check: ReadyCheck, first_hosts: Callable[[], frozenset[str]], now: datetime, route: CheckRouting,
     ) -> CheckRouting:
-        if check.at is not None:
-            until = check.at + timedelta(seconds=LOCALITY_HOLD_SECONDS)
-            if until > now and (available := hosts()):
-                return replace(route, hosts=available, until=until)
-        return route
+        if check.at is None:
+            return route
+        until = check.at + timedelta(seconds=LOCALITY_HOLD_SECONDS)
+        if until <= now:
+            return route
+        hosts = first_hosts() if route.saver is None else frozenset({route.saver})
+        if not hosts:
+            return route
+        return replace(route, hosts=hosts, until=until)
 
     def after_last_grant(self, check: ReadyCheck) -> bool:
         granted = self.last_grants.get(check.key)

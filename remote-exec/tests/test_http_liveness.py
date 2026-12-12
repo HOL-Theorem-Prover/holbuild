@@ -424,8 +424,7 @@ async def mixed_lease_herd(http: httpx.AsyncClient) -> None:
 
     async def claim_mixed(worker: ClaimRequest, *, timed: bool = True) -> LeaseReply | None:
         started = time.monotonic()
-        response = await http.post("/v1/work/claim", headers=WORKER, json=worker.model_dump(mode="json"),
-                                   timeout=worker.wait_s + 4)
+        response = await post_claim(http, worker.model_dump(mode="json"), timeout=worker.wait_s + 4)
         assert response.status_code in (200, 204), response.text
         received = time.monotonic()
         if worker.kind == "check":
@@ -470,7 +469,7 @@ async def mixed_lease_herd(http: httpx.AsyncClient) -> None:
     for i in range(24):
         actions = [f"mixed-dag-{i}-{j}" for j in range(64)]
         names.update((input_key(name), name) for name in actions)
-        edges = [(action, actions[j % 32]) for j, action in enumerate(actions[32:])]
+        edges = list(zip(actions[32:], actions[:32], strict=True))
         await submit(http, actions, edges, speculative_loading=8)
     leases: list[tuple[ClaimRequest, LeaseReply]] = []
     for first in range(0, len(ordinary), 30):
