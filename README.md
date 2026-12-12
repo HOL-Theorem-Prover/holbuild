@@ -2336,10 +2336,13 @@ child process of the action so far. The exit status summarizes the record:
 
 The required `--cache-limit-gb N` caps what the worker keeps between actions: its
 checkpoints, its HOL toolchains with their analysers, and its local cache.
-Before each action, it evicts the least recently used until they fit in `N`
-GB minus a reserve for the action itself (`--cache-reserve-gb`, by default a
-tenth of `N`). A theory's checkpoints go together, a toolchain goes with its
-analysers, and a toolchain another holbuild process is using is kept.
+Before each action, it evicts the least recently used toolchains,
+checkpoints and saved theory states until they fit in `N` GB minus a reserve
+for the action itself (`--cache-reserve-gb`, by default a tenth of `N`). A
+theory's checkpoints go together, a toolchain goes with its analysers, and a
+toolchain another holbuild process is using is kept. Local cache entries go
+only when that can't reach the target, or once they pass 5% of `N`, which
+prunes them to 2.5%; entries a recent cone record depends on go last.
 
 Workers sharing a host coordinate sweeps through `<cache root>/locks/gc.lock`
 and publish each action under its lock in `<cache root>/action-locks/`; share
