@@ -1551,13 +1551,8 @@ async def test_on_saver_interruption_hits_only_within_the_hold(
     http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, interrupted: str, held: bool,
 ) -> None:
     await save_repeat(http, cache)
-    since = datetime.now(UTC)
+    since = await database_now(coordinator.engine)
     batch = await submit_as(http, "edit", "repeat")
-    if held:
-        async with coordinator.engine.begin() as conn:
-            await conn.execute(
-                records.actions.update().where(records.action_batch == batch).values(ready_at=since - timedelta(seconds=1))
-            )
     picked = await claim(http, worker="home-ordinary", host=asdict(make_host_report("home")))
     assert picked["batch_id"] == str(batch) and picked["last_host"]
 
@@ -1567,7 +1562,15 @@ async def test_on_saver_interruption_hits_only_within_the_hold(
         await coordinator.expire_leases()
     else:
         assert (await http.post(f"/v1/batches/{batch}/cancel", headers=CLIENT)).is_success
-    summary = await coordinator.check_summary(since, datetime.now(UTC))
+
+    wait = timedelta(milliseconds=1000 if held else 100)
+    async with coordinator.engine.begin() as conn:
+        await conn.execute(
+            records.attempts.update()
+            .where(records.attempt_token == UUID(picked["attempt_token"]))
+            .values(ready_at=records.attempt_leased - wait)
+        )
+    summary = await coordinator.check_summary(since, await database_now(coordinator.engine))
     assert summary.hits == int(not held)
     assert summary.misses == ({"no_result": 1} if held else {})
 
