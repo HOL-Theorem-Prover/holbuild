@@ -8,9 +8,10 @@
    `cheat` in scope, wherever the proof applies it, and has no state.
 
    Each point is reported as a handle line in the points directory's list,
-   which the host prints, and a point with a state also leaves `GEN.save`, `GEN.ok` and
-   `GEN.point` (the handle line) in the points directory, for the host to
-   store.  Nothing here runs unless a marked build's config file was loaded. *)
+   which the host prints. A saved point leaves `GEN.save`, `GEN.ok` and
+   `GEN.point` in the points directory. `GEN.point` binds the saved state to
+   its source, timeout, parent hashes and continuation flag, ending in
+   `complete`. Nothing here runs without a marked build's config file. *)
 structure HolbuildProbePoints =
 struct
 

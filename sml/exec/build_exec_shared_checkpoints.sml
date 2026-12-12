@@ -859,15 +859,21 @@ fun with_verified_deps_heap {deps_loaded, base_state, module_store, sha} file in
     (verify () before Base.remove_file tmp) handle e => (Base.remove_file tmp; raise e)
   end
 
-fun retain_checked_deps_heap location {deps_loaded, deps_key, base_state, module_store, sha} =
-  ProofSetup.deps_checkpoint_exists deps_loaded deps_key andalso
-  (case location of
-       SOME {store, heap, stored} =>
-         CheckpointStorage.with_store_family_lease store heap (fn () =>
-           isSome (with_verified_deps_heap {deps_loaded = deps_loaded, base_state = base_state,
-                     module_store = module_store, sha = sha} stored
-                     (fn tmp => Base.rename_replace {old = tmp, new = stored})))
-     | NONE => plain_heap deps_loaded andalso HolbuildHash.file_sha256 deps_loaded = sha)
+fun retain_checked_deps_heap location {deps_loaded, source, deps_key, base_state, module_store, sha, placed} =
+  let
+    fun matches () = plain_heap source andalso HolbuildHash.file_sha256 source = sha
+  in
+    ProofSetup.deps_checkpoint_exists deps_loaded deps_key andalso
+    (case location of
+         SOME {store, heap, stored} =>
+           CheckpointStorage.with_store_family_lease store heap (fn () =>
+             if isSome placed andalso CheckpointStorage.file_id stored = placed then matches ()
+             else
+               isSome (with_verified_deps_heap {deps_loaded = source, base_state = base_state,
+                         module_store = module_store, sha = sha} stored
+                         (fn tmp => Base.rename_replace {old = tmp, new = stored})))
+       | NONE => matches ())
+  end
 
 (* The parent snapshots and checks the child's heap before trusting it.
    Lease the marker and verified bytes through publication and sibling restore, including across mounts. *)

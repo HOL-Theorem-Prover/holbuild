@@ -2403,7 +2403,7 @@ Unreferenced blobs younger than five minutes are evicted after other families,
 and are still removable if needed to reach the target.
 
 With `--share-heaps`, workers share dependency heaps and checkpoints through
-the remote cache. Before the build, the worker restores the latest checkpoint
+the remote cache. For an unmarked build, the worker restores the latest checkpoint
 another worker published for the theory's source, the way a local build
 picks one: the last theorem or definition context whose source prefix is
 unchanged, or a failed proof's prefix, with a timeout at least as strict as
@@ -2424,6 +2424,11 @@ state, as the theory's one failed prefix. A heap is shared
 only between workers with the same toolchain bytes, cache root, action root,
 platform and holbuild runtime sources compiled into the heap, which is why
 every worker should use the same cache root.
+
+With `--probes-may-follow`, the worker can restore a shared dependency heap
+and replays the script without restoring shared script checkpoints. A marked
+check-only run keeps its verified preload and contexts on its worker. Its
+only shared publication is a standalone failed prefix with `--share-heaps`.
 
 The worker's output names the heap it looked up and what became of it, in
 `holbuild shared-heap lookup theory=<package>:<theory> heap=<key>

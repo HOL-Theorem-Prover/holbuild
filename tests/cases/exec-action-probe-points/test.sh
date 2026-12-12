@@ -18,8 +18,10 @@ tmpdir=$(make_temp_dir)
 server_pid=""
 coordinator_pid=""
 publish_pid=""
+other_fs=""
 cleanup() {
   cleanup_pids TERM "$server_pid" "$coordinator_pid" "$publish_pid"
+  [[ -z "$other_fs" ]] || cleanup_temp_dir "$other_fs"
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
@@ -523,6 +525,52 @@ new_deps=$(block_of rejected-cone | sed -n 's/.*\tdeps=\([0-9a-f]*\)\t.*/\1/p')
 [[ -n $new_deps && $old_deps != "$new_deps" ]]
 cmp "$tmpdir/empty.index" "$empty_index"
 [[ $(exec_action_phase_ms rejected-cone keptfilebytes) == "$heap_bytes" ]]
+
+# The first marked check keeps a shared preload even when it saves no context.
+for share in share-heaps share-deps-heap; do
+  write_action_theorem "$project" D P d_thm 'ACCEPT_TAC TRUTH'
+  printf '(* Seed for %s. *)\n' "$share" >> "$project/src/DScript.sml"
+  exec_action_client action-spec --upload DTheory > "$tmpdir/$share-seed.batch"
+  seed_spec=$(action_field "$tmpdir/$share-seed.batch" marked:DTheory 4)
+  seed=$share-seed
+  worker "$seed" "$seed_spec" --share-deps-heap
+  expect_exec_action "$seed" 0 "status=built"
+  seed_cache=$tmpdir/worker-$seed
+  seed_cwd=$tmpdir/cwd-$seed
+  kept_store=$seed_cache/checkpoint-store
+  mv "$kept_store" "$tmpdir/$seed-store"
+  if [[ $share == share-deps-heap && -w /dev/shm && $(stat -c %d /dev/shm) != $(stat -c %d "$tmpdir") ]]; then
+    other_fs=$(mktemp -d /dev/shm/holbuild-marked-heaps.XXXXXX)
+    ln -s "$other_fs" "$kept_store"
+    kept_store=$other_fs
+  fi
+
+  printf 'Theory D\nAncestors P\n(* First %s check. *)\n' "$share" > "$project/src/DScript.sml"
+  restored_spec=$(dependent_spec)
+  run_exec_action_worker "$share" "$seed_cache" "$restored_spec" "$seed_cwd" --checkout shared-preload "--$share"
+  expect_exec_action "$share" 0 "status=built"
+  require_grep 'restored shared deps-loaded heap' "$tmpdir/$share.log"
+  if [[ $kept_store == "$other_fs" ]]; then
+    require_grep 'linking its states symbolically' "$tmpdir/$share.log"
+  fi
+  [[ $(exec_action_phase_ms "$share" resdepsn) == 1 ]]
+  [[ $(exec_action_phase_ms "$share" checkpointsaves) == 0 ]]
+  shared_index=$(printf '%s\n' "$kept_store"/checked-*/current)
+  require_file "$shared_index"
+  require_no_grep '^context ' "$shared_index"
+  shared_preload=$kept_store/$(sed -n 's/^preload_family=//p' "$shared_index")/deps_loaded.save
+  require_file "$shared_preload"
+  shared_bytes=$(stat -c %s "$shared_preload")
+  [[ "$shared_bytes" -gt 0 && $(exec_action_phase_ms "$share" keptfilebytes) == "$shared_bytes" ]]
+
+  printf '(* Reuse with sharing off. *)\n' >> "$project/src/DScript.sml"
+  reused_spec=$(dependent_spec)
+  run_exec_action_worker "$share-reused" "$seed_cache" "$reused_spec" "$seed_cwd" --checkout shared-preload
+  expect_exec_action "$share-reused" 0 "status=built"
+  [[ $(exec_action_phase_ms "$share-reused" resdepsn) == 1 ]]
+  [[ $(exec_action_phase_ms "$share-reused" checkpointsaves) == 0 ]]
+  [[ $(exec_action_phase_ms "$share-reused" keptfilebytes) == "$shared_bytes" ]]
+done
 
 # A partial staged sidecar must never become an immutable generation.
 write_action_theorem "$project" D P d_thm 'cheat'
