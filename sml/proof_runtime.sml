@@ -531,7 +531,11 @@ fun tactic_timeout span label program f x =
 
 datatype proof_execution_kind = TacticExecution | FailureOnly | InternalFocus
 
-fun with_step_timeout kind label program f x =
+fun selector_execution_span _ HolbuildProofIr.SelectFirst = NONE
+  | selector_execution_span start (HolbuildProofIr.SelectMatchingFirst pats) = SOME (start, start + size pats)
+  | selector_execution_span start (HolbuildProofIr.SelectMatchingAll pats) = SOME (start, start + size pats)
+
+fun with_step_timeout kind relative label program f x =
   let
     val span =
       if HolbuildProbePoints.enabled () then
@@ -540,7 +544,8 @@ fun with_step_timeout kind label program f x =
              (_, InternalFocus) => NONE
            | (SOME (_, _, _, _, _, _, _, _, _, start), _) =>
                Option.map (fn span => {span = span, finished = kind = TacticExecution})
-                 (HolbuildProbePoints.execution_span start (!failed_step_span_ref))
+                 (HolbuildProbePoints.execution_span start
+                   (case relative of NONE => !failed_step_span_ref | SOME _ => relative))
            | _ => NONE)
       else NONE
   in
@@ -1233,10 +1238,10 @@ fun append_history f =
    set_history (apply_history f);
    history_step_count_ref := !history_step_count_ref + 1)
 
-fun append_history_with_timeout kind label program f =
+fun append_history_with_timeout kind relative label program f =
   let
     val _ = prepare_history_append ()
-    val new_history = with_step_timeout kind label program apply_history f
+    val new_history = with_step_timeout kind relative label program apply_history f
   in
     set_history new_history;
     history_step_count_ref := !history_step_count_ref + 1
@@ -1753,7 +1758,7 @@ fun drop_leaves_from count =
              (Binarymap.listItems (!leaf_uses_ref))
   end
 
-fun apply_focus_list_tactic kind label program make_list_tactic =
+fun apply_focus_list_tactic kind relative label program make_list_tactic =
   let
     val {goals, total_count, generated_count, ...} = active_focus_snapshot label
     val input_goals = take_goals generated_count goals
@@ -1771,19 +1776,19 @@ fun apply_focus_list_tactic kind label program make_list_tactic =
     (if generated_count = 0 then
        (* Plain HOL applies a list tactic to an empty goal list too: ALLGOALS
           does nothing there, NTH_GOAL raises. *)
-       (with_step_timeout kind label program (fn () =>
+       (with_step_timeout kind relative label program (fn () =>
           case HolbuildTacticCompat.run_list_tactic (current_proof_context ()) (make_list_tactic ()) [] of
               ([], validation) => ignore (validation [])
             | _ => raise Fail ("list tactic produced goals from no goals: " ^ label)) ();
         if total_count = 0 then ()
         else append_history (HolbuildTacticCompat.expand_listf (current_proof_context ()) Tactical.ALL_LT))
      else
-       append_history_with_timeout kind label program expand)
+       append_history_with_timeout kind relative label program expand)
     handle e => report_step_failure_with_goals label input_goals e
   end
 
 fun apply_tactic_step label program tactic =
-  apply_focus_list_tactic TacticExecution label program (fn () => Tactical.ALLGOALS tactic)
+  apply_focus_list_tactic TacticExecution NONE label program (fn () => Tactical.ALLGOALS tactic)
 
 fun no_open_goals () =
   ((history_top_goals (); false)
@@ -1793,7 +1798,7 @@ fun allgoals_suffix_label label = String.isPrefix ">> " label
 
 fun apply_list_tactic_step label program list_tactic =
   if allgoals_suffix_label label andalso no_open_goals () then ()
-  else apply_focus_list_tactic TacticExecution label program (fn () => list_tactic)
+  else apply_focus_list_tactic TacticExecution NONE label program (fn () => list_tactic)
 
 fun split_by_lengths lengths xs =
   let
@@ -1848,13 +1853,13 @@ fun built_selector start_pos end_pos selector =
              BuiltTactic tac => SOME (program, tac)
            | BuiltListTactic _ => raise Fail ("internal error: selector built as a list tactic: " ^ program))
 
-fun matching_selector_count label selector goals =
+fun matching_selector_count relative label selector goals =
   let fun no_match () = raise Fail ("select with no matching focused goals: " ^ label)
   in
   case selector of
       NONE => if null goals then no_match () else 1
     | SOME (matching, (program, tac)) =>
-        with_step_timeout FailureOnly label program (fn () =>
+        with_step_timeout FailureOnly relative label program (fn () =>
         let
           val probe = HolbuildTacticCompat.run_tactic (current_proof_context ()) tac
           fun matches g = Option.isSome (Lib.total probe g)
@@ -1872,13 +1877,14 @@ fun push_select_focus label start_pos end_pos selector =
     val {goals, generated_count, tail_count, ...} = active_focus_snapshot label
     val focused_goals = take_goals generated_count goals
     val built = Option.map (fn tac => (selector, tac)) (built_selector start_pos end_pos selector)
-    val selected_count = matching_selector_count label built focused_goals
+    val relative = selector_execution_span start_pos selector
+    val selected_count = matching_selector_count relative label built focused_goals
     val _ =
       case (built, HolbuildProofIr.selector_list_tactic selector) of
           (SOME (HolbuildProofIr.SelectMatchingFirst _, (_, tac)), SOME program) =>
-            apply_focus_list_tactic TacticExecution label program (fn () => Tactical.FIRST_LT tac)
+            apply_focus_list_tactic TacticExecution relative label program (fn () => Tactical.FIRST_LT tac)
         | (SOME (_, (_, tac)), SOME program) =>
-            apply_focus_list_tactic TacticExecution label program (fn () => Tactical.SELECT_LT tac)
+            apply_focus_list_tactic TacticExecution relative label program (fn () => Tactical.SELECT_LT tac)
         | _ => ()
   in push_branch_tail_count (tail_count + generated_count - selected_count); selected_count end
 
@@ -1908,7 +1914,7 @@ fun reorder_focused_front_after label front_count middle_count =
               val (front_thms, tail_thms) = Lib.split_after front_count rest_thms
             in front_thms @ middle_thms @ tail_thms end
         in (middle @ front @ tail, validate) end
-    in apply_focus_list_tactic InternalFocus label "" (fn () => HolbuildTacticCompat.lift_list_tactic reorder) end
+    in apply_focus_list_tactic InternalFocus NONE label "" (fn () => HolbuildTacticCompat.lift_list_tactic reorder) end
 
 fun restore_focused_group_order label lengths =
   case List.filter (fn n => n <> 0) lengths of
@@ -1926,7 +1932,7 @@ fun restore_focused_group_order label lengths =
                   val (normal_groups, tail_thms) = split_by_lengths nonzero_lengths thms
                 in List.concat (rev normal_groups) @ tail_thms end
             in (List.concat groups @ tail, validate) end
-        in apply_focus_list_tactic InternalFocus label "" (fn () => HolbuildTacticCompat.lift_list_tactic reorder) end
+        in apply_focus_list_tactic InternalFocus NONE label "" (fn () => HolbuildTacticCompat.lift_list_tactic reorder) end
 
 fun step proof_step =
   case proof_step of
@@ -2161,12 +2167,17 @@ fun construct_plan_leaves display_index steps =
                     in compiled_leaves_ref := Binarymap.insert (!compiled_leaves_ref, compile_key, compiled);
                        compiled
                     end
+            val relative =
+              case proof_step of
+                  HolbuildProofIr.StepSelect {selector, ...} => selector_execution_span start_pos selector
+                | _ => NONE
           in
             with_plan_position d (HolbuildProofIr.step_kind proof_step) label (start_pos, end_pos) (fn () =>
               built_leaves_ref :=
                 Binarymap.insert (!built_leaves_ref, key,
                                   (reporting (fn () => !HolbuildProbePoints.failed_execution)
-                                    (with_step_timeout FailureOnly label program (fn () => at_path path (fn () => construct compiled))))))
+                                    (with_step_timeout FailureOnly relative label program
+                                      (fn () => at_path path (fn () => construct compiled))))))
           end
       end
     fun tactic label program = CompiledTactic (compile_tactic label program)
@@ -2339,13 +2350,9 @@ fun run_built_steps resume_after_path display_index steps =
                 val _ = current_path_ref := path
                 val _ = step_failure_reported_ref := false
                 val _ = if HolbuildProbePoints.enabled () then HolbuildProbePoints.failed_execution := NONE else ()
-                val start = HolbuildProofIr.step_start proof_step
-                val stop = HolbuildProofIr.step_end proof_step
-                fun select () = push_select_focus label start stop selector
                 val count =
-                  (if HolbuildProbePoints.enabled () then
-                     with_plan_position d (HolbuildProofIr.step_kind proof_step) label (start, stop) select
-                   else select ())
+                  push_select_focus label (HolbuildProofIr.step_start proof_step)
+                    (HolbuildProofIr.step_end proof_step) selector
                   handle e => ((if !step_failure_reported_ref then ()
                                 else probe_structural_failure (!HolbuildProbePoints.failed_execution) "" path proof_step);
                                current_path_ref := old_path; raise e)
@@ -2636,7 +2643,7 @@ fun backup_n 0 = ()
 fun drop_all () = clear_history ()
 
 fun atomic_prove label g tac =
-  with_step_timeout TacticExecution label ""
+  with_step_timeout TacticExecution NONE label ""
     (fn () => HolbuildTacticCompat.tac_proof (current_proof_context ()) (g, tac)) ()
   handle e => (init_history Lib.I g 15; report_step_failure label e)
 

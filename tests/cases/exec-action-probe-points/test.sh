@@ -29,7 +29,10 @@ use_case_cache "$tmpdir/cache"
 project=$tmpdir/project
 write_simple_project "$project" marked
 write_action_theorem "$project" A bool a_thm 'cheat'
-write_action_theorem "$project" B bool b_thm "$(printf 'ALL_TAC >> %.0s' {1..86})FAIL_TAC \"marked failure\""
+printf '%s\n' 'val _ = print "holbuild proof-execution user message\n";' >> "$project/src/AScript.sml"
+write_action_theorem "$project" B bool b_thm "$(printf 'ALL_TAC >> %.0s' {1..86})"'(
+  print "holbuild proof-execution failed unexpectedly\nholbuild probe-points-end warning\n";
+  FAIL_TAC "marked failure")'
 write_action_theorem "$project" C bool c_thm \
   'ALL_TAC >> (fn goal => (Posix.Process.kill (Posix.Process.K_PROC (Posix.ProcEnv.getpid ()), Posix.Signal.kill); ALL_TAC goal))'
 exec_action_client action-spec --upload --probes-may-follow ATheory BTheory CTheory > "$tmpdir/batch.txt"
@@ -80,7 +83,25 @@ exec_action_client build --remote-exec "$coordinator" --remote-only --attach mar
 require_grep '^--- child log tail ---$' "$tmpdir/attach.log"
 require_grep '^holbuild failed tactic top input goal:$' "$tmpdir/attach.log"
 require_grep '^marked failure$' "$tmpdir/attach.log"
-require_no_grep '^holbuild proof-execution' "$tmpdir/attach.log"
+require_grep '^holbuild proof-execution failed unexpectedly$' "$tmpdir/attach.log"
+require_grep '^holbuild probe-points-end warning$' "$tmpdir/attach.log"
+require_no_grep $'^holbuild proof-execution\t' "$tmpdir/attach.log"
+require_no_grep '^holbuild probe-points-end$' "$tmpdir/attach.log"
+
+# A client echoing a successful marked worker's full log keeps user output.
+cp "$tmpdir/batch.txt" "$state/echoed.batch"
+key_a=$(action_field "$tmpdir/batch.txt" marked:ATheory 2)
+log_a=$(result_log_hash "$tmpdir/built.result")
+cat > "$state/echoed.events" <<EVENTS
+{"type":"action","input_key":"$key_a","theory":"marked:ATheory","state":"done","log_sha256":"$log_a"}
+{"type":"batch","state":"done"}
+EVENTS
+HOLBUILD_ECHO_CHILD_LOGS=1 exec_action_client --json build --remote-exec "$coordinator" \
+  --remote-only --force=theory --attach echoed ATheory > "$tmpdir/echoed.log" 2>&1 ||
+  { cat "$tmpdir/echoed.log" >&2; exit 1; }
+require_grep 'holbuild proof-execution user message' "$tmpdir/echoed.log"
+require_no_grep 'holbuild proof-executions-v1' "$tmpdir/echoed.log"
+require_no_grep 'holbuild probe-points-end' "$tmpdir/echoed.log"
 
 worker killed "$(action_field "$tmpdir/batch.txt" marked:CTheory 4)"
 expect_exec_action killed 3 "status=failed" "failure=internal"

@@ -367,10 +367,12 @@ fun read_proof_executions path =
     else Substring.concat (rev (Substring.extract (text, from, NONE) :: parts))
   end
 
+val probe_handle_prefix = "holbuild probe-point\t"
+
 fun probe_handles text =
   let
     fun keep (row, handles) =
-      if Substring.isPrefix "holbuild probe-point\t" row then Substring.string row :: handles
+      if Substring.isPrefix probe_handle_prefix row then Substring.string row :: handles
       else
         handles
   in
@@ -396,12 +398,14 @@ val proof_footer_written = ref false
    log's cut through the block is not. *)
 val probe_block_marker = "holbuild probe-points:"
 val probe_block_end = "holbuild probe-points-end"
+val proof_execution_marker = "holbuild proof-executions-v1\t"
+val proof_execution_end = "holbuild proof-executions-end"
 
 fun probe_block handles =
   String.concat (map (fn line => "\n" ^ line) (probe_block_marker :: handles @ [probe_block_end]))
 
 fun proof_execution_block run_id rows =
-  String.concat ["\nholbuild proof-executions-v1\t", run_id, "\n", rows, "holbuild proof-executions-end\n"]
+  String.concat ["\n", proof_execution_marker, run_id, "\n", rows, proof_execution_end, "\n"]
 
 fun probe_handle_block log =
   let
@@ -417,16 +421,19 @@ fun probe_handle_block log =
     #2 (List.foldl step (NONE, NONE) (String.fields (fn c => c = #"\n") log))
   end
 
-val proof_log_metadata_prefixes = ["holbuild probe-point", "holbuild proof-execution"]
+val proof_log_row_prefixes = [probe_handle_prefix, "holbuild proof-execution\t", proof_execution_marker]
+val proof_log_delimiters = [probe_block_marker, probe_block_end, proof_execution_end]
 
-fun has_proof_log_metadata text =
-  List.exists (fn prefix => String.isSubstring prefix text) proof_log_metadata_prefixes
+fun may_have_proof_log_metadata text =
+  List.exists (fn fragment => String.isSubstring fragment text) (proof_log_row_prefixes @ proof_log_delimiters)
 
 fun echoed_log text =
-  if not (has_proof_log_metadata text) then text
-  else String.concatWith "\n"
-    (List.filter (fn line => not (List.exists (fn prefix => String.isPrefix prefix line) proof_log_metadata_prefixes))
-                 (String.fields (fn c => c = #"\n") text))
+  if not (may_have_proof_log_metadata text) then text
+  else
+    let fun is_metadata line =
+          List.exists (fn prefix => String.isPrefix prefix line) proof_log_row_prefixes orelse
+          List.exists (fn delimiter => line = delimiter) proof_log_delimiters
+    in String.concatWith "\n" (List.filter (not o is_metadata) (String.fields (fn c => c = #"\n") text)) end
 
 fun remove_checkpoint path = HolbuildCheckpointStore.remove_checkpoint path
 
