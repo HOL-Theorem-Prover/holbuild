@@ -26,6 +26,7 @@ from helpers import (
     complete,
     contention_lines,
     locality_counts,
+    make_host_report,
     post_claim,
     ran_on,
     result,
@@ -795,6 +796,25 @@ async def test_a_holder_claiming_unwoken_takes_nothing_but_its_held_build_ahead_
     wait_on_host_0(coordinator)
 
     assert await claim_on(http, "host-1") is None
+
+
+async def test_a_check_in_a_hint_only_tier_does_not_hide_ahead_work(
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await run_on(http, cache, "check-home", "seed", "repeat", None)
+    await submit(http, ["parent", "child"], [("child", "parent")], priority=2, speculative_loading=1)
+    parent = await claim_on(http, "parent-host")
+    assert parent is not None and parent["theory"] == "pkg:parent"
+    await held_in_a_busier_batch(http, coordinator, monkeypatch)
+    coordinator.report_host(make_host_report("check-home"))
+    coordinator.report_worker("check-home", "check", ["standard"], kind="check", host_workers=16)
+    repeat = await submit_as(http, "edit", "repeat", priority=1)
+    wait_on_host_0(coordinator)
+
+    picked = await coordinator.claim(["standard"], "ahead", host_id="host-1", ahead=True)
+    assert picked is not None and picked.theory == "pkg:child"
+    saver = await coordinator.claim(["standard"], "check", host_id="check-home", kind="check")
+    assert saver is not None and saver.batch_id == repeat
 
 
 async def learn_high(http: httpx.AsyncClient, cache: FakeCache) -> None:

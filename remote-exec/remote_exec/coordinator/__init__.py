@@ -2082,16 +2082,15 @@ class Coordinator:
                 return None
             hinted = None
             fits = route.ordinary_bypass(ctx.host_id)
-        eligible = entry.tier not in ctx.hint_only or fits
-        if eligible and rank_before is not None and self._build_ranks_after_ahead(ranking, entry, rank_before):
+        if entry.tier in ctx.hint_only and not fits:
+            scan.defer(entry)
+            return None
+        if rank_before is not None and self._build_ranks_after_ahead(ranking, entry, rank_before):
             heapq.heappush(ranking.heap, entry)
             scan.stopped = entry
             return None
         if route is not None and not route.offers(ctx.host_id, ctx.kind):
             self._defer_check(scan, entry, route)
-            return None
-        if not eligible:
-            scan.defer(entry)
             return None
         if route is not None:
             return _BuildChoice(entry, None, False)
