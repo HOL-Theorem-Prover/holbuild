@@ -35,6 +35,7 @@ val handles_file = "handles"
 val executions_file = "executions"
 val declarations_file = "declarations"
 val declaration = ref (NONE : {start : int, boundary : int, began : Time.time} option)
+val declaration_evidence_closed = ref false
 val saving_time = ref Time.zeroTime
 val visits_ref : (string, int) Binarymap.dict ref = ref (Binarymap.mkDict String.compare)
 
@@ -79,6 +80,7 @@ fun load stage_dir =
       end
   in
     declaration := NONE;
+    declaration_evidence_closed := false;
     visits_ref := Binarymap.mkDict String.compare;
     config_ref :=
       (case path of
@@ -251,12 +253,20 @@ fun write_file path text =
 
 fun append_file path text =
   let val out = TextIO.openAppend path
-  in (HolbuildBoundedOutput.text (out, text); TextIO.closeOut out) end
+  in
+    (HolbuildBoundedOutput.text (out, text)
+     handle e => ((TextIO.closeOut out handle IO.Io _ => ()); raise e));
+    TextIO.closeOut out
+  end
 
 fun declaration_row fields =
-  Option.app (fn ({points_dir, ...} : config) =>
-    append_file (OS.Path.concat (points_dir, declarations_file)) (String.concatWith "\t" fields ^ "\n"))
-    (!config_ref)
+  if !declaration_evidence_closed then ()
+  else
+    (Option.app (fn ({points_dir, ...} : config) =>
+       append_file (OS.Path.concat (points_dir, declarations_file)) (String.concatWith "\t" fields ^ "\n"))
+       (!config_ref)
+     handle IO.Io _ => declaration_evidence_closed := true
+          | OS.SysErr _ => declaration_evidence_closed := true)
 
 fun parents () =
   map (fn name => name ^ " " ^ Theory.hash name) (Theory.parents "-")
@@ -281,6 +291,11 @@ fun finish_declaration finished =
 
 fun end_declaration () = finish_declaration true
 fun abort_declaration () = finish_declaration false
+
+fun finish_declarations () =
+  (abort_declaration ();
+   declaration_row ["complete"];
+   declaration_evidence_closed := true)
 
 fun record_save f =
   if not (Option.isSome (!declaration)) then f ()

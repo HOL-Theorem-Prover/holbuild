@@ -30,6 +30,28 @@ val deps_key = env "CHECKED_DEPS_KEY";
 val action = Inputs.spec_theory_action "" spec {deps_key = deps_key, loads = []};
 val parent = ("hol", env "CHECKED_PARENT");
 val timeout = HolbuildBuildExecProofSetup.tactic_timeout (Inputs.spec_policy spec);
+val empty_evidence_path = Path.concat (dir, "empty-declarations");
+val _ = Base.write_text empty_evidence_path "complete\n";
+val empty_evidence = Checked.read_evidence empty_evidence_path;
+
+val _ =
+  if env "CHECKED_VERDICT" <> "parent-check" then ()
+  else
+    let
+      val child = Inputs.parse_action_spec blob (blob (env "CHECKED_DEPENDENT_SPEC"))
+      val identity = {package = #package child, relative_path = #path (#source child)}
+      val parents = valOf (Checked.with_slot cache (SOME "parent-check") identity (fn slot =>
+        Checked.with_record slot (fn record => #parents (hd (#points record)))))
+      val hash = #2 (valOf (List.find (fn (name, _) => name = "P") parents))
+      val wrong_hash = (if String.isPrefix "0" hash then "1" else "0") ^ String.extract (hash, 1, NONE)
+      val remote = HolbuildRemoteCache.remote (env "CHECKED_REMOTE")
+      val deps = Inputs.theory_spec_deps child
+    in
+      assert "the recorded parent hash matches the accepted output" (Inputs.remote_parent_hashes_match remote deps parents);
+      assert "a different captured hash cannot validate against that output"
+        (not (Inputs.remote_parent_hashes_match remote deps [("P", wrong_hash)]));
+      OS.Process.exit OS.Process.success
+    end;
 
 fun with_context_identity ({input_key, package, logical, relative_path, source_file, script_dir,
                            inputs, loads, outputs, extra_outputs, ...} : Base.theory_action)
@@ -46,26 +68,58 @@ fun resume_point slot inputs (state : Checked.state) family previous_declaration
     val _ = HolbuildDependencies.configure_analyser_for_holdir holdir
     val policy = Inputs.spec_policy passing_spec
     val passing_action = Inputs.spec_theory_action replay passing_spec {deps_key = deps_key, loads = []}
-    val _ = Base.ensure_parent (#source_file passing_action)
-    val _ = Base.write_text (#source_file passing_action) source
     val checkpoint_root = Path.concat (replay, "checkpoints")
-    val {boundaries, theorem_checkpoints, declaration_checkpoints, termination_diagnostics, declarations, ...} =
-      LocalBuild.action_checkpoints tc policy checkpoint_root passing_action source
-    val boundary = #boundary (valOf (List.find (fn c => #theorem_start c = #start state) theorem_checkpoints))
     val blobs = OS.FileSys.fullPath (Path.concat (store, family))
     val generation = Path.concat (blobs, #reference state ^ ".gen")
     fun path line = if String.isPrefix "state " line then SOME (Path.concat (blobs, String.extract (line, 6, NONE))) else NONE
     val chain = List.mapPartial path (HolbuildKVCodec.lines (Base.read_text generation))
     val deps_output_key = #deps_output_key state
+    fun run (action : Base.theory_action) text observe =
+      let
+        val _ = Base.ensure_parent (#source_file action)
+        val _ = Base.write_text (#source_file action) text
+        val {boundaries, theorem_checkpoints, declaration_checkpoints, termination_diagnostics, declarations, ...} =
+          LocalBuild.action_checkpoints tc policy checkpoint_root action text
+        val _ = Actions.run_theory_action (fn () => ()) (fn _ => ()) observe NONE NONE false policy
+          tc replay checkpoint_root (HolbuildBuildExecTheoryCache.toolchain_base_context tc)
+          (SOME {start = #start state, chain = chain}) action {original_source = text, script_source = text}
+          boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations
+      in
+        #boundary (valOf (List.find (fn c => #theorem_start c = #start state) theorem_checkpoints))
+      end
+    val still_failing = failed_source ^ "\nval after_failure = ();\n"
+    val edited_hash = HolbuildHash.string_sha256 still_failing
+    val {spec = edited_spec_text, ...} = Checked.assemble inputs
+      {source_hash = edited_hash, source_size = Int.toLarge (size still_failing)}
+    fun edited_blob hash = if hash = edited_hash then still_failing else blob hash
+    val edited_spec = Inputs.parse_action_spec edited_blob edited_spec_text
+    val edited_action = Inputs.spec_theory_action replay edited_spec {deps_key = deps_key, loads = []}
+    val edit_dir = Path.concat (store, Actions.probe_family deps_key edited_hash)
+    val original_ancestor = valOf (PolyML.SaveState.showParent (List.nth (chain, 1)))
+    fun fail_again () =
+      (ignore (run edited_action still_failing NONE);
+       raise Fail "the resumed proof should fail again")
+      handle Base.Error msg =>
+        assert ("resuming must preserve the proof failure: " ^ msg)
+          (String.isSubstring "tail failure" msg)
+    val _ =
+      if String.isPrefix (dir ^ "/") original_ancestor andalso Storage.file_exists original_ancestor then
+        let
+          val moved = original_ancestor ^ ".away"
+          fun restore () = OS.FileSys.rename {old = moved, new = original_ancestor}
+        in
+          OS.FileSys.rename {old = original_ancestor, new = moved};
+          (fail_again () before restore ()) handle e => (restore (); raise e)
+        end
+      else fail_again ()
+    val _ = assert "a new failed point is stored from the restored ancestry"
+      (List.exists (String.isSuffix ".gen") (Storage.children edit_dir))
     fun observe {context_paths, resumed_chain, declaration_path, handles, resume_before, source_hash, saves_before_contexts = _} =
       ignore (Checked.write slot
         {generation = Actions.run_stamp (Time.now ()), attempt = "resumed", inputs = inputs, action = passing_action,
          source = source, source_hash = source_hash, context_paths = context_paths, resumed_chain = resumed_chain, evidence = Checked.read_evidence declaration_path,
          handles = handles, deps_output_key = deps_output_key, resume_before = resume_before, proof_timeout = timeout})
-    val _ = Actions.run_theory_action (fn () => ()) (fn _ => ()) (SOME observe) NONE NONE false policy
-      tc replay checkpoint_root (HolbuildBuildExecTheoryCache.toolchain_base_context tc)
-      (SOME {start = #start state, chain = chain}) passing_action {original_source = source, script_source = source}
-      boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations
+    val boundary = run passing_action source (SOME observe)
   in
     assert "the worker indexes a context after finishing an immutable failed point"
       (Checked.with_record slot (fn record =>
@@ -148,7 +202,7 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
           fun write generation proof_timeout text = ignore (Checked.write slot
             {generation = StringCvt.padLeft #"0" 24 generation, attempt = attempt, inputs = inputs, action = action,
              source = text, source_hash = HolbuildHash.string_sha256 text, context_paths = [], resumed_chain = [], resume_before = edit,
-             evidence = Checked.read_evidence (Path.concat (dir, "no-declarations")),
+             evidence = empty_evidence,
              handles = [], deps_output_key = cone_key, proof_timeout = proof_timeout})
           fun current () = valOf (Checked.with_record slot #source_hash)
           val _ = write "1" timeout failed_source
@@ -188,7 +242,7 @@ val _ =
           val _ = Checked.write slot
             {generation = "899999999999999999999999", attempt = "old", inputs = inputs, action = action,
              source = source, source_hash = HolbuildHash.string_sha256 source, context_paths = [], resumed_chain = [], resume_before = 0,
-             evidence = Checked.read_evidence (Path.concat (dir, "no-declarations")),
+             evidence = empty_evidence,
              handles = [], deps_output_key = "unused", proof_timeout = timeout}
         in
           assert "an older writer cannot resurrect an evicted index" (Checked.with_record slot #source_hash = NONE)

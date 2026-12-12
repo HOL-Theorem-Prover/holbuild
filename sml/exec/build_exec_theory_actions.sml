@@ -174,12 +174,14 @@ fun probe_family deps_key file_hash =
 fun saved_chain restored point =
   let
     val real = FS.fullPath point
-    fun descend () =
-      point :: (case PolyML.SaveState.showParent real of SOME parent => saved_chain restored parent | NONE => [])
+    fun ancestry [] = NONE
+      | ancestry (stored :: parents) = if real = stored then SOME parents else ancestry parents
   in
-    case restored of
-        leaf :: parents => if real = leaf then point :: parents else descend ()
-      | [] => descend ()
+    point :: (case ancestry restored of
+                  SOME parents => parents
+                | NONE => case PolyML.SaveState.showParent real of
+                              SOME parent => saved_chain restored parent
+                            | NONE => [])
   end
 
 type module_reference = {id : string, digest : string, file : string}

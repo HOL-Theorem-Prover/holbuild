@@ -507,7 +507,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       Option.isSome (!light_records) andalso
       (Diagnostics.names_missing_file (dependency_file spec) msg orelse
        (Diagnostics.log_names_missing_file (dependency_file spec) log handle _ => false))
-    val pending_checked = ref (fn (_ : bool option) => ())
+    val pending_checked = ref (fn (_ : bool) => ())
     fun finish_checked accepted =
       let val finish = !pending_checked
       in pending_checked := (fn _ => ()); finish accepted end
@@ -1438,18 +1438,15 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                 val family = Actions.probe_family (#deps_key action) source_hash
                 val directory = OS.Path.concat (store, family)
                 fun bytes () = Checkpoints.tree_bytes directory
-                fun publish parents_validated =
+                fun publish () =
                   case cutoff of
                       NONE => bytes ()
                     | SOME {deps_output_key, ...} =>
                         let
                           val evidence = Shared.Checked.read_evidence declaration_path
-                          fun parent ({target, ...} : {target : string, stem : string, key : string}) =
-                            Shared.Checked.has_parent evidence (Actions.theory_name_from_logical (#2 (Inputs.target_name target)))
                         in
-                          if not parents_validated andalso Inputs.drop_stale_dep_copies false remote (Inputs.theory_spec_deps spec) parent
-                          then bytes ()
-                          else Shared.Checked.with_slot cache checkout
+                          if Inputs.remote_parent_hashes_match remote (Inputs.theory_spec_deps spec) (Shared.Checked.recorded_parents evidence)
+                          then Shared.Checked.with_slot cache checkout
                             {package = #package action, relative_path = #relative_path action}
                             (fn slot => Shared.Checked.write slot
                               {generation = Actions.run_stamp start, attempt = attempt_id,
@@ -1458,12 +1455,13 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                                resumed_chain = resumed_chain, resume_before = resume_before, evidence = evidence,
                                handles = handles, deps_output_key = deps_output_key,
                                proof_timeout = ProofSetup.tactic_timeout policy})
+                          else bytes ()
                         end
-                fun finish NONE = ()
-                  | finish (SOME parents_validated) =
+                fun finish false = ()
+                  | finish true =
                       let
                         val file_bytes =
-                          publish (parents_validated andalso not (#check_only spec))
+                          publish ()
                           handle e => (Base.warn ("could not retain checked states: " ^ General.exnMessage e); bytes ())
                         val host_bytes = WorkerCache.checked_store_bytes cache
                       in
@@ -1472,16 +1470,16 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                                   ("checkpointsaves", LargeInt.fromInt (length context_paths + saves_before_contexts)) :: !phases
                       end
               in
-                finish_checked NONE;
+                finish_checked false;
                 Checkpoints.lease_store_family store family;
                 pending_checked := (fn accepted =>
                   (finish accepted before Checkpoints.release_store_family store family)
                   handle e => (Checkpoints.release_store_family store family; raise e))
               end
             fun reset_checked () =
-              (finish_checked NONE; active_child := NONE; preload_timing := NONE)
+              (finish_checked false; active_child := NONE; preload_timing := NONE)
             fun run_hol () =
-              (finish_checked NONE;
+              (finish_checked false;
                LocalBuild.run_theory_action_checkpoints check_cancelled reset_checked observe_child
                 (if #probe_points spec then SOME observe_checked else NONE)
                 early_failure (if pipelined then SOME log_dir else NONE) true policy tc
@@ -2102,10 +2100,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             | _ => failure
         val status = if Option.isSome failure then "failed" else status
         val accepted =
-          if !cancelled then NONE
-          else case failure of
-                   NONE => if status = "built" then SOME true else NONE
-                 | SOME (kind, _) => if final_failure kind then SOME false else NONE
+          not (!cancelled) andalso
+          (case failure of NONE => status = "built" | SOME (kind, _) => final_failure kind)
         val _ = finish_checked accepted
         val _ = if Option.isSome failure orelse !cancelled then () else publish_tools_now ()
         val _ =
@@ -2148,7 +2144,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val _ = phase "cap" (fn () => sweep checkpoint_root false)
         val (status, normal_failure) = attempt ()
         val (failure, pending) =
-          report_outcome status normal_failure handle e => (finish_checked NONE; raise e)
+          report_outcome status normal_failure handle e => (finish_checked false; raise e)
         val (t0, writer) = finish_publication pending
       in
         (failure, t0, writer)

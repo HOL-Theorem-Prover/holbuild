@@ -417,7 +417,7 @@ sig
                  declarations : declaration list, contexts : state list, points : state list}
   type evidence
   val read_evidence : string -> evidence
-  val has_parent : evidence -> string -> bool
+  val recorded_parents : evidence -> (string * string) list
   val with_slot : string -> string option -> {package : string, relative_path : string} -> (slot -> 'a) -> 'a
   val inputs : string -> WorkerInputs.action_spec -> HolbuildDependencies.t -> inputs
   val dependency_facts : inputs -> HolbuildDependencies.t
@@ -626,7 +626,7 @@ struct
     {declarations : {start : int, boundary : int, elapsed_us : LargeInt.int, finished : bool} list,
      context_parents : (int, (string * string) list) Binarymap.dict,
      point_parents : (string, (string * string) list) Binarymap.dict,
-     parent_names : string Redblackset.set}
+     parents : (string * string) list}
 
   fun read_evidence path : evidence =
     let
@@ -635,10 +635,12 @@ struct
       val declarations = ref []
       val context_parents = ref (Binarymap.mkDict Int.compare)
       val point_parents = ref (Binarymap.mkDict String.compare)
-      val parent_names = ref (Redblackset.empty String.compare)
+      fun compare_parent ((a, b), (c, d)) =
+        case String.compare (a, c) of EQUAL => String.compare (b, d) | order => order
+      val recorded = ref (Redblackset.empty compare_parent)
       fun parents fields =
         let val pairs = map parse_parent fields
-        in parent_names := Redblackset.addList (!parent_names, map #1 pairs); pairs end
+        in recorded := Redblackset.addList (!recorded, pairs); pairs end
       fun add (line, ()) =
         case String.fields (fn c => c = #"\t") (Substring.string line) of
             ["declaration", start, boundary, elapsed, finished] =>
@@ -649,14 +651,16 @@ struct
               context_parents := Binarymap.insert (!context_parents, number start, parents fields)
           | "point-parents" :: point :: fields =>
               point_parents := Binarymap.insert (!point_parents, point, parents fields)
+          | ["complete"] => ()
           | _ => raise Base.Error "invalid checked declaration evidence"
-      val _ = Base.fold_sidecar_lines add () text
+      val _ = if String.isSuffix "complete\n" text then Base.fold_sidecar_lines add () text
+              else raise Base.Error "checked declaration evidence is incomplete"
     in
       {declarations = rev (!declarations), context_parents = !context_parents,
-       point_parents = !point_parents, parent_names = !parent_names}
+       point_parents = !point_parents, parents = Redblackset.listItems (!recorded)}
     end
 
-  fun has_parent ({parent_names, ...} : evidence) name = Redblackset.member (parent_names, name)
+  fun recorded_parents ({parents, ...} : evidence) = parents
 
   fun write (slot as {store, path, high_water} : slot)
             {generation, attempt, inputs, action : Base.theory_action, source, source_hash, context_paths, resumed_chain,
@@ -691,15 +695,15 @@ struct
           val fresh_boundaries = Redblackset.addList (Redblackset.empty Int.compare, map #boundary fresh)
           fun carried (prior as {family = previous, ...} : record) =
             CheckpointStorage.with_store_family_lease store previous (fn () =>
-              if not (CheckpointStorage.path_exists (Path.concat (store, previous))) then []
-              else
-                let
-                  val valid = List.filter (fn (state : state) => not (Redblackset.member (fresh_boundaries, #boundary state)))
-                    (matching_contexts prior {action = action, source = source,
-                        first_changed = size source, deps_output_key = deps_output_key, requested_timeout = proof_timeout})
-                  val _ = List.app (fn (state : state) => List.app (fn (_, sha) =>
-                    TheoryActions.link_store_blob store previous family sha) (#files state)) valid
-                in valid end)
+              let
+                fun available (_, sha) = CheckpointStorage.file_exists (TheoryActions.store_path store previous sha)
+                val valid = List.filter (fn (state : state) =>
+                    not (Redblackset.member (fresh_boundaries, #boundary state)) andalso List.all available (#files state))
+                  (matching_contexts prior {action = action, source = source,
+                      first_changed = size source, deps_output_key = deps_output_key, requested_timeout = proof_timeout})
+                val _ = List.app (fn (state : state) => List.app (fn (_, sha) =>
+                  TheoryActions.link_store_blob store previous family sha) (#files state)) valid
+              in valid end)
           val contexts = fresh @ Option.getOpt (Option.map carried previous, [])
           val kept = Redblackset.addList (Redblackset.empty Int.compare, map #start contexts)
           val updated = Redblackset.addList (Redblackset.empty Int.compare, map #start declarations)

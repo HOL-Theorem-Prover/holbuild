@@ -655,6 +655,46 @@ fun spec_parent_hashes_match known root (spec : spec_deps) data_path =
       (Binarymap.listItems (Actions.read_dat_parent_hashes data_path))
   end
 
+fun remote_parent_hashes_match remote (spec : spec_deps) recorded =
+  let
+    val by_name = deps_by_parent_name spec
+    fun required (name, hash) =
+      map (fn {key, ...} => (key, hash, ref false)) (getOpt (Binarymap.peek (by_name, name), []))
+    val checks = List.concat (map required recorded)
+    fun read_blob hash read =
+      let
+        val path = HolbuildTempPath.temporary "checked-parent"
+        val request = {hash = hash, dst = path}
+        fun fetch () =
+          case HolbuildCache.fetch_blob (Cache.cache_root ()) request of
+              HolbuildCacheBackend.Hit => SOME (read path)
+            | _ =>
+                case HolbuildRemoteCache.fetch_blob remote request of
+                    HolbuildCacheBackend.Hit => SOME (read path)
+                  | _ => NONE
+      in
+        (fetch () before Base.remove_file path)
+        handle e => (Base.remove_file path; raise e)
+      end
+    fun parent_hash key text =
+      let
+        val {sml_hash, dat_hash, ...} = Cache.cache_manifest_blobs_from_lines key (Cache.cache_manifest_lines text)
+        fun literal path = Checkpoints.theory_sml_hash_literal
+          (Base.read_prefix (isSome o Checkpoints.theory_sml_hash_literal) path)
+      in
+        case read_blob sml_hash literal of
+            SOME (SOME hash) => SOME hash
+          | SOME NONE => read_blob dat_hash Checkpoints.hol_file_sha1
+          | NONE => NONE
+      end
+    fun check (key, hash, matched) =
+      matched := HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.revalidating (fn () =>
+        Option.mapPartial (parent_hash key) (HolbuildRemoteCache.get_action remote key))) = SOME hash
+  in
+    ProofSetup.parallel_all Scheduling.remote_probe_width check checks;
+    List.all (fn (_, _, matched) => !matched) checks
+  end
+
 (* The time each step of a hydrate took, summed over repeats; exec-action
    reports them beside its hydrate phase. *)
 val hydrate_steps = ref ([] : (string * LargeInt.int) list)

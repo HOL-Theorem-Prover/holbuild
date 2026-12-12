@@ -389,6 +389,13 @@ and `--detach`, a target that is not pure and a target outside the proof scope, 
 The switch is off by default and in no cache key; a build without it prints no
 handle and saves no extra state.
 
+A worker keeps the latest accepted marked check for its checkout, including
+declaration timings and any saved contexts that still match the script prefix
+and dependency outputs. A proof failure can keep contexts saved before it.
+If the worker cannot verify the saved states' parents or record complete
+declaration evidence, it leaves the previous index in place. The worker's
+checkpoint cache limit also applies to these states.
+
 A marked build of one theory eligible for remote execution also keeps the
 checkout's inputs in `.holbuild/resubmit/` when it reaches a verdict,
 including a proof failure. It does so even with `HOLBUILD_PLAN_RECORD=off`

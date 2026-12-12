@@ -190,8 +190,20 @@ run_exec_action_worker check-only "$cache" "$spec_check_only" "$cwd" --checkout 
 expect_exec_action check-only 0 "status=built"
 check_record check-only check-only
 
-# A child can pass before the worker rejects the result's required log.
+# Eviction can leave the index after its states are gone. Rechecking the
+# same text recreates the family for probe points, with no new contexts.
 index=$(printf '%s\n' "$cache"/checkpoint-store/checked-*/current)
+family=$(sed -n 's/^family=//p' "$index")
+cp "$index" "$tmpdir/before-eviction.index"
+rm -r "$cache/checkpoint-store/$family"
+spec_evicted=$(edit_spec evicted --check-only --checkpoint-seconds=3600)
+HOLBUILD_CHECKPOINT_EVERY_CONTEXT=0 run_exec_action_worker evicted "$cache" "$spec_evicted" "$cwd" --checkout check-only
+expect_exec_action evicted 0 "status=built"
+[[ $(sed -n 's/^family=//p' "$index") == "$family" ]]
+[[ $(sed -n 's/^run=//p' "$index") != "$(sed -n 's/^run=//p' "$tmpdir/before-eviction.index")" ]]
+require_no_grep '^context ' "$index"
+
+# A child can pass before the worker rejects the result's required log.
 cp "$index" "$tmpdir/accepted.index"
 printf '\nval rejected_edit = ();\n' >> "$source_file"
 spec_rejected=$(edit_spec rejected)
@@ -201,3 +213,42 @@ rm "$control/cas-put-reject-text"
 expect_exec_action rejected 3 "status=failed" "failure=unavailable"
 require_grep 'could not upload the required build log' "$tmpdir/rejected.log"
 cmp "$tmpdir/accepted.index" "$index"
+
+# An unwritable declaration sidecar leaves the script verdict and probe
+# footer intact, and keeps the previous complete index.
+cat >> "$source_file" <<'SML'
+val _ =
+  let
+    val config = TextIO.openIn ".holbuild/probe-points"
+    val lines = String.tokens (fn c => c = #"\n") (TextIO.inputAll config)
+    val _ = TextIO.closeIn config
+    val points_dir = String.extract (valOf (List.find (String.isPrefix "points_dir=") lines), 11, NONE)
+    val path = OS.Path.concat (points_dir, "declarations")
+  in
+    OS.FileSys.remove path;
+    OS.FileSys.mkDir path
+  end;
+Theorem final_hole:
+  T
+Proof
+  cheat
+QED
+SML
+spec_unwritable=$(edit_spec unwritable --check-only)
+run_exec_action_worker unwritable "$cache" "$spec_unwritable" "$cwd" --checkout check-only
+expect_exec_action unwritable 0 "status=built"
+block_of unwritable > "$tmpdir/unwritable.points"
+[[ $(grep -c $'^holbuild probe-point\t.*\tstate=saved\t' "$tmpdir/unwritable.points") == 2 ]]
+cmp "$tmpdir/accepted.index" "$index"
+
+# A marked dependent records the accepted remote parent's normalized HOL hash.
+write_action_theorem "$project" P bool p_thm 'ACCEPT_TAC TRUTH'
+write_action_theorem "$project" D P d_thm 'cheat'
+exec_action_client action-spec --upload --probes-may-follow DTheory > "$tmpdir/parent.batch"
+spec_p=$(action_field "$tmpdir/parent.batch" marked:PTheory 4)
+spec_d=$(action_field "$tmpdir/parent.batch" marked:DTheory 4)
+run_exec_action_worker parent "$cache" "$spec_p" "$cwd"
+expect_exec_action parent 0 "status=built"
+run_exec_action_worker dependent "$cache" "$spec_d" "$cwd" --checkout parent-check
+expect_exec_action dependent 0 "status=built"
+CHECKED_REMOTE=$remote_url CHECKED_DEPENDENT_SPEC=$spec_d check_record parent-check dependent

@@ -3242,11 +3242,12 @@ fun install ({checkpoint_enabled, context_checkpoints, share_failed_prefix, chec
    hol_active_phases_ref := [];
    hol_failure_ready_ref := false;
    OS.Process.atExit (fn () =>
-     if !hol_failure_ready_ref andalso
+     (HolbuildProbePoints.finish_declarations ();
+      if !hol_failure_ready_ref andalso
         (case OS.Process.getEnv "HOLBUILD_EARLY_FAILURE" of
              SOME path => failure_marker_exists (path ^ ".reported")
            | NONE => false)
-     then () else print_hol_phases false);
+      then () else print_hol_phases false));
    checkpoint_enabled_ref := checkpoint_enabled;
    context_checkpoints_ref := context_checkpoints;
    share_failed_prefix_ref := share_failed_prefix;
