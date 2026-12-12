@@ -122,8 +122,10 @@ fun resume_point slot inputs (state : Checked.state) proof_timeout (hole : Check
     val edited_action = Inputs.spec_theory_action replay edited_spec {deps_key = deps_key, loads = []}
     val edit_dir = Path.concat (store, Actions.probe_family deps_key edited_hash)
     val original_ancestor = valOf (PolyML.SaveState.showParent (List.nth (saved_chain, 1)))
+    val resumed_failure = ref false
     fun fail_again () =
-      (ignore (run policy edited_action still_failing point NONE);
+      (ignore (run policy edited_action still_failing point (SOME (fn {resume_before, resumed_chain, ...} =>
+         resumed_failure := (resume_before = #start state andalso resumed_chain = saved_chain))));
        raise Fail "the resumed proof should fail again")
       handle Base.Error msg =>
         assert ("resuming must preserve the proof failure: " ^ msg)
@@ -138,6 +140,7 @@ fun resume_point slot inputs (state : Checked.state) proof_timeout (hole : Check
           (fail_again () before restore ()) handle e => (restore (); raise e)
         end
       else fail_again ()
+    val _ = assert "the second failure came from the immutable state" (!resumed_failure)
     val _ = assert "a new failed point is stored from the restored ancestry"
       (List.exists (String.isSuffix ".gen") (Storage.children edit_dir))
     fun observe {context_paths, resumed_chain, declaration_path, handles, resume_before, source_hash, saves_before_contexts = _} =

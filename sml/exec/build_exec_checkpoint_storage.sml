@@ -240,8 +240,7 @@ fun store_heap_links dir =
   Posix.FileSys.ST.nlink (Posix.FileSys.stat (Path.concat(dir, "deps_loaded.save")))
   handle OS.SysErr _ => 0
 
-(* A marked build's probe points: a family named by this prefix, holding no
-   deps heap. *)
+(* Marked builds keep their probe points and private preloads under this prefix. *)
 val probe_family_prefix = "probe-"
 val checked_index_prefix = "checked-"
 

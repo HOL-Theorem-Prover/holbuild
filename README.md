@@ -395,10 +395,13 @@ A worker keeps the latest accepted marked check for its checkout, including
 declaration timings and any saved contexts that still match the script prefix
 and dependency outputs and whose chain is still in the store. A proof failure
 can keep contexts saved before it. Marked check-only runs keep their dependency
-heap and contexts on the worker. A failed check can still share a standalone
-failed prefix. If the worker cannot verify the saved states' parents or record complete
-declaration evidence, it leaves the previous index in place. The worker's
-checkpoint cache limit also applies to these states.
+heap and contexts on the worker. A later marked check with matching dependency
+outputs can load the heap even if the earlier run saved no context. A failed
+check can still share a standalone failed prefix. With `--answer-before-upload`,
+the worker reports the verdict before uploading that prefix. If the worker
+cannot verify the saved states' parents or record complete declaration evidence,
+it leaves the previous index in place. The worker's checkpoint cache limit
+also applies to these states.
 
 A marked build of one theory eligible for remote execution also keeps the
 checkout's inputs in `.holbuild/resubmit/` when it reaches a verdict,

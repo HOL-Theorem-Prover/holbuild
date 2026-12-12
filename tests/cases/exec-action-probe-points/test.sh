@@ -17,8 +17,9 @@ source "$SCRIPT_DIR/../../lib/remote_exec.sh"
 tmpdir=$(make_temp_dir)
 server_pid=""
 coordinator_pid=""
+publish_pid=""
 cleanup() {
-  cleanup_pids TERM "$server_pid" "$coordinator_pid"
+  cleanup_pids TERM "$server_pid" "$coordinator_pid" "$publish_pid"
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
@@ -381,8 +382,9 @@ SML
 spec_alias=$(dependent_spec)
 run_exec_action_worker alias "$cache" "$spec_alias" "$cwd" --checkout parent-check
 expect_exec_action alias 1 "status=failed" "failure=proof"
-# Dependency heap, failed-step point and failed prefix.
-[[ $(exec_action_phase_ms alias checkpointsaves) == 3 ]]
+# The dependency heap was restored. Count the new failed-step point and failed prefix.
+[[ $(exec_action_phase_ms alias resdepsn) == 1 ]]
+[[ $(exec_action_phase_ms alias checkpointsaves) == 2 ]]
 
 # A marked check-only failure keeps its context on this host and shares only
 # the standalone failed prefix, even with early answers requested.
@@ -395,13 +397,31 @@ Proof
 QED
 SML
 spec_check_only_failure=$(dependent_spec --checkpoint-seconds 0)
-run_exec_action_worker marked-check-only-failure "$cache" "$spec_check_only_failure" "$cwd" \
-  --checkout parent-check --share-heaps --answer-before-upload
+publish_pause=$tmpdir/standalone-publish
+mkdir "$publish_pause"
+(cd "$cwd" && HOLBUILD_TEST_PUBLISH_PAUSE=$publish_pause \
+  exec_action_worker marked-check-only-failure "$cache" "$spec_check_only_failure" \
+    --checkout parent-check --share-heaps --answer-before-upload) &
+publish_pid=$!
+if ! wait_for_exec_action_marker "$publish_pause/reached" "$publish_pid"; then
+  cat "$tmpdir/marked-check-only-failure.log" >&2
+  exit 1
+fi
+require_grep '^publication=pending$' "$tmpdir/marked-check-only-failure.result"
+require_no_grep '^publication-scope=' "$tmpdir/marked-check-only-failure.result"
+[[ -z $(grep -rl '^holbuild-shared-failed-prefix-v1$' "$tmpdir/remote/ac") ]]
+touch "$publish_pause/release"
+worker_status=0
+wait "$publish_pid" || worker_status=$?
+publish_pid=""
 expect_exec_action marked-check-only-failure 1 "status=failed" "failure=proof"
+require_grep '^ok$' "$tmpdir/marked-check-only-failure.result.published"
 require_grep "^source=$(sha256sum "$project/src/DScript.sml" | cut -d' ' -f1)$" "$dependent_index"
 require_grep '^context ' "$dependent_index"
-[[ -n $(rg -al '^holbuild-shared-failed-prefix-v1$' "$tmpdir/remote/ac") ]]
-[[ -z $(rg -al '^holbuild-shared-(heap|checkpoint)-v1$' "$tmpdir/remote/ac") ]]
+standalone=$(grep -rl '^holbuild-shared-failed-prefix-v1$' "$tmpdir/remote/ac")
+diff -u <(printf '%s\n' leaf 'sidecar .meta' 'sidecar .ok' 'sidecar .prefix') \
+  <(awk '/^blob=/ {if ($2 == "leaf") print $2; else print $2, $3}' "$standalone" | sort)
+[[ -z $(grep -rEl '^holbuild-shared-(heap|checkpoint)-v1$' "$tmpdir/remote/ac") ]]
 
 # Removing all declarations still records the accepted marked check.
 cat > "$project/src/DScript.sml" <<'SML'
@@ -413,6 +433,16 @@ expect_exec_action empty 0 "status=built"
 require_grep "^source=$(sha256sum "$project/src/DScript.sml" | cut -d' ' -f1)$" "$dependent_index"
 require_no_grep '^declaration ' "$dependent_index"
 require_no_grep '^context ' "$dependent_index"
+# On a cold worker the preload is the only save. The next edit can load it.
+worker empty-cold "$spec_empty" --checkout parent-check
+expect_exec_action empty-cold 0 "status=built"
+[[ $(exec_action_phase_ms empty-cold checkpointsaves) == 1 ]]
+printf '\n(* Another comment. *)\n' >> "$project/src/DScript.sml"
+spec_empty_edit=$(dependent_spec)
+run_exec_action_worker empty-reused "$tmpdir/worker-empty-cold" "$spec_empty_edit" "$tmpdir/cwd-empty-cold" --checkout parent-check
+expect_exec_action empty-reused 0 "status=built"
+[[ $(exec_action_phase_ms empty-reused resdepsn) == 1 ]]
+[[ $(exec_action_phase_ms empty-reused checkpointsaves) == 0 ]]
 
 # A partial staged sidecar must never become an immutable generation.
 write_action_theorem "$project" D P d_thm 'cheat'

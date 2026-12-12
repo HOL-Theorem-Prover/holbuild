@@ -1241,11 +1241,20 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                 SOME (Shared.shared_context deps_heap_only checkout cache checkpoint_root tc root policy action checkpoints)
                 handle e => (Base.warn ("not sharing heaps: " ^ General.exnMessage e); NONE)
             val marked_check_only = ProofSetup.checks_only policy andalso ProofSetup.probe_points_enabled policy
+            val base_context = Cache.toolchain_base_context tc
+            val deps_loaded = Checkpoints.deps_loaded_path (Actions.action_checkpoint_base checkpoint_root action) (#deps_key action)
+            val local_heap =
+              if marked_check_only andalso ProofSetup.saves_progress policy andalso isSome cutoff andalso not (isSome ahead) then
+                SOME (LocalBuild.host_heap_location (Checkpoints.share_store cache)
+                        (Checkpoints.probe_family_prefix ^ "deps-" ^ Shared.shared_heap_key tc root action))
+              else NONE
+            val placed = Option.mapPartial (fn location =>
+              LocalBuild.restore_local_heap location base_context checkpoint_root action) local_heap
             val _ = Actions.capture_deps_heap := (Option.isSome shared andalso not marked_check_only)
             (* Loading ahead found no heap to restore before it went on. *)
             val restored =
-              case (shared, ahead) of
-                  (SOME ctx, NONE) =>
+              case (shared, ahead, placed) of
+                  (SOME ctx, NONE, NONE) =>
                     let
                       (* The restore turns its failures into a fresh
                          preload; a failed install fails the action. *)
@@ -1277,6 +1286,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                     end
                 | _ => Shared.nothing_restored
             val _ = validate_preloaded (#files restored)
+            val prior_heap = if isSome local_heap then LocalBuild.file_stamp deps_loaded else NONE
             fun captured_missing () =
               case !Actions.captured_heap_modules of
                   SOME {modules, ...} =>
@@ -1326,8 +1336,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                before Actions.drop_heap_snapshot ())
               handle e => (Actions.drop_heap_snapshot (); raise e)
             fun stage_shared attempt =
-              if marked_check_only orelse
-                 not (!HolbuildActionSandbox.child_completed andalso ProofSetup.checkpoint_saves_enabled policy) then NONE
+              if not (!HolbuildActionSandbox.child_completed andalso ProofSetup.checkpoint_saves_enabled policy) then NONE
               else
                 case shared of
                     NONE => NONE
@@ -1347,7 +1356,12 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                             else (cleanup (); NONE)
                           end
                       in
-                        if not (Option.isSome (!early_result)) andalso
+                        if marked_check_only then
+                          (* The action root stays locked through the result and upload. *)
+                          if isSome (Shared.standalone_failed_prefix true ctx)
+                          then publish_later Shared.PublishStandalone "pending-standalone" Diagnostics.PendingPrefix
+                          else NONE
+                        else if not (Option.isSome (!early_result)) andalso
                            Option.isSome (!Actions.captured_deps_heap) andalso !Actions.captured_deps_heap <> #heap restored
                         then Option.mapPartial stage_heap (Shared.stage_deps_heap ctx attempt)
                         else if stage_prefix NONE = "staged" then
@@ -1452,7 +1466,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                         in
                           if Inputs.remote_parent_hashes_match remote (Inputs.theory_spec_deps spec)
                                (Shared.Checked.recorded_parents evidence points)
-                          then Shared.Checked.with_slot cache checkout
+                          then (Option.app (fn location => LocalBuild.publish_local_heap location (#deps_key action)
+                                  deps_loaded prior_heap placed) local_heap;
+                                Shared.Checked.with_slot cache checkout
                             {package = #package action, relative_path = #relative_path action}
                             (fn slot => Shared.Checked.write slot
                               {generation = Actions.run_stamp start, attempt = attempt_id,
@@ -1460,7 +1476,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                                action = action, source = original_source, source_hash = source_hash, context_paths = context_paths,
                                resumed_chain = resumed_chain, resume_before = resume_before, evidence = evidence,
                                points = points, deps_output_key = deps_output_key,
-                               proof_timeout = ProofSetup.tactic_timeout policy})
+                               proof_timeout = ProofSetup.tactic_timeout policy}))
                           else bytes ()
                         end
                 fun finish false = ()
@@ -1489,7 +1505,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                LocalBuild.run_theory_action_checkpoints check_cancelled reset_checked observe_child
                 (if #probe_points spec then SOME observe_checked else NONE)
                 early_failure (if pipelined then SOME log_dir else NONE) true policy tc
-                root checkpoint_root (Cache.toolchain_base_context tc) action
+                root checkpoint_root base_context action
                 {original_source = original_source, script_source = source_text} checkpoints)
             val metadata =
               phase "hol" (fn () =>

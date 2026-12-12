@@ -811,6 +811,11 @@ fun heap_parent_ok base_state heap =
 
 fun shared_heap_parent_ok ({deps_loaded, base_state, ...} : shared_context) = heap_parent_ok base_state deps_loaded
 
+fun standalone_failed_prefix direct_only ({heap_only, base_state, candidates, ...} : shared_context) =
+  if heap_only then NONE
+  else List.find (fn c => #kind c = "failed_prefix" andalso CheckpointStorage.checkpoint_exists (#path c) andalso
+                           #accepts c () andalso (not direct_only orelse heap_parent_ok base_state (#path c))) candidates
+
 fun staged_heap_dir store heap_key = TheoryActions.store_path store heap_key "pending"
 
 fun local_heap_modules_present store heap =
@@ -1976,11 +1981,8 @@ fun publish_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_
         if staged then ()
         else record_prefix heap (if publishing then map #1 (List.filter (! o #2) sending) else [])
       end
-    fun latest_failed_prefix () =
-      List.find (fn c => #kind c = "failed_prefix" andalso CheckpointStorage.checkpoint_exists (#path c) andalso #accepts c ())
-                candidates
-    fun publish_standalone () =
-      case latest_failed_prefix () of
+    fun publish_standalone direct_only =
+      case standalone_failed_prefix direct_only ctx of
           NONE => ()
         | SOME c =>
             case (if was_restored (#path c) then NONE else prepare true (c, standalone_key, ref true)) of
@@ -1999,7 +2001,8 @@ fun publish_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_
                                        {key = standalone_key,
                                         text = shared_manifest shared_standalone_header (SOME (#kind c)) entries ^
                                                "key=" ^ #key c ^ "\n"})
-                        then TheoryActions.published_checkpoints := !TheoryActions.published_checkpoints + 1
+                        then (TheoryActions.published_checkpoints := !TheoryActions.published_checkpoints + 1;
+                              if direct_only then TheoryActions.pending_checkpoint_published := true else ())
                         else ();
                         List.app (fn (path, sha, save) => TheoryActions.store_add store family {sha = sha, src = path, save = save})
                                  blobs
@@ -2035,7 +2038,7 @@ fun publish_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_
       TheoryActions.later_run (Base.read_text (local_record_path store heap (#record_key ctx))) handle _ => false
     fun publish staged =
       case publish_deps_heap () of
-          NONE => if #heap_only ctx orelse ProofSetup.deps_checkpoint_exists deps_loaded deps_key then () else publish_standalone ()
+          NONE => if #heap_only ctx orelse ProofSetup.deps_checkpoint_exists deps_loaded deps_key then () else publish_standalone false
         | SOME heap => if #heap_only ctx then () else publish_candidates heap staged
     fun publish_staged_prefix heap attempt upload =
       case with_record_lock heap (fn () =>
@@ -2054,7 +2057,7 @@ fun publish_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_
     (case mode of
          PublishNow => publish_now ()
        | PublishEarly => publish_now ()
-       | PublishStandalone => if #heap_only ctx then () else publish_standalone ()
+       | PublishStandalone => publish_standalone true
        | StageOnly (attempt, fresh) =>
            let
              val heap =
