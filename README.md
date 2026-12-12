@@ -371,8 +371,9 @@ theory modules, records the parent theory hashes, source-name digest and proof
 timeout, and says whether a failed proof can continue from this state.
 Continuation requires the same source name, preceding script and theorem header
 including the statement, and a saved timeout at least as strict as requested.
-The generation digest includes these bindings along with the action's extra
-inputs, its tool cache and scratch inputs, and the script's process environment.
+The generation digest includes these bindings along with the exact HOL toolchain
+and its directory, the action's extra inputs, its tool cache and scratch inputs,
+and the script's process environment.
 States remain after later checks. The store evicts a family at a time.
 A marked build replays every proof it runs, so it reports every point; a
 theory served whole from a cache runs no proof and reports none.
@@ -2640,6 +2641,9 @@ fast path's action, in milliseconds.
 Supervisors can set `HOLBUILD_COMMAND_RECORD` to a destination file and
 `HOLBUILD_COMMAND_RECORD_PID` to the process ID which will exec holbuild.
 The PID check keeps inherited settings from overwriting a parent's record.
+Marked worker results also report `keptfilebytes` for the checkout's
+referenced checkpoint files, `kepthostbytes` for the worker's checked-state
+store, and `checkpointsaves` for fresh saves made by the action.
 Worker phase sums overlap across actions and within nested phases; they
 are not command wall time or CPU time. Worker timestamp spans permit a
 wall-time analysis when clocks are synchronized. Deferred checkpoint

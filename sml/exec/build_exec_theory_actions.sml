@@ -327,7 +327,12 @@ fun probe_generation store family reference =
     val path = store_path store family (reference ^ ".gen")
     val lines = KV.lines (Base.read_text path)
     fun stored_blob line = String.isPrefix "state " line orelse String.isPrefix "module " line
-  in parse_probe_metadata path (List.filter (not o stored_blob) lines) end
+    val {continuation_ok, proof_timeout, source_name_key, parents} =
+      parse_probe_metadata path (List.filter (not o stored_blob) lines)
+  in
+    {continuation_ok = continuation_ok, proof_timeout = proof_timeout, source_name_key = source_name_key,
+     parents = parents, states = List.mapPartial (KV.strip_prefix "state ") lines}
+  end
 
 (* The files under DIR with their contents' hashes, in name order; a link is
    named with its target text and followed to the contents it resolves to
@@ -363,9 +368,10 @@ fun tree_digest dir =
    this run or are read only to run a build.  Poly stamps every save, so
    equal runs never give equal bytes; a point is one generation for as long
    as this is the same. *)
-fun probe_inputs (action : Base.theory_action) =
+fun probe_inputs tc (action : Base.theory_action) =
   String.concatWith ","
-    (Option.getOpt (#inputs_key action, "") ::
+    (Base.exact_toolchain_key tc :: FS.fullPath (#holdir tc) ::
+     Option.getOpt (#inputs_key action, "") ::
      Option.getOpt (!TheoryCache.tool_cache_name, "") ::
      String.concatWith ";" (case !TheoryCache.tool_cache_dir of SOME dir => tree_digest dir | NONE => []) ::
      map HolbuildHash.file_sha256 (!TheoryCache.scratch_input_paths))
@@ -1000,7 +1006,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked early_f
                        "generations_dir=" ^ Path.concat (probe_store, family),
                        "family=" ^ family,
                        "file=" ^ source_hash, "deps=" ^ deps_key, "source_name_key=" ^ point_source_name_key action,
-                       "runtime=" ^ ProofSetup.runtime_identity (), "inputs=" ^ probe_inputs action,
+                       "runtime=" ^ ProofSetup.runtime_identity (), "inputs=" ^ probe_inputs tc action,
                        "plumbing=" ^ String.concatWith "," (probe_plumbing ()),
                        "action=" ^ input_key,
                        "proof_timeout=" ^ TheoryCache.timeout_text (ProofSetup.tactic_timeout policy),

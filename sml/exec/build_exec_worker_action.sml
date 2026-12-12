@@ -1243,12 +1243,14 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             val marked = ProofSetup.probe_points_enabled policy
             val marked_check_only = ProofSetup.checks_only policy andalso marked
             val retains_checked = marked andalso isSome cutoff andalso not (isSome ahead)
+            fun checked_heap_key () =
+              case shared of SOME ctx => #heap_key ctx | NONE => Shared.shared_heap_key tc root action
             val base_context = Cache.toolchain_base_context tc
             val deps_loaded = Checkpoints.deps_loaded_path (Actions.action_checkpoint_base checkpoint_root action) (#deps_key action)
             val local_heap =
               if retains_checked andalso marked_check_only andalso ProofSetup.saves_progress policy then
                 SOME (LocalBuild.host_heap_location (Checkpoints.share_store cache)
-                        (Checkpoints.probe_family_prefix ^ "deps-" ^ Shared.shared_heap_key tc root action))
+                        (Checkpoints.probe_family_prefix ^ "deps-" ^ checked_heap_key ()))
               else NONE
             val placed = Option.mapPartial (fn location =>
               LocalBuild.restore_local_heap location base_context checkpoint_root action) local_heap
@@ -1500,26 +1502,21 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                                    inputs = Shared.Checked.inputs (!marked_spec) spec (valOf (#deps checkpoints)),
                                    action = action, source = original_source, source_hash = source_hash, context_paths = context_paths,
                                    resumed_chain = resumed_chain, resume_before = resume_before, evidence = evidence,
-                                   points = points, deps_output_key = deps_output_key,
+                                   points = points, deps_output_key = deps_output_key, heap_key = checked_heap_key (),
                                    proof_timeout = ProofSetup.tactic_timeout policy, preload_family = preload_family}
                               | NONE => Base.warn "not retaining the deps-loaded heap or its checked index: it doesn't match the verified preload"
                           else ()
                         end
-                fun attempted_family_bytes () = WorkerCache.retained_bytes [OS.Path.concat (store, family)]
                 fun publish_and_measure slot =
                   let val _ = publish slot handle e => Base.warn ("could not retain checked states: " ^ General.exnMessage e)
-                  in
-                    case Shared.Checked.with_retained_paths slot WorkerCache.retained_bytes of
-                        SOME bytes => bytes
-                      | NONE => attempted_family_bytes ()
-                  end
+                  in Option.getOpt (Shared.Checked.with_retained_paths slot WorkerCache.retained_bytes, 0) end
                 fun finish false = ()
                   | finish true =
                       let
                         val file_bytes =
                           Shared.Checked.with_slot cache checkout identity publish_and_measure
                           handle e => (Base.warn ("could not measure the retained checked index: " ^ General.exnMessage e);
-                                       attempted_family_bytes ())
+                                       0)
                         val host_bytes = WorkerCache.checked_store_bytes cache
                       in
                         phases := ("keptfilebytes", Position.toLarge file_bytes) ::

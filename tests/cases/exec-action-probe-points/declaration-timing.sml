@@ -8,7 +8,13 @@ struct
   open Time
   fun now () = !clock
 end;
-val _ = load "probe_points_runtime.sml";
+structure HolbuildCheckpointSaveRuntime =
+struct
+  open HolbuildCheckpointSaveRuntime
+  fun save_context_checkpoint _ = clock := Time.fromMicroseconds 1011
+end;
+val _ = List.app load ["probe_points_runtime.sml", "diagnostic_limits.sml", "proof_ir_types.sml",
+                       "tactic_compat_runtime.sml", "proof_runtime.sml"];
 
 val _ = Theory.new_theory "declarationTiming";
 val _ = HolbuildProbePoints.config_ref := SOME
@@ -16,8 +22,12 @@ val _ = HolbuildProbePoints.config_ref := SOME
    deps_key = "", runtime = "", generation = "", action = "", attempt = "", proof_timeout = "none",
    standalone_failed_prefix_depth = NONE, tactic_spans = Binarymap.mkDict Int.compare};
 val _ = HolbuildProbePoints.begin_declaration 10 20;
+val _ = HolbuildProofRuntime.checkpoint_enabled_ref := true;
+val _ = HolbuildProofRuntime.context_checkpoints_ref := true;
+val _ = HolbuildProofRuntime.begin_theorem ("theorem", "test", 10, "", "context.save", "", "", "", []);
 val _ = clock := Time.fromMicroseconds 11;
-val _ = HolbuildProbePoints.record_save (fn () => clock := Time.fromMicroseconds 1011);
+val _ = HolbuildProofRuntime.finish_theorem_declaration ();
+val _ = if !clock = Time.fromMicroseconds 1011 then () else raise Fail "the theorem did not save its context";
 val _ = clock := Time.fromMicroseconds 1030;
 val _ = HolbuildProbePoints.end_declaration ();
 

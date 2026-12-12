@@ -448,6 +448,7 @@ require_grep "^source=$(sha256sum "$project/src/DScript.sml" | cut -d' ' -f1)$" 
 require_grep '^context ' "$dependent_index"
 file_family=$cache/checkpoint-store/$(sed -n 's/^family=//p' "$dependent_index")
 heap_key=$(sed -n 's/^holbuild shared-heap publish .* heap=\([0-9a-f]*\) result=pending-standalone .*/\1/p' "$tmpdir/marked-check-only-failure.log")
+require_grep "^heap_key=$heap_key$" "$dependent_index"
 preload=$cache/checkpoint-store/probe-deps-$heap_key/deps_loaded.save
 require_file "$preload"
 file_bytes=$(find "$file_family" "$preload" -type f -printf '%D %i %s\n' | sort -u | awk '{bytes += $3} END {printf "%.0f\n", bytes}')
@@ -503,19 +504,50 @@ expect_exec_action empty 0 "status=built"
 require_grep "^source=$(sha256sum "$project/src/DScript.sml" | cut -d' ' -f1)$" "$dependent_index"
 require_no_grep '^declaration ' "$dependent_index"
 require_no_grep '^context ' "$dependent_index"
+
 # On a cold worker the preload is the only save. The next edit can load it.
-worker empty-cold "$spec_empty" --checkout parent-check
-expect_exec_action empty-cold 0 "status=built"
-[[ $(exec_action_phase_ms empty-cold checkpointsaves) == 1 ]]
+cleanup_pids TERM "$coordinator_pid"
+state=$tmpdir/retained-coordinator
+mkdir -p "$state" "$tmpdir/cwd-empty-cold"
+link_hol_toolchain_cache "$tmpdir/worker-empty-cold"
+cat > "$tmpdir/run-retained-batch" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$tmpdir/cwd-empty-cold"
+while read -r key spec; do
+  HOLBUILD_CACHE="$tmpdir/worker-empty-cold" "$HOLBUILD_BIN" --remote-cache "$remote_url" \
+    exec-action "\$spec" --cache-limit-gb 1000 --checkout parent-check --result "$state/result-\$key"
+done < <(awk '\$1 == "action" { print \$2, \$4 }' "\$1")
+SH
+chmod +x "$tmpdir/run-retained-batch"
+start_stub_coordinator "$state" "$tmpdir/run-retained-batch"
+marked_check_record() (
+  cd "$project"
+  export HOLBUILD_COMMAND_RECORD="$tmpdir/$1.json" HOLBUILD_COMMAND_RECORD_PID="$BASHPID"
+  exec "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --remote-cache "$remote_url" build --remote-exec "$coordinator" \
+    --remote-only --probes-may-follow --check-only DTheory
+)
+marked_check_record empty-cold
 heap_bytes=$(stat -c %s "$tmpdir"/worker-empty-cold/checkpoint-store/probe-deps-*/deps_loaded.save)
-[[ "$heap_bytes" -gt 0 && $(exec_action_phase_ms empty-cold keptfilebytes) == "$heap_bytes" ]]
 printf '\n(* Another comment. *)\n' >> "$project/src/DScript.sml"
-spec_empty_edit=$(dependent_spec)
-run_exec_action_worker empty-reused "$tmpdir/worker-empty-cold" "$spec_empty_edit" "$tmpdir/cwd-empty-cold" --checkout parent-check
-expect_exec_action empty-reused 0 "status=built"
-[[ $(exec_action_phase_ms empty-reused resdepsn) == 1 ]]
-[[ $(exec_action_phase_ms empty-reused checkpointsaves) == 0 ]]
-[[ $(exec_action_phase_ms empty-reused keptfilebytes) == "$heap_bytes" ]]
+marked_check_record empty-reused
+python3 - "$tmpdir" "$heap_bytes" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+heap_bytes = int(sys.argv[2])
+for name, saves in (("empty-cold", 1), ("empty-reused", 0)):
+    record = json.loads((root / f"{name}.json").read_text())
+    [result] = [entry["action"] for entry in record["fleet_actions"] if entry["observation"] == "result"]
+    timings = result["timings"]
+    assert 0 < heap_bytes == timings["keptfilebytes"], timings
+    assert timings["kepthostbytes"] >= heap_bytes, timings
+    assert timings["checkpointsaves"] == saves, timings
+    if saves == 0:
+        assert timings["resdepsn"] == 1, timings
+PY
 
 # Incomplete evidence for a new cone preserves the old index and its own heap.
 empty_cache=$tmpdir/worker-empty-cold

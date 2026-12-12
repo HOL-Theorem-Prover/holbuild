@@ -413,7 +413,7 @@ sig
   type declaration = {start : int, boundary : int, prefix : string, elapsed_us : LargeInt.int,
                       finished : bool, kept : bool}
   type record = {input_key : string, attempt : string, source_hash : string, family : string, inputs : inputs,
-                 deps_key : string, deps_output_key : string, preload_family : string option,
+                 deps_key : string, deps_output_key : string, heap_key : string option, preload_family : string option,
                  declarations : declaration list, contexts : state list, points : state list}
   type evidence
   val read_evidence : string -> evidence
@@ -428,11 +428,12 @@ sig
   val with_record : slot -> (record -> 'a) -> 'a option
   val with_retained_paths : slot -> (string list -> 'a) -> 'a option
   val select_context : slot -> record ->
-    {action : Base.theory_action, source : string, first_changed : int, deps_output_key : string, requested_timeout : real option} -> state option
+    {action : Base.theory_action, source : string, first_changed : int, deps_output_key : string,
+     heap_key : string, requested_timeout : real option} -> state option
   val write : slot -> {generation : string, attempt : string, inputs : inputs, action : Base.theory_action, source : string, source_hash : string,
                        context_paths : {start : int, boundary : int, path : string} list,
                        resumed_chain : string list, resume_before : int, evidence : evidence, points : state list,
-                       deps_output_key : string, proof_timeout : real option, preload_family : string option} -> unit
+                       deps_output_key : string, heap_key : string, proof_timeout : real option, preload_family : string option} -> unit
 end =
 struct
   structure Protocol = HolbuildAnalysisProtocol
@@ -450,7 +451,7 @@ struct
   type declaration = {start : int, boundary : int, prefix : string, elapsed_us : LargeInt.int,
                       finished : bool, kept : bool}
   type record = {input_key : string, attempt : string, source_hash : string, family : string, inputs : inputs,
-                 deps_key : string, deps_output_key : string, preload_family : string option,
+                 deps_key : string, deps_output_key : string, heap_key : string option, preload_family : string option,
                  declarations : declaration list, contexts : state list, points : state list}
 
   fun with_slot cache checkout {package, relative_path} f =
@@ -558,7 +559,8 @@ struct
       in
         SOME ({input_key = required lines "input-key", attempt = required lines "attempt", source_hash = required lines "source",
               family = required lines "family", inputs = inputs, deps_key = deps_key, deps_output_key = deps_output_key,
-              preload_family = KV.find "preload_family" lines, declarations = kind "declaration" declaration,
+              heap_key = KV.find "heap_key" lines, preload_family = KV.find "preload_family" lines,
+              declarations = kind "declaration" declaration,
               contexts = kind "context" (timed_state Context),
               points = kind "failed-step" (timed_state FailedStep) @ kind "failed-point" (timed_state FailedPoint) @
                        kind "hole" (state Hole)} : record)
@@ -577,23 +579,27 @@ struct
             end)
 
   fun with_retained_paths (slot as {store, ...} : slot) f =
-    Option.map (fn {family, preload_family, ...} =>
+    Option.map (fn {family, preload_family, contexts, points, ...} =>
       CheckpointStorage.with_store_family_lease store family (fn () =>
-        let val directory = Path.concat (store, family)
+        let
+          val names = map (fn point => #reference point ^ ".gen") points @
+                      List.concat (map (map #2 o #files) (contexts @ points))
+          val paths = map (TheoryActions.store_path store family)
+                        (Redblackset.listItems (Redblackset.addList (Redblackset.empty String.compare, names)))
         in
           case preload_family of
               SOME heap =>
                 CheckpointStorage.with_store_family_lease store heap
-                  (fn () => f [directory, TheoryActions.store_path store heap "deps_loaded.save"])
-            | NONE => f [directory]
+                  (fn () => f (TheoryActions.store_path store heap "deps_loaded.save" :: paths))
+            | NONE => f paths
         end)) (read slot)
 
   fun prefix_key (action : Base.theory_action) =
     ProofSetup.script_prefix_key (#inputs_key action) (ProofSetup.nondefault_source_name action)
 
-  fun matching_contexts store ({contexts, inputs, family, ...} : record)
-                        {action, source, first_changed, deps_output_key, requested_timeout} =
-    if #runtime (#spec_parts inputs) <> ProofSetup.runtime_identity () then []
+  fun matching_contexts store ({contexts, inputs, family, heap_key = saved_heap_key, ...} : record)
+                        {action, source, first_changed, deps_output_key, heap_key, requested_timeout} =
+    if saved_heap_key <> SOME heap_key orelse #runtime (#spec_parts inputs) <> ProofSetup.runtime_identity () then []
     else
     let
       val candidates =
@@ -694,7 +700,7 @@ struct
               val _ = if HolbuildHash.valid_sha256 identity andalso HolbuildHash.valid_sha256 generation
                       then () else raise Base.Error "invalid probe generation reference"
               val reference = identity ^ "." ^ generation
-              val {continuation_ok, proof_timeout, source_name_key, parents} =
+              val {continuation_ok, proof_timeout, source_name_key, parents, states} =
                 TheoryActions.probe_generation store family reference
               val _ = if source_name_key = expected_source_name then ()
                       else raise Base.Error "probe point generation has a different source name"
@@ -704,7 +710,7 @@ struct
             in
               SOME {start = start, boundary = start, prefix = "", reference = reference, kind = kind,
                     deps_key = #deps_key action, deps_output_key = deps_output_key,
-                    parents = parents, files = [], modules = []} : state option
+                    parents = parents, files = map (fn sha => ("state", sha)) states, modules = []} : state option
             end
           else NONE
         end
@@ -712,7 +718,7 @@ struct
 
   fun write (slot as {store, path, high_water} : slot)
             {generation, attempt, inputs, action : Base.theory_action, source, source_hash, context_paths, resumed_chain,
-             resume_before, evidence : evidence, points, deps_output_key, proof_timeout, preload_family} =
+             resume_before, evidence : evidence, points, deps_output_key, heap_key, proof_timeout, preload_family} =
     let
       val family = TheoryActions.probe_family (#deps_key action) source_hash
       val directory = Path.concat (store, family)
@@ -733,7 +739,8 @@ struct
                 val valid = List.filter (fn (state : state) =>
                     not (Redblackset.member (fresh_boundaries, #boundary state)))
                   (matching_contexts store prior {action = action, source = source,
-                      first_changed = size source, deps_output_key = deps_output_key, requested_timeout = proof_timeout})
+                      first_changed = size source, deps_output_key = deps_output_key, heap_key = heap_key,
+                      requested_timeout = proof_timeout})
                 val _ = List.app (fn (state : state) => List.app (fn (_, sha) =>
                   TheoryActions.link_store_blob store previous family sha) (#files state)) valid
               in valid end)
@@ -743,7 +750,8 @@ struct
           val prefix_rows =
             case previous of
                 SOME prior =>
-                  if #runtime (#spec_parts (#inputs prior)) = #runtime (#spec_parts inputs) andalso
+                  if #heap_key prior = SOME heap_key andalso
+                     #runtime (#spec_parts (#inputs prior)) = #runtime (#spec_parts inputs) andalso
                      #deps_key prior = #deps_key action andalso #deps_output_key prior = deps_output_key
                   then List.filter (fn (d : declaration) => #finished d andalso
                          #boundary d <= resume_before andalso not (Redblackset.member (updated, #start d)))
@@ -768,7 +776,7 @@ struct
           val index =
             KV.render (["holbuild-checked-theory-v1", "run=" ^ generation, "input-key=" ^ #input_key action,
                         "attempt=" ^ attempt, "source=" ^ source_hash, "family=" ^ family,
-                        "deps_key=" ^ #deps_key action, "deps_output_key=" ^ deps_output_key] @
+                        "deps_key=" ^ #deps_key action, "deps_output_key=" ^ deps_output_key, "heap_key=" ^ heap_key] @
               (case preload_family of SOME heap => ["preload_family=" ^ heap] | NONE => []) @
               input_rows inputs @ map state_row contexts @ map state_row points @
               prefix_rows @ declaration_rows)
