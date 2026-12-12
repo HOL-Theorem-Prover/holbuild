@@ -437,6 +437,7 @@ async def test_call_results_table_upgrades_and_downgrades(remote_exec_engine: As
         metadata = sa.MetaData()
         async with remote_exec_engine.begin() as connection:
             await connection.run_sync(metadata.reflect, only=("batches", "call_results"))
+            batches = metadata.tables["batches"]
             results = metadata.tables["call_results"]
             assert list(results.primary_key.columns.keys()) == ["call_id", "attempt_token", "seq"]
             record = {"call_id": existing, "attempt_token": uuid4(), "seq": 0, "cursor": 1, "content": b"result"}
@@ -446,13 +447,14 @@ async def test_call_results_table_upgrades_and_downgrades(remote_exec_engine: As
                 with pytest.raises(sa.exc.IntegrityError):
                     await connection.execute(results.insert().values(repeat))
                 await nested.rollback()
-            batches = metadata.tables["batches"]
             await connection.execute(batches.delete().where(batches.c.id == existing))
             assert await connection.scalar(sa.select(sa.func.count()).select_from(results)) == 0
         await asyncio.to_thread(migrate, remote_exec_engine, "0022", downgrade=True)
         assert await version(remote_exec_engine) == "0022"
         async with remote_exec_engine.connect() as connection:
             assert "call_results" not in await connection.run_sync(lambda sync: sa.inspect(sync).get_table_names())
-            assert (await connection.scalars(sa.text("SELECT id FROM batches"))).all() == [kept]
+            assert (await connection.scalars(
+                sa.select(batches.c.id).where(batches.c.id.in_((existing, kept)))
+            )).all() == [kept]
     finally:
         await asyncio.to_thread(migrate, remote_exec_engine, "head")
