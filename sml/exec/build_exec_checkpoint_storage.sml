@@ -126,15 +126,17 @@ fun children dir =
 
 fun file_size path = FS.fileSize path handle OS.SysErr _ => 0
 
-fun tree_bytes path =
+fun tree_bytes_with count path =
   let val st = Posix.FileSys.lstat path
   in
     if Posix.FileSys.ST.isLink st then 0
     else if Posix.FileSys.ST.isDir st then
-      List.foldl (fn (child, total) => total + tree_bytes child) (0 : Position.int) (children path)
-    else Posix.FileSys.ST.size st
+      List.foldl (fn (child, total) => total + tree_bytes_with count child) (0 : Position.int) (children path)
+    else count st
   end
   handle OS.SysErr _ => 0
+
+val tree_bytes = tree_bytes_with Posix.FileSys.ST.size
 
 fun modified_time path = FS.modTime path handle OS.SysErr _ => Time.zeroTime
 

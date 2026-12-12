@@ -36,6 +36,7 @@ val executions_file = "executions"
 val declarations_file = "declarations"
 val declaration = ref (NONE : {start : int, boundary : int, began : Time.time} option)
 val saving_time = ref Time.zeroTime
+val visits_ref : (string, int) Binarymap.dict ref = ref (Binarymap.mkDict String.compare)
 
 
 (* What the script can read of its run: INPUTS, which the host digests of
@@ -78,13 +79,12 @@ fun load stage_dir =
       end
   in
     declaration := NONE;
+    visits_ref := Binarymap.mkDict String.compare;
     config_ref :=
       (case path of
            SOME path => if OS.FileSys.access (path, []) then configure (read path) else NONE
          | NONE => NONE)
   end
-
-val visits_ref : (string, int) Binarymap.dict ref = ref (Binarymap.mkDict String.compare)
 
 fun next_visit key =
   let val n = 1 + Option.getOpt (Binarymap.peek (!visits_ref, key), 0)

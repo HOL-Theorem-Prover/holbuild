@@ -26,12 +26,13 @@ val failed_source = read "failed.sml";
 val original = if failed then failed_source else source;
 val edit = size (read "first.sml");
 val identity = {package = #package spec, relative_path = #path (#source spec)};
-val action = Inputs.spec_theory_action "" spec {deps_key = #deps_key spec, loads = []};
+val deps_key = env "CHECKED_DEPS_KEY";
+val action = Inputs.spec_theory_action "" spec {deps_key = deps_key, loads = []};
 val parent = ("hol", env "CHECKED_PARENT");
 
-fun with_source_identity ({input_key, deps_key, package, logical, relative_path, source_file, script_dir,
+fun with_context_identity ({input_key, package, logical, relative_path, source_file, script_dir,
                            inputs, loads, outputs, extra_outputs, ...} : Base.theory_action)
-                         inputs_key source_name : Base.theory_action =
+                         deps_key inputs_key source_name : Base.theory_action =
   {input_key = input_key, deps_key = deps_key, inputs_key = inputs_key, package = package, logical = logical,
    relative_path = relative_path, source_file = source_file, source_name = source_name, script_dir = script_dir,
    inputs = inputs, loads = loads, outputs = outputs, extra_outputs = extra_outputs};
@@ -43,7 +44,7 @@ fun resume_point slot inputs (state : Checked.state) family =
     val tc = {holdir = holdir, maxheap = NONE, kernel_variant = HolbuildToolchain.StandardKernel}
     val _ = HolbuildDependencies.configure_analyser_for_holdir holdir
     val policy = Inputs.spec_policy passing_spec
-    val passing_action = Inputs.spec_theory_action replay passing_spec {deps_key = #deps_key passing_spec, loads = []}
+    val passing_action = Inputs.spec_theory_action replay passing_spec {deps_key = deps_key, loads = []}
     val _ = Base.ensure_parent (#source_file passing_action)
     val _ = Base.write_text (#source_file passing_action) source
     val checkpoint_root = Path.concat (replay, "checkpoints")
@@ -94,11 +95,12 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
       val parent_refs = contexts @ points
       val _ = assert "each kept state names its cone and actual HOL parents"
         (not (null points) andalso size cone_key = 64 andalso List.all
-          (fn state => #deps_output_key state = cone_key andalso #parents state = [parent]) parent_refs)
+          (fn state => #deps_key state = deps_key andalso #deps_output_key state = cone_key andalso
+                       #parents state = [parent]) parent_refs)
       val _ = assert "the worker recorded script dependency facts"
         (List.exists (fn name => name = "boolTheory") (#holdep_mentions (Checked.dependency_facts inputs)))
-      val _ = assert "records include checked ML declarations and retained contexts"
-        (length declarations >= 4 andalso List.exists (fn d => #kept d andalso #finished d) declarations
+      val _ = assert "records include elapsed time for finished declarations and retained contexts"
+        (length declarations >= 4 andalso List.exists (fn d => #kept d andalso #finished d andalso #elapsed_us d > 0) declarations
          andalso List.exists (fn d => not (#finished d)) declarations = failed)
       val dir = Path.concat (store, family)
       fun check_chain (context : Checked.state) =
@@ -125,11 +127,12 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
       val _ = assert "changed cone excludes a context"
         (not (Option.isSome (Checked.select_context record
           {action = action, source = source, first_changed = edit, deps_output_key = "changed"})))
-      val _ = List.app (fn changed => assert "changed source identity excludes a context"
+      val _ = List.app (fn changed => assert "changed dependency context or source identity excludes a context"
         (not (Option.isSome (Checked.select_context record
           {action = changed, source = source, first_changed = edit, deps_output_key = cone_key}))))
-        [with_source_identity action (SOME "changed extra inputs") (#source_name action),
-         with_source_identity action (#inputs_key action) "changed.sml"]
+        [with_context_identity action "changed dependency context" (#inputs_key action) (#source_name action),
+         with_context_identity action deps_key (SOME "changed extra inputs") (#source_name action),
+         with_context_identity action deps_key (#inputs_key action) "changed.sml"]
     in
       if failed then resume_point slot inputs (valOf (List.find (fn state => #kind state = Checked.FailedStep) points)) family
       else

@@ -5,6 +5,7 @@ local
   structure Checkpoints = HolbuildBuildExecCheckpointStorage
   structure File = HolbuildFileUtil
   structure Stat = HolbuildStatCache
+  structure FileStat = Posix.FileSys.ST
   structure FS = OS.FileSys
   structure KV = HolbuildKVCodec
   structure Path = OS.Path
@@ -172,9 +173,22 @@ fun local_cache_families cache action_scan_start =
 end
 
 fun checked_store_bytes cache =
-  List.foldl (fn (dir, total) =>
-    if Checkpoints.checked_family dir then total + Checkpoints.tree_bytes dir else total) 0
-    (Checkpoints.store_families (Checkpoints.share_store cache))
+  let
+    val seen = ref (Redblackset.empty (fn ((a, b), (c, d)) =>
+      case SysWord.compare (a, c) of EQUAL => SysWord.compare (b, d) | order => order))
+    fun count stat =
+      if FileStat.nlink stat <= 1 then FileStat.size stat
+      else
+        let val id = (Posix.FileSys.devToWord (FileStat.dev stat), Posix.FileSys.inoToWord (FileStat.ino stat))
+        in
+          if Redblackset.member (!seen, id) then 0
+          else (seen := Redblackset.add (!seen, id); FileStat.size stat)
+        end
+  in
+    List.foldl (fn (dir, total) =>
+      if Checkpoints.checked_family dir then total + Checkpoints.tree_bytes_with count dir else total) 0
+      (Checkpoints.store_families (Checkpoints.share_store cache))
+  end
 
 fun store_cache_families cache =
   List.map (fn dir => {mtime = Checkpoints.modified_time dir, evict = fn () => Checkpoints.evict_store_family dir})

@@ -1428,34 +1428,38 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                                             (Shared.local_record_path (#store ctx) heap (#record_key ctx)))
                     else NONE
                 | _ => NONE
-            fun retain cone_key slot =
+            fun observe_checked checked {context_paths, resumed_chain, evidence, handles, saves_before_contexts} =
               let
-                val deps = valOf (#deps checkpoints)
-                val inputs = Shared.Checked.inputs (!marked_spec) spec deps
-                fun observe {context_paths, resumed_chain, evidence, handles, saves_before_contexts} =
-                  let
-                    val {file_bytes, saved_contexts} = Shared.Checked.write slot
-                      {generation = Actions.run_stamp start, attempt = attempt_id, inputs = inputs, action = action, source = original_source,
-                       context_paths = context_paths, resumed_chain = resumed_chain, evidence = evidence,
-                       handles = handles, deps_output_key = cone_key}
-                    val host_bytes = WorkerCache.checked_store_bytes cache
-                    val saves = saved_contexts + saves_before_contexts
-                  in
-                    phases := ("keptfilebytes", Position.toLarge file_bytes) ::
-                              ("kepthostbytes", Position.toLarge host_bytes) ::
-                              ("checkpointsaves", LargeInt.fromInt saves) :: !phases
-                  end
-              in run_hol_with (SOME observe) end
-            and run_hol_with observe_checked =
+                val {file_bytes, saved_contexts} =
+                  case checked of
+                      SOME (slot, cone_key) =>
+                        Shared.Checked.write slot
+                          {generation = Actions.run_stamp start, attempt = attempt_id,
+                           inputs = Shared.Checked.inputs (!marked_spec) spec (valOf (#deps checkpoints)),
+                           action = action, source = original_source, context_paths = context_paths,
+                           resumed_chain = resumed_chain, evidence = evidence, handles = handles, deps_output_key = cone_key}
+                    | NONE =>
+                        let val family = Actions.probe_family (#deps_key action) (HolbuildHash.string_sha256 original_source)
+                        in {file_bytes = Checkpoints.tree_bytes (OS.Path.concat (Checkpoints.share_store cache, family)),
+                            saved_contexts = length context_paths} end
+                val host_bytes = WorkerCache.checked_store_bytes cache
+              in
+                phases := ("keptfilebytes", Position.toLarge file_bytes) ::
+                          ("kepthostbytes", Position.toLarge host_bytes) ::
+                          ("checkpointsaves", LargeInt.fromInt (saved_contexts + saves_before_contexts)) :: !phases
+              end
+            fun run_hol_with observe =
               LocalBuild.run_theory_action_checkpoints check_cancelled
-                (fn () => (active_child := NONE; preload_timing := NONE)) observe_child observe_checked
+                (fn () => (active_child := NONE; preload_timing := NONE)) observe_child observe
                 early_failure (if pipelined then SOME log_dir else NONE) true policy tc
                 root checkpoint_root (Cache.toolchain_base_context tc) action
                 {original_source = original_source, script_source = source_text} checkpoints
             fun run_hol () =
               case (#probe_points spec, cutoff) of
                   (true, SOME {deps_output_key, ...}) => Shared.Checked.with_slot cache checkout
-                    {package = #package action, relative_path = #relative_path action} (retain deps_output_key)
+                    {package = #package action, relative_path = #relative_path action}
+                    (fn slot => run_hol_with (SOME (observe_checked (SOME (slot, deps_output_key)))))
+                | (true, NONE) => run_hol_with (SOME (observe_checked NONE))
                 | _ => run_hol_with NONE
             val metadata =
               phase "hol" (fn () =>

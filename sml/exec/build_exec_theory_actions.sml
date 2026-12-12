@@ -87,7 +87,7 @@ fun touch_dir dir = Posix.FileSys.utime (dir, NONE) handle OS.SysErr _ => ()
 
 (* Only Poly/ML states are linked: the run writes a failed prefix's .meta and
    .prefix in place. *)
-fun store_put store heap {sha, src, save} =
+fun write_store_blob store heap sha write =
   let
     val dst = store_path store heap sha
   in
@@ -96,11 +96,17 @@ fun store_put store heap {sha, src, save} =
       let val tmp = store_temp dst
       in
         (Base.ensure_parent tmp;
-         if save then Base.link_or_copy_file src tmp else Base.copy_binary src tmp;
+         write tmp;
          FS.rename {old = tmp, new = dst})
         handle e => (Base.remove_file tmp; raise e)
       end
   end
+
+fun store_put store heap {sha, src, save} =
+  write_store_blob store heap sha (if save then Base.link_or_copy_file src else Base.copy_binary src)
+
+fun link_store_blob store previous family sha =
+  write_store_blob store family sha (fn dst => Posix.FileSys.link {old = store_path store previous sha, new = dst})
 
 fun store_add store heap entry = (Storage.lease_store_family store heap; store_put store heap entry)
 
@@ -176,11 +182,31 @@ fun saved_chain restored point =
       | [] => descend ()
   end
 
-type context_reference = {start : int, boundary : int, prefix : string, state : string, files : (string * string) list}
+type module_reference = {id : string, digest : string, file : string}
+
+fun referenced_modules digest chain =
+  let
+    val loaded = Redblackset.addList (Redblackset.empty (fn ((a, b), (c, d)) =>
+      case String.compare (a, c) of EQUAL => String.compare (b, d) | order => order),
+      List.concat (map saved_module_ids chain))
+  in
+    map (fn (id, path) => {id = module_id_hex id, digest = digest path, file = Path.file path} : module_reference)
+      (Redblackset.listItems loaded)
+  end
+
+type context_reference =
+  {start : int, boundary : int, prefix : string, state : string, files : (string * string) list, modules : module_reference list}
 
 fun store_checked_contexts store family source restored (contexts : {start : int, boundary : int, path : string} list) =
   let
     val paths = ref (Binarymap.mkDict String.compare)
+    val module_hashes = ref (Binarymap.mkDict String.compare)
+    fun module_digest path =
+      case Binarymap.peek (!module_hashes, path) of
+          SOME digest => digest
+        | NONE =>
+            let val digest = HolbuildHash.file_sha256 path
+            in module_hashes := Binarymap.insert (!module_hashes, path, digest); digest end
     fun keep save path =
       case Binarymap.peek (!paths, path) of
           SOME sha => sha
@@ -202,7 +228,7 @@ fun store_checked_contexts store family source restored (contexts : {start : int
       let
         val chain = saved_chain restored path
       in {start = start, boundary = boundary, prefix = prefix, state = keep true (hd chain),
-          files = chain_files path chain} : context_reference end
+          files = chain_files path chain, modules = referenced_modules module_digest chain} : context_reference end
   in
     ListPair.map context (contexts, prefixes)
   end
@@ -213,12 +239,11 @@ fun publish_probe_point store family restored sidecar =
     val generation = Path.concat (Path.concat (store, family), Path.file base ^ ".gen")
     val chain = saved_chain restored (base ^ ".save")
     val shas = map HolbuildHash.file_sha256 chain
-    val loaded = List.concat (map saved_module_ids chain)
     val modules =
       Redblackset.listItems
         (Redblackset.addList (Redblackset.empty String.compare,
-           map (fn (id, path) => String.concatWith " " ["module", module_id_hex id, HolbuildHash.file_sha256 path, Path.file path])
-               loaded))
+           map (fn {id, digest, file} => String.concatWith " " ["module", id, digest, file])
+               (referenced_modules HolbuildHash.file_sha256 chain)))
   in
     (* A generation, once recorded, names its states for good: a handle already
        printed for it must keep resolving to them.  Of two builds that record
