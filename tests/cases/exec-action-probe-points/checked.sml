@@ -364,7 +364,7 @@ val _ =
   if failed then ()
   else
     let
-      val index_dir = valOf (List.find (String.isPrefix "checked-" o Path.file) (Storage.store_families store))
+      val index_dir = valOf (List.find (String.isPrefix Storage.checked_index_prefix o Path.file) (Storage.store_families store))
       val _ = assert "eviction removes the current index" (isSome (Storage.evict_store_family index_dir))
       val fence_bytes = OS.FileSys.fileSize (index_dir ^ ".generation")
       val family_bytes = WorkerCache.retained_bytes (List.filter Storage.checked_family (Storage.store_families store))

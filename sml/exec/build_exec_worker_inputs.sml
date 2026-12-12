@@ -679,10 +679,8 @@ fun remote_parent_hashes_match remote (spec : spec_deps) recorded =
     fun parent_hash key text =
       let
         val {sml_hash, dat_hash, ...} = Cache.cache_manifest_blobs_from_lines key (Cache.cache_manifest_lines text)
-        fun literal path = Checkpoints.theory_sml_hash_literal
-          (Base.read_prefix (isSome o Checkpoints.theory_sml_hash_literal) path)
       in
-        case read_blob sml_hash literal of
+        case read_blob sml_hash Checkpoints.read_theory_sml_hash_literal of
             SOME (SOME hash) => SOME hash
           | SOME NONE => read_blob dat_hash Checkpoints.hol_file_sha1
           | NONE => NONE

@@ -846,6 +846,9 @@ fun theory_sml_hash_literal text =
     else NONE
   end
 
+fun read_theory_sml_hash_literal path =
+  theory_sml_hash_literal (Base.read_prefix (Option.isSome o theory_sml_hash_literal) path)
+
 (* A theory's .dat is known by the hash its Theory.sml carries, which is
    what its children record for it and what HOL's link_parents compares:
    the digest of the data without its proof-dependent parts (the runtime's
@@ -855,8 +858,7 @@ fun hol_dat_hash path =
   let
     val literal =
       if Base.has_suffix ".dat" path then
-        theory_sml_hash_literal
-          (Base.read_prefix (Option.isSome o theory_sml_hash_literal) (Base.drop_suffix ".dat" path ^ ".sml"))
+        read_theory_sml_hash_literal (Base.drop_suffix ".dat" path ^ ".sml")
         handle IO.Io _ => NONE
       else NONE
   in

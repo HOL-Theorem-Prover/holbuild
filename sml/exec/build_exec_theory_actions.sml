@@ -203,24 +203,22 @@ fun store_checked_contexts store family source restored (contexts : {start : int
   let
     val paths = ref (Binarymap.mkDict String.compare)
     val module_hashes = ref (Binarymap.mkDict String.compare)
-    fun module_digest path =
-      case Binarymap.peek (!module_hashes, path) of
-          SOME digest => digest
-        | NONE =>
-            let val digest = HolbuildHash.file_sha256 path
-            in module_hashes := Binarymap.insert (!module_hashes, path, digest); digest end
-    fun keep save path =
-      case Binarymap.peek (!paths, path) of
+    fun digest cache on_miss path =
+      case Binarymap.peek (!cache, path) of
           SOME sha => sha
         | NONE =>
             let
               val sha = HolbuildHash.file_sha256 path
-              val _ = store_put store family {sha = sha, src = path, save = save}
-              val _ = paths := Binarymap.insert (!paths, path, sha)
+              val _ = on_miss sha
+              val _ = cache := Binarymap.insert (!cache, path, sha)
             in sha end
+    fun module_digest path = digest module_hashes ignore path
+    fun keep save path =
+      digest paths (fn sha => store_put store family {sha = sha, src = path, save = save}) path
     fun chain_files name (path :: rest) =
           let
-            val ok = if Storage.file_exists (path ^ ".ok") then [(name ^ ".ok", keep false (path ^ ".ok"))] else []
+            val ok_path = Base.checkpoint_ok_path path
+            val ok = if Storage.file_exists ok_path then [(Base.checkpoint_ok_path name, keep false ok_path)] else []
             val parents = if null rest then [] else chain_files (valOf (PolyML.SaveState.showParent path)) rest
           in (name, keep true path) :: (ok @ parents) end
       | chain_files _ [] = []
@@ -259,25 +257,21 @@ fun parse_probe_metadata path lines =
               case KV.value "source_name_key" source_name of
                   SOME key => if HolbuildHash.valid_sha256 key then key else invalid ()
                 | NONE => invalid ()
-            val (heavy, bindings) =
-              case bindings of
-                  line :: rest =>
-                    (case KV.value "heavy_tactic_timeout" line of
-                         SOME value => (case TheoryCache.parse_timeout_text value of
-                                            SOME timeout => (timeout, rest)
-                                          | NONE => invalid ())
-                       | NONE => (NONE, bindings))
-                | [] => (NONE, [])
-            val (continuation_ok, parents) =
-              case bindings of
-                  line :: rest =>
-                    (case KV.value "continuation_ok" line of
-                         SOME text =>
-                           (case String.fromString text of
-                                SOME ok => if continuable then (SOME ok, rest) else invalid ()
-                              | NONE => invalid ())
-                       | NONE => (NONE, bindings))
-                | [] => (NONE, [])
+            fun optional_binding key parse (lines as line :: rest) =
+                  (case KV.value key line of
+                       SOME text => (parse text, rest)
+                     | NONE => (NONE, lines))
+              | optional_binding _ _ [] = (NONE, [])
+            fun heavy_timeout text =
+              case TheoryCache.parse_timeout_text text of
+                  SOME timeout => timeout
+                | NONE => invalid ()
+            fun continuation_text text =
+              case String.fromString text of
+                  SOME ok => if continuable then SOME ok else invalid ()
+                | NONE => invalid ()
+            val (heavy, bindings) = optional_binding "heavy_tactic_timeout" heavy_timeout bindings
+            val (continuation_ok, parents) = optional_binding "continuation_ok" continuation_text bindings
           in {continuation_ok = continuation_ok, timeouts = {normal = proof_timeout, heavy = heavy} : ProofSetup.proof_timeouts,
               source_name_key = source_name_key, parents = map parent parents} end
       | _ => invalid ()
@@ -1227,15 +1221,14 @@ fun run_theory_action_once check_cancelled observe_child observe_checked early_f
           fun observe publishable handles =
             Option.app (fn record => record
               {publishable = publishable, context_paths = List.mapPartial (fn (entry, previous) =>
-                   if wrote_checkpoint (#path entry) previous andalso Storage.checkpoint_exists (#path entry)
+                   if wrote_checkpoint (#path entry) previous
                    then SOME entry else NONE) previous_contexts,
                resumed_chain = resumed_chain, handles = handles, resume_before = #resume_before run_spec,
                source_hash = source_hash,
                declaration_path = Path.concat (probe_points_dir, "declarations"),
                saves_before_contexts = point_saves +
                  (if fresh_preload andalso Storage.checkpoint_exists deps_loaded then 1 else 0) +
-                 length (List.filter (fn (path, previous) => wrote_checkpoint path previous andalso
-                                                             Storage.checkpoint_exists path) previous_prefixes)})
+                 length (List.filter (fn (path, previous) => wrote_checkpoint path previous) previous_prefixes)})
               observe_checked
           fun prepare () =
             let

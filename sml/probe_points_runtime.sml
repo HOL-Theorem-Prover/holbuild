@@ -343,7 +343,7 @@ fun record config (point : point) {save, continuation_ok} =
       map (fn parent => "parent " ^ parent) (Listsort.sort String.compare (parents ()))
     val gen = HolbuildSha256.string_hex (String.concatWith "\n" (#generation config :: metadata))
     val base = identity ^ "." ^ gen
-    val stored = OS.FileSys.access (OS.Path.concat (#generations_dir config, base ^ ".gen"), [])
+    val stored = isSome save andalso OS.FileSys.access (OS.Path.concat (#generations_dir config, base ^ ".gen"), [])
     val path = OS.Path.concat (#points_dir config, base ^ ".save")
     val saved =
       case save of

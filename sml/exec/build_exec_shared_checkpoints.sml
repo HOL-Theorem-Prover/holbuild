@@ -746,11 +746,11 @@ struct
           fun carried (prior as {family = previous, ...} : record) =
             CheckpointStorage.with_store_family_lease store previous (fn () =>
               let
-                val valid = List.filter (fn (state : state) =>
-                    not (Redblackset.member (fresh_boundaries, #boundary state)))
-                  (matching_contexts store prior {action = action, source = source,
+                val remaining_ends = List.filter (fn boundary =>
+                  not (Redblackset.member (fresh_boundaries, boundary))) declaration_ends
+                val valid = matching_contexts store prior {action = action, source = source,
                       first_changed = size source, deps_output_key = deps_output_key, heap_key = heap_key,
-                      declaration_ends = declaration_ends, requested_timeouts = timeouts})
+                      declaration_ends = remaining_ends, requested_timeouts = timeouts}
                 val _ = List.app (fn (state : state) => List.app (fn (_, sha) =>
                   TheoryActions.link_store_blob store previous family sha) (#files state)) valid
               in valid end)
