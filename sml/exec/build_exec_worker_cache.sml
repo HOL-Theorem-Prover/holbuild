@@ -177,24 +177,25 @@ fun retained_bytes paths =
     val seen = ref (Redblackset.empty (fn ((a, b), (c, d)) =>
       case SysWord.compare (a, c) of EQUAL => SysWord.compare (b, d) | order => order))
     fun count stat =
-      if FileStat.nlink stat <= 1 then FileStat.size stat
-      else
-        let val id = (Posix.FileSys.devToWord (FileStat.dev stat), Posix.FileSys.inoToWord (FileStat.ino stat))
-        in
-          if Redblackset.member (!seen, id) then 0
-          else (seen := Redblackset.add (!seen, id); FileStat.size stat)
-        end
+      let val id = (Posix.FileSys.devToWord (FileStat.dev stat), Posix.FileSys.inoToWord (FileStat.ino stat))
+      in
+        if Redblackset.member (!seen, id) then 0
+        else (seen := Redblackset.add (!seen, id); FileStat.size stat)
+      end
   in
     List.foldl (fn (path, total) => total + Checkpoints.tree_bytes_with count path) 0 paths
   end
 
 fun checked_store_bytes cache =
-  retained_bytes (List.filter Checkpoints.checked_family
-                    (HolbuildCache.children (Checkpoints.share_store cache)))
+  let val store = Checkpoints.share_store cache
+  in
+    retained_bytes (Checkpoints.checked_index_store store ::
+                    List.filter Checkpoints.is_probe_family (HolbuildCache.children store))
+  end
 
 fun store_cache_families cache =
   List.map (fn dir => {mtime = Checkpoints.modified_time dir, evict = fn () => Checkpoints.evict_store_family dir})
-           (Checkpoints.store_families (Checkpoints.share_store cache))
+           (Checkpoints.evictable_store_families (Checkpoints.share_store cache))
 
 (* The store's families no build used within DAYS, except one a running
    process leases or a heap a tree still links: removing that frees nothing.
@@ -210,7 +211,7 @@ fun collect_checkpoint_store cache days =
         (fn (dir, n) =>
             if removable dir andalso Option.isSome (Checkpoints.try_evict_store_family_if (fn () => removable dir) dir)
             then n + 1 else n)
-        0 (Checkpoints.store_families (Checkpoints.share_store cache))
+        0 (Checkpoints.evictable_store_families (Checkpoints.share_store cache))
   end
 
 fun gc_checkpoint_store days =

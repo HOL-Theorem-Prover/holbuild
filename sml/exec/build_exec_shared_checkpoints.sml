@@ -465,12 +465,13 @@ struct
   fun with_slot cache checkout {package, relative_path} f =
     let
       val store = CheckpointStorage.share_store cache
+      val indexes = CheckpointStorage.checked_index_store store
       val identity = local_record_key
         (HolbuildHash.string_sha256 (KV.render ["package=" ^ package, "path=" ^ relative_path])) checkout
       val family = CheckpointStorage.checked_index_prefix ^ identity
-      val path = Path.concat (Path.concat (store, family), "current")
+      val path = Path.concat (Path.concat (indexes, family), "current")
     in
-      CheckpointStorage.with_store_family_lease store family (fn () => f {store = store, path = path})
+      CheckpointStorage.with_store_family_lease indexes family (fn () => f {store = store, path = path})
     end
 
   fun inputs spec_text (spec : WorkerInputs.action_spec) deps : inputs =

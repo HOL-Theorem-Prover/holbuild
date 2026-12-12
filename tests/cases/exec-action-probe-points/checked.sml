@@ -16,6 +16,7 @@ fun assert msg test = if test then () else raise Fail msg;
 val dir = env "CHECKED_TEST_DIR";
 val cache = Path.concat (dir, "worker-built");
 val store = Storage.share_store cache;
+val index_store = Storage.checked_index_store store;
 fun read path = HolbuildFileUtil.read_text (Path.concat (dir, path));
 fun blob hash = read ("remote/cas/" ^ hash);
 val failed = env "CHECKED_VERDICT" = "failed";
@@ -337,8 +338,7 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
             (Option.map #reference (Checked.select_context slot record
               {action = action, source = extended, first_changed = stop, deps_output_key = cone_key, heap_key = heap_key,
                declaration_ends = extended_ends, requested_timeouts = timeouts}) <> SOME (#reference last))
-          val index_dir =
-            valOf (List.find (String.isPrefix Storage.checked_index_prefix o Path.file) (Storage.store_families store))
+          val index_dir = hd (Storage.store_families index_store)
           val mode = Posix.FileSys.ST.mode (Posix.FileSys.stat index_dir)
           val _ = Posix.FileSys.chmod (index_dir, Posix.FileSys.S.flags [Posix.FileSys.S.irusr, Posix.FileSys.S.ixusr])
           fun restore_mode () = Posix.FileSys.chmod (index_dir, mode)
@@ -365,6 +365,8 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
             Path.concat (Path.concat (store, #family new), reference)))
           val _ = assert "retained bytes count a context linked across families once"
             (WorkerCache.retained_bytes [leaf, carried_leaf] = OS.FileSys.fileSize leaf)
+          val _ = assert "retained bytes count repeated visits to a single-link file once"
+            (WorkerCache.retained_bytes [empty_evidence_path, empty_evidence_path] = OS.FileSys.fileSize empty_evidence_path)
           fun rejects_stricter requested_timeouts =
             Checked.with_record slot (fn new =>
               isSome (Checked.select_context slot new {action = action, source = failed_source, first_changed = edit,
@@ -386,23 +388,36 @@ val _ =
   if failed then ()
   else
     let
-      val index_dir = valOf (List.find (String.isPrefix Storage.checked_index_prefix o Path.file) (Storage.store_families store))
-      val _ = assert "eviction removes the current index" (isSome (Storage.evict_store_family index_dir))
-      val fence_bytes = OS.FileSys.fileSize (index_dir ^ ".generation")
-      val family_bytes = WorkerCache.retained_bytes (List.filter Storage.checked_family (Storage.store_families store))
-      val _ = assert "the host counts the generation fence after index eviction"
-        (fence_bytes = 24 andalso WorkerCache.checked_store_bytes cache >= family_bytes + fence_bytes)
-    in
-      Checked.with_slot cache (SOME "kept") identity (fn slot =>
+      val index_dir = hd (Storage.store_families index_store)
+      val current = Path.concat (index_dir, "current")
+      val newest = Base.read_text current
+      val ordinary = Path.concat (store, "legacy-eviction-candidate")
+      val _ = OS.FileSys.mkDir ordinary
+      val _ = List.app (fn path => OS.FileSys.setTime (path, SOME Time.zeroTime)) [ordinary, index_dir]
+      (* Older collectors remove aged immediate family directories without a fence. *)
+      val _ = List.app (fn path =>
+        if OS.FileSys.modTime path = Time.zeroTime then Base.remove_tree path else ()) (Storage.store_families store)
+      val _ = assert "legacy eviction removes the ordinary family and preserves the checked index"
+        (not (Storage.path_exists ordinary) andalso Base.read_text current = newest)
+      fun stale_writer () = Checked.with_slot cache (SOME "kept") identity (fn slot =>
         let
           val inputs = valOf (!recorded_inputs)
-          val _ = Checked.write slot
+        in
+          Checked.write slot
             {generation = "899999999999999999999999", attempt = "old", inputs = inputs, action = action,
              source = source, source_hash = HolbuildHash.string_sha256 source, context_paths = [], resumed_chain = [], resume_before = 0,
              evidence = empty_evidence, declaration_ends = [], theorem_checkpoints = [],
              points = [], deps_output_key = "unused", heap_key = "unused", timeouts = timeouts, preload_family = NONE}
-        in
-          assert "an older writer cannot recreate the evicted index family"
-            (Checked.with_record slot #source_hash = NONE andalso not (Storage.path_exists index_dir))
         end)
+      val _ = stale_writer ()
+      val _ = assert "an older writer cannot replace the checked index after legacy eviction"
+        (Base.read_text current = newest)
+      val _ = assert "the current collector evicts the aged index" (WorkerCache.collect_checkpoint_store cache 7 = 1)
+      val fence_bytes = OS.FileSys.fileSize (index_dir ^ ".generation")
+      val family_bytes = WorkerCache.retained_bytes (List.filter Storage.is_probe_family (Storage.store_families store))
+      val _ = assert "the host counts the generation fence after index eviction"
+        (fence_bytes = 24 andalso WorkerCache.checked_store_bytes cache >= family_bytes + fence_bytes)
+    in
+      stale_writer ();
+      assert "an older writer cannot recreate the evicted index family" (not (Storage.path_exists index_dir))
     end;

@@ -203,6 +203,9 @@ fun with_store_family_lease store heap f =
 
 val checked_index_prefix = "checked-"
 
+(* Older workers skip entries ending in .lease when evicting families. *)
+fun checked_index_store store = Path.concat (store, "checked-index.lease")
+
 fun checked_generation dir =
   let val path = Path.concat (dir, "current")
   in
@@ -261,6 +264,8 @@ fun store_families store =
   List.filter (fn path => not (Base.has_suffix ".lease" path) andalso
                           (FS.isDir path handle OS.SysErr _ => false)) (HolbuildCache.children store)
 
+fun evictable_store_families store = store_families store @ store_families (checked_index_store store)
+
 (* How many links a host deps heap family's heap has: the store's own, and
    one per tree that holds it.  0 for other families. *)
 fun store_heap_links dir =
@@ -270,17 +275,14 @@ fun store_heap_links dir =
 (* Marked builds keep their probe points and private preloads under this prefix. *)
 val probe_family_prefix = "probe-"
 
-fun checked_family dir =
-  let val name = Path.file dir
-  in String.isPrefix probe_family_prefix name orelse String.isPrefix checked_index_prefix name end
-
+fun is_probe_family path = String.isPrefix probe_family_prefix (Path.file path)
 
 (* A family no tree holds: a deps heap only the store links, or a probe
    family, which has none. *)
 fun unlinked_store_family dir =
   case store_heap_links dir of
       1 => true
-    | 0 => checked_family dir
+    | 0 => is_probe_family dir orelse String.isPrefix checked_index_prefix (Path.file dir)
     | _ => false
 
 fun try_evict_unlinked_store_family dir =

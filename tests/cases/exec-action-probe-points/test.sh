@@ -15,6 +15,7 @@ source "$SCRIPT_DIR/../../lib/remote_exec.sh"
 # points, once their states are stored, and always uploads a log where it ran.
 
 tmpdir=$(make_temp_dir)
+checked_indexes=checkpoint-store/checked-index.lease
 server_pid=""
 coordinator_pid=""
 publish_pid=""
@@ -95,7 +96,7 @@ expect_exec_action built 0 "status=built"
 # Both kinds of cache hit report the surviving checked states and zero saves.
 exec_action_client action-spec --upload --probes-may-follow --check-only ATheory > "$tmpdir/cached-check.batch"
 spec_cached_check=$(action_field "$tmpdir/cached-check.batch" marked:ATheory 4)
-built_index=$(printf '%s\n' "$tmpdir"/worker-built/checkpoint-store/checked-*/current)
+built_index=$(printf '%s\n' "$tmpdir/worker-built/$checked_indexes"/checked-*/current)
 built_index_bytes=$(stat -c %s "$built_index")
 built_host_bytes=$(exec_action_phase_ms built kepthostbytes)
 assert_cached_spec() {
@@ -195,7 +196,7 @@ worker export-failure "$spec_export_failure" --checkout kept
 expect_exec_action export-failure 1 "status=failed" "failure=proof"
 require_grep 'Is a directory' "$tmpdir/export-failure.log"
 require_grep '^holbuild hol-phases holscriptend=' <(log_of export-failure)
-require_grep '^context ' "$tmpdir"/worker-export-failure/checkpoint-store/checked-*/current
+require_grep '^context ' "$tmpdir/worker-export-failure/$checked_indexes"/checked-*/current
 [[ $(exec_action_phase_ms export-failure keptfilebytes) -gt 0 ]]
 [[ $(exec_action_phase_ms export-failure checkpointsaves) -gt 0 ]]
 
@@ -217,7 +218,7 @@ edit_spec() {
   exec_action_client action-spec --upload --probes-may-follow "$@" ATheory > "$tmpdir/$name.batch"
   action_field "$tmpdir/$name.batch" marked:ATheory 4
 }
-index=$(printf '%s\n' "$cache"/checkpoint-store/checked-*/current)
+index=$(printf '%s\n' "$cache/$checked_indexes"/checked-*/current)
 cp "$index" "$tmpdir/built.index"
 sed -i '/^Theorem /i val before_stop = ();' "$source_file"
 sed -n '/^Theorem /,$p' "$project/src/CScript.sml" >> "$source_file"
@@ -265,7 +266,7 @@ check_record failed edit-fail
 run_exec_action_worker edit-pass "$cache" "$spec_pass" "$cwd" --checkout kept
 expect_exec_action edit-pass 0 "status=built"
 cmp "$tmpdir/failed.gen" "$cache/checkpoint-store/$failed_point"
-index=$(printf '%s\n' "$cache"/checkpoint-store/checked-*/current)
+index=$(printf '%s\n' "$cache/$checked_indexes"/checked-*/current)
 pass_family=$(sed -n 's/^family=//p' "$index")
 point_file=${failed_point##*/}
 cmp "$tmpdir/failed.gen" "$cache/checkpoint-store/$pass_family/$point_file"
@@ -276,7 +277,7 @@ host_bytes=$(exec_action_phase_ms edit-pass kepthostbytes)
 saves=$(exec_action_phase_ms edit-pass checkpointsaves)
 (( file_bytes > 0 && host_bytes > file_bytes && saves == 4 ))
 
-index=$(printf '%s\n' "$cache"/checkpoint-store/checked-*/current)
+index=$(printf '%s\n' "$cache/$checked_indexes"/checked-*/current)
 before_family=$(sed -n 's/^family=//p' "$index")
 context_blob=$(awk '$1 == "context" {print $6; exit}' "$index")
 printf '\nval edit_after_saved_contexts = ();\n' >> "$source_file"
@@ -299,7 +300,7 @@ check_record check-only check-only
 
 # Eviction can leave the index after its states are gone. Rechecking the
 # same text recreates the family for probe points, with no new contexts.
-index=$(printf '%s\n' "$cache"/checkpoint-store/checked-*/current)
+index=$(printf '%s\n' "$cache/$checked_indexes"/checked-*/current)
 family=$(sed -n 's/^family=//p' "$index")
 cp "$index" "$tmpdir/before-eviction.index"
 rm -r "$cache/checkpoint-store/$family"
@@ -372,7 +373,7 @@ CHECKED_REMOTE=$remote_url CHECKED_DEPENDENT_SPEC=$spec_d check_record parent-ch
 # Give the reused generation a stale captured parent as if another worker
 # input had won publication. The current child loads the accepted parent.
 dependent_point=$(point_generation dependent hole)
-dependent_index=$(grep -lFx "family=${dependent_point%%/*}" "$cache"/checkpoint-store/checked-*/current)
+dependent_index=$(grep -lFx "family=${dependent_point%%/*}" "$cache/$checked_indexes"/checked-*/current)
 dependent_generation=$cache/checkpoint-store/$dependent_point
 require_grep '^parent P [0-9a-f]\{40\}$' "$dependent_generation"
 cp "$dependent_index" "$tmpdir/dependent.index"
@@ -629,7 +630,7 @@ PY
 
 # Incomplete evidence for a new cone preserves the old index and its own heap.
 empty_cache=$tmpdir/worker-empty-cold
-empty_index=$(printf '%s\n' "$empty_cache"/checkpoint-store/checked-*/current)
+empty_index=$(printf '%s\n' "$empty_cache/$checked_indexes"/checked-*/current)
 cp "$empty_index" "$tmpdir/empty.index"
 old_deps=$(sed -n 's/^deps_key=//p' "$empty_index")
 rmdir "$empty_cache/checkpoint-store/$(sed -n 's/^family=//p' "$empty_index")"
@@ -672,7 +673,7 @@ for share in share-heaps share-deps-heap; do
   fi
   [[ $(exec_action_phase_ms "$share" resdepsn) == 1 ]]
   [[ $(exec_action_phase_ms "$share" checkpointsaves) == 0 ]]
-  shared_index=$(printf '%s\n' "$kept_store"/checked-*/current)
+  shared_index=$(printf '%s\n' "$seed_cache/$checked_indexes"/checked-*/current)
   require_file "$shared_index"
   require_no_grep '^context ' "$shared_index"
   shared_preload=$kept_store/$(sed -n 's/^preload_family=//p' "$shared_index")/deps_loaded.save
@@ -763,7 +764,7 @@ rewind_cache=$tmpdir/worker-cache-cycle-a
 rewind_cwd=$tmpdir/cwd-cache-cycle-a
 run_exec_action_worker cache-cycle-b "$rewind_cache" "$spec_cache_cycle_b" "$rewind_cwd" --checkout rewind
 expect_exec_action cache-cycle-b 0 "status=built"
-rewind_index=$(printf '%s\n' "$rewind_cache"/checkpoint-store/checked-*/current)
+rewind_index=$(printf '%s\n' "$rewind_cache/$checked_indexes"/checked-*/current)
 require_grep "^source=$(sha256sum "$source_file" | cut -d' ' -f1)$" "$rewind_index"
 run_exec_action_worker cache-cycle-return "$rewind_cache" "$spec_a" "$rewind_cwd" --checkout rewind
 expect_exec_action cache-cycle-return 0 "status=cached"

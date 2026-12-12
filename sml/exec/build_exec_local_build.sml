@@ -407,7 +407,7 @@ fun sweep_local_heap_store () =
           else remaining
         end
     val remaining =
-      List.foldl step [] (Checkpoints.store_families (Checkpoints.share_store (HolbuildCache.cache_root ())))
+      List.foldl step [] (Checkpoints.evictable_store_families (Checkpoints.share_store (HolbuildCache.cache_root ())))
     val total =
       List.foldl (fn ({bytes, ...}, sum) => sum + bytes) (0 : Position.int) remaining
   in
