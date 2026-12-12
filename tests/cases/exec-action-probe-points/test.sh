@@ -71,11 +71,17 @@ expect_exec_action built 0 "status=built"
 [[ $(log_of built | tail -n 2 | head -n 1) == $'holbuild probe-point\t'*$'\tstate=saved\t'* ]]
 [[ $(log_of built | grep -c $'^holbuild probe-point\t') == 1 ]]
 
-# The same marked action again is served from the cache: it runs nothing,
-# uploads no log and reports no point.
-worker cached "$spec_a"
-expect_exec_action cached 0 "status=cached"
-require_no_grep '^log=' "$tmpdir/cached.result"
+# Both kinds of cache hit report the surviving checked states and zero saves.
+exec_action_client action-spec --upload --probes-may-follow --check-only ATheory > "$tmpdir/cached-check.batch"
+spec_cached_check=$(action_field "$tmpdir/cached-check.batch" marked:ATheory 4)
+for spec in "$spec_a" "$spec_cached_check"; do
+  run_exec_action_worker cached "$tmpdir/worker-built" "$spec" "$tmpdir/cwd-built" --checkout kept
+  expect_exec_action cached 0 "status=cached"
+  require_no_grep '^log=' "$tmpdir/cached.result"
+  [[ $(exec_action_phase_ms cached keptfilebytes) == "$(exec_action_phase_ms built keptfilebytes)" ]]
+  [[ $(exec_action_phase_ms cached kepthostbytes) == "$(exec_action_phase_ms built kepthostbytes)" ]]
+  [[ $(exec_action_phase_ms cached checkpointsaves) == 0 ]]
+done
 
 worker failed "$spec_b" --inline-log
 expect_exec_action failed 1 "status=failed" "failure=proof"
@@ -139,6 +145,29 @@ require_grep 'holbuild proof-execution user message' "$tmpdir/echoed.log"
 require_no_grep 'holbuild proof-executions-v1' "$tmpdir/echoed.log"
 require_no_grep 'holbuild proof-execution\\t\|holbuild probe-point\\t' "$tmpdir/echoed.log"
 require_no_grep 'holbuild probe-points-end' "$tmpdir/echoed.log"
+
+# The script can finish and save a context before the exporter fails.
+cat > "$project/src/ExportFailureScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "ExportFailure";
+
+Theorem export_failure_thm:
+  T
+Proof
+  ACCEPT_TAC TRUTH
+QED
+
+val _ = OS.FileSys.mkDir ".hol/objs/ExportFailureTheory.dat";
+SML
+exec_action_client action-spec --upload --probes-may-follow ExportFailureTheory > "$tmpdir/export-failure.batch"
+spec_export_failure=$(action_field "$tmpdir/export-failure.batch" marked:ExportFailureTheory 4)
+worker export-failure "$spec_export_failure" --checkout kept
+expect_exec_action export-failure 1 "status=failed" "failure=proof"
+require_grep 'Is a directory' "$tmpdir/export-failure.log"
+require_grep '^holbuild hol-phases holscriptend=' <(log_of export-failure)
+require_grep '^context ' "$tmpdir"/worker-export-failure/checkpoint-store/checked-*/current
+[[ $(exec_action_phase_ms export-failure keptfilebytes) -gt 0 ]]
+[[ $(exec_action_phase_ms export-failure checkpointsaves) -gt 0 ]]
 
 worker killed "$(action_field "$tmpdir/batch.txt" marked:CTheory 4)"
 expect_exec_action killed 3 "status=failed" "failure=internal"

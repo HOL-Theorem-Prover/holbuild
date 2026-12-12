@@ -393,9 +393,10 @@ The switch is off by default and in no cache key; a build without it prints no
 handle and saves no extra state.
 
 A worker keeps the latest accepted marked check for its checkout, including
-declaration timings and any saved contexts that still match the script prefix
-and dependency outputs and whose chain is still in the store. A proof failure
-can keep contexts saved before it. Marked check-only runs keep their dependency
+declaration timings and any saved contexts that still end a declaration, match
+the script prefix and dependency outputs, and have a complete saved chain.
+A failure in the script or during export can keep contexts saved before it.
+Marked check-only runs keep their dependency
 heap and contexts on the worker. A new heap must match the one captured before
 the script ran. A later marked check with matching dependency outputs can load
 the heap even if the earlier run saved no context. A failed check can still
@@ -2643,7 +2644,8 @@ Supervisors can set `HOLBUILD_COMMAND_RECORD` to a destination file and
 The PID check keeps inherited settings from overwriting a parent's record.
 Marked worker results also report `keptfilebytes` for the checkout's
 referenced checkpoint files, `kepthostbytes` for the worker's checked-state
-store, and `checkpointsaves` for fresh saves made by the action.
+store, and `checkpointsaves` for fresh saves made by the action. A worker
+cache hit reports the current retained bytes and zero saves.
 Worker phase sums overlap across actions and within nested phases; they
 are not command wall time or CPU time. Worker timestamp spans permit a
 wall-time analysis when clocks are synchronized. Deferred checkpoint

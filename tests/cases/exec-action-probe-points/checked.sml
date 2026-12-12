@@ -24,6 +24,11 @@ val spec = Inputs.parse_action_spec blob expected;
 val passing_spec = Inputs.parse_action_spec blob passing;
 val source = read "project/src/AScript.sml";
 val failed_source = read "failed.sml";
+val _ = HolbuildDependencies.configure_analyser_for_holdir (env "CHECKED_HOLDIR");
+fun declaration_ends text =
+  let val path = Path.concat (dir, "checked-declarations.sml")
+      val _ = Base.write_text path text
+  in map #2 (#declarations (HolbuildTheorySpans.scan_with_proof_ir_plans true path text)) end;
 val original = if failed then failed_source else source;
 val edit = size (read "first.sml");
 val identity = {package = #package spec, relative_path = #path (#source spec)};
@@ -66,7 +71,6 @@ fun resume_point slot inputs (state : Checked.state) proof_timeout (hole : Check
     val replay = Path.concat (dir, "replay")
     val holdir = env "CHECKED_HOLDIR"
     val tc = {holdir = holdir, maxheap = NONE, kernel_variant = HolbuildToolchain.StandardKernel}
-    val _ = HolbuildDependencies.configure_analyser_for_holdir holdir
     val policy = Inputs.spec_policy passing_spec
     val passing_action = Inputs.spec_theory_action replay passing_spec {deps_key = deps_key, loads = []}
     val checkpoint_root = Path.concat (replay, "checkpoints")
@@ -160,13 +164,15 @@ fun resume_point slot inputs (state : Checked.state) proof_timeout (hole : Check
     val _ = assert "the second failure came from the immutable state" (!resumed_failure)
     val _ = assert "a new failed point is stored from the restored ancestry"
       (List.exists (String.isSuffix ".gen") (Storage.children edit_dir))
+    val ends = declaration_ends source
     fun observe {context_paths, resumed_chain, declaration_path, handles, resume_before, source_hash, saves_before_contexts = _} =
       let val points = Checked.read_points store (Actions.probe_family deps_key source_hash)
              {action = passing_action, deps_output_key = deps_output_key, handles = handles}
       in ignore (Checked.write slot
         {generation = Actions.run_stamp (Time.now ()), attempt = "resumed", inputs = inputs, action = passing_action,
          source = source, source_hash = source_hash, context_paths = context_paths, resumed_chain = resumed_chain, evidence = Checked.read_evidence declaration_path,
-         points = points, deps_output_key = deps_output_key, heap_key = heap_key, resume_before = resume_before, proof_timeout = timeout,
+         points = points, deps_output_key = deps_output_key, heap_key = heap_key, resume_before = resume_before,
+         declaration_ends = ends, proof_timeout = timeout,
          preload_family = NONE})
       end
     val boundary = run policy passing_action source point (SOME observe)
@@ -176,7 +182,7 @@ fun resume_point slot inputs (state : Checked.state) proof_timeout (hole : Check
         #attempt record = "resumed" andalso
         (case Checked.select_context slot record
                 {action = passing_action, source = source, first_changed = boundary, deps_output_key = deps_output_key,
-                 heap_key = heap_key, requested_timeout = timeout} of
+                 heap_key = heap_key, declaration_ends = ends, requested_timeout = timeout} of
              SOME context => #boundary context = boundary andalso #parents context = [parent]
            | NONE => false)) = SOME true);
     assert "a resume keeps the timings and kept flags for earlier declarations"
@@ -233,23 +239,25 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
                                  source_size = Int.toLarge (size source)}
       val _ = assert "recorded parts reconstruct the normal action text and spec"
         (assembled_key = #input_key passing_spec andalso action_text = #action_text passing_spec andalso assembled = passing)
+      val source_ends = declaration_ends source
+      val failure_ends = declaration_ends failed_source
       val {boundary, reference, ...} = valOf (Checked.select_context slot record
         {action = action, source = if failed then source else failed_source, first_changed = edit, deps_output_key = cone_key,
-         heap_key = heap_key, requested_timeout = timeout})
+         heap_key = heap_key, declaration_ends = if failed then source_ends else failure_ends, requested_timeout = timeout})
       val _ = assert "an edit below a checked context selects the unchanged prefix"
         (#boundary context = boundary andalso boundary <= edit andalso Storage.file_exists (Path.concat (dir, reference)))
       val _ = assert "changed cone excludes a context"
         (not (Option.isSome (Checked.select_context slot record
           {action = action, source = source, first_changed = edit, deps_output_key = "changed",
-           heap_key = heap_key, requested_timeout = timeout})))
+           heap_key = heap_key, declaration_ends = source_ends, requested_timeout = timeout})))
       val _ = assert "a changed exact heap key excludes a context"
         (not (Option.isSome (Checked.select_context slot record
           {action = action, source = source, first_changed = edit, deps_output_key = cone_key,
-           heap_key = "different exact heap", requested_timeout = timeout})))
+           heap_key = "different exact heap", declaration_ends = source_ends, requested_timeout = timeout})))
       val _ = List.app (fn changed => assert "changed dependency context or source identity excludes a context"
         (not (Option.isSome (Checked.select_context slot record
           {action = changed, source = source, first_changed = edit, deps_output_key = cone_key,
-           heap_key = heap_key, requested_timeout = timeout}))))
+           heap_key = heap_key, declaration_ends = source_ends, requested_timeout = timeout}))))
         [with_context_identity action "changed dependency context" (#inputs_key action) (#source_name action),
          with_context_identity action deps_key (SOME "changed extra inputs") (#source_name action),
          with_context_identity action deps_key (#inputs_key action) "changed.sml"]
@@ -263,7 +271,7 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
       else
         let
           val selection = {action = action, source = source, first_changed = edit,
-                           deps_output_key = cone_key, heap_key = heap_key, requested_timeout = timeout}
+                           deps_output_key = cone_key, heap_key = heap_key, declaration_ends = source_ends, requested_timeout = timeout}
           val unrelated = "a state from another checkout"
           val unrelated_path = Path.concat (dir, HolbuildHash.string_sha256 unrelated)
           fun file_bytes () = Checked.with_retained_paths slot WorkerCache.retained_bytes
@@ -282,22 +290,40 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
             (assert "selection skips a context whose state blob is gone"
                (Option.map #reference (Checked.select_context slot record selection) <> SOME reference)
              before restore ()) handle e => (restore (); raise e)
-          fun write generation heap proof_timeout text = ignore (Checked.write slot
+          fun write generation heap proof_timeout text ends = ignore (Checked.write slot
             {generation = StringCvt.padLeft #"0" 24 generation, attempt = attempt, inputs = inputs, action = action,
              source = text, source_hash = HolbuildHash.string_sha256 text, context_paths = [], resumed_chain = [], resume_before = edit,
-             evidence = empty_evidence,
+             evidence = empty_evidence, declaration_ends = ends,
              points = [], deps_output_key = cone_key, heap_key = heap, proof_timeout = proof_timeout, preload_family = NONE})
           fun current () = valOf (Checked.with_record slot #source_hash)
-          val _ = write "1" heap_key timeout failed_source
+          val _ = write "1" heap_key timeout failed_source failure_ends
           val _ = assert "an older generation cannot replace the current one" (current () = source_hash)
-          val _ = write "899999999999999999999999" heap_key NONE failed_source
+          val last = foldl (fn (c : Checked.state, prev : Checked.state) =>
+                            if #boundary c > #boundary prev then c else prev) context contexts
+          val stop = #boundary last
+          val extended = String.substring (source, 0, stop) ^ ";" ^ String.extract (source, stop, NONE)
+          val extended_ends = declaration_ends extended
+          val _ = assert "the extension changes the last declaration's end"
+            (stop > boundary andalso not (List.exists (fn last => last = stop) extended_ends))
+          val _ = assert "an edit at a valid declaration end can reuse its context"
+            (Option.map #reference (Checked.select_context slot record
+              {action = action, source = source, first_changed = stop, deps_output_key = cone_key, heap_key = heap_key,
+               declaration_ends = source_ends, requested_timeout = timeout}) = SOME (#reference last))
+          val _ = assert "a matching prefix without a declaration end cannot be selected"
+            (Option.map #reference (Checked.select_context slot record
+              {action = action, source = extended, first_changed = stop, deps_output_key = cone_key, heap_key = heap_key,
+               declaration_ends = extended_ends, requested_timeout = timeout}) <> SOME (#reference last))
+          val _ = write "899999999999999999999999" heap_key NONE extended extended_ends
+          val _ = assert "a matching prefix without a declaration end cannot be carried"
+            (Checked.with_record slot (fn new => not (List.exists (fn state => #boundary state = stop) (#contexts new))) = SOME true)
+          val _ = write "919999999999999999999999" heap_key NONE failed_source failure_ends
           val _ = assert "a newer generation replaces the current one"
             (current () = HolbuildHash.string_sha256 failed_source)
           val _ = assert "the new index still selects a valid context that was not saved again"
             (Checked.with_record slot (fn new =>
               Option.map #reference (Checked.select_context slot new
                 {action = action, source = failed_source, first_changed = edit, deps_output_key = cone_key,
-                 heap_key = heap_key, requested_timeout = timeout})) =
+                 heap_key = heap_key, declaration_ends = failure_ends, requested_timeout = timeout})) =
              SOME (SOME reference))
           val carried_leaf = valOf (Checked.with_record slot (fn new =>
             Path.concat (Path.concat (store, #family new), reference)))
@@ -307,8 +333,8 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
           val _ = assert "a carried context keeps its original timeout compatibility"
             (Checked.with_record slot (fn new =>
               isSome (Checked.select_context slot new {action = action, source = failed_source, first_changed = edit,
-                deps_output_key = cone_key, heap_key = heap_key, requested_timeout = strict})) = SOME false)
-          val _ = write "999999999999999999999999" "different exact heap" NONE failed_source
+                deps_output_key = cone_key, heap_key = heap_key, declaration_ends = failure_ends, requested_timeout = strict})) = SOME false)
+          val _ = write "999999999999999999999999" "different exact heap" NONE failed_source failure_ends
           val _ = assert "a changed exact heap key cannot carry a context"
             (Checked.with_record slot (null o #contexts) = SOME true)
           val _ = assert "replacement and eviction respect the prior family's lease"
@@ -330,7 +356,7 @@ val _ =
           val _ = Checked.write slot
             {generation = "899999999999999999999999", attempt = "old", inputs = inputs, action = action,
              source = source, source_hash = HolbuildHash.string_sha256 source, context_paths = [], resumed_chain = [], resume_before = 0,
-             evidence = empty_evidence,
+             evidence = empty_evidence, declaration_ends = [],
              points = [], deps_output_key = "unused", heap_key = "unused", proof_timeout = timeout, preload_family = NONE}
         in
           assert "an older writer cannot resurrect an evicted index" (Checked.with_record slot #source_hash = NONE)

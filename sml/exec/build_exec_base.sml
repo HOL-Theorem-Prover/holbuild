@@ -1006,6 +1006,7 @@ fun phase_mark_line name =
 val script_start_file = "holbuild-script-start.sml"
 val generated_script_file = ".hol/holbuild-script.sml"
 val script_active_file = ".hol/holbuild-script-active"
+val script_finished_file = ".hol/holbuild-script-finished"
 
 fun write_theory_script_start time_declarations path source_file =
   (* QUse checks for parse errors after evaluating the translated declaration.
@@ -1034,7 +1035,7 @@ fun write_theory_script_start time_declarations path source_file =
      "    if !HolbuildQUseFailOnError andalso QUse.hadError () then " ^
        (if time_declarations then "(" ^ abort ^ "OS.Process.exit OS.Process.failure)" else "OS.Process.exit OS.Process.failure") ^
        " else ());",
-     "  if marked then OS.FileSys.remove active else ();",
+     "  if marked then OS.FileSys.rename {old = active, new = " ^ HolbuildToolchain.sml_string script_finished_file ^ "} else ();",
      "  HOLFileSys.closeIn input",
      "end;", ""]))
   end

@@ -963,6 +963,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked early_f
     val mldeps_report = Path.concat(stage, "holbuild-theory-mldeps.txt")
     val timeout_marker = Path.concat(stage, "holbuild-tactic-timeout.txt")
     val script_active = Path.concat(stage, Base.script_active_file)
+    val script_finished = Path.concat(stage, Base.script_finished_file)
     val log_dir = getOpt (speculative_log, Storage.current_log_dir root (#package action) logical)
     val checkpoint_base = action_checkpoint_base checkpoint_root action
     val deps_key = #deps_key action
@@ -984,7 +985,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked early_f
         ensure_theorem_checkpoint_parents theorem_checkpoints
       else ()
     val _ = Base.remove_file timeout_marker
-    val _ = if ProofSetup.probe_points_enabled policy then Base.remove_file script_active else ()
+    val _ = if ProofSetup.probe_points_enabled policy then (Base.remove_file script_active; Base.remove_file script_finished) else ()
     val probe_config = Path.concat(stage, Base.probe_config_file)
     val probe_store = Storage.share_store (HolbuildCache.cache_root ())
     val probe_points_dir = checkpoint_base ^ ".points"
@@ -1304,12 +1305,13 @@ fun run_theory_action_once check_cancelled observe_child observe_checked early_f
       if ProofSetup.promotes_preload policy then Base.remove_file (Base.promote_scratch_path preload) else ()
     val running_child = ref (NONE : TheoryCache.child_observation ref option)
     fun track_child observation = (running_child := SOME observation; observe_child observation)
-    fun script_failed () =
-      Storage.file_exists script_active andalso not (Storage.file_exists probe_failure) andalso
+    fun child_exited_with_error () =
       (case Option.mapPartial (fn child => #outcome (!child)) (!running_child) of
            SOME {status, ...} =>
              (case Posix.Process.fromStatus status of Posix.Process.W_EXITSTATUS code => code <> 0w0 | _ => false)
          | NONE => false)
+    fun script_failed () =
+      Storage.file_exists script_active andalso not (Storage.file_exists probe_failure) andalso child_exited_with_error ()
     fun run_child () =
       case attached of
           SOME join =>
@@ -1366,7 +1368,8 @@ fun run_theory_action_once check_cancelled observe_child observe_checked early_f
            val invalid_state = TheoryCache.invalid_checkpoint_retryable base_context (#context run_spec) msg
            val invalid_point = isSome point andalso resume_mismatch msg
            val invalid_prefix = if invalid_state orelse invalid_point then NONE else failed_prefix_to_discard msg
-           val checked = not invalid_state andalso not invalid_point andalso not (isSome invalid_prefix) andalso script_failed ()
+           val checked = not invalid_state andalso not invalid_point andalso not (isSome invalid_prefix) andalso
+             (script_failed () orelse (Storage.file_exists script_finished andalso child_exited_with_error ()))
          in
            (if Storage.file_exists build_log then finish_probe_points checked else ())
            handle Base.Error reason => raise Base.Error (msg ^ "\n" ^ reason);

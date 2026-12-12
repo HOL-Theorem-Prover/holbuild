@@ -429,10 +429,11 @@ sig
   val with_retained_paths : slot -> (string list -> 'a) -> 'a option
   val select_context : slot -> record ->
     {action : Base.theory_action, source : string, first_changed : int, deps_output_key : string,
-     heap_key : string, requested_timeout : real option} -> state option
+     heap_key : string, declaration_ends : int list, requested_timeout : real option} -> state option
   val write : slot -> {generation : string, attempt : string, inputs : inputs, action : Base.theory_action, source : string, source_hash : string,
                        context_paths : {start : int, boundary : int, path : string} list,
-                       resumed_chain : string list, resume_before : int, evidence : evidence, points : state list,
+                       resumed_chain : string list, resume_before : int, declaration_ends : int list,
+                       evidence : evidence, points : state list,
                        deps_output_key : string, heap_key : string, proof_timeout : real option, preload_family : string option} -> unit
 end =
 struct
@@ -598,13 +599,14 @@ struct
     ProofSetup.script_prefix_key (#inputs_key action) (ProofSetup.nondefault_source_name action)
 
   fun matching_contexts store ({contexts, inputs, family, heap_key = saved_heap_key, ...} : record)
-                        {action, source, first_changed, deps_output_key, heap_key, requested_timeout} =
+                        {action, source, first_changed, deps_output_key, heap_key, declaration_ends, requested_timeout} =
     if saved_heap_key <> SOME heap_key orelse #runtime (#spec_parts inputs) <> ProofSetup.runtime_identity () then []
     else
     let
+      val ends = Redblackset.addList (Redblackset.empty Int.compare, declaration_ends)
       val candidates =
         List.filter (fn (context : state) =>
-          #boundary context <= first_changed andalso #boundary context <= size source andalso
+          #boundary context <= first_changed andalso Redblackset.member (ends, #boundary context) andalso
           #deps_key context = #deps_key action andalso #deps_output_key context = deps_output_key andalso
           (case #kind context of Context timeout => TheoryCache.timeout_satisfies requested_timeout timeout
                                | _ => false)) contexts
@@ -718,7 +720,7 @@ struct
 
   fun write (slot as {store, path, high_water} : slot)
             {generation, attempt, inputs, action : Base.theory_action, source, source_hash, context_paths, resumed_chain,
-             resume_before, evidence : evidence, points, deps_output_key, heap_key, proof_timeout, preload_family} =
+             resume_before, declaration_ends, evidence : evidence, points, deps_output_key, heap_key, proof_timeout, preload_family} =
     let
       val family = TheoryActions.probe_family (#deps_key action) source_hash
       val directory = Path.concat (store, family)
@@ -740,7 +742,7 @@ struct
                     not (Redblackset.member (fresh_boundaries, #boundary state)))
                   (matching_contexts store prior {action = action, source = source,
                       first_changed = size source, deps_output_key = deps_output_key, heap_key = heap_key,
-                      requested_timeout = proof_timeout})
+                      declaration_ends = declaration_ends, requested_timeout = proof_timeout})
                 val _ = List.app (fn (state : state) => List.app (fn (_, sha) =>
                   TheoryActions.link_store_blob store previous family sha) (#files state)) valid
               in valid end)

@@ -511,6 +511,17 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     fun finish_checked accepted =
       let val finish = !pending_checked
       in pending_checked := (fn _ => ()); finish accepted end
+    fun measure_checked identity before_read =
+      Shared.Checked.with_slot cache checkout identity (fn slot =>
+        (before_read slot; Option.getOpt (Shared.Checked.with_retained_paths slot WorkerCache.retained_bytes, 0)))
+      handle e => (Base.warn ("could not measure the retained checked index: " ^ General.exnMessage e); 0)
+    fun record_checked_bytes file_bytes saves =
+      let val host_bytes = WorkerCache.checked_store_bytes cache
+      in
+        phases := ("keptfilebytes", Position.toLarge file_bytes) ::
+                  ("kepthostbytes", Position.toLarge host_bytes) ::
+                  ("checkpointsaves", LargeInt.fromInt saves) :: !phases
+      end
     fun final_failure kind =
       List.exists (fn final => kind = final)
         [Inputs.ProofFailure, Inputs.TacticTimeoutFailure, Inputs.ScriptFailure, Inputs.TimeoutFailure]
@@ -964,6 +975,11 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           phase "cutoff" (fn () =>
             Inputs.action_already_done known remote root spec orelse
             Run.reuse_earlier_build known remote root spec {alias = true} (earlier ()))
+        fun cached () =
+          (if #probe_points spec then
+             record_checked_bytes (measure_checked {package = #package spec, relative_path = #path (#source spec)} (fn _ => ())) 0
+           else ();
+           "cached")
       in
         if done then
           (* The entry may have come from the worker's local cache, so make
@@ -972,10 +988,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
              that each fits its parents, as no heap vouches for them here. *)
           (discard_preloaded [];
            install_light spec tc cutoff;
-           if #check_only spec then "cached"
+           if #check_only spec then cached ()
            else if restored_again () then
              (phase "check" (fn () => phase "publish" (fn () => Inputs.check_remote_publication remote root spec));
-              "cached")
+              cached ())
            else build spec tc forced cutoff NONE false)
         else if pipelined then
           or_plain (fn () => build spec tc forced cutoff NONE true)
@@ -1501,28 +1517,18 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                                   {generation = Actions.run_stamp start, attempt = attempt_id,
                                    inputs = Shared.Checked.inputs (!marked_spec) spec (valOf (#deps checkpoints)),
                                    action = action, source = original_source, source_hash = source_hash, context_paths = context_paths,
-                                   resumed_chain = resumed_chain, resume_before = resume_before, evidence = evidence,
+                                   resumed_chain = resumed_chain, resume_before = resume_before,
+                                   declaration_ends = map #2 (#declarations checkpoints), evidence = evidence,
                                    points = points, deps_output_key = deps_output_key, heap_key = checked_heap_key (),
                                    proof_timeout = ProofSetup.tactic_timeout policy, preload_family = preload_family}
                               | NONE => Base.warn "not retaining the deps-loaded heap or its checked index: it doesn't match the verified preload"
                           else ()
                         end
-                fun publish_and_measure slot =
-                  let val _ = publish slot handle e => Base.warn ("could not retain checked states: " ^ General.exnMessage e)
-                  in Option.getOpt (Shared.Checked.with_retained_paths slot WorkerCache.retained_bytes, 0) end
+                fun publish_checked slot =
+                  publish slot handle e => Base.warn ("could not retain checked states: " ^ General.exnMessage e)
                 fun finish false = ()
                   | finish true =
-                      let
-                        val file_bytes =
-                          Shared.Checked.with_slot cache checkout identity publish_and_measure
-                          handle e => (Base.warn ("could not measure the retained checked index: " ^ General.exnMessage e);
-                                       0)
-                        val host_bytes = WorkerCache.checked_store_bytes cache
-                      in
-                        phases := ("keptfilebytes", Position.toLarge file_bytes) ::
-                                  ("kepthostbytes", Position.toLarge host_bytes) ::
-                                  ("checkpointsaves", LargeInt.fromInt (length context_paths + saves_before_contexts)) :: !phases
-                      end
+                      record_checked_bytes (measure_checked identity publish_checked) (length context_paths + saves_before_contexts)
               in
                 finish_checked false;
                 Checkpoints.lease_store_family store family;
