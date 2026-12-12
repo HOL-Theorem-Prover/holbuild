@@ -613,7 +613,8 @@ struct
 
   fun matching_contexts store ({contexts, inputs, family, heap_key = saved_heap_key, ...} : record)
                         {action, source, first_changed, deps_output_key, heap_key, declaration_ends, requested_timeouts} =
-    if saved_heap_key <> SOME heap_key orelse #runtime (#spec_parts inputs) <> ProofSetup.runtime_identity () then []
+    if not (null (#extra_outputs action)) orelse saved_heap_key <> SOME heap_key orelse
+       #runtime (#spec_parts inputs) <> ProofSetup.runtime_identity () then []
     else
     let
       val ends = Redblackset.addList (Redblackset.empty Int.compare, declaration_ends)
@@ -1393,16 +1394,11 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
            | e => (lookup := (case e of HolbuildRemoteCache.Unavailable _ => "unavailable" | _ => "stale");
                    Base.warn ("could not restore the shared heap: " ^ General.exnMessage e);
                    wipe (); no_files)
-    val standalone_pending =
-      ref (resumes andalso not (#heap_only ctx) andalso List.exists (fn c => #kind c = "failed_prefix") candidates)
-    fun standalone_once () =
-      if !standalone_pending then (standalone_pending := false; try_standalone ()) else NONE
-    fun try_heap_with_prefix heap =
-      case (standalone_once ()
-            handle HolbuildRemoteCache.Unavailable msg =>
-              (Base.warn ("could not look up standalone failed prefix: " ^ msg); NONE)) of
-          SOME standalone => standalone
-        | NONE => try_heap heap
+    fun or_standalone (restored as {files = [], ...}) =
+          (case (if resumes andalso not (#heap_only ctx) then try_standalone () else NONE) of
+               SOME standalone => standalone
+             | NONE => restored)
+      | or_standalone restored = restored
     fun restore_record heap text =
       let
         val path = local_record_path store heap (#record_key ctx)
@@ -1499,7 +1495,7 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
                fun rest resumable =
                  case first_window heap resumable of
                      SOME restored => restored
-                   | NONE => if modules_given_up () then given_up () else try_heap_with_prefix heap
+                   | NONE => if modules_given_up () then given_up () else try_heap heap
                fun leading_prefixes (c :: cs) =
                      if #kind c = "failed_prefix"
                      then let val (prefixes, others) = leading_prefixes cs in (c :: prefixes, others) end
@@ -1548,11 +1544,11 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
                 val _ = modules_ok := SOME true
                 val restored = case try_local_record heap of
                                    SOME restored => restored
-                                 | NONE => try_heap_with_prefix heap
+                                 | NONE => try_heap heap
               in
                 if Option.isSome (#heap restored) then
                   (lookup := "staged"; add_restore_step "rststagedn" 1; SOME restored)
-                else (modules_ok := NONE; if null (#files restored) then NONE else SOME restored)
+                else (modules_ok := NONE; NONE)
               end
           end
         fun try_marker marker =
@@ -1588,8 +1584,7 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
                    case heap of NONE => no_files | SOME entry => restore_heap entry
                  end)
         | SOME entry => (lookup := "hit"; restore_heap entry)
-    val {heap, files} =
-      if null (#files initial) then Option.getOpt (standalone_once (), initial) else initial
+    val {heap, files} = or_standalone initial
   in
     shared_heap_line "lookup" theory heap_key (!lookup);
     {heap = heap, files = files, stale = !stale, missing = !missing, poisoned = !poisoned,

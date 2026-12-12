@@ -2423,9 +2423,10 @@ the remote cache. For an unmarked build, the worker restores the latest checkpoi
 another worker published for the theory's source, the way a local build
 picks one: the last theorem or definition context whose source prefix is
 unchanged, or a failed proof's prefix, with a timeout at least as strict as
-the spec's. If there's no compatible checkpoint with that heap, it tries the
-theory's standalone failed prefix, then uses the dependency heap alone or
-loads dependencies cold. After the build, successful or not, it publishes
+the spec's. If there's no compatible checkpoint with that heap, it uses the
+dependency heap alone. If it restores neither a checkpoint nor a usable
+heap, it tries the theory's standalone failed prefix before loading
+dependencies cold. After the build, successful or not, it publishes
 its heap if no other worker's is, and
 then, when the heap under them is the published one, the checkpoints it
 saved. A passing action publishes them after reporting its result. A failed

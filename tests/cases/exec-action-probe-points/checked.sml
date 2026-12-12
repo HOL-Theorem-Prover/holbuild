@@ -24,6 +24,10 @@ val expected = blob (env (if failed then "CHECKED_SPEC_FAILURE" else "CHECKED_SP
 val passing = blob (env "CHECKED_SPEC_PASS");
 val spec = Inputs.parse_action_spec blob expected;
 val passing_spec = Inputs.parse_action_spec blob passing;
+val header_end = size (hd (HolbuildKVCodec.lines passing)) + 1;
+val output_spec = Inputs.parse_action_spec blob
+  (String.substring (passing, 0, header_end) ^ "output extra kept-extra.txt\n" ^
+   String.extract (passing, header_end, NONE));
 val source = read "project/src/AScript.sml";
 val failed_source = read "failed.sml";
 val _ = HolbuildDependencies.configure_analyser_for_holdir (env "CHECKED_HOLDIR");
@@ -89,13 +93,15 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
        continuation_ok = valOf continuation_ok}
     val point = resume (#start state) saved_chain
     val deps_output_key = #deps_output_key state
+    val children = ref 0
     fun run policy (action : Base.theory_action) text (point : Actions.failed_point_resume) observe =
       let
+        val _ = children := 0
         val _ = Base.ensure_parent (#source_file action)
         val _ = Base.write_text (#source_file action) text
         val {boundaries, theorem_checkpoints, declaration_checkpoints, termination_diagnostics, declarations, ...} =
           LocalBuild.action_checkpoints tc policy checkpoint_root action text
-        val _ = Actions.run_theory_action (fn () => ()) (fn _ => ()) observe NONE NONE false policy
+        val _ = Actions.run_theory_action (fn () => ()) (fn _ => children := !children + 1) observe NONE NONE false policy
           tc replay checkpoint_root (HolbuildBuildExecTheoryCache.toolchain_base_context tc)
           (SOME point) action {original_source = text, script_source = text}
           boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations
@@ -106,13 +112,20 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
     val strict_policy = Inputs.spec_policy strict_spec
     val heavy_spec = Inputs.parse_action_spec blob (blob (env "CHECKED_SPEC_HEAVY"))
     val heavy_policy = Inputs.spec_policy heavy_spec
-    fun check_from_source label policy action text point =
-      ignore (run policy action text point (SOME (fn {publishable, resume_before, ...} => if publishable then assert label (resume_before = 0) else ())))
-    val _ = check_from_source "a stricter request checks the prefix instead of loading the looser point"
+    fun check_from_source label expected_children policy action text point =
+      let
+        val checked = ref false
+        val _ = run policy action text point (SOME (fn {publishable, resume_before, ...} =>
+          if publishable then checked := resume_before = 0 else ()))
+      in
+        assert label (!checked);
+        assert (label ^ ": launched " ^ Int.toString (!children) ^ " children") (!children = expected_children)
+      end
+    val _ = check_from_source "a stricter request checks the prefix instead of loading the looser point" 1
       strict_policy passing_action source point
-    val _ = check_from_source "a tighter heavy timeout alone requires replaying the source"
+    val _ = check_from_source "a tighter heavy timeout alone requires replaying the source" 1
       heavy_policy passing_action source point
-    val _ = check_from_source "a different source name requires replaying the source"
+    val _ = check_from_source "a different source name requires replaying the source" 1
       policy (with_context_identity passing_action deps_key (#inputs_key passing_action) "moved.sml") source point
     fun replace text from to =
       let val pos = valOf (HolbuildBuildExecTheoryCache.find_substring from text)
@@ -125,21 +138,17 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
        raise Fail "the changed theorem passed using the old goal")
       handle Base.Error _ =>
         assert "the changed theorem was checked from source" (!checked_changed_statement)
-    val _ = check_from_source "a changed declaration above the point requires replaying the source"
+    val _ = check_from_source "a changed declaration above the point requires replaying the source" 1
       policy passing_action (replace source "val tail_value = 1;" "val tail_value = 2;") point
-    val _ = check_from_source "an unusable point retries from source" policy passing_action source
+    val _ = check_from_source "an unusable point retries from source" 2 policy passing_action source
       (resume (#start state) (chain family hole))
-    val _ = check_from_source "a point whose state vanished retries from source" policy passing_action source
+    val _ = check_from_source "a point whose state vanished retries from source" 2 policy passing_action source
       (resume (#start state) [Path.concat (replay, "missing-point.save")])
     val _ =
       let
         val text = source ^ "\nval _ = TextIO.closeOut (TextIO.openOut \"kept-extra.txt\");\n"
-        val header_end = size (hd (HolbuildKVCodec.lines passing)) + 1
-        val spec = Inputs.parse_action_spec blob
-          (String.substring (passing, 0, header_end) ^ "output extra kept-extra.txt\n" ^
-           String.extract (passing, header_end, NONE))
-        val action = Inputs.spec_theory_action replay spec {deps_key = deps_key, loads = []}
-      in check_from_source "a declared output requires replaying the source" policy action text point end
+        val action = Inputs.spec_theory_action replay output_spec {deps_key = deps_key, loads = []}
+      in check_from_source "a declared output requires replaying the source" 1 policy action text point end
     val still_failing = failed_source ^ "\nval after_failure = ();\n"
     val edited_hash = HolbuildHash.string_sha256 still_failing
     val {spec = edited_spec_text, ...} = Checked.assemble inputs
@@ -264,6 +273,12 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
          heap_key = heap_key, declaration_ends = if failed then source_ends else failure_ends, requested_timeouts = timeouts})
       val _ = assert "an edit below a checked context selects the unchanged prefix"
         (#boundary context = boundary andalso boundary <= edit andalso Storage.file_exists (Path.concat (dir, reference)))
+      val output_action = Inputs.spec_theory_action "" output_spec {deps_key = deps_key, loads = []}
+      val _ = assert "a declared output excludes a context at an unchanged prefix"
+        (not (Option.isSome (Checked.select_context slot record
+          {action = output_action, source = if failed then source else failed_source, first_changed = edit,
+           deps_output_key = cone_key, heap_key = heap_key, declaration_ends = if failed then source_ends else failure_ends,
+           requested_timeouts = timeouts})))
       val _ = assert "changed cone excludes a context"
         (not (Option.isSome (Checked.select_context slot record
           {action = action, source = source, first_changed = edit, deps_output_key = "changed",

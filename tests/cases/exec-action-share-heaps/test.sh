@@ -1001,7 +1001,7 @@ Ancestors bool
 Theorem u1:
   T
 Proof
-  simp[]
+  ${2:-simp[]}
 QED
 
 Theorem u2:
@@ -1013,10 +1013,12 @@ SML
 }
 write_action_theorem "$project" V U v 'ACCEPT_TAC TRUTH'
 export_u() {
-  (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$shared_url" action-spec --upload VTheory) \
-    > "$tmpdir/u-$1.batch"
-  spec_u=$(action_field "$tmpdir/u-$1.batch" share:UTheory 4)
-  [[ -n "$spec_u" ]] || { cat "$tmpdir/u-$1.batch" >&2; exit 1; }
+  local name=$1
+  shift
+  (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$shared_url" action-spec --upload "$@") \
+    > "$tmpdir/u-$name.batch"
+  spec_u=$(action_field "$tmpdir/u-$name.batch" share:UTheory 4)
+  [[ -n "$spec_u" ]] || { cat "$tmpdir/u-$name.batch" >&2; exit 1; }
 }
 standalone_entry() {
   local path
@@ -1029,7 +1031,7 @@ standalone_entry() {
   done
 }
 write_u 'FAIL_TAC "standalone seeded failure"'
-export_u seed
+export_u seed VTheory
 forget_local
 worker u-seed "$shared_url" "$shared" "$spec_u" --share-heaps
 expect_exec_action u-seed 1 "status=failed" "failure=proof"
@@ -1041,7 +1043,7 @@ cp "$standalone" "$tmpdir/control/ac-stale-next-$standalone_key"
 rm -f "$tmpdir/control/no-cache-gets"
 
 write_u 'ALL_TAC >> FAIL_TAC "standalone later failure"'
-export_u advance
+export_u advance VTheory
 forget_local
 worker u-advance "$shared_url" "$shared" "$spec_u" --share-heaps
 expect_exec_action u-advance 1 "status=failed" "failure=proof"
@@ -1062,3 +1064,26 @@ u_repeat_steps=$(restored_steps u-repeat)
 }
 [[ "$(grep -cx "$standalone_key" "$tmpdir/control/no-cache-gets")" -ge 2 ]] || {
   echo "u-repeat did not revalidate the advanced standalone failed-prefix manifest" >&2; exit 1; }
+
+# The shared heap wins when none of its checkpoints match and a standalone
+# prefix would match. Change u1's proof only while publishing the heap.
+write_u 'ACCEPT_TAC TRUTH' 'ACCEPT_TAC TRUTH'
+export_u heap --checkpoint-seconds 0 UTheory
+forget_local
+worker u-heap "$shared_url" "$shared" "$spec_u" --share-heaps
+expect_exec_action u-heap 0 "status=built"
+read -r u_heap u_publish < <(heap_line u-heap publish)
+[[ "$u_publish" == published ]]
+require_file "$standalone"
+require_grep '^holbuild-shared-heap-v1$' "$tmpdir/remote/ac/$(exec_action_cache_key "$u_heap")"
+
+write_u 'ALL_TAC >> ACCEPT_TAC TRUTH'
+export_u with-heap --checkpoint-seconds 0 UTheory
+forget_local
+HOLBUILD_CHECKPOINT_TIMING=1 worker u-with-heap "$shared_url" "$shared" "$spec_u" --share-heaps
+expect_exec_action u-with-heap 0 "status=built"
+resumed u-with-heap "deps-loaded checkpoint" "deps-loaded heap"
+[[ "$(heap_line u-with-heap lookup)" == "$u_heap hit" ]]
+require_no_grep 'restored shared standalone failed_prefix checkpoint' "$tmpdir/u-with-heap.log"
+u_log="$tmpdir/remote/cas/$(result_log_hash "$tmpdir/u-with-heap.result")"
+require_grep '^holbuild checkpoint kind=theorem_context ' "$u_log"

@@ -705,19 +705,20 @@ expect_exec_action shared-prefix-failure 1 "status=failed" "failure=proof"
 [[ $(exec_action_phase_ms shared-prefix-failure resdepsn) == 1 ]]
 require_grep 'checkpoints=1$' "$tmpdir/shared-prefix-failure.log"
 prefix_manifest=$(grep -l ' leaf .*/shared_preload_prefix_failed_prefix.save$' "$tmpdir"/remote/ac/*)
+require_file "$prefix_manifest"
 mv "$seed_cache" "$tmpdir/shared-prefix-failed-worker"
 link_hol_toolchain_cache "$seed_cache"
 replace_once "$project/src/DScript.sml" 'FAIL_TAC "shared preload prefix"' 'ACCEPT_TAC TRUTH'
-exec_action_client action-spec --upload --check-only --checkpoint-seconds 0 DTheory > "$tmpdir/shared-prefix-unavailable.batch"
-heap_only_spec=$(action_field "$tmpdir/shared-prefix-unavailable.batch" marked:DTheory 4)
-printf '503\n' > "$control/ac-get-status-${prefix_manifest##*/}"
-HOLBUILD_TEST_CACHE_RETRY_DELAYS= run_exec_action_worker shared-prefix-unavailable "$seed_cache" "$heap_only_spec" "$seed_cwd" \
-  --share-heaps
-rm "$control/ac-get-status-${prefix_manifest##*/}"
-expect_exec_action shared-prefix-unavailable 0 "status=built"
-require_grep 'could not look up standalone failed prefix' "$tmpdir/shared-prefix-unavailable.log"
-[[ $(exec_action_phase_ms shared-prefix-unavailable resdepsn) == 1 ]]
-mv "$seed_cache" "$tmpdir/shared-prefix-unavailable-worker"
+exec_action_client action-spec --upload --check-only --checkpoint-seconds 0 DTheory > "$tmpdir/shared-prefix-heap.batch"
+heap_only_spec=$(action_field "$tmpdir/shared-prefix-heap.batch" marked:DTheory 4)
+run_exec_action_worker shared-prefix-heap "$seed_cache" "$heap_only_spec" "$seed_cwd" --share-heaps
+expect_exec_action shared-prefix-heap 0 "status=built"
+[[ $(exec_action_phase_ms shared-prefix-heap resdepsn) == 1 ]]
+require_no_grep 'restored shared standalone failed_prefix checkpoint' "$tmpdir/shared-prefix-heap.log"
+prefix_heap=$(sed -n 's/^holbuild shared-heap lookup .* heap=\([0-9a-f]*\) result=hit$/\1/p' "$tmpdir/shared-prefix-heap.log")
+[[ -n "$prefix_heap" ]]
+rm "$tmpdir/remote/ac/$(exec_action_cache_key "$prefix_heap")"
+mv "$seed_cache" "$tmpdir/shared-prefix-heap-worker"
 link_hol_toolchain_cache "$seed_cache"
 exec_action_client action-spec --upload --checkpoint-seconds 0 DTheory > "$tmpdir/shared-prefix-resume.batch"
 shared_resume_spec=$(action_field "$tmpdir/shared-prefix-resume.batch" marked:DTheory 4)
