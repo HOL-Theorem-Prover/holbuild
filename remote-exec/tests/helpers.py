@@ -13,7 +13,7 @@ import httpx
 from pydantic import BaseModel, Field, SecretStr, TypeAdapter
 from sqlalchemy import DateTime, Executable, TextClause, event, func, select, text
 
-from remote_exec.coordinator import Coordinator, HostReport, Settings
+from remote_exec.coordinator import Coordinator, HostReport, Settings, records
 
 if TYPE_CHECKING:
     import pytest
@@ -138,6 +138,15 @@ def input_key(name: str) -> str:
 
 def ac_key(name: str) -> str:
     return hashlib.sha256(f"holbuild-remote-ac-v1\n{input_key(name)}\n".encode()).hexdigest()
+
+
+async def set_attempt_wait(engine: AsyncEngine, token: str, wait: timedelta) -> None:
+    async with engine.begin() as conn:
+        await conn.execute(
+            records.attempts.update()
+            .where(records.attempt_token == UUID(token))
+            .values(ready_at=records.attempt_leased - wait)
+        )
 
 
 async def backdate_leases(engine: AsyncEngine, name: str | None = None) -> None:
