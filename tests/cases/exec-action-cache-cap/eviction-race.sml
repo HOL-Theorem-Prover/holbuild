@@ -24,6 +24,8 @@ val _ = Cache.ensure_layout cache;
 val _ = List.app (fn path => HolbuildBuildExecBase.write_text path "blob contents") [shared, orphan];
 val _ = List.app (fn path => HolbuildBuildExecBase.write_text path transfer_text) [staged_transfer, transfer_blob];
 val _ = write_action "owner" ("blob sig shared\n" ^ transfer_ref);
+(* The old manifest still names the blob after its cache file is lost. *)
+val _ = FS.remove transfer_blob;
 val _ = List.app (fn path => FS.setTime (path, SOME old)) [Cache.manifest_path owner, shared, orphan];
 val _ = FS.setTime (staged_transfer, SOME old);
 val _ = FS.mkDir rebuild;
@@ -35,8 +37,8 @@ val scan_tick = FS.modTime blobs_dir;
 val ([old_owner, old_orphan], [rebuilding]) =
   List.partition (fn family => #mtime family = old) families;
 
-val _ = write_action "rebuild" ("blob sig shared\nblob dat orphan\n" ^ transfer_ref);
-val HolbuildCacheBackend.AlreadyPresent = HolbuildFSCacheBackend.consume_verified_blob (Cache.filesystem_cache cache)
+val _ = write_action "rebuild" "blob sig shared\nblob dat orphan\n";
+val HolbuildCacheBackend.Published = HolbuildFSCacheBackend.consume_verified_blob (Cache.filesystem_cache cache)
   {hash = transfer_hash, src = staged_transfer};
 val _ = List.app (fn blob => FS.setTime (blob, SOME scan_tick)) [shared, orphan];
 val _ = if HolbuildFileUtil.path_exists rebuild_lock then () else raise Fail "publisher left no lock to reclaim";
@@ -50,7 +52,8 @@ val checks =
    (not (HolbuildFileUtil.path_exists rebuild_lock), "eviction left the skipped action's lock"),
    (not (HolbuildFileUtil.path_exists owner), "eviction kept the unchanged old action"),
    (HolbuildFileUtil.path_exists shared, "eviction removed a blob refreshed at the inventory timestamp"),
-   (Cache.verify_blob cache transfer_hash, "delayed install made a referenced blob stale"),
+   (Cache.verify_blob cache transfer_hash andalso Time.>= (FS.modTime transfer_blob, scan_tick),
+    "delayed transfer did not refresh the blob and survive eviction"),
    (HolbuildFileUtil.path_exists orphan, "eviction removed an orphan refreshed at the inventory timestamp")];
 val failures = List.mapPartial (fn (ok, message) => if ok then NONE else SOME message) checks;
 val _ = if null failures then () else raise Fail (String.concatWith "\n" failures);

@@ -182,12 +182,22 @@ val _ = assert "restore did not upgrade and link a legacy blob"
 val _ =
   case OS.Process.getEnv "FS_CACHE_BACKEND_TEST_XDEV" of
       SOME dir =>
-        let val dst = join (dir, "dst")
+        let
+          val dst = join (dir, "dst")
+          val staged = join (dir, "staged")
+          val bytes = "cross-filesystem transfer\n"
+          val transfer_hash = HolbuildHash.string_sha256 bytes
+          val transferred = HolbuildFSCacheBackend.blob_path cache transfer_hash
         in
           assert "cross-filesystem restore did not copy verified bytes"
             (HolbuildFSCacheBackend.restore_blob cache {hash = hash, dst = dst} =
              HolbuildCacheBackend.Hit andalso HolbuildHash.file_sha256 dst = hash);
-          print "cross-filesystem restore copied verified bytes\n"
+          write_text staged bytes;
+          assert "cross-filesystem transfer did not publish verified read-only bytes"
+            (HolbuildFSCacheBackend.consume_verified_blob cache {hash = transfer_hash, src = staged} =
+             HolbuildCacheBackend.Published andalso HolbuildFSCacheBackend.verify_blob cache transfer_hash andalso
+             mode transferred = 0wx124);
+          print "cross-filesystem restore and transfer copied verified bytes\n"
         end
     | NONE => ();
 
@@ -378,7 +388,7 @@ PATH="$tmpdir/bin:$PATH" FS_CACHE_BACKEND_TEST_TMP="$tmpdir" "${HOLBUILD_POLY:-p
 
 grep -q "filesystem cache backend tests passed" "$tmpdir/fs-cache-backend-test.log"
 if [[ -n "$xdev" ]]; then
-  require_grep "cross-filesystem restore copied verified bytes" "$tmpdir/fs-cache-backend-test.log"
+  require_grep "cross-filesystem restore and transfer copied verified bytes" "$tmpdir/fs-cache-backend-test.log"
   unset FS_CACHE_BACKEND_TEST_XDEV
 fi
 

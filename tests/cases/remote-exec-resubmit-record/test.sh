@@ -172,7 +172,7 @@ resubmit memory submitted
 batches_before=$(ls "$state"/*.batch | wc -l)
 write_b 2u
 # The next no-op must be able to trust the recorded source stat.
-sleep 1.1
+sleep 2
 requests_before=$(wc -l < "$state/requests.log")
 connections_before=$(wc -l < "$state/connections.log")
 touch "$tmpdir/control/overlap-gets-next"
