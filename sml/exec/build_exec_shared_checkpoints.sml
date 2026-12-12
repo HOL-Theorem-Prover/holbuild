@@ -406,7 +406,7 @@ structure Checked :
 sig
   type slot
   type inputs
-  datatype state_kind = Context of real option | FailedStep | FailedPoint | Hole
+  datatype state_kind = Context of real option | FailedStep of real option | FailedPoint of real option | Hole
   type state = {start : int, boundary : int, prefix : string, reference : string,
                 kind : state_kind, deps_key : string, deps_output_key : string, parents : (string * string) list,
                 files : (string * string) list, modules : TheoryActions.module_reference list}
@@ -442,7 +442,7 @@ struct
   type slot = {store : string, path : string, high_water : string}
   type inputs = {action_parts : {head : string list, tail : string list}, spec_parts : Remote.spec_parts,
                  scratch_hashes : string list, deps : Deps.t}
-  datatype state_kind = Context of real option | FailedStep | FailedPoint | Hole
+  datatype state_kind = Context of real option | FailedStep of real option | FailedPoint of real option | Hole
   type state = {start : int, boundary : int, prefix : string, reference : string,
                 kind : state_kind, deps_key : string, deps_output_key : string, parents : (string * string) list,
                 files : (string * string) list, modules : TheoryActions.module_reference list}
@@ -534,9 +534,9 @@ struct
            parents = unpack parse_parent parents, files = unpack parse_parent files,
            modules = unpack module_reference modules} : state
           | state _ _ = raise Base.Error "invalid checked state"
-        fun context (timeout :: fields) =
-              state (Context (valOf (TheoryCache.parse_timeout_text timeout))) fields
-          | context _ = raise Base.Error "invalid checked context"
+        fun timed_state kind (timeout :: fields) =
+              state (kind (valOf (TheoryCache.parse_timeout_text timeout))) fields
+          | timed_state _ _ = raise Base.Error "invalid checked state"
         fun kind key parse =
           List.mapPartial (fn line =>
             if String.isPrefix (key ^ " ") line then SOME (parse (tl (Protocol.split line))) else NONE) lines
@@ -557,8 +557,8 @@ struct
       in
         SOME ({input_key = required lines "input-key", attempt = required lines "attempt", source_hash = required lines "source",
               family = required lines "family", inputs = inputs, deps_key = deps_key, deps_output_key = deps_output_key, declarations = kind "declaration" declaration,
-              contexts = kind "context" context,
-              points = kind "failed-step" (state FailedStep) @ kind "failed-point" (state FailedPoint) @
+              contexts = kind "context" (timed_state Context),
+              points = kind "failed-step" (timed_state FailedStep) @ kind "failed-point" (timed_state FailedPoint) @
                        kind "hole" (state Hole)} : record)
       end
 
@@ -609,8 +609,8 @@ struct
       val (kind, timeout) =
         case #kind state of
             Context proof_timeout => ("context", [TheoryCache.timeout_text proof_timeout])
-          | FailedStep => ("failed-step", [])
-          | FailedPoint => ("failed-point", [])
+          | FailedStep proof_timeout => ("failed-step", [TheoryCache.timeout_text proof_timeout])
+          | FailedPoint proof_timeout => ("failed-point", [TheoryCache.timeout_text proof_timeout])
           | Hole => ("hole", [])
     in
       row kind (timeout @
@@ -678,10 +678,10 @@ struct
               val _ = if HolbuildHash.valid_sha256 identity andalso HolbuildHash.valid_sha256 generation
                       then () else raise Base.Error "invalid probe generation reference"
               val reference = identity ^ "." ^ generation
-              val {continuable, parents} = TheoryActions.probe_generation store family reference
+              val {continuable, proof_timeout, parents} = TheoryActions.probe_generation store family reference
               val kind =
                 if required fields "kind" = "hole" then Hole
-                else if continuable then FailedStep else FailedPoint
+                else if continuable then FailedStep proof_timeout else FailedPoint proof_timeout
             in
               SOME {start = start, boundary = start, prefix = "", reference = reference, kind = kind,
                     deps_key = deps_key, deps_output_key = deps_output_key,

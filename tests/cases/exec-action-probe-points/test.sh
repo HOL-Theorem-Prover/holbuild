@@ -154,11 +154,12 @@ cp "$cache/checkpoint-store/$failed_point" "$tmpdir/failed.gen"
 
 replace_once "$source_file" 'FAIL_TAC "tail failure"' 'ACCEPT_TAC TRUTH'
 spec_pass=$(edit_spec edit-pass)
+spec_strict_resume=$(edit_spec strict-resume --tactic-timeout 1)
 check_record() {
   local deps_key
   deps_key=$(block_of "$2" | awk -F '\t' 'NR == 1 {for (i = 1; i <= NF; i++) if ($i ~ /^deps=/) print substr($i, 6)}')
   HOLBUILD_CACHE=$cache CHECKED_TEST_DIR=$tmpdir CHECKED_SPEC_FAILURE=$spec_failure CHECKED_SPEC_PASS=$spec_pass \
-    CHECKED_DEPS_KEY=$deps_key \
+    CHECKED_DEPS_KEY=$deps_key CHECKED_SPEC_STRICT=$spec_strict_resume \
     CHECKED_PARENT=$(sha1sum "$HOLDIR/src/boss/.hol/objs/holTheory.dat" | cut -d' ' -f1) \
     CHECKED_HOLDIR=$HOLDIR CHECKED_VERDICT=$1 poly --script "$SCRIPT_DIR/checked.sml"
 }
@@ -246,6 +247,9 @@ cmp "$tmpdir/accepted.index" "$index"
 
 # A marked dependent records the accepted remote parent's normalized HOL hash.
 write_action_theorem "$project" P bool p_thm 'ACCEPT_TAC TRUTH'
+cat >> "$project/src/PScript.sml" <<'SML'
+val _ = save_thm ("p" ^ LargeInt.toString (Time.toMicroseconds (Time.now ())), TRUTH);
+SML
 write_action_theorem "$project" D P d_thm 'cheat'
 exec_action_client action-spec --upload --probes-may-follow PTheory > "$tmpdir/parent.batch"
 spec_p=$(action_field "$tmpdir/parent.batch" marked:PTheory 4)
@@ -275,6 +279,50 @@ expect_exec_action dependent-reused 0 "status=built"
 cmp "$tmpdir/stale.gen" "$dependent_generation"
 cmp "$tmpdir/dependent.index" "$dependent_index"
 
+# Replace P after D has loaded the old theory and reached its first failing
+# declaration. This failure leaves no saved probe point.
+cat > "$project/src/DScript.sml" <<'SML'
+Theory D
+Ancestors P
+
+Definition bad_def:
+  bad x = x x
+End
+SML
+spec_bad_definition=$(dependent_spec)
+p_key=$(action_field "$tmpdir/parent.batch" marked:PTheory 2)
+p_cache_key=$(exec_action_cache_key "$p_key")
+p_entry=$tmpdir/remote/ac/$p_cache_key
+mv "$p_entry" "$tmpdir/original-p"
+worker replacement-parent "$spec_p"
+expect_exec_action replacement-parent 0 "status=built"
+mv "$p_entry" "$tmpdir/replacement-p"
+if cmp -s "$tmpdir/original-p" "$tmpdir/replacement-p"; then
+  echo "the replacement parent must have different outputs" >&2
+  exit 1
+fi
+cp "$tmpdir/original-p" "$p_entry"
+rm -f "$control/cas-put-count" "$control/no-cache-gets"
+touch "$control/cas-put-enable"
+(cd "$cwd" && exec_action_worker stale-declaration "$cache" "$spec_bad_definition" --checkout parent-check) &
+stale_pid=$!
+if ! wait_for_exec_action_marker "$control/cas-put-count" "$stale_pid"; then
+  touch "$control/cas-put-release"
+  wait "$stale_pid" || true
+  cat "$tmpdir/stale-declaration.log" >&2
+  exit 1
+fi
+mv "$tmpdir/replacement-p" "$p_entry"
+touch "$control/cas-put-release"
+worker_status=0
+wait "$stale_pid" || worker_status=$?
+rm "$control/cas-put-enable" "$control/cas-put-release"
+mv "$tmpdir/original-p" "$p_entry"
+expect_exec_action stale-declaration 1 "status=failed" "failure=proof"
+[[ -z $(block_of stale-declaration) ]]
+require_grep "^$p_cache_key$" "$control/no-cache-gets"
+cmp "$tmpdir/dependent.index" "$dependent_index"
+
 # A probe-only failure can still save a point. It cannot satisfy a later
 # request for a continuation of that same point.
 write_action_theorem "$project" D P d_thm 'ALL_TAC >> FAIL_TAC "no continuation with checkpoints skipped"'
@@ -293,3 +341,76 @@ continuable_point=$(point_generation continuable failed)
 require_grep '^continuation=true$' "$cache/checkpoint-store/$continuable_point"
 require_grep '^failed-step ' "$dependent_index"
 require_no_grep '^failed-point ' "$dependent_index"
+
+# The same failed step receives a new generation once a tighter budget is used.
+spec_unlimited=$(dependent_spec --tactic-timeout 0)
+run_exec_action_worker unlimited "$cache" "$spec_unlimited" "$cwd" --checkout parent-check
+expect_exec_action unlimited 1 "status=failed" "failure=proof"
+unlimited_point=$(point_generation unlimited failed)
+require_grep '^proof_timeout=none$' "$cache/checkpoint-store/$unlimited_point"
+require_grep '^failed-step none ' "$dependent_index"
+spec_strict=$(dependent_spec --tactic-timeout 1)
+run_exec_action_worker strict "$cache" "$spec_strict" "$cwd" --checkout parent-check
+expect_exec_action strict 1 "status=failed" "failure=proof"
+strict_point=$(point_generation strict failed)
+[[ ${unlimited_point%%.*} == "${strict_point%%.*}" && $unlimited_point != "$strict_point" ]]
+require_grep '^proof_timeout=1\.0$' "$cache/checkpoint-store/$strict_point"
+require_grep '^failed-step 1\.0 ' "$dependent_index"
+
+# A local theorem with the same safe name shares the failed-prefix path.
+cat > "$project/src/DScript.sml" <<'SML'
+Theory D
+Ancestors P
+
+local
+Theorem same_name:
+  T
+Proof
+  ACCEPT_TAC TRUTH
+QED
+in
+val _ = ();
+end
+
+Theorem same_name:
+  T
+Proof
+  ALL_TAC >> FAIL_TAC "one failed prefix"
+QED
+SML
+spec_alias=$(dependent_spec)
+run_exec_action_worker alias "$cache" "$spec_alias" "$cwd" --checkout parent-check
+expect_exec_action alias 1 "status=failed" "failure=proof"
+# Dependency heap, failed-step point and failed prefix.
+[[ $(exec_action_phase_ms alias checkpointsaves) == 3 ]]
+
+# A partial staged sidecar must never become an immutable generation.
+write_action_theorem "$project" D P d_thm 'cheat'
+cat >> "$project/src/DScript.sml" <<'SML'
+val _ =
+  let
+    val config = TextIO.openIn ".holbuild/probe-points"
+    val lines = String.tokens (fn c => c = #"\n") (TextIO.inputAll config)
+    val _ = TextIO.closeIn config
+    val prefix = "points_dir="
+    val dir = String.extract (valOf (List.find (String.isPrefix prefix) lines), size prefix, NONE)
+    val entries = OS.FileSys.openDir dir
+    fun find () =
+      case OS.FileSys.readDir entries of
+          SOME file => if String.isSuffix ".point" file then file else find ()
+        | NONE => raise Fail "no staged probe point"
+    val path = OS.Path.concat (dir, find ())
+    val _ = OS.FileSys.closeDir entries
+    val out = TextIO.openOut path
+  in
+    TextIO.output (out, "continuati");
+    TextIO.closeOut out
+  end;
+SML
+find "$cache/checkpoint-store" -name '*.gen' | LC_ALL=C sort > "$tmpdir/before.gen"
+spec_truncated=$(dependent_spec)
+run_exec_action_worker truncated "$cache" "$spec_truncated" "$cwd" --checkout parent-check
+expect_exec_action truncated 3 "status=failed" "failure=internal"
+require_grep 'incomplete probe point metadata' "$tmpdir/truncated.log"
+find "$cache/checkpoint-store" -name '*.gen' | LC_ALL=C sort > "$tmpdir/after.gen"
+cmp "$tmpdir/before.gen" "$tmpdir/after.gen"

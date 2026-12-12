@@ -15,7 +15,7 @@ structure HolbuildProbePoints =
 struct
 
 type config = {points_dir : string, generations_dir : string, family : string, file_hash : string,
-               deps_key : string, runtime : string, generation : string, action : string, attempt : string,
+               deps_key : string, runtime : string, generation : string, action : string, attempt : string, proof_timeout : string,
                tactic_spans : (int, int * int) Binarymap.dict}
 
 val config_ref : config option ref = ref NONE
@@ -74,7 +74,7 @@ fun load stage_dir =
         SOME {points_dir = field "points_dir", generations_dir = field "generations_dir", family = field "family",
               file_hash = field "file", deps_key = field "deps", runtime = field "runtime",
               generation = generation (field "inputs") (String.fields (fn c => c = #",") (field "plumbing")),
-              action = field "action", attempt = field "attempt",
+              action = field "action", attempt = field "attempt", proof_timeout = field "proof_timeout",
               tactic_spans = List.foldl add_span (Binarymap.mkDict Int.compare)
                 (String.tokens (fn c => c = #",") (field "tactic_spans"))}
       end
@@ -286,7 +286,7 @@ fun finish_declaration finished =
           declaration := NONE;
           declaration_row ["declaration", Int.toString start, Int.toString boundary,
                            LargeInt.toString elapsed, Bool.toString finished];
-          if finished then declaration_row ("parents" :: Int.toString start :: parents ()) else ()
+          declaration_row ("parents" :: Int.toString start :: parents ())
         end
 
 fun end_declaration () = finish_declaration true
@@ -329,7 +329,7 @@ fun record config (point : point) {save, continuable} =
                      span_option (#span point), #kind point])
     val identity = identity config point visit
     val metadata =
-      ("continuation=" ^ Bool.toString continuable) ::
+      ("continuation=" ^ Bool.toString continuable) :: ("proof_timeout=" ^ #proof_timeout config) ::
       map (fn parent => "parent " ^ parent) (Listsort.sort String.compare (parents ()))
     val gen = HolbuildSha256.string_hex (String.concatWith "\n" (#generation config :: metadata))
     val base = identity ^ "." ^ gen
@@ -346,7 +346,7 @@ fun record config (point : point) {save, continuable} =
     val line = handle_line config point visit identity gen (if saved then "saved" else "none")
   in
     if saved andalso not stored then
-      write_file (OS.Path.concat (#points_dir config, base ^ ".point")) (String.concatWith "\n" metadata ^ "\n")
+      write_file (OS.Path.concat (#points_dir config, base ^ ".point")) (String.concatWith "\n" metadata ^ "\ncomplete\n")
     else ();
     append_file (OS.Path.concat (#points_dir config, handles_file)) line
   end
