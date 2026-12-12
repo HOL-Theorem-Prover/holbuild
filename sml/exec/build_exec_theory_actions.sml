@@ -1051,7 +1051,8 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
             (HolbuildBoundedOutput.text (out, footer);
              TextIO.closeOut out;
              refresh_current_log ();
-             Base.proof_footer_written := true)
+             Base.proof_footer_written := true;
+             Base.remove_file execution_path)
             handle e => ((TextIO.closeOut out handle _ => ()); raise e)
           end
         end

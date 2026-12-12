@@ -339,6 +339,11 @@ fun record_execution (first, last) began ended excluded outcome =
 fun report_failed_execution index =
   append_execution ("holbuild proof-report\t" ^ Int.toString index)
 
+fun discard_executions_since first =
+  if first < !execution_count then
+    append_execution ("holbuild proof-rollback\t" ^ Int.toString first)
+  else ()
+
 (* What a state saved at a point holds for a call that loads it: the
    theorem's statement as a goal, the proof path it stands at, the open goals
    with how many of them (the first ones) the step applies to, and the tactic

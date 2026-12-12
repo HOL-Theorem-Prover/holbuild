@@ -101,6 +101,7 @@ HOLBUILD_ECHO_CHILD_LOGS=1 exec_action_client --json build --remote-exec "$coord
   { cat "$tmpdir/echoed.log" >&2; exit 1; }
 require_grep 'holbuild proof-execution user message' "$tmpdir/echoed.log"
 require_no_grep 'holbuild proof-executions-v1' "$tmpdir/echoed.log"
+require_no_grep 'holbuild proof-execution\\t\|holbuild probe-point\\t' "$tmpdir/echoed.log"
 require_no_grep 'holbuild probe-points-end' "$tmpdir/echoed.log"
 
 worker killed "$(action_field "$tmpdir/batch.txt" marked:CTheory 4)"
