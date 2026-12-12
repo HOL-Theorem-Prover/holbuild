@@ -33,6 +33,10 @@ val failed_file = "failed"
    line, for the host to print. *)
 val handles_file = "handles"
 val executions_file = "executions"
+val declarations_file = "declarations"
+val declaration = ref (NONE : {start : int, boundary : int, began : Time.time} option)
+val saving_time = ref Time.zeroTime
+
 
 (* What the script can read of its run: INPUTS, which the host digests of
    the action, and the process environment but for the entries that start
@@ -73,6 +77,7 @@ fun load stage_dir =
                 (String.tokens (fn c => c = #",") (field "tactic_spans"))}
       end
   in
+    declaration := NONE;
     config_ref :=
       (case path of
            SOME path => if OS.FileSys.access (path, []) then configure (read path) else NONE
@@ -248,6 +253,48 @@ fun append_file path text =
   let val out = TextIO.openAppend path
   in (HolbuildBoundedOutput.text (out, text); TextIO.closeOut out) end
 
+fun declaration_row fields =
+  Option.app (fn ({points_dir, ...} : config) =>
+    append_file (OS.Path.concat (points_dir, declarations_file)) (String.concatWith "\t" fields ^ "\n"))
+    (!config_ref)
+
+fun parents () =
+  map (fn name => name ^ " " ^ Theory.hash name) (Theory.parents "-")
+
+fun begin_declaration start boundary =
+  (declaration := SOME {start = start, boundary = boundary, began = Time.now ()};
+   saving_time := Time.zeroTime)
+
+fun finish_declaration finished =
+  case !declaration of
+      NONE => ()
+    | SOME {start, boundary, began} =>
+        let
+          val elapsed = LargeInt.max (0, Time.toMicroseconds (Time.now ()) -
+            Time.toMicroseconds began - Time.toMicroseconds (!saving_time))
+        in
+          declaration := NONE;
+          declaration_row ["declaration", Int.toString start, Int.toString boundary,
+                           LargeInt.toString elapsed, Bool.toString finished];
+          if finished then declaration_row ("parents" :: Int.toString start :: parents ()) else ()
+        end
+
+fun end_declaration () = finish_declaration true
+fun abort_declaration () = finish_declaration false
+
+fun record_save f =
+  if not (Option.isSome (!declaration)) then f ()
+  else
+    let val t0 = Time.now ()
+        fun count () =
+          let val took = LargeInt.max (0, Time.toMicroseconds (Time.now ()) - Time.toMicroseconds t0)
+          in
+            saving_time := Time.+ (!saving_time, Time.fromMicroseconds took)
+          end
+    in
+      (f () before count ()) handle e => (count (); raise e)
+    end
+
 (* Runs F in a forked copy of this process and waits for it.  A state saved
    in this process becomes the newest in Poly's hierarchy, the parent of every
    later save; the copy saves it and leaves this process's hierarchy as it was. *)
@@ -275,11 +322,12 @@ fun record config (point : point) save =
           NONE => false
         | SOME save =>
             stored orelse
-            (save (path, identity ^ "\n");
+            (record_save (fn () => save (path, identity ^ "\n"));
              HolbuildCheckpointSaveRuntime.file_exists (HolbuildCheckpointSaveRuntime.ok_path path) orelse
              raise Fail ("no state was saved at " ^ path))
     val line = handle_line config point visit identity gen (if saved then "saved" else "none")
   in
+    if saved then declaration_row ("point-parents" :: base :: parents ()) else ();
     if saved andalso not stored then write_file (OS.Path.concat (#points_dir config, base ^ ".point")) line else ();
     append_file (OS.Path.concat (#points_dir config, handles_file)) line
   end

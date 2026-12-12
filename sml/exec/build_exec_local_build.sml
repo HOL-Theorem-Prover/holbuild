@@ -254,7 +254,7 @@ fun action_checkpoints_with early tc policy checkpoint_root (action : Base.theor
                           (fn () =>
                               case early of
                                   SOME wait => wait ()
-                                | NONE => HolbuildTheorySpans.scan_with_proof_ir_plans (#source_file action) source_text)))
+                                | NONE => HolbuildTheorySpans.scan_with_proof_ir_plans (ProofSetup.probe_points_enabled policy) (#source_file action) source_text)))
         in
           (SOME scanned,
            {source_boundaries = SOME {boundaries = boundaries, errors = errors},
@@ -282,21 +282,23 @@ fun action_checkpoints_with early tc policy checkpoint_root (action : Base.theor
     {boundaries = Option.getOpt (Option.map #boundaries (#source_boundaries source_spans), []),
      theorem_checkpoints = theorem_checkpoints @ termination_checkpoints,
      declaration_checkpoints = declaration_checkpoints,
-     termination_diagnostics = termination_diagnostics}
+     termination_diagnostics = termination_diagnostics,
+     declarations = getOpt (Option.map #declarations scanned, []),
+     deps = Option.mapPartial #deps scanned}
   end
 
 fun action_checkpoints tc policy checkpoint_root action source_text =
   action_checkpoints_with NONE tc policy checkpoint_root action source_text
 
 (* Failed-prefix checkpoints can have descendants created by a successful resume. *)
-fun run_theory_action_checkpoints check_cancelled retrying observe_child early_failure speculative_log cache_allowed policy
+fun run_theory_action_checkpoints check_cancelled retrying observe_child observe_checked early_failure speculative_log cache_allowed policy
                                  tc root checkpoint_root base_context (action : Base.theory_action) sources
-      {boundaries, theorem_checkpoints, declaration_checkpoints, termination_diagnostics} =
+      {boundaries, theorem_checkpoints, declaration_checkpoints, termination_diagnostics, declarations, deps = _} =
   let
     fun run_attempt failure policy =
-      TheoryActions.run_theory_action check_cancelled observe_child failure speculative_log cache_allowed policy
+      TheoryActions.run_theory_action check_cancelled observe_child observe_checked failure speculative_log cache_allowed policy
         tc root checkpoint_root base_context action sources
-        boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics
+        boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations
     fun run retries_left =
       run_attempt early_failure policy
       handle Base.RetryInvalidCheckpoint =>
@@ -314,7 +316,7 @@ fun build_theory_action cache_allowed policy tc root checkpoint_root base_contex
     val source_text = Base.read_text (#source_file action)
     val checkpoints = action_checkpoints tc policy checkpoint_root action source_text
     val generated_metadata =
-      run_theory_action_checkpoints (fn () => ()) (fn () => ()) (fn _ => ()) NONE NONE cache_allowed policy tc root checkpoint_root base_context action
+      run_theory_action_checkpoints (fn () => ()) (fn () => ()) (fn _ => ()) NONE NONE NONE cache_allowed policy tc root checkpoint_root base_context action
         {original_source = source_text, script_source = source_text} checkpoints
   in
     if ProofSetup.checkpoint_saves_enabled policy then ProofSetup.remove_failed_prefix_checkpoints (#theorem_checkpoints checkpoints) else ();

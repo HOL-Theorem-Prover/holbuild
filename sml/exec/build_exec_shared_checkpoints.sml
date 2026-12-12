@@ -168,7 +168,7 @@ fun shared_candidate_key heap_key (c : shared_candidate) = shared_checkpoint_key
 val shared_sidecar_suffixes = [".ok", ".meta", ".prefix"]
 
 (* Match local resume priority: later boundaries first, then failed prefixes before their contexts. *)
-fun shared_candidates policy base {theorem_checkpoints, declaration_checkpoints, termination_diagnostics = _, boundaries = _} =
+fun shared_candidates policy base {theorem_checkpoints, declaration_checkpoints, termination_diagnostics = _, boundaries = _, declarations = _, deps = _} =
   let
     val timeout = ProofSetup.tactic_timeout policy
     val theorem_checkpoints = List.filter (not o #in_local) theorem_checkpoints
@@ -402,6 +402,252 @@ fun promoted_record_text attempt text =
       SOME (case List.mapPartial promote lines of [] => "" | kept => KV.render kept)
     else NONE
   end
+structure Checked :
+sig
+  type slot
+  type inputs
+  datatype state_kind = Context | FailedStep | Hole
+  type state = {start : int, boundary : int, prefix : string, reference : string,
+                kind : state_kind, deps_output_key : string, parents : (string * string) list}
+  type declaration = {start : int, boundary : int, elapsed_us : LargeInt.int,
+                      finished : bool, kept : bool}
+  type record = {input_key : string, attempt : string, source_hash : string, family : string, inputs : inputs,
+                 declarations : declaration list, contexts : state list, points : state list, files : (string * string) list}
+  val with_slot : string -> string option -> {package : string, relative_path : string} -> (slot -> 'a) -> 'a
+  val inputs : string -> WorkerInputs.action_spec -> HolbuildDependencies.t -> inputs
+  val dependency_facts : inputs -> HolbuildDependencies.t
+  val assemble : inputs -> {source_hash : string, source_size : Position.int} ->
+                 {input_key : string, action_text : string, spec : string}
+  val with_record : slot -> (record -> 'a) -> 'a option
+  val select_context : record -> {source : string, first_changed : int, deps_output_key : string} -> state option
+  val write : slot -> {generation : string, attempt : string, inputs : inputs, action : Base.theory_action, source : string,
+                       context_paths : {start : int, boundary : int, path : string} list,
+                       evidence : string list, handles : string list, deps_output_key : string} ->
+              {file_bytes : Position.int, saved_contexts : int}
+end =
+struct
+  structure Protocol = HolbuildAnalysisProtocol
+  structure Remote = HolbuildBuildExecRemoteClient
+  structure Plan = HolbuildBuildPlan
+  structure Deps = HolbuildDependencies
+
+  type slot = {store : string, path : string}
+  type inputs = {action_parts : {head : string list, tail : string list}, spec_parts : Remote.spec_parts,
+                 scratch_hashes : string list, deps : Deps.t}
+  datatype state_kind = Context | FailedStep | Hole
+  type state = {start : int, boundary : int, prefix : string, reference : string,
+                kind : state_kind, deps_output_key : string, parents : (string * string) list}
+  type declaration = {start : int, boundary : int, elapsed_us : LargeInt.int,
+                      finished : bool, kept : bool}
+  type record = {input_key : string, attempt : string, source_hash : string, family : string, inputs : inputs,
+                 declarations : declaration list, contexts : state list, points : state list, files : (string * string) list}
+
+  fun with_slot cache checkout {package, relative_path} f =
+    let
+      val store = CheckpointStorage.share_store cache
+      val identity = local_record_key
+        (HolbuildHash.string_sha256 (KV.render ["package=" ^ package, "path=" ^ relative_path])) checkout
+      val family = CheckpointStorage.checked_index_prefix ^ identity
+      val path = Path.concat (Path.concat (store, family), "current")
+    in
+      CheckpointStorage.with_store_family_lease store family (fn () => f {store = store, path = path})
+    end
+
+  fun inputs spec_text (spec : WorkerInputs.action_spec) deps : inputs =
+    let
+      val (header, _) = WorkerInputs.split_spec_text "action-text" spec_text
+      val lines = KV.lines header
+      fun split predicate values =
+        let
+          fun loop (text :: rest, before_lines) =
+                if predicate text then (rev before_lines, text :: rest) else loop (rest, text :: before_lines)
+            | loop ([], before_lines) = (rev before_lines, [])
+        in loop (values, []) end
+      val (head, source_and_tail) = split (String.isPrefix "source-sha256=") (KV.lines (#action_text spec))
+      val (_, source_and_body) = split (String.isPrefix "source ") lines
+      val (body, option_lines) = split (String.isPrefix "option ") (tl source_and_body)
+      val options = List.filter (fn line => not (String.isPrefix "option scratch-input=" line orelse
+                                                String.isPrefix "option source-load-timing=" line)) option_lines
+      val timing = List.filter (String.isPrefix "option source-load-timing=") option_lines
+      val {git, rev = revision, kernel} = #toolchain spec
+      val source = "source " ^ #package spec ^ " " ^ #path (#source spec)
+    in
+      {action_parts = {head = head, tail = tl source_and_tail},
+       spec_parts = {runtime = #runtime spec, toolchain_line = String.concatWith " "
+                       ["toolchain", "git=" ^ git, "rev=" ^ revision, "kernel=" ^ kernel],
+                     deps_key = #deps_key spec, target = ["target " ^ #package spec ^ ":" ^ #logical spec, source],
+                     body = body, options = options, timing = timing, files = []},
+       scratch_hashes = #scratch_inputs spec, deps = deps}
+    end
+
+  fun dependency_facts ({deps, ...} : inputs) = deps
+
+  fun assemble ({action_parts, spec_parts, scratch_hashes, ...} : inputs) {source_hash, source_size} =
+    let
+      val action_text = Plan.action_text_of action_parts source_hash
+      val input_key = HolbuildToolchain.hash_text action_text
+      val spec = Remote.action_spec_assemble spec_parts {input_key = input_key, action_text = action_text,
+                                                          source_hash = source_hash, source_size = source_size,
+                                                          scratch_hashes = scratch_hashes}
+    in {input_key = input_key, action_text = action_text, spec = spec} end
+
+  fun row key fields = Protocol.join (key :: fields)
+  fun rows key fields = map (fn field => row key [field]) fields
+
+  fun required lines key = valOf (KV.find key lines)
+  fun number text = valOf (Int.fromString text)
+
+  fun parse_parent row =
+    case Protocol.split row of [name, hash] => (name, hash) | _ => raise Base.Error "invalid saved-state parent"
+
+  fun parent_text (name, hash) = Protocol.join [name, hash]
+
+  fun read ({path, ...} : slot) =
+    if not (CheckpointStorage.file_exists path) then NONE
+    else
+      let
+        val lines = KV.lines (Base.read_text path)
+        val deps_output_key = required lines "deps_output_key"
+        fun state kind (start :: boundary :: prefix :: reference :: parents) =
+          {start = number start, boundary = number boundary, prefix = prefix, reference = reference,
+           kind = kind, deps_output_key = deps_output_key, parents = map parse_parent parents} : state
+          | state _ _ = raise Base.Error "invalid checked state"
+        fun file [path, sha] = (path, sha)
+          | file _ = raise Base.Error "invalid checked state file"
+        fun kind key parse =
+          List.mapPartial (fn line =>
+            if String.isPrefix (key ^ " ") line then SOME (parse (tl (Protocol.split line))) else NONE) lines
+        fun values key = kind key hd
+        fun value key = hd (values key)
+        val inputs =
+          {action_parts = {head = values "action-head", tail = values "action-tail"},
+           spec_parts = {runtime = required lines "runtime", deps_key = required lines "spec-deps",
+                         toolchain_line = value "toolchain", target = values "target", body = values "spec-body",
+                         options = values "spec-option", timing = values "spec-timing", files = []},
+           scratch_hashes = values "scratch",
+           deps = {loads = values "load", uses = values "use", extra_deps = values "extra-dep",
+                   extra_outputs = values "extra-output", holdep_mentions = values "holdep-mention"}}
+        fun declaration [start, boundary, elapsed, finished, kept] =
+              {start = number start, boundary = number boundary, elapsed_us = valOf (LargeInt.fromString elapsed),
+               finished = finished = "true", kept = kept = "true"} : declaration
+          | declaration _ = raise Base.Error "invalid checked declaration"
+      in
+        SOME {input_key = required lines "input-key", attempt = required lines "attempt", source_hash = required lines "source",
+              family = required lines "family", inputs = inputs, declarations = kind "declaration" declaration,
+              contexts = kind "context" (state Context),
+              points = kind "failed-step" (state FailedStep) @ kind "hole" (state Hole),
+              files = kind "file" file} : record option
+      end
+
+  fun with_record (slot as {store, path} : slot) f =
+    case read slot of
+        NONE => NONE
+      | SOME (record as {family, ...}) =>
+          CheckpointStorage.with_store_family_lease store family (fn () =>
+            let val dir = Path.concat (store, family)
+            in
+              if CheckpointStorage.path_exists dir
+              then (TheoryActions.touch_dir dir; TheoryActions.touch_dir (Path.dir path); SOME (f record))
+              else NONE
+            end)
+
+  fun select_context ({contexts, ...} : record) {source, first_changed, deps_output_key} =
+    let
+      val candidates =
+        List.filter (fn (context : state) =>
+          #boundary context <= first_changed andalso #boundary context <= size source andalso
+          #deps_output_key context = deps_output_key) contexts
+      val hashes = HolbuildHash.prefix_sha256s source (map #boundary candidates)
+      fun deeper (context : state, hash, best : state option) =
+        if #prefix context = hash andalso
+           (case best of NONE => true | SOME prior => #boundary prior < #boundary context)
+        then SOME context else best
+    in
+      ListPair.foldlEq deeper NONE (candidates, hashes)
+    end
+
+  fun state_row (state : state) =
+    row (case #kind state of Context => "context" | FailedStep => "failed-step" | Hole => "hole")
+      ([Int.toString (#start state), Int.toString (#boundary state), #prefix state, #reference state] @
+       map parent_text (#parents state))
+
+  fun input_rows ({action_parts = {head, tail}, spec_parts, scratch_hashes, deps} : inputs) =
+    rows "action-head" head @ rows "action-tail" tail @
+    ["runtime=" ^ #runtime spec_parts, "spec-deps=" ^ #deps_key spec_parts,
+     row "toolchain" [#toolchain_line spec_parts]] @
+    rows "target" (#target spec_parts) @ rows "spec-body" (#body spec_parts) @
+    rows "spec-option" (#options spec_parts) @ rows "spec-timing" (#timing spec_parts) @
+    rows "scratch" scratch_hashes @
+    rows "load" (#loads deps) @ rows "use" (#uses deps) @ rows "extra-dep" (#extra_deps deps) @
+    rows "extra-output" (#extra_outputs deps) @ rows "holdep-mention" (#holdep_mentions deps)
+
+  fun write ({store, path} : slot)
+            {generation, attempt, inputs, action : Base.theory_action, source, context_paths, evidence, handles, deps_output_key} =
+    let
+      val source_hash = HolbuildHash.string_sha256 source
+      val family = TheoryActions.probe_family (#deps_key action) source_hash
+      val directory = Path.concat (store, family)
+      val context_parents = ref (Binarymap.mkDict Int.compare)
+      val point_parents = ref (Binarymap.mkDict String.compare)
+      fun evidence_row text =
+        case String.fields (fn c => c = #"\t") text of
+            "parents" :: start :: parents =>
+              context_parents := Binarymap.insert (!context_parents, number start, map parse_parent parents)
+          | "point-parents" :: point :: parents =>
+              point_parents := Binarymap.insert (!point_parents, point, map parse_parent parents)
+          | _ => ()
+      val _ = List.app evidence_row evidence
+      fun context ({start, boundary, prefix, state} : TheoryActions.context_reference) =
+        {start = start, boundary = boundary, prefix = prefix, reference = state, deps_output_key = deps_output_key,
+         kind = Context, parents = valOf (Binarymap.peek (!context_parents, start))} : state
+      fun point line =
+        let val fields = String.fields (fn c => c = #"\t") line
+        in
+          if KV.find "state" fields = SOME "saved" then
+            let val start = number (required fields "decl_start")
+                val reference = required fields "point" ^ "." ^ required fields "gen"
+            in
+              SOME {start = start, boundary = start, prefix = "", reference = reference,
+                    deps_output_key = deps_output_key,
+                    kind = if required fields "kind" = "failed" then FailedStep else Hole,
+                    parents = valOf (Binarymap.peek (!point_parents, reference))} : state option
+            end
+          else NONE
+        end
+      fun under_lease () =
+        let
+          val _ = Base.ensure_dir directory
+          val completed = List.filter (fn {start, ...} => isSome (Binarymap.peek (!context_parents, start))) context_paths
+          val {contexts, files} = TheoryActions.store_checked_contexts store family source completed
+          val contexts = map context contexts
+          val kept = Redblackset.addList (Redblackset.empty String.compare, map (Int.toString o #start) contexts)
+          fun declaration_row text =
+            case String.fields (fn c => c = #"\t") text of
+                ["declaration", start, boundary, elapsed, finished] =>
+                  SOME (row "declaration" [start, boundary, elapsed, finished, Bool.toString (Redblackset.member (kept, start))])
+              | _ => NONE
+          val points = List.mapPartial point handles
+          val index =
+            KV.render (["holbuild-checked-theory-v1", "run=" ^ generation, "input-key=" ^ #input_key action,
+                        "attempt=" ^ attempt, "source=" ^ source_hash, "family=" ^ family, "deps_output_key=" ^ deps_output_key] @
+              input_rows inputs @ map (fn (stored_path, sha) => row "file" [stored_path, sha]) files @
+              map state_row contexts @ map state_row points @
+              List.mapPartial declaration_row evidence)
+          val _ = Base.ensure_parent path
+          val lock = HolbuildFileLock.acquire_exclusive_path_wait {path = path ^ ".lock"}
+          fun replace () =
+            if CheckpointStorage.file_exists path andalso
+               required (KV.lines (Base.read_text path)) "run" >= generation then ()
+            else HolbuildFileUtil.write_text_atomic path index
+          val _ = (replace () handle e => (HolbuildFileLock.release lock; raise e))
+          val _ = HolbuildFileLock.release lock
+          val _ = TheoryActions.touch_dir directory
+        in
+          {file_bytes = CheckpointStorage.tree_bytes directory, saved_contexts = length contexts}
+        end
+    in CheckpointStorage.with_store_family_lease store family under_lease end
+end
+
 type shared_context =
   {store : string, checkpoint_root : string, heap_key : string, index_key : string, record_key : string,
    standalone_key : string, prefix_hint : string,

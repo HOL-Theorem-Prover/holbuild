@@ -981,29 +981,37 @@ val script_start_file = "holbuild-script-start.sml"
 val generated_script_file = ".hol/holbuild-script.sml"
 val script_active_file = ".hol/holbuild-script-active"
 
-fun write_theory_script_start path source_file =
+fun write_theory_script_start time_declarations path source_file =
   (* QUse checks for parse errors after evaluating the translated declaration.
      A recovered proof can run indefinitely before that check. *)
-  write_text path (String.concatWith "\n"
+  let
+    val abort = if time_declarations then "(!HolbuildAbortDeclaration) (); " else ""
+    val compile = "PolyML.compiler (read, [PolyML.Compiler.CPFileName file, PolyML.Compiler.CPLineNo line]) ()"
+  in
+  write_text path (String.concatWith "\n" (
     [phase_mark_line "holscriptstart",
-     "val HolbuildQUseFailOnError = ref false;",
-     if_structure_has "QUse" ["failOnError"] "val HolbuildQUseFailOnError = QUse.failOnError;",
+     "val HolbuildQUseFailOnError = ref false;"] @
+    (if time_declarations then ["val HolbuildAbortDeclaration = ref (fn () => ());"] else []) @
+    [if_structure_has "QUse" ["failOnError"] "val HolbuildQUseFailOnError = QUse.failOnError;",
      "val _ = let",
      "  val file = " ^ HolbuildToolchain.sml_string (Path.file source_file),
      "  val active = " ^ HolbuildToolchain.sml_string script_active_file,
      "  val marked = OS.FileSys.access (" ^ HolbuildToolchain.sml_string probe_config_file ^ ", [])",
-     "  fun parse_error msg = (TextIO.print msg; OS.Process.exit OS.Process.failure)",
+     "  fun parse_error msg = (" ^ abort ^ "TextIO.print msg; OS.Process.exit OS.Process.failure)",
      "  val input = HOLFileSys.openIn " ^ HolbuildToolchain.sml_string generated_script_file,
      "  val _ = if marked then TextIO.closeOut (TextIO.openOut active) else ()",
      "  val {read, fileline, eof} = HOLSource.streamToReader {quietOpen = false, print = parse_error} file input",
      "  fun line () = #line (fileline ()) + 1",
      "in",
      "  while not (eof ()) do (",
-     "    PolyML.compiler (read, [PolyML.Compiler.CPFileName file, PolyML.Compiler.CPLineNo line]) ();",
-     "    if !HolbuildQUseFailOnError andalso QUse.hadError () then OS.Process.exit OS.Process.failure else ());",
+     "    " ^ (if time_declarations then "(" ^ compile ^ " handle e => (" ^ abort ^ "raise e))" else compile) ^ ";",
+     "    if !HolbuildQUseFailOnError andalso QUse.hadError () then " ^
+       (if time_declarations then "(" ^ abort ^ "OS.Process.exit OS.Process.failure)" else "OS.Process.exit OS.Process.failure") ^
+       " else ());",
      "  if marked then OS.FileSys.remove active else ();",
      "  HOLFileSys.closeIn input",
-     "end;", ""])
+     "end;", ""]))
+  end
 
 (* The exporter marks when the script ended (holscriptend) and, unless
    CHECK_ONLY, when the theory was exported (holexportend).

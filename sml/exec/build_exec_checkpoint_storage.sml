@@ -241,13 +241,19 @@ fun store_heap_links dir =
 (* A marked build's probe points: a family named by this prefix, holding no
    deps heap. *)
 val probe_family_prefix = "probe-"
+val checked_index_prefix = "checked-"
+
+fun checked_family dir =
+  let val name = Path.file dir
+  in String.isPrefix probe_family_prefix name orelse String.isPrefix checked_index_prefix name end
+
 
 (* A family no tree holds: a deps heap only the store links, or a probe
    family, which has none. *)
 fun unlinked_store_family dir =
   case store_heap_links dir of
       1 => true
-    | 0 => String.isPrefix probe_family_prefix (Path.file dir)
+    | 0 => checked_family dir
     | _ => false
 
 fun try_evict_unlinked_store_family dir =

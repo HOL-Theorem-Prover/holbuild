@@ -1104,12 +1104,12 @@ fun termination_repl_output policy timeout_marker =
 
 (* SHARE_FAILED_PREFIX: the script runs from the toolchain's base state with
    no deps heap (proof_runtime.sml). *)
-fun instrumented_source defer_proofs policy share_failed_prefix timeout_marker source_name source_text start_offset checkpoints declaration_checkpoints terminations =
+fun instrumented_source defer_proofs policy share_failed_prefix timeout_marker source_name source_text start_offset checkpoints declaration_checkpoints terminations declarations =
   if proof_steps_enabled policy then
     HolbuildTheoryCheckpoints.instrument
       {source = source_text, source_name = source_name, start_offset = start_offset, checkpoints = checkpoints,
        declaration_checkpoints = if context_checkpoints_enabled policy then declaration_checkpoints else [],
-       terminations = terminations,
+       terminations = terminations, declarations = declarations,
        save_checkpoints = theorem_saves_enabled policy,
        context_checkpoints = context_checkpoints_enabled policy,
        share_failed_prefix = share_failed_prefix,
@@ -1138,10 +1138,12 @@ fun checkpoint_resume_message logical lines =
   HolbuildStatus.message_stdout
     (String.concat ("resuming " ^ logical ^ "\n" :: map (fn line => "  " ^ line ^ "\n") lines))
 
+datatype failed_prefix_source = PrefixFile | ProbePoint
+
 (* CONTEXTS: whether the resumed run saves theorem and definition contexts:
    not on a failed prefix with no deps_loaded under it, since a context is
    reused only on a current deps_loaded. *)
-fun failed_prefix_resume_source policy contexts timeout_marker source_name source checkpoints declaration_checkpoints terminations (checkpoint : HolbuildTheoryCheckpoints.checkpoint) =
+fun failed_prefix_resume_source prefix_source policy contexts timeout_marker source_name source checkpoints declaration_checkpoints terminations declarations (checkpoint : HolbuildTheoryCheckpoints.checkpoint) =
   let
     val runtime_config =
       {checkpoint_enabled = theorem_saves_enabled policy,
@@ -1157,7 +1159,8 @@ fun failed_prefix_resume_source policy contexts timeout_marker source_name sourc
     fun source_slice start stop = String.substring(source, start, stop - start)
     val finish_failed_prefix_call =
       String.concat
-        ["HolbuildProofRuntime.finish_failed_prefix ",
+        [(case prefix_source of PrefixFile => "HolbuildProofRuntime.finish_failed_prefix "
+                              | ProbePoint => "HolbuildProofRuntime.finish_failed_point "),
          HolbuildToolchain.sml_string (#kind checkpoint), " ",
          HolbuildToolchain.sml_string (#name checkpoint), " ",
          Int.toString (#theorem_start checkpoint), " ",
@@ -1220,6 +1223,22 @@ fun failed_prefix_resume_source policy contexts timeout_marker source_name sourc
       (case #termination_induction checkpoint of
            SOME induction => termination_replay induction
          | NONE => if #kind checkpoint = "resume" then resume_replay () else theorem_replay ())
+    val kept_context =
+      if prefix_source <> ProbePoint orelse not (contexts andalso context_checkpoints_enabled policy) then ""
+      else if #context_path checkpoint <> "" then
+        HolbuildTheoryCheckpoints.save_context_line true
+          {label = "theorem_context", context_path = #context_path checkpoint, context_ok = #context_ok checkpoint}
+      else
+        case List.find (fn c => #boundary c = #boundary checkpoint) declaration_checkpoints of
+            SOME c => HolbuildTheoryCheckpoints.save_context_line true
+              {label = "definition_context:" ^ #safe_name c, context_path = #context_path c, context_ok = #context_ok c}
+          | NONE => ""
+    val resumed_timing =
+      if null declarations then ("", "")
+      else ("val _ = HolbuildAbortDeclaration := HolbuildProbePoints.abort_declaration;\n" ^
+            "val _ = HolbuildProbePoints.begin_declaration " ^ Int.toString (#theorem_start checkpoint) ^
+            " " ^ Int.toString (#boundary checkpoint) ^ ";\n",
+            "val _ = HolbuildProbePoints.end_declaration ();\n")
     val suffix =
       HolbuildTheoryCheckpoints.instrument
         {source = source,
@@ -1227,7 +1246,7 @@ fun failed_prefix_resume_source policy contexts timeout_marker source_name sourc
          start_offset = #boundary checkpoint,
          checkpoints = checkpoints,
          declaration_checkpoints = if (contexts andalso context_checkpoints_enabled policy) then declaration_checkpoints else [],
-         terminations = terminations,
+         terminations = terminations, declarations = declarations,
          save_checkpoints = theorem_saves_enabled policy,
          context_checkpoints = (contexts andalso context_checkpoints_enabled policy),
          share_failed_prefix = false,
@@ -1243,7 +1262,7 @@ fun failed_prefix_resume_source policy contexts timeout_marker source_name sourc
   in
     String.concat
       [HolbuildTheoryCheckpoints.generated_code_pragma source, prelude,
-       HolbuildTheoryCheckpoints.file_pragma source_name, replay_block, suffix]
+       HolbuildTheoryCheckpoints.file_pragma source_name, #1 resumed_timing, replay_block, kept_context, #2 resumed_timing, suffix]
   end
 
 datatype failure_repl_checkpoint =

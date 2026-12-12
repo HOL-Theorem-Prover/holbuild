@@ -132,6 +132,11 @@ fun local_cache_families cache action_scan_start =
   end
 end
 
+fun checked_store_bytes cache =
+  List.foldl (fn (dir, total) =>
+    if Checkpoints.checked_family dir then total + Checkpoints.tree_bytes dir else total) 0
+    (Checkpoints.store_families (Checkpoints.share_store cache))
+
 fun store_cache_families cache =
   List.map (fn dir => {mtime = Checkpoints.modified_time dir, evict = fn () => Checkpoints.evict_store_family dir})
            (Checkpoints.store_families (Checkpoints.share_store cache))

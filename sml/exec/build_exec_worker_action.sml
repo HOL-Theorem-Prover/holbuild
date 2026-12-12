@@ -154,6 +154,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     val uploaded_before_publication = ref false
     val log_required = ref false
     val marked_action = ref false
+    val marked_spec = ref ""
     val fallback = ref NONE
     (* The records of the dependencies a light hydrate didn't install,
        until they are. *)
@@ -712,6 +713,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val forced = #force spec orelse #trace_steps spec
         val _ = log_required := (forced orelse #probe_points spec)
         val _ = marked_action := #probe_points spec
+        val _ = if #probe_points spec then marked_spec := spec_text else ()
         val _ = Base.probe_attempt := SOME attempt_id
         val _ = Base.probe_storage_failed := false
         val _ = Cache.publish_builds_remotely := false
@@ -790,7 +792,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                 | SOME {states, predict} =>
                     (let
                       val stage = Actions.action_stage root action
-                      val _ = Actions.prepare_theory_stage false (#check_only spec) tc root action
+                      val _ = Actions.prepare_theory_stage false (#check_only spec) false tc root action
                       val state = Base.temp_near (OS.Path.concat (checkpoint_root, "holbuild-preload"))
                       val path = state ^ ".sml"
                       val gate = state ^ ".release"
@@ -869,7 +871,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               val source_file = Base.in_root root (Inputs.action_source_path (#package spec) (#path (#source spec)))
               val source_text = Base.read_text source_file
               val {wait, stop, ...} =
-                Actions.start_in_background (fn () => HolbuildTheorySpans.scan_with_proof_ir_plans source_file source_text)
+                Actions.start_in_background (fn () => HolbuildTheorySpans.scan_with_proof_ir_plans (#probe_points spec) source_file source_text)
             in
               early_scan := SOME {source_file = source_file, source_text = source_text, wait = wait, stop = stop}
             end
@@ -1190,7 +1192,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val stage = Actions.action_stage root action
         val policy =
           if pipelined then LocalBuild.speculative_policy policy
-          else if not share_heaps orelse deps_heap_only then LocalBuild.unshared_checkpoints_policy share_heaps policy
+          else if not (#probe_points spec) andalso (not share_heaps orelse deps_heap_only) then LocalBuild.unshared_checkpoints_policy share_heaps policy
           else policy
         val log_dir = Checkpoints.current_log_dir root (#package spec) (#logical spec)
         val oom_before = Diagnostics.cgroup_oom_kills ()
@@ -1424,12 +1426,36 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                                             (Shared.local_record_path (#store ctx) heap (#record_key ctx)))
                     else NONE
                 | _ => NONE
-            fun run_hol () =
+            fun retain slot =
+              let
+                val deps = valOf (#deps checkpoints)
+                val inputs = Shared.Checked.inputs (!marked_spec) spec deps
+                val cone_key = case cutoff of
+                    SOME {deps_output_key, ...} => deps_output_key
+                  | NONE => raise Base.Error "could not identify the dependencies for the checked theory"
+                fun observe {context_paths, evidence, handles, saves_before_contexts} =
+                  let
+                    val {file_bytes, saved_contexts} = Shared.Checked.write slot
+                      {generation = Actions.run_stamp start, attempt = attempt_id, inputs = inputs, action = action, source = original_source,
+                       context_paths = context_paths, evidence = evidence, handles = handles, deps_output_key = cone_key}
+                    val host_bytes = WorkerCache.checked_store_bytes cache
+                    val saves = saved_contexts + saves_before_contexts
+                  in
+                    phases := ("keptfilebytes", Position.toLarge file_bytes) ::
+                              ("kepthostbytes", Position.toLarge host_bytes) ::
+                              ("checkpointsaves", LargeInt.fromInt saves) :: !phases
+                  end
+              in run_hol_with (SOME observe) end
+            and run_hol_with observe_checked =
               LocalBuild.run_theory_action_checkpoints check_cancelled
-                (fn () => (active_child := NONE; preload_timing := NONE)) observe_child
+                (fn () => (active_child := NONE; preload_timing := NONE)) observe_child observe_checked
                 early_failure (if pipelined then SOME log_dir else NONE) true policy tc
                 root checkpoint_root (Cache.toolchain_base_context tc) action
                 {original_source = original_source, script_source = source_text} checkpoints
+            fun run_hol () =
+              if #probe_points spec then Shared.Checked.with_slot cache checkout
+                {package = #package action, relative_path = #relative_path action} retain
+              else run_hol_with NONE
             val metadata =
               phase "hol" (fn () =>
                 if pipelined then LocalBuild.with_outline_watch stage (fn () => publish_outline action policy stage) run_hol
@@ -1599,7 +1625,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val action = Inputs.spec_theory_action root spec (Run.cutoff_context spec NONE)
         val stage = Actions.action_stage root action
         val dir = Base.in_root root ".holbuild/ahead"
-        val _ = (Actions.prepare_theory_stage pipelined false tc root action; Base.remove_tree dir; Base.ensure_dir dir)
+        val _ = (Actions.prepare_theory_stage pipelined false false tc root action; Base.remove_tree dir; Base.ensure_dir dir)
         val dir = OS.FileSys.fullPath dir
         val staging = ahead_staging
         val _ = List.app (fn dir => (HolbuildRemoveTree.remove_untrusted_strict dir; Base.ensure_dir dir))

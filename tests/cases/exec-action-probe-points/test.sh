@@ -41,7 +41,7 @@ worker() { run_exec_action_in_worker_dir "$@"; }
 log_of() { cat "$tmpdir/remote/cas/$(result_log_hash "$tmpdir/$1.result")"; }
 block_of() { log_of "$1" | awk '/^holbuild probe-points:$/ {b = 1; buf = ""; next} /^holbuild probe-points-end$/ {if (b) last = buf; b = 0; next} b {buf = buf $0 "\n"} END {printf "%s", last}'; }
 
-worker built "$spec_a"
+worker built "$spec_a" --checkout kept
 expect_exec_action built 0 "status=built"
 [[ $(log_of built | tail -n 1) == "holbuild probe-points-end" ]]
 [[ $(log_of built | tail -n 2 | head -n 1) == $'holbuild probe-point\t'*$'\tstate=saved\t'* ]]
@@ -88,3 +88,60 @@ require_grep '^proof-attempt=' "$tmpdir/killed.result"
 log_of killed > "$tmpdir/killed-action.log"
 require_grep $'^holbuild proof-execution\t.*\tfinished$' "$tmpdir/killed-action.log"
 [[ $(grep -c $'^holbuild proof-execution\t.*\tfinished$' "$tmpdir/killed-action.log") == 1 ]]
+
+# Two edits use the same host and checkout. The first leaves a failed step,
+# and the second passes while leaving that step's immutable state in the store.
+cache=$tmpdir/worker-built
+cwd=$tmpdir/cwd-built
+source_file=$project/src/AScript.sml
+cp "$source_file" "$tmpdir/first.sml"
+cat >> "$source_file" <<'SML'
+
+val tail_value = 1;
+Theorem tail_thm:
+  T
+Proof
+  ALL_TAC >> FAIL_TAC "tail failure"
+QED
+SML
+edit_spec() {
+  exec_action_client action-spec --upload --probes-may-follow ATheory > "$tmpdir/$1.batch"
+  action_field "$tmpdir/$1.batch" marked:ATheory 4
+}
+spec_failure=$(edit_spec edit-fail)
+run_exec_action_worker edit-fail "$cache" "$spec_failure" "$cwd" --checkout kept
+expect_exec_action edit-fail 1 "status=failed" "failure=proof"
+cp "$source_file" "$tmpdir/failed.sml"
+failed_point=$(block_of edit-fail | awk -F '\t' '/\tkind=failed\t/ {
+  for (i = 1; i <= NF; i++) {
+    if ($i ~ /^family=/) family = substr($i, 8)
+    if ($i ~ /^point=/) point = substr($i, 7)
+    if ($i ~ /^gen=/) gen = substr($i, 5)
+  }
+  print family "/" point "." gen ".gen"
+}')
+require_file "$cache/checkpoint-store/$failed_point"
+cp "$cache/checkpoint-store/$failed_point" "$tmpdir/failed.gen"
+
+replace_once "$source_file" 'FAIL_TAC "tail failure"' 'ACCEPT_TAC TRUTH'
+spec_pass=$(edit_spec edit-pass)
+check_record() {
+  CHECKED_TEST_DIR=$tmpdir CHECKED_SPEC_FAILURE=$spec_failure CHECKED_SPEC_PASS=$spec_pass \
+    CHECKED_PARENT=$(sha1sum "$HOLDIR/src/boss/.hol/objs/holTheory.dat" | cut -d' ' -f1) \
+    CHECKED_HOLDIR=$HOLDIR CHECKED_VERDICT=$1 poly --script "$SCRIPT_DIR/checked.sml"
+}
+check_record failed
+"$HOLDIR/bin/hol" run --noconfig "$tmpdir/replay.sml"
+resumed_context=$(cat "$tmpdir/resumed-context")
+require_file "$resumed_context"
+require_file "$resumed_context.ok"
+run_exec_action_worker edit-pass "$cache" "$spec_pass" "$cwd" --checkout kept
+expect_exec_action edit-pass 0 "status=built"
+cmp "$tmpdir/failed.gen" "$cache/checkpoint-store/$failed_point"
+
+file_bytes=$(exec_action_phase_ms edit-pass keptfilebytes)
+host_bytes=$(exec_action_phase_ms edit-pass kepthostbytes)
+saves=$(exec_action_phase_ms edit-pass checkpointsaves)
+(( file_bytes > 0 && host_bytes > file_bytes && saves >= 2 ))
+
+check_record passed

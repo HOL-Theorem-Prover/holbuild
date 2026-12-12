@@ -104,12 +104,12 @@ fun factories_sml NONE = "NONE"
   | factories_sml (SOME code) = "SOME (" ^ code ^ ")"
 
 (* With the proof runtime installed, the save is timed as its holsave. *)
-fun save_declaration_context_line timed ({safe_name, context_path, context_ok, ...} : declaration_checkpoint) =
+fun save_context_line timed {label, context_path, context_ok} =
   let
     val save =
       String.concat
         ["HolbuildCheckpointSaveRuntime.save_context_checkpoint {label = ",
-         HolbuildToolchain.sml_string ("definition_context:" ^ safe_name),
+         HolbuildToolchain.sml_string label,
          ", default_share = false, path = ", HolbuildToolchain.sml_string context_path,
          ", ok_text = ", HolbuildToolchain.sml_string context_ok,
          ", depth = HolbuildRuntime.save_hierarchy_depth ()}"]
@@ -275,6 +275,7 @@ fun generated_code_pragma source =
 datatype instrument_event =
   CheckpointEvent of checkpoint
 | DeclarationCheckpointEvent of declaration_checkpoint
+| DeclarationTimingEvent of {start : int, boundary : int, begin : bool}
 | TerminationEvent of termination * checkpoint option
 
 (* How a pipelined build runs a theorem's or `Resume` block's proof (see
@@ -292,10 +293,10 @@ datatype deferral =
    after the script has run, where later bindings would shadow the
    theorem's; a theorem without them is not deferred, nor is a group with
    a block without them (build_exec's checkpoint_deferral). *)
-fun instrument ({source, source_name, start_offset, checkpoints, declaration_checkpoints, terminations, save_checkpoints, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, trace_all, runtime_installed, defer} :
+fun instrument ({source, source_name, start_offset, checkpoints, declaration_checkpoints, terminations, declarations, save_checkpoints, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, trace_all, runtime_installed, defer} :
                 {source : string, source_name : string, start_offset : int, checkpoints : checkpoint list,
                  declaration_checkpoints : declaration_checkpoint list,
-                 terminations : termination list, save_checkpoints : bool,
+                 terminations : termination list, declarations : (int * int) list, save_checkpoints : bool,
                  context_checkpoints : bool, share_failed_prefix : bool,
                  checkpoint_seconds : real,
                  tactic_timeout : real option, heavy_tactic_timeout : real option,
@@ -325,16 +326,26 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
     fun event_start (CheckpointEvent ({theorem_start, ...} : checkpoint)) = theorem_start
       | event_start (DeclarationCheckpointEvent ({boundary, ...} : declaration_checkpoint)) = boundary
       | event_start (TerminationEvent ({definition_start, ...}, _)) = definition_start
-    fun insert_event event [] = [event]
-      | insert_event event (current :: rest) =
-          if event_start event <= event_start current then event :: current :: rest
-          else current :: insert_event event rest
+      | event_start (DeclarationTimingEvent {start, boundary, begin}) = if begin then start else boundary
+    fun priority (DeclarationTimingEvent {begin = false, ...}) = 1
+      | priority (DeclarationTimingEvent {begin = true, ...}) = 2
+      | priority (CheckpointEvent _) = 3
+      | priority (TerminationEvent _) = 3
+      | priority (DeclarationCheckpointEvent _) = 0
+    fun compare_event (a, b) =
+      case Int.compare (event_start a, event_start b) of
+          EQUAL => Int.compare (priority a, priority b)
+        | order => order
     fun sorted_events () =
-      List.foldl (fn (event, events) => insert_event event events) []
+      HolbuildBuildPlan.sort_pairs compare_event (rev
         (map CheckpointEvent active_checkpoints @
          map DeclarationCheckpointEvent active_declaration_checkpoints @
          map (fn t => TerminationEvent (t, Redblackmap.peek (terminations_by_start, #definition_start t)))
-             active_terminations)
+             active_terminations @
+         List.concat (map (fn (start, stop) =>
+           if start < start_offset then [] else
+           [DeclarationTimingEvent {start = start, boundary = stop, begin = true},
+            DeclarationTimingEvent {start = start, boundary = stop, begin = false}]) declarations)))
     fun runtime_config () =
       {checkpoint_enabled = save_checkpoints,
        context_checkpoints = context_checkpoints,
@@ -345,7 +356,7 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
        timeout_marker = timeout_marker,
        termination_repl = termination_repl,
        trace_all = trace_all}
-    val proof_runtime = not (null active_checkpoints andalso null active_terminations)
+    val proof_runtime = not (null active_checkpoints andalso null active_terminations andalso null declarations)
     fun prelude () =
       (if runtime_installed then ""
        else if proof_runtime then runtime_prelude (runtime_config ())
@@ -453,9 +464,22 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
             else
               loop boundary rest
                 (resume_at boundary ::
-                 save_declaration_context_line proof_runtime declaration_checkpoint ::
+                 save_context_line proof_runtime
+                   {label = "definition_context:" ^ #safe_name declaration_checkpoint,
+                    context_path = #context_path declaration_checkpoint,
+                    context_ok = #context_ok declaration_checkpoint} ::
                  source_slice pos boundary ::
                  acc)
+        | (event as DeclarationTimingEvent {start, boundary, begin}) :: rest =>
+            let
+              val offset = event_start event
+              val call = if begin then "begin_declaration " ^ Int.toString start ^ " " ^ Int.toString boundary
+                         else "end_declaration ()"
+            in
+              if offset < pos then loop pos rest acc
+              else loop offset rest (resume_at offset ::
+                  ("\nval _ = HolbuildProbePoints." ^ call ^ ";\n") :: source_slice pos offset :: acc)
+            end
         | TerminationEvent (termination as {definition_start, boundary, tactic_start, tactic_end, ...}, checkpoint) :: rest =>
             if definition_start < pos then loop pos rest acc
             else
@@ -477,7 +501,9 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
                  source_slice pos definition_start ::
                  acc)
               end
-    val prelude_text = prelude ()
+    val prelude_text = prelude () ^
+      (if runtime_installed orelse null declarations then ""
+       else "val _ = HolbuildAbortDeclaration := HolbuildProbePoints.abort_declaration;\n")
     val start_pragma = resume_at start_offset
   in
     String.concat [code_pragma, prelude_text, file_pragma source_name, start_pragma,

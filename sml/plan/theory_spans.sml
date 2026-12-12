@@ -155,10 +155,21 @@ fun scan_boundaries_and_terminations_recovering_strict source_path source_text =
 (* As scan_boundaries_and_terminations_recovering_strict, with each
    boundary's and termination's proof-IR plan expression and factories, in
    their order, from the same analyser process. *)
-fun scan_with_proof_ir_plans source_path source_text =
+fun scan_with_proof_ir_plans record_declarations source_path source_text =
   let
     val (records, errors) =
-      response_records ["boundaries-recovering", "terminations-strict", "proof-ir-plans"] source_path source_text
+      response_records (["boundaries-recovering", "terminations-strict", "proof-ir-plans"] @
+                        (if record_declarations then ["declarations", "deps"] else [])) source_path source_text
+    val declarations = List.mapPartial
+      (fn ["declaration", a, b] => SOME (int "declaration start" a, int "declaration end" b)
+        | _ => NONE) records
+    fun dependency ([kind, value], deps) =
+          if List.exists (fn name => name = kind) ["load", "use", "extra-dep", "extra-output", "mention"]
+          then HolbuildDependencies.add_response_field (fn () => source_path) kind value deps
+          else deps
+      | dependency (_, deps) = deps
+    val deps = if record_declarations then SOME (HolbuildDependencies.finish_deps
+                 (List.foldl dependency (HolbuildDependencies.empty_deps ()) records)) else NONE
     val boundaries = map parse_boundary (List.filter boundary_record records)
     val terminations = map parse_termination (List.filter termination_record records)
     val plans = List.mapPartial (fn "begin-proof-ir" :: fields => SOME fields | _ => NONE) records
@@ -179,7 +190,7 @@ fun scan_with_proof_ir_plans source_path source_text =
          Int.toString (length terminations) ^ " terminations")
     else
       {boundaries = boundaries, errors = errors, terminations = terminations,
-       termination_error = termination_error records,
+       termination_error = termination_error records, declarations = declarations, deps = deps,
        boundary_plans = map (plan "b") (numbered (List.take (plans, nb))),
        termination_plans = map (plan "t") (numbered (List.drop (plans, nb)))}
   end
