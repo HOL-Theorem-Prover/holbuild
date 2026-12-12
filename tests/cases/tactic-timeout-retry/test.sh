@@ -53,6 +53,12 @@ Proof
   ALL_TAC >~ [\`T\`] >> simp[]
 QED
 
+Theorem selected_then:
+  T
+Proof
+  ALL_TAC >>~- ( [\`T\`], simp[] )
+QED
+
 val _ = export_theory();
 SML
 }
@@ -80,7 +86,7 @@ run_id = log.rsplit("\nholbuild proof-executions-v1\t", 1)[1].splitlines()[0]
 run = ProofRun.from_log(log, run_id=run_id)
 assert run is not None
 steps = run.executions
-assert len(steps) == 10, steps
+assert len(steps) == 13, steps
 warmup, _, first, retry, *_ = steps
 assert script[warmup.start_byte:warmup.end_byte] == b"warmup_tac"
 assert first.outcome is ProofExecutionOutcome.RETRIED
@@ -100,6 +106,11 @@ assert deducted_proof_time_us(steps, script.index(b"Theorem u:")) == sum(
 )
 # One selector application counts. Its earlier matching scan does not.
 assert script[steps[8].start_byte:steps[8].end_byte] == b"[`T`]"
+selector, body = steps[-2:]
+assert script[selector.start_byte:selector.end_byte] == b"[`T`]", selector
+edit = script.index(b"simp[]", script.index(b">>~-"))
+assert body.start_byte == edit
+assert deducted_proof_time_us(steps, edit) == body.ended_us - body.began_us
 
 PY
 

@@ -37,9 +37,12 @@ fun tail_text path =
          Base.read_text tmp handle _ => "")
       val tail = clip ("tail -c 65536 " ^ quoted_path)
       val text =
-        if Base.has_proof_log_metadata tail then
-          let val patterns = String.concat
-            (map (fn prefix => " -e " ^ HolbuildToolchain.quote ("^" ^ prefix)) Base.proof_log_metadata_prefixes)
+        if Base.may_have_proof_log_metadata tail then
+          let
+            fun pattern regex = " -e " ^ HolbuildToolchain.quote regex
+            val patterns = String.concat
+              (map (fn prefix => pattern ("^" ^ prefix)) Base.proof_log_row_prefixes @
+               map (fn delimiter => pattern ("^" ^ delimiter ^ "$")) Base.proof_log_delimiters)
           in clip ("grep -a -v" ^ patterns ^ " " ^ quoted_path ^ " 2>/dev/null | tail -c 65536") end
         else tail
       val _ = Base.remove_file tmp
