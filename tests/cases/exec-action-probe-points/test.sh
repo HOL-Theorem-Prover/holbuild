@@ -257,16 +257,20 @@ spec_heavy_resume=$(edit_spec heavy-resume --heavy-tactic-timeout 1)
 check_record() {
   local deps_key
   deps_key=$(block_of "$2" | awk -F '\t' 'NR == 1 {for (i = 1; i <= NF; i++) if ($i ~ /^deps=/) print substr($i, 6)}')
-  HOLBUILD_CACHE=$cache CHECKED_TEST_DIR=$tmpdir CHECKED_SPEC_FAILURE=$spec_failure CHECKED_SPEC_PASS=$spec_pass \
+  HOLBUILD_CACHE=${3:-$cache} CHECKED_TEST_DIR=$tmpdir CHECKED_SPEC_FAILURE=$spec_failure CHECKED_SPEC_PASS=$spec_pass \
     CHECKED_DEPS_KEY=$deps_key CHECKED_SPEC_STRICT=$spec_strict_resume CHECKED_SPEC_HEAVY=$spec_heavy_resume \
     CHECKED_PARENT=$(sha1sum "$HOLDIR/src/boss/.hol/objs/holTheory.dat" | cut -d' ' -f1) \
     CHECKED_HOLDIR=$HOLDIR CHECKED_VERDICT=$1 poly --script "$SCRIPT_DIR/checked.sml"
 }
-check_record failed edit-fail
+continuation_cache=$tmpdir/continuation-cache
+link_hol_toolchain_cache "$continuation_cache"
+cp -al "$cache/checkpoint-store" "$continuation_cache/"
+check_record failed edit-fail "$continuation_cache"
+require_grep "^source=$(sha256sum "$tmpdir/failed.sml" | cut -d' ' -f1)$" "$index"
 run_exec_action_worker edit-pass "$cache" "$spec_pass" "$cwd" --checkout kept
 expect_exec_action edit-pass 0 "status=built"
 cmp "$tmpdir/failed.gen" "$cache/checkpoint-store/$failed_point"
-index=$(printf '%s\n' "$cache/$checked_indexes"/checked-*/current)
+require_grep "^source=$(sha256sum "$source_file" | cut -d' ' -f1)$" "$index"
 pass_family=$(sed -n 's/^family=//p' "$index")
 point_file=${failed_point##*/}
 cmp "$tmpdir/failed.gen" "$cache/checkpoint-store/$pass_family/$point_file"
