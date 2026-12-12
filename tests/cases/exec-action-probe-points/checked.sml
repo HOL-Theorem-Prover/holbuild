@@ -115,16 +115,19 @@ fun resume_point slot inputs (state : Checked.state) family previous_declaration
     val _ = assert "a new failed point is stored from the restored ancestry"
       (List.exists (String.isSuffix ".gen") (Storage.children edit_dir))
     fun observe {context_paths, resumed_chain, declaration_path, handles, resume_before, source_hash, saves_before_contexts = _} =
-      ignore (Checked.write slot
+      let val points = Checked.read_points store (Actions.probe_family deps_key source_hash)
+             {deps_key = deps_key, deps_output_key = deps_output_key, handles = handles}
+      in ignore (Checked.write slot
         {generation = Actions.run_stamp (Time.now ()), attempt = "resumed", inputs = inputs, action = passing_action,
          source = source, source_hash = source_hash, context_paths = context_paths, resumed_chain = resumed_chain, evidence = Checked.read_evidence declaration_path,
-         handles = handles, deps_output_key = deps_output_key, resume_before = resume_before, proof_timeout = timeout})
+         points = points, deps_output_key = deps_output_key, resume_before = resume_before, proof_timeout = timeout})
+      end
     val boundary = run passing_action source (SOME observe)
   in
     assert "the worker indexes a context after finishing an immutable failed point"
       (Checked.with_record slot (fn record =>
         #attempt record = "resumed" andalso
-        (case Checked.select_context record
+        (case Checked.select_context slot record
                 {action = passing_action, source = source, first_changed = boundary, deps_output_key = deps_output_key, requested_timeout = timeout} of
              SOME context => #boundary context = boundary andalso #parents context = [parent]
            | NONE => false)) = SOME true);
@@ -181,15 +184,15 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
                                  source_size = Int.toLarge (size source)}
       val _ = assert "recorded parts reconstruct the normal action text and spec"
         (assembled_key = #input_key passing_spec andalso action_text = #action_text passing_spec andalso assembled = passing)
-      val {boundary, reference, ...} = valOf (Checked.select_context record
+      val {boundary, reference, ...} = valOf (Checked.select_context slot record
         {action = action, source = if failed then source else failed_source, first_changed = edit, deps_output_key = cone_key, requested_timeout = timeout})
       val _ = assert "an edit below a checked context selects the unchanged prefix"
         (#boundary context = boundary andalso boundary <= edit andalso Storage.file_exists (Path.concat (dir, reference)))
       val _ = assert "changed cone excludes a context"
-        (not (Option.isSome (Checked.select_context record
+        (not (Option.isSome (Checked.select_context slot record
           {action = action, source = source, first_changed = edit, deps_output_key = "changed", requested_timeout = timeout})))
       val _ = List.app (fn changed => assert "changed dependency context or source identity excludes a context"
-        (not (Option.isSome (Checked.select_context record
+        (not (Option.isSome (Checked.select_context slot record
           {action = changed, source = source, first_changed = edit, deps_output_key = cone_key, requested_timeout = timeout}))))
         [with_context_identity action "changed dependency context" (#inputs_key action) (#source_name action),
          with_context_identity action deps_key (SOME "changed extra inputs") (#source_name action),
@@ -199,11 +202,21 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
         (valOf (List.find (fn state => case #kind state of Checked.FailedStep => true | _ => false) points)) family declarations
       else
         let
+          val selection = {action = action, source = source, first_changed = edit,
+                           deps_output_key = cone_key, requested_timeout = timeout}
+          val leaf = Path.concat (dir, reference)
+          val moved = leaf ^ ".away"
+          fun restore () = OS.FileSys.rename {old = moved, new = leaf}
+          val _ = OS.FileSys.rename {old = leaf, new = moved}
+          val _ =
+            (assert "selection skips a context whose state blob is gone"
+               (Option.map #reference (Checked.select_context slot record selection) <> SOME reference)
+             before restore ()) handle e => (restore (); raise e)
           fun write generation proof_timeout text = ignore (Checked.write slot
             {generation = StringCvt.padLeft #"0" 24 generation, attempt = attempt, inputs = inputs, action = action,
              source = text, source_hash = HolbuildHash.string_sha256 text, context_paths = [], resumed_chain = [], resume_before = edit,
              evidence = empty_evidence,
-             handles = [], deps_output_key = cone_key, proof_timeout = proof_timeout})
+             points = [], deps_output_key = cone_key, proof_timeout = proof_timeout})
           fun current () = valOf (Checked.with_record slot #source_hash)
           val _ = write "1" timeout failed_source
           val _ = assert "an older generation cannot replace the current one" (current () = source_hash)
@@ -212,13 +225,13 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
             (current () = HolbuildHash.string_sha256 failed_source)
           val _ = assert "the new index still selects a valid context that was not saved again"
             (Checked.with_record slot (fn new =>
-              Option.map #reference (Checked.select_context new
+              Option.map #reference (Checked.select_context slot new
                 {action = action, source = failed_source, first_changed = edit, deps_output_key = cone_key, requested_timeout = timeout})) =
              SOME (SOME reference))
           val strict = SOME 0.0001
           val _ = assert "a carried context keeps its original timeout compatibility"
             (Checked.with_record slot (fn new =>
-              isSome (Checked.select_context new {action = action, source = failed_source, first_changed = edit,
+              isSome (Checked.select_context slot new {action = action, source = failed_source, first_changed = edit,
                 deps_output_key = cone_key, requested_timeout = strict})) = SOME false)
           val _ = write "999999999999999999999999" strict failed_source
           val _ = assert "a stricter request cannot carry a looser context"
@@ -243,7 +256,7 @@ val _ =
             {generation = "899999999999999999999999", attempt = "old", inputs = inputs, action = action,
              source = source, source_hash = HolbuildHash.string_sha256 source, context_paths = [], resumed_chain = [], resume_before = 0,
              evidence = empty_evidence,
-             handles = [], deps_output_key = "unused", proof_timeout = timeout}
+             points = [], deps_output_key = "unused", proof_timeout = timeout}
         in
           assert "an older writer cannot resurrect an evicted index" (Checked.with_record slot #source_hash = NONE)
         end)

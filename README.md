@@ -366,11 +366,11 @@ termination proofs are planned, so a hole or failure there reports no point.
 
 The states go into the host's checkpoint store, in one family per source file,
 deps heap and runtime: each is its own file and its whole parent chain,
-hard-linked and named by content, and `POINT.GENERATION.gen` names the states a
-generation is and the theory modules they load. A generation is a digest of the
-action's declared extra inputs, its tool cache and scratch inputs and the
-process environment the script ran in, so a rerun with the same ones adds no
-state and one with others is a second generation of the same point. The build's
+hard-linked and named by content. `POINT.GENERATION.gen` names the states and
+theory modules, records the parent theory hashes, and says whether a failed
+proof can continue from this state. Those hashes and continuation eligibility
+go into the generation digest alongside the action's extra inputs, its tool
+cache and scratch inputs, and the script's process environment. The build's
 later checks do not delete them, and the store's eviction removes a family at a
 time. A marked build replays every proof it runs, so it reports every point; a
 theory served whole from a cache runs no proof and reports none.
@@ -391,7 +391,8 @@ handle and saves no extra state.
 
 A worker keeps the latest accepted marked check for its checkout, including
 declaration timings and any saved contexts that still match the script prefix
-and dependency outputs. A proof failure can keep contexts saved before it.
+and dependency outputs and whose chain is still in the store. A proof failure
+can keep contexts saved before it.
 If the worker cannot verify the saved states' parents or record complete
 declaration evidence, it leaves the previous index in place. The worker's
 checkpoint cache limit also applies to these states.

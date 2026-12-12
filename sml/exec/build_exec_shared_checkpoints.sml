@@ -406,7 +406,7 @@ structure Checked :
 sig
   type slot
   type inputs
-  datatype state_kind = Context of real option | FailedStep | Hole
+  datatype state_kind = Context of real option | FailedStep | FailedPoint | Hole
   type state = {start : int, boundary : int, prefix : string, reference : string,
                 kind : state_kind, deps_key : string, deps_output_key : string, parents : (string * string) list,
                 files : (string * string) list, modules : TheoryActions.module_reference list}
@@ -417,18 +417,20 @@ sig
                  declarations : declaration list, contexts : state list, points : state list}
   type evidence
   val read_evidence : string -> evidence
-  val recorded_parents : evidence -> (string * string) list
+  val recorded_parents : evidence -> state list -> (string * string) list
+  val read_points : string -> string ->
+    {deps_key : string, deps_output_key : string, handles : string list} -> state list
   val with_slot : string -> string option -> {package : string, relative_path : string} -> (slot -> 'a) -> 'a
   val inputs : string -> WorkerInputs.action_spec -> HolbuildDependencies.t -> inputs
   val dependency_facts : inputs -> HolbuildDependencies.t
   val assemble : inputs -> {source_hash : string, source_size : Position.int} ->
                  {input_key : string, action_text : string, spec : string}
   val with_record : slot -> (record -> 'a) -> 'a option
-  val select_context : record ->
+  val select_context : slot -> record ->
     {action : Base.theory_action, source : string, first_changed : int, deps_output_key : string, requested_timeout : real option} -> state option
   val write : slot -> {generation : string, attempt : string, inputs : inputs, action : Base.theory_action, source : string, source_hash : string,
                        context_paths : {start : int, boundary : int, path : string} list,
-                       resumed_chain : string list, resume_before : int, evidence : evidence, handles : string list,
+                       resumed_chain : string list, resume_before : int, evidence : evidence, points : state list,
                        deps_output_key : string, proof_timeout : real option} -> Position.int
 end =
 struct
@@ -440,7 +442,7 @@ struct
   type slot = {store : string, path : string, high_water : string}
   type inputs = {action_parts : {head : string list, tail : string list}, spec_parts : Remote.spec_parts,
                  scratch_hashes : string list, deps : Deps.t}
-  datatype state_kind = Context of real option | FailedStep | Hole
+  datatype state_kind = Context of real option | FailedStep | FailedPoint | Hole
   type state = {start : int, boundary : int, prefix : string, reference : string,
                 kind : state_kind, deps_key : string, deps_output_key : string, parents : (string * string) list,
                 files : (string * string) list, modules : TheoryActions.module_reference list}
@@ -556,7 +558,8 @@ struct
         SOME ({input_key = required lines "input-key", attempt = required lines "attempt", source_hash = required lines "source",
               family = required lines "family", inputs = inputs, deps_key = deps_key, deps_output_key = deps_output_key, declarations = kind "declaration" declaration,
               contexts = kind "context" context,
-              points = kind "failed-step" (state FailedStep) @ kind "hole" (state Hole)} : record)
+              points = kind "failed-step" (state FailedStep) @ kind "failed-point" (state FailedPoint) @
+                       kind "hole" (state Hole)} : record)
       end
 
   fun with_record (slot as {store, path, ...} : slot) f =
@@ -574,7 +577,8 @@ struct
   fun prefix_key (action : Base.theory_action) =
     ProofSetup.script_prefix_key (#inputs_key action) (ProofSetup.nondefault_source_name action)
 
-  fun matching_contexts ({contexts, inputs, ...} : record) {action, source, first_changed, deps_output_key, requested_timeout} =
+  fun matching_contexts store ({contexts, inputs, family, ...} : record)
+                        {action, source, first_changed, deps_output_key, requested_timeout} =
     if #runtime (#spec_parts inputs) <> ProofSetup.runtime_identity () then []
     else
     let
@@ -585,16 +589,18 @@ struct
           (case #kind context of Context timeout => TheoryCache.timeout_satisfies requested_timeout timeout
                                | _ => false)) contexts
       val hashes = HolbuildHash.prefix_sha256s source (map #boundary candidates)
-      fun matches (context : state, hash) = #prefix context = prefix_key action hash
+      fun available (_, sha) = CheckpointStorage.file_exists (TheoryActions.store_path store family sha)
+      fun matches (context : state, hash) =
+        #prefix context = prefix_key action hash andalso List.all available (#files context)
     in
       map #1 (List.filter matches (ListPair.zipEq (candidates, hashes)))
     end
 
-  fun select_context record identity =
+  fun select_context ({store, ...} : slot) record identity =
     let fun deeper (context : state, best : state option) =
           case best of SOME prior => if #boundary prior >= #boundary context then best else SOME context
                      | NONE => SOME context
-    in foldl deeper NONE (matching_contexts record identity) end
+    in foldl deeper NONE (matching_contexts store record identity) end
 
   fun bindings pairs = Protocol.join (map parent_text pairs)
 
@@ -604,6 +610,7 @@ struct
         case #kind state of
             Context proof_timeout => ("context", [TheoryCache.timeout_text proof_timeout])
           | FailedStep => ("failed-step", [])
+          | FailedPoint => ("failed-point", [])
           | Hole => ("hole", [])
     in
       row kind (timeout @
@@ -625,16 +632,13 @@ struct
   type evidence =
     {declarations : {start : int, boundary : int, elapsed_us : LargeInt.int, finished : bool} list,
      context_parents : (int, (string * string) list) Binarymap.dict,
-     point_parents : (string, (string * string) list) Binarymap.dict,
-     parents : (string * string) list}
+     parents : (string * string) Redblackset.set}
 
   fun read_evidence path : evidence =
     let
-      val limit = 16 * 1024 * 1024
-      val text = Base.read_probe_sidecar path limit "checked declaration evidence exceeds 16 MiB"
+      val text = Base.read_probe_sidecar path Base.probe_metadata_limit "checked declaration evidence exceeds 16 MiB"
       val declarations = ref []
       val context_parents = ref (Binarymap.mkDict Int.compare)
-      val point_parents = ref (Binarymap.mkDict String.compare)
       fun compare_parent ((a, b), (c, d)) =
         case String.compare (a, c) of EQUAL => String.compare (b, d) | order => order
       val recorded = ref (Redblackset.empty compare_parent)
@@ -649,44 +653,55 @@ struct
                                finished = finished = "true"} :: !declarations
           | "parents" :: start :: fields =>
               context_parents := Binarymap.insert (!context_parents, number start, parents fields)
-          | "point-parents" :: point :: fields =>
-              point_parents := Binarymap.insert (!point_parents, point, parents fields)
           | ["complete"] => ()
           | _ => raise Base.Error "invalid checked declaration evidence"
       val _ = if String.isSuffix "complete\n" text then Base.fold_sidecar_lines add () text
               else raise Base.Error "checked declaration evidence is incomplete"
     in
-      {declarations = rev (!declarations), context_parents = !context_parents,
-       point_parents = !point_parents, parents = Redblackset.listItems (!recorded)}
+      {declarations = rev (!declarations), context_parents = !context_parents, parents = !recorded}
     end
 
-  fun recorded_parents ({parents, ...} : evidence) = parents
+  fun recorded_parents ({parents, ...} : evidence) points =
+    Redblackset.listItems
+      (List.foldl (fn (point : state, all) => Redblackset.addList (all, #parents point)) parents points)
 
-  fun write (slot as {store, path, high_water} : slot)
-            {generation, attempt, inputs, action : Base.theory_action, source, source_hash, context_paths, resumed_chain,
-             resume_before, evidence : evidence, handles, deps_output_key, proof_timeout} =
+  fun read_points store family {deps_key, deps_output_key, handles} =
     let
-      val family = TheoryActions.probe_family (#deps_key action) source_hash
-      val directory = Path.concat (store, family)
-      val {declarations, context_parents, point_parents, ...} = evidence
-      fun context ({start, boundary, prefix, state, files, modules} : TheoryActions.context_reference) =
-        {start = start, boundary = boundary, prefix = prefix_key action prefix, reference = state,
-         deps_key = #deps_key action, deps_output_key = deps_output_key, files = files, modules = modules, kind = Context proof_timeout,
-         parents = valOf (Binarymap.peek (context_parents, start))} : state
       fun point line =
         let val fields = String.fields (fn c => c = #"\t") line
         in
           if KV.find "state" fields = SOME "saved" then
-            let val start = number (required fields "decl_start")
-                val reference = required fields "point" ^ "." ^ required fields "gen"
+            let
+              val start = number (required fields "decl_start")
+              val identity = required fields "point"
+              val generation = required fields "gen"
+              val _ = if HolbuildHash.valid_sha256 identity andalso HolbuildHash.valid_sha256 generation
+                      then () else raise Base.Error "invalid probe generation reference"
+              val reference = identity ^ "." ^ generation
+              val {continuable, parents} = TheoryActions.probe_generation store family reference
+              val kind =
+                if required fields "kind" = "hole" then Hole
+                else if continuable then FailedStep else FailedPoint
             in
-              SOME {start = start, boundary = start, prefix = "", reference = reference,
-                    deps_key = #deps_key action, deps_output_key = deps_output_key,
-                    kind = if required fields "kind" = "failed" then FailedStep else Hole,
-                    parents = valOf (Binarymap.peek (point_parents, reference)), files = [], modules = []} : state option
+              SOME {start = start, boundary = start, prefix = "", reference = reference, kind = kind,
+                    deps_key = deps_key, deps_output_key = deps_output_key,
+                    parents = parents, files = [], modules = []} : state option
             end
           else NONE
         end
+    in List.mapPartial point handles end
+
+  fun write (slot as {store, path, high_water} : slot)
+            {generation, attempt, inputs, action : Base.theory_action, source, source_hash, context_paths, resumed_chain,
+             resume_before, evidence : evidence, points, deps_output_key, proof_timeout} =
+    let
+      val family = TheoryActions.probe_family (#deps_key action) source_hash
+      val directory = Path.concat (store, family)
+      val {declarations, context_parents, ...} = evidence
+      fun context ({start, boundary, prefix, state, files, modules} : TheoryActions.context_reference) =
+        {start = start, boundary = boundary, prefix = prefix_key action prefix, reference = state,
+         deps_key = #deps_key action, deps_output_key = deps_output_key, files = files, modules = modules, kind = Context proof_timeout,
+         parents = valOf (Binarymap.peek (context_parents, start))} : state
       fun publish previous =
         let
           val _ = (Base.ensure_dir directory; Base.ensure_parent path)
@@ -696,10 +711,9 @@ struct
           fun carried (prior as {family = previous, ...} : record) =
             CheckpointStorage.with_store_family_lease store previous (fn () =>
               let
-                fun available (_, sha) = CheckpointStorage.file_exists (TheoryActions.store_path store previous sha)
                 val valid = List.filter (fn (state : state) =>
-                    not (Redblackset.member (fresh_boundaries, #boundary state)) andalso List.all available (#files state))
-                  (matching_contexts prior {action = action, source = source,
+                    not (Redblackset.member (fresh_boundaries, #boundary state)))
+                  (matching_contexts store prior {action = action, source = source,
                       first_changed = size source, deps_output_key = deps_output_key, requested_timeout = proof_timeout})
                 val _ = List.app (fn (state : state) => List.app (fn (_, sha) =>
                   TheoryActions.link_store_blob store previous family sha) (#files state)) valid
@@ -736,7 +750,7 @@ struct
             KV.render (["holbuild-checked-theory-v1", "run=" ^ generation, "input-key=" ^ #input_key action,
                         "attempt=" ^ attempt, "source=" ^ source_hash, "family=" ^ family,
                         "deps_key=" ^ #deps_key action, "deps_output_key=" ^ deps_output_key] @
-              input_rows inputs @ map state_row contexts @ map state_row (List.mapPartial point handles) @
+              input_rows inputs @ map state_row contexts @ map state_row points @
               prefix_rows @ declaration_rows)
         in
           HolbuildFileUtil.write_text_atomic high_water generation;

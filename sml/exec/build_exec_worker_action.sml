@@ -1444,8 +1444,11 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                     | SOME {deps_output_key, ...} =>
                         let
                           val evidence = Shared.Checked.read_evidence declaration_path
+                          val points = Shared.Checked.read_points store family
+                            {deps_key = #deps_key action, deps_output_key = deps_output_key, handles = handles}
                         in
-                          if Inputs.remote_parent_hashes_match remote (Inputs.theory_spec_deps spec) (Shared.Checked.recorded_parents evidence)
+                          if Inputs.remote_parent_hashes_match remote (Inputs.theory_spec_deps spec)
+                               (Shared.Checked.recorded_parents evidence points)
                           then Shared.Checked.with_slot cache checkout
                             {package = #package action, relative_path = #relative_path action}
                             (fn slot => Shared.Checked.write slot
@@ -1453,7 +1456,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                                inputs = Shared.Checked.inputs (!marked_spec) spec (valOf (#deps checkpoints)),
                                action = action, source = original_source, source_hash = source_hash, context_paths = context_paths,
                                resumed_chain = resumed_chain, resume_before = resume_before, evidence = evidence,
-                               handles = handles, deps_output_key = deps_output_key,
+                               points = points, deps_output_key = deps_output_key,
                                proof_timeout = ProofSetup.tactic_timeout policy})
                           else bytes ()
                         end

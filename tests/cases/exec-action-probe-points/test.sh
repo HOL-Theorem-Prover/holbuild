@@ -44,6 +44,16 @@ spec_b=$(action_field "$tmpdir/batch.txt" marked:BTheory 4)
 worker() { run_exec_action_in_worker_dir "$@"; }
 log_of() { cat "$tmpdir/remote/cas/$(result_log_hash "$tmpdir/$1.result")"; }
 block_of() { log_of "$1" | awk '/^holbuild probe-points:$/ {b = 1; buf = ""; next} /^holbuild probe-points-end$/ {if (b) last = buf; b = 0; next} b {buf = buf $0 "\n"} END {printf "%s", last}'; }
+point_generation() {
+  block_of "$1" | awk -F '\t' -v kind="$2" '$0 ~ ("\tkind=" kind "\t") && /\tstate=saved\t/ {
+    for (i = 1; i <= NF; i++) {
+      if ($i ~ /^family=/) family = substr($i, 8)
+      if ($i ~ /^point=/) point = substr($i, 7)
+      if ($i ~ /^gen=/) gen = substr($i, 5)
+    }
+    print family "/" point "." gen ".gen"
+  }'
+}
 
 worker built "$spec_a" --checkout kept
 expect_exec_action built 0 "status=built"
@@ -138,14 +148,7 @@ run_exec_action_worker edit-fail "$cache" "$spec_failure" "$cwd" --checkout kept
 expect_exec_action edit-fail 1 "status=failed" "failure=proof"
 [[ $(exec_action_phase_ms edit-fail checkpointsaves) == 5 ]]
 cp "$source_file" "$tmpdir/failed.sml"
-failed_point=$(block_of edit-fail | awk -F '\t' '/\tkind=failed\t/ {
-  for (i = 1; i <= NF; i++) {
-    if ($i ~ /^family=/) family = substr($i, 8)
-    if ($i ~ /^point=/) point = substr($i, 7)
-    if ($i ~ /^gen=/) gen = substr($i, 5)
-  }
-  print family "/" point "." gen ".gen"
-}')
+failed_point=$(point_generation edit-fail failed)
 require_file "$cache/checkpoint-store/$failed_point"
 cp "$cache/checkpoint-store/$failed_point" "$tmpdir/failed.gen"
 
@@ -244,11 +247,49 @@ cmp "$tmpdir/accepted.index" "$index"
 # A marked dependent records the accepted remote parent's normalized HOL hash.
 write_action_theorem "$project" P bool p_thm 'ACCEPT_TAC TRUTH'
 write_action_theorem "$project" D P d_thm 'cheat'
-exec_action_client action-spec --upload --probes-may-follow DTheory > "$tmpdir/parent.batch"
+exec_action_client action-spec --upload --probes-may-follow PTheory > "$tmpdir/parent.batch"
 spec_p=$(action_field "$tmpdir/parent.batch" marked:PTheory 4)
-spec_d=$(action_field "$tmpdir/parent.batch" marked:DTheory 4)
+dependent_spec() {
+  exec_action_client action-spec --upload --probes-may-follow --check-only "$@" DTheory > "$tmpdir/dependent.batch"
+  action_field "$tmpdir/dependent.batch" marked:DTheory 4
+}
+spec_d=$(dependent_spec)
 run_exec_action_worker parent "$cache" "$spec_p" "$cwd"
 expect_exec_action parent 0 "status=built"
 run_exec_action_worker dependent "$cache" "$spec_d" "$cwd" --checkout parent-check
 expect_exec_action dependent 0 "status=built"
 CHECKED_REMOTE=$remote_url CHECKED_DEPENDENT_SPEC=$spec_d check_record parent-check dependent
+
+# Give the reused generation a stale captured parent as if another worker
+# input had won publication. The current child loads the accepted parent.
+dependent_point=$(point_generation dependent hole)
+dependent_index=$(grep -lFx "family=${dependent_point%%/*}" "$cache"/checkpoint-store/checked-*/current)
+dependent_generation=$cache/checkpoint-store/$dependent_point
+require_grep '^parent P [0-9a-f]\{40\}$' "$dependent_generation"
+cp "$dependent_index" "$tmpdir/dependent.index"
+sed -i "s/^parent P .*/parent P $(printf '%040d' 0)/" "$dependent_generation"
+cp "$dependent_generation" "$tmpdir/stale.gen"
+run_exec_action_worker dependent-reused "$cache" "$spec_d" "$cwd" --checkout parent-check
+expect_exec_action dependent-reused 0 "status=built"
+[[ $(point_generation dependent-reused hole) == "$dependent_point" ]]
+cmp "$tmpdir/stale.gen" "$dependent_generation"
+cmp "$tmpdir/dependent.index" "$dependent_index"
+
+# A probe-only failure can still save a point. It cannot satisfy a later
+# request for a continuation of that same point.
+write_action_theorem "$project" D P d_thm 'ALL_TAC >> FAIL_TAC "no continuation with checkpoints skipped"'
+spec_probe_only=$(dependent_spec --skip-checkpoints)
+run_exec_action_worker probe-only "$cache" "$spec_probe_only" "$cwd" --checkout parent-check
+expect_exec_action probe-only 1 "status=failed" "failure=proof"
+probe_only_point=$(point_generation probe-only failed)
+require_grep '^continuation=false$' "$cache/checkpoint-store/$probe_only_point"
+require_grep '^failed-point ' "$dependent_index"
+require_no_grep '^failed-step ' "$dependent_index"
+spec_continuable=$(dependent_spec)
+run_exec_action_worker continuable "$cache" "$spec_continuable" "$cwd" --checkout parent-check
+expect_exec_action continuable 1 "status=failed" "failure=proof"
+continuable_point=$(point_generation continuable failed)
+[[ ${probe_only_point%%.*} == "${continuable_point%%.*}" && $probe_only_point != "$continuable_point" ]]
+require_grep '^continuation=true$' "$cache/checkpoint-store/$continuable_point"
+require_grep '^failed-step ' "$dependent_index"
+require_no_grep '^failed-point ' "$dependent_index"

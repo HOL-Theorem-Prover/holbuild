@@ -321,14 +321,17 @@ fun in_forked_process f =
              (_, Posix.Process.W_EXITED) => ()
            | _ => raise Fail "the process saving a probe point's state failed")
 
-fun record config (point : point) save =
+fun record config (point : point) {save, continuable} =
   let
     val visit =
       next_visit (String.concatWith "\n"
                     [#decl point, Int.toString (#decl_start point), #path point,
                      span_option (#span point), #kind point])
     val identity = identity config point visit
-    val gen = #generation config
+    val metadata =
+      ("continuation=" ^ Bool.toString continuable) ::
+      map (fn parent => "parent " ^ parent) (Listsort.sort String.compare (parents ()))
+    val gen = HolbuildSha256.string_hex (String.concatWith "\n" (#generation config :: metadata))
     val base = identity ^ "." ^ gen
     val stored = OS.FileSys.access (OS.Path.concat (#generations_dir config, base ^ ".gen"), [])
     val path = OS.Path.concat (#points_dir config, base ^ ".save")
@@ -342,8 +345,9 @@ fun record config (point : point) save =
              raise Fail ("no state was saved at " ^ path))
     val line = handle_line config point visit identity gen (if saved then "saved" else "none")
   in
-    if saved then declaration_row ("point-parents" :: base :: parents ()) else ();
-    if saved andalso not stored then write_file (OS.Path.concat (#points_dir config, base ^ ".point")) line else ();
+    if saved andalso not stored then
+      write_file (OS.Path.concat (#points_dir config, base ^ ".point")) (String.concatWith "\n" metadata ^ "\n")
+    else ();
     append_file (OS.Path.concat (#points_dir config, handles_file)) line
   end
 
@@ -360,11 +364,11 @@ fun end_run e =
    which prints it once the state is stored.  A proof's combinators swallow
    the failure of a step they run, so a point that cannot be recorded, and a
    state that cannot be saved, end the run. *)
-fun report point save =
+fun report point state =
   case !config_ref of
       NONE => ()
     | SOME config =>
-        record config point save
+        record config point state
         handle Interrupt => raise Interrupt
              | e => end_run e
 

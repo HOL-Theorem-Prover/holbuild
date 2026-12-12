@@ -265,6 +265,7 @@ val probe_config_file = ".holbuild/probe-points"
 val probe_handles_file = "handles"
 val proof_executions_file = "executions"
 val probe_failed_file = "failed"
+val probe_metadata_limit = 16 * 1024 * 1024
 
 (* Worker uploads retain the last 48 MiB, including this entire footer. *)
 val proof_log_footer_limit = 47 * 1024 * 1024

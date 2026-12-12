@@ -1443,16 +1443,17 @@ fun probe_point kind path span note saved count goals =
                   handle GoalOutputLimit => ()
                        | Interrupt => raise Interrupt
                        | e => HolbuildProbePoints.end_run e
+          val continuable =
+            kind = "failed" andalso Option.isSome (!active_plan_ref) andalso
+            failed_prefix_save_eligible proof_kind prefix_path attrs andalso
+            !theorem_epoch_ref = !theory_epoch_ref
           fun save ({path, goals, focus, application} : probe_state) (save_path, ok_text) =
             (HolbuildProbePoints.saved_ref :=
                SOME {statement = project_history goalStack.initial_goal, goals = goals, focus = focus,
                      path = path_text path, application = application};
              HolbuildProbePoints.in_forked_process (fn () =>
                (failed_point_metadata :=
-                  (if kind = "failed" andalso Option.isSome (!active_plan_ref) andalso
-                      failed_prefix_save_eligible proof_kind prefix_path attrs andalso
-                      !theorem_epoch_ref = !theory_epoch_ref
-                   then SOME (#1 (failed_prefix_texts ())) else NONE);
+                  (if continuable then SOME (#1 (failed_prefix_texts ())) else NONE);
                 HolbuildCheckpointSaveRuntime.save_checkpoint
                  {label = "probe_point", default_share = false, path = save_path, ok_text = ok_text,
                   depth = if !failed_prefix_resume_active_ref then depth - 1 else depth})))
@@ -1460,7 +1461,7 @@ fun probe_point kind path span note saved count goals =
           HolbuildProbePoints.report
             {kind = kind, decl = name, decl_start = start, path = path_text path,
              span = span, goal_count = count, goal = (#contents buffer) (), note = note}
-            (Option.map save saved)
+            {save = Option.map save saved, continuable = continuable}
         end
 
 (* The tactic text a step's span covers. *)

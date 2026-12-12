@@ -238,14 +238,21 @@ fun store_checked_contexts store family source restored (contexts : {start : int
 fun publish_probe_point store family restored sidecar =
   let
     val base = Base.drop_suffix ".point" sidecar
-    val generation = Path.concat (Path.concat (store, family), Path.file base ^ ".gen")
-    val chain = saved_chain restored (base ^ ".save")
-    val shas = map HolbuildHash.file_sha256 chain
-    val modules =
-      Redblackset.listItems
-        (Redblackset.addList (Redblackset.empty String.compare,
-           map (fn {id, digest, file} => String.concatWith " " ["module", id, digest, file])
-               (referenced_modules HolbuildHash.file_sha256 chain)))
+    val generation = store_path store family (Path.file base ^ ".gen")
+    fun publish () =
+      let
+        val chain = saved_chain restored (base ^ ".save")
+        val shas = map HolbuildHash.file_sha256 chain
+        val modules =
+          Redblackset.listItems
+            (Redblackset.addList (Redblackset.empty String.compare,
+               map (fn {id, digest, file} => String.concatWith " " ["module", id, digest, file])
+                   (referenced_modules HolbuildHash.file_sha256 chain)))
+        val metadata = Base.read_probe_sidecar sidecar Base.probe_metadata_limit "probe point metadata exceeds 16 MiB"
+        val _ = ListPair.app (fn (src, sha) => store_put store family {sha = sha, src = src, save = true}) (chain, shas)
+      in
+        HolbuildFileUtil.write_text_atomic generation (KV.render (map (fn sha => "state " ^ sha) shas @ modules) ^ metadata)
+      end
   in
     (* A generation, once recorded, names its states for good: a handle already
        printed for it must keep resolving to them.  Of two builds that record
@@ -259,13 +266,7 @@ fun publish_probe_point store family restored sidecar =
         val lock = HolbuildFileLock.acquire_exclusive_path_wait {path = lock_path}
       in
         ((if OS.FileSys.access (generation, []) then ()
-          else
-            (ListPair.app (fn (src, sha) => store_put store family {sha = sha, src = src, save = true}) (chain, shas);
-             let val pending = generation ^ "." ^ HolbuildTempPath.new_token () ^ ".tmp"
-             in
-               Base.write_text pending (KV.render (map (fn sha => "state " ^ sha) shas @ modules));
-               FS.rename {old = pending, new = generation}
-             end))
+          else publish ())
          handle e => (HolbuildFileLock.release lock; raise e));
         HolbuildFileLock.release lock
       end;
@@ -276,6 +277,16 @@ fun publish_probe_point store family restored sidecar =
 fun publish_probe_points store family restored points_dir =
   List.app (publish_probe_point store family restored)
            (List.filter (Base.has_suffix ".point") (Storage.children points_dir))
+
+fun probe_generation store family reference =
+  let
+    val lines = KV.lines (Base.read_text (store_path store family (reference ^ ".gen")))
+    val continuable = valOf (Option.mapPartial Bool.fromString (KV.find "continuation" lines))
+    fun parent line =
+      case String.tokens (fn c => c = #" ") line of
+          ["parent", name, hash] => SOME (name, hash)
+        | _ => NONE
+  in {continuable = continuable, parents = List.mapPartial parent lines} end
 
 (* The files under DIR with their contents' hashes, in name order; a link is
    named with its target text and followed to the contents it resolves to
