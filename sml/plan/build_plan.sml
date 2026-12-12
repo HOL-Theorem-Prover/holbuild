@@ -207,7 +207,8 @@ fun build_key_index nodes =
     Vector.fromList (sort_pairs compare_pair_key (enumerate 0 nodes))
   end
 
-type input_expansion = {files : (string * string) list, dirs : string list}
+type input_expansion =
+  {files : (string * string) list, dirs : (string * HolbuildStatCache.ident option) list}
 
 type known_input_key =
   {toolchain_key : string, config_lines : string list, dep_keys : string list,
@@ -976,21 +977,34 @@ fun sort_strings xs =
     List.foldl (fn (x, acc) => insert x acc) [] xs
   end
 
+fun track_extra_input_stamps () =
+  case HolbuildManifestUtil.checkout_reads () of HolbuildManifestUtil.Untracked => false | _ => true
+
+fun observe_input_path tracked path =
+  (path, if tracked then HolbuildStatCache.stat_ident path else NONE)
+
 (* Watch unreadable files too: chmod does not change the containing directory stat.
    Skip .holbuild, which other jobs can change during the walk. *)
-fun files_under watch_links abs rel (files, dirs) =
-  if is_dir abs then
-    List.foldl (fn (name, acc) => files_under watch_links (Path.concat(abs, name)) (join rel name) acc)
-      (files, abs :: dirs)
-      (List.filter (fn name => name <> ".holbuild") (list_dir abs))
-  else if readable abs then
-    ((rel, abs) :: files, if watch_links andalso HolbuildSourceIndex.is_link abs then abs :: dirs else dirs)
-  else (files, abs :: dirs)
+fun files_under tracked abs rel (files, dirs) =
+  let
+    val observed = if tracked then (SOME (Posix.FileSys.stat abs) handle OS.SysErr _ => NONE) else NONE
+    val directory =
+      if tracked then (case observed of SOME st => Posix.FileSys.ST.isDir st | NONE => false)
+      else is_dir abs
+    val watched = (abs, Option.map HolbuildStatCache.ident_of_stat observed)
+  in
+    if directory then
+      List.foldl (fn (name, acc) => files_under tracked (Path.concat(abs, name)) (join rel name) acc)
+        (files, watched :: dirs)
+        (List.filter (fn name => name <> ".holbuild") (list_dir abs))
+    else if readable abs then
+      ((rel, abs) :: files, if tracked andalso HolbuildSourceIndex.is_link abs then watched :: dirs else dirs)
+    else (files, watched :: dirs)
+  end
 
 fun walked_files_under abs rel =
   let
-    val watch_links = case HolbuildManifestUtil.checkout_reads () of HolbuildManifestUtil.Untracked => false | _ => true
-    val (files, dirs) = files_under watch_links abs rel ([], [])
+    val (files, dirs) = files_under (track_extra_input_stamps ()) abs rel ([], [])
   in {files = rev files, dirs = rev dirs} end
 
 fun expand_extra_dep_walk base decl : input_expansion =
@@ -1178,6 +1192,7 @@ fun extra_input_decls plan node =
 (* Watch the declaring scripts and nearest existing overlay ancestor for outputs not on disk yet. *)
 fun expand_input plan node (label, base, decl) : input_expansion =
   let val dir = input_dir node label
+      val watch = observe_input_path (track_extra_input_stamps ())
   in
     case input_overlay plan node dir of
         NONE => expand_extra_dep_walk base decl
@@ -1208,9 +1223,9 @@ fun expand_input plan node (label, base, decl) : input_expansion =
                     if is_dir overlay then
                       let val {files, dirs} = walked_files_under overlay ""
                       in {files = List.filter (fn (rel, _) => HolbuildSourceIndex.glob_match decl rel) files, dirs = dirs} end
-                    else {files = [], dirs = [existing overlay]}
+                    else {files = [], dirs = [watch (existing overlay)]}
                   else if is_dir start then walked_files_under start decl
-                  else if is_dir (normalize_path (Path.concat(base, decl))) then {files = [], dirs = [existing start]}
+                  else if is_dir (normalize_path (Path.concat(base, decl))) then {files = [], dirs = [watch (existing start)]}
                   else {files = [], dirs = []}
                 val declared = declared_outputs_among plan node (map (fn (rel, _) => package_path dir rel) (#files found))
                 val outputs =
@@ -1225,7 +1240,7 @@ fun expand_input plan node (label, base, decl) : input_expansion =
                         if is_dir path orelse Path.dir path = path then path else existing_dir (Path.dir path)
                     in
                       if HolbuildFileUtil.path_exists tree_path then expand_extra_dep_walk base decl
-                      else {files = [], dirs = [existing_dir tree_path]}
+                      else {files = [], dirs = [watch (existing_dir tree_path)]}
                     end
                 (* Keep declared output directories for validation to reject. *)
                 val strays =
@@ -1237,7 +1252,7 @@ fun expand_input plan node (label, base, decl) : input_expansion =
                     (map (fn (rel, _) => package_path dir rel) (#files tree @ #files found))
               in
                 {files = List.filter (not o stray) (#files tree) @ outputs,
-                 dirs = #dirs tree @ #dirs found @ scripts}
+                 dirs = #dirs tree @ #dirs found @ map watch scripts}
               end
           end
   end

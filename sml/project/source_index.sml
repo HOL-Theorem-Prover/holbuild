@@ -237,9 +237,6 @@ fun unique_strings values =
     rev acc
   end
 
-fun contains_manifest path =
-  Option.isSome (HolbuildManifestUtil.select_manifest_in path)
-
 fun skip_dir name = String.isPrefix "." name orelse name = "_build"
 
 fun list_dir path =
@@ -354,23 +351,30 @@ fun observe_boundary_dir package path =
 
 fun scan_dir package package_id source_root artifact_root policies generated_paths excludes exclude_globs path acc =
   let
-    val stamp = HolbuildStatCache.stat_ident path
-    fun scan_entry (entry, acc) =
-      let val path' = join path (entry_name entry)
+    fun scan at_root path acc =
+      let
+        val stamp = HolbuildStatCache.stat_ident path
+        val entries = List.mapPartial (classified_entry path) (list_dir_if_readable path)
+        fun manifest entry =
+          List.exists (fn name => entry_name entry = name) HolbuildManifestUtil.manifest_filenames
+        fun scan_entry (entry, acc) =
+          let val child = join path (entry_name entry)
+          in
+            case String.sub (entry, 0) of
+                #"d" => scan false child acc
+              | #"f" => scan_file package package_id source_root artifact_root policies generated_paths excludes exclude_globs child acc
+              | _ => acc
+          end
       in
-        case String.sub (entry, 0) of
-            #"d" =>
-              if contains_manifest path' then (observe_boundary_dir package path'; acc)
-              else if excluded excludes exclude_globs (relative_path source_root path') then acc
-              else scan_dir package package_id source_root artifact_root policies generated_paths excludes exclude_globs path' acc
-          | #"f" => scan_file package package_id source_root artifact_root policies generated_paths excludes exclude_globs path' acc
-          | _ => acc
+        if not at_root andalso List.exists manifest entries
+        then (observe_dir package path stamp (sort_unique_strings entries); acc)
+        else if not at_root andalso excluded excludes exclude_globs (relative_path source_root path) then acc
+        else
+          let val result = List.foldl scan_entry acc entries
+          in observe_dir package path stamp (sort_unique_strings entries); result end
       end
-    val entries = List.mapPartial (classified_entry path) (list_dir_if_readable path)
-    val result = List.foldl scan_entry acc entries
   in
-    observe_dir package path stamp (sort_unique_strings entries);
-    result
+    scan true path acc
   end
 
 fun compare_source (a : source, b : source) =
