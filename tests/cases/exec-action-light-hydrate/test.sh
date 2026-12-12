@@ -602,7 +602,12 @@ worker cone-install
 expect_exec_action cone-install 0 "status=built"
 coned cone-install ""
 cone_check cone-walk write
+# A record write marks the cone's bundle, and a hit refreshes the mark.
+marks=("$worker_cache"/action-locks/cone-deps/*)
+[[ ${#marks[@]} == 1 && -f ${marks[0]} ]] || { echo "a record write did not mark its bundle" >&2; exit 1; }
+touch -d @946684800 "${marks[0]}"
 cone_check cone-hit hit
+(( $(stat -c %Y "${marks[0]}") > 946684800 )) || { echo "a record hit did not refresh its bundle mark" >&2; exit 1; }
 replace_c
 cone_check cone-replaced stale,write
 cone_check cone-hit-again hit

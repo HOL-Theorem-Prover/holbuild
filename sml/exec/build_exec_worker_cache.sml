@@ -53,9 +53,44 @@ fun toolchain_cache_families () =
     List.map family (HolbuildHolSharedCache.toolchain_keys ())
   end
 
+fun by_age families = Checkpoints.sort_by_mtime_ascending (fn ({mtime, ...} : cache_family) => mtime) families
+
+(* A cone record's dependency bundle, marked on each write or hit so that
+   eviction takes the entries a live cone depends on last. *)
+fun cone_bundles_dir cache = Path.concat (HolbuildCache.action_locks_dir cache, "cone-deps")
+
+fun note_cone_bundle cache bundle =
+  let val path = Path.concat (cone_bundles_dir cache, bundle)
+  in
+    if File.path_exists path then HolbuildCache.touch path
+    else (File.ensure_parent path; TextIO.closeOut (TextIO.openOut path))
+  end
+  handle e as IO.Io _ => Base.warn ("cone bundle not marked: " ^ General.exnMessage e)
+       | e as OS.SysErr _ => Base.warn ("cone bundle not marked: " ^ General.exnMessage e)
+
+(* The bundles marked within a day, and the action keys they name; older
+   marks are removed. *)
+fun live_cone_bundles cache =
+  let
+    val cutoff = Time.-(Time.now (), Time.fromSeconds 86400)
+    val (live, old) =
+      List.partition (fn path => Time.>=(Checkpoints.modified_time path, cutoff))
+                     (HolbuildCache.children (cone_bundles_dir cache) handle OS.SysErr _ => [])
+    val bundles = map Path.file live
+    fun keys bundle =
+      HolbuildBuildExecWorkerInputs.bundle_theory_keys (Base.read_text (HolbuildCache.blob_path cache bundle))
+      handle IO.Io _ => []
+  in
+    List.app File.remove_file old;
+    {bundles = Redblackset.addList (Redblackset.empty String.compare, bundles),
+     keys = List.foldl (fn (bundle, acc) => Redblackset.addList (acc, keys bundle))
+                       (Redblackset.empty String.compare) bundles}
+  end
+
 (* Local cache entries, and a family of the blobs no entry names.  Evicting an
    entry removes the blobs no remaining entry names, whatever order the
-   entries go in. *)
+   entries go in.  Entries come by age, those a live cone depends on last and
+   then the live cones' bundles. *)
 local
 fun local_cache_families_at cache action_scan_start scanned_at =
   let
@@ -101,7 +136,7 @@ fun local_cache_families_at cache action_scan_start scanned_at =
                 NONE => NONE
               | SOME result => (ignore (HolbuildCache.remove_unheld_action_lock cache key); result)
       in
-        {mtime = Time.fromNanoseconds mtime_ns, evict = evict}
+        (key, {mtime = Time.fromNanoseconds mtime_ns, evict = evict})
       end
     (* An unpublished blob may belong to a sibling's in-flight transfer.
        Prefer all other families until its five-minute grace has elapsed. *)
@@ -113,9 +148,13 @@ fun local_cache_families_at cache action_scan_start scanned_at =
                   (HolbuildCache.children blobs_dir)
     val cutoff = Time.-(Time.now (), Time.fromSeconds 300)
     val (young, old) = List.partition (fn path => Time.>=(Checkpoints.modified_time path, cutoff)) orphans
+    val {bundles, keys} = live_cone_bundles cache
+    val (live_entries, other_entries) =
+      List.partition (fn (key, _) => Redblackset.member (keys, key)) (List.map entry_family entries)
+    val (live_bundles, other_orphans) = List.partition (fn path => Redblackset.member (bundles, Path.file path)) old
   in
-    {entries = List.map entry_family entries, old_orphans = List.map orphan_family old,
-     young_orphans = List.map orphan_family young}
+    {entries = by_age (map #2 other_entries) @ by_age (map #2 live_entries) @ by_age (map orphan_family live_bundles),
+     old_orphans = by_age (map orphan_family other_orphans), young_orphans = by_age (map orphan_family young)}
   end
 in
 fun local_cache_families cache action_scan_start =
@@ -366,7 +405,6 @@ fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes
          | _ => false)
       handle IO.Io _ => false
            | OS.SysErr _ => false
-    fun by_age families = Checkpoints.sort_by_mtime_ascending (fn ({mtime, ...} : cache_family) => mtime) families
     val steps : (string * LargeInt.int) list ref = ref []
     fun timed name f =
       let
@@ -376,8 +414,12 @@ fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes
         steps := !steps @ [(name, Time.toMilliseconds (Time.-(Time.now (), start)))];
         result
       end
+    val evicted_any = ref false
     fun evict_family ({evict, ...} : cache_family) =
-      evict () handle e => (Base.warn ("worker cache eviction failed: " ^ General.exnMessage e); NONE)
+      (case evict () of
+           NONE => NONE
+         | freed => (evicted_any := true; freed))
+      handle e => (Base.warn ("worker cache eviction failed: " ^ General.exnMessage e); NONE)
     val evicted : (string * int * Position.int) list ref = ref []
     fun note kind freed =
       evicted :=
@@ -422,8 +464,15 @@ fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes
             val total = sum (#sizes shared) + private_size
             val deficit = floor_deficit ()
             val goal = LargeInt.min (target, total - deficit)
+            val local_bytes =
+              ListPair.foldl (fn ({name, ...}, bytes, n) => if name = "actions" orelse name = "blobs" then n + bytes else n)
+                             0 (roots, #sizes shared)
+            (* Evicting a local entry invalidates every cone record on the
+               host, so entries go only when the heaps can't make the goal,
+               or in a rare prune once they pass 5% of the limit. *)
+            val prune = local_bytes > limit_bytes div 20
           in
-            if total <= goal then publish false shared
+            if total <= goal andalso not prune then publish false shared
             else
               let
                 (* Eviction can outlast the stamp's life. The fresh walk
@@ -431,24 +480,43 @@ fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes
                    limit reuse it instead of waiting on gc.lock. Stamped
                    when the walk ends, so eviction gets the stamp's whole
                    life. *)
-                val _ = publish (deficit > 0) {measured = Time.toNanoseconds (Time.now ()), ids = #ids shared,
-                                 sizes = #sizes shared}
-                val families =
-                  timed "families" (fn () =>
-                    let val {entries, old_orphans, young_orphans} = local_cache_families cache (Time.now ())
-                    in
-                      by_age (kind "toolchain" (if toolchains_owned_by_cache () then
-                                                  toolchain_trash_family () :: toolchain_cache_families () else []) @
-                              kind "checkpoint" (checkpoint_cache_families (Checkpoints.collect_checkpoint_families checkpoint_root)) @
-                              kind "store" (store_cache_families cache) @ kind "module" (module_cache_families cache) @
-                              kind "orphan" old_orphans @ kind "local" entries) @ by_age (kind "orphan" young_orphans)
-                    end)
+                fun restamp () =
+                  {measured = Time.toNanoseconds (Time.now ()), ids = #ids shared, sizes = #sizes shared}
+                val _ = publish (deficit > 0) (restamp ())
                 (* Hard links and sparse files can leave the disk below the
                    free-space floor even after the byte estimate reaches the goal. *)
                 fun needs_eviction bytes =
                   bytes > goal orelse (deficit > 0 andalso floor_deficit () > 0)
-                val after = timed "evict" (fn () =>
-                  Checkpoints.evict_to_budget needs_eviction evict_family total families)
+                val routine =
+                  if total <= goal then total
+                  else
+                    let
+                      val families =
+                        timed "families" (fn () =>
+                          by_age (kind "toolchain" (if toolchains_owned_by_cache () then
+                                                      toolchain_trash_family () :: toolchain_cache_families () else []) @
+                                  kind "checkpoint" (checkpoint_cache_families (Checkpoints.collect_checkpoint_families checkpoint_root)) @
+                                  kind "store" (store_cache_families cache) @ kind "module" (module_cache_families cache)))
+                    in
+                      timed "evict" (fn () => Checkpoints.evict_to_budget needs_eviction evict_family total families)
+                    end
+                fun needs_local bytes =
+                  needs_eviction bytes orelse (prune andalso local_bytes - (routine - bytes) > limit_bytes div 40)
+                val after =
+                  if not (needs_local routine) then routine
+                  else
+                    let
+                      val {entries, old_orphans, young_orphans} =
+                        timed "local_families" (fn () => local_cache_families cache (Time.now ()))
+                    in
+                      timed "local_evict" (fn () =>
+                        let
+                          val after_prune = Checkpoints.evict_to_budget needs_local evict_family routine
+                            (kind "orphan" old_orphans @ kind "local" entries)
+                        in
+                          Checkpoints.evict_to_budget needs_eviction evict_family after_prune (kind "orphan" young_orphans)
+                        end)
+                    end
                 val unmet = needs_eviction after
               in
                 (* Measure again rather than publish an estimate derived from
@@ -456,7 +524,7 @@ fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes
                    gc.lock reuses the result rather than repeating the scan.
                    Until then siblings keep reusing the pre-eviction walk. *)
                 if after <= target then
-                  (publish unmet (timed "rewalk" measure_shared);
+                  (publish unmet (if !evicted_any then timed "rewalk" measure_shared else restamp ());
                    if unmet then
                      Base.warn ("the disk stays under the " ^ Checkpoints.gb_decimal_text min_free_bytes ^
                            " GB free-space floor with the worker cache down to " ^ Checkpoints.gb_decimal_text after ^

@@ -142,6 +142,14 @@ fun checkout_read path text =
            | SOME prior => if prior = text then () else checkout_state := ConflictingRead path)
     | _ => ()
 
+fun forget_checkout_absence path =
+  case !checkout_state of
+      ReadFacts reads =>
+        (case Binarymap.peek (reads, path) of
+             SOME NONE => checkout_state := ReadFacts (#1 (Binarymap.remove (reads, path)))
+           | _ => ())
+    | _ => ()
+
 fun select_checkout_manifest_in dir = select_manifest_in_with (fn path => checkout_read path NONE) dir
 
 fun observed_table path text =

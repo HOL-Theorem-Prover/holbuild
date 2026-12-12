@@ -16,7 +16,7 @@ export HOLBUILD_TEST_DEPS_BUNDLE_BYTES=0
 unset REMOTE_ONLY
 tmpdir=$(make_temp_dir)
 cleanup() {
-  rm -f "${state:-}/hang"
+  rm -f "${state:-$tmpdir}/hang" "${state:-$tmpdir}/hold"
   cleanup_pids TERM "${server_pid:-}" "${coordinator_pid:-}" "${held_pid:-}"
   cleanup_temp_dir "$tmpdir"
 }
@@ -813,7 +813,7 @@ configured_poly=$(realpath "$(command -v "${HOLBUILD_POLY:-poly}")")
 )
 
 can_trace_poly() {
-  local loader_env
+  local loader_env loader
   loader_env=$(compgen -e | awk '$0 == "GLIBC_TUNABLES" || ($0 ~ /^LD_/ && $0 != "LD_LIBRARY_PATH")')
   [[ -z $loader_env && ! -e /etc/ld.so.preload && ! -L /etc/ld.so.preload ]] || return 1
   [[ $(head -c 4 "$configured_poly") == $'\x7fELF' ]] || return 1
@@ -831,14 +831,80 @@ can_trace_poly() {
       if ($0 !~ /^\//) bad = 1
     }
     END { exit bad }
-  ' "$tmpdir/poly-loader.log" &&
-    grep -Eq 'calling init: .*/libpolyml[.]so[.]' "$tmpdir/poly-loader.log"
+  ' "$tmpdir/poly-loader.log" || return 1
+  grep -Eq 'calling init: .*/libpolyml[.]so[.]' "$tmpdir/poly-loader.log" || return 1
+  loader=$(LC_ALL=C readelf -W -l -- "$HOLDIR/bin/hol" |
+    sed -n 's/^ *\[Requesting program interpreter: \([^]]*\)\]$/\1/p')
+  [[ $loader = /*/ld-linux* ]] &&
+    grep -Fq "calling init: $loader" "$tmpdir/poly-loader.log" &&
+    "$loader" --list "$HOLDIR/bin/hol" >"$tmpdir/hol-loader.log" 2>&1 &&
+    grep -Eq 'libpolyml[.]so[.][^ ]* => /' "$tmpdir/hol-loader.log"
 }
 
 if ! can_trace_poly; then
   check_unverifiable_runtime marked-configured-poly
   exit 0
 fi
+
+# A native executable with no interpreter must never run to obtain a trace.
+(
+  cp -a "$project" "$tmpdir/static-hol-project"
+  project=$tmpdir/static-hol-project
+  export HOLBUILD_CACHE=$tmpdir/static-hol-cache
+  built_entry=${HOLDIR%/*}
+  entry=$HOLBUILD_CACHE/hol-toolchains/${built_entry##*/}
+  mkdir -p "$entry/hol/bin"
+  shopt -s dotglob
+  for file in "$HOLDIR/"*; do
+    [[ ${file##*/} == bin ]] || ln -s "$file" "$entry/hol/"
+  done
+  for file in "$HOLDIR/bin/"*; do
+    [[ ${file##*/} == hol ]] || ln -s "$file" "$entry/hol/bin/"
+  done
+  for file in build.ok theory-toolchain hol-source.manifest.toml hol-source.members analysers; do
+    ln -s "$built_entry/$file" "$entry/$file"
+  done
+  cc -static -x c - -o "$entry/hol/bin/hol" \
+    "-DREAL_HOL=\"$HOLDIR/bin/hol\"" "-DTRACE_CALL=\"$tmpdir/static-hol-executed\"" <<'C'
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    (void)argc;
+    if (getenv("LD_TRACE_LOADED_OBJECTS") != NULL || getenv("LD_DEBUG") != NULL) {
+        FILE *marker = fopen(TRACE_CALL, "w");
+        if (marker != NULL) fclose(marker);
+        return 1;
+    }
+    execv(REAL_HOL, argv);
+    return 1;
+}
+C
+  check_unverifiable_runtime marked-static-hol
+  [[ ! -e "$tmpdir/static-hol-executed" ]]
+)
+
+# A prebuilt toolchain can still need to provision its HOL source manifest.
+(
+  cp -a "$project" "$tmpdir/cold-manifest-project"
+  project=$tmpdir/cold-manifest-project
+  export HOLBUILD_CACHE=$tmpdir/cold-manifest-cache
+  built_entry=${HOLDIR%/*}
+  entry=$HOLBUILD_CACHE/hol-toolchains/${built_entry##*/}
+  mkdir -p "$entry"
+  for file in hol build.ok theory-toolchain; do
+    ln -s "$built_entry/$file" "$entry/$file"
+  done
+  cp -a "$built_entry/analysers" "$entry/"
+  write_marked cold-manifest 'FAIL_TAC "first verdict with provisioned manifest"'
+  check marked-cold-manifest 1 "${marked_options[@]}"
+  require_grep 'first verdict with provisioned manifest' "$tmpdir/marked-cold-manifest.log"
+  require_file "$entry/hol-source.manifest.toml"
+  python_marked accept
+  check marked-cold-manifest-repeat 1 "${marked_options[@]}"
+  resubmit marked-cold-manifest-repeat submitted
+)
 
 write_marked first 'FAIL_TAC "marked first"'
 check marked-first 1 "${marked_options[@]}"
@@ -886,7 +952,8 @@ reject_marked() {
 }
 
 for damage in T z a x stamp-time stamp-device stamp-inode stamp-size file-digest input-digest deps-digest runtime-digest \
-    missing-script duplicate-N missing-executable missing-poly missing-poly-runtime wrong-poly-runtime input-path empty-target \
+    missing-script duplicate-N missing-executable missing-poly missing-poly-runtime wrong-poly-runtime input-path \
+    empty-target missing-target-line unqualified-target wrong-source-package missing-preload \
     legacy-row blank-line missing-tag no-final-newline; do
   reset_marked_record
   python3 - "${record[0]}" "$damage" "$project/src/input.txt" <<'PY'
@@ -911,16 +978,31 @@ elif damage == "missing-tag":
     lines.insert(-2, b"\x01untagged")
 elif damage == "no-final-newline":
     lines.pop()
-elif damage in ("deps-digest", "runtime-digest", "empty-target"):
+elif damage in (
+    "deps-digest", "runtime-digest", "empty-target", "missing-target-line",
+    "unqualified-target", "wrong-source-package",
+):
     index = row_index(b"p")
     fields = lines[index].split(b"\x01")
     if damage == "runtime-digest":
         fields[0] = b"pinvalid"
     elif damage == "empty-target":
         fields[3] = b""
+    elif damage == "missing-target-line":
+        fields[3] = fields[3].split(b"\x02", 1)[1]
+    elif damage == "unqualified-target":
+        fields[3] = fields[3].replace(b"target marked:BTheory", b"target BTheory")
+    elif damage == "wrong-source-package":
+        fields[3] = fields[3].replace(b"source marked ", b"source other ")
     else:
         fields[2] = b"invalid"
     lines[index] = b"\x01".join(fields)
+elif damage == "missing-preload":
+    index = row_index(b"N")
+    absent, bindings = lines[index][1:].split(b"\x01")
+    paths = absent.split(b"\x02")
+    paths.remove(b"/etc/ld.so.preload")
+    lines[index] = b"N" + b"\x01".join([b"\x02".join(paths), bindings])
 elif damage == "duplicate-N":
     row, = (line for line in lines if line.startswith(b"N"))
     lines.insert(-2, row)
@@ -1105,6 +1187,14 @@ check marked-cached-pass 0 "${marked_options[@]}"
 python_marked accept
 
 rm -f "$record_dir"/*
+write_marked uncached 'FAIL_TAC "marked uncached local fallback"'
+REMOTE_ONLY= check marked-uncached 1 "${marked_options[@]}" --no-cache
+require_grep 'marked uncached local fallback' "$tmpdir/marked-uncached.log"
+[[ -z $(ls -A "$record_dir") ]]
+validate_marked decline --remote-cache "$remote_url" build --remote-exec "$coordinator" \
+  "${marked_options[@]}" --no-cache BTheory
+
+rm -f "$record_dir"/*
 write_marked local-failure 'FAIL_TAC "marked local failure"'
 local_code=0
 (cd "$project" && "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" build "${marked_options[@]}" BTheory) \
@@ -1196,6 +1286,27 @@ require_grep 'plan record not written: a planned input changed before recording:
 [[ -z $(ls -A "$record_dir") ]]
 cp "$tmpdir/planned-input" "$project/src/input.txt"
 
+(
+  cp -a "$project" "$tmpdir/glob-race-project"
+  project=$tmpdir/glob-race-project
+  mkdir "$tmpdir/glob-before" "$tmpdir/glob-after"
+  printf 'first\n' > "$tmpdir/glob-before/a.txt"
+  cp "$tmpdir/glob-before/a.txt" "$tmpdir/glob-after/a.txt"
+  printf 'new match\n' > "$tmpdir/glob-after/b.txt"
+  ln -s "$tmpdir/glob-before" "$project/src/glob-input"
+  sed -i 's/"input.txt"/"input.txt", "glob-input\/*.txt"/' "$project/src/BScript.sml"
+  gate=$tmpdir/checkout-glob-record-gate
+  mkfifo "$gate"
+  HOLBUILD_TEST_PLAN_RECORD_GENERATOR_GATE=$gate REMOTE_ONLY= \
+    check marked-glob-race 1 "${marked_options[@]}" --verbose &
+  held_pid=$!
+  timeout 120 bash -ec 'exec 3>"$1"; ln -sfn "$2" "$3"' _ "$gate" "$tmpdir/glob-after" "$project/src/glob-input"
+  wait "$held_pid"
+  held_pid=
+  require_grep 'plan record not written: extra-input path changed after planning:' "$tmpdir/marked-glob-race.log"
+  [[ -z $(ls -A "$project/.holbuild/resubmit" 2>/dev/null) ]]
+)
+
 # Select a runtime through an installed path. Redirecting it must decline
 # even when the new root has an identical runtime marker and source files.
 rm -f "$record_dir"/*
@@ -1263,9 +1374,48 @@ rm -f "$record_dir"/*
   mkdir "$tmpdir/selected-lib" "$tmpdir/earlier-lib"
   cp "$library" "$tmpdir/selected-lib/$soname"
   export LD_LIBRARY_PATH="$tmpdir/earlier-lib:$tmpdir/selected-lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  # Give the version launcher its own rpath so it keeps loading a different
+  # library when the HOL executable's loader search changes.
+  mkdir "$tmpdir/version-lib"
+  cp "$library" "$tmpdir/version-lib/$soname"
+  export HOLBUILD_POLY=$tmpdir/version-poly HOLBUILD_CACHE=$tmpdir/version-cache
+  printf '%s\n' "$("$configured_poly" -v)" > "$tmpdir/version-text"
+  cc -x c - -x none -o "$HOLBUILD_POLY" -Wl,--disable-new-dtags,--no-as-needed \
+    "-Wl,-rpath,$tmpdir/version-lib" "$tmpdir/version-lib/$soname" \
+    "-DVERSION_TEXT=\"$tmpdir/version-text\"" "-DPOLY=\"$configured_poly\"" <<'C'
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "-v") == 0) {
+        FILE *input = fopen(VERSION_TEXT, "r");
+        char version[256];
+        if (input == NULL || fgets(version, sizeof version, input) == NULL) return 1;
+        fclose(input);
+        fputs(version, stdout);
+        return 0;
+    }
+    execv(POLY, argv);
+    return 1;
+}
+C
+  check marked-version-unseeded 75 "${marked_options[@]}"
+  key=$(sed -nE 's/.*toolchain key ([[:xdigit:]]{64}).*/\1/p' "$tmpdir/marked-version-unseeded.log")
+  [[ $key =~ ^[[:xdigit:]]{64}$ ]]
+  entry=$HOLBUILD_CACHE/hol-toolchains/$key
+  mkdir -p "$entry"
+  for file in hol build.ok theory-toolchain hol-source.manifest.toml hol-source.members analysers; do
+    ln -s "${HOLDIR%/*}/$file" "$entry/$file"
+  done
   check marked-shared-runtime 1 "${marked_options[@]}"
   python_marked accept
   runtime_record=("$record_dir"/*)
+  awk -F '\001' -v hol="$tmpdir/selected-lib/$soname" -v poly="$tmpdir/version-lib/$soname" '
+    /^C/ && $9 == hol { hol_found = 1 }
+    $1 == ("u" poly) { poly_found = 1 }
+    END { exit !(hol_found && poly_found) }
+  ' "${runtime_record[0]}"
   cp "${runtime_record[0]}" "$tmpdir/runtime-record"
   cp "$library" "$tmpdir/earlier-lib/$soname"
   reject_marked runtime-shadowed
@@ -1280,7 +1430,7 @@ rm -f "$record_dir"/*
 
 # A cold generator must not prevent a record for the theory that loaded it.
 rm -f "$record_dir"/*
-mkdir "$project/gen"
+[[ ! -e "$project/gen" ]]
 printf 'structure CheckoutGenerated = struct end\n' > "$project/generated.in"
 sed -i 's/^members = \["src"\]/members = ["src", "gen"]/' "$project/holproject.toml"
 cat >> "$project/holproject.toml" <<'TOML'
@@ -1299,6 +1449,69 @@ python_marked accept
 sed -i 's/marked generator/marked generator edit/' "$project/src/BScript.sml"
 check marked-generator-edit 1 "${marked_options[@]}"
 resubmit marked-generator-edit submitted
+
+cp "$project/holproject.toml" "$tmpdir/marked-before-extra-dep"
+cat >> "$project/holproject.toml" <<'TOML'
+
+[actions.BTheory]
+extra_deps = ["gen/CheckoutGenerated.sml"]
+TOML
+cp "$project/src/BScript.sml" "$tmpdir/marked-before-generator-race"
+sed -i 's/marked generator edit/marked verdict with changing generator/' "$project/src/BScript.sml"
+touch "$state/hold"
+check marked-generator-race 1 "${marked_options[@]}" &
+held_pid=$!
+for _ in {1..600}; do
+  grep -q '^holbuild: remote marked:BTheory: running' "$tmpdir/marked-generator-race.log" 2>/dev/null && break
+  sleep 0.1
+done
+require_grep '^holbuild: remote marked:BTheory: running' "$tmpdir/marked-generator-race.log"
+cp "$project/generated.in" "$tmpdir/marked-generator-input"
+printf '(* generator input changed while following the batch *)\n' >> "$project/generated.in"
+rm "$state/hold"
+wait "$held_pid"
+held_pid=
+require_grep 'marked verdict with changing generator' "$tmpdir/marked-generator-race.log"
+cmp "$tmpdir/marked-generator-input" "$project/gen/CheckoutGenerated.sml"
+python_marked decline
+cp "$tmpdir/marked-generator-input" "$project/generated.in"
+mv "$tmpdir/marked-before-extra-dep" "$project/holproject.toml"
+mv "$tmpdir/marked-before-generator-race" "$project/src/BScript.sml"
+
+rm -f "$record_dir"/*
+(
+  cp -a "$project" "$tmpdir/repeated-extra-input"
+  project=$tmpdir/repeated-extra-input
+  cat >> "$project/holproject.toml" <<'TOML'
+
+[actions.ATheory]
+extra_deps = ["src/input.txt"]
+TOML
+  rm -rf "$project/.holbuild"
+  export REPEATED_INPUT=$project/src/input.txt
+  truncate -s 65536 "$REPEATED_INPUT"
+  real_sha256sum=$(command -v sha256sum)
+  mkdir "$tmpdir/repeated-input-tools"
+  cat > "$tmpdir/repeated-input-tools/sha256sum" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ \$# -eq 0 && /proc/self/fd/0 -ef "\$REPEATED_INPUT" ]]; then
+  "$real_sha256sum"
+  if [[ ! -e "$tmpdir/repeated-input-edited" ]]; then
+    printf 'edited between input hashes\n' >> "\$REPEATED_INPUT"
+    touch "$tmpdir/repeated-input-edited"
+  fi
+else
+  exec "$real_sha256sum" "\$@"
+fi
+SH
+  chmod +x "$tmpdir/repeated-input-tools/sha256sum"
+  PATH="$tmpdir/repeated-input-tools:$PATH" HOLBUILD_TEST_LIBCRYPTO=libholbuild-test-no-such-crypto.so \
+    REMOTE_ONLY= check marked-repeated-input 1 "${marked_options[@]}" --verbose
+  require_file "$tmpdir/repeated-input-edited"
+  require_grep 'plan record not written: the plan read different versions of' "$tmpdir/marked-repeated-input.log"
+  [[ -z $(ls -A "$project/.holbuild/resubmit" 2>/dev/null) ]]
+)
 
 rm -f "$record_dir"/*
 mv "$project/holproject.toml" "$project/holbuild.toml"

@@ -43,6 +43,22 @@ def _items(text: str) -> list[str]:
     return text.split("\x02") if text else []
 
 
+def _valid_action_target(text: str) -> bool:
+    match tuple(line.split(" ") for line in _items(text)):
+        case (["target", name], ["source", package, path]):
+            target_package, separator, logical = name.partition(":")
+            return bool(
+                separator
+                and target_package
+                and target_package == package
+                and logical
+                and ":" not in logical
+                and path
+            )
+        case _:
+            return False
+
+
 @dataclass(frozen=True)
 class CheckoutRecord:
     path: Path
@@ -426,6 +442,7 @@ class _Record:
             poly_runtime,
         )
         (absent, bindings) = single["N"]
+        absent_paths = _items(absent)
         (script, _, _, _, _, _, _) = single["S"]
         (theory, _) = single["n"]
         (_, _) = single["a"]
@@ -447,17 +464,18 @@ class _Record:
             or not all(
                 _DIGEST.fullmatch(value) for value in (argv, env, runtime, deps_key)
             )
-            or not target
+            or not _valid_action_target(target)
             or single.keys() != set("FITSnapxzCN")
             or script not in file_paths
             or not {executable, poly} <= input_paths
             or not invocation.runtime_row_valid(input_paths)
+            or (poly_runtime and "/etc/ld.so.preload" not in absent_paths)
         ):
             raise _Decline("record identity")
         return cls(
             CheckoutRecord(path, fingerprint, theory, Path(script), deps_key),
             invocation,
-            tuple(map(Path, _items(absent))),
+            tuple(map(Path, absent_paths)),
             tuple(map(_Binding.parse, _items(bindings))),
             tuple(members),
             tuple(watches),
