@@ -384,6 +384,36 @@ expect_exec_action alias 1 "status=failed" "failure=proof"
 # Dependency heap, failed-step point and failed prefix.
 [[ $(exec_action_phase_ms alias checkpointsaves) == 3 ]]
 
+# A marked check-only failure keeps its context on this host and shares only
+# the standalone failed prefix, even with early answers requested.
+write_action_theorem "$project" D P prior 'ACCEPT_TAC TRUTH'
+cat >> "$project/src/DScript.sml" <<'SML'
+Theorem later:
+  T
+Proof
+  ALL_TAC >> FAIL_TAC "marked check-only failure"
+QED
+SML
+spec_check_only_failure=$(dependent_spec --checkpoint-seconds 0)
+run_exec_action_worker marked-check-only-failure "$cache" "$spec_check_only_failure" "$cwd" \
+  --checkout parent-check --share-heaps --answer-before-upload
+expect_exec_action marked-check-only-failure 1 "status=failed" "failure=proof"
+require_grep "^source=$(sha256sum "$project/src/DScript.sml" | cut -d' ' -f1)$" "$dependent_index"
+require_grep '^context ' "$dependent_index"
+[[ -n $(rg -al '^holbuild-shared-failed-prefix-v1$' "$tmpdir/remote/ac") ]]
+[[ -z $(rg -al '^holbuild-shared-(heap|checkpoint)-v1$' "$tmpdir/remote/ac") ]]
+
+# Removing all declarations still records the accepted marked check.
+cat > "$project/src/DScript.sml" <<'SML'
+(* No declarations. *)
+SML
+spec_empty=$(dependent_spec)
+run_exec_action_worker empty "$cache" "$spec_empty" "$cwd" --checkout parent-check
+expect_exec_action empty 0 "status=built"
+require_grep "^source=$(sha256sum "$project/src/DScript.sml" | cut -d' ' -f1)$" "$dependent_index"
+require_no_grep '^declaration ' "$dependent_index"
+require_no_grep '^context ' "$dependent_index"
+
 # A partial staged sidecar must never become an immutable generation.
 write_action_theorem "$project" D P d_thm 'cheat'
 cat >> "$project/src/DScript.sml" <<'SML'

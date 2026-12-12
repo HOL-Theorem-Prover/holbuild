@@ -293,10 +293,10 @@ datatype deferral =
    after the script has run, where later bindings would shadow the
    theorem's; a theorem without them is not deferred, nor is a group with
    a block without them (build_exec's checkpoint_deferral). *)
-fun instrument ({source, source_name, start_offset, checkpoints, declaration_checkpoints, terminations, declarations, save_checkpoints, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, trace_all, runtime_installed, defer} :
+fun instrument ({source, source_name, start_offset, checkpoints, declaration_checkpoints, terminations, declarations, probe_points, save_checkpoints, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, trace_all, runtime_installed, defer} :
                 {source : string, source_name : string, start_offset : int, checkpoints : checkpoint list,
                  declaration_checkpoints : declaration_checkpoint list,
-                 terminations : termination list, declarations : (int * int) list, save_checkpoints : bool,
+                 terminations : termination list, declarations : (int * int) list, probe_points : bool, save_checkpoints : bool,
                  context_checkpoints : bool, share_failed_prefix : bool,
                  checkpoint_seconds : real,
                  tactic_timeout : real option, heavy_tactic_timeout : real option,
@@ -356,7 +356,7 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
        timeout_marker = timeout_marker,
        termination_repl = termination_repl,
        trace_all = trace_all}
-    val proof_runtime = not (null active_checkpoints andalso null active_terminations andalso null declarations)
+    val proof_runtime = probe_points orelse not (null active_checkpoints andalso null active_terminations andalso null declarations)
     fun prelude () =
       (if runtime_installed then ""
        else if proof_runtime then runtime_prelude (runtime_config ())

@@ -1109,7 +1109,7 @@ fun instrumented_source defer_proofs policy share_failed_prefix timeout_marker s
     HolbuildTheoryCheckpoints.instrument
       {source = source_text, source_name = source_name, start_offset = start_offset, checkpoints = checkpoints,
        declaration_checkpoints = if context_checkpoints_enabled policy then declaration_checkpoints else [],
-       terminations = terminations, declarations = declarations,
+       terminations = terminations, declarations = declarations, probe_points = probe_points_enabled policy,
        save_checkpoints = theorem_saves_enabled policy,
        context_checkpoints = context_checkpoints_enabled policy,
        share_failed_prefix = share_failed_prefix,
@@ -1246,7 +1246,7 @@ fun failed_prefix_resume_source prefix_source policy contexts timeout_marker sou
          start_offset = #boundary checkpoint,
          checkpoints = checkpoints,
          declaration_checkpoints = if (contexts andalso context_checkpoints_enabled policy) then declaration_checkpoints else [],
-         terminations = terminations, declarations = declarations,
+         terminations = terminations, declarations = declarations, probe_points = probe_points_enabled policy,
          save_checkpoints = theorem_saves_enabled policy,
          context_checkpoints = (contexts andalso context_checkpoints_enabled policy),
          share_failed_prefix = false,

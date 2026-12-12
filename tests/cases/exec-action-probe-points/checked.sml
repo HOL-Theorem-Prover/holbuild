@@ -60,7 +60,7 @@ fun with_context_identity ({input_key, package, logical, relative_path, source_f
    relative_path = relative_path, source_file = source_file, source_name = source_name, script_dir = script_dir,
    inputs = inputs, loads = loads, outputs = outputs, extra_outputs = extra_outputs};
 
-fun resume_point slot inputs (state : Checked.state) proof_timeout family previous_declarations =
+fun resume_point slot inputs (state : Checked.state) proof_timeout (hole : Checked.state) family previous_declarations =
   let
     val replay = Path.concat (dir, "replay")
     val holdir = env "CHECKED_HOLDIR"
@@ -70,11 +70,15 @@ fun resume_point slot inputs (state : Checked.state) proof_timeout family previo
     val passing_action = Inputs.spec_theory_action replay passing_spec {deps_key = deps_key, loads = []}
     val checkpoint_root = Path.concat (replay, "checkpoints")
     val blobs = OS.FileSys.fullPath (Path.concat (store, family))
-    val generation = Path.concat (blobs, #reference state ^ ".gen")
-    fun path line = if String.isPrefix "state " line then SOME (Path.concat (blobs, String.extract (line, 6, NONE))) else NONE
-    val chain = List.mapPartial path (HolbuildKVCodec.lines (Base.read_text generation))
+    fun chain (point : Checked.state) =
+      let
+        val generation = Path.concat (blobs, #reference point ^ ".gen")
+        fun path line = Option.map (fn sha => Path.concat (blobs, sha)) (HolbuildKVCodec.strip_prefix "state " line)
+      in List.mapPartial path (HolbuildKVCodec.lines (Base.read_text generation)) end
+    val saved_chain = chain state
+    val point = {start = #start state, chain = saved_chain, proof_timeout = proof_timeout}
     val deps_output_key = #deps_output_key state
-    fun run policy (action : Base.theory_action) text observe =
+    fun run policy (action : Base.theory_action) text (point : Actions.failed_point_resume) observe =
       let
         val _ = Base.ensure_parent (#source_file action)
         val _ = Base.write_text (#source_file action) text
@@ -82,15 +86,33 @@ fun resume_point slot inputs (state : Checked.state) proof_timeout family previo
           LocalBuild.action_checkpoints tc policy checkpoint_root action text
         val _ = Actions.run_theory_action (fn () => ()) (fn _ => ()) observe NONE NONE false policy
           tc replay checkpoint_root (HolbuildBuildExecTheoryCache.toolchain_base_context tc)
-          (SOME {start = #start state, chain = chain, proof_timeout = proof_timeout}) action {original_source = text, script_source = text}
+          (SOME point) action {original_source = text, script_source = text}
           boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations
       in
-        #boundary (valOf (List.find (fn c => #theorem_start c = #start state) theorem_checkpoints))
+        #boundary (valOf (List.find (fn c => #theorem_start c = #start point) theorem_checkpoints))
       end
     val strict_spec = Inputs.parse_action_spec blob (blob (env "CHECKED_SPEC_STRICT"))
     val strict_policy = Inputs.spec_policy strict_spec
-    val _ = run strict_policy passing_action source (SOME (fn {resume_before, ...} =>
-      assert "a stricter request checks the prefix instead of loading the looser point" (resume_before = 0)))
+    fun check_from_source label policy action text point =
+      ignore (run policy action text point (SOME (fn {resume_before, ...} => assert label (resume_before = 0))))
+    val _ = check_from_source "a stricter request checks the prefix instead of loading the looser point"
+      strict_policy passing_action source point
+    val _ = check_from_source "an unusable point retries from source" policy passing_action source
+      {start = #start state, chain = chain hole, proof_timeout = proof_timeout}
+    val _ = check_from_source "a point whose state vanished retries from source" policy passing_action source
+      {start = #start state, chain = [Path.concat (replay, "missing-point.save")], proof_timeout = proof_timeout}
+    val _ =
+      let
+        val write = "val _ = TextIO.closeOut (TextIO.openOut \"kept-extra.txt\");\n"
+        val start = #start state
+        val text = String.substring (source, 0, start) ^ write ^ String.extract (source, start, NONE)
+        val header_end = size (hd (HolbuildKVCodec.lines passing)) + 1
+        val spec = Inputs.parse_action_spec blob
+          (String.substring (passing, 0, header_end) ^ "output extra kept-extra.txt\n" ^
+           String.extract (passing, header_end, NONE))
+        val action = Inputs.spec_theory_action replay spec {deps_key = deps_key, loads = []}
+      in check_from_source "a declared output requires replaying the source" policy action text
+           {start = start + size write, chain = saved_chain, proof_timeout = proof_timeout} end
     val still_failing = failed_source ^ "\nval after_failure = ();\n"
     val edited_hash = HolbuildHash.string_sha256 still_failing
     val {spec = edited_spec_text, ...} = Checked.assemble inputs
@@ -99,9 +121,9 @@ fun resume_point slot inputs (state : Checked.state) proof_timeout family previo
     val edited_spec = Inputs.parse_action_spec edited_blob edited_spec_text
     val edited_action = Inputs.spec_theory_action replay edited_spec {deps_key = deps_key, loads = []}
     val edit_dir = Path.concat (store, Actions.probe_family deps_key edited_hash)
-    val original_ancestor = valOf (PolyML.SaveState.showParent (List.nth (chain, 1)))
+    val original_ancestor = valOf (PolyML.SaveState.showParent (List.nth (saved_chain, 1)))
     fun fail_again () =
-      (ignore (run policy edited_action still_failing NONE);
+      (ignore (run policy edited_action still_failing point NONE);
        raise Fail "the resumed proof should fail again")
       handle Base.Error msg =>
         assert ("resuming must preserve the proof failure: " ^ msg)
@@ -126,7 +148,7 @@ fun resume_point slot inputs (state : Checked.state) proof_timeout family previo
          source = source, source_hash = source_hash, context_paths = context_paths, resumed_chain = resumed_chain, evidence = Checked.read_evidence declaration_path,
          points = points, deps_output_key = deps_output_key, resume_before = resume_before, proof_timeout = timeout})
       end
-    val boundary = run policy passing_action source (SOME observe)
+    val boundary = run policy passing_action source point (SOME observe)
   in
     assert "the worker indexes a context after finishing an immutable failed point"
       (Checked.with_record slot (fn record =>
@@ -206,7 +228,8 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
         let fun candidate (state : Checked.state) =
               case #kind state of Checked.FailedStep budget => SOME (state, budget) | _ => NONE
             val (state, budget) = hd (List.mapPartial candidate points)
-        in resume_point slot inputs state budget family declarations end
+            val hole = valOf (List.find (fn (state : Checked.state) => case #kind state of Checked.Hole => true | _ => false) points)
+        in resume_point slot inputs state budget hole family declarations end
       else
         let
           val selection = {action = action, source = source, first_changed = edit,

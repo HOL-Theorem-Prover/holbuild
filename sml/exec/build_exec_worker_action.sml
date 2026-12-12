@@ -1240,7 +1240,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               else
                 SOME (Shared.shared_context deps_heap_only checkout cache checkpoint_root tc root policy action checkpoints)
                 handle e => (Base.warn ("not sharing heaps: " ^ General.exnMessage e); NONE)
-            val _ = Actions.capture_deps_heap := Option.isSome shared
+            val marked_check_only = ProofSetup.checks_only policy andalso ProofSetup.probe_points_enabled policy
+            val _ = Actions.capture_deps_heap := (Option.isSome shared andalso not marked_check_only)
             (* Loading ahead found no heap to restore before it went on. *)
             val restored =
               case (shared, ahead) of
@@ -1310,7 +1311,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               Option.app (fn ctx => Shared.shared_heap_line "publish" (#theory ctx) (#heap_key ctx)
                            (verdict ^ " checkpoints=" ^ Int.toString (!Actions.published_checkpoints))) shared
             fun publish_checkpoints ctx failed mode =
-              Shared.publish_shared_checkpoints acquire_record remote ctx restored (captured_missing ()) failed mode
+              Shared.publish_shared_checkpoints acquire_record remote ctx restored (captured_missing ()) failed
+                (if marked_check_only then Shared.PublishStandalone else mode)
             fun publish_shared failed mode =
               ((if not (!HolbuildActionSandbox.child_completed) then publish_line "unvalidated"
                 else if not (ProofSetup.checkpoint_saves_enabled policy) then publish_line "no-checkpoint-saves" else
@@ -1324,7 +1326,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                before Actions.drop_heap_snapshot ())
               handle e => (Actions.drop_heap_snapshot (); raise e)
             fun stage_shared attempt =
-              if not (!HolbuildActionSandbox.child_completed andalso ProofSetup.checkpoint_saves_enabled policy) then NONE
+              if marked_check_only orelse
+                 not (!HolbuildActionSandbox.child_completed andalso ProofSetup.checkpoint_saves_enabled policy) then NONE
               else
                 case shared of
                     NONE => NONE

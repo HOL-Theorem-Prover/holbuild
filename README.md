@@ -394,8 +394,9 @@ handle and saves no extra state.
 A worker keeps the latest accepted marked check for its checkout, including
 declaration timings and any saved contexts that still match the script prefix
 and dependency outputs and whose chain is still in the store. A proof failure
-can keep contexts saved before it.
-If the worker cannot verify the saved states' parents or record complete
+can keep contexts saved before it. Marked check-only runs keep their dependency
+heap and contexts on the worker. A failed check can still share a standalone
+failed prefix. If the worker cannot verify the saved states' parents or record complete
 declaration evidence, it leaves the previous index in place. The worker's
 checkpoint cache limit also applies to these states.
 

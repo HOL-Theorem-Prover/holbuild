@@ -16,10 +16,11 @@ struct
 
 type config = {points_dir : string, generations_dir : string, family : string, file_hash : string,
                deps_key : string, runtime : string, generation : string, action : string, attempt : string, proof_timeout : string,
-               tactic_spans : (int, int * int) Binarymap.dict}
+               standalone_failed_prefix_depth : int option, tactic_spans : (int, int * int) Binarymap.dict}
 
 val config_ref : config option ref = ref NONE
 fun enabled () = Option.isSome (!config_ref)
+fun standalone_failed_prefix_depth () = Option.mapPartial #standalone_failed_prefix_depth (!config_ref)
 
 (* The host of a marked build writes this file in the script's stage
    directory; any other build has none. *)
@@ -75,6 +76,7 @@ fun load stage_dir =
               file_hash = field "file", deps_key = field "deps", runtime = field "runtime",
               generation = generation (field "inputs") (String.fields (fn c => c = #",") (field "plumbing")),
               action = field "action", attempt = field "attempt", proof_timeout = field "proof_timeout",
+              standalone_failed_prefix_depth = Int.fromString (field "standalone_failed_prefix_depth"),
               tactic_spans = List.foldl add_span (Binarymap.mkDict Int.compare)
                 (String.tokens (fn c => c = #",") (field "tactic_spans"))}
       end
@@ -293,9 +295,12 @@ fun end_declaration () = finish_declaration true
 fun abort_declaration () = finish_declaration false
 
 fun finish_declarations () =
-  (abort_declaration ();
-   declaration_row ["complete"];
-   declaration_evidence_closed := true)
+  if not (enabled ()) orelse !declaration_evidence_closed then ()
+  else
+    (abort_declaration ();
+     declaration_row ("final-parents" :: parents ());
+     declaration_row ["complete"];
+     declaration_evidence_closed := true)
 
 fun record_save f =
   if not (Option.isSome (!declaration)) then f ()

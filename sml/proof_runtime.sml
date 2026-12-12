@@ -946,6 +946,7 @@ fun save_failed_prefix_checkpoint () = timed_hol_phase "holsave" (fn () =>
           (if !failed_prefix_resume_active_ref then () else discard_failed_prefix failed_prefix_path)
         else
           let
+            fun prefix_depth depth = getOpt (HolbuildProbePoints.standalone_failed_prefix_depth (), depth)
             fun save_repl depth =
               if kind = "termination" then
                 Option.app (fn path => save_checkpoint "termination_repl" false path (Int.toString start) depth)
@@ -956,7 +957,7 @@ fun save_failed_prefix_checkpoint () = timed_hol_phase "holsave" (fn () =>
               (case !failed_prefix_resumed_step_count_ref of
                    SOME resumed =>
                      (if !successful_step_count_ref > resumed then
-                        advance_failed_prefix_checkpoint failed_prefix_path failed_prefix_ok (depth - 1)
+                        advance_failed_prefix_checkpoint failed_prefix_path failed_prefix_ok (prefix_depth (depth - 1))
                       else ();
                       save_repl (depth - 1))
                  | NONE => ())
@@ -966,7 +967,7 @@ fun save_failed_prefix_checkpoint () = timed_hol_phase "holsave" (fn () =>
                 (* Once compacted, the heap stays so for a later save here. *)
                 val share = !share_failed_prefix_ref
                 val _ = share_failed_prefix_ref := false
-                val _ = save_checkpoint "failed_prefix" share failed_prefix_path failed_prefix_ok depth
+                val _ = save_checkpoint "failed_prefix" share failed_prefix_path failed_prefix_ok (prefix_depth depth)
               in
                 ((write_text_file (failed_prefix_path ^ ".meta") meta_text;
                   write_text_file (failed_prefix_path ^ ".prefix") prefix_text)
@@ -3251,11 +3252,11 @@ fun install ({checkpoint_enabled, context_checkpoints, share_failed_prefix, chec
       then () else print_hol_phases false));
    checkpoint_enabled_ref := checkpoint_enabled;
    context_checkpoints_ref := context_checkpoints;
-   share_failed_prefix_ref := share_failed_prefix;
    tactic_timeout_ref := tactic_timeout;
    heavy_tactic_timeout_ref := heavy_tactic_timeout;
    tactic_timeout_marker_ref := timeout_marker;
    HolbuildProbePoints.load (Option.map OS.Path.dir timeout_marker);
+   share_failed_prefix_ref := (share_failed_prefix orelse isSome (HolbuildProbePoints.standalone_failed_prefix_depth ()));
    HolbuildProbePoints.execution_count := 0;
    HolbuildProbePoints.failed_execution := NONE;
    HolbuildProbePoints.hole_hook := probe_nested_hole;

@@ -653,6 +653,7 @@ struct
                                finished = finished = "true"} :: !declarations
           | "parents" :: start :: fields =>
               context_parents := Binarymap.insert (!context_parents, number start, parents fields)
+          | "final-parents" :: fields => ignore (parents fields)
           | ["complete"] => ()
           | _ => raise Base.Error "invalid checked declaration evidence"
       val _ = if String.isSuffix "complete\n" text then Base.fold_sidecar_lines add () text
@@ -1446,7 +1447,7 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
 val restore_shared_checkpoints = restore_shared_checkpoints_with_preload (fn _ => false) (fn () => ()) NONE
 
 (* Stage before answering a failed action. Order the later upload by its record lock. *)
-datatype publish_mode = PublishNow | PublishEarly
+datatype publish_mode = PublishNow | PublishEarly | PublishStandalone
                       | StageOnly of string * string option | PublishStaged of string
                       | PublishStagedHeap of {file : string, sha : string, attempt : string, prefix : bool}
 
@@ -2053,6 +2054,7 @@ fun publish_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_
     (case mode of
          PublishNow => publish_now ()
        | PublishEarly => publish_now ()
+       | PublishStandalone => if #heap_only ctx then () else publish_standalone ()
        | StageOnly (attempt, fresh) =>
            let
              val heap =
