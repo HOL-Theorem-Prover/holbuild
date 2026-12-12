@@ -813,7 +813,7 @@ configured_poly=$(realpath "$(command -v "${HOLBUILD_POLY:-poly}")")
 )
 
 can_trace_poly() {
-  local loader_env
+  local loader_env loader
   loader_env=$(compgen -e | awk '$0 == "GLIBC_TUNABLES" || ($0 ~ /^LD_/ && $0 != "LD_LIBRARY_PATH")')
   [[ -z $loader_env && ! -e /etc/ld.so.preload && ! -L /etc/ld.so.preload ]] || return 1
   [[ $(head -c 4 "$configured_poly") == $'\x7fELF' ]] || return 1
@@ -831,9 +831,13 @@ can_trace_poly() {
       if ($0 !~ /^\//) bad = 1
     }
     END { exit bad }
-  ' "$tmpdir/poly-loader.log" &&
-    grep -Eq 'calling init: .*/libpolyml[.]so[.]' "$tmpdir/poly-loader.log" &&
-    LD_TRACE_LOADED_OBJECTS=1 LD_DEBUG=libs "$HOLDIR/bin/hol" >"$tmpdir/hol-loader.log" 2>&1 &&
+  ' "$tmpdir/poly-loader.log" || return 1
+  grep -Eq 'calling init: .*/libpolyml[.]so[.]' "$tmpdir/poly-loader.log" || return 1
+  loader=$(LC_ALL=C readelf -W -l -- "$HOLDIR/bin/hol" |
+    sed -n 's/^ *\[Requesting program interpreter: \([^]]*\)\]$/\1/p')
+  [[ $loader = /*/ld-linux* ]] &&
+    grep -Fq "calling init: $loader" "$tmpdir/poly-loader.log" &&
+    "$loader" --list "$HOLDIR/bin/hol" >"$tmpdir/hol-loader.log" 2>&1 &&
     grep -Eq 'libpolyml[.]so[.][^ ]* => /' "$tmpdir/hol-loader.log"
 }
 
@@ -841,6 +845,45 @@ if ! can_trace_poly; then
   check_unverifiable_runtime marked-configured-poly
   exit 0
 fi
+
+# A native executable with no interpreter must never run to obtain a trace.
+(
+  cp -a "$project" "$tmpdir/static-hol-project"
+  project=$tmpdir/static-hol-project
+  export HOLBUILD_CACHE=$tmpdir/static-hol-cache
+  built_entry=${HOLDIR%/*}
+  entry=$HOLBUILD_CACHE/hol-toolchains/${built_entry##*/}
+  mkdir -p "$entry/hol/bin"
+  shopt -s dotglob
+  for file in "$HOLDIR/"*; do
+    [[ ${file##*/} == bin ]] || ln -s "$file" "$entry/hol/"
+  done
+  for file in "$HOLDIR/bin/"*; do
+    [[ ${file##*/} == hol ]] || ln -s "$file" "$entry/hol/bin/"
+  done
+  for file in build.ok theory-toolchain hol-source.manifest.toml hol-source.members analysers; do
+    ln -s "$built_entry/$file" "$entry/$file"
+  done
+  cc -static -x c - -o "$entry/hol/bin/hol" \
+    "-DREAL_HOL=\"$HOLDIR/bin/hol\"" "-DTRACE_CALL=\"$tmpdir/static-hol-executed\"" <<'C'
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    (void)argc;
+    if (getenv("LD_TRACE_LOADED_OBJECTS") != NULL || getenv("LD_DEBUG") != NULL) {
+        FILE *marker = fopen(TRACE_CALL, "w");
+        if (marker != NULL) fclose(marker);
+        return 1;
+    }
+    execv(REAL_HOL, argv);
+    return 1;
+}
+C
+  check_unverifiable_runtime marked-static-hol
+  [[ ! -e "$tmpdir/static-hol-executed" ]]
+)
 
 # A prebuilt toolchain can still need to provision its HOL source manifest.
 (
@@ -1242,6 +1285,27 @@ wait "$gated"
 require_grep 'plan record not written: a planned input changed before recording:' "$tmpdir/marked-file-raced.log"
 [[ -z $(ls -A "$record_dir") ]]
 cp "$tmpdir/planned-input" "$project/src/input.txt"
+
+(
+  cp -a "$project" "$tmpdir/glob-race-project"
+  project=$tmpdir/glob-race-project
+  mkdir "$tmpdir/glob-before" "$tmpdir/glob-after"
+  printf 'first\n' > "$tmpdir/glob-before/a.txt"
+  cp "$tmpdir/glob-before/a.txt" "$tmpdir/glob-after/a.txt"
+  printf 'new match\n' > "$tmpdir/glob-after/b.txt"
+  ln -s "$tmpdir/glob-before" "$project/src/glob-input"
+  sed -i 's/"input.txt"/"input.txt", "glob-input\/*.txt"/' "$project/src/BScript.sml"
+  gate=$tmpdir/checkout-glob-record-gate
+  mkfifo "$gate"
+  HOLBUILD_TEST_PLAN_RECORD_GENERATOR_GATE=$gate REMOTE_ONLY= \
+    check marked-glob-race 1 "${marked_options[@]}" --verbose &
+  held_pid=$!
+  timeout 120 bash -ec 'exec 3>"$1"; ln -sfn "$2" "$3"' _ "$gate" "$tmpdir/glob-after" "$project/src/glob-input"
+  wait "$held_pid"
+  held_pid=
+  require_grep 'plan record not written: extra-input path changed after planning:' "$tmpdir/marked-glob-race.log"
+  [[ -z $(ls -A "$project/.holbuild/resubmit" 2>/dev/null) ]]
+)
 
 # Select a runtime through an installed path. Redirecting it must decline
 # even when the new root has an identical runtime marker and source files.

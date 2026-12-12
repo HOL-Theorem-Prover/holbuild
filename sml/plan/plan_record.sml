@@ -767,9 +767,26 @@ fun build dir ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, m
              let val st = file_stamp path hash
              in {path = path, stamp = st, racy = racy st, hash = hash} end)
         (Binarymap.listItems file_hashes)
+    fun note_input_dir ((path, observed), checked) =
+      let
+        val prior = Binarymap.peek (checked, path)
+        val st =
+          case prior of
+              SOME st => st
+            | NONE =>
+                if marked then
+                  (case stamp path of
+                       SOME st => st
+                     | NONE => raise Unrecordable ("cannot stat " ^ path))
+                else stamp_of path
+      in
+        if not marked orelse observed = SOME st then Binarymap.insert (checked, path, st)
+        else raise Unrecordable ("extra-input path changed after planning: " ^ path)
+      end
     val input_dir_entries =
-      map (fn path => let val st = stamp_of path in {path = path, stamp = st, racy = racy st} end)
-        (SI.sort_unique_strings (List.concat (map (fn (_, _, _, {dirs, ...}) => dirs) expansions)))
+      map (fn (path, st) => {path = path, stamp = st, racy = racy st})
+        (Binarymap.listItems (List.foldl note_input_dir (Binarymap.mkDict String.compare)
+          (List.concat (map (fn (_, _, _, {dirs, ...}) => dirs) expansions))))
     val dir_entries =
       map (fn (path, SOME st, entries) => {path = path, stamp = st, racy = racy st, entries = entries}
             | (path, NONE, _) => raise Unrecordable ("cannot stat " ^ path))
@@ -788,7 +805,7 @@ fun build dir ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, m
      generator_files = map #1 generator_entries,
      input_dirs = input_dir_entries,
      expansions = map (fn (package, base, decl, {files, dirs}) =>
-                         {package = package, base = base, decl = decl, files = files, dirs = dirs})
+                         {package = package, base = base, decl = decl, files = files, dirs = map #1 dirs})
                     expansions,
      sources = sources,
      roots = roots,
@@ -1040,7 +1057,8 @@ fun restore_record {graph, tc : HolbuildToolchain.t, fingerprint, start_ns} text
                 case recorded_expansion node decl of
                     NONE => ()
                   | SOME {package, base, decl, files, dirs} =>
-                      (BP.remember_input_expansion plan package base decl {files = files, dirs = dirs};
+                      (BP.remember_input_expansion plan package base decl
+                         {files = files, dirs = map (fn path => (path, Binarymap.peek (!stamps, path))) dirs};
                        List.app (fn (_, abs) => Option.app (BP.remember_input_hash plan abs) (hash_of abs)) files))
              (BP.extra_input_decls plan node))
         (BP.selected_nodes plan)
