@@ -15,21 +15,127 @@ fun is_dir path = FS.isDir path handle OS.SysErr _ => false
 val has_prefix = String.isPrefix
 val has_suffix = String.isSuffix
 
-fun with_input path f =
-  let val input = TextIO.openIn path
-  in (f input before TextIO.closeIn input)
-     handle e => ((TextIO.closeIn input handle _ => ()); raise e)
-  end
+fun with_input_stream input f =
+  (f input before TextIO.closeIn input)
+  handle e => ((TextIO.closeIn input handle _ => ()); raise e)
+
+fun with_input path f = with_input_stream (TextIO.openIn path) f
 
 (* inputAll can abort on multi-MB files in a fresh Poly/ML 5.9.2 process. *)
-fun read_text path =
-  with_input path (fn input =>
+fun read_text_and_close input =
+  with_input_stream input (fn input =>
     let
       fun loop pieces =
         case TextIO.inputN (input, 65536) of
             "" => String.concat (rev pieces)
           | piece => loop (piece :: pieces)
     in loop [] end)
+
+fun read_text path = read_text_and_close (TextIO.openIn path)
+
+fun sml_stream_sha256 produce =
+  let
+    open HolbuildSha256
+    val hash = Array.fromList initial
+    val words = Array.array (64, 0w0 : W.word)
+    val rest = ref ""
+    val bytes = ref (0w0 : LargeWord.word)
+    fun feed chunk =
+      let
+        val text = !rest ^ chunk
+        val stop = size text - size text mod 64
+        fun byte i = W.fromInt (Char.ord (String.sub (text, i)))
+        fun word i = W.orb (W.orb (W.<< (byte i, 0w24), W.<< (byte (i + 1), 0w16)),
+                            W.orb (W.<< (byte (i + 2), 0w8), byte (i + 3)))
+        fun load base j =
+          if j < 16 then (Array.update (words, j, word (base + 4 * j)); load base (j + 1)) else ()
+        fun block i =
+          if i < stop then
+            (load i 0; compress (hash, words); block (i + 64))
+          else ()
+      in
+        block 0;
+        rest := String.extract (text, stop, NONE);
+        bytes := !bytes + LargeWord.fromInt (size chunk)
+      end
+    val _ = produce feed
+    val bit_length = LargeWord.<< (!bytes, 0w3)
+    val padding = String.implode (List.tabulate ((119 - size (!rest)) mod 64, fn _ => #"\000"))
+    val trailer = CharVector.tabulate (8, fn i =>
+      Char.chr (LargeWord.toInt (LargeWord.andb (LargeWord.>> (bit_length, Word.fromInt (56 - 8 * i)), 0wxff))))
+  in
+    feed (String.str (Char.chr 128) ^ padding ^ trailer);
+    hex_digest hash
+  end
+
+local
+fun external_sha256_fd fd =
+  let
+    val input = " < /dev/fd/" ^ SysWord.fmt StringCvt.DEC (Posix.FileSys.fdToWord fd)
+    fun attempt command =
+      let
+        val _ = Posix.IO.lseek (fd, 0, Posix.IO.SEEK_SET)
+        val {status, output} = HolbuildProcessGroup.run_shell_process NONE (SOME fd)
+          ("exec " ^ command ^ input ^ " 2>/dev/null") HolbuildProcessGroup.reap_with_output
+      in
+        if OS.Process.isSuccess status then
+          Option.mapPartial (fn hash => if HolbuildHash.valid_sha256 hash then SOME (String.map Char.toLower hash) else NONE)
+            (HolbuildHash.first_token output)
+        else NONE
+      end
+  in
+    case attempt "sha256sum" of SOME digest => SOME digest | NONE => attempt "shasum -a 256"
+  end
+
+fun open_regular_fd path =
+  let val fd = Posix.FileSys.openf (path, Posix.FileSys.O_RDONLY, Posix.FileSys.O.nonblock)
+  in
+    (let val st = Posix.FileSys.fstat fd
+     in
+       if Posix.FileSys.ST.isReg st then
+         (Posix.IO.setfd (fd, Posix.IO.FD.cloexec); (fd, st))
+       else raise OS.SysErr ("not a regular file: " ^ path, NONE)
+     end)
+    handle e => ((Posix.IO.close fd handle OS.SysErr _ => ()); raise e)
+  end
+  handle e as OS.SysErr _ => raise IO.Io {name = path, function = "open_regular", cause = e}
+in
+fun open_regular path =
+  let val (fd, st) = open_regular_fd path
+  in
+    (TextIO.mkInstream (TextIO.StreamIO.mkInstream
+      (Posix.IO.mkTextReader {fd = fd, name = path, initBlkMode = true}, "")), st)
+    handle e => ((Posix.IO.close fd handle OS.SysErr _ => ()); raise e)
+  end
+
+fun read_regular_text path = read_text_and_close (#1 (open_regular path))
+
+fun hash_regular_with_stat path =
+  let
+    val (fd, st) = open_regular_fd path
+    fun produce feed =
+      let
+        val _ = Posix.IO.lseek (fd, 0, Posix.IO.SEEK_SET)
+        fun read () = case Byte.bytesToString (Posix.IO.readVec (fd, 65536)) of
+            "" => ()
+          | chunk => (feed chunk; read ())
+      in read () end
+    fun digest () =
+      case HolbuildHash.native_stream_sha256 produce of
+          SOME hash => hash
+        | NONE =>
+            case if Posix.FileSys.ST.size st >= Position.fromInt HolbuildHash.external_hash_limit
+                 then external_sha256_fd fd else NONE of
+                SOME hash => hash
+              | NONE => sml_stream_sha256 produce
+  in
+    ((st, digest ()) before Posix.IO.close fd)
+    handle e => ((Posix.IO.close fd handle OS.SysErr _ => ()); raise e)
+  end
+  handle e as OS.SysErr _ => raise IO.Io {name = path, function = "hash_regular", cause = e}
+end
+
+fun hash_regular path = #2 (hash_regular_with_stat path)
 
 (* Read linewise and keep close failures from masking read failures. *)
 fun read_text_by_line path =

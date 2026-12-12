@@ -386,6 +386,24 @@ and `--detach`, a target that is not pure and a target outside the proof scope, 
 The switch is off by default and in no cache key; a build without it prints no
 handle and saves no extra state.
 
+A marked build of one theory eligible for remote execution also keeps the
+checkout's inputs in `.holbuild/resubmit/` when it reaches a verdict,
+including a proof failure. It does so even with `HOLBUILD_PLAN_RECORD=off`
+and after each verdict in `--watch` mode. Scripts that are themselves generator
+files use the ordinary build path on rechecks.
+Install the standalone Python module with `pip install ./python`. Its
+`holbuild_checkout.validate_checkout` function checks the record against the
+same build invocation and the current checkout without starting a process.
+Marked records require the exact argument list, including any
+submission-only flags, so a caller need not reparse holbuild's command line.
+It returns no record when the inputs cannot be verified. Both readers require
+evidence of the selected Poly/ML runtime. On glibc, holbuild uses `readelf`
+and the loader to check the libraries selected by Poly/ML and HOL. Wrappers
+and other unverified installations use the ordinary build path. The build or probe
+request still needs to check the edited script's own dependency declarations.
+Like a plan record, it checks the files planning read in pinned HOL and git
+dependency checkouts, but does not detect files added there by hand.
+
 Keep-going applies within a resolved build plan. Setup or dependency-planning
 errors still stop the command. A theory that generates SML sources must finish
 before those sources and their consumers can be planned: if that preliminary
@@ -1559,8 +1577,10 @@ checked, so edits to their content are still caught, but a change made by
 hand to such a checkout's directories (an added source or `holproject.toml`,
 a file replaced by a symlink) goes unnoticed. So does a build whose targets leave out a root with
 its own tactic timeout, and one during whose planning a `[[generate]]` step
-ran, which may have rewritten a file planning had read, and which keeps no
-record; `--watch` always plans in full. The record keeps the inputs, outputs
+ran, which may have rewritten a file planning had read. An unmarked build that
+runs a generator during planning keeps no record. Ordinary `--watch` plans in full.
+Marked watch can start from a plan record and refreshes the checkout facts each
+iteration. The record keeps the inputs, outputs
 and `.key` file of each generator that is up to date, and a build plans in
 full when any of them changed. With theories that write
 SML sources, the record keeps the plan made once they are up to date, with
@@ -2550,7 +2570,7 @@ build restored the batch's outputs: the stats
 and hashes of the files and directories its plan read, the script's
 dependency facts, and the parts of its action that the script's text doesn't
 decide. Records are kept per command line and toolchain, keyed on the
-build's inputs and its identity. The parsed `--json`, `--priority`,
+build's inputs and its identity. For unmarked builds, the parsed `--json`, `--priority`,
 `--speculative-loading`, `--probe` and `--no-probe` flags don't change
 which record a build uses. The batch uses the current priority,
 speculative-loading cap and probe mark.
@@ -2564,7 +2584,7 @@ batch, and the worker takes them from the coordinator instead of the remote
 cache. A coordinator that refuses the batch with a client error, as an older
 one does, gets the batch sent again without them, once. A coordinator too busy
 to take it (429) gets no second send: the build takes the full path.
-When the theory's proof fails there, and the batch built nothing else, the
+For an unmarked build, when the theory's proof fails there and the batch built nothing else, the
 build reports the failure from the record alone, as a local build would,
 without planning or restoring anything; it plans as usual when
 `.holbuild/command-sources` doesn't know the theory yet. The plan, and the
