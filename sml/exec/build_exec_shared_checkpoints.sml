@@ -434,7 +434,8 @@ sig
   val select_context : slot -> record ->
     {action : Base.theory_action, source : string, first_changed : int, deps_output_key : string,
      heap_key : string, declaration_ends : int list, requested_timeouts : ProofSetup.proof_timeouts} -> state option
-  val accept_cached : slot -> {generation : string, input_key : string, deps_output_key : string, heap_key : string} -> bool
+  val accept_cached : slot -> {generation : string, deps_output_key : string, heap_key : string} ->
+                      string -> WorkerInputs.action_spec -> bool
   val write : slot -> {generation : string, attempt : string, inputs : inputs, action : Base.theory_action, source : string, source_hash : string,
                        context_paths : {start : int, boundary : int, path : string} list,
                        resumed_chain : string list, resume_before : int, declaration_ends : int list,
@@ -662,6 +663,22 @@ struct
     rows "load" (#loads deps) @ rows "use" (#uses deps) @ rows "extra-dep" (#extra_deps deps) @
     rows "extra-output" (#extra_outputs deps) @ rows "holdep-mention" (#holdep_mentions deps)
 
+  fun write_index path generation inputs
+      ({input_key, attempt, source_hash, family, deps_key, deps_output_key, heap_key, preload_family,
+        contexts, points, declarations, ...} : record) =
+    let
+      fun declaration_row ({start, boundary, elapsed_us, finished, prefix, kept} : declaration) =
+        row "declaration" [Int.toString start, Int.toString boundary, prefix, LargeInt.toString elapsed_us,
+                           Bool.toString finished, Bool.toString kept]
+      val index =
+        KV.render (["holbuild-checked-theory-v1", "run=" ^ generation, "input-key=" ^ input_key,
+                    "attempt=" ^ attempt, "source=" ^ source_hash, "family=" ^ family,
+                    "deps_key=" ^ deps_key, "deps_output_key=" ^ deps_output_key] @
+          (case heap_key of SOME heap => ["heap_key=" ^ heap] | NONE => []) @
+          (case preload_family of SOME heap => ["preload_family=" ^ heap] | NONE => []) @
+          input_rows inputs @ map state_row contexts @ map state_row points @ map declaration_row declarations)
+    in HolbuildFileUtil.write_text_atomic path index end
+
   type evidence =
     {declarations : {start : int, boundary : int, elapsed_us : LargeInt.int, finished : bool} list,
      context_parents : (int, (string * string) list) Binarymap.dict,
@@ -781,20 +798,14 @@ struct
         end
     end
 
-  fun accept_cached (slot as {path, ...} : slot) {generation, input_key, deps_output_key, heap_key} =
+  fun accept_cached (slot as {path, ...} : slot) {generation, deps_output_key, heap_key} spec_text
+                    (spec : WorkerInputs.action_spec) =
     let
       fun replace () =
-        if not (CheckpointStorage.file_exists path) then false
-        else
-          case KV.lines (Base.read_text path) of
-              header :: _ :: rows =>
-                if KV.find "input-key" rows = SOME input_key andalso
-                   KV.find "deps_output_key" rows = SOME deps_output_key andalso
-                   KV.find "heap_key" rows = SOME heap_key andalso
-                   KV.find "runtime" rows = SOME (ProofSetup.runtime_identity ())
-                then (HolbuildFileUtil.write_text_atomic path (KV.render (header :: ("run=" ^ generation) :: rows)); true)
-                else false
-            | _ => false
+        Option.getOpt (with_record slot (fn prior =>
+          #input_key prior = #input_key spec andalso #deps_output_key prior = deps_output_key andalso
+          #heap_key prior = SOME heap_key andalso #runtime (#spec_parts (#inputs prior)) = #runtime spec andalso
+          (write_index path generation (inputs spec_text spec (dependency_facts (#inputs prior))) prior; true)), false)
     in Option.getOpt (new_generation slot generation replace, true) end
 
   fun write (slot as {store, path} : slot)
@@ -853,27 +864,24 @@ struct
           val hashes = HolbuildHash.prefix_sha256s source (map #boundary prefix_rows @ map #boundary declarations)
           val prefix_hashes = List.take (hashes, length prefix_rows)
           val declaration_hashes = List.drop (hashes, length prefix_rows)
-          fun declaration_row {start, boundary, elapsed_us, finished, prefix} =
-            row "declaration" [Int.toString start, Int.toString boundary, prefix, LargeInt.toString elapsed_us,
-                               Bool.toString finished, Bool.toString (Redblackset.member (kept, start))]
+          fun declaration {start, boundary, elapsed_us, finished, prefix} : declaration =
+            {start = start, boundary = boundary, elapsed_us = elapsed_us, finished = finished,
+             prefix = prefix, kept = Redblackset.member (kept, start)}
           val prefix_rows = List.mapPartial (fn (d, hash) =>
-            if #prefix d = prefix_key action hash then SOME (declaration_row
+            if #prefix d = prefix_key action hash then SOME (declaration
               {start = #start d, boundary = #boundary d, elapsed_us = #elapsed_us d,
                finished = #finished d, prefix = #prefix d}) else NONE)
             (ListPair.zipEq (prefix_rows, prefix_hashes))
           val declaration_rows = ListPair.map (fn ({start, boundary, elapsed_us, finished}, hash) =>
-            declaration_row {start = start, boundary = boundary, elapsed_us = elapsed_us,
+            declaration {start = start, boundary = boundary, elapsed_us = elapsed_us,
                              finished = finished, prefix = prefix_key action hash})
             (declarations, declaration_hashes)
-          val index =
-            KV.render (["holbuild-checked-theory-v1", "run=" ^ generation, "input-key=" ^ #input_key action,
-                        "attempt=" ^ attempt, "source=" ^ source_hash, "family=" ^ family,
-                        "deps_key=" ^ #deps_key action, "deps_output_key=" ^ deps_output_key, "heap_key=" ^ heap_key] @
-              (case preload_family of SOME heap => ["preload_family=" ^ heap] | NONE => []) @
-              input_rows inputs @ map state_row contexts @ map state_row points @
-              prefix_rows @ declaration_rows)
         in
-          HolbuildFileUtil.write_text_atomic path index;
+          write_index path generation inputs
+            {input_key = #input_key action, attempt = attempt, source_hash = source_hash, family = family, inputs = inputs,
+             deps_key = #deps_key action, deps_output_key = deps_output_key, heap_key = SOME heap_key,
+             preload_family = preload_family, contexts = contexts, points = points,
+             declarations = prefix_rows @ declaration_rows};
           TheoryActions.touch_dir directory
         end
     in
@@ -1382,11 +1390,14 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
                    wipe (); no_files)
     val standalone_pending =
       ref (resumes andalso not (#heap_only ctx) andalso List.exists (fn c => #kind c = "failed_prefix") candidates)
-    fun standalone_or fallback =
-      if not (!standalone_pending) then fallback ()
-      else
-        (standalone_pending := false;
-         case try_standalone () of SOME restored => restored | NONE => fallback ())
+    fun standalone_once () =
+      if !standalone_pending then (standalone_pending := false; try_standalone ()) else NONE
+    fun try_heap_with_prefix heap =
+      case (standalone_once ()
+            handle HolbuildRemoteCache.Unavailable msg =>
+              (Base.warn ("could not look up standalone failed prefix: " ^ msg); NONE)) of
+          SOME standalone => standalone
+        | NONE => try_heap heap
     fun restore_record heap text =
       let
         val path = local_record_path store heap (#record_key ctx)
@@ -1483,7 +1494,7 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
                fun rest resumable =
                  case first_window heap resumable of
                      SOME restored => restored
-                   | NONE => if modules_given_up () then given_up () else standalone_or (fn () => try_heap heap)
+                   | NONE => if modules_given_up () then given_up () else try_heap_with_prefix heap
                fun leading_prefixes (c :: cs) =
                      if #kind c = "failed_prefix"
                      then let val (prefixes, others) = leading_prefixes cs in (c :: prefixes, others) end
@@ -1532,7 +1543,7 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
                 val _ = modules_ok := SOME true
                 val restored = case try_local_record heap of
                                    SOME restored => restored
-                                 | NONE => standalone_or (fn () => try_heap heap)
+                                 | NONE => try_heap_with_prefix heap
               in
                 if Option.isSome (#heap restored) then
                   (lookup := "staged"; add_restore_step "rststagedn" 1; SOME restored)
@@ -1573,7 +1584,7 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
                  end)
         | SOME entry => (lookup := "hit"; restore_heap entry)
     val {heap, files} =
-      if null (#files initial) then standalone_or (fn () => initial) else initial
+      if null (#files initial) then Option.getOpt (standalone_once (), initial) else initial
   in
     shared_heap_line "lookup" theory heap_key (!lookup);
     {heap = heap, files = files, stale = !stale, missing = !missing, poisoned = !poisoned,

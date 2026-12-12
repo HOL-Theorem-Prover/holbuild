@@ -95,13 +95,22 @@ expect_exec_action built 0 "status=built"
 # Both kinds of cache hit report the surviving checked states and zero saves.
 exec_action_client action-spec --upload --probes-may-follow --check-only ATheory > "$tmpdir/cached-check.batch"
 spec_cached_check=$(action_field "$tmpdir/cached-check.batch" marked:ATheory 4)
+built_index=$(printf '%s\n' "$tmpdir"/worker-built/checkpoint-store/checked-*/current)
+built_index_bytes=$(stat -c %s "$built_index")
+built_host_bytes=$(exec_action_phase_ms built kepthostbytes)
+assert_cached_spec() {
+  CHECKED_CACHE=$1 CHECKED_CHECKOUT=$2 CHECKED_CACHED_SPEC=$3 CHECKED_CAS=$tmpdir/remote/cas \
+    poly --script "$SCRIPT_DIR/cached.sml"
+}
 for spec in "$spec_a" "$spec_cached_check"; do
   run_exec_action_worker cached "$tmpdir/worker-built" "$spec" "$tmpdir/cwd-built" --checkout kept
   expect_exec_action cached 0 "status=cached"
   require_no_grep '^log=' "$tmpdir/cached.result"
   [[ $(exec_action_phase_ms cached keptfilebytes) == "$(exec_action_phase_ms built keptfilebytes)" ]]
-  [[ $(exec_action_phase_ms cached kepthostbytes) == "$(exec_action_phase_ms built kepthostbytes)" ]]
+  cached_index_bytes=$(stat -c %s "$built_index")
+  [[ $(exec_action_phase_ms cached kepthostbytes) == "$((built_host_bytes - built_index_bytes + cached_index_bytes))" ]]
   [[ $(exec_action_phase_ms cached checkpointsaves) == 0 ]]
+  assert_cached_spec "$tmpdir/worker-built" kept "$spec"
 done
 
 worker failed "$spec_b" --inline-log
@@ -690,9 +699,21 @@ run_exec_action_worker shared-prefix-failure "$seed_cache" "$shared_failure_spec
 expect_exec_action shared-prefix-failure 1 "status=failed" "failure=proof"
 [[ $(exec_action_phase_ms shared-prefix-failure resdepsn) == 1 ]]
 require_grep 'checkpoints=1$' "$tmpdir/shared-prefix-failure.log"
+prefix_manifest=$(grep -l ' leaf .*/shared_preload_prefix_failed_prefix.save$' "$tmpdir"/remote/ac/*)
 mv "$seed_cache" "$tmpdir/shared-prefix-failed-worker"
 link_hol_toolchain_cache "$seed_cache"
 replace_once "$project/src/DScript.sml" 'FAIL_TAC "shared preload prefix"' 'ACCEPT_TAC TRUTH'
+exec_action_client action-spec --upload --check-only --checkpoint-seconds 0 DTheory > "$tmpdir/shared-prefix-unavailable.batch"
+heap_only_spec=$(action_field "$tmpdir/shared-prefix-unavailable.batch" marked:DTheory 4)
+printf '503\n' > "$control/ac-get-status-${prefix_manifest##*/}"
+HOLBUILD_TEST_CACHE_RETRY_DELAYS= run_exec_action_worker shared-prefix-unavailable "$seed_cache" "$heap_only_spec" "$seed_cwd" \
+  --share-heaps
+rm "$control/ac-get-status-${prefix_manifest##*/}"
+expect_exec_action shared-prefix-unavailable 0 "status=built"
+require_grep 'could not look up standalone failed prefix' "$tmpdir/shared-prefix-unavailable.log"
+[[ $(exec_action_phase_ms shared-prefix-unavailable resdepsn) == 1 ]]
+mv "$seed_cache" "$tmpdir/shared-prefix-unavailable-worker"
+link_hol_toolchain_cache "$seed_cache"
 exec_action_client action-spec --upload --checkpoint-seconds 0 DTheory > "$tmpdir/shared-prefix-resume.batch"
 shared_resume_spec=$(action_field "$tmpdir/shared-prefix-resume.batch" marked:DTheory 4)
 run_exec_action_worker shared-prefix-resume "$seed_cache" "$shared_resume_spec" "$seed_cwd" --share-heaps
@@ -748,3 +769,12 @@ run_exec_action_worker cache-cycle-return "$rewind_cache" "$spec_cached_check" "
 expect_exec_action cache-cycle-return 0 "status=cached"
 [[ $(exec_action_phase_ms cache-cycle-return checkpointsaves) == 0 ]]
 require_grep "^source=$(sha256sum "$tmpdir/first.sml" | cut -d' ' -f1)$" "$rewind_index"
+
+# A cache hit recreates the record's family after the store evicts its states.
+rewind_family=$rewind_cache/checkpoint-store/$(sed -n 's/^family=//p' "$rewind_index")
+mv "$rewind_family" "$tmpdir/cached-evicted-family"
+run_exec_action_worker cached-evicted "$rewind_cache" "$spec_cached_check" "$rewind_cwd" --checkout rewind
+expect_exec_action cached-evicted 0 "status=cached"
+[[ $(exec_action_phase_ms cached-evicted checkpointsaves) == 0 ]]
+require_no_grep '^context ' "$rewind_index"
+assert_cached_spec "$rewind_cache" rewind "$spec_cached_check"

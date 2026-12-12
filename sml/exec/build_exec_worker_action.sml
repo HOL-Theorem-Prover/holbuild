@@ -989,8 +989,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                 val deps_output_key = #deps_output_key cone
                 fun refresh slot =
                   if Shared.Checked.accept_cached slot
-                       {generation = generation, input_key = #input_key action,
-                        deps_output_key = deps_output_key, heap_key = heap_key} then ()
+                       {generation = generation, deps_output_key = deps_output_key, heap_key = heap_key}
+                       (!marked_spec) spec then ()
                   else
                     let
                       val policy = Inputs.spec_policy spec
