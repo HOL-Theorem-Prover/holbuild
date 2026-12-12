@@ -113,6 +113,54 @@ async def test_migrations_serialize_through_concurrent_ddl_and_revision_update(
         await asyncio.to_thread(migrate, engine, "head")
 
 
+@pytest.mark.parametrize("during", ["build", "stamp"])
+async def test_action_change_index_retries_without_blocking_submits(
+    remote_exec_engine: AsyncEngine, http: httpx.AsyncClient, during: str,
+) -> None:
+    engine = remote_exec_engine
+    old, new = "actions_changed", "actions_changes_by_batch"
+    index_oid = sa.text("SELECT oid FROM pg_class WHERE oid = to_regclass(:name)").bindparams(name=new)
+    await asyncio.to_thread(migrate, engine, "0021", downgrade=True)
+    try:
+        original = await submit(http, ["old"])
+        async with asyncio.timeout(30), engine.connect() as blocker, engine.connect() as watch:
+            await watch.execution_options(isolation_level="AUTOCOMMIT")
+            blocker_pid = await blocker.scalar(sa.select(sa.func.pg_backend_pid()))
+            if during == "build":
+                await blocker.execute(sa.text(
+                    "UPDATE actions SET attempts = 1 WHERE batch_id = :id"
+                ), {"id": UUID(original)})
+            else:
+                await blocker.exec_driver_sql("LOCK TABLE remote_exec_alembic_version IN SHARE MODE")
+            async with migration_process(engine, "upgrade", "0022") as process:
+                pid = await locked_migrator(watch, blocker_pid)
+                assert await index_valid(engine, old) is (True if during == "build" else None)
+                assert await index_valid(engine, new) is (during == "stamp")
+                if during == "build":
+                    assert await watch.scalar(sa.text(
+                        "SELECT mode FROM pg_locks WHERE pid = :pid AND relation = to_regclass('actions')"
+                        " AND mode = 'ShareUpdateExclusiveLock' AND granted"
+                    ), {"pid": pid}) == "ShareUpdateExclusiveLock"
+                before = await watch.scalar(index_oid)
+                created = await submit(http, ["parent", "child"], [("child", "parent")])
+                assert await watch.scalar(sa.select(sa.func.pg_cancel_backend(pid)))
+                output, _ = await process.communicate()
+                assert process.returncode != 0 and b"QueryCanceledError" in output, output.decode()
+            await blocker.commit()
+            assert await version(engine) == "0021"
+            await asyncio.to_thread(migrate, engine, "0022")
+            assert await index_valid(engine, old) is None
+            assert await index_valid(engine, new) is True
+            after = await watch.scalar(index_oid)
+            assert (after == before) is (during == "stamp")
+        await asyncio.to_thread(migrate, engine, "0021", downgrade=True)
+        assert await index_valid(engine, old) is True
+        assert await index_valid(engine, new) is None
+        assert len((await batch(http, created))["actions"]) == 2
+    finally:
+        await asyncio.to_thread(migrate, engine, "head")
+
+
 async def legacy_batch(engine: AsyncEngine, action_class: str = "build") -> UUID:
     batch_id = uuid4()
     async with engine.begin() as conn:
