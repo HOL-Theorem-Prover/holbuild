@@ -6,7 +6,7 @@ from sqlalchemy.pool import ConnectionPoolEntry
 
 from conftest import single_action_statistics
 from helpers import batch_text, explain, gate_dag, input_key, mixed_dags, sql_listener
-from remote_exec.coordinator import Coordinator, sql
+from remote_exec.coordinator import Coordinator, records, sql
 from remote_exec.formats import parse_batch
 
 _CHANGE_INDEX = "actions_changes_by_batch"
@@ -20,11 +20,17 @@ class IndexReads(BaseModel):
 
 async def index_reads(engine: AsyncEngine) -> dict[str, IndexReads]:
     async with engine.connect() as conn:
+        indexes = sa.table(
+            "pg_stat_user_indexes",
+            sa.column("relid"),
+            sa.column("indexrelname"),
+            sa.column("idx_scan"),
+            sa.column("idx_tup_read"),
+        )
         rows = await conn.execute(
-            sa.text(
-                "SELECT indexrelname, idx_scan, idx_tup_read FROM pg_stat_user_indexes "
-                "WHERE relid = to_regclass('actions') "
-                "AND indexrelname IN ('actions_pkey', 'actions_changed', 'actions_changes_by_batch')"
+            sa.select(indexes.c.indexrelname, indexes.c.idx_scan, indexes.c.idx_tup_read).where(
+                indexes.c.relid == sa.func.to_regclass("actions"),
+                indexes.c.indexrelname.in_(["actions_pkey", "actions_changed", _CHANGE_INDEX]),
             )
         )
         return {row.indexrelname: IndexReads.model_validate(row) for row in rows.mappings()}
@@ -57,10 +63,13 @@ async def test_edge_checks_use_action_keys_and_change_feed_uses_xids(coordinator
 
         async with engine.begin() as conn:
             since = str(await conn.scalar(sa.select(sa.cast(sa.func.pg_current_xact_id(), sa.Text))))
-            await conn.execute(sa.text("UPDATE actions SET attempts = 1 WHERE batch_id <> :id"), {"id": gate})
+            mark_attempted = records.actions.update().values(attempts=1)
+            await conn.execute(mark_attempted.where(records.action_batch != gate))
             await conn.execute(
-                sa.text("UPDATE actions SET attempts = 1 WHERE batch_id = :id AND input_key = :key"),
-                {"id": gate, "key": input_key(graph.actions[-1])},
+                mark_attempted.where(
+                    records.action_batch == gate,
+                    records.action_key == input_key(graph.actions[-1]),
+                )
             )
             await conn.exec_driver_sql("ANALYZE actions")
             result = await explain(conn, sql.CHANGED_ACTIONS, {"batch_id": gate, "since": since}, buffers=True)
