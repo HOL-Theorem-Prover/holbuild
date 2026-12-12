@@ -76,6 +76,21 @@ expect_exec_action failed 1 "status=failed" "failure=proof"
 log_of failed > "$tmpdir/marked-failure.log"
 [[ $(grep -c $'^holbuild proof-execution\t' "$tmpdir/marked-failure.log") == 87 ]]
 
+# The same bytes at a different source path need a new point generation.
+mkdir "$project/moved"
+mv "$project/src/BScript.sml" "$project/moved/"
+cp "$project/holproject.toml" "$tmpdir/original-project.toml"
+sed -i 's/members = \["src"\]/members = ["src", "moved"]/' "$project/holproject.toml"
+exec_action_client action-spec --upload --probes-may-follow BTheory > "$tmpdir/moved.batch"
+spec_moved=$(action_field "$tmpdir/moved.batch" marked:BTheory 4)
+run_exec_action_worker moved "$tmpdir/worker-failed" "$spec_moved" "$tmpdir/cwd-failed"
+expect_exec_action moved 1 "status=failed" "failure=proof"
+first_point=$(point_generation failed failed)
+moved_point=$(point_generation moved failed)
+[[ ${first_point%%.*} == "${moved_point%%.*}" && $first_point != "$moved_point" ]]
+mv "$project/moved/BScript.sml" "$project/src/"
+mv "$tmpdir/original-project.toml" "$project/holproject.toml"
+
 # A non-proof batch verdict prints the retained worker log through the bounded
 # diagnostic tail. Attaching is done by a client that did not mark the build.
 state=$tmpdir/coordinator
@@ -434,29 +449,40 @@ diff -u <(printf '%s\n' leaf 'sidecar .meta' 'sidecar .ok' 'sidecar .prefix') \
 [[ -z $(grep -rEl '^holbuild-shared-(heap|checkpoint)-v1$' "$tmpdir/remote/ac") ]]
 
 # The host store only retains dependency heaps that match the preload capture.
+pause_failed_worker() {
+  local name=$1 cache=$2 cwd=$3 spec=$4
+  shift 4
+  pause_dir=$tmpdir/$name-pause
+  mkdir "$pause_dir"
+  (cd "$cwd" && HOLBUILD_TEST_SHARE_PAUSE=$pause_dir \
+    exec_action_worker "$name" "$cache" "$spec" "$@") &
+  publish_pid=$!
+  if ! wait_for_exec_action_marker "$pause_dir/reached" "$publish_pid"; then
+    cat "$tmpdir/$name.log" >&2
+    exit 1
+  fi
+}
+finish_failed_worker() {
+  touch "$pause_dir/release"
+  worker_status=0
+  wait "$publish_pid" || worker_status=$?
+  publish_pid=""
+  expect_exec_action "$1" 1 "status=failed" "failure=proof"
+}
 damage_cache=$tmpdir/worker-damaged-preload
 damage_cwd=$tmpdir/cwd-damaged-preload
-damage_pause=$tmpdir/damaged-preload-pause
 link_hol_toolchain_cache "$damage_cache"
-mkdir -p "$damage_cwd" "$damage_pause"
-(cd "$damage_cwd" && HOLBUILD_TEST_SHARE_PAUSE=$damage_pause \
-  exec_action_worker damaged-preload "$damage_cache" "$spec_bad_definition" \
-    --checkout parent-check --share-deps-heap) &
-publish_pid=$!
-if ! wait_for_exec_action_marker "$damage_pause/reached" "$publish_pid"; then
-  cat "$tmpdir/damaged-preload.log" >&2
-  exit 1
-fi
+mkdir "$damage_cwd"
+pause_failed_worker damaged-preload "$damage_cache" "$damage_cwd" "$spec_check_only_failure" \
+  --checkout parent-check --share-deps-heap
+[[ -n $(find "$damage_cache/checkpoints" -name '*context*.save' -type f) ]]
 damaged=$(find "$damage_cache/checkpoints" -name deps_loaded.save -type f)
 require_file "$damaged"
 printf 'fixture corruption\n' >> "$damaged"
-touch "$damage_pause/release"
-worker_status=0
-wait "$publish_pid" || worker_status=$?
-publish_pid=""
-expect_exec_action damaged-preload 1 "status=failed" "failure=proof"
+finish_failed_worker damaged-preload
 require_grep 'not retaining the deps-loaded heap' "$tmpdir/damaged-preload.log"
 [[ -z $(find "$damage_cache/checkpoint-store" -path '*/probe-deps-*/deps_loaded.save') ]]
+[[ -z $(find "$damage_cache/checkpoint-store" -path '*/checked-*/current') ]]
 
 # Removing all declarations still records the accepted marked check.
 cat > "$project/src/DScript.sml" <<'SML'
@@ -481,6 +507,22 @@ expect_exec_action empty-reused 0 "status=built"
 [[ $(exec_action_phase_ms empty-reused resdepsn) == 1 ]]
 [[ $(exec_action_phase_ms empty-reused checkpointsaves) == 0 ]]
 [[ $(exec_action_phase_ms empty-reused keptfilebytes) == "$heap_bytes" ]]
+
+# Incomplete evidence for a new cone preserves the old index and its own heap.
+empty_cache=$tmpdir/worker-empty-cold
+empty_index=$(printf '%s\n' "$empty_cache"/checkpoint-store/checked-*/current)
+cp "$empty_index" "$tmpdir/empty.index"
+old_deps=$(sed -n 's/^deps_key=//p' "$empty_index")
+rmdir "$empty_cache/checkpoint-store/$(sed -n 's/^family=//p' "$empty_index")"
+pause_failed_worker rejected-cone "$empty_cache" "$tmpdir/cwd-empty-cold" "$spec_check_only_failure" --checkout parent-check
+evidence=$(find "$empty_cache/checkpoints" -name declarations -type f)
+require_file "$evidence"
+rm "$evidence"
+finish_failed_worker rejected-cone
+new_deps=$(block_of rejected-cone | sed -n 's/.*\tdeps=\([0-9a-f]*\)\t.*/\1/p')
+[[ -n $new_deps && $old_deps != "$new_deps" ]]
+cmp "$tmpdir/empty.index" "$empty_index"
+[[ $(exec_action_phase_ms rejected-cone keptfilebytes) == "$heap_bytes" ]]
 
 # A partial staged sidecar must never become an immutable generation.
 write_action_theorem "$project" D P d_thm 'cheat'

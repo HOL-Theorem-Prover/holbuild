@@ -77,7 +77,10 @@ fun resume_point slot inputs (state : Checked.state) proof_timeout (hole : Check
         fun path line = Option.map (fn sha => Path.concat (blobs, sha)) (HolbuildKVCodec.strip_prefix "state " line)
       in List.mapPartial path (HolbuildKVCodec.lines (Base.read_text generation)) end
     val saved_chain = chain state
-    val point = {start = #start state, chain = saved_chain, proof_timeout = proof_timeout}
+    val {source_name_key, ...} = Actions.probe_generation store family (#reference state)
+    fun resume start chain =
+      {start = start, chain = chain, proof_timeout = proof_timeout, source_name_key = source_name_key}
+    val point = resume (#start state) saved_chain
     val deps_output_key = #deps_output_key state
     fun run policy (action : Base.theory_action) text (point : Actions.failed_point_resume) observe =
       let
@@ -98,10 +101,12 @@ fun resume_point slot inputs (state : Checked.state) proof_timeout (hole : Check
       ignore (run policy action text point (SOME (fn {resume_before, ...} => assert label (resume_before = 0))))
     val _ = check_from_source "a stricter request checks the prefix instead of loading the looser point"
       strict_policy passing_action source point
+    val _ = check_from_source "a different source name requires replaying the source"
+      policy (with_context_identity passing_action deps_key (#inputs_key passing_action) "moved.sml") source point
     val _ = check_from_source "an unusable point retries from source" policy passing_action source
-      {start = #start state, chain = chain hole, proof_timeout = proof_timeout}
+      (resume (#start state) (chain hole))
     val _ = check_from_source "a point whose state vanished retries from source" policy passing_action source
-      {start = #start state, chain = [Path.concat (replay, "missing-point.save")], proof_timeout = proof_timeout}
+      (resume (#start state) [Path.concat (replay, "missing-point.save")])
     val _ =
       let
         val write = "val _ = TextIO.closeOut (TextIO.openOut \"kept-extra.txt\");\n"
@@ -113,7 +118,7 @@ fun resume_point slot inputs (state : Checked.state) proof_timeout (hole : Check
            String.extract (passing, header_end, NONE))
         val action = Inputs.spec_theory_action replay spec {deps_key = deps_key, loads = []}
       in check_from_source "a declared output requires replaying the source" policy action text
-           {start = start + size write, chain = saved_chain, proof_timeout = proof_timeout} end
+           (resume (start + size write) saved_chain) end
     val still_failing = failed_source ^ "\nval after_failure = ();\n"
     val edited_hash = HolbuildHash.string_sha256 still_failing
     val {spec = edited_spec_text, ...} = Checked.assemble inputs
@@ -146,11 +151,12 @@ fun resume_point slot inputs (state : Checked.state) proof_timeout (hole : Check
       (List.exists (String.isSuffix ".gen") (Storage.children edit_dir))
     fun observe {context_paths, resumed_chain, declaration_path, handles, resume_before, source_hash, saves_before_contexts = _} =
       let val points = Checked.read_points store (Actions.probe_family deps_key source_hash)
-             {deps_key = deps_key, deps_output_key = deps_output_key, handles = handles}
+             {action = passing_action, deps_output_key = deps_output_key, handles = handles}
       in ignore (Checked.write slot
         {generation = Actions.run_stamp (Time.now ()), attempt = "resumed", inputs = inputs, action = passing_action,
          source = source, source_hash = source_hash, context_paths = context_paths, resumed_chain = resumed_chain, evidence = Checked.read_evidence declaration_path,
-         points = points, deps_output_key = deps_output_key, resume_before = resume_before, proof_timeout = timeout})
+         points = points, deps_output_key = deps_output_key, resume_before = resume_before, proof_timeout = timeout,
+         preload_family = NONE})
       end
     val boundary = run policy passing_action source point (SOME observe)
   in
@@ -250,7 +256,7 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
             {generation = StringCvt.padLeft #"0" 24 generation, attempt = attempt, inputs = inputs, action = action,
              source = text, source_hash = HolbuildHash.string_sha256 text, context_paths = [], resumed_chain = [], resume_before = edit,
              evidence = empty_evidence,
-             points = [], deps_output_key = cone_key, proof_timeout = proof_timeout})
+             points = [], deps_output_key = cone_key, proof_timeout = proof_timeout, preload_family = NONE})
           fun current () = valOf (Checked.with_record slot #source_hash)
           val _ = write "1" timeout failed_source
           val _ = assert "an older generation cannot replace the current one" (current () = source_hash)
@@ -294,7 +300,7 @@ val _ =
             {generation = "899999999999999999999999", attempt = "old", inputs = inputs, action = action,
              source = source, source_hash = HolbuildHash.string_sha256 source, context_paths = [], resumed_chain = [], resume_before = 0,
              evidence = empty_evidence,
-             points = [], deps_output_key = "unused", proof_timeout = timeout}
+             points = [], deps_output_key = "unused", proof_timeout = timeout, preload_family = NONE}
         in
           assert "an older writer cannot resurrect an evicted index" (Checked.with_record slot #source_hash = NONE)
         end)

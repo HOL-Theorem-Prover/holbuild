@@ -1240,18 +1240,20 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               else
                 SOME (Shared.shared_context deps_heap_only checkout cache checkpoint_root tc root policy action checkpoints)
                 handle e => (Base.warn ("not sharing heaps: " ^ General.exnMessage e); NONE)
-            val marked_check_only = ProofSetup.checks_only policy andalso ProofSetup.probe_points_enabled policy
+            val marked = ProofSetup.probe_points_enabled policy
+            val marked_check_only = ProofSetup.checks_only policy andalso marked
+            val retains_checked = marked andalso isSome cutoff andalso not (isSome ahead)
             val base_context = Cache.toolchain_base_context tc
             val deps_loaded = Checkpoints.deps_loaded_path (Actions.action_checkpoint_base checkpoint_root action) (#deps_key action)
             val local_heap =
-              if marked_check_only andalso ProofSetup.saves_progress policy andalso isSome cutoff andalso not (isSome ahead) then
+              if retains_checked andalso marked_check_only andalso ProofSetup.saves_progress policy then
                 SOME (LocalBuild.host_heap_location (Checkpoints.share_store cache)
                         (Checkpoints.probe_family_prefix ^ "deps-" ^ Shared.shared_heap_key tc root action))
               else NONE
             val placed = Option.mapPartial (fn location =>
               LocalBuild.restore_local_heap location base_context checkpoint_root action) local_heap
-            val _ = Actions.capture_deps_heap := (isSome local_heap orelse (isSome shared andalso not marked_check_only))
-            val _ = if isSome local_heap then Actions.captured_deps_heap := NONE else ()
+            val _ = Actions.capture_deps_heap := (retains_checked orelse (isSome shared andalso not marked_check_only))
+            val _ = if retains_checked then Actions.captured_deps_heap := NONE else ()
             (* Loading ahead found no heap to restore before it went on. *)
             val restored =
               case (shared, ahead, placed) of
@@ -1287,6 +1289,13 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                     end
                 | _ => Shared.nothing_restored
             val _ = validate_preloaded (#files restored)
+            val restored_deps =
+              if retains_checked andalso ProofSetup.deps_checkpoint_exists deps_loaded (#deps_key action)
+              then
+                case List.find (fn (path, _) => path = deps_loaded) (#files restored) of
+                    SOME (_, sha) => SOME sha
+                  | NONE => SOME (HolbuildHash.file_sha256 deps_loaded)
+              else NONE
             fun captured_missing () =
               case !Actions.captured_heap_modules of
                   SOME {modules, ...} =>
@@ -1454,11 +1463,23 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                 val store = Checkpoints.share_store cache
                 val family = Actions.probe_family (#deps_key action) source_hash
                 val identity = {package = #package action, relative_path = #relative_path action}
-                fun retain_heap location =
-                  Shared.retain_captured_deps_heap location
-                    {deps_loaded = deps_loaded, deps_key = #deps_key action,
+                fun retain_heap location sha =
+                  Shared.retain_checked_deps_heap location
+                    {deps_loaded = deps_loaded, deps_key = #deps_key action, sha = sha,
                      base_state = OS.FileSys.fullPath (HolbuildToolchain.base_state tc), module_store = Base.module_store tc}
-                  handle e => Base.warn ("could not retain the deps-loaded heap: " ^ General.exnMessage e)
+                fun preload_ok () =
+                  let val ok =
+                    case !Actions.captured_deps_heap of
+                        SOME sha => retain_heap local_heap sha
+                      | NONE =>
+                          not (!Actions.preloaded_deps_heap) andalso
+                          (case restored_deps of
+                               SOME sha => retain_heap NONE sha
+                             | NONE => not (Checkpoints.path_exists deps_loaded))
+                  in
+                    if ok then true
+                    else (Base.warn "not retaining the deps-loaded heap or its checked index: it doesn't match the verified preload"; false)
+                  end
                 fun publish slot =
                   case cutoff of
                       NONE => ()
@@ -1466,35 +1487,27 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                         let
                           val evidence = Shared.Checked.read_evidence declaration_path
                           val points = Shared.Checked.read_points store family
-                            {deps_key = #deps_key action, deps_output_key = deps_output_key, handles = handles}
+                            {action = action, deps_output_key = deps_output_key, handles = handles}
                         in
                           if Inputs.remote_parent_hashes_match remote (Inputs.theory_spec_deps spec)
-                               (Shared.Checked.recorded_parents evidence points)
-                          then (Option.app retain_heap local_heap;
-                                Shared.Checked.write slot
+                               (Shared.Checked.recorded_parents evidence points) andalso preload_ok ()
+                          then Shared.Checked.write slot
                                   {generation = Actions.run_stamp start, attempt = attempt_id,
                                    inputs = Shared.Checked.inputs (!marked_spec) spec (valOf (#deps checkpoints)),
                                    action = action, source = original_source, source_hash = source_hash, context_paths = context_paths,
                                    resumed_chain = resumed_chain, resume_before = resume_before, evidence = evidence,
                                    points = points, deps_output_key = deps_output_key,
-                                   proof_timeout = ProofSetup.tactic_timeout policy})
+                                   proof_timeout = ProofSetup.tactic_timeout policy,
+                                   preload_family = Option.map #heap local_heap}
                           else ()
                         end
-                fun measure family =
-                  let val directory = OS.Path.concat (store, family)
-                  in
-                    case local_heap of
-                        SOME {heap, stored, ...} =>
-                          Checkpoints.with_store_family_lease store heap
-                            (fn () => WorkerCache.retained_bytes [directory, stored])
-                      | NONE => WorkerCache.retained_bytes [directory]
-                  end
+                fun attempted_family_bytes () = WorkerCache.retained_bytes [OS.Path.concat (store, family)]
                 fun publish_and_measure slot =
                   let val _ = publish slot handle e => Base.warn ("could not retain checked states: " ^ General.exnMessage e)
                   in
-                    case Shared.Checked.with_record slot (fn {family, ...} => measure family) of
+                    case Shared.Checked.with_retained_paths slot WorkerCache.retained_bytes of
                         SOME bytes => bytes
-                      | NONE => measure family
+                      | NONE => attempted_family_bytes ()
                   end
                 fun finish false = ()
                   | finish true =
@@ -1502,7 +1515,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                         val file_bytes =
                           Shared.Checked.with_slot cache checkout identity publish_and_measure
                           handle e => (Base.warn ("could not measure the retained checked index: " ^ General.exnMessage e);
-                                       WorkerCache.retained_bytes [OS.Path.concat (store, family)])
+                                       attempted_family_bytes ())
                         val host_bytes = WorkerCache.checked_store_bytes cache
                       in
                         phases := ("keptfilebytes", Position.toLarge file_bytes) ::
@@ -1518,7 +1531,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               end
             fun reset_checked () =
               (finish_checked false; active_child := NONE; preload_timing := NONE;
-               if isSome local_heap then Actions.captured_deps_heap := NONE else ())
+               if retains_checked then (Actions.captured_deps_heap := NONE; Actions.preloaded_deps_heap := false) else ())
             fun run_hol () =
               (finish_checked false;
                LocalBuild.run_theory_action_checkpoints check_cancelled reset_checked observe_child

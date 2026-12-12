@@ -14,7 +14,7 @@
 structure HolbuildProbePoints =
 struct
 
-type config = {points_dir : string, generations_dir : string, family : string, file_hash : string,
+type config = {points_dir : string, generations_dir : string, family : string, file_hash : string, source_name_key : string,
                deps_key : string, runtime : string, generation : string, action : string, attempt : string, proof_timeout : string,
                standalone_failed_prefix_depth : int option, tactic_spans : (int, int * int) Binarymap.dict}
 
@@ -73,7 +73,7 @@ fun load stage_dir =
             | _ => raise Fail "invalid proof span in probe points config"
       in
         SOME {points_dir = field "points_dir", generations_dir = field "generations_dir", family = field "family",
-              file_hash = field "file", deps_key = field "deps", runtime = field "runtime",
+              file_hash = field "file", deps_key = field "deps", runtime = field "runtime", source_name_key = field "source_name_key",
               generation = generation (field "inputs") (String.fields (fn c => c = #",") (field "plumbing")),
               action = field "action", attempt = field "attempt", proof_timeout = field "proof_timeout",
               standalone_failed_prefix_depth = Int.fromString (field "standalone_failed_prefix_depth"),
@@ -334,7 +334,8 @@ fun record config (point : point) {save, continuable} =
                      span_option (#span point), #kind point])
     val identity = identity config point visit
     val metadata =
-      ("continuation=" ^ Bool.toString continuable) :: ("proof_timeout=" ^ #proof_timeout config) ::
+      ["continuation=" ^ Bool.toString continuable, "proof_timeout=" ^ #proof_timeout config,
+       "source_name_key=" ^ #source_name_key config] @
       map (fn parent => "parent " ^ parent) (Listsort.sort String.compare (parents ()))
     val gen = HolbuildSha256.string_hex (String.concatWith "\n" (#generation config :: metadata))
     val base = identity ^ "." ^ gen
