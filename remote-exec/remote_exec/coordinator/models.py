@@ -420,6 +420,12 @@ class BuildCharge(NamedTuple):
     sibling_restore: tuple[RankEntry, RankEntry] | None
 
 
+@dataclass(frozen=True)
+class BuildSpec:
+    input_key: str
+    spec_sha256: str
+
+
 @dataclass
 class Ranking:
     """The shared build-candidate heap and its snapshot metadata."""
@@ -435,6 +441,19 @@ class Ranking:
     depths: dict[tuple[UUID, str], tuple[int, int]]
     capped: bool = False
     checks: dict[tuple[UUID, str], "ReadyCheck"] = field(default_factory=dict)
+
+    head_specs: dict[tuple[UUID, str], BuildSpec] = field(default_factory=dict)
+    grants_seen: int = 0
+
+    def forget_granted_heads(self, grants: dict[BuildSpec, int], sequence: int) -> None:
+        if self.grants_seen == sequence:
+            return
+        for key, spec in list(self.head_specs.items()):
+            if grants.get(spec, 0) > self.grants_seen:
+                del self.head_specs[key]
+                self.theories.pop(key, None)
+                self.depths.pop(key, None)
+        self.grants_seen = sequence
 
     def replace_entry(self, entry: RankEntry, by: RankEntry) -> None:
         if self.capped:
@@ -474,9 +493,9 @@ class Ranking:
             self.cap_priorities(priority_cap)
         return BuildCharge(entry, theory, sibling_restore)
 
-    def restore_build_theory(self, charge: BuildCharge) -> None:
-        if charge.theory is not None:
-            self.theories.setdefault(charge.entry.key, charge.theory)
+    def restore_build_theory(self, key: tuple[UUID, str], theory: str | None) -> None:
+        if theory is not None and key in self.head_specs:
+            self.theories.setdefault(key, theory)
 
     def uncharge_build(self, charge: BuildCharge) -> None:
         # A miss releases the priority slot. The ranking's cap lasts until its next read.

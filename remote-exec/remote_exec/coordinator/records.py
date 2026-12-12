@@ -371,6 +371,7 @@ class ClaimCandidate(BaseModel):
     critical_depth: int
     descendant_count: int
     input_key: str
+    spec_sha256: str
     check_mark: str | None
     check_last_claimed_at: datetime | None
     running: int

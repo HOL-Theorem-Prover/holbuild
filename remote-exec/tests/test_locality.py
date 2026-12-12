@@ -31,6 +31,7 @@ from helpers import (
     result,
     run_on,
     spec,
+    sql_listener,
     submit,
     submit_as,
 )
@@ -40,6 +41,7 @@ from remote_exec.coordinator.hosts import HostLease
 from remote_exec.coordinator import holds as holds_module
 from remote_exec.coordinator import hosts as hosts_module
 from remote_exec.coordinator import locality as locality_module
+from remote_exec.coordinator import sql
 from remote_exec.coordinator.hosts import WorkerSighting
 from remote_exec.coordinator import ClaimCtx, ClaimWaiter, Coordinator, Hold, HostReport, Wake, _claim_rank
 from remote_exec.formats import FormatError, parse_result
@@ -516,6 +518,36 @@ async def test_a_build_held_for_another_host_still_comes_before_claims_ahead(
     claimed = await coordinator.claim(["standard"], "cold", 10, host_id="host-3", ahead=True)
 
     assert claimed is not None and claimed.theory == "pkg:b"
+
+
+@pytest.mark.parametrize("ahead", [False, True])
+async def test_a_ranking_does_not_hold_a_head_another_claim_just_leased(
+    http: httpx.AsyncClient, coordinator: Coordinator, ahead: bool,
+) -> None:
+    await submit(http, ["root", "next", "child"], [("child", "root")], priority=2, speculative_loading=1)
+    if ahead:
+        await submit(http, ["low"])
+    coordinator.report_worker("home", "first", ["high", "standard"])
+    coordinator.report_worker("away", "second", ["standard"])
+    await coordinator.queue()
+    claimed_root = False
+
+    async def take_first_root() -> None:
+        first = await coordinator.claim(["high", "standard"], "first", host_id="home")
+        assert first is not None and first.theory == "pkg:root"
+
+    def after_ready_read(
+        conn: sa.Connection, statement: sa.Executable, *_args: None,
+    ) -> None:
+        nonlocal claimed_root
+        if statement is sql.CLAIM_CANDIDATES and not claimed_root:
+            claimed_root = True
+            conn.connection.dbapi_connection.run_async(lambda _: take_first_root())
+
+    with sql_listener(coordinator.engine.sync_engine, "after_execute", after_ready_read):
+        picked = await coordinator.claim(["standard"], "second", host_id="away", ahead=ahead)
+    assert claimed_root
+    assert picked is not None and picked.theory == "pkg:next"
 
 
 async def test_a_release_wake_counts_the_build_it_made_ready_in_the_scale_in_line(coordinator: Coordinator) -> None:

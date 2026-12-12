@@ -1304,6 +1304,48 @@ async def save_repeat(
     return token
 
 
+@pytest.mark.parametrize(("priority_cap", "ready", "locked", "theory"), [
+    pytest.param(128, True, False, "child", id="ahead-before-ready"),
+    pytest.param(128, False, False, "child", id="ahead-with-only-held-check"),
+    pytest.param(128, True, True, "ready", id="ahead-skip-locked"),
+    pytest.param(1, True, False, "ready", id="priority-cap"),
+])
+async def test_a_held_check_does_not_hide_higher_priority_ahead_work(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+    priority_cap: int, ready: bool, locked: bool, theory: str,
+) -> None:
+    coordinator.settings.priority_cap = priority_cap
+    coordinator.settings.claim_ranking_seconds = 3600
+    await save_repeat(http, cache)
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
+    away = asdict(make_host_report("away"))
+    await submit(http, ["parent", "child"], [("child", "parent")], priority=2, speculative_loading=1)
+    parent = await claim(http, worker="parent", host=away)
+    assert parent is not None and parent["theory"] == "pkg:parent"
+    repeat = await submit_as(http, "edit", "repeat", priority=1)
+    async with coordinator.engine.connect() as conn:
+        ready_at = await conn.scalar(sa.select(records.action_ready).where(records.action_batch == repeat))
+    assert ready_at is not None
+    coordinator.clock = lambda: ready_at
+    if ready:
+        await submit(http, ["prime", "ready"])
+    prime = await claim(http, worker="prime", host=away)
+    if ready:
+        assert prime is not None and prime["theory"] == "pkg:prime"
+    else:
+        assert prime is None
+
+    async with coordinator.engine.begin() as conn:
+        if locked:
+            assert await conn.scalar(
+                sa.select(records.action_key).where(records.action_key == input_key("child")).with_for_update()
+            ) == input_key("child")
+        picked = await claim(http, worker="ahead", host=away, ahead=True)
+    assert picked is not None and picked["theory"] == f"pkg:{theory}"
+    saver = await claim(http, worker="check", host={"id": "home"}, kind="check", host_workers=16)
+    assert saver is not None and saver["batch_id"] == str(repeat)
+
+
 @pytest.mark.parametrize(("state", "outcome"), [
     ("draining", "target_down"), ("draining-full", "target_down"),
     ("quarantined", "target_down"), ("lapsed", "target_down"),
