@@ -297,7 +297,7 @@ fun run_theory_action_checkpoints check_cancelled retrying observe_child observe
   let
     fun run_attempt failure policy =
       TheoryActions.run_theory_action check_cancelled observe_child observe_checked failure speculative_log cache_allowed policy
-        tc root checkpoint_root base_context action sources
+        tc root checkpoint_root base_context NONE action sources
         boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations
     fun run retries_left =
       run_attempt early_failure policy

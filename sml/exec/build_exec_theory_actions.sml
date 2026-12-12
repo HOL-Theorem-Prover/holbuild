@@ -165,15 +165,20 @@ fun probe_family deps_key file_hash =
 
 (* The state of a point and every state it chains from, down to the
    toolchain's base state. *)
-fun saved_chain point =
-  let val real = FS.fullPath point
-  in real :: (case PolyML.SaveState.showParent real of SOME parent => saved_chain parent | NONE => []) end
+fun saved_chain restored point =
+  let
+    val real = FS.fullPath point
+    fun descend () =
+      point :: (case PolyML.SaveState.showParent real of SOME parent => saved_chain restored parent | NONE => [])
+  in
+    case restored of
+        leaf :: parents => if real = leaf then point :: parents else descend ()
+      | [] => descend ()
+  end
 
-type context_reference = {start : int, boundary : int, prefix : string, state : string}
+type context_reference = {start : int, boundary : int, prefix : string, state : string, files : (string * string) list}
 
-(* Path-to-blob bindings describe the original names Poly/ML expects in
-   each chain. A path is hashed once even when many contexts depend on it. *)
-fun store_checked_contexts store family source (contexts : {start : int, boundary : int, path : string} list) =
+fun store_checked_contexts store family source restored (contexts : {start : int, boundary : int, path : string} list) =
   let
     val paths = ref (Binarymap.mkDict String.compare)
     fun keep save path =
@@ -184,28 +189,29 @@ fun store_checked_contexts store family source (contexts : {start : int, boundar
               val sha = HolbuildHash.file_sha256 path
               val _ = store_put store family {sha = sha, src = path, save = save}
               val _ = paths := Binarymap.insert (!paths, path, sha)
-              val _ =
-                if save then
-                  (Option.app (ignore o keep true) (PolyML.SaveState.showParent path);
-                   if Storage.file_exists (path ^ ".ok") then ignore (keep false (path ^ ".ok")) else ())
-                else ()
             in sha end
+    fun chain_files name (path :: rest) =
+          let
+            val ok = if Storage.file_exists (path ^ ".ok") then [(name ^ ".ok", keep false (path ^ ".ok"))] else []
+            val parents = if null rest then [] else chain_files (valOf (PolyML.SaveState.showParent path)) rest
+          in (name, keep true path) :: (ok @ parents) end
+      | chain_files _ [] = []
     val contexts = List.filter (fn {path, ...} => Storage.checkpoint_exists path) contexts
     val prefixes = HolbuildHash.prefix_sha256s source (map #boundary contexts)
     fun context ({start, boundary, path}, prefix) =
       let
-        val state = keep true path
-      in {start = start, boundary = boundary, prefix = prefix, state = state} : context_reference end
-    val kept = ListPair.map context (contexts, prefixes)
+        val chain = saved_chain restored path
+      in {start = start, boundary = boundary, prefix = prefix, state = keep true (hd chain),
+          files = chain_files path chain} : context_reference end
   in
-    {contexts = kept, files = Binarymap.listItems (!paths)}
+    ListPair.map context (contexts, prefixes)
   end
 
-fun publish_probe_point store family sidecar =
+fun publish_probe_point store family restored sidecar =
   let
     val base = Base.drop_suffix ".point" sidecar
     val generation = Path.concat (Path.concat (store, family), Path.file base ^ ".gen")
-    val chain = saved_chain (base ^ ".save")
+    val chain = saved_chain restored (base ^ ".save")
     val shas = map HolbuildHash.file_sha256 chain
     val loaded = List.concat (map saved_module_ids chain)
     val modules =
@@ -240,8 +246,8 @@ fun publish_probe_point store family sidecar =
     Base.remove_file sidecar
   end
 
-fun publish_probe_points store family points_dir =
-  List.app (publish_probe_point store family)
+fun publish_probe_points store family restored points_dir =
+  List.app (publish_probe_point store family restored)
            (List.filter (Base.has_suffix ".point") (Storage.children points_dir))
 
 (* The files under DIR with their contents' hashes, in name order; a link is
@@ -389,7 +395,9 @@ fun ensure_theorem_checkpoint_parents (checkpoints : HolbuildTheoryCheckpoints.c
        Base.ensure_parent failed_prefix_path))
     checkpoints
 
-fun write_theory_script capture defer_proofs policy root checkpoint_root base_context (action : Base.theory_action) source_text checkpoints declaration_checkpoints terminations declarations script_start preload timeout_marker =
+type failed_point_resume = {start : int, chain : string list}
+
+fun write_theory_script capture defer_proofs policy root checkpoint_root base_context (action : Base.theory_action) source_text checkpoints declaration_checkpoints terminations declarations script_start preload timeout_marker (point : failed_point_resume option) =
   let
     val _ = resume_steps := []
     val source_name = #source_name action
@@ -427,12 +435,13 @@ fun write_theory_script capture defer_proofs policy root checkpoint_root base_co
          else Base.write_plain_preload load_lines preload;
          Base.write_text generated_script (ProofSetup.instrumented_source NONE policy (not (ProofSetup.saves_progress policy)) (SOME timeout_marker) source_name source_text 0 checkpoints declaration_checkpoints terminations declarations);
          {context = base_context, files = [preload, script_start], failure_checkpoints = [], failed_prefix_context = NONE})
+      fun write_prefix_script origin contexts checkpoint =
+        (ensure_source_checkpoint_parents ();
+         Base.write_text generated_script (ProofSetup.failed_prefix_resume_source origin policy contexts timeout_marker source_name source_text checkpoints declaration_checkpoints terminations declarations checkpoint))
       fun run_from_failed_prefix {checkpoint, step_count} =
         let
           val path = #failed_prefix_path checkpoint
-          val _ = ensure_source_checkpoint_parents ()
-          val contexts = ProofSetup.deps_checkpoint_exists deps_loaded deps_key
-          val _ = Base.write_text generated_script (ProofSetup.failed_prefix_resume_source ProofSetup.PrefixFile policy contexts timeout_marker source_name source_text checkpoints declaration_checkpoints terminations declarations checkpoint)
+          val _ = write_prefix_script ProofSetup.PrefixFile (ProofSetup.deps_checkpoint_exists deps_loaded deps_key) checkpoint
           val _ = ProofSetup.checkpoint_resume_message logical
             ["from: failed-prefix checkpoint in " ^ #safe_name checkpoint,
              "restoring proof-ir prefix with " ^ Int.toString step_count ^ " successful leaf steps"]
@@ -466,7 +475,14 @@ fun write_theory_script capture defer_proofs policy root checkpoint_root base_co
           ProofSetup.best_replay_candidate (ProofSetup.tactic_timeout policy) base checkpoints declaration_checkpoints
         else NONE
     in
-      case failed_prefix of
+      case point of
+          SOME {start, ...} =>
+            let
+              val checkpoint = valOf (List.find (fn c => #theorem_start c = start) checkpoints)
+              val _ = write_prefix_script ProofSetup.ProbePoint true checkpoint
+              val _ = resume_steps := [("resfpn", 1), ("resboundary", LargeInt.fromInt (#boundary checkpoint))]
+            in {context = base_context, files = [script_start], failure_checkpoints = [], failed_prefix_context = NONE} end
+        | NONE => case failed_prefix of
           SOME failed =>
             if failed_prefix_at_least_as_late failed replay then run_from_failed_prefix failed
             else (case replay of SOME replay' => run_from_replay replay' | NONE => run_from_failed_prefix failed)
@@ -839,7 +855,7 @@ fun observing_script_failure observe run =
     (run () before script_failure := previous) handle e => (script_failure := previous; raise e)
   end
 
-fun run_theory_action check_cancelled observe_child observe_checked early_failure speculative_log cache_allowed policy tc root checkpoint_root base_context (action : Base.theory_action)
+fun run_theory_action check_cancelled observe_child observe_checked early_failure speculative_log cache_allowed policy tc root checkpoint_root base_context point (action : Base.theory_action)
       {original_source, script_source = source_text} boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations =
   let
     val _ = check_cancelled ()
@@ -916,12 +932,22 @@ fun run_theory_action check_cancelled observe_child observe_checked early_failur
     val _ = List.app (Base.ensure_parent o #2) staged_extra_outputs
     val capture = !capture_deps_heap andalso ProofSetup.checkpoint_enabled policy andalso ProofSetup.saves_progress policy
     val run_spec = write_theory_script capture (if speculative andalso ProofSetup.proof_steps_enabled policy then SOME (ProofSetup.has_suspension_pruning tc) else NONE) policy root checkpoint_root base_context action source_text
-                                    theorem_checkpoints declaration_checkpoints termination_diagnostics declarations script_start preload timeout_marker
+                                    theorem_checkpoints declaration_checkpoints termination_diagnostics declarations script_start preload timeout_marker point
+    val resumed_chain = getOpt (Option.map #chain point, [])
+    val restore_files =
+      case resumed_chain of
+          [] => []
+        | _ =>
+            let
+              val restore = Path.concat (stage, "holbuild-resume-point.sml")
+              val _ = Base.write_text restore
+                ("val _ = PolyML.SaveState.loadHierarchy " ^ HolbuildToolchain.sml_list (rev resumed_chain) ^ ";\n")
+            in [restore] end
     val fresh_preload = #files run_spec = [preload, script_start]
     val preloaded =
       Option.mapPartial
         (fn preloaded =>
-            if #active preloaded () andalso not fresh_preload andalso
+            if #active preloaded () andalso not fresh_preload andalso null restore_files andalso
                #context preloaded () = SOME (TheoryCache.hol_context_path (#context run_spec))
             then SOME preloaded
             else (#stop preloaded (); NONE))
@@ -1042,6 +1068,28 @@ fun run_theory_action check_cancelled observe_child observe_checked early_failur
           failure_output
       end
     val build_log = Path.concat(stage, "holbuild-build.log")
+    fun checkpoint_file_id path =
+      if Storage.checkpoint_exists path then SOME (FS.fileId path, FS.modTime path) else NONE
+    fun wrote_checkpoint path previous =
+      case checkpoint_file_id path of
+          SOME (id, time) =>
+            (case previous of NONE => true | SOME (old, saved) => FS.compare (id, old) <> EQUAL orelse time <> saved)
+        | NONE => false
+    fun context_paths () =
+      List.mapPartial
+        (fn {theorem_start, boundary, context_path, ...} : HolbuildTheoryCheckpoints.checkpoint =>
+          if context_path = "" then NONE else SOME {start = theorem_start, boundary = boundary, path = context_path})
+        theorem_checkpoints @
+      map (fn {definition_start, boundary, context_path, ...} : HolbuildTheoryCheckpoints.declaration_checkpoint =>
+        {start = definition_start, boundary = boundary, path = context_path}) declaration_checkpoints
+    val previous_prefixes =
+      if isSome observe_checked then
+        map (fn {failed_prefix_path = path, ...} => (path, checkpoint_file_id path)) theorem_checkpoints
+      else []
+    val previous_contexts =
+      if isSome observe_checked andalso ProofSetup.context_checkpoints_enabled policy then
+        map (fn entry => (entry, checkpoint_file_id (#path entry))) (context_paths ())
+      else []
     val failure_message = "hol run failed while building theory script"
     (* The run holds the lease of its point family from the child's start to
        the handles' printing, and refreshes the family's age, since a reused
@@ -1057,13 +1105,6 @@ fun run_theory_action check_cancelled observe_child observe_checked early_failur
       ignore (TheoryCache.finalize_current_log build_log (SOME (Storage.current_build_log log_dir)))
     (* Stores the states the build saved, then prints its probe-point handles
        and ends the build's log with them. *)
-    fun context_paths () =
-      List.mapPartial
-        (fn {theorem_start, boundary, context_path, ...} : HolbuildTheoryCheckpoints.checkpoint =>
-          if context_path = "" then NONE else SOME {start = theorem_start, boundary = boundary, path = context_path})
-        theorem_checkpoints @
-      map (fn {definition_start, boundary, context_path, ...} : HolbuildTheoryCheckpoints.declaration_checkpoint =>
-        {start = definition_start, boundary = boundary, path = context_path}) declaration_checkpoints
     fun store_probe_points checked =
       if not (ProofSetup.probe_points_enabled policy) then ()
       else
@@ -1084,17 +1125,19 @@ fun run_theory_action check_cancelled observe_child observe_checked early_failur
           val handles =
             (let val handles =
                    Base.probe_handles (Base.read_probe_sidecar handles_path handles_limit)
-             in publish_probe_points probe_store family probe_points_dir; handles end
+             in publish_probe_points probe_store family resumed_chain probe_points_dir; handles end
              handle e => raise Base.Error ("could not store probe points: " ^ General.exnMessage e))
           val footer = execution_block ^ Base.probe_block handles
           val _ = if not checked then () else
             Option.app (fn observe => observe
-            {context_paths = context_paths (), handles = handles,
+            {context_paths = List.mapPartial (fn (entry, previous) =>
+                 if wrote_checkpoint (#path entry) previous then SOME entry else NONE) previous_contexts,
+             resumed_chain = resumed_chain, handles = handles,
              evidence = KV.lines (Base.read_probe_sidecar (Path.concat (probe_points_dir, "declarations"))
                                                    Base.proof_log_footer_limit),
              saves_before_contexts = point_saves +
                (if fresh_preload andalso Storage.checkpoint_exists deps_loaded then 1 else 0) +
-               length (List.filter (Storage.checkpoint_exists o #failed_prefix_path) theorem_checkpoints)})
+               length (List.filter (fn (path, previous) => wrote_checkpoint path previous) previous_prefixes)})
             observe_checked
         in
           Base.remove_file handles_path;
@@ -1194,7 +1237,7 @@ fun run_theory_action check_cancelled observe_child observe_checked early_failur
                   else "prefix"))
               TheoryCache.theory_child_oom_score stage stage
               (#context run_spec)
-              (child_policy :: (#files run_spec @ [theory_exporter]))
+              (restore_files @ [child_policy] @ #files run_spec @ [theory_exporter])
               "holbuild-build.log"
               (SOME (Storage.current_build_log log_dir))
               failure_message

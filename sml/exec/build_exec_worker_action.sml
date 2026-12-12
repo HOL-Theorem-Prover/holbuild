@@ -1428,18 +1428,16 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                                             (Shared.local_record_path (#store ctx) heap (#record_key ctx)))
                     else NONE
                 | _ => NONE
-            fun retain slot =
+            fun retain cone_key slot =
               let
                 val deps = valOf (#deps checkpoints)
                 val inputs = Shared.Checked.inputs (!marked_spec) spec deps
-                val cone_key = case cutoff of
-                    SOME {deps_output_key, ...} => deps_output_key
-                  | NONE => raise Base.Error "could not identify the dependencies for the checked theory"
-                fun observe {context_paths, evidence, handles, saves_before_contexts} =
+                fun observe {context_paths, resumed_chain, evidence, handles, saves_before_contexts} =
                   let
                     val {file_bytes, saved_contexts} = Shared.Checked.write slot
                       {generation = Actions.run_stamp start, attempt = attempt_id, inputs = inputs, action = action, source = original_source,
-                       context_paths = context_paths, evidence = evidence, handles = handles, deps_output_key = cone_key}
+                       context_paths = context_paths, resumed_chain = resumed_chain, evidence = evidence,
+                       handles = handles, deps_output_key = cone_key}
                     val host_bytes = WorkerCache.checked_store_bytes cache
                     val saves = saved_contexts + saves_before_contexts
                   in
@@ -1455,9 +1453,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                 root checkpoint_root (Cache.toolchain_base_context tc) action
                 {original_source = original_source, script_source = source_text} checkpoints
             fun run_hol () =
-              if #probe_points spec then Shared.Checked.with_slot cache checkout
-                {package = #package action, relative_path = #relative_path action} retain
-              else run_hol_with NONE
+              case (#probe_points spec, cutoff) of
+                  (true, SOME {deps_output_key, ...}) => Shared.Checked.with_slot cache checkout
+                    {package = #package action, relative_path = #relative_path action} (retain deps_output_key)
+                | _ => run_hol_with NONE
             val metadata =
               phase "hol" (fn () =>
                 if pipelined then LocalBuild.with_outline_watch stage (fn () => publish_outline action policy stage) run_hol

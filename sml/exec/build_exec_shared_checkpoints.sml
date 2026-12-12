@@ -408,21 +408,23 @@ sig
   type inputs
   datatype state_kind = Context | FailedStep | Hole
   type state = {start : int, boundary : int, prefix : string, reference : string,
-                kind : state_kind, deps_output_key : string, parents : (string * string) list}
+                kind : state_kind, deps_output_key : string, parents : (string * string) list,
+                files : (string * string) list}
   type declaration = {start : int, boundary : int, elapsed_us : LargeInt.int,
                       finished : bool, kept : bool}
   type record = {input_key : string, attempt : string, source_hash : string, family : string, inputs : inputs,
-                 declarations : declaration list, contexts : state list, points : state list, files : (string * string) list}
+                 declarations : declaration list, contexts : state list, points : state list}
   val with_slot : string -> string option -> {package : string, relative_path : string} -> (slot -> 'a) -> 'a
   val inputs : string -> WorkerInputs.action_spec -> HolbuildDependencies.t -> inputs
   val dependency_facts : inputs -> HolbuildDependencies.t
   val assemble : inputs -> {source_hash : string, source_size : Position.int} ->
                  {input_key : string, action_text : string, spec : string}
   val with_record : slot -> (record -> 'a) -> 'a option
-  val select_context : record -> {source : string, first_changed : int, deps_output_key : string} -> state option
+  val select_context : record ->
+    {action : Base.theory_action, source : string, first_changed : int, deps_output_key : string} -> state option
   val write : slot -> {generation : string, attempt : string, inputs : inputs, action : Base.theory_action, source : string,
                        context_paths : {start : int, boundary : int, path : string} list,
-                       evidence : string list, handles : string list, deps_output_key : string} ->
+                       resumed_chain : string list, evidence : string list, handles : string list, deps_output_key : string} ->
               {file_bytes : Position.int, saved_contexts : int}
 end =
 struct
@@ -436,11 +438,12 @@ struct
                  scratch_hashes : string list, deps : Deps.t}
   datatype state_kind = Context | FailedStep | Hole
   type state = {start : int, boundary : int, prefix : string, reference : string,
-                kind : state_kind, deps_output_key : string, parents : (string * string) list}
+                kind : state_kind, deps_output_key : string, parents : (string * string) list,
+                files : (string * string) list}
   type declaration = {start : int, boundary : int, elapsed_us : LargeInt.int,
                       finished : bool, kept : bool}
   type record = {input_key : string, attempt : string, source_hash : string, family : string, inputs : inputs,
-                 declarations : declaration list, contexts : state list, points : state list, files : (string * string) list}
+                 declarations : declaration list, contexts : state list, points : state list}
 
   fun with_slot cache checkout {package, relative_path} f =
     let
@@ -508,12 +511,12 @@ struct
       let
         val lines = KV.lines (Base.read_text path)
         val deps_output_key = required lines "deps_output_key"
-        fun state kind (start :: boundary :: prefix :: reference :: parents) =
+        fun bindings "" = []
+          | bindings text = map parse_parent (Protocol.split text)
+        fun state kind [start, boundary, prefix, reference, parents, files] =
           {start = number start, boundary = number boundary, prefix = prefix, reference = reference,
-           kind = kind, deps_output_key = deps_output_key, parents = map parse_parent parents} : state
+           kind = kind, deps_output_key = deps_output_key, parents = bindings parents, files = bindings files} : state
           | state _ _ = raise Base.Error "invalid checked state"
-        fun file [path, sha] = (path, sha)
-          | file _ = raise Base.Error "invalid checked state file"
         fun kind key parse =
           List.mapPartial (fn line =>
             if String.isPrefix (key ^ " ") line then SOME (parse (tl (Protocol.split line))) else NONE) lines
@@ -532,17 +535,17 @@ struct
                finished = finished = "true", kept = kept = "true"} : declaration
           | declaration _ = raise Base.Error "invalid checked declaration"
       in
-        SOME {input_key = required lines "input-key", attempt = required lines "attempt", source_hash = required lines "source",
+        SOME (required lines "run",
+              {input_key = required lines "input-key", attempt = required lines "attempt", source_hash = required lines "source",
               family = required lines "family", inputs = inputs, declarations = kind "declaration" declaration,
               contexts = kind "context" (state Context),
-              points = kind "failed-step" (state FailedStep) @ kind "hole" (state Hole),
-              files = kind "file" file} : record option
+              points = kind "failed-step" (state FailedStep) @ kind "hole" (state Hole)} : record)
       end
 
   fun with_record (slot as {store, path} : slot) f =
     case read slot of
         NONE => NONE
-      | SOME (record as {family, ...}) =>
+      | SOME (_, record as {family, ...}) =>
           CheckpointStorage.with_store_family_lease store family (fn () =>
             let val dir = Path.concat (store, family)
             in
@@ -551,25 +554,33 @@ struct
               else NONE
             end)
 
-  fun select_context ({contexts, ...} : record) {source, first_changed, deps_output_key} =
+  fun prefix_key (action : Base.theory_action) =
+    ProofSetup.script_prefix_key (#inputs_key action) (ProofSetup.nondefault_source_name action)
+
+  fun matching_contexts contexts {action, source, first_changed, deps_output_key} =
     let
       val candidates =
         List.filter (fn (context : state) =>
           #boundary context <= first_changed andalso #boundary context <= size source andalso
           #deps_output_key context = deps_output_key) contexts
       val hashes = HolbuildHash.prefix_sha256s source (map #boundary candidates)
-      fun deeper (context : state, hash, best : state option) =
-        if #prefix context = hash andalso
-           (case best of NONE => true | SOME prior => #boundary prior < #boundary context)
-        then SOME context else best
+      fun matches (context : state, hash) = #prefix context = prefix_key action hash
     in
-      ListPair.foldlEq deeper NONE (candidates, hashes)
+      map #1 (List.filter matches (ListPair.zipEq (candidates, hashes)))
     end
+
+  fun select_context ({contexts, ...} : record) identity =
+    let fun deeper (context : state, best : state option) =
+          case best of SOME prior => if #boundary prior >= #boundary context then best else SOME context
+                     | NONE => SOME context
+    in foldl deeper NONE (matching_contexts contexts identity) end
+
+  fun bindings pairs = Protocol.join (map parent_text pairs)
 
   fun state_row (state : state) =
     row (case #kind state of Context => "context" | FailedStep => "failed-step" | Hole => "hole")
-      ([Int.toString (#start state), Int.toString (#boundary state), #prefix state, #reference state] @
-       map parent_text (#parents state))
+      [Int.toString (#start state), Int.toString (#boundary state), #prefix state, #reference state,
+       bindings (#parents state), bindings (#files state)]
 
   fun input_rows ({action_parts = {head, tail}, spec_parts, scratch_hashes, deps} : inputs) =
     rows "action-head" head @ rows "action-tail" tail @
@@ -581,8 +592,9 @@ struct
     rows "load" (#loads deps) @ rows "use" (#uses deps) @ rows "extra-dep" (#extra_deps deps) @
     rows "extra-output" (#extra_outputs deps) @ rows "holdep-mention" (#holdep_mentions deps)
 
-  fun write ({store, path} : slot)
-            {generation, attempt, inputs, action : Base.theory_action, source, context_paths, evidence, handles, deps_output_key} =
+  fun write (slot as {store, path} : slot)
+            {generation, attempt, inputs, action : Base.theory_action, source, context_paths, resumed_chain,
+             evidence, handles, deps_output_key} =
     let
       val source_hash = HolbuildHash.string_sha256 source
       val family = TheoryActions.probe_family (#deps_key action) source_hash
@@ -597,9 +609,10 @@ struct
               point_parents := Binarymap.insert (!point_parents, point, map parse_parent parents)
           | _ => ()
       val _ = List.app evidence_row evidence
-      fun context ({start, boundary, prefix, state} : TheoryActions.context_reference) =
-        {start = start, boundary = boundary, prefix = prefix, reference = state, deps_output_key = deps_output_key,
-         kind = Context, parents = valOf (Binarymap.peek (!context_parents, start))} : state
+      fun context ({start, boundary, prefix, state, files} : TheoryActions.context_reference) =
+        {start = start, boundary = boundary, prefix = prefix_key action prefix, reference = state,
+         deps_output_key = deps_output_key, files = files, kind = Context,
+         parents = valOf (Binarymap.peek (!context_parents, start))} : state
       fun point line =
         let val fields = String.fields (fn c => c = #"\t") line
         in
@@ -610,7 +623,7 @@ struct
               SOME {start = start, boundary = start, prefix = "", reference = reference,
                     deps_output_key = deps_output_key,
                     kind = if required fields "kind" = "failed" then FailedStep else Hole,
-                    parents = valOf (Binarymap.peek (!point_parents, reference))} : state option
+                    parents = valOf (Binarymap.peek (!point_parents, reference)), files = []} : state option
             end
           else NONE
         end
@@ -618,32 +631,47 @@ struct
         let
           val _ = Base.ensure_dir directory
           val completed = List.filter (fn {start, ...} => isSome (Binarymap.peek (!context_parents, start))) context_paths
-          val {contexts, files} = TheoryActions.store_checked_contexts store family source completed
-          val contexts = map context contexts
-          val kept = Redblackset.addList (Redblackset.empty String.compare, map (Int.toString o #start) contexts)
-          fun declaration_row text =
-            case String.fields (fn c => c = #"\t") text of
-                ["declaration", start, boundary, elapsed, finished] =>
-                  SOME (row "declaration" [start, boundary, elapsed, finished, Bool.toString (Redblackset.member (kept, start))])
-              | _ => NONE
-          val points = List.mapPartial point handles
-          val index =
-            KV.render (["holbuild-checked-theory-v1", "run=" ^ generation, "input-key=" ^ #input_key action,
-                        "attempt=" ^ attempt, "source=" ^ source_hash, "family=" ^ family, "deps_output_key=" ^ deps_output_key] @
-              input_rows inputs @ map (fn (stored_path, sha) => row "file" [stored_path, sha]) files @
-              map state_row contexts @ map state_row points @
-              List.mapPartial declaration_row evidence)
+          val fresh = map context (TheoryActions.store_checked_contexts store family source resumed_chain completed)
+          val fresh_boundaries = Redblackset.addList (Redblackset.empty Int.compare, map #boundary fresh)
+          fun carried ({contexts, family = previous, ...} : record) =
+            CheckpointStorage.with_store_family_lease store previous (fn () =>
+              if not (CheckpointStorage.path_exists (Path.concat (store, previous))) then []
+              else
+                let
+                  val valid = List.filter (fn (state : state) => not (Redblackset.member (fresh_boundaries, #boundary state)))
+                    (matching_contexts contexts {action = action, source = source,
+                                                 first_changed = size source, deps_output_key = deps_output_key})
+                  val _ = List.app (fn (state : state) => List.app (fn (_, sha) =>
+                    TheoryActions.store_put store family
+                      {sha = sha, src = TheoryActions.store_path store previous sha, save = true}) (#files state)) valid
+                in valid end)
           val _ = Base.ensure_parent path
           val lock = HolbuildFileLock.acquire_exclusive_path_wait {path = path ^ ".lock"}
+          fun publish previous =
+            let
+              val contexts = fresh @ Option.getOpt (Option.map carried previous, [])
+              val kept = Redblackset.addList (Redblackset.empty String.compare, map (Int.toString o #start) contexts)
+              fun declaration_row text =
+                case String.fields (fn c => c = #"\t") text of
+                    ["declaration", start, boundary, elapsed, finished] =>
+                      SOME (row "declaration" [start, boundary, elapsed, finished,
+                                               Bool.toString (Redblackset.member (kept, start))])
+                  | _ => NONE
+              val index =
+                KV.render (["holbuild-checked-theory-v1", "run=" ^ generation, "input-key=" ^ #input_key action,
+                            "attempt=" ^ attempt, "source=" ^ source_hash, "family=" ^ family, "deps_output_key=" ^ deps_output_key] @
+                  input_rows inputs @ map state_row contexts @ map state_row (List.mapPartial point handles) @
+                  List.mapPartial declaration_row evidence)
+            in HolbuildFileUtil.write_text_atomic path index end
           fun replace () =
-            if CheckpointStorage.file_exists path andalso
-               required (KV.lines (Base.read_text path)) "run" >= generation then ()
-            else HolbuildFileUtil.write_text_atomic path index
+            case read slot of
+                SOME (run, previous) => if run >= generation then () else publish (SOME previous)
+              | NONE => publish NONE
           val _ = (replace () handle e => (HolbuildFileLock.release lock; raise e))
           val _ = HolbuildFileLock.release lock
           val _ = TheoryActions.touch_dir directory
         in
-          {file_bytes = CheckpointStorage.tree_bytes directory, saved_contexts = length contexts}
+          {file_bytes = CheckpointStorage.tree_bytes directory, saved_contexts = length fresh}
         end
     in CheckpointStorage.with_store_family_lease store family under_lease end
 end

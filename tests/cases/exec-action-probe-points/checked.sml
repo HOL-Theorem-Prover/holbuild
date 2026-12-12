@@ -5,7 +5,8 @@ structure Checked = HolbuildBuildExecSharedCheckpoints.Checked;
 structure Storage = HolbuildBuildExecCheckpointStorage;
 structure Inputs = HolbuildBuildExecWorkerInputs;
 structure Base = HolbuildBuildExecBase;
-structure Setup = HolbuildBuildExecProofSetup;
+structure Actions = HolbuildBuildExecTheoryActions;
+structure LocalBuild = HolbuildBuildExecLocalBuild;
 structure Path = OS.Path;
 
 fun env name = valOf (OS.Process.getEnv name);
@@ -25,47 +26,67 @@ val failed_source = read "failed.sml";
 val original = if failed then failed_source else source;
 val edit = size (read "first.sml");
 val identity = {package = #package spec, relative_path = #path (#source spec)};
-val action = Inputs.spec_action_here spec (#path (#source spec));
+val action = Inputs.spec_theory_action "" spec {deps_key = #deps_key spec, loads = []};
 val parent = ("hol", env "CHECKED_PARENT");
 
-fun resume_script (state : Checked.state) family =
+fun with_source_identity ({input_key, deps_key, package, logical, relative_path, source_file, script_dir,
+                           inputs, loads, outputs, extra_outputs, ...} : Base.theory_action)
+                         inputs_key source_name : Base.theory_action =
+  {input_key = input_key, deps_key = deps_key, inputs_key = inputs_key, package = package, logical = logical,
+   relative_path = relative_path, source_file = source_file, source_name = source_name, script_dir = script_dir,
+   inputs = inputs, loads = loads, outputs = outputs, extra_outputs = extra_outputs};
+
+fun resume_point slot inputs (state : Checked.state) family =
   let
     val replay = Path.concat (dir, "replay")
-    val source_file = Path.concat (dir, "project/src/AScript.sml")
-    val _ = HolbuildDependencies.configure_analyser_for_holdir (env "CHECKED_HOLDIR")
-    val {boundaries, boundary_plans, declarations, ...} =
-      HolbuildTheorySpans.scan_with_proof_ir_plans true source_file source
+    val holdir = env "CHECKED_HOLDIR"
+    val tc = {holdir = holdir, maxheap = NONE, kernel_variant = HolbuildToolchain.StandardKernel}
+    val _ = HolbuildDependencies.configure_analyser_for_holdir holdir
     val policy = Inputs.spec_policy passing_spec
-    val checkpoints =
-      Setup.theorem_checkpoint_specs (HolbuildBuildExecTheoryActions.proof_engine policy)
-        (Setup.tactic_timeout policy) (Path.concat (replay, "checkpoint")) (#deps_key action)
-        (#inputs_key action) NONE source boundary_plans boundaries
-    val cp = valOf (List.find (fn c => #theorem_start c = #start state) checkpoints)
-    val body = Setup.failed_prefix_resume_source Setup.ProbePoint policy true
-      (Path.concat (replay, "timeout")) (#source_name action) source checkpoints [] [] declarations cp
-    val blobs = Path.concat (store, family)
+    val passing_action = Inputs.spec_theory_action replay passing_spec {deps_key = #deps_key passing_spec, loads = []}
+    val _ = Base.ensure_parent (#source_file passing_action)
+    val _ = Base.write_text (#source_file passing_action) source
+    val checkpoint_root = Path.concat (replay, "checkpoints")
+    val {boundaries, theorem_checkpoints, declaration_checkpoints, termination_diagnostics, declarations, ...} =
+      LocalBuild.action_checkpoints tc policy checkpoint_root passing_action source
+    val boundary = #boundary (valOf (List.find (fn c => #theorem_start c = #start state) theorem_checkpoints))
+    val blobs = OS.FileSys.fullPath (Path.concat (store, family))
     val generation = Path.concat (blobs, #reference state ^ ".gen")
-    fun path line = Option.map (fn sha => Path.concat (blobs, sha))
-      (if String.isPrefix "state " line then SOME (String.extract (line, 6, NONE)) else NONE)
+    fun path line = if String.isPrefix "state " line then SOME (Path.concat (blobs, String.extract (line, 6, NONE))) else NONE
     val chain = List.mapPartial path (HolbuildKVCodec.lines (Base.read_text generation))
-    val _ = Base.ensure_parent (#context_path cp)
-    val _ = Base.write_text (Path.concat (replay, Base.generated_script_file)) body
-    val start_script = Path.concat (replay, Base.script_start_file)
-    val _ = Base.write_theory_script_start true start_script source_file
-    val _ = Base.write_text (Path.concat (dir, "replay.sml"))
-      ("val _ = PolyML.SaveState.loadHierarchy " ^ HolbuildToolchain.sml_list (rev chain) ^ ";\n" ^
-       "val _ = OS.FileSys.chDir " ^ HolbuildToolchain.sml_string replay ^ ";\n" ^
-       "val _ = use " ^ HolbuildToolchain.sml_string start_script ^ ";\n")
+    val deps_output_key = #deps_output_key state
+    fun observe {context_paths, resumed_chain, evidence, handles, saves_before_contexts = _} =
+      ignore (Checked.write slot
+        {generation = Actions.run_stamp (Time.now ()), attempt = "resumed", inputs = inputs, action = passing_action,
+         source = source, context_paths = context_paths, resumed_chain = resumed_chain, evidence = evidence,
+         handles = handles, deps_output_key = deps_output_key})
+    val _ = Actions.run_theory_action (fn () => ()) (fn _ => ()) (SOME observe) NONE NONE false policy
+      tc replay checkpoint_root (HolbuildBuildExecTheoryCache.toolchain_base_context tc)
+      (SOME {start = #start state, chain = chain}) passing_action {original_source = source, script_source = source}
+      boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations
   in
-    Base.write_text (Path.concat (dir, "resumed-context")) (#context_path cp ^ "\n")
+    assert "the worker indexes a context after finishing an immutable failed point"
+      (Checked.with_record slot (fn record =>
+        #attempt record = "resumed" andalso
+        (case Checked.select_context record
+                {action = passing_action, source = source, first_changed = boundary, deps_output_key = deps_output_key} of
+             SOME context => #boundary context = boundary andalso #parents context = [parent]
+           | NONE => false)) = SOME true)
   end;
 
 val _ = assert "a separate checkout has no record"
   (Checked.with_slot cache (SOME "other") identity (fn slot => Checked.with_record slot #source_hash) = NONE);
+val _ =
+  if env "CHECKED_VERDICT" <> "check-only" then ()
+  else
+    (assert "marked check-only retains a context"
+       (Checked.with_slot cache (SOME "check-only") identity (fn slot =>
+          Checked.with_record slot (fn record => not (null (#contexts record)))) = SOME true);
+     OS.Process.exit OS.Process.success);
 val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
   valOf (Checked.with_record slot (fn record =>
     let
-      val {contexts, points, family, inputs, input_key, source_hash, files, declarations, attempt} = record
+      val {contexts, points, family, inputs, input_key, source_hash, declarations, attempt} = record
       val _ = assert "worker recorded the checked action"
         (input_key = #input_key spec andalso source_hash = HolbuildHash.string_sha256 original)
       val context = hd contexts
@@ -80,37 +101,53 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
         (length declarations >= 4 andalso List.exists (fn d => #kept d andalso #finished d) declarations
          andalso List.exists (fn d => not (#finished d)) declarations = failed)
       val dir = Path.concat (store, family)
-      val _ = List.app (fn (_, hash) => assert "the stored chain uses content-addressed blobs"
-                 (HolbuildHash.file_sha256 (Path.concat (dir, hash)) = hash)) files
-      fun check_chain reference =
-        Option.app (fn path => check_chain (#2 (valOf (List.find (fn (file, _) => file = path) files))))
-          (PolyML.SaveState.showParent (Path.concat (dir, reference)))
-      val _ = List.app (check_chain o #reference) contexts
+      fun check_chain (context : Checked.state) =
+        let
+          val files = #files context
+          fun parent_of reference =
+            Option.app (fn path => parent_of (#2 (valOf (List.find (fn (file, _) => file = path) files))))
+              (PolyML.SaveState.showParent (Path.concat (dir, reference)))
+        in
+          List.app (fn (_, hash) => assert "the stored chain uses content-addressed blobs"
+                      (HolbuildHash.file_sha256 (Path.concat (dir, hash)) = hash)) files;
+          parent_of (#reference context)
+        end
+      val _ = List.app check_chain contexts
       val {input_key = assembled_key, action_text, spec = assembled} =
         Checked.assemble inputs {source_hash = HolbuildHash.string_sha256 source,
                                  source_size = Int.toLarge (size source)}
       val _ = assert "recorded parts reconstruct the normal action text and spec"
         (assembled_key = #input_key passing_spec andalso action_text = #action_text passing_spec andalso assembled = passing)
       val {boundary, reference, ...} = valOf (Checked.select_context record
-        {source = if failed then source else failed_source, first_changed = edit, deps_output_key = cone_key})
+        {action = action, source = if failed then source else failed_source, first_changed = edit, deps_output_key = cone_key})
       val _ = assert "an edit below a checked context selects the unchanged prefix"
         (#boundary context = boundary andalso boundary <= edit andalso Storage.file_exists (Path.concat (dir, reference)))
       val _ = assert "changed cone excludes a context"
         (not (Option.isSome (Checked.select_context record
-          {source = source, first_changed = edit, deps_output_key = "changed"})))
+          {action = action, source = source, first_changed = edit, deps_output_key = "changed"})))
+      val _ = List.app (fn changed => assert "changed source identity excludes a context"
+        (not (Option.isSome (Checked.select_context record
+          {action = changed, source = source, first_changed = edit, deps_output_key = cone_key}))))
+        [with_source_identity action (SOME "changed extra inputs") (#source_name action),
+         with_source_identity action (#inputs_key action) "changed.sml"]
     in
-      if failed then resume_script (valOf (List.find (fn state => #kind state = Checked.FailedStep) points)) family
+      if failed then resume_point slot inputs (valOf (List.find (fn state => #kind state = Checked.FailedStep) points)) family
       else
         let
           fun write generation text = ignore (Checked.write slot
             {generation = StringCvt.padLeft #"0" 24 generation, attempt = attempt, inputs = inputs, action = action,
-             source = text, context_paths = [], evidence = [], handles = [], deps_output_key = cone_key})
+             source = text, context_paths = [], resumed_chain = [], evidence = [], handles = [], deps_output_key = cone_key})
           fun current () = valOf (Checked.with_record slot #source_hash)
           val _ = write "1" failed_source
           val _ = assert "an older generation cannot replace the current one" (current () = source_hash)
           val _ = write "999999999999999999999999" failed_source
           val _ = assert "a newer generation replaces the current one"
             (current () = HolbuildHash.string_sha256 failed_source)
+          val _ = assert "the new index still selects a valid context that was not saved again"
+            (Checked.with_record slot (fn new =>
+              Option.map #reference (Checked.select_context new
+                {action = action, source = failed_source, first_changed = edit, deps_output_key = cone_key})) =
+             SOME (SOME reference))
           val _ = assert "replacement and eviction respect the prior family's lease"
             (not (Option.isSome (Storage.evict_store_family dir)) andalso
              Storage.file_exists (Path.concat (dir, reference)))

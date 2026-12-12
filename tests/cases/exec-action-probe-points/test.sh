@@ -148,15 +148,11 @@ cp "$cache/checkpoint-store/$failed_point" "$tmpdir/failed.gen"
 replace_once "$source_file" 'FAIL_TAC "tail failure"' 'ACCEPT_TAC TRUTH'
 spec_pass=$(edit_spec edit-pass)
 check_record() {
-  CHECKED_TEST_DIR=$tmpdir CHECKED_SPEC_FAILURE=$spec_failure CHECKED_SPEC_PASS=$spec_pass \
+  HOLBUILD_CACHE=$cache CHECKED_TEST_DIR=$tmpdir CHECKED_SPEC_FAILURE=$spec_failure CHECKED_SPEC_PASS=$spec_pass \
     CHECKED_PARENT=$(sha1sum "$HOLDIR/src/boss/.hol/objs/holTheory.dat" | cut -d' ' -f1) \
     CHECKED_HOLDIR=$HOLDIR CHECKED_VERDICT=$1 poly --script "$SCRIPT_DIR/checked.sml"
 }
 check_record failed
-"$HOLDIR/bin/hol" run --noconfig "$tmpdir/replay.sml"
-resumed_context=$(cat "$tmpdir/resumed-context")
-require_file "$resumed_context"
-require_file "$resumed_context.ok"
 run_exec_action_worker edit-pass "$cache" "$spec_pass" "$cwd" --checkout kept
 expect_exec_action edit-pass 0 "status=built"
 cmp "$tmpdir/failed.gen" "$cache/checkpoint-store/$failed_point"
@@ -167,3 +163,10 @@ saves=$(exec_action_phase_ms edit-pass checkpointsaves)
 (( file_bytes > 0 && host_bytes > file_bytes && saves >= 2 ))
 
 check_record passed
+
+printf '\nval check_only_edit = ();\n' >> "$source_file"
+exec_action_client action-spec --upload --probes-may-follow --check-only ATheory > "$tmpdir/check-only.batch"
+spec_check_only=$(action_field "$tmpdir/check-only.batch" marked:ATheory 4)
+run_exec_action_worker check-only "$cache" "$spec_check_only" "$cwd" --checkout check-only
+expect_exec_action check-only 0 "status=built"
+check_record check-only

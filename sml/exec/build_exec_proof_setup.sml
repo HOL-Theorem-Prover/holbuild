@@ -459,8 +459,8 @@ fun theorem_checkpoints_enabled (CheckpointPolicy {theorem_checkpoints, ...}) = 
 fun checkpoint_saves_enabled (CheckpointPolicy {checkpoint_saves, ...}) = checkpoint_saves
 fun theorem_saves_enabled policy = theorem_checkpoints_enabled policy andalso checkpoint_saves_enabled policy
 fun checkpoint_target_enabled (CheckpointPolicy {checkpoint_target, ...}) = checkpoint_target
-fun saves_progress policy =
-  checkpoint_enabled policy andalso checkpoint_target_enabled policy andalso checkpoint_saves_enabled policy
+fun saves_progress (policy as CheckpointPolicy {checkpoint_target, probe_points, ...}) =
+  checkpoint_enabled policy andalso (checkpoint_target orelse probe_points) andalso checkpoint_saves_enabled policy
 fun context_checkpoints_enabled policy = theorem_checkpoints_enabled policy andalso saves_progress policy
 fun checkpoint_seconds (CheckpointPolicy {checkpoint_seconds, ...}) = checkpoint_seconds
 fun proof_steps_enabled (CheckpointPolicy {proof_steps, ...}) = proof_steps
