@@ -1380,6 +1380,23 @@ async def test_a_leased_check_peer_does_not_hide_ahead_work(
     assert saver is not None and saver.batch_id == peer
 
 
+async def test_the_first_claim_after_release_can_take_a_cached_check_peer(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+) -> None:
+    coordinator.settings.claim_ranking_seconds = 3600
+    await save_repeat(http, cache)
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
+    coordinator.report_worker("home", "spare", ["standard"], kind="check", host_workers=16)
+    first = await submit_as(http, "edit", "repeat", priority=2)
+    peer = await submit_as(http, "edit", "repeat", priority=1)
+
+    saver = await coordinator.claim(["standard"], "check", host_id="home", kind="check")
+    assert saver is not None and saver.batch_id == first
+    assert await coordinator.cancel(first) == "cancelled"
+    picked = await coordinator.claim(["standard"], "spare", host_id="home", kind="check")
+    assert picked is not None and picked.batch_id == peer
+
+
 async def test_an_expired_check_hold_is_reconsidered_after_a_failed_build_lock(
     http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
 ) -> None:

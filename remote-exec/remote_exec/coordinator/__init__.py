@@ -2014,11 +2014,12 @@ class Coordinator:
             )
             return self._kept_hosts(ready + 1, tier)
 
+        kept = functools.cache(kept_lines)
         scan = _BuildScan(
             ranking,
             ctx,
             now,
-            functools.cache(kept_lines),
+            kept,
             check_enabled,
             self._check_preference(ranking, ctx, now),
             ctx.hint,
@@ -2042,6 +2043,8 @@ class Coordinator:
                 return _BuildAttempt(row=claimed)
             ranking.forget_granted_heads(self.recent_build_grants, self.build_grant_sequence)
             now = scan.now = self.clock()
+            kept.cache_clear()
+            competitor_kept.cache_clear()
             if ctx.kind == "check":
                 scan.preferred = self._check_preference(ranking, ctx, now)
 
@@ -3025,19 +3028,21 @@ class Coordinator:
     def _forget_rankings(self, batch_id: UUID | None, tiers: set[str]) -> None:
         """Drop rankings missing newly ready work. A count has no batch ID, so drop all rankings for its tiers.
         Discard stale in-flight results without starting another read until they finish."""
-        keys = {key for key in [*self.rankings, *self.ranking_reads] if tiers.intersection(key)}
-        stale = {
-            key
-            for key in keys
-            if batch_id is None
-            or key in self.ranking_reads
-            or (ranking := self.rankings.get(key)) is None
-            or not all(
+        stale: set[tuple[str, ...]] = set()
+        for key in self.rankings.keys() | self.ranking_reads.keys():
+            if tiers.isdisjoint(key):
+                continue
+            ranking = self.rankings.get(key)
+            if batch_id is None or key in self.ranking_reads or ranking is None:
+                stale.add(key)
+                continue
+            ranking.forget_granted_heads(self.recent_build_grants, self.build_grant_sequence)
+            if not all(
                 (batch_id, tier) in ranking.ranked and (batch_id, tier) not in ranking.exhausted
                 for tier in tiers
                 if tier in key
-            )
-        }
+            ):
+                stale.add(key)
         if stale:
             self.rankings_forgotten += 1
             for key in stale:
