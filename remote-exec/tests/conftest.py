@@ -1,6 +1,7 @@
 import asyncio
 import os
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
@@ -14,12 +15,38 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from alembic import command
 from remote_exec.app import create_app
 from remote_exec.coordinator import Coordinator
+from remote_exec.formats import parse_batch
 from remote_exec.worker import releases
-from helpers import FakeCache, Settled, make_settings
+from helpers import FakeCache, Settled, batch_text, make_settings
 from worker_host import host as host, telemetry as telemetry
 from worker_server import server as server
 
 REMOTE_EXEC_DIR = Path(__file__).resolve().parents[1]
+_TRUNCATE = sa.text(
+    "TRUNCATE batches, actions, edges, leases, peak_hints, burst_demand, "
+    "attempts, action_events, build_releases, fleet_spans, batch_blobs"
+)
+
+
+@asynccontextmanager
+async def single_action_statistics(coordinator: Coordinator) -> AsyncIterator[None]:
+    # Keep autoanalyze from replacing the deliberately stale stats during the replay.
+    async with coordinator.engine.begin() as conn:
+        await conn.exec_driver_sql("ALTER TABLE actions SET (autovacuum_enabled = false)")
+    try:
+        for i in range(60):
+            await coordinator.submit(parse_batch(batch_text([f"single-{i}"])), "default")
+        async with coordinator.engine.begin() as conn:
+            await conn.exec_driver_sql("ANALYZE actions")
+            await conn.execute(_TRUNCATE)
+            assert await conn.scalar(sa.text(
+                "SELECT n_distinct FROM pg_stats WHERE schemaname = current_schema() "
+                "AND tablename = 'actions' AND attname = 'batch_id'"
+            )) == -1.0
+        yield
+    finally:
+        async with coordinator.engine.begin() as conn:
+            await conn.exec_driver_sql("ALTER TABLE actions RESET (autovacuum_enabled)")
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -79,10 +106,7 @@ async def cache() -> FakeCache:
 @pytest_asyncio.fixture
 async def coordinator(remote_exec_engine: AsyncEngine, cache: FakeCache) -> AsyncIterator[Coordinator]:
     async with remote_exec_engine.begin() as connection:
-        await connection.execute(sa.text(
-            "TRUNCATE batches, actions, edges, leases, peak_hints, burst_demand, "
-            "attempts, action_events, build_releases, fleet_spans, batch_blobs"
-        ))
+        await connection.execute(_TRUNCATE)
     settings = make_settings(
         cache_url="http://cache.test",
         lease_seconds=60,
