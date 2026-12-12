@@ -83,7 +83,7 @@ fun plan_entries (tc : HolbuildToolchain.t) components index entries =
     (fn () => HolbuildBuildPlan.plan_targets components (#holdir tc) index entries)
 
 fun run_once mode tc cli_jobs prepared
-    ({dry_run, watch, force, use_cache, verify_cache, skip_checkpoints,
+    ({dry_run, watch, force, use_cache, skip_checkpoints,
       no_checkpoint_saves, checkpoint_seconds, fail_fast, all_checkpoints,
       proof_steps, proof_scope, tactic_timeout, tactic_timeout_set,
       heavy_tactic_timeout, trace_steps, repl_on_failure, retain_debug_artifacts,
@@ -152,7 +152,6 @@ fun run_once mode tc cli_jobs prepared
       else ()
     fun build_options_for index entry_plan plan force_targets checkpoint_targets check_only_targets =
       {use_cache = use_cache,
-       verify_cache = verify_cache,
        force = force,
        force_targets = force_targets,
        checkpoint_targets = checkpoint_targets,

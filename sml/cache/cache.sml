@@ -52,6 +52,7 @@ fun has_blob root hash = HolbuildFSCacheBackend.has_blob (filesystem_cache root)
 fun verify_blob root hash = HolbuildFSCacheBackend.verify_blob (filesystem_cache root) hash
 fun verified_blobs root hashes = HolbuildFSCacheBackend.verified_blobs (filesystem_cache root) hashes
 fun fetch_blob root request = HolbuildFSCacheBackend.fetch_blob (filesystem_cache root) request
+fun restore_blob root request = HolbuildFSCacheBackend.restore_blob (filesystem_cache root) request
 fun publish_blob root request = HolbuildFSCacheBackend.publish_blob (filesystem_cache root) request
 fun link_or_copy request = HolbuildFSCacheBackend.link_or_copy request
 

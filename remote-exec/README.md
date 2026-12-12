@@ -261,8 +261,10 @@ its user, so the credentials can come from the environment. `HOLBUILD_CACHE`
 is `/var/cache/holbuild` in the image. It must be the worker's own cache root:
 `exec-action --cache-limit-gb` sweeps the whole root before each action, so a
 root shared with ordinary builds would lose their cache. Containers on one host
-may share cache directories, provided they also share `locks/` and
-`action-locks/`: cap sweeps and explicit cache GC use `locks/gc.lock`, and
+may share a writable cache when they run under the same user ID and share
+`locks/` and `action-locks/`. Manifest publication refreshes the timestamps of
+referenced blobs. Workers with different user IDs need separate writable caches.
+Cap sweeps and explicit cache GC use `locks/gc.lock`, and
 publishers of one action exclude each other through its lock in
 `action-locks/`. With a positive reserve, actions
 reuse shared byte measurements for up to 60 seconds while shared and private

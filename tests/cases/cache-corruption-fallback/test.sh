@@ -32,6 +32,7 @@ dat_blob=$(awk '/^blob dat / {print $3}' "$manifest")
 clean_dat_blob=$tmpdir/clean-dat.blob
 cp "$HOLBUILD_CACHE/blobs/$dat_blob" "$clean_dat_blob"
 
+rm "$HOLBUILD_CACHE/blobs/$dat_blob"
 printf 'corrupt dat blob\n' > "$HOLBUILD_CACHE/blobs/$dat_blob"
 rm -rf "$project/.holbuild"
 default_corrupt_blob_log=$tmpdir/default-corrupt-blob.log
@@ -43,7 +44,6 @@ cmp "$clean_dat_blob" "$HOLBUILD_CACHE/blobs/$dat_blob" || {
   exit 1
 }
 
-cp "$clean_dat_blob" "$HOLBUILD_CACHE/blobs/$dat_blob"
 rm -rf "$project/.holbuild"
 repaired_blob_log=$tmpdir/repaired-blob.log
 (cd "$project" && "$HOLBUILD_BIN" build ATheory) > "$repaired_blob_log" 2>&1

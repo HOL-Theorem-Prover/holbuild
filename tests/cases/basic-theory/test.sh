@@ -140,7 +140,8 @@ require_grep "artifact-root: $tmpdir" "$source_dir_context_log"
 
 source_dir_env_log=$tmpdir/source-dir-env.log
 rm -rf "$tmpdir/.holbuild"
-(cd "$tmpdir" && HOLBUILD_CACHE_TRACE=1 HOLBUILD_SOURCE_DIR="$project" "$HOLBUILD_BIN" build ATheory) > "$source_dir_env_log"
+(cd "$tmpdir" && HOLBUILD_NO_BLOB_HARDLINKS=0 HOLBUILD_CACHE_TRACE=1 HOLBUILD_SOURCE_DIR="$project" \
+  "$HOLBUILD_BIN" build ATheory) > "$source_dir_env_log"
 require_grep "cache hit: ATheory source/dependency key=" "$source_dir_env_log"
 require_grep "ATheory restored from cache" "$source_dir_env_log"
 require_file "$tmpdir/.holbuild/obj/src/ATheory.dat"
@@ -149,7 +150,30 @@ if strings -a "$tmpdir/.holbuild/obj/src/ATheory.dat" | grep -q '\.holbuild.*sta
   exit 1
 fi
 
+# Restore over the existing output twice, then replace the link with a copy.
+restored_dat=$tmpdir/.holbuild/obj/src/ATheory.dat
+restored_key=$tmpdir/.holbuild/dep/basic/src/AScript.sml.key
+input_key=$(awk -F= '/^input_key=/ { print $2; exit }' "$restored_key")
+dat_hash=$(awk '$1 == "blob" && $2 == "dat" { print $3 }' "$HOLBUILD_CACHE/actions/$input_key/manifest")
+data_blob=$HOLBUILD_CACHE/blobs/$dat_hash
+[[ "$restored_dat" -ef "$data_blob" ]]
+links=$(stat -c %h "$data_blob")
+for opt_out in 0 1; do
+  rm "$restored_key"
+  (cd "$tmpdir" && HOLBUILD_NO_BLOB_HARDLINKS="$opt_out" HOLBUILD_SOURCE_DIR="$project" \
+    "$HOLBUILD_BIN" build ATheory) > "$tmpdir/restore-$opt_out.log"
+  require_grep "ATheory restored from cache" "$tmpdir/restore-$opt_out.log"
+  if [[ "$opt_out" == 0 ]]; then
+    [[ "$restored_dat" -ef "$data_blob" && $(stat -c %h "$data_blob") == "$links" ]]
+    [[ -z $(find "$(dirname "$restored_dat")" -name '*.tmp*' -print -quit) ]]
+  else
+    [[ ! "$restored_dat" -ef "$data_blob" ]]
+    cmp "$restored_dat" "$data_blob"
+  fi
+done
+
 : > "$project/.holbuild/obj/src/ATheory.sml"
+rm "$project/.holbuild/obj/src/ATheory.sig"
 : > "$project/.holbuild/obj/src/ATheory.sig"
 zero_output_log=$tmpdir/zero-output.log
 (cd "$project" && "$HOLBUILD_BIN" build ATheory) > "$zero_output_log"
