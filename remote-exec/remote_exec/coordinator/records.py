@@ -1,6 +1,6 @@
 """Transactional records of fleet attempts and queue changes."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Literal, cast
 from uuid import UUID
@@ -229,9 +229,26 @@ class PeakHint:
     lower: bool
 
 
+peak_package = sa.column("package", string)
+peak_theory = sa.column("theory", string)
+peak_profile = sa.column("profile", string)
+peak_rss_mb = sa.column("peak_rss_mb", integer)
+peak_updated_at = sa.column("updated_at", ts)
+peak_hints = sa.table("peak_hints", peak_package, peak_theory, peak_profile, peak_rss_mb, peak_updated_at)
+
+
 class PeakReading(BaseModel):
+    package: str
     theory: str
     peak_rss_mb: int
+    stale: bool
+
+
+@dataclass
+class SubmitPeakHints:
+    high: set[str] = field(default_factory=set)
+    stale_packages: list[str] = field(default_factory=list)
+    stale_names: list[str] = field(default_factory=list)
 
 
 class ActionIdentity(BaseModel):

@@ -744,8 +744,8 @@ class Coordinator:
         for child, _ in batch.edges:
             parents[child] += 1
         dag_priority = dag_priorities([a.input_key for a in batch.actions], batch.edges)
-        packages = [a.theory.split(":", 1)[0] for a in batch.actions]
-        names = [a.theory.split(":", 1)[1] for a in batch.actions]
+        peaks = records.SubmitPeakHints()
+        refresh_age = timedelta(days=self.settings.hint_ttl_days) / 2
         deadline = (
             None
             if deadline_s is None
@@ -769,25 +769,8 @@ class Coordinator:
             if stored is None:
                 logger.warning("batch %s was submitted again; answering with the batch already stored", batch_id)
                 return batch_id
-            # Retention takes the same key order: heap/index scan order can otherwise deadlock overlapping writes.
-            hints = await conn.execute(
-                sa.text(
-                    "WITH locked AS (SELECT package, theory, profile FROM peak_hints WHERE profile = :profile "
-                    "AND (package, theory) IN "
-                    "(SELECT * FROM unnest(CAST(:packages AS text[]), CAST(:names AS text[]))) "
-                    "ORDER BY package, theory, profile FOR UPDATE) "
-                    "UPDATE peak_hints h SET updated_at = now() FROM locked l "
-                    "WHERE (h.package, h.theory, h.profile) = (l.package, l.theory, l.profile) "
-                    "RETURNING h.package || ':' || h.theory AS theory, h.peak_rss_mb"
-                ),
-                {"profile": profile, "packages": packages, "names": names},
-            )
-            high = {
-                reading.theory
-                for reading in map(records.PeakReading.model_validate, hints.mappings())
-                if reading.peak_rss_mb >= self.settings.standard_tier_mb
-            }
             if batch.actions:
+                peaks = await self._read_submit_peaks(conn, batch, profile, refresh_age)
                 await conn.execute(
                     sa.text(
                         "INSERT INTO actions "
@@ -804,7 +787,7 @@ class Coordinator:
                             "spec": a.spec_sha256,
                             "theory": a.theory,
                             "remaining": parents[a.input_key],
-                            "tier": "high" if a.theory in high else "standard",
+                            "tier": "high" if a.theory in peaks.high else "standard",
                             "depth": dag_priority[a.input_key].critical_depth,
                             "descendants": dag_priority[a.input_key].descendant_count,
                             "class": action_class,
@@ -828,6 +811,7 @@ class Coordinator:
         await self.release(batch_id)
         if batch.actions:
             self.request_scale()
+        await self._refresh_submit_peaks(batch_id, profile, refresh_age, peaks)
         return batch_id
 
     async def get(self, batch_id: UUID) -> BatchStatus | None:
@@ -5643,6 +5627,55 @@ class Coordinator:
         rows = (await conn.execute(sql.REVOKE_BATCH_LEASES, {"id": batch_id})).mappings()
         await self._record_revocations(conn, batch_id, rows, "cancelled", "attempt", cancelled=cancelled)
 
+    async def _read_submit_peaks(
+        self,
+        conn: AsyncConnection,
+        batch: Batch,
+        profile: str,
+        refresh_age: timedelta,
+    ) -> records.SubmitPeakHints:
+        packages: list[str] = []
+        names: list[str] = []
+        for action in batch.actions:
+            package, name = action.theory.split(":", 1)
+            packages.append(package)
+            names.append(name)
+        rows = await conn.execute(
+            sql.SUBMIT_PEAK_HINTS,
+            dict(hint_profile=profile, packages=packages, names=names, refresh_age=refresh_age),
+        )
+        peaks = records.SubmitPeakHints()
+        for reading in map(records.PeakReading.model_validate, rows.mappings()):
+            if reading.peak_rss_mb >= self.settings.standard_tier_mb:
+                peaks.high.add(f"{reading.package}:{reading.theory}")
+            if reading.stale:
+                peaks.stale_packages.append(reading.package)
+                peaks.stale_names.append(reading.theory)
+        return peaks
+
+    async def _refresh_submit_peaks(
+        self,
+        batch_id: UUID,
+        profile: str,
+        refresh_age: timedelta,
+        peaks: records.SubmitPeakHints,
+    ) -> None:
+        if not peaks.stale_packages:
+            return
+        try:
+            async with self.engine.begin() as conn:
+                await conn.execute(
+                    sql.REFRESH_PEAK_HINTS,
+                    dict(
+                        hint_profile=profile,
+                        packages=peaks.stale_packages,
+                        names=peaks.stale_names,
+                        refresh_age=refresh_age,
+                    ),
+                )
+        except DATABASE_UNAVAILABLE:
+            logger.warning("could not refresh peak hints for batch %s", batch_id, exc_info=True)
+
     def _demotes(self, action: records.CompletingAction, result: Result) -> bool:
         """Whether the peak of a build's result may lower its theory's peak hint below the high tier (see
         _record_peak): a high-tier build of the whole theory, resumed from no checkpoint within it, run under no heap
@@ -5661,9 +5694,9 @@ class Coordinator:
 
     async def _record_peak(self, conn: AsyncConnection, peak: records.PeakHint) -> None:
         """Raise the theory's peak hint to ``peak``; a run that took less, perhaps with a quieter neighbour, keeps it.
-        A hint already as high is left unlocked and unwritten: submissions keep the hints they use fresh. With
-        ``lower`` (see _demotes), a hint that places the theory on the high tier is set to ``peak`` instead, once:
-        the hint it leaves no longer does."""
+        A hint already as high is left unlocked and unwritten. A matching submit can refresh it after half the
+        retention interval. With ``lower`` (see _demotes), a hint that places the theory on the high tier is set to
+        ``peak`` instead, once: the hint it leaves no longer does."""
         hint = {"package": peak.package, "theory": peak.theory, "profile": peak.profile, "peak": peak.amount}
         if (
             peak.lower
