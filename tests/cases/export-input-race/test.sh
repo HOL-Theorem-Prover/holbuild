@@ -11,11 +11,7 @@ if [[ $(uname -s) != Linux ]]; then
 fi
 
 tmpdir=$(make_temp_dir)
-cleanup() {
-  cleanup_pids TERM "${server_pid:-}"
-  cleanup_temp_dir "$tmpdir"
-}
-trap cleanup EXIT
+trap 'cleanup_test_server "$tmpdir" "${server_pid:-}"' EXIT
 cc -shared -fPIC -Wall -Wextra -Werror \
   "$SCRIPT_DIR/../../fixtures/export_input_race.c" -ldl -o "$tmpdir/race.so"
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
@@ -46,7 +42,9 @@ check_race() {
     replace) cp -p "$input" "$input.aside" ;;
   esac
   if [[ $phase == reopen ]]; then touch -d '+1 hour' "$input"; fi
-  sha=$(sha256sum "$input" | cut -d' ' -f1)
+  if [[ $expected == 0 ]]; then
+    sha=$(sha256sum "$input" | cut -d' ' -f1)
+  fi
   (cd "$project" &&
     EXPORT_RACE_INPUT="$input" EXPORT_RACE_MODE="$mode" EXPORT_RACE_PHASE="$phase" \
     HOLBUILD_TEST_LIBCRYPTO=libholbuild-test-no-such-crypto.so LD_PRELOAD="$tmpdir/race.so" \
@@ -80,15 +78,19 @@ check_race() {
 }
 
 failed=0
-(check_race open link 0) || failed=1
-(check_race open unlink 0) || failed=1
-(check_race read link 0) || failed=1
-(check_race read unlink 0) || failed=1
-(check_race open link 0 stale-seed) || failed=1
-(check_race read rewrite 1) || failed=1
-(check_race reopen rewrite 1) || failed=1
-(check_race open rename 1) || failed=1
-(check_race open replace 1) || failed=1
-(check_race open fifo 1) || failed=1
-(check_race read churn 1) || failed=1
+run_race() {
+  (check_race "$@") || failed=1
+}
+
+run_race open link 0
+run_race open unlink 0
+run_race read link 0
+run_race read unlink 0
+run_race open link 0 stale-seed
+run_race read rewrite 1
+run_race reopen rewrite 1
+run_race open rename 1
+run_race open replace 1
+run_race open fifo 1
+run_race read churn 1
 exit "$failed"
