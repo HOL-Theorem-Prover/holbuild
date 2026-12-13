@@ -6,6 +6,7 @@ from pydantic import TypeAdapter
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from . import records as r
+from .call_queries import ACTIVE as CALL_BATCH_MARK
 
 _count_result = TypeAdapter(int)
 
@@ -711,9 +712,10 @@ FIRST_UNFINISHED = sa.text(
 # The running batches FINISH_IF_DONE would end, which a build's result left running when the coordinator stopped
 # between the result's commit and the finish that follows it.
 FINISHED_RUNNING = sa.text(
-    "SELECT id FROM batches b WHERE state = 'running' AND failure IS NULL AND (SELECT input_key FROM actions "
+    "SELECT id FROM batches b WHERE state = 'running' AND failure IS NULL "
+    "AND check_mark IS DISTINCT FROM :call_batch_mark AND (SELECT input_key FROM actions "
     "WHERE batch_id = b.id AND state IN ('waiting', 'ready', 'running') ORDER BY input_key LIMIT 1) IS NULL"
-)
+).bindparams(call_batch_mark=CALL_BATCH_MARK)
 
 _requested_peaks = sa.func.unnest(
     sa.bindparam("packages", type_=sa.ARRAY(r.string)),
