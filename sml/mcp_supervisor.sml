@@ -257,7 +257,7 @@ fun open_session args =
               (* the worker's own output goes to stderr: standard output is
                  the protocol's *)
               val child = Process.launch {command = command, session = "", requests = true,
-                                          cwd = SOME project, env = env, quiet = true}
+                                          cwd = SOME project, env = env, quiet = true, log = NONE}
               val channel = Process.open_channel child
               val hello = ask_worker (channel, JSON.OBJECT [("id", JSON.STRING "hello"),
                                                             ("op", JSON.STRING "hello"),
@@ -453,6 +453,38 @@ fun write_proof_tool args =
                    end
                end)
 
+(* Build jobs: hol_build starts one, hol_wait waits for its verdict. Only a
+   build verdict may be reported as a proof. *)
+fun build_tool args =
+  let
+    val directory = OS.FileSys.getDir ()
+    val targets = strings_arg args "targets"
+    val mode = case string_arg args "mode" of SOME m => m | NONE => "build"
+    val wait = case Json.find "wait" [args] of SOME (JSON.BOOL b) => b | _ => false
+    val project = case targets of [] => directory | _ => directory
+    val limits = worker_limits ()
+    val job = HolbuildMcpJobs.start {project = project, targets = targets, mode = mode, limits = limits}
+  in
+    if wait then
+      case HolbuildMcpJobs.wait (job, #wall_ms limits) of
+          NONE => error_result "the job is still running after its wall-clock budget"
+        | SOME _ => text_result (Json.encode (JSON.OBJECT (HolbuildMcpJobs.describe job)))
+    else text_result (Json.encode (JSON.OBJECT (HolbuildMcpJobs.describe job)))
+  end
+
+fun wait_tool args =
+  case string_arg args "job_id" of
+      NONE => error_result "hol_wait needs a job"
+    | SOME id =>
+        (case HolbuildMcpJobs.find id of
+             NONE => error_result ("no job " ^ id)
+           | SOME job =>
+               let val limits = worker_limits ()
+               in case HolbuildMcpJobs.wait (job, #wall_ms limits) of
+                      NONE => text_result (Json.encode (JSON.OBJECT (HolbuildMcpJobs.describe job)))
+                    | SOME _ => text_result (Json.encode (JSON.OBJECT (HolbuildMcpJobs.describe job)))
+               end)
+
 fun sync_tool args =
   with_session args (fn _ =>
     case string_arg args "session" of
@@ -519,6 +551,12 @@ val tools =
    tool "hol_prove" "Check a state with no goals against the kernel, and report the theorem's statement, hypotheses and oracles."
      (JSON.OBJECT [("session", property "string" "session"),
                    ("state", property "string" "state")]) ["session", "state"],
+   tool "hol_build" "Start a holbuild build (or check) as an owned job." 
+     (JSON.OBJECT [("targets", JSON.OBJECT [("type", JSON.STRING "array")]),
+                   ("mode", property "string" "build or check"),
+                   ("wait", property "boolean" "wait for the verdict")]) [],
+   tool "hol_wait" "Wait for a build job's verdict: proved, failed, timeout, out_of_memory." 
+     (JSON.OBJECT [("job_id", property "string" "job")]) ["job_id"],
    tool "hol_sync" "Whether the script changed since the session opened."
      (JSON.OBJECT [("session", property "string" "session")]) ["session"],
    tool "hol_release" "End a session and its worker."
@@ -540,6 +578,8 @@ fun call_tool args =
       | "hol_prove" => prove_tool arguments
       | "hol_outline" => outline_tool arguments
       | "hol_write_proof" => write_proof_tool arguments
+      | "hol_build" => build_tool arguments
+      | "hol_wait" => wait_tool arguments
       | "hol_sync" => sync_tool arguments
       | "hol_release" => release_tool arguments
       | "" => error_result "tools/call needs a name"

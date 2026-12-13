@@ -183,6 +183,7 @@ use "sml/remote/build.sml";
 use "sml/mcp_json.sml";
 use "sml/mcp_process.sml";
 use "sml/mcp_script.sml";
+use "sml/mcp_jobs.sml";
 use "sml/mcp_supervisor.sml";
 use "sml/cli/help.sml";
 use "sml/cli/mcp.sml";

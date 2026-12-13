@@ -106,7 +106,7 @@ fun int_text n = Int.toString n
 
 fun run_command ({wall_ms, cpu_ms, rss_mb, session, command} : request) =
   let
-    val child = Process.launch {command = command, session = session, requests = false, cwd = NONE, env = [], quiet = false}
+    val child = Process.launch {command = command, session = session, requests = false, cwd = NONE, env = [], quiet = false, log = NONE}
     val _ = current := SOME child
     val outcome = Process.await child {wall_ms = wall_ms, cpu_ms = cpu_ms, rss_mb = rss_mb}
       handle e => (current := NONE; PolyML.Exception.reraise e)
@@ -142,7 +142,7 @@ fun run_command ({wall_ms, cpu_ms, rss_mb, session, command} : request) =
    is the end of the session: the worker is ended and nothing is left. *)
 fun rpc_command ({wall_ms, cpu_ms, rss_mb, session, command} : request) =
   let
-    val child = Process.launch {command = command, session = session, requests = true, cwd = NONE, env = [], quiet = false}
+    val child = Process.launch {command = command, session = session, requests = true, cwd = NONE, env = [], quiet = false, log = NONE}
     val channel = Process.open_channel child
     fun report text = say ("holbuild mcp: " ^ text ^ "\n")
     fun each line =

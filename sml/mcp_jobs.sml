@@ -1,0 +1,75 @@
+(* Build jobs of holbuild mcp: a holbuild build (or check) run as an owned
+   worker of the phase 1 kind, so the same limits, the same group, the same
+   watcher and the same end-of-process discipline hold. A job's verdict is the
+   only thing that makes a theorem part of a theory. *)
+
+structure HolbuildMcpJobs =
+struct
+
+structure Process = HolbuildMcpProcess
+
+type state = {id : string, log : string, started : Time.time,
+              outcome : Process.outcome option ref, mutable : bool ref}
+
+val jobs : state list ref = ref []
+val next_job = ref 1
+
+fun log_dir () =
+  let val dir = OS.Path.concat (HolbuildMcpProcess.registry_dir (), "jobs")
+  in
+    (if OS.FileSys.access (dir, []) then () else OS.FileSys.mkDir dir)
+    handle OS.SysErr _ => ();
+    dir
+  end
+
+fun start {project, targets, mode, limits} =
+  let
+    val id = "job" ^ Int.toString (!next_job)
+    val _ = next_job := !next_job + 1
+    val log = OS.Path.concat (log_dir (), id ^ ".log")
+    val command = [CommandLine.name (), if mode = "check" then "check" else "build", "-j2"] @ targets
+    val child = Process.launch {command = command, session = id, requests = false,
+                                cwd = SOME project, env = [], quiet = false, log = SOME log}
+    val outcome = ref NONE
+    val state = {id = id, log = log, started = Time.now (), outcome = outcome, mutable = ref true}
+    fun run () =
+      let val result = Process.await child limits
+      in
+        outcome := SOME result;
+        #mutable state := false
+      end
+      handle _ => (outcome := SOME (Process.Lost {status = "exception", wall_ms = 0});
+                   #mutable state := false)
+    val _ = Thread.fork (run, [])
+  in
+    jobs := state :: !jobs; state
+  end
+
+fun find id = List.find (fn ({id = key, ...} : state) => key = id) (!jobs)
+
+(* Waits until the job has an outcome, sampling every 50 ms. *)
+fun wait ({outcome, started, ...} : state, wall_ms) =
+  let
+    val deadline = Time.+ (Time.now (), Time.fromReal (real wall_ms / 1000.0))
+    fun loop () =
+      case !outcome of
+          SOME result => SOME result
+        | NONE => if Time.< (Time.now (), deadline) then (OS.Process.sleep (Time.fromReal 0.05); loop ()) else NONE
+  in loop () end
+
+fun state_name NONE = "running"
+  | state_name (SOME (Process.Ok _)) = "proved"
+  | state_name (SOME (Process.Lost {status, ...})) = if status = "0" then "proved" else "failed"
+  | state_name (SOME (Process.OverBudget {budget, ...})) =
+      if budget = "memory" then "out_of_memory" else "timeout"
+
+fun describe (state as {id, log, outcome, started, ...} : state) =
+  [("job", JSON.STRING id), ("state", JSON.STRING (state_name (!outcome))),
+   ("log", JSON.STRING log),
+   ("wall_ms", JSON.INT (IntInf.fromInt (case !outcome of
+                                            SOME (Process.Ok {wall_ms, ...}) => wall_ms
+                                          | SOME (Process.Lost {wall_ms, ...}) => wall_ms
+                                          | SOME (Process.OverBudget {wall_ms, ...}) => wall_ms
+                                          | NONE => HolbuildMcpProcess.ms_since started)))]
+
+end
