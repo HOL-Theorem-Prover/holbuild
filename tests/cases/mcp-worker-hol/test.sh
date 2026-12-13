@@ -63,9 +63,13 @@ ask() {
         "$HOLBUILD_BIN" run --from ATheory "$BOOTSTRAP"
   )
 }
+# The value of KEY in a reply line, or the empty string; a missing field is a
+# wrong value the caller then reports, not an exit of the case under set -e.
 field() {
   local line=$1 key=$2
-  printf '%s\n' "$line" | tr ',' '\n' | grep -m1 "\"$key\"" | sed 's/.*: *//; s/^"//; s/"$//'
+  local value
+  value=$(printf '%s\n' "$line" | tr ',' '\n' | grep -m1 "\"$key\"" || true)
+  printf '%s' "$value" | sed 's/.*: *//; s/^"//; s/"$//'
 }
 
 # --- hello says which worker answers and which theory it started from
@@ -94,6 +98,39 @@ printf '%s\n' "$lines" | sed -n 3p | grep -q 'compile_failed' || { echo "$out" >
 out=$(ask 120000 '{not json' '{"id":"5","op":"fly"}')
 printf '%s\n' "$out" | sed -n 1p | grep -q 'bad_request' || { echo "$out" >&2; exit 1; }
 printf '%s\n' "$out" | sed -n 2p | grep -q 'unknown op: fly' || { echo "$out" >&2; exit 1; }
+
+# --- a proof in states: the theorem's start, one tactic step to no goals,
+#     then the kernel-checked theorem
+out=$(ask 180000 \
+        '{"id":"s","op":"scope","theory":"ATheory","opens":["HolKernel","Parse","boolLib","bossLib"]}' \
+        '{"id":"g1","op":"state_at","theorem":"ADD_ZERO","statement":"!n. n + 0 = n"}' \
+        '{"id":"g2","op":"apply","state":"s0","tactic":"Induct >> simp[]"}' \
+        '{"id":"g3","op":"prove","state":"s1"}')
+lines=$(printf '%s\n' "$out")
+test "$(printf '%s\n' "$lines" | wc -l | tr -d ' ')" = "4" || { echo "$out" >&2; exit 1; }
+printf '%s\n' "$lines" | sed -n 2p | grep -q '"state":"s0","statement":"∀n. n + 0 = n","goals":\[{"hyps":\[\],"concl":"∀n. n + 0 = n"}\]' || { echo "$out" >&2; exit 1; }
+printf '%s\n' "$lines" | sed -n 3p | grep -q '"goals":\[\]' || { echo "$out" >&2; exit 1; }
+printf '%s\n' "$lines" | sed -n 4p | grep -q '"proved":true' || { echo "$out" >&2; exit 1; }
+printf '%s\n' "$lines" | sed -n 4p | grep -q '"oracles":\["DISK_THM"\]' || { echo "$out" >&2; exit 1; }
+
+# --- a tactic that does not compile, and one that does not apply
+out=$(ask 180000 \
+        '{"id":"s","op":"scope","theory":"ATheory","opens":["HolKernel","Parse","boolLib","bossLib"]}' \
+        '{"id":"c1","op":"state_at","theorem":"ADD_ZERO","statement":"!n. n + 0 = n"}' \
+        '{"id":"c2","op":"apply","state":"s0","tactic":"no_such_tactic"}' \
+        '{"id":"c3","op":"apply","state":"s0","tactic":"ACCEPT_TAC TRUTH"}')
+lines=$(printf '%s\n' "$out")
+printf '%s\n' "$lines" | sed -n 3p | grep -q 'compile_failed' || { echo "$out" >&2; exit 1; }
+printf '%s\n' "$lines" | sed -n 4p | grep -q 'tactic_failed' || { echo "$out" >&2; exit 1; }
+
+# --- a statement that does not parse names the theorem, and the session
+#     stays usable
+out=$(ask 180000 \
+        '{"id":"p1","op":"state_at","theorem":"BROKEN","statement":"!n. n + "}' \
+        '{"id":"p2","op":"ping"}')
+lines=$(printf '%s\n' "$out")
+printf '%s\n' "$lines" | sed -n 1p | grep -q 'parse_failed' || { echo "$out" >&2; exit 1; }
+printf '%s\n' "$lines" | sed -n 2p | grep -q '"pong":"true"' || { echo "$out" >&2; exit 1; }
 
 # --- nothing of the worker is left behind
 sleep 1

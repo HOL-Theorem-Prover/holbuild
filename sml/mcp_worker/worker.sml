@@ -160,6 +160,129 @@ fun scope id request =
         ("the scope did not compile: " ^ String.concatWith " " names)
   end
 
+(* --- goal states ------------------------------------------------------- *)
+
+(* A state is the statement, the goals still open, and the function that
+   turns proved subgoals back into the theorem: exactly a HOL goalstate kept
+   between steps instead of being run in one go. *)
+type state = {statement : Term.term, goals : Tactic.goal list, validation : Tactic.validation}
+
+val states : (string * state) list ref = ref []
+val next_state = ref 0
+
+fun new_state (statement, goals, validation) =
+  let val id = "s" ^ Int.toString (!next_state)
+  in
+    next_state := !next_state + 1;
+    states := (id, {statement = statement, goals = goals, validation = validation}) :: !states;
+    (id, {statement = statement, goals = goals, validation = validation})
+  end
+
+fun find_state id = List.find (fn (key, _) => key = id) (!states)
+
+fun goal_json (hyps, concl) =
+  JSON.OBJECT [("hyps", JSON.ARRAY (List.map (fn t => JSON.STRING (Hol_pp.term_to_string t)) hyps)),
+               ("concl", JSON.STRING (Hol_pp.term_to_string concl))]
+
+fun goals_json goals = JSON.ARRAY (List.map goal_json goals)
+
+fun state_fields (id, {statement, goals, ...} : state) =
+  [str "state" id, str "statement" (Hol_pp.term_to_string statement), ("goals", goals_json goals)]
+
+(* The tactic the last compiled fragment produced. The fragment is compiled at
+   top level, so its names are the script's. *)
+val tactic_ref : Tactic.tactic option ref = ref NONE
+
+fun compile_tactic text =
+  (tactic_ref := NONE;
+   if compile_text ("HolbuildWorker.tactic_ref := SOME (" ^ text ^ ");")
+   then !tactic_ref
+   else NONE)
+
+(* A tactic applies to one goal and a context; a state holds the whole list of
+   a theorem's goals, so each is taken in turn and the subgoals joined. *)
+fun split_at n xs = (List.take (xs, n), List.drop (xs, n))
+
+fun apply_to_goals (tactic, goals) =
+  let
+    val context = Context.snapshot ()
+    val parts = List.map (fn goal => tactic goal context) goals
+    val subgoals = List.concat (List.map (fn (subs, _) => subs) parts)
+    fun validate [] _ = []
+      | validate ((subs, finished) :: rest) thms =
+          let val (mine, others) = split_at (length subs) thms
+          in finished mine :: validate rest others end
+  in
+    (subgoals, fn thms => validate parts thms)
+  end
+
+fun state_at id request =
+  let
+    val theorem = text_field request "theorem" ""
+    val text = text_field request "statement" ""
+    val statement = Parse.Term [QUOTE text]
+    val (state_id, state) = new_state (statement, [([], statement)], fn [th] => th)
+  in
+    reply id (str "theorem" theorem :: state_fields (state_id, state))
+  end
+  handle e =>
+    refusal id "parse_failed"
+      ("the statement did not parse: " ^ General.exnMessage e)
+
+fun apply id request =
+  let
+    val state_id = text_field request "state" ""
+    val text = text_field request "tactic" ""
+  in
+    case find_state state_id of
+        NONE => refusal id "unknown_state" ("no state " ^ state_id)
+      | SOME (_, {statement, goals, validation}) =>
+          case compile_tactic text of
+              NONE => refusal id "compile_failed" ("the tactic did not compile: " ^ text)
+            | SOME tactic =>
+                (let
+                   val (subgoals, validate) = apply_to_goals (tactic, goals)
+                   val (new_id, state) =
+                     new_state (statement, subgoals, fn ths => validation (validate ths))
+                 in
+                   reply id (str "from" state_id :: state_fields (new_id, state))
+                 end
+                 handle Interrupt => raise Interrupt
+                      | e => refusal id "tactic_failed" (General.exnMessage e))
+  end
+
+fun prove id request =
+  let
+    val state_id = text_field request "state" ""
+  in
+    case find_state state_id of
+        NONE => refusal id "unknown_state" ("no state " ^ state_id)
+      | SOME (_, {statement, goals = [], validation}) =>
+          (let
+             val th = validation []
+             val (hyps, concl) = Thm.dest_thm th
+             val oracles = #1 (Tag.dest_tag (Thm.tag th))
+             val same = (Term.aconv concl statement) handle _ => false
+           in
+             reply id [str "state" state_id,
+                       flag "proved" same,
+                       str "statement" (Hol_pp.term_to_string concl),
+                       ("hypotheses", JSON.ARRAY (List.map (fn t => JSON.STRING (Hol_pp.term_to_string t)) hyps)),
+                       ("oracles", JSON.ARRAY (List.map JSON.STRING oracles))]
+           end
+           handle e => refusal id "prove_failed" (General.exnMessage e))
+      | SOME (_, {goals, ...}) =>
+          reply id [str "state" state_id, flag "proved" false, ("goals", goals_json goals)]
+  end
+
+fun release id request =
+  let val state_id = text_field request "state" ""
+      val had = List.exists (fn (key, _) => key = state_id) (!states)
+  in
+    states := List.filter (fn (key, _) => key <> state_id) (!states);
+    reply id [str "state" state_id, flag "released" had]
+  end
+
 fun dispatch request =
   let
     val id = text_field request "id" ""
@@ -169,6 +292,10 @@ fun dispatch request =
           "hello" => hello id request
         | "ping" => ping id request
         | "scope" => scope id request
+        | "state_at" => state_at id request
+        | "apply" => apply id request
+        | "prove" => prove id request
+        | "release" => release id request
         | "" => refusal id "bad_request" "the request has no op"
         | other => refusal id "bad_request" ("unknown op: " ^ other)
   in
