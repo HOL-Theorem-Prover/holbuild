@@ -705,6 +705,37 @@ FINISHED_RUNNING = sa.text(
     "SELECT id FROM batches b WHERE state = 'running' AND failure IS NULL AND (SELECT input_key FROM actions "
     "WHERE batch_id = b.id AND state IN ('waiting', 'ready', 'running') ORDER BY input_key LIMIT 1) IS NULL"
 )
+
+_requested_peaks = sa.func.unnest(
+    sa.bindparam("packages", type_=sa.ARRAY(r.string)),
+    sa.bindparam("names", type_=sa.ARRAY(r.string)),
+).table_valued("package", "theory").render_derived()
+_peak_profile = r.peak_profile == sa.bindparam("hint_profile")
+_peak_keys = sa.tuple_(r.peak_package, r.peak_theory).in_(
+    sa.select(_requested_peaks.c.package, _requested_peaks.c.theory)
+)
+_peak_stale = r.peak_updated_at < sa.func.now() - sa.bindparam("refresh_age", type_=sa.Interval())
+SUBMIT_PEAK_HINTS = sa.select(
+    r.peak_package, r.peak_theory, r.peak_rss_mb, _peak_stale.label("stale"),
+).where(_peak_profile, _peak_keys)
+
+_refreshable_peaks = (
+    sa.select(r.peak_package, r.peak_theory)
+    .where(_peak_profile, _peak_keys, _peak_stale)
+    .order_by(r.peak_package, r.peak_theory)
+    .with_for_update(skip_locked=True)
+    .cte("refreshable")
+)
+REFRESH_PEAK_HINTS = (
+    r.peak_hints.update()
+    .where(
+        _peak_profile,
+        r.peak_package == _refreshable_peaks.c.package,
+        r.peak_theory == _refreshable_peaks.c.theory,
+    )
+    .values(updated_at=sa.func.now())
+)
+
 PEAK_COVERED = sa.text(
     "SELECT peak_rss_mb >= :peak FROM peak_hints WHERE package = :package AND theory = :theory AND profile = :profile"
 )

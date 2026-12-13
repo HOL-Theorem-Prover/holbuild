@@ -393,6 +393,15 @@ def now() -> datetime:
     return datetime.now(UTC)
 
 
+def submit_peak_params(_fleet: Fleet) -> dict[str, SqlParameter]:
+    return {
+        "hint_profile": "default",
+        "packages": ["pkg"] * 100,
+        "names": [f"t{i}" for i in range(100)],
+        "refresh_age": timedelta(days=15),
+    }
+
+
 def lease(fleet: Fleet) -> dict[str, SqlParameter]:
     return {"batch_id": fleet.fresh, "input_key": fleet.arrival.keys("running")[0]}
 
@@ -501,11 +510,8 @@ STATEMENTS = [
     Statement(sql.BURST_DEMAND, lambda f: {"now": now(), "hold": 480.0}, 960),
     Statement(sql.BURST_DEMAND, lambda f: {"now": now(), "hold": 1800.0}, 7_200),
     # submit
-    Statement(
-        "WITH locked AS (SELECT package, theory, profile FROM peak_hints WHERE profile = :profile",
-        lambda f: {"profile": "default", "packages": ["pkg"] * 100, "names": [f"t{i}" for i in range(100)]},
-        22_000,
-    ),
+    Statement(sql.SUBMIT_PEAK_HINTS, submit_peak_params, 12_000),
+    Statement(sql.REFRESH_PEAK_HINTS, submit_peak_params, 22_000),
     Statement(
         "INSERT INTO actions (batch_id, input_key, ac_key, spec_sha256, theory, remaining_deps, state, tier,",
         lambda f: {

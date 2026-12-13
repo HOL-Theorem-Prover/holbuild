@@ -10,13 +10,15 @@ from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
 from pydantic import TypeAdapter
 import sqlalchemy as sa
+from sqlalchemy.engine import AdaptedConnection, Connection, ExecutionContext
+from sqlalchemy.engine.interfaces import DBAPICursor
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 from starlette.requests import Request
 
@@ -45,6 +47,7 @@ from helpers import (
     complete,
     complete_built,
     explain,
+    gate_dag,
     input_key,
     make_host_report,
     make_settings,
@@ -67,6 +70,65 @@ async def test_submit_makes_roots_ready_and_children_wait(http: httpx.AsyncClien
     assert await states(http, batch_id) == {"a": "ready", "b": "waiting", "c": "waiting"}
 
 
+async def test_large_submit_does_not_block_peak_updates_or_another_submit(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+) -> None:
+    await submit(http, ["a"])
+    token = await claim_named(http, "a")
+    async with coordinator.engine.begin() as conn:
+        await conn.execute(sa.text(
+            "INSERT INTO peak_hints (package, theory, profile, peak_rss_mb, updated_at) VALUES "
+            "('pkg', 'a', 'default', 100, now() - interval '20 days'), "
+            "('pkg', 'b', 'default', 2000, now() - interval '20 days')"
+        ))
+
+    graph = gate_dag()
+    large = batch_text(graph.actions, graph.edges, theories={graph.actions[0]: "a", graph.actions[1]: "b"})
+    reached, resume = asyncio.Event(), asyncio.Event()
+
+    def pause_edge_insert(
+        conn: Connection, _cursor: DBAPICursor, statement: str, _params: tuple[str, ...],
+        _context: ExecutionContext, _executemany: bool,
+    ) -> None:
+        if statement.startswith("INSERT INTO edges"):
+            reached.set()
+            cast(AdaptedConnection, conn.connection.dbapi_connection).run_async(lambda _: resume.wait())
+
+    peak = sa.text("SELECT peak_rss_mb FROM peak_hints WHERE theory = 'a'")
+    refreshed = sa.text("SELECT updated_at FROM peak_hints WHERE theory = 'b'")
+    with sql_listener(coordinator.engine.sync_engine, "before_cursor_execute", pause_edge_insert):
+        async with asyncio.timeout(30), asyncio.TaskGroup() as tasks:
+            ingest = tasks.create_task(submit_text(http, large))
+            try:
+                await reached.wait()
+                worker = tasks.create_task(complete_built(http, cache, token, "a", peak_rss_mb="200"))
+                overlap = tasks.create_task(submit_text(http, batch_text(
+                    ["overlap-a", "overlap-b"], theories={"overlap-a": "a", "overlap-b": "b"},
+                )))
+                _, waiting = await asyncio.wait((worker, overlap), timeout=5)
+                async with coordinator.engine.connect() as conn:
+                    if waiting:
+                        waits = await conn.scalars(sa.text(
+                            "SELECT wait_event_type || ':' || wait_event FROM pg_stat_activity "
+                            "WHERE datname = current_database() AND pid <> pg_backend_pid() "
+                            "AND state = 'active' AND query LIKE '%peak_hints%'"
+                        ))
+                        pytest.fail(f"Worker completion or overlapping submit waited for ingest: {list(waits)}")
+                    assert not ingest.done()
+                    assert await conn.scalar(peak) == 200
+                    touched = await conn.scalar(refreshed)
+                worker.result()
+                overlap.result()
+            finally:
+                resume.set()
+
+    async with coordinator.engine.connect() as conn:
+        assert await conn.scalar(refreshed) == touched
+        assert await conn.scalar(sa.text(
+            "SELECT tier FROM actions WHERE batch_id = :batch AND theory = 'pkg:b'"
+        ), {"batch": UUID(ingest.result())}) == "high"
+
+
 async def test_submit_rejects_bad_batches_and_tokens(http: httpx.AsyncClient) -> None:
     bad_edge = batch_text(["a"]) + f"edge {input_key('a')} {input_key('z')}\n"
     cycle = batch_text(["a", "b", "c"], [("b", "a"), ("c", "b"), ("a", "c")])
@@ -87,19 +149,21 @@ async def test_a_submission_repeated_under_its_id_answers_with_the_batch_stored_
     headers = {**CLIENT, "Holbuild-Batch-Id": batch_id}
     hint_touched = sa.text("SELECT updated_at FROM peak_hints WHERE package = 'pkg' AND theory = 'a'")
     async with coordinator.engine.begin() as conn:
-        await conn.execute(sa.text(
+        past = await conn.scalar(sa.text(
             "INSERT INTO peak_hints (package, theory, profile, peak_rss_mb, updated_at) "
-            "VALUES ('pkg', 'a', 'default', 100, now() - interval '1 day')"
+            "VALUES ('pkg', 'a', 'default', 100, now() - interval '20 days') RETURNING updated_at"
         ))
-    touched = []
-    for _ in range(2):
+    for attempt in range(2):
         response = await http.post("/v1/batches", content=batch_text(["a", "b"], [("b", "a")]), headers=headers)
         assert response.status_code == 201, response.text
         assert response.json()["batch_id"] == batch_id
-        async with coordinator.engine.connect() as conn:
-            touched.append(await conn.scalar(hint_touched))
+        async with coordinator.engine.begin() as conn:
+            if attempt == 0:
+                assert await conn.scalar(hint_touched) > past
+                await conn.execute(sa.text("UPDATE peak_hints SET updated_at = :past"), {"past": past})
+            else:
+                assert await conn.scalar(hint_touched) == past
 
-    assert touched[0] == touched[1]  # the repeat left the peak hints alone
     async with coordinator.engine.connect() as conn:
         assert await conn.scalar(sa.text("SELECT count(*) FROM batches")) == 1
         assert await conn.scalar(sa.text("SELECT count(*) FROM actions")) == 2
@@ -139,17 +203,11 @@ async def test_a_submission_slow_to_upload_is_logged(
 async def a_repeat_waiting_on_a_paused_submission(
     coordinator: Coordinator, batch_id: UUID
 ) -> AsyncIterator[tuple[AsyncConnection, int, asyncio.Task[UUID], asyncio.Task[UUID]]]:
-    """Two submissions of one batch under ``batch_id``: the first, by the backend it yields the pid of, stored its
-    batch row and waits on its peak hint, which the connection it yields holds locked; the repeat waits on that row."""
+    """The first submit stores its batch row and waits to insert actions. The repeat waits on the batch row."""
     batch = parse_batch(batch_text(["a"]))
     async with coordinator.engine.connect() as hold, coordinator.engine.connect() as observer:
         await observer.execution_options(isolation_level="AUTOCOMMIT")
-        await hold.execute(sa.text(
-            "INSERT INTO peak_hints (package, theory, profile, peak_rss_mb, updated_at) "
-            "VALUES ('pkg', 'a', 'default', 100, now())"
-        ))
-        await hold.commit()
-        await hold.execute(sa.text("SELECT 1 FROM peak_hints FOR UPDATE"))
+        await hold.execute(sa.text("LOCK TABLE actions IN SHARE MODE"))
         holder = await hold.scalar(sa.text("SELECT pg_backend_pid()"))
         first = asyncio.create_task(coordinator.submit(batch, "default", batch_id=batch_id))
         repeat: asyncio.Task[UUID] | None = None
@@ -4248,10 +4306,7 @@ async def test_a_request_that_finds_no_free_database_connection_answers_503(
     assert response.headers["Retry-After"] == "5"
 
 
-@pytest.mark.parametrize("operation", ["submit", "retention"])
-async def test_peak_hint_writers_lock_in_key_order(
-    http: httpx.AsyncClient, coordinator: Coordinator, operation: str,
-) -> None:
+async def test_peak_hint_retention_locks_in_key_order(coordinator: Coordinator) -> None:
     # A heap scan meets b before a; another transaction holds a and then needs b.
     async with coordinator.engine.begin() as connection:
         await connection.execute(sa.text(
@@ -4266,32 +4321,26 @@ async def test_peak_hint_writers_lock_in_key_order(
         connection.exec_driver_sql("SET LOCAL enable_bitmapscan = off")
 
     sa.event.listen(coordinator.engine.sync_engine, "begin", heap_scan)
-    writer: asyncio.Task[Any] | None = None
+    writer: asyncio.Task[None] | None = None
     try:
         async with coordinator.engine.begin() as blocker:
             pid = await blocker.scalar(sa.text("SELECT pg_backend_pid()"))
             await blocker.execute(sa.text(
                 "SELECT 1 FROM peak_hints WHERE package = 'pkg' AND theory = 'a' AND profile = 'p' FOR UPDATE"
             ))
-            writer = asyncio.create_task(
-                submit(http, ["b", "a"], profile="p") if operation == "submit" else coordinator.delete_expired()
-            )
-            async with asyncio.timeout(5):
-                async with coordinator.engine.connect() as observer:
-                    while not await observer.scalar(sa.text(
-                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE :pid = ANY(pg_blocking_pids(pid)))"
-                    ), {"pid": pid}):
-                        await asyncio.sleep(0.01)
+            writer = asyncio.create_task(coordinator.delete_expired())
+            async with asyncio.timeout(5), coordinator.engine.connect() as observer:
+                await observer.execution_options(isolation_level="AUTOCOMMIT")
+                await blocked_by(observer, pid)
             # This forms a deadlock if the writer locked b before waiting for a.
             await blocker.execute(sa.text(
                 "UPDATE peak_hints SET peak_rss_mb = 6000, updated_at = now() "
                 "WHERE package = 'pkg' AND theory = 'b' AND profile = 'p'"
             ))
-            if operation == "retention":
-                await blocker.execute(sa.text(
-                    "UPDATE peak_hints SET updated_at = now() "
-                    "WHERE package = 'pkg' AND theory = 'a' AND profile = 'p'"
-                ))
+            await blocker.execute(sa.text(
+                "UPDATE peak_hints SET updated_at = now() "
+                "WHERE package = 'pkg' AND theory = 'a' AND profile = 'p'"
+            ))
         await asyncio.wait_for(writer, 5)
     finally:
         sa.event.remove(coordinator.engine.sync_engine, "begin", heap_scan)
@@ -4305,9 +4354,60 @@ async def test_peak_hint_writers_lock_in_key_order(
             "FROM peak_hints ORDER BY theory, profile"
         ))
         assert list(hints) == [("a", "other", 9000, False), ("a", "p", 100, True), ("b", "p", 6000, True)]
-        if operation == "submit":
-            tiers = await connection.execute(sa.text("SELECT theory, tier FROM actions ORDER BY theory"))
-            assert list(tiers) == [("pkg:a", "standard"), ("pkg:b", "high")]
+
+
+async def test_submit_refreshes_only_old_unlocked_hints_for_its_profile(
+    http: httpx.AsyncClient, coordinator: Coordinator,
+) -> None:
+    async with coordinator.engine.begin() as seed:
+        before = list(await seed.execute(sa.text(
+            "INSERT INTO peak_hints (package, theory, profile, peak_rss_mb, updated_at) VALUES "
+            "('pkg', 'a', 'p', 2000, now() - interval '20 days'), "
+            "('pkg', 'b', 'p', 100, now() - interval '31 days'), "
+            "('pkg', 'c', 'p', 100, now() - interval '1 day'), "
+            "('pkg', 'b', 'other', 100, now() - interval '20 days') "
+            "RETURNING theory, profile, updated_at"
+        )))
+    async with coordinator.engine.begin() as hold:
+        await hold.execute(sa.text("SELECT 1 FROM peak_hints WHERE theory = 'a' FOR UPDATE"))
+        async with asyncio.timeout(5):
+            batch_id = await submit(http, ["a", "b", "c"], profile="p")
+
+    await coordinator.delete_expired()
+    async with coordinator.engine.connect() as conn:
+        for theory, profile, old in before:
+            updated = await conn.scalar(sa.text(
+                "SELECT updated_at FROM peak_hints WHERE theory = :theory AND profile = :profile"
+            ), {"theory": theory, "profile": profile})
+            if theory == "b" and profile == "p":
+                assert updated > old
+            else:
+                assert updated == old
+        assert await conn.scalar(sa.text(
+            "SELECT tier FROM actions WHERE batch_id = :batch AND theory = 'pkg:a'"
+        ), {"batch": UUID(batch_id)}) == "high"
+
+
+async def test_submit_returns_committed_batch_if_hint_refresh_fails(
+    http: httpx.AsyncClient, coordinator: Coordinator, caplog: pytest.LogCaptureFixture,
+) -> None:
+    async with coordinator.engine.begin() as conn:
+        await conn.execute(sa.text(
+            "INSERT INTO peak_hints (package, theory, profile, peak_rss_mb, updated_at) "
+            "VALUES ('pkg', 'a', 'default', 2000, now() - interval '20 days')"
+        ))
+
+    def fail_refresh(
+        _conn: Connection, _cursor: DBAPICursor, statement: str, _params: tuple[str, ...],
+        _context: ExecutionContext, _executemany: bool,
+    ) -> None:
+        if "UPDATE peak_hints SET updated_at" in statement:
+            raise sa.exc.TimeoutError("refresh timeout")
+
+    with sql_listener(coordinator.engine.sync_engine, "before_cursor_execute", fail_refresh):
+        batch_id = await submit(http, ["a"])
+    assert f"could not refresh peak hints for batch {batch_id}" in caplog.text
+    assert await states(http, batch_id) == {"a": "ready"}
 
 
 async def test_retention_deletes_old_terminal_batches_and_stale_hints(
