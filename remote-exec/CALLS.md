@@ -104,5 +104,6 @@ host room as a check.
 
 `GET /v1/calls/metrics` reports retained outcomes and frame rows.
 `off_host` counts terminal calls whose last grant was away from the state host,
-including replays and failures. `stale_handle` includes workers reporting an
-unavailable generation and stale submit rejections counted in this process.
+including replays and failures. `stale_handle` includes calls that ended with an
+unavailable generation. `stale_submissions` counts rejected requests on the
+coordinator process that handled them.

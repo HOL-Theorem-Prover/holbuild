@@ -33,9 +33,9 @@ __all__ = [
     "READ_CALL",
     "READ_REQUEST",
     "RESULT_COUNT",
-    "RUNNING_COUNT",
     "SET_CONTROL",
     "STORE_SOURCE",
+    "WORK_COUNTS",
     "TIER",
 ]
 
@@ -82,12 +82,12 @@ _home = _target == sa.bindparam("host", type_=r.string)
 _rank = sa.case((_home, 0), else_=1)
 _ready_key = (_rank, r.action_ready, r.batch_id)
 _refused = sa.cast(sa.func.jsonb_extract_path_text(_control, "refused"), r.boolean)
+_active = (r.batch_state == sa.literal("running", literal_execute=True)) & (r.batch_mark == ACTIVE)
 CALLS_READY = (
     sa.select(_rank.label("rank"), r.action_ready.label("ready_at"), r.batch_id.label("call_id"))
     .select_from(_call)
     .where(
-        r.batch_state == sa.literal("running", literal_execute=True),
-        r.batch_mark == ACTIVE,
+        _active,
         _pending,
         ~sa.bindparam("checks_only", type_=r.boolean) | (_home & ~_refused),
         sa.tuple_(*_ready_key)
@@ -101,7 +101,6 @@ CALLS_READY = (
     .limit(32)
 )
 _latest = sa.cast(sa.func.jsonb_extract_path_text(_control, "latest"), r.uuid)
-_active = (r.batch_state == sa.literal("running", literal_execute=True)) & (r.batch_mark == ACTIVE)
 ORPHANED_LEASES = (
     sa.select(r.batch_id.label("batch_id"), _latest.label("attempt_token"))
     .select_from(_call)
@@ -112,10 +111,13 @@ ORPHANED_LEASES = (
         ~sa.select(r.lease_token).where(r.lease_token == _latest).exists(),
     )
 )
-RUNNING_COUNT = (
-    sa.select(sa.func.count())
-    .select_from(r.leases.join(r.batches, r.lease_batch == r.batch_id))
-    .where(_active, r.lease_key == ACTION, r.lease_expiry > sa.func.now())
+WORK_COUNTS = (
+    sa.select(
+        sa.func.count().filter(_pending).label("ready"),
+        sa.func.count(r.lease_token).label("running"),
+    )
+    .select_from(_call.outerjoin(r.leases, (r.lease_token == _latest) & (r.lease_expiry > sa.func.now())))
+    .where(_active)
 )
 # Keep provenance by lease even when another attempt replaces the displayed log.
 _source = sa.cast(sa.bindparam("source", type_=r.string), JSONB())

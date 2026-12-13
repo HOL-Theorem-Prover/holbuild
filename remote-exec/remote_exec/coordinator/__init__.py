@@ -4907,15 +4907,11 @@ class Coordinator:
         self.packing_reads.add(read)
         try:
             counts = await self._counts(conn, statement, read)
+            counts = await self.calls.count_work(conn, counts)
         finally:
             self.packing_reads.remove(read)
         self._count_ready(counts, read)
-        running_calls = await self.calls.running_count(conn)
-        return replace(
-            counts,
-            waiting=max(0, counts.waiting - running_calls),
-            running_standard=counts.running_standard + running_calls,
-        )
+        return counts
 
     async def _counts(
         self,

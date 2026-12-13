@@ -4,7 +4,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator, Callable, Generator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import Literal
@@ -35,7 +35,7 @@ from .call_protocol import (
 from .database import BatchTurns
 from .holds import LOCALITY_HOLD_SECONDS, Holds
 from .hosts import HostLease, HostTracker
-from .models import HostReport, ReadyCheck, Settings
+from .models import HostReport, QueueCounts, ReadyCheck, Settings
 
 __all__ = ["CALL_ACTION", "CallCoordinator", "CallMetrics"]
 
@@ -130,11 +130,17 @@ class _OutcomeCount(BaseModel):
     count: int
 
 
+class _WorkCounts(BaseModel):
+    ready: int
+    running: int
+
+
 class CallMetrics(BaseModel):
     on_host: int = 0
     off_host: int = 0
     replayed: int = 0
     stale_handle: int = 0
+    stale_submissions: int = 0
     failed: int = 0
     cancelled: int = 0
     result_rows: int
@@ -468,7 +474,6 @@ class CallCoordinator:
                 frozenset,
                 now,
                 asyncio.get_running_loop().time(),
-                include_pending=True,
             )
             if not call.control.released and route.released is not None:
                 call.control.released = True
@@ -578,8 +583,14 @@ class CallCoordinator:
                     await self._lost(conn, call, token, "expired", None)
 
     @staticmethod
-    async def running_count(conn: AsyncConnection) -> int:
-        return _count.validate_python(await conn.scalar(q.RUNNING_COUNT))
+    async def count_work(conn: AsyncConnection, counts: QueueCounts) -> QueueCounts:
+        work = _WorkCounts.model_validate((await conn.execute(q.WORK_COUNTS)).mappings().one())
+        return replace(
+            counts,
+            waiting=max(0, counts.waiting - work.ready - work.running),
+            ready_standard=counts.ready_standard + work.ready,
+            running_standard=counts.running_standard + work.running,
+        )
 
     async def _lost(
         self,
@@ -709,7 +720,7 @@ class CallCoordinator:
         async with self._engine.connect() as conn:
             rows = (await conn.execute(q.METRICS)).mappings().all()
             results = _count.validate_python(await conn.scalar(q.RESULT_COUNT))
-        totals = CallMetrics(result_rows=results, stale_handle=self._stale_submissions)
+        totals = CallMetrics(result_rows=results, stale_submissions=self._stale_submissions)
         for row in map(_OutcomeCount.model_validate, rows):
             match row.outcome:
                 case "off_host":

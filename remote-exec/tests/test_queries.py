@@ -44,8 +44,8 @@ from remote_exec.coordinator import sql
 ACTIONS, ROOTS, FAN = 5000, 1500, 48
 # Finished batches of the last few days, without actions: a busy fleet finishes thousands an hour.
 FINISHED_BATCHES = 50_000
-READY_CALL, RETAINED_CALL, NEW_CALL = (UUID(int=100 + i) for i in range(3))
-CALL_TOKEN, ANCHOR_TOKEN = UUID(int=103), UUID(int=104)
+READY_CALL, RETAINED_CALL, NEW_CALL, LEASED_CALL, ORPHANED_CALL = (UUID(int=100 + i) for i in range(5))
+CALL_TOKEN, ANCHOR_TOKEN, ORPHANED_TOKEN = (UUID(int=105 + i) for i in range(3))
 REQUEST_SHA = "a" * 64
 CALL_CONTROL = '{"pending":true,"target":"saver","outcome":"on_host","off_host":false,"refused":false}'
 CALL_SOURCE = '{"file":"' + "a" * 64 + '","deps":"' + "b" * 64 + '"}'
@@ -303,7 +303,7 @@ async def seed(engine: AsyncEngine) -> Fleet:
 
 
 async def seed_calls(connection: sa.ext.asyncio.AsyncConnection, anchor_batch: UUID) -> None:
-    for call_id in (READY_CALL, RETAINED_CALL, NEW_CALL):
+    for call_id in (READY_CALL, RETAINED_CALL, NEW_CALL, LEASED_CALL, ORPHANED_CALL):
         await connection.execute(r.store_batch(
             call_id, "call", None, 0, None, None, calls.ACTIVE, fail_fast=False, running=call_id != RETAINED_CALL,
         ))
@@ -312,11 +312,18 @@ async def seed_calls(connection: sa.ext.asyncio.AsyncConnection, anchor_batch: U
         await connection.execute(calls.CREATE_CARRIER, {**request, "control": CALL_CONTROL})
         await connection.execute(calls.PUT_REQUEST, {**request, "request": b"call request"})
     reading = r.ClaimReading("saver", 0, ["standard"], datetime.now(UTC), None)
-    grant = r.Grant(
-        CALL_TOKEN, READY_CALL, calls.ACTION, REQUEST_SHA, "run", "worker", reading,
-        reading.at, False, None, None, "saver", None, None,
-    )
-    await r.record_grant(connection, grant, 60)
+    for call_id, token in ((LEASED_CALL, CALL_TOKEN), (ORPHANED_CALL, ORPHANED_TOKEN)):
+        request = {"call_id": call_id, "request_sha": REQUEST_SHA}
+        control = json.dumps({"target": "saver", "latest": str(token), "pending": False})
+        await connection.execute(calls.CREATE_CARRIER, {**request, "control": control})
+        grant = r.Grant(
+            token, call_id, calls.ACTION, REQUEST_SHA, "run", "worker", reading,
+            reading.at, False, None, None, "saver", None, None,
+        )
+        await r.record_grant(connection, grant, 60)
+    await connection.execute(calls.LEASE_END, {"call_id": ORPHANED_CALL, "token": ORPHANED_TOKEN})
+    missing = (await connection.execute(calls.ORPHANED_LEASES)).one()
+    assert (missing.batch_id, missing.attempt_token) == (ORPHANED_CALL, ORPHANED_TOKEN)
     await connection.execute(
         sa.text(
             "INSERT INTO attempts (attempt_token, batch_id, action_key, spec_sha256, class, host, worker, tiers, "
@@ -329,7 +336,7 @@ async def seed_calls(connection: sa.ext.asyncio.AsyncConnection, anchor_batch: U
         {"source_batch": anchor_batch, "token": ANCHOR_TOKEN, "action": key(0), "source": CALL_SOURCE},
     )
     await connection.execute(
-        calls.APPEND_FRAME, {"call_id": READY_CALL, "token": CALL_TOKEN, "seq": 0, "cursor": 1, "content": b"proof"},
+        calls.APPEND_FRAME, {"call_id": LEASED_CALL, "token": CALL_TOKEN, "seq": 0, "cursor": 1, "content": b"proof"},
     )
 
 
@@ -727,8 +734,8 @@ STATEMENTS = [
     Statement(sql.REFRESH_REQUEUED_CHILDREN, lambda f: {"batch_id": f.fresh, "keys": f.arrival.keys("running")[:1]}, 14_000),
     # Calls share the batches and leases above. Only the protocol reads these results and request bytes.
     Statement(calls.APPEND_FRAME,
-              lambda f: {"call_id": READY_CALL, "token": CALL_TOKEN, "seq": 1, "cursor": 2, "content": b"proof"}, 12),
-    Statement(calls.ATTEMPT_EXISTS, lambda f: {"call_id": READY_CALL, "token": CALL_TOKEN}, 8),
+              lambda f: {"call_id": LEASED_CALL, "token": CALL_TOKEN, "seq": 1, "cursor": 2, "content": b"proof"}, 12),
+    Statement(calls.ATTEMPT_EXISTS, lambda f: {"call_id": LEASED_CALL, "token": CALL_TOKEN}, 8),
     Statement(calls.BATCH_END, lambda f: {"call_id": READY_CALL, "state": "done", "failure": None}, 8),
     Statement(calls.CALLS_READY,
               lambda f: {"host": "saver", "checks_only": True, "rank": 0,
@@ -739,24 +746,24 @@ STATEMENTS = [
               lambda f: {"call_id": NEW_CALL, "request_sha": REQUEST_SHA, "control": CALL_CONTROL}, 8),
     Statement(calls.DROP_REQUEST, lambda f: {"call_id": READY_CALL}, 8),
     Statement(calls.FIND_ANCHOR, lambda f: {"token": ANCHOR_TOKEN, "action": key(0), "source": CALL_SOURCE}, 12),
-    Statement(calls.FRAME_CURSOR, lambda f: {"call_id": READY_CALL, "token": CALL_TOKEN, "seq": 0}, 8),
+    Statement(calls.FRAME_CURSOR, lambda f: {"call_id": LEASED_CALL, "token": CALL_TOKEN, "seq": 0}, 8),
     Statement(calls.LAST_CLAIM, lambda f: {"call_id": READY_CALL}, 8),
-    Statement(calls.LEASE_END, lambda f: {"call_id": READY_CALL, "token": CALL_TOKEN}, 8),
+    Statement(calls.LEASE_END, lambda f: {"call_id": LEASED_CALL, "token": CALL_TOKEN}, 8),
     Statement(calls.LOCK_CALL, lambda f: {"call_id": READY_CALL}, 8),
     Statement(calls.MARK_COLLECTED, lambda f: {"call_id": RETAINED_CALL}, 8),
     Statement(calls.METRICS, lambda f: {}, 2 * (FINISHED_BATCHES + 30)),
     Statement(calls.NOTIFY, lambda f: {"call_id": READY_CALL}, 8),
     Statement(calls.ORPHANED_LEASES, lambda f: {}, 24),
-    Statement(calls.PAGE, lambda f: {"call_id": READY_CALL, "cursor": 0}, 20),
+    Statement(calls.PAGE, lambda f: {"call_id": LEASED_CALL, "cursor": 0}, 20),
     Statement(calls.PINS, lambda f: {"call_ids": [READY_CALL, f.old]}, 12),
     Statement(calls.PUT_REQUEST, lambda f: {"call_id": NEW_CALL, "request_sha": REQUEST_SHA, "request": b"body"}, 8),
     Statement(calls.READ_CALL, lambda f: {"call_id": READY_CALL}, 8),
     Statement(calls.READ_REQUEST, lambda f: {"call_id": READY_CALL, "request_sha": REQUEST_SHA}, 8),
     Statement(calls.RESULT_COUNT, lambda f: {}, 8),
-    Statement(calls.RUNNING_COUNT, lambda f: {}, 1_500),
     Statement(calls.SET_CONTROL, lambda f: {"call_id": READY_CALL, "control": CALL_CONTROL}, 8),
     Statement(calls.STORE_SOURCE,
               lambda f: {"source_batch": f.fresh, "token": ANCHOR_TOKEN, "action": key(0), "source": CALL_SOURCE}, 8),
+    Statement(calls.WORK_COUNTS, lambda f: {}, 40),
     # deadline
     Statement("SELECT EXISTS (SELECT 1 FROM leases WHERE batch_id = :id)", lambda f: {"id": f.fresh}, 100),
     Statement("UPDATE batches SET failure = :failure WHERE id = :id", lambda f: {"id": f.fresh, "failure": "d"}, 100),

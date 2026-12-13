@@ -139,13 +139,14 @@ async def call_claim(
     kind: str = "ordinary",
     memory_short: bool = False,
     tier: str = "standard",
+    worker: str | None = None,
 ) -> httpx.Response:
     return await http.post(
         "/v1/call-work/claim",
         json={
             "tier": tier,
             "also_claim": ["standard"] if tier != "standard" else [],
-            "worker": f"{host}-{uuid4().hex[:8]}",
+            "worker": worker or f"{host}-{uuid4().hex[:8]}",
             "host": asdict(make_host_report(host, memory_short=memory_short)),
             "kind": kind,
             "host_workers": 32 if kind == "check" else None,
@@ -355,6 +356,8 @@ async def test_a_stale_identity_is_refused_before_submit(http, point, field: str
     selector = replace(point, **changed) if replace_handle else point
     response = await http.post("/v1/calls", content=selector.request("stale", **changed), headers=CLIENT)
     assert response.status_code == 409 and response.json()["detail"] == "stale_handle"
+    counts = (await http.get("/v1/calls/metrics", headers=CLIENT)).json()
+    assert counts["stale_handle"] == 0 and counts["stale_submissions"] == 1
 
 
 async def test_placement_revalidates_the_anchor_and_records_a_stale_call(http, point, coordinator: Coordinator) -> None:
@@ -366,6 +369,8 @@ async def test_placement_revalidates_the_anchor_and_records_a_stale_call(http, p
         )
     assert (await call_claim(http)).status_code == 204
     assert (await follow(http, call_id))[0]["outcome"] == "stale_handle"
+    counts = (await http.get("/v1/calls/metrics", headers=CLIENT)).json()
+    assert counts["stale_handle"] == 1 and counts["stale_submissions"] == 0
 
 
 @pytest.mark.parametrize("cancel_resource", ["calls", "batches"])
@@ -445,23 +450,33 @@ async def test_ordinary_call_claim_respects_the_scale_in_line(http, point, coord
     call_id = await start_call(http, point.request("ordinary-packing"))
     released = coordinator.clock() + timedelta(seconds=1)
     coordinator.clock = lambda: released
-    assert (await call_claim(http, "burst", tier="high")).status_code == 204
-    await take_call(http, call_id)
+    await coordinator.queue()
+    assert (await call_claim(http, "burst", tier="high", worker="burst-worker")).status_code == 204
+    await start_call(http, point.request("more-demand"))
+    await coordinator.queue()
+    granted = await call_claim(http, "burst", tier="high", worker="burst-worker")
+    assert granted.status_code == 200 and granted.json()["call_id"] == call_id
+    assert granted.json()["off_host"]
 
 
-async def test_running_call_consumes_standard_burst_capacity(http, point, coordinator: Coordinator) -> None:
-    coordinator.settings.warm_workers = 1
+async def test_call_demand_starts_and_keeps_burst_capacity_without_warm_workers(
+    http, point, coordinator: Coordinator
+) -> None:
+    coordinator.settings.warm_workers = 0
     coordinator.settings.max_burst_workers = 10
-    await submit(http, ["ready-build"])
+    no_warm = coordinator.clock() + timedelta(minutes=3)
+    coordinator.clock = lambda: no_warm
     call_id = await start_call(http, point.request("standard-capacity"))
-    waiting = await coordinator.queue()
-    assert waiting.desired_burst_workers == 0
-    attempt = await take_call(http, call_id)
+    pending = await coordinator.queue()
+    assert pending.counts.ready_standard == 1 and pending.counts.claimable_standard == 0
+    assert pending.desired_burst_workers == 1
+
+    granted = await call_claim(http, "burst", tier="high")
+    assert granted.status_code == 200 and granted.json()["call_id"] == call_id
     running = await coordinator.queue()
-    assert running.counts.waiting == waiting.counts.waiting - 1
-    assert running.counts.running_standard == 1 and running.counts.running_run == 0
-    assert running.desired_burst_workers == 1
-    await finish(http, call_id, attempt)
+    assert running.counts.ready_standard == running.counts.waiting == running.counts.running_run == 0
+    assert running.counts.running_standard == running.desired_burst_workers == 1
+    await finish(http, call_id, granted.json()["attempt_token"])
     assert (await coordinator.queue()).counts.running_standard == 0
 
 
