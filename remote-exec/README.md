@@ -817,6 +817,8 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   failure on the high tier is retried, so one caused by a neighbour doesn't
   fail the batch. A theory whose hint reaches `STANDARD_TIER_MB` starts on
   the high-memory tier. A theory with no hint starts on the standard tier.
+  A matching batch can refresh a theory's hint once it is older than half
+  `HINT_TTL_DAYS`. See **Retention** below for expiry and locked rows.
   `profile` is the client's name for the run options it submitted the batch
   with, since they change how much memory a build takes.
 - **Deadline.** A batch still running `BATCH_DEADLINE_HOURS` after its
@@ -844,13 +846,14 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   not count as claimable.
 
 - **Retention.** The sweep deletes finished batches older than
-  `RETENTION_HOURS`, at most 100 per statement. It also deletes peak hints
-  that were last written more than `HINT_TTL_DAYS` ago. A matching batch
-  submission refreshes the timestamp after it commits if the hint is older
-  than half that interval and the row is unlocked. With the default setting,
-  a hint can be refreshed by a submission after 15 days and deleted by the
-  sweep after 30 days. A result whose peak is already covered leaves the
-  timestamp alone unless it qualifies to lower the hint as described above.
+  `RETENTION_HOURS`, at most 100 per statement. Running batches stay intact.
+  The sweep also deletes peak hints last written more than `HINT_TTL_DAYS`
+  ago. A matching batch submission refreshes the timestamp after commit if
+  the hint is older than half that interval and the row is unlocked. With
+  the default setting, a hint can be refreshed by a submission after 15
+  days and deleted by the sweep after 30 days. A result whose peak is
+  already covered leaves the timestamp alone unless it qualifies to lower
+  the hint as described above.
 
 ## Scaling
 
