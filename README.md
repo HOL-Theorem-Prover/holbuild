@@ -906,6 +906,39 @@ allow_empty = false
   earlier action's copy, current or not. The key needs holbuild
   0.15.16 or later: earlier clients reject it as an unknown field.
 
+### `[mcp]`
+
+Optional. The ceilings for the worker processes that `holbuild mcp` owns.
+The table is not required: every limit has a built-in default, and
+`holbuild context` prints the limits in force as one `mcp-limits` line.
+
+| Key | Meaning | Default |
+|---|---|---|
+| `max_workers` | workers and build jobs running at once | 2 |
+| `max_total_mb` | memory the workers and jobs may be charged with together | one quarter of the machine's memory, at least 4096 |
+| `max_heap_mb` | Poly/ML heap limit of a worker | 4096 |
+| `max_rss_mb` | resident ceiling of a worker | 1.25 times `max_heap_mb` |
+| `max_wall_ms` | wall-clock budget of a request | 300000 |
+| `max_cpu_ms` | CPU budget of a request | 300000 |
+| `idle_minutes` | time before an idle worker is ended | 10 |
+| `cgroup_root` | a delegated cgroup v2 directory, for a kernel-enforced memory limit | none |
+
+A request may ask for less than a limit, never for more. A value that is
+not a whole number, or is below its least value (`1` for `max_workers`, the
+budgets and `idle_minutes`; `256` for the memory limits), and a
+`cgroup_root` that is not an existing directory, are each rejected with the
+key and the rule in the message.
+
+The table is not a build input. Adding it or changing a limit leaves every
+package definition id and the plan fingerprint as they were: the table, and
+the blank lines directly before it, are left out of the manifest text hashed
+into the plan fingerprint. A build setting such as `tactic_timeout` keeps
+changing the fingerprint as before.
+
+holbuild 0.15.64 and earlier releases reject the table ("unknown field in
+manifest: mcp"). A tree that carries it needs this version or a later
+release.
+
 ### Action overrides
 
 Most source dependencies are inferred automatically. Use `[actions.NAME]` when a

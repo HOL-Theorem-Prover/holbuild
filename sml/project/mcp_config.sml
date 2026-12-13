@@ -68,6 +68,35 @@ fun config_of_manifest manifest =
 
 fun config_of_manifest_text text = config_of_manifest (TOML.fromString text)
 
+(* The manifest text without its [mcp] tables. The plan fingerprint hashes
+   this text (HolbuildPlanRecord.fingerprint): the limits of a tool are not
+   build inputs. A table starts at a line whose first non-blank character is
+   "[", so a line from a header "[mcp]" or "[mcp.…" up to the next table
+   header is dropped. A manifest without such a header is returned as it
+   is, so every existing manifest keeps its fingerprint. The blank lines
+   directly before the table go with it, so a manifest the table was
+   appended to hashes as the one it was appended to. *)
+fun trimmed line = Substring.string (Substring.dropl Char.isSpace (Substring.full line))
+fun mcp_header line =
+  let val t = trimmed line
+  in String.isPrefix "[mcp]" t orelse String.isPrefix "[mcp." t end
+fun table_header line = String.isPrefix "[" (trimmed line)
+fun drop_blank [] = []
+  | drop_blank (line :: rest) = if line = "" then drop_blank rest else line :: rest
+fun text_without_mcp text =
+  if not (List.exists mcp_header (String.fields (fn c => c = #"\n") text)) then text
+  else
+    let
+      fun keep (line, (acc, dropping)) =
+        if mcp_header line then
+          (* the blank lines before the header, kept just before, go too *)
+          (drop_blank acc, true)
+        else if dropping andalso table_header line then (line :: acc, false)
+        else if dropping then (acc, true)
+        else (line :: acc, false)
+      val (kept, _) = List.foldl keep ([], false) (String.fields (fn c => c = #"\n") text)
+    in String.concatWith "\n" (rev kept) ^ "\n" end
+
 (* One line of key=value fields; holbuild context prints it after the ids. *)
 fun limits_text ({max_workers, max_total_mb, max_heap_mb, max_rss_mb, max_wall_ms, max_cpu_ms,
                   idle_minutes, cgroup_root} : config) =

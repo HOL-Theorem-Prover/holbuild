@@ -466,7 +466,10 @@ fun fingerprint {project : HolbuildProject.t, graph, holdir, kernel_variant, tar
        String.concatWith "\002" (HolbuildProject.package_members package),
        String.concatWith "\002" (HolbuildProject.package_excludes package),
        String.concatWith "\002" (HolbuildProject.package_exclude_globs package),
-       getOpt (read_optional (HolbuildProject.package_manifest package), "\001")]
+       (* The [mcp] table configures a tool, not a build: it is left out. *)
+       getOpt (Option.map HolbuildMcpConfig.text_without_mcp
+                 (read_optional (HolbuildProject.package_manifest package)),
+               "\001")]
   in
     HolbuildHash.string_sha256
       (BP.canonical_fields
