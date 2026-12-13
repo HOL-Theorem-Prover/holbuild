@@ -817,8 +817,8 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   failure on the high tier is retried, so one caused by a neighbour doesn't
   fail the batch. A theory whose hint reaches `STANDARD_TIER_MB` starts on
   the high-memory tier. A theory with no hint starts on the standard tier.
-  A matching batch can refresh a theory's hint once it is older than half
-  `HINT_TTL_DAYS`. See **Retention** below for expiry and locked rows.
+  A hint becomes eligible for refresh after half of `HINT_TTL_DAYS`.
+  See **Retention** below for the submission and expiry rules.
   `profile` is the client's name for the run options it submitted the batch
   with, since they change how much memory a build takes.
 - **Deadline.** A batch still running `BATCH_DEADLINE_HOURS` after its
