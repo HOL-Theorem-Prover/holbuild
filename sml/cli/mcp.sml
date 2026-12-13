@@ -14,6 +14,8 @@ val usage =
   \  holbuild mcp run [--wall-ms N] [--cpu-ms N] [--rss-mb N] [--session S] -- COMMAND [ARG ...]\n\
   \  holbuild mcp status\n\
   \  holbuild mcp kill [--id N | --session S | --stale | --all]\n\
+  \  holbuild mcp outline FILE   (the declarations of a script, one line each)\n\
+  \  holbuild mcp replace FILE NAME   (the script with NAME's proof body replaced by standard input)\n\
   \  holbuild mcp serve   (the MCP server: JSON-RPC on standard input and output)\n\
   \  holbuild mcp rpc [--wall-ms N] [--cpu-ms N] [--rss-mb N] [--session S] -- COMMAND [ARG ...]\n\
   \  holbuild mcp probe TEXT   (prints one JSON text as the worker protocol writes it)\n"
@@ -166,6 +168,41 @@ fun rpc_command ({wall_ms, cpu_ms, rss_mb, session, command} : request) =
     status
   end
 
+(* The declarations of a script, one line each: kind, name, the byte range of
+   its proof body, and its statement. A maintenance view of the reader. *)
+fun outline_command path =
+  let
+    val input = TextIO.openIn path
+    val text = TextIO.inputAll input
+    val _ = TextIO.closeIn input
+    fun body_line NONE = "-"
+      | body_line (SOME {start, stop, cheat}) =
+          Int.toString start ^ ":" ^ Int.toString stop ^ (if cheat then " cheat" else "")
+    val rows = HolbuildMcpScript.outline text
+    fun print_row ({kind, name, statement, body} : HolbuildMcpScript.declaration) =
+      say (kind ^ "\t" ^ name ^ "\t" ^ body_line body ^ "\t" ^ statement ^ "\n")
+  in
+    List.app print_row rows;
+    OS.Process.success
+  end
+  handle HolbuildMcpScript.Error message => (complain message; OS.Process.failure)
+
+(* The script with one declaration's proof body replaced by what standard
+   input holds; everything else is copied unchanged. *)
+fun replace_command (path, name) =
+  let
+    val input = TextIO.openIn path
+    val text = TextIO.inputAll input
+    val _ = TextIO.closeIn input
+    val body = TextIO.inputAll TextIO.stdIn
+    val declaration = HolbuildMcpScript.find_declaration (text, name)
+    val replaced = HolbuildMcpScript.replace_body (text, declaration, body)
+  in
+    TextIO.output (TextIO.stdOut, replaced);
+    OS.Process.success
+  end
+  handle HolbuildMcpScript.Error message => (complain message; OS.Process.failure)
+
 fun status () =
   let
     val now = Time.now ()
@@ -237,6 +274,8 @@ fun dispatch args : OS.Process.status =
    case args of
        "run" :: rest => run_command (parse_run rest)
      | "probe" :: rest => probe rest
+     | "outline" :: [path] => outline_command path
+     | "replace" :: [path, name] => replace_command (path, name)
      | ["serve"] => (HolbuildMcpSupervisor.serve (); OS.Process.success)
      | "rpc" :: rest => rpc_command (parse_run rest)
      | ["status"] => status ()
