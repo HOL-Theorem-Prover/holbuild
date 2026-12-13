@@ -32,18 +32,35 @@ struct
       TextIO.mkInstream (TextIO.StreamIO.mkInstream (reader, ""))
     end
 
+  (* Replies go to the descriptor the launcher named, not to standard output. *)
+  fun replies_outstream () =
+    let
+      val number =
+        case OS.Process.getEnv "HOLMCP_REPLY_FD" of
+            SOME text => valOf (Int.fromString text)
+          | NONE => raise Fail "HOLMCP_REPLY_FD is not set"
+      val writer = Posix.IO.mkTextWriter
+                     {fd = Posix.FileSys.wordToFD (SysWord.fromInt number),
+                      name = "reply", appendMode = false, chunkSize = 0,
+                      initBlkMode = true}
+    in
+      TextIO.mkOutstream (TextIO.StreamIO.mkOutstream (writer, IO.BLOCK_BUF))
+    end
+
   fun serve () =
     let
       val stream = requests_instream ()
+      val out = replies_outstream ()
+      fun answer text = (TextIO.output (out, text ^ "\n"); TextIO.flushOut out)
       fun loop () =
         case TextIO.inputLine stream of
-            NONE => reply "end"
+            NONE => answer "end"
           | SOME line =>
               let val text = String.substring (line, 0, size line - 1) in
                 case text of
                     "loop" => loop ()
                   | "exit" => Posix.Process.exit (Word8.fromInt 3)
-                  | _ => (reply ("ok " ^ text); loop ())
+                  | _ => (answer ("ok " ^ text); loop ())
               end
     in loop () end
 

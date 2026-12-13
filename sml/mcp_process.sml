@@ -29,7 +29,7 @@ type child =
   {id : string, pid : int, start : string, record : string, lease : string,
    session : string, command : string list, started : Time.time,
    (* the write end of the request pipe, when the launcher asked for one *)
-   request : {fd : int, out : TextIO.outstream} option,
+   request : {out : TextIO.outstream, replies : TextIO.instream} option,
    (* what HolbuildProcessGroup.register_child_group_checked hands back *)
    active : {id : int, process : HolbuildProcessGroup.child_process, reaped : bool ref}}
 
@@ -127,7 +127,7 @@ fun record_text ({id, pid, start, session, command, lease, started, ...} : child
 fun forget ({record, active = {id, ...}, ...} : child) =
   (remove_file record; HolbuildProcessGroup.unregister_child_group id)
 
-(* The write end of a pipe, as the text stream requests are written to. *)
+(* The two ends of the pipes a worker talks over, as text streams. *)
 fun outstream_of fd =
   TextIO.mkOutstream
     (TextIO.StreamIO.mkOutstream
@@ -135,13 +135,20 @@ fun outstream_of fd =
                                chunkSize = 0, initBlkMode = true},
         IO.BLOCK_BUF))
 
+fun instream_of fd =
+  TextIO.mkInstream
+    (TextIO.StreamIO.mkInstream
+       (Posix.IO.mkTextReader {fd = fd, name = "reply", initBlkMode = true}, ""))
+
 fun fd_number fd = SysWord.toInt (Posix.FileSys.fdToWord fd)
 
 (* Launches COMMAND as an owned worker. With requests = true the worker also
-   reads requests on an inherited descriptor whose number its environment
-   names as HOLMCP_REQUEST_FD, and the write end is returned in the child's
-   request field. The parent keeps no copy of the read end, so closing the
-   write end is the end of the worker's input. *)
+   gets two inherited descriptors: it reads requests on the one its
+   environment names as HOLMCP_REQUEST_FD and writes replies on the one named
+   as HOLMCP_REPLY_FD. The worker's own standard output is free for what HOL
+   prints while it compiles, which the run in between may hold back.
+   The parent keeps no copy of either child end, so a closed write end is the
+   end of the worker's input. *)
 fun launch {command, session, requests = wants} : child =
   let
     val id = new_id ()
@@ -151,36 +158,43 @@ fun launch {command, session, requests = wants} : child =
     val lease = stem ^ ".lease"
     val record = stem ^ ".rec"
     val _ = remove_file pidfile
-    val pipe = if wants then SOME (Posix.IO.pipe ()) else NONE
+    val talk = if wants then SOME (Posix.IO.pipe (), Posix.IO.pipe ()) else NONE
     val script =
-      case pipe of
+      case talk of
           NONE => launch_script pidfile command
-        | SOME {infd, ...} =>
-            "export HOLMCP_REQUEST_FD=" ^ Int.toString (fd_number infd) ^ "; " ^
+        | SOME ({infd = request_in, ...}, {outfd = reply_out, ...}) =>
+            "export HOLMCP_REQUEST_FD=" ^ Int.toString (fd_number request_in) ^ "; " ^
+            "export HOLMCP_REPLY_FD=" ^ Int.toString (fd_number reply_out) ^ "; " ^
             launch_script pidfile command
     val active as {process, ...} =
       HolbuildProcessGroup.register_child_group_checked NONE
         (fn () =>
-           case pipe of
+           case talk of
                NONE =>
                  HolbuildProcessGroup.launch_shell (owner_pid ()) (SOME lease) script
-             | SOME {infd, ...} =>
-                 HolbuildProcessGroup.with_inherited (SOME infd)
-                   (fn () => HolbuildProcessGroup.launch_shell (owner_pid ()) (SOME lease) script))
-    (* The child holds the read end now; the parent's copy would keep it
-       from ever seeing the end of its input. *)
+             | SOME ({infd = request_in, ...}, {outfd = reply_out, ...}) =>
+                 HolbuildProcessGroup.with_inherited (SOME request_in)
+                   (fn () => HolbuildProcessGroup.with_inherited (SOME reply_out)
+                      (fn () => HolbuildProcessGroup.launch_shell (owner_pid ()) (SOME lease) script)))
+    (* The child holds its ends now; the parent's copies would keep it from
+       ever seeing the end of its input, and from ever seeing its end. *)
     val request =
-      case pipe of
+      case talk of
           NONE => NONE
-        | SOME {infd, outfd} =>
-            (Posix.IO.close infd;
-             SOME {fd = fd_number outfd, out = outstream_of outfd})
+        | SOME ({infd = request_in, outfd = request_out}, {infd = reply_in, outfd = reply_out}) =>
+            (Posix.IO.close request_in;
+             Posix.IO.close reply_out;
+             SOME {out = outstream_of request_out,
+                   replies = instream_of reply_in})
     fun failed message =
       (HolbuildProcessGroup.kill_process_forcefully process;
        ignore (Unix.reap process) handle OS.SysErr _ => ();
        HolbuildProcessGroup.unregister_child_group (#id active);
        remove_file pidfile;
-       (case request of SOME {out, ...} => (TextIO.closeOut out handle _ => ()) | NONE => ());
+       (case request of SOME {out, replies} =>
+                           ((TextIO.closeOut out handle _ => ());
+                            (TextIO.closeIn replies handle _ => ()))
+                       | NONE => ());
        raise Error message)
     val started = Time.now ()
     val pid =
@@ -375,7 +389,7 @@ datatype reply =
   | OverLimit of {budget : string, wall_ms : int, cpu_ms : int, peak_rss_mb : int}
   | EndedWithoutReply of {status : string, wall_ms : int}
 
-fun open_channel (child as {request = SOME {out, ...}, active = {process, ...}, ...} : child) : channel =
+fun open_channel (child as {request = SOME {out, replies}, ...} : child) : channel =
       let
         val lock = Mutex.mutex ()
         val cv = ConditionVar.conditionVar ()
@@ -383,7 +397,7 @@ fun open_channel (child as {request = SOME {out, ...}, active = {process, ...}, 
         val ended = ref false
         fun reader () =
           let
-            val input = Unix.textInstreamOf process
+            val input = replies
             fun loop () =
               case TextIO.inputLine input of
                   NONE => ()
@@ -391,7 +405,7 @@ fun open_channel (child as {request = SOME {out, ...}, active = {process, ...}, 
                     (Mutex.lock lock; lines := !lines @ [line];
                      ConditionVar.broadcast cv; Mutex.unlock lock; loop ())
           in
-            (loop (); TextIO.closeIn input;
+            (loop (); (TextIO.closeIn input handle _ => ());
              Mutex.lock lock; ended := true; ConditionVar.broadcast cv; Mutex.unlock lock)
             handle _ =>
               (Mutex.lock lock; ended := true; ConditionVar.broadcast cv; Mutex.unlock lock)
