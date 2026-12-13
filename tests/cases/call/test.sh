@@ -17,8 +17,19 @@ runtime=$SCRIPT_DIR/../../../sml/call_runtime.sml
 project=$tmpdir/project
 write_simple_project "$project" call
 
+cat > "$project/src/ParentScript.sml" <<'SML'
+Theory Parent
+Ancestors bool
+
+Theorem parent:
+  T
+Proof
+  simp[]
+QED
+SML
+
 cat > "$project/src/FailScript.sml" <<'SML'
-open HolKernel Parse boolLib bossLib;
+open HolKernel Parse boolLib bossLib ParentTheory;
 val _ = new_theory "Fail";
 
 Theorem failing:
@@ -43,14 +54,14 @@ QED
 val _ = export_theory();
 SML
 
-build() {
-  local log=$1
-  shift
-  (cd "$project" && "$HOLBUILD_BIN" build --probes-may-follow "$@") >"$log" 2>&1
-}
-
-build "$tmpdir/fail.log" FailTheory && { echo "the failing build passed" >&2; exit 1; }
-build "$tmpdir/hole.log" HoleTheory
+if [[ ${HOLBUILD_TEST_REQUIRE_MODULE_HEAPS:-0} == 1 ]]; then
+  cat > "$project/src/WarmScript.sml" <<'SML'
+open HolKernel ParentTheory;
+val _ = new_theory "Warm";
+val _ = save_thm ("warmed", parent);
+val _ = export_theory ();
+SML
+fi
 
 # Compile against the common HOL base, with that heap as a module dependency.
 cat > "$tmpdir/compile.sml" <<SML
@@ -61,6 +72,19 @@ fun term_text t = Parse.term_to_string t
 fun goal_text {goal = (_, g), focused} = term_text g ^ (if focused then "*" else "")
 fun hang () = (OS.Process.sleep (Time.fromMilliseconds 50); hang ())
 fun stubborn () = (hang () handle Interrupt => stubborn ())
+fun write path text =
+  let val out = TextIO.openOut path
+  in TextIO.output (out, text); TextIO.closeOut out end
+fun partial emit =
+  let
+    val text = CharVector.tabulate (8 * 1024 * 1024, fn _ => #"x")
+    fun await () =
+      if OS.FileSys.access ("$tmpdir/send-frame", []) then ()
+      else (OS.Process.sleep (Time.fromMilliseconds 10); await ())
+    val _ = write "$tmpdir/solver-pid" (SysWord.toString (Posix.Process.pidToWord (Posix.ProcEnv.getpid ())))
+    val _ = await ()
+    val _ = write "$tmpdir/sending" ""
+  in emit {checked = true, text = text} end
 fun entry ({goals, statement, arguments, emit} : HolbuildCall.input) =
   let
     val about = term_text (#2 statement) ^ " | " ^ String.concatWith "," (map goal_text goals)
@@ -73,7 +97,8 @@ fun entry ({goals, statement, arguments, emit} : HolbuildCall.input) =
       | "stubborn" => stubborn ()
       | "kill" => Posix.Process.kill (Posix.Process.K_PROC (Posix.ProcEnv.getpid ()), Posix.Signal.kill)
       | "exit" => OS.Process.exit OS.Process.success
-      | "partial" => emit {checked = true, text = "second"}
+      | "partial" => partial emit
+      | "write" => write "files/data" "changed"
       | "limits" => emit {checked = false, text = HolbuildCall.limits () ^ " " ^ Int.toString (HolbuildCall.cores ())}
       | other => raise Fail ("unknown mode " ^ other)
   end

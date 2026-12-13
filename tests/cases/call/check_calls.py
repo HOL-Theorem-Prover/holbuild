@@ -1,15 +1,15 @@
-from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path
 import shutil
 import signal
 import subprocess
 import sys
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from pathlib import Path
 from time import monotonic, sleep
-from typing import Iterator
 
 binary = os.environ.get("REAL_HOLBUILD_BIN", sys.argv[1])
 root = Path(sys.argv[2])
@@ -18,15 +18,25 @@ cache = root / "cache"
 request = root / "request"
 results = root / "results"
 record = root / "results.command.json"
+module_heaps = os.environ.get("HOLBUILD_TEST_REQUIRE_MODULE_HEAPS") == "1"
 
 
-def handle(log: str, kind: str) -> str:
-    [line] = [
+def marked_build(target: str, log: Path) -> subprocess.Popen[bytes]:
+    with log.open("wb") as stream:
+        return subprocess.Popen(
+            [sys.argv[1], "build", "--probes-may-follow", target],
+            cwd=project,
+            stdout=stream,
+            stderr=stream,
+        )
+
+
+def handles(log: str, kind: str) -> list[str]:
+    return [
         line
         for line in (root / log).read_text().splitlines()
         if line.startswith("holbuild probe-point\t") and f"\tkind={kind}\t" in line
     ]
-    return line
 
 
 def fields(point: str) -> dict[str, str]:
@@ -35,7 +45,12 @@ def fields(point: str) -> dict[str, str]:
 
 def generation(point: str) -> Path:
     tags = fields(point)
-    return cache / "checkpoint-store" / tags["family"] / f'{tags["point"]}.{tags["gen"]}.gen'
+    return (
+        cache
+        / "checkpoint-store"
+        / tags["family"]
+        / f"{tags['point']}.{tags['gen']}.gen"
+    )
 
 
 def put_blob(data: bytes) -> str:
@@ -64,22 +79,32 @@ def frames(*, partial: bool = False) -> list[tuple[str, str]]:
 
 
 @contextmanager
-def call(point: str, mode: str, *options: str, truncate: bool = False) -> Iterator[subprocess.Popen[bytes]]:
+def call(point: str, mode: str, *options: str) -> Iterator[subprocess.Popen[bytes]]:
     tags = fields(point)
-    request.write_text("\n".join((
-        "holbuild-call-request-v1", f"handle={point}", f'file={tags["file"]}',
-        f'deps={tags["deps"]}', "entry=CallTest.entry", f"arguments={put_blob(mode.encode())}",
-        f"module={module} CallTest.pmo", "invocation=test", *options, "",
-    )))
+    request.write_text(
+        "\n".join(
+            (
+                "holbuild-call-request-v1",
+                f"handle={point}",
+                f"file={tags['file']}",
+                f"deps={tags['deps']}",
+                "entry=CallTest.entry",
+                f"arguments={put_blob(mode.encode())}",
+                f"module={module} CallTest.pmo",
+                "invocation=test",
+                *options,
+                "",
+            )
+        )
+    )
     results.unlink(missing_ok=True)
     record.unlink(missing_ok=True)
     with (root / "call.log").open("wb") as log:
-        env = dict(os.environ)
-        if truncate:
-            env["HOLBUILD_TEST_CALL_TRUNCATE_FRAME"] = "second"
         process = subprocess.Popen(
             [binary, "call", "--request", str(request), "--results", str(results)],
-            cwd=project, stdout=log, stderr=log, env=env,
+            cwd=project,
+            stdout=log,
+            stderr=log,
         )
         try:
             yield process
@@ -89,25 +114,47 @@ def call(point: str, mode: str, *options: str, truncate: bool = False) -> Iterat
                 process.wait(timeout=10)
 
 
-def wait_for(tag: str, process: subprocess.Popen[bytes]) -> None:
+def wait_until(
+    ready: Callable[[], bool], process: subprocess.Popen[bytes], log: Path
+) -> None:
     until = monotonic() + 30
-    while not any(name == tag for name, _ in frames(partial=True)):
-        assert process.poll() is None and monotonic() < until, (tag, (root / "call.log").read_text())
+    while not ready():
+        assert process.poll() is None and monotonic() < until, log.read_text()
         sleep(0.01)
 
 
-def check(process: subprocess.Popen[bytes], status: str, *expected: tuple[str, str]) -> None:
+def wait_for(tag: str, process: subprocess.Popen[bytes]) -> None:
+    wait_until(
+        lambda: any(name == tag for name, _ in frames(partial=True)),
+        process,
+        root / "call.log",
+    )
+
+
+def check(
+    process: subprocess.Popen[bytes], status: str, *expected: tuple[str, str]
+) -> None:
     code = process.wait(timeout=30)
     captured = frames()
-    assert (code == 0) == (status == "completed"), (captured, (root / "call.log").read_text())
+    assert (code == 0) == (status == "completed"), (
+        captured,
+        (root / "call.log").read_text(),
+    )
     assert captured[:-1] == [("invocation", "test"), *expected], captured
     tag, reason = captured[-1]
     assert tag == "status" and reason.split()[0] == status, captured
 
 
+builds = [("FailTheory", "fail.log", False), ("HoleTheory", "hole.log", True)]
+if module_heaps:
+    builds.insert(0, ("WarmTheory", "warm.log", True))
+for target, name, passes in builds:
+    log = root / name
+    assert (marked_build(target, log).wait(timeout=60) == 0) == passes, log.read_text()
+
 module = put_blob((root / "CallTest.pmo").read_bytes())
-failed = handle("fail.log", "failed")
-hole = handle("hole.log", "hole")
+[failed] = handles("fail.log", "failed")
+[hole] = handles("hole.log", "hole")
 candidate = ("candidate", "T ∧ T | T*,T*")
 
 for point, expected in ((failed, candidate), (hole, ("candidate", "T ∧ T | T*"))):
@@ -124,9 +171,16 @@ with call(failed, "two") as child:
 report = json.loads(record.read_text())
 assert report["kind"] == "call" and report["local_hol_starts"] == 1, report
 assert {phase["name"] for phase in report["client_phases"]} >= {
-    f"call-{phase}" for phase in (
-        "find-state", "wait-save", "admit", "start-hol", "load-modules", "enter",
-        "first-result", "last-result",
+    f"call-{phase}"
+    for phase in (
+        "find-state",
+        "wait-save",
+        "admit",
+        "start-hol",
+        "load-modules",
+        "enter",
+        "first-result",
+        "last-result",
     )
 }, report
 print(json.dumps(report))
@@ -147,31 +201,79 @@ with call(failed, "hang", "wall=8") as child:
 with call(failed, "kill") as child:
     check(child, "failed", candidate)
 
-with call(failed, "partial", truncate=True) as child:
+with call(failed, "partial") as child:
+    solver_pid = root / "solver-pid"
+    wait_until(
+        lambda: solver_pid.exists() and bool(solver_pid.read_text()),
+        child,
+        root / "call.log",
+    )
+    child.send_signal(signal.SIGSTOP)
+    try:
+        assert os.WIFSTOPPED(os.waitpid(child.pid, os.WUNTRACED)[1])
+        (root / "send-frame").touch()
+        wait_until((root / "sending").exists, child, root / "call.log")
+        # The parent cannot drain a frame larger than the socket's send buffer.
+        solver = int(solver_pid.read_text(), 16)
+        if shutil.which("ss"):
+
+            def frame_queued() -> bool:
+                sockets = subprocess.check_output(["ss", "-xnpH"], text=True)
+                return any(
+                    f"pid={solver}," in line and int(line.split()[3]) > 0
+                    for line in sockets.splitlines()
+                )
+
+            wait_until(frame_queued, child, root / "call.log")
+        os.kill(solver, signal.SIGKILL)
+    finally:
+        child.send_signal(signal.SIGCONT)
     check(child, "failed", candidate)
 
+data = put_blob(b"unchanged")
+with call(failed, "write", f"data={data} data") as child:
+    check(child, "completed", candidate)
+assert (cache / "blobs" / data).read_bytes() == b"unchanged"
+
 ready = generation(failed)
-pending = ready.with_suffix(".pending")
-ready.rename(pending)
+ready.unlink()
 with call(failed, "once") as child:
     check(child, "unavailable")
     assert json.loads(record.read_text())["local_hol_starts"] == 0
 
-# A publisher holds the exact lock used by the checkpoint store while the
-# ready marker is absent. The invocation is visible while the call waits.
+# Delay the real build at publication after its handle is visible.
+save_log = root / "save.log"
 with Path(f"{ready}.lock").open("a+") as lock:
     fcntl.lockf(lock, fcntl.LOCK_EX)
-    with call(failed, "once") as child:
-        wait_for("invocation", child)
-        assert frames(partial=True) == [("invocation", "test")]
-        # Release only after the call can observe the pending publication.
-        until = monotonic() + 0.15
-        while monotonic() < until:
-            assert child.poll() is None and frames(partial=True) == [("invocation", "test")]
-            sleep(0.01)
-        pending.rename(ready)
+    saver = marked_build("FailTheory", save_log)
+    try:
+        wait_until(lambda: bool(handles("save.log", "failed")), saver, save_log)
+        [saving] = handles("save.log", "failed")
+        assert generation(saving) == ready, saving
+        with call(saving, "once") as child:
+            wait_for("invocation", child)
+            until = monotonic() + 0.15
+            while monotonic() < until:
+                assert child.poll() is None and frames(partial=True) == [
+                    ("invocation", "test")
+                ]
+                sleep(0.01)
+            fcntl.lockf(lock, fcntl.LOCK_UN)
+            check(child, "completed", candidate)
+    finally:
         fcntl.lockf(lock, fcntl.LOCK_UN)
-        check(child, "completed", candidate)
+        assert saver.wait(timeout=30) != 0, save_log.read_text()
 phases = json.loads(record.read_text())["client_phases"]
 [waiting] = [phase for phase in phases if phase["name"] == "call-wait-save"]
 assert waiting["ended_at_ms"] > waiting["started_at_ms"], waiting
+
+if module_heaps:
+    [theory_module] = (cache / "theory-modules").glob("*/*-Parent-*.pmo")
+    assert any(
+        row.startswith("module ") and row.endswith(" " + theory_module.name)
+        for row in ready.read_text().splitlines()
+    ), ready.read_text()
+    theory_module.unlink()
+    with call(failed, "once") as child:
+        check(child, "unavailable")
+        assert json.loads(record.read_text())["local_hol_starts"] == 0

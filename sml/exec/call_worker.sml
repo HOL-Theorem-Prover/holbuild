@@ -38,7 +38,11 @@ fun write results tag text =
   let
     fun write_slice slice =
       if Word8VectorSlice.length slice = 0 then ()
-      else write_slice (Word8VectorSlice.subslice (slice, Posix.IO.writeVec (results, slice), NONE))
+      else
+        let
+          val count = Int.min (Word8VectorSlice.length slice, HolbuildBoundedOutput.max_write)
+          val written = Posix.IO.writeVec (results, Word8VectorSlice.subslice (slice, 0, SOME count))
+        in write_slice (Word8VectorSlice.subslice (slice, written, NONE)) end
     fun put bytes = write_slice (Word8VectorSlice.full (Byte.stringToBytes bytes))
   in
     put (Channel.header tag text);
@@ -53,21 +57,47 @@ fun wait_for_save stop gen =
   if Storage.file_exists gen then ()
   else
     (require_running stop;
-     if HolbuildFileLock.is_locked {path = gen ^ ".lock"}
+     if HolbuildFileLock.is_locked {path = Actions.probe_pending_path gen}
      then (OS.Process.sleep poll; wait_for_save stop gen)
      else if Storage.file_exists gen then ()
      else raise Ended (Unavailable "the saved generation is absent"))
 
 fun state_chain store family reference =
   let
-    val {states, ...} =
+    val {states, modules, ...} =
       Actions.probe_generation store family reference
       handle IO.Io _ => raise Ended (Unavailable "the saved generation is absent")
     val chain = map (Actions.store_path store family) (rev states)
   in
-    if List.all Storage.file_exists chain then map OS.FileSys.fullPath chain
+    if List.all Storage.file_exists chain then (map OS.FileSys.fullPath chain, modules)
     else raise Ended (Unavailable "the saved state's hierarchy is incomplete")
   end
+
+fun with_saved_modules stop chain modules launch =
+  let
+    fun unavailable () = raise Ended (Unavailable "the saved state's theory modules are missing or changed")
+    val loaded =
+      Actions.chain_module_ids chain
+      handle Fail _ => unavailable () | OS.SysErr _ => unavailable ()
+    val root = Base.module_stores ()
+    val stores = Redblackset.listItems (Redblackset.addList (Redblackset.empty String.compare,
+      List.filter (fn dir => Path.dir dir = root) (map (Path.dir o #2) loaded)))
+    val recorded = Redblackset.addList (Redblackset.empty String.compare,
+      map (fn {id, digest, file} => id ^ " " ^ digest ^ " " ^ file) modules)
+    fun module_row (id, path) =
+      if Actions.module_file_id path = SOME id
+      then Actions.module_id_hex id ^ " " ^ HolbuildHash.file_sha256 path ^ " " ^ Path.file path
+      else unavailable ()
+      handle IO.Io _ => unavailable () | OS.SysErr _ => unavailable ()
+    fun verify () =
+      Redblackset.equal (recorded, Redblackset.addList (Redblackset.empty String.compare, map module_row loaded))
+    fun pin [] = if verify () then launch () else unavailable ()
+      | pin (store :: rest) =
+          (require_running stop;
+           case HolbuildFileLock.try_acquire_shared_removable {path = HolbuildCache.module_store_lease_path store} of
+               SOME lock => finally (fn () => pin rest) (fn () => HolbuildFileLock.release lock)
+             | NONE => (OS.Process.sleep poll; pin (store :: rest)))
+  in pin stores end
 
 fun materialize dir chain (request : Request.t) =
   let
@@ -78,7 +108,7 @@ fun materialize dir chain (request : Request.t) =
       in
         if not (Storage.file_exists source) then raise Ended (Failed ("the cache has no blob " ^ sha))
         else
-          (Base.link_or_copy_file source destination;
+          (Base.copy_binary source destination;
            if HolbuildHash.file_sha256 destination = sha then ()
            else raise Ended (Failed ("the cache blob " ^ sha ^ " is corrupt")))
       end
@@ -110,11 +140,26 @@ fun kill_writers dir process =
       SOME group => signal (P.K_GROUP group) Posix.Signal.kill
     | NONE => Group.kill_child Posix.Signal.kill process
 
+fun group_has_helpers group =
+  let
+    val {status, output} = HolbuildSpawn.run
+      {program = "ps", args = ["-A", "-o", "pid=", "-o", "pgid=", "-o", "stat="], stderr = HolbuildSpawn.Merge}
+    val name = Group.pid_text group
+    fun live line =
+      case String.tokens Char.isSpace line of
+          [pid, pgid, state] => pgid = name andalso pid <> name andalso not (String.isPrefix "Z" state)
+        | _ => false
+  in
+    if status = P.W_EXITED then List.exists live (String.tokens (fn c => c = #"\n") output)
+    else raise Fail ("could not inspect call's process group: " ^ output)
+  end
+
 fun serve stop dir channel results admitted (process, reap) =
   let
-    val tree_gone = ref false
+    val output_closed = ref false
     val _ = Thread.fork (fn () =>
-      ((ignore (TextIO.inputAll (Unix.textInstreamOf process)) handle IO.Io _ => ()); tree_gone := true), [])
+      ((ignore (TextIO.inputAll (Unix.textInstreamOf process)) handle IO.Io _ => ()); output_closed := true), [])
+    fun ended () = !output_closed orelse Storage.file_exists (Path.concat (dir, "ended"))
     val child = ref NONE
     val stopping = ref NONE
     val forced = ref false
@@ -152,7 +197,6 @@ fun serve stop dir channel results admitted (process, reap) =
         | _ => raise Fail ("unknown call frame: " ^ tag)
     fun drain () =
       let
-        val ended = !tree_gone orelse Storage.file_exists (Path.concat (dir, "ended"))
         val _ =
           case (!stopping, !terminal) of
               (NONE, NONE) => Option.app request_stop (stop ())
@@ -163,7 +207,7 @@ fun serve stop dir channel results admitted (process, reap) =
                 if !forced orelse Time.< (Time.now (), at) then ()
                 else (kill_writers dir process; forced := true)
             | NONE => ()
-        val ready = ended
+        val ready = !forced orelse ended ()
       in
         case Channel.receive channel (if ready then Time.zeroTime else poll) of
             Channel.Closed => ()
@@ -171,13 +215,19 @@ fun serve stop dir channel results admitted (process, reap) =
           | Channel.Waiting => if ready then () else drain ()
       end
     fun settle until =
-      if !tree_gone then ()
-      else if Time.>= (Time.now (), until)
-      then (kill_writers dir process; settle_after_kill ())
+      if !forced orelse ended () then ()
+      else if Time.>= (Time.now (), until) then kill_writers dir process
       else (OS.Process.sleep poll; settle until)
-    and settle_after_kill () =
-      if !tree_gone then () else (OS.Process.sleep poll; settle_after_kill ())
-    fun finish () = (settle (Time.+ (Time.now (), stop_grace)); reap ())
+    fun finish urgent =
+      let
+        val _ = if urgent then kill_writers dir process else settle (Time.+ (Time.now (), stop_grace))
+        (* Keep the leader unreaped so its process group cannot be reused. *)
+        fun clean group =
+          if group_has_helpers group then
+            (signal (P.K_GROUP group) Posix.Signal.kill; OS.Process.sleep poll; clean group)
+          else ()
+        val _ = Option.app clean (read_group dir)
+      in reap () end
     fun failure () =
       let
         val input = BinIO.openIn (Path.concat (dir, "hol.log"))
@@ -198,9 +248,9 @@ fun serve stop dir channel results admitted (process, reap) =
               (SOME first, SOME last) => phase "call-last-result" first last
             | _ => ()
       in write results "status" (ending_text ending); ending end
-    val ending = answer () handle e => (kill_writers dir process; ignore (reap ()); raise e)
+    val ending = answer () handle e => (ignore (finish true); raise e)
   in
-    {ending = ending, status = finish ()}
+    {ending = ending, status = finish false}
   end
 
 fun environment (request : Request.t) =
@@ -242,7 +292,7 @@ fun start tc request stop results chain =
             fun launch_child run =
               let
                 val script =
-                  "printf '%s\\n' \"$$\" > " ^ quote (Path.concat (dir, "group")) ^ "; exec 3>&1;\n" ^
+                  "printf '%s\\n' \"$$\" > " ^ quote (Path.concat (dir, "group")) ^ ";\n" ^
                   HolbuildToolchain.child_script (("HOLBUILD_CALL_API=" ^ api) :: environment request)
                     (SOME HolbuildBuildExecTheoryCache.theory_child_oom_score)
                     dir argv run (Path.concat (dir, "hol.log")) NONE ^
@@ -273,7 +323,7 @@ fun run tc (request : Request.t) results_path =
             Option.mapPartial (fn t => if Time.>= (Time.now (), t) then SOME Limit else NONE) deadline
     val {family, reference, saved} = #point request
     val store = Storage.share_store (HolbuildCache.cache_root ())
-    val gen = Actions.store_path store family (reference ^ ".gen")
+    val gen = Actions.probe_generation_path store family reference
     fun call results =
       let
         val _ = write results "invocation" (#invocation request)
@@ -285,7 +335,12 @@ fun run tc (request : Request.t) results_path =
             val _ = HolbuildToolchain.time_phase "call-wait-save" (fn () => if ready then () else wait_for_save stop gen)
           in
             Storage.with_store_family_lease store family (fn () =>
-              start tc request stop results (HolbuildToolchain.time_phase "call-pin" (fn () => state_chain store family reference)))
+              let val pin_start = Time.now ()
+                  val (chain, modules) = state_chain store family reference
+              in
+                with_saved_modules stop chain modules (fn () =>
+                  (phase "call-pin" pin_start (Time.now ()); start tc request stop results chain))
+              end)
           end
         fun early ending = (write results "status" (ending_text ending); ending)
       in

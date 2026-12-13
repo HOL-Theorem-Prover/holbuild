@@ -578,7 +578,7 @@ per line.
 - `arguments=` gives the SHA-256 of the byte string passed to the solver.
 - Each `module=SHA256 NAME` or `data=SHA256 NAME` names a blob in the local
   cache at `blobs/SHA256`. Names are distinct single path components.
-  The worker pins them under `files/NAME` relative to the solver's working
+  The worker copies them under `files/NAME` relative to the solver's working
   directory and loads the modules in request order.
 - `cores=` is the solver's core budget, defaulting to 1. `limits=` is the
   solver's own limit string, defaulting to empty. The entry can read them
@@ -597,7 +597,8 @@ type input =
    emit : result -> unit}
 ```
 
-Compile the entry against the same HOL base as the saved point. When using
+`focused` marks the goals the saved step applies to. Compile the entry
+against the same HOL base as the saved point. When using
 `PolyML.SaveState.saveDependentModule`, include the base state's ID from
 `PolyML.SaveState.showHierarchyWithIds ()` as a dependency with an empty
 path. That lets the module share the loaded kernel's term types. Use
@@ -612,16 +613,16 @@ payloads.
 - `completed` when the entry returned. This is the only zero exit status.
 - `cancelled` on SIGTERM, `interrupted` on SIGINT, or `limit` on wall expiry.
 - `unavailable WHY` when the named generation never saved a state or its
-  saved hierarchy is absent.
+  saved hierarchy or theory modules are missing.
 - `failed WHY` when the solver raised or HOL exited early.
 
-A call waits for a generation while the saver holds its publication lock.
+A call waits while the saver has marked the named generation as pending.
 It opens the exact saved hierarchy once the ready record appears. If the
 save ends without a ready record the call returns `unavailable`. A stop
 interrupts the solver and continues draining complete frames. After a
 two-second grace period it kills any remaining writers. The call writes
 the final status after draining and retains the checkpoint lease until
-its child processes are gone.
+its process group has finished.
 
 The command record uses `"kind":"call"` and includes the timings for finding
 the state, waiting for the save, pinning the hierarchy, memory admission,

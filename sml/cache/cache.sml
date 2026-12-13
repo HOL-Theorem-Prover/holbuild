@@ -26,6 +26,15 @@ fun remove_unheld_action_lock root key =
     (HolbuildFSCacheBackend.action_lock (filesystem_cache root) key)
 fun action_locks_dir root = HolbuildFSCacheBackend.action_locks_dir (filesystem_cache root)
 fun theory_modules_dir root = Path.concat(root, "theory-modules")
+fun module_store_lease_path store = Path.concat (store, "pin.lock")
+
+fun try_with_module_store_mutation store f =
+  case HolbuildFileLock.try_acquire_removable {path = module_store_lease_path store} of
+      NONE => NONE
+    | SOME lock =>
+        (SOME (f () before HolbuildFileLock.release lock))
+        handle e => (HolbuildFileLock.release lock; raise e)
+
 fun analysis_dir root = Path.concat(root, "analysis")
 fun action_dir root key = HolbuildFSCacheBackend.action_dir (filesystem_cache root) key
 fun action_manifest root key = HolbuildFSCacheBackend.action_manifest (filesystem_cache root) key
@@ -304,6 +313,22 @@ fun remove_stale_children stage cutoff dir =
         if stale cutoff path then (defer_tree path; (removed + 1, true)) else (removed, false))
     0
 
+fun remove_stale_module_stores root cutoff =
+  let
+    fun vacate path =
+      let val gone = Path.concat (tmp_dir root, Path.file path ^ "." ^ HolbuildTempPath.suffix ())
+      in File.ensure_parent gone; FS.rename {old = path, new = gone}; defer_tree gone end
+      handle e => if missing_entry e andalso not (entry_exists path) then () else raise e
+    fun remove path =
+      if is_dir_entry path then isSome (try_with_module_store_mutation path (fn () => vacate path))
+      else (remove_file path; true)
+  in
+    gc_stage "theory modules" (children (theory_modules_dir root))
+      (fn (path, count) =>
+        if stale cutoff path andalso remove path then (count + 1, true) else (count, false))
+      0
+  end
+
 fun is_regular_entry path =
   Posix.FileSys.ST.isReg (Posix.FileSys.lstat path) handle OS.SysErr _ => false
 
@@ -501,7 +526,7 @@ fun collect_root root days gc_lock : gc_counts =
     val cutoff = retention_cutoff days
     val _ = HolbuildFSCacheBackend.reset_growth (filesystem_cache root)
     val tmp = remove_stale_children "tmp" cutoff (tmp_dir root)
-    val modules = remove_stale_children "theory modules" cutoff (theory_modules_dir root)
+    val modules = remove_stale_module_stores root cutoff
     val analysis = remove_stale_children "analysis" cutoff (analysis_dir root)
     val locks = remove_obsolete_action_lock_dirs cutoff (locks_dir root) (gc_lock_path root)
                   (fn () => mark_flat_action_locks_drained gc_lock)

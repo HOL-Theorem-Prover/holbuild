@@ -62,14 +62,7 @@ fun run () =
       in (f () handle e => (release (); raise e)) before release () end
     fun emit {checked, text} =
       if serial (fn () =>
-        (let val tag = if checked then "checked" else "candidate"
-         in
-           if OS.Process.getEnv "HOLBUILD_TEST_CALL_TRUNCATE_FRAME" = SOME text then
-             (send sock (frame_header tag text);
-              send sock (String.substring (text, 0, size text div 2));
-              Posix.Process.kill (Posix.Process.K_PROC (Posix.ProcEnv.getpid ()), Posix.Signal.kill))
-           else send_frame tag text
-         end;
+        (send_frame (if checked then "checked" else "candidate") text;
          Byte.bytesToString (Socket.recvVec (sock, 1)))) = "A" then ()
       else raise Thread.Interrupt
     fun run_entry () =

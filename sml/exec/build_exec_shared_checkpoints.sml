@@ -768,7 +768,7 @@ struct
               val _ = if HolbuildHash.valid_sha256 identity andalso HolbuildHash.valid_sha256 generation
                       then () else raise Base.Error "invalid probe generation reference"
               val reference = identity ^ "." ^ generation
-              val {continuation_ok, timeouts, source_name_key, parents, states} =
+              val {continuation_ok, timeouts, source_name_key, parents, states, ...} =
                 TheoryActions.probe_generation store family reference
               val _ = if source_name_key = expected_source_name then ()
                       else raise Base.Error "probe point generation has a different source name"

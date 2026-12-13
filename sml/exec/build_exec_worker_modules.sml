@@ -480,6 +480,13 @@ fun fetch_heap_modules remote tc wanted =
     val store = Base.module_store tc
     val staging = Actions.store_temp (OS.Path.concat (store, ".heap-modules"))
     val deadline = Time.+ (Time.now (), Shared.shared_heap_wait)
+    val installing = Mutex.mutex ()
+    fun replace tmp file =
+      (Mutex.lock installing;
+       (ignore (HolbuildCache.try_with_module_store_mutation store
+         (fn () => OS.FileSys.rename {old = tmp, new = OS.Path.concat (store, file)}))
+        before Mutex.unlock installing)
+       handle e => (Mutex.unlock installing; raise e))
     fun fetch ((sha, file, id), other_id, lost) =
       if not (module_request_fits deadline) then ()
       else
@@ -493,7 +500,7 @@ fun fetch_heap_modules remote tc wanted =
         in
           case get () of
               HolbuildCacheBackend.Hit =>
-                if Actions.module_file_has_id (id, tmp) then OS.FileSys.rename {old = tmp, new = OS.Path.concat (store, file)}
+                if Actions.module_file_has_id (id, tmp) then replace tmp file
                 else (other_id := true; Base.remove_file tmp)
             | HolbuildCacheBackend.Miss => (lost := true; Base.remove_file tmp)
             | _ => Base.remove_file tmp
