@@ -16,7 +16,7 @@ structure HolbuildProbePoints =
 struct
 
 type config = {points_dir : string, generations_dir : string, family : string, file_hash : string, source_name_key : string,
-               deps_key : string, runtime : string, generation : string, action : string, attempt : string,
+               deps_key : string, runtime : string, generation : string, action : string, attempt : string, lease : string,
                proof_timeout : string, heavy_tactic_timeout : string, declaration_limit : int,
                standalone_failed_prefix_depth : int option, tactic_spans : (int, int * int) Binarymap.dict}
 
@@ -78,7 +78,8 @@ fun load stage_dir =
         SOME {points_dir = field "points_dir", generations_dir = field "generations_dir", family = field "family",
               file_hash = field "file", deps_key = field "deps", runtime = field "runtime", source_name_key = field "source_name_key",
               generation = generation (field "inputs") (String.fields (fn c => c = #",") (field "plumbing")),
-              action = field "action", attempt = field "attempt", proof_timeout = field "proof_timeout",
+              action = field "action", attempt = field "attempt", lease = field "lease",
+              proof_timeout = field "proof_timeout",
               heavy_tactic_timeout = field "heavy_tactic_timeout",
               declaration_limit = valOf (Int.fromString (field "declaration_limit")),
               standalone_failed_prefix_depth = Int.fromString (field "standalone_failed_prefix_depth"),
@@ -250,7 +251,8 @@ fun handle_line (config : config) (point : point) visit identity gen state =
        ("goal", escape (#goal point)),
        ("file", #file_hash config), ("deps", #deps_key config), ("runtime", #runtime config),
        ("family", #family config), ("point", identity), ("gen", gen), ("state", state), ("note", #note point),
-       ("action", #action config), ("attempt", #attempt config)]
+       ("action", #action config), ("attempt", #attempt config)] @
+      (if #lease config = "" then [] else [("lease", #lease config)])
   in
     "holbuild probe-point" ^ String.concat (map (fn (key, value) => "\t" ^ key ^ "=" ^ value) fields) ^ "\n"
   end

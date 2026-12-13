@@ -34,6 +34,8 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from remote_exec import coordinator as coordinator_module
+from remote_exec.coordinator import call_queries as calls
+from remote_exec.coordinator import calls as call_service
 from remote_exec.coordinator import records as r
 from remote_exec.coordinator import sql
 
@@ -42,6 +44,11 @@ from remote_exec.coordinator import sql
 ACTIONS, ROOTS, FAN = 5000, 1500, 48
 # Finished batches of the last few days, without actions: a busy fleet finishes thousands an hour.
 FINISHED_BATCHES = 50_000
+READY_CALL, RETAINED_CALL, NEW_CALL = (UUID(int=100 + i) for i in range(3))
+CALL_TOKEN, ANCHOR_TOKEN = UUID(int=103), UUID(int=104)
+REQUEST_SHA = "a" * 64
+CALL_CONTROL = '{"pending":true,"target":"saver","outcome":"on_host","off_host":false}'
+
 
 
 def key(i: int, build: str = "") -> str:
@@ -281,6 +288,8 @@ async def seed(engine: AsyncEngine) -> Fleet:
             )
         )
     async with engine.begin() as connection:
+        await seed_calls(connection, fresh)
+    async with engine.begin() as connection:
         since = int(await connection.scalar(sa.text("SELECT CAST(pg_current_xact_id() AS text)")))
         await connection.execute(
             sa.text("UPDATE actions SET log_sha256 = 'log' WHERE batch_id = :id AND input_key = ANY(:keys)"),
@@ -289,6 +298,33 @@ async def seed(engine: AsyncEngine) -> Fleet:
     return Fleet(
         engine, parents, fresh, steady, old, arrival, steady_arrival, token, expired, since,
         running_tokens, plain_tokens, follower,
+    )
+
+
+async def seed_calls(connection: sa.ext.asyncio.AsyncConnection, anchor_batch: UUID) -> None:
+    for call_id in (READY_CALL, RETAINED_CALL, NEW_CALL):
+        await connection.execute(r.store_batch(
+            call_id, "call", None, 0, None, None, calls.ACTIVE, fail_fast=False, running=call_id != RETAINED_CALL,
+        ))
+    for call_id in (READY_CALL, RETAINED_CALL):
+        request = {"call_id": call_id, "request_sha": REQUEST_SHA}
+        await connection.execute(calls.CREATE_CARRIER, {**request, "control": CALL_CONTROL})
+        await connection.execute(calls.PUT_REQUEST, {**request, "request": b"call request"})
+    reading = r.ClaimReading("saver", 0, ["standard"], datetime.now(UTC), None)
+    grant = r.Grant(
+        CALL_TOKEN, READY_CALL, calls.ACTION, REQUEST_SHA, "run", "worker", reading,
+        reading.at, False, None, None, "saver", None, None,
+    )
+    await r.record_grant(connection, grant, 60)
+    await connection.execute(
+        sa.text(
+            "INSERT INTO attempts (attempt_token, batch_id, action_key, spec_sha256, class, host, worker, tiers, "
+            "leased_at) VALUES (:token, :batch, :action, :spec, 'build', 'saver', 'origin', ARRAY['standard'], now())"
+        ),
+        {"token": ANCHOR_TOKEN, "batch": anchor_batch, "action": key(0), "spec": REQUEST_SHA},
+    )
+    await connection.execute(
+        calls.APPEND_FRAME, {"call_id": READY_CALL, "token": CALL_TOKEN, "seq": 0, "cursor": 1, "content": b"proof"},
     )
 
 
@@ -327,7 +363,7 @@ async def observations() -> AsyncIterator[AsyncEngine]:
 
 def module_statements() -> dict[str, sa.Executable]:
     statements: dict[str, sa.Executable] = {}
-    for source in (coordinator_module, r, sql):
+    for source in (coordinator_module, r, sql, calls):
         for name, value in vars(source).items():
             if name.isupper() and not name.startswith('_') and isinstance(value, sa.Executable):
                 assert name not in statements, f"duplicate module statement {source.__name__}.{name}"
@@ -340,20 +376,20 @@ def inline_statements() -> set[str]:
     whose text isn't a literal fails, as does a module-level assignment of one that isn't a module statement: their
     statements can't be matched to a budget."""
     texts = set()
-    for source in (coordinator_module, sql):
+    for source in (coordinator_module, sql, calls, call_service):
         path = Path(source.__file__)
         for top in ast.parse(path.read_text()).body:
-            calls = [
+            text_calls = [
                 node
                 for node in ast.walk(top)
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "text"
             ]
             if isinstance(top, ast.Assign) and len(top.targets) == 1 and isinstance(top.targets[0], ast.Name):
-                assert not calls or isinstance(vars(source).get(top.targets[0].id), sa.TextClause), (
+                assert not text_calls or isinstance(vars(source).get(top.targets[0].id), sa.TextClause), (
                     f"{path.name}:{top.lineno}: not a module statement"
                 )
                 continue
-            for node in calls:
+            for node in text_calls:
                 (argument,) = node.args
                 assert isinstance(argument, ast.Constant), (
                     f"{path.name}:{node.lineno}: sa.text of a computed string; make it a module-level statement"
@@ -684,6 +720,32 @@ STATEMENTS = [
     Statement(sql.CANCEL_UNFINISHED, lambda f: {"id": f.fresh}, 10_000),
     Statement(sql.REVOKE_BATCH_LEASES, lambda f: {"id": f.fresh}, 5_000),
     Statement(sql.REFRESH_REQUEUED_CHILDREN, lambda f: {"batch_id": f.fresh, "keys": f.arrival.keys("running")[:1]}, 14_000),
+    # Calls share the batches and leases above. Only the protocol reads these results and request bytes.
+    Statement(calls.APPEND_FRAME,
+              lambda f: {"call_id": READY_CALL, "token": CALL_TOKEN, "seq": 1, "cursor": 2, "content": b"proof"}, 12),
+    Statement(calls.ATTEMPT_EXISTS, lambda f: {"call_id": READY_CALL, "token": CALL_TOKEN}, 8),
+    Statement(calls.BATCH_END, lambda f: {"call_id": READY_CALL, "state": "done", "failure": None}, 8),
+    Statement(calls.CALLS_READY, lambda f: {"host": "saver"}, 24),
+    Statement(calls.CARRIER_END, lambda f: {"call_id": READY_CALL, "state": "done"}, 8),
+    Statement(calls.COLLECT_FRAMES, lambda f: {"call_id": READY_CALL}, 8),
+    Statement(calls.CREATE_CARRIER,
+              lambda f: {"call_id": NEW_CALL, "request_sha": REQUEST_SHA, "control": CALL_CONTROL}, 8),
+    Statement(calls.DROP_REQUEST, lambda f: {"call_id": READY_CALL}, 8),
+    Statement(calls.FIND_ANCHOR, lambda f: {"token": ANCHOR_TOKEN, "action": key(0)}, 8),
+    Statement(calls.FRAME_CURSOR, lambda f: {"call_id": READY_CALL, "token": CALL_TOKEN, "seq": 0}, 8),
+    Statement(calls.LAST_CLAIM, lambda f: {"call_id": READY_CALL}, 8),
+    Statement(calls.LEASE_END, lambda f: {"call_id": READY_CALL, "token": CALL_TOKEN}, 8),
+    Statement(calls.LOCK_CALL, lambda f: {"call_id": READY_CALL}, 8),
+    Statement(calls.MARK_COLLECTED, lambda f: {"call_id": RETAINED_CALL}, 8),
+    Statement(calls.METRICS, lambda f: {}, 2 * (FINISHED_BATCHES + 30)),
+    Statement(calls.NOTIFY, lambda f: {"call_id": READY_CALL}, 8),
+    Statement(calls.PAGE, lambda f: {"call_id": READY_CALL, "cursor": 0}, 20),
+    Statement(calls.PINS, lambda f: {"call_ids": [READY_CALL, f.old]}, 12),
+    Statement(calls.PUT_REQUEST, lambda f: {"call_id": NEW_CALL, "request_sha": REQUEST_SHA, "request": b"body"}, 8),
+    Statement(calls.READ_CALL, lambda f: {"call_id": READY_CALL}, 8),
+    Statement(calls.READ_REQUEST, lambda f: {"call_id": READY_CALL, "request_sha": REQUEST_SHA}, 8),
+    Statement(calls.RESULT_COUNT, lambda f: {}, 8),
+    Statement(calls.SET_CONTROL, lambda f: {"call_id": READY_CALL, "control": CALL_CONTROL}, 8),
     # deadline
     Statement("SELECT EXISTS (SELECT 1 FROM leases WHERE batch_id = :id)", lambda f: {"id": f.fresh}, 100),
     Statement("UPDATE batches SET failure = :failure WHERE id = :id", lambda f: {"id": f.fresh, "failure": "d"}, 100),

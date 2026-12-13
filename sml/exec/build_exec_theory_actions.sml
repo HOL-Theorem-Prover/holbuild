@@ -380,10 +380,12 @@ fun probe_inputs tc (action : Base.theory_action) =
      map HolbuildHash.file_sha256 (!TheoryCache.scratch_input_paths))
 
 (* HOME is the host's own only where the action runs in a private home. *)
+val probe_lease_env = "HOLBUILD_PROBE_LEASE"
+
 fun probe_plumbing () =
   ["TMPDIR=", "TMP=", "TEMP=", "PWD=", "OLDPWD=", "_=", "HOLBUILD_ACTION_ROOT=",
    "HOLBUILD_TOOL_CACHE_DIR=", "HOLBUILD_SCRATCH_INPUT=", "HOLBUILD_EARLY_FAILURE=",
-   "HOLBUILD_SOURCE_LOAD_CONTEXT=", Base.report_missing_loads_env ^ "="] @
+   "HOLBUILD_SOURCE_LOAD_CONTEXT=", Base.report_missing_loads_env ^ "=", probe_lease_env ^ "="] @
   (if HolbuildActionSandbox.active () then ["HOME="] else []) @
   HolbuildPlanRecord.execution_env_prefixes
 
@@ -1034,7 +1036,8 @@ fun run_theory_action_once check_cancelled observe_child observe_checked early_f
                                    tactic_span theorem_start tactic_start tactic_end) boundaries @
                             map (fn ({definition_start, tactic_start, tactic_end, ...} : HolbuildTheoryCheckpoints.termination) =>
                                    tactic_span definition_start tactic_start tactic_end) termination_diagnostics),
-                       "attempt=" ^ probe_attempt]))
+                       "attempt=" ^ probe_attempt,
+                       "lease=" ^ getOpt (OS.Process.getEnv probe_lease_env, "")]))
       else ()
     val termination_repl = ProofSetup.termination_repl_output policy (SOME timeout_marker)
     fun clear_termination_repl () = Option.app Base.remove_checkpoint termination_repl

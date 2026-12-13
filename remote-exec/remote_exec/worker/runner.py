@@ -639,6 +639,7 @@ def _start_action(
     heap_mb = effective_max_heap(args, max_heap_mb) or args.max_heap or DEFAULT_MAX_HEAP_MB
     stepped = time.monotonic()
     env = exec_action_env(version=version, discovery_config=releases.discovery_config)
+    env["HOLBUILD_PROBE_LEASE"] = claim.attempt_token
 
     @contextlib.contextmanager
     def starting() -> Iterator[telemetry.PendingStart | None]:

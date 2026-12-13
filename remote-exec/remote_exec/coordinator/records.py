@@ -69,6 +69,7 @@ action_descendants = sa.column("descendant_count", integer)
 action_remaining = sa.column("remaining_deps", integer)
 action_theory = sa.column("theory", string)
 action_tier = sa.column("tier", string)
+action_display_timings = sa.column("display_timings", JSONB())
 actions = sa.table(
     "actions",
     action_batch,
@@ -86,7 +87,7 @@ actions = sa.table(
     action_depth,
     action_last_claimed,
     sa.column("finished_at", ts),
-    sa.column("display_timings", JSONB()),
+    action_display_timings,
     sa.column("worker", string),
     action_descendants,
 )

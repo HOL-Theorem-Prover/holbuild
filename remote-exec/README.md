@@ -1483,6 +1483,8 @@ coordinator that uses the table, so that its rollback image already knows
 downgrade to `0022` using the migration image. The downgrade drops the table
 and any rows in it.
 
+[Proof calls over HTTP](CALLS.md) documents the versioned call protocol.
+
 ## Local test fleet
 
 `local-fleet` runs a command against a private fleet built from one holbuild

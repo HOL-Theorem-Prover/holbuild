@@ -17,6 +17,7 @@ from uuid import UUID
 
 import sqlalchemy as sa
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi import Path as PathParameter
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, SecretStr, model_validator
@@ -26,10 +27,24 @@ from remote_exec.auth import cache_discovery_token
 from remote_exec.coordinator import (
     DATABASE_UNAVAILABLE,
     ActionStatus,
+    CallClaim,
+    CallError,
+    CallFinish,
+    CallFrame,
+    CallHeartbeat,
+    CallId,
+    CallMetrics,
+    CallRequest,
+    CallTail,
     CheckSummary,
+    Collected,
     Coordinator,
+    Cursor,
+    CursorAck,
     HostReport,
     PhaseReport,
+    PinQuery,
+    PinRelease,
     ResultMismatch,
     Settings,
     is_auth_failure,
@@ -195,10 +210,14 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
         await coordinator.record_startup()
         sweeper = asyncio.create_task(sweep_forever())
         spans = asyncio.create_task(spans_forever())
+        calls_listener = asyncio.create_task(coordinator.calls.listen())
         summarizer = asyncio.create_task(summarize_forever())
         try:
             yield
         finally:
+            calls_listener.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await calls_listener
             summarizer.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await summarizer
@@ -249,6 +268,80 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
     async def database_busy(request: Request, error: Exception) -> JSONResponse:
         logger.warning("%s %s: no database connection came free: %s", request.method, request.url.path, error)
         return JSONResponse({"detail": "database busy"}, status_code=503, headers={"Retry-After": "5"})
+
+    @app.exception_handler(CallError)
+    async def call_error(_request: Request, error: CallError) -> JSONResponse:
+        return JSONResponse(dict(detail=str(error)), status_code=error.status)
+
+    @app.post("/v1/calls", status_code=201, dependencies=client)
+    async def submit_call(request: Request) -> CallId:
+        return await coordinator.calls.submit(CallRequest.parse(await text_body(request)))
+
+    @app.get("/v1/calls/metrics", dependencies=client)
+    async def call_metrics() -> CallMetrics:
+        return await coordinator.calls.metrics()
+
+    @app.get("/v1/calls/{call_id}/follow", dependencies=client)
+    async def follow_call(call_id: UUID, cursor: Cursor = 0) -> StreamingResponse:
+        stream = coordinator.calls.follow(call_id, cursor)
+        first = await anext(stream)
+
+        async def lines() -> AsyncIterator[str]:
+            async with contextlib.aclosing(stream):
+                yield "\n" if first is None else first.model_dump_json() + "\n"
+                async for line in stream:
+                    yield "\n" if line is None else line.model_dump_json() + "\n"
+
+        return StreamingResponse(lines(), media_type="application/x-ndjson")
+
+    @app.post("/v1/calls/{call_id}/collect", dependencies=client)
+    async def collect_call(call_id: UUID, body: CursorAck) -> Collected:
+        return await coordinator.calls.collect(call_id, body.cursor)
+
+    @app.post("/v1/calls/{call_id}/cancel", dependencies=client)
+    async def cancel_call(call_id: UUID) -> CallTail:
+        return await coordinator.calls.cancel(call_id)
+
+    @app.post("/v1/call-work/claim", dependencies=worker, response_model=None)
+    async def claim_call(body: WorkerRequest, request: Request) -> CallClaim | Response:
+        if body.host is None:
+            raise HTTPException(422, "call claims require a host report")
+        arrived = datetime.now(UTC)
+        tiers = [body.tier, *(tier for tier in body.also_claim if tier != body.tier)]
+        coordinator.report_worker(
+            body.host.id, body.worker, tiers, idle=True, kind=body.kind, host_workers=body.host_workers,
+            host_report=body.host,
+        )
+        claim = await coordinator.calls.claim(body.host, tiers, body.worker, body.kind)
+        await coordinator.release_unheld(body.worker, None if claim is None else str(claim.attempt_token), arrived)
+        if claim is None or await request.is_disconnected():
+            if claim is not None:
+                await coordinator.give_back_call(claim)
+            return Response(status_code=204)
+        return claim
+
+    @app.post("/v1/call-work/pins", dependencies=worker)
+    async def call_pins(body: PinQuery) -> PinRelease:
+        return await coordinator.calls.pins(body.call_ids)
+
+    @app.post("/v1/call-work/{call_id}/{attempt_token}/heartbeat", dependencies=worker)
+    async def call_heartbeat(call_id: UUID, attempt_token: UUID, body: HeartbeatRequest | None = None) -> CallHeartbeat:
+        stop = await coordinator.calls.stop_requested(call_id, attempt_token)
+        if body is not None and body.host is not None:
+            coordinator.report_host(body.host)
+        if not await coordinator.heartbeat(attempt_token, draining=body is not None and body.draining):
+            raise CallError("lease_revoked", 409)
+        return CallHeartbeat(lease_s=settings.lease_seconds, stop=stop)
+
+    @app.post("/v1/call-work/{call_id}/{attempt_token}/frames/{seq}", dependencies=worker)
+    async def call_frame(
+        call_id: UUID, attempt_token: UUID, body: CallFrame, seq: int = PathParameter(ge=0, le=MAX_PG_INT),
+    ) -> CursorAck:
+        return CursorAck(cursor=await coordinator.calls.append(call_id, attempt_token, seq, body))
+
+    @app.post("/v1/call-work/{call_id}/{attempt_token}/finish", dependencies=worker)
+    async def finish_call(call_id: UUID, attempt_token: UUID, body: CallFinish) -> CallTail:
+        return await coordinator.calls.finish(call_id, attempt_token, body)
 
     @app.post("/v1/batches", status_code=201, dependencies=client)
     async def submit(

@@ -1,0 +1,107 @@
+# Proof calls over HTTP
+
+A call runs a solver at a point of a checked proof. The coordinator grants a
+worker a lease and stores the worker's results as they arrive. A client can
+follow the call before the worker finishes and can reconnect to any coordinator
+that serves the same database.
+
+The call protocol uses `/v1/calls` with the usual client bearer token and
+`/v1/call-work` with the usual worker bearer token. The reference client is
+`holbuild call --remote-exec` once the fleet client and worker are installed.
+Clients that make many calls can keep an HTTP connection and speak the protocol
+directly.
+
+## Submit
+
+`POST /v1/calls` takes the UTF-8 `holbuild-call-request-v1` request used by
+`holbuild call`. Its first line is the version, followed by one `key=value`
+per line.
+
+- `invocation` is a client-generated ID. Reuse it when retrying the same call.
+  A retry joins the original submission and returns the same call ID.
+- `handle` is the complete `holbuild probe-point` line from a marked check.
+  The handle includes `lease`, the fleet attempt UUID used for routing.
+  Supply `file` and `deps` separately with the checked source digest and
+  dependency identity the caller expects.
+- A replay request supplies `location` in place of `handle`. It names the
+  proof location for the replay worker and carries the original `action` and
+  fleet lease UUID as `attempt`, with their `checked-file` and `checked-deps` identities.
+- `entry` names the qualified SML function. `arguments` is the SHA-256 of
+  its arguments blob. Each `module` and `data` line contains `SHA256 NAME`.
+  A producer reference is `producer-data=KEY OUTPUT NAME`, with the
+  SHA-256 producer key, the producer's output name, and the file name.
+- `cores` defaults to one. `limits` is the solver's limit text. `wall`
+  is an optional overall solver time limit in positive integer seconds.
+
+A successful submission returns HTTP 201 with `{"call_id":"<uuid>"}`.
+A stale identity or unknown source attempt returns HTTP 409 with
+`detail: "stale_handle"`. The coordinator checks these again before it grants
+the work. The worker checks the actual point state before it starts the solver.
+Replay and producer references require workers that implement those operations.
+
+## Follow, cancel and collect
+
+`GET /v1/calls/{call_id}/follow?cursor=N` streams newline-delimited JSON.
+Start at cursor zero. On reconnect use the last durably accepted cursor.
+Blank lines keep the stream open while the call is quiet.
+
+A frame line has `type: "frame"`, `cursor`, `attempt_token`, `seq` and a
+`frame` object. The object's `kind` is `candidate` or `checked` and
+`content` is the Base64 encoding of the bytes delivered by the solver.
+Cursors increase in database commit order across all attempts of the call.
+
+The terminal line has `type: "tail"`, `cursor`, `state`, `outcome`,
+`off_host` and `collected`. The state is `done`, `failed` or `cancelled`.
+An older attempt can still append a complete frame after the terminal line.
+Use collection to learn whether any such frames have committed.
+
+`POST /v1/calls/{call_id}/cancel` requests cancellation. For a running attempt,
+its next heartbeat asks it to stop and the call stays open while the worker
+drains its frames. A call with no running attempt becomes cancelled immediately.
+
+Once the client has durably accepted the results and verified or dropped each
+candidate it will use, it posts `{"cursor":N}` to
+`/v1/calls/{call_id}/collect`. The response has `cursor` and `collected`.
+If a later frame has committed or the call is still running, collection returns
+`collected: false`. Follow from the last accepted cursor and try again. A
+successful collection deletes the frame rows and releases the state pin.
+The batch status remains. A retry returns `collected: true`, and a frame
+posted after collection receives HTTP 410 with `detail: "call_collected"`.
+
+Uncollected results expire with their ordinary batch under
+`REMOTE_EXEC_RETENTION_HOURS`. The default is 168 hours.
+
+## Worker operations
+
+- `POST /v1/call-work/claim` takes a worker report in the same shape as the
+  build claim. Check host memory before asking and report a refusal with
+  `host.memory_short: true`. The reply is HTTP 204 when no call can be
+  granted. A grant supplies `call_id`, `attempt_token`, `lease_s`,
+  `source_attempt`, `source_spec_sha256`, the original `request` and
+  `off_host`.
+- `POST /v1/call-work/{call_id}/{attempt_token}/heartbeat` takes the usual
+  heartbeat body. A live lease returns `lease_s` and `stop`. A true
+  `stop` requests a drain. A revoked lease returns HTTP 409.
+- `POST /v1/call-work/{call_id}/{attempt_token}/frames/{seq}` takes a frame
+  object as above. Number frames from zero for each attempt. Keep the same
+  attempt, sequence and frame when retrying. The acknowledgement
+  `{"cursor":N}` is sent after the commit. A repeated frame gets its original
+  cursor, including when the attempt's lease is gone.
+- `POST /v1/call-work/{call_id}/{attempt_token}/finish` takes `outcome`
+  (`done`, `failed`, `cancelled`, `stale_handle`, `unavailable` or `memory_refused`)
+  and optional booleans `replayed` and `saved`. A save must come from a
+  replay. Send finish after draining the child. The newest attempt may set the
+  call's status. `unavailable` reports that the named generation cannot be
+  opened. `memory_refused` returns the call for another worker.
+- `POST /v1/call-work/pins` takes `{"call_ids":[...]}` and returns
+  `{"release":[...]}` for the collected or expired calls in the list.
+
+The host that ran the source attempt has first access through repeat-check
+routing. A refusal, lack of room for the repeat, or expiry of the placement hold
+opens the call to ordinary workers elsewhere. A call counts against the same
+host room as a check.
+
+`GET /v1/calls/metrics` reports retained outcomes and frame rows.
+`off_host` counts terminal calls whose last grant was away from the state host,
+including replays and failures. `stale_handle` includes workers reporting an
+unavailable generation and stale submit rejections counted in this process.

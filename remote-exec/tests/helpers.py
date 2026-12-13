@@ -30,7 +30,7 @@ D1 = "d" * 64
 D2 = "e" * 64
 
 
-SqlScalar = str | int | float | UUID | datetime | timedelta | None
+SqlScalar = str | bytes | int | float | UUID | datetime | timedelta | None
 SqlParameter = SqlScalar | Sequence[SqlScalar | tuple[SqlScalar, ...]]
 
 
