@@ -264,11 +264,14 @@ val probe_config_file = ".holbuild/probe-points"
 val probe_handles_file = "handles"
 val proof_executions_file = "executions"
 val probe_failed_file = "failed"
+val probe_metadata_limit = 16 * 1024 * 1024
 
 (* Worker uploads retain the last 48 MiB, including this entire footer. *)
 val proof_log_footer_limit = 47 * 1024 * 1024
 
-fun read_probe_sidecar path limit =
+val proof_log_footer_overflow = "the proof timing and probe points exceed the retained log tail"
+
+fun read_probe_sidecar path limit overflow =
   let
     val invalid = Error ("not a regular probe file: " ^ OS.Path.file path)
     fun regular status = if Posix.FileSys.ST.isReg status then status else raise invalid
@@ -279,7 +282,7 @@ fun read_probe_sidecar path limit =
         fun chunks remaining parts =
           case TextIO.inputN (input, Int.min (65536, remaining + 1)) of
               "" => String.concat (rev parts)
-            | part => if size part > remaining then raise Error "the proof timing and probe points exceed the retained log tail"
+            | part => if size part > remaining then raise Error overflow
                       else chunks (remaining - size part) (part :: parts)
       in
         HolbuildFileUtil.with_input_stream input (fn _ =>
@@ -324,7 +327,7 @@ fun read_proof_executions path =
                List.exists (fn state => status = state) ["finished", "failed", "retried"]
             then status else raise invalid
         | _ => raise invalid
-    val text = read_probe_sidecar path proof_log_footer_limit
+    val text = read_probe_sidecar path proof_log_footer_limit proof_log_footer_overflow
     val _ = if text = "" orelse String.isSuffix "\n" text then () else raise invalid
     (* Edits follow the rows they refer to. Rollbacks end at the next row index. *)
     val no_reports = Redblackset.empty Int.compare
@@ -1002,30 +1005,39 @@ fun phase_mark_line name =
 val script_start_file = "holbuild-script-start.sml"
 val generated_script_file = ".hol/holbuild-script.sml"
 val script_active_file = ".hol/holbuild-script-active"
+val script_finished_file = ".hol/holbuild-script-finished"
 
-fun write_theory_script_start path source_file =
+fun write_theory_script_start time_declarations path source_file =
   (* QUse checks for parse errors after evaluating the translated declaration.
      A recovered proof can run indefinitely before that check. *)
-  write_text path (String.concatWith "\n"
+  let
+    val abort = if time_declarations then "(!HolbuildAbortDeclaration) (); " else ""
+    val compile = "PolyML.compiler (read, [PolyML.Compiler.CPFileName file, PolyML.Compiler.CPLineNo line]) ()"
+  in
+  write_text path (String.concatWith "\n" (
     [phase_mark_line "holscriptstart",
-     "val HolbuildQUseFailOnError = ref false;",
-     if_structure_has "QUse" ["failOnError"] "val HolbuildQUseFailOnError = QUse.failOnError;",
+     "val HolbuildQUseFailOnError = ref false;"] @
+    (if time_declarations then ["val HolbuildAbortDeclaration = ref (fn () => ());"] else []) @
+    [if_structure_has "QUse" ["failOnError"] "val HolbuildQUseFailOnError = QUse.failOnError;",
      "val _ = let",
      "  val file = " ^ HolbuildToolchain.sml_string (Path.file source_file),
      "  val active = " ^ HolbuildToolchain.sml_string script_active_file,
      "  val marked = OS.FileSys.access (" ^ HolbuildToolchain.sml_string probe_config_file ^ ", [])",
-     "  fun parse_error msg = (TextIO.print msg; OS.Process.exit OS.Process.failure)",
+     "  fun parse_error msg = (" ^ abort ^ "TextIO.print msg; OS.Process.exit OS.Process.failure)",
      "  val input = HOLFileSys.openIn " ^ HolbuildToolchain.sml_string generated_script_file,
      "  val _ = if marked then TextIO.closeOut (TextIO.openOut active) else ()",
      "  val {read, fileline, eof} = HOLSource.streamToReader {quietOpen = false, print = parse_error} file input",
      "  fun line () = #line (fileline ()) + 1",
      "in",
      "  while not (eof ()) do (",
-     "    PolyML.compiler (read, [PolyML.Compiler.CPFileName file, PolyML.Compiler.CPLineNo line]) ();",
-     "    if !HolbuildQUseFailOnError andalso QUse.hadError () then OS.Process.exit OS.Process.failure else ());",
-     "  if marked then OS.FileSys.remove active else ();",
+     "    " ^ (if time_declarations then "(" ^ compile ^ " handle e => (" ^ abort ^ "raise e))" else compile) ^ ";",
+     "    if !HolbuildQUseFailOnError andalso QUse.hadError () then " ^
+       (if time_declarations then "(" ^ abort ^ "OS.Process.exit OS.Process.failure)" else "OS.Process.exit OS.Process.failure") ^
+       " else ());",
+     "  if marked then OS.FileSys.rename {old = active, new = " ^ HolbuildToolchain.sml_string script_finished_file ^ "} else ();",
      "  HOLFileSys.closeIn input",
-     "end;", ""])
+     "end;", ""]))
+  end
 
 (* The exporter marks when the script ended (holscriptend) and, unless
    CHECK_ONLY, when the theory was exported (holexportend).

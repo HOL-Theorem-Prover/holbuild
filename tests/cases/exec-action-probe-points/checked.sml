@@ -1,0 +1,438 @@
+val _ = OS.FileSys.chDir (valOf (OS.Process.getEnv "HOLBUILD_ROOT"));
+use "sml/holbuild-script.sml";
+
+structure Checked = HolbuildBuildExecSharedCheckpoints.Checked;
+structure Storage = HolbuildBuildExecCheckpointStorage;
+structure WorkerCache = HolbuildBuildExecWorkerCache;
+structure Inputs = HolbuildBuildExecWorkerInputs;
+structure Base = HolbuildBuildExecBase;
+structure Actions = HolbuildBuildExecTheoryActions;
+structure ProofSetup = HolbuildBuildExecProofSetup;
+structure LocalBuild = HolbuildBuildExecLocalBuild;
+structure Path = OS.Path;
+
+fun env name = valOf (OS.Process.getEnv name);
+fun assert msg test = if test then () else raise Fail msg;
+val dir = env "CHECKED_TEST_DIR";
+val cache = env "HOLBUILD_CACHE";
+val store = Storage.share_store cache;
+val index_store = Storage.checked_index_store store;
+fun read path = HolbuildFileUtil.read_text (Path.concat (dir, path));
+fun blob hash = read ("remote/cas/" ^ hash);
+val failed = env "CHECKED_VERDICT" = "failed";
+val expected = blob (env (if failed then "CHECKED_SPEC_FAILURE" else "CHECKED_SPEC_PASS"));
+val passing = blob (env "CHECKED_SPEC_PASS");
+val spec = Inputs.parse_action_spec blob expected;
+val passing_spec = Inputs.parse_action_spec blob passing;
+val header_end = size (hd (HolbuildKVCodec.lines passing)) + 1;
+val output_spec = Inputs.parse_action_spec blob
+  (String.substring (passing, 0, header_end) ^ "output extra kept-extra.txt\n" ^
+   String.extract (passing, header_end, NONE));
+val source = read "project/src/AScript.sml";
+val failed_source = read "failed.sml";
+val _ = HolbuildDependencies.configure_analyser_for_holdir (env "CHECKED_HOLDIR");
+fun declaration_ends text =
+  let val path = Path.concat (dir, "checked-declarations.sml")
+      val _ = Base.write_text path text
+  in map #2 (#spans (#declarations (HolbuildTheorySpans.scan_with_proof_ir_plans true path text))) end;
+val original = if failed then failed_source else source;
+val edit = size (read "first.sml");
+val identity = {package = #package spec, relative_path = #path (#source spec)};
+val deps_key = env "CHECKED_DEPS_KEY";
+val action = Inputs.spec_theory_action "" spec {deps_key = deps_key, loads = []};
+val parent = ("hol", env "CHECKED_PARENT");
+val timeouts = ProofSetup.proof_timeouts (Inputs.spec_policy spec);
+val unbounded = {normal = NONE, heavy = NONE};
+val empty_evidence_path = Path.concat (dir, "empty-declarations");
+val _ = Base.write_text empty_evidence_path "complete\n";
+val empty_evidence = Checked.read_evidence empty_evidence_path;
+
+val _ =
+  if env "CHECKED_VERDICT" <> "parent-check" then ()
+  else
+    let
+      val child = Inputs.parse_action_spec blob (blob (env "CHECKED_DEPENDENT_SPEC"))
+      val identity = {package = #package child, relative_path = #path (#source child)}
+      val parents = valOf (Checked.with_slot cache (SOME "parent-check") identity (fn slot =>
+        Checked.with_record slot (fn record => #parents (hd (#points record)))))
+      val hash = #2 (valOf (List.find (fn (name, _) => name = "P") parents))
+      val wrong_hash = (if String.isPrefix "0" hash then "1" else "0") ^ String.extract (hash, 1, NONE)
+      val remote = HolbuildRemoteCache.remote (env "CHECKED_REMOTE")
+      val deps = Inputs.theory_spec_deps child
+    in
+      assert "the recorded parent hash matches the accepted output" (Inputs.remote_parent_hashes_match remote deps parents);
+      assert "a different captured hash cannot validate against that output"
+        (not (Inputs.remote_parent_hashes_match remote deps [("P", wrong_hash)]));
+      OS.Process.exit OS.Process.success
+    end;
+
+fun with_context_identity ({input_key, package, logical, relative_path, source_file, script_dir,
+                           inputs, loads, outputs, extra_outputs, ...} : Base.theory_action)
+                         deps_key inputs_key source_name : Base.theory_action =
+  {input_key = input_key, deps_key = deps_key, inputs_key = inputs_key, package = package, logical = logical,
+   relative_path = relative_path, source_file = source_file, source_name = source_name, script_dir = script_dir,
+   inputs = inputs, loads = loads, outputs = outputs, extra_outputs = extra_outputs};
+
+fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Checked.state) family heap_key previous_declarations =
+  let
+    val replay = Path.concat (dir, "replay")
+    val holdir = env "CHECKED_HOLDIR"
+    val tc = {holdir = holdir, maxheap = NONE, kernel_variant = HolbuildToolchain.StandardKernel}
+    val policy = Inputs.spec_policy passing_spec
+    val passing_action = Inputs.spec_theory_action replay passing_spec {deps_key = deps_key, loads = []}
+    val checkpoint_root = Path.concat (replay, "checkpoints")
+    fun chain family (point : Checked.state) =
+      let val blobs = OS.FileSys.fullPath (Path.concat (store, family))
+          val generation = Path.concat (blobs, #reference point ^ ".gen")
+          fun path line = Option.map (fn sha => Path.concat (blobs, sha)) (HolbuildKVCodec.strip_prefix "state " line)
+      in List.mapPartial path (HolbuildKVCodec.lines (Base.read_text generation)) end
+    val saved_chain = chain family state
+    val {source_name_key, continuation_ok, ...} = Actions.probe_generation store family (#reference state)
+    fun resume start chain =
+      {start = start, chain = chain, timeouts = saved_timeouts, source_name_key = source_name_key,
+       continuation_ok = valOf continuation_ok}
+    val point = resume (#start state) saved_chain
+    val deps_output_key = #deps_output_key state
+    val children = ref 0
+    fun run policy (action : Base.theory_action) text (point : Actions.failed_point_resume) observe =
+      let
+        val _ = children := 0
+        val _ = Base.ensure_parent (#source_file action)
+        val _ = Base.write_text (#source_file action) text
+        val {boundaries, theorem_checkpoints, declaration_checkpoints, termination_diagnostics, declarations, ...} =
+          LocalBuild.action_checkpoints tc policy checkpoint_root action text
+        val _ = Actions.run_theory_action (fn () => ()) (fn _ => children := !children + 1) observe NONE NONE false policy
+          tc replay checkpoint_root (HolbuildBuildExecTheoryCache.toolchain_base_context tc)
+          (SOME point) action {original_source = text, script_source = text}
+          boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations
+      in
+        #boundary (valOf (List.find (fn c => #theorem_start c = #start point) theorem_checkpoints))
+      end
+    val strict_spec = Inputs.parse_action_spec blob (blob (env "CHECKED_SPEC_STRICT"))
+    val strict_policy = Inputs.spec_policy strict_spec
+    val heavy_spec = Inputs.parse_action_spec blob (blob (env "CHECKED_SPEC_HEAVY"))
+    val heavy_policy = Inputs.spec_policy heavy_spec
+    fun check_from_source label expected_children policy action text point =
+      let
+        val checked = ref false
+        val _ = run policy action text point (SOME (fn {publishable, resume_before, ...} =>
+          if publishable then checked := resume_before = 0 else ()))
+      in
+        assert label (!checked);
+        assert (label ^ ": launched " ^ Int.toString (!children) ^ " children") (!children = expected_children)
+      end
+    val _ = check_from_source "a stricter request checks the prefix instead of loading the looser point" 1
+      strict_policy passing_action source point
+    val _ = check_from_source "a tighter heavy timeout alone requires replaying the source" 1
+      heavy_policy passing_action source point
+    val _ = check_from_source "a different source name requires replaying the source" 1
+      policy (with_context_identity passing_action deps_key (#inputs_key passing_action) "moved.sml") source point
+    fun replace text from to =
+      let val pos = valOf (HolbuildBuildExecTheoryCache.find_substring from text)
+      in String.substring (text, 0, pos) ^ to ^ String.extract (text, pos + size from, NONE) end
+    val changed_statement = replace source "Theorem tail_thm:\n  T\n" "Theorem tail_thm:\n  F\n"
+    val checked_changed_statement = ref false
+    val _ =
+      (ignore (run policy passing_action changed_statement point (SOME (fn {resume_before, ...} =>
+         checked_changed_statement := resume_before = 0)));
+       raise Fail "the changed theorem passed using the old goal")
+      handle Base.Error _ =>
+        assert "the changed theorem was checked from source" (!checked_changed_statement)
+    val _ = check_from_source "a changed declaration above the point requires replaying the source" 1
+      policy passing_action (replace source "val tail_value = 1;" "val tail_value = 2;") point
+    val _ = check_from_source "an unusable point retries from source" 2 policy passing_action source
+      (resume (#start state) (chain family hole))
+    val _ = check_from_source "a point whose state vanished retries from source" 2 policy passing_action source
+      (resume (#start state) [Path.concat (replay, "missing-point.save")])
+    val _ =
+      let
+        val text = source ^ "\nval _ = TextIO.closeOut (TextIO.openOut \"kept-extra.txt\");\n"
+        val action = Inputs.spec_theory_action replay output_spec {deps_key = deps_key, loads = []}
+      in check_from_source "a declared output requires replaying the source" 1 policy action text point end
+    val still_failing = failed_source ^ "\nval after_failure = ();\n"
+    val edited_hash = HolbuildHash.string_sha256 still_failing
+    val {spec = edited_spec_text, ...} = Checked.assemble inputs
+      {source_hash = edited_hash, source_size = Int.toLarge (size still_failing)}
+    fun edited_blob hash = if hash = edited_hash then still_failing else blob hash
+    val edited_spec = Inputs.parse_action_spec edited_blob edited_spec_text
+    val edited_action = Inputs.spec_theory_action replay edited_spec {deps_key = deps_key, loads = []}
+    val edit_dir = Path.concat (store, Actions.probe_family deps_key edited_hash)
+    val original_ancestor = valOf (PolyML.SaveState.showParent (List.nth (saved_chain, 1)))
+    val resumed_failure = ref false
+    fun fail_again (point : Actions.failed_point_resume) =
+      (resumed_failure := false;
+       ignore (run policy edited_action still_failing point (SOME (fn {resume_before, resumed_chain, ...} =>
+         resumed_failure := (resume_before = #start point andalso resumed_chain = #chain point))));
+       raise Fail "the resumed proof should fail again")
+      handle Base.Error msg =>
+        assert ("resuming must preserve the proof failure: " ^ msg)
+          (String.isSubstring "tail failure" msg)
+    val _ =
+      if String.isPrefix (dir ^ "/") original_ancestor andalso Storage.file_exists original_ancestor then
+        let
+          val moved = original_ancestor ^ ".away"
+          fun restore () = OS.FileSys.rename {old = moved, new = original_ancestor}
+        in
+          OS.FileSys.rename {old = original_ancestor, new = moved};
+          (fail_again point before restore ()) handle e => (restore (); raise e)
+        end
+      else fail_again point
+    val _ = assert "the second failure came from the immutable state" (!resumed_failure)
+    val _ = assert "a new failed point is stored from the restored ancestry"
+      (List.exists (String.isSuffix ".gen") (Storage.children edit_dir))
+    val ends = declaration_ends source
+    val {theorem_checkpoints, ...} = LocalBuild.action_checkpoints tc policy checkpoint_root passing_action source
+    fun observe {publishable, context_paths, resumed_chain, declaration_path, handles, resume_before, source_hash, saves_before_contexts = _} =
+      let val _ = assert "the completed continuation can update the index" publishable
+          val points = Checked.read_points store (Actions.probe_family deps_key source_hash)
+             {action = passing_action, deps_output_key = deps_output_key, handles = handles}
+      in ignore (Checked.write slot
+        {generation = Actions.run_stamp (Time.now ()), attempt = "resumed", inputs = inputs, action = passing_action,
+         source = source, source_hash = source_hash, context_paths = context_paths, resumed_chain = resumed_chain, evidence = Checked.read_evidence declaration_path,
+         points = points, deps_output_key = deps_output_key, heap_key = heap_key, resume_before = resume_before,
+         declaration_ends = ends, theorem_checkpoints = theorem_checkpoints, timeouts = timeouts,
+         preload_family = NONE})
+      end
+    val boundary = run policy passing_action source point (SOME observe)
+    val (pass_family, kept) = valOf (Checked.with_record slot (fn record =>
+      (#family record, valOf (List.find (fn saved => #reference saved = #reference state) (#points record)))))
+    val kept_chain = chain pass_family kept
+    val generation = Path.concat (Path.concat (store, pass_family), #reference kept ^ ".gen")
+    val _ = assert "the passing index counts the carried generation and chain"
+      (Checked.with_retained_paths slot (fn paths =>
+        List.all (fn path => List.exists (fn retained => retained = path) paths) (generation :: kept_chain)) = SOME true)
+    val _ = fail_again (resume (#start kept) kept_chain)
+    val _ = assert "the next failure resumed from the point kept by the passing check" (!resumed_failure)
+  in
+    assert "the worker indexes a context after finishing an immutable failed point"
+      (Checked.with_record slot (fn record =>
+        #attempt record = "resumed" andalso
+        (case Checked.select_context slot record
+                {action = passing_action, source = source, first_changed = boundary, deps_output_key = deps_output_key,
+                 heap_key = heap_key, declaration_ends = ends, requested_timeouts = timeouts} of
+             SOME context => #boundary context = boundary andalso #parents context = [parent]
+           | NONE => false)) = SOME true);
+    assert "a resume keeps the timings and kept flags for earlier declarations"
+      (Checked.with_record slot (fn record =>
+         List.filter (fn d => #boundary d <= #start state) (#declarations record)) =
+         SOME (List.filter (fn d => #boundary d <= #start state andalso #finished d) previous_declarations))
+  end;
+
+val _ = assert "a separate checkout has no record"
+  (Checked.with_slot cache (SOME "other") identity (fn slot => Checked.with_record slot #source_hash) = NONE);
+val _ =
+  if env "CHECKED_VERDICT" <> "check-only" then ()
+  else
+    (assert "marked check-only retains a context"
+       (Checked.with_slot cache (SOME "check-only") identity (fn slot =>
+          Checked.with_record slot (fn record => not (null (#contexts record)))) = SOME true);
+     OS.Process.exit OS.Process.success);
+val recorded_inputs = ref (NONE : Checked.inputs option);
+val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
+  valOf (Checked.with_record slot (fn record =>
+    let
+      val {contexts, points, family, inputs, input_key, source_hash, declarations, attempt, ...} = record
+      val heap_key = valOf (#heap_key record)
+      val _ = assert "worker recorded the checked action"
+        (input_key = #input_key spec andalso source_hash = HolbuildHash.string_sha256 original)
+      val _ = recorded_inputs := SOME inputs
+      val context = hd contexts
+      val cone_key = #deps_output_key context
+      val parent_refs = contexts @ points
+      val _ = assert "each kept state names its cone and actual HOL parents"
+        (not (null points) andalso size cone_key = 64 andalso List.all
+          (fn state => #deps_key state = deps_key andalso #deps_output_key state = cone_key andalso
+                       #parents state = [parent]) parent_refs)
+      val _ = assert "the worker recorded script dependency facts"
+        (List.exists (fn name => name = "boolTheory") (#holdep_mentions (Checked.dependency_facts inputs)))
+      val _ = assert "records include elapsed time for finished declarations and retained contexts"
+        (length declarations >= 4 andalso List.exists (fn d => #kept d andalso #finished d andalso #elapsed_us d > 0) declarations
+         andalso List.exists (fn d => not (#finished d)) declarations = failed)
+      val dir = Path.concat (store, family)
+      fun check_chain (context : Checked.state) =
+        let
+          val files = #files context
+          fun parent_of reference =
+            Option.app (fn path => parent_of (#2 (valOf (List.find (fn (file, _) => file = path) files))))
+              (PolyML.SaveState.showParent (Path.concat (dir, reference)))
+        in
+          List.app (fn (_, hash) => assert "the stored chain uses content-addressed blobs"
+                      (HolbuildHash.file_sha256 (Path.concat (dir, hash)) = hash)) files;
+          parent_of (#reference context)
+        end
+      val _ = List.app check_chain contexts
+      val {input_key = assembled_key, action_text, spec = assembled} =
+        Checked.assemble inputs {source_hash = HolbuildHash.string_sha256 source,
+                                 source_size = Int.toLarge (size source)}
+      val _ = assert "recorded parts reconstruct the normal action text and spec"
+        (assembled_key = #input_key passing_spec andalso action_text = #action_text passing_spec andalso assembled = passing)
+      val source_ends = declaration_ends source
+      val failure_ends = declaration_ends failed_source
+      val {boundary, reference, ...} = valOf (Checked.select_context slot record
+        {action = action, source = if failed then source else failed_source, first_changed = edit, deps_output_key = cone_key,
+         heap_key = heap_key, declaration_ends = if failed then source_ends else failure_ends, requested_timeouts = timeouts})
+      val _ = assert "an edit below a checked context selects the unchanged prefix"
+        (#boundary context = boundary andalso boundary <= edit andalso Storage.file_exists (Path.concat (dir, reference)))
+      val output_action = Inputs.spec_theory_action "" output_spec {deps_key = deps_key, loads = []}
+      val _ = assert "a declared output excludes a context at an unchanged prefix"
+        (not (Option.isSome (Checked.select_context slot record
+          {action = output_action, source = if failed then source else failed_source, first_changed = edit,
+           deps_output_key = cone_key, heap_key = heap_key, declaration_ends = if failed then source_ends else failure_ends,
+           requested_timeouts = timeouts})))
+      val _ = assert "changed cone excludes a context"
+        (not (Option.isSome (Checked.select_context slot record
+          {action = action, source = source, first_changed = edit, deps_output_key = "changed",
+           heap_key = heap_key, declaration_ends = source_ends, requested_timeouts = timeouts})))
+      val _ = assert "a changed exact heap key excludes a context"
+        (not (Option.isSome (Checked.select_context slot record
+          {action = action, source = source, first_changed = edit, deps_output_key = cone_key,
+           heap_key = "different exact heap", declaration_ends = source_ends, requested_timeouts = timeouts})))
+      val _ = List.app (fn changed => assert "changed dependency context or source identity excludes a context"
+        (not (Option.isSome (Checked.select_context slot record
+          {action = changed, source = source, first_changed = edit, deps_output_key = cone_key,
+           heap_key = heap_key, declaration_ends = source_ends, requested_timeouts = timeouts}))))
+        [with_context_identity action "changed dependency context" (#inputs_key action) (#source_name action),
+         with_context_identity action deps_key (SOME "changed extra inputs") (#source_name action),
+         with_context_identity action deps_key (#inputs_key action) "changed.sml"]
+    in
+      if failed then
+        let fun candidate (state : Checked.state) =
+              case #kind state of Checked.FailedStep budget => SOME (state, budget) | _ => NONE
+            val (state, budget) = hd (List.mapPartial candidate points)
+            val hole = valOf (List.find (fn (state : Checked.state) => case #kind state of Checked.Hole => true | _ => false) points)
+        in resume_point slot inputs state budget hole family heap_key declarations end
+      else
+        let
+          val selection = {action = action, source = source, first_changed = edit,
+                           deps_output_key = cone_key, heap_key = heap_key, declaration_ends = source_ends, requested_timeouts = timeouts}
+          val unrelated = "a state from another checkout"
+          val unrelated_path = Path.concat (dir, HolbuildHash.string_sha256 unrelated)
+          fun file_bytes () = Checked.with_retained_paths slot WorkerCache.retained_bytes
+          val retained = valOf (file_bytes ())
+          val host_bytes = WorkerCache.checked_store_bytes cache
+          val _ = Base.write_text unrelated_path unrelated
+          val _ = assert "an unrelated blob in the same family only increases host bytes"
+            (retained > 0 andalso file_bytes () = SOME retained andalso
+             WorkerCache.checked_store_bytes cache = host_bytes + OS.FileSys.fileSize unrelated_path)
+          val _ = OS.FileSys.remove unrelated_path
+          val leaf = Path.concat (dir, reference)
+          val moved = leaf ^ ".away"
+          fun restore () = OS.FileSys.rename {old = moved, new = leaf}
+          val _ = OS.FileSys.rename {old = leaf, new = moved}
+          val _ =
+            (assert "selection skips a context whose state blob is gone"
+               (Option.map #reference (Checked.select_context slot record selection) <> SOME reference)
+             before restore ()) handle e => (restore (); raise e)
+          fun write generation heap new_timeouts text ends = ignore (Checked.write slot
+            {generation = StringCvt.padLeft #"0" 24 generation, attempt = attempt, inputs = inputs, action = action,
+             source = text, source_hash = HolbuildHash.string_sha256 text, context_paths = [], resumed_chain = [], resume_before = edit,
+             evidence = empty_evidence, declaration_ends = ends, theorem_checkpoints = [],
+             points = [], deps_output_key = cone_key, heap_key = heap, timeouts = new_timeouts, preload_family = NONE})
+          fun current () = valOf (Checked.with_record slot #source_hash)
+          val _ = write "1" heap_key timeouts failed_source failure_ends
+          val _ = assert "an older generation cannot replace the current one" (current () = source_hash)
+          val last = foldl (fn (c : Checked.state, prev : Checked.state) =>
+                            if #boundary c > #boundary prev then c else prev) context contexts
+          val stop = #boundary last
+          val extended = String.substring (source, 0, stop) ^ ";" ^ String.extract (source, stop, NONE)
+          val extended_ends = declaration_ends extended
+          val appended = String.substring (source, 0, stop) ^ "\n(* After the declaration. *)" ^
+                         String.extract (source, stop, NONE)
+          val appended_ends = declaration_ends appended
+          val _ = assert "the extension changes the last declaration's end"
+            (stop > boundary andalso not (List.exists (fn last => last = stop) extended_ends))
+          val _ = assert "an edit at a valid declaration end can reuse its context"
+            (Option.map #reference (Checked.select_context slot record
+              {action = action, source = appended, first_changed = stop, deps_output_key = cone_key, heap_key = heap_key,
+               declaration_ends = appended_ends, requested_timeouts = timeouts}) = SOME (#reference last))
+          val _ = write "879999999999999999999999" heap_key unbounded appended appended_ends
+          val _ = assert "an unchanged declaration end can carry forward the saved context"
+            (Checked.with_record slot (fn new =>
+              List.exists (fn state => #reference state = #reference last) (#contexts new)) = SOME true)
+          val _ = assert "a matching prefix without a declaration end cannot be selected"
+            (Option.map #reference (Checked.select_context slot record
+              {action = action, source = extended, first_changed = stop, deps_output_key = cone_key, heap_key = heap_key,
+               declaration_ends = extended_ends, requested_timeouts = timeouts}) <> SOME (#reference last))
+          val index_dir = hd (Storage.store_families index_store)
+          val mode = Posix.FileSys.ST.mode (Posix.FileSys.stat index_dir)
+          val _ = Posix.FileSys.chmod (index_dir, Posix.FileSys.S.flags [Posix.FileSys.S.irusr, Posix.FileSys.S.ixusr])
+          fun restore_mode () = Posix.FileSys.chmod (index_dir, mode)
+          val _ =
+            ((if OS.FileSys.access (index_dir, [OS.FileSys.A_WRITE]) then ()
+              else assert "an index write in a read-only directory fails without superseding the last record"
+                ((write "989999999999999999999999" heap_key unbounded extended extended_ends; false)
+                 handle IO.Io {cause = OS.SysErr (_, SOME error), ...} =>
+                   error = Posix.Error.acces andalso current () = HolbuildHash.string_sha256 appended))
+             before restore_mode ()) handle e => (restore_mode (); raise e)
+          val _ = write "899999999999999999999999" heap_key unbounded extended extended_ends
+          val _ = assert "a matching prefix without a declaration end cannot be carried"
+            (Checked.with_record slot (fn new => not (List.exists (fn state => #boundary state = stop) (#contexts new))) = SOME true)
+          val _ = write "919999999999999999999999" heap_key unbounded failed_source failure_ends
+          val _ = assert "a newer generation replaces the current one"
+            (current () = HolbuildHash.string_sha256 failed_source)
+          val _ = assert "the new index still selects a valid context that was not saved again"
+            (Checked.with_record slot (fn new =>
+              Option.map #reference (Checked.select_context slot new
+                {action = action, source = failed_source, first_changed = edit, deps_output_key = cone_key,
+                 heap_key = heap_key, declaration_ends = failure_ends, requested_timeouts = timeouts})) =
+             SOME (SOME reference))
+          val carried_leaf = valOf (Checked.with_record slot (fn new =>
+            Path.concat (Path.concat (store, #family new), reference)))
+          val _ = assert "retained bytes count a context linked across families once"
+            (WorkerCache.retained_bytes [leaf, carried_leaf] = OS.FileSys.fileSize leaf)
+          val _ = assert "retained bytes count repeated visits to a single-link file once"
+            (WorkerCache.retained_bytes [empty_evidence_path, empty_evidence_path] = OS.FileSys.fileSize empty_evidence_path)
+          fun rejects_stricter requested_timeouts =
+            Checked.with_record slot (fn new =>
+              isSome (Checked.select_context slot new {action = action, source = failed_source, first_changed = edit,
+                deps_output_key = cone_key, heap_key = heap_key, declaration_ends = failure_ends,
+                requested_timeouts = requested_timeouts})) = SOME false
+          val _ = assert "a carried context keeps both original timeout budgets"
+            (rejects_stricter {normal = SOME 0.0001, heavy = #heavy timeouts} andalso
+             rejects_stricter {normal = #normal timeouts, heavy = SOME 0.0001})
+          val _ = write "999999999999999999999999" "different exact heap" unbounded failed_source failure_ends
+          val _ = assert "a changed exact heap key cannot carry a context"
+            (Checked.with_record slot (null o #contexts) = SOME true)
+          val _ = assert "replacement and eviction respect the prior family's lease"
+            (not (Option.isSome (Storage.evict_store_family dir)) andalso
+             Storage.file_exists (Path.concat (dir, reference)))
+        in () end
+    end)));
+
+val _ =
+  if failed then ()
+  else
+    let
+      val index_dir = hd (Storage.store_families index_store)
+      val current = Path.concat (index_dir, "current")
+      val newest = Base.read_text current
+      val ordinary = Path.concat (store, "legacy-eviction-candidate")
+      val _ = OS.FileSys.mkDir ordinary
+      val _ = List.app (fn path => OS.FileSys.setTime (path, SOME Time.zeroTime)) [ordinary, index_dir]
+      (* Older collectors remove aged immediate family directories without a fence. *)
+      val _ = List.app (fn path =>
+        if OS.FileSys.modTime path = Time.zeroTime then Base.remove_tree path else ()) (Storage.store_families store)
+      val _ = assert "legacy eviction removes the ordinary family and preserves the checked index"
+        (not (Storage.path_exists ordinary) andalso Base.read_text current = newest)
+      fun stale_writer () = Checked.with_slot cache (SOME "kept") identity (fn slot =>
+        let
+          val inputs = valOf (!recorded_inputs)
+        in
+          Checked.write slot
+            {generation = "899999999999999999999999", attempt = "old", inputs = inputs, action = action,
+             source = source, source_hash = HolbuildHash.string_sha256 source, context_paths = [], resumed_chain = [], resume_before = 0,
+             evidence = empty_evidence, declaration_ends = [], theorem_checkpoints = [],
+             points = [], deps_output_key = "unused", heap_key = "unused", timeouts = timeouts, preload_family = NONE}
+        end)
+      val _ = stale_writer ()
+      val _ = assert "an older writer cannot replace the checked index after legacy eviction"
+        (Base.read_text current = newest)
+      val _ = assert "the current collector evicts the aged index" (WorkerCache.collect_checkpoint_store cache 7 = 1)
+      val fence_bytes = OS.FileSys.fileSize (index_dir ^ ".generation")
+      val family_bytes = WorkerCache.retained_bytes (List.filter Storage.is_probe_family (Storage.store_families store))
+      val _ = assert "the host counts the generation fence after index eviction"
+        (fence_bytes = 24 andalso WorkerCache.checked_store_bytes cache >= family_bytes + fence_bytes)
+    in
+      stale_writer ();
+      assert "an older writer cannot recreate the evicted index family" (not (Storage.path_exists index_dir))
+    end;

@@ -148,9 +148,10 @@ datatype boundary_mode = KeepErrored | Strict | Recovering
    strict: after a parse error there are none.  With Recovering that error is
    termination_error, so the boundaries still come back; otherwise the scan
    fails with it. *)
-fun scan_spans source_path source {boundaries = mode, terminations = want_terminations} =
+fun scan_spans source_path source {boundaries = mode, terminations = want_terminations, declarations = want_declarations} =
   let val errors = ref []
       val error_count = ref 0
+    val declarations = ref ([] : (int * int) list)
       fun error_text (loc, span, msg) = parse_error_text source_path source loc span msg
       (* A parse error fails a strict request, so it stops the parse. *)
       val fatal = mode = SOME Strict orelse (want_terminations andalso mode <> SOME Recovering)
@@ -186,6 +187,14 @@ fun scan_spans source_path source {boundaries = mode, terminations = want_termin
                        {definition_ = definition_, name = name, attrs = attrs, colon = colon, quote = quote,
                         termination_ = termination_, tac = tac, stop = stop} :: ts)
           | _ => acc
+      fun record_declaration (HOLSourceAST.DecSemi _) = ()
+        | record_declaration (HOLSourceAST.HOLLinePragmaWith _) = ()
+        | record_declaration (HOLSourceAST.HOLFilePragmaWith _) = ()
+        | record_declaration declaration =
+            let val (start, stop) = HOLSourceAST.decSpan declaration
+            in
+              if start < stop then declarations := (start, statement_boundary source stop) :: !declarations else ()
+            end
       fun loop (acc as (bs, ts)) =
         let val errors_before = !error_count
             val dec = #parseDec result ()
@@ -196,9 +205,22 @@ fun scan_spans source_path source {boundaries = mode, terminations = want_termin
         in
           case dec of
               NONE => (rev bs, rev ts)
-            | SOME d => loop (collect keep false (d, acc))
+            | SOME d =>
+                (if want_declarations andalso !error_count = errors_before then record_declaration d else ();
+                 loop (collect keep false (d, acc)))
         end
       val (pending, terminations) = loop ([], [])
+      val line_pragmas =
+        if not want_declarations then []
+        else
+          let
+            val events = #evts (#events result)
+            fun line_pragma (HOLSourceAST.LineEvent (offset, line)) =
+                  SOME {offset = offset, line = line + 1, col = NONE}
+              | line_pragma (HOLSourceAST.LineColEvent (offset, line, col)) =
+                  SOME {offset = offset, line = line + 1, col = SOME (col + 1)}
+              | line_pragma (HOLSourceAST.FileEvent _) = NONE
+          in List.mapPartial line_pragma (List.tabulate (DArray.size events, fn i => DArray.sub (events, i))) end
       val parse_errors = rev (!errors)
       val first_error = case parse_errors of [] => NONE | e :: _ => SOME (error_text e)
       val (terminations, termination_error) =
@@ -213,11 +235,11 @@ fun scan_spans source_path source {boundaries = mode, terminations = want_termin
   in
     {boundaries = ListPair.map finish (pending, hashes),
      errors = if mode = SOME Recovering then map error_text parse_errors else [],
-     terminations = terminations,
+     terminations = terminations, declarations = rev (!declarations), line_pragmas = line_pragmas,
      termination_error = termination_error}
   end
 
 fun scan source_path source_text =
-  #boundaries (scan_spans source_path source_text {boundaries = SOME KeepErrored, terminations = false})
+  #boundaries (scan_spans source_path source_text {boundaries = SOME KeepErrored, terminations = false, declarations = false})
 
 end

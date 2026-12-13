@@ -197,7 +197,8 @@ fun timed_hol_phase name f =
         if !hol_part_depth_ref = 0 then hol_part_end_ref := Time.toMilliseconds now else ()
       end
   in
-    (f () before record ()) handle e => (record (); raise e)
+    ((if name = "holsave" then HolbuildProbePoints.record_save f else f ()) before record ())
+    handle e => (record (); raise e)
   end
 
 fun print_hol_phases early =
@@ -866,6 +867,8 @@ fun failed_prefix_texts () =
     (meta_text, String.substring(!active_tactic_text_ref, 0, prefix_end))
   end
 
+val failed_point_metadata = ref (NONE : string option)
+
 (* A resumed proof runs in the heap it loaded from path, the last state in
    Poly's hierarchy, at depth.  Saving at depth - 1 writes the new heap as a
    child of that heap's parent, which stays as it is, and replaces the loaded
@@ -943,6 +946,7 @@ fun save_failed_prefix_checkpoint () = timed_hol_phase "holsave" (fn () =>
           (if !failed_prefix_resume_active_ref then () else discard_failed_prefix failed_prefix_path)
         else
           let
+            fun prefix_depth depth = getOpt (HolbuildProbePoints.standalone_failed_prefix_depth (), depth)
             fun save_repl depth =
               if kind = "termination" then
                 Option.app (fn path => save_checkpoint "termination_repl" false path (Int.toString start) depth)
@@ -953,7 +957,7 @@ fun save_failed_prefix_checkpoint () = timed_hol_phase "holsave" (fn () =>
               (case !failed_prefix_resumed_step_count_ref of
                    SOME resumed =>
                      (if !successful_step_count_ref > resumed then
-                        advance_failed_prefix_checkpoint failed_prefix_path failed_prefix_ok (depth - 1)
+                        advance_failed_prefix_checkpoint failed_prefix_path failed_prefix_ok (prefix_depth (depth - 1))
                       else ();
                       save_repl (depth - 1))
                  | NONE => ())
@@ -963,7 +967,7 @@ fun save_failed_prefix_checkpoint () = timed_hol_phase "holsave" (fn () =>
                 (* Once compacted, the heap stays so for a later save here. *)
                 val share = !share_failed_prefix_ref
                 val _ = share_failed_prefix_ref := false
-                val _ = save_checkpoint "failed_prefix" share failed_prefix_path failed_prefix_ok depth
+                val _ = save_checkpoint "failed_prefix" share failed_prefix_path failed_prefix_ok (prefix_depth depth)
               in
                 ((write_text_file (failed_prefix_path ^ ".meta") meta_text;
                   write_text_file (failed_prefix_path ^ ".prefix") prefix_text)
@@ -1431,7 +1435,7 @@ fun active_focus_snapshot label =
 fun probe_point kind path span note saved count goals =
   case !theorem_info_ref of
       NONE => ()
-    | SOME (_, name, _, _, _, _, _, _, depth, start) =>
+    | SOME (proof_kind, name, _, _, _, prefix_path, prefix_ok, attrs, depth, start) =>
         let
           val buffer = bounded_goal_output 65536
           val _ = (case goals of
@@ -1440,19 +1444,26 @@ fun probe_point kind path span note saved count goals =
                   handle GoalOutputLimit => ()
                        | Interrupt => raise Interrupt
                        | e => HolbuildProbePoints.end_run e
+          val continuation_ok =
+            if kind = "failed" andalso Option.isSome (!active_plan_ref) andalso
+               failed_prefix_save_eligible proof_kind prefix_path attrs andalso
+               !theorem_epoch_ref = !theory_epoch_ref
+            then SOME prefix_ok else NONE
           fun save ({path, goals, focus, application} : probe_state) (save_path, ok_text) =
             (HolbuildProbePoints.saved_ref :=
                SOME {statement = project_history goalStack.initial_goal, goals = goals, focus = focus,
                      path = path_text path, application = application};
              HolbuildProbePoints.in_forked_process (fn () =>
-               HolbuildCheckpointSaveRuntime.save_checkpoint
+               (failed_point_metadata :=
+                  Option.map (fn _ => #1 (failed_prefix_texts ())) continuation_ok;
+                HolbuildCheckpointSaveRuntime.save_checkpoint
                  {label = "probe_point", default_share = false, path = save_path, ok_text = ok_text,
-                  depth = if !failed_prefix_resume_active_ref then depth - 1 else depth}))
+                  depth = if !failed_prefix_resume_active_ref then depth - 1 else depth})))
         in
           HolbuildProbePoints.report
             {kind = kind, decl = name, decl_start = start, path = path_text path,
              span = span, goal_count = count, goal = (#contents buffer) (), note = note}
-            (Option.map save saved)
+            {save = Option.map save saved, continuation_ok = continuation_ok}
         end
 
 (* The tactic text a step's span covers. *)
@@ -2632,7 +2643,7 @@ fun finish_proof name plan run top =
     reset_built_leaves ();
     th
   end
-  handle e => (reset_built_leaves (); raise e)
+  handle e => (reset_built_leaves (); HolbuildProbePoints.abort_declaration (); raise e)
 
 datatype 'a traced_result = TraceOk of 'a | TraceError of exn
 
@@ -3159,24 +3170,40 @@ fun resume_failed_prefix kind name start metadata_text tactic_text failed_prefix
    checkpoint's .meta file, not a string literal in the script: it grows
    with the steps times the events before each, and compiling it took
    seconds and, past some size, overflowed the compiler's stack. *)
-fun finish_failed_prefix kind name start tactic_text failed_prefix_path failed_prefix_ok =
+fun finish_saved_prefix metadata kind name start tactic_text failed_prefix_path failed_prefix_ok =
   (end_gap "holreplay";
    timed_hol_phase "holresume" (fn () =>
      let
-       val input = TextIO.openIn (failed_prefix_path ^ ".meta")
-       (* In pieces: one large read can abort Poly with "Run out of store". *)
-       fun read pieces =
-         case TextIO.inputN (input, 65536) of
-             "" => String.concat (rev pieces)
-           | piece => read (piece :: pieces)
-       val metadata_text = read [] before TextIO.closeIn input
+       val th = resume_failed_prefix kind name start (metadata ()) tactic_text failed_prefix_path failed_prefix_ok
      in
-       let val th = resume_failed_prefix kind name start metadata_text tactic_text failed_prefix_path failed_prefix_ok
-       in
-         if kind = "termination" then complete_termination {interactive = false} th before (termination_completion_ref := NONE)
-         else th
-       end
+       if kind = "termination" then complete_termination {interactive = false} th before (termination_completion_ref := NONE)
+       else th
      end))
+
+fun finish_failed_prefix kind name start tactic_text failed_prefix_path failed_prefix_ok =
+  let
+    fun metadata () =
+      let
+        val input = TextIO.openIn (failed_prefix_path ^ ".meta")
+        (* In pieces: one large read can abort Poly with "Run out of store". *)
+        fun read pieces =
+          case TextIO.inputN (input, 65536) of
+              "" => String.concat (rev pieces)
+            | piece => read (piece :: pieces)
+      in read [] before TextIO.closeIn input end
+  in
+    finish_saved_prefix metadata kind name start tactic_text failed_prefix_path failed_prefix_ok
+  end
+
+fun finish_failed_point kind name start tactic_text failed_prefix_path failed_prefix_ok =
+  let
+    fun metadata () =
+      case !failed_point_metadata of
+          SOME text => text
+        | NONE => raise Fail "no proof continuation in the failed point"
+  in
+    finish_saved_prefix metadata kind name start tactic_text failed_prefix_path failed_prefix_ok
+  end
 
 fun prove_outer_theorem ctxt (g, tac) (_, name, tactic_text, _, _, _, _, _, _, _) =
   let
@@ -3218,18 +3245,19 @@ fun install ({checkpoint_enabled, context_checkpoints, share_failed_prefix, chec
    hol_active_phases_ref := [];
    hol_failure_ready_ref := false;
    OS.Process.atExit (fn () =>
-     if !hol_failure_ready_ref andalso
+     (HolbuildProbePoints.finish_declarations ();
+      if !hol_failure_ready_ref andalso
         (case OS.Process.getEnv "HOLBUILD_EARLY_FAILURE" of
              SOME path => failure_marker_exists (path ^ ".reported")
            | NONE => false)
-     then () else print_hol_phases false);
+      then () else print_hol_phases false));
    checkpoint_enabled_ref := checkpoint_enabled;
    context_checkpoints_ref := context_checkpoints;
-   share_failed_prefix_ref := share_failed_prefix;
    tactic_timeout_ref := tactic_timeout;
    heavy_tactic_timeout_ref := heavy_tactic_timeout;
    tactic_timeout_marker_ref := timeout_marker;
    HolbuildProbePoints.load (Option.map OS.Path.dir timeout_marker);
+   share_failed_prefix_ref := (share_failed_prefix orelse isSome (HolbuildProbePoints.standalone_failed_prefix_depth ()));
    HolbuildProbePoints.execution_count := 0;
    HolbuildProbePoints.failed_execution := NONE;
    HolbuildProbePoints.hole_hook := probe_nested_hole;

@@ -85,7 +85,7 @@ fun finish_ahead_child marker outcome parents {replace, released, joined, abando
 fun load_ahead_locally {tc, root, plan, base_context, view, dir, late, stand_in, arrived}
                        (action : Base.theory_action) stage log_dir run =
   let
-    val _ = (TheoryActions.prepare_theory_stage true false tc root action; Base.remove_tree dir; Base.ensure_dir dir)
+    val _ = (TheoryActions.prepare_theory_stage true false false tc root action; Base.remove_tree dir; Base.ensure_dir dir)
     fun marker name = OS.Path.concat (dir, name)
     val {launch, ...} = prepare_ahead_child tc root (#loads action) {stage = stage, dir = dir, share = false}
     val child : exn option option ref = ref NONE
@@ -188,7 +188,7 @@ fun build_speculative options tc project base_context plan keys toolchain_key ru
         val generated_metadata =
           LocalBuild.with_outline_watch stage (fn () => on_outline stage)
             (fn () =>
-                LocalBuild.run_theory_action_checkpoints (fn () => ()) (fn () => ()) (fn _ => ()) NONE (SOME log_dir) false policy tc root checkpoint_root base_context
+                LocalBuild.run_theory_action_checkpoints (fn () => ()) (fn () => ()) (fn _ => ()) NONE NONE (SOME log_dir) false policy tc root checkpoint_root base_context
                   action {original_source = source_text, script_source = deferred}
                   (LocalBuild.action_checkpoints tc policy checkpoint_root action deferred))
         val _ =

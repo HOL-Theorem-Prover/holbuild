@@ -227,10 +227,12 @@ fun span_lines path wants =
       else if member "boundaries" wants then SOME S.KeepErrored
       else NONE
     val want_terminations = member "terminations-strict" wants
-    val {boundaries, errors, terminations, termination_error} =
-      if isSome mode orelse want_terminations
-      then S.scan_spans path (read_all_file path) {boundaries = mode, terminations = want_terminations}
-      else {boundaries = [], errors = [], terminations = [], termination_error = NONE}
+    val want_declarations = member "declarations" wants
+    val {boundaries, errors, terminations, termination_error, declarations, line_pragmas} =
+      if isSome mode orelse want_terminations orelse want_declarations
+      then S.scan_spans path (read_all_file path)
+             {boundaries = mode, terminations = want_terminations, declarations = want_declarations}
+      else {boundaries = [], errors = [], terminations = [], termination_error = NONE, declarations = [], line_pragmas = []}
     val boundary_lines =
       if isSome mode then boundary_lines boundaries @ map (fn e => P.join ["parse-error", e]) errors
       else []
@@ -242,7 +244,11 @@ fun span_lines path wants =
              terminations) @
       (case termination_error of SOME e => [P.join ["terminations-error", e]] | NONE => [])
   in
-    boundary_lines @ termination_lines
+    boundary_lines @ termination_lines @
+    map (fn (start, stop) => P.join ["declaration", Int.toString start, Int.toString stop]) declarations @
+    map (fn {offset, line, col} =>
+      P.join ["line-pragma", Int.toString offset, Int.toString line, Option.getOpt (Option.map Int.toString col, "")])
+      line_pragmas
   end
 
 fun analyse_file ({id, path, wants} : file_req) =
