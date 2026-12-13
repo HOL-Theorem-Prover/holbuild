@@ -6,7 +6,7 @@ import os
 import socket
 import sys
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -245,6 +245,20 @@ async def test_remote_follower_gets_results_during_a_call_and_after_listener_rec
             assert json.loads(await anext(lines))["state"] == "done"
 
 
+async def test_quiet_follow_uses_the_keepalive_interval(
+    http: httpx.AsyncClient,
+    point: Point,
+    coordinator: Coordinator,
+) -> None:
+    coordinator.settings.events_keepalive_seconds = 0.02
+    coordinator.settings.events_fallback_seconds = 60
+    call_id = UUID(await start_call(http, point.request("quiet-follow")))
+    async with aclosing(coordinator.calls.follow(call_id, 0)) as stream:
+        assert await anext(stream) is None
+        async with asyncio.timeout(2):
+            assert await anext(stream) is None
+
+
 @pytest.mark.parametrize("previous_image", [False, True], ids=["expiry", "rollback-expiry"])
 async def test_invocation_retries_join_and_frames_survive_expired_and_replaced_attempts(
     http, replica, point, coordinator: Coordinator, previous_image: bool
@@ -312,6 +326,30 @@ async def test_disconnected_worker_does_not_take_a_call_while_waiting_for_its_lo
 
     assert claim_work.result() is None
     await take_call(http, call_id)
+
+
+async def test_draining_check_worker_leaves_the_call_for_its_sibling(
+    http: httpx.AsyncClient,
+    point: Point,
+    coordinator: Coordinator,
+) -> None:
+    call_id = await start_call(http, point.request("draining-check"))
+    report = {"tier": "standard", "host": asdict(make_host_report("saver")), "kind": "check", "host_workers": 32}
+    sibling = await http.post("/v1/work/report", json={**report, "worker": "sibling", "idle": True}, headers=WORKER)
+    assert sibling.status_code == 204
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        async with lock_call(coordinator, call_id) as (observer, blocker):
+            claiming = tasks.create_task(call_claim(http, kind="check", worker="departing"))
+            await blocked_by(observer, blocker)
+            drained = await http.post(
+                "/v1/work/report",
+                json={**report, "worker": "departing", "draining": True},
+                headers=WORKER,
+            )
+            assert drained.status_code == 204
+    assert claiming.result().status_code == 204
+    sibling = await call_claim(http, kind="check", worker="sibling")
+    assert sibling.status_code == 200 and sibling.json()["call_id"] == call_id
 
 
 async def test_delayed_call_heartbeat_preserves_a_new_lease(http, point, coordinator: Coordinator, monkeypatch) -> None:

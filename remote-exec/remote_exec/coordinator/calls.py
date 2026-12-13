@@ -376,12 +376,7 @@ class CallCoordinator:
         disconnected: Callable[[], Awaitable[bool]],
     ) -> CallClaim | None:
         host = report.id
-        if (
-            q.TIER not in tiers
-            or report.memory_short is None
-            or self._hosts.quarantine(host, self._clock, kind=kind) is not None
-            or self._hosts.draining(host, worker)
-        ):
+        if q.TIER not in tiers or report.memory_short is None or not self._worker_available(host, worker, kind):
             return None
         reading = r.ClaimReading(host, report.rank, tiers, self._clock(), report.mem_available)
         cursor = _Ready(rank=0, ready_at=datetime.min.replace(tzinfo=UTC), call_id=UUID(int=0))
@@ -421,6 +416,8 @@ class CallCoordinator:
         call = await self._read(conn, call_id, lock=True)
         if call is None or call.state != "running" or not call.control.pending or await disconnected():
             return None
+        if not self._worker_available(host, worker, kind):
+            return None
         now = self._clock()
         if self._hosts.memory_short(host, self._clock):
             if host == call.control.target:
@@ -437,6 +434,8 @@ class CallCoordinator:
             await self._end(conn, call, "failed", "stale_handle")
             return None
         if not await self._fits_packing(conn, reading, kind) or await disconnected():
+            return None
+        if not self._worker_available(host, worker, kind):
             return None
 
         lease = HostLease(
@@ -485,6 +484,9 @@ class CallCoordinator:
             lease_s=self._settings.lease_seconds,
             off_host=off_host,
         )
+
+    def _worker_available(self, host: str, worker: str, kind: WorkerKind) -> bool:
+        return not self._hosts.draining(host, worker) and self._hosts.quarantine(host, self._clock, kind=kind) is None
 
     async def _fits_packing(self, conn: AsyncConnection, reading: r.ClaimReading, kind: WorkerKind) -> bool:
         if kind != "ordinary" or reading.tiers[0] == q.TIER:
@@ -748,28 +750,48 @@ class CallCoordinator:
         return _Page(_Status.model_validate(rows[0]).tail(), frames)
 
     async def follow(self, call_id: UUID, cursor: int) -> AsyncIterator[CallTail | FollowFrame | None]:
+        loop = asyncio.get_running_loop()
         with self._notifications.follow(call_id) as changed:
             page = await self._page(call_id, cursor)
             if page is None:
                 raise CallError("unknown_call", 404)
             if cursor > page.tail.cursor:
                 raise CallError("cursor_ahead", 409)
+            last_line = loop.time()
             if not page.frames:
                 yield None
             while page is not None:
                 for frame in page.frames:
                     cursor = frame.cursor
+                    last_line = loop.time()
                     yield frame
                 if page.tail.collected or cursor == page.tail.cursor and page.tail.state != "running":
                     yield page.tail
                     return
                 if cursor == page.tail.cursor:
-                    try:
-                        await asyncio.wait_for(changed.wait(), self._settings.events_fallback_seconds)
-                    except TimeoutError:
+                    async for sent_at in self._keepalives(changed, last_line):
+                        last_line = sent_at
                         yield None
                 changed.clear()
                 page = await self._page(call_id, cursor)
+
+    async def _keepalives(self, changed: asyncio.Event, last_line: float) -> AsyncIterator[float]:
+        loop = asyncio.get_running_loop()
+        fallback = self._settings.events_fallback_seconds
+        keepalive = self._settings.events_keepalive_seconds or fallback
+        read_at = loop.time() + fallback
+        while not changed.is_set():
+            blank_at = last_line + keepalive
+            try:
+                async with asyncio.timeout_at(min(read_at, blank_at)):
+                    await changed.wait()
+            except TimeoutError:
+                now = loop.time()
+                if now >= blank_at:
+                    last_line = now
+                    yield now
+                if now >= read_at:
+                    return
 
     async def pins(self, call_ids: list[UUID]) -> PinRelease:
         async with self._engine.connect() as conn:

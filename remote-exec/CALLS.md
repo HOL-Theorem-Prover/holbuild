@@ -49,7 +49,9 @@ Replay and producer references require workers that implement those operations.
 
 `GET /v1/calls/{call_id}/follow?cursor=N` streams newline-delimited JSON.
 Start at cursor zero. On reconnect use the last durably accepted cursor.
-Blank lines keep the stream open while the call is quiet.
+Blank lines keep a quiet stream open at `REMOTE_EXEC_EVENTS_KEEPALIVE_SECONDS`.
+`REMOTE_EXEC_EVENTS_FALLBACK_SECONDS` controls how often the stream rereads
+committed results without a notification.
 
 A frame line has `type: "frame"`, `cursor`, `attempt_token`, `seq` and a
 `frame` object. The object's `kind` is `candidate` or `checked` and
