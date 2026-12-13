@@ -771,35 +771,26 @@ class Coordinator:
                 return batch_id
             if batch.actions:
                 peaks = await self._read_submit_peaks(conn, batch, profile, refresh_age)
-                await conn.execute(
-                    sa.text(
-                        "INSERT INTO actions "
-                        "(batch_id, input_key, ac_key, spec_sha256, theory, remaining_deps, state, tier, "
-                        "critical_depth, descendant_count, class) "
-                        "VALUES (:batch_id, :input_key, :ac_key, :spec, :theory, :remaining, 'waiting', :tier, "
-                        ":depth, :descendants, :class)"
-                    ),
-                    [
-                        {
-                            "batch_id": batch_id,
-                            "input_key": a.input_key,
-                            "ac_key": a.ac_key,
-                            "spec": a.spec_sha256,
-                            "theory": a.theory,
-                            "remaining": parents[a.input_key],
-                            "tier": "high" if a.theory in peaks.high else "standard",
-                            "depth": dag_priority[a.input_key].critical_depth,
-                            "descendants": dag_priority[a.input_key].descendant_count,
-                            "class": action_class,
-                        }
-                        for a in batch.actions
-                    ],
+                action_rows = records.BatchActionRows(
+                    batch_id=batch_id,
+                    action_class=action_class,
+                    input_key=[a.input_key for a in batch.actions],
+                    ac_key=[a.ac_key for a in batch.actions],
+                    spec_sha256=[a.spec_sha256 for a in batch.actions],
+                    theory=[a.theory for a in batch.actions],
+                    remaining_deps=[parents[a.input_key] for a in batch.actions],
+                    tier=["high" if a.theory in peaks.high else "standard" for a in batch.actions],
+                    critical_depth=[dag_priority[a.input_key].critical_depth for a in batch.actions],
+                    descendant_count=[dag_priority[a.input_key].descendant_count for a in batch.actions],
                 )
+                await conn.execute(records.INSERT_BATCH_ACTIONS, vars(action_rows))
             if batch.edges:
-                await conn.execute(
-                    sa.text("INSERT INTO edges (batch_id, input_key, parent_key) VALUES (:batch_id, :child, :parent)"),
-                    [{"batch_id": batch_id, "child": child, "parent": parent} for child, parent in batch.edges],
+                edge_rows = records.BatchEdgeRows(
+                    batch_id=batch_id,
+                    input_key=[child for child, _ in batch.edges],
+                    parent_key=[parent for _, parent in batch.edges],
                 )
+                await conn.execute(records.INSERT_BATCH_EDGES, vars(edge_rows))
             await records.store_inline(conn, batch_id, batch.inline)
             if batch.actions:
                 await records.queue_changes(

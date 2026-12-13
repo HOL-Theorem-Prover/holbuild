@@ -402,6 +402,30 @@ def submit_peak_params(_fleet: Fleet) -> dict[str, SqlParameter]:
     }
 
 
+def batch_action_params(fleet: Fleet) -> Mapping[str, SqlParameter]:
+    size = 1_000
+    return vars(r.BatchActionRows(
+        batch_id=fleet.fresh,
+        action_class="build",
+        input_key=[key(i, "new") for i in range(size)],
+        ac_key=[ac_key(f"new{i}") for i in range(size)],
+        spec_sha256=[spec(f"new{i}") for i in range(size)],
+        theory=[theory(i) for i in range(size)],
+        remaining_deps=[0] * size,
+        tier=["standard"] * size,
+        critical_depth=[0] * size,
+        descendant_count=[0] * size,
+    ))
+
+
+def batch_edge_params(fleet: Fleet) -> Mapping[str, SqlParameter]:
+    return vars(r.BatchEdgeRows(
+        batch_id=fleet.fresh,
+        input_key=[key(i) for i in range(1, 1_001)],
+        parent_key=[key(0)] * 1_000,
+    ))
+
+
 def lease(fleet: Fleet) -> dict[str, SqlParameter]:
     return {"batch_id": fleet.fresh, "input_key": fleet.arrival.keys("running")[0]}
 
@@ -512,27 +536,8 @@ STATEMENTS = [
     # submit
     Statement(sql.SUBMIT_PEAK_HINTS, submit_peak_params, 12_000),
     Statement(sql.REFRESH_PEAK_HINTS, submit_peak_params, 22_000),
-    Statement(
-        "INSERT INTO actions (batch_id, input_key, ac_key, spec_sha256, theory, remaining_deps, state, tier,",
-        lambda f: {
-            "batch_id": f.fresh,
-            "input_key": "new",
-            "ac_key": "ac",
-            "spec": "s",
-            "theory": "pkg:new",
-            "remaining": 0,
-            "tier": "standard",
-            "depth": 1,
-            "descendants": 1,
-            "class": "build",
-        },
-        100,
-    ),
-    Statement(
-        "INSERT INTO edges (batch_id, input_key, parent_key) VALUES (:batch_id, :child, :parent)",
-        lambda f: {"batch_id": f.fresh, "child": key(ACTIONS - 1), "parent": key(ACTIONS - 2)},
-        100,
-    ),
+    Statement(r.INSERT_BATCH_ACTIONS, batch_action_params, 2_000),
+    Statement(r.INSERT_BATCH_EDGES, batch_edge_params, 2_000),
     # changes
     Statement("SELECT state, failure, CAST(pg_snapshot_xmin", lambda f: {"id": f.fresh}, 100),
     # claims of run actions

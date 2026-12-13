@@ -56,6 +56,7 @@ batches = sa.table(
 
 action_batch = sa.column("batch_id", uuid)
 action_key = sa.column("input_key", string)
+action_ac_key = sa.column("ac_key", string)
 action_spec = sa.column("spec_sha256", string)
 action_class = sa.column("class", string)
 action_ready = sa.column("ready_at", ts)
@@ -64,6 +65,7 @@ action_state = sa.column("state", string)
 action_attempts = sa.column("attempts", integer)
 action_ahead = sa.column("ahead", string)
 action_depth = sa.column("critical_depth", integer)
+action_descendants = sa.column("descendant_count", integer)
 action_remaining = sa.column("remaining_deps", integer)
 action_theory = sa.column("theory", string)
 action_tier = sa.column("tier", string)
@@ -75,7 +77,7 @@ actions = sa.table(
     action_class,
     action_ready,
     action_state,
-    sa.column("ac_key", string),
+    action_ac_key,
     action_theory,
     action_tier,
     action_remaining,
@@ -86,8 +88,45 @@ actions = sa.table(
     sa.column("finished_at", ts),
     sa.column("display_timings", JSONB()),
     sa.column("worker", string),
-    sa.column("descendant_count", integer),
+    action_descendants,
 )
+
+_action_text_columns = (action_key, action_ac_key, action_spec, action_theory, action_tier)
+_action_int_columns = (action_remaining, action_depth, action_descendants)
+_insert_action_columns = (*_action_text_columns, *_action_int_columns)
+_insert_action_rows = (
+    sa.func.unnest(
+        *(sa.bindparam(column.name, type_=sa.ARRAY(string)) for column in _action_text_columns),
+        *(sa.bindparam(column.name, type_=sa.ARRAY(integer)) for column in _action_int_columns),
+    )
+    .table_valued(*(column.name for column in _insert_action_columns))
+    .render_derived()
+)
+_insert_batch_id = sa.bindparam("batch_id", type_=uuid)
+INSERT_BATCH_ACTIONS = actions.insert().from_select(
+    [action_batch, *_insert_action_columns, action_state, action_class],
+    sa.select(
+        _insert_batch_id,
+        *_insert_action_rows.c,
+        sa.literal("waiting", type_=string),
+        sa.bindparam("action_class", type_=string),
+    ),
+)
+
+
+@dataclass(frozen=True)
+class BatchActionRows:
+    batch_id: UUID
+    action_class: str
+    input_key: list[str]
+    ac_key: list[str]
+    spec_sha256: list[str]
+    theory: list[str]
+    remaining_deps: list[int]
+    tier: list[str]
+    critical_depth: list[int]
+    descendant_count: list[int]
+
 
 blob_batch = sa.column("batch_id", uuid)
 blob_sha256 = sa.column("sha256", string)
@@ -1289,6 +1328,26 @@ edge_batch = sa.column("batch_id", uuid)
 edge_child = sa.column("input_key", string)
 edge_parent = sa.column("parent_key", string)
 edges = sa.table("edges", edge_batch, edge_child, edge_parent)
+
+_insert_edge_rows = (
+    sa.func.unnest(
+        sa.bindparam("input_key", type_=sa.ARRAY(string)),
+        sa.bindparam("parent_key", type_=sa.ARRAY(string)),
+    )
+    .table_valued(edge_child.name, edge_parent.name)
+    .render_derived()
+)
+INSERT_BATCH_EDGES = edges.insert().from_select(
+    [edge_batch, edge_child, edge_parent],
+    sa.select(_insert_batch_id, *_insert_edge_rows.c),
+)
+
+
+@dataclass(frozen=True)
+class BatchEdgeRows:
+    batch_id: UUID
+    input_key: list[str]
+    parent_key: list[str]
 
 
 async def add_edge(conn: AsyncConnection, batch: UUID, child: str, parent: str) -> None:

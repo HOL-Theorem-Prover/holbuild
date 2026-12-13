@@ -64,9 +64,24 @@ from helpers import (
 )
 
 
-async def test_submit_makes_roots_ready_and_children_wait(http: httpx.AsyncClient) -> None:
-    batch_id = await submit(http, ["a", "b", "c"], [("b", "a"), ("c", "b")])
+async def test_submit_bulk_inserts_the_graph_and_releases_roots(
+    http: httpx.AsyncClient, coordinator: Coordinator,
+) -> None:
+    inserts: list[str] = []
 
+    def count_insert(
+        _conn: Connection, _cursor: DBAPICursor, statement: str, _params: tuple[str, ...],
+        _context: ExecutionContext, executemany: bool,
+    ) -> None:
+        for table in ("actions", "edges"):
+            if statement.startswith(f"INSERT INTO {table} "):
+                assert not executemany, f"submit must bulk-insert {table}"
+                inserts.append(table)
+
+    with sql_listener(coordinator.engine.sync_engine, "before_cursor_execute", count_insert):
+        batch_id = await submit(http, ["a", "b", "c"], [("b", "a"), ("c", "b")])
+
+    assert inserts == ["actions", "edges"]
     assert await states(http, batch_id) == {"a": "ready", "b": "waiting", "c": "waiting"}
 
 
