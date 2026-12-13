@@ -14,6 +14,7 @@ val usage =
   \  holbuild mcp run [--wall-ms N] [--cpu-ms N] [--rss-mb N] [--session S] -- COMMAND [ARG ...]\n\
   \  holbuild mcp status\n\
   \  holbuild mcp kill [--id N | --session S | --stale | --all]\n\
+  \  holbuild mcp rpc [--wall-ms N] [--cpu-ms N] [--rss-mb N] [--session S] -- COMMAND [ARG ...]\n\
   \  holbuild mcp probe TEXT   (prints one JSON text as the worker protocol writes it)\n"
 
 fun say text = (TextIO.output (TextIO.stdOut, text); TextIO.flushOut TextIO.stdOut)
@@ -102,7 +103,7 @@ fun int_text n = Int.toString n
 
 fun run_command ({wall_ms, cpu_ms, rss_mb, session, command} : request) =
   let
-    val child = Process.launch {command = command, session = session}
+    val child = Process.launch {command = command, session = session, requests = false}
     val _ = current := SOME child
     val outcome = Process.await child {wall_ms = wall_ms, cpu_ms = cpu_ms, rss_mb = rss_mb}
       handle e => (current := NONE; PolyML.Exception.reraise e)
@@ -131,6 +132,37 @@ fun run_command ({wall_ms, cpu_ms, rss_mb, session, command} : request) =
     case outcome of
         Process.Ok _ => OS.Process.success
       | _ => OS.Process.failure
+  end
+
+(* Forward each line of standard input to the worker as one request and
+   report the reply, under the same limits as run. The end of standard input
+   is the end of the session: the worker is ended and nothing is left. *)
+fun rpc_command ({wall_ms, cpu_ms, rss_mb, session, command} : request) =
+  let
+    val child = Process.launch {command = command, session = session, requests = true}
+    val channel = Process.open_channel child
+    fun report text = say ("holbuild mcp: " ^ text ^ "\n")
+    fun each line =
+      let val request = String.substring (line, 0, size line - 1)
+      in
+        Process.send (channel, request);
+        case Process.receive channel {wall_ms = wall_ms, cpu_ms = cpu_ms, rss_mb = rss_mb} of
+            Process.Replied reply =>
+              (report ("kind=replied reply=" ^ reply); each (valOf (TextIO.inputLine TextIO.stdIn)))
+          | Process.OverLimit {budget, wall_ms = wall, cpu_ms = cpu, peak_rss_mb} =>
+              (report ("kind=" ^ (if budget = "memory" then "out_of_memory" else "timeout") ^
+                       " budget=" ^ budget ^ " wall_ms=" ^ int_text wall ^ " cpu_ms=" ^ int_text cpu ^
+                       " peak_rss_mb=" ^ int_text peak_rss_mb);
+               OS.Process.failure)
+          | Process.EndedWithoutReply {status, wall_ms = wall} =>
+              (report ("kind=worker_lost status=" ^ status ^ " wall_ms=" ^ int_text wall);
+               OS.Process.failure)
+      end
+      handle Option => OS.Process.success
+    val status = each (valOf (TextIO.inputLine TextIO.stdIn)) handle Option => OS.Process.success
+  in
+    Process.stop (child, 1000);
+    status
   end
 
 fun status () =
@@ -204,6 +236,7 @@ fun dispatch args : OS.Process.status =
    case args of
        "run" :: rest => run_command (parse_run rest)
      | "probe" :: rest => probe rest
+     | "rpc" :: rest => rpc_command (parse_run rest)
      | ["status"] => status ()
      | "kill" :: rest => kill rest
      | _ => (say usage; OS.Process.failure)

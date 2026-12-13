@@ -28,6 +28,8 @@ datatype outcome =
 type child =
   {id : string, pid : int, start : string, record : string, lease : string,
    session : string, command : string list, started : Time.time,
+   (* the write end of the request pipe, when the launcher asked for one *)
+   request : {fd : int, out : TextIO.outstream} option,
    (* what HolbuildProcessGroup.register_child_group_checked hands back *)
    active : {id : int, process : HolbuildProcessGroup.child_process, reaped : bool ref}}
 
@@ -125,7 +127,22 @@ fun record_text ({id, pid, start, session, command, lease, started, ...} : child
 fun forget ({record, active = {id, ...}, ...} : child) =
   (remove_file record; HolbuildProcessGroup.unregister_child_group id)
 
-fun launch {command, session} : child =
+(* The write end of a pipe, as the text stream requests are written to. *)
+fun outstream_of fd =
+  TextIO.mkOutstream
+    (TextIO.StreamIO.mkOutstream
+       (Posix.IO.mkTextWriter {fd = fd, name = "request", appendMode = false,
+                               chunkSize = 0, initBlkMode = true},
+        IO.BLOCK_BUF))
+
+fun fd_number fd = SysWord.toInt (Posix.FileSys.fdToWord fd)
+
+(* Launches COMMAND as an owned worker. With requests = true the worker also
+   reads requests on an inherited descriptor whose number its environment
+   names as HOLMCP_REQUEST_FD, and the write end is returned in the child's
+   request field. The parent keeps no copy of the read end, so closing the
+   write end is the end of the worker's input. *)
+fun launch {command, session, requests = wants} : child =
   let
     val id = new_id ()
     val dir = registry_dir ()
@@ -134,15 +151,36 @@ fun launch {command, session} : child =
     val lease = stem ^ ".lease"
     val record = stem ^ ".rec"
     val _ = remove_file pidfile
+    val pipe = if wants then SOME (Posix.IO.pipe ()) else NONE
+    val script =
+      case pipe of
+          NONE => launch_script pidfile command
+        | SOME {infd, ...} =>
+            "export HOLMCP_REQUEST_FD=" ^ Int.toString (fd_number infd) ^ "; " ^
+            launch_script pidfile command
     val active as {process, ...} =
       HolbuildProcessGroup.register_child_group_checked NONE
-        (fn () => HolbuildProcessGroup.launch_shell (owner_pid ()) (SOME lease)
-                                             (launch_script pidfile command))
+        (fn () =>
+           case pipe of
+               NONE =>
+                 HolbuildProcessGroup.launch_shell (owner_pid ()) (SOME lease) script
+             | SOME {infd, ...} =>
+                 HolbuildProcessGroup.with_inherited (SOME infd)
+                   (fn () => HolbuildProcessGroup.launch_shell (owner_pid ()) (SOME lease) script))
+    (* The child holds the read end now; the parent's copy would keep it
+       from ever seeing the end of its input. *)
+    val request =
+      case pipe of
+          NONE => NONE
+        | SOME {infd, outfd} =>
+            (Posix.IO.close infd;
+             SOME {fd = fd_number outfd, out = outstream_of outfd})
     fun failed message =
       (HolbuildProcessGroup.kill_process_forcefully process;
        ignore (Unix.reap process) handle OS.SysErr _ => ();
        HolbuildProcessGroup.unregister_child_group (#id active);
        remove_file pidfile;
+       (case request of SOME {out, ...} => (TextIO.closeOut out handle _ => ()) | NONE => ());
        raise Error message)
     val started = Time.now ()
     val pid =
@@ -153,7 +191,7 @@ fun launch {command, session} : child =
       {id = id, pid = pid,
        start = (case Table.start_key pid of SOME key => key | NONE => ""),
        record = record, lease = lease, session = session, command = command,
-       started = started, active = active}
+       started = started, request = request, active = active}
   in
     write_atomically record (record_text child); child
   end
@@ -323,6 +361,127 @@ fun await (child as {pid, started, active = {process, ...}, ...} : child) ({wall
         | Lost _ => ()
         | OverBudget _ => stop (child, 2000)
   in result end
+
+(* A worker with a request pipe, as its owner uses it: one request line out,
+   one reply line in. The reader thread takes the worker's output as it
+   arrives, so a reply is a line and not the end of the process. *)
+type channel =
+  {child : child, out : TextIO.outstream, pid : int,
+   lock : Mutex.mutex, cv : ConditionVar.conditionVar,
+   lines : string list ref, ended : bool ref}
+
+datatype reply =
+    Replied of string
+  | OverLimit of {budget : string, wall_ms : int, cpu_ms : int, peak_rss_mb : int}
+  | EndedWithoutReply of {status : string, wall_ms : int}
+
+fun open_channel (child as {request = SOME {out, ...}, active = {process, ...}, ...} : child) : channel =
+      let
+        val lock = Mutex.mutex ()
+        val cv = ConditionVar.conditionVar ()
+        val lines = ref ([] : string list)
+        val ended = ref false
+        fun reader () =
+          let
+            val input = Unix.textInstreamOf process
+            fun loop () =
+              case TextIO.inputLine input of
+                  NONE => ()
+                | SOME line =>
+                    (Mutex.lock lock; lines := !lines @ [line];
+                     ConditionVar.broadcast cv; Mutex.unlock lock; loop ())
+          in
+            (loop (); TextIO.closeIn input;
+             Mutex.lock lock; ended := true; ConditionVar.broadcast cv; Mutex.unlock lock)
+            handle _ =>
+              (Mutex.lock lock; ended := true; ConditionVar.broadcast cv; Mutex.unlock lock)
+          end
+        val _ = Thread.fork (reader, [])
+      in
+        {child = child, out = out, pid = #pid child, lock = lock, cv = cv,
+         lines = lines, ended = ended}
+      end
+  | open_channel _ = raise Error "this worker has no request pipe"
+
+fun send ({out, ...} : channel, text) =
+  (TextIO.output (out, text ^ "\n"); TextIO.flushOut out)
+  handle IO.Io _ => raise Error "the worker's request pipe is closed"
+
+(* One reply line, under the same budgets as await. A budget that is crossed
+   ends the worker by stop and is reported as OverLimit. *)
+fun receive (channel as {child, lock, cv, lines, ended, ...} : channel)
+            ({wall_ms, cpu_ms, rss_mb} : limits) : reply =
+  let
+    val started = Time.now ()
+    val deadline = Time.+ (started, Time.fromReal (real wall_ms / 1000.0))
+    val rss_limit_kb = rss_mb * 1024
+    val peak_kb = ref 0
+    fun take () =
+      let
+        val _ = Mutex.lock lock
+        val result = case !lines of
+                         line :: rest => (lines := rest; SOME line)
+                       | [] => NONE
+        val at_end = !ended
+      in
+        Mutex.unlock lock; (result, at_end)
+      end
+    fun wait_ahead until =
+      let
+        val _ = Mutex.lock lock
+        val _ = (ignore (ConditionVar.waitUntil (cv, lock, until)); true)
+                  handle e => (Mutex.unlock lock; raise e)
+        val _ = Mutex.unlock lock
+      in () end
+    fun crossed {cpu_ms = seen, rss_kb} =
+      if rss_kb > rss_limit_kb then SOME "memory"
+      else if seen > cpu_ms then SOME "cpu"
+      else NONE
+    fun finish status_of =
+      let
+        val status = (Unix.reap (#process (#active child)))
+                       handle OS.SysErr _ => OS.Process.failure
+          val _ = forget child
+      in status_of status end
+    fun exit_status status = Posix.Process.fromStatus status
+    fun loop (last : (sample * Time.time) option) =
+      let
+        val (line, at_end) = take ()
+        val elapsed = ms_since started
+      in
+        case line of
+            (* a reply is one line: its own line break is not part of it *)
+            SOME text =>
+              Replied (if size text > 0 andalso String.sub (text, size text - 1) = #"\n"
+                       then String.substring (text, 0, size text - 1) else text)
+          | NONE =>
+              if at_end then
+                EndedWithoutReply {status = status_text (finish exit_status), wall_ms = elapsed}
+              else if Time.< (Time.now (), deadline) then
+                let
+                  val now = Time.now ()
+                  val (current, last) =
+                    case last of
+                        NONE => (sample child, now)
+                      | SOME (s, at) =>
+                          if Time.- (now, at) > Time.fromReal 1.0 then (sample child, now) else (s, at)
+                  val _ = peak_kb := Int.max (!peak_kb, #rss_kb current)
+                  val sample_time = Time.+ (last, Time.fromReal 1.0)
+                  val until = if Time.< (sample_time, deadline) then sample_time else deadline
+                  val _ = wait_ahead until
+                in
+                  case crossed current of
+                      SOME budget =>
+                        OverLimit {budget = budget, wall_ms = ms_since started,
+                                   cpu_ms = #cpu_ms current, peak_rss_mb = !peak_kb div 1024}
+                    | NONE => loop (SOME (current, last))
+                end
+              else OverLimit {budget = "wall", wall_ms = elapsed,
+                              cpu_ms = #cpu_ms (sample child), peak_rss_mb = !peak_kb div 1024}
+      end
+  in loop NONE end
+
+fun close_channel ({out, ...} : channel) = TextIO.closeOut out handle _ => ()
 
 type record =
   {id : string, pid : int, start : string, owner : int, owner_start : string,

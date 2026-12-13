@@ -8,6 +8,9 @@
      grow   allocate without bound, catching every exception
      spawn  start "sleep 61.7" and then loop
      exit2  exit with status 2 at once
+     serve  read request lines from the descriptor in HOLMCP_REQUEST_FD and
+            answer each with "ok <line>"; a line "loop" makes it spin for
+            ever, "exit" ends it with status 3
    holbuild mcp run must end each of them under its limits. *)
 structure Standin =
 struct
@@ -15,6 +18,34 @@ struct
   fun busy_until until =
     let fun spin () = if Time.< (Time.now (), until) then spin () else () in spin () end
   fun loop () = loop ()
+
+  (* Requests arrive on an inherited descriptor the launcher named. *)
+  fun requests_instream () =
+    let
+      val number =
+        case OS.Process.getEnv "HOLMCP_REQUEST_FD" of
+            SOME text => valOf (Int.fromString text)
+          | NONE => raise Fail "HOLMCP_REQUEST_FD is not set"
+      val fd = Posix.FileSys.wordToFD (SysWord.fromInt number)
+      val reader = Posix.IO.mkTextReader {fd = fd, name = "request", initBlkMode = true}
+    in
+      TextIO.mkInstream (TextIO.StreamIO.mkInstream (reader, ""))
+    end
+
+  fun serve () =
+    let
+      val stream = requests_instream ()
+      fun loop () =
+        case TextIO.inputLine stream of
+            NONE => reply "end"
+          | SOME line =>
+              let val text = String.substring (line, 0, size line - 1) in
+                case text of
+                    "loop" => loop ()
+                  | "exit" => Posix.Process.exit (Word8.fromInt 3)
+                  | _ => (reply ("ok " ^ text); loop ())
+              end
+    in loop () end
 
   fun main () =
     case OS.Process.getEnv "STANDIN_MODE" of
@@ -29,8 +60,9 @@ struct
           let fun grow acc = (grow (acc @ acc) handle _ => grow [1]) in grow [1] end
       | SOME "spawn" => (ignore (OS.Process.system "sleep 61.7 >/dev/null 2>&1 &"); loop ())
       | SOME "exit2" => OS.Process.exit OS.Process.failure
+      | SOME "serve" => serve ()
       | _ =>
-          (reply "stand-in: modes are reply, spin3, loop, ignore, grow, spawn and exit2";
+          (reply "stand-in: modes are reply, spin3, loop, ignore, grow, spawn, exit2 and serve";
            OS.Process.exit OS.Process.failure)
 val _ = main ()
 end
