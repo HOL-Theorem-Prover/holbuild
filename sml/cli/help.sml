@@ -26,6 +26,7 @@ fun show_global () = print
   \Inspection and advanced commands:\n\
   \  execution-plan T:[KIND:]NAME Inspect proof-step execution plan\n\
   \  check SELECTOR ...          Check for cheats, oracles, axioms and hypotheses\n\
+  \  call --request F --results F  Run a solver entry at a saved proof point\n\
   \  buildhol                    Build/reuse declared HOL and print its path\n\
   \  heap NAME                   Build a configured heap\n\
   \  executable NAME             Build a configured executable heap\n\
@@ -201,6 +202,19 @@ fun command_text "build" =
     \Inspect a theorem or explicit termination proof's proof-step plan.\n\
     \For a shared name, look for a top-level theorem, a top-level termination\n\
     \proof, a theorem in a local block, then a termination proof in a local block.\n\n\
+    \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
+  | command_text "call" =
+    "Usage:\n\
+    \  holbuild [GLOBAL OPTIONS] call --request FILE --results FILE\n\n\
+    \Run a compiled solver function in a fresh HOL process started on the state saved\n\
+    \at a proof point, and write each result it emits to the results file as it is\n\
+    \found. The request names the point by the handle a `build --probes-may-follow`\n\
+    \build printed for it, the compiled modules and data files by content hash\n\
+    \(blobs of the cache), the entry `Structure.function`, an arguments blob, the\n\
+    \solver's cores and limits, an optional wall limit and an invocation id. Exits\n\
+    \zero only when the solver returned; the last frame of the results file says how\n\
+    \the call ended. Run it in the project the handle was printed for. See\n\
+    \README.md, \"Calls at a saved proof point\".\n\n\
     \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
   | command_text "check" =
     "Usage:\n\

@@ -65,7 +65,7 @@ expect() {
 outside=$tmpdir/outside
 mkdir "$outside"
 complete "$outside" none ""
-expect none action-spec build buildhol cache check clean context exec-action executable \
+expect none action-spec build buildhol cache call check clean context exec-action executable \
   execution-plan export gc heap import repl run run-action
 complete "$outside" prefix b
 expect prefix build buildhol

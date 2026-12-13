@@ -163,11 +163,14 @@ fun module_id_hex id =
    generation is the file POINT.GENERATION.gen naming the states that chain from
    its first and the theory modules (id, digest, name) they load, from which a
    loader can restore a module the worker's store evicted; a point visited again in the same generation adds no state. *)
-fun probe_family deps_key file_hash =
+fun probe_family_for_runtime runtime deps_key file_hash =
   Storage.probe_family_prefix ^
   HolbuildHash.string_sha256
     (HolbuildKVCodec.render ["holbuild-probe-points-v1", "deps=" ^ deps_key, "file=" ^ file_hash,
-                             "runtime=" ^ ProofSetup.runtime_identity ()])
+                             "runtime=" ^ runtime])
+
+fun probe_family deps_key file_hash =
+  probe_family_for_runtime (ProofSetup.runtime_identity ()) deps_key file_hash
 
 (* The state of a point and every state it chains from, down to the
    toolchain's base state. *)

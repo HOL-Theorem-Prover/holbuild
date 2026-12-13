@@ -8,6 +8,8 @@ structure J = HolbuildStatus
 val started = ref Time.zeroTime
 val exit_code = ref 1
 val destination = ref (NONE : string option)
+(* What the command is, when it is no build. *)
+val command_kind = ref (NONE : string option)
 val plans = ref ([] : string list)
 val follows = ref ([] : string list)
 (* Each batch the coordinator accepted, and when. *)
@@ -297,8 +299,9 @@ fun finish () = best_effort (fn () =>
         in
         PR.write_record path (object
           ([J.json_string_field "schema" "holbuild-command-v1",
-           J.json_string_field "version" HolbuildVersion.version,
-           timestamp "started_at_ms" (!started), timestamp "ended_at_ms" ended,
+           J.json_string_field "version" HolbuildVersion.version] @
+           (case !command_kind of SOME kind => [J.json_string_field "kind" kind] | NONE => []) @
+          [timestamp "started_at_ms" (!started), timestamp "ended_at_ms" ended,
            J.json_int_field "exit_code" (!exit_code),
            J.json_int_field "local_hol_starts" (HolbuildHolSharedCache.local_hol_starts ()),
            "\"plans\":" ^ array (rev (!plans)),

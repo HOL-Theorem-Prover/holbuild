@@ -40,6 +40,7 @@ fun dispatch identity_context toolchain jobs args =
       [] => Build.run ("build" :: identity_context) toolchain jobs []
     | "execution-plan" :: rest => (reject_json "execution-plan"; HolbuildCliExecutionPlan.run Project.load (toolchain ()) rest)
     | "check" :: rest => (reject_json "check"; HolbuildCliCheck.run (toolchain ()) jobs rest)
+    | "call" :: rest => (reject_json "call"; HolbuildCliCall.run (toolchain ()) rest)
     | "build" :: rest => Build.run ("build" :: identity_context) toolchain jobs rest
     | "clean" :: rest => (ignore (toolchain ()); reject_json "clean"; HolbuildCliArtifact.clean rest)
     | "heap" :: rest => (reject_json "heap"; HolbuildCliArtifact.build_image (toolchain ()) jobs "heap" rest)
