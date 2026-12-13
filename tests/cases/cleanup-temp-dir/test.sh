@@ -17,6 +17,11 @@ touch "$tmpdir/outside/shared"
 chmod 0444 "$tmpdir/outside/shared"
 chmod 0555 "$tmpdir/outside"
 
+require_mode() {
+  local path=$1 mode=$2
+  [[ $(find "$path" -perm "$mode" -print) == "$path" ]]
+}
+
 for keep in 0 1; do
   fixture=$tmpdir/fixture-$keep
   mkdir -p "$fixture/readonly/closed"
@@ -36,17 +41,17 @@ for keep in 0 1; do
 
   if [[ "$keep" == 1 ]]; then
     [[ $(find "$fixture/readonly" -type d ! -perm -0700 -print) == "" ]]
-    [[ $(find "$fixture/readonly/closed/log" -perm 0600 -print) == "$fixture/readonly/closed/log" ]]
+    require_mode "$fixture/readonly/closed/log" 0600
     : > "$fixture/readonly/closed/another-log"
     rm -rf "$fixture"
   fi
   require_no_file "$fixture"
-  [[ $(find "$tmpdir/outside" -perm 0555 -print) == "$tmpdir/outside" ]]
-  [[ $(find "$tmpdir/outside/shared" -perm 0444 -print) == "$tmpdir/outside/shared" ]]
+  require_mode "$tmpdir/outside" 0555
+  require_mode "$tmpdir/outside/shared" 0444
 done
 
 ln -s "$tmpdir/outside" "$tmpdir/link"
 HOLBUILD_KEEP_TEST_LOGS=0 cleanup_temp_dir "$tmpdir/link"
 [[ ! -L "$tmpdir/link" ]]
-[[ $(find "$tmpdir/outside" -perm 0555 -print) == "$tmpdir/outside" ]]
+require_mode "$tmpdir/outside" 0555
 HOLBUILD_KEEP_TEST_LOGS=0 cleanup_temp_dir "$tmpdir/missing"
