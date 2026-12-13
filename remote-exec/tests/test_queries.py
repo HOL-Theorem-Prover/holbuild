@@ -578,8 +578,12 @@ STATEMENTS = [
     Statement(
         sql.RAISE_PEAK, lambda f: {"package": "pkg", "theory": "t0", "profile": "default", "peak": 2000}, 100
     ),
-    Statement(sql.COUNT_UNFINISHED, lambda f: count_params(f, f.outlined()), 93_000),
-    Statement(sql.COUNT_UNFINISHED, lambda f: count_params(f, f.outlined_plain(), held=True), 93_000),
+    Statement(sql.COUNT_UNFINISHED, lambda f: dict(count_params(f, f.outlined()), call_batch_mark=calls.ACTIVE), 93_000),
+    Statement(
+        sql.COUNT_UNFINISHED,
+        lambda f: dict(count_params(f, f.outlined_plain(), held=True), call_batch_mark=calls.ACTIVE),
+        93_000,
+    ),
     Statement(sql.COUNT_ACTIVE, lambda f: count_params(f, f.outlined()), 18_000),
     Statement(sql.COUNT_ACTIVE, lambda f: count_params(f, f.outlined_plain(), held=True), 18_000),
     Statement(sql.BURST_DEMAND, lambda f: {"now": now(), "hold": 480.0}, 960),
