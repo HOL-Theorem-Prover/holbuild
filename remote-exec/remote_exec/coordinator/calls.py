@@ -32,7 +32,7 @@ from .call_protocol import (
     Outcome,
     PinRelease,
 )
-from .database import BatchTurns
+from .database import BatchTurns, probe_connection
 from .holds import LOCALITY_HOLD_SECONDS, Holds
 from .hosts import HostLease, HostTracker
 from .models import HostReport, QueueCounts, ReadyCheck, Settings
@@ -43,6 +43,7 @@ CALL_ACTION = q.ACTION
 
 _NAMESPACE = UUID("814277ba-db71-4e7b-8d55-5cc05848cc47")
 _hold = timedelta(seconds=LOCALITY_HOLD_SECONDS)
+_listener_probe_seconds = 5
 _count = TypeAdapter(int)
 _ids = TypeAdapter(list[UUID])
 _bytes = TypeAdapter(bytes)
@@ -247,6 +248,7 @@ class _Notifications:
         conn = await asyncpg.connect(
             self._dsn,
             timeout=5,
+            command_timeout=5,
             server_settings=dict(application_name="holbuild-call-listener"),
         )
         try:
@@ -257,7 +259,12 @@ class _Notifications:
             for watchers in self._followers.values():
                 for event in watchers:
                     event.set()
-            await closed.wait()
+            while not closed.is_set():
+                try:
+                    async with asyncio.timeout(_listener_probe_seconds):
+                        await closed.wait()
+                except TimeoutError:
+                    await probe_connection(conn)
         finally:
             conn.terminate()
 
@@ -615,6 +622,15 @@ class CallCoordinator:
                 call = await self._read(conn, batch_id, lock=True)
                 if call is not None and not call.control.pending and call.control.latest == token:
                     await self._lost(conn, call, token, "expired", None)
+
+    async def fail_overdue(self, age: timedelta) -> None:
+        async with self._engine.connect() as conn:
+            ids = _ids.validate_python((await conn.scalars(q.OVERDUE_PENDING, dict(age=age))).all())
+        for call_id in ids:
+            async with self._turns.enter(call_id), self._engine.begin() as conn:
+                call = await self._read(conn, call_id, lock=True)
+                if call is not None and call.state == "running" and call.control.pending:
+                    await self._end(conn, call, "failed", "failed")
 
     @staticmethod
     async def count_work(conn: AsyncConnection, counts: QueueCounts) -> QueueCounts:

@@ -27,6 +27,7 @@ __all__ = [
     "METRICS",
     "NOTIFY",
     "ORPHANED_LEASES",
+    "OVERDUE_PENDING",
     "PAGE",
     "PINS",
     "PUT_REQUEST",
@@ -119,6 +120,11 @@ ORPHANED_LEASES = (
         _latest.is_not(None),
         ~sa.select(r.lease_token).where(r.lease_token == _latest).exists(),
     )
+)
+OVERDUE_PENDING = (
+    sa.select(r.batch_id)
+    .select_from(_call)
+    .where(_active, _pending, r.batch_created < sa.func.now() - sa.bindparam("age", type_=sa.Interval()))
 )
 WORK_COUNTS = (
     sa.select(

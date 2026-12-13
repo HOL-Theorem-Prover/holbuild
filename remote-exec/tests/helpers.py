@@ -325,6 +325,18 @@ async def wait_for_backend(observer: AsyncConnection, query: TextClause) -> int:
     return pid
 
 
+async def notify_backend(coordinator: Coordinator, *, previous: int = 0, timeout_s: float = 4) -> int:
+    async with asyncio.timeout(timeout_s), coordinator.engine.connect() as conn:
+        observer = await conn.execution_options(isolation_level="AUTOCOMMIT")
+        return await wait_for_backend(
+            observer,
+            text(
+                "SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND pid <> :previous "
+                "AND application_name = 'holbuild-call-listener' AND query = 'LISTEN \"holbuild_call_results\"'"
+            ).bindparams(previous=previous),
+        )
+
+
 async def blocked_by(observer: AsyncConnection, pid: int) -> int:
     query = text("SELECT pid FROM pg_stat_activity WHERE :pid = ANY(pg_blocking_pids(pid))").bindparams(pid=pid)
     return await wait_for_backend(observer, query)

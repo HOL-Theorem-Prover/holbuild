@@ -76,6 +76,8 @@ posted after collection receives HTTP 410 with `detail: "call_collected"`.
 
 Uncollected results expire with their ordinary batch under
 `REMOTE_EXEC_RETENTION_HOURS`. The default is 168 hours.
+The periodic sweep fails a pending call once it reaches the global batch
+deadline. A granted attempt follows its lease and the request's wall limit.
 
 ## Worker operations
 

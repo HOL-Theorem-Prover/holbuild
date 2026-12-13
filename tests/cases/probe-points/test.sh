@@ -378,7 +378,9 @@ require_no_grep 'probe-point' "$tmpdir/unmarked.log"
 [[ -z $(find "$store" -name '*.gen' 2>/dev/null) ]] || { echo "unmarked build kept a point state" >&2; exit 1; }
 
 # Marked: every hole has a handle.
-build "$tmpdir/marked.log" --force --probes-may-follow ATheory
+lease1=35110615-6c9c-4627-826a-8ff6cf8e833a
+lease2=49ef4dc3-3abc-4beb-8e6a-95d61e631e1c
+HOLBUILD_PROBE_LEASE=$lease1 build "$tmpdir/marked.log" --force --probes-may-follow ATheory
 marked=$tmpdir/marked.log
 
 step=$(handle_of "$marked" step_hole)
@@ -445,8 +447,9 @@ attributed=$(handle_of "$marked" attributed)
 # adds no stored state.
 gens() { find "$store" -name '*.gen' | wc -l; }
 before=$(gens)
-build "$tmpdir/marked2.log" --force --probes-may-follow ATheory
+HOLBUILD_PROBE_LEASE=$lease2 build "$tmpdir/marked2.log" --force --probes-may-follow ATheory
 step2=$(handle_of "$tmpdir/marked2.log" step_hole)
+[[ $(field "$step" lease) == "$lease1" && $(field "$step2" lease) == "$lease2" ]]
 [[ $(field "$step" point) == "$(field "$step2" point)" && $(field "$step" gen) == "$(field "$step2" gen)" ]]
 [[ $(gens) == "$before" ]]
 [[ $(state_value "$step" 'Theory.current_theory ()') == A ]]

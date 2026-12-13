@@ -28,10 +28,10 @@ from helpers import (
     complete_built,
     input_key,
     make_host_report,
+    notify_backend,
     result,
     spec,
     submit,
-    wait_for_backend,
 )
 
 from remote_exec.coordinator import Coordinator
@@ -217,18 +217,6 @@ async def lock_call(coordinator: Coordinator, call_id: str) -> AsyncIterator[tup
         await lock.execute(sa.text("SELECT id FROM batches WHERE id = :id FOR NO KEY UPDATE"), {"id": UUID(call_id)})
         blocker = await lock.scalar(sa.select(sa.func.pg_backend_pid()))
         yield observer, blocker
-
-
-async def notify_backend(coordinator: Coordinator, *, previous: int = 0) -> int:
-    async with asyncio.timeout(4), coordinator.engine.connect() as conn:
-        observer = await conn.execution_options(isolation_level="AUTOCOMMIT")
-        return await wait_for_backend(
-            observer,
-            sa.text(
-                "SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND pid <> :previous "
-                "AND application_name = 'holbuild-call-listener' AND query = 'LISTEN \"holbuild_call_results\"'"
-            ).bindparams(previous=previous),
-        )
 
 
 async def test_remote_follower_gets_results_during_a_call_and_after_listener_reconnect(
@@ -473,19 +461,23 @@ async def test_full_ordinary_room_keeps_the_saver_check_slot(
     await take_call(http, call_id, kind="check")
 
 
-async def test_call_stays_out_of_the_ordinary_deadline_and_check_summary(http, point, coordinator: Coordinator) -> None:
-    call_id = await start_call(http, point.request("no-implicit-deadline"))
+async def test_batch_deadline_ends_only_pending_calls(http, point, coordinator: Coordinator) -> None:
+    active = await start_call(http, point.request("active-call"))
+    await take_call(http, active)
+    pending = await start_call(http, point.request("pending-call"))
     async with coordinator.engine.begin() as conn:
         await conn.execute(
-            sa.text("UPDATE batches SET created_at = now() - interval '2 days' WHERE id = :id"),
-            {"id": UUID(call_id)},
+            sa.text("UPDATE batches SET created_at = now() - interval '2 days' WHERE id IN (:active, :pending)"),
+            {"active": UUID(active), "pending": UUID(pending)},
         )
     await coordinator.fail_overdue()
-    assert (await http.get(f"/v1/batches/{call_id}", headers=CLIENT)).json()["state"] == "running"
+    assert (await http.get(f"/v1/batches/{pending}", headers=CLIENT)).json()["state"] == "failed"
+    assert (await follow(http, pending))[0]["outcome"] == "failed"
+    assert (await http.get(f"/v1/batches/{active}", headers=CLIENT)).json()["state"] == "running"
+    assert (await coordinator.queue()).counts.ready_standard == 0
     now = datetime.now(UTC)
     summary = await coordinator.check_summary(now - timedelta(days=3), now)
     assert summary.checks == 1
-    await take_call(http, call_id)
 
 
 async def test_ordinary_call_claim_respects_the_scale_in_line(http, point, coordinator: Coordinator) -> None:

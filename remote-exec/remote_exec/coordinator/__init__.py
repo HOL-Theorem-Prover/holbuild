@@ -4719,9 +4719,10 @@ class Coordinator:
     async def fail_overdue(self) -> None:
         """Fail batches past the global deadline and log or enforce earlier requested deadlines."""
         hours = self.settings.batch_deadline_hours
+        age = timedelta(hours=hours)
         enforce = self.settings.enforce_batch_deadlines
         async with self.engine.connect() as conn:
-            overdue = await records.overdue_batches(conn, timedelta(hours=hours))
+            overdue = await records.overdue_batches(conn, age)
             if not enforce:
                 await self._report_deadline_shadow(conn, overdue)
         for batch in overdue:
@@ -4763,6 +4764,7 @@ class Coordinator:
             await self._wake_revocation_peers(batch_id, revoked)
             self._refresh_check_wakes()
             self._batch_changed(batch_id)
+        await self.calls.fail_overdue(age)
 
     async def _report_deadline_shadow(
         self,
