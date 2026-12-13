@@ -50,12 +50,12 @@ fun racy_at start_ns ({mtime_ns, ctime_ns, ...} : ident) =
   let val window = start_ns - 1000000000
   in mtime_ns >= window orelse ctime_ns >= window end
 
-fun same_ident ({dev = dev1, ino = ino1, size = size1,
-                 mtime_ns = mtime1, ctime_ns = ctime1} : ident,
-                {dev = dev2, ino = ino2, size = size2,
-                 mtime_ns = mtime2, ctime_ns = ctime2} : ident) =
-  dev1 = dev2 andalso ino1 = ino2 andalso size1 = size2 andalso
-  mtime1 = mtime2 andalso ctime1 = ctime2
+fun same_ident_except_ctime (a : ident, b : ident) =
+  #dev a = #dev b andalso #ino a = #ino b andalso
+  #size a = #size b andalso #mtime_ns a = #mtime_ns b
+
+fun same_ident (a, b) =
+  same_ident_except_ctime (a, b) andalso #ctime_ns a = #ctime_ns b
 
 fun drop_trailing_cr text =
   if size text > 0 andalso String.sub (text, size text - 1) = #"\r" then

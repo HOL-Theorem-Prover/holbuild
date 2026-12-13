@@ -212,10 +212,9 @@ fun export_file_hash seed =
             let
               val cached = locked (fn () => Redblackmap.peek (!hashes, path))
               (* Hard links change ctime alone. This permits a rehash, never a cache hit. *)
-              fun stable_or_ctime_changed message (before_hash : HolbuildStatCache.ident) after_hash =
-                if HolbuildStatCache.same_ident (before_hash, after_hash) then true
-                else if #dev before_hash = #dev after_hash andalso #ino before_hash = #ino after_hash andalso
-                        #size before_hash = #size after_hash andalso #mtime_ns before_hash = #mtime_ns after_hash then false
+              fun stable_or_ctime_changed message before_hash after_hash =
+                if HolbuildStatCache.same_ident_except_ctime (before_hash, after_hash) then
+                  #ctime_ns before_hash = #ctime_ns after_hash
                 else raise Base.Error (message ^ path)
               fun read ident =
                 let
@@ -233,17 +232,17 @@ fun export_file_hash seed =
               fun compute () =
                 let
                   val {after_hash, digest, stable} = read ident
-                  val recorded_ident =
-                    if stable then ident
+                  val _ =
+                    if stable then ()
                     else
                       let val retry = read after_hash
                       in
-                        if #stable retry andalso #digest retry = digest then after_hash
+                        if #stable retry andalso #digest retry = digest then ()
                         else raise Base.Error ("file changed while exporting: " ^ path)
                       end
                 in
-                  if HolbuildPlanRecord.racy_at start_ns recorded_ident then ()
-                  else locked (fn () => hashes := Redblackmap.insert (!hashes, path, (recorded_ident, digest)));
+                  if HolbuildPlanRecord.racy_at start_ns after_hash then ()
+                  else locked (fn () => hashes := Redblackmap.insert (!hashes, path, (after_hash, digest)));
                   digest
                 end
             in
