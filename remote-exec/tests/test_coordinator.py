@@ -4356,7 +4356,7 @@ async def test_peak_hint_retention_locks_in_key_order(coordinator: Coordinator) 
         assert list(hints) == [("a", "other", 9000, False), ("a", "p", 100, True), ("b", "p", 6000, True)]
 
 
-async def test_submit_refreshes_only_old_unlocked_hints_for_its_profile(
+async def test_submit_refreshes_only_matching_old_unlocked_hints(
     http: httpx.AsyncClient, coordinator: Coordinator,
 ) -> None:
     async with coordinator.engine.begin() as seed:
@@ -4365,6 +4365,7 @@ async def test_submit_refreshes_only_old_unlocked_hints_for_its_profile(
             "('pkg', 'a', 'p', 2000, now() - interval '20 days'), "
             "('pkg', 'b', 'p', 100, now() - interval '31 days'), "
             "('pkg', 'c', 'p', 100, now() - interval '1 day'), "
+            "('pkg', 'unsubmitted', 'p', 100, now() - interval '20 days'), "
             "('pkg', 'b', 'other', 100, now() - interval '20 days') "
             "RETURNING theory, profile, updated_at"
         )))

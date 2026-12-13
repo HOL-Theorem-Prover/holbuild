@@ -5694,9 +5694,9 @@ class Coordinator:
 
     async def _record_peak(self, conn: AsyncConnection, peak: records.PeakHint) -> None:
         """Raise the theory's peak hint to ``peak``; a run that took less, perhaps with a quieter neighbour, keeps it.
-        A hint already as high is left unlocked and unwritten: submissions keep the hints they use fresh. With
-        ``lower`` (see _demotes), a hint that places the theory on the high tier is set to ``peak`` instead, once:
-        the hint it leaves no longer does."""
+        A hint already as high is left unlocked and unwritten. A matching submit can refresh it after half the
+        retention interval. With ``lower`` (see _demotes), a hint that places the theory on the high tier is set to
+        ``peak`` instead, once: the hint it leaves no longer does."""
         hint = {"package": peak.package, "theory": peak.theory, "profile": peak.profile, "peak": peak.amount}
         if (
             peak.lower
