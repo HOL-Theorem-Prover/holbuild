@@ -94,8 +94,8 @@ async def test_large_submit_does_not_block_peak_updates_or_another_submit(
             reached.set()
             cast(AdaptedConnection, conn.connection.dbapi_connection).run_async(lambda _: resume.wait())
 
-    peak = sa.text("SELECT peak_rss_mb FROM peak_hints WHERE theory = 'a'")
-    refreshed = sa.text("SELECT updated_at FROM peak_hints WHERE theory = 'b'")
+    peak = sa.select(records.peak_rss_mb).where(records.peak_theory == "a")
+    refreshed = sa.select(records.peak_updated_at).where(records.peak_theory == "b")
     with sql_listener(coordinator.engine.sync_engine, "before_cursor_execute", pause_edge_insert):
         async with asyncio.timeout(30), asyncio.TaskGroup() as tasks:
             ingest = tasks.create_task(submit_text(http, large))
@@ -160,7 +160,7 @@ async def test_a_submission_repeated_under_its_id_answers_with_the_batch_stored_
         async with coordinator.engine.begin() as conn:
             if attempt == 0:
                 assert await conn.scalar(hint_touched) > past
-                await conn.execute(sa.text("UPDATE peak_hints SET updated_at = :past"), {"past": past})
+                await conn.execute(records.peak_hints.update().values(updated_at=past))
             else:
                 assert await conn.scalar(hint_touched) == past
 
@@ -4320,30 +4320,29 @@ async def test_peak_hint_retention_locks_in_key_order(coordinator: Coordinator) 
         connection.exec_driver_sql("SET LOCAL enable_indexscan = off")
         connection.exec_driver_sql("SET LOCAL enable_bitmapscan = off")
 
-    sa.event.listen(coordinator.engine.sync_engine, "begin", heap_scan)
     writer: asyncio.Task[None] | None = None
     try:
-        async with coordinator.engine.begin() as blocker:
-            pid = await blocker.scalar(sa.text("SELECT pg_backend_pid()"))
-            await blocker.execute(sa.text(
-                "SELECT 1 FROM peak_hints WHERE package = 'pkg' AND theory = 'a' AND profile = 'p' FOR UPDATE"
-            ))
-            writer = asyncio.create_task(coordinator.delete_expired())
-            async with asyncio.timeout(5), coordinator.engine.connect() as observer:
-                await observer.execution_options(isolation_level="AUTOCOMMIT")
-                await blocked_by(observer, pid)
-            # This forms a deadlock if the writer locked b before waiting for a.
-            await blocker.execute(sa.text(
-                "UPDATE peak_hints SET peak_rss_mb = 6000, updated_at = now() "
-                "WHERE package = 'pkg' AND theory = 'b' AND profile = 'p'"
-            ))
-            await blocker.execute(sa.text(
-                "UPDATE peak_hints SET updated_at = now() "
-                "WHERE package = 'pkg' AND theory = 'a' AND profile = 'p'"
-            ))
-        await asyncio.wait_for(writer, 5)
+        with sql_listener(coordinator.engine.sync_engine, "begin", heap_scan):
+            async with coordinator.engine.begin() as blocker:
+                pid = await blocker.scalar(sa.text("SELECT pg_backend_pid()"))
+                await blocker.execute(sa.text(
+                    "SELECT 1 FROM peak_hints WHERE package = 'pkg' AND theory = 'a' AND profile = 'p' FOR UPDATE"
+                ))
+                writer = asyncio.create_task(coordinator.delete_expired())
+                async with asyncio.timeout(5), coordinator.engine.connect() as observer:
+                    await observer.execution_options(isolation_level="AUTOCOMMIT")
+                    await blocked_by(observer, pid)
+                # This forms a deadlock if the writer locked b before waiting for a.
+                await blocker.execute(sa.text(
+                    "UPDATE peak_hints SET peak_rss_mb = 6000, updated_at = now() "
+                    "WHERE package = 'pkg' AND theory = 'b' AND profile = 'p'"
+                ))
+                await blocker.execute(sa.text(
+                    "UPDATE peak_hints SET updated_at = now() "
+                    "WHERE package = 'pkg' AND theory = 'a' AND profile = 'p'"
+                ))
+            await asyncio.wait_for(writer, 5)
     finally:
-        sa.event.remove(coordinator.engine.sync_engine, "begin", heap_scan)
         if writer is not None:
             writer.cancel()
             await asyncio.gather(writer, return_exceptions=True)
@@ -4377,9 +4376,11 @@ async def test_submit_refreshes_only_matching_old_unlocked_hints(
     await coordinator.delete_expired()
     async with coordinator.engine.connect() as conn:
         for theory, profile, old in before:
-            updated = await conn.scalar(sa.text(
-                "SELECT updated_at FROM peak_hints WHERE theory = :theory AND profile = :profile"
-            ), {"theory": theory, "profile": profile})
+            updated = await conn.scalar(
+                sa.select(records.peak_updated_at).where(
+                    records.peak_theory == theory, records.peak_profile == profile,
+                )
+            )
             if theory == "b" and profile == "p":
                 assert updated > old
             else:
@@ -4399,10 +4400,10 @@ async def test_submit_returns_committed_batch_if_hint_refresh_fails(
         ))
 
     def fail_refresh(
-        _conn: Connection, _cursor: DBAPICursor, statement: str, _params: tuple[str, ...],
-        _context: ExecutionContext, _executemany: bool,
+        _conn: Connection, _cursor: DBAPICursor, _statement: str, _params: tuple[str, ...],
+        context: ExecutionContext, _executemany: bool,
     ) -> None:
-        if "UPDATE peak_hints SET updated_at" in statement:
+        if context.compiled is not None and context.compiled.statement is sql.REFRESH_PEAK_HINTS:
             raise sa.exc.TimeoutError("refresh timeout")
 
     with sql_listener(coordinator.engine.sync_engine, "before_cursor_execute", fail_refresh):
