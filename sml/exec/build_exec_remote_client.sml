@@ -211,21 +211,40 @@ fun export_file_hash seed =
         | SOME ident =>
             let
               val cached = locked (fn () => Redblackmap.peek (!hashes, path))
-              fun compute () =
-                let val (opened, digest) = HolbuildFileUtil.hash_regular_with_stat path
-                          handle IO.Io {cause, ...} => raise Base.Error (General.exnMessage cause)
-                    val _ = if HolbuildStatCache.same_ident (ident, HolbuildStatCache.ident_of_stat opened) then ()
-                            else raise Base.Error ("file changed while opening for export: " ^ path)
+              (* Hard links change ctime alone. This permits a rehash, never a cache hit. *)
+              fun stable_or_ctime_changed message (before_hash : HolbuildStatCache.ident) after_hash =
+                if HolbuildStatCache.same_ident (before_hash, after_hash) then true
+                else if #dev before_hash = #dev after_hash andalso #ino before_hash = #ino after_hash andalso
+                        #size before_hash = #size after_hash andalso #mtime_ns before_hash = #mtime_ns after_hash then false
+                else raise Base.Error (message ^ path)
+              fun read ident =
+                let
+                  val (opened, digest) = HolbuildFileUtil.hash_regular_with_stat path
+                    handle IO.Io {cause, ...} => raise Base.Error (General.exnMessage cause)
+                  val stable_open = stable_or_ctime_changed "file changed while opening for export: "
+                    ident (HolbuildStatCache.ident_of_stat opened)
                 in
                   case HolbuildStatCache.regular_ident path of
                       SOME final_ident =>
-                        if not (HolbuildStatCache.same_ident (ident, final_ident)) then
-                          raise Base.Error ("file changed while exporting: " ^ path)
-                        else
-                          (if HolbuildPlanRecord.racy_at start_ns ident then ()
-                           else locked (fn () => hashes := Redblackmap.insert (!hashes, path, (ident, digest)));
-                           digest)
+                        let val stable_read = stable_or_ctime_changed "file changed while exporting: " ident final_ident
+                        in {after_hash = final_ident, digest = digest, stable = stable_open andalso stable_read} end
                     | NONE => raise Base.Error ("file disappeared while exporting: " ^ path)
+                end
+              fun compute () =
+                let
+                  val {after_hash, digest, stable} = read ident
+                  val recorded_ident =
+                    if stable then ident
+                    else
+                      let val retry = read after_hash
+                      in
+                        if #stable retry andalso #digest retry = digest then after_hash
+                        else raise Base.Error ("file changed while exporting: " ^ path)
+                      end
+                in
+                  if HolbuildPlanRecord.racy_at start_ns recorded_ident then ()
+                  else locked (fn () => hashes := Redblackmap.insert (!hashes, path, (recorded_ident, digest)));
+                  digest
                 end
             in
               case cached of

@@ -26,6 +26,7 @@ write_action_theorem "$project" A bool a_thm 'simp[]'
 cat > "$project/src/helperLib.sml" <<'SML'
 structure helperLib = struct val helper_value = 1 end
 SML
+printf '(*%65536s*)\n' '' >> "$project/src/helperLib.sml"
 echo data > "$project/src/data.txt"
 cat > "$project/src/BScript.sml" <<'SML'
 Theory B
@@ -317,6 +318,51 @@ expect_refusal() {
   fi
   grep -q -- "$pattern" "$tmpdir/refused.log" || { cat "$tmpdir/refused.log" >&2; require_grep "$pattern" "$tmpdir/refused.log"; }
 }
+
+# The export has opened the library descriptor when sha256sum receives it.
+(
+  export EXPORT_HASH_SOURCE="$project/src/helperLib.sml"
+  export EXPORT_HASH_FIXTURE="$tmpdir/export-hash"
+  export EXPORT_HASH_SHA256SUM
+  EXPORT_HASH_SHA256SUM=$(command -v sha256sum)
+  mkdir -p "$EXPORT_HASH_FIXTURE/bin"
+  cp -p "$EXPORT_HASH_SOURCE" "$EXPORT_HASH_FIXTURE/original"
+  exec_action_client action-spec BTheory > "$tmpdir/batch-before-link.txt"
+  cat > "$EXPORT_HASH_FIXTURE/bin/sha256sum" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# == 0 && /dev/stdin -ef "$EXPORT_HASH_SOURCE" ]]; then
+  echo hash >> "$EXPORT_HASH_FIXTURE/$EXPORT_HASH_RACE.calls"
+  case "$EXPORT_HASH_RACE" in
+    link|rewrite)
+      if [[ ! -e "$EXPORT_HASH_FIXTURE/$EXPORT_HASH_RACE.link" ]]; then
+        if [[ "$EXPORT_HASH_RACE" == rewrite ]]; then
+          printf 'structure helperLib = struct val helper_value = 2 end\n' |
+            dd of="$EXPORT_HASH_SOURCE" conv=notrunc status=none
+          touch -r "$EXPORT_HASH_FIXTURE/original" "$EXPORT_HASH_SOURCE"
+        fi
+        ln "$EXPORT_HASH_SOURCE" "$EXPORT_HASH_FIXTURE/$EXPORT_HASH_RACE.link"
+      fi
+      ;;
+    busy) ln "$EXPORT_HASH_SOURCE" "$EXPORT_HASH_FIXTURE/busy.$$" ;;
+  esac
+fi
+exec "$EXPORT_HASH_SHA256SUM" "$@"
+SH
+  chmod +x "$EXPORT_HASH_FIXTURE/bin/sha256sum"
+  export PATH="$EXPORT_HASH_FIXTURE/bin:$PATH"
+  export HOLBUILD_TEST_LIBCRYPTO=libholbuild-test-no-such-crypto.so
+
+  EXPORT_HASH_RACE=link exec_action_client action-spec BTheory > "$tmpdir/batch-linked.txt"
+  diff -u "$tmpdir/batch-before-link.txt" "$tmpdir/batch-linked.txt"
+  EXPORT_HASH_RACE=busy expect_refusal 'file changed while exporting:' BTheory
+  EXPORT_HASH_RACE=rewrite expect_refusal 'library changed since the build was planned:' BTheory
+  for race in link busy rewrite; do
+    [[ $(wc -l < "$EXPORT_HASH_FIXTURE/$race.calls") -eq 2 ]]
+  done
+  cp "$EXPORT_HASH_FIXTURE/original" "$EXPORT_HASH_SOURCE"
+)
+
 exec_action_client action-spec --force=theory CTheory > "$tmpdir/batch-forced.txt"
 require_grep '^action .* spec:CTheory$' "$tmpdir/batch-forced.txt"
 forced_spec=$(action_field "$tmpdir/batch-forced.txt" spec:CTheory 4)
