@@ -41,6 +41,7 @@ from remote_exec.coordinator import Coordinator
 class Point:
     batch: str
     attempt: str
+    name: str = "point"
     file: str = "a" * 64
     deps: str = "b" * 64
 
@@ -50,7 +51,7 @@ class Point:
         family = "probe-" + sha256(key.encode()).hexdigest()
         return (
             "holbuild-call-request-v1\n"
-            f"handle=holbuild probe-point\tfile={self.file}\tdeps={self.deps}\taction={input_key('point')}"
+            f"handle=holbuild probe-point\tfile={self.file}\tdeps={self.deps}\taction={input_key(self.name)}"
             f"\tattempt=4EE47A86620A764F\tlease={self.attempt}\tstate=saved\tfamily={family}"
             f"\truntime={runtime}\tpoint={self.file}\tgen={self.deps}\n"
             f"file={self.file if file is None else file}\ndeps={self.deps if deps is None else deps}\n"
@@ -60,16 +61,20 @@ class Point:
 
 @pytest_asyncio.fixture
 async def point(http, cache) -> Point:
-    batch = await submit(http, ["point"])
+    return await save_point(http, cache, "point")
+
+
+async def save_point(http, cache, name: str) -> Point:
+    batch = await submit(http, [name])
     host = asdict(make_host_report("saver"))
     lease = await claim(http, worker="source-worker", host=host)
     assert lease is not None
-    point = Point(batch, lease["attempt_token"])
+    point = Point(batch, lease["attempt_token"], name)
     await complete_built(
         http,
         cache,
         point.attempt,
-        "point",
+        name,
         log=spec("log"),
         proof_attempt="4EE47A86620A764F",
         proof_source=f"{point.file} {point.deps}",
@@ -360,13 +365,17 @@ async def test_a_stale_identity_is_refused_before_submit(http, point, field: str
     assert counts["stale_handle"] == 0 and counts["stale_submissions"] == 1
 
 
-async def test_placement_revalidates_the_anchor_and_records_a_stale_call(http, point, coordinator: Coordinator) -> None:
-    call_id = await start_call(http, point.request("stale-placement"))
+async def forget_point(coordinator: Coordinator, point: Point) -> None:
     async with coordinator.engine.begin() as conn:
         await conn.execute(
             sa.text("UPDATE actions SET display_timings = display_timings - :lease WHERE batch_id = :batch"),
             {"lease": point.attempt, "batch": UUID(point.batch)},
         )
+
+
+async def test_placement_revalidates_the_anchor_and_records_a_stale_call(http, point, coordinator: Coordinator) -> None:
+    call_id = await start_call(http, point.request("stale-placement"))
+    await forget_point(coordinator, point)
     assert (await call_claim(http)).status_code == 204
     assert (await follow(http, call_id))[0]["outcome"] == "stale_handle"
     counts = (await http.get("/v1/calls/metrics", headers=CLIENT)).json()
@@ -399,17 +408,16 @@ async def test_memory_refusal_releases_the_target_and_cancel_waits_for_the_drain
     assert counts["off_host"] == counts["cancelled"] == 1
 
 
-async def test_check_claim_reaches_runnable_work_after_a_page_of_refused_calls(
-    http,
-    point,
-    coordinator: Coordinator,
+async def test_check_claim_reaches_runnable_work_after_a_page_of_stale_points(
+    http, cache, point, coordinator: Coordinator
 ) -> None:
+    former = await save_point(http, cache, "former-point")
     now = coordinator.clock()
     coordinator.clock = lambda: now
     assert (await call_claim(http, kind="check")).status_code == 204
     for index in range(32):
-        await start_call(http, point.request(f"refused-{index}"))
-    assert (await call_claim(http, kind="check", memory_short=True)).status_code == 204
+        await start_call(http, former.request(f"stale-{index}"))
+    await forget_point(coordinator, former)
     request = point.request("next-page")
     call_id = await start_call(http, request + f"producer-module={spec('producer')} Solver.uo Solver.uo\n")
     await take_call(http, call_id, kind="check")
@@ -452,7 +460,10 @@ async def test_ordinary_call_claim_respects_the_scale_in_line(http, point, coord
     coordinator.clock = lambda: released
     await coordinator.queue()
     assert (await call_claim(http, "burst", tier="high", worker="burst-worker")).status_code == 204
-    await start_call(http, point.request("more-demand"))
+    await start_call(http, point.request("more-calls"))
+    await coordinator.queue()
+    assert (await call_claim(http, "burst", tier="high", worker="burst-worker")).status_code == 204
+    await submit(http, ["ready-a", "ready-b"])
     await coordinator.queue()
     granted = await call_claim(http, "burst", tier="high", worker="burst-worker")
     assert granted.status_code == 200 and granted.json()["call_id"] == call_id
