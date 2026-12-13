@@ -132,6 +132,22 @@ lines=$(printf '%s\n' "$out")
 printf '%s\n' "$lines" | sed -n 1p | grep -q 'parse_failed' || { echo "$out" >&2; exit 1; }
 printf '%s\n' "$lines" | sed -n 2p | grep -q '"pong":"true"' || { echo "$out" >&2; exit 1; }
 
+# --- a proof text verified from a state: it must close every goal and leave
+#     no oracle
+out=$(ask 180000 \
+        '{"id":"s","op":"scope","theory":"ATheory","opens":["HolKernel","Parse","boolLib","bossLib"]}' \
+        '{"id":"v1","op":"state_at","theorem":"ADD_ZERO","statement":"!n. n + 0 = n"}' \
+        '{"id":"v2","op":"verify","state":"s0","tactic":"Induct >> simp[]"}' \
+        '{"id":"v3","op":"verify","state":"s0","tactic":"Induct"}' \
+        '{"id":"v4","op":"verify","state":"s0","tactic":"ACCEPT_TAC (mk_oracle_thm \"X\" ([], Parse.Term [QUOTE \"!n. n + 0 = n\"]))"}')
+lines=$(printf '%s\n' "$out")
+test "$(printf '%s\n' "$lines" | wc -l | tr -d ' ')" = "5" || { echo "$out" >&2; exit 1; }
+printf '%s\n' "$lines" | sed -n 3p | grep -q '"proved":true' || { echo "$out" >&2; exit 1; }
+printf '%s\n' "$lines" | sed -n 3p | grep -q '"oracles":\[\]' || { echo "$out" >&2; exit 1; }
+printf '%s\n' "$lines" | sed -n 4p | grep -q 'goals_open' || { echo "$out" >&2; exit 1; }
+printf '%s\n' "$lines" | sed -n 5p | grep -q 'oracle_in_proof' || { echo "$out" >&2; exit 1; }
+printf '%s\n' "$lines" | sed -n 5p | grep -q 'X' || { echo "$out" >&2; exit 1; }
+
 # --- nothing of the worker is left behind
 sleep 1
 test -z "$(leftovers)" || { echo "a worker outlived its session" >&2; ps -axo pid,command | grep -F bootstrap.sml >&2; exit 1; }

@@ -285,6 +285,48 @@ fun goals_of id request =
       | SOME (key, state) => reply id (state_fields (key, state))
   end
 
+(* A proof text checked from a state: it must close every goal, and the
+   theorem it yields must carry no oracle tag at all. *)
+fun verify id request =
+  let
+    val state_id = text_field request "state" ""
+    val text = text_field request "tactic" ""
+  in
+    case find_state state_id of
+        NONE => refusal id "unknown_state" ("no state " ^ state_id)
+      | SOME (_, {goals, validation, ...}) =>
+          case compile_tactic text of
+              NONE => refusal id "compile_failed" ("the proof did not compile: " ^ text)
+            | SOME tactic =>
+                (let
+                   val (subgoals, validate) = apply_to_goals (tactic, goals)
+                 in
+                   if not (null subgoals) then
+                     refusal id "goals_open"
+                       (Int.toString (length subgoals) ^ " goal(s) left open")
+                   else
+                     let
+                       val th = validation (validate [])
+                       val (hyps, concl) = Thm.dest_thm th
+                       (* DISK_THM records that the ancestors were read from
+                          disk, which every theorem of a session has; any other
+                          tag is a place where the proof cheated. *)
+                       val oracles = List.filter (fn tag => tag <> "DISK_THM")
+                                                 (#1 (Tag.dest_tag (Thm.tag th)))
+                     in
+                       if not (null oracles) then
+                         refusal id "oracle_in_proof" (String.concatWith ", " oracles)
+                       else
+                         reply id [str "state" state_id, flag "proved" true,
+                                   str "statement" (Hol_pp.term_to_string concl),
+                                   ("hypotheses", JSON.ARRAY (List.map (fn t => JSON.STRING (Hol_pp.term_to_string t)) hyps)),
+                                   ("oracles", JSON.ARRAY [])]
+                     end
+                 end
+                 handle Interrupt => raise Interrupt
+                      | e => refusal id "tactic_failed" (General.exnMessage e))
+  end
+
 fun release id request =
   let val state_id = text_field request "state" ""
       val had = List.exists (fn (key, _) => key = state_id) (!states)
@@ -307,6 +349,7 @@ fun dispatch request =
         | "prove" => prove id request
         | "release" => release id request
         | "goals" => goals_of id request
+        | "verify" => verify id request
         | "" => refusal id "bad_request" "the request has no op"
         | other => refusal id "bad_request" ("unknown op: " ^ other)
   in
