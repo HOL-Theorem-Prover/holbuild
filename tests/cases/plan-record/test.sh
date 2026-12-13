@@ -22,8 +22,15 @@ export HOLBUILD_PLAN_RECORD=check
 if [[ -L "$HOLBUILD_CACHE/hol-toolchains" ]]; then
   write_simple_project "$tmpdir/toolchain-setup" record
   holdir=$(cd "$tmpdir/toolchain-setup" && "$HOLBUILD_BIN" buildhol | tail -n 1)
-  mkdir "$tmpdir/hol-toolchains"
-  cp -a "${holdir%/hol}" "$tmpdir/hol-toolchains/"
+  python3 - "${holdir%/hol}" "$tmpdir/hol-toolchains" <<'PY'
+import sys
+from pathlib import Path
+from shutil import copytree, ignore_patterns
+
+source, destination = map(Path, sys.argv[1:])
+copytree(source, destination / source.name, symlinks=True,
+         ignore=ignore_patterns("*.lock", "analysers", "archive-blob", "last-used"))
+PY
   rm "$HOLBUILD_CACHE/hol-toolchains"
   mv "$tmpdir/hol-toolchains" "$HOLBUILD_CACHE/hol-toolchains"
 fi
