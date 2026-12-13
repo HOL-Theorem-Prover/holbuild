@@ -340,7 +340,7 @@ WAITING_AHEAD = (
     "WHERE p.batch_id = e.batch_id AND p.input_key = e.parent_key) <> 'done')"
 )
 
-# AHEAD_WALK: the unfinished ancestors of the actions :keys of :batch_id, with the action each was reached from
+# The unfinished ancestors of the actions :keys of :batch_id, with the action each was reached from
 # (``root``) and each of its distances from it: their unfinished parents, and, above a running parent that was
 # itself claimed ahead and still waits for parents, its unfinished parents. ``generation`` is the distance counted
 # only up to the first ancestor of generation 0 on the way (one that waits for no parent, or published its outline,
@@ -352,20 +352,29 @@ WAITING_AHEAD = (
 # walk starts from the keys themselves, and :batch_id is read in a subquery: the database takes a batch it has no
 # statistics for, compared with a constant, for about one row, and reads it by batch alone, its keys as a filter
 # (every action of the batch); compared with a value it doesn't know in advance, it reads each key alone.
-AHEAD_WALK = f"""
-WITH RECURSIVE walk(batch_id, root, input_key, distance, generation, outlined) AS (
-    SELECT k.batch_id, k.input_key, e.parent_key, 1, 1, {OUTLINED_PARENT.format(batch="k.batch_id")}
+def _ahead_walk(*, exact_distance: bool) -> str:
+    outlines = "" if exact_distance else f"""outlines AS MATERIALIZED (
+    {OUTLINED_LEASES} AND batch_id = (SELECT CAST(:batch_id AS uuid))
+), """
+    outlined = OUTLINED_PARENT if exact_distance else "e.parent_key IN (SELECT input_key FROM outlines)"
+    # The grant only distinguishes direct parents. UNION then merges indirect paths of the same generation.
+    distance = "w.distance + 1" if exact_distance else "2"
+    return f"""
+WITH RECURSIVE {outlines}walk(batch_id, root, input_key, distance, generation, outlined) AS (
+    SELECT k.batch_id, k.input_key, e.parent_key, 1, 1, {outlined.format(batch="k.batch_id")}
     FROM (SELECT (SELECT CAST(:batch_id AS uuid)) AS batch_id, unnest(CAST(:keys AS text[])) AS input_key) k
-    CROSS JOIN LATERAL unnest(ARRAY(
+    CROSS JOIN LATERAL (
         SELECT e.parent_key FROM edges e WHERE e.batch_id = k.batch_id AND e.input_key = k.input_key
-    )) AS e(parent_key)
+        OFFSET 0
+    ) AS e
     UNION
-    SELECT w.batch_id, w.root, e.parent_key, w.distance + 1,
-        CASE WHEN NOT w.outlined THEN w.generation + 1 END, {OUTLINED_PARENT.format(batch="w.batch_id")}
+    SELECT w.batch_id, w.root, e.parent_key, {distance},
+        CASE WHEN NOT w.outlined THEN w.generation + 1 END, {outlined.format(batch="w.batch_id")}
     FROM walk w
-    CROSS JOIN LATERAL unnest(ARRAY(
+    CROSS JOIN LATERAL (
         SELECT e.parent_key FROM edges e WHERE e.batch_id = w.batch_id AND e.input_key = w.input_key
-    )) AS e(parent_key)
+        OFFSET 0
+    ) AS e
     WHERE (CAST(:depth AS integer) IS NULL OR w.outlined OR w.generation IS NULL OR w.generation < :depth) AND (
         SELECT p.state = 'running' AND p.remaining_deps > 0 FROM actions p
         WHERE p.batch_id = w.batch_id AND p.input_key = w.input_key
@@ -448,12 +457,12 @@ ORDER BY b.priority DESC, (c.a).critical_depth DESC, (c.a).descendant_count DESC
 # ancestor in its walk that isn't running, or one :depth generations up that still waits for parents and published
 # no outline; with :outlined_only, at its batch's cap, also one with an unfinished parent that published none. Of
 # those as deep, one whose unfinished parents all published their outline goes first, as in AHEAD_CANDIDATES; its
-# ``outlined`` says whether it was one. Each candidate's row is read by key, as in AHEAD_WALK, and checked; the one
+# ``outlined`` says whether it was one. Each candidate's row is read by key, as in the ancestor walk, and checked; the one
 # taken is then locked through its key. The checks aren't made again on the row locked, which no other transaction
 # changes in the meantime: it waits, and every writer of a waiting action holds its batch's lock first, as the
 # caller does. Checked on the row locked, they let the database read the batch's unfinished actions of the tier instead,
 # which it takes for none on a batch it has no statistics for.
-CLAIM_AHEAD_ACTION = sa.text(f"""{AHEAD_WALK}, candidates AS MATERIALIZED (
+CLAIM_AHEAD_ACTION = sa.text(f"""{_ahead_walk(exact_distance=False)}, candidates AS MATERIALIZED (
     SELECT (
         SELECT c FROM actions c WHERE c.batch_id = (SELECT CAST(:batch_id AS uuid)) AND c.input_key = k.input_key
     ) AS c
@@ -465,7 +474,7 @@ FROM candidates JOIN actions a ON a.batch_id = (c).batch_id AND a.input_key = (c
 WHERE (c).tier = :tier AND (c).state = 'waiting' AND (c).class = 'build' AND (c).ahead <> 'abandoned'
 AND (c).remaining_deps > 0
 AND (c).input_key NOT IN (
-    SELECT root FROM ancestors
+    SELECT DISTINCT root FROM ancestors
     WHERE state <> 'running' OR (generation = :depth AND remaining_deps > 0 AND NOT outlined)
 )
 AND ((c).input_key, (c).spec_sha256) NOT IN {LEASED_SPECS}
@@ -496,7 +505,7 @@ async def lock_ahead_action(
 
 # The unfinished ancestors an action claimed ahead waits for, ancestors first (by their longest distance from it),
 # then by key; the largest ``generation`` of them is the action's.
-AHEAD_PARENTS = sa.text(f"""{AHEAD_WALK}
+AHEAD_PARENTS = sa.text(f"""{_ahead_walk(exact_distance=True)}
 SELECT input_key, spec_sha256, max(distance) AS distance, max(generation) AS generation FROM ancestors
 GROUP BY input_key, spec_sha256 ORDER BY max(distance) DESC, input_key
 """)

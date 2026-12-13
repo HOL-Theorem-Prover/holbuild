@@ -381,14 +381,19 @@ class _AheadSearch:
     tier: str
     deeper_than: tuple[int, int] | None
 
-    def keys(self, *, outlined_only: bool = False) -> list[str]:
-        return [
-            key
-            for batch, key, tier, _, place, outlined, _ in self.read.candidates
-            if (batch, tier) == (self.batch_id, self.tier)
-            and (self.deeper_than is None or place > self.deeper_than)
-            and (outlined or not outlined_only)
-        ][:AHEAD_CLAIM_KEYS]
+    def keys(self, *, outlined_only: bool = False, limit: int = AHEAD_CLAIM_KEYS) -> list[str]:
+        keys: list[str] = []
+        for batch, key, tier, _, place, outlined, _ in self.read.candidates:
+            if (batch, tier) != (self.batch_id, self.tier):
+                continue
+            if self.deeper_than is not None and place <= self.deeper_than:
+                continue
+            if outlined_only and not outlined:
+                continue
+            keys.append(key)
+            if len(keys) == limit:
+                break
+        return keys
 
     def keep_outlined(self) -> None:
         self.read.candidates = [c for c in self.read.candidates if c[0] != self.batch_id or c[5]]
@@ -1698,10 +1703,23 @@ class Coordinator:
         deeper_than: tuple[int, int] | None = None,
     ) -> Claim | None:
         search = _AheadSearch(read, batch_id, tier, deeper_than)
-        async with self.batch_turns.enter(batch_id):
-            if await self._disconnected(ctx):
+        async with self.batch_turns.speculative(batch_id):
+            if (batch_id, tier) in read.exhausted or not kept(tier) or await self._disconnected(ctx):
                 return None
-            if (batch_id, tier) in read.exhausted or not kept(tier):
+            if not search.keys(limit=1):
+                search.exhaust([])
+                return None
+            return await self._grant_ahead(search, ctx, kept)
+
+    async def _grant_ahead(
+        self,
+        search: _AheadSearch,
+        ctx: ClaimCtx,
+        kept: Callable[[str], bool],
+    ) -> Claim | None:
+        batch_id, tier, read = search.batch_id, search.tier, search.read
+        async with self.batch_turns.enter(batch_id):
+            if await self._disconnected(ctx) or not kept(tier):
                 return None
             tried = search.keys()
             if not tried:
