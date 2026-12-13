@@ -1,8 +1,8 @@
 """Connection and recovery policy for the coordinator's PostgreSQL pool."""
 
 import asyncio
-from collections.abc import AsyncGenerator
-from contextlib import AsyncExitStack, asynccontextmanager
+from collections.abc import AsyncGenerator, Generator
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from typing import Protocol, cast
 from uuid import UUID
@@ -28,6 +28,7 @@ _COMMAND_TIMEOUT_MARGIN_S = 5.0
 class _BatchTurn:
     shared_slots: asyncio.Semaphore
     admission: asyncio.Lock = field(default_factory=asyncio.Lock)
+    speculation: asyncio.Lock | None = None
     users: int = 0
 
 
@@ -44,13 +45,31 @@ class BatchTurns:
         """Whether a writer would queue for this batch or a pool permit."""
         return batch_id in self._turns or self._slots.locked()
 
-    @asynccontextmanager
-    async def enter(self, batch_id: UUID, *, shared: bool = False) -> AsyncGenerator[None, None]:
+    @contextmanager
+    def _turn(self, batch_id: UUID) -> Generator[_BatchTurn]:
         turn = self._turns.get(batch_id)
         if turn is None:
             turn = self._turns[batch_id] = _BatchTurn(asyncio.Semaphore(self._shared_limit))
         turn.users += 1
         try:
+            yield turn
+        finally:
+            turn.users -= 1
+            if not turn.users:
+                del self._turns[batch_id]
+
+    @asynccontextmanager
+    async def speculative(self, batch_id: UUID) -> AsyncGenerator[None, None]:
+        """Let one speculative caller at a time try to enter the batch's transaction queue."""
+        with self._turn(batch_id) as turn:
+            if turn.speculation is None:
+                turn.speculation = asyncio.Lock()
+            async with turn.speculation:
+                yield
+
+    @asynccontextmanager
+    async def enter(self, batch_id: UUID, *, shared: bool = False) -> AsyncGenerator[None, None]:
+        with self._turn(batch_id) as turn:
             async with AsyncExitStack() as permits:
                 # A waiting writer stops admitting readers while the current readers drain.
                 async with turn.admission:
@@ -58,10 +77,6 @@ class BatchTurns:
                         await permits.enter_async_context(turn.shared_slots)
                 async with self._slots:
                     yield
-        finally:
-            turn.users -= 1
-            if not turn.users:
-                del self._turns[batch_id]
 
 
 class _DriverConnection(Protocol):

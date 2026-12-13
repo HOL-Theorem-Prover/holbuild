@@ -1698,10 +1698,25 @@ class Coordinator:
         deeper_than: tuple[int, int] | None = None,
     ) -> Claim | None:
         search = _AheadSearch(read, batch_id, tier, deeper_than)
+        async with self.batch_turns.speculative(batch_id):
+            if (batch_id, tier) in read.exhausted or not kept(tier) or await self._disconnected(ctx):
+                return None
+            if not search.keys():
+                search.exhaust([])
+                return None
+            return await self._grant_ahead(search, ctx, kept)
+
+    async def _grant_ahead(
+        self,
+        search: _AheadSearch,
+        ctx: ClaimCtx,
+        kept: Callable[[str], bool],
+    ) -> Claim | None:
+        batch_id, tier, read = search.batch_id, search.tier, search.read
         async with self.batch_turns.enter(batch_id):
             if await self._disconnected(ctx):
                 return None
-            if (batch_id, tier) in read.exhausted or not kept(tier):
+            if not kept(tier):
                 return None
             tried = search.keys()
             if not tried:
