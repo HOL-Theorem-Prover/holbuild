@@ -576,14 +576,21 @@ object per line. It answers `initialize`, `ping`, `tools/list` and
 | `hol_proof_state` | the goals still open in a state |
 | `hol_apply_tactic` | apply tactic text, in the script's scope, to a state's goals; answers a new state |
 | `hol_prove` | check a state with no goals with the kernel and report the statement, the hypotheses and the oracle tags |
+| `hol_outline` | the script's declarations, with the byte range of each proof body |
+| `hol_write_proof` | verify a proof text in the worker, then write it into that theorem's body; `stale` if the file changed since the session read it |
+| `hol_build` | start `holbuild build` (or `check`) as an owned job |
+| `hol_wait` | a job's verdict: `running`, `proved`, `failed`, `timeout`, `out_of_memory` |
 | `hol_sync` | whether the script changed since the session opened |
 | `hol_release` | end a session and its worker |
 
 A session is one HOL worker of the kind described below, so its memory,
 its CPU time and its wall-clock time are bounded, and the server ends every
-worker of its sessions when its input ends. A proof reported by `hol_prove`
-has been checked in that worker's kernel; nothing is written to the script
-yet, so what a session proves is not a build result.
+worker of its sessions when its input ends. A proof reported by `hol_prove` has been checked in that worker's kernel.
+`hol_write_proof` writes it into the script only after verifying it against
+the statement the script itself declares and only when the file is still the
+one the session read, and it answers `verified_in_session`: the theorem is
+part of the theory only when the build that `hol_build` starts reports
+`proved`.
 
 `rpc` forwards each line of its own input to a worker as one request and
 prints each answer, which is how the request channel is exercised on its own;
