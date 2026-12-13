@@ -13,7 +13,8 @@ val usage =
   "Usage:\n\
   \  holbuild mcp run [--wall-ms N] [--cpu-ms N] [--rss-mb N] [--session S] -- COMMAND [ARG ...]\n\
   \  holbuild mcp status\n\
-  \  holbuild mcp kill [--id N | --session S | --stale | --all]\n"
+  \  holbuild mcp kill [--id N | --session S | --stale | --all]\n\
+  \  holbuild mcp probe TEXT   (prints one JSON text as the worker protocol writes it)\n"
 
 fun say text = (TextIO.output (TextIO.stdOut, text); TextIO.flushOut TextIO.stdOut)
 fun complain text = (TextIO.output (TextIO.stdErr, "holbuild mcp: " ^ text ^ "\n"); TextIO.flushOut TextIO.stdErr)
@@ -182,10 +183,27 @@ fun kill args =
     OS.Process.success
   end
 
+(* Prints a JSON text as the worker protocol writes it. The check of the
+   JSON library in isolation; no worker is involved. *)
+fun probe_json text =
+      let
+        val line = HolbuildMcpJson.encode (HolbuildMcpJson.decode text) ^ "\n"
+      in
+        TextIO.output (TextIO.stdOut, line)
+      ; OS.Process.success
+      end
+      handle HolbuildMcpJson.NotJson message => (complain message; OS.Process.failure)
+
+(* The text is one argument, not an option: a global option parser in
+   front of the command words takes every --word it does not know. *)
+fun probe [text] = probe_json text
+  | probe other = raise Process.Error ("probe takes one JSON text as its only argument, not: " ^ String.concatWith " " other)
+
 fun dispatch args : OS.Process.status =
   let val _ = watch_signals () in
    case args of
        "run" :: rest => run_command (parse_run rest)
+     | "probe" :: rest => probe rest
      | ["status"] => status ()
      | "kill" :: rest => kill rest
      | _ => (say usage; OS.Process.failure)
