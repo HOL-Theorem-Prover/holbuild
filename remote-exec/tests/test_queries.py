@@ -419,10 +419,11 @@ def batch_action_params(fleet: Fleet) -> Mapping[str, SqlParameter]:
 
 
 def batch_edge_params(fleet: Fleet) -> Mapping[str, SqlParameter]:
+    children = [key(i) for i in range(1, 1_001)]
     return vars(r.BatchEdgeRows(
         batch_id=fleet.fresh,
-        input_key=[key(i) for i in range(1, 1_001)],
-        parent_key=[key(0)] * 1_000,
+        input_key=children,
+        parent_key=[key(0)] * len(children),
     ))
 
 
