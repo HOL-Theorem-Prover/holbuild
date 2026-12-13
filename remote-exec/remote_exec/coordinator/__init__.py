@@ -925,11 +925,13 @@ class Coordinator:
             state = await self._lock_batch(conn, batch_id)
             if state != "running":
                 return state
-            await self._end_batch(conn, batch_id, "cancelled", None)
+            call = await self.calls.cancel_batch(conn, batch_id)
+            if call is None:
+                await self._end_batch(conn, batch_id, "cancelled", None)
         await self._wake_revocation_peers(batch_id, revoked)
         self._refresh_check_wakes()
         self._batch_changed(batch_id)
-        return "cancelled"
+        return "cancelled" if call is None else call.state
 
     async def claim(
         self,
@@ -3913,6 +3915,8 @@ class Coordinator:
             if not gave_back:
                 await self._store_result(conn, batch_id, input_key, result)
             await self._apply_result(conn, batch_id, completion, result, leased, gave_back=gave_back)
+            if result.proof_source is not None:
+                await self.calls.record_source(conn, batch_id, token, input_key, result.proof_source)
             await self._close_result(conn, batch_id, token, completion, result, arrived)
             if (
                 failure == "memory_refused"
@@ -5433,7 +5437,7 @@ class Coordinator:
         ahead of it lose their leases and wait, without the attempt counting (REVOKE_AHEAD)."""
         requeued = await conn.execute(
             sa.text(
-                "UPDATE actions SET state = 'waiting', ready_at = NULL, display_timings = NULL "
+                "UPDATE actions SET state = 'waiting', ready_at = NULL, display_timings = display_timings - 'proof_attempt' "
                 "WHERE batch_id = :batch_id AND input_key = :input_key AND state = 'done'"
             ),
             {"batch_id": batch_id, "input_key": input_key},

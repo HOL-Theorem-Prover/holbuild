@@ -33,13 +33,16 @@ __all__ = [
     "READ_REQUEST",
     "RESULT_COUNT",
     "SET_CONTROL",
+    "STORE_SOURCE",
+    "TIER",
 ]
 
 ACTION = "call"
-ACTIVE = "call"
+ACTIVE = r.CALL_BATCH_MARK
 COLLECTED = "call-collected"
 CHANNEL = "holbuild_call_results"
 PAGE_SIZE = 16
+TIER = "standard"
 
 _id = sa.bindparam("call_id", type_=r.uuid)
 _token = sa.bindparam("token", type_=r.uuid)
@@ -73,17 +76,51 @@ _call_read = sa.select(*_call_columns).select_from(_call).where(r.batch_id == _i
 
 READ_CALL = _call_read
 LOCK_CALL = sa.select(r.batch_id).where(r.batch_id == _id, _is_call).with_for_update(of=r.batches, key_share=True)
+_home = _target == sa.bindparam("host", type_=r.string)
+_rank = sa.case((_home, 0), else_=1)
+_ready_key = (_rank, r.action_ready, r.batch_id)
+_refused = sa.cast(sa.func.jsonb_extract_path_text(_control, "refused"), r.boolean)
 CALLS_READY = (
-    sa.select(r.batch_id)
+    sa.select(_rank.label("rank"), r.action_ready.label("ready_at"), r.batch_id.label("call_id"))
     .select_from(_call)
-    .where(r.batch_state == sa.literal("running", literal_execute=True), r.batch_mark == ACTIVE, _pending)
-    .order_by((_target == sa.bindparam("host", type_=r.string)).desc().nulls_last(), r.action_ready)
+    .where(
+        r.batch_state == sa.literal("running", literal_execute=True),
+        r.batch_mark == ACTIVE,
+        _pending,
+        ~sa.bindparam("checks_only", type_=r.boolean) | (_home & ~_refused),
+        sa.tuple_(*_ready_key)
+        > sa.tuple_(
+            sa.bindparam("rank", type_=r.integer),
+            sa.bindparam("ready_at", type_=r.ts),
+            _id,
+        ),
+    )
+    .order_by(*_ready_key)
     .limit(32)
 )
-FIND_ANCHOR = sa.select(r.attempt_host.label("host"), r.attempt_spec.label("spec")).where(
-    r.attempt_token == _token,
-    r.attempt_key == sa.bindparam("action", type_=r.string),
-    r.attempt_class == "build",
+# Keep provenance by lease even when another attempt replaces the displayed log.
+_source = sa.cast(sa.bindparam("source", type_=r.string), JSONB())
+FIND_ANCHOR = (
+    sa.select(r.attempt_host.label("host"), r.attempt_spec.label("spec"))
+    .select_from(r.attempts.join(r.actions, (r.action_batch == r.attempt_batch) & (r.action_key == r.attempt_key)))
+    .where(
+        r.attempt_token == _token,
+        r.attempt_key == sa.bindparam("action", type_=r.string),
+        r.attempt_class == "build",
+        _control[sa.cast(_token, r.string)] == _source,
+    )
+)
+STORE_SOURCE = (
+    r.actions.update()
+    .where(
+        r.action_batch == sa.bindparam("source_batch", type_=r.uuid),
+        r.action_key == sa.bindparam("action", type_=r.string),
+    )
+    .values(
+        display_timings=sa.func.coalesce(_control, sa.func.jsonb_build_object()).op("||")(
+            sa.func.jsonb_build_object(sa.cast(_token, r.string), _source)
+        )
+    )
 )
 CREATE_CARRIER = r.actions.insert().values(
     batch_id=_id,
@@ -93,7 +130,7 @@ CREATE_CARRIER = r.actions.insert().values(
     theory="call",
     remaining_deps=1,
     state="waiting",
-    tier="standard",
+    tier=TIER,
     ready_at=sa.func.statement_timestamp(),
     display_timings=_control_write,
 )

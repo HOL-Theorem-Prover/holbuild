@@ -28,15 +28,16 @@ per line.
   fleet lease UUID as `attempt`, with their `checked-file` and `checked-deps` identities.
 - `entry` names the qualified SML function. `arguments` is the SHA-256 of
   its arguments blob. Each `module` and `data` line contains `SHA256 NAME`.
-  A producer reference is `producer-data=KEY OUTPUT NAME`, with the
-  SHA-256 producer key, the producer's output name, and the file name.
+  Use `producer-module=KEY OUTPUT NAME` or `producer-data=KEY OUTPUT NAME`
+  to supply the SHA-256 producer key, its output name, and the file name.
 - `cores` defaults to one. `limits` is the solver's limit text. `wall`
   is an optional overall solver time limit in positive integer seconds.
 
 A successful submission returns HTTP 201 with `{"call_id":"<uuid>"}`.
-A stale identity or unknown source attempt returns HTTP 409 with
-`detail: "stale_handle"`. The coordinator checks these again before it grants
-the work. The worker checks the actual point state before it starts the solver.
+The request's file and dependency digests must match the marked build's
+record for the source attempt. A mismatch or missing record returns HTTP 409
+with `detail: "stale_handle"`. The coordinator checks the record again before
+it grants the work. The worker checks the actual point state before it starts the solver.
 Replay and producer references require workers that implement those operations.
 
 ## Follow, cancel and collect

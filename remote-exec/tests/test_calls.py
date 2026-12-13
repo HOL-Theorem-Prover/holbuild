@@ -6,7 +6,8 @@ import os
 import socket
 import sys
 from collections.abc import AsyncIterator
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from uuid import UUID, uuid4
 
@@ -56,10 +57,26 @@ class Point:
 @pytest_asyncio.fixture
 async def point(http, cache) -> Point:
     batch = await submit(http, ["point"])
-    lease = await claim(http, host=asdict(make_host_report("saver")))
+    host = asdict(make_host_report("saver"))
+    lease = await claim(http, worker="source-worker", host=host)
     assert lease is not None
-    await complete_built(http, cache, lease["attempt_token"], "point")
-    return Point(batch, lease["attempt_token"])
+    point = Point(batch, lease["attempt_token"])
+    await complete_built(
+        http,
+        cache,
+        point.attempt,
+        "point",
+        log=spec("log"),
+        proof_attempt="4EE47A86620A764F",
+        proof_source=f"{point.file} {point.deps}",
+    )
+    response = await http.post(
+        "/v1/work/report",
+        json={"tier": "standard", "worker": "source-worker", "host": host, "idle": True},
+        headers=WORKER,
+    )
+    assert response.status_code == 204
+    return point
 
 
 @pytest_asyncio.fixture
@@ -112,12 +129,18 @@ async def start_call(http: httpx.AsyncClient, request: str) -> str:
 
 
 async def call_claim(
-    http: httpx.AsyncClient, host: str = "saver", *, kind: str = "ordinary", memory_short: bool = False
+    http: httpx.AsyncClient,
+    host: str = "saver",
+    *,
+    kind: str = "ordinary",
+    memory_short: bool = False,
+    tier: str = "standard",
 ) -> httpx.Response:
     return await http.post(
         "/v1/call-work/claim",
         json={
-            "tier": "standard",
+            "tier": tier,
+            "also_claim": ["standard"] if tier != "standard" else [],
             "worker": f"{host}-{uuid4().hex[:8]}",
             "host": asdict(make_host_report(host, memory_short=memory_short)),
             "kind": kind,
@@ -301,25 +324,40 @@ async def test_retention_keeps_results_over_an_hour_and_sweep_releases_pins(
 
 
 @pytest.mark.parametrize("field", ["file", "deps"])
-async def test_a_stale_identity_is_refused_before_submit(http, point, field: str) -> None:
-    response = await http.post("/v1/calls", content=point.request("stale", **{field: "c" * 64}), headers=CLIENT)
+@pytest.mark.parametrize("replace_handle", [False, True])
+async def test_a_stale_identity_is_refused_before_submit(http, point, field: str, replace_handle: bool) -> None:
+    changed = {field: "c" * 64}
+    selector = replace(point, **changed) if replace_handle else point
+    response = await http.post("/v1/calls", content=selector.request("stale", **changed), headers=CLIENT)
     assert response.status_code == 409 and response.json()["detail"] == "stale_handle"
 
 
 async def test_placement_revalidates_the_anchor_and_records_a_stale_call(http, point, coordinator: Coordinator) -> None:
     call_id = await start_call(http, point.request("stale-placement"))
     async with coordinator.engine.begin() as conn:
-        await conn.execute(sa.text("DELETE FROM attempts WHERE attempt_token = :token"), {"token": UUID(point.attempt)})
+        await conn.execute(
+            sa.text("UPDATE actions SET display_timings = display_timings - :lease WHERE batch_id = :batch"),
+            {"lease": point.attempt, "batch": UUID(point.batch)},
+        )
     assert (await call_claim(http)).status_code == 204
     assert (await follow(http, call_id))[0]["outcome"] == "stale_handle"
 
 
-async def test_memory_refusal_releases_the_target_and_cancel_waits_for_the_drain(http, point) -> None:
+@pytest.mark.parametrize("cancel_resource", ["calls", "batches"])
+async def test_memory_refusal_releases_the_target_and_cancel_waits_for_the_drain(
+    http,
+    point,
+    coordinator: Coordinator,
+    cancel_resource: str,
+) -> None:
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    assert (await call_claim(http, kind="check")).status_code == 204
     call_id = await start_call(http, point.request("off-host"))
-    assert (await call_claim(http, "elsewhere")).status_code == 204
+    assert (await call_claim(http, "elsewhere", tier="high")).status_code == 204
     assert (await call_claim(http, "saver", kind="check", memory_short=True)).status_code == 204
     attempt = await take_call(http, call_id, "elsewhere")
-    assert (await http.post(f"/v1/calls/{call_id}/cancel", headers=CLIENT)).json()["state"] == "running"
+    assert (await http.post(f"/v1/{cancel_resource}/{call_id}/cancel", headers=CLIENT)).json()["state"] == "running"
     assert (await http.post(f"{attempt_path(call_id, attempt)}/heartbeat", headers=WORKER)).json()["stop"]
     assert (await send_frame(http, call_id, attempt, 0)).json() == {"cursor": 1}
     assert (await finish(http, call_id, attempt)).json()["state"] == "cancelled"
@@ -329,3 +367,49 @@ async def test_memory_refusal_releases_the_target_and_cancel_waits_for_the_drain
     }
     counts = (await http.get("/v1/calls/metrics", headers=CLIENT)).json()
     assert counts["off_host"] == counts["cancelled"] == 1
+
+
+async def test_check_claim_reaches_runnable_work_after_a_page_of_refused_calls(
+    http,
+    point,
+    coordinator: Coordinator,
+) -> None:
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    assert (await call_claim(http, kind="check")).status_code == 204
+    for index in range(32):
+        await start_call(http, point.request(f"refused-{index}"))
+    assert (await call_claim(http, kind="check", memory_short=True)).status_code == 204
+    request = point.request("next-page")
+    call_id = await start_call(http, request + f"producer-module={spec('producer')} Solver.uo Solver.uo\n")
+    await take_call(http, call_id, kind="check")
+
+
+async def test_full_ordinary_room_keeps_the_saver_check_slot(
+    http, point, coordinator: Coordinator, fresh_rankings: None
+) -> None:
+    assert (await call_claim(http, kind="check")).status_code == 204
+    await submit(http, [f"filler-{index}" for index in range(32)])
+    for index in range(32):
+        assert await claim(http, worker=f"filler-{index}", host=asdict(make_host_report("saver"))) is not None, index
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    call_id = await start_call(http, point.request("above-ordinary-room"))
+    assert (await call_claim(http)).status_code == 204
+    assert (await call_claim(http, "elsewhere")).status_code == 204
+    await take_call(http, call_id, kind="check")
+
+
+async def test_call_stays_out_of_the_ordinary_deadline_and_check_summary(http, point, coordinator: Coordinator) -> None:
+    call_id = await start_call(http, point.request("no-implicit-deadline"))
+    async with coordinator.engine.begin() as conn:
+        await conn.execute(
+            sa.text("UPDATE batches SET created_at = now() - interval '2 days' WHERE id = :id"),
+            {"id": UUID(call_id)},
+        )
+    await coordinator.fail_overdue()
+    assert (await http.get(f"/v1/batches/{call_id}", headers=CLIENT)).json()["state"] == "running"
+    now = datetime.now(UTC)
+    summary = await coordinator.check_summary(now - timedelta(days=3), now)
+    assert summary.checks == 1
+    await take_call(http, call_id)

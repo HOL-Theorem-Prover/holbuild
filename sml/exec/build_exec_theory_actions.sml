@@ -1006,7 +1006,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked early_f
     val source_hash = HolbuildHash.string_sha256 original_source
     val family = probe_family deps_key source_hash
     val probe_attempt = if ProofSetup.probe_points_enabled policy then Base.probe_attempt_id () else ""
-    val _ = Base.proof_footer_written := false
+    val _ = Base.proof_source := NONE
     fun tactic_span decl first last = String.concatWith ":" (map Int.toString [decl, first, last])
     fun state_depth path depth =
       case saved_parent path of SOME parent => state_depth parent (depth + 1) | NONE => depth
@@ -1265,7 +1265,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked early_f
             (HolbuildBoundedOutput.text (out, footer);
              TextIO.closeOut out;
              refresh_current_log ();
-             Base.proof_footer_written := true;
+             Base.proof_source := SOME (source_hash, deps_key);
              Base.remove_file execution_path)
             handle e => ((TextIO.closeOut out handle _ => ()); raise e)
           end

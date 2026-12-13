@@ -122,7 +122,7 @@ def _request_fields(lines: list[str]) -> _Fields:
         if key in {"module", "data"}:
             digest, name = value.split()
             _Blob(sha256=digest, name=name)
-        elif key == "producer-data":
+        elif key in {"producer-module", "producer-data"}:
             producer, output, name = value.split()
             _ProducedBlob(producer=producer, output=output, name=name)
         elif key != "load":

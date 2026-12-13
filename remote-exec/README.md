@@ -1476,8 +1476,8 @@ downgrade to `0020` using the migration image, after stopping coordinators
 that use the column. The schema downgrade discards any stored deadlines.
 
 Migration `0023` adds the table `call_results`, keyed by call (a batch id),
-attempt token and sequence number, deleted with its batch. Nothing reads or
-writes it yet. Deploy and qualify the migration-only image before any
+attempt token and sequence number, deleted with its batch. The call protocol
+uses it to retain results. Deploy and qualify the migration-only image before any
 coordinator that uses the table, so that its rollback image already knows
 `0023`. To start an older image that runs migrations at startup, first
 downgrade to `0022` using the migration image. The downgrade drops the table

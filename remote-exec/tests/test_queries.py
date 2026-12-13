@@ -47,7 +47,8 @@ FINISHED_BATCHES = 50_000
 READY_CALL, RETAINED_CALL, NEW_CALL = (UUID(int=100 + i) for i in range(3))
 CALL_TOKEN, ANCHOR_TOKEN = UUID(int=103), UUID(int=104)
 REQUEST_SHA = "a" * 64
-CALL_CONTROL = '{"pending":true,"target":"saver","outcome":"on_host","off_host":false}'
+CALL_CONTROL = '{"pending":true,"target":"saver","outcome":"on_host","off_host":false,"refused":false}'
+CALL_SOURCE = '{"file":"' + "a" * 64 + '","deps":"' + "b" * 64 + '"}'
 
 
 
@@ -322,6 +323,10 @@ async def seed_calls(connection: sa.ext.asyncio.AsyncConnection, anchor_batch: U
             "leased_at) VALUES (:token, :batch, :action, :spec, 'build', 'saver', 'origin', ARRAY['standard'], now())"
         ),
         {"token": ANCHOR_TOKEN, "batch": anchor_batch, "action": key(0), "spec": REQUEST_SHA},
+    )
+    await connection.execute(
+        calls.STORE_SOURCE,
+        {"source_batch": anchor_batch, "token": ANCHOR_TOKEN, "action": key(0), "source": CALL_SOURCE},
     )
     await connection.execute(
         calls.APPEND_FRAME, {"call_id": READY_CALL, "token": CALL_TOKEN, "seq": 0, "cursor": 1, "content": b"proof"},
@@ -695,7 +700,7 @@ STATEMENTS = [
         "UPDATE actions SET critical_depth = :depth", lambda f: {**lease(f), "depth": 2, "descendants": 2}, 10_000
     ),
     Statement(
-        "UPDATE actions SET state = 'waiting', ready_at = NULL, display_timings = NULL",
+        "UPDATE actions SET state = 'waiting', ready_at = NULL, display_timings",
         lambda f: {"batch_id": f.fresh, "input_key": key(0)},
         10_000,
     ),
@@ -725,13 +730,15 @@ STATEMENTS = [
               lambda f: {"call_id": READY_CALL, "token": CALL_TOKEN, "seq": 1, "cursor": 2, "content": b"proof"}, 12),
     Statement(calls.ATTEMPT_EXISTS, lambda f: {"call_id": READY_CALL, "token": CALL_TOKEN}, 8),
     Statement(calls.BATCH_END, lambda f: {"call_id": READY_CALL, "state": "done", "failure": None}, 8),
-    Statement(calls.CALLS_READY, lambda f: {"host": "saver"}, 24),
+    Statement(calls.CALLS_READY,
+              lambda f: {"host": "saver", "checks_only": True, "rank": 0,
+                         "ready_at": datetime.min.replace(tzinfo=UTC), "call_id": UUID(int=0)}, 24),
     Statement(calls.CARRIER_END, lambda f: {"call_id": READY_CALL, "state": "done"}, 8),
     Statement(calls.COLLECT_FRAMES, lambda f: {"call_id": READY_CALL}, 8),
     Statement(calls.CREATE_CARRIER,
               lambda f: {"call_id": NEW_CALL, "request_sha": REQUEST_SHA, "control": CALL_CONTROL}, 8),
     Statement(calls.DROP_REQUEST, lambda f: {"call_id": READY_CALL}, 8),
-    Statement(calls.FIND_ANCHOR, lambda f: {"token": ANCHOR_TOKEN, "action": key(0)}, 8),
+    Statement(calls.FIND_ANCHOR, lambda f: {"token": ANCHOR_TOKEN, "action": key(0), "source": CALL_SOURCE}, 12),
     Statement(calls.FRAME_CURSOR, lambda f: {"call_id": READY_CALL, "token": CALL_TOKEN, "seq": 0}, 8),
     Statement(calls.LAST_CLAIM, lambda f: {"call_id": READY_CALL}, 8),
     Statement(calls.LEASE_END, lambda f: {"call_id": READY_CALL, "token": CALL_TOKEN}, 8),
@@ -746,6 +753,8 @@ STATEMENTS = [
     Statement(calls.READ_REQUEST, lambda f: {"call_id": READY_CALL, "request_sha": REQUEST_SHA}, 8),
     Statement(calls.RESULT_COUNT, lambda f: {}, 8),
     Statement(calls.SET_CONTROL, lambda f: {"call_id": READY_CALL, "control": CALL_CONTROL}, 8),
+    Statement(calls.STORE_SOURCE,
+              lambda f: {"source_batch": f.fresh, "token": ANCHOR_TOKEN, "action": key(0), "source": CALL_SOURCE}, 8),
     # deadline
     Statement("SELECT EXISTS (SELECT 1 FROM leases WHERE batch_id = :id)", lambda f: {"id": f.fresh}, 100),
     Statement("UPDATE batches SET failure = :failure WHERE id = :id", lambda f: {"id": f.fresh, "failure": "d"}, 100),

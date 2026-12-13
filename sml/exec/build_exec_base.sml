@@ -408,7 +408,7 @@ fun probe_attempt_id () = getOpt (!probe_attempt, HolbuildTempPath.new_token ())
 (* Whether storing a marked action's states or handles failed: the host's
    failure, whatever the child's status. *)
 val probe_storage_failed = ref false
-val proof_footer_written = ref false
+val proof_source = ref (NONE : (string * string) option)
 
 (* The block the host writes at the end of a marked action's log, always, even
    with no handle: the marker line, the handles it stored, the end line.  A

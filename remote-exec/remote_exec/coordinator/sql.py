@@ -666,7 +666,8 @@ MAKE_READY = (
 # Coordinator._finish_peers.
 FINISH_PEERS = sa.text("""
 UPDATE actions SET state = 'done', log_sha256 = u.log, last_failure = NULL, failure_detail = NULL, display_log = NULL,
-    display_timings = CASE WHEN u.proof_attempt IS NOT NULL THEN jsonb_build_object('proof_attempt', u.proof_attempt) END
+    display_timings = CASE WHEN u.proof_attempt IS NULL THEN display_timings - 'proof_attempt'
+        ELSE coalesce(display_timings, '{}'::jsonb) || jsonb_build_object('proof_attempt', u.proof_attempt) END
 FROM unnest(CAST(:keys AS text[]), CAST(:logs AS text[]), CAST(:proof_attempts AS text[])) AS u(input_key, log, proof_attempt)
 WHERE actions.batch_id = :batch_id AND actions.input_key = u.input_key AND actions.state IN ('waiting', 'ready')
 RETURNING actions.input_key
@@ -683,7 +684,7 @@ WHERE batch_id = :batch_id AND input_key = :input_key
 KEEP_REVOKED_LOG = sa.text("""
 UPDATE actions SET log_sha256 = COALESCE(:log, log_sha256),
     display_log = CASE WHEN :log IS NULL THEN display_log END,
-    display_timings = CASE WHEN :log IS NULL THEN display_timings END
+    display_timings = CASE WHEN :log IS NULL THEN display_timings ELSE display_timings - 'proof_attempt' END
 WHERE batch_id = :batch_id AND input_key = :input_key AND spec_sha256 = :spec
 """)
 

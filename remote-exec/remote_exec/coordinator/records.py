@@ -28,6 +28,8 @@ integer = sa.Integer()
 boolean = sa.Boolean()
 tiers = sa.ARRAY(string)
 
+CALL_BATCH_MARK = "call"
+
 batch_id = sa.column("id", uuid)
 batch_checkout = sa.column("checkout", string)
 batch_mark = sa.column("check_mark", string)
@@ -1111,6 +1113,7 @@ OVERDUE_BATCHES = sa.select(
     batch_failure,
 ).where(
     batch_state == sa.literal("running", literal_execute=True),
+    batch_mark.is_distinct_from(CALL_BATCH_MARK),
     sa.or_(_batch_global_due, batch_deadline <= sa.func.now()),
 )
 
@@ -1310,9 +1313,11 @@ def set_action_state(
     proof_attempt: str | None,
 ) -> Update:
     display_timings = (
-        sa.null()
+        action_display_timings.op("-")(sa.cast("proof_attempt", string))
         if proof_attempt is None
-        else sa.func.jsonb_build_object(sa.cast("proof_attempt", string), sa.cast(proof_attempt, string))
+        else sa.func.coalesce(action_display_timings, sa.literal_column("'{}'::jsonb")).op("||")(
+            sa.func.jsonb_build_object(sa.cast("proof_attempt", string), sa.cast(proof_attempt, string))
+        )
     )
     return (
         actions.update()

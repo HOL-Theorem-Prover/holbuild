@@ -5,7 +5,7 @@ import logging
 from collections.abc import AsyncIterator, Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import Literal
 from uuid import UUID, uuid4, uuid5
@@ -14,7 +14,7 @@ import asyncpg
 from pydantic import BaseModel, TypeAdapter
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from remote_exec.formats import WorkerKind
+from remote_exec.formats import ProofSource, WorkerKind
 
 from . import call_queries as q
 from . import records as r
@@ -48,6 +48,7 @@ _ids = TypeAdapter(list[UUID])
 _bytes = TypeAdapter(bytes)
 _token = TypeAdapter(UUID | None)
 _uuid = TypeAdapter(UUID)
+_proof_source = TypeAdapter(ProofSource)
 logger = logging.getLogger(__name__)
 
 
@@ -103,6 +104,21 @@ class _Anchor(BaseModel):
     spec: str
 
 
+class _Ready(BaseModel):
+    rank: int
+    ready_at: datetime
+    call_id: UUID
+
+
+@dataclass(frozen=True)
+class _ClaimPage:
+    host: str
+    checks_only: bool
+    rank: int
+    ready_at: datetime
+    call_id: UUID
+
+
 class _OutcomeCount(BaseModel):
     outcome: Outcome
     off_host: bool
@@ -132,6 +148,18 @@ class _RequestKey(_Key):
 @dataclass(frozen=True)
 class _RequestWrite(_RequestKey):
     request: bytes
+
+
+@dataclass(frozen=True)
+class _AnchorKey:
+    token: UUID
+    action: str
+    source: str
+
+
+@dataclass(frozen=True)
+class _SourceWrite(_AnchorKey):
+    source_batch: UUID
 
 
 @dataclass(frozen=True)
@@ -283,12 +311,19 @@ class CallCoordinator:
         return result
 
     @staticmethod
+    async def record_source(
+        conn: AsyncConnection, batch_id: UUID, token: UUID, input_key: str, source: ProofSource
+    ) -> None:
+        key = _SourceWrite(token, input_key, _proof_source.dump_json(source).decode(), batch_id)
+        await conn.execute(q.STORE_SOURCE, vars(key))
+
+    @staticmethod
     async def _anchor(conn: AsyncConnection, request: CallRequest) -> _Anchor:
         request.validate_identity()
         identity = request.identity
-        row = (
-            (await conn.execute(q.FIND_ANCHOR, dict(token=identity.attempt, action=identity.action))).mappings().first()
-        )
+        source = ProofSource(request.source, request.deps)
+        key = _AnchorKey(identity.attempt, identity.action, _proof_source.dump_json(source).decode())
+        row = (await conn.execute(q.FIND_ANCHOR, vars(key))).mappings().first()
         if row is None:
             raise CallError("stale_handle", 409)
         return _Anchor.model_validate(row)
@@ -310,23 +345,29 @@ class CallCoordinator:
     async def claim(self, report: HostReport, tiers: list[str], worker: str, kind: WorkerKind) -> CallClaim | None:
         host = report.id
         reading = r.ClaimReading(host, report.rank, tiers, self._clock(), report.mem_available)
-        if report.memory_short is None or self._hosts.quarantine(host, self._clock, kind=kind) is not None:
+        if q.TIER not in tiers or report.memory_short is None:
             return None
-        if self._hosts.draining(host, worker):
+        if self._hosts.quarantine(host, self._clock, kind=kind) is not None or self._hosts.draining(host, worker):
             return None
-        async with self._engine.connect() as conn:
-            ids = _ids.validate_python(list(await conn.scalars(q.CALLS_READY, dict(host=host))))
-        for call_id in ids:
-            token = uuid4()
-            try:
-                async with self._turns.enter(call_id), self._engine.begin() as conn:
-                    claim = await self._place(conn, call_id, token, reading, worker, host, kind)
-            finally:
-                pending = self._hosts.pending.pop(token, None)
-            if claim is not None and pending is not None:
-                self._hosts.lease(token, pending)
-                return claim
-        return None
+        cursor = _Ready(rank=0, ready_at=datetime.min.replace(tzinfo=UTC), call_id=UUID(int=0))
+        while True:
+            scan = _ClaimPage(host, kind == "check", cursor.rank, cursor.ready_at, cursor.call_id)
+            async with self._engine.connect() as conn:
+                ready = await conn.execute(q.CALLS_READY, vars(scan))
+                page = [_Ready.model_validate(row) for row in ready.mappings()]
+            if not page:
+                return None
+            for cursor in page:
+                call_id = cursor.call_id
+                token = uuid4()
+                try:
+                    async with self._turns.enter(call_id), self._engine.begin() as conn:
+                        claim = await self._place(conn, call_id, token, reading, worker, host, kind)
+                finally:
+                    pending = self._hosts.pending.pop(token, None)
+                if claim is not None and pending is not None:
+                    self._hosts.lease(token, pending)
+                    return claim
 
     async def _place(
         self,
@@ -347,7 +388,7 @@ class CallCoordinator:
                 call.control.refused = True
                 await self._save(conn, call)
             return None
-        if not await self._offered(conn, call, host, kind, reading.tiers[0], now):
+        if not await self._offered(conn, call, host, kind, now):
             return None
 
         body = _bytes.validate_python(await conn.scalar(q.READ_REQUEST, vars(_RequestKey(call_id, call.request_sha))))
@@ -368,9 +409,6 @@ class CallCoordinator:
         )
         room = self._hosts.admit(token, lease, now)
         if not room.allowed:
-            if host == anchor.host:
-                call.control.released = True
-                await self._save(conn, call)
             return None
 
         off_host = anchor.host is not None and host != anchor.host
@@ -408,14 +446,12 @@ class CallCoordinator:
             off_host=off_host,
         )
 
-    async def _offered(
-        self, conn: AsyncConnection, call: _Call, host: str, kind: WorkerKind, tier: str, now: datetime
-    ) -> bool:
+    async def _offered(self, conn: AsyncConnection, call: _Call, host: str, kind: WorkerKind, now: datetime) -> bool:
         target = call.control.target
         if target is None or call.control.refused:
             return kind == "ordinary"
         if target in self._hosts.host_bases:
-            check = ReadyCheck(call.call_id, tier, CALL_ACTION, CALL_ACTION, call.ready_at)
+            check = ReadyCheck(call.call_id, q.TIER, CALL_ACTION, CALL_ACTION, call.ready_at)
             route = self._holds.route_check(
                 check,
                 self._hosts,
@@ -535,13 +571,24 @@ class CallCoordinator:
     async def cancel(self, call_id: UUID) -> CallTail:
         async with self._turns.enter(call_id), self._engine.begin() as conn:
             call = await self._locked(conn, call_id)
-            if call.state == "running":
-                if call.control.pending:
-                    await self._end(conn, call, "cancelled", "cancelled")
-                else:
-                    call.control.cancel_requested = True
-                    await self._save(conn, call)
+            await self._cancel(conn, call)
         return call.tail()
+
+    async def cancel_batch(self, conn: AsyncConnection, call_id: UUID) -> CallTail | None:
+        """Cancel a call through the batch endpoint, under its existing batch lock."""
+        call = await self._read(conn, call_id)
+        if call is None:
+            return None
+        await self._cancel(conn, call)
+        return call.tail()
+
+    async def _cancel(self, conn: AsyncConnection, call: _Call) -> None:
+        if call.state == "running":
+            if call.control.pending:
+                await self._end(conn, call, "cancelled", "cancelled")
+            else:
+                call.control.cancel_requested = True
+                await self._save(conn, call)
 
     async def stop_requested(self, call_id: UUID, token: UUID) -> bool:
         async with self._engine.connect() as conn:
