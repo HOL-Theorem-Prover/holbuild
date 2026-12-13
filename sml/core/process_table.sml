@@ -35,8 +35,9 @@ fun int_of context text =
 fun linux_row pid =
   let
     val text = read_file (proc_root ^ "/" ^ Int.toString pid ^ "/stat")
+    (* The second part of what position returns begins with the ") " itself. *)
     val (_, after) = Substring.position ") " (Substring.full text)
-    val fields = words (Substring.string after)
+    val fields = words (Substring.string (Substring.triml 2 after))
     fun field name n =
       List.nth (fields, n) handle Subscript =>
         raise Error ("short " ^ name ^ " of process " ^ Int.toString pid)
