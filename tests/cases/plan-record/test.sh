@@ -17,6 +17,17 @@ trap 'cleanup_temp_dir "$tmpdir"' EXIT
 use_case_cache "$tmpdir/cache"
 export HOLBUILD_PLAN_RECORD=check
 
+# Probe checkpoint writes can hard-link the shared HOL heap and change
+# its ctime between plans. Keep this case's toolchain stamps private.
+if [[ -L "$HOLBUILD_CACHE/hol-toolchains" ]]; then
+  write_simple_project "$tmpdir/toolchain-setup" record
+  holdir=$(cd "$tmpdir/toolchain-setup" && "$HOLBUILD_BIN" buildhol | tail -n 1)
+  mkdir "$tmpdir/hol-toolchains"
+  cp -a "${holdir%/hol}" "$tmpdir/hol-toolchains/"
+  rm "$HOLBUILD_CACHE/hol-toolchains"
+  mv "$tmpdir/hol-toolchains" "$HOLBUILD_CACHE/hol-toolchains"
+fi
+
 theory() {
   local file=$1 name=$2 parent=${3:-}
   {
