@@ -1793,6 +1793,9 @@ async def test_a_release_between_candidate_selection_and_key_lock_refreshes_the_
 async def test_first_check_prefers_the_first_half_of_kept_hosts(
     http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, full: str | None, check_quarantined: bool,
 ) -> None:
+    if full is None:
+        now = coordinator.clock()
+        coordinator.clock = lambda: now
 
     home = asdict(make_host_report("home"))
     away = asdict(make_host_report("away", rank=1))
