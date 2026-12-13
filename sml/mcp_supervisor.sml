@@ -1,0 +1,512 @@
+(* The MCP server of holbuild mcp: JSON-RPC over standard input and output,
+   one object per line, with the tools of the first part (design §7.6). Each
+   HOL session is one worker of HolbuildMcpProcess, started from a theory's
+   checkpoint; the tools ask it to hold and step goals, and every proof it
+   reports has been through HOL's kernel. *)
+
+structure HolbuildMcpSupervisor =
+struct
+
+structure Process = HolbuildMcpProcess
+structure Json = HolbuildMcpJson
+
+val protocol_version = "2025-06-18"
+val server_version = "1"
+
+(* --- reading a script, without the analyser ----------------------------- *)
+
+fun read_text path =
+  let
+    val input = TextIO.openIn path
+    val text = TextIO.inputAll input
+  in
+    (TextIO.closeIn input; text)
+  end
+
+(* The names a script's own open lines bring in: `open A B;` before the
+   first theorem. Comments are dropped and strings are skipped. *)
+fun script_opens text =
+  let
+    fun strip [] = []
+      | strip (#"(" :: #"*" :: rest) = strip (skip_comment rest)
+      | strip (#"\"" :: rest) = skip_string rest
+      | strip (c :: rest) = c :: strip rest
+    and skip_comment [] = []
+      | skip_comment (#"*" :: #")" :: rest) = rest
+      | skip_comment (_ :: rest) = skip_comment rest
+    and skip_string [] = []
+      | skip_string (#"\\" :: _ :: rest) = skip_string rest
+      | skip_string (#"\"" :: rest) = strip rest
+      | skip_string (_ :: rest) = skip_string rest
+    fun token chars acc =
+      case chars of
+          [] => (implode (rev acc), [])
+        | c :: rest =>
+            if Char.isSpace c then (implode (rev acc), rest)
+            else if c = #";" then (implode (rev acc), #";" :: rest)
+            else token rest (c :: acc)
+    fun words [] acc = rev acc
+      | words chars acc =
+          let
+            fun skip_space [] = []
+              | skip_space (c :: more) = if Char.isSpace c then skip_space more else c :: more
+            val rest = skip_space chars
+            val (word, more) = token rest []
+          in
+            if word = "" then rev acc else words more (word :: acc)
+          end
+    fun names [] acc = rev acc
+      | names ("open" :: rest) acc =
+          let
+            fun take [] found = (rev found, [])
+              | take (";" :: more) found = (rev found, more)
+              | take (name :: more) found = take more (name :: found)
+            val (found, more) = take rest []
+          in
+            names more (rev found @ acc)
+          end
+      | names (_ :: rest) acc = names rest acc
+  in
+    names (words (strip (String.explode text)) []) []
+  end
+
+(* The theory a script defines: its own new_theory line, which is what
+   holbuild builds it under; the file name is only a fallback. *)
+fun script_theory text path =
+  let
+    fun quoted [] = NONE
+      | quoted (#"\"" :: rest) =
+          let
+            fun take [] acc = (implode (rev acc), [])
+              | take (#"\"" :: more) acc = (implode (rev acc), more)
+              | take (c :: more) acc = take more (c :: acc)
+            val (name, _) = take rest []
+          in SOME name end
+      | quoted (_ :: rest) = quoted rest
+    fun after_word [] = NONE
+      | after_word (chars as (c :: rest)) =
+          if String.isPrefix "new_theory" (implode (List.take (chars, Int.min (10, length chars))))
+          then quoted rest
+          else after_word rest
+    val base = OS.Path.base path
+    val from_name = if String.isSuffix ".sml" base
+                    then String.substring (base, 0, size base - 4) else base
+  in
+    case after_word (String.explode text) of
+        SOME name => name ^ "Theory"
+      | NONE => from_name ^ "Theory"
+  end
+
+(* --- the sessions ------------------------------------------------------- *)
+
+type session =
+  {id : string, script : string, theory : string, opens : string list,
+   child : Process.child, channel : Process.channel, stamp : string,
+   states : (string list) ref}
+
+val sessions : session list ref = ref []
+val next_session = ref 0
+
+fun stamp_of path = (hd (HolbuildHash.files_sha256 [path])) handle _ => ""
+
+fun find_session id =
+  List.find (fn ({id = key, ...} : session) => key = id) (!sessions)
+
+(* --- asking the worker -------------------------------------------------- *)
+
+fun ask_worker (channel, request, limits) =
+  let
+    val id = case Json.find "id" [request] of
+                 SOME (JSON.STRING text) => text
+               | _ => ""
+    val text = Json.encode request
+  in
+    Process.send (channel, text);
+    case Process.receive channel limits of
+        Process.Replied line =>
+          let val value = Json.decode line
+              val ok = case Json.find "ok" [value] of
+                           SOME (JSON.BOOL b) => b
+                         | _ => false
+          in
+            if ok then {ok = true, value = value, kind = "", message = ""}
+            else
+              let fun text_of name =
+                    case Json.find name [value] of
+                        SOME (JSON.STRING t) => t
+                      | _ => ""
+              in {ok = false, value = value, kind = text_of "kind", message = text_of "message"} end
+          end
+      | Process.OverLimit {budget, wall_ms, cpu_ms, peak_rss_mb} =>
+          {ok = false, kind = if budget = "memory" then "out_of_memory" else "timeout",
+           message = "the worker passed its " ^ budget ^ " budget after " ^ Int.toString wall_ms ^ " ms",
+           value = JSON.NULL}
+      | Process.EndedWithoutReply {status, wall_ms} =>
+          {ok = false, kind = "worker_lost",
+           message = "the worker ended with status " ^ status ^ " after " ^ Int.toString wall_ms ^ " ms",
+           value = JSON.NULL}
+  end
+  handle Process.Error message =>
+    {ok = false, kind = "worker_lost", message = message, value = JSON.NULL}
+
+(* --- tools -------------------------------------------------------------- *)
+
+fun text_result text = JSON.OBJECT [("content", JSON.ARRAY [JSON.OBJECT [("type", JSON.STRING "text"),
+                                                                       ("text", JSON.STRING text)]])]
+
+fun error_result text = JSON.OBJECT [("content", JSON.ARRAY [JSON.OBJECT [("type", JSON.STRING "text"),
+                                                                        ("text", JSON.STRING text)]]),
+                                     ("isError", JSON.BOOL true)]
+
+fun string_arg args name = case Json.find name [args] of
+                               SOME (JSON.STRING text) => SOME text
+                             | _ => NONE
+
+fun strings_arg args name =
+  case Json.find name [args] of
+      SOME (JSON.ARRAY items) => List.mapPartial (fn JSON.STRING t => SOME t | _ => NONE) items
+    | _ => []
+
+fun int_arg args name = case Json.find name [args] of
+                            SOME (JSON.INT n) => SOME (IntInf.toInt n)
+                          | _ => NONE
+
+(* The per-request budgets a worker is given. *)
+fun worker_limits () =
+  let val c = HolbuildMcpConfig.defaults
+  in {wall_ms = #max_wall_ms c, cpu_ms = #max_cpu_ms c, rss_mb = #max_rss_mb c} end
+
+fun project_of path =
+  let
+    fun up dir =
+      if OS.FileSys.access (OS.Path.concat (dir, "holproject.toml"), []) orelse
+         OS.FileSys.access (OS.Path.concat (dir, "holbuild.toml"), [])
+      then dir
+      else let val parent = OS.Path.dir dir
+           in if parent = dir then OS.FileSys.getDir () else up parent end
+  in up (OS.Path.dir path) end
+
+fun binary () = CommandLine.name ()
+
+fun status_tool () =
+  let
+    val dir = OS.FileSys.getDir ()
+    val c = HolbuildMcpConfig.defaults
+    val limits = worker_limits ()
+  in
+    text_result (Json.encode (JSON.OBJECT
+      [("directory", JSON.STRING dir),
+       ("sessions", JSON.INT (IntInf.fromInt (length (!sessions)))),
+       ("limits", JSON.OBJECT
+          [("max_workers", JSON.INT (IntInf.fromInt (#max_workers c))),
+           ("max_rss_mb", JSON.INT (IntInf.fromInt (#rss_mb limits))),
+           ("max_wall_ms", JSON.INT (IntInf.fromInt (#wall_ms limits))),
+           ("max_cpu_ms", JSON.INT (IntInf.fromInt (#cpu_ms limits)))])]))
+  end
+
+fun open_session args =
+  case string_arg args "script" of
+      NONE => error_result "hol_open_session needs a script path"
+    | SOME script =>
+        let
+          val path = if OS.Path.isAbsolute script then script else OS.Path.concat (OS.FileSys.getDir (), script)
+        in
+          if not (OS.FileSys.access (path, [OS.FileSys.A_READ])) then
+            error_result ("no script at " ^ path)
+          else
+            let
+              val text = read_text path
+              val theory = case string_arg args "theory" of SOME t => t | NONE => script_theory text path
+              val opens = script_opens text
+              val project = project_of path
+              (* holbuild names a theory with its Theory suffix, and the
+                 worker starts from that theory's checkpoint *)
+              val from = if String.isSuffix "Theory" theory then theory else theory ^ "Theory"
+              val env = [("HOLMCP_SML_DIR", HolbuildRuntimePaths.compile_source_root ^ "/sml"),
+                         ("HOLMCP_RUNTIME", "holbuild " ^ HolbuildVersion.version)]
+              val command = [binary (), "run", "--from", from,
+                             HolbuildRuntimePaths.compile_source_root ^ "/sml/mcp_worker/bootstrap.sml"]
+              (* the worker's own output goes to stderr: standard output is
+                 the protocol's *)
+              val child = Process.launch {command = command, session = "", requests = true,
+                                          cwd = SOME project, env = env, quiet = true}
+              val channel = Process.open_channel child
+              val hello = ask_worker (channel, JSON.OBJECT [("id", JSON.STRING "hello"),
+                                                            ("op", JSON.STRING "hello"),
+                                                            ("theory", JSON.STRING theory),
+                                                            ("opens", JSON.ARRAY (List.map JSON.STRING opens))],
+                                      worker_limits ())
+            in
+              if not (#ok hello) then
+                (Process.stop (child, 1000);
+                 error_result ("the worker did not start: " ^ #message hello))
+              else
+                let
+                  val scope = ask_worker (channel,
+                                          JSON.OBJECT [("id", JSON.STRING "scope"),
+                                                       ("op", JSON.STRING "scope"),
+                                                       ("theory", JSON.STRING theory),
+                                                       ("opens", JSON.ARRAY (List.map JSON.STRING opens))],
+                                          worker_limits ())
+                in
+                  if not (#ok scope) then
+                    (Process.stop (child, 1000);
+                     error_result ("the script's scope did not compile: " ^ #message scope))
+                  else
+                    let
+                      val id = "ses" ^ Int.toString (!next_session)
+                      val session = ({id = id, script = path, theory = theory, opens = opens,
+                                      child = child, channel = channel, stamp = stamp_of path,
+                                      states = ref []} : session)
+                    in
+                      next_session := !next_session + 1;
+                      sessions := session :: !sessions;
+                      text_result (Json.encode (JSON.OBJECT
+                        [("session", JSON.STRING id),
+                         ("script", JSON.STRING path),
+                         ("theory", JSON.STRING theory),
+                         ("opens", JSON.ARRAY (List.map JSON.STRING opens))]))
+                    end
+                end
+            end
+            handle Process.Error message => error_result message
+        end
+
+fun with_session args f =
+  case string_arg args "session" of
+      NONE => error_result "a session is needed"
+    | SOME id =>
+        (case find_session id of
+             NONE => error_result ("no session " ^ id)
+           | SOME ({channel, ...} : session) => f channel)
+
+fun worker_tool args fields =
+  let
+    fun request name value = JSON.OBJECT [("id", JSON.STRING "1"), ("op", JSON.STRING name)]
+  in
+    case string_arg args "session" of
+        NONE => error_result "a session is needed"
+      | SOME id =>
+          (case find_session id of
+               NONE => error_result ("no session " ^ id)
+             | SOME ({channel, ...} : session) =>
+                 let
+                   val answer = ask_worker (channel, fields, worker_limits ())
+                 in
+                   if #ok answer then text_result (Json.encode (#value answer))
+                   else error_result (#kind answer ^ ": " ^ #message answer)
+                 end)
+  end
+
+fun goal_tool args =
+  with_session args (fn channel =>
+    case (string_arg args "theorem", string_arg args "statement") of
+        (SOME theorem, SOME statement) =>
+          let
+            val answer = ask_worker (channel,
+                           JSON.OBJECT [("id", JSON.STRING "goal"),
+                                        ("op", JSON.STRING "state_at"),
+                                        ("theorem", JSON.STRING theorem),
+                                        ("statement", JSON.STRING statement)],
+                           worker_limits ())
+          in
+            if #ok answer then text_result (Json.encode (#value answer))
+            else error_result (#kind answer ^ ": " ^ #message answer)
+          end
+      | _ => error_result "hol_goal needs a theorem and its statement as written in the script")
+
+fun proof_state_tool args = worker_tool args (JSON.OBJECT [("id", JSON.STRING "1"), ("op", JSON.STRING "goals"),
+                                                           ("state", JSON.STRING (case string_arg args "state" of SOME s => s | NONE => ""))])
+
+fun apply_tool args =
+  with_session args (fn channel =>
+    case (string_arg args "state", string_arg args "tactic") of
+        (SOME state, SOME tactic) =>
+          let
+            val answer = ask_worker (channel,
+                           JSON.OBJECT [("id", JSON.STRING "step"),
+                                        ("op", JSON.STRING "apply"),
+                                        ("state", JSON.STRING state),
+                                        ("tactic", JSON.STRING tactic)],
+                           worker_limits ())
+          in
+            if #ok answer then text_result (Json.encode (#value answer))
+            else error_result (#kind answer ^ ": " ^ #message answer)
+          end
+      | _ => error_result "hol_apply_tactic needs a state and a tactic")
+
+fun prove_tool args =
+  with_session args (fn channel =>
+    case string_arg args "state" of
+        NONE => error_result "hol_prove needs a state"
+      | SOME state =>
+          let
+            val answer = ask_worker (channel,
+                           JSON.OBJECT [("id", JSON.STRING "prove"),
+                                        ("op", JSON.STRING "prove"),
+                                        ("state", JSON.STRING state)],
+                           worker_limits ())
+          in
+            if #ok answer then text_result (Json.encode (#value answer))
+            else error_result (#kind answer ^ ": " ^ #message answer)
+          end)
+
+fun sync_tool args =
+  with_session args (fn _ =>
+    case string_arg args "session" of
+        NONE => error_result "a session is needed"
+      | SOME id =>
+          case find_session id of
+              NONE => error_result ("no session " ^ id)
+            | SOME ({script, stamp, ...} : session) =>
+                let val now = stamp_of script
+                in
+                  text_result (Json.encode (JSON.OBJECT
+                    [("session", JSON.STRING id),
+                     ("script", JSON.STRING script),
+                     ("changed", JSON.BOOL (now <> stamp)),
+                     ("stamp", JSON.STRING now)]))
+                end)
+
+fun release_tool args =
+  case string_arg args "session" of
+      NONE => error_result "a session is needed"
+    | SOME id =>
+        (case find_session id of
+             NONE => error_result ("no session " ^ id)
+           | SOME ({child, channel, ...} : session) =>
+               let
+                 val _ = Process.close_channel channel
+                 val _ = Process.stop (child, 2000)
+                 val _ = sessions := List.filter (fn ({id = key, ...} : session) => key <> id) (!sessions)
+               in
+                 text_result (Json.encode (JSON.OBJECT [("session", JSON.STRING id),
+                                                        ("released", JSON.BOOL true)]))
+               end)
+
+(* --- the tool table ----------------------------------------------------- *)
+
+fun schema properties required =
+  JSON.OBJECT [("type", JSON.STRING "object"),
+               ("properties", properties),
+               ("required", JSON.ARRAY (List.map JSON.STRING required))]
+
+fun tool name description properties required =
+  JSON.OBJECT [("name", JSON.STRING name), ("description", JSON.STRING description),
+               ("inputSchema", schema properties required)]
+
+fun property kind description =
+  JSON.OBJECT [("type", JSON.STRING kind), ("description", JSON.STRING description)]
+
+val tools =
+  [tool "hol_project_status" "The project the server runs in, its open sessions and the worker limits." (JSON.OBJECT []) [],
+   tool "hol_open_session" "Start a HOL worker on a script: its theory is loaded from holbuild's checkpoint and its own open lines are opened."
+     (JSON.OBJECT [("script", property "string" "path to the script"),
+                   ("theory", property "string" "theory name, derived from the script when absent")]) ["script"],
+   tool "hol_goal" "The goal state at the start of a theorem, from its statement as written in the script."
+     (JSON.OBJECT [("session", property "string" "session"),
+                   ("theorem", property "string" "theorem name"),
+                   ("statement", property "string" "the statement, as written")]) ["session", "theorem", "statement"],
+   tool "hol_proof_state" "The goals of a state."
+     (JSON.OBJECT [("session", property "string" "session"),
+                   ("state", property "string" "state")]) ["session", "state"],
+   tool "hol_apply_tactic" "Apply tactic text to a state's goals; answers a new state."
+     (JSON.OBJECT [("session", property "string" "session"),
+                   ("state", property "string" "state"),
+                   ("tactic", property "string" "tactic text, in the script's scope")]) ["session", "state", "tactic"],
+   tool "hol_prove" "Check a state with no goals against the kernel, and report the theorem's statement, hypotheses and oracles."
+     (JSON.OBJECT [("session", property "string" "session"),
+                   ("state", property "string" "state")]) ["session", "state"],
+   tool "hol_sync" "Whether the script changed since the session opened."
+     (JSON.OBJECT [("session", property "string" "session")]) ["session"],
+   tool "hol_release" "End a session and its worker."
+     (JSON.OBJECT [("session", property "string" "session")]) ["session"]]
+
+fun call_tool args =
+  let
+    val name = case string_arg args "name" of SOME n => n | NONE => ""
+    val arguments = case Json.find "arguments" [args] of
+                        SOME value => value
+                      | NONE => JSON.OBJECT []
+  in
+    case name of
+        "hol_project_status" => status_tool ()
+      | "hol_open_session" => open_session arguments
+      | "hol_goal" => goal_tool arguments
+      | "hol_proof_state" => proof_state_tool arguments
+      | "hol_apply_tactic" => apply_tool arguments
+      | "hol_prove" => prove_tool arguments
+      | "hol_sync" => sync_tool arguments
+      | "hol_release" => release_tool arguments
+      | "" => error_result "tools/call needs a name"
+      | other => error_result ("no tool " ^ other)
+  end
+
+(* --- JSON-RPC ----------------------------------------------------------- *)
+
+fun say text = (TextIO.output (TextIO.stdOut, text ^ "\n"); TextIO.flushOut TextIO.stdOut)
+
+fun reply id result =
+  say (Json.encode (JSON.OBJECT [("jsonrpc", JSON.STRING "2.0"), ("id", id),
+                                 ("result", result)]))
+
+fun failure id code message =
+  say (Json.encode (JSON.OBJECT [("jsonrpc", JSON.STRING "2.0"), ("id", id),
+                                 ("error", JSON.OBJECT [("code", JSON.INT (IntInf.fromInt code)),
+                                                        ("message", JSON.STRING message)])]))
+
+fun method_of request = case Json.find "method" [request] of
+                            SOME (JSON.STRING text) => text
+                          | _ => ""
+
+fun id_of request = case Json.find "id" [request] of
+                        SOME value => value
+                      | NONE => JSON.NULL
+
+val has_id = fn request => case Json.find "id" [request] of SOME _ => true | NONE => false
+
+fun params_of request = case Json.find "params" [request] of SOME value => value | NONE => JSON.OBJECT []
+
+fun dispatch request =
+  case method_of request of
+      "initialize" =>
+        reply (id_of request) (JSON.OBJECT
+          [("protocolVersion", JSON.STRING protocol_version),
+           ("capabilities", JSON.OBJECT [("tools", JSON.OBJECT [])]),
+           ("serverInfo", JSON.OBJECT [("name", JSON.STRING "holbuild-mcp"),
+                                       ("version", JSON.STRING server_version)])])
+    | "ping" => reply (id_of request) (JSON.OBJECT [])
+    | "tools/list" => reply (id_of request) (JSON.OBJECT [("tools", JSON.ARRAY tools)])
+    | "tools/call" => reply (id_of request) (call_tool (params_of request))
+    | "notifications/initialized" => ()
+    | "notifications/cancelled" => ()
+    | other => failure (id_of request) ~32601 ("no method " ^ other)
+
+fun loop () =
+  case TextIO.inputLine TextIO.stdIn of
+      NONE => ()
+    | SOME line =>
+        let
+          val text = if String.isSuffix "\n" line then String.substring (line, 0, size line - 1) else line
+          val _ =
+            if text = "" then ()
+            else
+              case Json.decode text of
+                  request => (dispatch request
+                              handle e =>
+                                (if has_id request
+                                 then failure (id_of request) ~32602
+                                        ("the request failed: " ^ General.exnMessage e)
+                                 else ()))
+                handle Json.NotJson message => failure JSON.NULL ~32700 message
+        in
+          loop ()
+        end
+
+fun stop_all () = List.app (fn ({child, channel, ...} : session) =>
+                              (Process.close_channel channel; ignore (Process.stop (child, 1000))))
+                           (!sessions)
+
+fun serve () = (loop (); stop_all ())
+
+end

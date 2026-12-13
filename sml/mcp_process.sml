@@ -149,7 +149,7 @@ fun fd_number fd = SysWord.toInt (Posix.FileSys.fdToWord fd)
    prints while it compiles, which the run in between may hold back.
    The parent keeps no copy of either child end, so a closed write end is the
    end of the worker's input. *)
-fun launch {command, session, requests = wants} : child =
+fun launch {command, session, requests = wants, cwd, env, quiet} : child =
   let
     val id = new_id ()
     val dir = registry_dir ()
@@ -159,13 +159,20 @@ fun launch {command, session, requests = wants} : child =
     val record = stem ^ ".rec"
     val _ = remove_file pidfile
     val talk = if wants then SOME (Posix.IO.pipe (), Posix.IO.pipe ()) else NONE
+    val settings =
+      (case cwd of NONE => "" | SOME path => "cd " ^ quote path ^ " || exit 1; ") ^
+      String.concat (List.map (fn (name, value) => "export " ^ name ^ "=" ^ quote value ^ "; ")
+                               env)
+    val redirect = if quiet then " 1>&2" else ""
+    fun launch_script_for () = launch_script pidfile command ^ redirect
     val script =
       case talk of
-          NONE => launch_script pidfile command
+          NONE => settings ^ launch_script_for ()
         | SOME ({infd = request_in, ...}, {outfd = reply_out, ...}) =>
+            settings ^
             "export HOLMCP_REQUEST_FD=" ^ Int.toString (fd_number request_in) ^ "; " ^
             "export HOLMCP_REPLY_FD=" ^ Int.toString (fd_number reply_out) ^ "; " ^
-            launch_script pidfile command
+            launch_script_for ()
     val active as {process, ...} =
       HolbuildProcessGroup.register_child_group_checked NONE
         (fn () =>

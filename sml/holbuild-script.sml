@@ -182,6 +182,7 @@ use "sml/remote/build_recovery.sml";
 use "sml/remote/build.sml";
 use "sml/mcp_json.sml";
 use "sml/mcp_process.sml";
+use "sml/mcp_supervisor.sml";
 use "sml/cli/help.sml";
 use "sml/cli/mcp.sml";
 use "sml/cli/options.sml";

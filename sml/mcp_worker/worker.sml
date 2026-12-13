@@ -221,7 +221,9 @@ fun state_at id request =
     val theorem = text_field request "theorem" ""
     val text = text_field request "statement" ""
     val statement = Parse.Term [QUOTE text]
-    val (state_id, state) = new_state (statement, [([], statement)], fn [th] => th)
+    val (state_id, state) = new_state (statement, [([], statement)],
+                             fn [th] => th
+                              | _ => raise Fail "a theorem starts with one goal")
   in
     reply id (str "theorem" theorem :: state_fields (state_id, state))
   end
@@ -275,6 +277,14 @@ fun prove id request =
           reply id [str "state" state_id, flag "proved" false, ("goals", goals_json goals)]
   end
 
+fun goals_of id request =
+  let val state_id = text_field request "state" ""
+  in
+    case find_state state_id of
+        NONE => refusal id "unknown_state" ("no state " ^ state_id)
+      | SOME (key, state) => reply id (state_fields (key, state))
+  end
+
 fun release id request =
   let val state_id = text_field request "state" ""
       val had = List.exists (fn (key, _) => key = state_id) (!states)
@@ -296,6 +306,7 @@ fun dispatch request =
         | "apply" => apply id request
         | "prove" => prove id request
         | "release" => release id request
+        | "goals" => goals_of id request
         | "" => refusal id "bad_request" "the request has no op"
         | other => refusal id "bad_request" ("unknown op: " ^ other)
   in
