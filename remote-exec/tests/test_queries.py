@@ -748,13 +748,18 @@ async def test_below_its_cap_with_no_outlines_the_fresh_batch_s_candidates_handl
 async def test_claim_ahead_collapses_different_length_paths_above_outlines() -> None:
     width, layers, candidates = 16, 7, 32
     running = width * layers
+    outlined_parents = list(range(running - width, running))
+    ready_root = running + candidates
     parents = [
         list(range(max(0, i // width - 2) * width, i // width * width))
         for i in range(running)
-    ] + [list(range(running - width, running))] * candidates
+    ]
+    # Only the highest-ranked candidate reaches the ready root, through its extra outlined parent.
+    parents[outlined_parents[-1]].append(ready_root)
+    parents += [outlined_parents] + [outlined_parents[:-1]] * (candidates - 1) + [[]]
     arrival = Arrival(
-        ["running"] * running + ["waiting"] * candidates,
-        ["no"] * width + ["ahead"] * (running - width) + ["no"] * candidates,
+        ["running"] * running + ["waiting"] * candidates + ["ready"],
+        ["no"] * width + ["ahead"] * (running - width) + ["no"] * (candidates + 1),
         list(map(len, parents)),
     )
     batch_id = uuid4()
@@ -772,7 +777,7 @@ async def test_claim_ahead_collapses_different_length_paths_above_outlines() -> 
                 "tier": "standard", "depth": 1, "taken": [], "outlined": outlined, "outlined_only": True,
             }
             claim = (await connection.execute(sql.CLAIM_AHEAD_ACTION, params)).mappings().one()
-            assert (claim.input_key, claim.outlined) == (key(running, build), True)
+            assert (claim.input_key, claim.outlined) == (key(running + 1, build), True)
             for nested_loops in (False, True):
                 if nested_loops:
                     await connection.execute(sa.text("SET LOCAL enable_hashjoin = off"))

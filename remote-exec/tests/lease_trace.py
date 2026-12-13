@@ -65,7 +65,7 @@ LIBRARIES = {Path(sysconfig.get_path(name)).resolve() for name in ("stdlib", "pl
 NESTED = {
     ("_grant_ready_build", "claim"),
     ("_claim_run", "claim"),
-    ("_claim_ahead_in", "claim"),
+    ("_grant_ahead", "claim"),
     ("_end_lease", "give_back"),
     ("_end_lease", "_end_unheld"),
     ("_end_lease", "_finish_unheld_in_background"),
