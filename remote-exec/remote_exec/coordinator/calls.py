@@ -56,6 +56,7 @@ class _Control(BaseModel):
     latest: UUID | None = None
     pending: bool = True
     refused: bool = False
+    released: bool = False
     cancel_requested: bool = False
     lost: int = 0
     cursor: int = 0
@@ -346,7 +347,7 @@ class CallCoordinator:
                 call.control.refused = True
                 await self._save(conn, call)
             return None
-        if not self._offered(call, host, kind, reading.tiers[0], now):
+        if not await self._offered(conn, call, host, kind, reading.tiers[0], now):
             return None
 
         body = _bytes.validate_python(await conn.scalar(q.READ_REQUEST, vars(_RequestKey(call_id, call.request_sha))))
@@ -368,7 +369,7 @@ class CallCoordinator:
         room = self._hosts.admit(token, lease, now)
         if not room.allowed:
             if host == anchor.host:
-                call.control.refused = True
+                call.control.released = True
                 await self._save(conn, call)
             return None
 
@@ -395,6 +396,7 @@ class CallCoordinator:
         call.control.latest = token
         call.control.off_host = off_host
         call.control.pending = False
+        call.control.refused = False
         await self._save(conn, call)
         return CallClaim(
             call_id=call_id,
@@ -406,7 +408,9 @@ class CallCoordinator:
             off_host=off_host,
         )
 
-    def _offered(self, call: _Call, host: str, kind: WorkerKind, tier: str, now: datetime) -> bool:
+    async def _offered(
+        self, conn: AsyncConnection, call: _Call, host: str, kind: WorkerKind, tier: str, now: datetime
+    ) -> bool:
         target = call.control.target
         if target is None or call.control.refused:
             return kind == "ordinary"
@@ -421,9 +425,13 @@ class CallCoordinator:
                 asyncio.get_running_loop().time(),
                 include_pending=True,
             )
-            return route.offers(host, kind)
+            if not call.control.released and route.released is not None:
+                call.control.released = True
+                await self._save(conn, call)
+            return kind == "ordinary" and call.control.released or route.offers(host, kind)
         return kind == "ordinary" and (
             target == host
+            or call.control.released
             or now >= call.ready_at + _hold
             or self._hosts.memory_short(target, self._clock)
             or self._hosts.quarantine(target, self._clock) is not None
