@@ -1,7 +1,7 @@
 """Claims ahead of running parents, for batches submitted with ``speculative_loading``."""
 
 import asyncio
-from contextlib import ExitStack
+from contextlib import AbstractAsyncContextManager, ExitStack
 import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -33,11 +33,12 @@ from helpers import (
     sql_listener,
     states,
     submit,
+    watch_batch_turn,
 )
 
 from remote_exec import coordinator as coordinator_module
 from remote_exec.formats import Result
-from remote_exec.coordinator import sql
+from remote_exec.coordinator import records, sql
 from remote_exec.coordinator import CLAIM_RECHECK_SECONDS, ClaimWaiter, Coordinator, RankEntry, Ranking, Wake, _claim_rank
 
 
@@ -151,37 +152,38 @@ async def test_a_claim_ahead_past_an_outline_makes_its_children_candidates_at_on
     assert d is not None and d["theory"] == "pkg:d"
 
 
+@pytest.mark.parametrize("direct_parent", [False, True])
 async def test_a_locked_claim_ahead_counts_a_parent_s_outline_only_while_it_is_reported(
-    http: httpx.AsyncClient, remote_exec_engine: AsyncEngine
+    http: httpx.AsyncClient, remote_exec_engine: AsyncEngine, direct_parent: bool
 ) -> None:
     """At ``ahead_depth`` 1, "d" may be claimed ahead of "c", claimed ahead of "b" on "b"'s outline, only on "c"'s own
     outline: "b"'s, though "b" still waits for the running "a", doesn't make "c" a generation 0. The claim checks it
     itself, whatever the shared read it was given found."""
-    batch_id = await submit(
-        http, ["a", "b", "c", "d"], [("b", "a"), ("c", "b"), ("d", "c")], speculative_loading="4"
-    )
-    await claim_named(http, "a")
+    edges = [("b", "a"), ("c", "b"), ("d", "c")]
+    if direct_parent:
+        edges.append(("d", "a"))
+    batch_id = await submit(http, ["a", "b", "c", "d"], edges, speculative_loading="4")
+    a = await claim_named(http, "a")
     b = await claim_ahead(http)
     assert b is not None and b["theory"] == "pkg:b"
     assert (await http.post(f"/v1/work/{b['attempt_token']}/outlined", headers=WORKER)).status_code == 204
     c = await claim_ahead(http)
     assert c is not None and c["theory"] == "pkg:c"
-    claiming = {
-        "batch_id": batch_id, "keys": [input_key("d")], "tier": "standard", "depth": 1, "taken": [],
-        "outlined_only": False,
-    }
 
-    async def claimed(outlined: list[str]) -> str | None:
+    async def claimed(outlined: list[str], *, outlined_only: bool = False) -> records.AheadAction | None:
         async with remote_exec_engine.begin() as connection:
-            row = (
-                await connection.execute(sql.CLAIM_AHEAD_ACTION, {**claiming, "outlined": outlined})
-            ).first()
+            row = await sql.lock_ahead_action(
+                connection, UUID(batch_id), [input_key("d")], "standard", 1, list(map(UUID, outlined)), outlined_only, []
+            )
             await connection.rollback()
-        return None if row is None else row.theory
+        return row
 
     assert await claimed([]) is None
     assert await claimed([b["attempt_token"]]) is None
-    assert await claimed([c["attempt_token"]]) == "pkg:d"
+    d = await claimed([c["attempt_token"]])
+    assert d is not None and d.theory == "pkg:d" and d.outlined == (not direct_parent)
+    d = await claimed([a, c["attempt_token"]], outlined_only=True)
+    assert d is not None and d.theory == "pkg:d" and d.outlined
 
 
 async def test_a_child_is_claimed_ahead_of_its_running_parent_once_nothing_is_ready(
@@ -462,6 +464,52 @@ async def test_concurrent_claims_ahead_of_one_batch_wait_for_its_lock_one_connec
     assert len([c for c in claims if c is not None]) == 2
     assert most == 1
     assert locks == 2
+
+
+async def test_a_completion_runs_before_the_next_queued_claim_ahead(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+    remote_exec_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    batch_id = UUID(await submit(
+        http, ["parent", "report", "child-1", "child-2"],
+        [("child-1", "parent"), ("child-2", "parent")], speculative_loading="2",
+    ))
+    await claim_named(http, "parent")
+    token = await claim_named(http, "report")
+    first_claim_started = asyncio.Event()
+    next_claim_queued = asyncio.Event()
+    speculative = coordinator.batch_turns.speculative
+    attempts: list[str] = []
+
+    def track_turn(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if statement.startswith("SELECT ahead_cap, max_heap_mb FROM batches"):
+            attempts.append("claim")
+            first_claim_started.set()
+        elif statement.startswith("SELECT state FROM batches WHERE id") and "FOR SHARE" in statement:
+            attempts.append("complete")
+
+    def watch_speculative(requested_batch: UUID) -> AbstractAsyncContextManager[None]:
+        if requested_batch == batch_id:
+            next_claim_queued.set()
+        return speculative(requested_batch)
+
+    with sql_listener(remote_exec_engine.sync_engine, "before_cursor_execute", track_turn):
+        async with asyncio.TaskGroup() as requests:
+            async with remote_exec_engine.begin() as blocker:
+                await blocker.execute(
+                    sa.select(records.batch_id).where(records.batch_id == batch_id).with_for_update(key_share=True),
+                )
+                first = requests.create_task(claim_ahead(http))
+                async with asyncio.timeout(5):
+                    await first_claim_started.wait()
+                    monkeypatch.setattr(coordinator.batch_turns, "speculative", watch_speculative)
+                    second = requests.create_task(claim_ahead(http))
+                    await next_claim_queued.wait()
+                    with watch_batch_turn(coordinator, batch_id, monkeypatch) as completion_queued:
+                        requests.create_task(complete_built(http, cache, token, "report"))
+                        await completion_queued.wait()
+    assert attempts == ["claim", "complete", "claim"]
+    assert first.result() is not None and second.result() is not None
 
 
 async def test_claims_ahead_go_one_generation_deep_and_follow_a_parent_finishing(

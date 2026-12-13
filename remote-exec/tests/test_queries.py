@@ -476,13 +476,14 @@ STATEMENTS = [
     ),
     Statement(sql.AHEAD_CANDIDATES, lambda f: {"depth": 2, "outlined": f.outlined()}, 120_000),
     Statement(sql.AHEAD_CANDIDATES, lambda f: {"depth": 2, "outlined": f.outlined_plain()}, 120_000),
+    # The claim materializes the batch's outline keys once and hashes them for both walk terms.
     Statement(
         sql.CLAIM_AHEAD_ACTION,
         lambda f: {
             "batch_id": f.fresh, "keys": f.ahead_candidates(), "tier": "standard", "depth": 2, "taken": [],
             "outlined": f.outlined(), "outlined_only": False,
         },
-        1_400,
+        2_650,
     ),
     Statement(
         sql.CLAIM_AHEAD_ACTION,
@@ -490,7 +491,7 @@ STATEMENTS = [
             "batch_id": f.fresh, "keys": f.ahead_candidates(), "tier": "standard", "depth": 2, "taken": [],
             "outlined": f.outlined_plain(), "outlined_only": True,
         },
-        1_400,
+        2_650,
     ),
     Statement(
         sql.AHEAD_PARENTS,
@@ -742,6 +743,48 @@ async def test_below_its_cap_with_no_outlines_the_fresh_batch_s_candidates_handl
     assert 0 < waiting < 64
     assert any(row.batch_id == fleet.fresh for row in rows)
     assert 0 < round(result.plan.rows_handled()) <= 120_000
+
+
+async def test_claim_ahead_collapses_different_length_paths_above_outlines() -> None:
+    width, layers, candidates = 16, 7, 32
+    running = width * layers
+    outlined_parents = list(range(running - width, running))
+    ready_root = running + candidates
+    parents = [
+        list(range(max(0, i // width - 2) * width, i // width * width))
+        for i in range(running)
+    ]
+    # Only the highest-ranked candidate reaches the ready root, through its extra outlined parent.
+    parents[outlined_parents[-1]].append(ready_root)
+    parents += [outlined_parents] + [outlined_parents[:-1]] * (candidates - 1) + [[]]
+    arrival = Arrival(
+        ["running"] * running + ["waiting"] * candidates + ["ready"],
+        ["no"] * width + ["ahead"] * (running - width) + ["no"] * (candidates + 1),
+        list(map(len, parents)),
+    )
+    batch_id = uuid4()
+    build = "overlapping-paths"
+    async with query_database("ahead_paths") as engine:
+        await seed(engine)
+        async with engine.begin() as connection:
+            await insert(connection, batch_id, parents, arrival, build, ahead_cap=64)
+            outlined = list(await connection.scalars(
+                sa.select(r.lease_token).where(r.lease_batch == batch_id)
+            ))
+            await connection.execute(sa.text("SET LOCAL statement_timeout = '10s'"))
+            params = {
+                "batch_id": batch_id, "keys": [key(i, build) for i in range(running, running + candidates)],
+                "tier": "standard", "depth": 1, "taken": [], "outlined": outlined, "outlined_only": True,
+            }
+            claim = (await connection.execute(sql.CLAIM_AHEAD_ACTION, params)).mappings().one()
+            assert (claim.input_key, claim.outlined) == (key(running + 1, build), True)
+            for nested_loops in (False, True):
+                if nested_loops:
+                    await connection.execute(sa.text("SET LOCAL enable_hashjoin = off"))
+                    await connection.execute(sa.text("SET LOCAL enable_mergejoin = off"))
+                plan = await explain(connection, sql.CLAIM_AHEAD_ACTION, params)
+                assert plan.plan.rows_handled() < 250_000
+
 
 def test_every_statement_has_a_budget() -> None:
     """Each statement of the coordinator is in STATEMENTS once, and each entry of STATEMENTS is one statement."""
