@@ -84,6 +84,7 @@ fun dispatch_with_options identity_context
      | "context" :: rest =>
          let val kernel = Project.context_kernel holdir rest
          in reject_json "context"; Project.context kernel end
+     | "mcp" :: rest => (reject_json "mcp"; HolbuildCliMcp.run rest)
      | _ =>
          let
            val _ =
