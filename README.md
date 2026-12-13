@@ -552,14 +552,42 @@ the network themselves.
 
 ### Worker processes of `holbuild mcp`
 
-`holbuild mcp` owns worker processes, and until the MCP server's own
-transport arrives it offers three commands of its own:
+`holbuild mcp` owns worker processes and serves the MCP tools of a HOL proof
+session. Its commands are:
 
 ```sh
+holbuild mcp serve
 holbuild mcp run [--wall-ms N] [--cpu-ms N] [--rss-mb N] [--session S] -- COMMAND ARG...
+holbuild mcp rpc [the same options] -- COMMAND ARG...
 holbuild mcp status
 holbuild mcp kill [--id ID | --session S | --stale | --all]
+holbuild mcp probe TEXT
 ```
+
+`serve` is the MCP server: JSON-RPC 2.0 over standard input and output, one
+object per line. It answers `initialize`, `ping`, `tools/list` and
+`tools/call`, and nothing else (`-32601`). The tools of this version are:
+
+| tool | what it does |
+| --- | --- |
+| `hol_project_status` | the directory, the sessions and the worker budgets |
+| `hol_open_session` | start one HOL worker on a script: its theory comes from the script's own `new_theory` line and is loaded from holbuild's checkpoint, and the script's own `open` lines are opened |
+| `hol_goal` | the goal state at the start of a theorem, from the statement as written in the script |
+| `hol_proof_state` | the goals still open in a state |
+| `hol_apply_tactic` | apply tactic text, in the script's scope, to a state's goals; answers a new state |
+| `hol_prove` | check a state with no goals with the kernel and report the statement, the hypotheses and the oracle tags |
+| `hol_sync` | whether the script changed since the session opened |
+| `hol_release` | end a session and its worker |
+
+A session is one HOL worker of the kind described below, so its memory,
+its CPU time and its wall-clock time are bounded, and the server ends every
+worker of its sessions when its input ends. A proof reported by `hol_prove`
+has been checked in that worker's kernel; nothing is written to the script
+yet, so what a session proves is not a build result.
+
+`rpc` forwards each line of its own input to a worker as one request and
+prints each answer, which is how the request channel is exercised on its own;
+`probe` decodes one JSON text and prints it as the protocol writes it.
 
 `run` starts `COMMAND` as an owned worker and ends it: it prints one line
 `holbuild mcp: kind=... budget=... wall_ms=... cpu_ms=... peak_rss_mb=... reply=...`,
