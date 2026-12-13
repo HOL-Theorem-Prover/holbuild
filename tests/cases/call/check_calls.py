@@ -1,3 +1,4 @@
+import errno
 import fcntl
 import hashlib
 import json
@@ -79,7 +80,9 @@ def frames(*, partial: bool = False) -> list[tuple[str, str]]:
 
 
 @contextmanager
-def call(point: str, mode: str, *options: str) -> Iterator[subprocess.Popen[bytes]]:
+def call(
+    point: str, mode: str, *options: str, cache_dir: Path = cache
+) -> Iterator[subprocess.Popen[bytes]]:
     tags = fields(point)
     request.write_text(
         "\n".join(
@@ -105,6 +108,7 @@ def call(point: str, mode: str, *options: str) -> Iterator[subprocess.Popen[byte
             cwd=project,
             stdout=log,
             stderr=log,
+            env=os.environ | {"HOLBUILD_CACHE": str(cache_dir)},
         )
         try:
             yield process
@@ -201,30 +205,51 @@ with call(failed, "hang", "wall=8") as child:
 with call(failed, "kill") as child:
     check(child, "failed", candidate)
 
-if sys.platform == "linux":
-    with call(failed, "detached-helper") as child:
-        helper_pid = root / "helper-pid"
-        try:
-            check(child, "completed", candidate)
-            assert not Path(f"/proc/{int(helper_pid.read_text())}").exists()
-        finally:
-            if helper_pid.exists() and helper_pid.stat().st_size:
-                pid = int(helper_pid.read_text())
-                try:
-                    if (
-                        os.fsencode(helper_pid)
-                        in Path(f"/proc/{pid}/cmdline").read_bytes()
-                    ):
-                        os.kill(pid, signal.SIGKILL)
-                except (FileNotFoundError, ProcessLookupError):
-                    pass
-
 family = generation(failed).parent
-with Path(f"{family}.lease").open("a+") as lock:
+lease = Path(f"{family}.lease")
+with call(failed, "detached-helper") as child:
+    try:
+        solver_pid = root / "detached-solver-pid"
+        wait_until(
+            lambda: solver_pid.exists() and bool(solver_pid.read_text()),
+            child,
+            root / "call.log",
+        )
+        helper = int((root / "helper-pid").read_text(), 16)
+        os.kill(int(solver_pid.read_text(), 16), signal.SIGKILL)
+        if sys.platform == "darwin":
+            wait_for("status", child)
+            os.kill(helper, 0)
+            assert child.poll() is None
+            with lease.open("a+") as lock:
+                try:
+                    fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as exc:
+                    assert exc.errno in (errno.EACCES, errno.EAGAIN), exc
+                else:
+                    raise AssertionError("call lost its lease before the helper exited")
+        else:
+            check(child, "failed", candidate)
+            assert not Path(f"/proc/{helper}").exists()
+    finally:
+        (root / "helper-release").touch()
+    if sys.platform == "darwin":
+        check(child, "failed", candidate)
+
+with lease.open("a+") as lock:
     fcntl.lockf(lock, fcntl.LOCK_EX)
     with call(failed, "once", "wall=1") as child:
         check(child, "limit")
         assert json.loads(record.read_text())["local_hol_starts"] == 0
+
+lease.unlink()
+lease.mkdir()
+try:
+    with call(failed, "once") as child:
+        check(child, "failed")
+        assert "could not acquire lock" in frames()[-1][1]
+finally:
+    lease.rmdir()
 
 if shutil.which("ss"):
     with call(failed, "partial") as child:
@@ -300,6 +325,13 @@ if module_heaps:
         row.startswith("module ") and row.endswith(" " + theory_module.name)
         for row in ready.read_text().splitlines()
     ), ready.read_text()
+    cache_alias = root / "cache-alias"
+    cache_alias.symlink_to(cache, target_is_directory=True)
+    with (theory_module.parent / "pin.lock").open("a+") as lock:
+        fcntl.lockf(lock, fcntl.LOCK_EX)
+        with call(failed, "once", "wall=1", cache_dir=cache_alias) as child:
+            check(child, "limit")
+            assert json.loads(record.read_text())["local_hol_starts"] == 0
     theory_module.unlink()
     with call(failed, "once") as child:
         check(child, "unavailable")

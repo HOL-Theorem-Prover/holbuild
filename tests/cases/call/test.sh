@@ -79,10 +79,17 @@ fun wait_for_file path =
   if OS.FileSys.access (path, []) then ()
   else (OS.Process.sleep (Time.fromMilliseconds 10); wait_for_file path)
 fun detached_helper () =
-  let
-    val _ = OS.Process.system
-      "python3 -c 'import os, signal; os.setsid(); open(\"$tmpdir/helper-pid\", \"w\").write(str(os.getpid())); signal.pause()' </dev/null >/dev/null 2>&1 &"
-  in wait_for_file "$tmpdir/helper-pid" end
+  case Posix.Process.fork () of
+      NONE =>
+        (ignore (Posix.ProcEnv.setsid ());
+         write "$tmpdir/helper-ready" "";
+         wait_for_file "$tmpdir/helper-release";
+         Posix.Process.kill (Posix.Process.K_PROC (Posix.ProcEnv.getpid ()), Posix.Signal.kill))
+    | SOME pid =>
+        (wait_for_file "$tmpdir/helper-ready";
+         write "$tmpdir/helper-pid" (SysWord.toString (Posix.Process.pidToWord pid));
+         write "$tmpdir/detached-solver-pid" (SysWord.toString (Posix.Process.pidToWord (Posix.ProcEnv.getpid ())));
+         hang ())
 fun partial emit =
   let
     val text = CharVector.tabulate (8 * 1024 * 1024, fn _ => #"x")

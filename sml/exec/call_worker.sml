@@ -68,15 +68,21 @@ fun wait_for_save stop gen =
      else if Storage.file_exists gen then ()
      else raise Ended (Unavailable "the saved generation is absent"))
 
+fun full_path unavailable path =
+  OS.FileSys.fullPath path
+  handle e as OS.SysErr (_, SOME error) =>
+    if error = Posix.Error.noent orelse error = Posix.Error.notdir then unavailable () else raise e
+
 fun state_chain store family reference =
   let
     val {states, modules, ...} =
       Actions.probe_generation store family reference
       handle IO.Io _ => raise Ended (Unavailable "the saved generation is absent")
     val chain = map (Actions.store_path store family) (rev states)
+    fun unavailable () = raise Ended (Unavailable "the saved state's hierarchy is incomplete")
   in
-    if List.all Storage.file_exists chain then (map OS.FileSys.fullPath chain, modules)
-    else raise Ended (Unavailable "the saved state's hierarchy is incomplete")
+    if List.all Storage.file_exists chain then (map (full_path unavailable) chain, modules)
+    else unavailable ()
   end
 
 fun with_saved_modules stop chain modules launch =
@@ -85,9 +91,15 @@ fun with_saved_modules stop chain modules launch =
     val loaded =
       Actions.chain_module_ids chain
       handle Fail _ => unavailable () | OS.SysErr _ => unavailable ()
-    val root = Base.module_stores ()
-    val stores = Redblackset.listItems (Redblackset.addList (Redblackset.empty String.compare,
-      List.filter (fn dir => Path.dir dir = root) (map (Path.dir o #2) loaded)))
+    val stores =
+      if null loaded then []
+      else
+        let
+          val root = full_path unavailable (Base.module_stores ())
+          fun store (_, path) =
+            let val dir = Path.dir (full_path unavailable path)
+            in if Path.dir dir = root andalso dir <> root then dir else unavailable () end
+        in Redblackset.listItems (Redblackset.addList (Redblackset.empty String.compare, map store loaded)) end
     val recorded = Redblackset.addList (Redblackset.empty String.compare,
       map (fn {id, digest, file} => id ^ " " ^ digest ^ " " ^ file) modules)
     fun module_row (id, path) =
@@ -183,8 +195,8 @@ fun with_child_tree dir lease launch =
       val _ = check (get_subreaper (37, previous, 0, 0, 0))
       val _ = check (set_subreaper (36, 1, 0, 0, 0))
     in
-      finally (fn () => launch "" reap_adopted)
-        (fn () => (reap_adopted (); check (set_subreaper (36, !previous, 0, 0, 0))))
+      finally (fn () => launch "" (SOME reap_adopted))
+        (fn () => finally reap_adopted (fn () => check (set_subreaper (36, !previous, 0, 0, 0))))
     end
   else
     let
@@ -193,19 +205,18 @@ fun with_child_tree dir lease launch =
       val _ = Posix.FileSys.mkfifo (path, Posix.FileSys.S.irwxu)
       val reader = Posix.FileSys.openf (path, Posix.FileSys.O_RDONLY, Posix.FileSys.O.nonblock)
       fun wait () =
-        ignore (Posix.IO.readVec (reader, 1))
+        (if Word8Vector.length (Posix.IO.readVec (reader, 4096)) = 0 then () else wait ())
         handle e as OS.SysErr (_, SOME error) =>
-          if error = Posix.Error.again then (OS.Process.sleep poll; wait ()) else raise e
+          if error = Posix.Error.again orelse error = Posix.Error.intr
+          then (OS.Process.sleep poll; wait ()) else raise e
       fun run () =
         (Posix.IO.setfd (reader, Posix.IO.FD.cloexec);
-         launch ("exec " ^ slot ^ ">" ^ HolbuildHash.quote path ^ ";\n") wait)
+         finally (fn () => launch ("exec " ^ slot ^ ">" ^ HolbuildHash.quote path ^ ";\n") NONE) wait)
     in finally run (fn () => Posix.IO.close reader) end
 
-fun serve stop dir channel results report admitted clean_tree (process, reap) =
+fun serve stop dir channel results report report_error admitted reap_writers (process, reap) =
   let
     val output_closed = ref false
-    val _ = Thread.fork (fn () =>
-      ((ignore (TextIO.inputAll (Unix.textInstreamOf process)) handle IO.Io _ => ()); output_closed := true), [])
     fun ended () = !output_closed orelse Storage.file_exists (Path.concat (dir, "ended"))
     val child = ref NONE
     val stopping = ref NONE
@@ -214,7 +225,7 @@ fun serve stop dir channel results report admitted clean_tree (process, reap) =
     fun settle until =
       if !output_closed orelse Time.>= (Time.now (), until) then ()
       else (OS.Process.sleep poll; settle until)
-    fun finish urgent =
+    fun reap_launch urgent =
       case !status of
           SOME exit => exit
         | NONE =>
@@ -223,7 +234,7 @@ fun serve stop dir channel results report admitted clean_tree (process, reap) =
               val _ = kill_writers dir process
               val exit = reap ()
               val _ = status := SOME exit
-            in clean_tree (); exit end
+            in exit end
     val terminal = ref NONE
     val last_mark = ref admitted
     val first_result = ref NONE
@@ -241,13 +252,13 @@ fun serve stop dir channel results report admitted clean_tree (process, reap) =
       in
         if isSome (!first_result) then () else first_result := SOME at;
         last_result := SOME at;
-        Channel.acknowledge channel (not (isSome (!stopping)))
+        if isSome (!status) then () else Channel.acknowledge channel (not (isSome (!stopping)))
       end
     fun frame {tag, text} =
       case tag of
           "hello" =>
             (child := pid text; mark "call-start-hol";
-             if isSome (!stopping) then Option.app interrupt (!child) else ())
+             if isSome (!stopping) andalso not (isSome (!status)) then Option.app interrupt (!child) else ())
         | "loaded" => mark "call-load-modules"
         | "entered" => mark "call-enter"
         | "candidate" => record tag text
@@ -260,7 +271,7 @@ fun serve stop dir channel results report admitted clean_tree (process, reap) =
       let
         val _ =
           case (!stopping, !terminal) of
-              (NONE, NONE) => Option.app request_stop (stop ())
+              (NONE, NONE) => if isSome (!status) then () else Option.app request_stop (stop ())
             | _ => ()
         val _ =
           case !stopping of
@@ -272,16 +283,21 @@ fun serve stop dir channel results report admitted clean_tree (process, reap) =
         val deadline =
           if isSome eof_by orelse not (!forced orelse launch_over) then eof_by
           else SOME (Time.+ (Time.now (), stop_grace))
-        val _ = Option.app (fn bound =>
-          if Time.>= (Time.now (), bound) andalso not (isSome (!status))
-          then ignore (finish true) else ()) deadline
       in
-        case Channel.receive channel poll of
-            Channel.Closed => ()
-          | Channel.Frames frames => (List.app frame frames; drain deadline)
-          | Channel.AwaitingConnection =>
-              if launch_over orelse isSome (!status) then () else drain deadline
-          | Channel.Waiting => drain deadline
+        if not (isSome (!status)) andalso
+           Option.getOpt (Option.map (fn bound => Time.>= (Time.now (), bound)) deadline, false)
+        then
+          (ignore (reap_launch true);
+           case reap_writers of
+               SOME stop_writers => (stop_writers (); drain deadline)
+             | NONE => Channel.drain_buffered channel (List.app frame))
+        else
+          case Channel.receive channel poll of
+              Channel.Closed => ()
+            | Channel.Frames frames => (List.app frame frames; drain deadline)
+            | Channel.AwaitingConnection =>
+                if launch_over orelse isSome (!status) then () else drain deadline
+            | Channel.Waiting => drain deadline
       end
     fun failure () =
       let
@@ -291,6 +307,8 @@ fun serve stop dir channel results report admitted clean_tree (process, reap) =
       handle IO.Io _ => "HOL exited before the solver finished"
     fun answer () =
       let
+        val _ = Thread.fork (fn () =>
+          ((ignore (TextIO.inputAll (Unix.textInstreamOf process)) handle IO.Io _ => ()); output_closed := true), [])
         val _ = drain NONE
         val ending =
           case (!stopping, !terminal) of
@@ -303,9 +321,12 @@ fun serve stop dir channel results report admitted clean_tree (process, reap) =
               (SOME first, SOME last) => phase "call-last-result" first last
             | _ => ()
       in report ending; ending end
-    val ending = answer () handle e => (ignore (finish true); raise e)
+    fun failed error =
+      ((ignore (reap_launch true) handle cleanup => (ignore (report_error error); raise cleanup));
+       report_error error)
+    val ending = answer () handle e => failed e
   in
-    {ending = ending, status = finish false}
+    {ending = ending, status = reap_launch false}
   end
 
 fun environment (request : Request.t) =
@@ -325,7 +346,7 @@ fun admit stop launch =
        SOME outcome => outcome
      | NONE => (OS.Process.sleep (HolbuildMachineMemory.retry_delay ()); admit stop launch))
 
-fun start tc request stop results report chain =
+fun start tc request stop results report report_error chain =
   let
     val dir = HolbuildTempPath.temporary "call"
     val _ = OS.FileSys.mkDir dir
@@ -344,7 +365,7 @@ fun start tc request stop results report chain =
             val admitted = Time.now ()
             val _ = phase "call-admit" admit_start admitted
             val _ = HolbuildHolSharedCache.note_hol_start ()
-            fun launch_child run = with_child_tree dir lease (fn prefix => fn clean_tree =>
+            fun launch_child run = with_child_tree dir lease (fn prefix => fn reap_writers =>
               let
                 val script =
                   "printf '%s\\n' \"$$\" > " ^ quote (Path.concat (dir, "group")) ^ ";\n" ^ prefix ^
@@ -354,7 +375,7 @@ fun start tc request stop results report chain =
                   "\nstatus=$?; : > ended; exit \"$status\""
               in
                 Group.run_shell_process_checked NONE NONE lease script
-                  (serve stop dir channel results report admitted clean_tree)
+                  (serve stop dir channel results report report_error admitted reap_writers)
               end)
           in HolbuildActionSandbox.launch argv launch_child #status end
       in finally (fn () => #ending (admit stop launch)) (fn () => Channel.close channel) end
@@ -384,7 +405,18 @@ fun run tc (request : Request.t) results_path =
       let
         val _ = write results "invocation" (#invocation request)
         val reported = ref false
-        fun report ending = (write results "status" (ending_text ending); reported := true)
+        fun report ending = (reported := true; write results "status" (ending_text ending))
+        fun classify (Ended ending) = ending
+          | classify (IO.Io {cause, ...}) = Failed (General.exnMessage cause)
+          | classify (OS.SysErr (msg, _)) = Failed msg
+          | classify (Base.Error msg) = Failed msg
+          | classify (HolbuildFileLock.Error msg) = Failed msg
+          | classify (HolbuildMachineMemory.Error msg) = Failed msg
+          | classify e = Failed (General.exnMessage e)
+        fun report_error Thread.Interrupt = raise Thread.Interrupt
+          | report_error e =
+              if !reported then raise e
+              else let val ending = classify e in report ending; ending end
         fun execute () =
           let
             val ready = HolbuildToolchain.time_phase "call-find-state" (fn () =>
@@ -397,16 +429,11 @@ fun run tc (request : Request.t) results_path =
                   val (chain, modules) = state_chain store family reference
               in
                 with_saved_modules stop chain modules (fn () =>
-                  (phase "call-pin" pin_start (Time.now ()); start tc request stop results report chain))
+                  (phase "call-pin" pin_start (Time.now ()); start tc request stop results report report_error chain))
               end)
           end
-        fun early e ending = if !reported then raise e else (report ending; ending)
       in
-        execute ()
-        handle e as Ended ending => early e ending
-             | e as HolbuildMachineMemory.Error msg => early e (Failed msg)
-             | e as IO.Io {cause, ...} => early e (Failed (General.exnMessage cause))
-             | e as OS.SysErr (msg, _) => early e (Failed msg)
+        execute () handle e => report_error e
       end
     fun open_results () =
       let

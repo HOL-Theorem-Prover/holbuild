@@ -6,6 +6,7 @@ structure HolbuildCallChannel : sig
   val header : string -> string -> string
   val listen : string -> t
   val receive : t -> Time.time -> read
+  val drain_buffered : t -> (frame list -> unit) -> unit
   val acknowledge : t -> bool -> unit
   val close : t -> unit
 end =
@@ -52,25 +53,49 @@ fun listen path : t =
 fun ready socket timeout =
   not (null (#rds (Socket.select {rds = [Socket.sockDesc socket], wrs = [], exs = [], timeout = SOME timeout})))
 
-fun receive (channel as {listener, connection, pending} : t) timeout =
+fun connect ({listener, connection, ...} : t) timeout =
   case !connection of
       NONE =>
         if ready listener timeout
-        then (connection := SOME (#1 (Socket.accept listener)); receive channel Time.zeroTime)
-        else AwaitingConnection
+        then (connection := Option.map #1 (Socket.acceptNB listener); !connection)
+        else NONE
+    | current => current
+
+fun parse pending bytes =
+  let val (complete, rest) = frames (Byte.bytesToString bytes) (!pending)
+  in pending := rest; complete end
+
+fun on_reset fallback f =
+  f () handle e as OS.SysErr (_, SOME error) =>
+    if OS.errorName error = "ECONNRESET" then fallback else raise e
+
+fun receive (channel as {pending, ...} : t) timeout =
+  let
+    val connected = isSome (!(#connection channel))
+  in
+    case connect channel timeout of
+        NONE => AwaitingConnection
+      | SOME sock =>
+          if not (ready sock (if connected then timeout else Time.zeroTime)) then Waiting
+          else
+            on_reset Closed (fn () =>
+              let val bytes = Socket.recvVec (sock, 65536)
+              in if Word8Vector.length bytes = 0 then Closed else Frames (parse pending bytes) end)
+  end
+
+fun drain_buffered (channel as {pending, ...} : t) consume =
+  case connect channel Time.zeroTime of
+      NONE => ()
     | SOME sock =>
-        if not (ready sock timeout) then Waiting
-        else
-          let
-            val bytes = Byte.bytesToString (Socket.recvVec (sock, 65536))
-              handle e as OS.SysErr (_, SOME error) =>
-                if OS.errorName error = "ECONNRESET" then "" else raise e
-          in
-            if bytes = "" then Closed
-            else
-              let val (complete, rest) = frames bytes (!pending)
-              in pending := rest; Frames complete end
-          end
+        let
+          fun drain 0 = ()
+            | drain left =
+                case on_reset NONE (fn () => Socket.recvVecNB (sock, Int.min (left, 65536))) of
+                    NONE => ()
+                  | SOME bytes =>
+                      let val count = Word8Vector.length bytes
+                      in if count = 0 then () else (consume (parse pending bytes); drain (left - count)) end
+        in drain (on_reset 0 (fn () => Socket.Ctl.getNREAD sock)) end
 
 fun acknowledge ({connection, ...} : t) keep_going =
   let

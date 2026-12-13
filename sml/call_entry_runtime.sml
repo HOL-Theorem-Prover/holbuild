@@ -30,6 +30,18 @@ fun read_file path =
   let val input = BinIO.openIn path
   in Byte.bytesToString (BinIO.inputAll input) before BinIO.closeIn input end
 
+fun prevent_socket_inheritance fd =
+  (Posix.IO.setfd (fd, Posix.IO.FD.cloexec);
+   if List.exists (fn field => field = ("sysname", "Darwin")) (Posix.ProcEnv.uname ()) then
+     let
+       open Foreign
+       val symbol = getSymbol (loadExecutable ()) "change_fdguard_np"
+       val guard = buildCall6 (symbol, (cInt, cPointer, cUint, cStar cUint64, cUint, cPointer), cInt)
+       (* GUARD_CLOSE | GUARD_DUP | GUARD_SOCKET_IPC | GUARD_FILEPORT *)
+       val rc = guard (SysWord.toInt (Posix.FileSys.fdToWord fd), Memory.null, 0, ref 1, 15, Memory.null)
+     in if rc = 0 then () else raise Fail "could not guard the call socket" end
+   else ())
+
 val entry : (HolbuildCall.input -> unit) option ref = ref NONE
 
 fun resolve name =
@@ -50,7 +62,8 @@ fun run () =
     val _ = Signal.signal (Posix.Signal.int, Signal.SIG_HANDLE (fn _ => Thread.interrupt owner))
     val sock = UnixSock.Strm.socket ()
     val fd = valOf (Posix.FileSys.iodToFD (Socket.ioDesc sock))
-    val _ = (Posix.IO.setfd (fd, Posix.IO.FD.cloexec); Socket.connect (sock, UnixSock.toAddr "ch"))
+    val _ = prevent_socket_inheritance fd
+    val _ = Socket.connect (sock, UnixSock.toAddr "ch")
     val lock = Mutex.mutex ()
     fun send_frame tag text = (send sock (frame_header tag text); send sock text)
     fun serial f =
