@@ -198,7 +198,8 @@ CARRIER_END = (
     )
 )
 ATTEMPT_EXISTS = sa.select(r.attempt_token).where(r.attempt_batch == _id, r.attempt_token == _token)
-FRAME_CURSOR = sa.select(_position).where(_call_id == _id, _attempt == _token, _sequence == _seq)
+_existing_cursor = sa.select(_position).where(_call_id == _id, _attempt == _token, _sequence == _seq).scalar_subquery()
+FRAME_CURSOR = sa.select(sa.Nullable(_existing_cursor.label("cursor"))).where(ATTEMPT_EXISTS.exists())
 APPEND_FRAME = _results.insert().values(
     call_id=_id,
     attempt_token=_token,

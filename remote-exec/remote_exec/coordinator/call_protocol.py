@@ -7,6 +7,8 @@ from uuid import UUID
 
 from pydantic import Base64Encoder, BaseModel, EncodedBytes, Field, model_validator
 
+from remote_exec.formats import MAX_PG_INT, SHA256
+
 __all__ = [
     "BatchState",
     "CallClaim",
@@ -27,12 +29,12 @@ __all__ = [
 ]
 
 type Cursor = Annotated[int, Field(ge=0, le=2**63 - 1)]
-type Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+type Digest = Annotated[str, Field(pattern=f"^{SHA256.pattern}$")]
 type Outcome = Literal["on_host", "off_host", "replayed", "stale_handle", "unavailable", "failed", "cancelled"]
 type BatchState = Literal["running", "done", "failed", "cancelled"]
 
 _HEADER = "holbuild-call-request-v1"
-type _Natural = Annotated[int, Field(gt=0, le=2**31 - 1)]
+type _Natural = Annotated[int, Field(gt=0, le=MAX_PG_INT)]
 
 
 class CallError(Exception):

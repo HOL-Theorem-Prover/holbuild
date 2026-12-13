@@ -6,7 +6,7 @@ from pydantic import TypeAdapter
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from . import records as r
-from .call_queries import ACTIVE as CALL_BATCH_MARK
+from .records import CALL_BATCH_MARK
 
 _count_result = TypeAdapter(int)
 

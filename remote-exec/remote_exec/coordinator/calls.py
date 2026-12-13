@@ -91,7 +91,7 @@ class _Call(_Status):
         return CallId(call_id=self.call_id)
 
 
-class _PageRow(_Status):
+class _PageRow(BaseModel):
     cursor: int | None
     attempt_token: UUID | None
     seq: int | None
@@ -516,11 +516,12 @@ class CallCoordinator:
         async with self._turns.enter(call_id), self._engine.begin() as conn:
             call = await self._locked(conn, call_id)
             self._ensure_uncollected(call)
-            if await conn.scalar(q.ATTEMPT_EXISTS, vars(_AttemptKey(call_id, token))) is None:
+            existing = (await conn.execute(q.FRAME_CURSOR, vars(key))).tuples().one_or_none()
+            if existing is None:
                 raise CallError("unknown_call_attempt", 404)
-            existing = await conn.scalar(q.FRAME_CURSOR, vars(key))
-            if existing is not None:
-                return _count.validate_python(existing)
+            (previous_cursor,) = existing
+            if previous_cursor is not None:
+                return previous_cursor
             cursor = call.control.cursor + 1
             await conn.execute(
                 q.APPEND_FRAME,
@@ -564,7 +565,12 @@ class CallCoordinator:
             call.control.refused |= not call.control.off_host
             await self._save(conn, call)
         elif finish.outcome == "done":
-            outcome = "replayed" if finish.replayed else "off_host" if call.control.off_host else "on_host"
+            if finish.replayed:
+                outcome: Outcome = "replayed"
+            elif call.control.off_host:
+                outcome = "off_host"
+            else:
+                outcome = "on_host"
             await self._end(conn, call, "done", outcome)
         else:
             await self._end(conn, call, "failed", finish.outcome)
@@ -644,12 +650,13 @@ class CallCoordinator:
         return call.tail()
 
     async def _cancel(self, conn: AsyncConnection, call: _Call) -> None:
-        if call.state == "running":
-            if call.control.pending:
-                await self._end(conn, call, "cancelled", "cancelled")
-            else:
-                call.control.cancel_requested = True
-                await self._save(conn, call)
+        if call.state != "running":
+            return
+        if call.control.pending:
+            await self._end(conn, call, "cancelled", "cancelled")
+            return
+        call.control.cancel_requested = True
+        await self._save(conn, call)
 
     async def stop_requested(self, call_id: UUID, token: UUID) -> bool:
         async with self._engine.connect() as conn:
