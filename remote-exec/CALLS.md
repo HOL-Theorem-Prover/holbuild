@@ -17,7 +17,7 @@ directly.
 `holbuild call`. Its first line is the version, followed by one `key=value`
 per line.
 
-- `invocation` is a client-generated ID. Reuse it when retrying the same call.
+- `invocation` is a client-generated ID. Resend the same request to retry. Reusing the ID with a different request returns 409.
   A retry joins the original submission and returns the same call ID.
 - `handle` is the complete `holbuild probe-point` line from a marked check.
   The handle includes `lease`, the fleet attempt UUID used for routing.

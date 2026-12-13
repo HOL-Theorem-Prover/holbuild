@@ -85,6 +85,11 @@ class _Call(_Status):
     ready_at: datetime
     request_sha: str
 
+    def join(self, digest: str) -> CallId:
+        if self.request_sha != digest:
+            raise CallError("invocation_conflict", 409)
+        return CallId(call_id=self.call_id)
+
 
 class _PageRow(_Status):
     cursor: int | None
@@ -258,6 +263,7 @@ class CallCoordinator:
         turns: BatchTurns,
         clock: Callable[[], datetime],
         room_released: Callable[[UUID, bool], None],
+        ordinary_allowed: Callable[[str, r.ClaimReading], bool],
     ) -> None:
         self._engine = engine
         self._settings = settings
@@ -266,6 +272,7 @@ class CallCoordinator:
         self._turns = turns
         self._clock = clock
         self._room_released = room_released
+        self._ordinary_allowed = ordinary_allowed
         self._notifications = _Notifications(engine)
         self._stale_submissions = 0
 
@@ -274,10 +281,11 @@ class CallCoordinator:
 
     async def submit(self, request: CallRequest) -> CallId:
         call_id = uuid5(_NAMESPACE, request.invocation)
-        result = CallId(call_id=call_id)
+        body = request.text.encode()
+        digest = sha256(body).hexdigest()
         async with self._turns.enter(call_id), self._engine.begin() as conn:
-            if await self._read(conn, call_id) is not None:
-                return result
+            if (existing := await self._read(conn, call_id)) is not None:
+                return existing.join(digest)
             try:
                 anchor = await self._anchor(conn, request)
             except CallError:
@@ -299,16 +307,15 @@ class CallCoordinator:
                 )
                 is None
             ):
-                if await self._read(conn, call_id) is None:
+                existing = await self._read(conn, call_id)
+                if existing is None:
                     raise CallError("invocation_conflict", 409)
-                return result
-            body = request.text.encode()
-            digest = sha256(body).hexdigest()
+                return existing.join(digest)
             await conn.execute(q.PUT_REQUEST, vars(_RequestWrite(call_id, digest, body)))
             # A waiting carrier supplies the lease foreign key. It has no release edge or ordinary claim.
             control = _Control(target=anchor.host).model_dump_json()
             await conn.execute(q.CREATE_CARRIER, vars(_CarrierWrite(call_id, digest, control)))
-        return result
+        return CallId(call_id=call_id)
 
     @staticmethod
     async def record_source(
@@ -389,6 +396,8 @@ class CallCoordinator:
                 await self._save(conn, call)
             return None
         if not await self._offered(conn, call, host, kind, now):
+            return None
+        if kind == "ordinary" and not self._ordinary_allowed(q.TIER, reading):
             return None
 
         body = _bytes.validate_python(await conn.scalar(q.READ_REQUEST, vars(_RequestKey(call_id, call.request_sha))))
@@ -555,6 +564,31 @@ class CallCoordinator:
     ) -> None:
         """The ordinary sweeper already locked the batch and deleted this lease."""
         call = await self._locked(conn, call_id)
+        await self._lost(conn, call, token, reason, expiry)
+
+    async def recover_lost_leases(self) -> None:
+        """A previous coordinator image can expire a lease without requeuing its call."""
+        async with self._engine.connect() as conn:
+            rows = (await conn.execute(q.ORPHANED_LEASES)).mappings().all()
+        for lease in map(r.LeaseIdentity.model_validate, rows):
+            batch_id, token = lease.batch_id, lease.attempt_token
+            async with self._turns.enter(batch_id), self._engine.begin() as conn:
+                call = await self._read(conn, batch_id, lock=True)
+                if call is not None and not call.control.pending and call.control.latest == token:
+                    await self._lost(conn, call, token, "expired", None)
+
+    @staticmethod
+    async def running_count(conn: AsyncConnection) -> int:
+        return _count.validate_python(await conn.scalar(q.RUNNING_COUNT))
+
+    async def _lost(
+        self,
+        conn: AsyncConnection,
+        call: _Call,
+        token: UUID,
+        reason: Literal["give_back", "expired", "unheld"],
+        expiry: datetime | None,
+    ) -> None:
         if call.state == "running":
             call.control.lost += reason != "give_back"
             if call.control.cancel_requested:

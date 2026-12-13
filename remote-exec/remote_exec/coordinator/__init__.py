@@ -696,7 +696,14 @@ class Coordinator:
         self.locality_index = LocalityIndex()
         self.holds = Holds()
         self.calls = CallCoordinator(
-            engine, settings, self.hosts, self.holds, self.batch_turns, lambda: self.clock(), self._call_room_released
+            engine,
+            settings,
+            self.hosts,
+            self.holds,
+            self.batch_turns,
+            lambda: self.clock(),
+            self._call_room_released,
+            self._ordinary_call_allowed,
         )
         self.check_routes: dict[tuple[UUID, str], CheckRouting] = {}
         self.check_timers: dict[tuple[UUID, str], asyncio.TimerHandle] = {}
@@ -3320,6 +3327,10 @@ class Coordinator:
                     return True
         return False
 
+    def _ordinary_call_allowed(self, tier: str, reading: records.ClaimReading) -> bool:
+        rank = self._waiter_rank(reading.tiers, reading.host, reading.rank)
+        return not self._above_line(rank, tier)
+
     def _known_burst(self, rank: ClaimRank) -> bool:
         return rank.burst and rank.host_id in self.hosts.workers
 
@@ -3839,6 +3850,8 @@ class Coordinator:
                 f"result for {result.input_key} (spec {result.spec_sha256}) does not match the lease's "
                 f"action {input_key}"
             )
+        if result.proof_source is not None:
+            await self.calls.record_source(conn, batch_id, token, input_key, result.proof_source)
         await records.close_attempts(
             conn,
             [token],
@@ -4481,6 +4494,7 @@ class Coordinator:
             )
         for lease in map(records.LeaseIdentity.model_validate, expired.mappings()):
             await self._end_lease(lease.attempt_token, lease.batch_id)
+        await self.calls.recover_lost_leases()
 
     async def release_unheld(self, worker: str, held: str | None, before: datetime) -> None:
         """End the live leases of ``worker`` claimed ``before`` the claim that just ``held`` one arrived: it claims
@@ -4896,7 +4910,12 @@ class Coordinator:
         finally:
             self.packing_reads.remove(read)
         self._count_ready(counts, read)
-        return counts
+        running_calls = await self.calls.running_count(conn)
+        return replace(
+            counts,
+            waiting=max(0, counts.waiting - running_calls),
+            running_standard=counts.running_standard + running_calls,
+        )
 
     async def _counts(
         self,

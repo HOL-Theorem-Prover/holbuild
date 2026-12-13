@@ -26,12 +26,14 @@ __all__ = [
     "MARK_COLLECTED",
     "METRICS",
     "NOTIFY",
+    "ORPHANED_LEASES",
     "PAGE",
     "PINS",
     "PUT_REQUEST",
     "READ_CALL",
     "READ_REQUEST",
     "RESULT_COUNT",
+    "RUNNING_COUNT",
     "SET_CONTROL",
     "STORE_SOURCE",
     "TIER",
@@ -97,6 +99,23 @@ CALLS_READY = (
     )
     .order_by(*_ready_key)
     .limit(32)
+)
+_latest = sa.cast(sa.func.jsonb_extract_path_text(_control, "latest"), r.uuid)
+_active = (r.batch_state == sa.literal("running", literal_execute=True)) & (r.batch_mark == ACTIVE)
+ORPHANED_LEASES = (
+    sa.select(r.batch_id.label("batch_id"), _latest.label("attempt_token"))
+    .select_from(_call)
+    .where(
+        _active,
+        ~_pending,
+        _latest.is_not(None),
+        ~sa.select(r.lease_token).where(r.lease_token == _latest).exists(),
+    )
+)
+RUNNING_COUNT = (
+    sa.select(sa.func.count())
+    .select_from(r.leases.join(r.batches, r.lease_batch == r.batch_id))
+    .where(_active, r.lease_key == ACTION, r.lease_expiry > sa.func.now())
 )
 # Keep provenance by lease even when another attempt replaces the displayed log.
 _source = sa.cast(sa.bindparam("source", type_=r.string), JSONB())

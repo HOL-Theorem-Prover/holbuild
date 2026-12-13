@@ -6,6 +6,7 @@ import os
 import socket
 import sys
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -15,6 +16,7 @@ import httpx
 import pytest
 import pytest_asyncio
 import sqlalchemy as sa
+from sqlalchemy.ext.asyncio import AsyncConnection
 from helpers import (
     CLIENT,
     CLIENT_TOKEN,
@@ -22,9 +24,11 @@ from helpers import (
     WORKER_TOKEN,
     blocked_by,
     claim,
+    complete,
     complete_built,
     input_key,
     make_host_report,
+    result,
     spec,
     submit,
     wait_for_backend,
@@ -183,13 +187,30 @@ async def follow(http: httpx.AsyncClient, call_id: str, cursor: int = 0) -> list
     return [json.loads(line) for line in response.text.splitlines() if line]
 
 
-async def expire(coordinator: Coordinator, attempt: str) -> None:
+async def expire(coordinator: Coordinator, attempt: str, *, previous_image: bool) -> None:
     async with coordinator.engine.begin() as conn:
-        await conn.execute(
-            sa.text("UPDATE leases SET expires_at = now() - interval '1 second' WHERE attempt_token = :token"),
-            {"token": UUID(attempt)},
-        )
+        params = {"token": UUID(attempt)}
+        if previous_image:
+            await conn.execute(sa.text("DELETE FROM leases WHERE attempt_token = :token"), params)
+            await conn.execute(
+                sa.text("UPDATE attempts SET ended_at = now(), outcome = 'revoked' WHERE attempt_token = :token"),
+                params,
+            )
+        else:
+            await conn.execute(
+                sa.text("UPDATE leases SET expires_at = now() - interval '1 second' WHERE attempt_token = :token"),
+                params,
+            )
     await coordinator.expire_leases()
+
+
+@asynccontextmanager
+async def lock_call(coordinator: Coordinator, call_id: str) -> AsyncIterator[tuple[AsyncConnection, int]]:
+    async with coordinator.engine.begin() as lock, coordinator.engine.connect() as conn:
+        observer = await conn.execution_options(isolation_level="AUTOCOMMIT")
+        await lock.execute(sa.text("SELECT id FROM batches WHERE id = :id FOR NO KEY UPDATE"), {"id": UUID(call_id)})
+        blocker = await lock.scalar(sa.select(sa.func.pg_backend_pid()))
+        yield observer, blocker
 
 
 async def notify_backend(coordinator: Coordinator, *, previous: int = 0) -> int:
@@ -229,8 +250,9 @@ async def test_remote_follower_gets_results_during_a_call_and_after_listener_rec
             assert json.loads(await anext(lines))["state"] == "done"
 
 
+@pytest.mark.parametrize("previous_image", [False, True], ids=["expiry", "rollback-expiry"])
 async def test_invocation_retries_join_and_frames_survive_expired_and_replaced_attempts(
-    http, replica, point, coordinator: Coordinator
+    http, replica, point, coordinator: Coordinator, previous_image: bool
 ) -> None:
     req = point.request("retry")
     first, second = await asyncio.gather(start_call(http, req), start_call(replica, req))
@@ -243,13 +265,21 @@ async def test_invocation_retries_join_and_frames_survive_expired_and_replaced_a
     )
     assert malformed.status_code == 422
     assert await start_call(replica, req) == first
+    conflict = await replica.post("/v1/calls", content=req.replace("Solver.enter", "Solver.other"), headers=CLIENT)
+    assert conflict.status_code == 409 and conflict.json()["detail"] == "invocation_conflict"
     assert (await call_claim(replica)).status_code == 204
 
-    await expire(coordinator, original)
+    await expire(coordinator, original, previous_image=previous_image)
     assert (await send_frame(replica, first, original, 0)).json() == {"cursor": 1}
-    replacement = await take_call(http, first)
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        async with lock_call(coordinator, first) as (observer, blocker):
+            claim_work = tasks.create_task(take_call(http, first))
+            placer = await blocked_by(observer, blocker)
+            append = tasks.create_task(send_frame(replica, first, original, 1))
+            await blocked_by(observer, placer)
+    replacement = claim_work.result()
     assert replacement != original
-    assert (await send_frame(replica, first, original, 1)).json() == {"cursor": 2}
+    assert append.result().json() == {"cursor": 2}
     assert (await send_frame(http, first, original, 1)).json() == {"cursor": 2}
     assert (await finish(replica, first, original)).json()["state"] == "running"
     assert (await send_frame(http, first, replacement, 0)).json() == {"cursor": 3}
@@ -271,12 +301,7 @@ async def test_cross_process_collection_returns_the_cursor_of_a_concurrent_late_
     assert (await finish(http, call_id, attempt)).json()["cursor"] == 1
 
     async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
-        async with coordinator.engine.begin() as lock, coordinator.engine.connect() as conn:
-            observer = await conn.execution_options(isolation_level="AUTOCOMMIT")
-            await lock.execute(
-                sa.text("SELECT id FROM batches WHERE id = :id FOR NO KEY UPDATE"), {"id": UUID(call_id)}
-            )
-            blocker = await lock.scalar(sa.select(sa.func.pg_backend_pid()))
+        async with lock_call(coordinator, call_id) as (observer, blocker):
             append = tasks.create_task(send_frame(replica, call_id, attempt, 1))
             writer = await blocked_by(observer, blocker)
             acknowledgement = tasks.create_task(collect(http, call_id, 1))
@@ -412,4 +437,49 @@ async def test_call_stays_out_of_the_ordinary_deadline_and_check_summary(http, p
     now = datetime.now(UTC)
     summary = await coordinator.check_summary(now - timedelta(days=3), now)
     assert summary.checks == 1
+    await take_call(http, call_id)
+
+
+async def test_ordinary_call_claim_respects_the_scale_in_line(http, point, coordinator: Coordinator) -> None:
+    coordinator.settings.warm_workers = 1
+    call_id = await start_call(http, point.request("ordinary-packing"))
+    released = coordinator.clock() + timedelta(seconds=1)
+    coordinator.clock = lambda: released
+    assert (await call_claim(http, "burst", tier="high")).status_code == 204
+    await take_call(http, call_id)
+
+
+async def test_running_call_consumes_standard_burst_capacity(http, point, coordinator: Coordinator) -> None:
+    coordinator.settings.warm_workers = 1
+    coordinator.settings.max_burst_workers = 10
+    await submit(http, ["ready-build"])
+    call_id = await start_call(http, point.request("standard-capacity"))
+    waiting = await coordinator.queue()
+    assert waiting.desired_burst_workers == 0
+    attempt = await take_call(http, call_id)
+    running = await coordinator.queue()
+    assert running.counts.waiting == waiting.counts.waiting - 1
+    assert running.counts.running_standard == 1 and running.counts.running_run == 0
+    assert running.desired_burst_workers == 1
+    await finish(http, call_id, attempt)
+    assert (await coordinator.queue()).counts.running_standard == 0
+
+
+async def test_a_revoked_source_result_preserves_the_identity_of_its_saved_point(http) -> None:
+    batch = await submit(http, ["point"])
+    host = asdict(make_host_report("saver"))
+    lease = await claim(http, worker="source-worker", host=host)
+    assert lease is not None
+    point = Point(batch, lease["attempt_token"])
+    assert (await http.post(f"/v1/batches/{batch}/cancel", headers=CLIENT)).status_code == 200
+    record = result(
+        "point",
+        "failed",
+        "unavailable",
+        log=spec("log"),
+        proof_attempt="4EE47A86620A764F",
+        proof_source=f"{point.file} {point.deps}",
+    )
+    assert (await complete(http, point.attempt, record)).status_code == 200
+    call_id = await start_call(http, point.request("late-source"))
     await take_call(http, call_id)
