@@ -23,7 +23,7 @@ xdev=""
 cleanup() {
   cleanup_pids TERM "${background[@]}" "$server_pid"
   cleanup_temp_dir "$tmpdir"
-  [[ -z "$xdev" ]] || rm -rf "$xdev"
+  [[ -z "$xdev" ]] || HOLBUILD_KEEP_TEST_LOGS=0 cleanup_temp_dir "$xdev"
 }
 trap cleanup EXIT
 
