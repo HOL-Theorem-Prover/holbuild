@@ -1,7 +1,7 @@
 structure HolbuildCallChannel : sig
   type t
   type frame = {tag : string, text : string}
-  datatype read = Waiting | Frames of frame list | Closed
+  datatype read = AwaitingConnection | Waiting | Frames of frame list | Closed
 
   val header : string -> string -> string
   val listen : string -> t
@@ -12,7 +12,7 @@ end =
 struct
 
 type frame = {tag : string, text : string}
-datatype read = Waiting | Frames of frame list | Closed
+datatype read = AwaitingConnection | Waiting | Frames of frame list | Closed
 datatype pending = Header of string | Body of {tag : string, left : int, chunks : string list}
 
 type t = {listener : (UnixSock.unix, Socket.passive Socket.stream) Socket.sock,
@@ -57,7 +57,7 @@ fun receive (channel as {listener, connection, pending} : t) timeout =
       NONE =>
         if ready listener timeout
         then (connection := SOME (#1 (Socket.accept listener)); receive channel Time.zeroTime)
-        else Waiting
+        else AwaitingConnection
     | SOME sock =>
         if not (ready sock timeout) then Waiting
         else

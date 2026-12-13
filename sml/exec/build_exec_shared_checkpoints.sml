@@ -1190,20 +1190,22 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
                   | ([], wrong) =>
                       let
                         fun want (id, path) = Option.map (fn sha => (sha, Path.file path, id)) (digest path)
-                        val {other_ids, lost} =
+                        val {other_ids, lost, blocked} =
                           restore_step "rstmodfetch" (fn () => fetch_modules (List.mapPartial want wrong))
                         val _ =
                           List.app (fn sha => Base.warn ("the cache lost blob " ^ sha ^ " of shared entry " ^ heap_key))
                                    lost
                         val rechecked = module_states wrong
                         val still = in_state ModuleWrong rechecked
+                        val missing = List.filter (fn (_, path) =>
+                          not (List.exists (fn file => file = Path.file path) blocked)) still
                         val fetched = length wrong - length still - length (in_state ModulePoisoned rechecked)
                       in
                         add_restore_step "rstmodn" (LargeInt.fromInt fetched);
-                        case (other_ids, in_state ModulePoisoned rechecked, still) of
+                        case (other_ids, in_state ModulePoisoned rechecked, missing) of
                             (file :: _, _, _) => drop_poisoned file
                           | ([], (_, path) :: _, _) => drop_poisoned path
-                          | ([], [], []) => true
+                          | ([], [], []) => null still
                           | ([], [], (_, path) :: _) =>
                               drop_heap "the shared deps-loaded heap needs a missing or unverifiable theory module" path
                       end

@@ -75,14 +75,19 @@ fun stubborn () = (hang () handle Interrupt => stubborn ())
 fun write path text =
   let val out = TextIO.openOut path
   in TextIO.output (out, text); TextIO.closeOut out end
+fun wait_for_file path =
+  if OS.FileSys.access (path, []) then ()
+  else (OS.Process.sleep (Time.fromMilliseconds 10); wait_for_file path)
+fun detached_helper () =
+  let
+    val _ = OS.Process.system
+      "python3 -c 'import os, signal; os.setsid(); open(\"$tmpdir/helper-pid\", \"w\").write(str(os.getpid())); signal.pause()' </dev/null >/dev/null 2>&1 &"
+  in wait_for_file "$tmpdir/helper-pid" end
 fun partial emit =
   let
     val text = CharVector.tabulate (8 * 1024 * 1024, fn _ => #"x")
-    fun await () =
-      if OS.FileSys.access ("$tmpdir/send-frame", []) then ()
-      else (OS.Process.sleep (Time.fromMilliseconds 10); await ())
     val _ = write "$tmpdir/solver-pid" (SysWord.toString (Posix.Process.pidToWord (Posix.ProcEnv.getpid ())))
-    val _ = await ()
+    val _ = wait_for_file "$tmpdir/send-frame"
     val _ = write "$tmpdir/sending" ""
   in emit {checked = true, text = text} end
 fun entry ({goals, statement, arguments, emit} : HolbuildCall.input) =
@@ -98,6 +103,7 @@ fun entry ({goals, statement, arguments, emit} : HolbuildCall.input) =
       | "kill" => Posix.Process.kill (Posix.Process.K_PROC (Posix.ProcEnv.getpid ()), Posix.Signal.kill)
       | "exit" => OS.Process.exit OS.Process.success
       | "partial" => partial emit
+      | "detached-helper" => detached_helper ()
       | "write" => write "files/data" "changed"
       | "limits" => emit {checked = false, text = HolbuildCall.limits () ^ " " ^ Int.toString (HolbuildCall.cores ())}
       | other => raise Fail ("unknown mode " ^ other)

@@ -474,20 +474,21 @@ fun module_remote_keys _ _ [] = []
    the blobs saved with the heap, even if the action's .dat files changed.
    A blob whose id isn't the one the heap requires isn't installed: the
    files it was found for are returned, with the digests of the blobs
-   every cache node answered 404 for. *)
+   every cache node answered 404 for, and files a local pin blocked. *)
 fun fetch_heap_modules remote tc wanted =
   let
+    datatype problem = OtherId | Lost | Blocked
     val store = Base.module_store tc
     val staging = Actions.store_temp (OS.Path.concat (store, ".heap-modules"))
     val deadline = Time.+ (Time.now (), Shared.shared_heap_wait)
     val installing = Mutex.mutex ()
     fun replace tmp file =
       (Mutex.lock installing;
-       (ignore (HolbuildCache.try_with_module_store_mutation store
+       (isSome (HolbuildCache.try_with_module_store_mutation store
          (fn () => OS.FileSys.rename {old = tmp, new = OS.Path.concat (store, file)}))
         before Mutex.unlock installing)
        handle e => (Mutex.unlock installing; raise e))
-    fun fetch ((sha, file, id), other_id, lost) =
+    fun fetch ((sha, file, id), problem) =
       if not (module_request_fits deadline) then ()
       else
         let
@@ -498,26 +499,28 @@ fun fetch_heap_modules remote tc wanted =
             HolbuildRemoteCache.fetch_unlisted_blob_within
                  HolbuildRemoteCache.stall_timeout_seconds remote {hash = sha, dst = tmp}))
         in
-          case get () of
+          (case get () of
               HolbuildCacheBackend.Hit =>
-                if Actions.module_file_has_id (id, tmp) then replace tmp file
-                else (other_id := true; Base.remove_file tmp)
-            | HolbuildCacheBackend.Miss => (lost := true; Base.remove_file tmp)
-            | _ => Base.remove_file tmp
+                if not (Actions.module_file_has_id (id, tmp)) then problem := SOME OtherId
+                else if replace tmp file then () else problem := SOME Blocked
+            | HolbuildCacheBackend.Miss => problem := SOME Lost
+            | _ => ());
+          Base.remove_file tmp
         end
         handle e => Base.warn ("theory module not fetched: " ^ General.exnMessage e)
-    val fetches = map (fn w => (w, ref false, ref false)) wanted
-    fun flagged pick = List.mapPartial (fn (w, other_id, lost) => if !(pick (other_id, lost)) then SOME w else NONE) fetches
+    val fetches = map (fn w => (w, ref NONE)) wanted
+    fun flagged kind = List.mapPartial (fn (w, problem) => if !problem = SOME kind then SOME w else NONE) fetches
   in
-    if null wanted then {other_ids = [], lost = []}
+    if null wanted then {other_ids = [], lost = [], blocked = []}
     else
       (HolbuildRemoveTree.remove_untrusted staging;
        Base.ensure_dir staging;
        ProofSetup.parallel_all Scheduling.remote_probe_width fetch fetches;
        HolbuildRemoveTree.remove_untrusted staging;
-       {other_ids = map #2 (flagged #1), lost = map #1 (flagged #2)})
+       {other_ids = map #2 (flagged OtherId), lost = map #1 (flagged Lost), blocked = map #2 (flagged Blocked)})
   end
-  handle e => (Base.warn ("theory modules not fetched: " ^ General.exnMessage e); {other_ids = [], lost = []})
+  handle e => (Base.warn ("theory modules not fetched: " ^ General.exnMessage e);
+               {other_ids = [], lost = [], blocked = []})
 
 (* Theory actions load modules read-only. The post-result writer reads restored .dat files without running project code. *)
 (* The modules a child loading LOADS and the theories DEPS may use, as

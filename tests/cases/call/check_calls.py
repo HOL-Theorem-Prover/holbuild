@@ -201,21 +201,46 @@ with call(failed, "hang", "wall=8") as child:
 with call(failed, "kill") as child:
     check(child, "failed", candidate)
 
-with call(failed, "partial") as child:
-    solver_pid = root / "solver-pid"
-    wait_until(
-        lambda: solver_pid.exists() and bool(solver_pid.read_text()),
-        child,
-        root / "call.log",
-    )
-    child.send_signal(signal.SIGSTOP)
-    try:
-        assert os.WIFSTOPPED(os.waitpid(child.pid, os.WUNTRACED)[1])
-        (root / "send-frame").touch()
-        wait_until((root / "sending").exists, child, root / "call.log")
-        # The parent cannot drain a frame larger than the socket's send buffer.
-        solver = int(solver_pid.read_text(), 16)
-        if shutil.which("ss"):
+if sys.platform == "linux":
+    with call(failed, "detached-helper") as child:
+        helper_pid = root / "helper-pid"
+        try:
+            check(child, "completed", candidate)
+            assert not Path(f"/proc/{int(helper_pid.read_text())}").exists()
+        finally:
+            if helper_pid.exists() and helper_pid.stat().st_size:
+                pid = int(helper_pid.read_text())
+                try:
+                    if (
+                        os.fsencode(helper_pid)
+                        in Path(f"/proc/{pid}/cmdline").read_bytes()
+                    ):
+                        os.kill(pid, signal.SIGKILL)
+                except (FileNotFoundError, ProcessLookupError):
+                    pass
+
+family = generation(failed).parent
+with Path(f"{family}.lease").open("a+") as lock:
+    fcntl.lockf(lock, fcntl.LOCK_EX)
+    with call(failed, "once", "wall=1") as child:
+        check(child, "limit")
+        assert json.loads(record.read_text())["local_hol_starts"] == 0
+
+if shutil.which("ss"):
+    with call(failed, "partial") as child:
+        solver_pid = root / "solver-pid"
+        wait_until(
+            lambda: solver_pid.exists() and bool(solver_pid.read_text()),
+            child,
+            root / "call.log",
+        )
+        child.send_signal(signal.SIGSTOP)
+        try:
+            assert os.WIFSTOPPED(os.waitpid(child.pid, os.WUNTRACED)[1])
+            (root / "send-frame").touch()
+            wait_until((root / "sending").exists, child, root / "call.log")
+            # The parent cannot drain a frame larger than the socket's send buffer.
+            solver = int(solver_pid.read_text(), 16)
 
             def frame_queued() -> bool:
                 sockets = subprocess.check_output(["ss", "-xnpH"], text=True)
@@ -225,10 +250,12 @@ with call(failed, "partial") as child:
                 )
 
             wait_until(frame_queued, child, root / "call.log")
-        os.kill(solver, signal.SIGKILL)
-    finally:
-        child.send_signal(signal.SIGCONT)
-    check(child, "failed", candidate)
+            os.kill(solver, signal.SIGKILL)
+        finally:
+            child.send_signal(signal.SIGCONT)
+        check(child, "failed", candidate)
+else:
+    print("call: skipping the partial-frame case because ss is unavailable")
 
 data = put_blob(b"unchanged")
 with call(failed, "write", f"data={data} data") as child:

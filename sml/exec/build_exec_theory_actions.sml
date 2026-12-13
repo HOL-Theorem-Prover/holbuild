@@ -331,18 +331,30 @@ fun publish_probe_point store family restored sidecar =
     Base.remove_file sidecar
   end
 
-fun publish_probe_points store family restored points_dir announce =
+fun publish_probe_handle store family restored points_dir line =
   let
-    val sidecars = List.filter (Base.has_suffix ".point") (Storage.children points_dir)
-    fun pending [] = (announce (); List.app (publish_probe_point store family restored) sidecars)
-      | pending (sidecar :: rest) =
-          let val lock = HolbuildFileLock.acquire_shared_path_wait
-                {path = probe_pending_path (sidecar_generation store family sidecar)}
+    val fields = String.fields (fn c => c = #"\t") line
+    fun announce () = HolbuildStatus.message_stdout (line ^ "\n")
+  in
+    if KV.find "state" fields <> SOME "saved" then announce ()
+    else
+      let
+        val name = valOf (KV.find "point" fields) ^ "." ^ valOf (KV.find "gen" fields)
+        val sidecar = Path.concat (points_dir, name ^ ".point")
+      in
+        if not (Storage.file_exists sidecar) then announce ()
+        else
+          let
+            val lock = HolbuildFileLock.acquire_shared_path_wait
+              {path = probe_pending_path (probe_generation_path store family name)}
+            fun release () = HolbuildFileLock.release lock
           in
-            (pending rest before HolbuildFileLock.release lock)
-            handle e => (HolbuildFileLock.release lock; raise e)
+            ((announce (); publish_probe_point store family restored sidecar)
+             handle e => (release (); raise e))
+            before release ()
           end
-  in pending sidecars end
+      end
+  end
 
 fun probe_generation store family reference =
   let
@@ -1276,8 +1288,8 @@ fun run_theory_action_once check_cancelled observe_child observe_checked early_f
               val handles =
                 (let val handles =
                        Base.probe_handles (Base.read_probe_sidecar handles_path handles_limit Base.proof_log_footer_overflow)
-                     fun announce () = List.app (fn line => HolbuildStatus.message_stdout (line ^ "\n")) handles
-                 in publish_probe_points probe_store family resumed_chain probe_points_dir announce; handles end
+                 in List.app (publish_probe_handle probe_store family resumed_chain probe_points_dir) handles;
+                    handles end
                  handle e => raise Base.Error ("could not store probe points: " ^ General.exnMessage e))
             in (handles, execution_block ^ Base.probe_block handles) end
           val (handles, footer) = prepare () handle e => (observe false []; raise e)
