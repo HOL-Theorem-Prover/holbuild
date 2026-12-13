@@ -497,7 +497,7 @@ async def test_a_completion_runs_before_the_next_queued_claim_ahead(
         async with asyncio.TaskGroup() as requests:
             async with remote_exec_engine.begin() as blocker:
                 await blocker.execute(
-                    sa.text("SELECT id FROM batches WHERE id = :id FOR NO KEY UPDATE"), {"id": batch_id},
+                    sa.select(records.batch_id).where(records.batch_id == batch_id).with_for_update(key_share=True),
                 )
                 first = requests.create_task(claim_ahead(http))
                 async with asyncio.timeout(5):

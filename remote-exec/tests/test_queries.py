@@ -769,7 +769,7 @@ async def test_claim_ahead_collapses_different_length_paths_above_outlines() -> 
         async with engine.begin() as connection:
             await insert(connection, batch_id, parents, arrival, build, ahead_cap=64)
             outlined = list(await connection.scalars(
-                sa.text("SELECT attempt_token FROM leases WHERE batch_id = :id"), {"id": batch_id},
+                sa.select(r.lease_token).where(r.lease_batch == batch_id)
             ))
             await connection.execute(sa.text("SET LOCAL statement_timeout = '10s'"))
             params = {
