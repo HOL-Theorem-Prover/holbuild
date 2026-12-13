@@ -162,7 +162,7 @@ The coordinator reads its settings from the environment:
 | `REMOTE_EXEC_RETENTION_HOURS` | age after which a finished batch is deleted | 168 |
 | `REMOTE_EXEC_BATCH_DEADLINE_HOURS` | age at which a batch still running fails | 12 |
 | `REMOTE_EXEC_ENFORCE_BATCH_DEADLINES` | enforce a shorter caller-supplied batch deadline | false |
-| `REMOTE_EXEC_HINT_TTL_DAYS` | age after which an unused peak hint is deleted | 30 |
+| `REMOTE_EXEC_HINT_TTL_DAYS` | days since a peak hint was last written before it can be deleted | 30 |
 | `REMOTE_EXEC_DATABASE_POOL_SIZE` | database connections the coordinator holds at most | 50 |
 | `REMOTE_EXEC_DATABASE_POOL_TIMEOUT_S` | how long a request waits for a free connection before it fails | 10 |
 | `REMOTE_EXEC_EVENTS_KEEPALIVE_SECONDS` | how long an event stream stays quiet before it sends an empty line | 15 |
@@ -813,13 +813,14 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   high-tier build that ran the whole theory (built, not cached, and resumed
   from no checkpoint inside it) under no batch heap cap or one of at least
   `STANDARD_TIER_MB`, and peaked below three quarters of `STANDARD_TIER_MB`, lowers the hint
-  to its peak, so its next batches place it on the standard tier. A theory
-  moved to the high-memory tier otherwise stays there while it is
-  built at least every `HINT_TTL_DAYS`; a memory failure on the high tier is
-  retried, so one caused by a neighbour doesn't fail the batch. A theory whose hint reaches `STANDARD_TIER_MB` starts on
-  the high-memory tier; with no hint it starts on the standard one. `profile`
-  is the client's name for the run options it submitted the batch with, since
-  they change how much memory a build takes.
+  to its peak, so its next batches place it on the standard tier. A memory
+  failure on the high tier is retried, so one caused by a neighbour doesn't
+  fail the batch. A theory whose hint reaches `STANDARD_TIER_MB` starts on
+  the high-memory tier. A theory with no hint starts on the standard tier.
+  A hint becomes eligible for refresh after half of `HINT_TTL_DAYS`.
+  See **Retention** below for the submission and expiry rules.
+  `profile` is the client's name for the run options it submitted the batch
+  with, since they change how much memory a build takes.
 - **Deadline.** A batch still running `BATCH_DEADLINE_HOURS` after its
   submission fails with `deadline: …`, so one that can't finish (a high-tier
   action with no high-tier worker, a parent check the cache keeps refusing,
@@ -845,8 +846,14 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   not count as claimable.
 
 - **Retention.** The sweep deletes finished batches older than
-  `RETENTION_HOURS`, at most 100 per statement, never a running one, and peak
-  hints not used for `HINT_TTL_DAYS`.
+  `RETENTION_HOURS`, at most 100 per statement. Running batches stay intact.
+  The sweep also deletes peak hints last written more than `HINT_TTL_DAYS`
+  ago. A matching batch submission refreshes the timestamp after commit if
+  the hint is older than half that interval and the row is unlocked. With
+  the default setting, a hint can be refreshed by a submission after 15
+  days and deleted by the sweep after 30 days. A result whose peak is
+  already covered leaves the timestamp alone unless it qualifies to lower
+  the hint as described above.
 
 ## Scaling
 
