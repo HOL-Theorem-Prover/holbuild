@@ -101,7 +101,7 @@ test -z "$(pgrep -f "$SLEEP_MARKER" 2>/dev/null)"
 
 # --- a worker that allocates without bound ends on the memory ceiling
 out=$(run_mode grow --rss-mb 300 --wall-ms 60000)
-test "$(field "$out" kind)" = "timeout"
+test "$(field "$out" kind)" = "out_of_memory"
 test "$(field "$out" budget)" = "memory"
 test "$(field "$out" peak_rss_mb)" -ge 300
 test -z "$(leftovers)"

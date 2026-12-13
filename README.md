@@ -563,9 +563,8 @@ holbuild mcp kill [--id ID | --session S | --stale | --all]
 
 `run` starts `COMMAND` as an owned worker and ends it: it prints one line
 `holbuild mcp: kind=... budget=... wall_ms=... cpu_ms=... peak_rss_mb=... reply=...`,
-with `kind` `ok`, `timeout`, `out_of_memory`-equivalent (`timeout` with
-`budget=memory`), `cancelled` or `worker_lost`, and exits 0 for `ok`, 1
-otherwise. The worker runs in a new session as the leader of its own process
+with `kind` `ok`, `timeout`, `out_of_memory`, `cancelled` or
+`worker_lost`, and exits 0 for `ok`, 1 otherwise. The worker runs in a new session as the leader of its own process
 group, with a watcher in that group that ends the whole group, every process
 the worker started included, when the owner or the worker is gone. The owner
 ends a worker in three bounded steps: SIGINT to the worker alone, SIGTERM to

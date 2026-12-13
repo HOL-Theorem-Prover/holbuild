@@ -116,7 +116,9 @@ fun run_command ({wall_ms, cpu_ms, rss_mb, session, command} : request) =
             line {kind = "ok", budget = "-", wall = wall_ms, cpu = cpu_ms, peak = peak_rss_mb,
                   reply = String.map (fn c => if c = #" " then c else if Char.isPrint c then c else #" ") reply, status = "-"}
         | Process.OverBudget {budget, wall_ms, cpu_ms, peak_rss_mb} =>
-            line {kind = if cancelled_now then "cancelled" else "timeout", budget = budget,
+            line {kind = if cancelled_now then "cancelled"
+                         else if budget = "memory" then "out_of_memory" else "timeout",
+                  budget = budget,
                   wall = wall_ms, cpu = cpu_ms, peak = peak_rss_mb, reply = "-", status = "-"}
         | Process.Lost {status, wall_ms} =>
             let val {cpu_ms, rss_kb} = Process.sample child
