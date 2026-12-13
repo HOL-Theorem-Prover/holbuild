@@ -335,9 +335,10 @@ async def seed_calls(connection: sa.ext.asyncio.AsyncConnection, anchor_batch: U
         calls.STORE_SOURCE,
         {"source_batch": anchor_batch, "token": ANCHOR_TOKEN, "action": key(0), "source": CALL_SOURCE},
     )
-    await connection.execute(
-        calls.APPEND_FRAME, {"call_id": LEASED_CALL, "token": CALL_TOKEN, "seq": 0, "cursor": 1, "content": b"proof"},
-    )
+    for call_id in (LEASED_CALL, RETAINED_CALL):
+        await connection.execute(
+            calls.APPEND_FRAME, {"call_id": call_id, "token": CALL_TOKEN, "seq": 0, "cursor": 1, "content": b"proof"},
+        )
 
 
 @asynccontextmanager
@@ -739,10 +740,10 @@ STATEMENTS = [
     Statement(calls.BATCH_END, lambda f: {"call_id": READY_CALL, "state": "done", "failure": None}, 8),
     Statement(calls.CALLS_READY,
               lambda f: {"host": "saver", "checks_only": False, "rank": 0,
-                         "ready_at": datetime.min.replace(tzinfo=UTC), "call_id": UUID(int=0),
-                         "hold_cutoff": datetime.now(UTC)}, 24),
+                         "ready_at": datetime.min.replace(tzinfo=UTC), "call_id": UUID(int=0)}, 24),
     Statement(calls.CARRIER_END, lambda f: {"call_id": READY_CALL, "state": "done"}, 8),
-    Statement(calls.COLLECT_FRAMES, lambda f: {"call_id": READY_CALL}, 8),
+    Statement(calls.COLLECT_FRAMES, lambda f: {"call_id": RETAINED_CALL}, 8),
+    Statement(calls.COUNT_OPEN, lambda f: {"hold_cutoff": datetime.now(UTC)}, 24),
     Statement(calls.CREATE_CARRIER,
               lambda f: {"call_id": NEW_CALL, "request_sha": REQUEST_SHA, "control": CALL_CONTROL}, 8),
     Statement(calls.DROP_REQUEST, lambda f: {"call_id": READY_CALL}, 8),
@@ -761,6 +762,7 @@ STATEMENTS = [
     Statement(calls.PUT_REQUEST, lambda f: {"call_id": NEW_CALL, "request_sha": REQUEST_SHA, "request": b"body"}, 8),
     Statement(calls.READ_CALL, lambda f: {"call_id": READY_CALL}, 8),
     Statement(calls.READ_REQUEST, lambda f: {"call_id": READY_CALL, "request_sha": REQUEST_SHA}, 8),
+    Statement(calls.REQUEUE, lambda f: {"call_id": READY_CALL, "control": CALL_CONTROL}, 8),
     Statement(calls.RESULT_COUNT, lambda f: {}, 8),
     Statement(calls.SET_CONTROL, lambda f: {"call_id": READY_CALL, "control": CALL_CONTROL}, 8),
     Statement(calls.STORE_SOURCE,

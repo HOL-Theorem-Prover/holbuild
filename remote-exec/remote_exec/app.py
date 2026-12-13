@@ -489,14 +489,14 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
                 kind=body.kind, host_workers=body.host_workers, draining=body.draining, host_report=body.host,
             )
 
-    async def renew_worker_lease(attempt_token: UUID, body: HeartbeatRequest | None) -> bool:
+    async def renew_worker_lease(attempt_token: UUID, body: HeartbeatRequest | None, arrived: datetime) -> bool:
         if body is not None and body.host is not None:
             coordinator.report_host(body.host)
-        return await coordinator.heartbeat(attempt_token, draining=body is not None and body.draining)
+        return await coordinator.heartbeat(attempt_token, arrived, draining=body is not None and body.draining)
 
     @app.post("/v1/work/{attempt_token}/heartbeat", dependencies=worker)
     async def heartbeat(attempt_token: UUID, body: HeartbeatRequest | None = None) -> dict[str, int]:
-        if not await renew_worker_lease(attempt_token, body):
+        if not await renew_worker_lease(attempt_token, body, datetime.now(UTC)):
             raise HTTPException(409, "lease expired or revoked; stop the action")
         return {"lease_s": settings.lease_seconds}
 
@@ -574,8 +574,9 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
 
     @app.post("/v1/call-work/{call_id}/{attempt_token}/heartbeat", dependencies=worker)
     async def call_heartbeat(call_id: UUID, attempt_token: UUID, body: HeartbeatRequest | None = None) -> CallHeartbeat:
+        arrived = datetime.now(UTC)
         stop = await coordinator.calls.stop_requested(call_id, attempt_token)
-        if not await renew_worker_lease(attempt_token, body):
+        if not await renew_worker_lease(attempt_token, body, arrived):
             raise CallError("lease_revoked", 409)
         return CallHeartbeat(lease_s=settings.lease_seconds, stop=stop)
 

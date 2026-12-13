@@ -16,6 +16,7 @@ __all__ = [
     "CHANNEL",
     "COLLECTED",
     "COLLECT_FRAMES",
+    "COUNT_OPEN",
     "CREATE_CARRIER",
     "DROP_REQUEST",
     "FIND_ANCHOR",
@@ -33,6 +34,7 @@ __all__ = [
     "PUT_REQUEST",
     "READ_CALL",
     "READ_REQUEST",
+    "REQUEUE",
     "RESULT_COUNT",
     "SET_CONTROL",
     "STORE_SOURCE",
@@ -85,21 +87,15 @@ _refused = sa.cast(sa.func.jsonb_extract_path_text(_control, "refused"), r.boole
 _released = sa.cast(sa.func.jsonb_extract_path_text(_control, "released"), r.boolean)
 _open = _target.is_(None) | _refused | _released | (r.action_ready <= sa.bindparam("hold_cutoff", type_=r.ts))
 _active = (r.batch_state == sa.literal("running", literal_execute=True)) & (r.batch_mark == ACTIVE)
-_ready_calls = (
-    sa.select(
-        _rank.label("rank"),
-        r.action_ready.label("ready_at"),
-        r.batch_id.label("call_id"),
-        sa.func.count().filter(_open).over().label("open_calls"),
-    )
-    .select_from(_call)
-    .where(_active, _pending, ~sa.bindparam("checks_only", type_=r.boolean) | (_home & ~_refused))
-    .subquery()
-)
-_ready_key = (_ready_calls.c.rank, _ready_calls.c.ready_at, _ready_calls.c.call_id)
+COUNT_OPEN = sa.select(sa.func.count()).select_from(_call).where(_active, _pending, _open)
+_ready_key = (_rank, r.action_ready, r.batch_id)
 CALLS_READY = (
-    sa.select(_ready_calls)
+    sa.select(_rank.label("rank"), r.action_ready.label("ready_at"), r.batch_id.label("call_id"))
+    .select_from(_call)
     .where(
+        _active,
+        _pending,
+        ~sa.bindparam("checks_only", type_=r.boolean) | (_home & ~_refused),
         sa.tuple_(*_ready_key)
         > sa.tuple_(
             sa.bindparam("rank", type_=r.integer),
@@ -187,6 +183,7 @@ SET_CONTROL = (
         display_timings=_control_write,
     )
 )
+REQUEUE = SET_CONTROL.values(ready_at=sa.func.statement_timestamp())
 LAST_CLAIM = (
     r.actions.update()
     .where(r.action_batch == _id, r.action_key == ACTION)

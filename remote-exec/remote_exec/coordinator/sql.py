@@ -808,13 +808,14 @@ COUNT_UNFINISHED = sa.text(
     "SELECT a.state, a.tier, a.class AS action_class, b.priority > 0 AS prioritized, count(*) AS n FROM actions a "
     "JOIN batches b ON b.id = a.batch_id "
     "WHERE a.state IN ('waiting', 'ready', 'running') "
+    "AND b.check_mark IS DISTINCT FROM :call_batch_mark "
     "GROUP BY a.state, a.tier, a.class, b.priority > 0 "
     "UNION ALL SELECT 'ahead', a.tier, a.class, b.priority > 0, count(*) FROM actions a "
     f"JOIN batches b ON b.id = a.batch_id WHERE {WAITING_AHEAD.format(w='a')} "
     "GROUP BY a.tier, a.class, b.priority > 0 "
     f"UNION ALL {COUNT_CLAIMABLE}) counts "
     + OBSERVED_CHECKS
-)
+).bindparams(call_batch_mark=CALL_BATCH_MARK)
 COUNT_ACTIVE = sa.text(
     TRACKED_CHECKS
     + "SELECT counts.*, NULL::uuid AS batch_id, NULL::text AS input_key FROM ("

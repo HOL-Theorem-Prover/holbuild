@@ -58,6 +58,7 @@ Cursors increase in database commit order across all attempts of the call.
 
 The terminal line has `type: "tail"`, `cursor`, `state`, `outcome`,
 `off_host` and `collected`. The state is `done`, `failed` or `cancelled`.
+A successful call that used no replay has a null outcome when its saver host is unknown.
 An older attempt can still append a complete frame after the terminal line.
 Use collection to learn whether any such frames have committed.
 

@@ -115,7 +115,6 @@ class _Ready(BaseModel):
     rank: int
     ready_at: datetime
     call_id: UUID
-    open_calls: int
 
 
 @dataclass(frozen=True)
@@ -125,7 +124,6 @@ class _ClaimPage:
     rank: int
     ready_at: datetime
     call_id: UUID
-    hold_cutoff: datetime
 
 
 class _OutcomeCount(BaseModel):
@@ -386,11 +384,9 @@ class CallCoordinator:
         ):
             return None
         reading = r.ClaimReading(host, report.rank, tiers, self._clock(), report.mem_available)
-        cursor = _Ready(rank=0, ready_at=datetime.min.replace(tzinfo=UTC), call_id=UUID(int=0), open_calls=0)
+        cursor = _Ready(rank=0, ready_at=datetime.min.replace(tzinfo=UTC), call_id=UUID(int=0))
         while not await disconnected():
-            scan = _ClaimPage(
-                host, kind == "check", cursor.rank, cursor.ready_at, cursor.call_id, self._clock() - _hold
-            )
+            scan = _ClaimPage(host, kind == "check", cursor.rank, cursor.ready_at, cursor.call_id)
             async with self._engine.connect() as conn:
                 ready = await conn.execute(q.CALLS_READY, vars(scan))
                 page = [_Ready.model_validate(row) for row in ready.mappings()]
@@ -403,9 +399,7 @@ class CallCoordinator:
                 token = uuid4()
                 try:
                     async with self._turns.enter(call_id), self._engine.begin() as conn:
-                        claim = await self._place(
-                            conn, call_id, token, reading, worker, host, kind, max(1, cursor.open_calls), disconnected
-                        )
+                        claim = await self._place(conn, call_id, token, reading, worker, host, kind, disconnected)
                 finally:
                     pending = self._hosts.pending.pop(token, None)
                 if claim is not None and pending is not None:
@@ -422,7 +416,6 @@ class CallCoordinator:
         worker: str,
         host: str,
         kind: WorkerKind,
-        ready_calls: int,
         disconnected: Callable[[], Awaitable[bool]],
     ) -> CallClaim | None:
         call = await self._read(conn, call_id, lock=True)
@@ -436,9 +429,6 @@ class CallCoordinator:
             return None
         if not await self._offered(conn, call, host, kind, now):
             return None
-        if kind == "ordinary" and not self._ordinary_allowed(reading, ready_calls):
-            return None
-
         body = _bytes.validate_python(await conn.scalar(q.READ_REQUEST, vars(_RequestKey(call_id, call.request_sha))))
         request = CallRequest.parse(body.decode())
         try:
@@ -446,7 +436,7 @@ class CallCoordinator:
         except CallError:
             await self._end(conn, call, "failed", "stale_handle")
             return None
-        if await disconnected():
+        if not await self._fits_packing(conn, reading, kind) or await disconnected():
             return None
 
         lease = HostLease(
@@ -496,6 +486,12 @@ class CallCoordinator:
             off_host=off_host,
         )
 
+    async def _fits_packing(self, conn: AsyncConnection, reading: r.ClaimReading, kind: WorkerKind) -> bool:
+        if kind != "ordinary" or reading.tiers[0] == q.TIER:
+            return True
+        ready = _count.validate_python(await conn.scalar(q.COUNT_OPEN, dict(hold_cutoff=self._clock() - _hold)))
+        return self._ordinary_allowed(reading, max(1, ready))
+
     async def _offered(self, conn: AsyncConnection, call: _Call, host: str, kind: WorkerKind, now: datetime) -> bool:
         target = call.control.target
         if target is None or call.control.refused:
@@ -523,8 +519,11 @@ class CallCoordinator:
         )
 
     @staticmethod
-    async def _save(conn: AsyncConnection, call: _Call) -> None:
-        await conn.execute(q.SET_CONTROL, vars(_ControlWrite(call.call_id, call.control.model_dump_json())))
+    async def _save(conn: AsyncConnection, call: _Call, *, reset_hold: bool = False) -> None:
+        if reset_hold:
+            call.control.released = False
+        statement = q.REQUEUE if reset_hold else q.SET_CONTROL
+        await conn.execute(statement, vars(_ControlWrite(call.call_id, call.control.model_dump_json())))
 
     @staticmethod
     async def _notify(conn: AsyncConnection, call_id: UUID) -> None:
@@ -585,18 +584,25 @@ class CallCoordinator:
             await self._save(conn, call)
         elif finish.outcome == "done":
             if finish.replayed:
-                outcome: Outcome = "replayed"
+                outcome: Outcome | None = "replayed"
             elif call.control.off_host:
                 outcome = "off_host"
-            else:
+            elif call.control.target is not None:
                 outcome = "on_host"
+            else:
+                outcome = None
             await self._end(conn, call, "done", outcome)
         else:
             await self._end(conn, call, "failed", finish.outcome)
         await r.close_attempts(
             conn,
             [token],
-            r.AttemptEnd(finish.outcome, "attempt", call.state, saved=finish.saved),
+            r.AttemptEnd(
+                finish.outcome,
+                "none" if finish.outcome == "memory_refused" else "attempt",
+                call.state,
+                saved=finish.saved,
+            ),
             release=False,
         )
 
@@ -637,7 +643,6 @@ class CallCoordinator:
         work = _WorkCounts.model_validate((await conn.execute(q.WORK_COUNTS)).mappings().one())
         return replace(
             counts,
-            waiting=max(0, counts.waiting - work.ready - work.running),
             ready_standard=counts.ready_standard + work.ready,
             running_standard=counts.running_standard + work.running,
         )
@@ -650,21 +655,22 @@ class CallCoordinator:
         reason: Literal["give_back", "expired", "unheld"],
         expiry: datetime | None,
     ) -> None:
+        charged: r.Counted = "none"
         if call.state == "running":
             if reason == "unheld" and call.control.interruptions < self._settings.max_interruptions:
                 call.control.interruptions += 1
+                charged = "interruption"
             elif reason != "give_back":
                 call.control.lost += 1
+                charged = "attempt"
             if call.control.cancel_requested:
                 await self._end(conn, call, "cancelled", "cancelled")
             elif call.control.lost >= self._settings.max_attempts:
                 await self._end(conn, call, "failed", "failed")
             else:
                 call.control.pending = True
-                await self._save(conn, call)
-        await r.close_attempts(
-            conn, [token], r.AttemptEnd(reason, "attempt", call.state, expired=expiry), release=False
-        )
+                await self._save(conn, call, reset_hold=reason != "give_back")
+        await r.close_attempts(conn, [token], r.AttemptEnd(reason, charged, call.state, expired=expiry), release=False)
 
     async def cancel(self, call_id: UUID) -> CallTail:
         async with self._turns.enter(call_id), self._engine.begin() as conn:
@@ -696,7 +702,7 @@ class CallCoordinator:
             raise CallError("lease_revoked", 409)
         return call.control.cancel_requested
 
-    async def _end(self, conn: AsyncConnection, call: _Call, state: BatchState, outcome: Outcome) -> None:
+    async def _end(self, conn: AsyncConnection, call: _Call, state: BatchState, outcome: Outcome | None) -> None:
         call.state = state
         call.control.outcome = outcome
         call.control.pending = False
