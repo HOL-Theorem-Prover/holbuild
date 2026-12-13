@@ -622,7 +622,8 @@ save ends without a ready record the call returns `unavailable`. A stop
 interrupts the solver and continues draining complete frames. After a
 two-second grace period it kills any remaining writers. The call writes
 the final status after draining and retains the checkpoint lease until
-its process group has finished.
+its process group has finished. On macOS a helper that leaves the process
+group must keep its inherited file descriptors open until it exits.
 
 The command record uses `"kind":"call"` and includes the timings for finding
 the state, waiting for the save, pinning the hierarchy, memory admission,

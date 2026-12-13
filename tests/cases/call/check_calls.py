@@ -20,6 +20,7 @@ request = root / "request"
 results = root / "results"
 record = root / "results.command.json"
 module_heaps = os.environ.get("HOLBUILD_TEST_REQUIRE_MODULE_HEAPS") == "1"
+linux = sys.platform == "linux"
 
 
 def marked_build(target: str, log: Path) -> subprocess.Popen[bytes]:
@@ -81,7 +82,12 @@ def frames(*, partial: bool = False) -> list[tuple[str, str]]:
 
 @contextmanager
 def call(
-    point: str, mode: str, *options: str, cache_dir: Path = cache
+    point: str,
+    mode: str,
+    *options: str,
+    cache_dir: Path = cache,
+    cwd: Path = project,
+    command_prefix: tuple[str, ...] = (),
 ) -> Iterator[subprocess.Popen[bytes]]:
     tags = fields(point)
     request.write_text(
@@ -102,10 +108,11 @@ def call(
     )
     results.unlink(missing_ok=True)
     record.unlink(missing_ok=True)
+    argv = [binary, "call", "--request", str(request), "--results", str(results)]
     with (root / "call.log").open("wb") as log:
         process = subprocess.Popen(
-            [binary, "call", "--request", str(request), "--results", str(results)],
-            cwd=project,
+            [*command_prefix, *argv],
+            cwd=cwd,
             stdout=log,
             stderr=log,
             env=os.environ | {"HOLBUILD_CACHE": str(cache_dir)},
@@ -116,6 +123,11 @@ def call(
             if process.poll() is None:
                 process.terminate()
                 process.wait(timeout=10)
+
+
+def trace_command(output: Path, *options: str) -> tuple[str, ...]:
+    base = ("strace", "--kill-on-exit", "-f", "-qq", "-s4096", "-o", str(output))
+    return base + options
 
 
 def wait_until(
@@ -202,6 +214,28 @@ for sig, mode, status in (
 with call(failed, "hang", "wall=8") as child:
     check(child, "limit", candidate)
 
+if linux:
+    assert shutil.which("strace"), "strace is required for the call shutdown test"
+    shutdown_trace = root / "shutdown.trace"
+    command = trace_command(
+        shutdown_trace,
+        "-e",
+        "trace=shutdown",
+        "-e",
+        "inject=shutdown:retval=0:signal=SIGSTOP",
+    )
+    with call(failed, "once", "wall=8", command_prefix=command) as child:
+        try:
+            check(child, "limit", candidate)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=10)
+    assert any(
+        "SHUT_WR" in line and "(INJECTED)" in line
+        for line in shutdown_trace.read_text().splitlines()
+    )
+
 with call(failed, "kill") as child:
     check(child, "failed", candidate)
 
@@ -287,9 +321,34 @@ with call(failed, "write", f"data={data} data") as child:
     check(child, "completed", candidate)
 assert (cache / "blobs" / data).read_bytes() == b"unchanged"
 
+case_probe = root / "case-probe"
+case_probe.touch()
+case_alias = case_probe.with_name("CASE-PROBE").exists()
+case_probe.unlink()
+staging_trace = root / "staging.trace"
+command = trace_command(staging_trace, "-e", "trace=open,openat") if linux else ()
+with call(failed, "once", f"data={data} calltest.pmo", command_prefix=command) as child:
+    if case_alias:
+        check(child, "failed")
+        assert json.loads(record.read_text())["local_hol_starts"] == 0
+    else:
+        check(child, "completed", candidate)
+if linux:
+    opens = staging_trace.read_text().splitlines()
+    for name in ("CallTest.pmo", "calltest.pmo"):
+        assert any(
+            f'/files/{name}"' in line and "O_CREAT" in line and "O_EXCL" in line
+            for line in opens
+        ), name
+
 ready = generation(failed)
 ready.unlink()
-with call(failed, "once") as child:
+cold_cache = root / "cold-cache"
+cold_cache.mkdir()
+(cold_cache / "checkpoint-store").symlink_to(
+    cache / "checkpoint-store", target_is_directory=True
+)
+with call(failed, "once", cache_dir=cold_cache, cwd=root) as child:
     check(child, "unavailable")
     assert json.loads(record.read_text())["local_hol_starts"] == 0
 
@@ -333,6 +392,6 @@ if module_heaps:
             check(child, "limit")
             assert json.loads(record.read_text())["local_hol_starts"] == 0
     theory_module.unlink()
-    with call(failed, "once") as child:
+    with call(failed, "once", cwd=root) as child:
         check(child, "unavailable")
         assert json.loads(record.read_text())["local_hol_starts"] == 0

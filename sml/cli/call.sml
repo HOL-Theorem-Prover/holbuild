@@ -1,11 +1,11 @@
 structure HolbuildCliCall : sig
-  val run : HolbuildToolchain.t -> string list -> unit
+  val run : (unit -> HolbuildToolchain.t) -> string list -> unit
 end =
 struct
 
 exception Error = HolbuildCliOptions.Error
 
-fun run tc args =
+fun run toolchain args =
   let
     val (request_path, results_path) =
       case args of
@@ -18,8 +18,10 @@ fun run tc args =
     val _ =
       if isSome (!HolbuildCommandSummary.destination) then ()
       else HolbuildCommandSummary.destination := SOME (results_path ^ ".command.json")
+    fun resolve_toolchain () =
+      toolchain () handle Error msg => raise HolbuildBuildExecBase.Error msg
   in
-    case HolbuildCallWorker.run tc request results_path of
+    case HolbuildCallWorker.run resolve_toolchain request results_path of
         HolbuildCallWorker.Completed => ()
       | ending => raise Error ("call " ^ HolbuildCallWorker.ending_text ending)
   end

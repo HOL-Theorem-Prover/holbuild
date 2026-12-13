@@ -1,7 +1,7 @@
 structure HolbuildCallWorker : sig
   datatype ending = Completed | Cancelled | Interrupted | Limit | Unavailable of string | Failed of string
   val ending_text : ending -> string
-  val run : HolbuildToolchain.t -> HolbuildCallRequest.t -> string -> ending
+  val run : (unit -> HolbuildToolchain.t) -> HolbuildCallRequest.t -> string -> ending
 end =
 struct
 
@@ -130,7 +130,15 @@ fun materialize dir chain (request : Request.t) =
            if HolbuildHash.file_sha256 destination = sha then ()
            else raise Ended (Failed ("the cache blob " ^ sha ^ " is corrupt")))
       end
-    fun put {sha, name} = fetch (Path.concat (files, name)) sha
+    fun put {sha, name} =
+      let
+        val destination = Path.concat (files, name)
+        val mode = Posix.FileSys.S.flags [Posix.FileSys.S.irusr, Posix.FileSys.S.iwusr]
+        val fd = Posix.FileSys.createf (destination, Posix.FileSys.O_WRONLY, Posix.FileSys.O.excl, mode)
+      in
+        Posix.IO.close fd;
+        fetch destination sha
+      end
   in
     OS.FileSys.mkDir files;
     List.app put (#modules request @ #data request);
@@ -270,9 +278,8 @@ fun serve stop dir channel results report report_error admitted reap_writers (pr
     fun drain eof_by =
       let
         val _ =
-          case (!stopping, !terminal) of
-              (NONE, NONE) => if isSome (!status) then () else Option.app request_stop (stop ())
-            | _ => ()
+          if isSome (!stopping) orelse isSome (!status) then ()
+          else Option.app request_stop (stop ())
         val _ =
           case !stopping of
               SOME (_, at) =>
@@ -381,7 +388,7 @@ fun start tc request stop results report report_error chain =
       in finally (fn () => #ending (admit stop launch)) (fn () => Channel.close channel) end
   in finally run (fn () => HolbuildRemoveTree.remove_untrusted dir) end
 
-fun run tc (request : Request.t) results_path =
+fun run toolchain (request : Request.t) results_path =
   let
     val started = Time.now ()
     val deadline = Option.map (fn wall => Time.+ (started, wall)) (#wall request)
@@ -429,7 +436,9 @@ fun run tc (request : Request.t) results_path =
                   val (chain, modules) = state_chain store family reference
               in
                 with_saved_modules stop chain modules (fn () =>
-                  (phase "call-pin" pin_start (Time.now ()); start tc request stop results report report_error chain))
+                  (phase "call-pin" pin_start (Time.now ());
+                   require_running stop;
+                   start (toolchain ()) request stop results report report_error chain))
               end)
           end
       in
