@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Callable, Generator
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -355,15 +355,25 @@ class CallCoordinator:
             raise CallError("unknown_call", 404)
         return call
 
-    async def claim(self, report: HostReport, tiers: list[str], worker: str, kind: WorkerKind) -> CallClaim | None:
+    async def claim(
+        self,
+        report: HostReport,
+        tiers: list[str],
+        worker: str,
+        kind: WorkerKind,
+        disconnected: Callable[[], Awaitable[bool]],
+    ) -> CallClaim | None:
         host = report.id
+        if (
+            q.TIER not in tiers
+            or report.memory_short is None
+            or self._hosts.quarantine(host, self._clock, kind=kind) is not None
+            or self._hosts.draining(host, worker)
+        ):
+            return None
         reading = r.ClaimReading(host, report.rank, tiers, self._clock(), report.mem_available)
-        if q.TIER not in tiers or report.memory_short is None:
-            return None
-        if self._hosts.quarantine(host, self._clock, kind=kind) is not None or self._hosts.draining(host, worker):
-            return None
         cursor = _Ready(rank=0, ready_at=datetime.min.replace(tzinfo=UTC), call_id=UUID(int=0))
-        while True:
+        while not await disconnected():
             scan = _ClaimPage(host, kind == "check", cursor.rank, cursor.ready_at, cursor.call_id)
             async with self._engine.connect() as conn:
                 ready = await conn.execute(q.CALLS_READY, vars(scan))
@@ -371,16 +381,19 @@ class CallCoordinator:
             if not page:
                 return None
             for cursor in page:
+                if await disconnected():
+                    return None
                 call_id = cursor.call_id
                 token = uuid4()
                 try:
                     async with self._turns.enter(call_id), self._engine.begin() as conn:
-                        claim = await self._place(conn, call_id, token, reading, worker, host, kind)
+                        claim = await self._place(conn, call_id, token, reading, worker, host, kind, disconnected)
                 finally:
                     pending = self._hosts.pending.pop(token, None)
                 if claim is not None and pending is not None:
                     self._hosts.lease(token, pending)
                     return claim
+        return None
 
     async def _place(
         self,
@@ -391,9 +404,10 @@ class CallCoordinator:
         worker: str,
         host: str,
         kind: WorkerKind,
+        disconnected: Callable[[], Awaitable[bool]],
     ) -> CallClaim | None:
         call = await self._read(conn, call_id, lock=True)
-        if call is None or call.state != "running" or not call.control.pending:
+        if call is None or call.state != "running" or not call.control.pending or await disconnected():
             return None
         now = self._clock()
         if self._hosts.memory_short(host, self._clock):
@@ -412,6 +426,8 @@ class CallCoordinator:
             anchor = await self._anchor(conn, request)
         except CallError:
             await self._end(conn, call, "failed", "stale_handle")
+            return None
+        if await disconnected():
             return None
 
         lease = HostLease(

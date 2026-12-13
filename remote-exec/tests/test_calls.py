@@ -298,6 +298,33 @@ async def test_invocation_retries_join_and_frames_survive_expired_and_replaced_a
     assert [row["attempt_token"] for row in rows[:-1]] == [original, replacement]
 
 
+async def test_disconnected_worker_does_not_take_a_call_while_waiting_for_its_lock(
+    http, point, coordinator: Coordinator
+) -> None:
+    call_id = await start_call(http, point.request("disconnected-worker"))
+    gone = asyncio.Event()
+
+    async def disconnected() -> bool:
+        return gone.is_set()
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        async with lock_call(coordinator, call_id) as (observer, blocker):
+            claim_work = tasks.create_task(
+                coordinator.calls.claim(
+                    make_host_report("saver"),
+                    ["standard"],
+                    "disconnected-worker",
+                    "ordinary",
+                    disconnected,
+                )
+            )
+            await blocked_by(observer, blocker)
+            gone.set()
+
+    assert claim_work.result() is None
+    await take_call(http, call_id)
+
+
 async def test_cross_process_collection_returns_the_cursor_of_a_concurrent_late_commit(
     http, replica, point, coordinator: Coordinator
 ) -> None:

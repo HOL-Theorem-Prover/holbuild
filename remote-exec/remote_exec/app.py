@@ -554,7 +554,7 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
             body.host.id, body.worker, tiers, idle=True, kind=body.kind, host_workers=body.host_workers,
             host_report=body.host,
         )
-        claim = await coordinator.calls.claim(body.host, tiers, body.worker, body.kind)
+        claim = await coordinator.calls.claim(body.host, tiers, body.worker, body.kind, request.is_disconnected)
         await coordinator.release_unheld(body.worker, None if claim is None else str(claim.attempt_token), arrived)
         if claim is None or await request.is_disconnected():
             if claim is not None:

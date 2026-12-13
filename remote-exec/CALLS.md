@@ -23,13 +23,18 @@ per line.
   The handle includes `lease`, the fleet attempt UUID used for routing.
   Supply `file` and `deps` separately with the checked source digest and
   dependency identity the caller expects.
-- A replay request supplies `location` in place of `handle`. It names the
-  proof location for the replay worker and carries the original `action` and
-  fleet lease UUID as `attempt`, with their `checked-file` and `checked-deps` identities.
+- A replay request supplies `location=SELECTOR` in place of `handle`. The
+  selector is a nonempty single line in the replay worker's format. It names
+  a proof-position visit, a boundary before a declaration, or the end of the
+  checked script. Supply the original `action` and fleet lease UUID as
+  `attempt`, with their `checked-file` and `checked-deps` identities. The
+  coordinator validates the identities and passes the selector through.
 - `entry` names the qualified SML function. `arguments` is the SHA-256 of
   its arguments blob. Each `module` and `data` line contains `SHA256 NAME`.
   Use `producer-module=KEY OUTPUT NAME` or `producer-data=KEY OUTPUT NAME`
   to supply the SHA-256 producer key, its output name, and the file name.
+  Workers that support explicit loads can receive repeated `load=MODULE`
+  lines in load order. The coordinator forwards these lines unchanged.
 - `cores` defaults to one. `limits` is the solver's limit text. `wall`
   is an optional overall solver time limit in positive integer seconds.
 
