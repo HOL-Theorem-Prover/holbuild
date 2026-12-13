@@ -548,7 +548,7 @@ fun validate_image_entries table section fields =
 fun validate_manifest table =
   (require_known_fields "manifest"
      ["holbuild", "project", "build", "dependencies", "run", "heap",
-      "executable", "actions", "generate", "generate_templates"] table;
+      "executable", "actions", "generate", "generate_templates", "mcp"] table;
    Option.app (require_known_fields "project" ["name", "version"])
      (table_field table ["project"]);
    Option.app

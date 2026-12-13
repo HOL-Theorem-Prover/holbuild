@@ -122,6 +122,7 @@ use "sml/cache/hol_shared_cache.sml";
 use "sml/core/manifest_util.sml";
 use "sml/cache/cache_archive.sml";
 use "sml/project/package_definition.sml";
+use "sml/project/mcp_config.sml";
 use "sml/project/package_provenance.sml";
 use "sml/project/local_config.sml";
 use "sml/project/project.sml";

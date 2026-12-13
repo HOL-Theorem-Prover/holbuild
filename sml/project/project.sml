@@ -731,6 +731,10 @@ fun describe_with resolution (project : t) =
     opt "version: " version;
     print ("package-definition-id: " ^
            HolbuildPackageDefinition.canonical_id (#definition project) ^ "\n");
+    print ("mcp-limits: " ^
+           HolbuildMcpConfig.limits_text
+             (HolbuildMcpConfig.config_of_manifest_text
+                (HolbuildFileUtil.read_text (#manifest project))) ^ "\n");
     print ("metadata-id: " ^
            HolbuildPackageDefinition.metadata_id (#definition project) ^ "\n");
     print ("source-definition-id: " ^
