@@ -46,7 +46,7 @@ defaults:
     shell: bash
 
 env:
-  POLYML_TAG: v5.9.2-seq18
+  POLYML_TAG: v5.9.2-seq19
 
 jobs:
   coordinator-liveness:
