@@ -392,6 +392,14 @@ async def test_a_stale_identity_is_refused_before_submit(http, point, field: str
     assert counts["stale_handle"] == 0 and counts["stale_submissions"] == 1
 
 
+async def test_a_handle_without_a_lease_counts_as_a_stale_submission(http, point) -> None:
+    request = point.request("legacy-handle").replace(f"\tlease={point.attempt}", "")
+    response = await http.post("/v1/calls", content=request, headers=CLIENT)
+    assert response.status_code == 409 and response.json()["detail"] == "stale_handle"
+    counts = (await http.get("/v1/calls/metrics", headers=CLIENT)).json()
+    assert counts["stale_handle"] == 0 and counts["stale_submissions"] == 1
+
+
 async def forget_point(coordinator: Coordinator, point: Point) -> None:
     async with coordinator.engine.begin() as conn:
         await conn.execute(
@@ -488,10 +496,12 @@ async def test_ordinary_call_claim_respects_the_scale_in_line(http, point, coord
     await coordinator.queue()
     assert (await call_claim(http, "burst", tier="high", worker="burst-worker")).status_code == 204
     await start_call(http, point.request("more-calls"))
+    await submit(http, ["ready-build"])
     await coordinator.queue()
-    assert (await call_claim(http, "burst", tier="high", worker="burst-worker")).status_code == 204
-    await submit(http, ["ready-a", "ready-b"])
-    await coordinator.queue()
+    ordinary = await claim(
+        http, "high", worker="burst-worker", also_claim=["standard"], host=asdict(make_host_report("burst"))
+    )
+    assert ordinary is None
     granted = await call_claim(http, "burst", tier="high", worker="burst-worker")
     assert granted.status_code == 200 and granted.json()["call_id"] == call_id
     assert granted.json()["off_host"]

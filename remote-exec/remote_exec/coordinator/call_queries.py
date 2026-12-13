@@ -80,16 +80,23 @@ READ_CALL = _call_read
 LOCK_CALL = sa.select(r.batch_id).where(r.batch_id == _id, _is_call).with_for_update(of=r.batches, key_share=True)
 _home = _target == sa.bindparam("host", type_=r.string)
 _rank = sa.case((_home, 0), else_=1)
-_ready_key = (_rank, r.action_ready, r.batch_id)
 _refused = sa.cast(sa.func.jsonb_extract_path_text(_control, "refused"), r.boolean)
 _active = (r.batch_state == sa.literal("running", literal_execute=True)) & (r.batch_mark == ACTIVE)
-CALLS_READY = (
-    sa.select(_rank.label("rank"), r.action_ready.label("ready_at"), r.batch_id.label("call_id"))
+_ready_calls = (
+    sa.select(
+        _rank.label("rank"),
+        r.action_ready.label("ready_at"),
+        r.batch_id.label("call_id"),
+        sa.func.count().over().label("queued"),
+    )
     .select_from(_call)
+    .where(_active, _pending, ~sa.bindparam("checks_only", type_=r.boolean) | (_home & ~_refused))
+    .subquery()
+)
+_ready_key = (_ready_calls.c.rank, _ready_calls.c.ready_at, _ready_calls.c.call_id)
+CALLS_READY = (
+    sa.select(_ready_calls)
     .where(
-        _active,
-        _pending,
-        ~sa.bindparam("checks_only", type_=r.boolean) | (_home & ~_refused),
         sa.tuple_(*_ready_key)
         > sa.tuple_(
             sa.bindparam("rank", type_=r.integer),

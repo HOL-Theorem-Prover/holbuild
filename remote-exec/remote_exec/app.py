@@ -34,7 +34,6 @@ from remote_exec.coordinator import (
     CallHeartbeat,
     CallId,
     CallMetrics,
-    CallRequest,
     CallTail,
     CheckSummary,
     Collected,
@@ -523,7 +522,7 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
 
     @app.post("/v1/calls", status_code=201, dependencies=client)
     async def submit_call(request: Request) -> CallId:
-        return await coordinator.calls.submit(CallRequest.parse(await text_body(request)))
+        return await coordinator.calls.submit(await text_body(request))
 
     @app.get("/v1/calls/metrics", dependencies=client)
     async def call_metrics() -> CallMetrics:

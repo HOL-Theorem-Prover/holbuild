@@ -113,6 +113,7 @@ class _Ready(BaseModel):
     rank: int
     ready_at: datetime
     call_id: UUID
+    queued: int
 
 
 @dataclass(frozen=True)
@@ -269,7 +270,7 @@ class CallCoordinator:
         turns: BatchTurns,
         clock: Callable[[], datetime],
         room_released: Callable[[UUID, bool], None],
-        ordinary_allowed: Callable[[str, r.ClaimReading], bool],
+        ordinary_allowed: Callable[[r.ClaimReading, int], bool],
     ) -> None:
         self._engine = engine
         self._settings = settings
@@ -285,18 +286,22 @@ class CallCoordinator:
     async def listen(self) -> None:
         await self._notifications.listen()
 
-    async def submit(self, request: CallRequest) -> CallId:
+    async def submit(self, text: str) -> CallId:
+        try:
+            return await self._submit(CallRequest.parse(text))
+        except CallError as error:
+            if str(error) == "stale_handle":
+                self._stale_submissions += 1
+            raise
+
+    async def _submit(self, request: CallRequest) -> CallId:
         call_id = uuid5(_NAMESPACE, request.invocation)
         body = request.text.encode()
         digest = sha256(body).hexdigest()
         async with self._turns.enter(call_id), self._engine.begin() as conn:
             if (existing := await self._read(conn, call_id)) is not None:
                 return existing.join(digest)
-            try:
-                anchor = await self._anchor(conn, request)
-            except CallError:
-                self._stale_submissions += 1
-                raise
+            anchor = await self._anchor(conn, request)
             if (
                 await conn.scalar(
                     r.store_batch(
@@ -372,7 +377,7 @@ class CallCoordinator:
         ):
             return None
         reading = r.ClaimReading(host, report.rank, tiers, self._clock(), report.mem_available)
-        cursor = _Ready(rank=0, ready_at=datetime.min.replace(tzinfo=UTC), call_id=UUID(int=0))
+        cursor = _Ready(rank=0, ready_at=datetime.min.replace(tzinfo=UTC), call_id=UUID(int=0), queued=0)
         while not await disconnected():
             scan = _ClaimPage(host, kind == "check", cursor.rank, cursor.ready_at, cursor.call_id)
             async with self._engine.connect() as conn:
@@ -387,7 +392,9 @@ class CallCoordinator:
                 token = uuid4()
                 try:
                     async with self._turns.enter(call_id), self._engine.begin() as conn:
-                        claim = await self._place(conn, call_id, token, reading, worker, host, kind, disconnected)
+                        claim = await self._place(
+                            conn, call_id, token, reading, worker, host, kind, cursor.queued, disconnected
+                        )
                 finally:
                     pending = self._hosts.pending.pop(token, None)
                 if claim is not None and pending is not None:
@@ -404,6 +411,7 @@ class CallCoordinator:
         worker: str,
         host: str,
         kind: WorkerKind,
+        ready_calls: int,
         disconnected: Callable[[], Awaitable[bool]],
     ) -> CallClaim | None:
         call = await self._read(conn, call_id, lock=True)
@@ -417,7 +425,7 @@ class CallCoordinator:
             return None
         if not await self._offered(conn, call, host, kind, now):
             return None
-        if kind == "ordinary" and not self._ordinary_allowed(q.TIER, reading):
+        if kind == "ordinary" and not self._ordinary_allowed(reading, ready_calls):
             return None
 
         body = _bytes.validate_python(await conn.scalar(q.READ_REQUEST, vars(_RequestKey(call_id, call.request_sha))))

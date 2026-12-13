@@ -40,7 +40,6 @@ from .call_protocol import (
     CallFrame,
     CallHeartbeat,
     CallId,
-    CallRequest,
     CallTail,
     Collected,
     Cursor,
@@ -120,7 +119,6 @@ __all__ = [
     "CallHeartbeat",
     "CallId",
     "CallMetrics",
-    "CallRequest",
     "CallTail",
     "Collected",
     "Cursor",
@@ -3327,9 +3325,11 @@ class Coordinator:
                     return True
         return False
 
-    def _ordinary_call_allowed(self, tier: str, reading: records.ClaimReading) -> bool:
+    def _ordinary_call_allowed(self, reading: records.ClaimReading, ready_calls: int) -> bool:
         rank = self._waiter_rank(reading.tiers, reading.host, reading.rank)
-        return not self._above_line(rank, tier)
+        if not self._known_burst(rank):
+            return True
+        return not self._tail_host(rank, self._kept_hosts(self.ready_builds + ready_calls))
 
     def _known_burst(self, rank: ClaimRank) -> bool:
         return rank.burst and rank.host_id in self.hosts.workers
