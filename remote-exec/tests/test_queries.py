@@ -553,7 +553,7 @@ STATEMENTS = [
     Statement(sql.FINISH_IF_DONE, lambda f: {"id": f.fresh}, 14_000),
     Statement(sql.LOCK_BUILT, lambda f: {"batch_id": f.fresh, "key": f.arrival.keys("running")[0]}, 400),
     Statement(sql.FIRST_UNFINISHED, lambda f: {"id": f.fresh}, 14_000),
-    Statement(sql.FINISHED_RUNNING, lambda f: {}, 27_000),
+    Statement(sql.FINISHED_RUNNING, lambda f: {"call_batch_mark": calls.ACTIVE}, 27_000),
     Statement(
         sql.PEAK_COVERED, lambda f: {"package": "pkg", "theory": "t0", "profile": "default", "peak": 2000}, 100
     ),
