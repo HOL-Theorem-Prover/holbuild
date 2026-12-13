@@ -550,6 +550,32 @@ including Git's implicit fetching of missing objects. It is not a network
 sandbox: user generators, build scripts and invoked programs can still access
 the network themselves.
 
+### Worker processes of `holbuild mcp`
+
+`holbuild mcp` owns worker processes, and until the MCP server's own
+transport arrives it offers three commands of its own:
+
+```sh
+holbuild mcp run [--wall-ms N] [--cpu-ms N] [--rss-mb N] [--session S] -- COMMAND ARG...
+holbuild mcp status
+holbuild mcp kill [--id ID | --session S | --stale | --all]
+```
+
+`run` starts `COMMAND` as an owned worker and ends it: it prints one line
+`holbuild mcp: kind=... budget=... wall_ms=... cpu_ms=... peak_rss_mb=... reply=...`,
+with `kind` `ok`, `timeout`, `out_of_memory`-equivalent (`timeout` with
+`budget=memory`), `cancelled` or `worker_lost`, and exits 0 for `ok`, 1
+otherwise. The worker runs in a new session as the leader of its own process
+group, with a watcher in that group that ends the whole group, every process
+the worker started included, when the owner or the worker is gone. The owner
+ends a worker in three bounded steps: SIGINT to the worker alone, SIGTERM to
+its process group, SIGKILL to its group. The budgets come from the
+`[mcp]` table of the nearest manifest and its defaults; a request may lower
+one, never raise it. Every worker is recorded under `<cache>/mcp/registry`,
+so `status` shows workers whose owner was killed and `kill --stale` ends
+them. The limits are enforced from outside the worker: nothing inside it
+is relied on to stop it.
+
 ### Sharing a machine's memory between holbuild processes
 
 `-j` limits children within one holbuild process. Independent processes on one

@@ -26,7 +26,7 @@ fun show_global () = print
   \Inspection and advanced commands:\n\
   \  execution-plan T:[KIND:]NAME Inspect proof-step execution plan\n\
   \  check SELECTOR ...          Check for cheats, oracles, axioms and hypotheses\n\
-  \  buildhol                    Build/reuse declared HOL and print its path\n\
+  \  mcp run | status | kill     Own worker processes under limits (see README)\n\  \  buildhol                    Build/reuse declared HOL and print its path\n\
   \  heap NAME                   Build a configured heap\n\
   \  executable NAME             Build a configured executable heap\n\
   \  clean THEORY...             Remove local build outputs\n\
