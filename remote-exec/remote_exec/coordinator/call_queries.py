@@ -81,13 +81,15 @@ LOCK_CALL = sa.select(r.batch_id).where(r.batch_id == _id, _is_call).with_for_up
 _home = _target == sa.bindparam("host", type_=r.string)
 _rank = sa.case((_home, 0), else_=1)
 _refused = sa.cast(sa.func.jsonb_extract_path_text(_control, "refused"), r.boolean)
+_released = sa.cast(sa.func.jsonb_extract_path_text(_control, "released"), r.boolean)
+_open = _target.is_(None) | _refused | _released | (r.action_ready <= sa.bindparam("hold_cutoff", type_=r.ts))
 _active = (r.batch_state == sa.literal("running", literal_execute=True)) & (r.batch_mark == ACTIVE)
 _ready_calls = (
     sa.select(
         _rank.label("rank"),
         r.action_ready.label("ready_at"),
         r.batch_id.label("call_id"),
-        sa.func.count().over().label("queued"),
+        sa.func.count().filter(_open).over().label("open_calls"),
     )
     .select_from(_call)
     .where(_active, _pending, ~sa.bindparam("checks_only", type_=r.boolean) | (_home & ~_refused))

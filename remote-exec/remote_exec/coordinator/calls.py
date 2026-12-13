@@ -60,6 +60,7 @@ class _Control(BaseModel):
     released: bool = False
     cancel_requested: bool = False
     lost: int = 0
+    interruptions: int = 0
     cursor: int = 0
     outcome: Outcome | None = None
     off_host: bool = False
@@ -113,7 +114,7 @@ class _Ready(BaseModel):
     rank: int
     ready_at: datetime
     call_id: UUID
-    queued: int
+    open_calls: int
 
 
 @dataclass(frozen=True)
@@ -123,6 +124,7 @@ class _ClaimPage:
     rank: int
     ready_at: datetime
     call_id: UUID
+    hold_cutoff: datetime
 
 
 class _OutcomeCount(BaseModel):
@@ -377,9 +379,11 @@ class CallCoordinator:
         ):
             return None
         reading = r.ClaimReading(host, report.rank, tiers, self._clock(), report.mem_available)
-        cursor = _Ready(rank=0, ready_at=datetime.min.replace(tzinfo=UTC), call_id=UUID(int=0), queued=0)
+        cursor = _Ready(rank=0, ready_at=datetime.min.replace(tzinfo=UTC), call_id=UUID(int=0), open_calls=0)
         while not await disconnected():
-            scan = _ClaimPage(host, kind == "check", cursor.rank, cursor.ready_at, cursor.call_id)
+            scan = _ClaimPage(
+                host, kind == "check", cursor.rank, cursor.ready_at, cursor.call_id, self._clock() - _hold
+            )
             async with self._engine.connect() as conn:
                 ready = await conn.execute(q.CALLS_READY, vars(scan))
                 page = [_Ready.model_validate(row) for row in ready.mappings()]
@@ -393,7 +397,7 @@ class CallCoordinator:
                 try:
                     async with self._turns.enter(call_id), self._engine.begin() as conn:
                         claim = await self._place(
-                            conn, call_id, token, reading, worker, host, kind, cursor.queued, disconnected
+                            conn, call_id, token, reading, worker, host, kind, max(1, cursor.open_calls), disconnected
                         )
                 finally:
                     pending = self._hosts.pending.pop(token, None)
@@ -631,7 +635,10 @@ class CallCoordinator:
         expiry: datetime | None,
     ) -> None:
         if call.state == "running":
-            call.control.lost += reason != "give_back"
+            if reason == "unheld" and call.control.interruptions < self._settings.max_interruptions:
+                call.control.interruptions += 1
+            elif reason != "give_back":
+                call.control.lost += 1
             if call.control.cancel_requested:
                 await self._end(conn, call, "cancelled", "cancelled")
             elif call.control.lost >= self._settings.max_attempts:

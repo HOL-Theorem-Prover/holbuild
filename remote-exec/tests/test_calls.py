@@ -507,6 +507,35 @@ async def test_ordinary_call_claim_respects_the_scale_in_line(http, point, coord
     assert granted.json()["off_host"]
 
 
+async def test_held_calls_do_not_keep_a_burst_worker_for_one_open_call(http, point, coordinator: Coordinator) -> None:
+    coordinator.settings.warm_workers = 1
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    call_id = await start_call(http, point.request("refused-for-memory"))
+    assert (await call_claim(http, kind="check", memory_short=True)).status_code == 204
+    assert (await call_claim(http, kind="check")).status_code == 204
+    await start_call(http, point.request("saver-held-a"))
+    await start_call(http, point.request("saver-held-b"))
+    assert (await coordinator.queue()).counts.ready_standard == 3
+
+    assert (await call_claim(http, "burst", tier="high", worker="burst-worker")).status_code == 204
+    coordinator.clock = lambda: now + timedelta(seconds=10)
+    granted = await call_claim(http, "burst", tier="high", worker="burst-worker")
+    assert granted.status_code == 200 and granted.json()["call_id"] == call_id
+
+
+async def test_unheld_call_leases_use_the_interruption_allowance(http, point, coordinator: Coordinator) -> None:
+    coordinator.settings.max_attempts = 1
+    coordinator.settings.max_interruptions = 2
+    call_id = await start_call(http, point.request("lost-claim-answer"))
+    for _ in range(coordinator.settings.max_interruptions + 1):
+        granted = await call_claim(http, worker="same-worker")
+        assert granted.status_code == 200 and granted.json()["call_id"] == call_id
+        assert (await call_claim(http, worker="same-worker")).status_code == 204
+
+    assert (await follow(http, call_id))[0]["outcome"] == "failed"
+
+
 async def test_call_demand_starts_and_keeps_burst_capacity_without_warm_workers(
     http, point, coordinator: Coordinator
 ) -> None:

@@ -47,7 +47,7 @@ FINISHED_BATCHES = 50_000
 READY_CALL, RETAINED_CALL, NEW_CALL, LEASED_CALL, ORPHANED_CALL = (UUID(int=100 + i) for i in range(5))
 CALL_TOKEN, ANCHOR_TOKEN, ORPHANED_TOKEN = (UUID(int=105 + i) for i in range(3))
 REQUEST_SHA = "a" * 64
-CALL_CONTROL = '{"pending":true,"target":"saver","outcome":"on_host","off_host":false,"refused":false}'
+CALL_CONTROL = '{"pending":true,"target":"saver","outcome":"on_host","off_host":false,"refused":false,"released":false}'
 CALL_SOURCE = '{"file":"' + "a" * 64 + '","deps":"' + "b" * 64 + '"}'
 
 
@@ -738,8 +738,9 @@ STATEMENTS = [
     Statement(calls.ATTEMPT_EXISTS, lambda f: {"call_id": LEASED_CALL, "token": CALL_TOKEN}, 8),
     Statement(calls.BATCH_END, lambda f: {"call_id": READY_CALL, "state": "done", "failure": None}, 8),
     Statement(calls.CALLS_READY,
-              lambda f: {"host": "saver", "checks_only": True, "rank": 0,
-                         "ready_at": datetime.min.replace(tzinfo=UTC), "call_id": UUID(int=0)}, 24),
+              lambda f: {"host": "saver", "checks_only": False, "rank": 0,
+                         "ready_at": datetime.min.replace(tzinfo=UTC), "call_id": UUID(int=0),
+                         "hold_cutoff": datetime.now(UTC)}, 24),
     Statement(calls.CARRIER_END, lambda f: {"call_id": READY_CALL, "state": "done"}, 8),
     Statement(calls.COLLECT_FRAMES, lambda f: {"call_id": READY_CALL}, 8),
     Statement(calls.CREATE_CARRIER,
