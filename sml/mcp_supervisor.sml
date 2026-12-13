@@ -101,7 +101,7 @@ fun script_theory text path =
 
 type session =
   {id : string, script : string, theory : string, opens : string list,
-   child : Process.child, channel : Process.channel, stamp : string,
+   child : Process.child, channel : Process.channel, stamp : string ref,
    states : (string list) ref}
 
 val sessions : session list ref = ref []
@@ -204,6 +204,34 @@ fun status_tool () =
            ("max_cpu_ms", JSON.INT (IntInf.fromInt (#cpu_ms limits)))])]))
   end
 
+fun body_json NONE = JSON.NULL
+  | body_json (SOME {start, stop, cheat}) =
+      JSON.OBJECT [("start", JSON.INT (IntInf.fromInt start)),
+                   ("stop", JSON.INT (IntInf.fromInt stop)),
+                   ("cheat", JSON.BOOL cheat)]
+
+fun declaration_json ({kind, name, statement, body} : HolbuildMcpScript.declaration) =
+  JSON.OBJECT [("kind", JSON.STRING kind), ("name", JSON.STRING name),
+               ("statement", JSON.STRING statement), ("body", body_json body)]
+
+(* The script's declarations, and the text they were read from. *)
+fun outline_of path =
+  let val text = read_text path in (HolbuildMcpScript.outline text, text) end
+  handle HolbuildMcpScript.Error message => ([], "")
+
+fun outline_tool args =
+  case string_arg args "session" of
+      NONE => error_result "a session is needed"
+    | SOME id =>
+        (case find_session id of
+             NONE => error_result ("no session " ^ id)
+           | SOME ({script, ...} : session) =>
+               let val (declarations, _) = outline_of script
+               in text_result (Json.encode (JSON.OBJECT
+                    [("script", JSON.STRING script),
+                     ("declarations", JSON.ARRAY (List.map declaration_json declarations))]))
+               end)
+
 fun open_session args =
   case string_arg args "script" of
       NONE => error_result "hol_open_session needs a script path"
@@ -256,7 +284,7 @@ fun open_session args =
                     let
                       val id = "ses" ^ Int.toString (!next_session)
                       val session = ({id = id, script = path, theory = theory, opens = opens,
-                                      child = child, channel = channel, stamp = stamp_of path,
+                                      child = child, channel = channel, stamp = ref (stamp_of path),
                                       states = ref []} : session)
                     in
                       next_session := !next_session + 1;
@@ -351,6 +379,80 @@ fun prove_tool args =
             else error_result (#kind answer ^ ": " ^ #message answer)
           end)
 
+(* Verify a proof text against the statement the script declares, then write
+   it into that theorem's body, and nothing else: the file must still be the
+   one the session read. *)
+fun write_proof_tool args =
+  case (string_arg args "session", string_arg args "theorem", string_arg args "tactic_text") of
+      (NONE, _, _) => error_result "a session is needed"
+    | (_, NONE, _) => error_result "hol_write_proof needs a theorem"
+    | (_, _, NONE) => error_result "hol_write_proof needs the proof text"
+    | (SOME id, SOME theorem, SOME text) =>
+        (case find_session id of
+             NONE => error_result ("no session " ^ id)
+           | SOME ({script, channel, stamp, ...} : session) =>
+               let
+                 val current = stamp_of script
+                 val expected = string_arg args "expected_file_hash"
+               in
+                 if current <> !stamp orelse (case expected of SOME h => h <> current | NONE => false) then
+                   text_result (Json.encode (JSON.OBJECT
+                     [("result", JSON.STRING "stale"), ("script", JSON.STRING script),
+                      ("hash_before", JSON.STRING (!stamp)), ("hash_after", JSON.STRING current)]))
+                 else
+                   let
+                     val (declarations, source) = outline_of script
+                     val found = List.find (fn ({name, ...} : HolbuildMcpScript.declaration) => name = theorem) declarations
+                   in
+                     case found of
+                         NONE => error_result ("the script declares no " ^ theorem)
+                       | SOME ({statement, body = NONE, ...} : HolbuildMcpScript.declaration) =>
+                           error_result ("the declaration " ^ theorem ^ " has no proof body")
+                       | SOME (declaration as {statement, ...}) =>
+                           let
+                             val start = ask_worker (channel,
+                                           JSON.OBJECT [("id", JSON.STRING "write"),
+                                                        ("op", JSON.STRING "state_at"),
+                                                        ("theorem", JSON.STRING theorem),
+                                                        ("statement", JSON.STRING statement)],
+                                           worker_limits ())
+                             fun state_of value = case Json.find "state" [value] of
+                                                      SOME (JSON.STRING s) => s
+                                                    | _ => ""
+                             val verified =
+                               if not (#ok start) then start
+                               else ask_worker (channel,
+                                      JSON.OBJECT [("id", JSON.STRING "write"),
+                                                   ("op", JSON.STRING "verify"),
+                                                   ("state", JSON.STRING (state_of (#value start))),
+                                                   ("tactic", JSON.STRING text)],
+                                      worker_limits ())
+                           in
+                             if not (#ok verified) then
+                               error_result (#kind verified ^ ": " ^ #message verified)
+                             else
+                               let
+                                 val replaced = HolbuildMcpScript.replace_body (source, declaration, text)
+                                 val temporary = script ^ ".holmcp-new"
+                                 val out = TextIO.openOut temporary
+                                 val _ = TextIO.output (out, replaced)
+                                 val _ = TextIO.closeOut out
+                                 val _ = OS.FileSys.rename {old = temporary, new = script}
+                                 val after = stamp_of script
+                                 val _ = stamp := after
+                               in
+                                 text_result (Json.encode (JSON.OBJECT
+                                   [("result", JSON.STRING "verified_in_session"),
+                                    ("script", JSON.STRING script),
+                                    ("hash_before", JSON.STRING current),
+                                    ("hash_after", JSON.STRING after),
+                                    ("theorem", JSON.STRING theorem)]))
+                               end
+                               handle HolbuildMcpScript.Error message => error_result message
+                           end
+                   end
+               end)
+
 fun sync_tool args =
   with_session args (fn _ =>
     case string_arg args "session" of
@@ -364,7 +466,7 @@ fun sync_tool args =
                   text_result (Json.encode (JSON.OBJECT
                     [("session", JSON.STRING id),
                      ("script", JSON.STRING script),
-                     ("changed", JSON.BOOL (now <> stamp)),
+                     ("changed", JSON.BOOL (now <> !stamp)),
                      ("stamp", JSON.STRING now)]))
                 end)
 
@@ -436,6 +538,8 @@ fun call_tool args =
       | "hol_proof_state" => proof_state_tool arguments
       | "hol_apply_tactic" => apply_tool arguments
       | "hol_prove" => prove_tool arguments
+      | "hol_outline" => outline_tool arguments
+      | "hol_write_proof" => write_proof_tool arguments
       | "hol_sync" => sync_tool arguments
       | "hol_release" => release_tool arguments
       | "" => error_result "tools/call needs a name"

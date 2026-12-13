@@ -29,6 +29,12 @@ Theorem ADD_ZERO:
 Proof
   Induct >> simp[]
 QED
+
+Theorem SECOND:
+  T /\ T
+Proof
+  cheat
+QED
 val _ = export_theory();
 SML
 
@@ -57,6 +63,9 @@ request() { printf '%s\n' "$1"; }
   request '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"hol_prove","arguments":{"session":"ses0","state":"s1"}}}'
   request '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"hol_sync","arguments":{"session":"ses0"}}}'
   request '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"hol_apply_tactic","arguments":{"session":"ses0","state":"s1","tactic":"no_such_tactic"}}}'
+  request '{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"hol_outline","arguments":{"session":"ses0"}}}'
+  request '{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"hol_write_proof","arguments":{"session":"ses0","theorem":"SECOND","tactic_text":"simp[]"}}}'
+  request '{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"hol_write_proof","arguments":{"session":"ses0","theorem":"SECOND","tactic_text":"simp[]","expected_file_hash":"0000"}}}'
   request '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"hol_release","arguments":{"session":"ses0"}}}'
   request '{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"hol_project_status","arguments":{}}}'
   request '{"jsonrpc":"2.0","id":13,"method":"nope"}'
@@ -74,7 +83,7 @@ expect() {
   fi
 }
 
-test "$(grep -c '' "$answers")" = "13" || { echo "expected 13 answers, got $(grep -c '' "$answers"):" >&2; cat "$answers" >&2; exit 1; }
+test "$(grep -c '' "$answers")" = "16" || { echo "expected 13 answers, got $(grep -c '' "$answers"):" >&2; cat "$answers" >&2; exit 1; }
 expect 1 '"protocolVersion"'
 expect 2 '"hol_open_session"'
 expect 2 '"hol_prove"'
@@ -90,9 +99,14 @@ expect 8 '"oracles":\["DISK_THM"\]'
 expect 9 '"changed":false'
 expect 10 '"isError":true'
 expect 10 'compile_failed'
-expect 11 '"released":true'
-expect 12 '"sessions":0'
-expect 13 '"code":-32601'
+expect 11 '"declarations":\[{"kind":"Theorem","name":"ADD_ZERO"'
+expect 11 '"cheat":true'
+expect 12 '"result":"verified_in_session"'
+expect 12 '"hash_after"'
+expect 13 '"result":"stale"'
+expect 14 '"released":true'
+expect 15 '"sessions":0'
+expect 16 '"code":-32601'
 
 # The end of the input ends the server and every worker of its sessions.
 sleep 1
