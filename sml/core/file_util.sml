@@ -110,6 +110,36 @@ fun open_regular path =
 
 fun read_regular_text path = read_text_and_close (#1 (open_regular path))
 
+fun copy_regular_sha256 check source destination =
+  let
+    fun produce feed =
+      let
+        val (input, _) = open_regular_fd source
+        fun copy () =
+          let
+            val output = BinIO.openOut destination
+            fun loop () =
+              let
+                val _ = check ()
+                val bytes = Posix.IO.readVec (input, 65536)
+                val _ = check ()
+              in
+                if Word8Vector.length bytes = 0 then ()
+                else (BinIO.output (output, bytes); feed (Byte.bytesToString bytes); loop ())
+              end
+          in
+            (loop () handle e => ((BinIO.closeOut output handle _ => ()); raise e))
+            before BinIO.closeOut output
+          end
+      in
+        (copy () handle e => (Posix.IO.close input; raise e)) before Posix.IO.close input
+      end
+  in
+    case HolbuildHash.native_stream_sha256 produce of
+        SOME hash => hash
+      | NONE => sml_stream_sha256 produce
+  end
+
 fun hash_regular_checked path check =
   let
     val (fd, st) = open_regular_fd path

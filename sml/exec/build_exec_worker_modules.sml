@@ -482,12 +482,31 @@ fun fetch_heap_modules remote tc wanted =
     val staging = Actions.store_temp (OS.Path.concat (store, ".heap-modules"))
     val deadline = Time.+ (Time.now (), Shared.shared_heap_wait)
     val installing = Mutex.mutex ()
+    val retry_until = ref NONE
+    val pin = {path = HolbuildCache.module_store_lease_path store}
     fun replace tmp file =
-      (Mutex.lock installing;
-       (isSome (HolbuildCache.try_with_module_store_mutation store
-         (fn () => OS.FileSys.rename {old = tmp, new = OS.Path.concat (store, file)}))
-        before Mutex.unlock installing)
-       handle e => (Mutex.unlock installing; raise e))
+      let
+        fun attempt () = isSome (HolbuildCache.try_with_module_store_mutation store
+          (fn () => OS.FileSys.rename {old = tmp, new = OS.Path.concat (store, file)}))
+        fun retry until =
+          let val now = Time.now ()
+          in
+            if Time.>= (now, until) orelse Time.>= (now, deadline) then false
+            else if HolbuildFileLock.is_write_locked pin then
+              (OS.Process.sleep (Time.fromMilliseconds 10); attempt () orelse retry until)
+            else attempt ()
+          end
+        fun install () = attempt () orelse
+          (case !retry_until of
+               SOME until => retry until
+             | NONE =>
+                 let val until = Time.+ (Time.now (), Time.fromMilliseconds 100)
+                 in retry_until := SOME until; retry until end)
+      in
+        Mutex.lock installing;
+        (install () before Mutex.unlock installing)
+        handle e => (Mutex.unlock installing; raise e)
+      end
     fun fetch ((sha, file, id), problem) =
       if not (module_request_fits deadline) then ()
       else

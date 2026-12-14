@@ -118,18 +118,18 @@ fun with_saved_modules stop chain modules launch =
              | NONE => (OS.Process.sleep poll; pin (store :: rest)))
   in pin stores end
 
-fun materialize dir chain (request : Request.t) =
+fun materialize stop dir chain (request : Request.t) =
   let
     val cache = HolbuildCache.cache_root ()
     val files = Path.concat (dir, "files")
     fun fetch destination sha =
-      let val source = HolbuildCache.blob_path cache sha
+      let
+        val _ = require_running stop
+        val source = HolbuildCache.blob_path cache sha
       in
         if not (Storage.file_exists source) then raise Ended (Failed ("the cache has no blob " ^ sha))
-        else
-          (Base.copy_binary source destination;
-           if HolbuildHash.file_sha256 destination = sha then ()
-           else raise Ended (Failed ("the cache blob " ^ sha ^ " is corrupt")))
+        else if HolbuildFileUtil.copy_regular_sha256 (fn () => require_running stop) source destination = sha
+        then () else raise Ended (Failed ("the cache blob " ^ sha ^ " is corrupt"))
       end
     fun put {sha, name} =
       let
@@ -365,7 +365,7 @@ fun start tc request stop results report report_error chain =
     val quote = HolbuildToolchain.quote
     fun run () =
       let
-        val _ = materialize dir chain request
+        val _ = materialize stop dir chain request
         val channel = listen_in dir
         val admit_start = Time.now ()
         fun launch lease =
