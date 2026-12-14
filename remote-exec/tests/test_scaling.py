@@ -487,7 +487,9 @@ async def test_request_meeting_a_refused_login_exits_the_process(
     assert (response.status_code, exits) == (500, [1])
 
 
-@pytest.mark.parametrize("tls_error", [None, TimeoutError, asyncpg.InvalidPasswordError])
+@pytest.mark.parametrize(
+    "tls_error", [None, TimeoutError, asyncpg.TargetServerAttributeNotMatched, asyncpg.InvalidPasswordError]
+)
 async def test_plaintext_database_refusal_requires_tls_confirmation(
     coordinator: Coordinator,
     remote_exec_engine: AsyncEngine,
@@ -534,6 +536,7 @@ async def test_plaintext_database_refusal_requires_tls_confirmation(
         await refused.dispose()
 
     assert [reply.status_code for reply in replies] == [500, 500]
+    assert [reply.json() for reply in replies] == [{"detail": "internal error"}] * 2
     assert set(exits) == ({1} if tls_error is asyncpg.InvalidPasswordError else set())
     assert tls_attempts == ["require"]
 

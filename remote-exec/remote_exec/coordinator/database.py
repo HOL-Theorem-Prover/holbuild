@@ -12,7 +12,7 @@ import asyncpg
 import sqlalchemy as sa
 from sqlalchemy.engine import URL, AdaptedConnection, ExceptionContext
 from sqlalchemy.event import listen
-from sqlalchemy.exc import DBAPIError, InvalidatePoolError, StatementError
+from sqlalchemy.exc import InvalidatePoolError, StatementError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.pool import ConnectionPoolEntry, NullPool, PoolProxiedConnection
 
@@ -73,7 +73,8 @@ class DatabaseAuth:
         try:
             async with asyncio.timeout(_CONNECT_TIMEOUT_S), engine.connect():
                 return None
-        except (DBAPIError, asyncpg.PostgresError, asyncpg.InterfaceError, OSError) as error:
+        except Exception as error:
+            # Only a confirmed refusal overrides the original error path.
             return _authorization_error(error) if is_auth_failure(error) else None
         finally:
             await engine.dispose()
