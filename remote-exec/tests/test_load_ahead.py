@@ -384,8 +384,9 @@ async def test_stale_ahead_ordering_still_grants_an_available_ready_build(
     assert attempts > 0
 
 
+@pytest.mark.parametrize("handoff", [False, True])
 async def test_an_ahead_wake_refreshes_ordering_after_parking_on_a_full_host(
-    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, handoff: bool,
 ) -> None:
     coordinator.settings.claim_ranking_seconds = 3600
     tiers = ["standard"]
@@ -405,15 +406,36 @@ async def test_an_ahead_wake_refreshes_ordering_after_parking_on_a_full_host(
     loading = await claim_ahead(http)
     assert loading is not None and loading["theory"] == "pkg:ahead"
     assert await claim_ahead(http) is None
-    await submit(http, ["ready"], priority=1)
 
-    async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+    async def outline_parent() -> None:
+        assert (await http.post(f"/v1/work/{parent}/outlined", headers=WORKER)).status_code == 204
+
+    leaving, leave = asyncio.Event(), asyncio.Event()
+
+    async def disconnected() -> bool:
+        if not leaving.is_set():
+            return False
+        await leave.wait()
+        return True
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        first = None
+        if handoff:
+            first = group.create_task(coordinator.claim(tiers, "first", 30, disconnected, ahead=True))
+            await wait_until(lambda: bool(coordinator.claim_waiters), 2)
+            leaving.set()
+            await outline_parent()
+        await submit(http, ["ready"], priority=1)
         waiting = group.create_task(coordinator.claim(tiers, "waiting", 30, host_id=host.id, ahead=True))
         await wait_until(lambda: bool(coordinator.claim_waiters), 2)
         parked = coordinator.claim_waiters[0].wake
         later = coordinator.clock() + timedelta(minutes=3)
         coordinator.clock = lambda: later
-        assert (await http.post(f"/v1/work/{parent}/outlined", headers=WORKER)).status_code == 204
+        if first is None:
+            await outline_parent()
+        else:
+            leave.set()
+            assert await first is None
         assert parked.result() == Wake("standard", True)
         claimed = await waiting
         assert claimed is not None and claimed.theory == "pkg:child"

@@ -548,6 +548,11 @@ class _ClaimPolling:
     def remaining(self) -> float:
         return self.deadline - self.loop.time()
 
+    def reuse_ahead_ordering(self, generation: int, wake: Wake | None) -> bool:
+        previous = self.seen_ahead
+        self.seen_ahead = generation
+        return previous in (None, generation) and (wake is None or not wake.ahead)
+
 
 class ClaimWaiter(NamedTuple):
     tiers: list[str]
@@ -1022,16 +1027,17 @@ class Coordinator:
         ctx = polling.ctx
         reading = polling.tracking.reading
         seen = self._claim_generation(ctx.kind, ctx.host_id, ahead=polling.ahead)
+        woken = polling.wake
+        wake = woken.result() if woken is not None and woken.done() else None
         read = None
         if polling.ahead:
-            ordering = polling.seen_ahead is None or polling.seen_ahead == seen[1]
-            polling.seen_ahead = seen[1]
+            ordering = polling.reuse_ahead_ordering(seen[1], wake)
             if self._has_claim_room(ctx.host_id, ctx.kind, self.clock()):
                 read = await self._ahead_candidates(ctx.host_id, for_ordering=ordering)
                 if await self._disconnected(ctx):
                     return _ClaimResult()
         rank = self._waiter_rank(reading.tiers, ctx.host_id, reading.rank)
-        attempt = await self._poll_claim_attempt(polling, read, rank)
+        attempt = await self._poll_claim_attempt(polling, read, rank, wake)
         if attempt is None:
             return _ClaimResult()
         if attempt.claim is None and await self._disconnected(ctx):
@@ -1044,12 +1050,11 @@ class Coordinator:
         return _ClaimResult() if await self._disconnected(ctx) else None
 
     async def _poll_claim_attempt(
-        self, polling: _ClaimPolling, read: AheadRead | None, rank: ClaimRank
+        self, polling: _ClaimPolling, read: AheadRead | None, rank: ClaimRank, wake: Wake | None
     ) -> _ClaimResult | None:
         ctx = polling.ctx
         reading = polling.tracking.reading
         woken = polling.wake
-        wake = woken.result() if woken is not None and woken.done() else None
         eligible = self._claim_eligibility(
             reading.tiers,
             rank,
