@@ -36,9 +36,24 @@ fun unkeyed_dep_line line =
    child starts, and kept in the cache under TC's toolchain key, which
    hashes bin/hol and hol.state.  Empty, so that every preload is kept,
    when the run fails. *)
-fun base_loaded_modules tc =
+fun base_loaded_modules {check_cancelled, record_phase} (tc : HolbuildToolchain.t) =
   let
-    val cached = Path.concat(HolbuildCache.cache_root (), "toolchain-base-loaded/" ^ Base.exact_toolchain_key tc)
+    val cached = HolbuildHolSharedCache.base_loaded_for_holdir (#holdir tc) (Base.exact_toolchain_key tc)
+    fun read_cached () = SOME (KV.lines (Base.read_text cached)) handle IO.Io _ => NONE
+    fun record name start =
+      record_phase (name, LargeInt.max (0, Time.toMilliseconds (Time.- (Time.now (), start))))
+    fun timed name f =
+      let val start = Time.now ()
+      in (f () before record name start) handle e => (record name start; raise e) end
+    fun acquire warned =
+      (check_cancelled ();
+       case HolbuildFileLock.try_acquire_path {path = cached ^ ".lock", obsolete_kind = NONE} of
+           SOME lock => lock
+         | NONE =>
+             (if warned then () else
+                HolbuildStatus.message_stderr "holbuild: waiting for shared HOL base-state probe\n";
+              OS.Process.sleep (Time.fromMilliseconds 200);
+              acquire true))
     fun script dir =
       let
         val sml = Path.concat(dir, "probe.sml")
@@ -68,21 +83,33 @@ fun base_loaded_modules tc =
          result (dir, run (HolbuildActionSandbox.child_shell (script dir))) before remove ())
         handle e => (remove (); raise e)
       end
+    fun fill () =
+      case read_cached () of
+          SOME modules => modules
+        | NONE =>
+            let
+              val requested = Time.now ()
+              val waiting = ref true
+              fun end_wait () =
+                if !waiting then (waiting := false; record "baseadmit" requested) else ()
+              val modules = HolbuildMachineMemory.with_reservation NONE
+                (fn lease => (end_wait (); timed "baseprobe" (fn () => probe lease)))
+                handle e => (end_wait (); raise e)
+            in
+              if null modules then raise Base.Error "the toolchain's base state reported no loaded modules" else ();
+              Base.write_manifest cached modules;
+              modules
+            end
   in
-    KV.lines (Base.read_text cached)
-    handle IO.Io _ =>
-      let
-        val modules = HolbuildMachineMemory.with_reservation NONE probe
-        val tmp = cached ^ "." ^ HolbuildTempPath.suffix ()
-      in
-        if null modules then raise Base.Error "the toolchain's base state reported no loaded modules" else ();
-        Base.ensure_parent cached;
-        Base.write_text tmp (String.concat (map (fn m => m ^ "\n") modules));
-        FS.rename {old = tmp, new = cached};
-        modules
-      end
+    case read_cached () of
+        SOME modules => modules
+      | NONE =>
+          let
+            val lock = timed "baselock" (fn () => acquire false)
+            fun release () = HolbuildFileLock.release lock
+          in (fill () before release ()) handle e => (release (); raise e) end
   end
-  handle e => (Base.warn ("keeping every preload: " ^ General.exnMessage e); [])
+  handle e => (check_cancelled (); Base.warn ("keeping every preload: " ^ General.exnMessage e); [])
 
 (* The spec's preloads that HOL's loader skips: Meta.load does nothing for a
    module it has loaded, so a preload of a module in BASE_LOADED (those the
