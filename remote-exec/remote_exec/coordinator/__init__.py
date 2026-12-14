@@ -1085,7 +1085,7 @@ class Coordinator:
         if read.changes != self.ahead_changes:
             read = await self._ahead_candidates(ctx.host_id)
             ahead_tiers = self._eligible_tiers(reading.tiers, rank, wake, ahead_only=True)
-        if read is None or not self._has_claim_room(ctx.host_id, ctx.kind, self.clock()):
+        if read is None or not ahead_tiers or not self._has_claim_room(ctx.host_id, ctx.kind, self.clock()):
             return _ClaimResult()
         return _ClaimResult(await self._claim_ahead(read, ahead_tiers, ctx, kept=kept))
 
