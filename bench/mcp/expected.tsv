@@ -1,0 +1,11 @@
+length_map_append_reverse	∀(f :α -> β) (l1 :α list) (l2 :α list). LENGTH (MAP f (l1 ⧺ REVERSE l2)) = LENGTH l1 + LENGTH l2
+fupdate_twice_apply	∀(f :α |-> β) (k :α) (v :β) (w :β). f⟨k ↦ w; k ↦ v⟩⟨k⟩ = w
+foldl_add_sum	∀(l :num list) (n :num). FOLDL (λ(a :num) (x :num). a + x) n l = n + SUM l
+flookup_update_domsub	∀(f :α |-> β) (k1 :α) (k2 :α) (v :β). k1 ≠ k2 ⇒ FLOOKUP (f⟨k1 ↦ v⟩ \\ k2) k1 = SOME v
+flookup_fupdate_list_distinct	∀(l :(α # β) list) (k :α) (v :β). ALL_DISTINCT (MAP (FST :α # β -> α) l) ∧ MEM (k,v) l ⇒ FLOOKUP ((FEMPTY :α |-> β) |++ l) k = SOME v
+fdom_tally	∀(l :α list). FDOM (tally l) = set l
+fdom_bump	∀(m :α |-> num) (k :α). FDOM (bump m k) = k INSERT FDOM m
+drestrict_card	∀(m :α |-> β) (s :α -> bool). FDOM (DRESTRICT m s) ⊆ s ∧ CARD (FDOM (DRESTRICT m s)) ≤ CARD (FDOM m)
+card_diff_subset	∀(s :α -> bool) (t :α -> bool). FINITE s ∧ t ⊆ s ⇒ CARD (s DIFF t) = CARD s − CARD t
+tally_def	∀(l :α list). tally l = FOLDL (bump :(α |-> num) -> α -> (α |-> num)) (FEMPTY :α |-> num) l
+bump_def	∀(m :α |-> num) (k :α). bump m k = case FLOOKUP m k of (NONE :num option) => m⟨k ↦ (1 :num)⟩ | SOME n => m⟨k ↦ n + (1 :num)⟩
