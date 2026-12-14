@@ -540,45 +540,25 @@ RETURNING c.remaining_deps
 """)
 
 
-# Revoke the leases of the running actions claimed ahead of one of :keys, and of those claimed ahead of them, sending
-# them back to waiting without the attempt counting. Their parents went back to waiting, so they could only wait out
-# their limit, holding a worker and a slot of the cap; when a parent is re-queued, its outputs they may have taken are
-# gone too. They gave up nothing themselves, so they aren't abandoned: once their unfinished parents run again they
-# may be claimed ahead again, or the rest of a long chain would be built one link at a time after a single retry
-# above it. Each revoke costs the ancestor that went back to waiting an attempt or an interruption, or abandons it.
-# An action claimed ahead of :keys has one as a parent, or one any number of generations up across parents that were
-# claimed ahead too, running or since done (an action keeps ``ahead`` once done): not only ``ahead_depth`` of them,
-# since parents that finish before their own parents make their children generation 0, and the children's claims
-# ahead then reach further up. The walk keeps no distance, so it reaches each ancestor once whatever the number of
-# paths to it. The batch's few running actions claimed ahead are read first and each is tested by its edges, so the
-# statement reads no more than those whatever the planner guesses of a batch inserted since its last statistics; a
-# join here would be planned over all the batch's edges.
+# A retry or requeue revokes running ahead descendants without counting their attempts. A done ahead action
+# still connects the path. A root is eligible for revocation only when reached as a descendant of another root.
 REVOKE_AHEAD = sa.text("""
-WITH RECURSIVE ahead_running AS MATERIALIZED (
-    SELECT a.batch_id, a.input_key, ARRAY(
-        SELECT e.parent_key FROM edges e WHERE e.batch_id = a.batch_id AND e.input_key = a.input_key
-    ) AS parents
-    FROM actions a WHERE a.batch_id = :batch_id AND a.state = 'running' AND a.ahead = 'ahead'
-), revoked(input_key) AS (
-    SELECT c.input_key FROM ahead_running c WHERE EXISTS (
-        WITH RECURSIVE up(input_key) AS (
-            SELECT parent_key FROM unnest(c.parents) AS parent_key
-            UNION
-            SELECT e.parent_key FROM up u
-            CROSS JOIN LATERAL unnest(ARRAY(
-                SELECT e.parent_key FROM edges e WHERE e.batch_id = c.batch_id AND e.input_key = u.input_key
-            )) AS e(parent_key)
-            WHERE (
-                SELECT p.ahead FROM actions p WHERE p.batch_id = c.batch_id AND p.input_key = u.input_key
-            ) = 'ahead'
-        )
-        SELECT 1 FROM up WHERE input_key = ANY(CAST(:keys AS text[]))
-    )
+WITH RECURSIVE descendants(input_key, running) AS (
+    SELECT input_key, false FROM unnest(CAST(:keys AS text[])) AS k(input_key)
     UNION
-    SELECT c.input_key FROM revoked r CROSS JOIN ahead_running c WHERE r.input_key = ANY(c.parents)
+    SELECT child.input_key, a.state = 'running'
+    FROM descendants p CROSS JOIN LATERAL (
+        SELECT e.input_key FROM edges e
+        WHERE e.batch_id = :batch_id AND e.parent_key = p.input_key OFFSET 0
+    ) child
+    CROSS JOIN LATERAL (
+        SELECT a.state FROM actions a
+        WHERE a.batch_id = :batch_id AND a.input_key = child.input_key AND a.ahead = 'ahead' OFFSET 0
+    ) a
 ), unleased AS (
     UPDATE actions SET state = 'waiting', ahead = 'no', attempts = attempts - 1, ready_at = NULL
-    WHERE batch_id = :batch_id AND input_key = ANY(ARRAY(SELECT input_key FROM revoked)) RETURNING input_key, spec_sha256, class AS action_class
+    WHERE batch_id = :batch_id AND input_key = ANY(ARRAY(SELECT input_key FROM descendants WHERE running))
+    RETURNING input_key, spec_sha256, class AS action_class
 ), ended AS (
     DELETE FROM leases WHERE batch_id = :batch_id AND input_key = ANY(ARRAY(SELECT input_key FROM unleased))
     RETURNING input_key, attempt_token,

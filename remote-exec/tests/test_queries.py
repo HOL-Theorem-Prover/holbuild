@@ -25,15 +25,17 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
+import httpx
 import pytest
 import pytest_asyncio
 import sqlalchemy as sa
 from conftest import upgrade
-from helpers import SqlParameter, ac_key, explain, input_key, spec
+from helpers import FakeCache, SqlParameter, ac_key, complete, explain, input_key, result, spec
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from remote_exec import coordinator as coordinator_module
+from remote_exec.coordinator import Coordinator
 from remote_exec.coordinator import call_queries as calls
 from remote_exec.coordinator import calls as call_service
 from remote_exec.coordinator import records as r
@@ -552,7 +554,7 @@ STATEMENTS = [
     Statement(sql.COUNT_WAITING_AHEAD, lambda f: {"batch_id": f.fresh, "outlined": f.outlined()}, 1_100),
     Statement(sql.COUNT_WAITING_AHEAD, lambda f: {"batch_id": f.fresh, "outlined": f.outlined_plain()}, 1_300),
     Statement(sql.REFRESH_AHEAD_CHILDREN, lambda f: {"batch_id": f.fresh, "key": f.parent_of_ahead()}, 1_100),
-    Statement(sql.REVOKE_AHEAD, lambda f: {"batch_id": f.fresh, "keys": [f.parent_of_ahead()]}, 12_000),
+    Statement(sql.REVOKE_AHEAD, lambda f: {"batch_id": f.fresh, "keys": [f.parent_of_ahead()]}, 480),
     Statement(
         sql.PEERS,
         lambda f: {"batch_id": f.fresh, "input_key": f.steady_arrival.keys("waiting")[0], "spec_sha256": "s"},
@@ -876,6 +878,91 @@ async def test_claim_ahead_collapses_different_length_paths_above_outlines() -> 
                     await connection.execute(sa.text("SET LOCAL enable_mergejoin = off"))
                 plan = await explain(connection, sql.CLAIM_AHEAD_ACTION, params)
                 assert plan.plan.rows_handled() < 250_000
+
+
+async def test_revocation_traverses_only_ahead_descendants_of_each_root(remote_exec_engine: AsyncEngine) -> None:
+    # 0 -> {4, 5} -> 7 is a diamond through done actions. The path via 6 to 8 is blocked.
+    # 1 is another root, 2 is a leaf, and 3 is itself a descendant of 1.
+    parents = [[], [], [], [1], [0], [0], [0], [4, 5], [6], [1]]
+    states = ["waiting", "waiting", "running", "running", "done", "done", "done", "running", "running", "running"]
+    ahead = ["no", "abandoned", "ahead", "ahead", "ahead", "ahead", "no", "ahead", "ahead", "ahead"]
+    arrival = Arrival(states, ahead, [0] * len(parents))
+    batch_id = uuid4()
+    async with remote_exec_engine.begin() as connection:
+        await insert(connection, batch_id, parents, arrival, ahead_cap=64)
+        leases = dict((await connection.execute(
+            sa.select(r.lease_key, r.lease_token).where(r.lease_batch == batch_id)
+        )).tuples().all())
+        rows = (await connection.execute(
+            sql.REVOKE_AHEAD, {"batch_id": batch_id, "keys": [key(i) for i in (0, 1, 2, 3)]}
+        )).mappings().all()
+        assert sorted((row.input_key, row.attempt_token) for row in rows) == sorted(
+            (key(i), leases[key(i)]) for i in (3, 7, 9)
+        )
+        assert set(await connection.scalars(sa.select(r.lease_key).where(r.lease_batch == batch_id))) == {
+            key(2), key(8)
+        }
+        actions = (await connection.execute(
+            sa.select(r.action_key, r.action_state, r.action_ahead, r.action_attempts).where(r.action_batch == batch_id)
+        )).tuples().all()
+        assert sorted(actions) == sorted(
+            (key(i), "waiting", "no", 0) if i in (3, 7, 9)
+            else (key(i), state, ahead[i], int(state in ("done", "running")))
+            for i, state in enumerate(states)
+        )
+
+
+async def test_completing_speculative_leaves_does_not_read_done_ahead_history(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+) -> None:
+    group_size, history, ahead_running, ordinary_running = 460, 9200, 136, 60
+    end = history + ahead_running + ordinary_running
+    parents = [list(range(i - min(i % group_size, 2), i)) for i in range(history)]
+    parents += [[(i % (history // group_size) + 1) * group_size - 1] for i in range(ahead_running)]
+    parents += [[] for _ in range(ordinary_running)]
+    states = ["done"] * history + ["running"] * (ahead_running + ordinary_running)
+    arrival = Arrival(states, ["ahead"] * (history + ahead_running) + ["no"] * ordinary_running, [0] * end)
+    batch_id = uuid4()
+    async with coordinator.engine.begin() as connection:
+        await connection.exec_driver_sql("ANALYZE")
+        await insert(connection, batch_id, parents, arrival, ahead_cap=1)
+        await connection.execute(
+            sa.update(r.actions)
+            .where(r.action_batch == batch_id, r.action_key == sa.bindparam("key"))
+            .values({r.action_class: "build", r.action_spec: sa.bindparam("digest")}),
+            [{"key": key(i), "digest": spec(f"k{i}")} for i in range(history, end)],
+        )
+        leases = dict((await connection.execute(
+            sa.select(r.lease_key, r.lease_token).where(r.lease_batch == batch_id)
+        )).tuples().all())
+        params = {"batch_id": batch_id, "keys": [key(history)]}
+        for nested_loops in (False, True):
+            if nested_loops:
+                await connection.exec_driver_sql("SET LOCAL enable_hashjoin = off")
+                await connection.exec_driver_sql("SET LOCAL enable_mergejoin = off")
+            plan = await explain(connection, sql.REVOKE_AHEAD, params, buffers=True)
+            assert plan.plan.rows_handled() < 32, plan
+            assert plan.plan.hit_blocks + plan.plan.read_blocks < 32, plan
+    cache.keys.update("ac" + key(i) for i in range(end))
+    async with asyncio.timeout(10):
+        replies = await asyncio.gather(*(
+            complete(
+                http, str(leases[key(i)]),
+                result(f"k{i}", "failed", "ahead-abandoned") if i < history + ahead_running
+                else result(f"k{i}", "built"),
+            )
+            for i in range(history, end)
+        ))
+    assert {reply.status_code for reply in replies} == {200}
+    async with coordinator.engine.connect() as connection:
+        abandoned = list(await connection.scalars(sa.select(r.action_key).where(
+            r.action_batch == batch_id, r.action_ahead == "abandoned", r.action_attempts == 0,
+        )))
+        assert sorted(abandoned) == sorted(key(i) for i in range(history, history + ahead_running))
+        done = await connection.scalar(sa.select(sa.func.count()).select_from(r.actions).where(
+            r.action_batch == batch_id, r.action_state == "done",
+        ))
+        assert done == history + ordinary_running
 
 
 def test_every_statement_has_a_budget() -> None:
