@@ -583,16 +583,13 @@ def execute(
     admission = None if args.checks_only or cooperate_dir is None else AdmissionShadow(
         cooperate_dir, telemetry.child_charge(args.max_heap), claim, args.name,
     )
-    with tempfile.TemporaryDirectory() as scratch:
+    cleanup = contextlib.closing(admission) if admission is not None else contextlib.nullcontext()
+    with tempfile.TemporaryDirectory() as scratch, cleanup:
         try:
-            try:
-                action = _start_action(args, releases, lease, claim, holbuild, head, scratch, cooperate_dir, admission)
-            except _CheckMemoryRefused as refusal:
-                return failed_record(spec, "memory_refused", str(refusal))
-            return _watch_action(action, scratch, drain, lease, claim, phases, report, reaper=reaper, admission=admission)
-        finally:
-            if admission is not None:
-                admission.close()
+            action = _start_action(args, releases, lease, claim, holbuild, head, scratch, cooperate_dir, admission)
+        except _CheckMemoryRefused as refusal:
+            return failed_record(spec, "memory_refused", str(refusal))
+        return _watch_action(action, scratch, drain, lease, claim, phases, report, reaper=reaper, admission=admission)
 
 
 class _CheckMemoryRefused(Exception):

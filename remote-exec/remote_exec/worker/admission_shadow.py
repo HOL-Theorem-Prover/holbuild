@@ -54,10 +54,10 @@ class AdmissionShadow:
             return
         except (OSError, ValueError):
             short = False
-        if short and self.short_sample_at is not None:
-            self.short_seconds += min(now - self.short_sample_at, HOL_SAMPLE_SECONDS)
         if not short:
             self.short_seconds = 0.0
+        elif self.short_sample_at is not None:
+            self.short_seconds += min(now - self.short_sample_at, HOL_SAMPLE_SECONDS)
         self.short_sample_at = now if short else None
 
     def _observe_lease(self, pid: int, now: float, *, hol: bool) -> bool:
