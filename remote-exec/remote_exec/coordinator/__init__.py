@@ -1023,12 +1023,13 @@ class Coordinator:
         reading = polling.tracking.reading
         seen = self._claim_generation(ctx.kind, ctx.host_id, ahead=polling.ahead)
         read = None
-        if polling.ahead and self._has_claim_room(ctx.host_id, ctx.kind, self.clock()):
+        if polling.ahead:
             ordering = polling.seen_ahead is None or polling.seen_ahead == seen[1]
             polling.seen_ahead = seen[1]
-            read = await self._ahead_candidates(ctx.host_id, for_ordering=ordering)
-            if await self._disconnected(ctx):
-                return _ClaimResult()
+            if self._has_claim_room(ctx.host_id, ctx.kind, self.clock()):
+                read = await self._ahead_candidates(ctx.host_id, for_ordering=ordering)
+                if await self._disconnected(ctx):
+                    return _ClaimResult()
         rank = self._waiter_rank(reading.tiers, ctx.host_id, reading.rank)
         attempt = await self._poll_claim_attempt(polling, read, rank)
         if attempt is None:

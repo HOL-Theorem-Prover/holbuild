@@ -35,6 +35,7 @@ from helpers import (
     sql_listener,
     states,
     submit,
+    wait_until,
     watch_batch_turn,
 )
 
@@ -362,15 +363,17 @@ async def test_stale_ahead_ordering_still_grants_an_available_ready_build(
     await submit(http, ["ready"], priority=1)
     assert (await http.post(f"/v1/work/{parent}/outlined", headers=WORKER)).status_code == 204
 
-    reads = 0
+    reads = attempts = 0
 
     def count(
-        _conn: sa.engine.Connection, _cursor: sa.engine.interfaces.DBAPICursor, statement: str,
-        _parameters: sa.engine.interfaces._DBAPIAnyExecuteParams, _context: sa.engine.ExecutionContext,
+        _conn: sa.engine.Connection, _cursor: sa.engine.interfaces.DBAPICursor, _statement: str,
+        _parameters: sa.engine.interfaces._DBAPIAnyExecuteParams, context: sa.engine.ExecutionContext,
         _executemany: bool,
     ) -> None:
-        nonlocal reads
-        reads += "WITH RECURSIVE outlined AS" in statement
+        nonlocal reads, attempts
+        if context.compiled is not None:
+            reads += context.compiled.statement is sql.AHEAD_CANDIDATES
+            attempts += context.compiled.statement is sql.CLAIM_AHEAD_ACTION
 
     async with remote_exec_engine.begin() as other:
         assert await other.scalar(sql.LOCK_KEY, {"key": input_key("child"), "spec": spec("child")})
@@ -378,6 +381,42 @@ async def test_stale_ahead_ordering_still_grants_an_available_ready_build(
             claimed = await claim_ahead(http)
     assert claimed is not None and claimed["theory"] == "pkg:ready"
     assert reads == 0
+    assert attempts > 0
+
+
+async def test_an_ahead_wake_refreshes_ordering_after_parking_on_a_full_host(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+) -> None:
+    coordinator.settings.claim_ranking_seconds = 3600
+    tiers = ["standard"]
+    host = make_host_report("home")
+    coordinator.report_host(host)
+    coordinator.report_worker(host.id, "check", tiers, kind="check", host_workers=1)
+    await submit(http, ["finishing"])
+    finishing = await claim(http, worker="finishing", host=asdict(host))
+    assert finishing is not None
+    await complete_built(http, cache, finishing["attempt_token"], "finishing")
+
+    await submit(
+        http, ["parent", "ahead", "child"], [("ahead", "parent"), ("child", "parent")],
+        speculative_loading=1, priority=2,
+    )
+    parent = await claim_named(http, "parent")
+    loading = await claim_ahead(http)
+    assert loading is not None and loading["theory"] == "pkg:ahead"
+    assert await claim_ahead(http) is None
+    await submit(http, ["ready"], priority=1)
+
+    async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+        waiting = group.create_task(coordinator.claim(tiers, "waiting", 30, host_id=host.id, ahead=True))
+        await wait_until(lambda: bool(coordinator.claim_waiters), 2)
+        parked = coordinator.claim_waiters[0].wake
+        later = coordinator.clock() + timedelta(minutes=3)
+        coordinator.clock = lambda: later
+        assert (await http.post(f"/v1/work/{parent}/outlined", headers=WORKER)).status_code == 204
+        assert parked.result() == Wake("standard", True)
+        claimed = await waiting
+        assert claimed is not None and claimed.theory == "pkg:child"
 
 
 async def test_empty_ahead_ordering_refreshes_the_burst_scale_in_line(
