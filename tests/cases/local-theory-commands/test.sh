@@ -247,15 +247,14 @@ signal.signal(signal.SIGALRM, timed_out)
 if sys.platform == "linux":
     script = Path("src/WatcherScript.sml")
     script.write_text("""open HolKernel Parse boolLib bossLib;
+val dir = valOf (OS.Process.getEnv "HOLBUILD_TOOL_CACHE_DIR");
+fun wait_for_pipe name = TextIO.closeIn (TextIO.openIn (OS.Path.concat (dir, name)));
+val _ = TextIO.closeOut (TextIO.openOut (OS.Path.concat (dir, "entered")));
+val _ = wait_for_pipe "start";
 val _ = new_theory "Watcher";
 Theorem watcher_true: T
 Proof
-  (fn goal =>
-     let
-       val dir = valOf (OS.Process.getEnv "HOLBUILD_TOOL_CACHE_DIR")
-       val gate = TextIO.openIn (OS.Path.concat (dir, "release"))
-       val _ = TextIO.closeIn gate
-     in ACCEPT_TAC TRUTH goal end)
+  (fn goal => (wait_for_pipe "release"; ACCEPT_TAC TRUTH goal))
 QED
 val _ = export_theory ();
 """)
@@ -263,8 +262,9 @@ val _ = export_theory ();
     assert watcher["pipeline"], watcher
     tools = temp / "watcher-tools"
     tools.mkdir()
-    gate = tools / "release"
-    os.mkfifo(gate)
+    start, release = tools / "start", tools / "release"
+    os.mkfifo(start)
+    os.mkfifo(release)
     trace = temp / "watcher.trace"
     command = ["strace", "-f", "-qq", "-y", "-Z", "-e", "trace=write", "-e", "signal=none", "-o", str(trace),
                *args("WatcherTheory", watcher["input_key"], "--control-fd", "0", "--tool-cache-dir", str(tools))]
@@ -275,15 +275,20 @@ val _ = export_theory ();
                 signal.alarm(60)
                 need = json.loads(process.stdout.readline())
                 assert need["type"] == "tool_cache_need", need
-                pipe = os.readlink(f"/proc/self/fd/{process.stdout.fileno()}")
-                process.stdout.close()
                 process.stdin.write(message("tool_cache_ready", key=need["key"], found=False))
                 process.stdin.flush()
+                while not (tools / "entered").is_file():
+                    assert process.poll() is None, process.returncode
+                    time.sleep(0.02)
+                pipe = os.readlink(f"/proc/self/fd/{process.stdout.fileno()}")
+                process.stdout.close()
+                with start.open("w"):
+                    pass
                 while not any(pipe in line and "deps_loaded" in line and "EPIPE" in line
                               for line in trace.read_text().splitlines()):
                     assert process.poll() is None, (process.returncode, diagnostics.read())
                     time.sleep(0.02)
-                with gate.open("w"):
+                with release.open("w"):
                     pass
                 code = process.wait(timeout=10)
                 diagnostics.seek(0)
