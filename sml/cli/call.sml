@@ -17,6 +17,17 @@ fun aliases (first, second) =
   (OS.FileSys.compare (OS.FileSys.fileId first, OS.FileSys.fileId second) = EQUAL
    handle OS.SysErr _ => false)
 
+fun append_timing (path, entry) =
+  let
+    val flags = Posix.FileSys.O.flags [Posix.FileSys.O.append, Posix.FileSys.O.nonblock]
+    fun open_file () =
+      Posix.FileSys.createf (path, Posix.FileSys.O_WRONLY, flags, HolbuildFileLock.lock_mode ())
+    fun append fd =
+      ignore (Posix.IO.writeVec (fd, Word8VectorSlice.full (Byte.stringToBytes entry)))
+  in
+    ignore (HolbuildFileLock.with_regular_exclusive {path = path, open_file = open_file} append)
+  end
+
 fun run toolchain override args =
   let
     val (request_path, results_path) =
@@ -42,6 +53,7 @@ fun run toolchain override args =
       then raise Error "the call request and results must be separate files"
       else (check_destination (); Option.app check_timing (HolbuildToolchain.timing_log_path ()))
     val _ = check_outputs ()
+    val _ = HolbuildToolchain.timing_writer := append_timing
     val _ = HolbuildCommandSummary.command_kind := SOME "call"
     val request =
       (HolbuildCallRequest.parse (HolbuildFileUtil.read_regular_text request_path)

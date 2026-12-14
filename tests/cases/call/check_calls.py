@@ -332,6 +332,15 @@ with call(failed, "hang", result_path=overlapped_record) as child:
     with call(failed, "once", result_path=separate_results) as concurrent:
         check(concurrent, "completed", candidate, result_path=separate_results)
     assert overlapped_record.read_bytes() == prior
+    timed_results = root / "timed-results"
+    with call(
+        failed,
+        "once",
+        command_prefix=("/usr/bin/env", f"HOLBUILD_TIMING_LOG={overlapped_record}"),
+        result_path=timed_results,
+    ) as concurrent:
+        check(concurrent, "completed", candidate, result_path=timed_results)
+    assert overlapped_record.read_bytes() == prior
     child.terminate()
     check(child, "cancelled", candidate, result_path=overlapped_record)
 
