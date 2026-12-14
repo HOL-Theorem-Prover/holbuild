@@ -485,6 +485,32 @@ val fill_modules_before_child =
                 wanted : {deps : {target : string, stem : string, key : string} list,
                           loads : Base.theory_load list}}) => ())
 
+fun finish_theory project plan node (action : Base.theory_action) policy generated_metadata =
+  let
+    val root = Base.project_artifact_root project
+    val stage = TheoryActions.action_stage root action
+    val extra_output_paths = Base.source_extra_output_paths plan node
+  in
+    if ProofSetup.checks_only policy then Base.remove_tree (Checkpoints.stage_root_at root (#input_key action)) else
+    (Base.claim_extra_outputs project plan node extra_output_paths;
+    List.app
+      (fn declaration =>
+          let
+            val destination = HolbuildBuildPlan.extra_output_path node declaration
+            val staged = Base.staged_extra_output_path stage declaration
+            val matches =
+              case Base.existing_extra_output_hash destination of
+                  SOME hash => HolbuildHash.file_sha256 staged = hash
+                | NONE => false
+          in
+            if matches then () else Base.copy_binary staged destination
+          end)
+      (#extra_outputs action);
+    Base.record_materialized_extra_outputs project node extra_output_paths;
+    TheoryCache.write_local_theory_manifests plan node generated_metadata;
+    Base.remove_tree (Checkpoints.stage_root_at root (#input_key action)))
+  end
+
 fun build_theory dat_hash_cache cache_allowed policy tc project base_context plan keys toolchain_key node =
   let
     val root = Base.project_artifact_root project
@@ -523,27 +549,8 @@ fun build_theory dat_hash_cache cache_allowed policy tc project base_context pla
       Option.app (fn location => publish_local_heap location (#deps_key action) deps_loaded prior placed) heap_location
     val generated_metadata = run_action () handle e => (publish_heap (); raise e)
     val _ = publish_heap ()
-    val stage = TheoryActions.action_stage root action
-    val extra_output_paths = Base.source_extra_output_paths plan node
   in
-    if ProofSetup.checks_only policy then Base.remove_tree (Checkpoints.stage_root_at root (#input_key action)) else
-    (Base.claim_extra_outputs project plan node extra_output_paths;
-    List.app
-      (fn declaration =>
-          let
-            val destination = HolbuildBuildPlan.extra_output_path node declaration
-            val staged = Base.staged_extra_output_path stage declaration
-            val matches =
-              case Base.existing_extra_output_hash destination of
-                  SOME hash => HolbuildHash.file_sha256 staged = hash
-                | NONE => false
-          in
-            if matches then () else Base.copy_binary staged destination
-          end)
-      (#extra_outputs action);
-    Base.record_materialized_extra_outputs project node extra_output_paths;
-    TheoryCache.write_local_theory_manifests plan node generated_metadata;
-    Base.remove_tree (Checkpoints.stage_root_at root (#input_key action)))
+    finish_theory project plan node action policy generated_metadata
   end
 
 (* Deferred settlement leaves aliases for the next export to publish in parallel. *)
@@ -1195,15 +1202,23 @@ fun pipeline_enabled (options : ProofSetup.build_options) =
   not (#restore_only options) andalso not (#trknl options) andalso not (#trace_steps options) andalso
   not (#repl_on_failure options)
 
+fun pipeline_compatible policy plan node =
+  not (ProofSetup.trace_steps policy) andalso not (ProofSetup.probe_points_enabled policy) andalso
+  not (ProofSetup.repl_on_failure policy) andalso not (ProofSetup.trknl_enabled policy) andalso not (ProofSetup.checks_only policy) andalso
+  null (Base.source_extra_output_declarations plan node) andalso not (Base.always_reexecute node)
+
 fun pipelinable (options : ProofSetup.build_options) project plan node =
   let val policy = TheoryActions.checkpoint_policy_for_node options project node
   in
     (not (ProofSetup.theorem_checkpoints_enabled policy) orelse
      not (#all_checkpoints options orelse TheoryActions.force_target_node (#force_targets options) node)) andalso
-    not (ProofSetup.trace_steps policy) andalso not (ProofSetup.probe_points_enabled policy) andalso
-    not (ProofSetup.repl_on_failure policy) andalso not (ProofSetup.trknl_enabled policy) andalso not (ProofSetup.checks_only policy) andalso
-    null (Base.source_extra_output_declarations plan node) andalso not (Base.always_reexecute node)
+    pipeline_compatible policy plan node
   end
+
+fun pipelinable_machine_theory policy plan node =
+  (not (ProofSetup.theorem_saves_enabled policy) orelse
+   not (ProofSetup.checkpoint_target_enabled policy)) andalso
+  pipeline_compatible policy plan node
 
 (* Deferred proofs run in the context their goal was stated in, which needs
    the context-taking tactics of TC's HOL. *)

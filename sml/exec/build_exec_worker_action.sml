@@ -10,7 +10,7 @@ local
   structure Scheduling = HolbuildBuildExecScheduling
   structure Remote = HolbuildBuildExecRemoteClient
   structure Inputs = HolbuildBuildExecWorkerInputs
-  structure WorkerCache = HolbuildBuildExecWorkerCache
+  structure CacheMaintenance = HolbuildCacheMaintenance
   structure Diagnostics = HolbuildBuildExecWorkerDiagnostics
   structure Shared = HolbuildBuildExecSharedCheckpoints
   structure Run = HolbuildBuildExecWorkerRun
@@ -355,10 +355,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         | SOME name =>
             let
               val (deps_key, context) = Modules.tool_cache_deps_keys (#deps_key spec) cutoff
-              val key = Modules.tool_cache_key spec deps_key name
+              val key = HolbuildActionAuxKeys.tool_cache_key (Inputs.action_text_value spec "toolchain") deps_key name
               val dir = prepare_tool_cache_dir name
               val restored = phase "toolrestore" (fn () => Modules.restore_tool_cache remote (Checkpoints.share_store cache) key dir)
-              val context_key = Option.map (fn k => Modules.tool_cache_key spec k name) context
+              val context_key = Option.map (fn k => HolbuildActionAuxKeys.tool_cache_key (Inputs.action_text_value spec "toolchain") k name) context
             in
               tool_cache_restore := SOME {key = key, context_key = context_key, files = length (#files restored)};
               SOME (key, dir, restored)
@@ -516,9 +516,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       let
         val file_bytes =
           Shared.Checked.with_slot cache checkout identity (fn slot =>
-            Option.getOpt (Shared.Checked.with_retained_paths slot WorkerCache.retained_bytes, 0))
+            Option.getOpt (Shared.Checked.with_retained_paths slot CacheMaintenance.retained_bytes, 0))
           handle e => (Base.warn ("could not measure the retained checked index: " ^ General.exnMessage e); 0)
-        val host_bytes = WorkerCache.checked_store_bytes cache
+        val host_bytes = CacheMaintenance.checked_store_bytes cache
       in
         phases := ("keptfilebytes", Position.toLarge file_bytes) ::
                   ("kepthostbytes", Position.toLarge host_bytes) ::
@@ -789,7 +789,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val cone_record = if cone_records andalso light_hydrate then Option.map (Run.cone_record_path cache root tc) (#deps_bundle spec) else NONE
         val generation = Option.mapPartial (fn _ => Run.cone_generation cache) cone_record
         fun mark_cone_phase name = phases := (name, 1) :: !phases
-        fun mark_cone_bundle () = Option.app (WorkerCache.note_cone_bundle cache) (#deps_bundle spec)
+        fun mark_cone_bundle () = Option.app (CacheMaintenance.note_cone_bundle cache) (#deps_bundle spec)
         val known_cone =
           case (cone_record, generation) of
               (SOME path, SOME settled) =>
@@ -1178,7 +1178,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     and publish_outline (action : Base.theory_action) policy stage =
       let
         val logical = #logical action
-        val key = Modules.outline_action_key (#input_key action)
+        val key = HolbuildActionAuxKeys.outline_action_key (#input_key action)
         fun file name = OS.Path.concat (outline_snapshot, name)
         val _ = Modules.snapshot_outline stage logical outline_snapshot
         val dat = file (logical ^ ".dat")
@@ -1953,7 +1953,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         (* An outline that can't be restored or doesn't match the parents
            in the root is ignored: the child waits for the entry. *)
         fun arrive_outline (dep as {key, ...}, _) =
-          let val outline = Modules.outline_action_key key
+          let val outline = HolbuildActionAuxKeys.outline_action_key key
           in
             (* A copy the host kept may be of an earlier outline. *)
             HolbuildCache.remove_action cache HolbuildCacheBackend.Outline outline;
@@ -1972,7 +1972,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                        then ()
                        else if cached (#key dep) then arrive parent
                        else if pipelined andalso not (List.exists (fn k => k = #key dep) (!ignored)) andalso
-                               cached (Modules.outline_action_key (#key dep))
+                               cached (HolbuildActionAuxKeys.outline_action_key (#key dep))
                        then arrive_outline parent
                        else ())
                     late;
@@ -2142,7 +2142,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     fun sweep checkpoint_root refresh =
       let val {limit_bytes, reserve_bytes, min_free_bytes} = cache_cap
       in
-        WorkerCache.enforce_worker_cache_cap
+        CacheMaintenance.enforce_worker_cache_cap
           {cache = cache, checkpoint_root = checkpoint_root, limit_bytes = limit_bytes,
            reserve_bytes = reserve_bytes, min_free_bytes = min_free_bytes, refresh = refresh}
       end
@@ -2260,7 +2260,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       in
         (failure, t0, writer)
       end
-    val (failure, t0, writer) = WorkerCache.with_action_root_lock cache run_locked
+    val (failure, t0, writer) = HolbuildBuildExecWorkerCache.with_action_root_lock cache run_locked
     val _ = close_record_locks ()
     (* "busy" means an earlier action still holds the post-result lock.
        "cancelled" means the worker stopped this action. "unscheduled" means no

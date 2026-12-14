@@ -194,13 +194,6 @@ fun module_writer_script {output, base_state, base_theories, call} =
    the store (named by the HOL directory, whose module helper writes the
    modules) and by the theory's .dat.  The entry lists the one module
    file, under the name HOL gave it. *)
-val module_remote_header = "holbuild-theory-module-v2"
-
-fun module_remote_key {toolchain, store, wanted, dat_sha256} =
-  HolbuildHash.string_sha256
-    (KV.render [module_remote_header, "toolchain=" ^ toolchain, "store=" ^ store,
-                "module=" ^ wanted, "dat-sha256=" ^ dat_sha256])
-
 (* Publishing may go on this long past the writer's deadline: the worker
    kills exec-action 20 s after module_writer_budget. *)
 val module_publish_grace = Time.fromSeconds 10
@@ -344,7 +337,7 @@ fun converge_modules remote {store, staging, modules, deadline} =
       if install_module store {src = OS.Path.concat (staging, file), name = file}
       then count (fn () => installed := file :: !installed) else ()
     fun fall_back file = (if remote_required then () else install_own file; NONE)
-    fun manifest file sha = Shared.shared_manifest module_remote_header NONE [("file", sha, file)]
+    fun manifest file sha = Shared.shared_manifest HolbuildActionAuxKeys.module_remote_header NONE [("file", sha, file)]
     fun lookup key = revalidate_module_action remote key
     fun upload file =
       let
@@ -465,7 +458,7 @@ fun module_remote_keys _ _ [] = []
       in
         ListPair.mapEq
           (fn ((wanted, _), sha) =>
-              (wanted, module_remote_key {toolchain = toolchain, store = Base.module_store_id (#holdir tc),
+              (wanted, HolbuildActionAuxKeys.module_remote_key {toolchain = toolchain, store = Base.module_store_id (#holdir tc),
                                           wanted = wanted, dat_sha256 = sha}))
           (missing, shas)
       end
@@ -857,7 +850,11 @@ fun worth_writing base_theories missing =
 
 fun not_worth missing = WriterNotRun (if null missing then "covered" else "threshold")
 
-fun write_missing_modules remote root tc ({expected, theories, base_theories} : module_expectations) deadline =
+datatype module_transport =
+    RemoteModules of HolbuildRemoteCache.t
+  | LocalModules
+
+fun write_missing_modules transport root tc ({expected, theories, base_theories} : module_expectations) deadline =
   let
     val store = Base.module_store tc
     (* The store's files when the writer's gate last listed them, and
@@ -961,7 +958,10 @@ fun write_missing_modules remote root tc ({expected, theories, base_theories} : 
         val keys = module_remote_keys root tc missing
           handle e => (Base.warn ("theory modules not fetched: " ^ General.exnMessage e); [])
         val _ =
-          let
+          case transport of
+              LocalModules => ()
+            | RemoteModules remote =>
+          (let
             val {probes, installed, ...} =
               fetch_published_modules remote
                 {store = store, staging = output, wanted = keys,
@@ -970,7 +970,7 @@ fun write_missing_modules remote root tc ({expected, theories, base_theories} : 
             probed := probes;
             fetched := installed
           end
-          handle e => Base.warn ("theory modules not fetched: " ^ General.exnMessage e)
+          handle e => Base.warn ("theory modules not fetched: " ^ General.exnMessage e))
         val still = missing_now ()
         fun store_written () =
           let
@@ -1002,9 +1002,15 @@ fun write_missing_modules remote root tc ({expected, theories, base_theories} : 
               else List.filter (fn file => install_module store {src = OS.Path.concat (output, file), name = file})
                      local_only
             val result =
-              converge_modules remote
-                {store = store, staging = output, modules = keyed,
-                 deadline = Time.+ (deadline, module_publish_grace)}
+              case transport of
+                  RemoteModules remote =>
+                    converge_modules remote {store = store, staging = output, modules = keyed,
+                                              deadline = Time.+ (deadline, module_publish_grace)}
+                | LocalModules =>
+                    let fun install (file, _) =
+                          if install_module store {src = OS.Path.concat (output, file), name = file}
+                          then SOME file else NONE
+                    in {installed = List.mapPartial install keyed, won = [], published = 0} end
             val _ = installed := unkeyed @ #installed result
             val _ = fetched := !fetched + length (#won result)
             val _ = published := #published result
@@ -1048,6 +1054,28 @@ fun write_missing_modules remote root tc ({expected, theories, base_theories} : 
      published = !published, trace = module_store_trace {files = !listing, expected = expected_names, run = !run}}
   end
 
+fun local_module_store root tc wanted {need, written} =
+  if not (Shared.module_writer_supported tc) then fn () => ()
+  else
+    let
+      val cone as {expected, ...} = expected_modules (fn _ => NONE) root tc wanted
+      val store = Base.module_store tc
+      fun listing () = map OS.Path.file (HolbuildCache.children store)
+      val keys = module_remote_keys root tc (missing_modules (listing ()) expected)
+      val _ = List.app need keys
+      val stocked = stored_parts (listing ())
+      val missing = List.filter (fn (name, _) => not (Binaryset.member (stocked, name))) keys
+      fun notify files (name, key) =
+        case List.find (fn file => theory_part file = SOME name) files of
+            SOME file => written (key, OS.Path.concat (store, file))
+          | NONE => ()
+    in
+      fn () =>
+        (ignore (write_missing_modules LocalModules root tc cone
+                   (Time.+ (Time.now (), module_writer_budget)));
+         List.app (notify (listing ())) missing)
+    end
+
 fun no_module_write why =
   {installed = 0, missing = 0, probed = 0, fetched = 0, published = 0,
    trace = " modules_writer=none:" ^ why}
@@ -1067,7 +1095,7 @@ fun module_write_result preparation_ms f =
 fun fill_module_store remote root tc wanted deadline =
   module_write_result 0 (fn () =>
     if Shared.module_writer_supported tc then
-      write_missing_modules remote root tc (expected_modules (fn _ => NONE) root tc wanted) deadline
+      write_missing_modules (RemoteModules remote) root tc (expected_modules (fn _ => NONE) root tc wanted) deadline
     else no_module_write "unsupported")
 
 fun prepare_module_writer remote tc cone =
@@ -1087,7 +1115,7 @@ fun prepare_module_writer remote tc cone =
     fun write root deadline =
       module_write_result preparation_ms (fn () =>
         if not (Shared.module_writer_supported tc) then no_module_write "unsupported"
-        else if stage then write_missing_modules remote root tc (refresh_base_theories tc expectations) deadline
+        else if stage then write_missing_modules (RemoteModules remote) root tc (refresh_base_theories tc expectations) deadline
         else {installed = 0, missing = length missing, probed = 0, fetched = 0, published = 0,
               trace = module_store_trace {files = files, expected = map #1 expected, run = not_worth missing}})
   in
@@ -1213,7 +1241,6 @@ fun prefetch_modules remote root tc cone =
    each file whole (to a temporary name, then renamed), as a failed build's
    files are published too; a link or special file there fails the
    publish.  Neither step fails the action: the child starts empty, or the cache keeps its entry. *)
-val tool_cache_header = "holbuild-tool-cache-v1"
 val tool_cache_max_files = 16
 val tool_cache_max_bytes = 256 * 1024 * 1024
 
@@ -1222,11 +1249,6 @@ fun tool_cache_deps_keys spec_key (cutoff : HolbuildBuildExecWorkerRun.early_cut
   case cutoff of
       SOME {deps_output_key, deps_key, ...} => (deps_output_key, SOME deps_key)
     | NONE => (spec_key, NONE)
-
-fun tool_cache_key (spec : Inputs.action_spec) deps_key name =
-  HolbuildHash.string_sha256
-    (KV.join [tool_cache_header, "name=" ^ name, "deps_key=" ^ deps_key,
-              "toolchain=" ^ Inputs.action_text_value spec "toolchain"])
 
 fun tool_cache_failure (Base.Error msg) = msg
   | tool_cache_failure e = General.exnMessage e
@@ -1347,7 +1369,7 @@ fun publish_tool_cache stop remote store key dir {files = restored, lost, stale}
              handle Base.Error _ => [])
         | _ => []
     fun manifest files =
-      Shared.shared_manifest tool_cache_header NONE
+      Shared.shared_manifest HolbuildActionAuxKeys.tool_cache_header NONE
         (map (fn name => ("file", #2 (valOf (List.find (fn (n, _) => n = name) files)), name))
              (Checkpoints.sort_strings (map #1 files)))
   in
@@ -1398,8 +1420,6 @@ val ahead_poll_interval = Time.fromSeconds 2
    loaded; else the child is ahead-abandoned and builds again plain.  A
    pipelined build whose dependencies are all built that fails in a way a
    plain build might not builds again plain in the same action. *)
-fun outline_action_key input_key = HolbuildHash.string_sha256 (KV.render ["holbuild-outline-v1", input_key])
-
 (* Copies into SNAPSHOT the outline that the theory child in STAGE
    published, and its load metadata, while the child may still write the
    stage: only regular files, from the outline's own directory. *)

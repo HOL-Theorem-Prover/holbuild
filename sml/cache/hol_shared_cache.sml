@@ -502,7 +502,8 @@ fun analyser_key_material () =
 
 fun analyser_key () = HolbuildHash.string_sha256 (analyser_key_material ())
 fun analyser_path_for_toolchain_key k = analyser_bin_for_key k (analyser_key ())
-fun analyser_path_for_holdir holdir = analyser_path_for_toolchain_key (Path.file (Path.dir holdir))
+fun analyser_path_for_holdir holdir =
+  Path.concat (Path.dir holdir, "analysers/" ^ analyser_key () ^ "/bin/holbuild-hol-analyser")
 
 (* The analyser's answers depend on the HOL sources it is compiled against and
    on its own sources.  Not on the kernel variant or the build sequence, so

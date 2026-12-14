@@ -24,6 +24,8 @@ fun show_global () = print
   \  run [--from THEORY] [ARG ...]   Run HOL with project context\n\
   \  context [--trknl]          Show resolved project context\n\n\
   \Inspection and advanced commands:\n\
+  \  plan --json [TARGET ...]     Print a machine-readable theory plan\n\
+  \  run-theory --target THEORY  Execute one planned theory locally\n\
   \  execution-plan T:[KIND:]NAME Inspect proof-step execution plan\n\
   \  check SELECTOR ...          Check for cheats, oracles, axioms and hypotheses\n\
   \  buildhol                    Build/reuse declared HOL and print its path\n\
@@ -120,6 +122,12 @@ fun hol_session_text command intro =
   \applies, and theories built by `build --skip-proof-steps` are reused.\n\n\
   \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
 
+val theory_run_options =
+    "Run options: --holdir PATH, --trknl, --tactic-timeout SECONDS|none,\n\
+    \  --skip-proof-steps, --check-only, --skip-checkpoints,\n\
+    \  --no-checkpoint-saves, --probes-may-follow\n\
+    \"
+
 fun command_text "build" =
     "Usage:\n\
     \  holbuild [GLOBAL OPTIONS] [build] [OPTIONS] [TARGET ...]\n\n\
@@ -208,6 +216,24 @@ fun command_text "build" =
     \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
   | command_text "repl" = hol_session_text "repl" "Start HOL REPL"
   | command_text "run" = hol_session_text "run" "Run HOL"
+  | command_text "plan" =
+    "Usage:\n\
+    \  holbuild [GLOBAL OPTIONS] plan --json [RUN OPTIONS] [TARGET ...]\n\
+    \Print a single JSON line with theory inputs, keys and direct dependencies.\n\
+    \" ^ theory_run_options ^
+    "See man holbuild for details.\n"
+  | command_text "run-theory" =
+    "Usage:\n\
+    \  holbuild [GLOBAL OPTIONS] run-theory --target THEORY --input-key SHA256\n\
+    \    --event-fd N [--control-fd N] [--late-parent THEORY]... [RUN OPTIONS]\n\
+    \Run one planned theory against the local cache. Events use the named\n\
+    \descriptor (1 for stdout). Control messages use the optional input\n\
+    \descriptor. Late parents require a control descriptor.\n\
+    \Takes the run options of plan and also --max-heap MB, --force=theory,\n\
+    \  --checkpoint-target, --allow-cache-timeout-discrepancy, --tool-cache-dir PATH,\n\
+    \  --scratch-input FILE (repeatable).\n\
+    \" ^ theory_run_options ^
+    "See man holbuild for details.\n"
   | command_text "execution-plan" =
     "Usage:\n\
     \  holbuild [GLOBAL OPTIONS] execution-plan THEORY:NAME\n\
@@ -431,6 +457,8 @@ fun command_text "build" =
     \  --max-checkpoints-gb GB\n\
     \  --clean-only        project state only\n\
     \  --cache-only        global cache only; no project needed\n\
+    \  --cache-limit-gb GB     size cap with --cache-only\n\
+    \  --cache-min-free-gb GB  free disk floor with --cache-limit-gb\n\
     \  --toolchains-only   installed HOL toolchains only; no project needed\n\n\
     \The --*-only options are mutually exclusive.\n\n\
     \Global options: see `holbuild --help`. Full reference: man holbuild.\n"

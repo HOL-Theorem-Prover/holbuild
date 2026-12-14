@@ -43,7 +43,7 @@ val exact_id = HolbuildHash.string_sha256 (h1 ^ "\n" ^ HolbuildToolchain.toolcha
 val _ = check "unexpected store path"
           (Base.module_store (tc "h1") = OS.Path.concat (Base.module_stores (), "v5-" ^ exact_id));
 val _ = check "the remote key of a module changed"
-          (Modules.module_remote_key {toolchain = "t", store = Base.module_store_id "/h1", wanted = "w", dat_sha256 = "d"} =
+          (HolbuildActionAuxKeys.module_remote_key {toolchain = "t", store = Base.module_store_id "/h1", wanted = "w", dat_sha256 = "d"} =
            HolbuildHash.string_sha256
              ("holbuild-theory-module-v2\ntoolchain=t\nstore=" ^ HolbuildHash.string_sha256 "/h1" ^
               "\nmodule=w\ndat-sha256=d\n"));

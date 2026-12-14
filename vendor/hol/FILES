@@ -27,3 +27,7 @@ src/portableML/Redblackset.sig
 src/portableML/Redblackset.sml
 src/portableML/Redblackmap.sig
 src/portableML/Redblackmap.sml
+src/portableML/json/JSON.sml
+src/portableML/json/JSONSource.sml
+src/portableML/json/JSONParser.sig
+src/portableML/json/JSONParser.sml

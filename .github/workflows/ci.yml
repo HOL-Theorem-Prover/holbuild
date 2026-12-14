@@ -220,7 +220,7 @@ jobs:
           HOLBUILD_TEST_REQUIRE_SHARED_PROOF_STEP_PLAN: '1'
           HOLBUILD_TEST_REQUIRE_TACTIC_LEAF_SOURCE: '1'
         run: >-
-          tests/run.sh theory-modules basic-theory checkpoint-extra-inputs termination-diagnostics
+          tests/run.sh theory-modules local-theory-commands basic-theory checkpoint-extra-inputs termination-diagnostics
           checkpoint-recovery exec-action exec-action-share-heaps exec-action-share-heaps-forged exec-action-last-host-record exec-action-answer-before-upload
           deps-heap-modules
           preload-large-theory-sharing source-load-timing pipeline-suspend-groups local-proof-steps check-promote-modules theory-module-refusal

@@ -1065,6 +1065,8 @@ val script_start_file = "holbuild-script-start.sml"
 val generated_script_file = ".hol/holbuild-script.sml"
 val script_active_file = ".hol/holbuild-script-active"
 val script_finished_file = ".hol/holbuild-script-finished"
+val deps_loaded_marker = ".hol/holbuild-deps-loaded"
+val mark_deps_loaded = ref false
 
 fun write_theory_script_start time_declarations path source_file =
   (* QUse checks for parse errors after evaluating the translated declaration.
@@ -1076,6 +1078,9 @@ fun write_theory_script_start time_declarations path source_file =
   write_text path (String.concatWith "\n" (
     [phase_mark_line "holscriptstart",
      "val HolbuildQUseFailOnError = ref false;"] @
+    (if !mark_deps_loaded then
+       ["val _ = TextIO.closeOut (TextIO.openOut " ^ HolbuildToolchain.sml_string deps_loaded_marker ^ ");"]
+     else []) @
     (if time_declarations then ["val HolbuildAbortDeclaration = ref (fn () => ());"] else []) @
     [if_structure_has "QUse" ["failOnError"] "val HolbuildQUseFailOnError = QUse.failOnError;",
      "val _ = let",

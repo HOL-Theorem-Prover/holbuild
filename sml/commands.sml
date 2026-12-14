@@ -61,7 +61,7 @@ fun dispatch identity_context toolchain jobs args =
 
 fun dispatch_with_options identity_context
     {holdir, source_dir, cache_dir, remote_cache, jobs, maxheap, prefetch_concurrency, json, verbosity} args =
-  (HolbuildStatus.set_json_mode json;
+  (HolbuildStatus.set_json_mode (json andalso (case args of "plan" :: _ => false | "run-theory" :: _ => false | _ => true));
    HolbuildStatus.set_verbosity verbosity;
    HolbuildStatus.set_retain_debug_artifacts false;
    Option.app HolbuildProject.set_source_dir source_dir;
@@ -73,6 +73,8 @@ fun dispatch_with_options identity_context
    case args of
        (* Workers use this to check trust before a release's first action. *)
        ["sandbox-check"] => ignore (HolbuildActionSandbox.trusted_repositories ())
+     | "plan" :: rest => Build.machine_plan_command json holdir maxheap jobs rest
+     | "run-theory" :: rest => HolbuildCliRunTheory.run holdir maxheap jobs rest
      | "gc" :: rest => (reject_json "gc"; HolbuildCliGc.run Project.load rest)
      | "cache" :: rest => (reject_json "cache"; HolbuildCliGc.cache rest)
      | "import" :: rest => (reject_json "import"; HolbuildCliArchive.import rest)

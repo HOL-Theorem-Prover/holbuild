@@ -66,7 +66,7 @@ outside=$tmpdir/outside
 mkdir "$outside"
 complete "$outside" none ""
 expect none action-spec build buildhol cache check clean context exec-action executable \
-  execution-plan export gc heap import repl run run-action
+  execution-plan export gc heap import plan repl run run-action run-theory
 complete "$outside" prefix b
 expect prefix build buildhol
 complete "$outside" global --v
@@ -91,6 +91,13 @@ complete "$outside" half-typed --source-dir
 require_grep "^--source-dir$" "$tmpdir/half-typed.out"
 complete "$outside" no-project build ""
 expect no-project
+complete "$outside" plan-max-heap plan --max-h
+expect plan-max-heap
+complete "$outside" plan-timeout plan --tactic-timeout ""
+expect plan-timeout none
+complete "$outside" run-theory-keys run-theory --input
+expect run-theory-keys --input-key
+
 
 # Every option offered for a command is in its --help (action-spec takes
 # build's options), and every global one in holbuild --help.

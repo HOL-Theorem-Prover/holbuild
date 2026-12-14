@@ -3,7 +3,7 @@ use "sml/holbuild-script.sml";
 
 structure Checked = HolbuildBuildExecSharedCheckpoints.Checked;
 structure Storage = HolbuildBuildExecCheckpointStorage;
-structure WorkerCache = HolbuildBuildExecWorkerCache;
+structure WorkerCache = HolbuildCacheMaintenance;
 structure Inputs = HolbuildBuildExecWorkerInputs;
 structure Base = HolbuildBuildExecBase;
 structure Actions = HolbuildBuildExecTheoryActions;

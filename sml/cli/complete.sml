@@ -37,6 +37,10 @@ val build_cache_valued =
    ("--checkpoint-seconds", Nothing),
    ("--tool-cache", Nothing), ("--scratch-input", Nothing)]
 
+val theory_run_flags =
+  ["--trknl", "--skip-proof-steps", "--check-only", "--skip-checkpoints", "--no-checkpoint-saves", "--probes-may-follow"]
+val theory_run_valued = [("--holdir", Nothing), ("--tactic-timeout", Words ["none"])]
+
 fun command name : command =
   case name of
       "build" =>
@@ -45,6 +49,12 @@ fun command name : command =
                  build_cache_flags,
          valued = build_cache_valued @ remote_valued @ [("--priority", Nothing), ("--batch-deadline", Nothing), ("--attach", Nothing)],
          operands = Targets}
+    | "plan" => {flags = theory_run_flags, valued = theory_run_valued, operands = Targets}
+    | "run-theory" =>
+        {flags = ["--checkpoint-target", "--force=theory", "--allow-cache-timeout-discrepancy"] @ theory_run_flags,
+         valued = theory_run_valued @ [("--target", Theories), ("--input-key", Nothing),
+                   ("--event-fd", Nothing), ("--control-fd", Nothing), ("--late-parent", Theories),
+                   ("--tool-cache-dir", Nothing), ("--scratch-input", Nothing)], operands = Nothing}
     | "action-spec" =>
         {flags = ["--upload", "--remote-only"] @ build_cache_flags, valued = build_cache_valued, operands = Targets}
     | "context" => {flags = ["--trknl"], valued = [], operands = Nothing}
@@ -64,7 +74,8 @@ fun command name : command =
     | "import" => {flags = [], valued = [], operands = Nothing}
     | "gc" =>
         {flags = ["--clean-only", "--cache-only", "--toolchains-only"],
-         valued = [("--retention-days", Nothing), ("--max-checkpoints-gb", Nothing)], operands = Nothing}
+         valued = [("--retention-days", Nothing), ("--max-checkpoints-gb", Nothing),
+                   ("--cache-limit-gb", Nothing), ("--cache-min-free-gb", Nothing)], operands = Nothing}
     | "cache" => {flags = [], valued = [], operands = Nothing}
     | "exec-action" =>
         {flags = ["--share-heaps", "--share-deps-heap", "--sweep-only", "--last-host", "--answer-before-upload",
@@ -169,10 +180,14 @@ fun names_for names =
     | _ => project_names (HolbuildProject.discover ()) names handle _ => []
 
 fun options command_opt =
-  global_flags @ map #1 global_valued @ ["--help"] @
+  let val globals = if command_opt = SOME "plan" then List.filter (fn (name, _) => name <> "--max-heap") global_valued
+                    else global_valued
+  in
+  global_flags @ map #1 globals @ ["--help"] @
   (case command_opt of
        SOME name => #flags (command name) @ map #1 (#valued (command name))
      | NONE => ["--version"])
+  end
 
 fun candidates ["--version", current] = List.filter (String.isPrefix current) ["--json"]
   | candidates ("--version" :: _) = []

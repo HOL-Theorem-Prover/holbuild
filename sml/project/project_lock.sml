@@ -83,6 +83,14 @@ fun with_held_lock lock f =
 
 fun with_lock project command f = with_held_lock (acquire project command) f
 
+fun with_lock_wait project command f =
+  let
+    fun wait () =
+      case try_acquire project command of
+          SOME lock => lock
+        | NONE => (OS.Process.sleep (Time.fromMilliseconds 50); wait ())
+  in with_held_lock (wait ()) f end
+
 (* NONE, without running f, while another process holds the lock. *)
 fun try_with_lock project command f =
   Option.map (fn lock => with_held_lock lock f) (try_acquire project command)
