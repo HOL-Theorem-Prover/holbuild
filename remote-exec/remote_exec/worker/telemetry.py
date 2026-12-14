@@ -92,10 +92,11 @@ class _HeldCharge:
     bytes: int
     age: float
 
-    def session(self) -> int | None:
-        with contextlib.suppress(ProcessLookupError, ValueError):
-            return os.getsid(int(self.path.name.split("-")[1], 16))
-        return None
+
+def lease_session(name: str) -> int | None:
+    with contextlib.suppress(ProcessLookupError, ValueError, OverflowError):
+        return os.getsid(int(name.split("-")[1], 16))
+    return None
 
 
 def _locked_files(paths: Iterator[Path]) -> Iterator[tuple[Path, IO[str]]]:
@@ -148,7 +149,7 @@ class CheckMemory:
 
     def _shortfall(self, memory: HostMemory) -> str | None:
         leases = list(_held_charges(self.directory.glob("lease-*")))
-        sessions = {lease.session() for lease in leases}
+        sessions = {lease_session(lease.path.name) for lease in leases}
         starting = _starting_bytes(leases)
         for path, file in _locked_files(self.directory.glob("pending-start-*")):
             if int(file.read()) in sessions:
@@ -208,7 +209,7 @@ class PendingStart:
             while process.poll() is None:
                 with _directory_lock(directory):
                     if not self.path.exists() or any(
-                        lease.session() == process.pid for lease in _held_charges(directory.glob("lease-*"))
+                        lease_session(lease.path.name) == process.pid for lease in _held_charges(directory.glob("lease-*"))
                     ):
                         self.close()
                         return
