@@ -544,6 +544,11 @@ def answer(e):
     if e["type"] == "module_need":
         return message("module_ready", key=e["key"], found=False)
 
+has_modules = Path(holdir, "tools-poly/poly/theory_modules.ML").is_file()
+if has_modules:
+    for file in cache.glob("theory-modules/*/*-Parent-*.pmo"):
+        file.unlink()
+
 code, tool_events, diagnostics = controlled(
     "ChildTheory", child, "--tool-cache-dir", str(tool_cache),
     "--scratch-input", str(scratch), react=answer)
@@ -552,13 +557,14 @@ assert (tool_cache / "message").read_text() == scratch.read_text()
 need = next(e for e in tool_events if e["type"] == "tool_cache_need")
 written = next(e for e in tool_events if e["type"] == "tool_cache_written")
 assert written["key"] == need["key"] and written["files"] == ["message"]
-if Path(holdir, "tools-poly/poly/theory_modules.ML").is_file():
+if has_modules:
     needs = {e["key"] for e in tool_events if e["type"] == "module_need" and e["name"].startswith("Middle-")}
     writes = [e for e in tool_events if e["type"] == "module_written" and e["key"] in needs]
     assert writes and all(Path(e["path"]).is_file() for e in writes), (needs, diagnostics)
     middle_module = writes[0]
-    parent_module = next(e for e in tool_events
-                         if e["type"] == "module_written" and Path(e["path"]).name.startswith("Parent-"))
+    parent_key = next(e["key"] for e in tool_events
+                      if e["type"] == "module_need" and e["name"].startswith("Parent-"))
+    parent_module = next(e for e in tool_events if e["type"] == "module_written" and e["key"] == parent_key)
     Path(middle_module["path"]).unlink()
 
     def evict_before_writer(e):
