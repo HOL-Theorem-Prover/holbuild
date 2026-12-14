@@ -522,7 +522,8 @@ with (temp / "alternate-events").open("w+") as wire:
 tool_cache = temp / "tools"
 scratch = temp / "scratch"
 scratch.write_text("cache tool input")
-Path("src/ChildScript.sml").write_text("""open HolKernel Parse boolLib bossLib MiddleTheory;
+child_script = Path("src/ChildScript.sml")
+child_script.write_text("""open HolKernel Parse boolLib bossLib MiddleTheory;
 val _ = new_theory "Child";
 val dir = valOf (OS.Process.getEnv "HOLBUILD_TOOL_CACHE_DIR");
 val input = TextIO.openIn (valOf (OS.Process.getEnv "HOLBUILD_SCRATCH_INPUT"));
@@ -572,10 +573,16 @@ if has_modules:
             Path(parent_module["path"]).unlink()
         return answer(e)
 
+    # A new input key keeps this run on the speculative path, where the
+    # post-build writer owns module installation.
+    child_script.write_text(child_script.read_text().replace("child_tool_true:", "child_tool_again:"))
+    changed_child = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "ChildTheory"]))["nodes"][-1]
+    assert changed_child["pipeline"] and changed_child["input_key"] != child, changed_child
     code, events, diagnostics = controlled(
-        "ChildTheory", child, "--force=theory", "--tool-cache-dir", str(tool_cache),
+        "ChildTheory", changed_child["input_key"], "--tool-cache-dir", str(tool_cache),
         "--scratch-input", str(scratch), react=evict_before_writer)
     assert code == 0, (code, events, diagnostics)
+    assert any(e["type"] == "outline_ready" for e in events), events
     assert any(e["type"] == "module_need" and e["key"] == middle_module["key"] for e in events), events
     assert not any(e["type"] == "module_need" and e["key"] == parent_module["key"] for e in events), events
     assert parent_module in events and Path(parent_module["path"]).is_file(), events
