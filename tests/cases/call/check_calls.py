@@ -267,6 +267,20 @@ for prefix in (supervisor, timing_override):
     assert captured == saved_results, captured
     assert rejected != 0
 
+for args in (
+    ["call", "--request", str(request)],
+    ["--json", "call", "--request", str(request), "--results", str(results)],
+):
+    rejected = subprocess.run(
+        [*supervisor, binary, *args],
+        cwd=project,
+        capture_output=True,
+        timeout=5,
+        check=False,
+    )
+    assert rejected.returncode != 0, rejected
+    assert guarded_results.read_bytes() == saved_results
+
 saved_request = request.read_bytes()
 with call(failed, "once", result_path=result_parent / request.name) as child:
     rejected = child.wait(timeout=30)

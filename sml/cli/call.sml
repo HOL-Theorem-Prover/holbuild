@@ -1,5 +1,5 @@
 structure HolbuildCliCall : sig
-  val run : ((unit -> unit) -> HolbuildToolchain.t) -> string list -> unit
+  val run : ((unit -> unit) -> HolbuildToolchain.t) -> string option -> string list -> unit
 end =
 struct
 
@@ -17,16 +17,14 @@ fun aliases (first, second) =
   (OS.FileSys.compare (OS.FileSys.fileId first, OS.FileSys.fileId second) = EQUAL
    handle OS.SysErr _ => false)
 
-fun run toolchain args =
+fun run toolchain override args =
   let
     val (request_path, results_path) =
       case args of
           ["--request", request, "--results", results] => (request, results)
         | _ => raise Error "usage: holbuild call --request FILE --results FILE"
     val destination = HolbuildCommandSummary.destination
-    val override = !destination
     val record_path = Option.getOpt (override, results_path ^ ".command.json")
-    val _ = destination := NONE
     fun aliases_call_file path = aliases (request_path, path) orelse aliases (results_path, path)
     fun check_destination () =
       if aliases_call_file record_path

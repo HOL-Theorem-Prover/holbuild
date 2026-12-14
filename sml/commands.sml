@@ -60,7 +60,7 @@ fun dispatch identity_context toolchain jobs args =
             raise HolbuildBuildPlan.UnknownTarget
                     (target, if target = cmd then command_names @ candidates else candidates)
 
-fun dispatch_with_options identity_context
+fun dispatch_with_options identity_context call_record
     {holdir, source_dir, cache_dir, remote_cache, jobs, maxheap, prefetch_concurrency, json, verbosity} args =
   (HolbuildStatus.set_json_mode json;
    HolbuildStatus.set_verbosity verbosity;
@@ -79,7 +79,7 @@ fun dispatch_with_options identity_context
      | "import" :: rest => (reject_json "import"; HolbuildCliArchive.import rest)
      | "buildhol" :: rest => Project.buildhol holdir jobs rest
      | "call" :: (rest as "--request" :: _) =>
-         (reject_json "call"; HolbuildCliCall.run (Project.call_toolchain holdir maxheap) rest)
+         (reject_json "call"; HolbuildCliCall.run (Project.call_toolchain holdir maxheap) call_record rest)
      | "exec-action" :: rest =>
          (reject_json "exec-action"; Project.reject_holdir holdir;
           HolbuildCliExecAction.run Build.build_iteration_error_message maxheap jobs rest)
@@ -130,6 +130,11 @@ fun main raw_args =
      val ((cooperate_dir, machine_max_mem, child_charge), raw_args, cooperation_args) =
        Options.parse_cooperation_options raw_args
      val (options, args, global_args) = Options.parse_global_options raw_args
+     val call_record =
+       case args of
+           "call" :: "--request" :: _ =>
+             !HolbuildCommandSummary.destination before HolbuildCommandSummary.destination := NONE
+         | _ => NONE
      val identity_context =
        [Int.toString (length cooperation_args), Int.toString (length global_args)] @
        cooperation_args @ global_args
@@ -149,7 +154,7 @@ fun main raw_args =
      val _ = Options.reject_runtime_options runtime_options args
    in
      Options.configure_cooperation cooperate_dir machine_max_mem child_charge (#maxheap options);
-     dispatch_with_options identity_context options args;
+     dispatch_with_options identity_context call_record options args;
      HolbuildCommandSummary.exit_code := 0
    end)
   handle Thread.Interrupt => (interrupted := true; HolbuildToolchain.cleanup_active_children (); err "interrupted")
