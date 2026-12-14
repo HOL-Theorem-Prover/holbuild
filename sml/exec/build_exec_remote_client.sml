@@ -670,20 +670,23 @@ fun theory_keys_depending_on (options : ProofSetup.build_options) tc project pla
     map key_of (List.filter (fn node => is_theory_node node andalso depends node) (HolbuildBuildPlan.selected_nodes plan))
   end
 
-(* Drops the local cache's entry for key when its outputs differ from the
-   remote cache's, so that the next restore takes the remote's; true when it
-   dropped it. *)
+(* Confirm a mismatch at the origin before discarding a local entry. *)
 fun drop_local_copy_if_stale remote key =
   let val cache = HolbuildCache.cache_root ()
   in
     case HolbuildCache.get_action cache key of
         NONE => false
       | SOME mine =>
-          case HolbuildRemoteCache.get_action remote key of
-              NONE => false
-            | SOME theirs =>
-                not (TheoryCache.cache_manifest_outputs_equal key mine theirs handle _ => false) andalso
-                TheoryCache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Mismatch key mine
+          let
+            fun differs () =
+              case HolbuildRemoteCache.get_action remote key of
+                  NONE => false
+                | SOME theirs => not (TheoryCache.cache_manifest_outputs_equal key mine theirs handle _ => false)
+          in
+            differs () andalso
+            (HolbuildRemoteCache.reads_revalidate () orelse HolbuildRemoteCache.revalidating differs) andalso
+            TheoryCache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Mismatch key mine
+          end
   end
 
 fun drop_local_cache_entries keys =

@@ -2178,13 +2178,13 @@ Here `lines` joins the records with newlines and ends with a newline.
 The output records are `theory-file <path> <digest>` for each dependency's
 `.dat` and then each dependency's `.sig`, `.sml`, `.ui` and `.uo`, followed
 by `library <path> <sha256>` and `lib <target> <stem> <suffix> <loads...>`
-records from the spec. A `.dat`
-uses the digest from its generated theory source, or its SHA-1 if that
-digest is unavailable. The other files use SHA-256. An edit that leaves
-these records unchanged keeps the same entry. If the worker cannot compute
-early cutoff, it uses the input-based `deps-key` from the spec. The digest
-includes paths under the action root, so workers use the same action-root
-path to share an entry.
+records from the spec. Theory paths are relative to the action root. A
+`.dat` uses the digest from its generated theory source, or its SHA-1 if
+that digest is unavailable. The other files use SHA-256, with the action
+root prefix stripped from lines in `.ui` and `.uo` files before hashing.
+An edit that leaves these records unchanged keeps the same entry. If the
+worker cannot compute early cutoff, it uses the input-based `deps-key`
+from the spec.
 
 The worker keeps the entry's files in its host store
 (`<cache root>/checkpoint-store`), so it fetches each from the remote cache

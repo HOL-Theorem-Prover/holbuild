@@ -174,7 +174,9 @@ fun options command_opt =
        SOME name => #flags (command name) @ map #1 (#valued (command name))
      | NONE => ["--version"])
 
-fun candidates words =
+fun candidates ["--version", current] = List.filter (String.isPrefix current) ["--json"]
+  | candidates ("--version" :: _) = []
+  | candidates words =
   let
     val (finished, current) =
       case rev words of

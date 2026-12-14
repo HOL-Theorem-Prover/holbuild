@@ -1553,6 +1553,30 @@ write_theories json
 run follow-json 0 --json build --remote-exec "$coordinator" --remote-only BTheory
 json_events follow-json $'node_finished ATheory\nnode_finished BTheory\nbuild_finished'
 
+# The export can see an older v4 entry whose SML names a checkout-specific
+# .dat. The worker requests the missing parent and the next batch rebuilds it.
+portable_project=$tmpdir/portable-seed
+portable_cache=$tmpdir/portable-seed-cache
+write_simple_project "$portable_project" rxportable
+project=$portable_project write_theories portable-parent
+link_hol_toolchain_cache "$portable_cache"
+HOLBUILD_CACHE=$portable_cache project=$portable_project run portable-seed 0 build ATheory
+portable_key=$(sed -n 's/^input_key=//p' "$portable_project/.holbuild/dep/rxportable/src/AScript.sml.key")
+portable_ac=$remote_root/ac/$(exec_action_cache_key "$portable_key")
+cp "$portable_ac" "$tmpdir/portable-action"
+python3 "$HOLBUILD_ROOT/tests/fixtures/rewrite_cached_dat_load.py" \
+  "$portable_cache" "$portable_key" '"/former-checkout/ATheory.dat"'
+python3 "$HOLBUILD_ROOT/tests/fixtures/remote_cache_entry.py" \
+  "$portable_cache" "$portable_key" "$remote_root/cas" "$portable_ac"
+copy_project_sources "$portable_project" "$tmpdir/portable-client"
+project=$tmpdir/portable-client run portable-recovery 0 build --remote-exec "$coordinator" --remote-only BTheory
+require_grep "still missing theory $portable_key .*resubmitting with 1 theories rebuilt or rechecked" \
+  "$tmpdir/portable-recovery.log"
+printf '%s\n' 'rxportable:BTheory status=failed' 'rxportable:ATheory status=built' 'rxportable:BTheory status=built' \
+  > "$tmpdir/portable-results"
+grep '^rxportable:' "$state/results" | diff -u "$tmpdir/portable-results" -
+cmp "$tmpdir/portable-action" "$portable_ac"
+
 # A theory the remote cache holds that doesn't fit its cached parent, as
 # when a nondeterministic parent was built twice: the workers can't use it,
 # so the batch is resubmitted with it and its dependents, whose workers

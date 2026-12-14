@@ -32,7 +32,7 @@ fun run_from_state tc project plan keys node =
         | NONE => false
     val deps_key =
       if List.all built_for_current_source (HolbuildBuildPlan.transitive_project_deps plan node)
-      then ProofSetup.dependency_context_key toolchain_key plan keys node
+      then ProofSetup.dependency_context_key project toolchain_key plan keys node
       else ProofSetup.dependency_input_context_key toolchain_key plan keys node
     val base = Checkpoints.checkpoint_base project node
     fun deps_loaded_current dir =
@@ -489,7 +489,7 @@ fun build_theory dat_hash_cache cache_allowed policy tc project base_context pla
   let
     val root = Base.project_artifact_root project
     val action = TheoryActions.theory_action root plan keys toolchain_key
-                   (ProofSetup.dependency_context_key toolchain_key plan keys node) node
+                   (ProofSetup.dependency_context_key project toolchain_key plan keys node) node
     val checkpoint_root = Checkpoints.default_checkpoint_root root
     (* Placing a stored heap writes the checkpoint tree, and publishing
        one replaces the store's: neither under --no-checkpoint-saves. *)
@@ -557,10 +557,8 @@ fun alias_cache_entry old_key new_key =
       case (HolbuildCache.get_action root new_key, HolbuildCache.get_action root old_key) of
           (NONE, SOME old_text) =>
             if TheoryCache.cache_entry_usable root old_key old_text then
-              (HolbuildCache.write_action root
-                 {key = new_key,
-                  text = Base.replace_all ("\ninput_key=" ^ old_key ^ "\n") ("\ninput_key=" ^ new_key ^ "\n")
-                                     old_text};
+              (TheoryCache.require_portable_cache_entry root old_key old_text;
+               TheoryCache.alias_theory_cache root {old_key = old_key, new_key = new_key, manifest = old_text};
                true)
             else false
         | _ => false
@@ -619,7 +617,7 @@ fun early_cutoff_metadata deps_key dat_hash_cache allow_timeout_discrepancy poli
   case early_cutoff_own_metadata dat_hash_cache allow_timeout_discrepancy policy project plan toolchain_key node of
       NONE => NONE
     | SOME text =>
-        if (case deps_key toolchain_key plan node of
+        if (case deps_key project toolchain_key plan node of
                 SOME key => HolbuildKVCodec.find "deps_output_key" (HolbuildKVCodec.lines text) = SOME key
               | NONE => false) andalso
            TheoryActions.theory_parent_hashes_match dat_hash_cache plan node text
@@ -725,18 +723,21 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
                      | NONE => TheoryCache.CacheMiss
                  end)
           in
-            case TheoryCache.materialize_theory_cache (#no_checkpoint_saves options) allow_timeout_discrepancy
-                   project plan input_key (ProofSetup.tactic_timeout policy) (ProofSetup.trknl_enabled policy) node of
-                (* A replica may have a stronger timeout contract; keep the usable local entry while checking. *)
-                TheoryCache.CacheMiss =>
-                  (case cached_parent_rejection existing of
-                       SOME rejection => reject rejection
-                     | NONE => if retry andalso usable existing then hydrate () else TheoryCache.CacheMiss)
-              | restored as TheoryCache.CacheRestored _ =>
-                  (case Base.detail_time_phase "build.exec.node.parent_hash_check"
-                          (fn () => parent_rejection (#data_path (Base.theory_outputs node))) of
-                       NONE => restored
-                     | SOME rejection => reject rejection)
+            (case TheoryCache.materialize_theory_cache (#no_checkpoint_saves options) allow_timeout_discrepancy
+                    project plan input_key (ProofSetup.tactic_timeout policy) (ProofSetup.trknl_enabled policy) node of
+                 (* A replica may have a stronger timeout contract; keep the usable local entry while checking. *)
+                 TheoryCache.CacheMiss =>
+                   (case cached_parent_rejection existing of
+                        SOME rejection => reject rejection
+                      | NONE => if retry andalso usable existing then hydrate () else TheoryCache.CacheMiss)
+               | restored as TheoryCache.CacheRestored _ =>
+                   (case Base.detail_time_phase "build.exec.node.parent_hash_check"
+                           (fn () => parent_rejection (#data_path (Base.theory_outputs node))) of
+                        NONE => restored
+                      | SOME rejection => reject rejection))
+            handle TheoryCache.NonportableTheorySml msg =>
+              (Base.warn ("cache entry unusable for " ^ Base.logical_name node ^ ": " ^ msg);
+               reject (false, msg))
           end
       in
         case TheoryCache.ensure_local_cache_entry_using usable root input_key of

@@ -16,7 +16,7 @@ fun show_global () = print
   \Usage:\n\
   \  holbuild [GLOBAL OPTIONS] [build] [TARGET ...]\n\
   \  holbuild [GLOBAL OPTIONS] COMMAND [ARGS]\n\
-  \  holbuild --version\n\n\
+  \  holbuild --version [--json]\n\n\
   \Primary command:\n\
   \  [build] [TARGET ...]        Build project targets\n\n\
   \Project interaction:\n\
@@ -41,7 +41,7 @@ fun show_global () = print
   \  --cache-dir PATH\n\
   \  --offline                  No managed network access (or HOLBUILD_OFFLINE=1)\n\
   \  --remote-cache URL\n\
-  \  --json\n\
+  \  --json                      JSON events, or compatibility data with --version\n\
   \  --quiet, --verbose, --verbosity LEVEL\n\
   \  -j N, -jN, --jobs N\n\
   \  --max-heap MB\n\
@@ -75,7 +75,22 @@ fun show_global () = print
   \Use `holbuild COMMAND --help` for command-specific help.\n\
   \Full reference: man holbuild.\n"
 
-fun handle_global ["--version"] = (print ("holbuild " ^ HolbuildVersion.version ^ "\n"); true)
+fun show_version_json () =
+  let
+    open HolbuildStatus
+    val fields =
+      [json_string_field "release" HolbuildVersion.version,
+       json_int_field "api_version" 1,
+       json_string_field "runtime" (HolbuildBuildExecProofSetup.runtime_identity ()),
+       json_string_field "manifest" HolbuildTheoryCacheManifest.header,
+       json_int_field "cutoff" HolbuildBuildExecTheoryCache.cutoff_version,
+       json_string_field "theory_manifest" HolbuildBuildExecProofSetup.theory_manifest_version]
+  in
+    print (json_fields fields)
+  end
+
+fun handle_global ["--version", "--json"] = (show_version_json (); true)
+  | handle_global ["--version"] = (print ("holbuild " ^ HolbuildVersion.version ^ "\n"); true)
   | handle_global [arg] = is_flag arg andalso (show_global (); true)
   | handle_global _ = false
 

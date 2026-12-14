@@ -155,6 +155,65 @@ fun one_with_suffix suffix paths =
 
 val manifest_text = KV.render
 
+fun load_manifest_hash root owner text =
+  let
+    val prefix = if has_suffix "/" root then root else root ^ "/"
+    val lines = String.fields (fn c => c = #"\n") text
+    val (manifest_prefix, source_owner) =
+      case owner of
+          NONE => (prefix, NONE)
+        | SOME {path, package_relative, loads} =>
+            let
+              val artifact_owner = KV.strip_prefix prefix path
+              val body = Substring.dropr (fn c => c = #"\n") (Substring.full text)
+              val source = Substring.taker (fn c => c <> #"\n") body
+              fun recorded_prefix line relative =
+                if Substring.isPrefix "/" line andalso Substring.isSuffix ("/" ^ relative) line
+                then SOME (Substring.trimr (size relative) line)
+                else NONE
+              fun prefix_from_loads () =
+                Option.map Substring.string
+                  (ListPair.foldl
+                     (fn (load, line, found) =>
+                       if Option.isSome found then found
+                       else Option.mapPartial (recorded_prefix (Substring.full line)) (KV.strip_prefix prefix load))
+                     NONE (loads (), lines))
+              val source_prefix = Option.map Substring.string (Option.mapPartial (recorded_prefix source) artifact_owner)
+              (* Sources can stay put when their separate artifact tree moves next to them. *)
+              fun loads_outside old =
+                let val artifact_prefix = old ^ ".holbuild/"
+                in
+                  List.exists (fn line => String.isPrefix "/" line andalso
+                                           not (String.isPrefix artifact_prefix line) andalso
+                                           String.isSubstring "/.holbuild/" line) lines
+                end
+              val manifest_prefix =
+                case source_prefix of
+                    SOME old =>
+                      if Option.isSome package_relative andalso loads_outside old then
+                        Option.getOpt (prefix_from_loads (), old)
+                      else old
+                  | NONE => Option.getOpt (prefix_from_loads (), prefix)
+              val source_owner =
+                Option.mapPartial
+                  (fn relative => Option.map (fn _ => (Substring.string source, relative)) (recorded_prefix source relative))
+                  package_relative
+            in
+              (manifest_prefix, source_owner)
+            end
+    fun artifact_relative line = Option.getOpt (KV.strip_prefix manifest_prefix line, line)
+    fun relative line =
+      case source_owner of
+          SOME (source, path) => if line = source then path else artifact_relative line
+        | NONE => artifact_relative line
+  in
+    HolbuildHash.string_sha256 (KV.join (map relative lines))
+  end
+
+fun dependency_file_hash root path =
+  if HolbuildToolchain.loadable_object_file path then load_manifest_hash root NONE (read_text path)
+  else HolbuildHash.file_sha256 path
+
 fun write_manifest path lines = write_text path (manifest_text lines)
 
 fun hfs_remapped_path path = Path.concat(Path.concat(Path.dir path, ".hol/objs"), Path.file path)
