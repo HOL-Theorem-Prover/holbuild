@@ -330,7 +330,7 @@ fun run_shell_output script = run_shell_process NONE NONE script reap_with_outpu
 fun run_shell_output_checking check script =
   let
     val owner = Thread.self ()
-    fun consume child =
+    fun consume (process, reap) =
       let
         val mutex = Mutex.mutex ()
         val finished = ref false
@@ -346,7 +346,16 @@ fun run_shell_output_checking check script =
           else ()
         val _ = Thread.fork (watch, [])
         fun finish () = locked (fn () => (finished := true; !stopped))
-        val result = reap_with_output child handle e => (ignore (finish ()); raise e)
+        val input = Unix.textInstreamOf process
+        fun read chunks =
+          (check ();
+           case TextIO.canInput (input, 4096) of
+               SOME 0 => String.concat (rev chunks)
+             | SOME n => read (TextIO.inputN (input, n) :: chunks)
+             | NONE => (OS.Process.sleep (Time.fromMilliseconds 2); read chunks))
+        val result =
+          (let val output = read [] in {status = reap (), output = output} end)
+          handle e => (ignore (finish ()); raise e)
       in (result, finish ()) end
     val _ = check ()
     val (result, stopped) = run_shell_process NONE NONE script consume
