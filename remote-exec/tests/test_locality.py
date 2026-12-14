@@ -652,8 +652,9 @@ def test_the_high_line_counts_high_work_and_burst_workers_only(coordinator: Coor
 
 
 async def test_a_holder_claiming_unwoken_during_a_hold_takes_its_build_before_better_ranked_waiters(
-    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(holds_module, "LOCALITY_HOLD_SECONDS", 30)
     coordinator.settings.warm_workers = 3
     await run_on(http, cache, "host-1", "b0", "b", D1, rank=1)
     await submit_as(http, "b1", "b")
@@ -1051,10 +1052,11 @@ async def test_a_hold_ends_only_for_the_build_it_held(http: httpx.AsyncClient, c
 
 
 async def test_a_holder_claiming_unwoken_finds_the_build_held_for_it_among_several_held(
-    http: httpx.AsyncClient, coordinator: Coordinator
+    http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """host-1 holds the context of ``x`` and ``y``, and kept host-2 ran ``x``: both builds are held, ``x`` for host-2
     and ``y`` for host-1, which takes ``y`` though the hold of ``x`` began first."""
+    monkeypatch.setattr(holds_module, "LOCALITY_HOLD_SECONDS", 30)
     coordinator.settings.warm_workers = 4
     coordinator.locality_index.theory_deps["pkg:x"] = coordinator.locality_index.theory_deps["pkg:y"] = D1
     coordinator.locality_index.host_keys["host-1"] = {D1: None}
@@ -1073,8 +1075,9 @@ async def test_a_holder_claiming_unwoken_finds_the_build_held_for_it_among_sever
 
 
 async def test_a_claim_swapping_past_a_held_build_wakes_a_holder_that_began_waiting_after_the_hold(
-    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(holds_module, "LOCALITY_HOLD_SECONDS", 30)
     await run_on(http, cache, "host-1", "b0", "b", D1)
     await run_on(http, cache, "host-4", "a0", "a", D2)
     held = await submit_as(http, "b1", "b")
