@@ -32,6 +32,7 @@ from remote_exec.cache import blob_key
 from remote_exec.coordinator import Coordinator as FleetCoordinator
 from remote_exec.coordinator.locality import theory_key
 from remote_exec.formats import DISK_FLOOR, AheadParent, InlineBlob, parse_result
+from remote_exec.memory_shadow import StartSample
 from remote_exec.worker import cli, client, lifecycle, runner
 from remote_exec.worker.cli import parse_args
 from remote_exec.worker.client import Claim, ClaimResult, Coordinator
@@ -436,10 +437,13 @@ def test_eight_check_workers_start_only_four_actions_under_memory_pressure(
     ("mode", "short_from", "healthy_at", "busy_at", "admitted_at", "expected"),
     [
         ("ordinary", 0, None, None, None, 60),
+        pytest.param("ordinary", 0, None, None, 80, 60, id="lease-arrives-with-result"),
         ("ordinary", 10, None, None, None, 70),
         ("ordinary", 0, 45, None, None, None),
+        ("ordinary", 0, None, 0, None, 61),
         ("ordinary", 0, None, 40, None, 62),
         ("ordinary", 10, None, None, 5, None),
+        ("directory-replaced", 0, None, None, None, None),
         ("checks-only", 0, None, None, None, None),
         ("no-cooperate-dir", 0, None, None, None, None),
     ],
@@ -469,11 +473,44 @@ def test_worker_shadows_only_continuous_shortage_before_the_first_admission(
     action = replace(claim(), batch_id="batch-1", lease_s=300)
     wake = worker.drain.wake
     wait = wake.wait
-    clock = 1000
+    clock = 1000.0
     tick = 0
     monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: clock))
 
+    if admitted_at == 80:
+        unlock_result = tmp_path / "reported"
+        monkeypatch.setenv("HOLBUILD_FAKE_HOLD", "0")
+        monkeypatch.setenv("HOLBUILD_FAKE_UNLOCK", str(unlock_result))
+        read_result = runner.read_result
+        complete = worker.complete
+
+        def result_after_gate(path: str) -> str | None:
+            if tick == 80:
+                wait_for_file(Path(path))
+            return read_result(path)
+
+        def complete_with_delay(
+            token: str, record: str, retry_s: float, *, start_sample: StartSample | None = None,
+        ) -> None:
+            nonlocal clock
+            clock += 5
+            complete(token, record, retry_s, start_sample=start_sample)
+            unlock_result.touch()
+
+        monkeypatch.setattr(runner, "read_result", result_after_gate)
+        monkeypatch.setattr(worker, "complete", complete_with_delay)
+
     with (host.dir / "lock").open() as lock, contextlib.ExitStack() as cleanup:
+        def hold_lock() -> None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            unlock = threading.Timer(5, fcntl.flock, args=(lock.fileno(), fcntl.LOCK_UN))
+            unlock.start()
+            cleanup.callback(unlock.join)
+            cleanup.callback(unlock.cancel)
+
+        if busy_at == 0:
+            hold_lock()
+
         def wait_tick(timeout: float | None = None) -> bool:
             nonlocal tick, clock
             if tick == 80:
@@ -481,12 +518,17 @@ def test_worker_shadows_only_continuous_shortage_before_the_first_admission(
             if tick == 0:
                 wait_for_file(logs[1].with_suffix(".env"))
             tick += 1
-            clock += 1
+            clock += 0.25 if tick == 80 and admitted_at == 80 else 1
             if tick == short_from or (healthy_at is not None and tick == healthy_at + 1):
                 host.available(10 * GIB)
             if tick == healthy_at:
                 host.available(40 * GIB)
-            if tick == admitted_at or (expected is not None and tick == 75):
+            if tick == 30 and mode == "directory-replaced":
+                host.dir.rename(host.dir.with_suffix(".old"))
+                host.dir.mkdir()
+                (host.dir / "lock").touch()
+                host.lease(3 * GIB)
+            if tick == admitted_at or (expected is not None and admitted_at is None and tick == 75):
                 pid = int(pid_file.read_text())
                 lease_file = host.dir / f"lease-{pid:X}-test-1"
                 with lease_file.open("w") as file:
@@ -494,11 +536,7 @@ def test_worker_shadows_only_continuous_shortage_before_the_first_admission(
                     file.write(f"{3 * GIB}\n")
                 lease_file.unlink()
             if tick == busy_at:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                unlock = threading.Timer(5, fcntl.flock, args=(lock.fileno(), fcntl.LOCK_UN))
-                unlock.start()
-                cleanup.callback(unlock.join)
-                cleanup.callback(unlock.cancel)
+                hold_lock()
             if busy_at is not None and tick == busy_at + 1:
                 fcntl.flock(lock, fcntl.LOCK_UN)
             if tick == 80:
@@ -521,9 +559,11 @@ def test_worker_shadows_only_continuous_shortage_before_the_first_admission(
         identity = f"batch=batch-1 theory='pkg:A' spec={SPEC} worker='shadow-worker' exec_pid={pid_file.read_text().strip()}"
         assert event.startswith(f"would-release {identity} ")
         assert f"seconds_since_spawn={expected}.000" in event
-        assert f"short_at_spawn={str(short_from == 0).lower()}" in event
+        spawn = "unknown" if busy_at == 0 else str(short_from == 0).lower()
+        assert f"short_at_spawn={spawn}" in event
+        first_lease = 79.25 if admitted_at == 80 else 75
         assert end == (
-            f"would-release-end {identity} holadmit_ms=6 seconds_to_first_lease=75.000 "
+            f"would-release-end {identity} holadmit_ms=6 seconds_to_first_lease={first_lease:.3f} "
             "lease_seen_before_would_release=false hol_started_before_would_release=false"
         )
 

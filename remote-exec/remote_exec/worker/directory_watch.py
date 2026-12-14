@@ -4,10 +4,10 @@ import sys
 from collections.abc import Callable, Iterator
 from typing import cast
 
-__all__ = ["DirectoryWatch", "IN_CREATE", "IN_MOVED_TO"]
+__all__ = ["DirectoryWatch", "IN_CREATE", "IN_MOVED_TO", "IN_MOVE_SELF"]
 
-IN_CREATE, IN_MOVED_TO = 0x100, 0x80
-_WATCH_LOST = 0x2000 | 0x4000 | 0x8000  # IN_UNMOUNT, IN_Q_OVERFLOW, IN_IGNORED
+IN_CREATE, IN_MOVED_TO, IN_MOVE_SELF = 0x100, 0x80, 0x800
+_WATCH_LOST = IN_MOVE_SELF | 0x2000 | 0x4000 | 0x8000  # IN_UNMOUNT, IN_Q_OVERFLOW, IN_IGNORED
 
 
 class DirectoryWatch:

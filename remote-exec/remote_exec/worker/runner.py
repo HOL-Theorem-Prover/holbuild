@@ -732,6 +732,8 @@ def _watch_action(
                         if memory.detail is not None:
                             break
                         reported = record
+                    if admission is not None:
+                        admission.stop_observing(process.pid, now)
                     pending = "publication=pending" in record.splitlines()
                     after_result = time.monotonic()
                     report(record)
@@ -772,6 +774,8 @@ def _watch_action(
                 wait = min(POLL_SECONDS, drain.remaining(), until_sample)
             drain.wake.wait(wait)
     finally:
+        if admission is not None and reported is None:
+            admission.stop_observing(process.pid, time.monotonic())
         if waker is not None:
             waker.close()
         if hard_stop is not None:
@@ -784,7 +788,7 @@ def _watch_action(
             if shadow_record is None:
                 with contextlib.suppress(OSError, UnicodeError):
                     shadow_record = read_result(result)
-            admission.finish(process.pid, time.monotonic(), shadow_record)
+            admission.finish(process.pid, shadow_record)
         if pending and not told_published:
             _tell_published(lease, theory, seen, read_published(result) or False)
         if reported is not None:

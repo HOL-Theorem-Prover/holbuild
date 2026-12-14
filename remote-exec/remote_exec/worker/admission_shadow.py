@@ -5,7 +5,7 @@ import time
 from remote_exec.formats import FormatError, parse_result
 
 from .client import Claim
-from .directory_watch import IN_CREATE, DirectoryWatch
+from .directory_watch import IN_CREATE, IN_MOVE_SELF, DirectoryWatch
 from .telemetry import HOL_SAMPLE_SECONDS, HostMemory, lease_session
 
 __all__ = ["AdmissionShadow"]
@@ -30,7 +30,7 @@ class AdmissionShadow:
 
     def before_spawn(self) -> None:
         with contextlib.suppress(AttributeError, OSError, ValueError):
-            self.watch = DirectoryWatch(self.directory, IN_CREATE)
+            self.watch = DirectoryWatch(self.directory, IN_CREATE | IN_MOVE_SELF)
             self.short_at_spawn = self._memory_short()
 
     def spawned(self, now: float) -> None:
@@ -99,10 +99,14 @@ class AdmissionShadow:
             )
         self.event_ms = observed_ms
 
-    def finish(self, pid: int, now: float, record: str | None) -> None:
+    def stop_observing(self, pid: int, now: float) -> None:
+        if self.event_ms is not None:
+            self._observe_lease(pid, now, hol=False)
+        self.close()
+
+    def finish(self, pid: int, record: str | None) -> None:
         if self.event_ms is None:
             return
-        self._observe_lease(pid, now, hol=False)
         timings: dict[str, int] = {}
         if record is not None:
             with contextlib.suppress(FormatError):
