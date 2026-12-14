@@ -53,13 +53,14 @@ done
 split_sources=$tmpdir/split-sources
 split_copy=$tmpdir/longer/split-sources-copy
 write_simple_project "$split_sources" split
+write_action_theorem "$split_sources" Helper bool helper_thm 'ACCEPT_TAC TRUTH'
 cat > "$split_sources/src/Support.sig" <<'SML'
 signature Support = sig val thm : Thm.thm end
 SML
 cat > "$split_sources/src/Support.sml" <<'SML'
 structure Support :> Support =
 struct
-  val thm = boolTheory.TRUTH
+  val thm = HelperTheory.helper_thm
 end
 SML
 cat > "$split_sources/src/SplitScript.sml" <<'SML'
@@ -92,6 +93,14 @@ cp -R "$split_sources" "$split_nested/sources"
   { cat "$tmpdir/split-nested.log" >&2; exit 1; }
 require_grep 'SplitTheory restored from cache' "$tmpdir/split-nested.log"
 same_keys "$split_first" "$split_nested" split Split
+
+split_moved=$tmpdir/longer/split-moved
+mv "$split_first" "$split_moved"
+printf 'val _ = print "SPLIT_CHECKPOINT_OK\\n";\n' > "$tmpdir/split.sml"
+(cd "$split_moved" && "$HOLBUILD_BIN" --source-dir "$split_sources" run --from SplitTheory "$tmpdir/split.sml") \
+  > "$tmpdir/split-moved.log" 2>&1 || { cat "$tmpdir/split-moved.log" >&2; exit 1; }
+require_grep 'starting from its deps_loaded checkpoint' "$tmpdir/split-moved.log"
+require_grep 'SPLIT_CHECKPOINT_OK' "$tmpdir/split-moved.log"
 
 # The restored loader files should work when HOL actually loads B from
 # the second checkout. An existing exact cache hit would skip that load.
@@ -158,7 +167,8 @@ PY
 # Editing only a comment in A gives B a new input key with the same output
 # dependency key. A worker in the other root can find B's prior cutoff entry.
 remote_root=$tmpdir/remote
-start_remote_cache_server "$remote_root" "$tmpdir/server"
+control=$tmpdir/control
+start_remote_cache_server "$remote_root" "$tmpdir/server" "$control"
 project=$tmpdir/worker-client
 write_simple_project "$project" portable
 cp "$second/src/"{A,B}Script.sml "$project/src/"
@@ -242,15 +252,25 @@ PYCODE
 }
 
 old_a_key=$(action_field "$tmpdir/original.specs" portable:ATheory 2)
-remote_a=$remote_root/ac/$(exec_action_cache_key "$old_a_key")
+remote_a_key=$(exec_action_cache_key "$old_a_key")
+remote_a=$remote_root/ac/$remote_a_key
 cp "$remote_a" "$tmpdir/portable-remote-a"
 write_fixed_dat_path "$worker_cache" "$old_a_key"
 python3 "$HOLBUILD_ROOT/tests/fixtures/remote_cache_entry.py" \
   "$worker_cache" "$old_a_key" "$remote_root/cas" "$remote_a"
+cp "$remote_a" "$control/ac-stale-$remote_a_key"
+touch "$control/ac-stale-keep-$remote_a_key"
 run_exec_action_in_worker_dir repaired-a "$old_a_spec"
 expect_exec_action repaired-a 0 "status=built"
 require_grep 'Theory.sml names a fixed .dat path' "$tmpdir/repaired-a.log"
 cmp "$tmpdir/portable-remote-a" "$remote_a"
+
+# The proxy still serves the nonportable entry. B must recover when it
+# reaches A as a dependency, even though the normal GET returns stale data.
+rm "$remote_root/ac/$(exec_action_cache_key "$old_b_key")"
+run_exec_action_in_worker_dir restored-b "$old_b_spec"
+expect_exec_action restored-b 0 "status=built"
+rm "$control/ac-stale-$remote_a_key" "$control/ac-stale-keep-$remote_a_key"
 run_exec_action_in_worker_dir restored-a "$old_a_spec"
 expect_exec_action restored-a 0 "status=cached"
 
@@ -275,6 +295,20 @@ write_fixed_dat_path "$HOLBUILD_CACHE" "$local_a_key"
   { cat "$tmpdir/force.log" >&2; exit 1; }
 require_grep 'ATheory built' "$tmpdir/force.log"
 cmp "$tmpdir/portable-local-a" "$local_a" || { cat "$tmpdir/force.log" >&2; exit 1; }
+
+# A client exporting a run on this theory cannot seed the remote cache
+# with a nonportable local entry.
+cp "$second/src/AScript.sml" "$project/src/AScript.sml"
+write_fixed_dat_path "$HOLBUILD_CACHE" "$local_a_key"
+rm "$remote_a"
+if exec_action_client run-action --export-only --script "$tmpdir/split.sml" \
+    --output result portable:ATheory > "$tmpdir/export.log" 2>&1; then
+  echo "client exported a run using nonportable Theory.sml" >&2
+  exit 1
+fi
+require_grep 'could not publish portable:ATheory to the remote cache' "$tmpdir/export.log"
+[[ ! -e "$remote_a" ]] || { echo "client uploaded nonportable Theory.sml" >&2; exit 1; }
+cp "$tmpdir/portable-local-a" "$local_a"
 
 # The local build aliases B after an output-neutral dependency edit too.
 local_old_key=$(theory_key "$second" portable B)

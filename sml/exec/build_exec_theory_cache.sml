@@ -639,19 +639,20 @@ fun fs_cache_destination_if fits cache : HolbuildCacheTransfer.destination =
    restore-time compatibility check as the correctness boundary. *)
 val remote_theory_publish_attempts = 3
 
-(* Publishes request over the remote's entry for its key as last read, held
-   in SEEN, and leaves the entry it reads last there.  A miss is followed by
-   a PUT, without another read before it.  FITS_REMOTE_PARENTS says the
-   request's .dat records the parents the remote cache holds, as a worker's
+(* Publishes request over the remote's last known entry for its key. A
+   miss is followed by a PUT, without another read before it. Returns the
+   verified entry when publication read it back, including any revalidating
+   read. FITS_REMOTE_PARENTS says the request's .dat records the parents
+   the remote cache holds, as a worker's
    does: then an entry that differs from it only in the .dat is the same
    entry, ranked by its timeout contract.  A client's may record parents it
    built itself, so its .dat is never put over another. *)
-fun publish_theory_action_seen fits_remote_parents seen remote (request as {key, text}) =
+fun publish_theory_action fits_remote_parents remote initial_resident (request as {key, text}) =
   let
     val incoming = cache_manifest_contract key text
-    val initial_resident = !seen
+    val verified = ref NONE
     val retired = Manifest.retired_theory_manifest key
-    fun read () = (seen := HolbuildRemoteCache.get_action remote key; !seen)
+    fun read () = HolbuildRemoteCache.get_action remote key
     fun conflict detail = HolbuildCacheBackend.Conflict ("remote theory action " ^ key ^ ": " ^ detail)
     fun repair_replicas should_replace =
       HolbuildRemoteCache.repair_action_replicas remote
@@ -693,7 +694,8 @@ fun publish_theory_action_seen fits_remote_parents seen remote (request as {key,
                 else
                   let val observed = compatible_contract observed_text
                   in
-                    if Manifest.timeout_at_least_as_strong (#proof_timeout observed) (#proof_timeout incoming) then result
+                    if Manifest.timeout_at_least_as_strong (#proof_timeout observed) (#proof_timeout incoming) then
+                      (verified := SOME observed_text; result)
                     else retry "weaker proof-timeout observed after publication"
                   end
         fun publish_missing () =
@@ -748,19 +750,10 @@ fun publish_theory_action_seen fits_remote_parents seen remote (request as {key,
         repair_replicas weaker
       else ()
   in
-    result
+    (result, !verified)
   end
   handle e as HolbuildRemoteCache.Unavailable _ => raise e
-       | e => HolbuildCacheBackend.Conflict (General.exnMessage e)
-
-(* Returns the publication result and the last read entry if there was no
-   resident. With a resident, publication may finish without another read
-   or repair a replica after its last read. The caller must reread that entry. *)
-fun publish_theory_action fits_remote_parents remote resident request =
-  let
-    val seen = ref resident
-    val result = publish_theory_action_seen fits_remote_parents seen remote request
-  in (result, if Option.isSome resident then NONE else !seen) end
+       | e => (HolbuildCacheBackend.Conflict (General.exnMessage e), NONE)
 
 fun put_remote_theory_action remote _ (request as {key, ...}) =
   #1 (publish_theory_action false remote (HolbuildRemoteCache.get_action remote key) request)
@@ -911,6 +904,11 @@ fun ensure_local_cache_entry_with preferred usable root key =
 
 val ensure_local_cache_entry_using = ensure_local_cache_entry_with NONE
 
+fun require_portable_cache_entry root key manifest =
+  let val {sml_hash, ...} = cache_manifest_blobs_from_lines key (cache_manifest_lines manifest)
+      val path = HolbuildCache.blob_path root sml_hash
+  in require_portable_theory_sml path (Base.read_text path) end
+
 fun publish_remote_cache_key root key =
   case HolbuildRemoteCacheConfig.url () of
       NONE => ()
@@ -918,8 +916,11 @@ fun publish_remote_cache_key root key =
         let
           val local_cache = HolbuildFSCacheBackend.filesystem root
           val remote = HolbuildRemoteCache.remote url
+          val {get_action, fetch_blob} = fs_cache_source local_cache
+          fun get_portable key =
+            Option.map (fn text => (require_portable_cache_entry root key text; text)) (get_action key)
           val _ = HolbuildCacheTransfer.copy_entry
-                    {source = fs_cache_source local_cache,
+                    {source = {get_action = get_portable, fetch_blob = fetch_blob},
                      destination = remote_cache_destination remote,
                      stage_dir = HolbuildFSCacheBackend.blobs_dir local_cache}
                     key
@@ -964,11 +965,6 @@ fun write_cutoff_sidecar root key binding {dat_digest, sig_sha256, sml_sha256, d
   in
     write_cutoff_fields root key binding (String.concatWith "," fields ^ "}\n")
   end
-
-fun require_portable_cache_entry root key manifest =
-  let val {sml_hash, ...} = cache_manifest_blobs_from_lines key (cache_manifest_lines manifest)
-      val path = HolbuildCache.blob_path root sml_hash
-  in require_portable_theory_sml path (Base.read_text path) end
 
 (* The caller holds the new action's publication lock. *)
 fun alias_theory_cache root {old_key, new_key, manifest} =

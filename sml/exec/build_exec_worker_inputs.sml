@@ -559,54 +559,70 @@ fun resolve_under root resolver name = Option.map (fn (stem, order) => (Base.in_
 
 fun theory_uo resolve path metadata = Cache.generated_theory_loads resolve metadata @ [path ^ ".sml"]
 
-fun with_portable_entry cache key manifest_text f =
-  f () handle Cache.NonportableTheorySml msg =>
-    (ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Rejected key manifest_text);
-     raise ActionFailed (InputMissing ["theory " ^ key], msg))
+fun with_portable_entry cache key restore =
+  let
+    fun check manifest f =
+      f () handle e as Cache.NonportableTheorySml _ =>
+        (ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Rejected key manifest);
+         raise e)
+    fun missing msg = ActionFailed (InputMissing ["theory " ^ key], msg)
+  in
+    restore false check
+    handle Cache.NonportableTheorySml msg =>
+      if HolbuildRemoteCache.reads_revalidate () then raise missing msg
+      else HolbuildRemoteCache.revalidating (fn () => restore true check)
+           handle Cache.NonportableTheorySml msg => raise missing msg
+  end
 
 fun restore_spec_theory_using preferred remote {files, named} resolver
                               {key, subject, stem, extra_outputs, requested_timeout} =
   let
     val cache = Cache.cache_root ()
-    val entry =
-      Cache.checked_cache_entry_with (Option.map (fn text => (remote, text)) preferred) false
-        {root = cache, input_key = key, subject = subject,
-         expected_extra_outputs = extra_outputs,
-         requested_timeout = requested_timeout, require_trace = false}
-    val manifest_text = #manifest_text entry
-    val resolve = resolve_under named resolver
-    val stem_path = Base.in_root files stem
-    val written = ref {parents = [] : string list, mldeps = [] : string list}
-    fun write_manifests metadata =
-      (written := metadata;
-       Base.write_root_object_manifest (stem_path ^ ".ui") [Base.in_root named stem ^ ".sig"];
-       Base.write_root_object_manifest (stem_path ^ ".uo")
-         (theory_uo resolve (Base.in_root named stem) metadata))
-    val {sml_text, ...} =
-      with_portable_entry cache key manifest_text (fn () =>
-        Cache.install_cache_entry
-        {theory_blob = fn hash => fn dst => fetch_spec_blob remote {hash = hash, dst = dst},
-         sml_text = fn hash => fn dst => fetch_spec_text remote {hash = hash, dst = dst},
-         object = Base.place_root_object,
-         (* The fetches refreshed every blob the entry names. *)
-         refresh = fn () => HolbuildCache.touch (HolbuildCache.action_manifest cache key)}
-        key subject entry
-        {outputs = {sig_path = stem_path ^ ".sig", sml_path = stem_path ^ ".sml", data_path = stem_path ^ ".dat"},
-         (* Apart from the sources, so a restored output never replaces an
-            input the action fetched by its hash; the build reads none. *)
-         install_extra = fn (decl, hash) =>
-           if escapes decl then raise Base.Error ("cache entry " ^ key ^ " has an extra output outside the action root: " ^ decl)
-           else
-             let val path = String.concatWith "/" [".holbuild/action-extra", key, decl]
-             in fetch_spec_blob remote {hash = hash, dst = Base.in_root files (Base.normalize_path path)} end,
-         write_manifests = write_manifests}
-        handle e as ActionFailed (InputMissing _, _) =>
-          (ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.BlobMissing key manifest_text);
-           raise e))
-    val {sig_hash, sml_hash, ...} = #blobs entry
+    fun restore revalidate check =
+      let
+        val hint = if revalidate then NONE else Option.map (fn text => (remote, text)) preferred
+        val entry =
+          Cache.checked_cache_entry_with hint false
+            {root = cache, input_key = key, subject = subject,
+             expected_extra_outputs = extra_outputs,
+             requested_timeout = requested_timeout, require_trace = false}
+        val manifest_text = #manifest_text entry
+        val resolve = resolve_under named resolver
+        val stem_path = Base.in_root files stem
+        val written = ref {parents = [] : string list, mldeps = [] : string list}
+        fun write_manifests metadata =
+          (written := metadata;
+           Base.write_root_object_manifest (stem_path ^ ".ui") [Base.in_root named stem ^ ".sig"];
+           Base.write_root_object_manifest (stem_path ^ ".uo")
+             (theory_uo resolve (Base.in_root named stem) metadata))
+        val {sml_text, ...} =
+          check manifest_text (fn () =>
+            Cache.install_cache_entry
+            {theory_blob = fn hash => fn dst => fetch_spec_blob remote {hash = hash, dst = dst},
+             sml_text = fn hash => fn dst => fetch_spec_text remote {hash = hash, dst = dst},
+             object = Base.place_root_object,
+             (* The fetches refreshed every blob the entry names. *)
+             refresh = fn () => HolbuildCache.touch (HolbuildCache.action_manifest cache key)}
+            key subject entry
+            {outputs = {sig_path = stem_path ^ ".sig", sml_path = stem_path ^ ".sml", data_path = stem_path ^ ".dat"},
+             (* Apart from the sources, so a restored output never replaces an
+                input the action fetched by its hash; the build reads none. *)
+             install_extra = fn (decl, hash) =>
+               if escapes decl then raise Base.Error ("cache entry " ^ key ^ " has an extra output outside the action root: " ^ decl)
+               else
+                 let val path = String.concatWith "/" [".holbuild/action-extra", key, decl]
+                 in fetch_spec_blob remote {hash = hash, dst = Base.in_root files (Base.normalize_path path)} end,
+             write_manifests = write_manifests}
+            handle e as ActionFailed (InputMissing _, _) =>
+              (ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.BlobMissing key manifest_text);
+               raise e))
+        val {sig_hash, sml_hash, ...} = #blobs entry
+      in
+        {manifest_text = manifest_text, metadata = !written,
+         sig_hash = sig_hash, sml_hash = sml_hash, sml_text = sml_text}
+      end
   in
-    {manifest_text = manifest_text, metadata = !written,
-     sig_hash = sig_hash, sml_hash = sml_hash, sml_text = sml_text}
+    with_portable_entry cache key restore
   end
 
 val restore_spec_theory_in = restore_spec_theory_using NONE
@@ -1019,7 +1035,7 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
           (Mutex.lock hints_lock;
            hints := Binarymap.insert (!hints, key, text);
            Mutex.unlock hints_lock)
-        fun record {target, stem, key} =
+        fun record {target, stem, key} = with_portable_entry cache key (fn _ => fn check =>
           let
             val path = Base.in_root root stem
             (* The remote's manifest is read, not copied with its blobs, as
@@ -1053,8 +1069,7 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
               fetch_spec_text remote {hash = sml_hash, dst = fetched} before Base.remove_file fetched
               handle e as ActionFailed (InputMissing _, _) =>
                 (ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.BlobMissing key source_text); raise e)
-            val _ = with_portable_entry cache key source_text
-                      (fn () => Cache.require_portable_theory_sml (path ^ ".sml") sml_text)
+            val _ = check source_text (fn () => Cache.require_portable_theory_sml (path ^ ".sml") sml_text)
             val ui = [stem ^ ".sig"]
             val uo = uo_lines stem {parents = parents, mldeps = mldeps}
           in
@@ -1065,7 +1080,7 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
                      (Resident.Theory {target = target, key = key, source = HolbuildHash.string_sha256 source_text,
                                        parents = parents, mldeps = mldeps, dat_hash = dat_hash, dat_parents = [],
                                        hashes = [sig_hash, sml_hash, manifest_hash ui, manifest_hash uo]})
-          end
+          end)
       in
         hydrate_count "hydlightn" (length stale);
         hydrate_step "hydforget" (fn () =>

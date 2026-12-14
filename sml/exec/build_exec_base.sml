@@ -158,24 +158,35 @@ val manifest_text = KV.render
 fun load_manifest_hash root owner text =
   let
     val prefix = if has_suffix "/" root then root else root ^ "/"
+    val lines = String.fields (fn c => c = #"\n") text
     val (manifest_prefix, source_owner) =
       case owner of
           NONE => (prefix, NONE)
-        | SOME {path, package_relative} =>
+        | SOME {path, package_relative, loads} =>
             let
               val artifact_owner = KV.strip_prefix prefix path
               val body = Substring.dropr (fn c => c = #"\n") (Substring.full text)
               val source = Substring.taker (fn c => c <> #"\n") body
-              fun recorded_prefix relative =
-                if Substring.isPrefix "/" source andalso Substring.isSuffix ("/" ^ relative) source
-                then SOME (Substring.trimr (size relative) source)
+              fun recorded_prefix line relative =
+                if Substring.isPrefix "/" line andalso Substring.isSuffix ("/" ^ relative) line
+                then SOME (Substring.trimr (size relative) line)
                 else NONE
-              (* A moved checkout's manifest still ends in the original source path. *)
-              val manifest_prefix = Option.getOpt
-                (Option.map Substring.string (Option.mapPartial recorded_prefix artifact_owner), prefix)
+              fun prefix_from_loads () =
+                ListPair.foldl
+                  (fn (load, line, found) =>
+                    if Option.isSome found then found
+                    else Option.mapPartial (recorded_prefix (Substring.full line)) (KV.strip_prefix prefix load))
+                  NONE (loads (), lines)
+              (* The terminal source gives the old root for co-located sources.
+                 With separate roots, project load paths give the artifact root. *)
+              val old_artifact_prefix =
+                case artifact_owner of
+                    SOME relative => recorded_prefix source relative
+                  | NONE => prefix_from_loads ()
+              val manifest_prefix = Option.getOpt (Option.map Substring.string old_artifact_prefix, prefix)
               val source_owner =
                 Option.mapPartial
-                  (fn relative => Option.map (fn _ => (Substring.string source, relative)) (recorded_prefix relative))
+                  (fn relative => Option.map (fn _ => (Substring.string source, relative)) (recorded_prefix source relative))
                   package_relative
             in
               (manifest_prefix, source_owner)
@@ -186,7 +197,7 @@ fun load_manifest_hash root owner text =
           SOME (source, path) => if line = source then path else artifact_relative line
         | NONE => artifact_relative line
   in
-    HolbuildHash.string_sha256 (KV.join (map relative (String.fields (fn c => c = #"\n") text)))
+    HolbuildHash.string_sha256 (KV.join (map relative lines))
   end
 
 fun dependency_file_hash root path =

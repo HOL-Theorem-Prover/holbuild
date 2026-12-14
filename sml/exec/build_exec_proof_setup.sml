@@ -606,7 +606,7 @@ fun output_digest_parts toolchain_key plan node =
     (* HOL's loader reads the remapped copies, which are separate files. *)
     fun with_remapped files =
       files @ map (fn (role, path, owner) => ("remapped " ^ role, Base.hfs_remapped_path path, owner)) files
-    fun owner path package_relative = SOME {path = path, package_relative = package_relative}
+    fun owner path package_relative loads = SOME {path = path, package_relative = package_relative, loads = loads}
     val extras =
       ListPair.map (fn (declaration, path) => ("extra " ^ declaration, path, NONE))
         (Base.source_extra_output_declarations plan node, Base.source_extra_output_paths plan node)
@@ -619,7 +619,8 @@ fun output_digest_parts toolchain_key plan node =
           in
             ([], with_remapped
                    ([("dat", data_path, NONE), ("sig", sig_path, NONE), ("sml", sml_path, NONE),
-                     ("ui", theory_ui, owner sig_path NONE), ("uo", theory_uo, owner sml_path NONE)] @
+                     ("ui", theory_ui, owner sig_path NONE (fn () => [])),
+                     ("uo", theory_uo, owner sml_path NONE (fn () => []))] @
                     (if Storage.file_exists trace_path then [("trace", trace_path, NONE)] else [])) @
                  extras)
           end
@@ -627,12 +628,21 @@ fun output_digest_parts toolchain_key plan node =
           let
             val source = Base.source_file node
             val relative = HolbuildBuildPlan.relative_path node
+            fun loads from () =
+              map Base.load_name
+                (Base.ordered_loads plan from Base.load_stem (HolbuildBuildPlan.direct_project_deps plan from))
             fun signature_path path = Path.base path ^ ".sig"
+            val sig_source = signature_path source
+            fun signature_loads () =
+              case List.find (fn candidate => Base.source_file candidate = sig_source)
+                     (HolbuildBuildPlan.lookup plan (Base.logical_name node)) of
+                  SOME signature_node => loads signature_node ()
+                | NONE => []
             fun object path =
               let
                 val source_owner =
-                  if Base.has_suffix ".ui" path then owner (signature_path source) (SOME (signature_path relative))
-                  else owner source (SOME relative)
+                  if Base.has_suffix ".ui" path then owner sig_source (SOME (signature_path relative)) signature_loads
+                  else owner source (SOME relative) (loads node)
               in
                 ("object", path, source_owner)
               end
