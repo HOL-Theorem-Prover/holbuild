@@ -8,6 +8,8 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
 # shellcheck source=../../lib/exec_action.sh
 source "$SCRIPT_DIR/../../lib/exec_action.sh"
+# shellcheck source=../../lib/remote_exec.sh
+source "$SCRIPT_DIR/../../lib/remote_exec.sh"
 
 # exec-action --pipeline: a theory publishes its outline under its own key
 # before proving, a child loading ahead of it starts on that outline, and
@@ -17,7 +19,7 @@ source "$SCRIPT_DIR/../../lib/exec_action.sh"
 tmpdir=$(make_temp_dir)
 background=()
 cleanup() {
-  cleanup_pids TERM ${background[@]+"${background[@]}"} "${server_pid:-}"
+  cleanup_pids TERM ${background[@]+"${background[@]}"} "${server_pid:-}" "${revoked_pid:-}" "${coordinator_pid:-}"
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
@@ -182,6 +184,56 @@ grep -qE '^phase-ms=(.*,)?outlined:1(,|$)' "$tmpdir/b.result" || {
 grep -qE '^phase-ms=(.*,)?finalswait:[1-9][0-9]*(,|$)' "$tmpdir/b.result" || {
   echo "B's result lacks its wait for A's final entry:" >&2; cat "$tmpdir/b.result" >&2; exit 1
 }
+
+# Replay B on the same outline and revoke its worker lease during finals().
+parent_ac=$(exec_action_cache_key "$key_A")
+child_ac=$(exec_action_cache_key "$key_B")
+mv "$tmpdir/remote/ac/$parent_ac" "$tmpdir/parent-final"
+mv "$tmpdir/remote/ac/$child_ac" "$tmpdir/child-final"
+worker_state="$tmpdir/coordinator"
+worker_cache="$tmpdir/worker-revoked"
+version=$("$HOLBUILD_BIN" --version | awk 'NR == 1 { print $2 }')
+release_bin="$tmpdir/baked/v$version/bin"
+mkdir -p "$release_bin" "$worker_state"
+ln -s "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$release_bin/holbuild"
+link_hol_toolchain_cache "$worker_cache"
+cat > "$worker_state/worker-claim" <<JSON
+{
+  "attempt_token": "11111111-1111-1111-1111-111111111111",
+  "spec_sha256": "$spec_B", "input_key": "$key_B", "theory": "pipe:BTheory",
+  "lease_s": 3, "pipeline": true,
+  "ahead_parents": [{"input_key": "$key_A", "spec_sha256": "$spec_A"}]
+}
+JSON
+start_stub_coordinator "$worker_state" /bin/false
+PYTHONPATH="$HOLBUILD_ROOT/remote-exec" REMOTE_EXEC_WORKER_TOKEN=test HOLBUILD_CACHE="$worker_cache" \
+  python3 -m remote_exec.worker --coordinator "$coordinator" --remote-cache "$remote_url" \
+    --load-ahead --claim-wait-seconds 1 --cache-limit-gb 1000 --cache-min-free-gb 0 \
+    --max-heap 512 --baked-releases "$tmpdir/baked" --holbuild-releases-dir "$tmpdir/releases" \
+    --holbuild-source-url "file://$tmpdir/{version}" \
+    > "$tmpdir/worker-revoked.log" 2>&1 &
+revoked_pid=$!
+if ! wait_for_exec_action_marker \
+    "$worker_cache/action/.holbuild/stage/$key_B/src/holbuild-outline/finalized" "$revoked_pid"; then
+  echo "B never finished its HOL run" >&2
+  cat "$tmpdir/worker-revoked.log" >&2
+  exit 1
+fi
+final_get="^GET /ac/$parent_ac$"
+gets=$(grep -c -- "$final_get" "$request_log" || true)
+wait_for_log_count "$final_get" "$request_log" "$((gets + 1))" 10 "$revoked_pid"
+touch "$worker_state/worker-revoke"
+revoked_result="$worker_state/worker-complete"
+wait_for_log_count '^status=failed$' "$revoked_result" 1 10 "$revoked_pid"
+require_grep 'lease lost; stopping the action' "$tmpdir/worker-revoked.log"
+require_grep '^failure=unavailable$' "$revoked_result"
+require_grep '^phase-ms=.*finalswait:[1-9]' "$revoked_result"
+require_grep 'exec-action failed: interrupted' "$tmpdir/remote/cas/$(result_log_hash "$revoked_result")"
+require_no_file "$tmpdir/remote/ac/$child_ac"
+cleanup_pids TERM "$revoked_pid" "$coordinator_pid"
+revoked_pid= coordinator_pid=
+mv "$tmpdir/parent-final" "$tmpdir/remote/ac/$parent_ac"
+mv "$tmpdir/child-final" "$tmpdir/remote/ac/$child_ac"
 
 # P starts on O's outline, which lacks the oracle O's proof makes: P is
 # given up and publishes nothing.  Q, also on O's outline, is given up when

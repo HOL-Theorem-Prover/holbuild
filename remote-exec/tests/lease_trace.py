@@ -66,6 +66,7 @@ NESTED = {
     ("_grant_ready_build", "claim"),
     ("_claim_run", "claim"),
     ("_grant_ahead", "claim"),
+    ("_record_outline_withdrawal", "withdraw_outline"),
     ("_end_lease", "give_back"),
     ("_end_lease", "_end_unheld"),
     ("_end_lease", "_finish_unheld_in_background"),
