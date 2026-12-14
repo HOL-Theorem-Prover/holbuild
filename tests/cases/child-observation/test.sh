@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-tmpdir=$(mktemp -d)
-trap 'rm -rf "$tmpdir"' EXIT
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
+source "$ROOT/tests/lib.sh"
+
+tmpdir=$(make_temp_dir)
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 mkdir "$tmpdir/bin"
 cat > "$tmpdir/bin/hol" <<'SH'
 #!/bin/sh
@@ -11,7 +14,7 @@ exit "$last"
 SH
 chmod +x "$tmpdir/bin/hol"
 
-cd "$HOLBUILD_ROOT"
+cd "$ROOT"
 if ! CHILD_TEST_DIR="$tmpdir" poly --error-exit --script /dev/stdin > "$tmpdir/test.log" 2>&1 <<'SML'
 use "sml/holbuild-script.sml";
 structure Cache = HolbuildBuildExecTheoryCache;

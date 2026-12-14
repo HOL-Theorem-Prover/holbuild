@@ -13,7 +13,7 @@ tmpdir=$(make_temp_dir)
 xdev=
 cleanup() {
   cleanup_temp_dir "$tmpdir" "$1"
-  [[ -z "$xdev" ]] || HOLBUILD_KEEP_TEST_LOGS=0 cleanup_temp_dir "$xdev" "$1"
+  [[ -z "$xdev" ]] || cleanup_temp_dir "$xdev" "$1"
 }
 trap 'cleanup "$?"' EXIT
 if [[ -d /dev/shm && -w /dev/shm && "$(stat -c %d /dev/shm)" != "$(stat -c %d "$tmpdir")" ]]; then
