@@ -302,7 +302,7 @@ val lock_path = join (join (join (join (tmp, "cache"), "action-locks"), String.s
 val _ = assert "action lock is not in its shard" (OS.FileSys.access (lock_path, []));
 (* GC reclaims action locks, but never one this process holds. *)
 val _ = assert "held action lock was removed"
-  (HolbuildFSCacheBackend.with_action_publish_lock cache key
+  (HolbuildFSCacheBackend.with_action_publish_lock false cache key
      (fn () => not (HolbuildFSCacheBackend.remove_unheld_action_lock lock_path)) (fn () => false));
 val _ = assert "unheld action lock was kept" (HolbuildFSCacheBackend.remove_unheld_action_lock lock_path);
 val _ = assert "removed action lock still exists" (not (OS.FileSys.access (lock_path, [])));

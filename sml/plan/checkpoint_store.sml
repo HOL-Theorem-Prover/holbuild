@@ -15,7 +15,7 @@ val read_text = HolbuildFileUtil.read_text_by_line
 
 fun current_metadata path = SOME (read_text path) handle IO.Io _ => NONE
 
-fun remove_checkpoint path =
+fun remove_checkpoint_with remove_file path =
   (remove_file (ok_path path ^ ".tmp");
    remove_file (path ^ ".tmp");
    remove_file (ok_path path ^ ".bak");
@@ -30,6 +30,8 @@ fun remove_checkpoint path =
                       remove_file (path ^ ".new" ^ suffix ^ ".tmp")))
        ["", ".ok", ".meta", ".prefix"];
    remove_file path)
+
+val remove_checkpoint = remove_checkpoint_with remove_file
 
 val ok_header = "holbuild-checkpoint-ok-v2"
 

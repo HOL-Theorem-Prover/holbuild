@@ -559,14 +559,6 @@ fun action_lock cache key =
   Path.concat(Path.concat(action_locks_dir cache, String.substring(key, 0, Int.min(2, size key))),
               key ^ ".lock")
 
-datatype action_lock_handle = ActionLockHandle of HolbuildFileLock.t
-
-fun try_acquire_action_lock cache key =
-  Option.map ActionLockHandle (HolbuildFileLock.try_acquire_removable {path = action_lock cache key})
-  handle HolbuildFileLock.Error _ => NONE
-
-fun release_action_lock (ActionLockHandle lock) = HolbuildFileLock.release lock
-
 (* fcntl locks serialize processes, not threads in one process. *)
 val action_mutexes = ref (Redblackmap.mkDict String.compare)
 val action_mutexes_lock = Mutex.mutex ()
@@ -614,12 +606,13 @@ fun remove_unheld_action_lock path =
     removed
   end
 
-fun with_action_publish_lock cache key publish skip =
+fun with_action_publish_lock strict cache key publish skip =
   with_action_mutex cache key (fn () =>
-    case try_acquire_action_lock cache key of
+    case HolbuildFileLock.try_acquire_removable {path = action_lock cache key}
+         handle e as HolbuildFileLock.Error _ => if strict then raise e else NONE of
         SOME lock =>
-          ((publish () before release_action_lock lock)
-           handle e => (release_action_lock lock; raise e))
+          ((publish () before HolbuildFileLock.release lock)
+           handle e => (HolbuildFileLock.release lock; raise e))
       | NONE => skip ())
 
 fun with_action_publish_lock_wait cache key publish =

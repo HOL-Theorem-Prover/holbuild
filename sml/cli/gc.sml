@@ -5,7 +5,7 @@ local
   structure Options = HolbuildCliOptions
   structure Cache = HolbuildCache
   structure Checkpoints = HolbuildBuildExecCheckpointStorage
-  structure WorkerCache = HolbuildBuildExecWorkerCache
+  structure Maintenance = HolbuildCacheMaintenance
   exception Error = Options.Error
 
   datatype scope = ProjectOnly | CacheOnly | ToolchainsOnly
@@ -40,10 +40,24 @@ local
           if previous = flag then Options.Consume (days, (max_gb, SOME (selected, flag)))
           else raise Error (previous ^ " and " ^ flag ^ " are mutually exclusive")
         end
+  fun parse_cap (limit, floor) (name, value, _) =
+    let
+      fun read set =
+        Options.ReadValue (name ^ " requires GB", fn text =>
+          if HolbuildVersion.all_digits text then
+            set (valOf (IntInf.fromString text) * 1073741824)
+          else raise Error (name ^ " requires a non-negative integer"))
+    in
+      case (name, value) of
+          ("--cache-limit-gb", NONE) => read (fn bytes => (SOME bytes, floor))
+        | ("--cache-min-free-gb", NONE) => read (fn bytes => (limit, SOME bytes))
+        | _ => Options.Keep (limit, floor)
+    end
 in
 
 fun run load_project args =
   let
+    val ((limit, floor), args) = Options.split_options parse_cap (NONE, NONE) args
     val (days, (max_gb, scope)) = parse_args "unknown gc option: " parse_gc_option (NONE, NONE) args
     fun project_gc () =
       let
@@ -52,13 +66,23 @@ fun run load_project args =
       in
         Checkpoints.with_project_lock project "gc" (fn () => Checkpoints.clean_project project days limit)
       end
-    fun cache_gc () = (Cache.gc_root (Cache.cache_root ()) days; WorkerCache.gc_checkpoint_store days)
+    fun cache_gc () = (Cache.gc_root (Cache.cache_root ()) days; Maintenance.gc_checkpoint_store days)
   in
-    case scope of
-        NONE => (project_gc (); cache_gc ())
-      | SOME (ProjectOnly, _) => project_gc ()
-      | SOME (CacheOnly, _) => cache_gc ()
-      | SOME (ToolchainsOnly, _) => Cache.gc_toolchains_root (Cache.cache_root ()) days
+    case (scope, limit, floor) of
+        (SOME (CacheOnly, _), SOME limit_bytes, _) =>
+          let val cache = Cache.cache_root ()
+          in
+            Maintenance.enforce_worker_cache_cap true
+              {cache = cache, checkpoint_root = OS.Path.concat (cache, "checkpoints"),
+               limit_bytes = limit_bytes, reserve_bytes = 0,
+               min_free_bytes = Option.getOpt (floor, 0), refresh = false}
+          end
+      | (NONE, NONE, NONE) => (project_gc (); cache_gc ())
+      | (SOME (ProjectOnly, _), NONE, NONE) => project_gc ()
+      | (SOME (CacheOnly, _), NONE, NONE) => cache_gc ()
+      | (SOME (CacheOnly, _), NONE, SOME _) => raise Error "--cache-min-free-gb requires --cache-limit-gb"
+      | (SOME (ToolchainsOnly, _), NONE, NONE) => Cache.gc_toolchains_root (Cache.cache_root ()) days
+      | _ => raise Error "--cache-limit-gb and --cache-min-free-gb require --cache-only"
   end
 
 fun cache ("gc" :: args) =
@@ -88,8 +112,8 @@ fun automatic find_project =
   in
     if not auto orelse OS.Process.getEnv "HOLBUILD_AUTO_GC" = SOME "0" then ()
     else
-      (Option.app (fn project => WorkerCache.auto_project_gc project project_builds) project_option;
-       WorkerCache.auto_cache_gc (Position.fromInt cache_gb * 1073741824))
+      (Option.app (fn project => Maintenance.auto_project_gc project project_builds) project_option;
+       Maintenance.auto_cache_gc (Position.fromInt cache_gb * 1073741824))
   end
   handle e => HolbuildBuildExecBase.warn
     ("automatic gc skipped: " ^ (case e of Error msg => msg | _ => General.exnMessage e))

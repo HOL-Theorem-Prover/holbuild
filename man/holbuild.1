@@ -296,6 +296,19 @@ Project state only.
 .B \-\-cache\-only
 Global cache only; no project is needed.
 .TP
+.BI \-\-cache\-limit\-gb " GB"
+Sweep the cache to a size cap instead of applying the retention period.
+The command exits unsuccessfully if it cannot measure the cache, an eviction
+fails, or the size cap or free-space floor remains unmet.
+Entries with busy leases are skipped.
+Requires
+.BR \-\-cache\-only .
+.TP
+.BI \-\-cache\-min\-free\-gb " GB"
+Also sweep to maintain at least this much free disk space.
+Requires
+.BR \-\-cache\-limit\-gb .
+.TP
 .B \-\-toolchains\-only
 Installed HOL toolchains only; no project is needed.
 .RE
