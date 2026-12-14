@@ -35,6 +35,7 @@ from helpers import (
     published,
     result,
     run_on,
+    set_attempt_wait,
     sql_listener,
     submit,
     submit_text,
@@ -126,6 +127,7 @@ async def test_summary_uses_persistent_saver_and_check_seeds_after_restart(
         claimant = restarted if restart != "never" else http
         leased = await claim_on(claimant, "away" if away else "saver")
         assert leased["checkout"] == CHECKOUT
+        await set_attempt_wait(coordinator.engine, leased["attempt_token"], timedelta(milliseconds=100))
         await complete_built(claimant, cache, leased["attempt_token"], "repeat")
         await saver.released()
         data = await summary(http, since)
@@ -219,6 +221,7 @@ async def test_peer_finished_check_supplies_later_coverage_and_export_seed(
     since = datetime.now(UTC)
     await submit_text(http, batch_text(["repeat"], theories={"repeat": "theory"}), checkout=CHECKOUT)
     leased = (await claim_on(http, "home"))["attempt_token"]
+    await set_attempt_wait(coordinator.engine, leased, timedelta(milliseconds=100))
     await complete_built(http, cache, leased, "repeat")
     peer_at = (await attempts(coordinator))[UUID(leased)].leased_at - gap
     async with coordinator.engine.begin() as conn:
@@ -1076,6 +1079,7 @@ async def test_failed_or_expired_attempts_do_not_hide_a_recheck(
     first = await claim_on(http, "away" if same_host else "home")
     assert (await complete(http, first["attempt_token"], result("repeat", "failed", "unavailable"))).is_success
     last = await claim_on(http, "home" if same_host else "away")
+    await set_attempt_wait(coordinator.engine, last["attempt_token"], timedelta(milliseconds=100))
     if expired:
         coordinator.settings.max_attempts = 1
         pending = (await summary(http, since)).json()
@@ -1215,6 +1219,7 @@ async def test_saver_before_eviction_is_kept_until_the_second_attempt_saves(
     await submit_text(http, batch_text(["repeat"], theories={"repeat": "parent"}), params={"priority": 2})
     checked = await claim_on(http, "home")
     assert checked["theory"] == "pkg:parent"
+    await set_attempt_wait(coordinator.engine, checked["attempt_token"], timedelta(milliseconds=100))
     await complete_built(http, cache, checked["attempt_token"], "repeat")
     assert (await summary(http, since)).json()["hits"] == 1
 

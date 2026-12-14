@@ -1399,16 +1399,17 @@ async def test_an_expired_check_hold_is_reconsidered_after_a_failed_build_lock(
 ) -> None:
     await save_repeat(http, cache)
     coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
     repeat = await submit_as(http, "edit", "repeat", priority=2)
     blocked = await submit(http, ["blocked"], priority=1, probe="false")
-    now = await database_now(coordinator.engine)
-    coordinator.clock = lambda: now
+    after_hold = await database_now(coordinator.engine) + timedelta(seconds=1)
     expired = False
 
     def after_ready_lock(_conn: sa.Connection, statement: sa.Executable, *_args: None) -> None:
         nonlocal now, expired
         if statement is sql.CLAIM_ACTION and not expired:
-            now += timedelta(seconds=1)
+            now = after_hold
             expired = True
 
     async with coordinator.engine.begin() as conn:
@@ -1982,6 +1983,8 @@ async def test_tail_saver_can_take_only_the_check_held_for_its_upload(
     home = asdict(make_host_report("home", rank=2))
     coordinator.settings.warm_workers = 0
     upload = await save_repeat(http, cache, pending=poll != "turnaround")
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
     coordinator.report_worker("home", "check", tiers, kind="check", host_workers=16)
     if poll in ("deferred", "parked", "lost_upload"):
         await submit_as(http, "seed-busy", "busy")
@@ -3200,11 +3203,12 @@ async def test_ready_count_tracks_check_grants_by_hold_not_worker_kind(
     await save_repeat(http, cache)
     home = asdict(make_host_report("home"))
     coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
     await submit_as(http, "edit", "repeat", priority=1)
     await submit(http, ["unrelated"], probe="false")
     if not held:
-        after_hold = coordinator.clock() + timedelta(seconds=1)
-        coordinator.clock = lambda: after_hold
+        now = await database_now(coordinator.engine) + timedelta(seconds=1)
     await coordinator.queue()
     assert coordinator.ready_builds == coordinator.claimable["standard"] == (1 if held else 2)
     if held:
