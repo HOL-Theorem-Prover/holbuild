@@ -155,8 +155,6 @@ fun one_with_suffix suffix paths =
 
 val manifest_text = KV.render
 
-fun is_load_manifest path = has_suffix ".ui" path orelse has_suffix ".uo" path
-
 fun load_manifest_hash root owner text =
   let
     val prefix = if has_suffix "/" root then root else root ^ "/"
@@ -188,7 +186,7 @@ fun load_manifest_hash root owner text =
   end
 
 fun dependency_file_hash root path =
-  if is_load_manifest path then load_manifest_hash root NONE (read_text path)
+  if HolbuildToolchain.loadable_object_file path then load_manifest_hash root NONE (read_text path)
   else HolbuildHash.file_sha256 path
 
 fun write_manifest path lines = write_text path (manifest_text lines)

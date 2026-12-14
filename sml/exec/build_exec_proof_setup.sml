@@ -629,8 +629,13 @@ fun output_digest_parts toolchain_key plan node =
             val relative = HolbuildBuildPlan.relative_path node
             fun signature_path path = Path.base path ^ ".sig"
             fun object path =
-              let val source_path = if Base.has_suffix ".ui" path then signature_path else (fn path => path)
-              in ("object", path, owner (source_path source) (source_path relative)) end
+              let
+                val source_owner =
+                  if Base.has_suffix ".ui" path then owner (signature_path source) (signature_path relative)
+                  else owner source relative
+              in
+                ("object", path, source_owner)
+              end
           in
             (["self " ^ HolbuildBuildPlan.self_input_key plan
                           (fn _ => policy_config_lines no_checkpoint_policy) toolchain_key node],
@@ -638,7 +643,7 @@ fun output_digest_parts toolchain_key plan node =
           end
   end
 
-(* The SHA-256 of each file, hashed in chunks run side by side. *)
+(* Files are often out of the page cache, so parallel reads avoid waiting for each in turn. *)
 fun files_sha256_in_parallel root files =
   let
     fun binary (_, _, owner) = not (Option.isSome owner)
@@ -651,11 +656,11 @@ fun files_sha256_in_parallel root files =
       in
         rev (#2 (List.foldl add (hashes, []) files))
       end
-    fun chunks [] = []
-      | chunks paths =
-          let val n = Int.min (256, length paths)
-          in List.take (paths, n) :: chunks (List.drop (paths, n)) end
-    val chunks = chunks files
+    fun chunks [] _ = []
+      | chunks files remaining =
+          let val n = Int.min (256, remaining)
+          in List.take (files, n) :: chunks (List.drop (files, n)) (remaining - n) end
+    val chunks = chunks files (length files)
     val hashes = Array.array (length chunks, [])
   in
     parallel_all 8 (fn (i, chunk) => Array.update (hashes, i, hash_chunk chunk))

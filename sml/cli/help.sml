@@ -86,7 +86,7 @@ fun show_version_json () =
        json_int_field "cutoff" HolbuildBuildExecTheoryCache.cutoff_version,
        json_string_field "theory_manifest" HolbuildBuildExecProofSetup.theory_manifest_version]
   in
-    print ("{" ^ String.concatWith "," fields ^ "}\n")
+    print (json_fields fields)
   end
 
 fun handle_global ["--version", "--json"] = (show_version_json (); true)

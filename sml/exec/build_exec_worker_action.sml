@@ -1934,7 +1934,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           in
             record (base ^ ".dat") (Checkpoints.hol_dat_hash (staged ^ ".dat"));
             List.app (fn suffix => record (base ^ suffix) (Base.dependency_file_hash root (staged ^ suffix)))
-              [".sig", ".sml", ".ui", ".uo"];
+              Inputs.Resident.hashed_suffixes;
             List.app copy [".dat", ".sig", ".sml", ".tr.gz"]
           end
         fun arrive_from dir ({stem, key, ...} : {target : string, stem : string, key : string}) =
