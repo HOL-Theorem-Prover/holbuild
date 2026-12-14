@@ -11,9 +11,9 @@ tmpdir=$(make_temp_dir)
 holder=
 cleanup() {
   [[ -n $holder ]] && kill "$holder" 2>/dev/null || true
-  rm -rf "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 unset HOLBUILD_OFFLINE HOLBUILD_SOURCE_DIR HOLBUILD_REMOTE_CACHE_URL HOLBUILD_REMOTE_CACHE_CURL_CONFIG
 
 # The query must not create a cache, so this one stays absent throughout.

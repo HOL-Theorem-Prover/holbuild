@@ -16,9 +16,9 @@ cleanup() {
     touch "$gate/release"
   fi
   cleanup_pids TERM "$consumer_pid" "${server_pid:-}"
-  cleanup_temp_dir "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 
 # Gate is never cached and, when HOLBUILD_TEST_PREFETCH_GATE names a directory,
 # blocks its build until that directory holds a release file.  Its children

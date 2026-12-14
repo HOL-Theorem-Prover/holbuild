@@ -10,9 +10,9 @@ source "$SCRIPT_DIR/../../lib/remote_exec.sh"
 tmpdir=$(make_temp_dir)
 cleanup() {
   cleanup_pids TERM "${server_pid:-}" "${coordinator_pid:-}"
-  cleanup_temp_dir "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 
 state=$tmpdir/coordinator
 project=$tmpdir/project

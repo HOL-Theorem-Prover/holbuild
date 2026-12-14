@@ -16,9 +16,9 @@ tmpdir=$(make_temp_dir)
 background=()
 cleanup() {
   cleanup_pids TERM ${background[@]+"${background[@]}"} "${server_pid:-}"
-  cleanup_temp_dir "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 
 remote_root=$tmpdir/remote
 control=$tmpdir/control

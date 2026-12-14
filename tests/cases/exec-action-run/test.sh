@@ -14,7 +14,7 @@ source "$SCRIPT_DIR/../../lib/exec_action.sh"
 # context's root and publishes its declared outputs as one kind=run entry.
 
 tmpdir=$(make_temp_dir)
-trap 'cleanup_test_server "$tmpdir" "${server_pid:-}"' EXIT
+trap 'cleanup_test_server "$tmpdir" "${server_pid:-}" "$?"' EXIT
 unset HOLBUILD_REMOTE_CACHE_URL
 
 remote_root=$tmpdir/remote

@@ -9,8 +9,8 @@ source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
 server_pid=
-cleanup() { [[ -z "$server_pid" ]] || kill "$server_pid" 2>/dev/null || true; rm -rf "$tmpdir"; }
-trap cleanup EXIT
+cleanup() { [[ -z "$server_pid" ]] || kill "$server_pid" 2>/dev/null || true; cleanup_temp_dir "$tmpdir" "$1"; }
+trap 'cleanup "$?"' EXIT
 use_case_cache "$tmpdir/cache"
 
 # A <- B <- C, and C also loads the library Util, which loads A.  An edit to A

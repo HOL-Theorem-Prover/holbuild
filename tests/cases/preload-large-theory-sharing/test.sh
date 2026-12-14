@@ -16,8 +16,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 : "$HOLBUILD_BIN"
 
 tmpdir=$(make_temp_dir)
-cleanup() { rm -rf "$tmpdir"; }
-trap cleanup EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 
 # HOL's file system keeps a directory's manifests and theory files in its
 # .hol/objs.

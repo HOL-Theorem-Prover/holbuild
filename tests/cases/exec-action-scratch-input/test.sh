@@ -22,10 +22,10 @@ background=()
 xdev=""
 cleanup() {
   cleanup_pids TERM "${background[@]}" "$server_pid"
-  cleanup_temp_dir "$tmpdir"
-  [[ -z "$xdev" ]] || HOLBUILD_KEEP_TEST_LOGS=0 cleanup_temp_dir "$xdev"
+  cleanup_temp_dir "$tmpdir" "$1"
+  [[ -z "$xdev" ]] || HOLBUILD_KEEP_TEST_LOGS=0 cleanup_temp_dir "$xdev" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
 use_case_cache "$tmpdir/cache"

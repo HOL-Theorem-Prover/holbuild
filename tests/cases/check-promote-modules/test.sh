@@ -13,7 +13,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 # nothing saved is left behind.
 
 tmpdir=$(make_temp_dir)
-trap 'cleanup_temp_dir "$tmpdir"' EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 use_case_cache "$tmpdir/cache"
 module_cache=$HOLBUILD_CACHE/theory-modules
 project=$tmpdir/project

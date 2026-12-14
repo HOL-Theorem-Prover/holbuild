@@ -4,7 +4,7 @@ source "$(dirname "$0")/../../lib.sh"
 HOLBUILD_BIN=$1
 
 tmpdir=$(make_temp_dir)
-trap 'cleanup_temp_dir "$tmpdir"' EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 use_case_cache "$tmpdir/cache"
 project=$tmpdir/project
 mkdir -p "$project"

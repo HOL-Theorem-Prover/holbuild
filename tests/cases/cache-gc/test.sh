@@ -12,9 +12,9 @@ holder=
 legacy_holder=
 cleanup() {
   cleanup_pids TERM "$holder" "$legacy_holder"
-  HOLBUILD_KEEP_TEST_LOGS=0 cleanup_temp_dir "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 
 hold_action_lock() {
   local pid_var=$1 lock=$2 ready=$3

@@ -22,10 +22,10 @@ publish_pid=""
 other_fs=""
 cleanup() {
   cleanup_pids TERM "$server_pid" "$coordinator_pid" "$publish_pid"
-  [[ -z "$other_fs" ]] || cleanup_temp_dir "$other_fs"
-  cleanup_temp_dir "$tmpdir"
+  [[ -z "$other_fs" ]] || cleanup_temp_dir "$other_fs" "$1"
+  cleanup_temp_dir "$tmpdir" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 
 mkdir "$tmpdir/declaration-timing"
 if ! (cd "$tmpdir/declaration-timing" && "$HOLDIR/bin/hol" run --noconfig "$SCRIPT_DIR/declaration-timing.sml") \

@@ -13,7 +13,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 # targets lie in; it used to keep only the build-sequence roots.
 
 tmpdir=$(make_temp_dir)
-trap 'cleanup_temp_dir "$tmpdir"' EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 
 hol=$tmpdir/hol
 fakebin=$tmpdir/fakebin
