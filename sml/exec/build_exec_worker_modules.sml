@@ -972,6 +972,7 @@ fun write_missing_modules remote root tc ({expected, theories, base_theories} : 
           end
           handle e => Base.warn ("theory modules not fetched: " ^ General.exnMessage e)
         val still = missing_now ()
+        val probe_by = Time.- (deadline, module_writer_min_time)
         fun store_written () =
           let
             val report_file = OS.Path.concat (output, module_writer_report)
@@ -1027,7 +1028,8 @@ fun write_missing_modules remote root tc ({expected, theories, base_theories} : 
           end
       in
         if not (worth_writing base_theories still) then run := not_worth still
-        else if (HolbuildRemoteCache.probe_write_access remote; HolbuildRemoteCache.read_only remote) then
+        else if Time.>= (Time.now (), probe_by) then run := WriterNotRun "time"
+        else if (HolbuildRemoteCache.probe_write_access remote probe_by; HolbuildRemoteCache.read_only remote) then
           run := WriterNotRun "read-only"
         else
           (* Tests hold the writer (HOLBUILD_TEST_WRITER_PAUSE) past its

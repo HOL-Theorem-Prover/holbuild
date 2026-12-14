@@ -164,27 +164,34 @@ require_grep 'module-cache hits=0 misses=3' "$log"
 export HOLBUILD_TEST_MODULE_MIN_MISSING=1
 rm -rf "$project/.holbuild" "$HOLBUILD_CACHE/actions" "$HOLBUILD_CACHE/blobs" "$module_cache"
 HOLBUILD_REMOTE_CACHE_URL=$remote_url build "$tmpdir/seed.log"
-mapfile -t module_actions < <(grep -lE '^blob=[[:xdigit:]]+ file .*-B-[[:xdigit:]]+\.pmo$' "$tmpdir/remote/ac/"*)
-[[ ${#module_actions[@]} -eq 1 ]]
-rm "${module_actions[0]}"
+module_action=$(grep -lE '^blob=[[:xdigit:]]+ file .*-B-[[:xdigit:]]+\.pmo$' "$tmpdir/remote/ac/"*)
+rm "$module_action"
 
+kernel=$(uname -s)
 for status in 405 403; do
   printf '%s\n' "$status" > "$tmpdir/control/cas-put-status"
   printf '%s\n' "$status" > "$tmpdir/control/ac-put-status"
   rm -rf "$project/.holbuild" "$HOLBUILD_CACHE/actions" "$HOLBUILD_CACHE/blobs" "$module_cache"
   : > "$request_log"
   printf '\n' >> "$project/src/DScript.sml"
+  command=("$HOLBUILD_BIN" --cache-dir ../cache -j1 build --skip-checkpoints DTheory)
+  if [[ $kernel == Linux ]]; then
+    command=(strace -f -s 4096 -e trace=execve -o "$tmpdir/exec-$status.log" "${command[@]}")
+  fi
   (cd "$project" && HOLBUILD_REMOTE_CACHE_URL=$remote_url HOLBUILD_CACHE_TRACE=1 \
-    strace -f -s 4096 -e trace=execve -o "$tmpdir/exec-$status.log" \
-    "$HOLBUILD_BIN" --cache-dir ../cache -j1 build --skip-checkpoints DTheory) > "$tmpdir/readonly-$status.log" 2>&1 ||
+    "${command[@]}") > "$tmpdir/readonly-$status.log" 2>&1 ||
     { cat "$tmpdir/readonly-$status.log" >&2; exit 1; }
   for name in A B C; do
     require_grep "^${name}Theory restored from cache$" "$tmpdir/readonly-$status.log"
   done
-  writer_count=$(awk '/execve\("[^"]*\/bin\/hol"/ && /theory-module-writer\.sml/ {n++} END {print n+0}' "$tmpdir/exec-$status.log")
+  writer_count=untraced
+  if [[ $kernel == Linux ]]; then
+    writer_count=$(awk '/execve\("[^"]*\/bin\/hol"/ && /theory-module-writer\.sml/ {n++} END {print n+0}' "$tmpdir/exec-$status.log")
+  fi
   zstd_count=$(awk '/^remote cache zstd / {n++} END {print n+0}' "$tmpdir/readonly-$status.log")
   put_count=$(awk '/^PUT / {n++} END {print n+0}' "$request_log")
   printf 'HTTP %s: writer=%s zstd=%s PUT=%s\n' "$status" "$writer_count" "$zstd_count" "$put_count"
   require_grep 'module-cache hits=2 misses=1' "$log"
-  [[ $writer_count -eq 0 && $zstd_count -eq 0 && $put_count -eq 1 ]]
+  [[ $kernel != Linux || $writer_count -eq 0 ]]
+  [[ $zstd_count -eq 0 && $put_count -eq 1 ]]
 done

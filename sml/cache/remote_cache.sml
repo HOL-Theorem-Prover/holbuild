@@ -498,8 +498,9 @@ fun probe_all probe urls =
   end
 
 (* The breaker observes the whole request: a dead primary must not disable a healthy backup.
-   A write passes over read-only nodes and goes past the first two remaining
-   nodes only while neither has answered (a name that doesn't resolve yet, say).
+   A blob write passes over read-only nodes. Other PUTs can depend on the
+   manifest read on their selected node, so a refusal ends their walk.
+   PUT goes past the first two candidates only while neither has answered.
    Every node serves what the shared backing store holds, and a node writes an
    entry there shortly after it answers the PUT, so until then only the
    writer's node holds it.  A read goes past a node that failed and ends at
@@ -535,7 +536,8 @@ fun routed_status_using usable method probe urls path request =
           (nodes, probe_all (fn node => traced "HEAD" node "" (fn () => probe node)) nodes)
       end
     val required = read andalso reads_required ()
-    fun write_refusal (node, HolbuildHttp.Response code) = not read andalso put_refused node code
+    fun write_refusal (node, HolbuildHttp.Response code) =
+          not read andalso cas_request node andalso put_refused node code
       | write_refusal _ = false
     fun outcome missing failed last =
       if write_refusal last then Option.getOpt (failed, last)
@@ -722,15 +724,14 @@ fun with_write_urls [] _ = (NONE, HolbuildCacheBackend.Skipped)
       end
 
 fun curl_put_urls_at headers {urls, src} =
-  (with_write_urls urls (fn eligible =>
-     case send_urls "PUT" eligible src (fn url => put_status headers {url = url, src = src}) of
+  (case send_urls "PUT" urls src (fn url => put_status headers {url = url, src = src}) of
         NONE => (NONE, HolbuildCacheBackend.Skipped)
       | SOME (url, HolbuildHttp.Failed message) =>
           (SOME url, HolbuildCacheBackend.Conflict ("PUT " ^ redact_userinfo url ^ " failed: " ^ message))
       | SOME (url, HolbuildHttp.Response code) =>
           (SOME url,
            if successful_put_code code then HolbuildCacheBackend.Published
-           else put_conflict url code)))
+           else put_conflict url code))
   handle e as Unavailable _ => raise e
        | e => (NONE, HolbuildCacheBackend.Conflict (General.exnMessage e))
 
@@ -769,32 +770,30 @@ fun remote_action_key key =
 fun action_urls cache key = request_urls cache "ac" (remote_action_key key)
 fun cas_urls cache sha256 = request_urls cache "cas" sha256
 
-val write_probe_mutex = Mutex.mutex ()
-
 (* A real CAS PUT exercises the write policy applied by HTTP proxies. Keep
    its payload small, fixed and nonempty so a successful probe is harmless. *)
-fun probe_write_access cache =
-  with_mutex write_probe_mutex (fn () =>
-    if !fail_closed orelse disabled () then ()
-    else
-      let
-        val payload = "holbuild cache write probe\n"
-        val urls = cas_urls cache (HolbuildHash.string_sha256 payload)
-        fun access url = write_access (put_endpoint url)
-      in
-        if List.exists (fn url => access url = Writable) urls then ()
-        else
-          case List.filter (fn url => access url = Unknown) urls of
-              [] => ()
-            | unknown =>
-                let val tmp = temp_path "write-probe"
-                in
-                  (write_text tmp payload;
-                   ignore (curl_put_urls [] {urls = unknown, src = tmp});
-                   File.remove_file tmp)
-                  handle e => (File.remove_file tmp; raise e)
-                end
-      end)
+fun probe_write_access cache deadline =
+  if !fail_closed orelse disabled () orelse Time.>= (Time.now (), deadline) then ()
+  else
+    let
+      val payload = "holbuild cache write probe\n"
+      val urls = cas_urls cache (HolbuildHash.string_sha256 payload)
+      fun access url = write_access (put_endpoint url)
+    in
+      if List.exists (fn url => access url = Writable) urls then ()
+      else
+        case List.filter (fn url => access url = Unknown) urls of
+            [] => ()
+          | unknown =>
+              let val tmp = temp_path "write-probe"
+              in
+                (write_text tmp payload;
+                 HolbuildHttp.with_deadline (SOME deadline) (fn () =>
+                   ignore (curl_put_urls [] {urls = unknown, src = tmp}));
+                 File.remove_file tmp)
+                handle e => (File.remove_file tmp; raise e)
+              end
+    end
 
 fun lookup_blob cache sha256 =
   Redblackmap.peek (!(blob_map cache), sha256)

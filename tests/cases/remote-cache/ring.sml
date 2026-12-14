@@ -492,22 +492,27 @@ val _ = RC.write_text (stored primary "cas" digest) text;
 val _ = assert "read-only primary still serves GET and HEAD"
   (fetch (RC.remote primary) digest = CB.Hit andalso RC.blob_confirmed (RC.remote primary) digest);
 
-val actions = RC.remote (three ^ "," ^ four);
-val [action_primary, action_backup] = RC.ranked_urls actions ac;
-val _ = put action_primary "ac-put-status" "405";
+val actions = RC.remote (four ^ "," ^ three);
+val _ = HolbuildRemoteCacheConfig.set_preferred_urls four;
+val _ = RC.remember_blob actions blob;
+val _ = seed four (theory_manifest "none");
+val _ = seed three (theory_manifest "2.5");
+val _ = put four "ac-put-status" "405";
+val _ = assert "a refused theory update preserves the backup's stronger entry"
+  ((case HolbuildBuildExecTheoryCache.put_remote_theory_action actions CB.PutIfAbsentOrSame
+          {key = theory_key, text = theory_manifest "10.0"} of
+        CB.Conflict detail => String.isSubstring "HTTP 405" detail
+      | _ => false) andalso manifest_at three = theory_manifest "2.5");
+val _ = HolbuildRemoteCacheConfig.set_preferred_urls "";
 val metadata = RC.metadata_text text [];
-val _ = assert "an action PUT can discover and pass over a read-only replica"
-  (RC.publish_action_metadata actions key metadata = CB.Published andalso
-   HolbuildFileUtil.read_text (stored action_backup "ac" ac) = metadata);
-
-val probe = RC.remote (authenticated action_backup);
+val probe = RC.remote (authenticated three);
 val _ = assert "an AC write can succeed before any CAS write"
   (RC.publish_action_metadata probe key metadata = CB.Published);
-val _ = put action_backup "cas-put-status" "403";
+val _ = put three "cas-put-status" "403";
 val _ = RC.fail_closed := false;
-val _ = RC.probe_write_access probe;
+val _ = RC.probe_write_access probe (Time.+ (Time.now (), Time.fromSeconds 10));
 val _ = assert "an AC success does not suppress the CAS write-access probe" (RC.read_only probe);
 val _ = clear primary "cas-put-status";
-val _ = clear action_primary "ac-put-status";
-val _ = clear action_backup "cas-put-status";
+val _ = clear four "ac-put-status";
+val _ = clear three "cas-put-status";
 val _ = print "cache ring passed\n";
