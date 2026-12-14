@@ -131,7 +131,8 @@ fail instead of building locally.
 .B plan \-\-json \fR[\fIRUN OPTIONS\fR] [\fITARGET ...\fR]
 Write one JSON line to standard output with the selected theories' sources,
 input keys and direct theory dependencies. Each edge is an index into the
-node array. Diagnostics go to standard error.
+node array. Each node's \fBtarget\fR boolean marks a requested or default
+target after expansion. Diagnostics go to standard error.
 The optional
 .BI \-\-holdir " PATH"
 selects an already built HOL toolchain with its holbuild metadata and analyser.
@@ -142,7 +143,9 @@ Run options are
 .TP
 .B run\-theory \-\-target \fITHEORY\fR \-\-input\-key \fISHA256\fR \-\-event\-fd \fIN\fR [\fIOPTIONS\fR]
 Run one theory locally. The supplied input key must match the plan and the
-other theories' outputs must be available in the local cache.
+other theories' outputs must be available in the checkout or the local cache.
+Targets with \fBcache = false\fR or \fBalways_reexecute = true\fR require
+the ordinary build command.
 Events are JSON lines on the given descriptor (use 1 for standard output).
 .BI \-\-control\-fd " N"
 reads JSON control messages from a separate descriptor.

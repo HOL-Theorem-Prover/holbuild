@@ -172,6 +172,10 @@ local
         case List.filter (fn n => theory n andalso Plan.logical_name n = target) (Plan.root_nodes plan) of
             [node] => node
           | _ => raise Options.Error ("--target must name one theory: " ^ target)
+      fun require_cacheable n =
+        Option.app (fn reason => raise Options.Error (Base.logical_name n ^ " sets " ^ reason))
+          (Base.cache_only_restriction n)
+      val _ = require_cacheable node
       val current_key = Plan.input_key_for keys node
       val _ =
         if current_key = key then () else
@@ -183,7 +187,7 @@ local
       val theory_deps = List.filter theory deps
       fun late_node name =
         case List.filter (fn dep => Base.logical_name dep = name) theory_deps of
-            [dep] => dep
+            [dep] => (require_cacheable dep; dep)
           | _ => raise Options.Error ("--late-parent does not name a dependency of " ^ target ^ ": " ^ name)
       val named_late = map late_node late
       fun named_late_node node = List.exists (fn dep => Plan.key dep = Plan.key node) named_late
@@ -197,8 +201,9 @@ local
         then () else raise Options.Error "--late-parent requires --control-fd and a theory eligible for speculative execution"
       val dat_cache = Storage.new_file_hash_cache ()
       fun lock_theory n f =
-        let val lock = HolbuildFileLock.acquire_exclusive_path_wait {path = Cache.metadata_path project n ^ ".run.lock"}
-        in (f () before HolbuildFileLock.release lock) handle e => (HolbuildFileLock.release lock; raise e) end
+        HolbuildFileLock.with_lock_wait (fn () =>
+          HolbuildFileLock.try_acquire_path {path = Cache.metadata_path project n ^ ".run.lock", obsolete_kind = NONE})
+          check (fn _ => f ())
       val checkpoint_root = Storage.default_checkpoint_root root
       val log_dir = Storage.current_log_dir root (Base.package node) target
       val log = ref (Storage.current_build_log log_dir)
@@ -226,6 +231,8 @@ local
       fun restore dep =
         lock_theory dep (fn () =>
           if LocalBuild.node_is_up_to_date options project plan keys toolchain_key dep then ()
+          else if isSome (Base.cache_only_restriction dep) then
+            missing (input_key dep) ("dependency is not up to date and cannot be restored: " ^ Base.logical_name dep)
           else
             (case materialize dep NONE of
                  Cache.CacheMiss => missing (input_key dep) ("missing cached dependency " ^ Base.logical_name dep)
@@ -479,8 +486,13 @@ local
           val finish_aux = aux (List.filter (not o is_late) theory_deps) []
           fun outline stage = (loaded heap_key; publish_outline stage)
           val {stage, stage_root, generated_metadata, ...} =
-            Schedule.build_speculative options tc project context plan keys toolchain_key
-              run_dir view attempt outline observe ahead node
+            (Schedule.build_speculative options tc project context plan keys toolchain_key
+               run_dir view attempt outline observe ahead node
+             handle e =>
+               (check ();
+                if List.exists (isSome o #2) (!arrivals) then
+                  abandoned ("built on an unconfirmed outline: " ^ Schedule.build_error_message e)
+                else raise e))
           fun finish () =
             let
               val _ = List.app settle (rev (!arrivals))
@@ -503,23 +515,31 @@ local
         let
           val _ = restore_deps ()
           val _ = check ()
-          val export_ms =
+          val _ = if check_only then () else Base.remove_file (Cache.metadata_path project node)
+          fun build () =
             if not (null late) then speculative ()
-            else if not forced andalso not check_only andalso
-                    Option.isSome (HolbuildCache.get_action cache key) andalso
-                    (case materialize node (Proof.tactic_timeout policy) of
-                         Cache.CacheRestored _ =>
-                           Actions.dat_parent_hashes_match dat_cache plan node (#data_path (Base.theory_outputs node))
-                       | Cache.CacheMiss => false)
-            then (loaded (Proof.dependency_input_context_key toolchain_key plan keys node); NONE)
             else if not forced andalso LocalBuild.pipeline_enabled options andalso LocalBuild.has_context_tactics tc andalso
                     LocalBuild.pipelinable_machine_theory policy plan node
             then (speculative () handle Base.Error _ => (check (); plain ()) | Base.ErrorWithDebugArtifacts _ => (check (); plain ()))
             else plain ()
+          val restored =
+            if not (null late) orelse forced orelse check_only orelse not (isSome (HolbuildCache.get_action cache key))
+            then Cache.CacheMiss
+            else
+              case materialize node (Proof.tactic_timeout policy) of
+                  hit as Cache.CacheRestored _ =>
+                    if Actions.dat_parent_hashes_match dat_cache plan node (#data_path (Base.theory_outputs node))
+                    then hit else Cache.CacheMiss
+                | Cache.CacheMiss => Cache.CacheMiss
+          val (built_timeout, export_ms) =
+            case restored of
+                Cache.CacheMiss => (Proof.tactic_timeout policy, build ())
+              | Cache.CacheRestored timeout =>
+                  (loaded (Proof.dependency_input_context_key toolchain_key plan keys node); (timeout, NONE))
           val _ =
             if check_only then ()
             else
-              Actions.write_metadata false policy (Proof.tactic_timeout policy)
+              Actions.write_metadata false policy built_timeout
                 project plan keys key toolchain_key node
           val phases = observed_phases ()
           val export_ms =
@@ -601,7 +621,7 @@ fun run holdir maxheap jobs args =
            result := execute emit control request tc start context options project plan key keys
        in
          HolbuildCliBuild.prebuild
-           (HolbuildCliBuild.UsePlan {label = "run-theory", run = execute_plan,
+           (HolbuildCliBuild.UsePlan {check = fn () => Control.check control, run = execute_plan,
              checkpoint_targets = fn targets => if #checkpoint_target request then targets else []}) tc jobs parsed;
          !result
        end

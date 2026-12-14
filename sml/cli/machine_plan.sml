@@ -82,6 +82,7 @@ fun render tc project options plan exact_key keys =
     val config = Actions.build_config_lines_for_node options project
     val pipeline = LocalBuild.pipeline_enabled options andalso LocalBuild.has_context_tactics tc
     val all = Plan.selected_nodes plan
+    val targets = Binaryset.addList (Binaryset.empty String.compare, map Plan.key (Plan.root_nodes plan))
     fun is_theory node = #kind (Plan.source_of node) = HolbuildSourceIndex.TheoryScript
     val theories = List.filter is_theory all
     val ordinals = Array.array (length all, NONE)
@@ -146,8 +147,10 @@ fun render tc project options plan exact_key keys =
            JSON.json_string_field "self_key" self_key,
            JSON.json_string_field "deps_key" (Proof.dependency_input_context_key theory_key plan keys node),
            JSON.json_string_field "run_contract" (run_contract policy),
+           JSON.json_bool_field "target" (Binaryset.member (targets, Plan.key node)),
            Schema.field "edges" (Schema.array (map Int.toString (direct node))),
-           JSON.json_bool_field "pipeline" (pipeline andalso LocalBuild.pipelinable_machine_theory policy plan node),
+           JSON.json_bool_field "pipeline" (pipeline andalso not (isSome (Base.cache_only_restriction node)) andalso
+                                            LocalBuild.pipelinable_machine_theory policy plan node),
            JSON.json_object_field "reuse"
              [Schema.field "proof_timeout" (Schema.nullable Real.toString (Proof.tactic_timeout policy)),
               Schema.field "extra_outputs" (Schema.array (map (Schema.string o relative) (Base.source_extra_output_declarations plan node))),

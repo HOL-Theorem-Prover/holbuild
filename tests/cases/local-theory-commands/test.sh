@@ -12,6 +12,12 @@ trap 'cleanup_temp_dir "$tmp"' EXIT
 write_simple_project "$tmp/project" local-theory-commands
 link_hol_toolchain_cache "$tmp/cache"
 cd "$tmp/project"
+cat >> holproject.toml <<'TOML'
+roots = ["ChildTheory"]
+
+[build.groups.requested]
+include_globs = ["src/ChildScript.sml"]
+TOML
 
 cat > src/SharedLib.sml <<'SML'
 structure SharedLib = struct fun identity x = x end
@@ -59,7 +65,7 @@ val _ = export_theory ();
 SML
 
 "$HOLBUILD_BIN" --cache-dir "$tmp/cache" plan --holdir "$HOLDIR" --json --skip-checkpoints > "$tmp/plan.json"
-"$HOLBUILD_BIN" plan --json --cache-dir "$tmp/cache" --skip-checkpoints --tactic-timeout 25 > "$tmp/timeout.json"
+"$HOLBUILD_BIN" plan --json --cache-dir "$tmp/cache" --skip-checkpoints --tactic-timeout 25 @requested > "$tmp/timeout.json"
 printf '\n(* A transitive input changed. *)\n' >> src/SharedLib.sml
 "$HOLBUILD_BIN" plan --json --cache-dir "$tmp/cache" --skip-checkpoints > "$tmp/changed.json"
 
@@ -85,9 +91,9 @@ def plan(file):
     nodes = graph["nodes"]
     for node in nodes:
         assert set(node) == {"id", "stem", "input_key", "self_key", "deps_key",
-                             "run_contract", "edges", "pipeline", "reuse", "sources", "extra_inputs"}
+                             "run_contract", "target", "edges", "pipeline", "reuse", "sources", "extra_inputs"}
         assert set(node["reuse"]) == {"proof_timeout", "extra_outputs", "require_trace"}
-        assert isinstance(node["pipeline"], bool)
+        assert isinstance(node["pipeline"], bool) and isinstance(node["target"], bool)
         assert all(0 <= index < len(nodes) for index in node["edges"])
         for name in ("input_key", "self_key", "deps_key", "run_contract"):
             assert re.fullmatch(r"[0-9a-f]{64}", node[name])
@@ -102,6 +108,8 @@ timeout, _ = plan("timeout.json")
 changed, _ = plan("changed.json")
 assert initial["ParentTheory"]["self_key"] != changed["ParentTheory"]["self_key"]
 assert initial["ParentTheory"]["run_contract"] != timeout["ParentTheory"]["run_contract"]
+for graph in (initial, timeout):
+    assert {name for name, node in graph.items() if node["target"]} == {"ChildTheory"}
 assert timeout["ParentTheory"]["reuse"]["proof_timeout"] == 25
 assert [order[i]["id"] for i in initial["ChildTheory"]["edges"]] == ["MiddleTheory"]
 assert {x["path"] for x in initial["ParentTheory"]["sources"]} == {
@@ -147,19 +155,23 @@ link_hol_toolchain_cache "$tmp/ordinary-cache"
 (cd "$tmp/ordinary" && "$HOLBUILD_BIN" --cache-dir "$tmp/ordinary-cache" build --skip-checkpoints ParentTheory)
 cmp "$tmp/cache/actions/$key/manifest" "$tmp/ordinary-cache/actions/$key/manifest"
 
-python3 - "$HOLBUILD_BIN" "$tmp" "$HOLDIR" <<'PY'
+python3 - "$HOLBUILD_BIN" "$tmp" "$HOLDIR" "$SCRIPT_DIR/../../lib/exec_action.sh" <<'PY'
+import fcntl
+import hashlib
 import json
+import os
 from pathlib import Path
 import signal
 import subprocess
 import sys
 
-bin_path, temp_path, holdir = sys.argv[1:]
+bin_path, temp_path, holdir, lock_helpers = sys.argv[1:]
 temp = Path(temp_path)
 cache = temp / "cache"
 base = [bin_path, "--cache-dir", str(cache)]
 flags = ["--skip-checkpoints"]
-keys = {n["id"]: n["input_key"] for n in json.loads((temp / "changed.json").read_text())["nodes"]}
+plan = {n["id"]: n for n in json.loads((temp / "changed.json").read_text())["nodes"]}
+keys = {name: node["input_key"] for name, node in plan.items()}
 parent = keys["ParentTheory"]
 middle = keys["MiddleTheory"]
 parent_action = cache / "actions" / parent
@@ -210,28 +222,93 @@ def controlled(target, key, *extra, react):
         diagnostics.seek(0)
         return code, events, diagnostics.read()
 
-def late_run(expected):
+def late_run(expected, *, input_key=middle, use_outline=True, overlap=False):
     def release(event):
         if event["type"] == "deps_loaded":
-            return message("parent_outline", input_key=parent, outline_key=outline)
-        if event["type"] == "outline_ready":
+            if overlap:
+                for command in (["build", "--dry-run"], ["clean"]):
+                    conflict = subprocess.run([*base, *command, "MiddleTheory"],
+                                              capture_output=True, text=True, timeout=15)
+                    assert conflict.returncode != 0 and "project is already being modified" in conflict.stderr, conflict
+                assert run("ParentTheory", parent)[-1]["type"] == "outputs"
+            if use_outline:
+                return message("parent_outline", input_key=parent, outline_key=outline)
+            return message("parent_final", input_key=parent)
+        if event["type"] == "outline_ready" and input_key == middle:
             return message("parent_final", input_key=parent)
 
-    code, events, diagnostics = controlled("MiddleTheory", middle, "--late-parent", "ParentTheory", react=release)
+    code, events, diagnostics = controlled("MiddleTheory", input_key, "--late-parent", "ParentTheory", react=release)
     assert code == expected, (code, events, diagnostics)
     return events
 
-assert late_run(0)[-1]["type"] == "outputs"
+sig_hash = next(line.split()[2].decode() for line in manifest.splitlines() if line.startswith(b"blob sig "))
+changed_sig = (cache / "blobs" / sig_hash).read_bytes() + b"\n(* different final signature *)\n"
+changed_hash = hashlib.sha256(changed_sig).hexdigest()
+(cache / "blobs" / changed_hash).write_bytes(changed_sig)
+(parent_action / "manifest").write_bytes(manifest.replace(
+    b"blob sig " + sig_hash.encode(), b"blob sig " + changed_hash.encode()))
+abandoned = late_run(3)[-1]
+assert abandoned["type"] == "abandoned" and "signature differs" in abandoned["why"], abandoned
+assert not (cache / "actions" / middle / "manifest").exists()
+assert not Path(plan["MiddleTheory"]["stem"] + ".dat").exists()
 
 # A corrupt final entry must never validate an outline.
 (parent_action / "manifest").write_bytes(manifest.replace(b"blob sig ", b"blob sgi "))
 assert late_run(3)[-1]["type"] == "abandoned"
 (parent_action / "manifest").write_bytes(manifest)
+assert late_run(0, overlap=True)[-1]["type"] == "outputs"
+
+middle_script = Path("src/MiddleScript.sml")
+original_middle = middle_script.read_text()
+middle_script.write_text(original_middle.replace("simp[middle_def, parent_true]", 'FAIL_TAC "deliberate late-parent failure"'))
+failing_plan = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "MiddleTheory"]))
+failing_middle = failing_plan["nodes"][-1]["input_key"]
+assert late_run(3, input_key=failing_middle)[-1]["type"] == "abandoned"
+assert late_run(1, input_key=failing_middle, use_outline=False)[-1]["kind"] == "proof"
+middle_script.write_text(original_middle)
 
 checked = run("ParentTheory", parent, "--check-only")
 assert checked[-1]["type"] == "verdict" and checked[-1]["ok"]
 assert not any(e["type"] == "outputs" for e in checked)
 assert (parent_action / "manifest").read_bytes() == manifest
+
+assert run("ParentTheory", parent, "--tactic-timeout", "1",
+           "--allow-cache-timeout-discrepancy")[-1]["type"] == "outputs"
+metadata = Path(".holbuild/dep/local-theory-commands/src/ParentScript.sml.key")
+assert "proof_timeout=2.5" in metadata.read_text().splitlines(), metadata.read_text()
+
+if sys.platform == "linux":
+    for lock_path in (Path(".holbuild/locks/project.lock"), Path(str(metadata) + ".run.lock")):
+        trace = temp / "cancel-lock.trace"
+        trace.unlink(missing_ok=True)
+        with lock_path.open("a+") as lock:
+            fcntl.lockf(lock, fcntl.LOCK_EX)
+            command = ["strace", "-f", "-qq", "-e", "trace=fcntl", "-P", str(lock_path.resolve()),
+                       "-o", str(trace), *args("ParentTheory", parent, "--control-fd", "0")]
+            with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True, start_new_session=True) as process:
+                try:
+                    subprocess.run(["bash", "-c",
+                                    'source "$1"; wait_for_exec_action_lock_conflict "$2" "$3"',
+                                    "bash", lock_helpers, str(trace), str(process.pid)], check=True, timeout=15)
+                    stdout, stderr = process.communicate(message("cancel"), timeout=10)
+                    assert process.returncode == 3, (process.returncode, stdout, stderr)
+                    assert json.loads(stdout) == {"type": "abandoned", "why": "cancelled"}, stdout
+                finally:
+                    if process.poll() is None:
+                        os.killpg(process.pid, signal.SIGTERM)
+
+config = Path("holproject.toml")
+original_config = config.read_text()
+for override in ("cache = false", "always_reexecute = true"):
+    config.write_text(original_config + f"\n[actions.ParentTheory]\n{override}\n")
+    restricted_plan = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "ParentTheory"]))
+    restricted_parent = restricted_plan["nodes"][-1]
+    assert not restricted_parent["pipeline"], restricted_parent
+    rejected = run("ParentTheory", restricted_parent["input_key"], expected=4)
+    assert rejected[-1]["kind"] == "rejected" and override.split()[0] in rejected[-1]["detail"], rejected
+    assert (parent_action / "manifest").read_bytes() == manifest
+config.write_text(original_config)
 (parent_action / "cutoff").unlink()
 assert run("ParentTheory", parent)[-1]["type"] == "outputs"
 assert (parent_action / "cutoff").is_file()

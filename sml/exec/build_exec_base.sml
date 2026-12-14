@@ -145,6 +145,11 @@ fun status_identity node : HolbuildStatus.node_identity =
   {key = HolbuildBuildPlan.key node, label = logical_name node, source_path = source_file node}
 fun cache_enabled node = HolbuildProject.action_cache_enabled (source_policy node)
 fun always_reexecute node = HolbuildProject.action_always_reexecute (source_policy node)
+
+fun cache_only_restriction node =
+  if always_reexecute node then SOME "always_reexecute"
+  else if not (cache_enabled node) then SOME "cache = false"
+  else NONE
 fun impure node = HolbuildProject.action_impure (source_policy node)
 
 fun one_with_suffix suffix paths =
@@ -1418,7 +1423,7 @@ fun drop_extra_output_records project packages =
    and drops its theories' ownership records, then records the identity of
    its source, last, so a reset cut short is redone.  The names of the
    packages whose roots it emptied. *)
-fun reset_extra_output_roots project graph =
+fun reset_extra_output_roots project graph require_exclusive =
   List.mapPartial
     (fn package =>
        case HolbuildProject.package_extra_output_root package of
@@ -1428,6 +1433,7 @@ fun reset_extra_output_roots project graph =
              else
                let val name = HolbuildProject.package_name package
                in
+                 require_exclusive ();
                  HolbuildRemoveTree.remove root;
                  if extra_output_registry_path_exists root then
                    raise Error ("could not empty the extra-output directory " ^ root)

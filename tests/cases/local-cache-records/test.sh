@@ -38,15 +38,16 @@ cmp "$SCRIPT_DIR/manifest.golden" "$HOLBUILD_CACHE/actions/$first/manifest"
 cmp "$SCRIPT_DIR/cutoff.golden" "$HOLBUILD_CACHE/actions/$first/cutoff"
 cmp "$SCRIPT_DIR/alias.golden" "$HOLBUILD_CACHE/actions/$alias/manifest"
 
-python3 - "$HOLBUILD_BIN" "$HOLBUILD_CACHE" "$first" "$alias" <<'PY'
+python3 - "$HOLBUILD_BIN" "$HOLBUILD_CACHE" "$first" "$alias" "$SCRIPT_DIR/../../lib/exec_action.sh" <<'PY'
 import fcntl
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
 
-exe, cache_path, first, alias = sys.argv[1:]
+exe, cache_path, first, alias, lock_helpers = sys.argv[1:]
 cache = Path(cache_path)
 locks = cache / "action-locks"
 command = [exe, "gc", "--cache-only", "--cache-limit-gb", "0", "--cache-min-free-gb", "0"]
@@ -64,20 +65,25 @@ generation = locks / "manifests.generation"
 before = generation.read_bytes() if generation.exists() else None
 with (locks / "manifests.lock").open("a+") as lock:
     fcntl.lockf(lock, fcntl.LOCK_EX)
-    sweep = subprocess.Popen(command)
-    try:
-        deadline = time.monotonic() + 5
-        while not (cache / "locks" / "gc.lock").exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert (cache / "locks" / "gc.lock").exists()
-        assert sweep.poll() is None
-        assert manifest.is_file()
-        assert (generation.read_bytes() if generation.exists() else None) == before
+    trace = cache / "sweep.trace"
+    if sys.platform == "linux":
+        command = ["strace", "-f", "-qq", "-e", "trace=fcntl", "-P", lock.name, "-o", str(trace), *command]
+    else:
         fcntl.lockf(lock, fcntl.LOCK_UN)
+    sweep = subprocess.Popen(command, start_new_session=True)
+    try:
+        if sys.platform == "linux":
+            subprocess.run(["bash", "-c",
+                            'source "$1"; wait_for_exec_action_lock_conflict "$2" "$3" F_WRLCK',
+                            "bash", lock_helpers,
+                            str(trace), str(sweep.pid)], check=True, timeout=10)
+            assert manifest.is_file()
+            assert (generation.read_bytes() if generation.exists() else None) == before
+            fcntl.lockf(lock, fcntl.LOCK_UN)
         assert sweep.wait(timeout=10) == 0
     finally:
         if sweep.poll() is None:
-            sweep.kill()
+            os.killpg(sweep.pid, signal.SIGKILL)
             sweep.wait()
 assert not manifest.exists() and not (cache / "actions" / alias / "manifest").exists()
 assert generation.read_bytes() != before

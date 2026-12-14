@@ -3,6 +3,7 @@ struct
 
 structure Path = OS.Path
 structure FS = OS.FileSys
+structure Lock = HolbuildFileLock
 
 exception Error of string
 
@@ -83,13 +84,24 @@ fun with_held_lock lock f =
 
 fun with_lock project command f = with_held_lock (acquire project command) f
 
-fun with_lock_wait project command f =
+fun with_machine_plan project check prepare run =
   let
-    fun wait () =
-      case try_acquire project command of
-          SOME lock => lock
-        | NONE => (OS.Process.sleep (Time.fromMilliseconds 50); wait ())
-  in with_held_lock (wait ()) f end
+    val path = project_lock_path project
+    fun shared () = Lock.try_acquire_shared_path {path = path, obsolete_kind = SOME "project"}
+    fun planner () = Lock.try_acquire_path {path = path ^ ".plan", obsolete_kind = NONE}
+    val (lock, plan) = Lock.with_lock_wait planner check (fn _ =>
+      let
+        val lock = Lock.acquire_wait shared check
+        fun require_exclusive () =
+          if Lock.try_exclusive lock then ()
+          else raise Error "cannot reset dependency outputs while another machine command holds the project lock"
+      in
+        (lock, prepare require_exclusive before Lock.make_shared lock)
+        handle e => (HolbuildToolchain.cleanup_active_children (); Lock.release lock; raise e)
+      end)
+  in
+    (run plan before Lock.release lock) handle e => (Lock.release lock; raise e)
+  end
 
 (* NONE, without running f, while another process holds the lock. *)
 fun try_with_lock project command f =

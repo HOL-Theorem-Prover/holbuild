@@ -208,6 +208,9 @@ git -C "$dep" add src/more.txt
 git -C "$dep" commit -q --no-gpg-sign -m more
 dep_rev2=$(git -C "$dep" rev-parse HEAD)
 sed -i "s/$dep_rev/$dep_rev2/" "$tmpdir/copy/holproject.toml"
+run "$tmpdir/copy" copy-repin-plan "plan after a repin failed" plan --json DTheory
+require_file "$tmpdir/copy/.holbuild/packages/dep/extra-outputs.source"
+require_no_file "$tmpdir/copy/.holbuild/packages/dep/extra-outputs/src/GenML.sml"
 run "$tmpdir/copy" copy-repin "build after a repin failed" build
 require_grep "y=1" "$tmpdir/copy/src/T.txt"
 require_outputs "$tmpdir/copy"

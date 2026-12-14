@@ -52,7 +52,7 @@ datatype build_mode =
     BuildTargets
   | ExportActionSpecs of {upload : bool}
   | RunAction of HolbuildCliRunAction.mode
-  | UsePlan of {label : string, checkpoint_targets : string list -> string list,
+  | UsePlan of {check : unit -> unit, checkpoint_targets : string list -> string list,
                 run : HolbuildProject.t -> HolbuildBuildExecProofSetup.build_options -> BP.t -> string ->
                       (string, string) Binarymap.dict -> unit}
   | RemoteExec of HolbuildRemoteBuild.request
@@ -187,11 +187,11 @@ fun run_once mode tc cli_jobs prepared
        restore_only = (case mode of RemoteExec {remote_only, ...} => remote_only | _ => false),
        promote_preload = promote_preload}
     val prepared_stale = ref false
+    fun reset_extra_output_roots require_exclusive =
+      if Project.reset_extra_output_roots resolution project require_exclusive then prepared_stale := true else ()
     fun with_build_lock label f =
       HolbuildBuildExecCheckpointStorage.with_project_lock project label
-        (fn () =>
-          (if Project.reset_extra_output_roots resolution project then prepared_stale := true else ();
-           f ()))
+        (fn () => (reset_extra_output_roots (fn () => ()); f ()))
     fun prepared_sources () =
       case (prepared, !prepared_stale) of
           (SOME {index, components, ...}, false) => {index = index, components = components}
@@ -487,16 +487,14 @@ fun run_once mode tc cli_jobs prepared
         in SOME {options = options, plan = plan, toolchain_key = toolchain_key} end
   in
     case mode of
-        UsePlan {label, run, ...} =>
-          let
-            val ({plan, toolchain_key, ...}, options, keys) =
-              HolbuildProjectLock.with_lock_wait project label (fn () =>
-                let val (planned, options, keys) = plan_build_with false
-                    val input_keys = keys ()
-                in (planned, options, input_keys) end)
-          in
-            run project options plan toolchain_key keys
-          end
+        UsePlan {check, run, ...} =>
+          HolbuildProjectLock.with_machine_plan project check
+            (fn require_exclusive =>
+              let
+                val _ = reset_extra_output_roots require_exclusive
+                val (planned, options, keys) = plan_build_with false
+              in (planned, options, keys ()) end)
+            (fn ({plan, toolchain_key, ...}, options, keys) => run project options plan toolchain_key keys)
       | ExportActionSpecs {upload} =>
           with_build_lock "action-spec" (export_action_specs upload)
       | RunAction (HolbuildCliRunAction.Export request) =>
@@ -535,7 +533,7 @@ fun machine_plan_command json holdir maxheap jobs args =
       let val tc = HolbuildCliMachinePlan.toolchain holdir NONE jobs flags
           fun write project options plan key keys =
             emit (HolbuildCliMachinePlan.render tc project options plan key keys)
-      in prebuild (UsePlan {label = "plan", checkpoint_targets = fn targets => targets, run = write}) tc jobs parsed end)
+      in prebuild (UsePlan {check = fn () => (), checkpoint_targets = fn targets => targets, run = write}) tc jobs parsed end)
   end
 
 fun action_spec_command tc cli_jobs args =
