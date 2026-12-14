@@ -108,22 +108,35 @@ local
 
   fun with_marker marker notify f =
     let
-      val done = ref false
-      val seen = ref false
-      fun observe () = if not (!seen) andalso Storage.file_exists marker then (seen := true; notify ()) else ()
-      fun loop () = if !done orelse !seen then () else (observe (); Schedule.ahead_pause (); loop ())
-      val error = ref NONE
-      val watcher = Thread.fork (fn () => loop () handle e => error := SOME e, [])
+      datatype marker_state = Pending | Sent | Failed of exn | Stopped
+      val state = ref Pending
+      val mutex = Mutex.mutex ()
+      val owner = Thread.self ()
+      fun synchronized f =
+        (Mutex.lock mutex; (f () before Mutex.unlock mutex)
+         handle e => (Mutex.unlock mutex; raise e))
+      fun observe () = synchronized (fn () =>
+        case !state of
+            Pending =>
+              if Storage.file_exists marker then
+                ((notify (); state := Sent; false)
+                 handle e as Wire.EventOutput _ =>
+                   (state := Failed e; HolbuildProcessGroup.kill_thread_children owner; raise e))
+              else true
+          | Failed e => raise e
+          | _ => false)
+      fun loop () = if observe () then (Schedule.ahead_pause (); loop ()) else ()
+      val watcher = Thread.fork (fn () => loop () handle Wire.EventOutput _ => (), [])
       fun stop () =
-        (done := true; while Thread.isActive watcher do Schedule.ahead_pause ())
+        (synchronized (fn () => case !state of Pending => state := Stopped | _ => ());
+         while Thread.isActive watcher do Schedule.ahead_pause ())
+      fun finish () = (ignore (observe ()) before stop ()) handle e => (stop (); raise e)
     in
-      ((f () before stop ()) before
-        (case !error of NONE => observe () | SOME e => raise e))
-      handle e => (stop (); observe (); raise e)
+      (f (fn () => ignore (observe ())) handle e => (finish (); raise e)) before finish ()
     end
 
   fun diagnostics policy log =
-    if not (Proof.probe_points_enabled policy) then ([], 0 : LargeInt.int)
+    if not (Proof.probe_points_enabled policy) then ([], NONE)
     else
       let
         val text = Base.read_text log handle IO.Io _ => ""
@@ -132,13 +145,14 @@ local
               ["holbuild proof-execution", _, _, start, finish, excluded, state] =>
                 if state = "finished" orelse state = "reported-failure" then
                   (case (LargeInt.fromString start, LargeInt.fromString finish, LargeInt.fromString excluded) of
-                       (SOME start, SOME finish, SOME excluded) => total + LargeInt.max (0, finish - start - excluded)
+                       (SOME start, SOME finish, SOME excluded) =>
+                         SOME (getOpt (total, 0) + LargeInt.max (0, finish - start - excluded))
                      | _ => total)
                 else total
             | _ => total
       in
         (getOpt (Base.probe_handle_block text, []),
-         List.foldl sum 0 (String.fields (fn c => c = #"\n") text))
+         List.foldl sum NONE (String.fields (fn c => c = #"\n") text))
       end
 
   fun execute emit control token (request : request) tc start context options project plan exact_key keys =
@@ -250,9 +264,7 @@ local
             | resume (("resctxn", _) :: _) = SOME "context"
             | resume (_ :: rest) = resume rest
           fun phase name = Option.map #2 (List.find (fn (n, _) => n = name) phases)
-          val (handles, proof_us) =
-            if isSome started then let val (handles, us) = diagnostics policy (!log) in (handles, SOME us) end
-            else ([], NONE)
+          val (handles, proof_us) = if isSome started then diagnostics policy (!log) else ([], NONE)
           val resumed = Option.mapPartial (fn _ => resume (!Actions.resume_steps)) started
         in
           send "verdict"
@@ -494,8 +506,9 @@ local
           val finish_aux = aux theory_deps (#loads action)
           val checkpoints = LocalBuild.action_checkpoints tc policy checkpoint_root action source
           val metadata =
-            with_marker marker (fn () => loaded heap_key) (fn () =>
-              LocalBuild.run_theory_action_checkpoints check token (fn () => ()) observe NONE NONE NONE false policy
+            with_marker marker (fn () => loaded heap_key) (fn marker_check =>
+              LocalBuild.run_theory_action_checkpoints (fn () => (marker_check (); check ()))
+                token (fn () => ()) observe NONE NONE NONE false policy
                 tc root checkpoint_root context action {original_source = source, script_source = source} checkpoints)
           val _ = check ()
           val published = if check_only then NONE else SOME (publish stage metadata)

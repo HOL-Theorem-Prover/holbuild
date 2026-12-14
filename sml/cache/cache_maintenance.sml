@@ -140,7 +140,7 @@ fun local_cache_families_at strict cache action_scan_start scanned_at =
           (* An in-place refresh in the same timestamp tick may keep its stamp. *)
           if mtime_ns >= action_cutoff_ns then NONE
           else
-            case HolbuildCache.with_action_publish_lock cache key (SOME o evict_locked) (fn () => NONE) of
+            case HolbuildCache.with_action_publish_lock strict cache key (SOME o evict_locked) (fn () => NONE) of
                 NONE => NONE
               | SOME result => (ignore (HolbuildCache.remove_unheld_action_lock cache key); result)
       in

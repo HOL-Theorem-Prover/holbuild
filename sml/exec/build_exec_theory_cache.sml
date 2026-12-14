@@ -1064,7 +1064,7 @@ fun publish_theory_cache subject input_key proof_timeout staged_sig published_sm
                              staged_extras parents cache_mldeps proof_timeout
   in
     (if !publish_builds_remotely then
-       let val manifest = HolbuildCache.with_action_publish_lock root input_key publish (fn () => NONE)
+       let val manifest = HolbuildCache.with_action_publish_lock false root input_key publish (fn () => NONE)
        in publish_remote_cache_key_if_usable root input_key; manifest end
      else HolbuildCache.with_action_publish_lock_wait root input_key publish)
     handle e => (Base.warn ("could not publish cache entry: " ^ General.exnMessage e); NONE)

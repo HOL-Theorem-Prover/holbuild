@@ -150,6 +150,7 @@ import sys
 temp, key = Path(sys.argv[1]), sys.argv[2]
 events = [json.loads(line) for line in (temp / "events").read_text().splitlines()]
 assert events[-2]["type"] == "verdict" and events[-2]["ok"], events
+assert events[-2]["hol_start_ms"] is not None and events[-2]["proof_exec_us"] is None, events
 assert any(event["type"] == "deps_loaded" for event in events), events
 outputs = events[-1]
 assert outputs["type"] == "outputs" and outputs["input_key"] == key, events
@@ -267,45 +268,51 @@ val _ = export_theory ();
 """)
     watcher = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "WatcherTheory"]))["nodes"][-1]
     assert watcher["pipeline"], watcher
-    tools = temp / "watcher-tools"
-    tools.mkdir()
-    start, release = tools / "start", tools / "release"
-    os.mkfifo(start)
-    os.mkfifo(release)
-    trace = temp / "watcher.trace"
-    command = ["strace", "-f", "-qq", "-y", "-Z", "-e", "trace=write", "-e", "signal=none", "-o", str(trace),
-               *args("WatcherTheory", watcher["input_key"], "--control-fd", "0", "--tool-cache-dir", str(tools))]
-    with (temp / "watcher.stderr").open("w+") as diagnostics:
-        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=diagnostics,
-                              text=True, start_new_session=True) as process:
-            try:
-                signal.alarm(60)
-                need = json.loads(process.stdout.readline())
-                assert need["type"] == "tool_cache_need", need
-                process.stdin.write(message("tool_cache_ready", key=need["key"], found=False))
-                process.stdin.flush()
-                while not (tools / "entered").is_file():
-                    assert process.poll() is None, process.returncode
-                    time.sleep(0.02)
-                pipe = os.readlink(f"/proc/self/fd/{process.stdout.fileno()}")
-                process.stdout.close()
-                with start.open("w"):
-                    pass
-                while not any(pipe in line and "deps_loaded" in line and "EPIPE" in line
-                              for line in trace.read_text().splitlines()):
-                    assert process.poll() is None, (process.returncode, diagnostics.read())
-                    time.sleep(0.02)
-                with release.open("w"):
-                    pass
-                code = process.wait(timeout=10)
-                diagnostics.seek(0)
-                assert code == 3, (code, diagnostics.read())
-            finally:
-                signal.alarm(0)
-                if process.poll() is None:
-                    os.killpg(process.pid, signal.SIGTERM)
-    assert not (cache / "actions" / watcher["input_key"] / "manifest").exists()
-    assert not Path(watcher["stem"] + ".dat").exists()
+    for mode, options in (("outline", ()), ("plain", ("--force=theory",))):
+        tools = temp / (mode + "-watcher")
+        tools.mkdir()
+        start, release = tools / "start", tools / "release"
+        os.mkfifo(start)
+        os.mkfifo(release)
+        trace = tools / "writes.trace"
+        command = ["strace", "-f", "-qq", "-y", "-Z", "-e", "trace=write", "-e", "signal=none", "-o", str(trace),
+                   *args("WatcherTheory", watcher["input_key"], "--control-fd", "0",
+                         "--tool-cache-dir", str(tools), *options)]
+        with (tools / "stderr").open("w+") as diagnostics:
+            with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=diagnostics,
+                                  text=True, start_new_session=True) as process:
+                try:
+                    signal.alarm(60)
+                    need = json.loads(process.stdout.readline())
+                    assert need["type"] == "tool_cache_need", need
+                    pipe = os.readlink(f"/proc/self/fd/{process.stdout.fileno()}")
+                    process.stdout.close()
+                    process.stdin.write(message("tool_cache_ready", key=need["key"], found=False))
+                    process.stdin.flush()
+                    if mode == "outline":
+                        while not (tools / "entered").is_file():
+                            assert process.poll() is None, process.returncode
+                            time.sleep(0.02)
+                        with start.open("w"):
+                            pass
+                        while not any(pipe in line and "deps_loaded" in line and "EPIPE" in line
+                                      for line in trace.read_text().splitlines()):
+                            assert process.poll() is None, process.returncode
+                            time.sleep(0.02)
+                        with release.open("w"):
+                            pass
+                    code = process.wait(timeout=20)
+                    diagnostics.seek(0)
+                    error = diagnostics.read()
+                    assert code == 3 and "event stream:" in error, (mode, code, error)
+                    assert any(pipe in line and "deps_loaded" in line and "EPIPE" in line
+                               for line in trace.read_text().splitlines()), trace.read_text()
+                finally:
+                    signal.alarm(0)
+                    if process.poll() is None:
+                        os.killpg(process.pid, signal.SIGTERM)
+        assert not (cache / "actions" / watcher["input_key"] / "manifest").exists()
+        assert not Path(watcher["stem"] + ".dat").exists()
     script.unlink()
 
 def controlled(target, key, *extra, react, env=None):
@@ -389,6 +396,15 @@ if has_modules:
     names = [event["name"] for event in late_events if event["type"] == "module_need"]
     assert any(name.startswith("listRange-") for name in names), ("missing listRange module request", late_events)
     assert not any(name.startswith("Parent-") for name in names), late_events
+    assert run("ParentTheory", parent)[-1]["type"] == "outputs"
+    assert all(Path(plan["ParentTheory"]["stem"] + suffix).is_file() for suffix in (".dat", ".sig", ".sml"))
+    for file in cache.glob("theory-modules/*/*-Parent-*.pmo"):
+        file.unlink()
+    installed_events = late_run(0)
+    assert any(event["type"] == "outline_ready" for event in installed_events), installed_events
+    assert installed_events[-1]["type"] == "outputs", installed_events
+    assert not any(event["type"] == "module_need" and event["name"].startswith("Parent-")
+                   for event in installed_events), installed_events
 assert late_run(0, overlap=True)[-1]["type"] == "outputs"
 code, plain_events, diagnostics = controlled(
     "MiddleTheory", middle, "--check-only", "--tool-cache-dir", str(late_tools),
@@ -430,6 +446,8 @@ checked = run("ParentTheory", parent, "--check-only")
 assert checked[-1]["type"] == "verdict" and checked[-1]["ok"]
 assert not any(e["type"] == "outputs" for e in checked)
 assert (parent_action / "manifest").read_bytes() == manifest
+marked = run("ParentTheory", parent, "--check-only", "--probes-may-follow")[-1]
+assert marked["type"] == "verdict" and marked["ok"] and marked["proof_exec_us"] is not None, marked
 
 assert run("ParentTheory", parent, "--tactic-timeout", "1",
            "--allow-cache-timeout-discrepancy")[-1]["type"] == "outputs"

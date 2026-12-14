@@ -101,30 +101,56 @@ result = subprocess.run([exe, "--cache-dir", str(module_cache), "gc", "--cache-o
 assert result.returncode != 0 and "File name too long" in result.stderr, result
 
 cap = [exe, "gc", "--cache-only", "--cache-limit-gb", "1"]
-eviction_errors = []
-for entry in ("actions/retained", "blobs", "checkpoints/retained.deps",
-              "checkpoint-store/retained", "theory-modules/retained",
-              "hol-toolchains/" + "a" * 64, "hol-toolchains/.trash/retained"):
-    owned_cache = cache.parent / ("delete-" + entry.replace("/", "-"))
-    retained = owned_cache / entry
-    readonly = retained / "protected" if entry.startswith(("theory-modules/", "hol-toolchains/")) else retained
-    readonly.mkdir(parents=True)
-    payload = readonly / ("base.save" if entry.startswith("checkpoints/") else "retained")
-    payload.write_text("cannot delete while the directory is read-only")
-    for path in (payload, retained):
-        os.utime(path, (1, 1))
-    younger = owned_cache / "actions" / "younger"
-    younger.mkdir(parents=True)
-    with (younger / "data").open("wb") as data:
-        data.truncate(2 << 30)
-    os.utime(younger, (600, 600))
 
-    readonly.chmod(0o555)
-    result = subprocess.run([*cap, "--cache-dir", str(owned_cache)],
+def oversized_action(root):
+    action = root / "actions" / "younger"
+    action.mkdir(parents=True)
+    with (action / "data").open("wb") as data:
+        data.truncate(2 << 30)
+    os.utime(action, (600, 600))
+    return action
+
+if sys.platform == "linux":
+    fault_cache = cache.parent / "eviction-lock-error"
+    younger = oversized_action(fault_cache)
+    retained = younger.with_name("retained")
+    retained.mkdir()
+    (retained / "data").touch()
+    os.utime(retained, (1, 1))
+    lock_path = fault_cache / "action-locks" / "re" / "retained.lock"
+    lock_path.parent.mkdir(parents=True)
+    lock_path.touch()
+    trace = fault_cache / "eviction-lock.trace"
+    fault = ["strace", "-f", "-qq", "-e", "trace=fcntl", "-e", "inject=fcntl:error=ENOLCK:when=3",
+             "-P", str(lock_path), "-o", str(trace)]
+    result = subprocess.run([*fault, *cap, "--cache-dir", str(fault_cache)],
                             capture_output=True, text=True, timeout=10)
-    if result.returncode == 0 or "failed to remove path:" not in result.stderr or retained.name not in result.stderr:
-        eviction_errors.append((entry, result.returncode, result.stderr))
-assert not eviction_errors, eviction_errors
+    lock_calls = trace.read_text().splitlines()
+    assert any("F_SETLK" in call and "ENOLCK" in call for call in lock_calls), lock_calls
+    assert result.returncode != 0 and str(lock_path) in result.stderr, result
+    assert retained.is_dir() and younger.is_dir()
+
+if os.geteuid() != 0:
+    eviction_errors = []
+    for entry in ("actions/retained", "blobs", "checkpoints/retained.deps",
+                  "checkpoint-store/retained", "theory-modules/retained",
+                  "hol-toolchains/" + "a" * 64, "hol-toolchains/.trash/retained"):
+        owned_cache = cache.parent / ("delete-" + entry.replace("/", "-"))
+        retained = owned_cache / entry
+        readonly = retained / "protected" if entry.startswith(("theory-modules/", "hol-toolchains/")) else retained
+        readonly.mkdir(parents=True)
+        payload = readonly / ("base.save" if entry.startswith("checkpoints/") else "retained")
+        payload.write_text("cannot delete while the directory is read-only")
+        for path in (payload, retained):
+            os.utime(path, (1, 1))
+        oversized_action(owned_cache)
+
+        readonly.chmod(0o555)
+        result = subprocess.run([*cap, "--cache-dir", str(owned_cache)],
+                                capture_output=True, text=True, timeout=10)
+        if result.returncode == 0 or "failed to remove path:" not in result.stderr or retained.name not in result.stderr:
+            eviction_errors.append((entry, result.returncode, result.stderr))
+    assert not eviction_errors, eviction_errors
 
 manifest = cache / "actions" / first / "manifest"
 for key in (first, alias):
@@ -152,11 +178,7 @@ with action_lock(first) as first_lock, action_lock(alias) as alias_lock:
     result = subprocess.run(command, capture_output=True, text=True, timeout=10)
     assert result.returncode != 0 and "over the" in result.stderr, result
     assert manifest.is_file()
-    younger = cache / "actions" / "younger"
-    younger.mkdir()
-    with (younger / "data").open("wb") as data:
-        data.truncate(2 << 30)
-    os.utime(younger, (600, 600))
+    younger = oversized_action(cache)
     result = subprocess.run(cap, capture_output=True, text=True, timeout=10)
     assert result.returncode == 0 and manifest.is_file() and not younger.exists(), result
 

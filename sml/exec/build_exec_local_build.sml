@@ -570,7 +570,7 @@ fun alias_cache_entry old_key new_key =
             else false
         | _ => false
   in
-    if HolbuildCache.with_action_publish_lock root new_key alias (fn () => false) andalso !publish_aliases
+    if HolbuildCache.with_action_publish_lock false root new_key alias (fn () => false) andalso !publish_aliases
     then TheoryCache.publish_remote_cache_key_if_usable root new_key
     else ()
   end

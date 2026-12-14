@@ -466,8 +466,8 @@ fun try_with_lock root f = Option.map (fn lock => with_gc_lock lock f) (try_acqu
 fun try_with_lock_value root f =
   Option.map (fn lock => with_gc_lock_value lock f) (try_acquire_lock root)
 
-fun with_action_publish_lock root key publish skip =
-  HolbuildFSCacheBackend.with_action_publish_lock (filesystem_cache root) key publish skip
+fun with_action_publish_lock strict root key publish skip =
+  HolbuildFSCacheBackend.with_action_publish_lock strict (filesystem_cache root) key publish skip
 
 fun with_action_publish_lock_wait root key publish =
   HolbuildFSCacheBackend.with_action_publish_lock_wait (filesystem_cache root) key publish
