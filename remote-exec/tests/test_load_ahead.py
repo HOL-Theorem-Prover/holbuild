@@ -1075,12 +1075,15 @@ async def test_a_parent_evicted_before_a_release_revokes_the_child_claimed_ahead
 async def test_requeueing_a_parent_of_a_batch_that_does_not_load_ahead_looks_for_no_claim_ahead(
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, remote_exec_engine: AsyncEngine
 ) -> None:
-    statements: list[str] = []
+    def check_no_revocation(
+        _conn: sa.Connection, _cursor: sa.engine.interfaces.DBAPICursor, _statement: str,
+        _params: tuple[str, ...], context: sa.engine.ExecutionContext, _executemany: bool,
+    ) -> None:
+        assert context.compiled is None or context.compiled.statement is not sql.REVOKE_AHEAD, (
+            "a non-speculative batch ran REVOKE_AHEAD"
+        )
 
-    def executed(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
-        statements.append(statement)
-
-    with sql_listener(remote_exec_engine.sync_engine, "before_cursor_execute", executed):
+    with sql_listener(remote_exec_engine.sync_engine, "before_cursor_execute", check_no_revocation):
         batch_id = await submit(http, ["a", "b", "p", "q", "d"], [("b", "a"), ("d", "p"), ("d", "q")])
         await build(http, cache, "a")
         await build(http, cache, "p")
@@ -1092,7 +1095,6 @@ async def test_requeueing_a_parent_of_a_batch_that_does_not_load_ahead_looks_for
         await complete_built(http, cache, tokens["q"], "q")
         await coordinator.released()
     assert await states(http, batch_id) == {"a": "ready", "b": "waiting", "p": "ready", "q": "done", "d": "waiting"}
-    assert not [statement for statement in statements if "revoked" in statement]
 
 
 @pytest.mark.parametrize("depth", [1, 2, 8, 0])

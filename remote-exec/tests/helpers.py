@@ -34,6 +34,13 @@ SqlScalar = str | bytes | int | float | UUID | datetime | timedelta | None
 SqlParameter = SqlScalar | Sequence[SqlScalar | tuple[SqlScalar, ...]]
 
 
+async def lease_tokens(connection: AsyncConnection, batch_id: UUID) -> dict[str, UUID]:
+    rows = await connection.execute(
+        select(records.lease_key, records.lease_token).where(records.lease_batch == batch_id)
+    )
+    return dict(rows.tuples().all())
+
+
 async def database_now(engine: AsyncEngine) -> datetime:
     async with engine.connect() as conn:
         result = await conn.execute(select(func.clock_timestamp(type_=DateTime(timezone=True))))
