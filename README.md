@@ -567,7 +567,8 @@ fresh HOL process on the state named by a handle from
 `build --probes-may-follow`. Run it in the project that printed the handle
 with its built HOL runtime in the local toolchain cache.
 The solver sees the saved goals and declaration statement. Each result
-appears in the results file as the solver emits it.
+appears in the results file as the solver emits it. The request and results
+paths must be regular files. The call creates the results file if needed.
 
 Start the request with `holbuild-call-request-v1`, followed by one field
 per line.

@@ -91,6 +91,7 @@ def call(
     command_prefix: tuple[str, ...] = (),
     tmpdir: str | None = None,
     invocation: str = "test",
+    result_path: Path = results,
 ) -> Iterator[subprocess.Popen[bytes]]:
     tags = fields(point)
     request.write_text(
@@ -111,7 +112,7 @@ def call(
     )
     results.unlink(missing_ok=True)
     record.unlink(missing_ok=True)
-    argv = [binary, "call", "--request", str(request), "--results", str(results)]
+    argv = [binary, "call", "--request", str(request), "--results", str(result_path)]
     env = os.environ | {"HOLBUILD_CACHE": str(cache_dir)}
     if tmpdir is not None:
         env["TMPDIR"] = tmpdir
@@ -151,6 +152,15 @@ def wait_for(tag: str, process: subprocess.Popen[bytes]) -> None:
         process,
         root / "call.log",
     )
+
+
+def wait_for_file_error(process: subprocess.Popen[bytes]) -> int:
+    try:
+        return process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=10)
+        raise
 
 
 def check(
@@ -297,7 +307,9 @@ with lease.open("a+") as lock:
         check(child, "limit")
         timing = json.loads(record.read_text())
         assert timing["local_hol_starts"] == 0
-        [pin] = [phase for phase in timing["client_phases"] if phase["name"] == "call-pin"]
+        [pin] = [
+            phase for phase in timing["client_phases"] if phase["name"] == "call-pin"
+        ]
         assert pin["ended_at_ms"] > pin["started_at_ms"], pin
 
 holdir = Path(
@@ -383,6 +395,24 @@ if linux:
         ), name
 
 ready = generation(failed)
+result_pipe = root / "results-pipe"
+os.mkfifo(result_pipe)
+with call(failed, "once", "wall=1", result_path=result_pipe) as child:
+    assert wait_for_file_error(child) != 0
+    assert result_pipe.is_fifo()
+    rejected = json.loads(Path(f"{result_pipe}.command.json").read_text())
+    assert rejected["local_hol_starts"] == 0
+
+request_pipe = root / "request-pipe"
+os.mkfifo(request_pipe)
+with subprocess.Popen(
+    [binary, "call", "--request", str(request_pipe), "--results", str(results)],
+    cwd=project,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+) as child:
+    assert wait_for_file_error(child) != 0
+
 point_state = ready.parent / next(
     row.removeprefix("state ")
     for row in ready.read_text().splitlines()
@@ -394,12 +424,7 @@ for path in (ready, point_state):
     try:
         os.mkfifo(path)
         with call(failed, "once", "wall=1") as child:
-            try:
-                child.wait(timeout=5)
-            finally:
-                if child.poll() is None:
-                    child.kill()
-                    child.wait(timeout=10)
+            assert wait_for_file_error(child) != 0
             check(child, "unavailable")
             assert json.loads(record.read_text())["local_hol_starts"] == 0
     finally:

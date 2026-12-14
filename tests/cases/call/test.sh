@@ -10,7 +10,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 # writes each record it emits to a results file, whatever ends the call.
 
 tmpdir=$(make_temp_dir)
-trap 'cleanup_temp_dir "$tmpdir"' EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 use_case_cache "$tmpdir/cache"
 runtime=$SCRIPT_DIR/../../../sml/call_runtime.sml
 

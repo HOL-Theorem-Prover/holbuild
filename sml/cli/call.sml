@@ -12,7 +12,7 @@ fun run toolchain args =
           ["--request", request, "--results", results] => (request, results)
         | _ => raise Error "usage: holbuild call --request FILE --results FILE"
     val request =
-      HolbuildCallRequest.parse (HolbuildBuildExecBase.read_text request_path)
+      HolbuildCallRequest.parse (HolbuildFileUtil.read_regular_text request_path)
       handle HolbuildCallRequest.Error msg => raise Error msg
     val _ = HolbuildCommandSummary.command_kind := SOME "call"
     val _ =

@@ -163,17 +163,6 @@ fun signal target sigval =
   handle OS.SysErr (_, SOME error) =>
     if error = Posix.Error.srch then () else raise OS.SysErr (OS.errorMsg error, SOME error)
 
-fun read_group dir =
-  Option.map P.wordToPid
-    (Option.map #1 (SysWord.scan StringCvt.DEC Substring.getc
-      (Substring.full (Base.read_text (Path.concat (dir, "group"))))))
-  handle IO.Io _ => NONE
-
-fun signal_writers dir process sigval =
-  case read_group dir of
-      SOME group => signal (P.K_GROUP group) sigval
-    | NONE => Group.kill_child sigval process
-
 fun reap_adopted () =
   let
     fun vanished e as_error =
@@ -233,11 +222,25 @@ fun with_child_tree dir lease launch =
 fun serve stop dir channel results report report_error admitted reap_writers (process, reap) =
   let
     val output_closed = ref false
-    fun ended () = !output_closed orelse Storage.file_exists (Path.concat (dir, "ended"))
-    val handler_ready = ref false
+    val group = ref NONE
+    val interruptible = ref false
     val stopping = ref NONE
     val forced = ref false
     val status = ref NONE
+    fun launch_output () =
+      ((let
+          val input = Unix.textInstreamOf process
+          fun parse line =
+            Option.map (P.wordToPid o #1) (SysWord.scan StringCvt.DEC Substring.getc (Substring.full line))
+        in
+          group := Option.mapPartial parse (TextIO.inputLine input);
+          ignore (TextIO.inputLine input)
+        end handle IO.Io _ => ());
+       output_closed := true)
+    fun signal_writers sigval =
+      case !group of
+          SOME pid => signal (P.K_GROUP pid) sigval
+        | NONE => Group.kill_child sigval process
     fun settle until =
       if !output_closed orelse Time.>= (Time.now (), until) then ()
       else (OS.Process.sleep poll; settle until)
@@ -247,7 +250,7 @@ fun serve stop dir channel results report report_error admitted reap_writers (pr
         | NONE =>
             let
               val _ = if urgent orelse !forced then () else settle (Time.+ (Time.now (), stop_grace))
-              val _ = signal_writers dir process Posix.Signal.kill
+              val _ = signal_writers Posix.Signal.kill
               val exit = reap ()
               val _ = status := SOME exit
             in exit end
@@ -259,11 +262,8 @@ fun serve stop dir channel results report report_error admitted reap_writers (pr
       let val at = Time.now ()
       in phase name (!last_mark) at; last_mark := at end
     fun interrupt () =
-      if !handler_ready andalso not (ended ()) andalso not (isSome (!status))
-      then signal_writers dir process Posix.Signal.int else ()
-    fun request_stop ending =
-      (stopping := SOME (ending, Time.+ (Time.now (), stop_grace));
-       interrupt ())
+      if !interruptible andalso isSome (!group) andalso not (!output_closed) andalso not (isSome (!status))
+      then (interruptible := false; signal_writers Posix.Signal.int) else ()
     fun record tag text =
       let val _ = write results tag text
           val at = Time.now ()
@@ -275,8 +275,7 @@ fun serve stop dir channel results report report_error admitted reap_writers (pr
     fun frame {tag, text} =
       case tag of
           "hello" =>
-            (handler_ready := true; mark "call-start-hol";
-             if isSome (!stopping) then interrupt () else ())
+            (interruptible := true; mark "call-start-hol")
         | "loaded" => mark "call-load-modules"
         | "entered" => mark "call-enter"
         | "candidate" => record tag text
@@ -289,15 +288,16 @@ fun serve stop dir channel results report report_error admitted reap_writers (pr
     fun drain eof_by =
       let
         val _ =
-          if isSome (!stopping) orelse isSome (!status) then ()
-          else Option.app request_stop (stop ())
+          if isSome (!stopping) then interrupt ()
+          else if isSome (!status) then ()
+          else Option.app (fn ending => stopping := SOME (ending, Time.+ (Time.now (), stop_grace))) (stop ())
         val _ =
           case !stopping of
               SOME (_, at) =>
                 if !forced orelse isSome (!status) orelse Time.< (Time.now (), at) then ()
-                else (signal_writers dir process Posix.Signal.kill; forced := true)
+                else (signal_writers Posix.Signal.kill; forced := true)
             | NONE => ()
-        val launch_over = ended ()
+        val launch_over = !output_closed
         val deadline =
           if isSome eof_by orelse not (!forced orelse launch_over) then eof_by
           else SOME (Time.+ (Time.now (), stop_grace))
@@ -325,8 +325,7 @@ fun serve stop dir channel results report report_error admitted reap_writers (pr
       handle IO.Io _ => "HOL exited before the solver finished"
     fun answer () =
       let
-        val _ = Thread.fork (fn () =>
-          ((ignore (TextIO.inputAll (Unix.textInstreamOf process)) handle IO.Io _ => ()); output_closed := true), [])
+        val _ = Thread.fork (launch_output, [])
         val _ = drain NONE
         val ending =
           case (!stopping, !terminal) of
@@ -396,11 +395,11 @@ fun start tc request stop results report report_error chain =
             fun launch_child run = with_child_tree dir lease (fn prefix => fn reap_writers =>
               let
                 val script =
-                  "printf '%s\\n' \"$$\" > " ^ quote (Path.concat (dir, "group")) ^ ";\n" ^ prefix ^
+                  "printf '%s\\n' \"$$\";\n" ^ prefix ^
                   HolbuildToolchain.child_script (environment request)
                     (SOME HolbuildBuildExecTheoryCache.theory_child_oom_score)
                     dir argv run (Path.concat (dir, "hol.log")) NONE ^
-                  "\nstatus=$?; : > ended; exit \"$status\""
+                  "\nstatus=$?; printf '\\n'; exit \"$status\""
               in
                 Group.run_shell_process_checked NONE NONE lease script
                   (serve stop dir channel results report report_error admitted reap_writers)
@@ -474,11 +473,15 @@ fun run toolchain (request : Request.t) results_path =
       end
     fun open_results () =
       let
-        val open_mode = Posix.FileSys.O.trunc
         val permissions = Posix.FileSys.S.flags [Posix.FileSys.S.irusr, Posix.FileSys.S.iwusr]
-        val fd = Posix.FileSys.createf (results_path, Posix.FileSys.O_WRONLY, open_mode, permissions)
-        val _ = Posix.IO.setfd (fd, Posix.IO.FD.cloexec)
-      in finally (fn () => call fd) (fn () => Posix.IO.close fd) end
+        val fd = Posix.FileSys.createf (results_path, Posix.FileSys.O_WRONLY, Posix.FileSys.O.nonblock, permissions)
+        fun write_results () =
+          if Posix.FileSys.ST.isReg (Posix.FileSys.fstat fd)
+          then (Posix.IO.setfd (fd, Posix.IO.FD.cloexec);
+                Posix.FileSys.ftruncate (fd, 0);
+                call fd)
+          else raise Base.Error ("call results must be a regular file: " ^ results_path)
+      in finally write_results (fn () => Posix.IO.close fd) end
   in finally open_results restore end
 
 end
