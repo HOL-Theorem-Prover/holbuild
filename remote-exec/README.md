@@ -710,11 +710,14 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   wait; this is checked again under the batch's lock. Among the candidates of
   the batches below their cap, and those of a batch at its cap that don't
   wait, the claim takes the highest batch priority, then the longest chain
-  of dependents. Claims share one read of the candidates: a claim takes the
-  last read if it began after the claim asked, or if it is younger than
-  `REMOTE_EXEC_CLAIM_RANKING_SECONDS` and no parent finished, went back to
-  waiting or was claimed ahead since; so a plain claim's waiting children
-  become candidates from the next read. A parent
+  of dependents. Claims can share a candidate read that began after they asked
+  for it, or one younger than `REMOTE_EXEC_CLAIM_RANKING_SECONDS`. On the first
+  poll they can use that read to compare ahead candidates with ready builds
+  even if the candidates have changed. After waiting, they use a read that
+  covers the latest candidate change. If the ready scan finds neither a claim
+  nor a build held for its worker, the coordinator refreshes a changed read
+  before trying to claim ahead. A plain claim's waiting children become
+  candidates from the next read. A parent
   finishing recounts its running children's unfinished parents; a parent that
   fails for good cancels them as it does every descendant. A parent that goes
   back to waiting (a retry, an expired lease, a done parent built again)
