@@ -107,6 +107,12 @@ test "$(grep -c '' "$answers")" = "28" || { echo "expected 28 answers, got $(gre
 expect 1 '"protocolVersion"'
 expect 2 '"hol_open_session"'
 expect 2 '"hol_prove"'
+# a client sees only the tools that are listed: every tool that can be called is
+for listed in hol_project_status hol_open_session hol_goal hol_proof_state hol_apply_tactic hol_prove \
+              hol_outline hol_write_proof hol_search hol_lookup hol_related hol_applicable \
+              hol_build hol_wait hol_sync hol_release; do
+  expect 2 "\"name\":\"$listed\""
+done
 expect 3 '"sessions":0'
 expect 4 '"session":"ses0"'
 expect 4 '"theory":"ATheory"'

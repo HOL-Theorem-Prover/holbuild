@@ -581,6 +581,14 @@ val tools =
    tool "hol_prove" "Check a state with no goals against the kernel, and report the theorem's statement, hypotheses and oracles."
      (JSON.OBJECT [("session", property "string" "session"),
                    ("state", property "string" "state")]) ["session", "state"],
+   tool "hol_outline" "The script's declarations in order: kind, name, statement, and the byte range of each proof body (marked when it is a cheat)."
+     (JSON.OBJECT [("session", property "string" "session")]) ["session"],
+   tool "hol_write_proof" "Verify a proof text against the statement the script declares for a theorem, then write it into that theorem's body and nothing else. Answers verified_in_session, or stale if the file changed since the session read it. Only a build verdict makes it part of the theory."
+     (JSON.OBJECT [("session", property "string" "session"),
+                   ("theorem", property "string" "theorem name, as declared in the script"),
+                   ("tactic_text", property "string" "the proof body: tactic text, in the script's scope"),
+                   ("expected_file_hash", property "string" "refuse unless the script has this hash")])
+     ["session", "theorem", "tactic_text"],
    tool "hol_search" "Find theorems by name (prefix or exact), constants by type, or theorems by term pattern; exactly one of name, type, pattern. Ordered by theory, then name; at most limit (default 20, at most 100)."
      (JSON.OBJECT [("session", property "string" "session"),
                    ("name", property "string" "theorem name or prefix"),
