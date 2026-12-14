@@ -1,4 +1,19 @@
-structure HolbuildStatCache =
+structure HolbuildStatCache : sig
+  type ident = {ctime_ns: LargeInt.int, dev: string, ino: string, mtime_ns: LargeInt.int, size: int}
+  type entry = ident * string
+  type instance = {enabled: bool, entries: (string, entry) Binarymap.dict ref, mutex: Mutex.mutex, path: string option}
+  val empty_entries: unit -> (string, 'a) Binarymap.dict
+  val flush: instance -> unit
+  val ident_of_stat: Posix.FileSys.ST.stat -> ident
+  val ident_text: ident -> string
+  val load: {path: string} -> instance
+  val new_instance: bool -> string option -> (string, entry) Binarymap.dict -> instance
+  val racy_at: LargeInt.int -> ident -> bool
+  val regular_ident: string -> ident option
+  val same_ident: ident * ident -> bool
+  val stat_ident: string -> ident option
+  val with_lock: instance -> (unit -> 'a) -> 'a
+end =
 struct
 
 type ident = {dev : string, ino : string, size : int,

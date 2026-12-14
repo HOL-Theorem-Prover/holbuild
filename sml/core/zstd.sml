@@ -1,4 +1,9 @@
-structure HolbuildZstd =
+structure HolbuildZstd : sig
+  exception Error of string
+  val available: unit -> bool
+  val decode_file: {dst: string, src: string, threads: int} -> unit
+  val encode_file: {dst: string, src: string} -> unit
+end =
 struct
 
 (* Decodes a zstd file made of independent frames on several threads,

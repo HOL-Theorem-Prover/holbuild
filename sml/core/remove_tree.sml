@@ -1,4 +1,11 @@
-structure HolbuildRemoveTree =
+structure HolbuildRemoveTree : sig
+  exception Error of string
+  val lstat: string -> Posix.FileSys.ST.stat option
+  val remove: string -> unit
+  val remove_strict: string -> unit
+  val remove_untrusted: string -> unit
+  val remove_untrusted_strict: string -> unit
+end =
 struct
 
 structure Path = OS.Path

@@ -38,7 +38,17 @@ val tmp =
       SOME path => path
     | NONE => raise Fail "REMOVE_TREE_TEST_TMP not set";
 val _ = OS.FileSys.chDir root;
-use "sml/holbuild-script.sml";
+structure Posix =
+struct
+  open Posix
+  structure FileSys =
+  struct
+    open FileSys
+    fun lstat "/" = raise Fail "remove attempted to inspect the filesystem root"
+      | lstat path = FileSys.lstat path
+  end
+end;
+use "sml/core/remove_tree.sml";
 
 fun join (a, b) = OS.Path.concat (a, b)
 val _ = HolbuildRemoveTree.remove (join (tmp, "stage dir $HOME 'q'"));
@@ -48,17 +58,14 @@ val _ = print "remove_tree done\n";
 fun report f path =
   (f path; print ("removed " ^ path ^ "\n"))
   handle HolbuildRemoveTree.Error msg => print ("error: " ^ msg ^ "\n");
-(* Live guard calls run from an empty directory, so a broken guard costs
-   nothing; "/" is only checked through the predicate. *)
 val _ = OS.FileSys.chDir (join (tmp, "empty"));
-val _ = List.app (report HolbuildRemoveTree.remove) ["", "."];
-val _ = if HolbuildRemoveTree.unsafe "/" then print "unsafe: /\n" else ();
+val _ = List.app (report HolbuildRemoveTree.remove) ["", ".", "/"];
 val _ = report HolbuildRemoveTree.remove_strict (join (tmp, "strict"));
 val _ = report HolbuildRemoveTree.remove_strict (join (tmp, "missing"));
 val _ = report HolbuildRemoveTree.remove_strict (join (tmp, "stuck"));
 SML
 
-REMOVE_TREE_TEST_TMP="$tmpdir" "${HOLBUILD_POLY:-poly}" < "$tmpdir/remove-tree-test.sml" > "$tmpdir/remove-tree-test.log" 2>&1 || {
+REMOVE_TREE_TEST_TMP="$tmpdir" "${HOLBUILD_POLY:-poly}" -q --error-exit < "$tmpdir/remove-tree-test.sml" > "$tmpdir/remove-tree-test.log" 2>&1 || {
   cat "$tmpdir/remove-tree-test.log" >&2
   exit 1
 }
@@ -70,7 +77,7 @@ require_no_file "$other"
 require_file "$outside/kept"
 require_grep "error: refusing to remove unsafe path: $" "$tmpdir/remove-tree-test.log"
 require_grep "error: refusing to remove unsafe path: \.$" "$tmpdir/remove-tree-test.log"
-require_grep "^unsafe: /$" "$tmpdir/remove-tree-test.log"
+require_grep "error: refusing to remove unsafe path: /$" "$tmpdir/remove-tree-test.log"
 require_grep "removed $tmpdir/strict$" "$tmpdir/remove-tree-test.log"
 require_no_file "$tmpdir/strict"
 require_grep "removed $tmpdir/missing$" "$tmpdir/remove-tree-test.log"

@@ -1,4 +1,61 @@
-structure HolbuildStatus =
+structure HolbuildStatus : sig
+  type debug_artifacts = {log: string option}
+  type node_identity = {key: string, label: string, source_path: string}
+  datatype outcome = Built | Restored | RestoredRemote | UpToDate
+  type t
+  datatype verbosity = Normal | Quiet | Verbose
+  val cache_trace: string -> unit
+  val cache_trace_enabled: unit -> bool
+  val clear_to_eol: string
+  val command_failure: (string * string -> unit) ref
+  val command_outcome: (outcome -> unit) ref
+  val count_project_work: unit -> unit
+  val create: {jobs: int, total: int} -> t
+  val debug_artifacts_empty: debug_artifacts -> bool
+  val error_with_debug_artifacts: string -> debug_artifacts -> unit
+  val fail_with_debug_artifacts: t -> node_identity -> string -> debug_artifacts -> unit
+  val failure_brief: string -> string
+  val failure_error: string -> string
+  val failure_kind: string -> string
+  val failure_printed: unit -> bool
+  val find_substring: string -> string -> int option
+  val finish: t -> unit
+  val finish_node: t -> node_identity -> outcome -> bool -> unit
+  val first_some: ('a -> 'b option) -> 'a list -> 'b option
+  val forget_carried_outcomes: unit -> unit
+  val json_bool_field: string -> bool -> string
+  val json_escape: string -> string
+  val json_fields: string list -> string
+  val json_int_field: string -> int -> string
+  val json_mode: unit -> bool
+  val json_object_field: string -> string list -> string
+  val json_optional_field: ('a -> 'b -> 'c) -> 'a -> 'b option -> 'c list
+  val json_optional_int_field: string -> int option -> string list
+  val json_optional_string_field: string -> string option -> string list
+  val json_string_field: string -> string -> string
+  val message_stderr: string -> unit
+  val message_stdout: string -> unit
+  val no_debug_artifacts: debug_artifacts
+  val project_work: int ref
+  val quiet_mode: unit -> bool
+  val report_remote_failure: node_identity -> string -> debug_artifacts -> unit
+  val reporting_finished_only: (unit -> 'a) -> 'a
+  val retain_debug_artifacts: unit -> bool
+  val set_json_mode: bool -> unit
+  val set_retain_debug_artifacts: bool -> unit
+  val set_verbosity: verbosity -> unit
+  val set_waiting_for_memory: string option -> unit
+  val skip: t -> node_identity -> string -> unit
+  val source_location_from_lines: string list -> {file: string, line: int} option
+  val start_node: t -> node_identity -> unit
+  val suppressing_failures: (unit -> 'a) -> 'a
+  val theorem_from_lines: string list -> string option
+  val unclosed_delimiter_excerpt_prefix: string
+  val unclosed_delimiter_note_prefix: string
+  val verbose_mode: unit -> bool
+  val verbosity: unit -> verbosity
+  val without_source_excerpts: string -> string
+end =
 struct
 
 (* RestoredRemote is a restore whose entry this process copied from the remote
@@ -782,9 +839,6 @@ fun report_remote_failure (identity as {label, ...} : node_identity) msg artifac
    if json_mode () then
      emit_node_failure identity msg artifacts
    else ())
-
-fun fail status identity msg =
-  fail_with_debug_artifacts status identity msg no_debug_artifacts
 
 fun skip status (identity as {label, ...} : node_identity) reason =
   (with_lock status (fn () => if !suppress_failures_ref then () else #finished status := !(#finished status) + 1);

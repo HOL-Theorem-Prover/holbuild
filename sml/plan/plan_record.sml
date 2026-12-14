@@ -1,7 +1,126 @@
 (* A stamp covers device, inode, size, mtime and ctime. Entries modified
    within a second of recording are racy and get checked again on restore. *)
-structure HolbuildPlanRecord =
+local
+  type stamp = HolbuildStatCache.ident
+  type dir = {entries: string list, path: string, racy: bool, stamp: stamp}
+  type expansion = {base: string, decl: string, dirs: string list, files: (string * string) list, package: string}
+  type file = {hash: string, path: string, racy: bool, stamp: stamp}
+  type node_entry =
+   {config_lines: string list,
+     deps: HolbuildDependencies.t,
+     edges: string list,
+     external: (string * HolbuildBuildPlan.external_dependency_kind * HolbuildBuildPlan.dependency_reason) list,
+     extra_inputs_key: string option,
+     hash: string,
+     input_key: string,
+     resolved: (int * string * HolbuildBuildPlan.dependency_reason) list, source: int, symbolic: (string * HolbuildBuildPlan.dependency_reason) list}
+  type source_entry = {kind: HolbuildSourceIndex.kind, logical_name: string, package: int, relative_path: string, source_path: string}
+  type stamped_dir = {path: string, racy: bool, stamp: stamp}
+  type t =
+   {action_toolchain_key: string,
+     dirs: dir list,
+     expansions: expansion list,
+     files: file list,
+     fingerprint: string,
+     generator_files: string list,
+     input_dirs: stamped_dir list,
+     members: (string * string) list,
+     packages: (string * string) list,
+     roots: int list,
+     selected: node_entry list,
+     sources: source_entry list, targets: string list, toolchain: {hol: stamp, key: string, racy: bool, state: stamp}}
+  type context =
+   {action_toolchain_key: string,
+     dirs: (string * stamp option * string list) list,
+     fingerprint: string,
+     graph: HolbuildProjectGraph.t,
+     index: HolbuildSourceIndex.source list,
+     members: (string * string) list,
+     stamps: (string, stamp) Binarymap.dict,
+     start_ns: LargeInt.int, targets: string list, toolchain: {hol: string, key: string, state: string}}
+in
+structure HolbuildPlanRecord : sig
+  type stamp = stamp
+  type dir = dir
+  type expansion = expansion
+  type file = file
+  type node_entry = node_entry
+  type source_entry = source_entry
+  type stamped_dir = stamped_dir
+  type t = t
+  datatype check =
+    Fallback of string
+  | Restored of
+      {changed: bool,
+        index: HolbuildSourceIndex.source list,
+        plan: HolbuildBuildPlan.t,
+        record: t,
+        rehashed: int,
+        reresolved: bool, sliced: bool, stamps: (string, stamp) Binarymap.dict, targets: string list, toolchain_key: string}
+  type context = context
+  datatype mode = Check | Off | On
+  datatype write_outcome = NotWritten of string | Written
+  exception Error of string
+  exception Fall of string
+  exception Unencodable of string
+  exception Unrecordable of string
+  val bad: string -> 'a
+  val bool_text: bool -> string
+  val changed_keys: t -> HolbuildSourceIndex.source list -> HolbuildBuildPlan.t -> (string, string) Binarymap.dict -> int
+  val check_text: string -> string
+  val compare:
+    ({components: 'a option, entry_plan: HolbuildBuildPlan.t option,
+      index: HolbuildSourceIndex.source list, plan: HolbuildBuildPlan.t,
+      targets: string list, toolchain_key: string} * (string, string) Binarymap.dict) *
+    ({components: 'b option, entry_plan: HolbuildBuildPlan.t option,
+      index: HolbuildSourceIndex.source list, plan: HolbuildBuildPlan.t,
+      targets: string list, toolchain_key: string} * (string, string) Binarymap.dict) -> unit
+  val deps_fields: HolbuildDependencies.t -> string list
+  val execution_env_prefixes: string list
+  val fields_on: char -> string -> string list
+  val fingerprint:
+    {graph: HolbuildProjectGraph.t, holdir: string, kernel_variant: HolbuildHolToolchainConfig.kernel_variant,
+     project: HolbuildProject.t, targets: string list} -> string
+  val items: string list -> string
+  val line: string -> string list -> string
+  val lines_fields: string -> string list list
+  val member_kind: string -> string
+  val member_kinds: HolbuildProjectGraph.t -> (string * string) list
+  val mode: unit -> mode
+  val mode_change: (string -> bool) -> string * string list -> string option
+  val parse_bool: string -> bool
+  val parse_int: string -> int
+  val parse_stamp: string -> stamp
+  val parts: string list -> string
+  val prune_records: string -> unit
+  val racy_at: LargeInt.int -> HolbuildStatCache.ident -> bool
+  val read_optional: string -> string option
+  val record_dir: HolbuildProject.t -> string
+  val records_newest_first: string -> string list
+  val restore:
+   {dir: string, fingerprint: string, graph: HolbuildProjectGraph.t, start_ns: IntInf.int,
+    targets_of: (HolbuildSourceIndex.source list -> string list) option,
+    tc: HolbuildToolchain.t} -> check
+  val split_items: string -> string list
+  val split_parts: string -> string list
+  val stamp: string -> stamp option
+  val stamp_text: stamp -> string
+  val watched_dirs: HolbuildProjectGraph.t -> (string * string * 'a * 'b) list -> (string * 'a * 'b) list
+  val write_record: string -> string -> unit
+  val writer: string -> context -> t option -> HolbuildBuildPlan.t ->
+    (string, string) Binarymap.dict -> t option * (unit -> write_outcome)
+end =
 struct
+
+type stamp = stamp
+type dir = dir
+type expansion = expansion
+type file = file
+type node_entry = node_entry
+type source_entry = source_entry
+type stamped_dir = stamped_dir
+type t = t
+type context = context
 
 structure BP = HolbuildBuildPlan
 structure SI = HolbuildSourceIndex
@@ -109,8 +228,6 @@ fun parse_bool "1" = true
   | parse_bool "0" = false
   | parse_bool text = bad ("expected 0 or 1, found " ^ text)
 
-type stamp = SC.ident
-
 fun stamp_text ({dev, ino, size, mtime_ns, ctime_ns} : stamp) =
   parts [dev, ino, int_text size, large_text mtime_ns, large_text ctime_ns]
 
@@ -149,40 +266,6 @@ fun parse_external_kind "theory" = BP.ExternalTheory
   | parse_external_kind "library" = BP.ExternalLibrary
   | parse_external_kind "input" = BP.ExternalInput
   | parse_external_kind text = bad ("external dependency kind " ^ text)
-
-type file = {path : string, stamp : stamp, racy : bool, hash : string}
-type dir = {path : string, stamp : stamp, racy : bool, entries : string list}
-type stamped_dir = {path : string, stamp : stamp, racy : bool}
-
-type source_entry =
-  {package : int, kind : SI.kind, logical_name : string, relative_path : string,
-   source_path : string}
-
-type node_entry =
-  {source : int, hash : string, deps : HolbuildDependencies.t,
-   symbolic : (string * BP.dependency_reason) list,
-   resolved : (int * string * BP.dependency_reason) list,
-   external : (string * BP.external_dependency_kind * BP.dependency_reason) list,
-   edges : string list,
-   config_lines : string list, input_key : string, extra_inputs_key : string option}
-
-type expansion = {package : string, base : string, decl : string, files : (string * string) list, dirs : string list}
-
-type t =
-  {fingerprint : string,
-   toolchain : {hol : stamp, state : stamp, racy : bool, key : string},
-   action_toolchain_key : string,
-   packages : (string * string) list,
-   members : (string * string) list,
-   dirs : dir list,
-   files : file list,
-   generator_files : string list,
-   input_dirs : stamped_dir list,
-   expansions : expansion list,
-   sources : source_entry list,
-   roots : int list,
-   selected : node_entry list,
-   targets : string list}
 
 fun deps_fields ({loads, uses, extra_deps, extra_outputs, holdep_mentions} : HolbuildDependencies.t) =
   map items [loads, uses, extra_deps, extra_outputs, holdep_mentions]
@@ -509,18 +592,6 @@ fun member_kinds graph =
   end
 
 fun under root path = path = root orelse String.isPrefix (root ^ "/") path
-
-type context =
-  {fingerprint : string,
-   start_ns : LargeInt.int,
-   toolchain : {hol : string, state : string, key : string},
-   action_toolchain_key : string,
-   graph : HolbuildProjectGraph.t,
-   members : (string * string) list,
-   dirs : (string * stamp option * string list) list,
-   stamps : (string, stamp) Binarymap.dict,
-   index : SI.source list,
-   targets : string list}
 
 fun write_record path text =
   (HolbuildFileUtil.ensure_parent path;
@@ -1217,4 +1288,5 @@ fun compare ((from_record, record_keys), (from_full, full_keys)) =
                        "\nwhere full planning has\n  " ^ planned)
   end
 
+end
 end

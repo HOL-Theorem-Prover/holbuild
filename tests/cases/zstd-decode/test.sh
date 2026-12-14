@@ -41,7 +41,22 @@ val dir =
     | NONE => raise Fail "ZSTD_DECODE_DIR not set";
 
 val _ = OS.FileSys.chDir root;
-use "sml/holbuild-script.sml";
+open Thread;
+use "vendor/hol/tools-poly/poly/Binarymap.sig";
+use "vendor/hol/tools-poly/poly/Binarymap.sml";
+use "sml/sha256.sml";
+use "sml/bounded_output.sml";
+use "sml/spawn.sml";
+use "sml/temp_path.sml";
+use "sml/hash.sml";
+use "sml/core/process_group.sml";
+use "sml/core/file_util.sml";
+use "sml/core/offline.sml";
+use "sml/core/http.sml";
+use "sml/core/zstd.sml";
+fun read_binary path =
+  let val input = BinIO.openIn path
+  in Byte.bytesToString (BinIO.inputAll input) before BinIO.closeIn input end;
 
 fun fail message = (TextIO.output (TextIO.stdErr, message ^ "\n");
                     OS.Process.exit OS.Process.failure)
@@ -61,7 +76,7 @@ val _ =
     | _ =>
         (List.app (fn (name, threads) =>
            (decode name threads;
-            if HolbuildHash.read_binary_all (path name) = HolbuildHash.read_binary_all (path (name ^ ".out"))
+            if read_binary (path name) = read_binary (path (name ^ ".out"))
             then ()
             else fail (name ^ " decoded wrongly with " ^ Int.toString threads ^ " threads")))
            [("empty", 4), ("small", 4), ("frames", 1), ("frames", 4), ("frames", 16)];
@@ -71,7 +86,7 @@ val _ = print "zstd decode test passed\n"
 SML
 
 run_check() {
-  ZSTD_DECODE_DIR="$tmpdir" "${HOLBUILD_POLY:-poly}" < "$tmpdir/zstd-decode.sml" > "$tmpdir/$1.log" 2>&1 || {
+  ZSTD_DECODE_DIR="$tmpdir" "${HOLBUILD_POLY:-poly}" -q --error-exit < "$tmpdir/zstd-decode.sml" > "$tmpdir/$1.log" 2>&1 || {
     cat "$tmpdir/$1.log" >&2
     exit 1
   }

@@ -1,34 +1,102 @@
-structure HolbuildTheoryCheckpoints =
+local
+  type boundary =
+   {boundary: int,
+     in_local: bool,
+     kind: string,
+     name: string,
+     prefix_hash: string,
+     proof_attrs: (string * string list) list,
+     safe_name: string, tactic_end: int, tactic_start: int, tactic_text: string, theorem_start: int, theorem_stop: int}
+  type checkpoint =
+   {boundary: int,
+     checkpoint_key: string,
+     context_ok: string,
+     context_path: string,
+     deps_key: string,
+     failed_prefix_ok: string,
+     failed_prefix_path: string,
+     in_local: bool,
+     kind: string,
+     name: string,
+     prefix_hash: string,
+     proof_attrs: (string * string list) list,
+     proof_ir_factories: string option,
+     proof_ir_plan: string option,
+     safe_name: string,
+     tactic_end: int,
+     tactic_start: int, tactic_text: string, termination_induction: string option, theorem_start: int, theorem_stop: int}
+  type declaration_checkpoint =
+   {boundary: int,
+     checkpoint_key: string,
+     context_ok: string,
+     context_path: string, definition_start: int, deps_key: string, name: string, prefix_hash: string, safe_name: string}
+  type declaration_scan = {line_pragmas: {col: int option, line: int, offset: int} list, spans: (int * int) list}
+  type termination =
+   {boundary: int,
+     definition_start: int,
+     definition_stop: int,
+     in_local: bool,
+     induction: string,
+     name: string,
+     proof_ir_plan: (string * string) option,
+     quote_end: int,
+     quote_start: int,
+     quote_text: string, safe_name: string, scope: string list, tactic_end: int, tactic_start: int, tactic_text: string}
+in
+structure HolbuildTheoryCheckpoints : sig
+  type boundary = boundary
+  type checkpoint = checkpoint
+  type declaration_checkpoint = declaration_checkpoint
+  type declaration_scan = declaration_scan
+  datatype deferral =
+    Defer
+  | DeferGroup of {labels: string list, resumes: int}
+  | DeferResume of {label: string, theorem: string}
+  | Inline
+  type termination = termination
+  exception Error of string
+  val file_pragma: string -> string
+  val generated_code_pragma: string -> string
+  val instrument:
+   {checkpoint_seconds: real,
+     checkpoints: checkpoint list,
+     context_checkpoints: bool,
+     declaration_checkpoints: declaration_checkpoint list,
+     declarations: declaration_scan,
+     defer: checkpoint -> deferral,
+     heavy_tactic_timeout: real option,
+     probe_points: bool,
+     runtime_installed: bool,
+     save_checkpoints: bool,
+     share_failed_prefix: bool,
+     source: string,
+     source_name: string,
+     start_offset: int,
+     tactic_timeout: real option,
+     termination_repl: string option, terminations: termination list, timeout_marker: string option, trace_all: bool} -> string
+  val runtime_reinstall_prelude:
+   {checkpoint_enabled: bool,
+     checkpoint_seconds: real,
+     context_checkpoints: bool,
+     heavy_tactic_timeout: real option,
+     share_failed_prefix: bool,
+     tactic_timeout: real option, termination_repl: string option, timeout_marker: string option, trace_all: bool} -> string
+  val save_context_line: bool -> {context_ok: string, context_path: string, label: string} -> string
+  val skip_comment: string -> int -> int
+  val skip_comment_bounded: string -> int -> int -> int
+  val source_line_pragma: string -> int -> string
+  val starts_with: string -> int -> string -> bool
+  val starts_with_bounded: string -> int -> int -> string -> bool
+end =
 struct
 
+type boundary = boundary
+type checkpoint = checkpoint
+type declaration_checkpoint = declaration_checkpoint
+type declaration_scan = declaration_scan
+type termination = termination
+
 exception Error of string
-
-type boundary = {kind : string, name : string, safe_name : string, in_local : bool, theorem_start : int,
-                 theorem_stop : int, boundary : int, tactic_start : int,
-                 tactic_end : int, tactic_text : string,
-                 proof_attrs : (string * string list) list, prefix_hash : string}
-type checkpoint = {kind : string, name : string, safe_name : string, in_local : bool, theorem_start : int,
-                   termination_induction : string option,
-                   theorem_stop : int, boundary : int, tactic_start : int,
-                   tactic_end : int, tactic_text : string,
-                   proof_attrs : (string * string list) list, prefix_hash : string,
-                   context_path : string, context_ok : string,
-                   failed_prefix_path : string, failed_prefix_ok : string,
-                   deps_key : string, checkpoint_key : string,
-                   proof_ir_plan : string option, proof_ir_factories : string option}
-
-type termination = {name : string, safe_name : string, in_local : bool, definition_start : int,
-                    induction : string, scope : string list,
-                    definition_stop : int, boundary : int,
-                    quote_start : int, quote_end : int, quote_text : string,
-                    tactic_start : int, tactic_end : int, tactic_text : string,
-                    proof_ir_plan : (string * string) option}
-
-type declaration_checkpoint = {name : string, safe_name : string,
-                               definition_start : int, boundary : int,
-                               prefix_hash : string,
-                               context_path : string, context_ok : string,
-                               deps_key : string, checkpoint_key : string}
 
 fun starts_with_bounded text limit i needle =
   i >= 0 andalso i + size needle <= limit andalso
@@ -237,8 +305,6 @@ fun file_pragma source_name =
   "#(FILE=" ^ HolbuildToolchain.sml_string source_name ^ ")\n"
 
 type position = {offset : int, line : int, col : int}
-type declaration_scan =
-  {spans : (int * int) list, line_pragmas : {offset : int, line : int, col : int option} list}
 
 val start_position : position = {offset = 0, line = 1, col = 1}
 
@@ -535,4 +601,5 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
                    loop start_offset (sorted_events ()) []]
   end
 
+end
 end

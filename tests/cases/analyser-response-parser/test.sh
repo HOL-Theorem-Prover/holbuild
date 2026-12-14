@@ -11,6 +11,14 @@ tmpdir=$(make_temp_dir)
 trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 use_case_cache "$tmpdir/cache"
 
+cat > "$tmpdir/analyser" <<'SH'
+#!/usr/bin/env bash
+while [[ $# -gt 1 && $1 != --response ]]; do shift; done
+[[ $1 == --response ]] || exit 2
+cp "$ANALYSER_RESPONSE_TEST_TMP/span-response.txt" "$2"
+SH
+chmod +x "$tmpdir/analyser"
+
 cat > "$tmpdir/analyser-response-parser-test.sml" <<'SML'
 val root =
   case OS.Process.getEnv "HOLBUILD_ROOT" of
@@ -35,27 +43,6 @@ fun fail message = (TextIO.output (TextIO.stdErr, message ^ "\n");
                     OS.Process.exit OS.Process.failure)
 fun assert message condition = if condition then () else fail message
 
-val empty_tactic_boundary =
-  ["boundary", "theorem", "marker", "marker", "29", "64", "64", "64", "64",
-   P.encode_proof_attrs [], "prefix", "false", ""]
-val _ = assert "recovered boundary retains its empty tactic field"
-  (P.split (P.join empty_tactic_boundary) = empty_tactic_boundary)
-val _ = assert "empty recovered tactic can be read"
-  (#tactic_text (HolbuildTheorySpans.parse_boundary
-    (P.split (P.join empty_tactic_boundary))) = "")
-
-fun reject_invalid_in_local parse fields =
-  (parse (P.split (P.join fields)); fail "invalid in_local was accepted")
-  handle HolbuildTheoryCheckpoints.Error msg =>
-    assert "invalid in_local error" (String.isSubstring "bad analyser in_local" msg)
-
-val _ = reject_invalid_in_local HolbuildTheorySpans.parse_boundary
-  ["boundary", "theorem", "marker", "marker", "29", "64", "64", "64", "64",
-   P.encode_proof_attrs [], "prefix", "truex", ""]
-val _ = reject_invalid_in_local HolbuildTheorySpans.parse_termination
-  ["termination", "marker", "marker", "1", "64", "64", "5", "20", "30",
-   "50", "marker n = n", "truex", "simp []", "marker_ind", ""]
-
 fun join (a, b) = OS.Path.concat(a, b)
 
 fun write_text path text =
@@ -64,6 +51,42 @@ fun write_text path text =
 
 fun response_text lines = String.concatWith "\n" lines ^ "\n"
 val response_header = [P.join ["version", P.protocol_version], P.join ["ok"]]
+
+val _ = D.set_analyser {path = join (tmp, "analyser"), identity = "test"}
+fun span_response fields =
+  write_text (join (tmp, "span-response.txt"))
+    (response_text (response_header @
+       map P.join [["begin-file", "1"], fields, ["end-file", "1"], ["end"]]))
+fun boundaries () = HolbuildTheorySpans.scan "AScript.sml" ""
+fun terminations () = HolbuildTheorySpans.scan_terminations_strict "AScript.sml" ""
+val boundary_fields =
+  ["boundary", "theorem", "marker", "marker", "29", "64", "64", "64", "64",
+   P.encode_proof_attrs [], "prefix"]
+val _ = span_response (boundary_fields @ ["false", ""])
+val _ = assert "empty recovered tactic can be read" (#tactic_text (hd (boundaries ())) = "")
+fun reject_invalid_in_local scan fields =
+  (span_response fields;
+   ignore (scan ()); fail "invalid in_local was accepted")
+  handle HolbuildTheoryCheckpoints.Error msg =>
+    assert "invalid in_local error" (String.isSubstring "bad analyser in_local" msg)
+val _ = reject_invalid_in_local boundaries (boundary_fields @ ["truex", ""])
+val _ = reject_invalid_in_local terminations
+  ["termination", "marker", "marker", "1", "64", "64", "5", "20", "30",
+   "50", "marker n = n", "truex", "simp []", "marker_ind", ""]
+
+fun check_unclosed source location opening =
+  (span_response ["parse-error", "HOL source parse error: expected close delimiter\nsource: AScript.sml:" ^ location];
+   assert ("unclosed delimiter at " ^ opening)
+     (List.exists (String.isSubstring ("note: unclosed " ^ opening))
+        (#errors (HolbuildTheorySpans.scan_with_recovery "AScript.sml" source))))
+val _ = check_unclosed
+  "Theorem broken:\n  T\nProof\n  (ALL_TAC >> Q.SUBGOAL_THEN `(\nval )` ASSUME_TAC\nQED\n"
+  "6:1" "'(' opened at AScript.sml:4:3"
+val _ = List.app (fn entry =>
+  check_unclosed ("Theory A[bare\n" ^ entry ^ "\nval next = [1];\n]\n")
+    "2:1" "'[' opened at AScript.sml:1:9") ["Ancestors list", "Libs bossLib"]
+val _ = check_unclosed "Proof\n  (fn _ => ALL_TAC) \"\\^\\\" >> (ALL_TAC\nQED\n"
+  "3:1" "'(' opened at AScript.sml:2:30"
 
 val response_path = join(tmp, "response.txt")
 val _ =
@@ -177,7 +200,7 @@ val _ =
 val _ = print "analyser response parser unit tests passed\n"
 SML
 
-ANALYSER_RESPONSE_TEST_TMP="$tmpdir" "${HOLBUILD_POLY:-poly}" \
+ANALYSER_RESPONSE_TEST_TMP="$tmpdir" "${HOLBUILD_POLY:-poly}" -q --error-exit \
   < "$tmpdir/analyser-response-parser-test.sml" \
   > "$tmpdir/analyser-response-parser-test.log" 2>&1 || {
     cat "$tmpdir/analyser-response-parser-test.log" >&2

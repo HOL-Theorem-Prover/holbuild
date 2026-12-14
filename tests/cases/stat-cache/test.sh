@@ -10,65 +10,50 @@ source "$SCRIPT_DIR/../../lib.sh"
 tmpdir=$(make_temp_dir)
 trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 
-cat > "$tmpdir/stat-cache-test.sml" <<'SML'
-val root =
-  case OS.Process.getEnv "HOLBUILD_ROOT" of
-      SOME path => path
-    | NONE => raise Fail "HOLBUILD_ROOT not set";
-val tmp =
-  case OS.Process.getEnv "STAT_CACHE_TEST_TMP" of
-      SOME path => path
-    | NONE => raise Fail "STAT_CACHE_TEST_TMP not set";
+printf 'content\n' > "$tmpdir/file with spaces.txt"
+(
+cd "$HOLBUILD_ROOT"
+STAT_CACHE_TEST_TMP="$tmpdir" "${HOLBUILD_POLY:-poly}" -q --error-exit <<'SML'
+open Thread;
+use "vendor/hol/tools-poly/poly/Binarymap.sig";
+use "vendor/hol/tools-poly/poly/Binarymap.sml";
+use "sml/sha256.sml";
+use "sml/bounded_output.sml";
+use "sml/spawn.sml";
+use "sml/temp_path.sml";
+use "sml/hash.sml";
+use "sml/core/process_group.sml";
+use "sml/core/file_util.sml";
+use "sml/core/stat_cache.sml";
 
-val _ = OS.FileSys.chDir root;
-use "sml/holbuild-script.sml";
+structure Stat = HolbuildStatCache;
+val tmp = valOf (OS.Process.getEnv "STAT_CACHE_TEST_TMP");
+val file = OS.Path.concat (tmp, "file with spaces.txt");
+val cache = OS.Path.concat (tmp, "file.cache");
+val entry = (valOf (Stat.stat_ident file), HolbuildHash.file_sha256 file);
 
-fun fail message = (TextIO.output (TextIO.stdErr, message ^ "\n");
-                    OS.Process.exit OS.Process.failure)
-fun assert message condition = if condition then () else fail message
-
-fun join (a, b) = OS.Path.concat (a, b)
-
-structure Stat = HolbuildStatCache
-
-fun load path = Stat.load {path = path}
+fun load () = Stat.load {path = cache}
 fun entries (instance : Stat.instance) = Binarymap.listItems (!(#entries instance))
+fun expect description expected =
+  if entries (load ()) = expected then () else raise Fail description;
 
-val file = join (tmp, "file with spaces.txt")
-val cache = join (tmp, "file.cache")
-val _ = HolbuildFileUtil.write_text_atomic file "content\n"
-val entry = (valOf (Stat.stat_ident file), HolbuildHash.file_sha256 file)
+val () = expect "missing cache" [];
+val instance = Stat.new_instance true (SOME cache)
+  (Binarymap.insert (Stat.empty_entries (), file, entry));
+val () = Stat.flush instance;
+val () = expect "round trip through the cache file" [(file, entry)];
 
-val instance = load cache
-val _ = assert "missing cache should load empty" (null (entries instance))
-val _ = #entries instance := Binarymap.insert (!(#entries instance), file, entry)
-val _ = Stat.flush instance
-val reloaded = load cache
-val _ = assert "flush should preserve the full entry" (entries reloaded = [(file, entry)])
-
-val invalid_cache = join (tmp, "invalid.cache")
-val _ = HolbuildFileUtil.write_text_atomic invalid_cache
-  ("holbuild-stat-cache-v1\n" ^ Stat.entry_line (file, entry))
-val _ = assert "unknown version should load empty" (null (entries (load invalid_cache)))
-
-val _ = HolbuildFileUtil.write_text_atomic invalid_cache
-  (Stat.version ^ "\n" ^ Stat.entry_line (file, entry) ^ "not\ta\tvalid\tentry\n")
-val _ = assert "corrupt cache should load empty" (null (entries (load invalid_cache)))
-
-val _ = OS.FileSys.remove file
-val _ = Stat.flush reloaded
-val _ = assert "flush should prune deleted paths"
-  (HolbuildFileUtil.read_text cache = Stat.version ^ "\n")
-
-val _ = print "stat-cache unit tests passed\n"
+val valid = HolbuildFileUtil.read_text cache;
+val () = HolbuildFileUtil.write_text cache ("holbuild-stat-cache-v1" ^
+  String.extract (valid, #1 (valOf (CharVector.findi (fn (_, c) => c = #"\n") valid)), NONE));
+val () = expect "incompatible cache version" [];
+val () = HolbuildFileUtil.write_text cache (valid ^ "not\ta\tvalid\tentry\n");
+val () = expect "corrupt cache" [];
+val () = OS.FileSys.remove file;
+val () = Stat.flush instance;
+val () = expect "deleted entries are pruned" [];
 SML
-
-STAT_CACHE_TEST_TMP="$tmpdir" "${HOLBUILD_POLY:-poly}" < "$tmpdir/stat-cache-test.sml" > "$tmpdir/stat-cache-test.log" 2>&1 || {
-  cat "$tmpdir/stat-cache-test.log" >&2
-  exit 1
-}
-
-grep -q "stat-cache unit tests passed" "$tmpdir/stat-cache-test.log"
+)
 
 json_field() {
   local field=$1

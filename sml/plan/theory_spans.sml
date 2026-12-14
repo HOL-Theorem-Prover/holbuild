@@ -1,4 +1,18 @@
-structure HolbuildTheorySpans =
+structure HolbuildTheorySpans : sig
+  val scan: string -> string -> HolbuildTheoryCheckpoints.boundary list
+  val scan_boundaries_and_terminations_recovering_strict: string -> string ->
+    {boundaries: HolbuildTheoryCheckpoints.boundary list, errors: string list,
+     termination_error: string option, terminations: HolbuildTheoryCheckpoints.termination list}
+  val scan_strict: string -> string -> HolbuildTheoryCheckpoints.boundary list
+  val scan_terminations_strict: string -> string -> HolbuildTheoryCheckpoints.termination list
+  val scan_with_proof_ir_plans: bool -> string -> string ->
+    {boundaries: HolbuildTheoryCheckpoints.boundary list,
+     boundary_plans: (string * string) option list, declarations: HolbuildTheoryCheckpoints.declaration_scan,
+     deps: HolbuildDependencies.t option, errors: string list, termination_error: string option,
+     termination_plans: (string * string) option list, terminations: HolbuildTheoryCheckpoints.termination list}
+  val scan_with_recovery: string -> string ->
+    {boundaries: HolbuildTheoryCheckpoints.boundary list, errors: string list}
+end =
 struct
 
 structure P = HolbuildAnalysisProtocol

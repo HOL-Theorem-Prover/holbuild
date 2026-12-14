@@ -147,7 +147,7 @@ val (_, dependency_failure) = D.analyse_files (path "bin/analyser") [("1", "AScr
 val _ = (D.outcome_value dependency_failure; raise Fail "dependency failure accepted")
   handle D.Error text => assert "dependency diagnostics" (contains text "exit status 2" andalso contains text "helper stderr");
 val _ = D.set_analyser {path = path "bin/analyser", identity = "test"};
-val _ = (HolbuildTheorySpans.run ["boundaries"] "AScript.sml"; raise Fail "span failure accepted")
+val _ = (HolbuildTheorySpans.scan "AScript.sml" ""; raise Fail "span failure accepted")
   handle HolbuildTheoryCheckpoints.Error text => assert "span diagnostics"
     (contains text "AScript.sml" andalso contains text "exit status 2" andalso contains text "helper stderr");
 val _ = reset "parser";

@@ -1,4 +1,10 @@
-structure HolbuildModuleVerification =
+structure HolbuildModuleVerification : sig
+  val inspect_with_stamp:
+   {read_id: string -> string option, read_sha256: string -> string, store: string} ->
+     string -> (HolbuildStatCache.ident * {id: string option, sha256: string}) option
+  val read_id: string -> string option
+  val read_uncached: (string -> 'a) -> string -> {id: string option, sha256: 'a} option
+end =
 struct
 
 local
@@ -103,9 +109,6 @@ in
       observe
     end
 
-  fun inspect args =
-    let val observe = inspect_with_stamp args
-    in Option.map #2 o observe end
 end
 
 end
