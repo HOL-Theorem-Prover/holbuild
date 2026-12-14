@@ -314,14 +314,20 @@ async def test_a_hold_put_back_after_its_upload_ended_is_over(
     assert claimed is not None and claimed["theory"] == "pkg:b"
 
 
+@pytest.fixture
+def hold_before_publication(monkeypatch: pytest.MonkeyPatch) -> float:
+    hold_seconds = 10.0
+    monkeypatch.setattr(holds_module, "LOCALITY_HOLD_SECONDS", hold_seconds)
+    monkeypatch.setattr(holds_module, "PUBLICATION_CAP_SECONDS", 30)
+    return hold_seconds
+
+
 @pytest.mark.parametrize("detached", [pytest.param(False, id="stored"), pytest.param(True, id="detached")])
 async def test_a_hold_extends_to_a_publication_registered_while_stored_or_detached(
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch, detached: bool,
+    hold_before_publication: float,
 ) -> None:
     monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
-    hold_seconds = 10
-    monkeypatch.setattr(holds_module, "LOCALITY_HOLD_SECONDS", hold_seconds)
-    monkeypatch.setattr(holds_module, "PUBLICATION_CAP_SECONDS", 30)
     ran_on(coordinator, "b", "host-1")
     await submit_as(http, "b0", "b")
     running = await claim_on(http, "host-1")
@@ -347,18 +353,26 @@ async def test_a_hold_extends_to_a_publication_registered_while_stored_or_detach
     else:
         await register_upload()
 
-    # Cross the original deadline and wait for the parked claim to observe the upload.
+    await assert_claim_waits_for_publication(
+        http, coordinator, claim, head, running["attempt_token"], hold_before_publication,
+    )
+    assert_pending_counts(coordinator, registered=1, finished=1, held=1)
+
+
+async def assert_claim_waits_for_publication(
+    http: httpx.AsyncClient, coordinator: Coordinator, claim: asyncio.Task[Claim | None],
+    head: tuple[UUID, str], token: str, hold_seconds: float,
+) -> None:
     loop = asyncio.get_running_loop()
     now = loop.time
-    with monkeypatch.context() as clock:
+    with pytest.MonkeyPatch.context() as clock:
         clock.setattr(loop, "time", lambda: now() + hold_seconds)
         await wait_until(lambda: head in coordinator.holds.extended or claim.done(), timeout=5)
         assert not claim.done()
-        await published(http, running["attempt_token"])
+        await published(http, token)
         claimed = await asyncio.wait_for(claim, 5)
 
     assert claimed is not None and claimed.theory == "pkg:b"
-    assert_pending_counts(coordinator, registered=1, finished=1, held=1)
 
 
 @pytest.mark.parametrize("deps", [False, True])
@@ -408,7 +422,8 @@ async def test_a_claim_that_an_upload_s_end_overtakes_takes_the_build_without_wa
 
 
 async def test_a_claim_under_way_when_its_theory_s_upload_becomes_pending_holds_the_build_until_it_ends(
-    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch,
+    hold_before_publication: float,
 ) -> None:
     monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
     ran_on(coordinator, "b", "host-1")
@@ -430,18 +445,18 @@ async def test_a_claim_under_way_when_its_theory_s_upload_becomes_pending_holds_
     claim = asyncio.create_task(
         coordinator.claim(["standard"], "host-3-w", 30, upload_pends_once_held, host_id="host-3")
     )
-    await asyncio.sleep(2 * holds_module.LOCALITY_HOLD_SECONDS)
+    await wait_until(lambda: claim.done() or bool(coordinator.claim_waiters), timeout=5)
     assert pended and not claim.done()
 
-    await published(http, running["attempt_token"])
-    claimed = await claim
-
-    assert claimed is not None and claimed.theory == "pkg:b"
+    await assert_claim_waits_for_publication(
+        http, coordinator, claim, (held, "standard"), running["attempt_token"], hold_before_publication,
+    )
 
 
 @pytest.mark.parametrize("registration", ["during", "after"])
 async def test_a_pending_upload_extends_only_a_live_hold(
-    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, registration: str,
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch,
+    hold_before_publication: float, registration: str,
 ) -> None:
     ran_on(coordinator, "b", "host-1")
     await submit_as(http, "b0", "b")
@@ -449,17 +464,20 @@ async def test_a_pending_upload_extends_only_a_live_hold(
     assert running is not None
     await submit_as(http, "b1", "b")
     assert await coordinator.claim(["standard"], "host-3-w", 0, host_id="host-3") is None
-    if registration == "after":
-        await asyncio.sleep(2 * holds_module.LOCALITY_HOLD_SECONDS)
-    cache.keys.add(ac_key("b0"))
-    record = result("b0", "failed", "proof", deps_key=D1, publication="pending")
-    assert (await complete(http, running["attempt_token"], record)).status_code == 200
-    if registration == "during":
-        await asyncio.sleep(2 * holds_module.LOCALITY_HOLD_SECONDS)
-        left = await coordinator.claim(["standard"], "host-3-w", 0, host_id="host-3")
-        await published(http, running["attempt_token"])
-        assert left is None
-    claimed = await coordinator.claim(["standard"], "host-3-w", 0, host_id="host-3")
+    loop = asyncio.get_running_loop()
+    now = loop.time
+    offset = hold_before_publication if registration == "after" else 0.0
+    with monkeypatch.context() as clock:
+        clock.setattr(loop, "time", lambda: now() + offset)
+        cache.keys.add(ac_key("b0"))
+        record = result("b0", "failed", "proof", deps_key=D1, publication="pending")
+        assert (await complete(http, running["attempt_token"], record)).status_code == 200
+        if registration == "during":
+            offset = hold_before_publication
+            left = await coordinator.claim(["standard"], "host-3-w", 0, host_id="host-3")
+            await published(http, running["attempt_token"])
+            assert left is None
+        claimed = await coordinator.claim(["standard"], "host-3-w", 0, host_id="host-3")
 
     assert claimed is not None and claimed.theory == "pkg:b"
 
