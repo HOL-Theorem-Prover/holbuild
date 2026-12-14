@@ -763,11 +763,7 @@ struct
           if KV.find "state" fields = SOME "saved" then
             let
               val start = number (required fields "decl_start")
-              val identity = required fields "point"
-              val generation = required fields "gen"
-              val _ = if HolbuildHash.valid_sha256 identity andalso HolbuildHash.valid_sha256 generation
-                      then () else raise Base.Error "invalid probe generation reference"
-              val reference = identity ^ "." ^ generation
+              val reference = TheoryActions.probe_generation_reference fields
               val {continuation_ok, timeouts, source_name_key, parents, states, ...} =
                 TheoryActions.probe_generation store family reference
               val _ = if source_name_key = expected_source_name then ()

@@ -284,6 +284,14 @@ fun probe_generation_path store family reference = store_path store family (refe
 
 fun probe_pending_path generation = generation ^ ".pending"
 
+fun probe_generation_reference fields =
+  case (KV.find "point" fields, KV.find "gen" fields) of
+      (SOME point, SOME gen) =>
+        if HolbuildHash.valid_sha256 point andalso HolbuildHash.valid_sha256 gen
+        then point ^ "." ^ gen
+        else raise Base.Error "invalid probe generation reference"
+    | _ => raise Base.Error "missing point or gen in probe handle"
+
 fun publish_probe_point store family restored sidecar =
   let
     val base = Base.drop_suffix ".point" sidecar
@@ -336,7 +344,7 @@ fun publish_probe_handle store family restored points_dir line =
     if KV.find "state" fields <> SOME "saved" then announce ()
     else
       let
-        val name = valOf (KV.find "point" fields) ^ "." ^ valOf (KV.find "gen" fields)
+        val name = probe_generation_reference fields
         val sidecar = Path.concat (points_dir, name ^ ".point")
       in
         if not (Storage.file_exists sidecar) then announce ()

@@ -17,16 +17,22 @@ fun aliases (first, second) =
   (OS.FileSys.compare (OS.FileSys.fileId first, OS.FileSys.fileId second) = EQUAL
    handle OS.SysErr _ => false)
 
-fun append_timing (path, entry) =
+fun append_timing path entries =
   let
     val flags = Posix.FileSys.O.flags [Posix.FileSys.O.append, Posix.FileSys.O.nonblock]
     fun open_file () =
       Posix.FileSys.createf (path, Posix.FileSys.O_WRONLY, flags, HolbuildFileLock.lock_mode ())
-    fun append fd =
-      ignore (Posix.IO.writeVec (fd, Word8VectorSlice.full (Byte.stringToBytes entry)))
+    fun append fd bytes =
+      if Word8VectorSlice.isEmpty bytes then ()
+      else
+        let val written = Posix.IO.writeVec (fd, bytes)
+        in if written > 0 then append fd (Word8VectorSlice.subslice (bytes, written, NONE)) else () end
+    val bytes = Word8VectorSlice.full (Byte.stringToBytes (String.concat entries))
   in
-    ignore (HolbuildFileLock.with_regular_exclusive {path = path, open_file = open_file} append)
+    ignore (HolbuildFileLock.with_regular_exclusive {path = path, open_file = open_file}
+      (fn fd => append fd bytes))
   end
+  handle OS.SysErr _ => ()
 
 fun run toolchain override args =
   let
@@ -53,7 +59,6 @@ fun run toolchain override args =
       then raise Error "the call request and results must be separate files"
       else (check_destination (); Option.app check_timing (HolbuildToolchain.timing_log_path ()))
     val _ = check_outputs ()
-    val _ = HolbuildToolchain.timing_writer := append_timing
     val _ = HolbuildCommandSummary.command_kind := SOME "call"
     val request =
       (HolbuildCallRequest.parse (HolbuildFileUtil.read_regular_text request_path)
@@ -62,8 +67,18 @@ fun run toolchain override args =
     fun resolve_toolchain check_running =
       toolchain check_running handle Error msg => raise HolbuildBuildExecBase.Error msg
     fun finish_record () = (check_destination (); destination := SOME record_path)
+    val timing_entries = ref ([] : string list)
+    val _ = HolbuildToolchain.timing_writer := (fn (_, entry) => timing_entries := entry :: !timing_entries)
+    fun flush_timing () =
+      case rev (!timing_entries) of
+          [] => ()
+        | entries => Option.app (fn path => append_timing path entries) (HolbuildToolchain.timing_log_path ())
+    fun execute () =
+      ((HolbuildCallWorker.run resolve_toolchain request {path = results_path, check = check_outputs}
+        handle e => (flush_timing (); raise e))
+       before flush_timing ())
     val ending =
-      (HolbuildCallWorker.run resolve_toolchain request {path = results_path, check = check_outputs}
+      (execute ()
        handle HolbuildCallWorker.ResultsBusy => raise Error ("call results are already in use: " ^ results_path)
             | e => (finish_record (); raise e))
       before finish_record ()

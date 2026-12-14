@@ -55,6 +55,16 @@ def generation(point: str) -> Path:
     )
 
 
+def require_held_lease(lease: Path) -> None:
+    with lease.open("a+") as lock:
+        try:
+            fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            assert exc.errno in (errno.EACCES, errno.EAGAIN), exc
+        else:
+            raise AssertionError("call lost its lease before the child exited")
+
+
 def put_blob(data: bytes) -> str:
     key = hashlib.sha256(data).hexdigest()
     path = cache / "blobs" / key
@@ -440,6 +450,16 @@ with call(failed, "fifo-log", "wall=3") as child:
 
 family = generation(failed).parent
 lease = Path(f"{family}.lease")
+with call(
+    failed,
+    "hang",
+    command_prefix=("/usr/bin/env", f"HOLBUILD_TIMING_LOG={lease}"),
+) as child:
+    wait_for("candidate", child)
+    require_held_lease(lease)
+    child.terminate()
+    check(child, "cancelled", candidate)
+
 with call(failed, "detached-helper") as child:
     try:
         solver_pid = root / "detached-solver-pid"
@@ -454,13 +474,7 @@ with call(failed, "detached-helper") as child:
             wait_for("status", child)
             os.kill(helper, 0)
             assert child.poll() is None
-            with lease.open("a+") as lock:
-                try:
-                    fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except OSError as exc:
-                    assert exc.errno in (errno.EACCES, errno.EAGAIN), exc
-                else:
-                    raise AssertionError("call lost its lease before the helper exited")
+            require_held_lease(lease)
         else:
             check(child, "failed", candidate)
             assert not Path(f"/proc/{helper}").exists()
