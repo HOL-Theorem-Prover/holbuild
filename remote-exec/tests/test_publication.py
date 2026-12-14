@@ -353,18 +353,26 @@ async def test_a_hold_extends_to_a_publication_registered_while_stored_or_detach
     else:
         await register_upload()
 
-    # Cross the original deadline and wait for the parked claim to observe the upload.
+    await assert_claim_waits_for_publication(
+        http, coordinator, claim, head, running["attempt_token"], hold_before_publication,
+    )
+    assert_pending_counts(coordinator, registered=1, finished=1, held=1)
+
+
+async def assert_claim_waits_for_publication(
+    http: httpx.AsyncClient, coordinator: Coordinator, claim: asyncio.Task[Claim | None],
+    head: tuple[UUID, str], token: str, hold_seconds: float,
+) -> None:
     loop = asyncio.get_running_loop()
     now = loop.time
-    with monkeypatch.context() as clock:
-        clock.setattr(loop, "time", lambda: now() + hold_before_publication)
+    with pytest.MonkeyPatch.context() as clock:
+        clock.setattr(loop, "time", lambda: now() + hold_seconds)
         await wait_until(lambda: head in coordinator.holds.extended or claim.done(), timeout=5)
         assert not claim.done()
-        await published(http, running["attempt_token"])
+        await published(http, token)
         claimed = await asyncio.wait_for(claim, 5)
 
     assert claimed is not None and claimed.theory == "pkg:b"
-    assert_pending_counts(coordinator, registered=1, finished=1, held=1)
 
 
 @pytest.mark.parametrize("deps", [False, True])
@@ -440,16 +448,9 @@ async def test_a_claim_under_way_when_its_theory_s_upload_becomes_pending_holds_
     await wait_until(lambda: claim.done() or bool(coordinator.claim_waiters), timeout=5)
     assert pended and not claim.done()
 
-    loop = asyncio.get_running_loop()
-    now = loop.time
-    with monkeypatch.context() as clock:
-        clock.setattr(loop, "time", lambda: now() + hold_before_publication)
-        await wait_until(lambda: (held, "standard") in coordinator.holds.extended or claim.done(), timeout=5)
-        assert not claim.done()
-        await published(http, running["attempt_token"])
-        claimed = await asyncio.wait_for(claim, 5)
-
-    assert claimed is not None and claimed.theory == "pkg:b"
+    await assert_claim_waits_for_publication(
+        http, coordinator, claim, (held, "standard"), running["attempt_token"], hold_before_publication,
+    )
 
 
 @pytest.mark.parametrize("registration", ["during", "after"])
