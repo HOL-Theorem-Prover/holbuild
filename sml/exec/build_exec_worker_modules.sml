@@ -960,12 +960,12 @@ fun write_missing_modules remote root tc ({expected, theories, base_theories} : 
       let
         val keys = module_remote_keys root tc missing
           handle e => (Base.warn ("theory modules not fetched: " ^ General.exnMessage e); [])
+        val probe_by = Time.- (deadline, module_writer_min_time)
         val _ =
           let
             val {probes, installed, ...} =
               fetch_published_modules remote
-                {store = store, staging = output, wanted = keys,
-                 deadline = Time.- (deadline, module_writer_min_time)}
+                {store = store, staging = output, wanted = keys, deadline = probe_by}
           in
             probed := probes;
             fetched := installed
@@ -1026,12 +1026,15 @@ fun write_missing_modules remote root tc ({expected, theories, base_theories} : 
                               other = length other, absent = map #1 absent, won = length (#won result)}
           end
       in
-        if worth_writing base_theories still then
+        if not (worth_writing base_theories still) then run := not_worth still
+        else if Time.>= (Time.now (), probe_by) then run := WriterNotRun "time"
+        else if (HolbuildRemoteCache.probe_write_access remote probe_by; HolbuildRemoteCache.read_only remote) then
+          run := WriterNotRun "read-only"
+        else
           (* Tests hold the writer (HOLBUILD_TEST_WRITER_PAUSE) past its
              check for missing modules, for a restore to store one. *)
           ((if write () then (Actions.test_pause "HOLBUILD_TEST_WRITER_PAUSE"; store_written ()) else ()) before clean ())
           handle e => (clean (); raise e)
-        else run := not_worth still
       end
   in
     if not (worth_writing base_theories missing) then run := not_worth missing
@@ -1039,7 +1042,8 @@ fun write_missing_modules remote root tc ({expected, theories, base_theories} : 
       Base.with_module_store_writer store
         {busy = fn () => run := WriterNotRun "locked",
          held = fn lock => if HolbuildFileLock.at_path lock then fill () else run := WriterNotRun "locked"}
-      handle e => Base.warn ("theory modules not written: " ^ General.exnMessage e);
+      handle Thread.Interrupt => raise Thread.Interrupt
+           | e => Base.warn ("theory modules not written: " ^ General.exnMessage e);
     {installed = length (!installed), missing = length missing, probed = !probed, fetched = !fetched,
      published = !published, trace = module_store_trace {files = !listing, expected = expected_names, run = !run}}
   end
@@ -1052,8 +1056,8 @@ fun module_write_result preparation_ms f =
   let
     val started = Time.now ()
     val {installed, missing, probed, fetched, published, trace} =
-      f () handle e =>
-        (Base.warn ("theory modules not written: " ^ General.exnMessage e); no_module_write "failed")
+      f () handle Thread.Interrupt => raise Thread.Interrupt
+                | e => (Base.warn ("theory modules not written: " ^ General.exnMessage e); no_module_write "failed")
   in
     {ms = preparation_ms + Time.toMilliseconds (Time.- (Time.now (), started)),
      installed = installed, missing = missing,

@@ -414,6 +414,24 @@ val opened = accepted () - accepted_before
 val _ = assert ("the burst opened " ^ Int.toString opened ^ " connections for 16 threads")
                (opened <= 16)
 
+val slots = List.tabulate (HolbuildHttp.max_requests, fn _ => HolbuildHttp.enter HolbuildHttp.WaitForSlot)
+val admission_expired = ref NONE : bool option ref
+val _ = Thread.fork (fn () =>
+  let val deadline = Time.+ (Time.now (), Time.fromMilliseconds 50)
+  in
+    admission_expired := SOME
+      ((HolbuildHttp.with_deadline (SOME deadline) (fn () =>
+          ignore (HolbuildHttp.put {url = url ^ "/store/deadline", src = dir ^ "/put-0-0",
+                                    headers = ["X-Test: yes"], timeout = 30})); false)
+       handle HolbuildHttp.Error message => String.isSubstring "deadline elapsed" message)
+  end, [])
+val _ = wait_for "a deadline-bounded PUT to return while all slots are held"
+          (fn () => isSome (!admission_expired)) (in_10s ())
+val _ = assert "an expired wait leaves the reserved slots unchanged"
+  ((HolbuildHttp.enter HolbuildHttp.NoWait; false) handle HolbuildHttp.PoolBusy => true)
+val _ = List.app HolbuildHttp.leave slots
+val _ = assert "pool admission reports the deadline" (valOf (!admission_expired))
+
 (* The pooled connections stay open for the next requests, and a child
    must not inherit them. *)
 fun socket_count request =

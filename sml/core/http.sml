@@ -189,6 +189,8 @@ fun with_deadline limit f =
     (f () before restore ()) handle e => (restore (); raise e)
   end
 
+val deadline_error = Error "HTTP request deadline elapsed"
+
 fun transfer_timeout_ms () =
   let val maximum = 1000 * max_transfer_seconds
   in
@@ -197,7 +199,7 @@ fun transfer_timeout_ms () =
       | SOME limit =>
           let val remaining = Time.- (limit, Time.now ())
           in
-            if Time.<= (remaining, Time.zeroTime) then raise Error "HTTP request deadline elapsed"
+            if Time.<= (remaining, Time.zeroTime) then raise deadline_error
             (* Both transports take whole milliseconds. Do not time out
                before the deadline used by the breaker. *)
             else LargeInt.toInt (LargeInt.min (Time.toMilliseconds remaining + 1, Int.toLarge maximum))
@@ -432,11 +434,15 @@ fun pump m =
 fun enter admission =
   with_pool_lock (fn () =>
     let
+      val limit = deadline ()
       fun wait () =
         if !in_flight < max_requests then in_flight := !in_flight + 1
-        else case admission of
-                 WaitForSlot => (ConditionVar.wait (pool_changed, pool_mutex); wait ())
-               | NoWait => raise PoolBusy
+        else case (admission, limit) of
+                 (WaitForSlot, NONE) => (ConditionVar.wait (pool_changed, pool_mutex); wait ())
+               | (WaitForSlot, SOME time) =>
+                   if ConditionVar.waitUntil (pool_changed, pool_mutex, time) then wait ()
+                   else raise deadline_error
+               | (NoWait, _) => raise PoolBusy
     in
       wait ()
     end)

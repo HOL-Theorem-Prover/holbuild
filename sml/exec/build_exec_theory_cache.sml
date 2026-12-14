@@ -913,19 +913,23 @@ fun publish_remote_cache_key root key =
   case HolbuildRemoteCacheConfig.url () of
       NONE => ()
     | SOME url =>
-        let
-          val local_cache = HolbuildFSCacheBackend.filesystem root
-          val remote = HolbuildRemoteCache.remote url
-          val {get_action, fetch_blob} = fs_cache_source local_cache
-          fun get_portable key =
-            Option.map (fn text => (require_portable_cache_entry root key text; text)) (get_action key)
-          val _ = HolbuildCacheTransfer.copy_entry
-                    {source = {get_action = get_portable, fetch_blob = fetch_blob},
-                     destination = remote_cache_destination remote,
-                     stage_dir = HolbuildFSCacheBackend.blobs_dir local_cache}
-                    key
+        let val remote = HolbuildRemoteCache.remote url
         in
-          cache_trace ("remote cache published: " ^ key)
+          if HolbuildRemoteCache.read_only remote then ()
+          else
+            let
+              val local_cache = HolbuildFSCacheBackend.filesystem root
+              val {get_action, fetch_blob} = fs_cache_source local_cache
+              fun get_portable key =
+                Option.map (fn text => (require_portable_cache_entry root key text; text)) (get_action key)
+              val _ = HolbuildCacheTransfer.copy_entry
+                        {source = {get_action = get_portable, fetch_blob = fetch_blob},
+                         destination = remote_cache_destination remote,
+                         stage_dir = HolbuildFSCacheBackend.blobs_dir local_cache}
+                        key
+            in
+              cache_trace ("remote cache published: " ^ key)
+            end
         end
         handle e => Base.warn ("could not publish remote cache entry " ^ key ^ ": " ^ General.exnMessage e)
 
