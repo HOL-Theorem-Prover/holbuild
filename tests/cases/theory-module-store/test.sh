@@ -6,7 +6,7 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 source "$ROOT/tests/lib.sh"
 tmpdir=$(make_temp_dir)
-trap 'cleanup_temp_dir "$tmpdir"' EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 mkdir -p "$tmpdir/cache"
 for hol in h1 h2; do
   mkdir -p "$tmpdir/$hol/bin"

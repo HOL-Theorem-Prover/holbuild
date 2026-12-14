@@ -9,9 +9,9 @@ source "$SCRIPT_DIR/../../lib.sh"
 tmpdir=$(make_temp_dir)
 cleanup() {
   rm -rf "$tmpdir/promisor" "$tmpdir/packed-objects"
-  cleanup_test_server "$tmpdir" "${server_pid:-}"
+  cleanup_test_server "$tmpdir" "${server_pid:-}" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 unset HOLBUILD_OFFLINE HOLBUILD_REMOTE_CACHE_URL HOLBUILD_REMOTE_CACHE_CURL_CONFIG
 use_case_cache "$tmpdir/cache"
 

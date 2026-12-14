@@ -19,9 +19,9 @@ tmpdir=$(make_temp_dir)
 cleanup() {
   rm -f "${state:-$tmpdir}/hang" "${state:-$tmpdir}/hold"
   cleanup_pids TERM "${server_pid:-}" "${coordinator_pid:-}" "${held_pid:-}"
-  cleanup_temp_dir "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server" "$tmpdir/control"
 use_case_cache "$tmpdir/cache"

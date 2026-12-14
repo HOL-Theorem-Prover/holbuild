@@ -17,9 +17,9 @@ cleanup() {
   if [[ -n "$sleeper_pid" ]]; then
     kill -KILL "$sleeper_pid" 2>/dev/null || true
   fi
-  rm -rf "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project

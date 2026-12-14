@@ -37,12 +37,12 @@ make_temp_dir() {
 }
 
 cleanup_temp_dir() {
-  local dir=$1
+  local dir=$1 status=$2
   local keep=${HOLBUILD_KEEP_TEST_LOGS:-}
   # Open directories before descending, without changing linked cache files.
   find "$dir" -type d ! -perm -0700 -exec chmod u+rwx {} \; -o \
     -type f -links 1 ! -perm -0600 -exec chmod u+rw {} + 2>/dev/null || true
-  if [[ -n "$keep" && "$keep" != 0 && "$keep" != false ]]; then
+  if [[ "$keep" == all || ( "$status" != 0 && -n "$keep" && "$keep" != 0 && "$keep" != false ) ]]; then
     echo "keeping holbuild test temp dir: $dir" >&2
   else
     rm -rf "$dir"
@@ -81,7 +81,7 @@ cleanup_pids() {
 
 cleanup_test_server() {
   cleanup_pids TERM "$2"
-  cleanup_temp_dir "$1"
+  cleanup_temp_dir "$1" "$3"
 }
 
 # Wait for EXPECTED matching lines while PID is alive, printing the log on failure.

@@ -6,7 +6,7 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
-trap 'cleanup_temp_dir "$tmpdir"' EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 export HOLBUILD_CACHE="$tmpdir/cache"
 export TEST_HOL_URL=https://fixture-user:fixture-token@example.invalid/HOL.git
 export HOLBUILD_EXEC_TRUSTED_HOL_REPOSITORIES="https://example.invalid/HOL.git=master $TEST_HOL_URL/allowed=master"

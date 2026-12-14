@@ -29,9 +29,9 @@ cleanup() {
     wait "$worker_pid" 2>/dev/null || true
   fi
   cleanup_pids TERM ${server_pids[@]+"${server_pids[@]}"}
-  cleanup_temp_dir "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 
 cat > "$tmpdir/modules.sml" <<'SML'
 val _ =

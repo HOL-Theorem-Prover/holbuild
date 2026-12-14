@@ -19,9 +19,9 @@ other_fs=""
 cleanup() {
   [[ -z "$other_fs" ]] || rm -rf "$other_fs"
   cleanup_pids TERM ${server_pids[@]+"${server_pids[@]}"}
-  cleanup_temp_dir "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 
 # Two remote caches: the sharing worker's, and a cold worker's to compare.
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server" "$tmpdir/control"

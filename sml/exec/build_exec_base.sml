@@ -794,9 +794,28 @@ fun module_store tc =
                           (Path.mkAbsolute {path = #holdir tc, relativeTo = FS.getDir ()} ^ "\n" ^
                            exact_toolchain_key tc))
 
-(* Held by the worker process whose writer is filling a store
-   (write_missing_modules); the cache cap's sweep leaves that store alone. *)
-val module_store_writer_lock = "writer.lock"
+local
+  val claims = HolbuildSyncSet.create ()
+  val claim = HolbuildSyncSet.try_add claims
+  val unclaim = HolbuildSyncSet.remove claims
+in
+  (* fcntl locks are per process. Claim the path before opening it, since
+     even closing a probe descriptor would drop the writer's lock. *)
+  fun with_module_store_writer store {busy, held} =
+    let
+      val path = Path.concat (store, "writer.lock")
+      val key = Path.mkCanonical (Path.mkAbsolute {path = path, relativeTo = FS.getDir ()})
+    in
+      if not (claim key) then busy ()
+      else
+        case (HolbuildFileLock.try_acquire_path {path = path, obsolete_kind = NONE}
+              handle e => (unclaim key; raise e)) of
+            NONE => (unclaim key; busy ())
+          | SOME lock =>
+              let fun release () = (HolbuildFileLock.release lock; unclaim key)
+              in (held lock handle e => (release (); raise e)) before release () end
+    end
+end
 
 (* Older HOL installations lack some of what a child uses.  Compile [code]
    only after checking that [name] has the optional [values]. *)

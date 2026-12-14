@@ -11,9 +11,9 @@ tmpdir=$(make_temp_dir)
 ring_server_pids=()
 cleanup() {
   cleanup_pids TERM "${server_pid:-}" "${tls_server_pid:-}" ${ring_server_pids[@]+"${ring_server_pids[@]}"}
-  cleanup_temp_dir "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 
 read_server_port() {
   local port_file=$1 description=$2

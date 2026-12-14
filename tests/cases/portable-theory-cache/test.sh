@@ -8,11 +8,7 @@ source "$HOLBUILD_ROOT/tests/lib.sh"
 source "$HOLBUILD_ROOT/tests/lib/exec_action.sh"
 
 tmpdir=$(make_temp_dir)
-cleanup() {
-  cleanup_pids TERM "${server_pid:-}"
-  cleanup_temp_dir "$tmpdir"
-}
-trap cleanup EXIT
+trap 'cleanup_test_server "$tmpdir" "${server_pid:-}" "$?"' EXIT
 use_case_cache "$tmpdir/cache"
 
 first=$tmpdir/first

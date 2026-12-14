@@ -28,9 +28,9 @@ cleanup() {
   if [[ -d "$tmpdir/cone.pause" ]]; then touch "$tmpdir/cone.pause/release"; fi
   cleanup_pids KILL "$replace_pid"
   cleanup_pids TERM "$writer_pid" "$preload_pid" "$server_pid" "$legacy_pid"
-  cleanup_temp_dir "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 use_case_cache "$tmpdir/cache"
 
 # The worker reads a child's log a chunk at a time, keeping each chunk's

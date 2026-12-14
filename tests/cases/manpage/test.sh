@@ -13,7 +13,7 @@ manpage=$ROOT/man/holbuild.1
 require_file "$manpage"
 
 tmpdir=$(make_temp_dir)
-trap 'cleanup_temp_dir "$tmpdir"' EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 
 # The page's text with roff escapes removed, so `\-\-flag` reads as `--flag`.
 sed -e 's/\\&//g' -e 's/\\-/-/g' -e 's/\\fB//g' -e 's/\\fI//g' -e 's/\\fR//g' "$manpage" > "$tmpdir/page.txt"

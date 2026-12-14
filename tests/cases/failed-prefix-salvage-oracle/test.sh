@@ -20,7 +20,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 export HOLBUILD_CHECK_SALVAGE=1
 
 tmpdir=$(make_temp_dir)
-trap 'cleanup_temp_dir "$tmpdir"' EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project

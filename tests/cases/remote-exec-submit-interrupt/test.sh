@@ -17,9 +17,9 @@ fi
 tmpdir=$(make_temp_dir)
 cleanup() {
   cleanup_pids TERM "${server_pid:-}" "${coordinator_pid:-}"
-  cleanup_temp_dir "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 
 cc -shared -fPIC -Wall -Wextra -Werror \
   "$SCRIPT_DIR/../../fixtures/interrupt_remote_batch.c" -ldl -o "$tmpdir/interrupt.so"

@@ -24,7 +24,7 @@ done
 
 tmpdir=$(make_temp_dir)
 log=$tmpdir/run.log
-trap 'status=$?; [[ $status -eq 0 || ! -e $log ]] || cat "$log" >&2; cleanup_temp_dir "$tmpdir"' EXIT
+trap 'status=$?; [[ $status -eq 0 || ! -e $log ]] || cat "$log" >&2; cleanup_temp_dir "$tmpdir" "$status"' EXIT
 use_case_cache "$tmpdir/cache"
 
 # A stamp no earlier run used, so neither cache holds these theories.
