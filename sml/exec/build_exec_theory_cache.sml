@@ -924,10 +924,11 @@ fun cutoff_binding manifest =
 fun cutoff_fields root key binding =
   let val text = Base.read_text (cutoff_path root key)
   in KV.strip_prefix (binding ()) text end
-  handle IO.Io _ => NONE
+  handle IO.Io _ => NONE | OS.SysErr _ => NONE
 
 fun write_cutoff_fields root key binding fields =
   HolbuildFileUtil.write_text_atomic (cutoff_path root key) (binding ^ fields)
+  handle e => Base.warn ("could not publish cutoff sidecar: " ^ General.exnMessage e)
 
 fun write_cutoff_sidecar root key binding {dat_digest, sig_sha256, sml_sha256, dat_parents} =
   let
@@ -954,9 +955,8 @@ fun alias_theory_cache root {old_key, new_key, manifest} =
     val text = Base.replace_all ("\ninput_key=" ^ old_key ^ "\n") ("\ninput_key=" ^ new_key ^ "\n") manifest
     val _ = HolbuildCache.write_action root {key = new_key, text = text}
   in
-    (Option.app (fn fields => write_cutoff_fields root new_key (cutoff_binding text) fields)
-       (cutoff_fields root old_key (fn () => cutoff_binding manifest))
-     handle e => Base.warn ("could not publish cutoff sidecar: " ^ General.exnMessage e))
+    Option.app (fn fields => write_cutoff_fields root new_key (cutoff_binding text) fields)
+      (cutoff_fields root old_key (fn () => cutoff_binding manifest))
   end
 
 fun publish_cache_manifest root cache_key subject staged_sig {path = published_sml, text = sml_text}
