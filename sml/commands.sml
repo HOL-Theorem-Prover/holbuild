@@ -113,9 +113,17 @@ fun install_signal_handlers () =
     ()
   end
 
+fun may_select_call [] = false
+  | may_select_call ("call" :: rest) = List.exists (fn arg => arg = "--request") rest
+  | may_select_call (_ :: rest) = may_select_call rest
+
 fun main raw_args =
   (let
      val _ = HolbuildCommandSummary.initialize ()
+     val destination = HolbuildCommandSummary.destination
+     val override = !destination
+     val defer_record = Option.isSome override andalso may_select_call raw_args
+     val _ = if defer_record then destination := NONE else ()
      val _ = HolbuildOffline.initialize ()
      val _ = install_signal_handlers ()
      (* exec-action leaves through Posix.Process.exit, which skips this, so
@@ -132,9 +140,8 @@ fun main raw_args =
      val (options, args, global_args) = Options.parse_global_options raw_args
      val call_record =
        case args of
-           "call" :: "--request" :: _ =>
-             !HolbuildCommandSummary.destination before HolbuildCommandSummary.destination := NONE
-         | _ => NONE
+           "call" :: "--request" :: _ => override
+         | _ => (if defer_record then destination := override else (); NONE)
      val identity_context =
        [Int.toString (length cooperation_args), Int.toString (length global_args)] @
        cooperation_args @ global_args

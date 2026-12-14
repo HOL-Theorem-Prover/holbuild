@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,6 +8,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <time.h>
+#include <unistd.h>
 
 static void delay_call(const char *message)
 {
@@ -38,4 +40,25 @@ int flock(int fd, int operation)
         delay_call("delaying call memory admission\n");
     }
     return result;
+}
+
+ssize_t write(int fd, const void *buf, size_t size)
+{
+    ssize_t (*write_file)(int, const void *, size_t) = dlsym(RTLD_NEXT, "write");
+    static _Thread_local int checked_fd = -1;
+    static _Thread_local int shortened;
+    if (fd == checked_fd) {
+        if (!shortened) {
+            shortened = 1;
+            return write_file(fd, buf, size / 2);
+        }
+        checked_fd = -1;
+        unsetenv("HOLBUILD_TEST_CALL_SHORT_WRITE");
+        errno = ENOSPC;
+        return -1;
+    }
+    if (getenv("HOLBUILD_TEST_CALL_SHORT_WRITE") && size > 8 &&
+        memcmp(buf, "checked ", 8) == 0)
+        checked_fd = fd;
+    return write_file(fd, buf, size);
 }

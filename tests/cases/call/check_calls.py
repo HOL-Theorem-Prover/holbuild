@@ -267,9 +267,12 @@ for prefix in (supervisor, timing_override):
     assert captured == saved_results, captured
     assert rejected != 0
 
+call_options = ["--request", str(request), "--results", str(results)]
 for args in (
     ["call", "--request", str(request)],
-    ["--json", "call", "--request", str(request), "--results", str(results)],
+    ["--json", "call", *call_options],
+    ["call", "--jobs=0", *call_options],
+    ["--child-charge=0", "call", *call_options],
 ):
     rejected = subprocess.run(
         [*supervisor, binary, *args],
@@ -313,7 +316,7 @@ budget.unlink()
 budget.write_text("1073741824\n")
 
 if linux:
-    preload = ("/usr/bin/env", f"LD_PRELOAD={root / 'call-delay.so'}")
+    preload = ("/usr/bin/env", f"LD_PRELOAD={root / 'call-io-faults.so'}")
     with call(
         failed,
         "once",
@@ -324,6 +327,11 @@ if linux:
         check(child, "limit")
         assert json.loads(record.read_text())["local_hol_starts"] == 0
     assert "delaying call memory admission" in (root / "call.log").read_text()
+
+    with call(
+        failed, "two", command_prefix=(*preload, "HOLBUILD_TEST_CALL_SHORT_WRITE=1")
+    ) as child:
+        check(child, "failed", candidate)
 
 for sig, mode, status in (
     (signal.SIGTERM, "hang", "cancelled"),

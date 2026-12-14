@@ -35,20 +35,32 @@ fun phase name start finish =
   HolbuildToolchain.append_timing
     (HolbuildToolchain.phase_line {name = name, status = "ok", start = start, finish = finish})
 
-fun write results tag text =
+type result_file = {fd : Posix.IO.file_desc, offset : Position.int option ref}
+
+fun write ({fd, offset} : result_file) tag text =
   let
+    val start = valOf (!offset)
+    val header = Channel.header tag text
     fun write_slice slice =
       if Word8VectorSlice.length slice = 0 then ()
       else
         let
           val count = Int.min (Word8VectorSlice.length slice, HolbuildBoundedOutput.max_write)
-          val written = Posix.IO.writeVec (results, Word8VectorSlice.subslice (slice, 0, SOME count))
-        in write_slice (Word8VectorSlice.subslice (slice, written, NONE)) end
+          val written = Posix.IO.writeVec (fd, Word8VectorSlice.subslice (slice, 0, SOME count))
+        in
+          if written = 0 then raise Fail "could not write call results"
+          else write_slice (Word8VectorSlice.subslice (slice, written, NONE))
+        end
     fun put bytes = write_slice (Word8VectorSlice.full (Byte.stringToBytes bytes))
   in
-    put (Channel.header tag text);
-    put text;
-    Posix.IO.fsync results
+    (put header; put text; Posix.IO.fsync fd;
+     offset := SOME (Position.+ (start, Position.fromInt (size header + size text))))
+    handle e =>
+      (offset := NONE;
+       Posix.FileSys.ftruncate (fd, start);
+       ignore (Posix.IO.lseek (fd, start, Posix.IO.SEEK_SET));
+       offset := SOME start;
+       raise e)
   end
 
 fun require_running stop =
@@ -430,7 +442,7 @@ fun run toolchain (request : Request.t) {path, check} =
     val {family, reference, saved} = #point request
     val store = Storage.share_store (HolbuildCache.cache_root ())
     val gen = Actions.probe_generation_path store family reference
-    fun call results =
+    fun call (results as {offset, ...} : result_file) =
       let
         val _ = write results "invocation" (#invocation request)
         val reported = ref false
@@ -444,7 +456,7 @@ fun run toolchain (request : Request.t) {path, check} =
           | classify e = Failed (General.exnMessage e)
         fun report_error Thread.Interrupt = raise Thread.Interrupt
           | report_error e =
-              if !reported then raise e
+              if !reported orelse not (isSome (!offset)) then raise e
               else let val ending = classify e in report ending; ending end
         fun execute () =
           let
@@ -482,7 +494,7 @@ fun run toolchain (request : Request.t) {path, check} =
           then (Posix.IO.setfd (fd, Posix.IO.FD.cloexec);
                 check ();
                 Posix.FileSys.ftruncate (fd, 0);
-                call fd)
+                call {fd = fd, offset = ref (SOME 0)})
           else raise Base.Error ("call results must be a regular file: " ^ path)
       in finally write_results (fn () => Posix.IO.close fd) end
   in finally open_results restore end

@@ -15,8 +15,8 @@ use_case_cache "$tmpdir/cache"
 runtime=$SCRIPT_DIR/../../../sml/call_runtime.sml
 
 if [[ $(uname -s) == Linux ]]; then
-  cc -shared -fPIC -Wall -Wextra -Werror "$SCRIPT_DIR/../../fixtures/call_delay.c" \
-    -ldl -o "$tmpdir/call-delay.so"
+  cc -shared -fPIC -Wall -Wextra -Werror "$SCRIPT_DIR/../../fixtures/call_io_faults.c" \
+    -ldl -o "$tmpdir/call-io-faults.so"
 fi
 
 project=$tmpdir/project
