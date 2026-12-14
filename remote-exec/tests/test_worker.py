@@ -432,6 +432,99 @@ def test_eight_check_workers_start_only_four_actions_under_memory_pressure(
             action.result(timeout=10)
 
 
+@pytest.mark.parametrize(
+    ("mode", "short_from", "healthy_at", "busy_at", "admitted_at", "expected"),
+    [
+        ("ordinary", 0, None, None, None, 60),
+        ("ordinary", 10, None, None, None, 70),
+        ("ordinary", 0, 45, None, None, None),
+        ("ordinary", 0, None, 40, None, 62),
+        ("ordinary", 10, None, None, 5, None),
+        ("checks-only", 0, None, None, None, None),
+        ("no-cooperate-dir", 0, None, None, None, None),
+    ],
+)
+def test_worker_shadows_only_continuous_shortage_before_the_first_admission(
+    tmp_path: Path, server: Server, host: Host, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], mode: str, short_from: int, healthy_at: int | None, busy_at: int | None,
+    admitted_at: int | None, expected: int | None,
+) -> None:
+    stage_release(tmp_path, server, "0.15.70")
+    gate = tmp_path / "action-gate"
+    pid_file = logs[1].with_suffix(".pid")
+    record = RECORD + "phase-ms=holstart:1,holadmit:73210\n"
+    monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("HOLBUILD_FAKE_LEASE", str(gate))
+    monkeypatch.setenv("HOLBUILD_FAKE_RECORD", record)
+    host.lease(3 * GIB)
+    if short_from == 0:
+        host.available(10 * GIB)
+
+    extra = ["--name", "shadow-worker"]
+    if mode != "no-cooperate-dir":
+        extra += ["--cooperate-dir", str(host.dir)]
+    if mode == "checks-only":
+        extra += ["--checks-only", "--host-workers", "16"]
+    worker = Coordinator(server.url, "w")
+    action = replace(claim(), batch_id="batch-1", lease_s=300)
+    wake = worker.drain.wake
+    wait = wake.wait
+    clock = 1000
+    tick = 0
+    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: clock))
+
+    with (host.dir / "lock").open() as lock, contextlib.ExitStack() as cleanup:
+        def wait_tick(timeout: float | None = None) -> bool:
+            nonlocal tick, clock
+            if tick == 80:
+                return wait(timeout)
+            if tick == 0:
+                wait_for_file(logs[1].with_suffix(".env"))
+            tick += 1
+            clock += 1
+            if tick == short_from or (healthy_at is not None and tick == healthy_at + 1):
+                host.available(10 * GIB)
+            if tick == healthy_at:
+                host.available(40 * GIB)
+            if tick == admitted_at:
+                pid = int(pid_file.read_text())
+                lease_file = host.dir / f"lease-{pid:X}-test-1"
+                with lease_file.open("w") as file:
+                    fcntl.flock(file, fcntl.LOCK_EX)
+                    file.write(f"{3 * GIB}\n")
+                lease_file.unlink()
+            if tick == busy_at:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                unlock = threading.Timer(5, fcntl.flock, args=(lock.fileno(), fcntl.LOCK_UN))
+                unlock.start()
+                cleanup.callback(unlock.join)
+                cleanup.callback(unlock.cancel)
+            if busy_at is not None and tick == busy_at + 1:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            if tick == 80:
+                for suffix in (".before", ".hol", ".after"):
+                    gate.with_suffix(suffix).touch()
+            return False
+
+        monkeypatch.setattr(wake, "wait", wait_tick)
+        retry = run_one(worker, worker_args(tmp_path, server, *extra), releases(tmp_path, server),
+                        Protection(None, None), action, Phases())
+
+    assert not retry
+    assert server.completed == [record]
+    assert server.lease_posts == ["complete"]
+    messages = [line for line in capsys.readouterr().err.splitlines() if line.startswith("would-release")]
+    if expected is None:
+        assert messages == []
+    else:
+        event, end = messages
+        identity = f"batch=batch-1 theory='pkg:A' spec={SPEC} worker='shadow-worker' exec_pid={pid_file.read_text().strip()}"
+        assert event.startswith(f"would-release {identity} ")
+        assert f"seconds_since_spawn={expected}.000" in event
+        assert f"short_at_spawn={str(short_from == 0).lower()}" in event
+        assert end == f"would-release-end {identity} holadmit_ms=73210 hol_started_before_would_release=false"
+
+
 # What the worker reports of an action it stopped at its drain deadline.
 DRAINED = failed_record(SPEC, "unavailable", "the worker's drain deadline passed before exec-action finished")
 

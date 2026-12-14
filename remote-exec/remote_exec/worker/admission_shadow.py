@@ -1,0 +1,111 @@
+import contextlib
+import sys
+import time
+
+from remote_exec.formats import FormatError, parse_result
+
+from .client import Claim
+from .directory_watch import IN_CREATE, DirectoryWatch
+from .telemetry import HOL_SAMPLE_SECONDS, HostMemory, lease_session
+
+__all__ = ["AdmissionShadow"]
+
+_WOULD_RELEASE_SECONDS = 60.0
+
+
+class AdmissionShadow:
+    def __init__(self, directory: str, charge: int, claim: Claim, worker: str) -> None:
+        self.directory = directory
+        self.charge = charge
+        self.identity = (
+            f"batch={claim.batch_id or 'missing'} theory={claim.theory!r} spec={claim.spec_sha256} worker={worker!r}"
+        )
+        self.watch: DirectoryWatch | None = None
+        self.short_at_spawn: bool | None = None
+        self.short_sample_at: float | None = None
+        self.short_seconds = 0.0
+        self.spawned_at = 0.0
+        self.event_ms: int | None = None
+
+    def before_spawn(self) -> None:
+        with contextlib.suppress(AttributeError, OSError, ValueError):
+            self.watch = DirectoryWatch(self.directory, IN_CREATE)
+            self.short_at_spawn = self._memory_short()
+
+    def spawned(self, now: float) -> None:
+        self.spawned_at = now
+        if self.short_at_spawn:
+            self.short_sample_at = now
+
+    def close(self) -> None:
+        if self.watch is not None:
+            self.watch.close()
+            self.watch = None
+
+    def _memory_short(self) -> bool:
+        return HostMemory.read(self.directory, wait=False).shortfall(self.charge) is not None
+
+    def _sample_memory(self, now: float) -> None:
+        try:
+            short = self._memory_short()
+        except BlockingIOError:
+            self.short_sample_at = None
+            return
+        except (OSError, ValueError):
+            short = False
+        if short and self.short_sample_at is not None:
+            self.short_seconds += min(now - self.short_sample_at, HOL_SAMPLE_SECONDS)
+        if not short:
+            self.short_seconds = 0.0
+        self.short_sample_at = now if short else None
+
+    def observe(self, pid: int, now: float, *, hol: bool) -> None:
+        watch = self.watch
+        if watch is None:
+            return
+        if hol:
+            self.close()
+            return
+        self._sample_memory(now)
+        observed_ms = time.time_ns() // 1_000_000
+        try:
+            prefix = f"LEASE-{pid:X}-"
+            admitted = any(
+                name.upper().startswith(prefix) or lease_session(name) == pid
+                for name in watch.names()
+                if name.startswith("lease-")
+            )
+        except OSError:
+            self.close()
+            return
+        if admitted:
+            self.close()
+        elif self.short_seconds >= _WOULD_RELEASE_SECONDS:
+            self.close()
+            short_at_spawn = "unknown" if self.short_at_spawn is None else str(self.short_at_spawn).lower()
+            with contextlib.suppress(OSError):
+                print(
+                    f"would-release {self.identity} exec_pid={pid} seconds_since_spawn={now - self.spawned_at:.3f} "
+                    f"short_at_spawn={short_at_spawn}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                self.event_ms = observed_ms
+
+    def finish(self, pid: int, record: str | None) -> None:
+        if self.event_ms is None:
+            return
+        timings: dict[str, int] = {}
+        if record is not None:
+            with contextlib.suppress(FormatError):
+                timings = parse_result(record).timings or {}
+        holadmit = timings.get("holadmit")
+        holend = timings.get("holend")
+        started_before = holadmit is not None and holend is not None and holend < self.event_ms
+        with contextlib.suppress(OSError):
+            print(
+                f"would-release-end {self.identity} exec_pid={pid} holadmit_ms={holadmit if holadmit is not None else 'missing'} "
+                f"hol_started_before_would_release={str(started_before).lower()}",
+                file=sys.stderr,
+                flush=True,
+            )
