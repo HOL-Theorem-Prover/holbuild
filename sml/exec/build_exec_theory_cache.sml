@@ -656,13 +656,27 @@ fun publish_theory_action_seen fits_remote_parents seen remote (request as {key,
     fun repair_replicas should_replace =
       HolbuildRemoteCache.repair_action_replicas remote
         {key = key, text = text, attempts = remote_theory_publish_attempts, should_replace = should_replace}
+    fun compatible resident_text non_timeout_text =
+      non_timeout_text = #non_timeout_text incoming orelse
+      (fits_remote_parents andalso cache_manifest_outputs_equal_but_dat key text resident_text)
     fun compatible_contract resident_text =
       let val resident = cache_manifest_contract key resident_text
       in
-        if #non_timeout_text resident = #non_timeout_text incoming orelse
-           (fits_remote_parents andalso cache_manifest_outputs_equal_but_dat key text resident_text) then
-          resident
+        if compatible resident_text (#non_timeout_text resident) then resident
         else raise Base.Error "resident manifest differs outside proof-timeout"
+      end
+    fun remote_sml_is_nonportable hash =
+      let
+        val path = HolbuildTempPath.temporary "resident-theory-sml"
+        fun check () =
+          case HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.fetch_blob remote {hash = hash, dst = path}) of
+              HolbuildCacheBackend.Hit =>
+                ((require_portable_theory_sml path (Base.read_text path); false)
+                 handle NonportableTheorySml _ => true)
+            | _ => false
+      in
+        check () before Base.remove_file path
+        handle e => (Base.remove_file path; raise e)
       end
     fun attempt attempts resident =
       let
@@ -703,9 +717,16 @@ fun publish_theory_action_seen fits_remote_parents seen remote (request as {key,
                  repair_replicas retired;
                  verify HolbuildCacheBackend.Published)
               else
-                let val resident = compatible_contract resident_text
+                let val resident = cache_manifest_contract key resident_text
                 in
-                  if Manifest.timeout_at_least_as_strong (#proof_timeout resident) (#proof_timeout incoming) then
+                  if #sml_hash resident <> #sml_hash incoming andalso remote_sml_is_nonportable (#sml_hash resident) then
+                    (Base.warn ("replacing remote cache entry " ^ key ^ ": Theory.sml names a fixed .dat path");
+                     HolbuildRemoteCache.revalidating (fn () =>
+                       (repair_replicas (fn observed => observed = resident_text);
+                        verify HolbuildCacheBackend.Published)))
+                  else if not (compatible resident_text (#non_timeout_text resident)) then
+                    conflict "resident manifest differs outside proof-timeout"
+                  else if Manifest.timeout_at_least_as_strong (#proof_timeout resident) (#proof_timeout incoming) then
                     HolbuildCacheBackend.AlreadyPresent
                   else if Manifest.timeout_at_least_as_strong (#proof_timeout incoming) (#proof_timeout resident) then
                     replace_weaker ()
@@ -1016,7 +1037,10 @@ fun publish_cache_manifest root cache_key subject staged_sig {path = published_s
           else if cache_entry_usable root cache_key old then
             if cache_manifest_outputs_equal cache_key old manifest then publish_same_outputs old
             else if Manifest.stronger_but_for_dat cache_key manifest old then write_manifest manifest
-            else cache_conflict_warning cache_key manifest_path subject old manifest
+            else
+              ((require_portable_cache_entry root cache_key old;
+                cache_conflict_warning cache_key manifest_path subject old manifest)
+               handle NonportableTheorySml _ => write_manifest manifest)
           else
             write_manifest manifest
       | NONE => write_manifest manifest

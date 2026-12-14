@@ -219,16 +219,15 @@ old_b_key=$(action_field "$tmpdir/original.specs" portable:BTheory 2)
 warm_b_key=$(action_field "$tmpdir/warm.specs" portable:BTheory 2)
 check_alias "$worker_cache" "$old_b_key" "$warm_b_key"
 
-# A digest-correct v4 entry with an old absolute .dat load path is a miss.
-python3 - "$HOLBUILD_CACHE" "$second" <<'PYCODE'
+# Keep the entry and its blobs valid apart from the generated data load.
+write_fixed_dat_path() {
+  python3 - "$1" "$2" <<'PYCODE'
 from hashlib import sha256
 from pathlib import Path
 import re
 import sys
 
-cache, project = map(Path, sys.argv[1:])
-metadata = project / ".holbuild/dep/portable/src/AScript.sml.key"
-key, = re.findall(r"^input_key=([a-f0-9]{64})$", metadata.read_text(), re.M)
+cache, key = Path(sys.argv[1]), sys.argv[2]
 entry = cache / "actions" / key / "manifest"
 manifest = entry.read_text()
 digest, = re.findall(r"^blob sml ([a-f0-9]{64})$", manifest, re.M)
@@ -240,6 +239,26 @@ legacy_digest = sha256(source).hexdigest()
 (cache / "blobs" / legacy_digest).write_bytes(source)
 entry.write_text(manifest.replace(f"blob sml {digest}\n", f"blob sml {legacy_digest}\n"))
 PYCODE
+}
+
+old_a_key=$(action_field "$tmpdir/original.specs" portable:ATheory 2)
+remote_a=$remote_root/ac/$(exec_action_cache_key "$old_a_key")
+cp "$remote_a" "$tmpdir/portable-remote-a"
+write_fixed_dat_path "$worker_cache" "$old_a_key"
+python3 "$HOLBUILD_ROOT/tests/fixtures/remote_cache_entry.py" \
+  "$worker_cache" "$old_a_key" "$remote_root/cas" "$remote_a"
+run_exec_action_in_worker_dir repaired-a "$old_a_spec"
+expect_exec_action repaired-a 0 "status=built"
+require_grep 'Theory.sml names a fixed .dat path' "$tmpdir/repaired-a.log"
+cmp "$tmpdir/portable-remote-a" "$remote_a"
+run_exec_action_in_worker_dir restored-a "$old_a_spec"
+expect_exec_action restored-a 0 "status=cached"
+
+# A normal local restore rejects the entry and replaces it.
+local_a_key=$(theory_key "$second" portable A)
+local_a=$HOLBUILD_CACHE/actions/$local_a_key/manifest
+cp "$local_a" "$tmpdir/portable-local-a"
+write_fixed_dat_path "$HOLBUILD_CACHE" "$local_a_key"
 
 fallback=$tmpdir/fallback
 mkdir -p "$fallback"
@@ -248,6 +267,14 @@ build "$fallback" "$tmpdir/fallback.log"
 require_grep 'Theory.sml names a fixed .dat path' "$tmpdir/fallback.log"
 require_grep 'ATheory built' "$tmpdir/fallback.log"
 cmp "$fallback/.holbuild/obj/src/ATheory.sml" "$second/.holbuild/obj/src/ATheory.sml"
+cmp "$tmpdir/portable-local-a" "$local_a"
+
+# A forced build reaches publication without first trying cache restore.
+write_fixed_dat_path "$HOLBUILD_CACHE" "$local_a_key"
+(cd "$fallback" && "$HOLBUILD_BIN" build --force ATheory) > "$tmpdir/force.log" 2>&1 ||
+  { cat "$tmpdir/force.log" >&2; exit 1; }
+require_grep 'ATheory built' "$tmpdir/force.log"
+cmp "$tmpdir/portable-local-a" "$local_a" || { cat "$tmpdir/force.log" >&2; exit 1; }
 
 # The local build aliases B after an output-neutral dependency edit too.
 local_old_key=$(theory_key "$second" portable B)

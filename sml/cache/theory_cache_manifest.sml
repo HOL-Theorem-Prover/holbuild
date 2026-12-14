@@ -239,13 +239,13 @@ fun cache_manifest_proof_timeout_text input_key text =
 fun cache_manifest_contract input_key text =
   let
     val lines = cache_manifest_lines text
-    val _ = cache_manifest_blobs_from_lines input_key lines
+    val {sml_hash, ...} = cache_manifest_blobs_from_lines input_key lines
     val proof_timeout = cache_manifest_proof_timeout lines
     val fields = String.fields (fn c => c = #"\n") text
     val non_timeout_fields =
       List.filter (fn line => not (String.isPrefix "proof-timeout=" line)) fields
   in
-    {proof_timeout = proof_timeout,
+    {proof_timeout = proof_timeout, sml_hash = sml_hash,
      non_timeout_text = String.concatWith "\n" non_timeout_fields}
   end
 
