@@ -410,10 +410,11 @@ async def test_an_ahead_wake_refreshes_ordering_after_parking_on_a_full_host(
     async def outline_parent() -> None:
         assert (await http.post(f"/v1/work/{parent}/outlined", headers=WORKER)).status_code == 204
 
-    leaving, leave = asyncio.Event(), asyncio.Event()
+    leaving = False
+    leave = asyncio.Event()
 
     async def disconnected() -> bool:
-        if not leaving.is_set():
+        if not leaving:
             return False
         await leave.wait()
         return True
@@ -423,7 +424,7 @@ async def test_an_ahead_wake_refreshes_ordering_after_parking_on_a_full_host(
         if handoff:
             first = group.create_task(coordinator.claim(tiers, "first", 30, disconnected, ahead=True))
             await wait_until(lambda: bool(coordinator.claim_waiters), 2)
-            leaving.set()
+            leaving = True
             await outline_parent()
         await submit(http, ["ready"], priority=1)
         waiting = group.create_task(coordinator.claim(tiers, "waiting", 30, host_id=host.id, ahead=True))
