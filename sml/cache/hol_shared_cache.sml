@@ -105,6 +105,9 @@ fun resolve_poly_executable poly =
 
 val poly_executable_path = memo_by (ref NONE) poly_command resolve_poly_executable
 
+fun checked_poly_version poly success output =
+  if success then trim output else die ("command failed: " ^ quote poly ^ " -v\n" ^ output)
+
 local
 val track_poly = ref false
 val version_probe = memo_by (ref NONE) poly_command (fn poly =>
@@ -119,9 +122,8 @@ val version_probe = memo_by (ref NONE) poly_command (fn poly =>
       then SOME (path, stamp) else NONE) observed
       handle Error _ => NONE | OS.SysErr _ => NONE
   in
-    if HolbuildSpawn.succeeded run then
-      {version = trim (#output run), selection = selection}
-    else die ("command failed: " ^ quote poly ^ " -v\n" ^ #output run)
+    {version = checked_poly_version poly (HolbuildSpawn.succeeded run) (#output run),
+     selection = selection}
   end)
 in
 fun track_poly_selection () = track_poly := true
@@ -164,13 +166,14 @@ fun poly_version_parts version =
      executable share a toolchain.
    It is part of the remote archive identity, so nothing here may split on
    differences that leave a restored toolchain working. *)
-fun key_material {git = _, rev, kernel_variant} =
+fun key_material_using version {git = _, rev, kernel_variant} =
   String.concatWith "\n"
     ([format_version, "rev=" ^ rev,
-      "poly_rts=" ^ #rts (poly_version_parts (poly_version ())),
+      "poly_rts=" ^ #rts (poly_version_parts version),
       "poly_path=" ^ poly_executable_path ()] @
      HolbuildHolToolchainConfig.key_material_fields (toolchain_config kernel_variant))
 
+fun key_material req = key_material_using (poly_version ()) req
 fun key req = HolbuildHash.string_sha256 (key_material req)
 fun lexical_absolute path =
   Path.mkCanonical
@@ -1028,8 +1031,11 @@ fun complete k ak =
 
 fun require_call_runtime check_running req =
   let
-    val _ = check_running ()
-    val k = key req
+    val poly = poly_command ()
+    val {status, output} =
+      HolbuildProcessGroup.run_shell_output_checking check_running (quote poly ^ " -v 2>&1")
+    val version = checked_poly_version poly (OS.Process.isSuccess status) output
+    val k = HolbuildHash.string_sha256 (key_material_using version req)
     fun acquire {path} =
       (check_running ();
        case HolbuildFileLock.try_acquire_path_as Posix.IO.F_RDLCK {path = path, obsolete_kind = NONE} of

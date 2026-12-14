@@ -359,10 +359,23 @@ fun listen_in dir =
   in finally (fn () => Channel.listen "ch") (fn () => OS.FileSys.chDir previous) end
 
 fun admit stop launch =
-  (require_running stop;
-   case HolbuildMachineMemory.reserve false (fn _ => ()) launch of
-       SOME outcome => outcome
-     | NONE => (OS.Process.sleep (HolbuildMachineMemory.retry_delay ()); admit stop launch))
+  let
+    val started = Time.now ()
+    val waiting = ref true
+    fun record status finish =
+      HolbuildToolchain.append_timing
+        (HolbuildToolchain.phase_line {name = "call-admit", status = status, start = started, finish = finish})
+    fun admitted lease =
+      let val finish = Time.now ()
+      in waiting := false; record "ok" finish; launch lease finish end
+    fun wait () =
+      (require_running stop;
+       case HolbuildMachineMemory.reserve false (fn _ => ()) admitted of
+           SOME outcome => outcome
+         | NONE => (OS.Process.sleep (HolbuildMachineMemory.retry_delay ()); wait ()))
+  in
+    wait () handle e => (if !waiting then record "fail" (Time.now ()) else (); raise e)
+  end
 
 fun start tc request stop results report report_error chain =
   let
@@ -377,11 +390,8 @@ fun start tc request stop results report report_error chain =
         val quote = HolbuildToolchain.quote
         val _ = materialize stop dir chain request
         val channel = listen_in dir
-        val admit_start = Time.now ()
-        fun launch lease =
+        fun launch lease admitted =
           let
-            val admitted = Time.now ()
-            val _ = phase "call-admit" admit_start admitted
             val _ = HolbuildHolSharedCache.note_hol_start ()
             fun launch_child run = with_child_tree dir lease (fn prefix => fn reap_writers =>
               let

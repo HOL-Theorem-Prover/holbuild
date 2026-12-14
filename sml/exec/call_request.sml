@@ -82,8 +82,16 @@ fun parse text =
   case KV.lines text of
       "holbuild-call-request-v1" :: lines =>
         let
+          val field_names = ["handle", "file", "deps", "entry", "arguments", "module", "data",
+                             "cores", "limits", "wall", "invocation"]
+          fun field_name line =
+            case KV.split_field line of
+                SOME (key, _) =>
+                  if List.exists (fn name => key = name) field_names then key
+                  else raise Error ("unknown call field: " ^ key)
+              | NONE => raise Error ("expected a call field as KEY=VALUE: " ^ line)
           val scalars = List.filter (fn key => key <> "module" andalso key <> "data")
-            (List.mapPartial (Option.map #1 o KV.split_field) lines)
+            (map field_name lines)
           val _ =
             if length scalars = length (HolbuildBuildExecBase.unique_strings scalars)
             then () else raise Error "duplicate scalar call field"

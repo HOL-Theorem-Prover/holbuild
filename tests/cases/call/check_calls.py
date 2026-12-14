@@ -187,11 +187,16 @@ def check_saved_points(*, tmpdir: str | None = None) -> None:
 
 (project / "relative-temp").mkdir()
 check_saved_points(tmpdir="relative-temp")
-for duplicate in (("wall=5", "wall=1"), ("invocation=duplicate",)):
-    with call(failed, "once", *duplicate) as child:
+for options, message in (
+    (("wall=5", "wall=1"), "duplicate"),
+    (("invocation=duplicate",), "duplicate"),
+    (("wall 1",), "KEY=VALUE"),
+    (("wall =1",), "unknown call field"),
+):
+    with call(failed, "once", *options) as child:
         assert child.wait(timeout=30) != 0
         assert not results.exists()
-        assert "duplicate" in (root / "call.log").read_text()
+        assert message in (root / "call.log").read_text()
 shutil.rmtree(project / ".holbuild" / "checkpoints")
 check_saved_points()
 
