@@ -80,8 +80,9 @@ fun state_chain store family reference =
       handle IO.Io _ => raise Ended (Unavailable "the saved generation is absent")
     val chain = map (Actions.store_path store family) (rev states)
     fun unavailable () = raise Ended (Unavailable "the saved state's hierarchy is incomplete")
+    fun regular path = Posix.FileSys.ST.isReg (Posix.FileSys.stat path) handle OS.SysErr _ => false
   in
-    if List.all Storage.file_exists chain then (map (full_path unavailable) chain, modules)
+    if List.all regular chain then (map (full_path unavailable) chain, modules)
     else unavailable ()
   end
 
@@ -162,19 +163,16 @@ fun signal target sigval =
   handle OS.SysErr (_, SOME error) =>
     if error = Posix.Error.srch then () else raise OS.SysErr (OS.errorMsg error, SOME error)
 
-fun pid text =
-  Option.map P.wordToPid (SysWord.fromString text)
-
 fun read_group dir =
   Option.map P.wordToPid
     (Option.map #1 (SysWord.scan StringCvt.DEC Substring.getc
       (Substring.full (Base.read_text (Path.concat (dir, "group"))))))
   handle IO.Io _ => NONE
 
-fun kill_writers dir process =
+fun signal_writers dir process sigval =
   case read_group dir of
-      SOME group => signal (P.K_GROUP group) Posix.Signal.kill
-    | NONE => Group.kill_child Posix.Signal.kill process
+      SOME group => signal (P.K_GROUP group) sigval
+    | NONE => Group.kill_child sigval process
 
 fun reap_adopted () =
   let
@@ -236,7 +234,7 @@ fun serve stop dir channel results report report_error admitted reap_writers (pr
   let
     val output_closed = ref false
     fun ended () = !output_closed orelse Storage.file_exists (Path.concat (dir, "ended"))
-    val child = ref NONE
+    val handler_ready = ref false
     val stopping = ref NONE
     val forced = ref false
     val status = ref NONE
@@ -249,7 +247,7 @@ fun serve stop dir channel results report report_error admitted reap_writers (pr
         | NONE =>
             let
               val _ = if urgent orelse !forced then () else settle (Time.+ (Time.now (), stop_grace))
-              val _ = kill_writers dir process
+              val _ = signal_writers dir process Posix.Signal.kill
               val exit = reap ()
               val _ = status := SOME exit
             in exit end
@@ -260,10 +258,12 @@ fun serve stop dir channel results report report_error admitted reap_writers (pr
     fun mark name =
       let val at = Time.now ()
       in phase name (!last_mark) at; last_mark := at end
-    fun interrupt child = signal (P.K_PROC child) Posix.Signal.int
+    fun interrupt () =
+      if !handler_ready andalso not (ended ()) andalso not (isSome (!status))
+      then signal_writers dir process Posix.Signal.int else ()
     fun request_stop ending =
       (stopping := SOME (ending, Time.+ (Time.now (), stop_grace));
-       Option.app interrupt (!child))
+       interrupt ())
     fun record tag text =
       let val _ = write results tag text
           val at = Time.now ()
@@ -275,8 +275,8 @@ fun serve stop dir channel results report report_error admitted reap_writers (pr
     fun frame {tag, text} =
       case tag of
           "hello" =>
-            (child := pid text; mark "call-start-hol";
-             if isSome (!stopping) andalso not (isSome (!status)) then Option.app interrupt (!child) else ())
+            (handler_ready := true; mark "call-start-hol";
+             if isSome (!stopping) then interrupt () else ())
         | "loaded" => mark "call-load-modules"
         | "entered" => mark "call-enter"
         | "candidate" => record tag text
@@ -295,7 +295,7 @@ fun serve stop dir channel results report report_error admitted reap_writers (pr
           case !stopping of
               SOME (_, at) =>
                 if !forced orelse isSome (!status) orelse Time.< (Time.now (), at) then ()
-                else (kill_writers dir process; forced := true)
+                else (signal_writers dir process Posix.Signal.kill; forced := true)
             | NONE => ()
         val launch_over = ended ()
         val deadline =

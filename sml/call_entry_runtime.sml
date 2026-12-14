@@ -101,7 +101,7 @@ fun run () =
         val _ = load_state ()
         val owner = Thread.self ()
         val _ = Signal.signal (Posix.Signal.int, Signal.SIG_HANDLE (fn _ => Thread.interrupt owner))
-        val _ = send_frame "hello" (SysWord.toString (Posix.Process.pidToWord (Posix.ProcEnv.getpid ())))
+        val _ = send_frame "hello" ""
         val names = String.tokens (fn c => c = #"\n") (read_file "modules")
         val _ = List.app (fn name => ignore (PolyML.SaveState.loadModule (OS.Path.concat ("files", name)))) names
         val _ = send_frame "loaded" ""

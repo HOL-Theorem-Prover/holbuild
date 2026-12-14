@@ -383,6 +383,29 @@ if linux:
         ), name
 
 ready = generation(failed)
+point_state = ready.parent / next(
+    row.removeprefix("state ")
+    for row in ready.read_text().splitlines()
+    if row.startswith("state ")
+)
+for path in (ready, point_state):
+    saved = path.with_suffix(".saved")
+    path.rename(saved)
+    try:
+        os.mkfifo(path)
+        with call(failed, "once", "wall=1") as child:
+            try:
+                child.wait(timeout=5)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=10)
+            check(child, "unavailable")
+            assert json.loads(record.read_text())["local_hol_starts"] == 0
+    finally:
+        path.unlink(missing_ok=True)
+        saved.rename(path)
+
 ready.unlink()
 cold_cache = root / "cold-cache"
 cold_cache.mkdir()

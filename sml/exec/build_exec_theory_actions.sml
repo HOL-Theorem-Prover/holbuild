@@ -356,7 +356,7 @@ fun publish_probe_handle store family restored points_dir line =
 fun probe_generation store family reference =
   let
     val path = probe_generation_path store family reference
-    val lines = KV.lines (Base.read_text path)
+    val lines = KV.lines (HolbuildFileUtil.read_regular_text path)
     fun stored_blob line = String.isPrefix "state " line orelse String.isPrefix "module " line
     fun module_row line =
       case KV.strip_prefix "module " line of
