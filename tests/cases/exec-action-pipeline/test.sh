@@ -20,9 +20,9 @@ tmpdir=$(make_temp_dir)
 background=()
 cleanup() {
   cleanup_pids TERM ${background[@]+"${background[@]}"} "${server_pid:-}" "${revoked_pid:-}" "${coordinator_pid:-}"
-  cleanup_temp_dir "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 
 use_case_cache "$tmpdir/cache"
 
@@ -207,7 +207,7 @@ cat > "$worker_state/worker-claim" <<JSON
 JSON
 start_stub_coordinator "$worker_state" /bin/false
 PYTHONPATH="$HOLBUILD_ROOT/remote-exec" REMOTE_EXEC_WORKER_TOKEN=test HOLBUILD_CACHE="$worker_cache" \
-  python3 -m remote_exec.worker --coordinator "$coordinator" --remote-cache "$remote_url" \
+  env -u ECS_AGENT_URI python3 -m remote_exec.worker --coordinator "$coordinator" --remote-cache "$remote_url" \
     --load-ahead --claim-wait-seconds 1 --cache-limit-gb 1000 --cache-min-free-gb 0 \
     --max-heap 512 --baked-releases "$tmpdir/baked" --holbuild-releases-dir "$tmpdir/releases" \
     --holbuild-source-url "file://$tmpdir/{version}" \

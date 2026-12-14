@@ -17,10 +17,10 @@ cleanup() {
     release_lease_holder
     wait $lease_holder $lock_waiter || true
   fi
-  rm -rf "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
 }
 release_lease_holder() { timeout 10 sh -c ': > "$1"' sh "$tmpdir/blocker.fifo" || true; }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 use_case_cache "$tmpdir/cache"
 
 # Materialized dependencies link to shared checkouts named <URL hash>-<commit>-v2.

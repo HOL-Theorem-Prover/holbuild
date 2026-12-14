@@ -12,7 +12,7 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
-trap 'cleanup_temp_dir "$tmpdir"' EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 
 # Builds A and B, restores both from the cache into an empty project, then
 # builds C, whose child loads the restored theories.

@@ -19,9 +19,9 @@ bash "$SCRIPT_DIR/cancel-interrupt.sh" "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}"
 tmpdir=$(make_temp_dir)
 cleanup() {
   cleanup_pids TERM "${server_pid:-}" "${coordinator_pid:-}" "${ring_server_pid:-}"
-  cleanup_temp_dir "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 
 remote_root=$tmpdir/remote
 start_remote_cache_server "$remote_root" "$tmpdir/server" "$tmpdir/cache-control"

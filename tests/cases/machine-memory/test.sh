@@ -17,9 +17,9 @@ cleanup() {
   if [[ -n "$holder_pid" ]]; then
     kill "$holder_pid" 2>/dev/null || true
   fi
-  rm -rf "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 use_case_cache "$tmpdir/cache"
 
 gib=$((1024 * 1024 * 1024))

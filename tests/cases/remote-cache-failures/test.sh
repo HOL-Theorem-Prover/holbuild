@@ -8,7 +8,7 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
-trap 'cleanup_temp_dir "$tmpdir"' EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 project=$tmpdir/project
 mkdir -p "$tmpdir/tmp" "$tmpdir/shims"
 write_simple_project "$project" remote-cache-failures
@@ -71,7 +71,7 @@ SH
 chmod +x "$tmpdir/no-curl/curl"
 
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server" "$tmpdir/control"
-trap 'kill "$server_pid" 2>/dev/null || true; cleanup_temp_dir "$tmpdir"' EXIT
+trap 'status=$?; kill "$server_pid" 2>/dev/null || true; cleanup_temp_dir "$tmpdir" "$status"' EXIT
 
 build_with_failure() {
   local client=$1

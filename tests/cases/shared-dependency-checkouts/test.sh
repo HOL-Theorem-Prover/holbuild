@@ -14,9 +14,9 @@ cleanup() {
     timeout 10 sh -c ': > "$1"' sh "$tmpdir/blocker.fifo" || true
     wait "$holder" || true
   fi
-  rm -rf "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 
 fail() { echo "$*" >&2; exit 1; }
 

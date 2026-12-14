@@ -6,7 +6,7 @@ HOLBUILD_BIN=$1
 source "$HOLBUILD_ROOT/tests/lib.sh"
 
 tmpdir=$(make_temp_dir)
-trap 'cleanup_temp_dir "$tmpdir"' EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 cd "$tmpdir"
 
 release=$("$HOLBUILD_BIN" --version)

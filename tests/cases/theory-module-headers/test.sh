@@ -17,7 +17,7 @@ if [[ ${HOLBUILD_TEST_REQUIRE_THEORY_MODULES:-0} != 1 ]]; then
 fi
 
 tmpdir=$(make_temp_dir)
-trap 'cleanup_test_server "$tmpdir" "${server_pid:-}"' EXIT
+trap 'cleanup_test_server "$tmpdir" "${server_pid:-}" "$?"' EXIT
 
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
 use_case_cache "$tmpdir/cache"

@@ -7,7 +7,7 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
-trap 'cleanup_temp_dir "$tmpdir"' EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 
 targets=(ReproTopTheory ReproBaseTheory)
 fingerprint=$'^fingerprint\tReproBaseTheory\ttheorem\tbase_thm\t[0-9a-f]\\{64\\}\tcheat$'

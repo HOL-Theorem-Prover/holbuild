@@ -3138,6 +3138,8 @@ sizes, and `exec-action-share-heaps` checks that restored states are linked
 from the checkpoint store. The large-cache checks run in `verified-module-record`
 and `gc`. The `deps-heap-modules` case also checks large-cache behavior when
 `HOLBUILD_TEST_REQUIRE_THEORY_MODULES=1`.
+The `exec-action-pipeline` case starts a remote-exec worker and needs Python
+3.12 or newer as `python3`.
 The `bounded-writes` case needs OpenSSL 3's `libcrypto` to exercise the
 in-memory copy path for its test blob.
 

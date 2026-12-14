@@ -5,7 +5,7 @@ HOLBUILD_BIN=$1
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
 tmpdir=$(make_temp_dir)
-trap 'cleanup_temp_dir "$tmpdir"' EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 use_case_cache "$tmpdir/cache"
 (cd "$HOLBUILD_ROOT" && "${HOLBUILD_POLY:-poly}" -q --error-exit < tests/fixtures/command_summary_test.sml) \
   > "$tmpdir/summary-unit.log" 2>&1 || { cat "$tmpdir/summary-unit.log" >&2; exit 1; }

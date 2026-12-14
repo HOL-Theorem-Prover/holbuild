@@ -4,7 +4,7 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
 ROOT=$(cd "$SCRIPT_DIR/../../.." && pwd)
 tmpdir=$(make_temp_dir)
-trap 'cleanup_temp_dir "$tmpdir"' EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 mkdir -p "$tmpdir/repo"
 printf base > "$tmpdir/repo/base"
 base=$(init_git_repo "$tmpdir/repo")

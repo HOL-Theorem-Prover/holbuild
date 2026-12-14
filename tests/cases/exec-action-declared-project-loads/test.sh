@@ -13,7 +13,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 # project's object directories: the library must load these by path.
 
 tmpdir=$(make_temp_dir)
-trap 'cleanup_test_server "$tmpdir" "${server_pid:-}"' EXIT
+trap 'cleanup_test_server "$tmpdir" "${server_pid:-}" "$?"' EXIT
 unset HOLBUILD_REMOTE_CACHE_URL
 
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"

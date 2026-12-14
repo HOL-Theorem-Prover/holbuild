@@ -11,9 +11,9 @@ tmpdir=$(make_temp_dir)
 lease_pid=
 cleanup() {
   cleanup_pids TERM "$lease_pid"
-  rm -rf "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 use_case_cache "$tmpdir/cache"
 unset HOLBUILD_REMOTE_CACHE_URL
 store=$tmpdir/cache/checkpoint-store

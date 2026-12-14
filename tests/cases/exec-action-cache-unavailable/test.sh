@@ -17,9 +17,9 @@ source "$SCRIPT_DIR/../../lib/exec_action.sh"
 tmpdir=$(make_temp_dir)
 cleanup() {
   cleanup_pids TERM "${server_pid:-}" "${second_pid:-}"
-  cleanup_temp_dir "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 
 remote_root=$tmpdir/remote
 control=$tmpdir/control
