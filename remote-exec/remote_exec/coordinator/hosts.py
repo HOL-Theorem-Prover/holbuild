@@ -548,16 +548,17 @@ class HostTracker:
         if result.status != "failed" or result.failure in RAN_FAILURES:
             streak.pop(host_id, None)
             self.probe_at.pop(probe_key, None)
-        elif result.failure in INFRA_FAILURES:
+            return
+        if result.failure in ("ahead-abandoned", "declined", "memory_refused"):
+            return
+
+        infra_failure = result.failure in INFRA_FAILURES
+        if infra_failure:
             count, batch = streak.get(host_id, (0, batch_id))
             streak[host_id] = (count + 1, batch if batch == batch_id else None)
-            if self._failing(host_id, kind):
-                self.probe_at[probe_key] = clock()
-        elif result.failure in ("ahead-abandoned", "declined", "memory_refused"):
-            return
-        elif self._failing(host_id, kind):
+        if self._failing(host_id, kind):
             self.probe_at[probe_key] = clock()
-        else:
+        elif not infra_failure:
             streak.pop(host_id, None)
 
     def quarantined_workers(self, clock: Callable[[], datetime]) -> tuple[int, int]:

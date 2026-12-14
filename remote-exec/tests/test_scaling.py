@@ -1503,9 +1503,13 @@ async def test_a_recheck_first_seen_after_point_four_seconds_keeps_only_the_time
 
 @pytest.mark.parametrize("kind", ["ordinary", "check"])
 @pytest.mark.parametrize(("drains", "quarantine"), [
-    pytest.param(["completion"] * 5, None, id="drain-before-heartbeat"),
-    pytest.param(["none"] * 5, "failures", id="ordinary-outage"),
-    pytest.param(["none"] * 4 + ["completion", "heartbeat", "none"], "failures", id="preserve-streak"),
+    pytest.param(["completion"] * hosts_module.QUARANTINE_FAILURES, None, id="drain-before-heartbeat"),
+    pytest.param(["none"] * hosts_module.QUARANTINE_FAILURES, "failures", id="ordinary-outage"),
+    pytest.param(
+        ["none"] * (hosts_module.QUARANTINE_FAILURES - 1) + ["completion", "heartbeat", "none"],
+        "failures",
+        id="preserve-streak",
+    ),
 ])
 async def test_unavailable_completions_count_toward_quarantine_only_while_not_draining(
     http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
