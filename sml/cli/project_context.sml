@@ -56,9 +56,13 @@ fun project_hol_holdir acquire kernel_variant project =
        | _ => raise Error "schema 2 project has no dependencies.hol")
   end
 
-fun effective_toolchain kernel_variant holdir maxheap jobs : HolbuildToolchain.t =
+fun acquire_toolchain remote_only jobs =
+  if remote_only then HolbuildHolSharedCache.require_ready_with_kernel
+  else HolbuildHolSharedCache.ensure_built_with_kernel jobs
+
+fun effective_toolchain remote_only kernel_variant holdir maxheap jobs : HolbuildToolchain.t =
   let
-    val root = project_hol_holdir (HolbuildHolSharedCache.ensure_built_with_kernel jobs)
+    val root = project_hol_holdir (acquire_toolchain remote_only jobs)
                   kernel_variant (load_without_holdir holdir)
     val _ = HolbuildManifestUtil.forget_checkout_absence (HolbuildHolSharedCache.hol_source_manifest_for_holdir root)
   in
@@ -70,8 +74,9 @@ fun toolchain_for_command holdir maxheap jobs args =
     val kernel = if List.exists (fn arg => arg = "--trknl") args
                  then HolbuildHolToolchainConfig.TracingKernel
                  else HolbuildHolToolchainConfig.StandardKernel
+    val remote_only = List.exists (fn arg => arg = "--remote-only") args
   in
-    effective_toolchain kernel holdir maxheap jobs
+    effective_toolchain remote_only kernel holdir maxheap jobs
   end
 
 fun parse_kernel_variant command args =
@@ -99,9 +104,10 @@ fun buildhol holdir jobs args =
     val remote_only = ref false
     val flags = HolbuildCliOptions.split_switches [("--remote-only", remote_only)] args
     val kernel = parse_kernel_variant "buildhol" flags
-    val acquire = if !remote_only then HolbuildHolSharedCache.require_ready_with_kernel
-                  else HolbuildHolSharedCache.ensure_built_with_kernel jobs
-  in print (project_hol_holdir acquire kernel (load_without_holdir holdir) ^ "\n") end
+  in
+    print (project_hol_holdir (acquire_toolchain (!remote_only) jobs) kernel
+             (load_without_holdir holdir) ^ "\n")
+  end
 
 fun reject_object_target target =
   if List.exists (fn suffix => String.isSuffix suffix target) [".uo", ".ui", ".dat", ".art"] then

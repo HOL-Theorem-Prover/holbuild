@@ -352,7 +352,7 @@ fun theory_toolchain_key_for_holdir holdir =
     parse_theory_toolchain_key path text
   end
 
-fun validate_entry check_checkout req k =
+fun validate_entry req k =
   let val dir = entry_dir_for_key k
       val holdir = holdir_for_key k
       fun invalid message =
@@ -366,7 +366,7 @@ fun validate_entry check_checkout req k =
     else if not (path_exists (Path.concat(holdir, ".git"))) then false
     (* Under exec-action every action reads a built toolchain and none can
        write it, so its checkout is as clean as when build.ok was written. *)
-    else if HolbuildActionSandbox.active () orelse not check_checkout then true
+    else if HolbuildActionSandbox.active () then true
     else
       let val output = dirty_status k holdir
       in
@@ -599,8 +599,6 @@ fun archive_identity k =
        "platform-libc=" ^ libc]
   end
 
-val restore_only = ref false
-
 (* Set when --remote-only stops for a reason a local build would get past;
    holbuild then exits with status 75 (EX_TEMPFAIL), so that whoever ran it
    can tell such a stop from an error and build locally instead. *)
@@ -618,14 +616,8 @@ fun local_hol_starts () =
 end
 
 fun build_entry jobs req k =
-  (HolbuildOffline.require_online ("prepare HOL toolchain " ^ #rev req ^ " at " ^ holdir_for_key k);
-  if !restore_only then
-    (local_build_needed := true;
-     die ("the HOL toolchain could not be restored from a cache, and --remote-only builds nothing locally" ^
-          " (HOL rev " ^ #rev req ^ ", toolchain key " ^ k ^
-          ", remote archive key " ^ HolbuildRemoteCache.remote_action_key (archive_identity k) ^ ")"))
-  else
   let
+    val _ = HolbuildOffline.require_online ("prepare HOL toolchain " ^ #rev req ^ " at " ^ holdir_for_key k)
     val final = entry_dir_for_key k
     val hol = holdir_for_key k
     val material = key_material req
@@ -715,7 +707,7 @@ fun build_entry jobs req k =
       end
   in
     build () handle e => (remove_tree run_command final; raise e)
-  end)
+  end
 
 fun wait_test_gate variable =
   case OS.Process.getEnv variable of
@@ -880,7 +872,7 @@ fun finish_entry jobs req k =
   let
     val _ = recover_replaced k
     val publication =
-      if validate_entry true req k andalso theory_toolchain_built k then
+      if validate_entry req k andalso theory_toolchain_built k then
         (signal_test_lock_event "HOLBUILD_TEST_TOOLCHAIN_REVALIDATED";
          NoPublication)
       else restore_or_build_entry jobs req k
@@ -1057,9 +1049,8 @@ fun ensure_built_with_kernel jobs req =
     (* Lease before validating, so GC cannot remove the entry in between. *)
     val _ = hold_usage_lease k
     val _ = reconcile_with_published k
-    (* Restore-only callers skip the checkout check when reusing a complete entry. *)
     val holdir =
-      if validate_entry (not (!restore_only)) req k andalso complete k ak then holdir_for_key k
+      if validate_entry req k andalso complete k ak then holdir_for_key k
       else
         let val lock = acquire_lock k
         in

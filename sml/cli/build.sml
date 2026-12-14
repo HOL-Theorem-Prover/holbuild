@@ -591,7 +591,7 @@ fun build_watch tc cli_jobs (parsed as ({probes_may_follow, ...}, _)) =
       (HolbuildBuildExecTheoryCache.forget_checked_verdicts ();
        if probes_may_follow then
          (HolbuildManifestUtil.track_checkout_reads ();
-          run_once BuildTargets (Project.effective_toolchain (#kernel_variant tc) NONE (#maxheap tc) cli_jobs)
+          run_once BuildTargets (Project.effective_toolchain false (#kernel_variant tc) NONE (#maxheap tc) cli_jobs)
             cli_jobs NONE parsed; ())
        else (run_once BuildTargets tc cli_jobs prepared parsed; ()))
       handle exn =>

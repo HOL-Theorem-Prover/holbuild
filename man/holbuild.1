@@ -225,6 +225,10 @@ when the toolchain is built here.
 selects the tracing kernel.
 .B \-\-remote\-only
 prints the path to a ready local toolchain or exits 75.
+Every command using this option requires a ready local toolchain.
+To prepare one, run
+.B holbuild buildhol
+with the same project and cache.
 .TP
 .BI heap " NAME " [ \-\-remote\-exec " URL " [ \-\-remote\-only ]]
 Build a heap the manifest configures.
@@ -1274,9 +1278,9 @@ Built HOL toolchains and analysers.
 .
 .SH EXIT STATUS
 0 on success, 1 on failure, including interruption.
-75 when a
-.B \-\-remote\-only
-build or
+75 when the local toolchain is unready under
+.BR \-\-remote\-only ,
+or when a remote-only build or
 .B run\-action
 stopped where a local build would go on.
 .

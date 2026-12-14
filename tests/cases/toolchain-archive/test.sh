@@ -74,38 +74,54 @@ cp "${action_files[0]}" "$original_action"
 cp "${cas_files[0]}" "$original_archive"
 published_put_count=$(grep -c '^PUT ' "$request_log")
 
-restore_only() {
+expect_remote_only() {
   local name=$1 expected=$2
   shift 2
   local status=0
   (
     cd "$project" || exit
     export HOLBUILD_COMMAND_RECORD="$tmpdir/$name.json" HOLBUILD_COMMAND_RECORD_PID="$BASHPID"
-    exec "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$@" buildhol --remote-only
+    exec "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$@"
   ) > "$tmpdir/$name.out" 2> "$tmpdir/$name.err" || status=$?
-  [[ $status == "$expected" ]] || { cat "$tmpdir/$name.err" >&2; return 1; }
+  if [[ $status != "$expected" ]]; then
+    printf '%s: expected exit %s, got %s\n' "$name" "$expected" "$status" >&2
+    cat "$tmpdir/$name.err" >&2
+    return 1
+  fi
   require_grep '"local_hol_starts":[[:space:]]*0,' "$tmpdir/$name.json"
   if [[ $expected == 75 ]]; then
     require_grep 'seed this cache with holbuild buildhol' "$tmpdir/$name.err"
   fi
 }
 
+printf 'val _ = new_theory "Tiny";\nval _ = export_theory ();\n' > "$project/TinyScript.sml"
+expect_unready() {
+  local state=$1
+  shift
+  local coordinator=(--remote-exec "$remote_url" --remote-only)
+  expect_remote_only "$state-buildhol" 75 "$@" buildhol --remote-only
+  expect_remote_only "$state-build" 75 "$@" build "${coordinator[@]}" TinyTheory
+  expect_remote_only "$state-check" 75 "$@" check "${coordinator[@]}" TinyTheory
+  expect_remote_only "$state-run-action" 75 "$@" run-action "${coordinator[@]}" \
+    --script TinyScript.sml --outputs-dir out --streams hol:bool
+}
+
 requests_before=$(wc -l < "$request_log")
-restore_only ready 0 --remote-cache "$remote_url"
+expect_remote_only ready 0 --remote-cache "$remote_url" buildhol --remote-only
 [[ $(< "$tmpdir/ready.out") == "$published_holdir" ]]
 entry=$(dirname "$published_holdir")
 heap=$published_holdir/bin/hol.state
 mv "$heap" "$tmpdir/hidden-heap"
-restore_only no-heap 75 --remote-cache "$remote_url"
+expect_unready no-heap --remote-cache "$remote_url"
 require_no_file "$heap"
 mv "$tmpdir/hidden-heap" "$heap"
 mv "$entry/analysers" "$tmpdir/hidden-analysers"
-restore_only no-analyser 75 --remote-cache "$remote_url"
+expect_unready no-analyser --remote-cache "$remote_url"
 require_no_file "$entry/analysers"
 mv "$tmpdir/hidden-analysers" "$entry/analysers"
 mv "$entry" "$tmpdir/hidden-entry"
-restore_only archive-only 75 --remote-cache "$remote_url"
-restore_only absent 75
+expect_unready archive-only --remote-cache "$remote_url"
+expect_unready absent
 require_no_file "$entry"
 mv "$tmpdir/hidden-entry" "$entry"
 [[ $(wc -l < "$request_log") == "$requests_before" ]]
