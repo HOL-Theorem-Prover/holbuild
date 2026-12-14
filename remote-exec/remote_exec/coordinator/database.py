@@ -44,10 +44,16 @@ def _plaintext_refusal(error: asyncpg.InvalidAuthorizationSpecificationError) ->
     )
 
 
+def _unambiguous_refusal(error: BaseException) -> asyncpg.InvalidAuthorizationSpecificationError | None:
+    refusal = _authorization_error(error)
+    if refusal is None or _plaintext_refusal(refusal):
+        return None
+    return refusal
+
+
 def is_auth_failure(error: BaseException) -> bool:
     """Whether the database refused credentials without a plaintext transport ambiguity."""
-    refusal = _authorization_error(error)
-    return refusal is not None and not _plaintext_refusal(refusal)
+    return _unambiguous_refusal(error) is not None
 
 
 class DatabaseAuth:
@@ -75,7 +81,7 @@ class DatabaseAuth:
                 return None
         except Exception as error:
             # Only a confirmed refusal overrides the original error path.
-            return _authorization_error(error) if is_auth_failure(error) else None
+            return _unambiguous_refusal(error)
         finally:
             await engine.dispose()
 
