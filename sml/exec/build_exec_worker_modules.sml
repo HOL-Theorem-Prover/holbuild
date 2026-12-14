@@ -507,6 +507,7 @@ fun fetch_heap_modules remote tc wanted =
         (install () before Mutex.unlock installing)
         handle e => (Mutex.unlock installing; raise e)
       end
+      handle HolbuildFileLock.Error _ => false
     fun fetch ((sha, file, id), problem) =
       if not (module_request_fits deadline) then ()
       else

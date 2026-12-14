@@ -292,18 +292,12 @@ fun probe_generation_reference fields =
         else raise Base.Error "invalid probe generation reference"
     | _ => raise Base.Error "missing point or gen in probe handle"
 
-fun publish_probe_point store family restored sidecar =
+fun publish_probe_point store family restored sidecar metadata =
   let
     val base = Base.drop_suffix ".point" sidecar
     val generation = probe_generation_path store family (Path.file base)
     fun publish () =
       let
-        val text = Base.read_probe_sidecar sidecar Base.probe_metadata_limit "probe point metadata exceeds 16 MiB"
-        val metadata =
-          if String.isSuffix "\ncomplete\n" text then
-            KV.lines (Base.drop_suffix "complete\n" text)
-          else raise Base.Error ("incomplete probe point metadata: " ^ Path.file sidecar)
-        val _ = ignore (parse_probe_metadata sidecar metadata)
         val chain = saved_chain restored (base ^ ".save")
         val shas = map HolbuildHash.file_sha256 chain
         val modules =
@@ -347,17 +341,24 @@ fun publish_probe_handle store family restored points_dir line =
         val name = probe_generation_reference fields
         val sidecar = Path.concat (points_dir, name ^ ".point")
       in
-        if not (Storage.file_exists sidecar) then announce ()
-        else
-          let
-            val lock = HolbuildFileLock.acquire_shared_path_wait
-              {path = probe_pending_path (probe_generation_path store family name)}
-            fun release () = HolbuildFileLock.release lock
-          in
-            ((announce (); publish_probe_point store family restored sidecar)
-             handle e => (release (); raise e))
-            before release ()
-          end
+        case Base.read_probe_sidecar_if_present sidecar Base.probe_metadata_limit
+               "probe point metadata exceeds 16 MiB" of
+            NONE => announce ()
+          | SOME text =>
+              let
+                val metadata =
+                  if String.isSuffix "\ncomplete\n" text then
+                    KV.lines (Base.drop_suffix "complete\n" text)
+                  else raise Base.Error ("incomplete probe point metadata: " ^ Path.file sidecar)
+                val _ = ignore (parse_probe_metadata sidecar metadata)
+                val lock = HolbuildFileLock.acquire_shared_path_wait
+                  {path = probe_pending_path (probe_generation_path store family name)}
+                fun release () = HolbuildFileLock.release lock
+              in
+                ((announce (); publish_probe_point store family restored sidecar metadata)
+                 handle e => (release (); raise e))
+                before release ()
+              end
       end
   end
 

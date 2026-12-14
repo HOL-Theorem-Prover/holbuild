@@ -330,7 +330,7 @@ val proof_log_footer_limit = 47 * 1024 * 1024
 
 val proof_log_footer_overflow = "the proof timing and probe points exceed the retained log tail"
 
-fun read_probe_sidecar path limit overflow =
+fun read_probe_sidecar_if_present path limit overflow =
   let
     val invalid = Error ("not a regular probe file: " ^ OS.Path.file path)
     fun regular status = if Posix.FileSys.ST.isReg status then status else raise invalid
@@ -351,8 +351,11 @@ fun read_probe_sidecar path limit overflow =
     val status = SOME (regular (Posix.FileSys.lstat path))
       handle e as OS.SysErr (_, code) => if code = SOME Posix.Error.noent then NONE else raise e
   in
-    case status of NONE => "" | SOME status => read status
+    Option.map read status
   end
+
+fun read_probe_sidecar path limit overflow =
+  Option.getOpt (read_probe_sidecar_if_present path limit overflow, "")
 
 fun fold_sidecar_lines f initial text =
   let
