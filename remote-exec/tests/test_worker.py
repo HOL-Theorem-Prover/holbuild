@@ -1895,6 +1895,18 @@ def test_action_runs_without_the_worker_token(
     assert "HOL4_YICES_EXECUTABLE" not in env
 
 
+@pytest.mark.parametrize(("version", "expected"), [("0.15.70", None), ("0.15.71", "t1")])
+def test_probe_lease_reaches_only_releases_that_exclude_it_from_point_identity(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+    version: str, expected: str | None,
+) -> None:
+    stage_release(tmp_path, server, version)
+    monkeypatch.setenv("HOLBUILD_PROBE_LEASE", "inherited")
+    run_default_action(tmp_path, server)
+    env = dict(line.split("=", 1) for line in Path(f"{logs[1]}.env").read_text().splitlines() if "=" in line)
+    assert env.get("HOLBUILD_PROBE_LEASE") == expected
+
+
 def test_action_exec_action_found_the_cache_unavailable_for_is_reported_as_it_said(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -135,8 +135,11 @@ class CheckSummary:
     recheck_wait: Wait = field(default_factory=Wait)
 
 
+_CHECK_MARKS = ("client", "shape")
+
+
 def submitted_checks(since: datetime, until: datetime) -> sa.ColumnElement[bool]:
-    return sa.and_(r.batch_mark.is_not(None), r.batch_created >= since, r.batch_created <= until)
+    return sa.and_(r.batch_mark.in_(_CHECK_MARKS), r.batch_created >= since, r.batch_created <= until)
 
 
 def totals(since: datetime, until: datetime) -> sa.Select[tuple[int, int, int]]:
@@ -169,7 +172,7 @@ class MemoryGrant(BaseModel):
 
 
 def _marked_grant(batch: sa.ColumnElement[UUID], source: FromClause) -> sa.ColumnElement[bool]:
-    return sa.select(r.batch_mark).where(r.batch_id == batch).correlate(source).scalar_subquery().is_not(None)
+    return sa.select(r.batch_mark).where(r.batch_id == batch).correlate(source).scalar_subquery().in_(_CHECK_MARKS)
 
 
 def _replay_grants(since: datetime, until: datetime) -> sa.Subquery:

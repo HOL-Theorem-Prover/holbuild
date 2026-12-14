@@ -17,11 +17,12 @@ from sqlalchemy.pool import ConnectionPoolEntry, PoolProxiedConnection
 
 from .models import Settings
 
-__all__ = ["BatchTurns", "create_database_engine"]
+__all__ = ["BatchTurns", "create_database_engine", "probe_connection"]
 
 _CONNECT_TIMEOUT_S = 5.0
 _PROBE_TIMEOUT_S = 2.0
 _COMMAND_TIMEOUT_MARGIN_S = 5.0
+_PROBE_SQL = str(sa.select(1))
 
 
 @dataclass
@@ -85,6 +86,10 @@ class _DriverConnection(Protocol):
     def terminate(self) -> None: ...
 
 
+async def probe_connection(connection: _DriverConnection) -> None:
+    await connection.execute(_PROBE_SQL, timeout=_PROBE_TIMEOUT_S)
+
+
 def create_database_engine(settings: Settings, statement_timeout_s: int) -> AsyncEngine:
     server_timeout = f"{statement_timeout_s}s"
     engine = create_async_engine(
@@ -101,7 +106,6 @@ def create_database_engine(settings: Settings, statement_timeout_s: int) -> Asyn
             },
         },
     )
-    probe_sql = str(sa.select(1).compile(dialect=engine.dialect))
     fresh = WeakSet[ConnectionPoolEntry]()
 
     def connected(_connection: AdaptedConnection, record: ConnectionPoolEntry) -> None:
@@ -109,7 +113,7 @@ def create_database_engine(settings: Settings, statement_timeout_s: int) -> Asyn
 
     async def probe(connection: _DriverConnection) -> None:
         try:
-            _ = await connection.execute(probe_sql, timeout=_PROBE_TIMEOUT_S)
+            await probe_connection(connection)
         except Exception as error:
             if isinstance(error, OSError) or connection.is_closed():
                 raise InvalidatePoolError() from error

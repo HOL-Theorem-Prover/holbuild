@@ -1,0 +1,268 @@
+"""Database operations for calls and their retained frames."""
+
+import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import JSONB
+
+from . import records as r
+
+__all__ = [
+    "ACTION",
+    "ACTIVE",
+    "APPEND_FRAME",
+    "ATTEMPT_EXISTS",
+    "BATCH_END",
+    "CALLS_READY",
+    "CARRIER_END",
+    "CHANNEL",
+    "COLLECTED",
+    "COLLECT_FRAMES",
+    "COUNT_OPEN",
+    "CREATE_CARRIER",
+    "DROP_REQUEST",
+    "FIND_ANCHOR",
+    "FRAME_CURSOR",
+    "LAST_CLAIM",
+    "LEASE_END",
+    "LISTENER_READY",
+    "LOCK_CALL",
+    "MARK_COLLECTED",
+    "METRICS",
+    "NOTIFY",
+    "ORPHANED_LEASES",
+    "OVERDUE_PENDING",
+    "PAGE",
+    "PINS",
+    "PUT_REQUEST",
+    "READ_CALL",
+    "READ_REQUEST",
+    "REQUEUE",
+    "RESULT_COUNT",
+    "SET_CONTROL",
+    "STORE_SOURCE",
+    "WORK_COUNTS",
+    "TIER",
+]
+
+ACTION = r.CALL_ACTION
+ACTIVE = r.CALL_BATCH_MARK
+COLLECTED = "call-collected"
+CHANNEL = "holbuild_call_results"
+PAGE_SIZE = 16
+TIER = "standard"
+
+_id = sa.bindparam("call_id", type_=r.uuid)
+_token = sa.bindparam("token", type_=r.uuid)
+_seq = sa.bindparam("seq", type_=r.integer)
+_cursor = sa.bindparam("cursor", type_=r.number)
+
+_call_id = sa.column("call_id", r.uuid)
+_attempt = sa.column("attempt_token", r.uuid)
+_sequence = sa.column("seq", r.integer)
+_position = sa.column("cursor", r.number)
+_frame = sa.column("content", sa.LargeBinary())
+_results = sa.table("call_results", _call_id, _attempt, _sequence, _position, _frame)
+
+_control = r.action_display_timings
+_pending = sa.cast(sa.func.jsonb_extract_path_text(_control, "pending"), r.boolean)
+_target = sa.func.jsonb_extract_path_text(_control, "target", type_=r.string)
+_outcome = sa.func.jsonb_extract_path_text(_control, "outcome", type_=r.string)
+_off_host = sa.cast(sa.func.jsonb_extract_path_text(_control, "off_host"), r.boolean)
+_control_write = sa.cast(sa.bindparam("control", type_=r.string), JSONB())
+_call = r.batches.join(r.actions, (r.action_batch == r.batch_id) & (r.action_key == ACTION))
+_is_call = r.batch_mark.in_((ACTIVE, COLLECTED))
+_call_columns = (
+    r.batch_id.label("call_id"),
+    r.batch_state.label("state"),
+    r.batch_mark.label("mark"),
+    r.action_ready.label("ready_at"),
+    r.action_spec.label("request_sha"),
+    _control.label("control"),
+)
+_call_read = sa.select(*_call_columns).select_from(_call).where(r.batch_id == _id, _is_call)
+
+READ_CALL = _call_read
+LOCK_CALL = sa.select(r.batch_id).where(r.batch_id == _id, _is_call).with_for_update(of=r.batches, key_share=True)
+_home = _target == sa.bindparam("host", type_=r.string)
+_rank = sa.case((_home, 0), else_=1)
+_refused = sa.cast(sa.func.jsonb_extract_path_text(_control, "refused"), r.boolean)
+_released = sa.cast(sa.func.jsonb_extract_path_text(_control, "released"), r.boolean)
+_open = _target.is_(None) | _refused | _released | (r.action_ready <= sa.bindparam("hold_cutoff", type_=r.ts))
+_active = (r.batch_state == sa.literal("running", literal_execute=True)) & (r.batch_mark == ACTIVE)
+COUNT_OPEN = sa.select(sa.func.count()).select_from(_call).where(_active, _pending, _open)
+_ready_key = (_rank, r.action_ready, r.batch_id)
+CALLS_READY = (
+    sa.select(_rank.label("rank"), r.action_ready.label("ready_at"), r.batch_id.label("call_id"))
+    .select_from(_call)
+    .where(
+        _active,
+        _pending,
+        ~sa.bindparam("checks_only", type_=r.boolean) | (_home & ~_refused),
+        sa.tuple_(*_ready_key)
+        > sa.tuple_(
+            sa.bindparam("rank", type_=r.integer),
+            sa.bindparam("ready_at", type_=r.ts),
+            _id,
+        ),
+    )
+    .order_by(*_ready_key)
+    .limit(32)
+)
+_latest = sa.cast(sa.func.jsonb_extract_path_text(_control, "latest"), r.uuid)
+ORPHANED_LEASES = (
+    sa.select(r.batch_id.label("batch_id"), _latest.label("attempt_token"))
+    .select_from(_call)
+    .where(
+        _active,
+        ~_pending,
+        _latest.is_not(None),
+        ~sa.select(r.lease_token).where(r.lease_token == _latest).exists(),
+    )
+)
+OVERDUE_PENDING = (
+    sa.select(r.batch_id)
+    .select_from(_call)
+    .where(_active, _pending, r.batch_created < sa.func.now() - sa.bindparam("age", type_=sa.Interval()))
+)
+WORK_COUNTS = (
+    sa.select(
+        sa.func.count().filter(_pending).label("ready"),
+        sa.func.count(r.lease_token).label("running"),
+    )
+    .select_from(_call.outerjoin(r.leases, (r.lease_token == _latest) & (r.lease_expiry > sa.func.now())))
+    .where(_active)
+)
+# Keep provenance by lease even when another attempt replaces the displayed log.
+_source = sa.cast(sa.bindparam("source", type_=r.string), JSONB())
+FIND_ANCHOR = (
+    sa.select(r.attempt_host.label("host"), r.attempt_spec.label("spec"))
+    .select_from(r.attempts.join(r.actions, (r.action_batch == r.attempt_batch) & (r.action_key == r.attempt_key)))
+    .where(
+        r.attempt_token == _token,
+        r.attempt_key == sa.bindparam("action", type_=r.string),
+        r.attempt_class == "build",
+        _control[sa.cast(_token, r.string)] == _source,
+    )
+)
+STORE_SOURCE = (
+    r.actions.update()
+    .where(
+        r.action_batch == sa.bindparam("source_batch", type_=r.uuid),
+        r.action_key == sa.bindparam("action", type_=r.string),
+    )
+    .values(
+        display_timings=sa.func.coalesce(_control, sa.func.jsonb_build_object()).op("||")(
+            sa.func.jsonb_build_object(sa.cast(_token, r.string), _source)
+        )
+    )
+)
+CREATE_CARRIER = r.actions.insert().values(
+    batch_id=_id,
+    input_key=ACTION,
+    ac_key=sa.bindparam("request_sha", type_=r.string),
+    spec_sha256=sa.bindparam("request_sha", type_=r.string),
+    theory="call",
+    remaining_deps=1,
+    state="waiting",
+    tier=TIER,
+    ready_at=sa.func.statement_timestamp(),
+    display_timings=_control_write,
+)
+PUT_REQUEST = r.batch_blobs.insert().values(
+    batch_id=_id,
+    sha256=sa.bindparam("request_sha", type_=r.string),
+    content=sa.bindparam("request", type_=sa.LargeBinary()),
+)
+READ_REQUEST = sa.select(r.blob_content).where(
+    r.blob_batch == _id,
+    r.blob_sha256 == sa.bindparam("request_sha", type_=r.string),
+)
+DROP_REQUEST = r.batch_blobs.delete().where(r.blob_batch == _id)
+SET_CONTROL = (
+    r.actions.update()
+    .where(r.action_batch == _id, r.action_key == ACTION)
+    .values(
+        display_timings=_control_write,
+    )
+)
+REQUEUE = SET_CONTROL.values(ready_at=sa.func.statement_timestamp())
+LAST_CLAIM = (
+    r.actions.update()
+    .where(r.action_batch == _id, r.action_key == ACTION)
+    .values(
+        last_claimed_at=sa.func.clock_timestamp(),
+    )
+)
+LEASE_END = (
+    r.leases.delete()
+    .where(r.lease_batch == _id, r.lease_token == _token, r.lease_expiry > sa.func.statement_timestamp())
+    .returning(r.lease_token)
+)
+BATCH_END = (
+    r.batches.update()
+    .where(r.batch_id == _id)
+    .values(
+        state=sa.bindparam("state", type_=r.string),
+        failure=sa.bindparam("failure", type_=r.string),
+        ended_at=sa.func.statement_timestamp(),
+    )
+)
+CARRIER_END = (
+    r.actions.update()
+    .where(r.action_batch == _id, r.action_key == ACTION)
+    .values(
+        state=sa.bindparam("state", type_=r.string),
+        finished_at=sa.func.statement_timestamp(),
+    )
+)
+ATTEMPT_EXISTS = sa.select(r.attempt_token).where(r.attempt_batch == _id, r.attempt_token == _token)
+_existing_cursor = sa.select(_position).where(_call_id == _id, _attempt == _token, _sequence == _seq).scalar_subquery()
+FRAME_CURSOR = sa.select(sa.Nullable(_existing_cursor.label("cursor"))).where(ATTEMPT_EXISTS.exists())
+APPEND_FRAME = _results.insert().values(
+    call_id=_id,
+    attempt_token=_token,
+    seq=_seq,
+    cursor=_cursor,
+    content=sa.bindparam("content", type_=sa.LargeBinary()),
+)
+_page = (
+    sa.select(_position, _attempt, _sequence, _frame)
+    .where(_call_id == _id, _position > _cursor)
+    .order_by(_position)
+    .limit(PAGE_SIZE)
+    .lateral()
+)
+PAGE = (
+    sa.select(r.batch_state.label("state"), r.batch_mark.label("mark"), _control.label("control"), *_page.c)
+    .select_from(_call.outerjoin(_page, sa.true()))
+    .where(r.batch_id == _id, _is_call)
+    .order_by(_page.c.cursor)
+)
+COLLECT_FRAMES = _results.delete().where(_call_id == _id)
+MARK_COLLECTED = r.batches.update().where(r.batch_id == _id).values(check_mark=COLLECTED)
+_pins = (
+    sa.func.unnest(sa.bindparam("call_ids", type_=sa.ARRAY(r.uuid)))
+    .table_valued(
+        sa.column("id", r.uuid),
+    )
+    .render_derived()
+)
+PINS = (
+    sa.select(_pins.c.id)
+    .select_from(_pins)
+    .where(
+        ~sa.select(r.batch_id).where(r.batch_id == _pins.c.id, r.batch_mark == ACTIVE).exists(),
+    )
+)
+NOTIFY = sa.select(sa.func.pg_notify(sa.literal(CHANNEL), sa.cast(_id, r.string)))
+LISTENER_READY = sa.select(sa.func.set_config("application_name", "holbuild-call-listener", False))
+METRICS = (
+    sa.select(
+        _outcome.label("outcome"),
+        _off_host.label("off_host"),
+        sa.func.count().label("count"),
+    )
+    .select_from(_call)
+    .where(_is_call, r.batch_state != "running", _outcome.is_not(None))
+    .group_by(_outcome, _off_host)
+)
+RESULT_COUNT = sa.select(sa.func.count()).select_from(_results)

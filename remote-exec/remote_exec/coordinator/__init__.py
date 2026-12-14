@@ -33,6 +33,21 @@ from remote_exec.cache import cache_nodes, node_identity, ranked_nodes
 from remote_exec.formats import PHASE_FIELDS, AheadParent, Batch, Result, WorkerKind
 
 from . import records, sql
+from .call_protocol import (
+    CallClaim,
+    CallError,
+    CallFinish,
+    CallFrame,
+    CallHeartbeat,
+    CallId,
+    CallTail,
+    Collected,
+    Cursor,
+    CursorAck,
+    PinQuery,
+    PinRelease,
+)
+from .calls import CALL_ACTION, CallCoordinator, CallMetrics
 from .database import BatchTurns, create_database_engine
 from .holds import CheckRouting, Holds, publication_cap
 from .hosts import (
@@ -97,6 +112,19 @@ from .summary import CheckSummary, summarize
 
 __all__ = [
     "ActionStatus",
+    "CallClaim",
+    "CallError",
+    "CallFinish",
+    "CallFrame",
+    "CallHeartbeat",
+    "CallId",
+    "CallMetrics",
+    "CallTail",
+    "Collected",
+    "Cursor",
+    "CursorAck",
+    "PinQuery",
+    "PinRelease",
     "Coordinator",
     "CheckSummary",
     "DATABASE_UNAVAILABLE",
@@ -665,6 +693,17 @@ class Coordinator:
         self.shadow_demands: dict[tuple[datetime, int], int] = {}
         self.locality_index = LocalityIndex()
         self.holds = Holds()
+        self.calls = CallCoordinator(
+            engine,
+            settings,
+            self.hosts,
+            self.holds,
+            self.batch_turns,
+            lambda: self.clock(),
+            self._call_room_released,
+            self._rollback_grant,
+            self._ordinary_call_allowed,
+        )
         self.check_routes: dict[tuple[UUID, str], CheckRouting] = {}
         self.check_timers: dict[tuple[UUID, str], asyncio.TimerHandle] = {}
         # First expired hold for each last host, until the host next claims a build.
@@ -892,11 +931,13 @@ class Coordinator:
             state = await self._lock_batch(conn, batch_id)
             if state != "running":
                 return state
-            await self._end_batch(conn, batch_id, "cancelled", None)
+            call = await self.calls.cancel_batch(conn, batch_id)
+            if call is None:
+                await self._end_batch(conn, batch_id, "cancelled", None)
         await self._wake_revocation_peers(batch_id, revoked)
         self._refresh_check_wakes()
         self._batch_changed(batch_id)
-        return "cancelled"
+        return "cancelled" if call is None else call.state
 
     async def claim(
         self,
@@ -3285,6 +3326,12 @@ class Coordinator:
                     return True
         return False
 
+    def _ordinary_call_allowed(self, reading: records.ClaimReading, ready_calls: int) -> bool:
+        rank = self._waiter_rank(reading.tiers, reading.host, reading.rank)
+        if not self._known_burst(rank):
+            return True
+        return not self._tail_host(rank, self._kept_hosts(self.ready_builds + ready_calls))
+
     def _known_burst(self, rank: ClaimRank) -> bool:
         return rank.burst and rank.host_id in self.hosts.workers
 
@@ -3688,7 +3735,14 @@ class Coordinator:
         sums = {name: round(total, 1) for name, total in self.phase_sums.items()}
         return PhaseTotals(PHASE_WINDOW_SECONDS, len(self.phase_reports), PhaseReport(**sums))
 
-    async def heartbeat(self, token: UUID, arrived: datetime | None = None, *, draining: bool = False) -> bool:
+    async def heartbeat(
+        self,
+        token: UUID,
+        arrived: datetime | None = None,
+        *,
+        draining: bool = False,
+        call_work: bool = False,
+    ) -> bool:
         """Extend a live lease; False when it expired or was revoked, so the worker should stop. The worker runs one
         action at a time, so it holds none of its other live leases claimed before the heartbeat ``arrived``: they end
         as ``release_unheld`` ends them. One claimed since may be one it runs, the heartbeat having outlasted the
@@ -3698,11 +3752,8 @@ class Coordinator:
             row = (
                 (
                     await conn.execute(
-                        sa.text(
-                            "UPDATE leases SET expires_at = now() + make_interval(secs => :lease) "
-                            "WHERE attempt_token = :token AND expires_at > now() RETURNING worker, expires_at"
-                        ),
-                        {"token": token, "lease": self.settings.lease_seconds},
+                        sql.RENEW_LEASE,
+                        {"token": token, "lease": self.settings.lease_seconds, "call_work": call_work},
                     )
                 )
                 .mappings()
@@ -3764,6 +3815,14 @@ class Coordinator:
         self.hosts.pending.pop(token, None)
         self.outlined_tokens.pop(token, None)
 
+    async def give_back_call(self, claim: CallClaim) -> None:
+        await self._end_lease(claim.attempt_token, claim.call_id, given_back=True)
+
+    def _call_room_released(self, token: UUID, spawned: bool) -> None:
+        placement = self.hosts.room_lease(token)
+        self.hosts.finish_room(token, self.clock(), spawned=spawned)
+        self._stopped_child(token, placement)
+
     def _stopped_child(
         self,
         token: UUID,
@@ -3796,6 +3855,8 @@ class Coordinator:
                 f"result for {result.input_key} (spec {result.spec_sha256}) does not match the lease's "
                 f"action {input_key}"
             )
+        if result.proof_source is not None:
+            await self.calls.record_source(conn, batch_id, token, input_key, result.proof_source)
         await records.close_attempts(
             conn,
             [token],
@@ -3844,10 +3905,14 @@ class Coordinator:
         gave_back = failure in ("declined", "memory_refused")
         arrived = arrived or self.clock()
         async with self.engine.begin() as conn:
-            batch_id = records.BATCH_ID.validate_python(await conn.scalar(sql.LEASE_BATCH, {"token": token}))
-            if batch_id is None:
+            row = (await conn.execute(sql.LEASE_BATCH, {"token": token})).mappings().one_or_none()
+            if row is None:
                 await self._finish_revoked_result(conn, token, origin, spawned=not gave_back)
                 return False
+            lease = records.LeaseAction.model_validate(row)
+            if lease.input_key == CALL_ACTION:
+                return False
+            batch_id = lease.batch_id
         async with self._revoking_transaction(batch_id, shared=built) as (conn, revoked):
             if await self._lock_batch(conn, batch_id, shared=built) != "running" or await conn.scalar(
                 sa.text("SELECT failure IS NOT NULL FROM batches WHERE id = :id"), {"id": batch_id}
@@ -3872,6 +3937,8 @@ class Coordinator:
             if not gave_back:
                 await self._store_result(conn, batch_id, input_key, result)
             await self._apply_result(conn, batch_id, completion, result, leased, gave_back=gave_back)
+            if result.proof_source is not None:
+                await self.calls.record_source(conn, batch_id, token, input_key, result.proof_source)
             await self._close_result(conn, batch_id, token, completion, result, arrived)
             if (
                 failure == "memory_refused"
@@ -4436,6 +4503,7 @@ class Coordinator:
             )
         for lease in map(records.LeaseIdentity.model_validate, expired.mappings()):
             await self._end_lease(lease.attempt_token, lease.batch_id)
+        await self.calls.recover_lost_leases()
 
     async def release_unheld(self, worker: str, held: str | None, before: datetime) -> None:
         """End the live leases of ``worker`` claimed ``before`` the claim that just ``held`` one arrived: it claims
@@ -4507,35 +4575,9 @@ class Coordinator:
             if lease_row is None:
                 return
             lease = records.ExpiringLease.model_validate(lease_row)
-            action_row = (
-                (
-                    await conn.execute(
-                        sa.text(
-                            "SELECT a.input_key, a.spec_sha256, a.theory, a.state, a.attempts, a.interruptions, "
-                            "a.class AS action_class, a.ahead, a.remaining_deps, b.ahead_cap IS NOT NULL AS ahead_batch "
-                            "FROM actions a JOIN batches b ON b.id = a.batch_id "
-                            "WHERE a.batch_id = :batch_id AND a.input_key = :input_key FOR UPDATE OF a"
-                        ),
-                        {"batch_id": batch_id, "input_key": lease.input_key},
-                    )
-                )
-                .mappings()
-                .one()
-            )
-            action = records.ExpiringAction.model_validate(action_row)
             expired_at = lease.expires_at if outcome == "expired" else None
-            if action.state != "running":
-                await records.close_attempts(
-                    conn,
-                    [token],
-                    records.AttemptEnd(
-                        "revoked",
-                        "attempt",
-                        action.state,
-                        expired=expired_at,
-                    ),
-                    release=True,
-                )
+            action = await self._expiring_build_or_run(conn, batch_id, token, lease.input_key, outcome, expired_at)
+            if action is None:
                 await conn.commit()
                 self._stopped_child(token, placement)
                 return
@@ -4571,6 +4613,44 @@ class Coordinator:
             self._ahead_changed()
         self._wake_peers(await self._peers(batch_id, action))
         self._batch_changed(batch_id)
+
+    async def _expiring_build_or_run(
+        self,
+        conn: AsyncConnection,
+        batch_id: UUID,
+        token: UUID,
+        input_key: str,
+        outcome: Literal["give_back", "expired", "unheld"],
+        expired_at: datetime | None,
+    ) -> records.ExpiringAction | None:
+        if input_key == CALL_ACTION:
+            await self.calls.lost(conn, batch_id, token, outcome, expired_at)
+            return None
+        action_row = (
+            (
+                await conn.execute(
+                    sa.text(
+                        "SELECT a.input_key, a.spec_sha256, a.theory, a.state, a.attempts, a.interruptions, "
+                        "a.class AS action_class, a.ahead, a.remaining_deps, b.ahead_cap IS NOT NULL AS ahead_batch "
+                        "FROM actions a JOIN batches b ON b.id = a.batch_id "
+                        "WHERE a.batch_id = :batch_id AND a.input_key = :input_key FOR UPDATE OF a"
+                    ),
+                    {"batch_id": batch_id, "input_key": input_key},
+                )
+            )
+            .mappings()
+            .one()
+        )
+        action = records.ExpiringAction.model_validate(action_row)
+        if action.state == "running":
+            return action
+        await records.close_attempts(
+            conn,
+            [token],
+            records.AttemptEnd("revoked", "attempt", action.state, expired=expired_at),
+            release=True,
+        )
+        return None
 
     async def _expire_running(
         self,
@@ -4648,9 +4728,10 @@ class Coordinator:
     async def fail_overdue(self) -> None:
         """Fail batches past the global deadline and log or enforce earlier requested deadlines."""
         hours = self.settings.batch_deadline_hours
+        age = timedelta(hours=hours)
         enforce = self.settings.enforce_batch_deadlines
         async with self.engine.connect() as conn:
-            overdue = await records.overdue_batches(conn, timedelta(hours=hours))
+            overdue = await records.overdue_batches(conn, age)
             if not enforce:
                 await self._report_deadline_shadow(conn, overdue)
         for batch in overdue:
@@ -4692,6 +4773,7 @@ class Coordinator:
             await self._wake_revocation_peers(batch_id, revoked)
             self._refresh_check_wakes()
             self._batch_changed(batch_id)
+        await self.calls.fail_overdue(age)
 
     async def _report_deadline_shadow(
         self,
@@ -4839,7 +4921,7 @@ class Coordinator:
         finally:
             self.packing_reads.remove(read)
         self._count_ready(counts, read)
-        return counts
+        return await self.calls.count_work(conn, counts)
 
     async def _counts(
         self,
@@ -5380,7 +5462,7 @@ class Coordinator:
         ahead of it lose their leases and wait, without the attempt counting (REVOKE_AHEAD)."""
         requeued = await conn.execute(
             sa.text(
-                "UPDATE actions SET state = 'waiting', ready_at = NULL, display_timings = NULL "
+                "UPDATE actions SET state = 'waiting', ready_at = NULL, display_timings = display_timings - 'proof_attempt' "
                 "WHERE batch_id = :batch_id AND input_key = :input_key AND state = 'done'"
             ),
             {"batch_id": batch_id, "input_key": input_key},

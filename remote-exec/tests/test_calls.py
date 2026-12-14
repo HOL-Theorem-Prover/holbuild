@@ -1,0 +1,768 @@
+"""Call delivery and lease recovery through the coordinator protocol."""
+
+import asyncio
+import json
+import os
+import socket
+import sys
+from collections.abc import AsyncIterator
+from contextlib import aclosing, asynccontextmanager
+from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from uuid import UUID, uuid4
+
+import httpx
+import pytest
+import pytest_asyncio
+import sqlalchemy as sa
+from sqlalchemy.ext.asyncio import AsyncConnection
+from helpers import (
+    CLIENT,
+    CLIENT_TOKEN,
+    WORKER,
+    WORKER_TOKEN,
+    blocked_by,
+    claim,
+    complete,
+    complete_built,
+    input_key,
+    make_host_report,
+    notify_backend,
+    result,
+    spec,
+    submit,
+)
+
+from remote_exec.coordinator import Coordinator, records
+
+
+@dataclass(frozen=True)
+class Point:
+    batch: str
+    attempt: str
+    name: str = "point"
+    file: str = "a" * 64
+    deps: str = "b" * 64
+
+    def request(self, invocation: str, *, file: str | None = None, deps: str | None = None) -> str:
+        runtime = "e" * 64
+        key = f"holbuild-probe-points-v1\ndeps={self.deps}\nfile={self.file}\nruntime={runtime}\n"
+        family = "probe-" + sha256(key.encode()).hexdigest()
+        return (
+            "holbuild-call-request-v1\n"
+            f"handle=holbuild probe-point\tfile={self.file}\tdeps={self.deps}\taction={input_key(self.name)}"
+            f"\tattempt=4EE47A86620A764F\tlease={self.attempt}\tstate=saved\tfamily={family}"
+            f"\truntime={runtime}\tpoint={self.file}\tgen={self.deps}\n"
+            f"file={self.file if file is None else file}\ndeps={self.deps if deps is None else deps}\n"
+            f"entry=Solver.enter\narguments={spec('arguments')}\ninvocation={invocation}\n"
+        )
+
+
+@pytest_asyncio.fixture
+async def point(http, cache) -> Point:
+    return await save_point(http, cache, "point")
+
+
+async def save_point(http, cache, name: str, host: str | None = "saver") -> Point:
+    batch = await submit(http, [name])
+    report = asdict(make_host_report(host)) if host is not None else None
+    lease = await claim(http, worker="source-worker", host=report)
+    assert lease is not None
+    point = Point(batch, lease["attempt_token"], name)
+    await complete_built(
+        http,
+        cache,
+        point.attempt,
+        name,
+        log=spec("log"),
+        proof_attempt="4EE47A86620A764F",
+        proof_source=f"{point.file} {point.deps}",
+    )
+    if report is not None:
+        response = await http.post(
+            "/v1/work/report",
+            json={"tier": "standard", "worker": "source-worker", "host": report, "idle": True},
+            headers=WORKER,
+        )
+        assert response.status_code == 204
+    return point
+
+
+@pytest_asyncio.fixture
+async def replica(coordinator: Coordinator) -> AsyncIterator[httpx.AsyncClient]:
+    env = {
+        **os.environ,
+        "REMOTE_EXEC_DATABASE_URL": coordinator.engine.url.render_as_string(hide_password=False),
+        "REMOTE_EXEC_CLIENT_TOKEN": CLIENT_TOKEN,
+        "REMOTE_EXEC_WORKER_TOKEN": WORKER_TOKEN,
+        "REMOTE_EXEC_CACHE_URL": "http://127.0.0.1:1",
+        "REMOTE_EXEC_EVENTS_FALLBACK_SECONDS": "60",
+    }
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        address = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "uvicorn",
+            "--factory",
+            "remote_exec.app:app",
+            "--fd",
+            str(listener.fileno()),
+            "--timeout-graceful-shutdown",
+            "1",
+            pass_fds=(listener.fileno(),),
+            stderr=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL,
+            env=env,
+        )
+        try:
+            async with asyncio.timeout(5):
+                assert process.stderr is not None
+                while line := await process.stderr.readline():
+                    if b"Uvicorn running on" in line:
+                        break
+                assert line, "replica exited before startup"
+            async with httpx.AsyncClient(base_url=address, trust_env=False, timeout=5) as client:
+                yield client
+        finally:
+            if process.returncode is None:
+                process.terminate()
+            async with asyncio.timeout(5):
+                await process.communicate()
+
+
+async def start_call(http: httpx.AsyncClient, request: str) -> str:
+    response = await http.post("/v1/calls", content=request, headers=CLIENT)
+    assert response.status_code == 201, response.text
+    return response.json()["call_id"]
+
+
+async def call_claim(
+    http: httpx.AsyncClient,
+    host: str = "saver",
+    *,
+    kind: str = "ordinary",
+    memory_short: bool = False,
+    tier: str = "standard",
+    worker: str | None = None,
+) -> httpx.Response:
+    return await http.post(
+        "/v1/call-work/claim",
+        json={
+            "tier": tier,
+            "also_claim": ["standard"] if tier != "standard" else [],
+            "worker": worker or f"{host}-{uuid4().hex[:8]}",
+            "host": asdict(make_host_report(host, memory_short=memory_short)),
+            "kind": kind,
+            "host_workers": 32 if kind == "check" else None,
+        },
+        headers=WORKER,
+    )
+
+
+async def take_call(http: httpx.AsyncClient, call_id: str, host: str = "saver", *, kind: str = "ordinary") -> str:
+    response = await call_claim(http, host, kind=kind)
+    assert response.status_code == 200, response.text
+    assert response.json()["call_id"] == call_id
+    return response.json()["attempt_token"]
+
+
+def attempt_path(call_id: str, attempt: str) -> str:
+    return f"/v1/call-work/{call_id}/{attempt}"
+
+
+async def send_frame(http: httpx.AsyncClient, call_id: str, attempt: str, seq: int) -> httpx.Response:
+    return await http.post(
+        f"{attempt_path(call_id, attempt)}/frames/{seq}",
+        json={"kind": "candidate", "content": "cHJvb2Y="},
+        headers=WORKER,
+    )
+
+
+async def finish(http: httpx.AsyncClient, call_id: str, attempt: str, outcome: str = "done") -> httpx.Response:
+    return await http.post(f"{attempt_path(call_id, attempt)}/finish", json={"outcome": outcome}, headers=WORKER)
+
+
+async def collect(http: httpx.AsyncClient, call_id: str, cursor: int) -> httpx.Response:
+    return await http.post(f"/v1/calls/{call_id}/collect", json={"cursor": cursor}, headers=CLIENT)
+
+
+async def follow(http: httpx.AsyncClient, call_id: str, cursor: int = 0) -> list[dict]:
+    response = await http.get(f"/v1/calls/{call_id}/follow", params={"cursor": cursor}, headers=CLIENT)
+    response.raise_for_status()
+    return [json.loads(line) for line in response.text.splitlines() if line]
+
+
+async def expire(coordinator: Coordinator, attempt: str, *, previous_image: bool, sweep: bool = True) -> None:
+    async with coordinator.engine.begin() as conn:
+        params = {"token": UUID(attempt)}
+        if previous_image:
+            await conn.execute(sa.text("DELETE FROM leases WHERE attempt_token = :token"), params)
+            await conn.execute(
+                sa.text("UPDATE attempts SET ended_at = now(), outcome = 'revoked' WHERE attempt_token = :token"),
+                params,
+            )
+        else:
+            await conn.execute(
+                sa.text("UPDATE leases SET expires_at = now() - interval '1 second' WHERE attempt_token = :token"),
+                params,
+            )
+    if sweep:
+        await coordinator.expire_leases()
+
+
+@asynccontextmanager
+async def lock_call(coordinator: Coordinator, call_id: str) -> AsyncIterator[tuple[AsyncConnection, int]]:
+    async with coordinator.engine.begin() as lock, coordinator.engine.connect() as conn:
+        observer = await conn.execution_options(isolation_level="AUTOCOMMIT")
+        await lock.execute(sa.text("SELECT id FROM batches WHERE id = :id FOR NO KEY UPDATE"), {"id": UUID(call_id)})
+        blocker = await lock.scalar(sa.select(sa.func.pg_backend_pid()))
+        yield observer, blocker
+
+
+async def test_remote_follower_gets_results_during_a_call_and_after_listener_reconnect(
+    http, replica, point, coordinator: Coordinator
+) -> None:
+    call_id = await start_call(http, point.request("follow"))
+    attempt = await take_call(http, call_id)
+    pid = await notify_backend(coordinator)
+    async with replica.stream("GET", f"/v1/calls/{call_id}/follow", headers=CLIENT) as stream:
+        assert stream.status_code == 200
+        lines = stream.aiter_lines()
+        assert await anext(lines) == ""
+        assert (await send_frame(http, call_id, attempt, 0)).json() == {"cursor": 1}
+        async with asyncio.timeout(2):
+            assert json.loads(await anext(lines))["frame"]["content"] == "cHJvb2Y="
+
+        async with coordinator.engine.begin() as conn:
+            assert await conn.scalar(sa.select(sa.func.pg_terminate_backend(pid)))
+        assert (await send_frame(http, call_id, attempt, 1)).json() == {"cursor": 2}
+        assert await notify_backend(coordinator, previous=pid) != pid
+        async with asyncio.timeout(2):
+            assert json.loads(await anext(lines))["cursor"] == 2
+        assert (await finish(http, call_id, attempt)).json()["state"] == "done"
+        async with asyncio.timeout(2):
+            assert json.loads(await anext(lines))["state"] == "done"
+
+
+async def test_quiet_follow_uses_the_keepalive_interval(
+    http: httpx.AsyncClient,
+    point: Point,
+    coordinator: Coordinator,
+) -> None:
+    coordinator.settings.events_keepalive_seconds = 0.02
+    coordinator.settings.events_fallback_seconds = 60
+    call_id = UUID(await start_call(http, point.request("quiet-follow")))
+    async with aclosing(coordinator.calls.follow(call_id, 0)) as stream:
+        assert await anext(stream) is None
+        async with asyncio.timeout(2):
+            assert await anext(stream) is None
+
+
+@pytest.mark.parametrize("previous_image", [False, True], ids=["expiry", "rollback-expiry"])
+async def test_invocation_retries_join_and_frames_survive_expired_and_replaced_attempts(
+    http, replica, point, coordinator: Coordinator, previous_image: bool
+) -> None:
+    req = point.request("retry")
+    first, second = await asyncio.gather(start_call(http, req), start_call(replica, req))
+    assert first == second
+    original = await take_call(http, first)
+    malformed = await http.post(
+        f"{attempt_path(first, original)}/frames/0",
+        json={"kind": "candidate", "content": "???"},
+        headers=WORKER,
+    )
+    assert malformed.status_code == 422
+    assert await start_call(replica, req) == first
+    conflict = await replica.post("/v1/calls", content=req.replace("Solver.enter", "Solver.other"), headers=CLIENT)
+    assert conflict.status_code == 409 and conflict.json()["detail"] == "invocation_conflict"
+    assert (await call_claim(replica)).status_code == 204
+
+    await expire(coordinator, original, previous_image=previous_image, sweep=False)
+    assert (await finish(replica, first, original, "failed")).json()["state"] == "running"
+    await coordinator.expire_leases()
+    assert (await send_frame(replica, first, original, 0)).json() == {"cursor": 1}
+    stale = (await finish(replica, first, original, "failed")).json()
+    assert stale["state"] == "running" and stale["cursor"] == 1
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        async with lock_call(coordinator, first) as (observer, blocker):
+            claim_work = tasks.create_task(take_call(http, first))
+            placer = await blocked_by(observer, blocker)
+            append = tasks.create_task(send_frame(replica, first, original, 1))
+            await blocked_by(observer, placer)
+    replacement = claim_work.result()
+    assert replacement != original
+    assert append.result().json() == {"cursor": 2}
+    assert (await send_frame(http, first, original, 1)).json() == {"cursor": 2}
+    assert (await finish(replica, first, original)).json()["state"] == "running"
+    assert (await send_frame(http, first, replacement, 0)).json() == {"cursor": 3}
+    assert (await finish(http, first, replacement)).json()["state"] == "done"
+    assert (await finish(replica, first, replacement)).json()["cursor"] == 3
+    assert (await http.post(f"{attempt_path(first, replacement)}/heartbeat", headers=WORKER)).status_code == 409
+
+    rows = await follow(replica, first, 1)
+    assert [row["cursor"] for row in rows] == [2, 3, 3]
+    assert [row["attempt_token"] for row in rows[:-1]] == [original, replacement]
+
+
+async def test_disconnected_worker_does_not_take_a_call_while_waiting_for_its_lock(
+    http, point, coordinator: Coordinator
+) -> None:
+    call_id = await start_call(http, point.request("disconnected-worker"))
+    gone = asyncio.Event()
+
+    async def disconnected() -> bool:
+        return gone.is_set()
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        async with lock_call(coordinator, call_id) as (observer, blocker):
+            claim_work = tasks.create_task(
+                coordinator.calls.claim(
+                    make_host_report("saver"),
+                    ["standard"],
+                    "disconnected-worker",
+                    "ordinary",
+                    disconnected,
+                )
+            )
+            await blocked_by(observer, blocker)
+            gone.set()
+
+    assert claim_work.result() is None
+    await take_call(http, call_id)
+
+
+async def test_draining_check_worker_leaves_the_call_for_its_sibling(
+    http: httpx.AsyncClient,
+    point: Point,
+    coordinator: Coordinator,
+) -> None:
+    call_id = await start_call(http, point.request("draining-check"))
+    report = {"tier": "standard", "host": asdict(make_host_report("saver")), "kind": "check", "host_workers": 32}
+    sibling = await http.post("/v1/work/report", json={**report, "worker": "sibling", "idle": True}, headers=WORKER)
+    assert sibling.status_code == 204
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        async with lock_call(coordinator, call_id) as (observer, blocker):
+            claiming = tasks.create_task(call_claim(http, kind="check", worker="departing"))
+            await blocked_by(observer, blocker)
+            drained = await http.post(
+                "/v1/work/report",
+                json={**report, "worker": "departing", "draining": True},
+                headers=WORKER,
+            )
+            assert drained.status_code == 204
+    assert claiming.result().status_code == 204
+    sibling = await call_claim(http, kind="check", worker="sibling")
+    assert sibling.status_code == 200 and sibling.json()["call_id"] == call_id
+
+
+async def test_call_lease_rejects_ordinary_completion(http: httpx.AsyncClient, point: Point) -> None:
+    request = point.request("wrong-completion-route")
+    call_id = await start_call(http, request)
+    attempt = await take_call(http, call_id)
+    digest = sha256(request.encode()).hexdigest()
+    record = f"holbuild-action-result-v1\nspec={digest}\nstatus=failed\nfailure=memory_refused\nwall-ms=10\n"
+    assert (await complete(http, attempt, record)).status_code == 409
+    heartbeat = await http.post(f"{attempt_path(call_id, attempt)}/heartbeat", headers=WORKER)
+    assert heartbeat.status_code == 200
+    assert (await send_frame(http, call_id, attempt, 0)).json() == {"cursor": 1}
+    assert (await finish(http, call_id, attempt)).json()["state"] == "done"
+
+
+async def test_call_lease_rejects_ordinary_heartbeat(http: httpx.AsyncClient, point: Point) -> None:
+    call_id = await start_call(http, point.request("wrong-heartbeat-route"))
+    attempt = await take_call(http, call_id)
+    assert (await http.post(f"/v1/work/{attempt}/heartbeat", headers=WORKER)).status_code == 409
+    assert (await http.post(f"{attempt_path(call_id, attempt)}/heartbeat", headers=WORKER)).status_code == 200
+
+
+async def test_call_leases_ignore_ordinary_outline_and_publication(
+    http: httpx.AsyncClient,
+    point: Point,
+    coordinator: Coordinator,
+) -> None:
+    call_id = await start_call(http, point.request("wrong-build-hints"))
+    attempt = await take_call(http, call_id)
+    assert (await http.post(f"/v1/work/{attempt}/outlined", headers=WORKER)).status_code == 204
+    assert (await http.post(f"/v1/work/{attempt}/published", json={"ok": True}, headers=WORKER)).status_code == 204
+    async with coordinator.engine.connect() as conn:
+        stamps = await conn.execute(
+            sa.text("SELECT outlined_at, published_at FROM attempts WHERE attempt_token = :token"),
+            {"token": UUID(attempt)},
+        )
+        assert stamps.one() == (None, None)
+
+
+async def test_delayed_call_heartbeat_preserves_a_new_lease(http, point, coordinator: Coordinator, monkeypatch) -> None:
+    call_id = await start_call(http, point.request("delayed-heartbeat"))
+    lease = await call_claim(http, worker="same-worker")
+    assert lease.status_code == 200
+    token = lease.json()["attempt_token"]
+    await submit(http, ["new-build"])
+    started, resume = asyncio.Event(), asyncio.Event()
+    stop_requested = coordinator.calls.stop_requested
+
+    async def delayed_stop(call_id: UUID, attempt_token: UUID) -> bool:
+        started.set()
+        await resume.wait()
+        return await stop_requested(call_id, attempt_token)
+
+    monkeypatch.setattr(coordinator.calls, "stop_requested", delayed_stop)
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        heartbeat = tasks.create_task(http.post(f"{attempt_path(call_id, token)}/heartbeat", headers=WORKER))
+        await started.wait()
+        new = await coordinator.claim(["standard"], "same-worker")
+        assert new is not None
+        resume.set()
+    assert heartbeat.result().status_code == 200
+    assert (await http.post(f"/v1/work/{new.attempt_token}/heartbeat", headers=WORKER)).status_code == 200
+
+
+async def test_expired_call_holds_for_the_saver_again(http, point, coordinator: Coordinator) -> None:
+    call_id = await start_call(http, point.request("fresh-saver-hold"))
+    attempt = await take_call(http, call_id)
+    async with coordinator.engine.begin() as conn:
+        await conn.execute(
+            sa.text("UPDATE actions SET ready_at = now() - interval '2 seconds' WHERE batch_id = :id"),
+            {"id": UUID(call_id)},
+        )
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    await expire(coordinator, attempt, previous_image=False)
+    assert (await call_claim(http, "other-host")).status_code == 204
+    await take_call(http, call_id)
+
+
+async def test_cross_process_collection_returns_the_cursor_of_a_concurrent_late_commit(
+    http, replica, point, coordinator: Coordinator
+) -> None:
+    call_id = await start_call(http, point.request("collect-race"))
+    attempt = await take_call(http, call_id)
+    assert (await send_frame(http, call_id, attempt, 0)).json() == {"cursor": 1}
+    assert (await finish(http, call_id, attempt)).json()["cursor"] == 1
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        async with lock_call(coordinator, call_id) as (observer, blocker):
+            append = tasks.create_task(send_frame(replica, call_id, attempt, 1))
+            writer = await blocked_by(observer, blocker)
+            acknowledgement = tasks.create_task(collect(http, call_id, 1))
+            await blocked_by(observer, writer)
+    assert append.result().json() == {"cursor": 2}
+    assert acknowledgement.result().json() == {"cursor": 2, "collected": False}
+    assert (await follow(replica, call_id, 1))[0]["attempt_token"] == attempt
+
+    assert (await collect(http, call_id, 2)).json() == {"cursor": 2, "collected": True}
+    assert (await collect(replica, call_id, 2)).json() == {"cursor": 2, "collected": True}
+    refused = await send_frame(replica, call_id, attempt, 2)
+    assert refused.status_code == 410 and refused.json()["detail"] == "call_collected"
+    assert await start_call(replica, point.request("collect-race")) == call_id
+    assert (await call_claim(http)).status_code == 204
+    assert (await http.get("/v1/calls/metrics", headers=CLIENT)).json()["result_rows"] == 0
+    assert (await follow(http, call_id))[0]["collected"]
+    assert (await http.get(f"/v1/batches/{call_id}", headers=CLIENT)).json()["state"] == "done"
+
+
+async def test_retention_keeps_results_over_an_hour_and_sweep_releases_pins(
+    http, point, coordinator: Coordinator
+) -> None:
+    call_id = await start_call(http, point.request("retention"))
+    attempt = await take_call(http, call_id)
+    await send_frame(http, call_id, attempt, 0)
+    await finish(http, call_id, attempt)
+    gone = str(uuid4())
+    params = {"call_ids": [call_id, gone]}
+    async with coordinator.engine.begin() as conn:
+        await conn.execute(
+            sa.text(
+                "UPDATE batches SET created_at = now() - interval '2 hours', ended_at = now() - interval '2 hours'"
+            ),
+        )
+    await coordinator.delete_expired()
+    assert (await follow(http, call_id))[0]["type"] == "frame"
+    assert (await http.post("/v1/call-work/pins", json=params, headers=WORKER)).json() == {"release": [gone]}
+
+    async with coordinator.engine.begin() as conn:
+        await conn.execute(sa.text("UPDATE batches SET created_at = now() - interval '8 days'"))
+    await coordinator.delete_expired()
+    assert (await http.get(f"/v1/calls/{call_id}/follow", headers=CLIENT)).status_code == 404
+    assert (await http.get("/v1/calls/metrics", headers=CLIENT)).json()["result_rows"] == 0
+    assert (await http.post("/v1/call-work/pins", json=params, headers=WORKER)).json() == {"release": [call_id, gone]}
+
+
+@pytest.mark.parametrize("field", ["file", "deps"])
+@pytest.mark.parametrize("replace_handle", [False, True])
+async def test_a_stale_identity_is_refused_before_submit(http, point, field: str, replace_handle: bool) -> None:
+    changed = {field: "c" * 64}
+    selector = replace(point, **changed) if replace_handle else point
+    response = await http.post("/v1/calls", content=selector.request("stale", **changed), headers=CLIENT)
+    assert response.status_code == 409 and response.json()["detail"] == "stale_handle"
+    counts = (await http.get("/v1/calls/metrics", headers=CLIENT)).json()
+    assert counts["stale_handle"] == 0 and counts["stale_submissions"] == 1
+
+
+async def test_a_handle_without_a_lease_counts_as_a_stale_submission(http, point) -> None:
+    request = point.request("legacy-handle").replace(f"\tlease={point.attempt}", "")
+    response = await http.post("/v1/calls", content=request, headers=CLIENT)
+    assert response.status_code == 409 and response.json()["detail"] == "stale_handle"
+    counts = (await http.get("/v1/calls/metrics", headers=CLIENT)).json()
+    assert counts["stale_handle"] == 0 and counts["stale_submissions"] == 1
+
+
+async def forget_point(coordinator: Coordinator, point: Point) -> None:
+    async with coordinator.engine.begin() as conn:
+        await conn.execute(
+            sa.text("UPDATE actions SET display_timings = display_timings - :lease WHERE batch_id = :batch"),
+            {"lease": point.attempt, "batch": UUID(point.batch)},
+        )
+
+
+async def test_placement_revalidates_the_anchor_and_records_a_stale_call(http, point, coordinator: Coordinator) -> None:
+    call_id = await start_call(http, point.request("stale-placement"))
+    await forget_point(coordinator, point)
+    assert (await call_claim(http)).status_code == 204
+    assert (await follow(http, call_id))[0]["outcome"] == "stale_handle"
+    counts = (await http.get("/v1/calls/metrics", headers=CLIENT)).json()
+    assert counts["stale_handle"] == 1 and counts["stale_submissions"] == 0
+
+
+@pytest.mark.parametrize("cancel_resource", ["calls", "batches"])
+async def test_memory_refusal_releases_the_target_and_cancel_waits_for_the_drain(
+    http,
+    point,
+    coordinator: Coordinator,
+    cancel_resource: str,
+) -> None:
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    assert (await call_claim(http, kind="check")).status_code == 204
+    call_id = await start_call(http, point.request("off-host"))
+    assert (await call_claim(http, "elsewhere", tier="high")).status_code == 204
+    assert (await call_claim(http, "saver", kind="check", memory_short=True)).status_code == 204
+    attempt = await take_call(http, call_id, "elsewhere")
+    assert (await http.post(f"/v1/{cancel_resource}/{call_id}/cancel", headers=CLIENT)).json()["state"] == "running"
+    assert (await http.post(f"{attempt_path(call_id, attempt)}/heartbeat", headers=WORKER)).json()["stop"]
+    assert (await send_frame(http, call_id, attempt, 0)).json() == {"cursor": 1}
+    assert (await finish(http, call_id, attempt)).json()["state"] == "cancelled"
+    await collect(http, call_id, 1)
+    assert (await http.post("/v1/call-work/pins", json={"call_ids": [call_id]}, headers=WORKER)).json() == {
+        "release": [call_id]
+    }
+    counts = (await http.get("/v1/calls/metrics", headers=CLIENT)).json()
+    assert counts["off_host"] == counts["cancelled"] == 1
+
+
+async def test_memory_short_claim_is_refused_after_a_healthy_sibling_reports(
+    http: httpx.AsyncClient, point: Point, coordinator: Coordinator
+) -> None:
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    call_id = await start_call(http, point.request("refusing-check"))
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        async with lock_call(coordinator, call_id) as (observer, blocker):
+            claiming = tasks.create_task(call_claim(http, kind="check", memory_short=True, worker="refusing"))
+            await blocked_by(observer, blocker)
+            healthy = await http.post(
+                "/v1/work/report",
+                json={
+                    "tier": "standard",
+                    "worker": "healthy",
+                    "host": asdict(make_host_report("saver")),
+                    "idle": True,
+                    "kind": "check",
+                    "host_workers": 32,
+                },
+                headers=WORKER,
+            )
+            assert healthy.status_code == 204
+    assert claiming.result().status_code == 204
+    await take_call(http, call_id, "elsewhere")
+
+
+async def test_recent_call_grant_does_not_hide_build_starvation(
+    http: httpx.AsyncClient, point: Point, coordinator: Coordinator, caplog: pytest.LogCaptureFixture
+) -> None:
+    async with coordinator.engine.begin() as conn:
+        await conn.execute(
+            records.attempts.update()
+            .where(records.attempt_token == UUID(point.attempt))
+            .values(leased_at=sa.func.now() - timedelta(minutes=11))
+        )
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    await submit(http, ["starved-build"])
+    await coordinator.scale()
+    call_id = await start_call(http, point.request("starved-build"))
+    await take_call(http, call_id)
+
+    coordinator.clock = lambda: now + timedelta(minutes=10)
+    await coordinator.scale()
+    assert any(line.startswith("ready_starved ") for line in caplog.messages)
+
+
+async def test_check_claim_reaches_runnable_work_after_a_page_of_stale_points(
+    http, cache, point, coordinator: Coordinator
+) -> None:
+    former = await save_point(http, cache, "former-point")
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    assert (await call_claim(http, kind="check")).status_code == 204
+    for index in range(32):
+        await start_call(http, former.request(f"stale-{index}"))
+    await forget_point(coordinator, former)
+    request = point.request("next-page")
+    call_id = await start_call(http, request + f"producer-module={spec('producer')} Solver.uo Solver.uo\n")
+    await take_call(http, call_id, kind="check")
+
+
+async def test_full_ordinary_room_keeps_the_saver_check_slot(
+    http, point, coordinator: Coordinator, fresh_rankings: None
+) -> None:
+    assert (await call_claim(http, kind="check")).status_code == 204
+    await submit(http, [f"filler-{index}" for index in range(32)])
+    for index in range(32):
+        assert await claim(http, worker=f"filler-{index}", host=asdict(make_host_report("saver"))) is not None, index
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    call_id = await start_call(http, point.request("above-ordinary-room"))
+    assert (await call_claim(http)).status_code == 204
+    assert (await call_claim(http, "elsewhere")).status_code == 204
+    await take_call(http, call_id, kind="check")
+
+
+async def test_batch_deadline_ends_only_pending_calls(http, point, coordinator: Coordinator) -> None:
+    active = await start_call(http, point.request("active-call"))
+    await take_call(http, active)
+    pending = await start_call(http, point.request("pending-call"))
+    async with coordinator.engine.begin() as conn:
+        await conn.execute(
+            sa.text("UPDATE batches SET created_at = now() - interval '2 days' WHERE id IN (:active, :pending)"),
+            {"active": UUID(active), "pending": UUID(pending)},
+        )
+    await coordinator.fail_overdue()
+    assert (await http.get(f"/v1/batches/{pending}", headers=CLIENT)).json()["state"] == "failed"
+    assert (await follow(http, pending))[0]["outcome"] == "failed"
+    assert (await http.get(f"/v1/batches/{active}", headers=CLIENT)).json()["state"] == "running"
+    assert (await coordinator.queue()).counts.ready_standard == 0
+    now = datetime.now(UTC)
+    summary = await coordinator.check_summary(now - timedelta(days=3), now)
+    assert summary.checks == 1
+
+
+async def test_ordinary_call_claim_respects_the_scale_in_line(http, point, coordinator: Coordinator) -> None:
+    coordinator.settings.warm_workers = 1
+    call_id = await start_call(http, point.request("ordinary-packing"))
+    released = coordinator.clock() + timedelta(seconds=1)
+    coordinator.clock = lambda: released
+    await coordinator.queue()
+    assert (await call_claim(http, "burst", tier="high", worker="burst-worker")).status_code == 204
+    await start_call(http, point.request("more-calls"))
+    await submit(http, ["ready-build"])
+    await coordinator.queue()
+    ordinary = await claim(
+        http, "high", worker="burst-worker", also_claim=["standard"], host=asdict(make_host_report("burst"))
+    )
+    assert ordinary is None
+    granted = await call_claim(http, "burst", tier="high", worker="burst-worker")
+    assert granted.status_code == 200 and granted.json()["call_id"] == call_id
+    assert granted.json()["off_host"]
+
+
+async def test_held_calls_do_not_keep_a_burst_worker_for_one_open_call(http, point, coordinator: Coordinator) -> None:
+    coordinator.settings.warm_workers = 1
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    call_id = await start_call(http, point.request("refused-for-memory"))
+    assert (await call_claim(http, kind="check", memory_short=True)).status_code == 204
+    assert (await call_claim(http, kind="check")).status_code == 204
+    await start_call(http, point.request("saver-held-a"))
+    await start_call(http, point.request("saver-held-b"))
+    assert (await coordinator.queue()).counts.ready_standard == 3
+
+    assert (await call_claim(http, "burst", tier="high", worker="burst-worker")).status_code == 204
+    coordinator.clock = lambda: now + timedelta(seconds=10)
+    granted = await call_claim(http, "burst", tier="high", worker="burst-worker")
+    assert granted.status_code == 200 and granted.json()["call_id"] == call_id
+
+
+async def test_burst_call_rechecks_open_work_after_waiting_for_its_lock(http, point, coordinator: Coordinator) -> None:
+    coordinator.settings.warm_workers = 1
+    call_id = await start_call(http, point.request("locked-call"))
+    second = await start_call(http, point.request("cancelled-call"))
+    released = coordinator.clock() + timedelta(seconds=5)
+    coordinator.clock = lambda: released
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        async with lock_call(coordinator, call_id) as (observer, blocker):
+            claiming = tasks.create_task(call_claim(http, "burst", tier="high"))
+            await blocked_by(observer, blocker)
+            cancelled = await http.post(f"/v1/calls/{second}/cancel", headers=CLIENT)
+            assert cancelled.status_code == 200
+    assert claiming.result().status_code == 204
+
+
+async def test_unknown_saver_is_excluded_from_locality_metrics(http, cache) -> None:
+    point = await save_point(http, cache, "unknown-saver", host=None)
+    call_id = await start_call(http, point.request("unknown-saver"))
+    attempt = await take_call(http, call_id)
+    tail = (await finish(http, call_id, attempt)).json()
+    assert tail["state"] == "done" and tail["outcome"] is None
+    counts = (await http.get("/v1/calls/metrics", headers=CLIENT)).json()
+    assert counts["on_host"] == counts["off_host"] == 0
+
+
+async def test_unheld_call_leases_use_the_interruption_allowance(http, point, coordinator: Coordinator) -> None:
+    coordinator.settings.max_attempts = 1
+    coordinator.settings.max_interruptions = 2
+    call_id = await start_call(http, point.request("lost-claim-answer"))
+    for _ in range(coordinator.settings.max_interruptions + 1):
+        granted = await call_claim(http, worker="same-worker")
+        assert granted.status_code == 200 and granted.json()["call_id"] == call_id
+        assert (await call_claim(http, worker="same-worker")).status_code == 204
+
+    assert (await follow(http, call_id))[0]["outcome"] == "failed"
+    async with coordinator.engine.connect() as conn:
+        charges = await conn.scalars(
+            sa.text("SELECT counted FROM attempts WHERE batch_id = :id ORDER BY leased_at"), {"id": UUID(call_id)}
+        )
+        assert charges.all() == ["interruption", "interruption", "attempt"]
+
+
+async def test_call_demand_starts_and_keeps_burst_capacity_without_warm_workers(
+    http, point, coordinator: Coordinator
+) -> None:
+    coordinator.settings.warm_workers = 0
+    coordinator.settings.max_burst_workers = 10
+    no_warm = coordinator.clock() + timedelta(minutes=3)
+    coordinator.clock = lambda: no_warm
+    call_id = await start_call(http, point.request("standard-capacity"))
+    pending = await coordinator.queue()
+    assert pending.counts.ready_standard == 1 and pending.counts.claimable_standard == 0
+    assert pending.desired_burst_workers == 1
+
+    granted = await call_claim(http, "burst", tier="high")
+    assert granted.status_code == 200 and granted.json()["call_id"] == call_id
+    running = await coordinator.queue()
+    assert running.counts.ready_standard == running.counts.waiting == running.counts.running_run == 0
+    assert running.counts.running_standard == running.desired_burst_workers == 1
+    await finish(http, call_id, granted.json()["attempt_token"])
+    assert (await coordinator.queue()).counts.running_standard == 0
+
+
+async def test_a_revoked_source_result_preserves_the_identity_of_its_saved_point(http) -> None:
+    batch = await submit(http, ["point"])
+    host = asdict(make_host_report("saver"))
+    lease = await claim(http, worker="source-worker", host=host)
+    assert lease is not None
+    point = Point(batch, lease["attempt_token"])
+    assert (await http.post(f"/v1/batches/{batch}/cancel", headers=CLIENT)).status_code == 200
+    record = result(
+        "point",
+        "failed",
+        "unavailable",
+        log=spec("log"),
+        proof_attempt="4EE47A86620A764F",
+        proof_source=f"{point.file} {point.deps}",
+    )
+    assert (await complete(http, point.attempt, record)).status_code == 200
+    call_id = await start_call(http, point.request("late-source"))
+    await take_call(http, call_id)

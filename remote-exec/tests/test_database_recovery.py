@@ -14,7 +14,7 @@ import sqlalchemy as sa
 from sqlalchemy.engine import Dialect, URL
 from sqlalchemy.pool import AsyncAdaptedQueuePool, ConnectionPoolEntry
 
-from helpers import CLIENT, make_settings, post_claim, submit
+from helpers import CLIENT, make_settings, notify_backend, post_claim, submit
 from remote_exec.app import create_app
 from remote_exec.coordinator import Coordinator
 
@@ -109,6 +109,20 @@ async def finishes(task: asyncio.Task[None], seconds: float) -> None:
     done, _ = await asyncio.wait([task], timeout=seconds)
     assert done, "operation still holds the pool slot"
     await task
+
+
+async def test_call_listener_resubscribes_after_a_silent_disconnect(
+    coordinator: Coordinator,
+    database_proxy: ProxiedCoordinator,
+) -> None:
+    async with asyncio.TaskGroup() as group:
+        listener = group.create_task(database_proxy.coordinator.calls.listen())
+        try:
+            pid = await notify_backend(coordinator)
+            database_proxy.proxy.blackhole_existing_connections()
+            assert await notify_backend(coordinator, previous=pid, timeout_s=12) != pid
+        finally:
+            listener.cancel()
 
 
 async def test_claim_and_batch_requests_recover_from_silent_pool_connections(

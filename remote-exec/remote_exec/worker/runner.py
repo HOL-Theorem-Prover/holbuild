@@ -40,6 +40,7 @@ MIN_CHECKOUT_RELEASE = (0, 15, 34)
 MIN_ANSWER_BEFORE_UPLOAD_RELEASE = (0, 15, 41)
 MIN_CONE_RECORD_RELEASE = (0, 15, 53)
 MIN_INLINE_RELEASE = (0, 15, 55)
+MIN_PROBE_LEASE_RELEASE = (0, 15, 71)
 DRAINING = "the worker is draining"
 DEFAULT_MAX_HEAP_MB = 12000
 CACHE_MIN_FREE_GB = 16
@@ -612,11 +613,12 @@ def _start_action(
 ) -> _StartedAction:
     spec = claim.spec_sha256
     version = head.version
+    release = tuple(map(int, version.split(".")))
     result = os.path.join(scratch, "result")
     # A corrupt body must go through exec-action's normal spec fetch and retry.
     spec_file: str | None = None
     if (
-        tuple(map(int, version.split("."))) >= MIN_SPEC_FILE_RELEASE
+        release >= MIN_SPEC_FILE_RELEASE
         and hashlib.sha256(head.text).hexdigest() == spec
     ):
         spec_file = os.path.join(scratch, "spec")
@@ -624,7 +626,7 @@ def _start_action(
             file.write(head.text)
     # exec-action puts these in its blob store before it looks for them in the remote cache.
     blob_files: list[str] = []
-    if tuple(map(int, version.split("."))) >= MIN_INLINE_RELEASE:
+    if release >= MIN_INLINE_RELEASE:
         try:
             for blob in claim.inline:
                 if blob.sha256 != spec:
@@ -639,6 +641,10 @@ def _start_action(
     heap_mb = effective_max_heap(args, max_heap_mb) or args.max_heap or DEFAULT_MAX_HEAP_MB
     stepped = time.monotonic()
     env = exec_action_env(version=version, discovery_config=releases.discovery_config)
+    if release >= MIN_PROBE_LEASE_RELEASE:
+        env["HOLBUILD_PROBE_LEASE"] = claim.attempt_token
+    else:
+        env.pop("HOLBUILD_PROBE_LEASE", None)
 
     @contextlib.contextmanager
     def starting() -> Iterator[telemetry.PendingStart | None]:

@@ -379,11 +379,13 @@ fun probe_inputs tc (action : Base.theory_action) =
      String.concatWith ";" (case !TheoryCache.tool_cache_dir of SOME dir => tree_digest dir | NONE => []) ::
      map HolbuildHash.file_sha256 (!TheoryCache.scratch_input_paths))
 
+val probe_lease_env = "HOLBUILD_PROBE_LEASE"
+
 (* HOME is the host's own only where the action runs in a private home. *)
 fun probe_plumbing () =
   ["TMPDIR=", "TMP=", "TEMP=", "PWD=", "OLDPWD=", "_=", "HOLBUILD_ACTION_ROOT=",
    "HOLBUILD_TOOL_CACHE_DIR=", "HOLBUILD_SCRATCH_INPUT=", "HOLBUILD_EARLY_FAILURE=",
-   "HOLBUILD_SOURCE_LOAD_CONTEXT=", Base.report_missing_loads_env ^ "="] @
+   "HOLBUILD_SOURCE_LOAD_CONTEXT=", Base.report_missing_loads_env ^ "=", probe_lease_env ^ "="] @
   (if HolbuildActionSandbox.active () then ["HOME="] else []) @
   HolbuildPlanRecord.execution_env_prefixes
 
@@ -1004,7 +1006,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked early_f
     val source_hash = HolbuildHash.string_sha256 original_source
     val family = probe_family deps_key source_hash
     val probe_attempt = if ProofSetup.probe_points_enabled policy then Base.probe_attempt_id () else ""
-    val _ = Base.proof_footer_written := false
+    val _ = Base.proof_source := NONE
     fun tactic_span decl first last = String.concatWith ":" (map Int.toString [decl, first, last])
     fun state_depth path depth =
       case saved_parent path of SOME parent => state_depth parent (depth + 1) | NONE => depth
@@ -1034,7 +1036,8 @@ fun run_theory_action_once check_cancelled observe_child observe_checked early_f
                                    tactic_span theorem_start tactic_start tactic_end) boundaries @
                             map (fn ({definition_start, tactic_start, tactic_end, ...} : HolbuildTheoryCheckpoints.termination) =>
                                    tactic_span definition_start tactic_start tactic_end) termination_diagnostics),
-                       "attempt=" ^ probe_attempt]))
+                       "attempt=" ^ probe_attempt,
+                       "lease=" ^ getOpt (OS.Process.getEnv probe_lease_env, "")]))
       else ()
     val termination_repl = ProofSetup.termination_repl_output policy (SOME timeout_marker)
     fun clear_termination_repl () = Option.app Base.remove_checkpoint termination_repl
@@ -1262,7 +1265,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked early_f
             (HolbuildBoundedOutput.text (out, footer);
              TextIO.closeOut out;
              refresh_current_log ();
-             Base.proof_footer_written := true;
+             Base.proof_source := SOME (source_hash, deps_key);
              Base.remove_file execution_path)
             handle e => ((TextIO.closeOut out handle _ => ()); raise e)
           end
