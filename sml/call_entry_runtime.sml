@@ -62,23 +62,22 @@ fun bind name =
      handle Fail _ => raise Fail ("could not bind call entry " ^ name ^ ":\n" ^ !messages)) ()
   end
 
+exception StateUnavailable of string
+
 fun load_state () =
   let
     (* Keep the compiled transport across the namespace restore. The
        solver and point are bound together against the restored HOL types. *)
     val ns = PolyML.globalNameSpace
     val bridge = valOf (#lookupStruct ns "HolbuildCallEntry")
-    val paths = String.tokens (fn c => c = #"\n") (read_file "chain")
+    val paths = map (valOf o String.fromString) (String.tokens (fn c => c = #"\n") (read_file "chain"))
   in
-    PolyML.SaveState.loadHierarchy (map (valOf o String.fromString) paths);
+    (PolyML.SaveState.loadHierarchy paths handle Fail msg => raise StateUnavailable msg);
     #enterStruct ns ("HolbuildCallEntry", bridge)
   end
 
 fun run () =
   let
-    val _ = load_state ()
-    val owner = Thread.self ()
-    val _ = Signal.signal (Posix.Signal.int, Signal.SIG_HANDLE (fn _ => Thread.interrupt owner))
     val sock = UnixSock.Strm.socket ()
     val fd = valOf (Posix.FileSys.iodToFD (Socket.ioDesc sock))
     val _ = prevent_socket_inheritance fd
@@ -99,6 +98,10 @@ fun run () =
       else raise Thread.Interrupt
     fun run_entry () =
       let
+        val _ = load_state ()
+        val owner = Thread.self ()
+        val _ = Signal.signal (Posix.Signal.int, Signal.SIG_HANDLE (fn _ => Thread.interrupt owner))
+        val _ = send_frame "hello" (SysWord.toString (Posix.Process.pidToWord (Posix.ProcEnv.getpid ())))
         val names = String.tokens (fn c => c = #"\n") (read_file "modules")
         val _ = List.app (fn name => ignore (PolyML.SaveState.loadModule (OS.Path.concat ("files", name)))) names
         val _ = send_frame "loaded" ""
@@ -110,9 +113,10 @@ fun run () =
         serial (fn () => send_frame "done" "")
       end
   in
-    send_frame "hello" (SysWord.toString (Posix.Process.pidToWord (Posix.ProcEnv.getpid ())));
     (run_entry ()
      handle Thread.Interrupt => serial (fn () => send_frame "interrupted" "")
+          | StateUnavailable msg =>
+              send_frame "unavailable" ("could not restore saved call state: " ^ msg)
           | e => serial (fn () => send_frame "error" (General.exnMessage e)));
     Socket.shutdown (sock, Socket.NO_SENDS);
     OS.Process.exit OS.Process.success

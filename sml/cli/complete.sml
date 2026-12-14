@@ -85,11 +85,28 @@ fun command name : command =
 
 fun lookup key pairs = Option.map #2 (List.find (fn (k, _) => k = key) pairs)
 
+fun select_command "call" words =
+      (let
+        val build = command "build"
+        val (_, words, _) = HolbuildCliOptions.parse_cooperation_options words
+        val (_, args, _) = HolbuildCliOptions.parse_global_options words
+      in
+        case args of
+            "--request" :: _ => command "call"
+          | [] => {flags = #flags build, valued = ("--request", Nothing) :: #valued build,
+                   operands = #operands build}
+          | _ => build
+      end
+      handle HolbuildCliOptions.Error _ => command "build")
+  | select_command word _ =
+      command (if List.exists (fn name => name = word) HolbuildNames.command_names
+               then word else "build")
+
 (* Options before any command word are build's: holbuild runs `build` then. *)
 fun valued_option command_opt word =
   case lookup word (global_valued @ hidden_valued) of
       SOME names => SOME names
-    | NONE => lookup word (#valued (command (Option.getOpt (command_opt, "build"))))
+    | NONE => lookup word (#valued (Option.getOpt (command_opt, command "build")))
 
 (* The command the finished words select (a first operand that is no command
    is a build target), what the last of them leaves to complete if it is an
@@ -112,10 +129,7 @@ fun scan words =
           else
             case command of
                 SOME _ => loop command NONE source_dir rest
-              | NONE =>
-                  loop (SOME (if List.exists (fn name => name = word) HolbuildNames.command_names
-                              then word else "build"))
-                       NONE source_dir rest
+              | NONE => loop (SOME (select_command word rest)) NONE source_dir rest
   in
     loop NONE NONE NONE words
   end
@@ -169,10 +183,10 @@ fun names_for names =
     | Commands => HolbuildNames.command_names
     | _ => project_names (HolbuildProject.discover ()) names handle _ => []
 
-fun options command_opt =
+fun options (command_opt : command option) =
   global_flags @ map #1 global_valued @ ["--help"] @
   (case command_opt of
-       SOME name => #flags (command name) @ map #1 (#valued (command name))
+       SOME {flags, valued, ...} => flags @ map #1 valued
      | NONE => ["--version"])
 
 fun candidates words =
@@ -200,7 +214,7 @@ fun candidates words =
             else
               case command_opt of
                   NONE => names_for Commands @ names_for Targets
-                | SOME name => names_for (#operands (command name))
+                | SOME selected => names_for (#operands selected)
     val matching =
       Redblackset.listItems
         (Redblackset.addList (Redblackset.empty String.compare,

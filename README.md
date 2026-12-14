@@ -614,7 +614,8 @@ payloads.
 - `completed` when the entry returned. This is the only zero exit status.
 - `cancelled` on SIGTERM, `interrupted` on SIGINT, or `limit` on wall expiry.
 - `unavailable WHY` when the named generation never saved a state or its
-  saved hierarchy or theory modules are missing.
+  saved hierarchy or theory modules are missing, or the current HOL
+  executable cannot restore the hierarchy.
 - `failed WHY` when the runtime could not start, the solver raised, or HOL exited early.
 
 A call waits while the saver has marked the named generation as pending.

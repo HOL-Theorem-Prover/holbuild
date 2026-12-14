@@ -274,6 +274,7 @@ fun serve stop dir channel results report report_error admitted reap_writers (pr
         | "checked" => record tag text
         | "done" => terminal := SOME Completed
         | "interrupted" => terminal := SOME Interrupted
+        | "unavailable" => terminal := SOME (Unavailable text)
         | "error" => terminal := SOME (Failed text)
         | _ => raise Fail ("unknown call frame: " ^ tag)
     fun drain eof_by =
