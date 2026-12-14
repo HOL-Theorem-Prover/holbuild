@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import AbstractAsyncContextManager, ExitStack
 import time
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
@@ -27,6 +28,7 @@ from helpers import (
     complete,
     complete_built,
     input_key,
+    make_host_report,
     result,
     seed_layered_batch,
     spec,
@@ -346,6 +348,57 @@ async def test_a_ready_build_waits_for_a_claim_ahead_of_a_higher_priority_of_any
         )
     claimed = await claim_ahead(http, "high", also_claim=["standard"])
     assert claimed is not None and claimed["theory"] == "pkg:s"
+
+
+async def test_stale_ahead_ordering_still_grants_an_available_ready_build(
+    http: httpx.AsyncClient, coordinator: Coordinator, remote_exec_engine: AsyncEngine
+) -> None:
+    coordinator.settings.claim_ranking_seconds = 3600
+    await submit(http, ["parent", "child"], [("child", "parent")], speculative_loading=1, priority=2)
+    parent = await claim_named(http, "parent")
+    await submit(http, ["warm"], priority=3)
+    warm = await claim_ahead(http)
+    assert warm is not None and warm["theory"] == "pkg:warm"
+    await submit(http, ["ready"], priority=1)
+    assert (await http.post(f"/v1/work/{parent}/outlined", headers=WORKER)).status_code == 204
+
+    reads = 0
+
+    def count(
+        _conn: sa.engine.Connection, _cursor: sa.engine.interfaces.DBAPICursor, statement: str,
+        _parameters: sa.engine.interfaces._DBAPIAnyExecuteParams, _context: sa.engine.ExecutionContext,
+        _executemany: bool,
+    ) -> None:
+        nonlocal reads
+        reads += "WITH RECURSIVE outlined AS" in statement
+
+    async with remote_exec_engine.begin() as other:
+        assert await other.scalar(sql.LOCK_KEY, {"key": input_key("child"), "spec": spec("child")})
+        with sql_listener(remote_exec_engine.sync_engine, "before_cursor_execute", count):
+            claimed = await claim_ahead(http)
+    assert claimed is not None and claimed["theory"] == "pkg:ready"
+    assert reads == 0
+
+
+async def test_empty_ahead_ordering_refreshes_the_burst_scale_in_line(
+    http: httpx.AsyncClient, coordinator: Coordinator
+) -> None:
+    coordinator.settings.claim_ranking_seconds = 3600
+    burst = ["high", "standard"]
+    await submit(http, ["a", "b", "x", "y", "z"], [("x", "a"), ("y", "b"), ("z", "b")], speculative_loading=1)
+    first = asdict(make_host_report("first", rank=1))
+    parent = await claim(http, "high", "b", also_claim=["standard"], host=first)
+    assert parent is not None and parent["theory"] == "pkg:b"
+    assert await claim(http, "high", "a", also_claim=["standard"], host=first)
+    for worker in ("a", "b", "spare"):
+        coordinator.report_worker("first", worker, burst, ahead=True)
+    ahead = await claim_ahead(http)
+    assert ahead is not None and ahead["theory"] == "pkg:x"
+    token = parent["attempt_token"]
+    assert (await http.post(f"/v1/work/{token}/outlined", headers=WORKER)).status_code == 204
+    tail = asdict(make_host_report("tail", rank=1))
+    claimed = await claim(http, "high", "tail", also_claim=["standard"], host=tail, ahead=True)
+    assert claimed is not None and claimed["theory"] in ("pkg:y", "pkg:z")
 
 
 async def test_a_child_another_batch_is_building_is_not_claimed_ahead_and_is_done_with_that_build(

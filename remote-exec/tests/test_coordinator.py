@@ -2498,9 +2498,9 @@ async def test_a_disconnected_ahead_claim_after_candidates_read_leases_nothing(
     disconnected = False
     ahead_candidates = coordinator._ahead_candidates
 
-    async def queued() -> Any:
+    async def queued(host: str | None = None, *, for_ordering: bool = False) -> models.AheadRead | None:
         reading.set()
-        return await ahead_candidates()
+        return await ahead_candidates(host, for_ordering=for_ordering)
 
     async def gone() -> bool:
         return disconnected

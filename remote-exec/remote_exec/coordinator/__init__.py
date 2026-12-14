@@ -543,6 +543,7 @@ class _ClaimPolling:
     deadline: float
     ahead: bool
     wake: asyncio.Future[Wake | None] | None
+    seen_ahead: int | None = None
 
     def remaining(self) -> float:
         return self.deadline - self.loop.time()
@@ -1021,10 +1022,11 @@ class Coordinator:
         ctx = polling.ctx
         reading = polling.tracking.reading
         seen = self._claim_generation(ctx.kind, ctx.host_id, ahead=polling.ahead)
-        # Refresh ahead candidates before evaluating the scale-in line.
         read = None
         if polling.ahead and self._has_claim_room(ctx.host_id, ctx.kind, self.clock()):
-            read = await self._ahead_candidates()
+            ordering = polling.seen_ahead is None or polling.seen_ahead == seen[1]
+            polling.seen_ahead = seen[1]
+            read = await self._ahead_candidates(ctx.host_id, for_ordering=ordering)
             if await self._disconnected(ctx):
                 return _ClaimResult()
         rank = self._waiter_rank(reading.tiers, ctx.host_id, reading.rank)
@@ -1076,11 +1078,16 @@ class Coordinator:
         )
         claimed, held_until = await self._claim(claim_tiers, ctx, outranked) if claim_tiers else (None, None)
         # Builds left for their holders still rank before claims ahead.
-        if claimed is None and read is not None and ahead_tiers and held_until is None:
-            if await self._disconnected(ctx):
-                return None
-            claimed = await self._claim_ahead(read, ahead_tiers, ctx, kept=kept)
-        return _ClaimResult(claimed, held_until)
+        if claimed is not None or read is None or held_until is not None:
+            return _ClaimResult(claimed, held_until)
+        if await self._disconnected(ctx):
+            return None
+        if read.changes != self.ahead_changes:
+            read = await self._ahead_candidates(ctx.host_id)
+            ahead_tiers = self._eligible_tiers(reading.tiers, rank, wake, ahead_only=True)
+        if read is None or not self._has_claim_room(ctx.host_id, ctx.kind, self.clock()):
+            return _ClaimResult()
+        return _ClaimResult(await self._claim_ahead(read, ahead_tiers, ctx, kept=kept))
 
     async def _wait_for_claim(
         self,
@@ -1882,22 +1889,23 @@ class Coordinator:
             limit=MAX_LEASE_HOSTS,
         )
 
-    async def _ahead_candidates(self) -> AheadRead:
-        """The last read of AHEAD_CANDIDATES if it began after this call, or if it is younger than
-        ``claim_ranking_seconds`` and began after the last _ahead_changed; else a new one. A read is made under
-        ``ahead_lock``, and the calls that waited for it take it: claims arriving together read once, not once each
-        in turn."""
+    async def _ahead_candidates(self, host: str | None = None, *, for_ordering: bool = False) -> AheadRead | None:
         loop = asyncio.get_running_loop()
         called = loop.time()
         async with self.ahead_lock:
             read = self.ahead_read
-            if read is not None and (
-                read.at >= called
-                or (read.changes == self.ahead_changes and loop.time() - read.at < self.settings.claim_ranking_seconds)
+            if (
+                read is not None
+                and (for_ordering or read.changes == self.ahead_changes)
+                and (read.at >= called or loop.time() - read.at < self.settings.claim_ranking_seconds)
             ):
                 return read
-            at, changes = loop.time(), self.ahead_changes
+            if not self._has_claim_room(host, "ordinary", self.clock()):
+                return None
             async with self.engine.connect() as conn:
+                if not self._has_claim_room(host, "ordinary", self.clock()):
+                    return None
+                at, changes = loop.time(), self.ahead_changes
                 rows = (
                     await conn.execute(
                         sql.AHEAD_CANDIDATES,
