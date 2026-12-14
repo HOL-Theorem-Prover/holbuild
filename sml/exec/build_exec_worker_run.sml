@@ -97,7 +97,7 @@ fun base_loaded_modules {check_cancelled, record_phase} (tc : HolbuildToolchain.
                 handle e => (end_wait (); raise e)
             in
               if null modules then raise Base.Error "the toolchain's base state reported no loaded modules" else ();
-              Base.write_text cached (KV.render modules);
+              Base.write_manifest cached modules;
               modules
             end
   in

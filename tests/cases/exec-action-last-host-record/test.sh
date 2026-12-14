@@ -85,8 +85,11 @@ worker() {
 host_a=${HOLBUILD_LAYOUT_SHARED:-$tmpdir/host-a}
 host_b=$tmpdir/host-b
 
-# Start two cold workers against the same toolchain files. The second must
-# wait for the first worker's publication without trying to admit a probe.
+has_shared_toolchain_cache() {
+  [[ -n ${HOLBUILD_LAYOUT_SHARED:-} && ! -L "$HOLBUILD_LAYOUT_SHARED/hol-toolchains" ]]
+}
+
+# The second worker must wait for publication without trying to admit a probe.
 cold_base_state() {
   local coop=$tmpdir/base-cooperate keep_pids=${#server_pids[@]}
   mkdir "$coop"
@@ -153,7 +156,7 @@ export_t() {
   exec_action_client action-spec --upload "${@:2}" TTheory > "$batch"
   spec=$(action_field "$batch" rec:ATheory 4)
   if [[ -n "$spec" ]]; then
-    if [[ "$1" == v1 && -n ${HOLBUILD_LAYOUT_SHARED:-} && ! -L "$HOLBUILD_LAYOUT_SHARED/hol-toolchains" ]]; then
+    if [[ "$1" == v1 ]] && has_shared_toolchain_cache; then
       cold_base_state
     else
       worker "a-$1" "$host_a"
@@ -256,7 +259,7 @@ write_t "FAIL_TAC \"first failure\""
 export_t v1
 worker v1 "$host_a"
 expect_exec_action v1 1 "status=failed" "failure=proof"
-if [[ -n ${HOLBUILD_LAYOUT_SHARED:-} && ! -L "$HOLBUILD_LAYOUT_SHARED/hol-toolchains" ]]; then
+if has_shared_toolchain_cache; then
   [[ -n "$(exec_action_phase_ms v1 baseload)" && -z "$(exec_action_phase_ms v1 baseprobe)" &&
      -z "$(exec_action_phase_ms v1 baselock)" ]]
 fi
