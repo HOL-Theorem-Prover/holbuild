@@ -1112,8 +1112,7 @@ fun fill_module_store_before_child {root, tc, wanted} =
                 val {fetched, published, ...} =
                   fill_module_store remote root tc wanted (Time.+ (Time.now (), module_writer_budget))
               in
-                if fetched + published > 0 andalso not (HolbuildRemoteCache.read_only remote)
-                then fill () else ()
+                if fetched + published > 0 then fill () else ()
               end
         in
           fill ()

@@ -30,6 +30,8 @@ use_case_cache "$tmpdir/empty-cache"
 require_grep 'ATheory built' "$tmpdir/empty.log"
 
 # The curl shim records policy while libcurl uses real loopback requests.
+export HOLBUILD_TEST_WRITE_PROBE_HASH
+HOLBUILD_TEST_WRITE_PROBE_HASH=$(printf 'holbuild cache write probe\n' | sha256sum | cut -d' ' -f1)
 cat > "$tmpdir/shims/curl" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -50,10 +52,15 @@ while [[ $# -gt 0 ]]; do
     *) shift ;;
   esac
 done
-# CAS write probes can use a deadline under 100 seconds.
+valid_timeout() {
+  if [[ "$put" == 1 && "$url" == */cas/"$HOLBUILD_TEST_WRITE_PROBE_HASH" ]]; then
+    [[ "$max_time" =~ ^[0-9]{1,2}\.[0-9]{3}$ && "$max_time" != 0.000 ]]
+  else
+    [[ "$max_time" == 1800 ]]
+  fi
+}
 [[ "$connect_timeout" == 5 && "$speed_limit" == 1 && "$speed_time" == 30 ]] &&
-  { [[ "$max_time" == 1800 ]] ||
-    [[ "$put" == 1 && "$url" == */cas/* && "$max_time" =~ ^[0-9]{1,2}\.[0-9]{3}$ && "$max_time" != 0.000 ]]; } || {
+  valid_timeout || {
   echo "missing curl timeout policy" >&2
   exit 99
 }

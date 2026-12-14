@@ -8,7 +8,8 @@ source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
 server_pid=
-trap 'cleanup_pids TERM "$server_pid"; cleanup_temp_dir "$tmpdir"' EXIT
+module_deliver_pid=
+trap 'cleanup_pids TERM "$module_deliver_pid" "$server_pid"; cleanup_temp_dir "$tmpdir"' EXIT
 use_case_cache "$tmpdir/cache"
 project=$tmpdir/project
 write_simple_project "$project" theory-modules
@@ -165,7 +166,7 @@ export HOLBUILD_TEST_MODULE_MIN_MISSING=1
 rm -rf "$project/.holbuild" "$HOLBUILD_CACHE/actions" "$HOLBUILD_CACHE/blobs" "$module_cache"
 HOLBUILD_REMOTE_CACHE_URL=$remote_url build "$tmpdir/seed.log"
 module_action=$(grep -lE '^blob=[[:xdigit:]]+ file .*-B-[[:xdigit:]]+\.pmo$' "$tmpdir/remote/ac/"*)
-rm "$module_action"
+mv "$module_action" "$tmpdir/late-module-action"
 
 kernel=$(uname -s)
 for status in 405 403; do
@@ -173,6 +174,18 @@ for status in 405 403; do
   printf '%s\n' "$status" > "$tmpdir/control/ac-put-status"
   rm -rf "$project/.holbuild" "$HOLBUILD_CACHE/actions" "$HOLBUILD_CACHE/blobs" "$module_cache"
   : > "$request_log"
+  hits='hits=2 misses=1'
+  if [[ $status == 403 ]]; then
+    # The module becomes available between the first fetch and the refused PUT.
+    touch "$tmpdir/control/cas-put-enable"
+    (
+      wait_for_log_count '^PUT /cas/' "$request_log" 1 60 "$server_pid"
+      mv "$tmpdir/late-module-action" "$module_action"
+      touch "$tmpdir/control/cas-put-release"
+    ) &
+    module_deliver_pid=$!
+    hits='hits=3 misses=0'
+  fi
   printf '\n' >> "$project/src/DScript.sml"
   command=("$HOLBUILD_BIN" --cache-dir ../cache -j1 build --skip-checkpoints DTheory)
   if [[ $kernel == Linux ]]; then
@@ -181,6 +194,10 @@ for status in 405 403; do
   (cd "$project" && HOLBUILD_REMOTE_CACHE_URL=$remote_url HOLBUILD_CACHE_TRACE=1 \
     "${command[@]}") > "$tmpdir/readonly-$status.log" 2>&1 ||
     { cat "$tmpdir/readonly-$status.log" >&2; exit 1; }
+  if [[ -n $module_deliver_pid ]]; then
+    wait "$module_deliver_pid"
+    module_deliver_pid=
+  fi
   for name in A B C; do
     require_grep "^${name}Theory restored from cache$" "$tmpdir/readonly-$status.log"
   done
@@ -191,7 +208,7 @@ for status in 405 403; do
   zstd_count=$(awk '/^remote cache zstd / {n++} END {print n+0}' "$tmpdir/readonly-$status.log")
   put_count=$(awk '/^PUT / {n++} END {print n+0}' "$request_log")
   printf 'HTTP %s: writer=%s zstd=%s PUT=%s\n' "$status" "$writer_count" "$zstd_count" "$put_count"
-  require_grep 'module-cache hits=2 misses=1' "$log"
+  require_grep "module-cache $hits" "$log"
   [[ $kernel != Linux || $writer_count -eq 0 ]]
   [[ $zstd_count -eq 0 && $put_count -eq 1 ]]
 done

@@ -512,6 +512,23 @@ val _ = put three "cas-put-status" "403";
 val _ = RC.fail_closed := false;
 val _ = RC.probe_write_access probe (Time.+ (Time.now (), Time.fromSeconds 10));
 val _ = assert "an AC success does not suppress the CAS write-access probe" (RC.read_only probe);
+val _ = HolbuildRemoteCacheConfig.set_preferred_urls four;
+val backup_action = stored three "ac" theory_ac;
+val backup_bytes = HolbuildFileUtil.read_text backup_action;
+fun traffic node = OS.FileSys.fileSize (node_dir node ^ "/state/requests.log");
+val before_put = (traffic four, traffic three);
+val unreachable = RC.remote "http://127.0.0.1:1";
+fun unanswered () =
+  assert "no answer from the unreachable cache" (corrupt "failed" (fetch unreachable digest));
+val _ = unanswered ();
+val _ = unanswered ();
+val _ = assert "a remembered action refusal sends no PUT and leaves the backup intact"
+  ((case RC.publish_action_metadata actions theory_key metadata of
+        CB.Conflict detail => String.isSubstring "HTTP 405" detail
+      | _ => false) andalso (traffic four, traffic three) = before_put andalso
+   HolbuildFileUtil.read_text backup_action = backup_bytes);
+val _ = unanswered ();
+val _ = assert "a remembered refusal does not clear unanswered requests" (RC.tripped ());
 val _ = clear primary "cas-put-status";
 val _ = clear four "ac-put-status";
 val _ = clear three "cas-put-status";

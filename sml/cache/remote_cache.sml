@@ -432,19 +432,20 @@ fun remember_write_access endpoint access =
         SOME (Refused _) => ()
       | _ => write_accesses := Redblackmap.insert (!write_accesses, endpoint, access))
 
-fun put_status_within timeout headers {url, src} =
+fun put_status_within timeout observe headers {url, src} =
   let val endpoint = put_endpoint url
   in
     case write_access endpoint of
         Refused code => HolbuildHttp.Response code
       | _ =>
           let
-            val result =
+            val result = traced "PUT" url src (fn () =>
               if HolbuildRemoteCacheConfig.uses_libcurl () then
                 HolbuildHttp.put {url = url, src = src, headers = headers, timeout = timeout}
               else
-                cli_status timeout (curl_headers headers @ ["-T", src, "-o", "/dev/null"]) url
+                cli_status timeout (curl_headers headers @ ["-T", src, "-o", "/dev/null"]) url)
           in
+            observe result;
             (case result of
                  HolbuildHttp.Response code =>
                    if put_refused url code then remember_write_access endpoint (Refused code)
@@ -526,7 +527,7 @@ fun routed_status_using usable method probe urls path request =
     val read = method = "GET" orelse method = "HEAD"
     fun unanswered (HolbuildHttp.Failed _) = true
       | unanswered (HolbuildHttp.Response _) = false
-    fun ask node () = traced method node path (fn () => request node)
+    fun ask node () = if read then traced method node path (fn () => request node) else request node
     fun probed node result () =
       if method = "GET" andalso result = HolbuildHttp.Response 200 then ask node () else result
     fun probe_rest rest =
@@ -585,28 +586,32 @@ fun routed_status_using usable method probe urls path request =
 
 fun routed_status method urls path request = routed_status_using (fn _ => true) method request urls path request
 
-fun send_result method url request =
+fun send_result transport method url request =
   case begin_request () of
       NONE =>
         if !fail_closed then
           raise Unavailable (disabled_message ^ "; not sent: " ^ method ^ " " ^ redact_userinfo url)
         else NONE
-    | SOME admission =>
+    | SOME (admission as (generation, probe)) =>
         let
           val (answered_url, result) = request ()
             handle e =>
-              ((if #2 admission then
+              ((if probe then
                   record_transport_outcome admission (HolbuildHttp.Failed (General.exnMessage e))
                 else ());
                raise e)
         in
-          record_transport_outcome admission result;
+          (case transport result of
+               SOME outcome => record_transport_outcome admission outcome
+             | NONE => if probe then with_mutex transport_mutex (fn () =>
+                         if generation = !transport_generation then probe_in_flight := false else ())
+                       else ());
           if !fail_closed then require_answer method answered_url result else ();
           SOME (answered_url, result)
         end
 
 fun send method url path request =
-  Option.map #2 (send_result method url (fn () => (url, traced method url path request)))
+  Option.map #2 (send_result SOME method url (fn () => (url, traced method url path request)))
 
 (* exec-action's cache of one node, as each fleet host's own: a request it
    leaves without a usable answer (none at all, 429 or 5xx), as while that
@@ -682,18 +687,18 @@ fun retrying_one_node method urls attempt =
           end
     | _ => attempt ()
 
-fun send_urls_using usable method urls path request =
+fun send_urls_using transport usable method urls path request =
   let
     val probe = head_status_with (reads_revalidate ())
   in
-    send_result method (hd urls) (fn () =>
+    send_result transport method (hd urls) (fn () =>
       retrying_one_node method urls (fn () => routed_status_using usable method probe urls path request))
   end
 
-fun send_urls method urls path request = send_urls_using (fn _ => true) method urls path request
+fun send_urls method urls path request = send_urls_using SOME (fn _ => true) method urls path request
 
 fun curl_get_urls_by get usable {urls, dst, timeout} =
-  (case send_urls_using usable "GET" urls dst (fn url => get {url = url, dst = dst, timeout = timeout}) of
+  (case send_urls_using SOME usable "GET" urls dst (fn url => get {url = url, dst = dst, timeout = timeout}) of
         NONE => HolbuildCacheBackend.Miss
       | SOME (url, HolbuildHttp.Failed message) =>
           HolbuildCacheBackend.Corrupt ("GET " ^ redact_userinfo url ^ " failed: " ^ message)
@@ -724,14 +729,19 @@ fun with_write_urls [] _ = (NONE, HolbuildCacheBackend.Skipped)
       end
 
 fun curl_put_urls_at headers {urls, src} =
-  (case send_urls "PUT" urls src (fn url => put_status headers {url = url, src = src}) of
+  let
+    val observed = ref NONE
+    fun put url = put_status (fn result => observed := SOME result) headers {url = url, src = src}
+  in
+    case send_urls_using (fn _ => !observed) (fn _ => true) "PUT" urls src put of
         NONE => (NONE, HolbuildCacheBackend.Skipped)
       | SOME (url, HolbuildHttp.Failed message) =>
           (SOME url, HolbuildCacheBackend.Conflict ("PUT " ^ redact_userinfo url ^ " failed: " ^ message))
       | SOME (url, HolbuildHttp.Response code) =>
           (SOME url,
            if successful_put_code code then HolbuildCacheBackend.Published
-           else put_conflict url code))
+           else put_conflict url code)
+  end
   handle e as Unavailable _ => raise e
        | e => (NONE, HolbuildCacheBackend.Conflict (General.exnMessage e))
 
@@ -977,7 +987,7 @@ fun repair_action_replicas cache {key, text, attempts, should_replace} =
                   if not (should_replace (#manifest (metadata_manifest (File.read_text download)))) then ()
                   else if remaining = 0 then warning "entry still needs repair"
                   else
-                    (case request "PUT" upload (fn () => put_status [] {url = url, src = upload}) of
+                    (case put_status ignore [] {url = url, src = upload} of
                          HolbuildHttp.Response code =>
                            if successful_put_code code then loop (remaining - 1)
                            else if remaining > 1 then loop (remaining - 1)
@@ -1039,7 +1049,7 @@ fun refresh_action_replicas cache key metadata taken =
         else
           let
             val tmp = temp_path "action-replica-put"
-            fun put url = traced "PUT" url tmp (fn () => put_status_within replica_stall_seconds [] {url = url, src = tmp})
+            fun put url = put_status_within replica_stall_seconds ignore [] {url = url, src = tmp}
             fun skipped detail url =
               HolbuildStatus.cache_trace ("cache replica refresh skipped: " ^ redact_userinfo url ^ ": " ^ detail)
             fun report (url, HolbuildHttp.Response code) =
