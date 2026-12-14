@@ -28,6 +28,9 @@ integer = sa.Integer()
 boolean = sa.Boolean()
 tiers = sa.ARRAY(string)
 
+CALL_ACTION = "call"
+CALL_BATCH_MARK = "call"
+
 batch_id = sa.column("id", uuid)
 batch_checkout = sa.column("checkout", string)
 batch_mark = sa.column("check_mark", string)
@@ -69,6 +72,7 @@ action_descendants = sa.column("descendant_count", integer)
 action_remaining = sa.column("remaining_deps", integer)
 action_theory = sa.column("theory", string)
 action_tier = sa.column("tier", string)
+action_display_timings = sa.column("display_timings", JSONB())
 actions = sa.table(
     "actions",
     action_batch,
@@ -86,7 +90,7 @@ actions = sa.table(
     action_depth,
     action_last_claimed,
     sa.column("finished_at", ts),
-    sa.column("display_timings", JSONB()),
+    action_display_timings,
     sa.column("worker", string),
     action_descendants,
 )
@@ -326,6 +330,11 @@ class ExpiringLease(BaseModel):
 class LeaseIdentity(BaseModel):
     attempt_token: UUID
     batch_id: UUID
+
+
+class LeaseAction(BaseModel):
+    batch_id: UUID
+    input_key: str
 
 
 class ReadyAction(BaseModel):
@@ -747,7 +756,7 @@ async def record_revoked_result(
 async def published(conn: AsyncConnection, token: UUID, at: datetime, *, ok: bool) -> None:
     await conn.execute(
         attempts.update()
-        .where(attempt_token == token, attempt_published.is_(None))
+        .where(attempt_token == token, attempt_key != CALL_ACTION, attempt_published.is_(None))
         .values(
             published_at=at,
             published_ok=ok,
@@ -756,7 +765,7 @@ async def published(conn: AsyncConnection, token: UUID, at: datetime, *, ok: boo
 
 
 def live_lease(token: UUID) -> sa.Select[tuple[UUID]]:
-    return sa.select(lease_token).where(lease_token == token, lease_expiry > sa.func.now())
+    return sa.select(lease_token).where(lease_token == token, lease_key != CALL_ACTION, lease_expiry > sa.func.now())
 
 
 def outline_statement(token: UUID, *, reported: bool) -> sa.Select[tuple[UUID]]:
@@ -1110,6 +1119,7 @@ OVERDUE_BATCHES = sa.select(
     batch_failure,
 ).where(
     batch_state == sa.literal("running", literal_execute=True),
+    batch_mark.is_distinct_from(CALL_BATCH_MARK),
     sa.or_(_batch_global_due, batch_deadline <= sa.func.now()),
 )
 
@@ -1171,6 +1181,7 @@ DEADLINE_SNAPSHOT = (
 CLAIMED_WITHIN = sa.select(
     sa.exists().where(
         attempt_leased > sa.func.now() - sa.bindparam("window", type_=sa.Interval()),
+        attempt_key != CALL_ACTION,
         _successful_claim,
     )
 )
@@ -1309,9 +1320,11 @@ def set_action_state(
     proof_attempt: str | None,
 ) -> Update:
     display_timings = (
-        sa.null()
+        action_display_timings.op("-")(sa.cast("proof_attempt", string))
         if proof_attempt is None
-        else sa.func.jsonb_build_object(sa.cast("proof_attempt", string), sa.cast(proof_attempt, string))
+        else sa.func.coalesce(action_display_timings, sa.literal_column("'{}'::jsonb")).op("||")(
+            sa.func.jsonb_build_object(sa.cast("proof_attempt", string), sa.cast(proof_attempt, string))
+        )
     )
     return (
         actions.update()

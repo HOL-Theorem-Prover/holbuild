@@ -1,0 +1,841 @@
+"""Durable calls, using ordinary batches for retention and leases for host room."""
+
+import asyncio
+import logging
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from typing import Literal
+from uuid import UUID, uuid4, uuid5
+
+import asyncpg
+from pydantic import BaseModel, TypeAdapter
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+
+from remote_exec.formats import ProofSource, WorkerKind
+
+from . import call_queries as q
+from . import records as r
+from .call_protocol import (
+    BatchState,
+    CallClaim,
+    CallError,
+    CallFinish,
+    CallFrame,
+    CallId,
+    CallRequest,
+    CallTail,
+    Collected,
+    FollowFrame,
+    Outcome,
+    PinRelease,
+)
+from .database import BatchTurns, probe_connection
+from .holds import LOCALITY_HOLD_SECONDS, Holds
+from .hosts import HostLease, HostTracker
+from .models import HostReport, QueueCounts, ReadyCheck, Settings
+
+__all__ = ["CALL_ACTION", "CallCoordinator", "CallMetrics"]
+
+CALL_ACTION = q.ACTION
+
+_NAMESPACE = UUID("814277ba-db71-4e7b-8d55-5cc05848cc47")
+_hold = timedelta(seconds=LOCALITY_HOLD_SECONDS)
+_listener_probe_seconds = 5
+_count = TypeAdapter(int)
+_ids = TypeAdapter(list[UUID])
+_bytes = TypeAdapter(bytes)
+_token = TypeAdapter(UUID | None)
+_uuid = TypeAdapter(UUID)
+_proof_source = TypeAdapter(ProofSource)
+logger = logging.getLogger(__name__)
+
+
+class _Control(BaseModel):
+    target: str | None
+    latest: UUID | None = None
+    pending: bool = True
+    refused: bool = False
+    released: bool = False
+    cancel_requested: bool = False
+    lost: int = 0
+    interruptions: int = 0
+    cursor: int = 0
+    outcome: Outcome | None = None
+    off_host: bool = False
+
+
+class _Status(BaseModel):
+    state: BatchState
+    mark: str
+    control: _Control
+
+    def tail(self) -> CallTail:
+        return CallTail(
+            cursor=self.control.cursor,
+            state=self.state,
+            outcome=self.control.outcome,
+            off_host=self.control.off_host,
+            collected=self.mark == q.COLLECTED,
+        )
+
+
+class _Call(_Status):
+    call_id: UUID
+    ready_at: datetime
+    request_sha: str
+
+    def join(self, digest: str) -> CallId:
+        if self.request_sha != digest:
+            raise CallError("invocation_conflict", 409)
+        return CallId(call_id=self.call_id)
+
+
+class _PageRow(BaseModel):
+    cursor: int | None
+    attempt_token: UUID | None
+    seq: int | None
+    content: bytes | None
+
+
+@dataclass(frozen=True)
+class _Page:
+    tail: CallTail
+    frames: list[FollowFrame]
+
+
+class _Anchor(BaseModel):
+    host: str | None
+    spec: str
+
+
+class _Ready(BaseModel):
+    rank: int
+    ready_at: datetime
+    call_id: UUID
+
+
+@dataclass(frozen=True)
+class _ClaimPage:
+    host: str
+    checks_only: bool
+    rank: int
+    ready_at: datetime
+    call_id: UUID
+
+
+class _OutcomeCount(BaseModel):
+    outcome: Outcome
+    off_host: bool
+    count: int
+
+
+class _WorkCounts(BaseModel):
+    ready: int
+    running: int
+
+
+class CallMetrics(BaseModel):
+    on_host: int = 0
+    off_host: int = 0
+    replayed: int = 0
+    stale_handle: int = 0
+    stale_submissions: int = 0
+    failed: int = 0
+    cancelled: int = 0
+    result_rows: int
+
+
+@dataclass(frozen=True)
+class _Key:
+    call_id: UUID
+
+
+@dataclass(frozen=True)
+class _RequestKey(_Key):
+    request_sha: str
+
+
+@dataclass(frozen=True)
+class _RequestWrite(_RequestKey):
+    request: bytes
+
+
+@dataclass(frozen=True)
+class _AnchorKey:
+    token: UUID
+    action: str
+    source: str
+
+
+@dataclass(frozen=True)
+class _SourceWrite(_AnchorKey):
+    source_batch: UUID
+
+
+@dataclass(frozen=True)
+class _ControlWrite(_Key):
+    control: str
+
+
+@dataclass(frozen=True)
+class _CarrierWrite(_RequestKey):
+    control: str
+
+
+@dataclass(frozen=True)
+class _AttemptKey(_Key):
+    token: UUID
+
+
+@dataclass(frozen=True)
+class _FrameKey(_AttemptKey):
+    seq: int
+
+
+@dataclass(frozen=True)
+class _FrameWrite(_FrameKey):
+    cursor: int
+    content: bytes
+
+
+@dataclass(frozen=True)
+class _Follow(_Key):
+    cursor: int
+
+
+@dataclass(frozen=True)
+class _StateWrite(_Key):
+    state: BatchState
+    failure: str | None
+
+
+class _Notifications:
+    def __init__(self, engine: AsyncEngine) -> None:
+        self._dsn = engine.url.set(drivername="postgresql").render_as_string(hide_password=False)
+        self._followers: dict[UUID, set[asyncio.Event]] = {}
+
+    @contextmanager
+    def follow(self, call_id: UUID) -> Generator[asyncio.Event]:
+        event = asyncio.Event()
+        watchers = self._followers.setdefault(call_id, set())
+        watchers.add(event)
+        try:
+            yield event
+        finally:
+            watchers.remove(event)
+            if not watchers:
+                del self._followers[call_id]
+
+    def _received(self, call_id: UUID) -> None:
+        for event in self._followers.get(call_id, ()):
+            event.set()
+
+    async def listen(self) -> None:
+        while True:
+            try:
+                await self._connected()
+            except (OSError, TimeoutError, asyncpg.PostgresError, asyncpg.InterfaceError) as error:
+                logger.warning("call notification connection lost (%s)", type(error).__name__)
+            await asyncio.sleep(0.25)
+
+    async def _connected(self) -> None:
+        closed = asyncio.Event()
+        conn = await asyncpg.connect(
+            self._dsn,
+            timeout=5,
+            command_timeout=5,
+        )
+        try:
+            conn.add_termination_listener(lambda _: closed.set())
+            await conn.add_listener(
+                q.CHANNEL, lambda _c, _pid, _ch, payload: self._received(_uuid.validate_python(payload))
+            )
+            await conn.execute(str(q.LISTENER_READY.compile(compile_kwargs={"literal_binds": True})))
+            for watchers in self._followers.values():
+                for event in watchers:
+                    event.set()
+            while not closed.is_set():
+                try:
+                    async with asyncio.timeout(_listener_probe_seconds):
+                        await closed.wait()
+                except TimeoutError:
+                    await probe_connection(conn)
+        finally:
+            conn.terminate()
+
+
+class CallCoordinator:
+    def __init__(
+        self,
+        engine: AsyncEngine,
+        settings: Settings,
+        hosts: HostTracker,
+        holds: Holds,
+        turns: BatchTurns,
+        clock: Callable[[], datetime],
+        room_released: Callable[[UUID, bool], None],
+        rollback_grant: Callable[[UUID], None],
+        ordinary_allowed: Callable[[r.ClaimReading, int], bool],
+    ) -> None:
+        self._engine = engine
+        self._settings = settings
+        self._hosts = hosts
+        self._holds = holds
+        self._turns = turns
+        self._clock = clock
+        self._room_released = room_released
+        self._rollback_grant = rollback_grant
+        self._ordinary_allowed = ordinary_allowed
+        self._notifications = _Notifications(engine)
+        self._stale_submissions = 0
+
+    async def listen(self) -> None:
+        await self._notifications.listen()
+
+    async def submit(self, text: str) -> CallId:
+        try:
+            return await self._submit(CallRequest.parse(text))
+        except CallError as error:
+            if str(error) == "stale_handle":
+                self._stale_submissions += 1
+            raise
+
+    async def _submit(self, request: CallRequest) -> CallId:
+        call_id = uuid5(_NAMESPACE, request.invocation)
+        body = request.text.encode()
+        digest = sha256(body).hexdigest()
+        async with self._turns.enter(call_id), self._engine.begin() as conn:
+            if (existing := await self._read(conn, call_id)) is not None:
+                return existing.join(digest)
+            anchor = await self._anchor(conn, request)
+            if (
+                await conn.scalar(
+                    r.store_batch(
+                        call_id,
+                        "call",
+                        None,
+                        0,
+                        None,
+                        None,
+                        q.ACTIVE,
+                        fail_fast=False,
+                        running=True,
+                    )
+                )
+                is None
+            ):
+                existing = await self._read(conn, call_id)
+                if existing is None:
+                    raise CallError("invocation_conflict", 409)
+                return existing.join(digest)
+            await conn.execute(q.PUT_REQUEST, vars(_RequestWrite(call_id, digest, body)))
+            # A waiting carrier supplies the lease foreign key. It has no release edge or ordinary claim.
+            control = _Control(target=anchor.host).model_dump_json()
+            await conn.execute(q.CREATE_CARRIER, vars(_CarrierWrite(call_id, digest, control)))
+        return CallId(call_id=call_id)
+
+    @staticmethod
+    async def record_source(
+        conn: AsyncConnection, batch_id: UUID, token: UUID, input_key: str, source: ProofSource
+    ) -> None:
+        key = _SourceWrite(token, input_key, _proof_source.dump_json(source).decode(), batch_id)
+        await conn.execute(q.STORE_SOURCE, vars(key))
+
+    @staticmethod
+    async def _anchor(conn: AsyncConnection, request: CallRequest) -> _Anchor:
+        request.validate_identity()
+        identity = request.identity
+        source = ProofSource(request.source, request.deps)
+        key = _AnchorKey(identity.attempt, identity.action, _proof_source.dump_json(source).decode())
+        row = (await conn.execute(q.FIND_ANCHOR, vars(key))).mappings().first()
+        if row is None:
+            raise CallError("stale_handle", 409)
+        return _Anchor.model_validate(row)
+
+    @staticmethod
+    async def _read(conn: AsyncConnection, call_id: UUID, *, lock: bool = False) -> _Call | None:
+        binding = vars(_Key(call_id))
+        if lock and await conn.scalar(q.LOCK_CALL, binding) is None:
+            return None
+        row = (await conn.execute(q.READ_CALL, binding)).mappings().first()
+        return None if row is None else _Call.model_validate(row)
+
+    async def _locked(self, conn: AsyncConnection, call_id: UUID) -> _Call:
+        call = await self._read(conn, call_id, lock=True)
+        if call is None:
+            raise CallError("unknown_call", 404)
+        return call
+
+    async def claim(
+        self,
+        report: HostReport,
+        tiers: list[str],
+        worker: str,
+        kind: WorkerKind,
+        disconnected: Callable[[], Awaitable[bool]],
+    ) -> CallClaim | None:
+        host = report.id
+        if q.TIER not in tiers or report.memory_short is None or not self._worker_available(host, worker, kind):
+            return None
+        reading = r.ClaimReading(host, report.rank, tiers, self._clock(), report.mem_available)
+        cursor = _Ready(rank=0, ready_at=datetime.min.replace(tzinfo=UTC), call_id=UUID(int=0))
+        while not await disconnected():
+            scan = _ClaimPage(host, kind == "check", cursor.rank, cursor.ready_at, cursor.call_id)
+            async with self._engine.connect() as conn:
+                ready = await conn.execute(q.CALLS_READY, vars(scan))
+                page = [_Ready.model_validate(row) for row in ready.mappings()]
+            if not page:
+                return None
+            for cursor in page:
+                if await disconnected():
+                    return None
+                claim = await self._grant(cursor.call_id, reading, worker, report, kind, disconnected)
+                if claim is not None:
+                    return claim
+        return None
+
+    async def _grant(
+        self,
+        call_id: UUID,
+        reading: r.ClaimReading,
+        worker: str,
+        report: HostReport,
+        kind: WorkerKind,
+        disconnected: Callable[[], Awaitable[bool]],
+    ) -> CallClaim | None:
+        token = uuid4()
+        try:
+            async with self._turns.enter(call_id), self._engine.begin() as conn:
+                claim = await self._place(conn, call_id, token, reading, worker, report, kind, disconnected)
+        except BaseException:
+            self._rollback_grant(token)
+            raise
+        pending = self._hosts.pending.pop(token, None)
+        if claim is None or pending is None:
+            return None
+        self._hosts.lease(token, pending)
+        return claim
+
+    async def _place(
+        self,
+        conn: AsyncConnection,
+        call_id: UUID,
+        token: UUID,
+        reading: r.ClaimReading,
+        worker: str,
+        report: HostReport,
+        kind: WorkerKind,
+        disconnected: Callable[[], Awaitable[bool]],
+    ) -> CallClaim | None:
+        call = await self._read(conn, call_id, lock=True)
+        if call is None or call.state != "running" or not call.control.pending or await disconnected():
+            return None
+        host = report.id
+        if not self._worker_available(host, worker, kind):
+            return None
+        now = self._clock()
+        if report.memory_short or self._hosts.memory_short(host, self._clock):
+            if host == call.control.target:
+                call.control.refused = True
+                await self._save(conn, call)
+            return None
+        if not await self._offered(conn, call, host, kind, now):
+            return None
+        body = _bytes.validate_python(await conn.scalar(q.READ_REQUEST, vars(_RequestKey(call_id, call.request_sha))))
+        request = CallRequest.parse(body.decode())
+        try:
+            anchor = await self._anchor(conn, request)
+        except CallError:
+            await self._end(conn, call, "failed", "stale_handle")
+            return None
+        if not await self._fits_packing(conn, reading, kind) or await disconnected():
+            return None
+        if not self._worker_available(host, worker, kind):
+            return None
+
+        lease = HostLease(
+            host,
+            worker,
+            reading.tiers,
+            saver=anchor.host,
+            kind=kind,
+            expires_at=now + timedelta(seconds=self._settings.lease_seconds),
+        )
+        room = self._hosts.admit(token, lease, now)
+        if not room.allowed:
+            return None
+
+        off_host = anchor.host is not None and host != anchor.host
+        grant = r.Grant(
+            token,
+            call_id,
+            CALL_ACTION,
+            call.request_sha,
+            "run",
+            worker,
+            reading,
+            call.ready_at,
+            False,
+            None,
+            None,
+            anchor.host,
+            "off_host" if off_host else "on_target",
+            room.observation,
+            kind,
+        )
+        await conn.execute(q.LAST_CLAIM, vars(_Key(call_id)))
+        await r.record_grant(conn, grant, self._settings.lease_seconds)
+        call.control.latest = token
+        call.control.off_host = off_host
+        call.control.pending = False
+        call.control.refused = False
+        await self._save(conn, call)
+        return CallClaim(
+            call_id=call_id,
+            attempt_token=token,
+            source_attempt=request.identity.attempt,
+            source_spec_sha256=anchor.spec,
+            request=request.text,
+            lease_s=self._settings.lease_seconds,
+            off_host=off_host,
+        )
+
+    def _worker_available(self, host: str, worker: str, kind: WorkerKind) -> bool:
+        return not self._hosts.draining(host, worker) and self._hosts.quarantine(host, self._clock, kind=kind) is None
+
+    async def _fits_packing(self, conn: AsyncConnection, reading: r.ClaimReading, kind: WorkerKind) -> bool:
+        if kind != "ordinary" or reading.tiers[0] == q.TIER:
+            return True
+        ready = _count.validate_python(await conn.scalar(q.COUNT_OPEN, dict(hold_cutoff=self._clock() - _hold)))
+        return self._ordinary_allowed(reading, max(1, ready))
+
+    async def _offered(self, conn: AsyncConnection, call: _Call, host: str, kind: WorkerKind, now: datetime) -> bool:
+        target = call.control.target
+        if target is None or call.control.refused:
+            return kind == "ordinary"
+        if target in self._hosts.host_bases:
+            check = ReadyCheck(call.call_id, q.TIER, CALL_ACTION, CALL_ACTION, call.ready_at)
+            route = self._holds.route_check(
+                check,
+                self._hosts,
+                target,
+                frozenset,
+                now,
+                asyncio.get_running_loop().time(),
+            )
+            if not call.control.released and route.released is not None:
+                call.control.released = True
+                await self._save(conn, call)
+            return kind == "ordinary" and call.control.released or route.offers(host, kind)
+        return kind == "ordinary" and (
+            target == host
+            or call.control.released
+            or now >= call.ready_at + _hold
+            or self._hosts.memory_short(target, self._clock)
+            or self._hosts.quarantine(target, self._clock) is not None
+        )
+
+    @staticmethod
+    async def _save(conn: AsyncConnection, call: _Call, *, reset_hold: bool = False) -> None:
+        if reset_hold:
+            call.control.released = False
+        statement = q.REQUEUE if reset_hold else q.SET_CONTROL
+        await conn.execute(statement, vars(_ControlWrite(call.call_id, call.control.model_dump_json())))
+
+    @staticmethod
+    async def _notify(conn: AsyncConnection, call_id: UUID) -> None:
+        await conn.execute(q.NOTIFY, vars(_Key(call_id)))
+
+    async def append(self, call_id: UUID, token: UUID, seq: int, frame: CallFrame) -> int:
+        key = _FrameKey(call_id, token, seq)
+        async with self._turns.enter(call_id), self._engine.begin() as conn:
+            call = await self._locked(conn, call_id)
+            self._ensure_uncollected(call)
+            existing = (await conn.execute(q.FRAME_CURSOR, vars(key))).tuples().one_or_none()
+            if existing is None:
+                raise CallError("unknown_call_attempt", 404)
+            (previous_cursor,) = existing
+            if previous_cursor is not None:
+                return previous_cursor
+            cursor = call.control.cursor + 1
+            await conn.execute(
+                q.APPEND_FRAME,
+                vars(
+                    _FrameWrite(
+                        call_id,
+                        token,
+                        seq,
+                        cursor,
+                        frame.model_dump_json().encode(),
+                    )
+                ),
+            )
+            call.control.cursor = cursor
+            await self._save(conn, call)
+            await self._notify(conn, call_id)
+        return cursor
+
+    @staticmethod
+    def _ensure_uncollected(call: _Call) -> None:
+        if call.mark == q.COLLECTED:
+            raise CallError("call_collected", 410)
+
+    async def finish(self, call_id: UUID, token: UUID, finish: CallFinish) -> CallTail:
+        async with self._turns.enter(call_id), self._engine.begin() as conn:
+            call = await self._locked(conn, call_id)
+            if call.control.latest != token or call.state != "running":
+                return call.tail()
+            ended = _token.validate_python(await conn.scalar(q.LEASE_END, vars(_AttemptKey(call_id, token))))
+            if ended is None:
+                return call.tail()
+            await self._finish_attempt(conn, call, token, finish)
+        self._room_released(ended, finish.outcome != "memory_refused")
+        return call.tail()
+
+    async def _finish_attempt(self, conn: AsyncConnection, call: _Call, token: UUID, finish: CallFinish) -> None:
+        if call.control.cancel_requested or finish.outcome == "cancelled":
+            await self._end(conn, call, "cancelled", "cancelled")
+        elif finish.outcome == "memory_refused":
+            call.control.latest = None
+            call.control.pending = True
+            call.control.refused |= not call.control.off_host
+            await self._save(conn, call)
+        elif finish.outcome == "done":
+            if finish.replayed:
+                outcome: Outcome | None = "replayed"
+            elif call.control.off_host:
+                outcome = "off_host"
+            elif call.control.target is not None:
+                outcome = "on_host"
+            else:
+                outcome = None
+            await self._end(conn, call, "done", outcome)
+        else:
+            await self._end(conn, call, "failed", finish.outcome)
+        await r.close_attempts(
+            conn,
+            [token],
+            r.AttemptEnd(
+                finish.outcome,
+                "none" if finish.outcome == "memory_refused" else "attempt",
+                call.state,
+                saved=finish.saved,
+            ),
+            release=False,
+        )
+
+    async def lost(
+        self,
+        conn: AsyncConnection,
+        call_id: UUID,
+        token: UUID,
+        reason: Literal["give_back", "expired", "unheld"],
+        expiry: datetime | None,
+    ) -> None:
+        """The ordinary sweeper already locked the batch and deleted this lease."""
+        call = await self._locked(conn, call_id)
+        await self._lost(conn, call, token, reason, expiry)
+
+    async def recover_lost_leases(self) -> None:
+        """A previous coordinator image can expire a lease without requeuing its call."""
+        async with self._engine.connect() as conn:
+            rows = (await conn.execute(q.ORPHANED_LEASES)).mappings().all()
+        for lease in map(r.LeaseIdentity.model_validate, rows):
+            batch_id, token = lease.batch_id, lease.attempt_token
+            async with self._turns.enter(batch_id), self._engine.begin() as conn:
+                call = await self._read(conn, batch_id, lock=True)
+                if call is not None and not call.control.pending and call.control.latest == token:
+                    await self._lost(conn, call, token, "expired", None)
+
+    async def fail_overdue(self, age: timedelta) -> None:
+        async with self._engine.connect() as conn:
+            ids = _ids.validate_python((await conn.scalars(q.OVERDUE_PENDING, dict(age=age))).all())
+        for call_id in ids:
+            async with self._turns.enter(call_id), self._engine.begin() as conn:
+                call = await self._read(conn, call_id, lock=True)
+                if call is not None and call.state == "running" and call.control.pending:
+                    await self._end(conn, call, "failed", "failed")
+
+    @staticmethod
+    async def count_work(conn: AsyncConnection, counts: QueueCounts) -> QueueCounts:
+        work = _WorkCounts.model_validate((await conn.execute(q.WORK_COUNTS)).mappings().one())
+        return replace(
+            counts,
+            ready_standard=counts.ready_standard + work.ready,
+            running_standard=counts.running_standard + work.running,
+        )
+
+    async def _lost(
+        self,
+        conn: AsyncConnection,
+        call: _Call,
+        token: UUID,
+        reason: Literal["give_back", "expired", "unheld"],
+        expiry: datetime | None,
+    ) -> None:
+        charged: r.Counted = "none"
+        if call.state == "running":
+            if reason == "unheld" and call.control.interruptions < self._settings.max_interruptions:
+                call.control.interruptions += 1
+                charged = "interruption"
+            elif reason != "give_back":
+                call.control.lost += 1
+                charged = "attempt"
+            if call.control.cancel_requested:
+                await self._end(conn, call, "cancelled", "cancelled")
+            elif call.control.lost >= self._settings.max_attempts:
+                await self._end(conn, call, "failed", "failed")
+            else:
+                call.control.pending = True
+                await self._save(conn, call, reset_hold=reason != "give_back")
+        await r.close_attempts(conn, [token], r.AttemptEnd(reason, charged, call.state, expired=expiry), release=False)
+
+    async def cancel(self, call_id: UUID) -> CallTail:
+        async with self._turns.enter(call_id), self._engine.begin() as conn:
+            call = await self._locked(conn, call_id)
+            await self._cancel(conn, call)
+        return call.tail()
+
+    async def cancel_batch(self, conn: AsyncConnection, call_id: UUID) -> CallTail | None:
+        """Cancel a call through the batch endpoint, under its existing batch lock."""
+        call = await self._read(conn, call_id)
+        if call is None:
+            return None
+        await self._cancel(conn, call)
+        return call.tail()
+
+    async def _cancel(self, conn: AsyncConnection, call: _Call) -> None:
+        if call.state != "running":
+            return
+        if call.control.pending:
+            await self._end(conn, call, "cancelled", "cancelled")
+            return
+        call.control.cancel_requested = True
+        await self._save(conn, call)
+
+    async def stop_requested(self, call_id: UUID, token: UUID) -> bool:
+        async with self._engine.connect() as conn:
+            call = await self._read(conn, call_id)
+        if call is None or call.control.latest != token or call.state != "running" or call.control.pending:
+            raise CallError("lease_revoked", 409)
+        return call.control.cancel_requested
+
+    async def _end(self, conn: AsyncConnection, call: _Call, state: BatchState, outcome: Outcome | None) -> None:
+        call.state = state
+        call.control.outcome = outcome
+        call.control.pending = False
+        await self._save(conn, call)
+        await conn.execute(q.CARRIER_END, vars(_StateWrite(call.call_id, state, None)))
+        await conn.execute(q.BATCH_END, vars(_StateWrite(call.call_id, state, outcome if state == "failed" else None)))
+        await self._notify(conn, call.call_id)
+
+    async def collect(self, call_id: UUID, cursor: int) -> Collected:
+        async with self._turns.enter(call_id), self._engine.begin() as conn:
+            call = await self._locked(conn, call_id)
+            current = call.control.cursor
+            if cursor > current:
+                raise CallError("cursor_ahead", 409)
+            if call.mark == q.COLLECTED:
+                return Collected(cursor=current, collected=True)
+            if call.state == "running" or cursor < current:
+                return Collected(cursor=current, collected=False)
+            await conn.execute(q.COLLECT_FRAMES, vars(_Key(call_id)))
+            await conn.execute(q.DROP_REQUEST, vars(_Key(call_id)))
+            await conn.execute(q.MARK_COLLECTED, vars(_Key(call_id)))
+            await self._notify(conn, call_id)
+        return Collected(cursor=current, collected=True)
+
+    async def _page(self, call_id: UUID, cursor: int) -> "_Page | None":
+        async with self._engine.connect() as conn:
+            rows = (await conn.execute(q.PAGE, vars(_Follow(call_id, cursor)))).mappings().all()
+        if not rows:
+            return None
+        frames = [
+            FollowFrame(
+                cursor=row.cursor,
+                attempt_token=row.attempt_token,
+                seq=row.seq,
+                frame=CallFrame.model_validate_json(row.content),
+            )
+            for row in map(_PageRow.model_validate, rows)
+            if row.cursor is not None
+            and row.attempt_token is not None
+            and row.seq is not None
+            and row.content is not None
+        ]
+        return _Page(_Status.model_validate(rows[0]).tail(), frames)
+
+    async def follow(self, call_id: UUID, cursor: int) -> AsyncIterator[CallTail | FollowFrame | None]:
+        loop = asyncio.get_running_loop()
+        with self._notifications.follow(call_id) as changed:
+            page = await self._page(call_id, cursor)
+            if page is None:
+                raise CallError("unknown_call", 404)
+            if cursor > page.tail.cursor:
+                raise CallError("cursor_ahead", 409)
+            last_line = loop.time()
+            if not page.frames:
+                yield None
+            while page is not None:
+                for frame in page.frames:
+                    cursor = frame.cursor
+                    last_line = loop.time()
+                    yield frame
+                if page.tail.collected or cursor == page.tail.cursor and page.tail.state != "running":
+                    yield page.tail
+                    return
+                if cursor == page.tail.cursor:
+                    async for sent_at in self._keepalives(changed, last_line):
+                        last_line = sent_at
+                        yield None
+                changed.clear()
+                page = await self._page(call_id, cursor)
+
+    async def _keepalives(self, changed: asyncio.Event, last_line: float) -> AsyncIterator[float]:
+        loop = asyncio.get_running_loop()
+        fallback = self._settings.events_fallback_seconds
+        keepalive = self._settings.events_keepalive_seconds or fallback
+        read_at = loop.time() + fallback
+        while not changed.is_set():
+            blank_at = last_line + keepalive
+            try:
+                async with asyncio.timeout_at(min(read_at, blank_at)):
+                    await changed.wait()
+            except TimeoutError:
+                now = loop.time()
+                if now >= blank_at:
+                    last_line = now
+                    yield now
+                if now >= read_at:
+                    return
+
+    async def pins(self, call_ids: list[UUID]) -> PinRelease:
+        async with self._engine.connect() as conn:
+            gone = list(await conn.scalars(q.PINS, dict(call_ids=call_ids)))
+        return PinRelease(release=_ids.validate_python(gone))
+
+    async def metrics(self) -> CallMetrics:
+        async with self._engine.connect() as conn:
+            rows = (await conn.execute(q.METRICS)).mappings().all()
+            results = _count.validate_python(await conn.scalar(q.RESULT_COUNT))
+        totals = CallMetrics(result_rows=results, stale_submissions=self._stale_submissions)
+        for row in map(_OutcomeCount.model_validate, rows):
+            match row.outcome:
+                case "off_host":
+                    pass
+                case "on_host":
+                    totals.on_host += row.count
+                case "replayed":
+                    totals.replayed += row.count
+                case "stale_handle" | "unavailable":
+                    totals.stale_handle += row.count
+                case "failed":
+                    totals.failed += row.count
+                case "cancelled":
+                    totals.cancelled += row.count
+            if row.off_host:
+                totals.off_host += row.count
+        return totals

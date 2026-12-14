@@ -30,7 +30,7 @@ D1 = "d" * 64
 D2 = "e" * 64
 
 
-SqlScalar = str | int | float | UUID | datetime | timedelta | None
+SqlScalar = str | bytes | int | float | UUID | datetime | timedelta | None
 SqlParameter = SqlScalar | Sequence[SqlScalar | tuple[SqlScalar, ...]]
 
 
@@ -323,6 +323,18 @@ async def wait_for_backend(observer: AsyncConnection, query: TextClause) -> int:
     while (pid := await observer.scalar(query)) is None:
         await asyncio.sleep(0.01)
     return pid
+
+
+async def notify_backend(coordinator: Coordinator, *, previous: int = 0, timeout_s: float = 4) -> int:
+    async with asyncio.timeout(timeout_s), coordinator.engine.connect() as conn:
+        observer = await conn.execution_options(isolation_level="AUTOCOMMIT")
+        return await wait_for_backend(
+            observer,
+            text(
+                "SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND pid <> :previous "
+                "AND application_name = 'holbuild-call-listener'"
+            ).bindparams(previous=previous),
+        )
 
 
 async def blocked_by(observer: AsyncConnection, pid: int) -> int:

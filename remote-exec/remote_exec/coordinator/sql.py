@@ -6,6 +6,7 @@ from pydantic import TypeAdapter
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from . import records as r
+from .records import CALL_BATCH_MARK
 
 _count_result = TypeAdapter(int)
 
@@ -665,7 +666,8 @@ MAKE_READY = (
 # Coordinator._finish_peers.
 FINISH_PEERS = sa.text("""
 UPDATE actions SET state = 'done', log_sha256 = u.log, last_failure = NULL, failure_detail = NULL, display_log = NULL,
-    display_timings = CASE WHEN u.proof_attempt IS NOT NULL THEN jsonb_build_object('proof_attempt', u.proof_attempt) END
+    display_timings = CASE WHEN u.proof_attempt IS NULL THEN display_timings - 'proof_attempt'
+        ELSE coalesce(display_timings, '{}'::jsonb) || jsonb_build_object('proof_attempt', u.proof_attempt) END
 FROM unnest(CAST(:keys AS text[]), CAST(:logs AS text[]), CAST(:proof_attempts AS text[])) AS u(input_key, log, proof_attempt)
 WHERE actions.batch_id = :batch_id AND actions.input_key = u.input_key AND actions.state IN ('waiting', 'ready')
 RETURNING actions.input_key
@@ -682,12 +684,17 @@ WHERE batch_id = :batch_id AND input_key = :input_key
 KEEP_REVOKED_LOG = sa.text("""
 UPDATE actions SET log_sha256 = COALESCE(:log, log_sha256),
     display_log = CASE WHEN :log IS NULL THEN display_log END,
-    display_timings = CASE WHEN :log IS NULL THEN display_timings END
+    display_timings = CASE WHEN :log IS NULL THEN display_timings ELSE display_timings - 'proof_attempt' END
 WHERE batch_id = :batch_id AND input_key = :input_key AND spec_sha256 = :spec
 """)
 
 
-LEASE_BATCH = sa.text("SELECT batch_id FROM leases WHERE attempt_token = :token")
+LEASE_BATCH = sa.text("SELECT batch_id, input_key FROM leases WHERE attempt_token = :token")
+RENEW_LEASE = sa.text(
+    "UPDATE leases SET expires_at = now() + make_interval(secs => :lease) "
+    "WHERE attempt_token = :token AND expires_at > now() "
+    "AND (input_key = :call_action) = :call_work RETURNING worker, expires_at"
+).bindparams(call_action=r.CALL_ACTION)
 
 # Lock a built action :key of batch :batch_id and its children, in key order, returning nothing. A build's result holds
 # its batch only shared (see Coordinator.complete), so builds of one batch finish at once: each takes every action
@@ -711,9 +718,10 @@ FIRST_UNFINISHED = sa.text(
 # The running batches FINISH_IF_DONE would end, which a build's result left running when the coordinator stopped
 # between the result's commit and the finish that follows it.
 FINISHED_RUNNING = sa.text(
-    "SELECT id FROM batches b WHERE state = 'running' AND failure IS NULL AND (SELECT input_key FROM actions "
+    "SELECT id FROM batches b WHERE state = 'running' AND failure IS NULL "
+    "AND check_mark IS DISTINCT FROM :call_batch_mark AND (SELECT input_key FROM actions "
     "WHERE batch_id = b.id AND state IN ('waiting', 'ready', 'running') ORDER BY input_key LIMIT 1) IS NULL"
-)
+).bindparams(call_batch_mark=CALL_BATCH_MARK)
 
 _requested_peaks = sa.func.unnest(
     sa.bindparam("packages", type_=sa.ARRAY(r.string)),
@@ -805,13 +813,14 @@ COUNT_UNFINISHED = sa.text(
     "SELECT a.state, a.tier, a.class AS action_class, b.priority > 0 AS prioritized, count(*) AS n FROM actions a "
     "JOIN batches b ON b.id = a.batch_id "
     "WHERE a.state IN ('waiting', 'ready', 'running') "
+    "AND b.check_mark IS DISTINCT FROM :call_batch_mark "
     "GROUP BY a.state, a.tier, a.class, b.priority > 0 "
     "UNION ALL SELECT 'ahead', a.tier, a.class, b.priority > 0, count(*) FROM actions a "
     f"JOIN batches b ON b.id = a.batch_id WHERE {WAITING_AHEAD.format(w='a')} "
     "GROUP BY a.tier, a.class, b.priority > 0 "
     f"UNION ALL {COUNT_CLAIMABLE}) counts "
     + OBSERVED_CHECKS
-)
+).bindparams(call_batch_mark=CALL_BATCH_MARK)
 COUNT_ACTIVE = sa.text(
     TRACKED_CHECKS
     + "SELECT counts.*, NULL::uuid AS batch_id, NULL::text AS input_key FROM ("

@@ -19,6 +19,7 @@ __all__ = [
     "PHASE_FIELDS",
     "POST_RESULT_SECONDS",
     "PROCESS_STOP_GRACE_SECONDS",
+    "ProofSource",
     "Result",
     "SHA256",
     "WorkerKind",
@@ -130,6 +131,12 @@ class Missing:
 
 
 @dataclass(frozen=True)
+class ProofSource:
+    file: str
+    deps: str
+
+
+@dataclass(frozen=True)
 class Result:
     spec_sha256: str
     input_key: str | None  # holbuild leaves it empty when the spec couldn't be read
@@ -167,6 +174,7 @@ class Result:
     # log_sha256, which exec-action --inline-log adds.
     log_inline: bytes | None = None
     proof_attempt: str | None = None
+    proof_source: ProofSource | None = None
 
 
 def sanitize_detail(text: str) -> str:
@@ -356,6 +364,15 @@ def _proof_attempt(fields: dict[str, str], log_sha256: str | None) -> str | None
     return proof_attempt
 
 
+def _proof_source(fields: dict[str, str], proof_attempt: str | None) -> ProofSource | None:
+    if "proof-source" not in fields:
+        return None
+    file, _, deps = fields["proof-source"].partition(" ")
+    if proof_attempt is None:
+        raise FormatError("proof-source requires a proof-attempt")
+    return ProofSource(_expect(SHA256, file, "proof source"), _expect(SHA256, deps, "proof dependencies"))
+
+
 def parse_result(text: str) -> Result:
     """Parse the record written by holbuild exec-action --result."""
     fields = _result_fields(text)
@@ -374,6 +391,7 @@ def parse_result(text: str) -> Result:
     peak = _unsigned(fields, "peak-rss-mb", ascii_only=False)
     log = fields.get("log")
     log_sha256 = _expect(SHA256, log.split(" ")[0], "log") if log else None
+    proof_attempt = _proof_attempt(fields, log_sha256)
     return Result(
         spec_sha256=_expect(SHA256, fields.get("spec", ""), "spec"),
         input_key=_optional_pattern(fields, "input-key", SHA256),
@@ -394,5 +412,6 @@ def parse_result(text: str) -> Result:
         publication_deps=publication_scope == "deps",
         start_memory=_start_memory(fields["start-memory"]) if "start-memory" in fields else None,
         log_inline=_log_inline(fields["log-inline"], failure, log_sha256) if "log-inline" in fields else None,
-        proof_attempt=_proof_attempt(fields, log_sha256),
+        proof_attempt=proof_attempt,
+        proof_source=_proof_source(fields, proof_attempt),
     )
