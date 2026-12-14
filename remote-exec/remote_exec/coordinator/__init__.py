@@ -25,7 +25,7 @@ from uuid import UUID, uuid4
 import asyncpg
 import httpx
 import sqlalchemy as sa
-from sqlalchemy.exc import DBAPIError, StatementError
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as DatabaseTimeoutError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
@@ -48,7 +48,7 @@ from .call_protocol import (
     PinRelease,
 )
 from .calls import CALL_ACTION, CallCoordinator, CallMetrics
-from .database import BatchTurns, create_database_engine
+from .database import BatchTurns, DatabaseAuth, create_database_engine, is_auth_failure
 from .holds import CheckRouting, Holds, publication_cap
 from .hosts import (
     HOST_REPORT_SECONDS,
@@ -328,16 +328,6 @@ def dag_priorities(keys: list[str], edges: list[tuple[str, str]]) -> dict[str, P
         for c in children[key]:
             descendants[key] |= bit[c] | descendants[c]
     return {key: Priority(depth[key], descendants[key].bit_count()) for key in keys}
-
-
-def is_auth_failure(error: BaseException) -> bool:
-    """Whether ``error``, or an error it wraps, is the database refusing the coordinator's credentials."""
-    seen: BaseException | None = error
-    while seen is not None:
-        if isinstance(seen, asyncpg.InvalidAuthorizationSpecificationError):
-            return True
-        seen = seen.__cause__ or (seen.orig if isinstance(seen, StatementError) else None)
-    return False
 
 
 # The most candidates of a batch CLAIM_AHEAD_ACTION checks at once, the best of the shared read: its cost grows with
@@ -641,6 +631,7 @@ class Coordinator:
 
     def __init__(self, engine: AsyncEngine, cache: httpx.AsyncClient, settings: Settings) -> None:
         self.engine = engine
+        self._database_auth = DatabaseAuth(engine.url)
         self.cache = cache
         self.settings = settings
         self.cache_nodes = cache_nodes(settings.cache_url)
@@ -758,7 +749,13 @@ class Coordinator:
             settings,
         )
 
+    async def database_auth_failure(
+        self, error: BaseException
+    ) -> asyncpg.InvalidAuthorizationSpecificationError | None:
+        return await self._database_auth.confirmed_failure(error)
+
     async def aclose(self) -> None:
+        await self._database_auth.aclose()
         for timer in self.check_timers.values():
             timer.cancel()
         if self.scale_task is not None:

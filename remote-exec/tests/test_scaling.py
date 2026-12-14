@@ -582,15 +582,58 @@ async def test_request_meeting_a_refused_login_exits_the_process(
     assert (response.status_code, exits) == (500, [1])
 
 
-def test_auth_failure_exits_the_process(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "tls_error", [None, TimeoutError, asyncpg.TargetServerAttributeNotMatched, asyncpg.InvalidPasswordError]
+)
+async def test_plaintext_database_refusal_requires_tls_confirmation(
+    coordinator: Coordinator,
+    remote_exec_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    tls_error: type[Exception] | None,
+) -> None:
+    both_refused = asyncio.Event()
+    refusals = 0
+
+    async def refuse_plaintext() -> asyncpg.Connection:
+        nonlocal refusals
+        refusals += 1
+        if refusals == 2:
+            both_refused.set()
+        raise asyncpg.PostgresError.new({
+            "C": "28000",
+            "M": 'no pg_hba.conf entry for host "127.0.0.1", user "coordinator", database "test", no encryption',
+            "D": "No matching host-based authentication rule.",
+        })
+
+    connect = asyncpg.connect
+    tls_attempts: list[str] = []
+
+    async def confirm_tls(*, ssl: str, timeout: float, **_connection_options: str) -> asyncpg.Connection:
+        tls_attempts.append(ssl)
+        await both_refused.wait()
+        if tls_error is not None:
+            raise tls_error("TLS checkout failed")
+        return await connect(
+            remote_exec_engine.url.set(drivername="postgresql").render_as_string(hide_password=False)
+        )
+
     exits: list[int] = []
-    monkeypatch.setattr(app_module, "is_auth_failure", lambda error: isinstance(error, PermissionError))
     monkeypatch.setattr(app_module.os, "_exit", exits.append)
+    monkeypatch.setattr(asyncpg, "connect", confirm_tls)
+    refused = create_async_engine(remote_exec_engine.url, async_creator=refuse_plaintext)
+    app = app_module.create_app(Coordinator(refused, coordinator.cache, coordinator.settings), coordinator.settings)
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://coordinator.test") as client:
+            async with asyncio.timeout(5):
+                replies = await asyncio.gather(*(client.get("/v1/queue", headers=CLIENT) for _ in range(2)))
+    finally:
+        await refused.dispose()
 
-    app_module.exit_on_auth_failure(ValueError())
-    app_module.exit_on_auth_failure(PermissionError())
-
-    assert exits == [1]
+    assert [reply.status_code for reply in replies] == [500, 500]
+    assert [reply.json() for reply in replies] == [{"detail": "internal error"}] * 2
+    assert set(exits) == ({1} if tls_error is asyncpg.InvalidPasswordError else set())
+    assert tls_attempts == ["require"]
 
 
 def test_httpx_requests_are_not_logged(monkeypatch: pytest.MonkeyPatch) -> None:
