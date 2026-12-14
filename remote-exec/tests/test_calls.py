@@ -547,6 +547,33 @@ async def test_memory_refusal_releases_the_target_and_cancel_waits_for_the_drain
     assert counts["off_host"] == counts["cancelled"] == 1
 
 
+async def test_memory_short_claim_is_refused_after_a_healthy_sibling_reports(
+    http: httpx.AsyncClient, point: Point, coordinator: Coordinator
+) -> None:
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    call_id = await start_call(http, point.request("refusing-check"))
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        async with lock_call(coordinator, call_id) as (observer, blocker):
+            claiming = tasks.create_task(call_claim(http, kind="check", memory_short=True, worker="refusing"))
+            await blocked_by(observer, blocker)
+            healthy = await http.post(
+                "/v1/work/report",
+                json={
+                    "tier": "standard",
+                    "worker": "healthy",
+                    "host": asdict(make_host_report("saver")),
+                    "idle": True,
+                    "kind": "check",
+                    "host_workers": 32,
+                },
+                headers=WORKER,
+            )
+            assert healthy.status_code == 204
+    assert claiming.result().status_code == 204
+    await take_call(http, call_id, "elsewhere")
+
+
 async def test_check_claim_reaches_runnable_work_after_a_page_of_stale_points(
     http, cache, point, coordinator: Coordinator
 ) -> None:

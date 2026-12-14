@@ -392,7 +392,7 @@ class CallCoordinator:
             for cursor in page:
                 if await disconnected():
                     return None
-                claim = await self._grant(cursor.call_id, reading, worker, host, kind, disconnected)
+                claim = await self._grant(cursor.call_id, reading, worker, report, kind, disconnected)
                 if claim is not None:
                     return claim
         return None
@@ -402,14 +402,14 @@ class CallCoordinator:
         call_id: UUID,
         reading: r.ClaimReading,
         worker: str,
-        host: str,
+        report: HostReport,
         kind: WorkerKind,
         disconnected: Callable[[], Awaitable[bool]],
     ) -> CallClaim | None:
         token = uuid4()
         try:
             async with self._turns.enter(call_id), self._engine.begin() as conn:
-                claim = await self._place(conn, call_id, token, reading, worker, host, kind, disconnected)
+                claim = await self._place(conn, call_id, token, reading, worker, report, kind, disconnected)
         except BaseException:
             self._rollback_grant(token)
             raise
@@ -426,17 +426,18 @@ class CallCoordinator:
         token: UUID,
         reading: r.ClaimReading,
         worker: str,
-        host: str,
+        report: HostReport,
         kind: WorkerKind,
         disconnected: Callable[[], Awaitable[bool]],
     ) -> CallClaim | None:
         call = await self._read(conn, call_id, lock=True)
         if call is None or call.state != "running" or not call.control.pending or await disconnected():
             return None
+        host = report.id
         if not self._worker_available(host, worker, kind):
             return None
         now = self._clock()
-        if self._hosts.memory_short(host, self._clock):
+        if report.memory_short or self._hosts.memory_short(host, self._clock):
             if host == call.control.target:
                 call.control.refused = True
                 await self._save(conn, call)
