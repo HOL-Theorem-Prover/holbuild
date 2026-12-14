@@ -14,7 +14,7 @@ if [[ ${1:-} == --action ]]; then
     exec docker exec -w "$PWD" "$HOLBUILD_LAYOUT_NAME-$slot" \
       env "${variables[@]}" "$HOLBUILD_LAYOUT_BIN" "$@"
   fi
-  binds=(--ro-bind / / --dev-bind /dev /dev --bind "$HOLBUILD_LAYOUT_DIR" "$HOLBUILD_LAYOUT_DIR")
+  binds=(--ro-bind / / --dev-bind /dev /dev --tmpfs /tmp --bind "$HOLBUILD_LAYOUT_DIR" "$HOLBUILD_LAYOUT_DIR")
   if [[ -n ${CHECK_LAYOUT_TOOLCHAINS:-} && -z ${HOLBUILD_LAYOUT_SWEEP_CACHE:-} ]]; then
     binds+=(--bind "$CHECK_LAYOUT_TOOLCHAINS" "$CHECK_LAYOUT_TOOLCHAINS")
   fi
@@ -273,6 +273,13 @@ chmod +x "$HOLBUILD_LAYOUT_DIR/holbuild"
   cd "$HOLBUILD_LAYOUT_DIR"
   bash "$root/tests/cases/exec-action-last-host-record/test.sh" "$HOLBUILD_LAYOUT_DIR/holbuild" ""
 )
+if [[ ! -L "$HOLBUILD_LAYOUT_SHARED/hol-toolchains" ]]; then
+  mapfile -t records < <(find "$HOLBUILD_LAYOUT_SHARED/hol-toolchains" -path '*/analysers/.base-loaded/*' -type f ! -name '*.lock')
+  if [[ ${#records[@]} != 1 || ! -s "${records[0]}" ]]; then
+    printf 'Expected one base-state list in the shared toolchain cache\n' >&2
+    exit 1
+  fi
+fi
 if [[ "$mode" != local ]]; then
   for slot in check-0 check-1; do
     docker stop -t 25 "$HOLBUILD_LAYOUT_NAME-$slot" >/dev/null
