@@ -65,7 +65,7 @@ fun restore_latest () =
   let
     val _ = Base.remove_tree tree
     val _ = Base.remove_tree store
-    val restored = SharedCheckpoints.restore_shared_checkpoints acquire_record (RC.remote url) ctx true false false (fn _ => {other_ids = [], lost = []}) (fn _ => false)
+    val restored = SharedCheckpoints.restore_shared_checkpoints acquire_record (RC.remote url) ctx true false false (fn _ => {other_ids = [], lost = [], blocked = []}) (fn _ => false)
     val latest = if failing then 11 else count - 1
   in
     assert "restored latest complete candidate"

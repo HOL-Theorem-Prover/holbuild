@@ -8,6 +8,8 @@ structure J = HolbuildStatus
 val started = ref Time.zeroTime
 val exit_code = ref 1
 val destination = ref (NONE : string option)
+(* What the command is, when it is no build. *)
+val command_kind = ref (NONE : string option)
 val plans = ref ([] : string list)
 val follows = ref ([] : string list)
 (* Each batch the coordinator accepted, and when. *)
@@ -289,16 +291,38 @@ fun observe_phase (name, start, finish) = locked (fn () =>
   client_phases := object [J.json_string_field "name" name,
     timestamp "started_at_ms" start, timestamp "ended_at_ms" finish] :: !client_phases)
 
+fun write_call_record path text =
+  let
+    fun publish (paths as {old, new}) =
+      ((Posix.FileSys.link paths; HolbuildFileUtil.remove_file old)
+       handle e as OS.SysErr (_, SOME code) =>
+         if code = Posix.Error.exist then
+           let
+             fun open_file () = Posix.FileSys.openf (new, Posix.FileSys.O_WRONLY, Posix.FileSys.O.nonblock)
+           in
+             ignore (HolbuildFileLock.with_regular_exclusive {path = new, open_file = open_file}
+               (fn _ => OS.FileSys.rename paths));
+             HolbuildFileUtil.remove_file old
+           end
+         else raise e)
+  in
+    HolbuildFileUtil.ensure_parent path;
+    HolbuildFileUtil.write_text_atomic_using publish path text
+  end
+
 fun finish () = best_effort (fn () =>
   case !destination of
       NONE => ()
     | SOME path =>
-        let val (ended, phases) = locked (fn () => (Time.now (), rev (!client_phases)))
+        let
+          val (ended, phases) = locked (fn () => (Time.now (), rev (!client_phases)))
+          val write = if !command_kind = SOME "call" then write_call_record else PR.write_record
         in
-        PR.write_record path (object
+        write path (object
           ([J.json_string_field "schema" "holbuild-command-v1",
-           J.json_string_field "version" HolbuildVersion.version,
-           timestamp "started_at_ms" (!started), timestamp "ended_at_ms" ended,
+           J.json_string_field "version" HolbuildVersion.version] @
+           (case !command_kind of SOME kind => [J.json_string_field "kind" kind] | NONE => []) @
+          [timestamp "started_at_ms" (!started), timestamp "ended_at_ms" ended,
            J.json_int_field "exit_code" (!exit_code),
            J.json_int_field "local_hol_starts" (HolbuildHolSharedCache.local_hol_starts ()),
            "\"plans\":" ^ array (rev (!plans)),

@@ -163,11 +163,14 @@ fun module_id_hex id =
    generation is the file POINT.GENERATION.gen naming the states that chain from
    its first and the theory modules (id, digest, name) they load, from which a
    loader can restore a module the worker's store evicted; a point visited again in the same generation adds no state. *)
-fun probe_family deps_key file_hash =
+fun probe_family_for_runtime runtime deps_key file_hash =
   Storage.probe_family_prefix ^
   HolbuildHash.string_sha256
     (HolbuildKVCodec.render ["holbuild-probe-points-v1", "deps=" ^ deps_key, "file=" ^ file_hash,
-                             "runtime=" ^ ProofSetup.runtime_identity ()])
+                             "runtime=" ^ runtime])
+
+fun probe_family deps_key file_hash =
+  probe_family_for_runtime (ProofSetup.runtime_identity ()) deps_key file_hash
 
 (* The state of a point and every state it chains from, down to the
    toolchain's base state. *)
@@ -186,15 +189,15 @@ fun saved_chain restored point =
 
 type module_reference = {id : string, digest : string, file : string}
 
-fun referenced_modules digest chain =
-  let
-    val loaded = Redblackset.addList (Redblackset.empty (fn ((a, b), (c, d)) =>
+fun chain_module_ids chain =
+  Redblackset.listItems
+    (Redblackset.addList (Redblackset.empty (fn ((a, b), (c, d)) =>
       case String.compare (a, c) of EQUAL => String.compare (b, d) | order => order),
-      List.concat (map saved_module_ids chain))
-  in
-    map (fn (id, path) => {id = module_id_hex id, digest = digest path, file = Path.file path} : module_reference)
-      (Redblackset.listItems loaded)
-  end
+      List.concat (map saved_module_ids chain)))
+
+fun referenced_modules digest chain =
+  map (fn (id, path) => {id = module_id_hex id, digest = digest path, file = Path.file path} : module_reference)
+    (chain_module_ids chain)
 
 type context_reference =
   {start : int, boundary : int, prefix : string, state : string, files : (string * string) list, modules : module_reference list}
@@ -277,18 +280,24 @@ fun parse_probe_metadata path lines =
       | _ => invalid ()
   end
 
-fun publish_probe_point store family restored sidecar =
+fun probe_generation_path store family reference = store_path store family (reference ^ ".gen")
+
+fun probe_pending_path generation = generation ^ ".pending"
+
+fun probe_generation_reference fields =
+  case (KV.find "point" fields, KV.find "gen" fields) of
+      (SOME point, SOME gen) =>
+        if HolbuildHash.valid_sha256 point andalso HolbuildHash.valid_sha256 gen
+        then point ^ "." ^ gen
+        else raise Base.Error "invalid probe generation reference"
+    | _ => raise Base.Error "missing point or gen in probe handle"
+
+fun publish_probe_point store family restored sidecar metadata =
   let
     val base = Base.drop_suffix ".point" sidecar
-    val generation = store_path store family (Path.file base ^ ".gen")
+    val generation = probe_generation_path store family (Path.file base)
     fun publish () =
       let
-        val text = Base.read_probe_sidecar sidecar Base.probe_metadata_limit "probe point metadata exceeds 16 MiB"
-        val metadata =
-          if String.isSuffix "\ncomplete\n" text then
-            KV.lines (Base.drop_suffix "complete\n" text)
-          else raise Base.Error ("incomplete probe point metadata: " ^ Path.file sidecar)
-        val _ = ignore (parse_probe_metadata sidecar metadata)
         val chain = saved_chain restored (base ^ ".save")
         val shas = map HolbuildHash.file_sha256 chain
         val modules =
@@ -321,20 +330,56 @@ fun publish_probe_point store family restored sidecar =
     Base.remove_file sidecar
   end
 
-fun publish_probe_points store family restored points_dir =
-  List.app (publish_probe_point store family restored)
-           (List.filter (Base.has_suffix ".point") (Storage.children points_dir))
+fun publish_probe_handle store family restored points_dir line =
+  let
+    val fields = String.fields (fn c => c = #"\t") line
+    fun announce () = HolbuildStatus.message_stdout (line ^ "\n")
+  in
+    if KV.find "state" fields <> SOME "saved" then announce ()
+    else
+      let
+        val name = probe_generation_reference fields
+        val sidecar = Path.concat (points_dir, name ^ ".point")
+      in
+        case Base.read_probe_sidecar_if_present sidecar Base.probe_metadata_limit
+               "probe point metadata exceeds 16 MiB" of
+            NONE => announce ()
+          | SOME text =>
+              let
+                val metadata =
+                  if String.isSuffix "\ncomplete\n" text then
+                    KV.lines (Base.drop_suffix "complete\n" text)
+                  else raise Base.Error ("incomplete probe point metadata: " ^ Path.file sidecar)
+                val _ = ignore (parse_probe_metadata sidecar metadata)
+                val lock = HolbuildFileLock.acquire_shared_path_wait
+                  {path = probe_pending_path (probe_generation_path store family name)}
+                fun release () = HolbuildFileLock.release lock
+              in
+                ((announce (); publish_probe_point store family restored sidecar metadata)
+                 handle e => (release (); raise e))
+                before release ()
+              end
+      end
+  end
 
 fun probe_generation store family reference =
   let
-    val path = store_path store family (reference ^ ".gen")
-    val lines = KV.lines (Base.read_text path)
+    val path = probe_generation_path store family reference
+    val lines = KV.lines (HolbuildFileUtil.read_regular_text path)
     fun stored_blob line = String.isPrefix "state " line orelse String.isPrefix "module " line
+    fun module_row line =
+      case KV.strip_prefix "module " line of
+          NONE => NONE
+        | SOME row =>
+            (case String.tokens (fn c => c = #" ") row of
+                 [id, digest, file] => SOME ({id = id, digest = digest, file = file} : module_reference)
+               | _ => raise Base.Error ("invalid probe point module row: " ^ Path.file path))
     val {continuation_ok, timeouts, source_name_key, parents} =
       parse_probe_metadata path (List.filter (not o stored_blob) lines)
   in
     {continuation_ok = continuation_ok, timeouts = timeouts, source_name_key = source_name_key,
-     parents = parents, states = List.mapPartial (KV.strip_prefix "state ") lines}
+     parents = parents, states = List.mapPartial (KV.strip_prefix "state ") lines,
+     modules = List.mapPartial module_row lines}
   end
 
 (* The files under DIR with their contents' hashes, in name order; a link is
@@ -1225,8 +1270,8 @@ fun run_theory_action_once check_cancelled observe_child observe_checked early_f
            f ()))
     fun refresh_current_log () =
       ignore (TheoryCache.finalize_current_log build_log (SOME (Storage.current_build_log log_dir)))
-    (* Stores the states the build saved, then prints its probe-point handles
-       and ends the build's log with them. *)
+    (* Prints handles once their pending saves are visible, then records
+       the committed handles in the build's log. *)
     fun store_probe_points checked =
       if not (ProofSetup.probe_points_enabled policy) then ()
       else
@@ -1260,14 +1305,14 @@ fun run_theory_action_once check_cancelled observe_child observe_checked early_f
               val handles =
                 (let val handles =
                        Base.probe_handles (Base.read_probe_sidecar handles_path handles_limit Base.proof_log_footer_overflow)
-                 in publish_probe_points probe_store family resumed_chain probe_points_dir; handles end
+                 in List.app (publish_probe_handle probe_store family resumed_chain probe_points_dir) handles;
+                    handles end
                  handle e => raise Base.Error ("could not store probe points: " ^ General.exnMessage e))
             in (handles, execution_block ^ Base.probe_block handles) end
           val (handles, footer) = prepare () handle e => (observe false []; raise e)
           val _ = observe checked handles
         in
           Base.remove_file handles_path;
-          List.app (fn line => HolbuildStatus.message_stdout (line ^ "\n")) handles;
           let val out = TextIO.openAppend build_log
           in
             (HolbuildBoundedOutput.text (out, footer);

@@ -474,13 +474,41 @@ fun module_remote_keys _ _ [] = []
    the blobs saved with the heap, even if the action's .dat files changed.
    A blob whose id isn't the one the heap requires isn't installed: the
    files it was found for are returned, with the digests of the blobs
-   every cache node answered 404 for. *)
+   every cache node answered 404 for, and files a local pin blocked. *)
 fun fetch_heap_modules remote tc wanted =
   let
+    datatype problem = OtherId | Lost | Blocked
     val store = Base.module_store tc
     val staging = Actions.store_temp (OS.Path.concat (store, ".heap-modules"))
     val deadline = Time.+ (Time.now (), Shared.shared_heap_wait)
-    fun fetch ((sha, file, id), other_id, lost) =
+    val installing = Mutex.mutex ()
+    val retry_until = ref NONE
+    val pin = {path = HolbuildCache.module_store_lease_path store}
+    fun replace tmp file =
+      let
+        fun attempt () = isSome (HolbuildCache.try_with_module_store_mutation store
+          (fn () => OS.FileSys.rename {old = tmp, new = OS.Path.concat (store, file)}))
+        fun retry until =
+          let val now = Time.now ()
+          in
+            if Time.>= (now, until) orelse Time.>= (now, deadline) then false
+            else if HolbuildFileLock.is_write_locked pin then
+              (OS.Process.sleep (Time.fromMilliseconds 10); attempt () orelse retry until)
+            else attempt ()
+          end
+        fun install () = attempt () orelse
+          (case !retry_until of
+               SOME until => retry until
+             | NONE =>
+                 let val until = Time.+ (Time.now (), Time.fromMilliseconds 100)
+                 in retry_until := SOME until; retry until end)
+      in
+        Mutex.lock installing;
+        (install () before Mutex.unlock installing)
+        handle e => (Mutex.unlock installing; raise e)
+      end
+      handle HolbuildFileLock.Error _ => false
+    fun fetch ((sha, file, id), problem) =
       if not (module_request_fits deadline) then ()
       else
         let
@@ -491,26 +519,29 @@ fun fetch_heap_modules remote tc wanted =
             HolbuildRemoteCache.fetch_unlisted_blob_within
                  HolbuildRemoteCache.stall_timeout_seconds remote {hash = sha, dst = tmp}))
         in
-          case get () of
+          (case get () of
               HolbuildCacheBackend.Hit =>
-                if Actions.module_file_has_id (id, tmp) then OS.FileSys.rename {old = tmp, new = OS.Path.concat (store, file)}
-                else (other_id := true; Base.remove_file tmp)
-            | HolbuildCacheBackend.Miss => (lost := true; Base.remove_file tmp)
-            | _ => Base.remove_file tmp
+                if not (Actions.module_file_has_id (id, tmp)) then problem := SOME OtherId
+                else if install_module store {src = tmp, name = file} orelse replace tmp file then ()
+                else problem := SOME Blocked
+            | HolbuildCacheBackend.Miss => problem := SOME Lost
+            | _ => ());
+          Base.remove_file tmp
         end
         handle e => Base.warn ("theory module not fetched: " ^ General.exnMessage e)
-    val fetches = map (fn w => (w, ref false, ref false)) wanted
-    fun flagged pick = List.mapPartial (fn (w, other_id, lost) => if !(pick (other_id, lost)) then SOME w else NONE) fetches
+    val fetches = map (fn w => (w, ref NONE)) wanted
+    fun flagged kind = List.mapPartial (fn (w, problem) => if !problem = SOME kind then SOME w else NONE) fetches
   in
-    if null wanted then {other_ids = [], lost = []}
+    if null wanted then {other_ids = [], lost = [], blocked = []}
     else
       (HolbuildRemoveTree.remove_untrusted staging;
        Base.ensure_dir staging;
        ProofSetup.parallel_all Scheduling.remote_probe_width fetch fetches;
        HolbuildRemoveTree.remove_untrusted staging;
-       {other_ids = map #2 (flagged #1), lost = map #1 (flagged #2)})
+       {other_ids = map #2 (flagged OtherId), lost = map #1 (flagged Lost), blocked = map #2 (flagged Blocked)})
   end
-  handle e => (Base.warn ("theory modules not fetched: " ^ General.exnMessage e); {other_ids = [], lost = []})
+  handle e => (Base.warn ("theory modules not fetched: " ^ General.exnMessage e);
+               {other_ids = [], lost = [], blocked = []})
 
 (* Theory actions load modules read-only. The post-result writer reads restored .dat files without running project code. *)
 (* The modules a child loading LOADS and the theories DEPS may use, as
@@ -1039,7 +1070,7 @@ fun write_missing_modules remote root tc ({expected, theories, base_theories} : 
   in
     if not (worth_writing base_theories missing) then run := not_worth missing
     else
-      Base.with_module_store_writer store
+      HolbuildCache.with_module_store_writer store
         {busy = fn () => run := WriterNotRun "locked",
          held = fn lock => if HolbuildFileLock.at_path lock then fill () else run := WriterNotRun "locked"}
       handle Thread.Interrupt => raise Thread.Interrupt
@@ -1186,7 +1217,7 @@ fun prefetch_modules remote root tc cone =
                   handle e => (Base.remove_file tmp; raise e)
               end
       fun fetch_with_lock () =
-        Base.with_module_store_writer store
+        HolbuildCache.with_module_store_writer store
           {busy = fn () =>
              if Time.>= (Time.now (), give_up) then fetch ()
              else (OS.Process.sleep (Time.fromMilliseconds 200); fetch_with_lock ()),

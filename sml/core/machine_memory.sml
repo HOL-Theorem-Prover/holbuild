@@ -110,8 +110,15 @@ fun open_cloexec opener =
 
 (* Existing files are opened without O_CREAT: with fs.protected_regular, an
    O_CREAT open of another user's file in a sticky directory fails. *)
-fun open_existing path =
-  SOME (open_cloexec (fn () => Posix.FileSys.openf (path, Posix.FileSys.O_RDONLY, Posix.FileSys.O.flags [])))
+fun open_existing regular path =
+  let
+    val flags = if regular then Posix.FileSys.O.nonblock else Posix.FileSys.O.flags []
+    val fd = open_cloexec (fn () => Posix.FileSys.openf (path, Posix.FileSys.O_RDONLY, flags))
+  in
+    (if not regular orelse Posix.FileSys.ST.isReg (Posix.FileSys.fstat fd)
+     then SOME fd else raise Error (path ^ ": expected a regular file"))
+    handle e => (close fd; raise e)
+  end
   handle OS.SysErr (msg, err) =>
     if err = SOME Posix.Error.noent then NONE else raise sys_error path msg
 
@@ -147,15 +154,15 @@ fun ensure_dir path =
   if path = "" orelse HolbuildFileUtil.is_dir path then ()
   else (ensure_dir (Path.dir path); OS.FileSys.mkDir path handle OS.SysErr _ => ())
 
-fun open_lock dir =
+fun open_lock open_file dir =
   let val path = lock_path dir
   in
-    case open_existing path of
+    case open_file path of
         SOME fd => fd
       | NONE =>
           (ensure_dir dir;
            Option.app close (create_file path "");
-           case open_existing path of
+           case open_file path of
                SOME fd => fd
              | NONE => raise Error (path ^ " exists but cannot be opened"))
   end
@@ -183,11 +190,11 @@ fun report_lock_wait path waited =
     ("holbuild: waiting " ^ LargeInt.toString (Time.toSeconds waited) ^
      "s for machine-memory lock " ^ path ^ "\n")
 
-fun with_coordinator dir check_not_stopped f =
+fun with_coordinator open_file dir check_not_stopped f =
   let
     val timeout_s = lock_timeout_s ()
     val path = lock_path dir
-    val fd = open_lock dir
+    val fd = open_lock open_file dir
     val started = Time.now ()
     fun wait next_report =
       if try_lock path fd then ()
@@ -336,12 +343,12 @@ fun default_budget dir =
                            "; pass --machine-max-mem MB")
 
 (* Called under DIR/lock. *)
-fun current_budget dir budget_mb =
+fun current_budget open_file dir budget_mb =
   let val path = budget_path dir
   in
-    case open_existing path of
+    case open_file path of
         SOME fd =>
-          let val budget = read_number path fd before close fd
+          let val budget = (read_number path fd before close fd) handle e => (close fd; raise e)
           in
             case budget_mb of
                 SOME mb =>
@@ -370,10 +377,10 @@ fun is_starting path =
    this process can lock has no holder left: remove it (another user's stale
    lease in a sticky directory cannot be removed, and is just not counted).  A
    lease that can't be read is an error rather than zero. *)
-fun lease_charge dir name =
+fun lease_charge open_file dir name =
   let val path = Path.concat(dir, name)
   in
-    case open_existing path of
+    case open_file path of
         NONE => {charge = 0, starting = false}
       | SOME fd =>
           ((if try_lock path fd then (remove_file path; {charge = 0, starting = false})
@@ -396,10 +403,10 @@ fun lease_names dir =
   handle OS.SysErr (msg, _) => raise sys_error dir msg
 
 (* The charges of all leases in DIR, and of those still starting. *)
-fun reserved_bytes dir =
+fun reserved_bytes open_file dir =
   List.foldl
     (fn (name, {reserved, starting}) =>
-       let val lease = lease_charge dir name
+       let val lease = lease_charge open_file dir name
        in
          {reserved = reserved + #charge lease,
           starting = if #starting lease then starting + #charge lease else starting}
@@ -472,7 +479,7 @@ fun cgroup_shortfall dir charge starting =
                    ", below the charge")
     | _ => NONE
 
-fun acquire wait {dir, budget_mb, charge_mb} =
+fun acquire open_file wait {dir, budget_mb, charge_mb} =
   let
     val charge = charge_mb * mib
     val cleanups = HolbuildProcessGroup.cleanup_count ()
@@ -480,9 +487,9 @@ fun acquire wait {dir, budget_mb, charge_mb} =
       if HolbuildProcessGroup.cleanup_count () = cleanups then ()
       else raise Error "build stopped while waiting for machine memory"
     fun lock f =
-      if wait then with_coordinator dir check_not_stopped f
+      if wait then with_coordinator open_file dir check_not_stopped f
       else
-        let val fd = open_lock dir
+        let val fd = open_lock open_file dir
         in
           ((if try_lock (lock_path dir) fd then f () else Wait "machine-memory lock")
            before close fd) handle e => (close fd; raise e)
@@ -490,14 +497,14 @@ fun acquire wait {dir, budget_mb, charge_mb} =
     fun try () =
       lock (fn () =>
         let
-          val budget = current_budget dir budget_mb
+          val budget = current_budget open_file dir budget_mb
           val _ = settings := SOME {dir = dir, budget_mb = NONE, charge_mb = charge_mb}
         in
           if charge > budget then
             raise Error ("a child's reservation of " ^ mib_text charge ^ " (--child-charge or its default) " ^
                          "exceeds the machine budget of " ^ mib_text budget ^ " in " ^ dir)
           else
-            let val {reserved, starting} = reserved_bytes dir
+            let val {reserved, starting} = reserved_bytes open_file dir
             in
               if reserved + charge > budget then
                 Wait (mib_text reserved ^ " of " ^ mib_text budget ^ " reserved in " ^ dir)
@@ -538,13 +545,14 @@ val admission_ms = ref (0 : LargeInt.int)
 
 (* Runs launch with a reserved lease descriptor that the child must inherit,
    or with NONE when cooperation is off. *)
-fun reserve wait on_lease launch =
+local
+fun reserve_with open_file wait on_lease launch =
   case !settings of
       NONE => SOME (launch NONE)
     | SOME s =>
         let val start = Time.now ()
         in
-          case acquire wait s of
+          case acquire open_file wait s of
               NONE => NONE
             | SOME lease =>
                 (admissions := !admissions + 1;
@@ -552,13 +560,16 @@ fun reserve wait on_lease launch =
                  (on_lease (fn () =>
                     let
                       fun await () =
-                        if #charge (lease_charge (#dir s) (Path.file (#path lease))) = 0 then ()
+                        if #charge (lease_charge open_file (#dir s) (Path.file (#path lease))) = 0 then ()
                         else (ignore (Posix.Process.sleep (Time.fromMilliseconds 1)); await ())
                     in await () end);
                   SOME (launch (SOME (#fd lease))) before release lease)
                  handle e => (release lease; raise e))
         end
-
+in
+fun reserve wait on_lease launch = reserve_with (open_existing false) wait on_lease launch
+fun try_reserve_regular launch = reserve_with (open_existing true) false (fn _ => ()) launch
 fun with_reservation launch = valOf (reserve true (fn _ => ()) launch)
+end
 
 end

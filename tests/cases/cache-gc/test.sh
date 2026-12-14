@@ -75,8 +75,15 @@ ln -s "$tmpdir/outside" "$cache/action-locks/cd"
 ln -s "$tmpdir/outside/outside.lock" "$cache/action-locks/ab/ab-link.lock"
 hold_action_lock holder "$cache/action-locks/ab/ab-held.lock" "$tmpdir/held-ready"
 
+bad_pin="$cache/theory-modules/bad-pin"
+bad_writer="$cache/theory-modules/bad-writer"
+mkdir -p "$bad_pin/pin.lock" "$bad_writer/writer.lock"
+touch -d '10 days ago' "$bad_pin" "$bad_writer"
+
 run_gc_progress "$cache" > "$tmpdir/cache-gc.log" 2>&1
 
+[[ -d "$bad_pin/pin.lock" && -d "$bad_writer/writer.lock" ]] ||
+  { echo "GC retired a store whose lock could not be opened" >&2; exit 1; }
 require_file "$cache/blobs/live"
 [[ $(stat -c %Y "$cache/blobs/live") -gt $(date -d '1 day ago' +%s) ]] ||
   { echo "live stale blob was not refreshed" >&2; exit 1; }

@@ -326,6 +326,43 @@ fun run_shell_inheriting_until inherit deadline script =
 
 fun run_shell_output script = run_shell_process NONE NONE script reap_with_output
 
+(* A child can close stdout before exiting, so keep checking through reap. *)
+fun run_shell_output_checking check script =
+  let
+    val owner = Thread.self ()
+    fun consume (process, reap) =
+      let
+        val mutex = Mutex.mutex ()
+        val finished = ref false
+        val stopped = ref NONE
+        fun locked f =
+          (Mutex.lock mutex; f () before Mutex.unlock mutex)
+          handle e => (Mutex.unlock mutex; raise e)
+        fun still_running () =
+          not (!finished) andalso
+          ((check (); true) handle e => (stopped := SOME e; kill_thread_children owner; false))
+        fun watch () =
+          if locked still_running then (OS.Process.sleep (Time.fromMilliseconds 20); watch ())
+          else ()
+        val _ = Thread.fork (watch, [])
+        fun finish () = locked (fn () => (finished := true; !stopped))
+        val input = Unix.textInstreamOf process
+        fun read chunks =
+          (check ();
+           case TextIO.canInput (input, 4096) of
+               SOME 0 => String.concat (rev chunks)
+             | SOME n => read (TextIO.inputN (input, n) :: chunks)
+             | NONE => (OS.Process.sleep (Time.fromMilliseconds 2); read chunks))
+        val result =
+          (let val output = read [] in {status = reap (), output = output} end)
+          handle e => (ignore (finish ()); raise e)
+      in (result, finish ()) end
+    val _ = check ()
+    val (result, stopped) = run_shell_process NONE NONE script consume
+  in
+    case stopped of SOME error => raise error | NONE => (check (); result)
+  end
+
 (* The token check and registration share the cancellation snapshot lock. *)
 fun run_shell_output_cancellable token script =
   run_shell_process_checked (SOME token) NONE NONE script reap_with_output

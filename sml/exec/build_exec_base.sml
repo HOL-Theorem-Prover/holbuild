@@ -330,7 +330,7 @@ val proof_log_footer_limit = 47 * 1024 * 1024
 
 val proof_log_footer_overflow = "the proof timing and probe points exceed the retained log tail"
 
-fun read_probe_sidecar path limit overflow =
+fun read_probe_sidecar_if_present path limit overflow =
   let
     val invalid = Error ("not a regular probe file: " ^ OS.Path.file path)
     fun regular status = if Posix.FileSys.ST.isReg status then status else raise invalid
@@ -351,8 +351,11 @@ fun read_probe_sidecar path limit overflow =
     val status = SOME (regular (Posix.FileSys.lstat path))
       handle e as OS.SysErr (_, code) => if code = SOME Posix.Error.noent then NONE else raise e
   in
-    case status of NONE => "" | SOME status => read status
+    Option.map read status
   end
+
+fun read_probe_sidecar path limit overflow =
+  Option.getOpt (read_probe_sidecar_if_present path limit overflow, "")
 
 fun fold_sidecar_lines f initial text =
   let
@@ -788,29 +791,6 @@ fun module_store tc =
                "v5-" ^ HolbuildHash.string_sha256
                           (Path.mkAbsolute {path = #holdir tc, relativeTo = FS.getDir ()} ^ "\n" ^
                            exact_toolchain_key tc))
-
-local
-  val claims = HolbuildSyncSet.create ()
-  val claim = HolbuildSyncSet.try_add claims
-  val unclaim = HolbuildSyncSet.remove claims
-in
-  (* fcntl locks are per process. Claim the path before opening it, since
-     even closing a probe descriptor would drop the writer's lock. *)
-  fun with_module_store_writer store {busy, held} =
-    let
-      val path = Path.concat (store, "writer.lock")
-      val key = Path.mkCanonical (Path.mkAbsolute {path = path, relativeTo = FS.getDir ()})
-    in
-      if not (claim key) then busy ()
-      else
-        case (HolbuildFileLock.try_acquire_path {path = path, obsolete_kind = NONE}
-              handle e => (unclaim key; raise e)) of
-            NONE => (unclaim key; busy ())
-          | SOME lock =>
-              let fun release () = (HolbuildFileLock.release lock; unclaim key)
-              in (held lock handle e => (release (); raise e)) before release () end
-    end
-end
 
 (* Older HOL installations lack some of what a child uses.  Compile [code]
    only after checking that [name] has the optional [values]. *)

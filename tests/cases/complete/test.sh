@@ -65,7 +65,7 @@ expect() {
 outside=$tmpdir/outside
 mkdir "$outside"
 complete "$outside" none ""
-expect none action-spec build buildhol cache check clean context exec-action executable \
+expect none action-spec build buildhol cache call check clean context exec-action executable \
   execution-plan export gc heap import repl run run-action
 complete "$outside" prefix b
 expect prefix build buildhol
@@ -91,6 +91,14 @@ complete "$outside" half-typed --source-dir
 require_grep "^--source-dir$" "$tmpdir/half-typed.out"
 complete "$outside" no-project build ""
 expect no-project
+complete "$outside" call-target-option call --dry
+expect call-target-option --dry-run
+complete "$outside" call-request call --req
+expect call-request --request
+complete "$outside" call-no-results call --res
+expect call-no-results
+complete "$outside" call-global-value call --verbosity q
+expect call-global-value quiet
 
 # Every option offered for a command is in its --help (action-spec takes
 # build's options), and every global one in holbuild --help.
@@ -103,7 +111,11 @@ done < "$tmpdir/globals.out"
 "$HOLBUILD_BIN" build --help > "$tmpdir/build.help"
 while read -r command; do
   "$HOLBUILD_BIN" "$command" --help > "$tmpdir/$command.help"
-  complete "$outside" "options-$command" "$command" -
+  if [[ $command == call ]]; then
+    complete "$outside" "options-$command" call --jobs=2 --request request -
+  else
+    complete "$outside" "options-$command" "$command" -
+  fi
   own=$(grep -vxF -f "$tmpdir/globals.out" "$tmpdir/options-$command.out" || true)
   if [[ -z $own ]]; then
     case $command in
@@ -196,6 +208,8 @@ complete "$project" build-targets build ""
 expect build-targets @subs AlphaTheory AlpineTheory BetaTheory GenTheory LibTheory SubTheory util
 complete "$project" bare-target AlphaTheory B
 expect bare-target BetaTheory
+complete "$project" call-target call B
+expect call-target BetaTheory
 complete "$project" group build @
 expect group @subs
 complete "$project" export export ""
