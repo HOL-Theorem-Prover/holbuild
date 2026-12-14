@@ -72,7 +72,7 @@ fun base_loaded_modules tc =
     KV.lines (Base.read_text cached)
     handle IO.Io _ =>
       let
-        val modules = HolbuildMachineMemory.with_reservation probe
+        val modules = HolbuildMachineMemory.with_reservation NONE probe
         val tmp = cached ^ "." ^ HolbuildTempPath.suffix ()
       in
         if null modules then raise Base.Error "the toolchain's base state reported no loaded modules" else ();

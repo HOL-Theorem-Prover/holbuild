@@ -27,8 +27,22 @@ SH
   chmod +x "$tmpdir/bin/ps"
   test_path=$tmpdir/bin
 fi
-PATH="$test_path" "$poly" -q --error-exit --script "$SCRIPT_DIR/check.sml" \
-  > "$tmpdir/check.log" 2>&1 || {
+mkdir "$tmpdir/coordinator"
+export HOLBUILD_TEST_CGROUP=
+export HOLBUILD_COOPERATE_LOCK_TIMEOUT=5
+python3 - "$tmpdir" "$test_path" "$poly" "$SCRIPT_DIR/check.sml" > "$tmpdir/check.log" 2>&1 <<'PY' || {
+import fcntl
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+tmp, path, poly, script = sys.argv[1:]
+with (Path(tmp) / "coordinator" / "lock").open("w") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    subprocess.run([poly, "-q", "--error-exit", "--script", script],
+                   env={**os.environ, "PATH": path}, check=True, timeout=90)
+PY
   cat "$tmpdir/check.log" >&2
   if [[ -f "$tmpdir/ps-calls" ]]; then
     echo "Linux watcher ps executions: $(wc -l < "$tmpdir/ps-calls")" >&2

@@ -153,7 +153,7 @@ fun run argv =
 (* As run, under a machine memory reservation (--cooperate-dir), for the HOL
    session of check and run. *)
 fun run_reserved argv =
-  HolbuildMachineMemory.with_reservation
+  HolbuildMachineMemory.with_reservation NONE
     (fn lease =>
         timed_system "run" argv NONE
           (fn () =>
@@ -200,8 +200,8 @@ fun child_script environment oom_score dir argv run output stderr =
 (* Theory children, generators and heap exports all start here, so this is
    where they take a machine memory reservation (--cooperate-dir).  A theory
    child passes its OOM_SCORE (oom_score_setup). *)
-fun run_scored_in_dir_to_file_prepared {token, wait} on_lease on_start environment oom_score dir prepare output =
-  HolbuildMachineMemory.reserve wait on_lease
+fun run_scored_in_dir_to_file_prepared (options as {token, ...}) on_lease on_start environment oom_score dir prepare output =
+  HolbuildMachineMemory.reserve options on_lease
     (fn lease =>
         let val argv = prepare ()
         in
@@ -227,7 +227,7 @@ fun run_captured_in_dir token dir environment argv output stderr deadline =
   let
     val timed_out = ref false
     val status =
-      HolbuildMachineMemory.with_reservation
+      HolbuildMachineMemory.with_reservation token
         (fn lease =>
             timed_system "run_in_dir_to_file" argv (SOME output)
               (fn () =>

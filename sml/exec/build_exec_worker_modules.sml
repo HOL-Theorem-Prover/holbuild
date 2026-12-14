@@ -938,7 +938,8 @@ fun write_missing_modules transport root tc ({expected, theories, base_theories}
                                       ["--noconfig", "--holstate", HolbuildToolchain.base_state tc, script])
                                      log child_deadline);
              true)
-            handle e => (Base.warn ("theory modules not written: " ^ General.exnMessage e); false)
+            handle e as Thread.Interrupt => raise e
+                 | e => (Base.warn ("theory modules not written: " ^ General.exnMessage e); false)
         in
           if ran then List.app (move_marker o OS.Path.file) (HolbuildCache.children output)
           else run := WriterRefused;
@@ -1044,13 +1045,16 @@ fun write_missing_modules transport root tc ({expected, theories, base_theories}
       Base.with_module_store_writer store
         {busy = fn () => run := WriterNotRun "locked",
          held = fn lock => if HolbuildFileLock.at_path lock then fill () else run := WriterNotRun "locked"}
-      handle e => Base.warn ("theory modules not written: " ^ General.exnMessage e);
+      handle e as Thread.Interrupt => raise e
+           | e => Base.warn ("theory modules not written: " ^ General.exnMessage e);
     {installed = !installed, missing = length missing, probed = !probed, fetched = !fetched,
      published = !published, trace = module_store_trace {files = !listing, expected = expected_names, run = !run}}
   end
 
 fun module_attempt f =
-  SOME (f ()) handle e => (Base.warn ("theory modules not written: " ^ General.exnMessage e); NONE)
+  SOME (f ())
+  handle e as Thread.Interrupt => raise e
+       | e => (Base.warn ("theory modules not written: " ^ General.exnMessage e); NONE)
 
 fun local_module_store token root tc wanted {need, written} =
   if not (Shared.module_writer_supported tc) then fn () => ()
