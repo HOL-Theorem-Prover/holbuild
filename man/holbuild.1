@@ -132,10 +132,14 @@ fail instead of building locally.
 Write one JSON line to standard output with the selected theories' sources,
 input keys and direct theory dependencies. Each edge is an index into the
 node array. Each node's \fBtarget\fR boolean marks a requested or default
-target after expansion. Diagnostics go to standard error.
+target after expansion. The plan gives source and input paths relative to
+the checkout when they are inside it, and absolute paths for external inputs.
+Diagnostics go to standard error.
 The optional
 .BI \-\-holdir " PATH"
 selects an already built HOL toolchain with its holbuild metadata and analyser.
+Its revision must match the project's HOL pin and its kernel must match the
+requested kernel.
 Run options are
 .BR \-\-trknl ", " \-\-tactic\-timeout " \fISECONDS\fR|none, "
 .BR \-\-skip\-proof\-steps ", " \-\-check\-only ", " \-\-skip\-checkpoints ", "
@@ -333,7 +337,8 @@ Global cache only; no project is needed.
 .TP
 .BI \-\-cache\-limit\-gb " GB"
 Sweep the cache to a size cap instead of applying the retention period.
-The command exits unsuccessfully if it cannot run the sweep.
+The command exits unsuccessfully if eviction fails or the requested limit
+or free-space floor cannot be met.
 Requires
 .BR \-\-cache\-only .
 .TP

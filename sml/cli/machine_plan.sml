@@ -20,17 +20,30 @@ local
   val switches = ["--trknl", "--skip-proof-steps", "--check-only",
                   "--skip-checkpoints", "--no-checkpoint-saves", "--probes-may-follow"]
 
+  fun escapes path = List.exists (fn arc => arc = "..") (#arcs (OS.Path.fromString path))
+
   fun relative path =
     let val normalized = OS.Path.mkCanonical path
     in
       if OS.Path.isAbsolute normalized orelse normalized = "." orelse
-         List.exists (fn arc => arc = "..") (#arcs (OS.Path.fromString normalized)) then
+         escapes normalized then
         raise Options.Error ("plan cannot represent path " ^ HolbuildHash.quote path)
       else normalized
     end
 
-  fun file path hash =
-    Schema.object [JSON.json_string_field "path" (relative path), JSON.json_string_field "sha256" hash]
+  fun file root path hash =
+    let
+      val absolute = OS.Path.mkAbsolute {path = path, relativeTo = root}
+      val rel = OS.Path.mkRelative {path = absolute, relativeTo = root}
+    in
+      Schema.object [JSON.json_string_field "path" (if escapes rel then absolute else rel),
+                     JSON.json_string_field "sha256" hash]
+    end
+
+  fun hol_pin resolution project =
+    case HolbuildProject.resolved_hol_dependency_with resolution project of
+        SOME (HolbuildProject.Dependency {source = HolbuildProject.GitSource source, ...}) => source
+      | _ => raise Options.Error "machine commands require a git dependencies.hol"
 
   fun run_contract (Proof.CheckpointPolicy
         {checkpoint, theorem_checkpoints, checkpoint_saves, checkpoint_target, checkpoint_seconds,
@@ -64,20 +77,24 @@ fun toolchain holdir maxheap jobs flags =
   case holdir of
       NONE => HolbuildCliProjectContext.toolchain_for_command NONE maxheap jobs flags
     | SOME path =>
-        {holdir = OS.FileSys.fullPath path, maxheap = maxheap,
-         kernel_variant = if List.exists (fn flag => flag = "--trknl") flags
-                          then HolbuildHolToolchainConfig.TracingKernel
-                          else HolbuildHolToolchainConfig.StandardKernel}
+        let
+          val holdir = OS.FileSys.fullPath path
+          val kernel_variant = if List.exists (fn flag => flag = "--trknl") flags
+                               then HolbuildHolToolchainConfig.TracingKernel
+                               else HolbuildHolToolchainConfig.StandardKernel
+          val {rev, ...} = hol_pin {kernel_variant = kernel_variant} (HolbuildCliProjectContext.load ())
+        in
+          if HolbuildHolSharedCache.holdir_matches holdir {rev = rev, kernel_variant = kernel_variant}
+          then {holdir = holdir, maxheap = maxheap, kernel_variant = kernel_variant}
+          else raise Options.Error "--holdir must match the project's HOL revision and requested kernel"
+        end
 
 fun render tc project options plan exact_key keys =
   let
     val root = Base.project_artifact_root project
     val source_root = #root project
     val resolution = HolbuildCliProjectContext.resolution_for_toolchain tc
-    val {git, rev} =
-      case HolbuildProject.resolved_hol_dependency_with resolution project of
-          SOME (HolbuildProject.Dependency {source = HolbuildProject.GitSource source, ...}) => source
-        | _ => raise Options.Error "plan requires a git dependencies.hol"
+    val {git, rev} = hol_pin resolution project
     val theory_key = HolbuildRemoteBuild.action_toolchain_key tc exact_key
     val config = Actions.build_config_lines_for_node options project
     val pipeline = LocalBuild.pipeline_enabled options andalso LocalBuild.has_context_tactics tc
@@ -118,13 +135,8 @@ fun render tc project options plan exact_key keys =
         if is_theory node then () else Array.update (library_nodes, id,
           SOME (node, "lib " ^ Plan.self_input_key plan config theory_key node))
       end) all_nodes
-    fun source dep =
-      let
-        val path = Base.source_file dep
-        val relative = OS.Path.mkRelative {path = path, relativeTo = source_root}
-      in
-        file relative (Plan.source_hash plan dep)
-      end
+    fun source dep = file source_root (Base.source_file dep) (Plan.source_hash plan dep)
+    fun json_real value = String.map (fn #"~" => #"-" | c => c) (Real.toString value)
     fun node_json node =
       let
         val policy = Actions.checkpoint_policy_for_node options project node
@@ -138,7 +150,7 @@ fun render tc project options plan exact_key keys =
                  (self :: map #2 libraries))
         val {inputs, ...} = Actions.theory_inputs plan node
         fun extra {path = _, from} =
-          file (OS.Path.mkRelative {path = from, relativeTo = source_root}) (Plan.input_hash plan from)
+          file source_root from (Plan.input_hash plan from)
       in
         Schema.object
           [JSON.json_string_field "id" (Plan.logical_name node),
@@ -152,7 +164,7 @@ fun render tc project options plan exact_key keys =
            JSON.json_bool_field "pipeline" (pipeline andalso not (isSome (Base.cache_only_restriction node)) andalso
                                             LocalBuild.pipelinable_machine_theory policy plan node),
            JSON.json_object_field "reuse"
-             [Schema.field "proof_timeout" (Schema.nullable Real.toString (Proof.tactic_timeout policy)),
+             [Schema.field "proof_timeout" (Schema.nullable json_real (Proof.tactic_timeout policy)),
               Schema.field "extra_outputs" (Schema.array (map (Schema.string o relative) (Base.source_extra_output_declarations plan node))),
               JSON.json_bool_field "require_trace" (Proof.trknl_enabled policy)],
            Schema.field "sources" (Schema.array (map source (node :: map #1 libraries))),

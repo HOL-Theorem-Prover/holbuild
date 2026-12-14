@@ -11,6 +11,7 @@ tmp=$(make_temp_dir)
 trap 'cleanup_temp_dir "$tmp"' EXIT
 write_simple_project "$tmp/project" local-theory-commands
 link_hol_toolchain_cache "$tmp/cache"
+export HOLBUILD_TEST_MODULE_MIN_MISSING=1
 cd "$tmp/project"
 cat >> holproject.toml <<'TOML'
 roots = ["ChildTheory"]
@@ -66,6 +67,7 @@ SML
 
 "$HOLBUILD_BIN" --cache-dir "$tmp/cache" plan --holdir "$HOLDIR" --json --skip-checkpoints > "$tmp/plan.json"
 "$HOLBUILD_BIN" plan --json --cache-dir "$tmp/cache" --skip-checkpoints --tactic-timeout 25 @requested > "$tmp/timeout.json"
+"$HOLBUILD_BIN" plan --json --cache-dir "$tmp/cache" --tactic-timeout 0.000001 ParentTheory > "$tmp/tiny-timeout.json"
 printf '\n(* A transitive input changed. *)\n' >> src/SharedLib.sml
 "$HOLBUILD_BIN" plan --json --cache-dir "$tmp/cache" --skip-checkpoints > "$tmp/changed.json"
 
@@ -105,6 +107,8 @@ def plan(file):
 
 initial, order = plan("plan.json")
 timeout, _ = plan("timeout.json")
+tiny_timeout, _ = plan("tiny-timeout.json")
+assert tiny_timeout["ParentTheory"]["reuse"]["proof_timeout"] == 0.000001
 changed, _ = plan("changed.json")
 assert initial["ParentTheory"]["self_key"] != changed["ParentTheory"]["self_key"]
 assert initial["ParentTheory"]["run_contract"] != timeout["ParentTheory"]["run_contract"]
@@ -222,8 +226,10 @@ def controlled(target, key, *extra, react):
         diagnostics.seek(0)
         return code, events, diagnostics.read()
 
-def late_run(expected, *, input_key=middle, use_outline=True, overlap=False):
+def late_run(expected, *, input_key=middle, use_outline=True, overlap=False, tool_dir=None):
     def release(event):
+        if event["type"] == "tool_cache_need":
+            return message("tool_cache_ready", key=event["key"], found=False)
         if event["type"] == "deps_loaded":
             if overlap:
                 for command in (["build", "--dry-run"], ["clean"]):
@@ -237,7 +243,9 @@ def late_run(expected, *, input_key=middle, use_outline=True, overlap=False):
         if event["type"] == "outline_ready" and input_key == middle:
             return message("parent_final", input_key=parent)
 
-    code, events, diagnostics = controlled("MiddleTheory", input_key, "--late-parent", "ParentTheory", react=release)
+    extra = ("--tool-cache-dir", str(tool_dir)) if tool_dir is not None else ()
+    code, events, diagnostics = controlled(
+        "MiddleTheory", input_key, "--late-parent", "ParentTheory", *extra, react=release)
     assert code == expected, (code, events, diagnostics)
     return events
 
@@ -259,7 +267,17 @@ assert not Path(plan["MiddleTheory"]["stem"] + ".dat").exists()
 (parent_action / "manifest").write_bytes(manifest.replace(b"blob sig ", b"blob sgi "))
 assert late_run(3)[-1]["type"] == "abandoned"
 (parent_action / "manifest").write_bytes(manifest)
-assert late_run(0, overlap=True)[-1]["type"] == "outputs"
+late_tools = temp / "middle-tools"
+late_events = late_run(0, overlap=True, tool_dir=late_tools)
+assert late_events[-1]["type"] == "outputs"
+code, plain_events, diagnostics = controlled(
+    "MiddleTheory", middle, "--check-only", "--tool-cache-dir", str(late_tools),
+    react=lambda e: message("tool_cache_ready", key=e["key"], found=True)
+    if e["type"] == "tool_cache_need" else None)
+assert code == 0, (code, plain_events, diagnostics)
+for event_type in ("tool_cache_need", "tool_cache_written"):
+    assert next(e["key"] for e in late_events if e["type"] == event_type) == next(
+        e["key"] for e in plain_events if e["type"] == event_type)
 
 prior_log = Path(".holbuild/logs/current/local-theory-commands/ParentTheory/build.log")
 prior_log.parent.mkdir(parents=True, exist_ok=True)
@@ -321,13 +339,33 @@ if sys.platform == "linux":
 
 config = Path("holproject.toml")
 original_config = config.read_text()
+rev = json.loads((temp / "plan.json").read_text())["toolchain"]["rev"]
+assert rev in original_config
+config.write_text(original_config.replace(rev, "0" * 40, 1))
+mismatch = subprocess.run([*base, "plan", "--json", "--holdir", holdir, "ParentTheory"],
+                          capture_output=True, text=True, timeout=15)
+assert mismatch.returncode != 0 and not mismatch.stdout and "--holdir must match" in mismatch.stderr, mismatch
+config.write_text(original_config)
 for override in ("cache = false", "always_reexecute = true"):
     config.write_text(original_config + f"\n[actions.ParentTheory]\n{override}\n")
     restricted_plan = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "ParentTheory"]))
     restricted_parent = restricted_plan["nodes"][-1]
     assert not restricted_parent["pipeline"], restricted_parent
-    rejected = run("ParentTheory", restricted_parent["input_key"], expected=4)
+    key = restricted_parent["input_key"]
+    assert key != parent
+    resident = conflict.replace(b"input_key=" + parent.encode(), b"input_key=" + key.encode())
+    action = cache / "actions" / key
+    action.mkdir()
+    (action / "manifest").write_bytes(resident)
+    sig = Path(restricted_parent["stem"] + ".sig")
+    before_sig, before_metadata = sig.read_bytes(), metadata.read_bytes()
+    rejected = run("ParentTheory", key, expected=4)
+    assert [e["type"] for e in rejected] == ["failed"], rejected
     assert rejected[-1]["kind"] == "rejected" and override.split()[0] in rejected[-1]["detail"], rejected
+    assert (action / "manifest").read_bytes() == resident
+    assert sig.read_bytes() == before_sig and metadata.read_bytes() == before_metadata
+    outline_key = hashlib.sha256(f"holbuild-outline-v1\n{key}\n".encode()).hexdigest()
+    assert not (cache / "actions" / outline_key / "manifest").exists()
     assert (parent_action / "manifest").read_bytes() == manifest
 config.write_text(original_config)
 (parent_action / "cutoff").unlink()
@@ -356,6 +394,10 @@ val input = TextIO.openIn (valOf (OS.Process.getEnv "HOLBUILD_SCRATCH_INPUT"));
 val text = TextIO.inputAll input before TextIO.closeIn input;
 val out = TextIO.openOut (OS.Path.concat (dir, "message"));
 val _ = TextIO.output (out, text) before TextIO.closeOut out;
+Theorem child_tool_true: T
+Proof
+  simp[]
+QED
 val _ = export_theory ();
 """)
 child_plan = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "ChildTheory"]))
@@ -368,7 +410,7 @@ def answer(e):
         return message("module_ready", key=e["key"], found=False)
 
 code, tool_events, diagnostics = controlled(
-    "ChildTheory", child, "--force=theory", "--tool-cache-dir", str(tool_cache),
+    "ChildTheory", child, "--tool-cache-dir", str(tool_cache),
     "--scratch-input", str(scratch), react=answer)
 assert code == 0, (code, tool_events, diagnostics)
 assert (tool_cache / "message").read_text() == scratch.read_text()
@@ -376,9 +418,9 @@ need = next(e for e in tool_events if e["type"] == "tool_cache_need")
 written = next(e for e in tool_events if e["type"] == "tool_cache_written")
 assert written["key"] == need["key"] and written["files"] == ["message"]
 if Path(holdir, "tools-poly/poly/theory_modules.ML").is_file():
-    needs = {e["key"] for e in tool_events if e["type"] == "module_need" and e["name"].startswith("Parent-")}
+    needs = {e["key"] for e in tool_events if e["type"] == "module_need" and e["name"].startswith("Middle-")}
     writes = [e for e in tool_events if e["type"] == "module_written" and e["key"] in needs]
-    assert writes and all(Path(e["path"]).is_file() for e in writes), [e for e in tool_events if e["type"].startswith("module_") and e.get("key") in needs]
+    assert writes and all(Path(e["path"]).is_file() for e in writes), (needs, diagnostics)
 
 script = Path("src/ParentScript.sml")
 original_script = script.read_text()

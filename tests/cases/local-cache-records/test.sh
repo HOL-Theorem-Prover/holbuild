@@ -69,6 +69,28 @@ for key in (first, alias):
     os.utime(cache / "actions" / key / "manifest", (1, 1))
 generation = locks / "manifests.generation"
 before = generation.read_bytes() if generation.exists() else None
+if generation.exists():
+    generation.unlink()
+generation.mkdir()
+(generation / "obstruction").touch()
+result = subprocess.run(command, capture_output=True, timeout=10)
+assert result.returncode != 0 and manifest.is_file(), result
+(generation / "obstruction").unlink()
+generation.rmdir()
+if before is not None:
+    generation.write_bytes(before)
+def action_lock(key):
+    shard = locks / key[:2]
+    shard.mkdir(exist_ok=True)
+    return (shard / (key + ".lock")).open("a+")
+
+with action_lock(first) as first_lock, action_lock(alias) as alias_lock:
+    fcntl.lockf(first_lock, fcntl.LOCK_EX)
+    fcntl.lockf(alias_lock, fcntl.LOCK_EX)
+    result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+    assert result.returncode != 0 and "over the" in result.stderr, result
+    assert manifest.is_file()
+
 with (locks / "manifests.lock").open("a+") as lock:
     fcntl.lockf(lock, fcntl.LOCK_EX)
     trace = cache / "sweep.trace"

@@ -101,13 +101,20 @@ val _ = finish "global-d" d;
 val _ = stopped "global-c";
 val _ = stopped "global-d";
 
-val timed = start (fn () => G.run_shell_inheriting_until NONE
+val timed = start (fn () => G.run_shell_inheriting_until NONE NONE
   (Time.+ (Time.now (), Time.fromSeconds 5)) (helper "deadline"));
 val _ = ready "deadline";
 val timed_result = finish "deadline" timed;
 val _ = assert "deadline was not reported" (#timed_out timed_result);
 val _ = assert "deadline returned success" (not (OS.Process.isSuccess (#status timed_result)));
 val _ = stopped "deadline";
+val _ =
+  G.with_cancellation_token (fn token =>
+    (G.cleanup_active_children ();
+     ((G.run_shell_inheriting_until (SOME token) NONE
+         (Time.+ (Time.now (), Time.fromSeconds 5)) (helper "cancelled-before-launch");
+       raise Fail "cancelled token launched a deadline-bound child")
+      handle Thread.Interrupt => ())));
 val _ = assert "completed children remained registered" (null (G.active_child_group_snapshot ()));
 val _ = print "process-group cancellation tests passed\n";
 val _ = OS.Process.exit OS.Process.success;

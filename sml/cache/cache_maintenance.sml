@@ -48,8 +48,7 @@ fun toolchain_cache_families () =
          in
            if HolbuildHolSharedCache.gc_entry cutoff k = HolbuildHolSharedCache.GcRemoved then SOME bytes
            else NONE
-         end
-         handle e => (Base.warn ("could not evict HOL toolchain " ^ k ^ ": " ^ General.exnMessage e); NONE)}
+         end}
   in
     List.map family (HolbuildHolSharedCache.toolchain_keys ())
   end
@@ -163,9 +162,11 @@ fun local_cache_families_at cache action_scan_start scanned_at =
      old_orphans = by_age (map orphan_family other_orphans), young_orphans = by_age (map orphan_family young)}
   end
 in
-fun local_cache_families cache action_scan_start =
+fun local_cache_families_for_cap strict cache action_scan_start =
   let
-    fun unavailable e = (Base.warn ("could not inventory actions for eviction: " ^ General.exnMessage e); NONE)
+    fun unavailable e =
+      if strict then raise e
+      else (Base.warn ("could not inventory actions for eviction: " ^ General.exnMessage e); NONE)
     val cutoff =
       SOME (HolbuildCache.action_inventory_time cache)
       handle e as HolbuildFileLock.Error _ => unavailable e
@@ -175,6 +176,8 @@ fun local_cache_families cache action_scan_start =
         SOME scanned_at => local_cache_families_at cache action_scan_start scanned_at
       | NONE => {entries = [], old_orphans = [], young_orphans = []}
   end
+
+val local_cache_families = local_cache_families_for_cap false
 end
 
 fun retained_bytes paths =
@@ -368,7 +371,7 @@ fun worker_cache_roots cache =
    starts at half the stamp's lifetime and skips a held lock. A stamp that
    handled the disk floor prevents repeat scans for space held outside the
    evictable cache. *)
-fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes, min_free_bytes, refresh} =
+fun enforce_worker_cache_cap strict {cache, checkpoint_root, limit_bytes, reserve_bytes, min_free_bytes, refresh} =
   let
     fun private_bytes () = cache_root_bytes checkpoint_root
     val roots = worker_cache_roots cache
@@ -385,7 +388,7 @@ fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes
       if min_free_bytes <= 0 then 0
       else
         case HolbuildCacheTransfer.disk_free cache of
-            NONE => 0
+            NONE => if strict then raise Base.Error "could not determine free space for the cache sweep" else 0
           | SOME {bytes = free, inodes} =>
               if free >= min_free_bytes andalso (case inodes of SOME n => n >= 65536 | NONE => true) then 0
               else
@@ -437,11 +440,13 @@ fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes
         result
       end
     val evicted_any = ref false
+    fun unmet_cap detail = if strict then raise Base.Error detail else Base.warn detail
     fun evict_family ({evict, ...} : cache_family) =
       (case evict () of
            NONE => NONE
          | freed => (evicted_any := true; freed))
-      handle e => (Base.warn ("worker cache eviction failed: " ^ General.exnMessage e); NONE)
+      handle e => if strict then raise e
+                  else (Base.warn ("worker cache eviction failed: " ^ General.exnMessage e); NONE)
     val evicted : (string * int * Position.int) list ref = ref []
     fun note kind freed =
       evicted :=
@@ -529,7 +534,7 @@ fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes
                   else
                     let
                       val {entries, old_orphans, young_orphans} =
-                        timed "local_families" (fn () => local_cache_families cache (Time.now ()))
+                        timed "local_families" (fn () => local_cache_families_for_cap strict cache (Time.now ()))
                     in
                       timed "local_evict" (fn () =>
                         let
@@ -548,12 +553,12 @@ fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes
                 if after <= target then
                   (publish unmet (if !evicted_any then timed "rewalk" measure_shared else restamp ());
                    if unmet then
-                     Base.warn ("the disk stays under the " ^ Checkpoints.gb_decimal_text min_free_bytes ^
+                     unmet_cap ("the disk stays under the " ^ Checkpoints.gb_decimal_text min_free_bytes ^
                            " GB free-space floor with the worker cache down to " ^ Checkpoints.gb_decimal_text after ^
                            " GB of entries in use")
                    else ())
                 else (File.remove_file state_path;
-                      Base.warn ("worker cache holds " ^ Checkpoints.gb_decimal_text after ^ " GB of entries in use, over the " ^
+                      unmet_cap ("cache holds " ^ Checkpoints.gb_decimal_text after ^ " GB of entries in use, over the " ^
                            Checkpoints.gb_decimal_text target ^ " GB left under the cap after its reserve"))
               end
           end

@@ -225,6 +225,16 @@ fun lock_owner_path lock = lock ^ ".owner"
 datatype toolchain_lock = ToolchainLock of HolbuildFileLock.t
 
 fun holdir_for_with_kernel req = holdir_for_key (key req)
+
+fun holdir_matches holdir {rev, kernel_variant} =
+  let
+    val fields = HolbuildKVCodec.lines (HolbuildFileUtil.read_text (Path.concat (Path.dir holdir, "manifest")))
+  in
+    HolbuildKVCodec.find "rev" fields = SOME rev andalso
+    HolbuildKVCodec.find "build_args" fields =
+      SOME (HolbuildHolToolchainConfig.build_args_text (toolchain_config kernel_variant))
+  end
+  handle IO.Io _ => false
 fun hol_source_manifest_for_holdir holdir = Path.concat(Path.dir holdir, "hol-source.manifest.toml")
 fun theory_toolchain_for_holdir holdir = Path.concat(Path.dir holdir, "theory-toolchain")
 

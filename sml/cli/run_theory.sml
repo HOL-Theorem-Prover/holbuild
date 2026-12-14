@@ -441,14 +441,11 @@ local
             send "module_written" [Status.json_string_field "key" key, Status.json_string_field "path" path]
           fun dep n = {target = Base.package n ^ ":" ^ Base.logical_name n, stem = Base.load_stem n, key = input_key n}
           val modules = if check_only then fn () => ()
-                        else Modules.local_module_store root tc {deps = map dep action_deps, loads = loads}
+                        else Modules.local_module_store token root tc {deps = map dep action_deps, loads = loads}
                                {need = module_need, written = module_written}
           fun tool_dir dir =
             let
-              val input_deps_key = Proof.dependency_input_context_key toolchain_key plan keys node
-              val deps_key =
-                if null late then getOpt (Proof.deps_output_key project toolchain_key plan node, input_deps_key)
-                else input_deps_key
+              val deps_key = Proof.dependency_input_context_key toolchain_key plan keys node
               val tool_key = Keys.tool_cache_key toolchain_key deps_key (Path.file dir)
               val _ = Base.ensure_dir dir
               val _ = send "tool_cache_need" [Status.json_string_field "key" tool_key]
@@ -461,7 +458,7 @@ local
                      (Modules.tool_cache_listing dir))))]
             end
           val tools = Option.map tool_dir tool_cache
-        in fn () => (Option.app (fn publish => publish ()) tools; modules ()) end
+        in fn () => (check (); Option.app (fn publish => publish ()) tools; check (); modules ()) end
       fun plain () =
         let
           val _ = use_log log_dir

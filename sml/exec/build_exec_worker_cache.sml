@@ -11,7 +11,7 @@ fun with_action_root_lock cache f =
   end
 
 fun enforce_cache_cap options =
-  HolbuildCacheMaintenance.enforce_worker_cache_cap options
+  HolbuildCacheMaintenance.enforce_worker_cache_cap false options
   handle e => HolbuildBuildExecBase.warn ("worker cache sweep failed: " ^ General.exnMessage e)
 
 (* exec-action --sweep-only: the sweep an action starts with, for a worker
