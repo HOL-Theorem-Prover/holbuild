@@ -90,6 +90,7 @@ def call(
     cwd: Path = project,
     command_prefix: tuple[str, ...] = (),
     tmpdir: str | None = None,
+    invocation: str = "test",
 ) -> Iterator[subprocess.Popen[bytes]]:
     tags = fields(point)
     request.write_text(
@@ -102,7 +103,7 @@ def call(
                 "entry=CallTest.entry",
                 f"arguments={put_blob(mode.encode())}",
                 f"module={module} CallTest.pmo",
-                "invocation=test",
+                f"invocation={invocation}",
                 *options,
                 "",
             )
@@ -187,13 +188,15 @@ def check_saved_points(*, tmpdir: str | None = None) -> None:
 
 (project / "relative-temp").mkdir()
 check_saved_points(tmpdir="relative-temp")
-for options, message in (
-    (("wall=5", "wall=1"), "duplicate"),
-    (("invocation=duplicate",), "duplicate"),
-    (("wall 1",), "KEY=VALUE"),
-    (("wall =1",), "unknown call field"),
+for point, invocation, options, message in (
+    (failed, "test", ("wall=5", "wall=1"), "duplicate"),
+    (failed, "test", ("invocation=duplicate",), "duplicate"),
+    (failed, "test", ("wall 1",), "KEY=VALUE"),
+    (failed, "test", ("wall =1",), "unknown call field"),
+    (failed + "\tgen=" + "0" * 64, "test", (), "duplicate probe-point field"),
+    (failed, "", (), "invocation"),
 ):
-    with call(failed, "once", *options) as child:
+    with call(point, "once", *options, invocation=invocation) as child:
         assert child.wait(timeout=30) != 0
         assert not results.exists()
         assert message in (root / "call.log").read_text()

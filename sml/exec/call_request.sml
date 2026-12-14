@@ -23,8 +23,24 @@ type t =
    data : blob list, cores : int, limits : string, wall : Time.time option,
    invocation : string}
 
+fun parse_fields what repeatable lines =
+  let
+    fun field line =
+      case KV.split_field line of
+          SOME pair => pair
+        | NONE => raise Error ("expected a " ^ what ^ " field as KEY=VALUE: " ^ line)
+    val fields = map field lines
+    val scalars = List.filter (not o repeatable) (map #1 fields)
+  in
+    if length scalars = length (HolbuildBuildExecBase.unique_strings scalars)
+    then fields else raise Error ("duplicate " ^ what ^ " field")
+  end
+
+fun optional fields key =
+  Option.map #2 (List.find (fn (name, _) => name = key) fields)
+
 fun required fields key =
-  case KV.find key fields of
+  case optional fields key of
       SOME value => value
     | NONE => raise Error ("missing call field: " ^ key)
 
@@ -36,7 +52,7 @@ fun parse_point line file deps =
   let
     val fields =
       case String.fields (fn c => c = #"\t") line of
-          "holbuild probe-point" :: fields => fields
+          "holbuild probe-point" :: fields => parse_fields "probe-point" (fn _ => false) fields
         | _ => raise Error "expected a holbuild probe-point handle"
     val field = required fields
     val family = HolbuildBuildExecTheoryActions.probe_family_for_runtime (hash (field "runtime")) deps file
@@ -82,34 +98,30 @@ fun parse text =
   case KV.lines text of
       "holbuild-call-request-v1" :: lines =>
         let
+          val fields = parse_fields "scalar call" (fn key => key = "module" orelse key = "data") lines
           val field_names = ["handle", "file", "deps", "entry", "arguments", "module", "data",
                              "cores", "limits", "wall", "invocation"]
-          fun field_name line =
-            case KV.split_field line of
-                SOME (key, _) =>
-                  if List.exists (fn name => key = name) field_names then key
-                  else raise Error ("unknown call field: " ^ key)
-              | NONE => raise Error ("expected a call field as KEY=VALUE: " ^ line)
-          val scalars = List.filter (fn key => key <> "module" andalso key <> "data")
-            (map field_name lines)
-          val _ =
-            if length scalars = length (HolbuildBuildExecBase.unique_strings scalars)
-            then () else raise Error "duplicate scalar call field"
-          val field = required lines
-          val modules = map blob (KV.values "module" lines)
-          val data = map blob (KV.values "data" lines)
+          val _ = Option.app (fn (key, _) => raise Error ("unknown call field: " ^ key))
+            (List.find (fn (key, _) => not (List.exists (fn name => key = name) field_names)) fields)
+          val field = required fields
+          fun entries key = List.mapPartial
+            (fn (name, value) => if key = name then SOME (blob value) else NONE) fields
+          val modules = entries "module"
+          val data = entries "data"
           val names = map #name (modules @ data)
           val _ =
             if length names = length (HolbuildBuildExecBase.unique_strings names)
             then () else raise Error "call files must have distinct names"
+          val invocation = field "invocation"
+          val _ = if invocation = "" then raise Error "call invocation must be nonempty" else ()
         in
           {point = parse_point (field "handle") (hash (field "file")) (hash (field "deps")),
            entry = entry (field "entry"), arguments = hash (field "arguments"),
            modules = modules, data = data,
-           cores = natural "cores" (Option.getOpt (KV.find "cores" lines, "1")),
-           limits = Option.getOpt (KV.find "limits" lines, ""),
-           wall = Option.map (Time.fromSeconds o LargeInt.fromInt o natural "wall") (KV.find "wall" lines),
-           invocation = field "invocation"}
+           cores = natural "cores" (Option.getOpt (optional fields "cores", "1")),
+           limits = Option.getOpt (optional fields "limits", ""),
+           wall = Option.map (Time.fromSeconds o LargeInt.fromInt o natural "wall") (optional fields "wall"),
+           invocation = invocation}
         end
     | _ => raise Error "expected a holbuild-call-request-v1 file"
 
