@@ -578,6 +578,10 @@ object per line. It answers `initialize`, `ping`, `tools/list` and
 | `hol_prove` | check a state with no goals with the kernel and report the statement, the hypotheses and the oracle tags |
 | `hol_outline` | the script's declarations, with the byte range of each proof body |
 | `hol_write_proof` | verify a proof text in the worker, then write it into that theorem's body; `stale` if the file changed since the session read it |
+| `hol_search` | theorems by name, constants by type, or theorems by term pattern (the worker's `search`) |
+| `hol_lookup` | one constant: kind, type, defining theorem, equations, induction and case rules (the worker's `definition`) |
+| `hol_related` | the facts around a constant (the worker's `related`) |
+| `hol_applicable` | ranked candidate theorems for a state's first goal; a suggestion, never a claim that a tactic applies |
 | `hol_build` | start `holbuild build` (or `check`) as an owned job |
 | `hol_wait` | a job's verdict: `running`, `proved`, `failed`, `timeout`, `out_of_memory` |
 | `hol_sync` | whether the script changed since the session opened |
@@ -614,6 +618,16 @@ find different theorems). Type and pattern search need a current theory
 segment, and a worker started from a checkpoint has none; the first such
 query opens a scratch segment `holmcp_scratch` in the worker's state. It is
 never exported and nothing is written to disk.
+
+`applicable {state, limit}` ranks the theorems of the worker's database for
+the first goal of a state: a theorem is a candidate when the left side of
+one of its equations (or a conclusion that is not an equation), under its
+quantifiers and hypotheses, matches a subterm of the goal's conclusion with
+the same head constant. Candidates with more constants in the matched side
+come first, then those matching the whole conclusion, a larger subterm,
+fewer hypotheses, then theory and name. Each result says `at`, `use`
+(`rewrite` or `rule`), `hypotheses` and the `matched` subterm, and the
+reply states the rule as `ranked_by`.
 
 `rpc` forwards each line of its own input to a worker as one request and
 prints each answer, which is how the request channel is exercised on its own;

@@ -382,6 +382,17 @@ fun related id request =
                                  limit = int_field request "limit" HolbuildRetrieval.default_limit})
     | NONE => refusal id "bad_request" "related needs a constant"
 
+fun applicable id request =
+  let val state_id = text_field request "state" ""
+  in
+    case find_state state_id of
+        NONE => refusal id "unknown_state" ("no state " ^ state_id)
+      | SOME (_, {goals, ...}) =>
+          retrieve id (fn () => HolbuildRetrieval.applicable
+                                  {goals = goals,
+                                   limit = int_field request "limit" HolbuildRetrieval.default_limit})
+  end
+
 fun dispatch request =
   let
     val id = text_field request "id" ""
@@ -400,6 +411,7 @@ fun dispatch request =
         | "search" => search id request
         | "definition" => definition id request
         | "related" => related id request
+        | "applicable" => applicable id request
         | "" => refusal id "bad_request" "the request has no op"
         | other => refusal id "bad_request" ("unknown op: " ^ other)
   in

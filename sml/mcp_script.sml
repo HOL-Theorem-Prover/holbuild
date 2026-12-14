@@ -71,8 +71,12 @@ fun joined text_lines =
 fun outline text =
   let
     val all = lines text
-    val is_proof_start = fn (_, line) => let val t = trim line in t = "Proof" orelse String.isPrefix "Proof " t end
-    val is_end = fn (_, line) => trim line = "QED"
+    fun starts keyword (_, line) = let val t = trim line in t = keyword orelse String.isPrefix (keyword ^ " ") t end
+    val is_proof_start = fn l => starts "Proof" l orelse starts "Termination" l
+    val is_end = fn (_, line) => trim line = "QED" orelse trim line = "End"
+    (* A statement ends at its proof, at the End of a definition that has no
+       proof, or at the next declaration: never at a later theorem's Proof. *)
+    val is_statement_end = fn l => is_proof_start l orelse trim (#2 l) = "End" orelse is_kind (word (trim_left (#2 l)))
     fun parse acc [] = rev acc
       | parse acc ((offset, line) :: rest) =
           let val trimmed = trim_left line
@@ -84,11 +88,15 @@ fun outline text =
                 val after_kind = trim_left (String.substring (trimmed, size kind, size trimmed - size kind))
                 val name = word after_kind
                 val first_line = if String.isPrefix ":" after_kind then [String.substring (after_kind, 1, size after_kind - 1)] else []
-                val (statement_lines, rest1) = take_until is_proof_start rest []
+                val (statement_lines, rest1) = take_until is_statement_end rest []
                 val (body, rest2) =
                   case rest1 of
                       [] => (NONE, [])
-                    | proof_line :: more =>
+                    | (l as (_, text)) :: more =>
+                        if trim text = "End" then (NONE, more)
+                        else if not (is_proof_start l) then (NONE, rest1)
+                        else
+                        let val proof_line = l in
                         let
                           val (body_lines, after) = take_until is_end more []
                           val start = case body_lines of
@@ -101,6 +109,7 @@ fun outline text =
                           val body : body = {start = start, stop = stop, cheat = cheat}
                         in
                           (SOME body, case after of [] => [] | _ :: tail => tail)
+                        end
                         end
               in
                 parse ({kind = kind, name = name,

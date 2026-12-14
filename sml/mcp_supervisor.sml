@@ -379,6 +379,24 @@ fun prove_tool args =
             else error_result (#kind answer ^ ": " ^ #message answer)
           end)
 
+(* Retrieval: each tool forwards its arguments to one op of the session's
+   worker, which answers from its own database (retrieval.sml). *)
+fun retrieval_tool op_name names args =
+  let
+    fun copy name = case Json.find name [args] of
+                        SOME (value as JSON.STRING _) => SOME (name, value)
+                      | SOME (value as JSON.INT _) => SOME (name, value)
+                      | _ => NONE
+  in
+    worker_tool args (JSON.OBJECT ([("id", JSON.STRING "1"), ("op", JSON.STRING op_name)] @
+                                   List.mapPartial copy names))
+  end
+
+val search_tool = retrieval_tool "search" ["name", "type", "pattern", "theory", "limit"]
+val lookup_tool = retrieval_tool "definition" ["constant"]
+val related_tool = retrieval_tool "related" ["constant", "limit"]
+val applicable_tool = retrieval_tool "applicable" ["state", "limit"]
+
 (* Verify a proof text against the statement the script declares, then write
    it into that theorem's body, and nothing else: the file must still be the
    one the session read. *)
@@ -551,6 +569,24 @@ val tools =
    tool "hol_prove" "Check a state with no goals against the kernel, and report the theorem's statement, hypotheses and oracles."
      (JSON.OBJECT [("session", property "string" "session"),
                    ("state", property "string" "state")]) ["session", "state"],
+   tool "hol_search" "Find theorems by name (prefix or exact), constants by type, or theorems by term pattern; exactly one of name, type, pattern. Ordered by theory, then name; at most limit (default 20, at most 100)."
+     (JSON.OBJECT [("session", property "string" "session"),
+                   ("name", property "string" "theorem name or prefix"),
+                   ("type", property "string" "a HOL type, e.g. num -> num"),
+                   ("pattern", property "string" "a term pattern, e.g. MAP f (x :: xs)"),
+                   ("theory", property "string" "only this theory"),
+                   ("limit", property "integer" "at most this many results")]) ["session"],
+   tool "hol_lookup" "A constant's kind, type, defining theorem, defining equations, induction and cases rules."
+     (JSON.OBJECT [("session", property "string" "session"),
+                   ("constant", property "string" "name or theory$name")]) ["session", "constant"],
+   tool "hol_related" "The facts around a constant: its theory's theorems that mention it, its exported rewrites, its datatypes' rules."
+     (JSON.OBJECT [("session", property "string" "session"),
+                   ("constant", property "string" "name or theory$name"),
+                   ("limit", property "integer" "at most this many theorems")]) ["session", "constant"],
+   tool "hol_applicable" "Ranked candidate theorems for a state's first goal (a suggestion; the reply says how it ranked). Never claims a tactic applies."
+     (JSON.OBJECT [("session", property "string" "session"),
+                   ("state", property "string" "state"),
+                   ("limit", property "integer" "at most this many results")]) ["session", "state"],
    tool "hol_build" "Start a holbuild build (or check) as an owned job." 
      (JSON.OBJECT [("targets", JSON.OBJECT [("type", JSON.STRING "array")]),
                    ("mode", property "string" "build or check"),
@@ -578,6 +614,10 @@ fun call_tool args =
       | "hol_prove" => prove_tool arguments
       | "hol_outline" => outline_tool arguments
       | "hol_write_proof" => write_proof_tool arguments
+      | "hol_search" => search_tool arguments
+      | "hol_lookup" => lookup_tool arguments
+      | "hol_related" => related_tool arguments
+      | "hol_applicable" => applicable_tool arguments
       | "hol_build" => build_tool arguments
       | "hol_wait" => wait_tool arguments
       | "hol_sync" => sync_tool arguments

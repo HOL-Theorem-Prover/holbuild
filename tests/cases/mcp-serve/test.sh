@@ -30,6 +30,10 @@ Proof
   Induct >> simp[]
 QED
 
+Definition double_def:
+  double n = n + n
+End
+
 Theorem SECOND:
   T /\ T
 Proof
@@ -61,6 +65,20 @@ request() { printf '%s\n' "$1"; }
   request '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"hol_apply_tactic","arguments":{"session":"ses0","state":"s0","tactic":"Induct >> simp[]"}}}'
   request '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"hol_proof_state","arguments":{"session":"ses0","state":"s1"}}}'
   request '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"hol_prove","arguments":{"session":"ses0","state":"s1"}}}'
+  # retrieval: by name, by type, by pattern; one constant; the facts around it;
+  # ranked candidates for the state s0 (the goal of ADD_ZERO)
+  request '{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"hol_search","arguments":{"session":"ses0","name":"ADD_ZERO"}}}'
+  request '{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"hol_search","arguments":{"session":"ses0","type":"num -> num","theory":"A"}}}'
+  request '{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"hol_search","arguments":{"session":"ses0","pattern":"x + 0 = x"}}}'
+  request '{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"hol_search","arguments":{"session":"ses0","name":"ADD","limit":100}}}'
+  request '{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"hol_search","arguments":{"session":"ses0","name":"ADD","limit":2}}}'
+  request '{"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"hol_lookup","arguments":{"session":"ses0","constant":"double"}}}'
+  request '{"jsonrpc":"2.0","id":26,"method":"tools/call","params":{"name":"hol_related","arguments":{"session":"ses0","constant":"double"}}}'
+  request '{"jsonrpc":"2.0","id":27,"method":"tools/call","params":{"name":"hol_applicable","arguments":{"session":"ses0","state":"s0","limit":100}}}'
+  request '{"jsonrpc":"2.0","id":28,"method":"tools/call","params":{"name":"hol_applicable","arguments":{"session":"ses0","state":"s0","limit":2}}}'
+  request '{"jsonrpc":"2.0","id":29,"method":"tools/call","params":{"name":"hol_applicable","arguments":{"session":"ses0","state":"s0","limit":100}}}'
+  request '{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"hol_search","arguments":{"session":"ses0","name":"ADD_ZERO","pattern":"x"}}}'
+  request '{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"hol_lookup","arguments":{"session":"ses0","constant":"no_such_constant"}}}'
   request '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"hol_sync","arguments":{"session":"ses0"}}}'
   request '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"hol_apply_tactic","arguments":{"session":"ses0","state":"s1","tactic":"no_such_tactic"}}}'
   request '{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"hol_outline","arguments":{"session":"ses0"}}}'
@@ -73,7 +91,7 @@ request() { printf '%s\n' "$1"; }
 
 # An answer is a JSON line whose tool result is itself JSON text, so the
 # escaped quotes come back before the assertions look at it.
-line() { sed -n "$1p" "$answers" | sed 's/\\"/"/g'; }
+line() { grep -F "\"id\":$1," "$answers" | head -n 1 | sed 's/\\"/"/g'; }
 expect() {
   local n=$1 pattern=$2
   if ! line "$n" | grep -q -- "$pattern"; then
@@ -83,7 +101,7 @@ expect() {
   fi
 }
 
-test "$(grep -c '' "$answers")" = "16" || { echo "expected 13 answers, got $(grep -c '' "$answers"):" >&2; cat "$answers" >&2; exit 1; }
+test "$(grep -c '' "$answers")" = "28" || { echo "expected 28 answers, got $(grep -c '' "$answers"):" >&2; cat "$answers" >&2; exit 1; }
 expect 1 '"protocolVersion"'
 expect 2 '"hol_open_session"'
 expect 2 '"hol_prove"'
@@ -99,14 +117,47 @@ expect 8 '"oracles":\["DISK_THM"\]'
 expect 9 '"changed":false'
 expect 10 '"isError":true'
 expect 10 'compile_failed'
-expect 11 '"declarations":\[{"kind":"Theorem","name":"ADD_ZERO"'
-expect 11 '"cheat":true'
-expect 12 '"result":"verified_in_session"'
-expect 12 '"hash_after"'
-expect 13 '"result":"stale"'
-expect 14 '"released":true'
-expect 15 '"sessions":0'
-expect 16 '"code":-32601'
+expect 14 '"declarations":\[{"kind":"Theorem","name":"ADD_ZERO"'
+expect 14 '"cheat":true'
+expect 15 '"result":"verified_in_session"'
+expect 15 '"hash_after"'
+expect 16 '"result":"stale"'
+expect 11 '"released":true'
+expect 12 '"sessions":0'
+expect 13 '"code":-32601'
+
+# retrieval tools
+expect 20 '"total":1'
+expect 20 '"name":"ADD_ZERO","theory":"A","kind":"theorem"'
+# by type, the name unknown: the constant of that type
+expect 21 '"name":"double","theory":"A","kind":"defined","type":":num -> num"'
+# by pattern: a theorem the query did not name, where the pattern is its whole conclusion
+expect 22 '"name":"ADD_ZERO","theory":"A",[^}]*},"at":"conclusion"'
+expect 22 '"name":"ADD_0","theory":"arithmetic"'
+# a Definition: its definition, its kind, and its equations
+expect 25 '"name":"double","theory":"A","kind":"defined"'
+expect 25 '"definition":{"name":"double_def","theory":"A","kind":"definition","statement":"∀n. double n = n + n"'
+expect 25 '"equations":\["double n = n + n"\]'
+expect 26 '"theorems":\[{"name":"double_def","theory":"A"'
+# ranked candidates: the rule is named, and the library rewrite is among them
+expect 27 '"ranked_by":"'
+expect 27 '"name":"ADD_0","theory":"arithmetic"'
+expect 27 '"at":"'
+expect 30 '"isError":true'
+expect 31 '"isError":true'
+expect 31 'not_found'
+# a limit of 2 gives exactly the first two of the unlimited answer, and says so
+names() { line "$1" | grep -o '{"name":"[^"]*","theory":"[^"]*","kind"' | sed 's/{"name":"\([^"]*\)","theory":"\([^"]*\)".*/\2 \1/'; }
+for pair in "23 24" "27 28"; do
+  set -- $pair
+  expect "$2" '"truncated":true'
+  test "$(names "$2" | wc -l | tr -d ' ')" = "2" || { echo "a limit of 2 on $2 gave $(names "$2" | wc -l) results" >&2; exit 1; }
+  test "$(names "$1" | head -n 2)" = "$(names "$2")" || { echo "reply $2 is not the head of reply $1" >&2; exit 1; }
+done
+# search results are ordered by theory, then name
+test "$(names 23)" = "$(names 23 | LC_ALL=C sort)" || { echo "search results are not ordered" >&2; exit 1; }
+# the same query twice: the same bytes
+test "$(line 27 | sed 's/"id":27,//')" = "$(line 29 | sed 's/"id":29,//')" || { echo "two answers to one query differ" >&2; exit 1; }
 
 # The end of the input ends the server and every worker of its sessions.
 sleep 1

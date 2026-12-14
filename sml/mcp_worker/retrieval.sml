@@ -328,4 +328,101 @@ fun related {constant, limit} =
   [str "constant" constant, answered_by,
    ("constants", JSON.ARRAY (List.map (related_json limit) (resolve constant)))]
 
+
+(* --- candidates for a goal ----------------------------------------------- *)
+
+(* A suggestion, never a claim that a tactic applies: a theorem is a candidate
+   when the left side of one of its equations (or, for a conclusion that is
+   not an equation, the conclusion itself) matches a subterm of the goal's
+   conclusion with the same head constant. *)
+val ranked_by =
+  "first-order match of a theorem's rewrite left side (or non-equational conclusion), " ^
+  "under its quantifiers and hypotheses, against the subterms of the first goal's conclusion " ^
+  "with the same head constant (subterms of function type are skipped); ordered by: more constants " ^
+  "in the matched left side first (specific before generic), then matched the whole conclusion, " ^
+  "then larger matched subterm, then fewer hypotheses, then theory, then name. " ^
+  "Hypotheses of the goal are not searched."
+
+fun head_key tm =
+  let val (f, _) = boolSyntax.strip_comb tm
+  in if Term.is_const f then SOME (constant_key f) else NONE end
+
+(* How specific a left side is: the constants it mentions. *)
+fun specificity side = length (HolKernel.find_terms Term.is_const side)
+
+fun rule_parts th =
+  List.map (fn c =>
+              let
+                val body = #2 (boolSyntax.strip_forall c)
+                val (hyps, conclusion) = boolSyntax.strip_imp_only body
+                val conclusion = #2 (boolSyntax.strip_forall conclusion)
+                val (side, use) = if boolSyntax.is_eq conclusion
+                                  then (boolSyntax.lhs conclusion, "rewrite")
+                                  else (conclusion, "rule")
+              in (side, use, length hyps) end)
+           (boolSyntax.strip_conj (Thm.concl th))
+
+fun applicable {goals, limit} =
+  case goals of
+      [] => raise Refuse ("no_goals", "the state has no goals")
+    | (_, goal) :: _ =>
+        let
+          val body = #2 (boolSyntax.strip_forall goal)
+          val subterms = HolKernel.find_terms
+                           (fn t => head_key t <> NONE andalso not (Lib.can Type.dom_rng (Term.type_of t)))
+                           body
+          val heads = List.mapPartial head_key subterms
+          fun has_head key = List.exists (fn k => k = key) heads
+          fun best_match th =
+            let
+              fun one (side, use, nhyps) =
+                case head_key side of
+                    NONE => NONE
+                  | SOME key =>
+                      if not (has_head key) then NONE
+                      else
+                        let
+                          val hits = List.filter (fn t => head_key t = SOME key andalso Lib.can (Term.match_term side) t) subterms
+                          val sized = Listsort.sort (fn (a, b) => Int.compare (HolKernel.term_size b, HolKernel.term_size a)) hits
+                        in
+                          case sized of
+                              [] => NONE
+                            | t :: _ => SOME (specificity side, Term.aconv t body, HolKernel.term_size t, nhyps, use, t)
+                        end
+              fun better (NONE, b) = b
+                | better (a, NONE) = a
+                | better (a as SOME (c1, w1, s1, h1, _, _), b as SOME (c2, w2, s2, h2, _, _)) =
+                    if c1 <> c2 then (if c1 > c2 then a else b)
+                    else if w1 <> w2 then (if w1 then a else b)
+                    else if s1 <> s2 then (if s1 > s2 then a else b)
+                    else if h2 < h1 then b else a
+            in
+              List.foldl (fn (part, acc) => better (acc, one part)) NONE (rule_parts th)
+            end
+          val candidates =
+            List.mapPartial (fn (key, (th, {private, loc, class})) =>
+                               if private then NONE
+                               else case (best_match th handle _ => NONE) of
+                                        SOME m => SOME (m, (key, (th, class, loc)))
+                                      | NONE => NONE)
+                            (DB.listDB ())
+          fun rank ((((c1, w1, s1, h1, _, _), e1), ((c2, w2, s2, h2, _, _), e2))) =
+            if c1 <> c2 then Int.compare (c2, c1)
+            else if w1 <> w2 then (if w1 then LESS else GREATER)
+            else if s1 <> s2 then Int.compare (s2, s1)
+            else if h1 <> h2 then Int.compare (h1, h2)
+            else key_order (e1, e2)
+          val (counts, chosen) = cut limit (Listsort.sort rank candidates)
+          fun result ((_, whole, _, nhyps, use, t), entry) =
+            case entry_json entry of
+                JSON.OBJECT fields =>
+                  JSON.OBJECT (fields @ [str "at" (if whole then "conclusion" else "subterm"),
+                                         str "use" use, num "hypotheses" nhyps,
+                                         str "matched" (statement t)])
+              | other => other
+        in
+          [str "goal" (statement goal), str "ranked_by" ranked_by, answered_by] @ counts @
+          [("results", JSON.ARRAY (List.map result chosen))]
+        end
+
 end
