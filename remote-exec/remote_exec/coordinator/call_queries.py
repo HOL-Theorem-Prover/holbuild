@@ -42,7 +42,7 @@ __all__ = [
     "TIER",
 ]
 
-ACTION = "call"
+ACTION = r.CALL_ACTION
 ACTIVE = r.CALL_BATCH_MARK
 COLLECTED = "call-collected"
 CHANNEL = "holbuild_call_results"

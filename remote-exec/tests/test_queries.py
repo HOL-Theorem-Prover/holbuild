@@ -612,7 +612,10 @@ STATEMENTS = [
         lambda f: {"logs": ["log"], "proof_attempts": [None], "batch_id": f.steady, "keys": f.steady_arrival.keys("ready")[:1]},
         11_000,
     ),
-    Statement("UPDATE leases SET expires_at = now() + make_interval", lambda f: {"lease": 120, "token": f.token}, 100),
+    Statement(sql.RENEW_LEASE,
+              lambda f: {"lease": 120, "token": f.token, "call_action": calls.ACTION, "call_work": False}, 100),
+    Statement(sql.RENEW_LEASE,
+              lambda f: {"lease": 120, "token": CALL_TOKEN, "call_action": calls.ACTION, "call_work": True}, 100),
     # complete
     Statement(sql.LEASE_BATCH, lambda f: {"token": f.token}, 100),
     Statement("SELECT failure IS NOT NULL FROM batches WHERE id = :id", lambda f: {"id": f.fresh}, 100),

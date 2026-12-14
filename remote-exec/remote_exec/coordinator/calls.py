@@ -277,6 +277,7 @@ class CallCoordinator:
         turns: BatchTurns,
         clock: Callable[[], datetime],
         room_released: Callable[[UUID, bool], None],
+        rollback_grant: Callable[[UUID], None],
         ordinary_allowed: Callable[[r.ClaimReading, int], bool],
     ) -> None:
         self._engine = engine
@@ -286,6 +287,7 @@ class CallCoordinator:
         self._turns = turns
         self._clock = clock
         self._room_released = room_released
+        self._rollback_grant = rollback_grant
         self._ordinary_allowed = ordinary_allowed
         self._notifications = _Notifications(engine)
         self._stale_submissions = 0
@@ -390,17 +392,32 @@ class CallCoordinator:
             for cursor in page:
                 if await disconnected():
                     return None
-                call_id = cursor.call_id
-                token = uuid4()
-                try:
-                    async with self._turns.enter(call_id), self._engine.begin() as conn:
-                        claim = await self._place(conn, call_id, token, reading, worker, host, kind, disconnected)
-                finally:
-                    pending = self._hosts.pending.pop(token, None)
-                if claim is not None and pending is not None:
-                    self._hosts.lease(token, pending)
+                claim = await self._grant(cursor.call_id, reading, worker, host, kind, disconnected)
+                if claim is not None:
                     return claim
         return None
+
+    async def _grant(
+        self,
+        call_id: UUID,
+        reading: r.ClaimReading,
+        worker: str,
+        host: str,
+        kind: WorkerKind,
+        disconnected: Callable[[], Awaitable[bool]],
+    ) -> CallClaim | None:
+        token = uuid4()
+        try:
+            async with self._turns.enter(call_id), self._engine.begin() as conn:
+                claim = await self._place(conn, call_id, token, reading, worker, host, kind, disconnected)
+        except BaseException:
+            self._rollback_grant(token)
+            raise
+        pending = self._hosts.pending.pop(token, None)
+        if claim is None or pending is None:
+            return None
+        self._hosts.lease(token, pending)
+        return claim
 
     async def _place(
         self,

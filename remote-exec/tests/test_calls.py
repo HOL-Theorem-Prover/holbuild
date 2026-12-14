@@ -352,6 +352,43 @@ async def test_draining_check_worker_leaves_the_call_for_its_sibling(
     assert sibling.status_code == 200 and sibling.json()["call_id"] == call_id
 
 
+async def test_call_lease_rejects_ordinary_completion(http: httpx.AsyncClient, point: Point) -> None:
+    request = point.request("wrong-completion-route")
+    call_id = await start_call(http, request)
+    attempt = await take_call(http, call_id)
+    digest = sha256(request.encode()).hexdigest()
+    record = f"holbuild-action-result-v1\nspec={digest}\nstatus=failed\nfailure=memory_refused\nwall-ms=10\n"
+    assert (await complete(http, attempt, record)).status_code == 409
+    heartbeat = await http.post(f"{attempt_path(call_id, attempt)}/heartbeat", headers=WORKER)
+    assert heartbeat.status_code == 200
+    assert (await send_frame(http, call_id, attempt, 0)).json() == {"cursor": 1}
+    assert (await finish(http, call_id, attempt)).json()["state"] == "done"
+
+
+async def test_call_lease_rejects_ordinary_heartbeat(http: httpx.AsyncClient, point: Point) -> None:
+    call_id = await start_call(http, point.request("wrong-heartbeat-route"))
+    attempt = await take_call(http, call_id)
+    assert (await http.post(f"/v1/work/{attempt}/heartbeat", headers=WORKER)).status_code == 409
+    assert (await http.post(f"{attempt_path(call_id, attempt)}/heartbeat", headers=WORKER)).status_code == 200
+
+
+async def test_call_leases_ignore_ordinary_outline_and_publication(
+    http: httpx.AsyncClient,
+    point: Point,
+    coordinator: Coordinator,
+) -> None:
+    call_id = await start_call(http, point.request("wrong-build-hints"))
+    attempt = await take_call(http, call_id)
+    assert (await http.post(f"/v1/work/{attempt}/outlined", headers=WORKER)).status_code == 204
+    assert (await http.post(f"/v1/work/{attempt}/published", json={"ok": True}, headers=WORKER)).status_code == 204
+    async with coordinator.engine.connect() as conn:
+        stamps = await conn.execute(
+            sa.text("SELECT outlined_at, published_at FROM attempts WHERE attempt_token = :token"),
+            {"token": UUID(attempt)},
+        )
+        assert stamps.one() == (None, None)
+
+
 async def test_delayed_call_heartbeat_preserves_a_new_lease(http, point, coordinator: Coordinator, monkeypatch) -> None:
     call_id = await start_call(http, point.request("delayed-heartbeat"))
     lease = await call_claim(http, worker="same-worker")

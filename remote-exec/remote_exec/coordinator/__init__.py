@@ -701,6 +701,7 @@ class Coordinator:
             self.batch_turns,
             lambda: self.clock(),
             self._call_room_released,
+            self._rollback_grant,
             self._ordinary_call_allowed,
         )
         self.check_routes: dict[tuple[UUID, str], CheckRouting] = {}
@@ -3734,7 +3735,14 @@ class Coordinator:
         sums = {name: round(total, 1) for name, total in self.phase_sums.items()}
         return PhaseTotals(PHASE_WINDOW_SECONDS, len(self.phase_reports), PhaseReport(**sums))
 
-    async def heartbeat(self, token: UUID, arrived: datetime | None = None, *, draining: bool = False) -> bool:
+    async def heartbeat(
+        self,
+        token: UUID,
+        arrived: datetime | None = None,
+        *,
+        draining: bool = False,
+        call_work: bool = False,
+    ) -> bool:
         """Extend a live lease; False when it expired or was revoked, so the worker should stop. The worker runs one
         action at a time, so it holds none of its other live leases claimed before the heartbeat ``arrived``: they end
         as ``release_unheld`` ends them. One claimed since may be one it runs, the heartbeat having outlasted the
@@ -3744,11 +3752,8 @@ class Coordinator:
             row = (
                 (
                     await conn.execute(
-                        sa.text(
-                            "UPDATE leases SET expires_at = now() + make_interval(secs => :lease) "
-                            "WHERE attempt_token = :token AND expires_at > now() RETURNING worker, expires_at"
-                        ),
-                        {"token": token, "lease": self.settings.lease_seconds},
+                        sql.RENEW_LEASE,
+                        {"token": token, "lease": self.settings.lease_seconds, "call_work": call_work},
                     )
                 )
                 .mappings()
@@ -3900,10 +3905,14 @@ class Coordinator:
         gave_back = failure in ("declined", "memory_refused")
         arrived = arrived or self.clock()
         async with self.engine.begin() as conn:
-            batch_id = records.BATCH_ID.validate_python(await conn.scalar(sql.LEASE_BATCH, {"token": token}))
-            if batch_id is None:
+            row = (await conn.execute(sql.LEASE_BATCH, {"token": token})).mappings().one_or_none()
+            if row is None:
                 await self._finish_revoked_result(conn, token, origin, spawned=not gave_back)
                 return False
+            lease = records.LeaseAction.model_validate(row)
+            if lease.input_key == CALL_ACTION:
+                return False
+            batch_id = lease.batch_id
         async with self._revoking_transaction(batch_id, shared=built) as (conn, revoked):
             if await self._lock_batch(conn, batch_id, shared=built) != "running" or await conn.scalar(
                 sa.text("SELECT failure IS NOT NULL FROM batches WHERE id = :id"), {"id": batch_id}

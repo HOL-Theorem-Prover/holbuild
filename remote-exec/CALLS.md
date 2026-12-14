@@ -27,8 +27,9 @@ per line.
   selector is a nonempty single line in the replay worker's format. It names
   a proof-position visit, a boundary before a declaration, or the end of the
   checked script. Supply the original `action` and fleet lease UUID as
-  `attempt`, with their `checked-file` and `checked-deps` identities. The
-  coordinator validates the identities and passes the selector through.
+  `attempt`, with their `checked-file` and `checked-deps` identities. Supply
+  `file` and `deps` for the caller's expected identities, as with a handle.
+  The coordinator validates the identities and passes the selector through.
 - `entry` names the qualified SML function. `arguments` is the SHA-256 of
   its arguments blob. Each `module` and `data` line contains `SHA256 NAME`.
   Use `producer-module=KEY OUTPUT NAME` or `producer-data=KEY OUTPUT NAME`
@@ -83,6 +84,9 @@ The periodic sweep fails a pending call once it reaches the global batch
 deadline. A granted attempt follows its lease and the request's wall limit.
 
 ## Worker operations
+
+Use the call-work endpoints for a call lease. The ordinary heartbeat and
+completion endpoints refuse it, and ordinary build hints have no effect.
 
 - `POST /v1/call-work/claim` takes a worker report in the same shape as the
   build claim. Check host memory before asking and report a refusal with

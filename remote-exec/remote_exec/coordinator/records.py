@@ -28,6 +28,7 @@ integer = sa.Integer()
 boolean = sa.Boolean()
 tiers = sa.ARRAY(string)
 
+CALL_ACTION = "call"
 CALL_BATCH_MARK = "call"
 
 batch_id = sa.column("id", uuid)
@@ -329,6 +330,11 @@ class ExpiringLease(BaseModel):
 class LeaseIdentity(BaseModel):
     attempt_token: UUID
     batch_id: UUID
+
+
+class LeaseAction(BaseModel):
+    batch_id: UUID
+    input_key: str
 
 
 class ReadyAction(BaseModel):
@@ -750,7 +756,7 @@ async def record_revoked_result(
 async def published(conn: AsyncConnection, token: UUID, at: datetime, *, ok: bool) -> None:
     await conn.execute(
         attempts.update()
-        .where(attempt_token == token, attempt_published.is_(None))
+        .where(attempt_token == token, attempt_key != CALL_ACTION, attempt_published.is_(None))
         .values(
             published_at=at,
             published_ok=ok,
@@ -759,7 +765,7 @@ async def published(conn: AsyncConnection, token: UUID, at: datetime, *, ok: boo
 
 
 def live_lease(token: UUID) -> sa.Select[tuple[UUID]]:
-    return sa.select(lease_token).where(lease_token == token, lease_expiry > sa.func.now())
+    return sa.select(lease_token).where(lease_token == token, lease_key != CALL_ACTION, lease_expiry > sa.func.now())
 
 
 def outline_statement(token: UUID, *, reported: bool) -> sa.Select[tuple[UUID]]:
