@@ -592,6 +592,29 @@ one the session read, and it answers `verified_in_session`: the theorem is
 part of the theory only when the build that `hol_build` starts reports
 `proved`.
 
+The worker also answers retrieval requests from its own database, which is
+what the session has loaded: nothing is loaded to answer one. `search` takes
+exactly one of `name` (`DB.find`), `type` (`DB.find_consts`: constants of
+that type) or `pattern` (`DB.match`: theorems with a subterm the pattern
+matches, each marked `at` `conclusion` or `subterm`), with an optional
+`theory` and `limit` (default 20, at most 100). `definition {constant}`
+answers the constant's kind (`constructor`, `defined`, `constant`), its type,
+its defining theorem, its equations, and its induction and case rules;
+`related {constant}` the theorems of its theory that mention it, those its
+theory exports as `simp` rewrites, and the rules of the datatypes it is about.
+A constant name that several theories declare answers all of them. Results are
+ordered by theory, then name, before the limit is applied, so a query gives
+the same bytes every time; a reply says `total` and `truncated`. Each theorem
+carries the `source` HOL recorded: `location` `recorded` with `file` (as
+recorded, with its path variable), `path` (resolved) and `line`, or
+`location` `unknown`; no script is read to guess one. A type or pattern is
+parsed in the session's scope and the reply shows it as parsed, with its types,
+because a pattern matches with its types (`x + 0 = x` and `(x:num) + 0 = x`
+find different theorems). Type and pattern search need a current theory
+segment, and a worker started from a checkpoint has none; the first such
+query opens a scratch segment `holmcp_scratch` in the worker's state. It is
+never exported and nothing is written to disk.
+
 `rpc` forwards each line of its own input to a worker as one request and
 prints each answer, which is how the request channel is exercised on its own;
 `probe` decodes one JSON text and prints it as the protocol writes it.
@@ -1243,6 +1266,11 @@ that use no root-package theory, and a `repl` without scripts, start from
 `[run].heap` or the HOL base state as before; so do scripts whose analysis
 fails, with a line saying why. An explicit `--from` overrides the inferred
 theory.
+
+Builds record where each theorem was proved as `$(PACKAGE)/path/to/Script.sml`
+(HOL's own theories as `$(HOLDIR)/...`). `run` and `repl` bind each package's
+name to its root directory in HOL's path database (`holpathdb`), so a session
+can resolve those paths; a name HOL already binds keeps its binding.
 
 ## Proof steps and checkpoints
 

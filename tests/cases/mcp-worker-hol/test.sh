@@ -30,6 +30,9 @@ Theorem ADD_ZERO:
 Proof
   Induct >> simp[]
 QED
+Definition double_def:
+  double n = n + n
+End
 val _ = export_theory();
 SML
 
@@ -147,6 +150,74 @@ printf '%s\n' "$lines" | sed -n 3p | grep -q '"oracles":\[\]' || { echo "$out" >
 printf '%s\n' "$lines" | sed -n 4p | grep -q 'goals_open' || { echo "$out" >&2; exit 1; }
 printf '%s\n' "$lines" | sed -n 5p | grep -q 'oracle_in_proof' || { echo "$out" >&2; exit 1; }
 printf '%s\n' "$lines" | sed -n 5p | grep -q 'X' || { echo "$out" >&2; exit 1; }
+
+# --- retrieval: by name, by type, by pattern; one constant's definition; the
+#     facts around a constant. Every result names its theory and its kind.
+has() {
+  local n=$1 pattern=$2
+  printf '%s\n' "$lines" | sed -n "${n}p" | grep -q -- "$pattern" || {
+    echo "reply $n lacks '$pattern': $(printf '%s\n' "$lines" | sed -n "${n}p")" >&2; exit 1; }
+}
+out=$(ask 180000 \
+        '{"id":"s","op":"scope","theory":"ATheory","opens":["HolKernel","Parse","boolLib","bossLib"]}' \
+        '{"id":"r","op":"search","name":"ADD_ZERO"}' \
+        '{"id":"r","op":"search","name":"ADD_ZERO"}' \
+        '{"id":"r3","op":"search","type":"num -> num","theory":"A"}' \
+        '{"id":"r4","op":"search","pattern":"double n"}' \
+        '{"id":"r5","op":"definition","constant":"SUC"}' \
+        '{"id":"r6","op":"definition","constant":"double"}' \
+        '{"id":"r7","op":"related","constant":"double"}' \
+        '{"id":"r8","op":"related","constant":"SUC"}' \
+        '{"id":"r9","op":"search","name":"ADD","limit":100}' \
+        '{"id":"r9","op":"search","name":"ADD","limit":2}' \
+        '{"id":"r11","op":"search","name":"ADD_ZERO","pattern":"double n"}' \
+        '{"id":"r12","op":"definition","constant":"no_such_constant"}' \
+        '{"id":"r13","op":"search","pattern":"x + 0 = x"}')
+lines=$(printf '%s\n' "$out")
+# by name: the one theorem, with theory, kind, statement, and where it is
+has 2 '"total":1'
+has 2 '"name":"ADD_ZERO","theory":"A","kind":"theorem","statement":"∀n. n + 0 = n"'
+has 2 '"source":{"theory":"A","name":"ADD_ZERO","location":"recorded","file":"[^"]*AScript.sml","path":"/[^"]*AScript.sml","line":3'
+# the same query twice gives the same bytes
+test "$(printf '%s\n' "$lines" | sed -n 2p)" = "$(printf '%s\n' "$lines" | sed -n 3p)" || { echo "two answers to one query differ" >&2; exit 1; }
+# by type: a constant, not named in the query
+has 4 '"name":"double","theory":"A","kind":"defined","type":":num -> num","definition":"A.double_def"'
+# by pattern: a theorem the query did not name, and the pattern as parsed
+has 5 '"pattern":"double (n :num)"'
+has 5 '"name":"double_def","theory":"A","kind":"definition"'
+# one constant: a constructor of the libraries, and a Definition of the script
+has 6 '"name":"SUC","theory":"num","kind":"constructor"'
+has 6 '"definition":{"name":"SUC_DEF","theory":"num"'
+has 6 '"induction":\["'
+has 7 '"name":"double","theory":"A","kind":"defined","type":":num -> num"'
+has 7 '"definition":{"name":"double_def","theory":"A","kind":"definition","statement":"∀n. double n = n + n"'
+has 7 '"equations":\["double n = n + n"\]'
+# the facts around a constant
+has 8 '"theorems":\[{"name":"double_def","theory":"A"'
+has 9 '"name":"INV_SUC","theory":"num"'
+has 9 '"datatype":\[{"type":":num","rule":"induction"'
+# where HOL recorded no location, the reply says so
+has 9 '"name":"SUC_DEF","theory":"num","kind":"definition","statement":"[^"]*","source":{"theory":"num","name":"SUC_DEF","location":"unknown"}'
+# a limit gives the first results of the unlimited answer, and says so
+# the results of reply N as "theory name" lines, at most M of them
+names() {
+  printf '%s\n' "$lines" | sed -n "$1p" | grep -o '{"name":"[^"]*","theory":"[^"]*","kind"' |
+    sed 's/{"name":"\([^"]*\)","theory":"\([^"]*\)".*/\2 \1/' | head -n "$2"
+}
+has 11 '"truncated":true'
+test "$(names 11 100 | wc -l | tr -d ' ')" = "2" || { echo "a limit of 2 gave another count" >&2; exit 1; }
+test "$(names 10 2)" = "$(names 11 2)" || { echo "the limited answer is not the head of the full one" >&2; exit 1; }
+# results are ordered by theory, then name
+test "$(names 10 100)" = "$(names 10 100 | LC_ALL=C sort)" || { echo "results are not ordered" >&2; names 10 100 >&2; exit 1; }
+# refusals
+has 12 'bad_request'
+has 13 'not_found'
+# a pattern is matched with its types, and the reply shows them
+has 14 '"pattern":"(x :num) + (0 :num) = x"'
+has 14 '"name":"ADD_ZERO","theory":"A"'
+# where it matched: the whole conclusion, or a subterm of it
+has 14 '"name":"ADD_ZERO","theory":"A",[^}]*},"at":"conclusion"'
+has 5 '"name":"double_def","theory":"A",[^}]*},"at":"subterm"'
 
 # --- nothing of the worker is left behind
 sleep 1

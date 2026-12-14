@@ -199,9 +199,26 @@ fun remote_from_targets tc project from =
                SOME _ => []
              | NONE => raise exn)
 
+(* Builds record a script's location as `$(package)/path` (HolbuildBuildPlan.
+   default_source_name); a run binds each package's name to its root, so the
+   session can resolve what the theorems it loaded record. A name HOL
+   already has (HOLDIR) keeps its binding. *)
+fun package_holpath_lines packages =
+  map (fn package =>
+         "val _ = case holpathdb.lookup_holpath {vname = " ^
+         HolbuildToolchain.sml_string (HolbuildProject.package_name package) ^
+         "} of NONE => holpathdb.extend_db {vname = " ^
+         HolbuildToolchain.sml_string (HolbuildProject.package_name package) ^
+         ", path = " ^ HolbuildToolchain.sml_string (HolbuildProject.package_root package) ^
+         "} | SOME _ => ();")
+      packages
+
 fun run_session runner tc project {holstate, context_lines, loads} load_dirs run_loads subcommand user_args =
   HolbuildToolchain.with_run_context project
-    {prelude_lines = context_lines, load_dirs = load_dirs, ancestor_replay = NONE, from_loads = loads, loads = run_loads}
+    {prelude_lines = context_lines @
+                     package_holpath_lines
+                       (Project.resolved_packages (Project.resolution_for_toolchain tc) project),
+     load_dirs = load_dirs, ancestor_replay = NONE, from_loads = loads, loads = run_loads}
     (fn context => runner (HolbuildToolchain.hol_subcommand_argv tc subcommand @
                            ["--holstate", holstate, context] @ user_args))
 

@@ -124,6 +124,16 @@ fun text_field value name fallback =
       SOME found => (case as_string found of SOME text => text | NONE => fallback)
     | NONE => fallback
 
+fun optional_field value name =
+  case lookup name value of
+      SOME found => as_string found
+    | NONE => NONE
+
+fun int_field value name fallback =
+  case lookup name value of
+      SOME (JSON.INT n) => (IntInf.toInt n handle Overflow => fallback)
+    | _ => fallback
+
 fun strings_field value name =
   case lookup name value of
       SOME (JSON.ARRAY items) => List.mapPartial as_string items
@@ -335,6 +345,43 @@ fun release id request =
     reply id [str "state" state_id, flag "released" had]
   end
 
+(* --- retrieval --------------------------------------------------------- *)
+
+(* What the worker's own database knows; see retrieval.sml. *)
+fun retrieve id fields =
+  reply id (fields ())
+  handle HolbuildRetrieval.Refuse (kind, message) => refusal id kind message
+       | e => refusal id "worker_error" (General.exnMessage e)
+
+fun search id request =
+  let
+    val theory = optional_field request "theory"
+    val limit = int_field request "limit" HolbuildRetrieval.default_limit
+  in
+    case (optional_field request "name", optional_field request "type",
+          optional_field request "pattern") of
+        (SOME name, NONE, NONE) =>
+          retrieve id (fn () => HolbuildRetrieval.by_name {name = name, theory = theory, limit = limit})
+      | (NONE, SOME ty, NONE) =>
+          retrieve id (fn () => HolbuildRetrieval.by_type {ty = ty, theory = theory, limit = limit})
+      | (NONE, NONE, SOME pattern) =>
+          retrieve id (fn () => HolbuildRetrieval.by_pattern {pattern = pattern, theory = theory, limit = limit})
+      | _ => refusal id "bad_request" "search takes exactly one of name, type and pattern"
+  end
+
+fun definition id request =
+  case optional_field request "constant" of
+      SOME constant => retrieve id (fn () => HolbuildRetrieval.definition {constant = constant})
+    | NONE => refusal id "bad_request" "definition needs a constant"
+
+fun related id request =
+  case optional_field request "constant" of
+      SOME constant =>
+        retrieve id (fn () => HolbuildRetrieval.related
+                                {constant = constant,
+                                 limit = int_field request "limit" HolbuildRetrieval.default_limit})
+    | NONE => refusal id "bad_request" "related needs a constant"
+
 fun dispatch request =
   let
     val id = text_field request "id" ""
@@ -350,6 +397,9 @@ fun dispatch request =
         | "release" => release id request
         | "goals" => goals_of id request
         | "verify" => verify id request
+        | "search" => search id request
+        | "definition" => definition id request
+        | "related" => related id request
         | "" => refusal id "bad_request" "the request has no op"
         | other => refusal id "bad_request" ("unknown op: " ^ other)
   in
