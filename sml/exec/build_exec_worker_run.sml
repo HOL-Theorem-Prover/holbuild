@@ -345,9 +345,7 @@ fun reuse_earlier_build known remote root (spec : WorkerInputs.action_spec) {ali
              entry is written. *)
           (not alias orelse
            HolbuildCache.with_action_publish_lock_wait cache new_key (fn () =>
-             (HolbuildCache.write_action cache
-                {key = new_key,
-                 text = Base.replace_all ("\ninput_key=" ^ old_key ^ "\n") ("\ninput_key=" ^ new_key ^ "\n") manifest_text};
+             (TheoryCache.alias_theory_cache cache {old_key = old_key, new_key = new_key, manifest = manifest_text};
               HolbuildStatus.message_stderr
                 ("holbuild: early cutoff: " ^ #package spec ^ ":" ^ #logical spec ^
                  " reuses the build of " ^ old_key ^ "\n");

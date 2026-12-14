@@ -160,21 +160,29 @@ fun is_load_manifest path = has_suffix ".ui" path orelse has_suffix ".uo" path
 fun load_manifest_hash root owner text =
   let
     val prefix = if has_suffix "/" root then root else root ^ "/"
-    val manifest_prefix =
-      (* A moved checkout's manifest still ends in the original source path. *)
-      case Option.mapPartial (KV.strip_prefix prefix) owner of
-          NONE => prefix
-        | SOME relative_owner =>
+    val (manifest_prefix, external_owner) =
+      case owner of
+          NONE => (prefix, NONE)
+        | SOME {path, relative} =>
             let
+              val artifact_owner = KV.strip_prefix prefix path
+              val relative_owner = Option.getOpt (artifact_owner, relative)
               val body = Substring.dropr (fn c => c = #"\n") (Substring.full text)
               val source = Substring.taker (fn c => c <> #"\n") body
-              val tail = "/" ^ relative_owner
             in
-              if Substring.isPrefix "/" source andalso Substring.isSuffix tail source then
-                Substring.string (Substring.trimr (size relative_owner) source)
-              else prefix
+              (* A moved checkout's manifest still ends in the original source path. *)
+              if Substring.isPrefix "/" source andalso Substring.isSuffix ("/" ^ relative_owner) source
+              then
+                case artifact_owner of
+                    SOME _ => (Substring.string (Substring.trimr (size relative_owner) source), NONE)
+                  | NONE => (prefix, SOME (Substring.string source, relative_owner))
+              else (prefix, NONE)
             end
-    fun relative line = Option.getOpt (KV.strip_prefix manifest_prefix line, line)
+    fun artifact_relative line = Option.getOpt (KV.strip_prefix manifest_prefix line, line)
+    fun relative line =
+      case external_owner of
+          SOME (source, path) => if line = source then path else artifact_relative line
+        | NONE => artifact_relative line
   in
     HolbuildHash.string_sha256 (KV.join (map relative (String.fields (fn c => c = #"\n") text)))
   end

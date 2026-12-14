@@ -27,18 +27,63 @@ build() {
   (cd "$1" && "$HOLBUILD_BIN" build BTheory) > "$2" 2>&1 ||
     { cat "$2" >&2; exit 1; }
 }
+theory_key() {
+  sed -n 's/^input_key=//p' "$1/.holbuild/dep/$2/src/$3Script.sml.key"
+}
+
+same_keys() {
+  local left=$1 right=$2 package=$3 theory=$4 field pattern a b
+  for field in input_key deps_output_key dependency_context_key; do
+    pattern="^$field=[a-f0-9]{64}$"
+    a=$(grep -E "$pattern" "$left/.holbuild/dep/$package/src/${theory}Script.sml.key")
+    b=$(grep -E "$pattern" "$right/.holbuild/dep/$package/src/${theory}Script.sml.key")
+    [[ $a == "$b" ]] || { echo "$theory differs across roots: $a vs $b" >&2; exit 1; }
+  done
+}
+
 build "$first" "$tmpdir/build.log"
 build "$second" "$tmpdir/restore.log"
 for theory in A B; do
   require_grep "${theory}Theory built" "$tmpdir/build.log"
   require_grep "${theory}Theory restored from cache" "$tmpdir/restore.log"
-  for field in input_key deps_output_key dependency_context_key; do
-    pattern="^$field=[a-f0-9]{64}$"
-    a=$(grep -E "$pattern" "$first/.holbuild/dep/portable/src/${theory}Script.sml.key")
-    b=$(grep -E "$pattern" "$second/.holbuild/dep/portable/src/${theory}Script.sml.key")
-    [[ $a == "$b" ]] || { echo "$theory differs across roots: $a vs $b" >&2; exit 1; }
-  done
+  same_keys "$first" "$second" portable "$theory"
 done
+
+# Separate builds keep the library's source outside the artifact root.
+split_sources=$tmpdir/split-sources
+split_copy=$tmpdir/longer/split-sources-copy
+write_simple_project "$split_sources" split
+cat > "$split_sources/src/Support.sig" <<'SML'
+signature Support = sig val thm : Thm.thm end
+SML
+cat > "$split_sources/src/Support.sml" <<'SML'
+structure Support :> Support =
+struct
+  val thm = boolTheory.TRUTH
+end
+SML
+cat > "$split_sources/src/SplitScript.sml" <<'SML'
+Theory Split
+Ancestors bool
+Libs Support
+
+Theorem split_thm:
+  T
+Proof
+  ACCEPT_TAC Support.thm
+QED
+SML
+cp -R "$split_sources" "$split_copy"
+split_first=$tmpdir/split-first
+split_second=$tmpdir/longer/split-second
+mkdir -p "$split_first" "$split_second"
+(cd "$split_first" && "$HOLBUILD_BIN" --source-dir "$split_sources" build SplitTheory) > "$tmpdir/split-build.log" 2>&1 ||
+  { cat "$tmpdir/split-build.log" >&2; exit 1; }
+(cd "$split_second" && "$HOLBUILD_BIN" --source-dir "$split_copy" build SplitTheory) > "$tmpdir/split-restore.log" 2>&1 ||
+  { cat "$tmpdir/split-restore.log" >&2; exit 1; }
+require_grep 'SplitTheory built' "$tmpdir/split-build.log"
+require_grep 'SplitTheory restored from cache' "$tmpdir/split-restore.log"
+same_keys "$split_first" "$split_second" split Split
 
 # The restored loader files should work when HOL actually loads B from
 # the second checkout. An existing exact cache hit would skip that load.
@@ -130,6 +175,42 @@ run_exec_action_worker edited-b "$tmpdir/worker-edited-a" "$new_b_spec" "$tmpdir
 expect_exec_action edited-b 0 "status=cached"
 require_grep 'early cutoff: portable:BTheory reuses the build' "$tmpdir/edited-b.log"
 
+check_alias() {
+  python3 - "$1/actions/$2" "$1/actions/$3" <<'PYCODE'
+from hashlib import sha256
+import json
+from pathlib import Path
+import sys
+
+old, new = map(Path, sys.argv[1:])
+assert old != new
+old_manifest = (old / "manifest").read_bytes()
+new_manifest = (new / "manifest").read_bytes()
+assert new_manifest == old_manifest.replace(
+    f"input_key={old.name}\n".encode(), f"input_key={new.name}\n".encode()
+)
+old_cutoff = json.loads((old / "cutoff").read_text())
+new_cutoff = json.loads((new / "cutoff").read_text())
+assert old_cutoff.pop("manifest_sha256") == sha256(old_manifest).hexdigest()
+assert new_cutoff.pop("manifest_sha256") == sha256(new_manifest).hexdigest()
+assert old_cutoff == new_cutoff
+PYCODE
+}
+
+# This worker still has the original sidecar when it publishes a new alias.
+printf '\n(* One more output-neutral edit. *)\n' >> "$project/src/AScript.sml"
+exec_action_client action-spec --upload BTheory > "$tmpdir/warm.specs"
+warm_a_spec=$(action_field "$tmpdir/warm.specs" portable:ATheory 4)
+warm_b_spec=$(action_field "$tmpdir/warm.specs" portable:BTheory 4)
+run_exec_action_worker warm-a "$worker_cache" "$warm_a_spec" "$tmpdir/cwd-original-a"
+expect_exec_action warm-a 0 "status=built"
+run_exec_action_worker warm-b "$worker_cache" "$warm_b_spec" "$tmpdir/cwd-original-a"
+expect_exec_action warm-b 0 "status=cached"
+require_grep 'early cutoff: portable:BTheory reuses the build' "$tmpdir/warm-b.log"
+old_b_key=$(action_field "$tmpdir/original.specs" portable:BTheory 2)
+warm_b_key=$(action_field "$tmpdir/warm.specs" portable:BTheory 2)
+check_alias "$worker_cache" "$old_b_key" "$warm_b_key"
+
 # A digest-correct v4 entry with an old absolute .dat load path is a miss.
 python3 - "$HOLBUILD_CACHE" "$second" <<'PYCODE'
 from hashlib import sha256
@@ -159,3 +240,11 @@ build "$fallback" "$tmpdir/fallback.log"
 require_grep 'Theory.sml names a fixed .dat path' "$tmpdir/fallback.log"
 require_grep 'ATheory built' "$tmpdir/fallback.log"
 cmp "$fallback/.holbuild/obj/src/ATheory.sml" "$second/.holbuild/obj/src/ATheory.sml"
+
+# The local build aliases B after an output-neutral dependency edit too.
+local_old_key=$(theory_key "$second" portable B)
+printf '\n(* Local output-neutral edit. *)\n' >> "$second/src/AScript.sml"
+HOLBUILD_CACHE_TRACE=1 build "$second" "$tmpdir/local-alias.log"
+require_grep 'early cutoff: BTheory ' "$tmpdir/local-alias.log"
+local_new_key=$(theory_key "$second" portable B)
+check_alias "$HOLBUILD_CACHE" "$local_old_key" "$local_new_key"

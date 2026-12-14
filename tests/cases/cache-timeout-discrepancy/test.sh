@@ -91,11 +91,21 @@ require_grep "cache hit: ATheory" "$default_off_stricter_log"
 require_grep "ATheory restored from cache" "$default_off_stricter_log"
 require_grep '^proof_timeout=45.0$' "$metadata"
 
+# Simulate an interrupted sidecar update. The forced republication keeps the
+# existing manifest and should repair the stale sidecar binding.
+manifest=$(find "$HOLBUILD_CACHE/actions" -name manifest -print -quit)
+cutoff=${manifest%/manifest}/cutoff
+cp "$manifest" "$tmpdir/kept-manifest"
+cp "$cutoff" "$tmpdir/current-cutoff"
+sed -E 's/"manifest_sha256":"[a-f0-9]{64}"/"manifest_sha256":"stale"/' "$tmpdir/current-cutoff" > "$cutoff"
+
 refresh_build_log=$tmpdir/refresh-build.log
 (cd "$project" && "$HOLBUILD_BIN" build --force \
   --tactic-timeout 30 ATheory) > "$refresh_build_log" 2>&1
 require_grep "ATheory built" "$refresh_build_log"
 require_grep '^proof_timeout=30.0$' "$metadata"
+cmp "$tmpdir/kept-manifest" "$manifest"
+cmp "$tmpdir/current-cutoff" "$cutoff"
 
 refresh_log=$tmpdir/refresh.log
 (cd "$project" && "$HOLBUILD_BIN" --verbose build --emit-output-hashes \

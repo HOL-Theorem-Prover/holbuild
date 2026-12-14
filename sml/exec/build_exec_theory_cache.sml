@@ -915,23 +915,42 @@ fun publish_remote_cache_key_if_usable root key =
 fun cache_warning_subject logical source_file =
   String.concat [logical, " (", source_file, ")"]
 
-(* The caller holds the action publication lock, including for a new entry. *)
-fun write_cutoff_sidecar root key
-      {manifest, dat_digest, sig_sha256, sml_sha256, dat_parents} =
+fun cutoff_path root key = Path.concat (HolbuildCache.action_dir root key, "cutoff")
+
+fun cutoff_binding manifest =
+  "{" ^ HolbuildStatus.json_int_field "v" cutoff_version ^ "," ^
+  HolbuildStatus.json_string_field "manifest_sha256" (HolbuildHash.string_sha256 manifest) ^ ","
+
+fun cutoff_fields root key binding =
+  let val text = Base.read_text (cutoff_path root key)
+  in KV.strip_prefix (binding ()) text end
+  handle IO.Io _ => NONE
+
+fun write_cutoff_fields root key binding fields =
+  HolbuildFileUtil.write_text_atomic (cutoff_path root key) (binding ^ fields)
+
+fun write_cutoff_sidecar root key binding {dat_digest, sig_sha256, sml_sha256, dat_parents} =
   let
     open HolbuildStatus
     fun parent ({thy, hash} : DatHeader.parent) =
       "{" ^ json_string_field "name" thy ^ "," ^ json_string_field "digest" hash ^ "}"
     val fields =
-      [json_int_field "v" cutoff_version,
-       json_string_field "manifest_sha256" (HolbuildHash.string_sha256 manifest),
-       json_string_field "dat_digest" dat_digest,
+      [json_string_field "dat_digest" dat_digest,
        json_string_field "sig_sha256" sig_sha256,
        json_string_field "sml_sha256" sml_sha256,
        "\"dat_parents\":[" ^ String.concatWith "," (map parent dat_parents) ^ "]"]
   in
-    HolbuildFileUtil.write_text_atomic (Path.concat (HolbuildCache.action_dir root key, "cutoff"))
-      ("{" ^ String.concatWith "," fields ^ "}\n")
+    write_cutoff_fields root key binding (String.concatWith "," fields ^ "}\n")
+  end
+
+(* The caller holds the new action's publication lock. *)
+fun alias_theory_cache root {old_key, new_key, manifest} =
+  let
+    val text = Base.replace_all ("\ninput_key=" ^ old_key ^ "\n") ("\ninput_key=" ^ new_key ^ "\n") manifest
+    val _ = HolbuildCache.write_action root {key = new_key, text = text}
+  in
+    Option.app (fn fields => write_cutoff_fields root new_key (cutoff_binding text) fields)
+      (cutoff_fields root old_key (fn () => cutoff_binding manifest))
   end
 
 fun publish_cache_manifest root cache_key subject staged_sig {path = published_sml, text = sml_text}
@@ -961,17 +980,19 @@ fun publish_cache_manifest root cache_key subject staged_sig {path = published_s
                            proof_timeout = timeout}
     val manifest = manifest_with proof_timeout
     val existing = HolbuildCache.get_action root cache_key
-    fun sidecar text =
-      write_cutoff_sidecar root cache_key
-        {manifest = text, dat_digest = Storage.written_dat_hash staged_dat sml_text,
+    fun sidecar binding =
+      write_cutoff_sidecar root cache_key binding
+        {dat_digest = Storage.written_dat_hash staged_dat sml_text,
          sig_sha256 = #1 sig_blob, sml_sha256 = #1 sml_blob, dat_parents = dat_parents}
     fun write_manifest text =
       (HolbuildCache.write_action_repair root repair {key = cache_key, text = text};
-       sidecar text)
+       sidecar (cutoff_binding text))
     fun keep_manifest text =
-      (HolbuildCache.touch_action root cache_key;
-       if Storage.file_exists (Path.concat (HolbuildCache.action_dir root cache_key, "cutoff"))
-       then () else sidecar text)
+      let val binding = cutoff_binding text
+      in
+        HolbuildCache.touch_action root cache_key;
+        if Option.isSome (cutoff_fields root cache_key (fn () => binding)) then () else sidecar binding
+      end
     fun publish_same_outputs old =
       let
         val old_timeout =
