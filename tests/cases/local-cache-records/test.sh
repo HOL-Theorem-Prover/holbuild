@@ -7,7 +7,7 @@ ROOT=${HOLBUILD_ROOT:-$(cd "$SCRIPT_DIR/../../.." && pwd)}
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
 tmp=$(make_temp_dir)
-trap 'cleanup_temp_dir "$tmp"' EXIT
+trap 'cleanup_temp_dir "$tmp" "$?"' EXIT
 export HOLBUILD_CACHE="$tmp/cache"
 
 cat > "$tmp/records.sml" <<'SML'

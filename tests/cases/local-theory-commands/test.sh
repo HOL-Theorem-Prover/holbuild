@@ -7,7 +7,7 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
 
 tmp=$(make_temp_dir)
-trap 'cleanup_temp_dir "$tmp"' EXIT
+trap 'cleanup_temp_dir "$tmp" "$?"' EXIT
 write_simple_project "$tmp/project" local-theory-commands
 link_hol_toolchain_cache "$tmp/cache"
 export HOLBUILD_TEST_MODULE_MIN_MISSING=1
@@ -256,7 +256,7 @@ val _ = export_theory ();
     gate = tools / "release"
     os.mkfifo(gate)
     trace = temp / "watcher.trace"
-    command = ["strace", "-f", "-qq", "-y", "-e", "trace=write", "-o", str(trace),
+    command = ["strace", "-f", "-qq", "-y", "-Z", "-e", "trace=write", "-e", "signal=none", "-o", str(trace),
                *args("WatcherTheory", watcher["input_key"], "--control-fd", "0", "--tool-cache-dir", str(tools))]
     with (temp / "watcher.stderr").open("w+") as diagnostics:
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=diagnostics,
@@ -269,8 +269,9 @@ val _ = export_theory ();
                 process.stdout.close()
                 process.stdin.write(message("tool_cache_ready", key=need["key"], found=False))
                 process.stdin.flush()
-                while not any(pipe in line and "EPIPE" in line for line in trace.read_text().splitlines()):
-                    assert process.poll() is None, process.returncode
+                while not any(pipe in line and "deps_loaded" in line and "EPIPE" in line
+                              for line in trace.read_text().splitlines()):
+                    assert process.poll() is None, (process.returncode, diagnostics.read())
                     time.sleep(0.02)
                 with gate.open("w"):
                     pass
