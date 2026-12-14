@@ -295,7 +295,10 @@ with lease.open("a+") as lock:
     fcntl.lockf(lock, fcntl.LOCK_EX)
     with call(failed, "once", "wall=1") as child:
         check(child, "limit")
-        assert json.loads(record.read_text())["local_hol_starts"] == 0
+        timing = json.loads(record.read_text())
+        assert timing["local_hol_starts"] == 0
+        [pin] = [phase for phase in timing["client_phases"] if phase["name"] == "call-pin"]
+        assert pin["ended_at_ms"] > pin["started_at_ms"], pin
 
 holdir = Path(
     subprocess.check_output(

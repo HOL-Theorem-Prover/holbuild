@@ -451,16 +451,23 @@ fun run toolchain (request : Request.t) results_path =
               if saved then Storage.file_exists gen
               else raise Ended (Unavailable "the point did not save a state"))
             val _ = HolbuildToolchain.time_phase "call-wait-save" (fn () => if ready then () else wait_for_save stop gen)
-          in
-            with_family stop store family (fn () =>
-              let val pin_start = Time.now ()
-                  val (chain, modules) = state_chain store family reference
+            val pin_start = Time.now ()
+            val pin_recorded = ref false
+            fun pinned status =
+              (pin_recorded := true;
+               HolbuildToolchain.append_timing (HolbuildToolchain.phase_line
+                 {name = "call-pin", status = status, start = pin_start, finish = Time.now ()}))
+            fun run_pinned () =
+              let val (chain, modules) = state_chain store family reference
               in
                 with_saved_modules stop chain modules (fn () =>
-                  (phase "call-pin" pin_start (Time.now ());
+                  (pinned "ok";
                    require_running stop;
                    start (toolchain (fn () => require_running stop)) request stop results report report_error chain))
-              end)
+              end
+          in
+            with_family stop store family run_pinned
+            handle e => (if !pin_recorded then () else pinned "fail"; raise e)
           end
       in
         execute () handle e => report_error e
