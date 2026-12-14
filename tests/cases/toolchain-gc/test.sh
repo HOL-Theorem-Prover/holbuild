@@ -14,8 +14,7 @@ tmpdir=$(make_temp_dir)
 background=()
 cleanup() {
   cleanup_pids KILL ${background[@]+"${background[@]}"}
-  cleanup_pids TERM "${server_pid:-}"
-  cleanup_temp_dir "$tmpdir" "$1"
+  cleanup_test_server "$tmpdir" "${server_pid:-}" "$1"
 }
 trap 'cleanup "$?"' EXIT
 

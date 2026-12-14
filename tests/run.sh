@@ -316,11 +316,9 @@ for i in "${!selected_test_scripts[@]}"; do
   name=${selected_test_names[$i]}
   selected_count=$((selected_count + 1))
   start_case "$test_script" "$name"
-  if [[ ${#running_pids[@]} -ge "$HOLBUILD_TEST_JOBS" ]]; then
-    if ! wait_one; then
-      echo "stopping after first failed test, waiting for running cases" >&2
-      break
-    fi
+  if [[ ${#running_pids[@]} -ge "$HOLBUILD_TEST_JOBS" ]] && ! wait_one; then
+    echo "stopping after first failed test, waiting for running cases" >&2
+    break
   fi
 done
 echo "started $selected_count test case(s)"

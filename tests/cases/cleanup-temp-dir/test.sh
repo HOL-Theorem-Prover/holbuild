@@ -102,23 +102,21 @@ run_suite() {
     cat "$suite_tmp/suite.out" >&2
     exit 1
   fi
+  logs=("$suite_tmp"/holbuild-test-logs.*)
 }
 
 shopt -s nullglob
 run_suite 0 1 fail
-logs=("$suite_tmp"/holbuild-test-logs.*)
 [[ ${#logs[@]} == 0 ]]
 require_grep '^FAIL fail (exit 23,' "$suite_tmp/suite.out"
 require_no_file "$(< "$suite_tmp/fail.fixture")"
 
 run_suite 1 0 pass
-logs=("$suite_tmp"/holbuild-test-logs.*)
 [[ ${#logs[@]} == 0 ]]
 require_grep '^PASS pass ' "$suite_tmp/suite.out"
 require_no_file "$(< "$suite_tmp/pass.fixture")"
 
 run_suite 1 1 fail sibling queued
-logs=("$suite_tmp"/holbuild-test-logs.*)
 [[ ${#logs[@]} == 1 ]]
 require_grep '^FAIL fail (exit 23,' "${logs[0]}/fail.log"
 require_grep '^PASS sibling ' "${logs[0]}/sibling.log"
@@ -127,7 +125,6 @@ require_no_file "$(< "$suite_tmp/sibling.fixture")"
 require_no_file "$suite_tmp/queued.fixture"
 
 run_suite all 0 pass
-logs=("$suite_tmp"/holbuild-test-logs.*)
 [[ ${#logs[@]} == 1 ]]
 require_grep '^PASS pass ' "${logs[0]}/pass.log"
 [[ -d $(< "$suite_tmp/pass.fixture") ]]

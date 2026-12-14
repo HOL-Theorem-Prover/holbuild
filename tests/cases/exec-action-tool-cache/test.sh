@@ -18,8 +18,7 @@ server_pid=""
 ahead_pid=""
 cleanup() {
   if [[ -n "$ahead_pid" ]]; then wait "$ahead_pid" 2>/dev/null || true; fi
-  cleanup_pids TERM "$server_pid"
-  cleanup_temp_dir "$tmpdir" "$1"
+  cleanup_test_server "$tmpdir" "$server_pid" "$1"
 }
 trap 'cleanup "$?"' EXIT
 

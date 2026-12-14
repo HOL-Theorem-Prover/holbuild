@@ -18,8 +18,7 @@ background=()
 cleanup() {
   cleanup_pids TERM "${lock_pid:-}" "${sweep_pid:-}"
   cleanup_pids KILL ${background[@]+"${background[@]}"}
-  cleanup_pids TERM "${server_pid:-}"
-  cleanup_temp_dir "$tmpdir" "$1"
+  cleanup_test_server "$tmpdir" "${server_pid:-}" "$1"
 }
 trap 'cleanup "$?"' EXIT
 
