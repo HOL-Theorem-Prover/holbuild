@@ -1313,7 +1313,8 @@ fun resident_misfits_parents remote root (spec : action_spec) resident =
       (* The worker restored the parent, so its entry exists, maybe on another
          node only. *)
       case (HolbuildCache.get_action (Cache.cache_root ()) key,
-            HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.get_action remote key)) of
+            HolbuildRemoteCache.required (fn () =>
+              HolbuildRemoteCache.revalidating (fn () => HolbuildRemoteCache.get_action remote key))) of
           (SOME mine, SOME theirs) => Cache.cache_manifest_outputs_equal key mine theirs
         | _ => false
   in
@@ -1403,6 +1404,18 @@ fun publish_action_entry remote root (spec : action_spec) =
          {key = key, text = manifest, attempts = Cache.remote_theory_publish_attempts,
           should_replace = should_replace};
        read_back ())
+    fun repair_rejected resident msg =
+      let
+        val _ = Base.warn ("replacing remote cache entry " ^ key ^ ": " ^ msg)
+        fun checked observed =
+          if observed = SOME resident then
+            raise HolbuildRemoteCache.Unavailable
+              ("could not replace remote cache entry " ^ key ^ ": " ^ msg)
+          else observed
+      in
+        HolbuildRemoteCache.revalidating (fn () =>
+          checked (publish (checked (repair_and_read (fn text => text = resident)))))
+      end
     fun publish_resident resident =
       if Manifest.retired_theory_manifest key resident orelse matches resident then publish (SOME resident)
       else if remote_entry_lost_blob remote resident then
@@ -1421,22 +1434,9 @@ fun publish_action_entry remote root (spec : action_spec) =
         end
       else
         ((if resident_misfits_parents remote root spec resident then
-            (Base.warn ("replacing remote cache entry " ^ key ^ ": its recorded parents differ from the cache's");
-             ignore (HolbuildRemoteCache.replace_action_unconditionally remote {key = key, text = manifest});
-             publish (read_back ()))
+            repair_rejected resident "its recorded parents differ from the cache's"
           else publish (SOME resident))
-         handle Actions.DatParentHeaderError msg =>
-           let
-             val _ = Base.warn ("replacing remote cache entry " ^ key ^ ": " ^ msg)
-             fun checked observed =
-               if observed = SOME resident then
-                 raise HolbuildRemoteCache.Unavailable
-                   ("could not replace remote cache entry " ^ key ^ ": " ^ msg)
-               else observed
-           in
-             HolbuildRemoteCache.revalidating (fn () =>
-               checked (publish (checked (repair_and_read (fn text => text = resident)))))
-           end)
+         handle Actions.DatParentHeaderError msg => repair_rejected resident msg)
     val observed = case resident of SOME text => publish_resident text | NONE => publish NONE
   in
     (manifest, observed)

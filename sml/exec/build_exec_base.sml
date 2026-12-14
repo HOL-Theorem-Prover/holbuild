@@ -172,18 +172,28 @@ fun load_manifest_hash root owner text =
                 then SOME (Substring.trimr (size relative) line)
                 else NONE
               fun prefix_from_loads () =
-                ListPair.foldl
-                  (fn (load, line, found) =>
-                    if Option.isSome found then found
-                    else Option.mapPartial (recorded_prefix (Substring.full line)) (KV.strip_prefix prefix load))
-                  NONE (loads (), lines)
-              (* The terminal source gives the old root for co-located sources.
-                 With separate roots, project load paths give the artifact root. *)
-              val old_artifact_prefix =
-                case artifact_owner of
-                    SOME relative => recorded_prefix source relative
-                  | NONE => prefix_from_loads ()
-              val manifest_prefix = Option.getOpt (Option.map Substring.string old_artifact_prefix, prefix)
+                Option.map Substring.string
+                  (ListPair.foldl
+                     (fn (load, line, found) =>
+                       if Option.isSome found then found
+                       else Option.mapPartial (recorded_prefix (Substring.full line)) (KV.strip_prefix prefix load))
+                     NONE (loads (), lines))
+              val source_prefix = Option.map Substring.string (Option.mapPartial (recorded_prefix source) artifact_owner)
+              (* Sources can stay put when their separate artifact tree moves next to them. *)
+              fun loads_outside old =
+                let val artifact_prefix = old ^ ".holbuild/"
+                in
+                  List.exists (fn line => String.isPrefix "/" line andalso
+                                           not (String.isPrefix artifact_prefix line) andalso
+                                           String.isSubstring "/.holbuild/" line) lines
+                end
+              val manifest_prefix =
+                case source_prefix of
+                    SOME old =>
+                      if Option.isSome package_relative andalso loads_outside old then
+                        Option.getOpt (prefix_from_loads (), old)
+                      else old
+                  | NONE => Option.getOpt (prefix_from_loads (), prefix)
               val source_owner =
                 Option.mapPartial
                   (fn relative => Option.map (fn _ => (Substring.string source, relative)) (recorded_prefix source relative))

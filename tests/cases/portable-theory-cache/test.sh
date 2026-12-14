@@ -102,6 +102,12 @@ printf 'val _ = print "SPLIT_CHECKPOINT_OK\\n";\n' > "$tmpdir/split.sml"
 require_grep 'starting from its deps_loaded checkpoint' "$tmpdir/split-moved.log"
 require_grep 'SPLIT_CHECKPOINT_OK' "$tmpdir/split-moved.log"
 
+mv "$split_moved/.holbuild" "$split_sources/"
+(cd "$split_sources" && "$HOLBUILD_BIN" run --from SplitTheory "$tmpdir/split.sml") \
+  > "$tmpdir/split-joined.log" 2>&1 || { cat "$tmpdir/split-joined.log" >&2; exit 1; }
+require_grep 'starting from its deps_loaded checkpoint' "$tmpdir/split-joined.log"
+require_grep 'SPLIT_CHECKPOINT_OK' "$tmpdir/split-joined.log"
+
 # The restored loader files should work when HOL actually loads B from
 # the second checkout. An existing exact cache hit would skip that load.
 write_action_theorem "$second" C B c_thm 'ACCEPT_TAC b_thm'
@@ -250,9 +256,20 @@ cmp "$tmpdir/portable-remote-a" "$remote_a"
 
 # The proxy still serves the nonportable entry. B must recover when it
 # reaches A as a dependency, even though the normal GET returns stale data.
-rm "$remote_root/ac/$(exec_action_cache_key "$old_b_key")"
+remote_b_key=$(exec_action_cache_key "$old_b_key")
+remote_b=$remote_root/ac/$remote_b_key
+rm "$remote_b"
 run_exec_action_in_worker_dir restored-b "$old_b_spec"
 expect_exec_action restored-b 0 "status=built"
+
+cp "$second/src/AScript.sml" "$project/src/AScript.sml"
+exec_action_client action-spec --upload --check-only BTheory > "$tmpdir/light.specs"
+light_b_spec=$(action_field "$tmpdir/light.specs" portable:BTheory 4)
+: > "$control/no-cache-gets"
+run_exec_action_in_worker_dir light-b "$light_b_spec"
+expect_exec_action light-b 0 "status=cached"
+exec_action_phases light-b | grep -qx 'hydlightn:1'
+require_grep "^$remote_a_key$" "$control/no-cache-gets"
 
 local_a_key=$(theory_key "$second" portable A)
 local_a=$HOLBUILD_CACHE/actions/$local_a_key/manifest
@@ -268,7 +285,6 @@ cmp "$tmpdir/portable-local-a" "$local_a"
 
 # An ordinary GET can also disagree with a successful publication when the
 # proxy's old SML is portable. A forced worker must confirm before dropping.
-cp "$second/src/AScript.sml" "$project/src/AScript.sml"
 exec_action_client action-spec --upload --force=theory ATheory > "$tmpdir/forced.specs"
 forced_a_spec=$(action_field "$tmpdir/forced.specs" portable:ATheory 4)
 python3 "$HOLBUILD_ROOT/tests/fixtures/rewrite_cached_dat_load.py" "$tmpdir/worker-repaired-a" "$old_a_key" \
@@ -281,6 +297,46 @@ cmp "$tmpdir/portable-remote-a" "$remote_a"
 rm "$control/ac-stale-$remote_a_key" "$control/ac-stale-keep-$remote_a_key"
 run_exec_action_in_worker_dir restored-a "$old_a_spec"
 expect_exec_action restored-a 0 "status=cached"
+
+# A stale observation of B can record the wrong A digest while the origin
+# has valid B outputs. A forced B conflicts with different portable SML.
+b_cache=$tmpdir/worker-restored-b
+cp "$b_cache/actions/$old_b_key/manifest" "$tmpdir/portable-local-b"
+python3 - "$b_cache" "$old_b_key" <<'PYCODE'
+from hashlib import sha256
+from pathlib import Path
+import re
+import sys
+
+cache, key = Path(sys.argv[1]), sys.argv[2]
+entry = cache / "actions" / key / "manifest"
+manifest = entry.read_text()
+digest, = re.findall(r"^blob dat ([a-f0-9]{64})$", manifest, re.M)
+data = (cache / "blobs" / digest).read_bytes()
+data, count = re.subn(rb'(\("A"\s*\.\s*")[a-f0-9]{40}', rb'\g<1>' + b"0" * 40, data)
+assert count == 1
+new_digest = sha256(data).hexdigest()
+(cache / "blobs" / new_digest).write_bytes(data)
+entry.write_text(manifest.replace(f"blob dat {digest}\n", f"blob dat {new_digest}\n"))
+PYCODE
+python3 "$HOLBUILD_ROOT/tests/fixtures/remote_cache_entry.py" \
+  "$b_cache" "$old_b_key" "$remote_root/cas" "$control/ac-stale-$remote_b_key"
+touch "$control/ac-stale-keep-$remote_b_key"
+cp "$tmpdir/portable-local-b" "$b_cache/actions/$old_b_key/manifest"
+python3 "$HOLBUILD_ROOT/tests/fixtures/rewrite_cached_dat_load.py" "$b_cache" "$old_b_key" \
+  'OS.Path.base (#(FILE)) ^ ".dat" (* different portable B output *)'
+python3 "$HOLBUILD_ROOT/tests/fixtures/remote_cache_entry.py" \
+  "$b_cache" "$old_b_key" "$remote_root/cas" "$remote_b"
+cp "$remote_b" "$tmpdir/portable-remote-b"
+exec_action_client action-spec --upload --force=theory BTheory > "$tmpdir/forced-child.specs"
+forced_b_spec=$(action_field "$tmpdir/forced-child.specs" portable:BTheory 4)
+: > "$request_log"
+run_exec_action_in_worker_dir conflicting-forced-b "$forced_b_spec"
+expect_exec_action conflicting-forced-b 3 "status=failed" "failure=publish"
+require_grep 'the remote cache holds different outputs' "$tmpdir/conflicting-forced-b.log"
+require_no_grep "^PUT /ac/$remote_b_key$" "$request_log"
+cmp "$tmpdir/portable-remote-b" "$remote_b"
+rm "$control/ac-stale-$remote_b_key" "$control/ac-stale-keep-$remote_b_key"
 
 # A normal local restore rejects the entry and replaces it.
 write_fixed_dat_path "$HOLBUILD_CACHE" "$local_a_key"
