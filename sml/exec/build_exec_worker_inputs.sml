@@ -1450,25 +1450,31 @@ fun check_remote_publication remote root (spec : action_spec) =
     val key = #input_key spec
     val (mine, remote_manifest) = publish_action_entry remote root spec
     fun fail msg = raise ActionFailed (PublishFailure, msg)
+    fun verify revalidate observed =
+      case observed of
+          NONE => fail "the remote cache holds no entry for the action after publishing"
+        | SOME theirs =>
+            if not (Cache.cache_manifest_outputs_equal key mine theirs) andalso
+               not (resident_differs_only_in_dat remote root spec mine theirs) then
+              if revalidate then
+                verify false (HolbuildRemoteCache.required (fn () =>
+                  HolbuildRemoteCache.revalidating (fn () => HolbuildRemoteCache.get_action remote key)))
+              else
+                (* The retry then restores the remote's entry, not this one. *)
+                (ignore (Cache.drop_cache_manifest_if_unchanged (Cache.cache_root ()) HolbuildCacheBackend.Mismatch key mine);
+                 fail ("the remote cache holds different outputs for the action" ^
+                       "\n  existing outputs: " ^
+                       Cache.cache_manifest_output_summary (Cache.cache_manifest_blobs_from_lines key (Cache.cache_manifest_lines theirs)) ^
+                       "\n  new outputs: " ^
+                       Cache.cache_manifest_output_summary (Cache.cache_manifest_blobs_from_lines key (Cache.cache_manifest_lines mine)) ^
+                       "\nThe same inputs must produce identical outputs, including declared extra outputs; " ^
+                       "put timings in the build log instead."))
+            else if not (Cache.timeout_satisfies (#tactic_timeout spec)
+                           (Cache.cache_manifest_proof_timeout (Cache.cache_manifest_lines theirs))) then
+              fail "the remote cache's entry has a weaker timeout contract than requested"
+            else ()
   in
-    case remote_manifest of
-        NONE => fail "the remote cache holds no entry for the action after publishing"
-      | SOME theirs =>
-          if not (Cache.cache_manifest_outputs_equal key mine theirs) andalso
-             not (resident_differs_only_in_dat remote root spec mine theirs) then
-            (* The retry then restores the remote's entry, not this one. *)
-            (ignore (Cache.drop_cache_manifest_if_unchanged (Cache.cache_root ()) HolbuildCacheBackend.Mismatch key mine);
-             fail ("the remote cache holds different outputs for the action" ^
-                   "\n  existing outputs: " ^
-                   Cache.cache_manifest_output_summary (Cache.cache_manifest_blobs_from_lines key (Cache.cache_manifest_lines theirs)) ^
-                   "\n  new outputs: " ^
-                   Cache.cache_manifest_output_summary (Cache.cache_manifest_blobs_from_lines key (Cache.cache_manifest_lines mine)) ^
-                   "\nThe same inputs must produce identical outputs, including declared extra outputs; " ^
-                   "put timings in the build log instead."))
-          else if not (Cache.timeout_satisfies (#tactic_timeout spec)
-                         (Cache.cache_manifest_proof_timeout (Cache.cache_manifest_lines theirs))) then
-            fail "the remote cache's entry has a weaker timeout contract than requested"
-          else ()
+    verify true remote_manifest
   end
 
 end

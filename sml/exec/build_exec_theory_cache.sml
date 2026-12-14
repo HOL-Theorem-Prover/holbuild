@@ -1240,11 +1240,9 @@ fun materialize_theory_cache keep_checkpoints allow_timeout_discrepancy project 
            {outputs = {sig_path = sig_path, sml_path = sml_path, data_path = data_path},
             install_extra = install_extra,
             write_manifests = write_manifests}))
-    handle e as NonportableTheorySml _ =>
-      (ignore (drop_cache_manifest_if_unchanged root HolbuildCacheBackend.Rejected input_key (#manifest_text entry));
-       raise e)
   end
   handle Base.Error "cache entry not found" => CacheMiss
+       | e as NonportableTheorySml _ => raise e
        | e => (remove_failed_cache_outputs keep_checkpoints project node;
                cache_trace ("cache miss: " ^ Base.logical_name node ^ " " ^
                             cache_key_role ^ "=" ^ input_key ^

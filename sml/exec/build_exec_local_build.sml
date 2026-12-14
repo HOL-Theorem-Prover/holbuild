@@ -723,18 +723,21 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
                      | NONE => TheoryCache.CacheMiss
                  end)
           in
-            case TheoryCache.materialize_theory_cache (#no_checkpoint_saves options) allow_timeout_discrepancy
-                   project plan input_key (ProofSetup.tactic_timeout policy) (ProofSetup.trknl_enabled policy) node of
-                (* A replica may have a stronger timeout contract; keep the usable local entry while checking. *)
-                TheoryCache.CacheMiss =>
-                  (case cached_parent_rejection existing of
-                       SOME rejection => reject rejection
-                     | NONE => if retry andalso usable existing then hydrate () else TheoryCache.CacheMiss)
-              | restored as TheoryCache.CacheRestored _ =>
-                  (case Base.detail_time_phase "build.exec.node.parent_hash_check"
-                          (fn () => parent_rejection (#data_path (Base.theory_outputs node))) of
-                       NONE => restored
-                     | SOME rejection => reject rejection)
+            (case TheoryCache.materialize_theory_cache (#no_checkpoint_saves options) allow_timeout_discrepancy
+                    project plan input_key (ProofSetup.tactic_timeout policy) (ProofSetup.trknl_enabled policy) node of
+                 (* A replica may have a stronger timeout contract; keep the usable local entry while checking. *)
+                 TheoryCache.CacheMiss =>
+                   (case cached_parent_rejection existing of
+                        SOME rejection => reject rejection
+                      | NONE => if retry andalso usable existing then hydrate () else TheoryCache.CacheMiss)
+               | restored as TheoryCache.CacheRestored _ =>
+                   (case Base.detail_time_phase "build.exec.node.parent_hash_check"
+                           (fn () => parent_rejection (#data_path (Base.theory_outputs node))) of
+                        NONE => restored
+                      | SOME rejection => reject rejection))
+            handle TheoryCache.NonportableTheorySml msg =>
+              (Base.warn ("cache entry unusable for " ^ Base.logical_name node ^ ": " ^ msg);
+               reject (false, msg))
           end
       in
         case TheoryCache.ensure_local_cache_entry_using usable root input_key of

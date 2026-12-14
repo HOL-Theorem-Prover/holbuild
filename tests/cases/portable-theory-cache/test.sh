@@ -231,24 +231,7 @@ check_alias "$worker_cache" "$old_b_key" "$warm_b_key"
 
 # Keep the entry and its blobs valid apart from the generated data load.
 write_fixed_dat_path() {
-  python3 - "$1" "$2" <<'PYCODE'
-from hashlib import sha256
-from pathlib import Path
-import re
-import sys
-
-cache, key = Path(sys.argv[1]), sys.argv[2]
-entry = cache / "actions" / key / "manifest"
-manifest = entry.read_text()
-digest, = re.findall(r"^blob sml ([a-f0-9]{64})$", manifest, re.M)
-source = (cache / "blobs" / digest).read_bytes()
-old = b'OS.Path.base (#(FILE)) ^ ".dat"'
-assert source.count(old) == 1
-source = source.replace(old, b'"/former-checkout/ATheory.dat"')
-legacy_digest = sha256(source).hexdigest()
-(cache / "blobs" / legacy_digest).write_bytes(source)
-entry.write_text(manifest.replace(f"blob sml {digest}\n", f"blob sml {legacy_digest}\n"))
-PYCODE
+  python3 "$HOLBUILD_ROOT/tests/fixtures/rewrite_cached_dat_load.py" "$1" "$2" '"/former-checkout/ATheory.dat"'
 }
 
 old_a_key=$(action_field "$tmpdir/original.specs" portable:ATheory 2)
@@ -270,14 +253,36 @@ cmp "$tmpdir/portable-remote-a" "$remote_a"
 rm "$remote_root/ac/$(exec_action_cache_key "$old_b_key")"
 run_exec_action_in_worker_dir restored-b "$old_b_spec"
 expect_exec_action restored-b 0 "status=built"
+
+local_a_key=$(theory_key "$second" portable A)
+local_a=$HOLBUILD_CACHE/actions/$local_a_key/manifest
+cp "$local_a" "$tmpdir/portable-local-a"
+proxy_checkout=$tmpdir/proxy-checkout
+mkdir -p "$proxy_checkout"
+cp -R "$project/holproject.toml" "$second/src" "$proxy_checkout/"
+write_fixed_dat_path "$HOLBUILD_CACHE" "$local_a_key"
+(cd "$proxy_checkout" && "$HOLBUILD_BIN" --remote-cache "$remote_url" build ATheory) \
+  > "$tmpdir/proxy-local.log" 2>&1 || { cat "$tmpdir/proxy-local.log" >&2; exit 1; }
+require_grep 'ATheory restored from .*cache' "$tmpdir/proxy-local.log"
+cmp "$tmpdir/portable-local-a" "$local_a"
+
+# An ordinary GET can also disagree with a successful publication when the
+# proxy's old SML is portable. A forced worker must confirm before dropping.
+cp "$second/src/AScript.sml" "$project/src/AScript.sml"
+exec_action_client action-spec --upload --force=theory ATheory > "$tmpdir/forced.specs"
+forced_a_spec=$(action_field "$tmpdir/forced.specs" portable:ATheory 4)
+python3 "$HOLBUILD_ROOT/tests/fixtures/rewrite_cached_dat_load.py" "$tmpdir/worker-repaired-a" "$old_a_key" \
+  'OS.Path.base (#(FILE)) ^ ".dat" (* alternate portable output *)'
+python3 "$HOLBUILD_ROOT/tests/fixtures/remote_cache_entry.py" \
+  "$tmpdir/worker-repaired-a" "$old_a_key" "$remote_root/cas" "$control/ac-stale-$remote_a_key"
+run_exec_action_in_worker_dir verified-forced-a "$forced_a_spec"
+expect_exec_action verified-forced-a 0 "status=built"
+cmp "$tmpdir/portable-remote-a" "$remote_a"
 rm "$control/ac-stale-$remote_a_key" "$control/ac-stale-keep-$remote_a_key"
 run_exec_action_in_worker_dir restored-a "$old_a_spec"
 expect_exec_action restored-a 0 "status=cached"
 
 # A normal local restore rejects the entry and replaces it.
-local_a_key=$(theory_key "$second" portable A)
-local_a=$HOLBUILD_CACHE/actions/$local_a_key/manifest
-cp "$local_a" "$tmpdir/portable-local-a"
 write_fixed_dat_path "$HOLBUILD_CACHE" "$local_a_key"
 
 fallback=$tmpdir/fallback
@@ -298,9 +303,9 @@ cmp "$tmpdir/portable-local-a" "$local_a" || { cat "$tmpdir/force.log" >&2; exit
 
 # A client exporting a run on this theory cannot seed the remote cache
 # with a nonportable local entry.
-cp "$second/src/AScript.sml" "$project/src/AScript.sml"
 write_fixed_dat_path "$HOLBUILD_CACHE" "$local_a_key"
 rm "$remote_a"
+: > "$request_log"
 if exec_action_client run-action --export-only --script "$tmpdir/split.sml" \
     --output result portable:ATheory > "$tmpdir/export.log" 2>&1; then
   echo "client exported a run using nonportable Theory.sml" >&2
@@ -308,6 +313,7 @@ if exec_action_client run-action --export-only --script "$tmpdir/split.sml" \
 fi
 require_grep 'could not publish portable:ATheory to the remote cache' "$tmpdir/export.log"
 [[ ! -e "$remote_a" ]] || { echo "client uploaded nonportable Theory.sml" >&2; exit 1; }
+require_no_grep '^PUT /cas/' "$request_log"
 cp "$tmpdir/portable-local-a" "$local_a"
 
 # The local build aliases B after an output-neutral dependency edit too.
