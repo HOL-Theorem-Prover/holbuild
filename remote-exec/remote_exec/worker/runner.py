@@ -784,7 +784,7 @@ def _watch_action(
             if shadow_record is None:
                 with contextlib.suppress(OSError, UnicodeError):
                     shadow_record = read_result(result)
-            admission.finish(process.pid, shadow_record)
+            admission.finish(process.pid, time.monotonic(), shadow_record)
         if pending and not told_published:
             _tell_published(lease, theory, seen, read_published(result) or False)
         if reported is not None:

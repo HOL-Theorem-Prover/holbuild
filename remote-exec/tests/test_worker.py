@@ -452,7 +452,7 @@ def test_worker_shadows_only_continuous_shortage_before_the_first_admission(
     stage_release(tmp_path, server, "0.15.70")
     gate = tmp_path / "action-gate"
     pid_file = logs[1].with_suffix(".pid")
-    record = RECORD + "phase-ms=holstart:1,holadmit:73210\n"
+    record = RECORD + "phase-ms=holstart:1,holadmit:6\n"
     monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
     monkeypatch.setenv("HOLBUILD_FAKE_LEASE", str(gate))
     monkeypatch.setenv("HOLBUILD_FAKE_RECORD", record)
@@ -486,7 +486,7 @@ def test_worker_shadows_only_continuous_shortage_before_the_first_admission(
                 host.available(10 * GIB)
             if tick == healthy_at:
                 host.available(40 * GIB)
-            if tick == admitted_at:
+            if tick == admitted_at or (expected is not None and tick == 75):
                 pid = int(pid_file.read_text())
                 lease_file = host.dir / f"lease-{pid:X}-test-1"
                 with lease_file.open("w") as file:
@@ -522,7 +522,10 @@ def test_worker_shadows_only_continuous_shortage_before_the_first_admission(
         assert event.startswith(f"would-release {identity} ")
         assert f"seconds_since_spawn={expected}.000" in event
         assert f"short_at_spawn={str(short_from == 0).lower()}" in event
-        assert end == f"would-release-end {identity} holadmit_ms=73210 hol_started_before_would_release=false"
+        assert end == (
+            f"would-release-end {identity} holadmit_ms=6 seconds_to_first_lease=75.000 "
+            "lease_seen_before_would_release=false hol_started_before_would_release=false"
+        )
 
 
 # What the worker reports of an action it stopped at its drain deadline.

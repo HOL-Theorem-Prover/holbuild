@@ -26,6 +26,7 @@ class AdmissionShadow:
         self.short_seconds = 0.0
         self.spawned_at = 0.0
         self.event_ms: int | None = None
+        self.seconds_to_first_lease: float | None = None
 
     def before_spawn(self) -> None:
         with contextlib.suppress(AttributeError, OSError, ValueError):
@@ -59,42 +60,49 @@ class AdmissionShadow:
             self.short_seconds = 0.0
         self.short_sample_at = now if short else None
 
-    def observe(self, pid: int, now: float, *, hol: bool) -> None:
+    def _observe_lease(self, pid: int, now: float, *, hol: bool) -> bool:
         watch = self.watch
         if watch is None:
-            return
-        if hol:
-            self.close()
-            return
-        self._sample_memory(now)
-        observed_ms = time.time_ns() // 1_000_000
+            return False
         try:
             prefix = f"LEASE-{pid:X}-"
-            admitted = any(
+            admitted = hol or any(
                 name.upper().startswith(prefix) or lease_session(name) == pid
                 for name in watch.names()
                 if name.startswith("lease-")
             )
         except OSError:
             self.close()
-            return
+            return False
         if admitted:
+            self.seconds_to_first_lease = now - self.spawned_at
             self.close()
-        elif self.short_seconds >= _WOULD_RELEASE_SECONDS:
-            self.close()
-            short_at_spawn = "unknown" if self.short_at_spawn is None else str(self.short_at_spawn).lower()
-            with contextlib.suppress(OSError):
-                print(
-                    f"would-release {self.identity} exec_pid={pid} seconds_since_spawn={now - self.spawned_at:.3f} "
-                    f"short_at_spawn={short_at_spawn}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                self.event_ms = observed_ms
+        return not admitted
 
-    def finish(self, pid: int, record: str | None) -> None:
+    def observe(self, pid: int, now: float, *, hol: bool) -> None:
+        if self.watch is None:
+            return
+        if hol or self.event_ms is not None:
+            self._observe_lease(pid, now, hol=hol)
+            return
+        self._sample_memory(now)
+        observed_ms = time.time_ns() // 1_000_000
+        if not self._observe_lease(pid, now, hol=False) or self.short_seconds < _WOULD_RELEASE_SECONDS:
+            return
+        short_at_spawn = "unknown" if self.short_at_spawn is None else str(self.short_at_spawn).lower()
+        with contextlib.suppress(OSError):
+            print(
+                f"would-release {self.identity} exec_pid={pid} seconds_since_spawn={now - self.spawned_at:.3f} "
+                f"short_at_spawn={short_at_spawn}",
+                file=sys.stderr,
+                flush=True,
+            )
+        self.event_ms = observed_ms
+
+    def finish(self, pid: int, now: float, record: str | None) -> None:
         if self.event_ms is None:
             return
+        self._observe_lease(pid, now, hol=False)
         timings: dict[str, int] = {}
         if record is not None:
             with contextlib.suppress(FormatError):
@@ -102,9 +110,12 @@ class AdmissionShadow:
         holadmit = timings.get("holadmit")
         holend = timings.get("holend")
         started_before = holadmit is not None and holend is not None and holend < self.event_ms
+        lease_seconds = self.seconds_to_first_lease
+        first_lease = "missing" if lease_seconds is None else f"{lease_seconds:.3f}"
         with contextlib.suppress(OSError):
             print(
                 f"would-release-end {self.identity} exec_pid={pid} holadmit_ms={holadmit if holadmit is not None else 'missing'} "
+                f"seconds_to_first_lease={first_lease} lease_seen_before_would_release=false "
                 f"hol_started_before_would_release={str(started_before).lower()}",
                 file=sys.stderr,
                 flush=True,
