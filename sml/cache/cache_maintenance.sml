@@ -544,22 +544,32 @@ fun enforce_worker_cache_cap strict {cache, checkpoint_root, limit_bytes, reserv
                           Checkpoints.evict_to_budget needs_eviction evict_family after_prune (kind "orphan" young_orphans)
                         end)
                     end
-                val unmet = needs_eviction after
+                fun current () = if !evicted_any then timed "rewalk" measure_shared else restamp ()
+                fun over_cap bytes =
+                  unmet_cap ("cache holds " ^ Checkpoints.gb_decimal_text bytes ^ " GB of entries in use, over the " ^
+                    Checkpoints.gb_decimal_text target ^ " GB left under the cap after its reserve")
+                fun under_floor bytes =
+                  unmet_cap ("the disk stays under the " ^ Checkpoints.gb_decimal_text min_free_bytes ^
+                    " GB free-space floor with the worker cache down to " ^ Checkpoints.gb_decimal_text bytes ^
+                    " GB of entries in use")
               in
                 (* Measure again rather than publish an estimate derived from
                    the mixed private and shared freed total, so a waiter on
                    gc.lock reuses the result rather than repeating the scan.
                    Until then siblings keep reusing the pre-eviction walk. *)
-                if after <= target then
-                  (publish unmet (if !evicted_any then timed "rewalk" measure_shared else restamp ());
-                   if unmet then
-                     unmet_cap ("the disk stays under the " ^ Checkpoints.gb_decimal_text min_free_bytes ^
-                           " GB free-space floor with the worker cache down to " ^ Checkpoints.gb_decimal_text after ^
-                           " GB of entries in use")
-                   else ())
-                else (File.remove_file state_path;
-                      unmet_cap ("cache holds " ^ Checkpoints.gb_decimal_text after ^ " GB of entries in use, over the " ^
-                           Checkpoints.gb_decimal_text target ^ " GB left under the cap after its reserve"))
+                if strict then
+                  let
+                    val measured = current ()
+                    val bytes = sum (#sizes measured) + private_bytes ()
+                    val unmet = floor_deficit () > 0
+                  in
+                    if bytes > target then (File.remove_file state_path; over_cap bytes)
+                    else (publish unmet measured; if unmet then under_floor bytes else ())
+                  end
+                else if after <= target then
+                  let val unmet = needs_eviction after
+                  in publish unmet (current ()); if unmet then under_floor after else () end
+                else (File.remove_file state_path; over_cap after)
               end
           end
       end

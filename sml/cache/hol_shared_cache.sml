@@ -191,7 +191,8 @@ fun analyser_bin_for_key k ak = Path.concat(Path.concat(analyser_dir_for_key k a
 fun analyser_ok_for_key k ak = Path.concat(analyser_dir_for_key k ak, "build.ok")
 fun analyser_manifest_for_key k ak = Path.concat(analyser_dir_for_key k ak, "manifest")
 fun locks_dir () = Path.concat(toolchains_dir (), ".locks")
-fun lock_dir k = Path.concat(locks_dir (), "hol-toolchain-" ^ k ^ ".lock")
+fun entry_lock_path root k = Path.concat(Path.concat(root, ".locks"), "hol-toolchain-" ^ k ^ ".lock")
+fun lock_dir k = entry_lock_path (toolchains_dir ()) k
 
 fun mutation_lease_path k = lock_dir k ^ ".mutation"
 fun usage_lease_path k = lock_dir k ^ ".usage"
@@ -226,15 +227,6 @@ datatype toolchain_lock = ToolchainLock of HolbuildFileLock.t
 
 fun holdir_for_with_kernel req = holdir_for_key (key req)
 
-fun holdir_matches holdir {rev, kernel_variant} =
-  let
-    val fields = HolbuildKVCodec.lines (HolbuildFileUtil.read_text (Path.concat (Path.dir holdir, "manifest")))
-  in
-    HolbuildKVCodec.find "rev" fields = SOME rev andalso
-    HolbuildKVCodec.find "build_args" fields =
-      SOME (HolbuildHolToolchainConfig.build_args_text (toolchain_config kernel_variant))
-  end
-  handle IO.Io _ => false
 fun hol_source_manifest_for_holdir holdir = Path.concat(Path.dir holdir, "hol-source.manifest.toml")
 fun theory_toolchain_for_holdir holdir = Path.concat(Path.dir holdir, "theory-toolchain")
 
@@ -478,18 +470,46 @@ val held_usage_leases = ref ([] : (string * HolbuildFileLock.t) list)
 
 fun holds_usage_lease k = List.exists (fn (held, _) => held = k) (!held_usage_leases)
 
-fun hold_usage_lease k =
-  if holds_usage_lease k then ()
+fun hold_usage_lease_with identity acquire =
+  if holds_usage_lease identity then ()
   else
     let
-      val lease = HolbuildFileLock.acquire_shared_path_wait {path = usage_lease_path k}
+      val lease = acquire ()
                   handle HolbuildFileLock.Error msg =>
                     die ("could not acquire HOL toolchain usage lease: " ^ msg)
     in
-      held_usage_leases := (k, lease) :: !held_usage_leases
+      held_usage_leases := (identity, lease) :: !held_usage_leases
     end
 
-fun touch_last_used k = write_file (last_used_for_key k) "" handle IO.Io _ => ()
+fun hold_usage_lease k =
+  hold_usage_lease_with k (fn () => HolbuildFileLock.acquire_shared_path_wait {path = usage_lease_path k})
+
+fun touch_entry entry = write_file (Path.concat (entry, "last-used")) "" handle IO.Io _ => ()
+fun touch_last_used k = touch_entry (entry_dir_for_key k)
+
+fun lease_explicit_holdir check holdir {rev, kernel_variant} =
+  let
+    val entry = Path.dir holdir
+    val key = Path.file entry
+    val dir = Path.dir entry
+  in
+    if Path.file holdir <> "hol" orelse not (HolbuildHash.valid_sha256 key) then false
+    else
+      let
+        val same_root = (FS.fullPath (toolchains_dir ()) = dir) handle OS.SysErr _ => false
+        val _ = hold_usage_lease_with (if same_root then key else entry) (fn () =>
+          HolbuildFileLock.acquire_wait (fn () => HolbuildFileLock.try_acquire_shared_path
+            {path = entry_lock_path dir key ^ ".usage", obsolete_kind = NONE}) check)
+        val fields = HolbuildKVCodec.lines (HolbuildFileUtil.read_text (Path.concat (entry, "manifest")))
+      in
+        if HolbuildKVCodec.find "rev" fields = SOME rev andalso
+           HolbuildKVCodec.find "build_args" fields =
+             SOME (HolbuildHolToolchainConfig.build_args_text (toolchain_config kernel_variant))
+        then (touch_entry entry; true)
+        else false
+      end
+  end
+  handle IO.Io _ => false
 
 fun analyser_source_dir () =
   case OS.Process.getEnv "HOLBUILD_ANALYSER_SRC" of

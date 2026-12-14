@@ -10,7 +10,7 @@ datatype 'a flag_action =
 
 (* Keep the original argument for pass-through and diagnostics. Each scan
    decides which spellings it accepts and runs its handlers in argument order. *)
-fun split_options_with_taken parse initial args =
+fun scan_options missing_value parse initial args =
   let
     fun loop state kept taken [] = (state, rev kept, rev taken)
       | loop state kept taken (arg :: rest) =
@@ -33,11 +33,13 @@ fun split_options_with_taken parse initial args =
                   (case (value, rest) of
                        (SOME text, _) => loop (read text) kept ([arg] :: taken) rest
                      | (NONE, text :: tail) => loop (read text) kept ([arg, text] :: taken) tail
-                     | (NONE, []) => raise Error missing)
+                     | (NONE, []) => (missing_value missing; (state, rev kept, rev taken)))
           end
   in
     loop initial [] [] args
   end
+
+fun split_options_with_taken parse = scan_options (fn msg => raise Error msg) parse
 
 fun split_options parse initial args =
   let val (state, kept, _) = split_options_with_taken parse initial args
@@ -83,9 +85,12 @@ fun parse_global_options args =
     val prefetch_concurrency = ref NONE
     val json = ref false
     val verbosity = ref HolbuildStatus.Normal
+    val invalid : string option ref = ref NONE
+    fun reject msg = if isSome (!invalid) then () else invalid := SOME msg
+    fun validate read text = (read text handle Error msg => reject msg)
     fun read_path missing target = ReadValue (missing, fn text => target := SOME text)
     fun read_int missing target label =
-      ReadValue (missing, fn text => target := SOME (positive_int label text))
+      ReadValue (missing, validate (fn text => target := SOME (positive_int label text)))
     fun parse () (name, value, arg) =
       case (name, value) of
           ("--offline", NONE) => (HolbuildOffline.enable (); Consume ())
@@ -93,7 +98,7 @@ fun parse_global_options args =
         | ("--quiet", NONE) => (verbosity := HolbuildStatus.Quiet; Consume ())
         | ("--verbose", NONE) => (verbosity := HolbuildStatus.Verbose; Consume ())
         | ("--verbosity", _) =>
-            ReadValue ("--verbosity requires LEVEL", fn level => verbosity := verbosity_value level)
+            ReadValue ("--verbosity requires LEVEL", validate (fn level => verbosity := verbosity_value level))
         | ("--holdir", _) => read_path "--holdir requires PATH" holdir
         | ("--source-dir", _) => read_path "--source-dir requires PATH" source_dir
         | ("--cache-dir", _) => read_path "--cache-dir requires PATH" cache_dir
@@ -104,14 +109,14 @@ fun parse_global_options args =
         | ("--prefetch-concurrency", _) => read_int "--prefetch-concurrency requires N" prefetch_concurrency name
         | _ =>
             if String.isPrefix "-j" arg andalso size arg > 2 then
-              (jobs := SOME (positive_int "-j" (String.extract (arg, 2, NONE))); Consume ())
+              (validate (fn n => jobs := SOME (positive_int "-j" n)) (String.extract (arg, 2, NONE)); Consume ())
             else Keep ()
-    val ((), rest, taken) = split_options_with_taken parse () args
+    val ((), rest, taken) = scan_options reject parse () args
   in
     ({holdir = !holdir, source_dir = !source_dir, cache_dir = !cache_dir,
       remote_cache = !remote_cache, jobs = !jobs, maxheap = !maxheap,
       prefetch_concurrency = !prefetch_concurrency, json = !json, verbosity = !verbosity},
-     rest, List.concat (List.filter (fn group => group <> ["--json"]) taken))
+     rest, List.concat (List.filter (fn group => group <> ["--json"]) taken), !invalid)
   end
 
 fun parse_cooperation_options args =

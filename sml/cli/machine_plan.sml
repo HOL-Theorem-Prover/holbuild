@@ -1,6 +1,6 @@
 structure HolbuildCliMachinePlan : sig
   val build_flags : string list -> string list * string list
-  val toolchain : string option -> int option -> int option -> string list -> HolbuildToolchain.t
+  val toolchain : (unit -> unit) -> string option -> int option -> int option -> string list -> HolbuildToolchain.t
   val render : HolbuildToolchain.t -> HolbuildProject.t -> HolbuildBuildExecProofSetup.build_options ->
                HolbuildBuildPlan.t -> string -> (string, string) Binarymap.dict -> string
 end =
@@ -73,18 +73,19 @@ fun build_flags args =
     val (flags, rest) = Options.split_options parse [] args
   in (rev flags, rest) end
 
-fun toolchain holdir maxheap jobs flags =
+fun toolchain check holdir maxheap jobs flags =
   case holdir of
       NONE => HolbuildCliProjectContext.toolchain_for_command NONE maxheap jobs flags
     | SOME path =>
         let
           val holdir = OS.FileSys.fullPath path
+            handle OS.SysErr _ => raise Options.Error ("cannot open --holdir " ^ HolbuildHash.quote path)
           val kernel_variant = if List.exists (fn flag => flag = "--trknl") flags
                                then HolbuildHolToolchainConfig.TracingKernel
                                else HolbuildHolToolchainConfig.StandardKernel
           val {rev, ...} = hol_pin {kernel_variant = kernel_variant} (HolbuildCliProjectContext.load ())
         in
-          if HolbuildHolSharedCache.holdir_matches holdir {rev = rev, kernel_variant = kernel_variant}
+          if HolbuildHolSharedCache.lease_explicit_holdir check holdir {rev = rev, kernel_variant = kernel_variant}
           then {holdir = holdir, maxheap = maxheap, kernel_variant = kernel_variant}
           else raise Options.Error "--holdir must match the project's HOL revision and requested kernel"
         end

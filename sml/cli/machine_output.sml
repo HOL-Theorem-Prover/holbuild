@@ -1,4 +1,5 @@
 structure HolbuildMachineOutput : sig
+  exception EventOutput of exn
   val with_events : int -> ((string -> unit) -> 'a) -> 'a
   val object : string list -> string
   val array : string list -> string
@@ -7,6 +8,8 @@ structure HolbuildMachineOutput : sig
   val nullable : ('a -> string) -> 'a option -> string
 end =
 struct
+
+exception EventOutput of exn
 
 fun with_events fd run =
   let
@@ -20,7 +23,10 @@ fun with_events fd run =
       TextIO.mkOutstream (TextIO.StreamIO.mkOutstream
         (Posix.IO.mkTextWriter {fd = out, name = "event stream", appendMode = false,
                               chunkSize = 65536, initBlkMode = true}, IO.LINE_BUF))
-    fun emit text = (HolbuildBoundedOutput.text (stream, text); TextIO.output1 (stream, #"\n"); TextIO.flushOut stream)
+    fun emit text =
+      (HolbuildBoundedOutput.text (stream, text); TextIO.output1 (stream, #"\n"); TextIO.flushOut stream)
+      handle e as IO.Io _ => raise EventOutput e
+           | e as OS.SysErr _ => raise EventOutput e
   in
     (run emit before TextIO.closeOut stream)
     handle e => (TextIO.closeOut stream handle IO.Io _ => (); raise e)

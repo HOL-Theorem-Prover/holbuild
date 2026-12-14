@@ -128,7 +128,9 @@ fun main raw_args =
        else ()
      val ((cooperate_dir, machine_max_mem, child_charge), raw_args, cooperation_args) =
        Options.parse_cooperation_options raw_args
-     val (options, args, global_args) = Options.parse_global_options raw_args
+     val (options, args, global_args, invalid) = Options.parse_global_options raw_args
+     val _ =
+       Option.app (case args of "run-theory" :: _ => HolbuildCliRunTheory.reject | _ => err) invalid
      val identity_context =
        [Int.toString (length cooperation_args), Int.toString (length global_args)] @
        cooperation_args @ global_args

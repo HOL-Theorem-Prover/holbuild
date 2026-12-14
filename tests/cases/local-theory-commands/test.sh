@@ -2,7 +2,6 @@
 set -euo pipefail
 
 HOLBUILD_BIN=$1
-HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
@@ -44,16 +43,23 @@ QED
 val _ = export_theory ();
 SML
 cat > src/MiddleScript.sml <<'SML'
-open HolKernel Parse boolLib bossLib ParentTheory;
+open HolKernel Parse boolLib bossLib;
 val _ = new_theory "Middle";
+val _ = ParentFacts.fact;
 Definition middle_def:
   middle = parent
 End
 Theorem middle_true: middle
 Proof
-  simp[middle_def, parent_true]
+  simp[middle_def, ParentFacts.fact]
 QED
 val _ = export_theory ();
+SML
+cat > src/ParentFacts.sig <<'SML'
+signature ParentFacts = sig val fact : Thm.thm end
+SML
+cat > src/ParentFacts.sml <<'SML'
+structure ParentFacts :> ParentFacts = struct val fact = ParentTheory.parent_true end
 SML
 cat > src/ChildScript.sml <<'SML'
 open HolKernel Parse boolLib bossLib MiddleTheory;
@@ -65,7 +71,8 @@ QED
 val _ = export_theory ();
 SML
 
-"$HOLBUILD_BIN" --cache-dir "$tmp/cache" plan --holdir "$HOLDIR" --json --skip-checkpoints > "$tmp/plan.json"
+managed_holdir=$("$HOLBUILD_BIN" --cache-dir "$tmp/cache" buildhol | tail -n 1)
+"$HOLBUILD_BIN" --cache-dir "$tmp/cache" plan --holdir "$managed_holdir" --json --skip-checkpoints > "$tmp/plan.json"
 "$HOLBUILD_BIN" plan --json --cache-dir "$tmp/cache" --skip-checkpoints --tactic-timeout 25 @requested > "$tmp/timeout.json"
 "$HOLBUILD_BIN" plan --json --cache-dir "$tmp/cache" --tactic-timeout 0.000001 ParentTheory > "$tmp/tiny-timeout.json"
 printf '\n(* A transitive input changed. *)\n' >> src/SharedLib.sml
@@ -159,7 +166,7 @@ link_hol_toolchain_cache "$tmp/ordinary-cache"
 (cd "$tmp/ordinary" && "$HOLBUILD_BIN" --cache-dir "$tmp/ordinary-cache" build --skip-checkpoints ParentTheory)
 cmp "$tmp/cache/actions/$key/manifest" "$tmp/ordinary-cache/actions/$key/manifest"
 
-python3 - "$HOLBUILD_BIN" "$tmp" "$HOLDIR" "$SCRIPT_DIR/../../lib/exec_action.sh" <<'PY'
+python3 - "$HOLBUILD_BIN" "$tmp" "$managed_holdir" "$SCRIPT_DIR/../../lib/exec_action.sh" <<'PY'
 import fcntl
 import hashlib
 import json
@@ -191,6 +198,21 @@ def run(target, key, *extra, expected=0):
     result = subprocess.run(args(target, key, *extra), capture_output=True, text=True, timeout=30)
     assert result.returncode == expected, (result.returncode, result.stdout, result.stderr)
     return [json.loads(line) for line in result.stdout.splitlines()]
+
+request = args("ParentTheory", parent)
+for command in ([*request, "--max-heap=0"], [bin_path, "--jobs=x", *request[1:]]):
+    result = subprocess.run(command, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 4 and not result.stdout and "positive integer" in result.stderr, result
+
+reader, writer = os.pipe()
+os.close(reader)
+try:
+    broken = [*base, "run-theory", *flags, "--target", "ParentTheory", "--input-key", parent,
+              "--event-fd", str(writer)]
+    result = subprocess.run(broken, pass_fds=(writer,), capture_output=True, text=True, timeout=15)
+    assert result.returncode == 3, result
+finally:
+    os.close(writer)
 
 def message(kind, **fields):
     return json.dumps({"type": kind, **fields}) + "\n"
@@ -226,7 +248,7 @@ def controlled(target, key, *extra, react):
         diagnostics.seek(0)
         return code, events, diagnostics.read()
 
-def late_run(expected, *, input_key=middle, use_outline=True, overlap=False, tool_dir=None):
+def late_run(expected, *options, input_key=middle, use_outline=True, overlap=False, tool_dir=None):
     def release(event):
         if event["type"] == "tool_cache_need":
             return message("tool_cache_ready", key=event["key"], found=False)
@@ -245,7 +267,7 @@ def late_run(expected, *, input_key=middle, use_outline=True, overlap=False, too
 
     extra = ("--tool-cache-dir", str(tool_dir)) if tool_dir is not None else ()
     code, events, diagnostics = controlled(
-        "MiddleTheory", input_key, "--late-parent", "ParentTheory", *extra, react=release)
+        "MiddleTheory", input_key, "--late-parent", "ParentTheory", *extra, *options, react=release)
     assert code == expected, (code, events, diagnostics)
     return events
 
@@ -258,6 +280,9 @@ conflict = manifest.replace(b"blob sig " + sig_hash.encode(), b"blob sig " + cha
 events = run("ParentTheory", parent, "--force=theory", expected=3)
 assert [e["type"] for e in events if e["type"] in ("outputs", "verdict", "failed")] == ["failed"], events
 assert (parent_action / "manifest").read_bytes() == conflict
+clean = subprocess.run([*base, "clean", "ParentTheory"], capture_output=True, text=True, timeout=15)
+assert clean.returncode == 0, clean
+assert not Path(plan["ParentTheory"]["stem"] + ".dat").exists()
 abandoned = late_run(3)[-1]
 assert abandoned["type"] == "abandoned" and "signature differs" in abandoned["why"], abandoned
 assert not (cache / "actions" / middle / "manifest").exists()
@@ -268,8 +293,9 @@ assert not Path(plan["MiddleTheory"]["stem"] + ".dat").exists()
 assert late_run(3)[-1]["type"] == "abandoned"
 (parent_action / "manifest").write_bytes(manifest)
 late_tools = temp / "middle-tools"
-late_events = late_run(0, overlap=True, tool_dir=late_tools)
+late_events = late_run(0, tool_dir=late_tools)
 assert late_events[-1]["type"] == "outputs"
+assert late_run(0, overlap=True)[-1]["type"] == "outputs"
 code, plain_events, diagnostics = controlled(
     "MiddleTheory", middle, "--check-only", "--tool-cache-dir", str(late_tools),
     react=lambda e: message("tool_cache_ready", key=e["key"], found=True)
@@ -299,7 +325,7 @@ for field in ("proof_exec_us", "hol_start_ms", "replay_ms", "required_steps_ms",
 
 middle_script = Path("src/MiddleScript.sml")
 original_middle = middle_script.read_text()
-middle_script.write_text(original_middle.replace("simp[middle_def, parent_true]", 'FAIL_TAC "deliberate late-parent failure"'))
+middle_script.write_text(original_middle.replace("simp[middle_def, ParentFacts.fact]", 'FAIL_TAC "deliberate late-parent failure"'))
 failing_plan = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "MiddleTheory"]))
 failing_middle = failing_plan["nodes"][-1]["input_key"]
 assert late_run(3, input_key=failing_middle)[-1]["type"] == "abandoned"
@@ -316,20 +342,37 @@ assert run("ParentTheory", parent, "--tactic-timeout", "1",
 metadata = Path(".holbuild/dep/local-theory-commands/src/ParentScript.sml.key")
 assert "proof_timeout=2.5" in metadata.read_text().splitlines(), metadata.read_text()
 
+parent_dat = Path(plan["ParentTheory"]["stem"] + ".dat")
+installed_parent = parent_dat.read_bytes()
+strict = run("MiddleTheory", middle, "--check-only", "--tactic-timeout", "1", expected=3)
+assert strict[-1]["type"] == "failed" and strict[-1]["missing"] == [f"theory {parent}"], strict
+assert parent_dat.read_bytes() == installed_parent
+late_strict = late_run(3, "--tactic-timeout", "1", use_outline=False)
+assert late_strict[-1]["type"] == "abandoned", late_strict
+assert not any(event["type"] in ("outline_ready", "verdict", "outputs") for event in late_strict), late_strict
+assert run("MiddleTheory", middle, "--check-only", "--tactic-timeout", "1",
+           "--allow-cache-timeout-discrepancy")[-1]["ok"]
+assert "proof_timeout=2.5" in metadata.read_text().splitlines(), metadata.read_text()
+
 if sys.platform == "linux":
+    entry = Path(holdir).resolve().parent
+    usage = entry.parent / ".locks" / f"hol-toolchain-{entry.name}.lock.usage"
     for lock_path in (Path(".holbuild/locks/project.lock"), Path(str(metadata) + ".run.lock")):
         trace = temp / "cancel-lock.trace"
         trace.unlink(missing_ok=True)
         with lock_path.open("a+") as lock:
             fcntl.lockf(lock, fcntl.LOCK_EX)
-            command = ["strace", "-f", "-qq", "-e", "trace=fcntl", "-P", str(lock_path.resolve()),
-                       "-o", str(trace), *args("ParentTheory", parent, "--control-fd", "0")]
+            command = ["strace", "-f", "-qq", "-yy", "-e", "trace=fcntl", "-P", str(lock_path.resolve()),
+                       "-P", str(usage), "-o", str(trace),
+                       *args("ParentTheory", parent, "--holdir", holdir, "--control-fd", "0")]
             with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                   text=True, start_new_session=True) as process:
                 try:
                     subprocess.run(["bash", "-c",
                                     'source "$1"; wait_for_exec_action_lock_conflict "$2" "$3"',
                                     "bash", lock_helpers, str(trace), str(process.pid)], check=True, timeout=15)
+                    assert any(str(usage) in line and "F_SETLK" in line and "l_type=F_RDLCK" in line
+                               and line.rstrip().endswith("= 0") for line in trace.read_text().splitlines())
                     stdout, stderr = process.communicate(message("cancel"), timeout=10)
                     assert process.returncode == 3, (process.returncode, stdout, stderr)
                     assert json.loads(stdout) == {"type": "abandoned", "why": "cancelled"}, stdout
@@ -453,4 +496,24 @@ new_plan = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, 
 failed = run("ParentTheory", new_plan["nodes"][-1]["input_key"], expected=1)
 assert failed[-2]["type"] == "verdict" and not failed[-2]["ok"], failed
 assert failed[-1]["kind"] == "proof", failed
+
+memory_events = temp / "memory.events"
+memory_events.write_text("oom_kill 0\n")
+script.write_text(original_script + '''
+val _ = let
+  val events = TextIO.openOut (valOf (OS.Process.getEnv "HOLBUILD_TEST_MEMORY_EVENTS"))
+in
+  TextIO.output (events, "oom_kill 1\\n");
+  TextIO.closeOut events;
+  raise Fail "nested child failed"
+end;
+''')
+memory_plan = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "ParentTheory"]))
+result = subprocess.run(args("ParentTheory", memory_plan["nodes"][-1]["input_key"], "--force=theory"),
+                        env={**os.environ, "HOLBUILD_TEST_MEMORY_EVENTS": str(memory_events)},
+                        capture_output=True, text=True, timeout=30)
+assert result.returncode == 2, result
+memory = [json.loads(line) for line in result.stdout.splitlines()]
+assert memory[-2]["type"] == "verdict" and memory[-2]["failure"] == "memory", memory
+assert memory[-1]["kind"] == "memory" and memory[-1]["memory_cause"] == "kernel-oom", memory
 PY

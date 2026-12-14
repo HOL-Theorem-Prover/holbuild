@@ -530,7 +530,7 @@ fun machine_plan_command json holdir maxheap jobs args =
     val parsed = BuildOptions.split_flags (flags @ targets)
   in
     HolbuildMachineOutput.with_events 1 (fn emit =>
-      let val tc = HolbuildCliMachinePlan.toolchain holdir NONE jobs flags
+      let val tc = HolbuildCliMachinePlan.toolchain (fn () => ()) holdir NONE jobs flags
           fun write project options plan key keys =
             emit (HolbuildCliMachinePlan.render tc project options plan key keys)
       in prebuild (UsePlan {check = fn () => (), checkpoint_targets = fn targets => targets, run = write}) tc jobs parsed end)

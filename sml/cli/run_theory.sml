@@ -1,4 +1,5 @@
 structure HolbuildCliRunTheory : sig
+  val reject : string -> 'a
   val run : string option -> int option -> int option -> string list -> unit
 end =
 struct
@@ -95,26 +96,6 @@ local
       | Failure.SpecRejected => "rejected"
       | Failure.DiskFailure => "disk"
       | _ => "infra"
-
-  fun restore_snapshot cache key resolve stem =
-    let
-      val subject = Path.file stem
-      val entry = Cache.checked_cache_entry false
-        {root = cache, input_key = key, subject = subject, expected_extra_outputs = NONE,
-         requested_timeout = NONE, require_trace = false}
-      val fetch = Cache.install_blob (HolbuildCache.fetch_blob cache)
-      fun manifests metadata =
-        (Base.write_object_manifest (stem ^ ".ui") [stem ^ ".sig"];
-         Base.write_object_manifest (stem ^ ".uo") (Cache.generated_theory_loads resolve metadata @ [stem ^ ".sml"]))
-    in
-      ignore (Cache.install_cache_entry
-        {theory_blob = fetch, sml_text = fn hash => fn dst => (fetch hash dst; Base.read_text dst),
-         object = fn path => Base.link_or_copy_file path (Base.hfs_remapped_path path),
-         refresh = fn () => HolbuildCache.touch_action cache key}
-        key subject entry
-        {outputs = {sig_path = stem ^ ".sig", sml_path = stem ^ ".sml", data_path = stem ^ ".dat"},
-         install_extra = fn _ => (), write_manifests = manifests})
-    end
 
   fun compare_export (old, final) =
     let
@@ -227,21 +208,24 @@ local
         if Actions.dat_parent_hashes_match (Storage.new_file_hash_cache ()) plan n path then ()
         else missing (input_key n) ("parent outputs changed for " ^ Base.logical_name n)
       val allow_timeout_discrepancy = #allow_cache_timeout_discrepancy options
-      fun materialize n requested_timeout =
+      fun materialize n policy =
         Cache.materialize_theory_cache true allow_timeout_discrepancy project plan (input_key n)
-          requested_timeout (Proof.trknl_enabled policy) n
+          (Proof.tactic_timeout policy) (Proof.trknl_enabled policy) n
       fun restore dep =
         lock_theory dep (fn () =>
           if LocalBuild.node_is_up_to_date options project plan keys toolchain_key dep then ()
           else if isSome (Base.cache_only_restriction dep) then
             missing (input_key dep) ("dependency is not up to date and cannot be restored: " ^ Base.logical_name dep)
           else
-            (case materialize dep NONE of
+            let val dep_policy = Actions.checkpoint_policy_for_node options project dep
+            in
+              case materialize dep dep_policy of
                  Cache.CacheMiss => missing (input_key dep) ("missing cached dependency " ^ Base.logical_name dep)
                | Cache.CacheRestored {proof_timeout, ...} =>
                    (verify_parents dep (#data_path (Base.theory_outputs dep));
-                    Actions.write_metadata false (Actions.checkpoint_policy_for_node options project dep) proof_timeout
-                      project plan keys (input_key dep) toolchain_key dep)))
+                    Actions.write_metadata false dep_policy proof_timeout
+                      project plan keys (input_key dep) toolchain_key dep)
+            end)
       fun restore_deps () =
         List.app (fn dep =>
           if Plan.key node = Plan.key dep then ()
@@ -318,12 +302,51 @@ local
       val attempt = HolbuildTempPath.new_token ()
       val run_dir = Path.concat (root, ".holbuild/run-theory/" ^ attempt)
       val ahead_dir = Path.concat (run_dir, "ahead")
+      val library_dir = Path.concat (run_dir, "libraries")
       val arrivals = ref []
       fun stem_at dir n = Path.concat (dir, Base.root_relative root (Base.load_stem n))
+      val library_views =
+        if null late_nodes then Redblackmap.mkDict String.compare
+        else
+          let
+            val parents = Redblackset.addList (Redblackset.empty String.compare, map Plan.key late_nodes)
+            fun add_library (dep, (affected, views)) =
+              if not (theory dep) andalso
+                 List.exists (fn parent => Redblackset.member (affected, Plan.key parent))
+                   (Plan.direct_project_deps plan dep)
+              then (Redblackset.add (affected, Plan.key dep),
+                    Redblackmap.insert (views, Base.load_stem dep, stem_at library_dir dep))
+              else (affected, views)
+          in
+            #2 (List.foldl add_library (parents, Redblackmap.mkDict String.compare) deps)
+          end
       fun view stem =
-        Option.map (stem_at ahead_dir) (List.find (fn n => Base.load_stem n = stem) late_nodes)
+        case List.find (fn n => Base.load_stem n = stem) late_nodes of
+            SOME dep => SOME (stem_at ahead_dir dep)
+          | NONE => Redblackmap.peek (library_views, stem)
       fun resolve view name =
         Option.map (fn (stem, order) => (LocalBuild.view_stem view stem, order)) (Cache.plan_load_stem plan name)
+      fun restore_snapshot dep key stem =
+        let
+          val subject = Path.file stem
+          val policy = Actions.checkpoint_policy_for_node options project dep
+          val entry = Cache.checked_cache_entry allow_timeout_discrepancy
+            {root = cache, input_key = key, subject = subject, expected_extra_outputs = NONE,
+             requested_timeout = Proof.tactic_timeout policy, require_trace = Proof.trknl_enabled policy}
+          val fetch = Cache.install_blob (HolbuildCache.fetch_blob cache)
+          fun manifests metadata =
+            (Base.write_object_manifest (stem ^ ".ui") [stem ^ ".sig"];
+             Base.write_object_manifest (stem ^ ".uo")
+               (Cache.generated_theory_loads (resolve view) metadata @ [stem ^ ".sml"]))
+        in
+          ignore (Cache.install_cache_entry
+            {theory_blob = fetch, sml_text = fn hash => fn dst => (fetch hash dst; Base.read_text dst),
+             object = fn path => Base.link_or_copy_file path (Base.hfs_remapped_path path),
+             refresh = fn () => HolbuildCache.touch_action cache key}
+            key subject entry
+            {outputs = {sig_path = stem ^ ".sig", sml_path = stem ^ ".sml", data_path = stem ^ ".dat"},
+             install_extra = fn _ => (), write_manifests = manifests})
+        end
       fun arrive dep =
         let
           val dep_key = input_key dep
@@ -342,7 +365,7 @@ local
               val stem = stem_at ahead_dir dep
               fun dat_path parent = LocalBuild.view_stem view (Base.load_stem parent) ^ ".dat"
               val _ =
-                (restore_snapshot cache (getOpt (outline, dep_key)) (resolve view) ready;
+                (restore_snapshot dep (getOpt (outline, dep_key)) ready;
                  if Actions.dat_parent_hashes_match_at (Storage.new_file_hash_cache ()) plan dep (ready ^ ".dat") dat_path
                  then () else abandoned ("parent outputs changed for " ^ Base.logical_name dep))
                 handle e => abandoned ("could not load " ^ Base.logical_name dep ^ ": " ^ Schedule.build_error_message e)
@@ -368,7 +391,7 @@ local
               val _ = Control.await control final
               val stem = stem_at (Path.concat (run_dir, "final")) dep
               val reason =
-                (restore_snapshot cache dep_key (resolve view) stem;
+                (restore_snapshot dep dep_key stem;
                  compare_export (old, stem))
                 handle e => SOME (Schedule.build_error_message e)
             in
@@ -427,7 +450,8 @@ local
                Status.json_string_field "manifest_sha256" (HolbuildHash.string_sha256 manifest)])
             published
         end
-        handle e => Base.warn ("could not publish outline: " ^ General.exnMessage e)
+        handle e as Wire.EventOutput _ => raise e
+             | e => Base.warn ("could not publish outline: " ^ General.exnMessage e)
       fun aux action_deps loads =
         let
           fun ready wanted (Control.ModuleReady {key, found}) = if key = wanted then SOME found else NONE
@@ -484,6 +508,9 @@ local
         let
           val heap_key = Proof.dependency_input_context_key toolchain_key plan keys node
           val _ = use_log (Path.concat (run_dir, "logs/" ^ attempt))
+          val _ = List.app (fn dep =>
+            if not (theory dep) andalso isSome (Redblackmap.peek (library_views, Base.load_stem dep))
+            then LocalBuild.build_outline project plan view library_dir dep else ()) deps
           val ahead = if null late then NONE else SOME
             (Schedule.load_ahead_locally {check = check, token = token, tc = tc, root = root, plan = plan, base_context = context,
               view = view, dir = ahead_dir, late = late_nodes, stand_in = stem_at ahead_dir, arrived = arrive,
@@ -494,7 +521,8 @@ local
           val {stage, stage_root, generated_metadata, ...} =
             (Schedule.build_speculative {check = check, token = token} options tc project context plan keys toolchain_key
                run_dir view attempt outline observe ahead node
-             handle e =>
+             handle e as Wire.EventOutput _ => raise e
+                  | e =>
                (check ();
                 if List.exists (isSome o #2) (!arrivals) then
                   abandoned ("built on an unconfirmed outline: " ^ Schedule.build_error_message e)
@@ -521,6 +549,8 @@ local
         let
           val _ = restore_deps ()
           val _ = check ()
+          val _ = if check_only then ()
+                  else Base.claim_extra_outputs project plan node (Base.source_extra_output_paths plan node)
           val _ = if check_only then () else Base.remove_file (Cache.metadata_path project node)
           fun build () =
             if not (null late) then speculative ()
@@ -532,7 +562,7 @@ local
             if not (null late) orelse forced orelse check_only orelse not (isSome (HolbuildCache.get_action cache key))
             then Cache.CacheMiss
             else
-              case materialize node (Proof.tactic_timeout policy) of
+              case materialize node policy of
                   hit as Cache.CacheRestored _ =>
                     if Actions.dat_parent_hashes_match dat_cache plan node (#data_path (Base.theory_outputs node))
                     then hit else Cache.CacheMiss
@@ -570,7 +600,8 @@ local
                 if isSome started then Diagnostics.classify_run_failure (Option.map #status outcome) root (!log) oom detail
                 else Diagnostics.classify_run_failure_with_logs (false, NONE) root [] oom detail
               end
-      fun report_failure e =
+      fun report_failure (e as Wire.EventOutput _) = raise e
+        | report_failure e =
         case (check (); e) handle stopped => stopped of
             Control.Cancelled => (send "abandoned" [Status.json_string_field "why" "cancelled"]; 3)
           | Control.Closed => (send "abandoned" [Status.json_string_field "why" "control fd closed"]; 3)
@@ -595,6 +626,11 @@ local
     end
 in
 
+fun reject msg =
+  (Status.message_stderr ("holbuild: " ^ msg ^ "\n");
+   HolbuildCommandSummary.exit_code := 4;
+   OS.Process.exit (RunCall.unsafeCast (4 : int)))
+
 fun run holdir maxheap jobs args =
   let
     val (event_fd, args) =
@@ -608,7 +644,7 @@ fun run holdir maxheap jobs args =
       (event emit "failed" [Status.json_string_field "kind" classification, Status.json_string_field "detail" detail,
                             Wire.field "missing" "[]", Wire.field "memory_cause" "null"];
        code)
-    val code = Wire.with_events event_fd (fn emit =>
+    val code = (Wire.with_events event_fd (fn emit =>
       HolbuildProcessGroup.with_cancellation_token (fn token =>
       (let
          val start = Time.now ()
@@ -620,7 +656,7 @@ fun run holdir maxheap jobs args =
          val control = Control.start (#control_fd request)
            handle OS.SysErr _ => raise Options.Error "--control-fd is not open for reading"
          val _ = Control.check control
-         val tc = HolbuildCliMachinePlan.toolchain holdir maxheap jobs (#flags request)
+         val tc = HolbuildCliMachinePlan.toolchain (fn () => Control.check control) holdir maxheap jobs (#flags request)
          val context = Cache.toolchain_base_context tc
          val parsed = HolbuildCliBuildOptions.split_flags (#flags request @ [#target request])
          val result = ref 3
@@ -632,19 +668,19 @@ fun run holdir maxheap jobs args =
              checkpoint_targets = fn targets => if #checkpoint_target request then targets else []}) tc jobs parsed;
          !result
        end
-       handle Options.Error msg => report emit "rejected" msg 4
+       handle e as Wire.EventOutput _ => raise e
+            | Options.Error msg => report emit "rejected" msg 4
             | Plan.UnknownTarget unknown => report emit "rejected" (Plan.unknown_target_message unknown) 4
             | Control.Cancelled => (event emit "abandoned" [Status.json_string_field "why" "cancelled"]; 3)
             | Control.Rejected msg => report emit "rejected" msg 4
             | e => report emit "infra" (Schedule.build_error_message e) 3)))
+      handle Wire.EventOutput e =>
+        (Status.message_stderr ("holbuild: event stream: " ^ General.exnMessage e ^ "\n"); 3))
   in
     HolbuildCommandSummary.exit_code := code;
     OS.Process.exit (RunCall.unsafeCast code)
   end
-  handle Options.Error msg =>
-    (Status.message_stderr ("holbuild: " ^ msg ^ "\n");
-     HolbuildCommandSummary.exit_code := 4;
-     OS.Process.exit (RunCall.unsafeCast (4 : int)))
+  handle Options.Error msg => reject msg
 
 end
 end

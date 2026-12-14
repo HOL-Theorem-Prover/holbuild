@@ -1274,9 +1274,14 @@ fun member_string value values = List.exists (fn existing => existing = value) v
 local
   val claim_mutex = Mutex.mutex ()
 
-  fun with_claim_lock f =
+  fun with_claim_lock project f =
     (Mutex.lock claim_mutex;
-     (f () handle e => (Mutex.unlock claim_mutex; raise e)) before Mutex.unlock claim_mutex)
+     (HolbuildFileLock.with_lock_wait
+        (fn () => HolbuildFileLock.try_acquire_path
+          {path = Path.concat (extra_output_registry_root project, "registry.lock"), obsolete_kind = NONE})
+        (fn () => ()) (fn _ => f ())
+      handle e => (Mutex.unlock claim_mutex; raise e))
+     before Mutex.unlock claim_mutex)
 
   fun owner_declares plan (owner as ExtraOutputOwner {logical, ...}) output =
     List.exists
@@ -1340,14 +1345,14 @@ fun claim_extra_outputs project plan node outputs =
                 | NONE => false
           in
             if already_owned then scan rest
-            else with_claim_lock (fn () => update remaining)
+            else with_claim_lock project (fn () => update remaining)
           end
   in
     scan outputs
   end
 
 fun release_extra_output project owner strict output =
-  with_claim_lock (fn () =>
+  with_claim_lock project (fn () =>
     let val claim_path = extra_output_claim_path project output
     in
       case read_extra_output_claim claim_path output of

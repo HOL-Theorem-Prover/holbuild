@@ -137,9 +137,9 @@ the checkout when they are inside it, and absolute paths for external inputs.
 Diagnostics go to standard error.
 The optional
 .BI \-\-holdir " PATH"
-selects an already built HOL toolchain with its holbuild metadata and analyser.
-Its revision must match the project's HOL pin and its kernel must match the
-requested kernel.
+selects a HOL toolchain built in a holbuild toolchain cache.
+The command holds a usage lease while it uses that directory.
+Its revision and kernel must match the project pin and requested kernel.
 Run options are
 .BR \-\-trknl ", " \-\-tactic\-timeout " \fISECONDS\fR|none, "
 .BR \-\-skip\-proof\-steps ", " \-\-check\-only ", " \-\-skip\-checkpoints ", "
@@ -151,6 +151,7 @@ other theories' outputs must be available in the checkout or the local cache.
 Targets with \fBcache = false\fR or \fBalways_reexecute = true\fR require
 the ordinary build command.
 Events are JSON lines on the given descriptor (use 1 for standard output).
+A write failure on the event descriptor gives exit status 3.
 The output event names the manifest for the installed theory and includes
 cutoff metadata bound to that manifest. On a cache hit, the verdict has no
 probe handles and reports null for timings that require a HOL child.
@@ -159,6 +160,8 @@ reads JSON control messages from a separate descriptor.
 When given one or more
 .BI \-\-late\-parent " THEORY"
 options, the command waits for those dependencies on the control descriptor.
+Libraries that depend on a late parent load it through the same private
+run directory as the theory.
 In addition to the run options of
 .B plan ,
 this command accepts
