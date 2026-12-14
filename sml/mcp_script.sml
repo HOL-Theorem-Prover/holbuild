@@ -138,8 +138,14 @@ fun replace_body (text, declaration, body) =
           if start < 0 orelse stop > size text orelse stop < start then
             raise Error ("the body of " ^ name ^ " is not inside the script")
           else
-            String.substring (text, 0, start) ^ body ^
-            String.substring (text, stop, size text - stop)
+            (* The body ends where QED's line starts: a body without a final
+               newline would run into QED and hide every later declaration. *)
+            let val body = if body = "" orelse String.isSuffix "\n" body then body
+                           else body ^ "\n"
+            in
+              String.substring (text, 0, start) ^ body ^
+              String.substring (text, stop, size text - stop)
+            end
         end
 
 end

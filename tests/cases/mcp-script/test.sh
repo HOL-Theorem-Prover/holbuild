@@ -66,6 +66,15 @@ test "$(grep -c 'cheat' "$tmpdir/replaced.sml")" = "1"
 outline "$tmpdir/replaced.sml" > "$tmpdir/outline2.txt"
 test "$(cut -f1,2,4 "$tmpdir/outline.txt")" = "$(cut -f1,2,4 "$tmpdir/outline2.txt")"
 
+# --- a body given without a final newline still leaves QED on its own line,
+#     so every later declaration is still found
+printf '  simp[ADD_0]' | "$HOLBUILD_BIN" mcp replace "$script" FIRST > "$tmpdir/nonl.sml"
+grep -q '^QED' "$tmpdir/nonl.sml" && ! grep -q 'ADD_0\]QED' "$tmpdir/nonl.sml" || {
+  echo "the body ran into QED" >&2; cat "$tmpdir/nonl.sml" >&2; exit 1; }
+outline "$tmpdir/nonl.sml" > "$tmpdir/outline3.txt"
+test "$(cut -f1,2,4 "$tmpdir/outline.txt")" = "$(cut -f1,2,4 "$tmpdir/outline3.txt")" || {
+  echo "a declaration went missing after a body without newline" >&2; exit 1; }
+
 # --- a declaration the script does not have is an error, not a guess
 if "$HOLBUILD_BIN" mcp replace "$script" NOSUCH < /dev/null > "$tmpdir/nosuch.out" 2>&1; then
   echo "replacing a missing declaration was accepted" >&2; exit 1

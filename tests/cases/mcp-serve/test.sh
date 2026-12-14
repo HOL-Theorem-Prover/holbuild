@@ -86,6 +86,16 @@ request() { printf '%s\n' "$1"; }
   request '{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"hol_outline","arguments":{"session":"ses0"}}}'
   request '{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"hol_write_proof","arguments":{"session":"ses0","theorem":"SECOND","tactic_text":"simp[]"}}}'
   request '{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"hol_write_proof","arguments":{"session":"ses0","theorem":"SECOND","tactic_text":"simp[]","expected_file_hash":"0000"}}}'
+  # a proof text without a final newline, then a change by another hand:
+  # stale until the session accepts the file with hol_sync
+  request '{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"hol_write_proof","arguments":{"session":"ses0","theorem":"ADD_ZERO","tactic_text":"  Induct >> simp[]"}}}'
+  # the hand edit must come after the write it follows
+  for _ in $(seq 1 600); do grep -qF '"id":40,' "$answers" 2>/dev/null && break; sleep 0.1; done
+  printf '\n(* edited by hand *)\n' >> "$project/src/AScript.sml"
+  request '{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"hol_write_proof","arguments":{"session":"ses0","theorem":"SECOND","tactic_text":"simp[]"}}}'
+  request '{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"hol_sync","arguments":{"session":"ses0"}}}'
+  request '{"jsonrpc":"2.0","id":43,"method":"tools/call","params":{"name":"hol_write_proof","arguments":{"session":"ses0","theorem":"SECOND","tactic_text":"simp[]"}}}'
+  request '{"jsonrpc":"2.0","id":44,"method":"tools/call","params":{"name":"hol_outline","arguments":{"session":"ses0"}}}'
   request '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"hol_release","arguments":{"session":"ses0"}}}'
   request '{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"hol_project_status","arguments":{}}}'
   request '{"jsonrpc":"2.0","id":13,"method":"nope"}'
@@ -103,7 +113,7 @@ expect() {
   fi
 }
 
-test "$(grep -c '' "$answers")" = "28" || { echo "expected 28 answers, got $(grep -c '' "$answers"):" >&2; cat "$answers" >&2; exit 1; }
+test "$(grep -c '' "$answers")" = "33" || { echo "expected 33 answers, got $(grep -c '' "$answers"):" >&2; cat "$answers" >&2; exit 1; }
 expect 1 '"protocolVersion"'
 expect 2 '"hol_open_session"'
 expect 2 '"hol_prove"'
@@ -130,6 +140,15 @@ expect 14 '"cheat":true'
 expect 15 '"result":"verified_in_session"'
 expect 15 '"hash_after"'
 expect 16 '"result":"stale"'
+expect 40 '"result":"verified_in_session"'
+expect 41 '"result":"stale"'
+expect 41 'hol_sync'
+expect 42 '"changed":true'
+expect 42 '"accepted":true'
+expect 43 '"result":"verified_in_session"'
+expect 44 '"name":"SECOND"'
+grep -q '^QED' "$project/src/AScript.sml" && ! grep -q '\]QED' "$project/src/AScript.sml" || {
+  echo "a written body ran into QED" >&2; cat "$project/src/AScript.sml" >&2; exit 1; }
 expect 11 '"released":true'
 expect 12 '"sessions":0'
 expect 13 '"code":-32601'

@@ -436,7 +436,9 @@ fun write_proof_tool args =
                  if current <> !stamp orelse (case expected of SOME h => h <> current | NONE => false) then
                    text_result (Json.encode (JSON.OBJECT
                      [("result", JSON.STRING "stale"), ("script", JSON.STRING script),
-                      ("hash_before", JSON.STRING (!stamp)), ("hash_after", JSON.STRING current)]))
+                      ("hash_before", JSON.STRING (!stamp)), ("hash_after", JSON.STRING current),
+                      ("message", JSON.STRING
+                         "the script changed since this session last read or wrote it; nothing was written. Call hol_sync to accept the file as it is now, then write again.")]))
                  else
                    let
                      val (declarations, source) = outline_of script
@@ -532,12 +534,19 @@ fun sync_tool args =
           case find_session id of
               NONE => error_result ("no session " ^ id)
             | SOME ({script, stamp, ...} : session) =>
+                (* The session accepts the file as it is now, so the next
+                   hol_write_proof writes into it instead of answering stale.
+                   The worker's loaded scope is the one it opened with: a
+                   changed definition needs a new session. *)
                 let val now = stamp_of script
+                    val changed = now <> !stamp
+                    val _ = stamp := now
                 in
                   text_result (Json.encode (JSON.OBJECT
                     [("session", JSON.STRING id),
                      ("script", JSON.STRING script),
-                     ("changed", JSON.BOOL (now <> !stamp)),
+                     ("changed", JSON.BOOL changed),
+                     ("accepted", JSON.BOOL true),
                      ("stamp", JSON.STRING now)]))
                 end)
 
@@ -624,7 +633,7 @@ val tools =
                    ("wait", property "boolean" "wait for the verdict")]) [],
    tool "hol_wait" "Wait for a build job's verdict: proved, failed, timeout, out_of_memory." 
      (JSON.OBJECT [("job_id", property "string" "job")]) ["job_id"],
-   tool "hol_sync" "Whether the script changed since the session opened."
+   tool "hol_sync" "Whether the script changed since the session last read or wrote it, and accept it as it is now: a later hol_write_proof writes into this version. The loaded definitions stay those of the session's start; open a new session after changing a definition."
      (JSON.OBJECT [("session", property "string" "session")]) ["session"],
    tool "hol_release" "End a session and its worker."
      (JSON.OBJECT [("session", property "string" "session")]) ["session"]]
