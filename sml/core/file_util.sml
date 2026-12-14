@@ -110,7 +110,7 @@ fun open_regular path =
 
 fun read_regular_text path = read_text_and_close (#1 (open_regular path))
 
-fun hash_regular_with_stat path =
+fun hash_regular_checked path check =
   let
     val (fd, st) = open_regular_fd path
     fun produce feed =
@@ -129,11 +129,13 @@ fun hash_regular_with_stat path =
                 SOME hash => hash
               | NONE => sml_stream_sha256 produce
   in
-    ((st, digest ()) before Posix.IO.close fd)
+    ((check st, digest ()) before Posix.IO.close fd)
     handle e => ((Posix.IO.close fd handle OS.SysErr _ => ()); raise e)
   end
   handle e as OS.SysErr _ => raise IO.Io {name = path, function = "hash_regular", cause = e}
 end
+
+fun hash_regular_with_stat path = hash_regular_checked path (fn st => st)
 
 fun hash_regular path = #2 (hash_regular_with_stat path)
 

@@ -13,8 +13,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 # names its own error.
 
 tmpdir=$(make_temp_dir)
-cleanup() { chmod -R u+w "$tmpdir" 2>/dev/null || true; rm -rf "$tmpdir"; }
-trap cleanup EXIT
+trap 'HOLBUILD_KEEP_TEST_LOGS=0 cleanup_temp_dir "$tmpdir"' EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project

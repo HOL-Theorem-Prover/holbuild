@@ -31,7 +31,6 @@ cleanup() {
     done
   done
   cleanup_pids KILL ${action_pids[@]+"${action_pids[@]}"} ${server_pids[@]+"${server_pids[@]}"}
-  chmod -R u+w "$tmpdir" 2>/dev/null || true
   cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT

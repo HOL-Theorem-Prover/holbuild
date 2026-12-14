@@ -12,7 +12,7 @@ holder=
 legacy_holder=
 cleanup() {
   cleanup_pids TERM "$holder" "$legacy_holder"
-  chmod -R u+w "$tmpdir" 2>/dev/null || true; rm -rf "$tmpdir"
+  HOLBUILD_KEEP_TEST_LOGS=0 cleanup_temp_dir "$tmpdir"
 }
 trap cleanup EXIT
 

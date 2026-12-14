@@ -8,8 +8,7 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
-cleanup() { chmod -R u+w "$tmpdir" 2>/dev/null || true; rm -rf "$tmpdir"; }
-trap cleanup EXIT
+trap 'HOLBUILD_KEEP_TEST_LOGS=0 cleanup_temp_dir "$tmpdir"' EXIT
 export HOLBUILD_ROOT=${HOLBUILD_ROOT:-$(cd "$SCRIPT_DIR/../../.." && pwd)}
 
 # A cache holding one unreferenced blob older than the retention, and a growth

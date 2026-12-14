@@ -8,8 +8,7 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
-cleanup() { chmod -R u+w "$tmpdir" 2>/dev/null || true; rm -rf "$tmpdir"; }
-trap cleanup EXIT
+trap 'HOLBUILD_KEEP_TEST_LOGS=0 cleanup_temp_dir "$tmpdir"' EXIT
 
 # Names a shell would split or expand are removed as given.
 tree="$tmpdir/stage dir \$HOME 'q'"

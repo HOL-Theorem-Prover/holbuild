@@ -12,7 +12,7 @@ export HOLBUILD_NO_BLOB_HARDLINKS=0
 tmpdir=$(make_temp_dir)
 xdev=
 cleanup() {
-  rm -rf "$tmpdir"
+  HOLBUILD_KEEP_TEST_LOGS=0 cleanup_temp_dir "$tmpdir"
   if [[ -n "$xdev" ]]; then rm -rf "$xdev"; fi
 }
 trap cleanup EXIT
