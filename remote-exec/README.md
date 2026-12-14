@@ -933,6 +933,10 @@ The paired `would-release-end` log reports
 `false` means the watch found no admission before the event and the
 recorded HOL phase ended at or after it.
 
+The end record includes `baseload_ms`, `baselock_ms` and `baseadmit_ms`
+when supplied by the runtime and prints `missing` for absent timings.
+`baseload_ms` includes the lock and probe admission waits.
+
 ### Check workers
 
 Use one serving coordinator replica while check workers are enabled. That

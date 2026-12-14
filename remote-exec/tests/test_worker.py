@@ -438,9 +438,15 @@ class ShadowResult:
     phase_ms: str | None
     holadmit_ms: str
     started_before: str
+    baseload_ms: str = "missing"
+    baselock_ms: str = "missing"
+    baseadmit_ms: str = "missing"
 
 
-HOL_AFTER_SHADOW = ShadowResult("holstart:1,holadmit:6,holend:1100", "6", "false")
+HOL_AFTER_SHADOW = ShadowResult(
+    "holstart:1,holadmit:6,holend:1100,baseload:20,baselock:8,baseadmit:7",
+    "6", "false", baseload_ms="20", baselock_ms="8", baseadmit_ms="7",
+)
 
 
 @pytest.mark.parametrize(
@@ -594,7 +600,9 @@ def test_worker_shadows_only_continuous_shortage_before_the_first_admission(
         assert f"short_at_spawn={spawn}" in event
         first_lease = 79.25 if admitted_at == 80 else 75
         assert end == (
-            f"would-release-end {identity} holadmit_ms={result.holadmit_ms} seconds_to_first_lease={first_lease:.3f} "
+            f"would-release-end {identity} holadmit_ms={result.holadmit_ms} "
+            f"baseload_ms={result.baseload_ms} baselock_ms={result.baselock_ms} baseadmit_ms={result.baseadmit_ms} "
+            f"seconds_to_first_lease={first_lease:.3f} "
             f"lease_seen_before_would_release=false hol_started_before_would_release={result.started_before}"
         )
 

@@ -13,6 +13,13 @@ __all__ = ["AdmissionShadow"]
 _WOULD_RELEASE_SECONDS = 60.0
 
 
+def _timing_text(ms: int | None) -> str:
+    if ms is not None:
+        with contextlib.suppress(ValueError):
+            return str(ms)
+    return "missing"
+
+
 class AdmissionShadow:
     def __init__(self, directory: str, charge: int, claim: Claim, worker: str) -> None:
         self.directory = directory
@@ -107,22 +114,23 @@ class AdmissionShadow:
     def finish(self, pid: int, record: str | None) -> None:
         if self.event_ms is None:
             return
-        holadmit_ms = "missing"
-        started_before = "unknown"
+        timings: dict[str, int] = {}
         if record is not None:
             with contextlib.suppress(ValueError):
                 timings = parse_result(record).timings or {}
-                holadmit = timings.get("holadmit")
-                holend = timings.get("holend")
-                if holadmit is not None:
-                    holadmit_ms = str(holadmit)
-                    if holend is not None:
-                        started_before = "true" if holend < self.event_ms else "false"
+        holadmit_ms = _timing_text(timings.get("holadmit"))
+        holend = timings.get("holend")
+        started_before = "unknown"
+        if holadmit_ms != "missing" and holend is not None:
+            started_before = "true" if holend < self.event_ms else "false"
+        base_timings = " ".join(
+            f"{phase}_ms={_timing_text(timings.get(phase))}" for phase in ("baseload", "baselock", "baseadmit")
+        )
         lease_seconds = self.seconds_to_first_lease
         first_lease = "missing" if lease_seconds is None else f"{lease_seconds:.3f}"
         with contextlib.suppress(OSError):
             print(
-                f"would-release-end {self.identity} exec_pid={pid} holadmit_ms={holadmit_ms} "
+                f"would-release-end {self.identity} exec_pid={pid} holadmit_ms={holadmit_ms} {base_timings} "
                 f"seconds_to_first_lease={first_lease} lease_seen_before_would_release=false "
                 f"hol_started_before_would_release={started_before}",
                 file=sys.stderr,
