@@ -3864,8 +3864,7 @@ class Coordinator:
         self.hosts.restored_leases.pop(token, None)
         self.hosts.revoked.discard(token)
         self.hosts.pending.pop(token, None)
-        self.outlined_tokens.pop(token, None)
-        self._withdrawn_outlines.pop(token, None)
+        self._forget_outlined((token,))
 
     async def give_back_call(self, claim: CallClaim) -> None:
         await self._end_lease(claim.attempt_token, claim.call_id, given_back=True)

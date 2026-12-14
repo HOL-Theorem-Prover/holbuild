@@ -135,9 +135,10 @@ def server() -> Iterator[Server]:
                 state.reports.append(json.loads(body))
                 return self.reply(state.report_status)
             if self.path.endswith(("/heartbeat", "/complete", "/outlined", "/outline-withdrawn", "/published")):
-                state.lease_posts.append(self.path.rsplit("/", 1)[1])
-            if self.path.endswith(("/outlined", "/outline-withdrawn")):
-                return self.reply(state.outline_response(self.path.rsplit("/", 1)[1]))
+                event = self.path.rsplit("/", 1)[1]
+                state.lease_posts.append(event)
+                if event in ("outlined", "outline-withdrawn"):
+                    return self.reply(state.outline_response(event))
             if self.path.endswith("/published"):
                 state.published.append((self.path.split("/")[3], json.loads(body)["ok"], len(state.claims)))
                 return self.reply(204)
