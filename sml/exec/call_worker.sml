@@ -100,15 +100,16 @@ fun with_saved_modules stop chain modules launch =
             let val dir = Path.dir (full_path unavailable path)
             in if Path.dir dir = root andalso dir <> root then dir else unavailable () end
         in Redblackset.listItems (Redblackset.addList (Redblackset.empty String.compare, map store loaded)) end
-    val recorded = Redblackset.addList (Redblackset.empty String.compare,
-      map (fn {id, digest, file} => id ^ " " ^ digest ^ " " ^ file) modules)
-    fun module_row (id, path) =
+    fun module_set references =
+      Redblackset.addList (Redblackset.empty String.compare,
+        map (fn {id, digest, file} => id ^ " " ^ digest ^ " " ^ file) references)
+    val recorded = module_set modules
+    fun module_reference (id, path) =
       if Actions.module_file_id path = SOME id
-      then Actions.module_id_hex id ^ " " ^ HolbuildHash.file_sha256 path ^ " " ^ Path.file path
+      then {id = Actions.module_id_hex id, digest = HolbuildHash.file_sha256 path, file = Path.file path}
       else unavailable ()
       handle IO.Io _ => unavailable () | OS.SysErr _ => unavailable ()
-    fun verify () =
-      Redblackset.equal (recorded, Redblackset.addList (Redblackset.empty String.compare, map module_row loaded))
+    fun verify () = Redblackset.equal (recorded, module_set (map module_reference loaded))
     fun pin [] = if verify () then launch () else unavailable ()
       | pin (store :: rest) =
           (require_running stop;

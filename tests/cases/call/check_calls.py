@@ -72,10 +72,11 @@ def frames(*, partial: bool = False) -> list[tuple[str, str]]:
             if not line.endswith(b"\n") and partial:
                 break
             tag, length = line.split()
-            payload = stream.read(int(length))
-            if len(payload) != int(length) and partial:
+            size = int(length)
+            payload = stream.read(size)
+            if len(payload) != size and partial:
                 break
-            assert len(payload) == int(length), (tag, length, payload)
+            assert len(payload) == size, (tag, length, payload)
             seen.append((tag.decode(), payload.decode()))
     return seen
 
@@ -173,14 +174,16 @@ module = put_blob((root / "CallTest.pmo").read_bytes())
 [hole] = handles("hole.log", "hole")
 candidate = ("candidate", "T ∧ T | T*,T*")
 
-for point, expected in ((failed, candidate), (hole, ("candidate", "T ∧ T | T*"))):
-    with call(point, "once") as child:
-        check(child, "completed", expected)
 
+def check_saved_points() -> None:
+    for point, expected in ((failed, candidate), (hole, ("candidate", "T ∧ T | T*"))):
+        with call(point, "once") as child:
+            check(child, "completed", expected)
+
+
+check_saved_points()
 shutil.rmtree(project / ".holbuild" / "checkpoints")
-for point, expected in ((failed, candidate), (hole, ("candidate", "T ∧ T | T*"))):
-    with call(point, "once") as child:
-        check(child, "completed", expected)
+check_saved_points()
 
 with call(failed, "two") as child:
     check(child, "completed", candidate, ("checked", "second"))

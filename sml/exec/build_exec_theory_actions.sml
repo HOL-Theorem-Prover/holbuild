@@ -284,13 +284,10 @@ fun probe_generation_path store family reference = store_path store family (refe
 
 fun probe_pending_path generation = generation ^ ".pending"
 
-fun sidecar_generation store family sidecar =
-  probe_generation_path store family (Base.drop_suffix ".point" (Path.file sidecar))
-
 fun publish_probe_point store family restored sidecar =
   let
     val base = Base.drop_suffix ".point" sidecar
-    val generation = sidecar_generation store family sidecar
+    val generation = probe_generation_path store family (Path.file base)
     fun publish () =
       let
         val text = Base.read_probe_sidecar sidecar Base.probe_metadata_limit "probe point metadata exceeds 16 MiB"

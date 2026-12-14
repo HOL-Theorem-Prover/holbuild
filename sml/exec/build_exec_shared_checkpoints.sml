@@ -1197,16 +1197,18 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
                                    lost
                         val rechecked = module_states wrong
                         val still = in_state ModuleWrong rechecked
-                        val missing = List.filter (fn (_, path) =>
-                          not (List.exists (fn file => file = Path.file path) blocked)) still
-                        val fetched = length wrong - length still - length (in_state ModulePoisoned rechecked)
+                        val blocked_files = Redblackset.addList (Redblackset.empty String.compare, blocked)
+                        val missing = List.find (fn (_, path) =>
+                          not (Redblackset.member (blocked_files, Path.file path))) still
+                        val poisoned = in_state ModulePoisoned rechecked
+                        val fetched = length wrong - length still - length poisoned
                       in
                         add_restore_step "rstmodn" (LargeInt.fromInt fetched);
-                        case (other_ids, in_state ModulePoisoned rechecked, missing) of
+                        case (other_ids, poisoned, missing) of
                             (file :: _, _, _) => drop_poisoned file
                           | ([], (_, path) :: _, _) => drop_poisoned path
-                          | ([], [], []) => null still
-                          | ([], [], (_, path) :: _) =>
+                          | ([], [], NONE) => null still
+                          | ([], [], SOME (_, path)) =>
                               drop_heap "the shared deps-loaded heap needs a missing or unverifiable theory module" path
                       end
             in

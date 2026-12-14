@@ -87,7 +87,7 @@ fun parse text =
           val data = map blob (KV.values "data" lines)
           val names = map #name (modules @ data)
           val _ =
-            if length names = Redblackset.numItems (Redblackset.addList (Redblackset.empty String.compare, names))
+            if length names = length (HolbuildBuildExecBase.unique_strings names)
             then () else raise Error "call files must have distinct names"
         in
           {point = parse_point (field "handle") (hash (field "file")) (hash (field "deps")),
