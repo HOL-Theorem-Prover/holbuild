@@ -1542,7 +1542,7 @@ fun start_settled_check (options : ProofSetup.build_options) tc project plan key
       end
   in
     (List.app (fn node => add (fn () => check node)) outside;
-     List.app (fn nodes => add (fn () => ignore (ProofSetup.remember_output_digests toolchain_key plan nodes))) (chunks batch_ancestors);
+     List.app (fn nodes => add (fn () => ignore (ProofSetup.remember_output_digests project toolchain_key plan nodes))) (chunks batch_ancestors);
      {drain = drain, settled = settled})
     handle e => (stop (); raise e)
   end

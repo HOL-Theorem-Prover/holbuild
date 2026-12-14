@@ -652,16 +652,23 @@ fun failure_detail policy (action : Base.theory_action) source_text boundaries t
 
 exception DatParentHeaderError of string
 
-fun read_dat_parent_hashes path =
+fun read_dat_parents path =
   let
     fun bad msg = raise DatParentHeaderError ("invalid theory parent header in " ^ path ^ ": " ^ msg)
-    fun insert ({thy = "min", hash = ""}, parents) = parents
-      | insert ({thy = "min", ...}, _) = bad "nonempty bootstrap parent hash"
-      | insert ({thy, hash}, parents) = Binarymap.insert (parents, thy, hash)
   in
     case DatHeader.read_parents path of
-        DatHeader.Success parents => List.foldl insert (Binarymap.mkDict String.compare) parents
+        DatHeader.Success parents =>
+          if List.exists (fn {thy, hash} => thy = "min" andalso hash <> "") parents
+          then bad "nonempty bootstrap parent hash" else parents
       | DatHeader.Failure msg => bad msg
+  end
+
+fun read_dat_parent_hashes path =
+  let
+    fun insert ({thy = "min", ...}, parents) = parents
+      | insert ({thy, hash}, parents) = Binarymap.insert (parents, thy, hash)
+  in
+    List.foldl insert (Binarymap.mkDict String.compare) (read_dat_parents path)
   end
 
 fun install_theory_stage check_cancelled cache_allowed policy {stage, logical, source_file, input_key, outputs,
@@ -671,7 +678,7 @@ fun install_theory_stage check_cancelled cache_allowed policy {stage, logical, s
     val staged_sig = Storage.staged_theory_file stage logical ".sig"
     val staged_sml = Storage.staged_theory_file stage logical ".sml"
     val staged_dat = Storage.staged_theory_file stage logical ".dat"
-    val _ = read_dat_parent_hashes staged_dat
+    val dat_parents = read_dat_parents staged_dat
     val staged_trace = Storage.staged_theory_file stage logical ".tr.gz"
     val trace_path = Base.drop_suffix ".dat" data_path ^ ".tr.gz"
     val _ =
@@ -686,8 +693,8 @@ fun install_theory_stage check_cancelled cache_allowed policy {stage, logical, s
     val _ = Base.copy_binary staged_sig sig_path
     val _ = Base.link_or_copy_file sig_path (Base.hfs_remapped_path sig_path)
     val dat_replacements = Storage.stage_dat_replacements stage logical data_path
-    val _ = Base.copy_rewriting_path {src = staged_sml, dst = sml_path,
-                                 replacements = dat_replacements}
+    val sml_text = Base.rewrite_all dat_replacements (Base.read_text staged_sml)
+    val _ = Base.write_text sml_path sml_text
     val _ = Base.link_or_copy_file sml_path (Base.hfs_remapped_path sml_path)
     val _ = check_cancelled ()
     val _ =
@@ -696,7 +703,8 @@ fun install_theory_stage check_cancelled cache_allowed policy {stage, logical, s
           (fn () => TheoryCache.publish_theory_cache (TheoryCache.cache_warning_subject logical source_file)
                                       input_key
                                       (ProofSetup.tactic_timeout policy)
-                                      staged_sig sml_path staged_dat
+                                      staged_sig {path = sml_path, text = sml_text}
+                                      {path = staged_dat, parents = dat_parents}
                                       (if ProofSetup.trknl_enabled policy then SOME staged_trace else NONE)
                                       staged_extra_outputs generated_metadata)
       else ()
@@ -1613,10 +1621,10 @@ fun parent_hash_metadata_lines plan node =
         end
     | _ => []
 
-fun dependency_context_lines plan keys toolchain_key node =
+fun dependency_context_lines project plan keys toolchain_key node =
   case #kind (HolbuildBuildPlan.source_of node) of
       HolbuildSourceIndex.TheoryScript =>
-        ["dependency_context_key=" ^ ProofSetup.dependency_context_key toolchain_key plan keys node]
+        ["dependency_context_key=" ^ ProofSetup.dependency_context_key project toolchain_key plan keys node]
     | _ => []
 
 fun node_self_input_key checkpoint_policy plan toolchain_key node =
@@ -1625,11 +1633,11 @@ fun node_self_input_key checkpoint_policy plan toolchain_key node =
 
 (* What early cutoff compares on a later key miss: the theory's own inputs and
    what its dependencies produced when it was built. *)
-fun early_cutoff_lines checkpoint_policy plan toolchain_key node =
+fun early_cutoff_lines checkpoint_policy project plan toolchain_key node =
   case #kind (HolbuildBuildPlan.source_of node) of
       HolbuildSourceIndex.TheoryScript =>
         ("self_input_key=" ^ node_self_input_key checkpoint_policy plan toolchain_key node) ::
-        (case ProofSetup.deps_output_key toolchain_key plan node of
+        (case ProofSetup.deps_output_key project toolchain_key plan node of
              SOME key => ["deps_output_key=" ^ key]
            | NONE => [])
     | _ => []
@@ -1660,7 +1668,7 @@ fun proof_timeout_lines proof_timeout node =
       HolbuildSourceIndex.TheoryScript => ["proof_timeout=" ^ TheoryCache.timeout_text proof_timeout]
     | _ => []
 
-fun metadata_core_lines checkpoint_policy proof_timeout plan keys input_key toolchain_key node =
+fun metadata_core_lines checkpoint_policy proof_timeout project plan keys input_key toolchain_key node =
   let
     val source = HolbuildBuildPlan.source_of node
   in
@@ -1671,8 +1679,8 @@ fun metadata_core_lines checkpoint_policy proof_timeout plan keys input_key tool
      "package=" ^ #package source,
      "logical=" ^ #logical_name source,
      "source=" ^ #relative_path source] @
-    dependency_context_lines plan keys toolchain_key node @
-    early_cutoff_lines checkpoint_policy plan toolchain_key node @
+    dependency_context_lines project plan keys toolchain_key node @
+    early_cutoff_lines checkpoint_policy project plan toolchain_key node @
     parent_hash_metadata_lines plan node @
     proof_timeout_lines proof_timeout node @
     action_policy_lines plan node
@@ -1709,7 +1717,7 @@ fun output_exists_for_node node path =
 
 fun write_metadata emit_output_hashes checkpoint_policy proof_timeout project plan keys input_key toolchain_key node =
   Base.write_manifest (TheoryCache.metadata_path project node)
-    (metadata_core_lines checkpoint_policy proof_timeout plan keys input_key toolchain_key node @
+    (metadata_core_lines checkpoint_policy proof_timeout project plan keys input_key toolchain_key node @
      (if emit_output_hashes then output_hash_lines checkpoint_policy plan node else []))
 
 fun metadata_has_parent_hashes lines =

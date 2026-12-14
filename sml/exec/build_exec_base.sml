@@ -155,6 +155,34 @@ fun one_with_suffix suffix paths =
 
 val manifest_text = KV.render
 
+fun is_load_manifest path = has_suffix ".ui" path orelse has_suffix ".uo" path
+
+fun load_manifest_hash root owner text =
+  let
+    val prefix = if has_suffix "/" root then root else root ^ "/"
+    val manifest_prefix =
+      (* A moved checkout's manifest still ends in the original source path. *)
+      case Option.mapPartial (KV.strip_prefix prefix) owner of
+          NONE => prefix
+        | SOME relative_owner =>
+            let
+              val body = Substring.dropr (fn c => c = #"\n") (Substring.full text)
+              val source = Substring.taker (fn c => c <> #"\n") body
+              val tail = "/" ^ relative_owner
+            in
+              if Substring.isPrefix "/" source andalso Substring.isSuffix tail source then
+                Substring.string (Substring.trimr (size relative_owner) source)
+              else prefix
+            end
+    fun relative line = Option.getOpt (KV.strip_prefix manifest_prefix line, line)
+  in
+    HolbuildHash.string_sha256 (KV.join (map relative (String.fields (fn c => c = #"\n") text)))
+  end
+
+fun dependency_file_hash root path =
+  if is_load_manifest path then load_manifest_hash root NONE (read_text path)
+  else HolbuildHash.file_sha256 path
+
 fun write_manifest path lines = write_text path (manifest_text lines)
 
 fun hfs_remapped_path path = Path.concat(Path.concat(Path.dir path, ".hol/objs"), Path.file path)

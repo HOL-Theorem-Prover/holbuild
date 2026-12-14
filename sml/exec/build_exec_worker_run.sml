@@ -145,8 +145,8 @@ type dep_hashes = {dat : string, files : string list}
 fun cone_cutoff {dep_hashes : string -> dep_hashes, skip_loaded} root (spec : WorkerInputs.action_spec)
     : cone_cutoff =
   let
-    val stems = map (fn {stem, ...} => Base.in_root root stem) (#deps spec)
-    val hashes = map dep_hashes stems
+    val stems = map #stem (#deps spec)
+    val hashes = map (dep_hashes o Base.in_root root) stems
     fun line (path, hash) = "theory-file " ^ path ^ " " ^ hash
     val theory_lines =
       ListPair.map (fn (stem, {dat, ...}) => line (stem ^ ".dat", dat)) (stems, hashes) @
@@ -214,7 +214,7 @@ fun spec_early_cutoff_with args root spec : early_cutoff option =
    exact toolchain it was computed for, from the host's manifests at the
    generation it names.  It stands only while that is still the generation
    and no manifest mutation runs (HolbuildCache.with_manifest_mutation). *)
-val cone_record_header = "holbuild-cone-record-v1"
+val cone_record_header = "holbuild-cone-record-v2"
 
 (* In the action locks' shards, whose GC drops stale ones. *)
 fun cone_record_path cache root tc bundle =
@@ -295,10 +295,10 @@ fun dep_hashes_with dat file stem : dep_hashes =
 (* From the first of SNAPSHOTS to record a dependency (a light hydrate's
    records come before the action root's, which may still describe an
    earlier copy); one none records is hashed. *)
-fun resident_hashes snapshots stem : dep_hashes =
+fun resident_hashes root snapshots stem : dep_hashes =
   case HolbuildStatus.first_some (fn find => find stem) snapshots : Resident.theory option of
       SOME {dat_hash, hashes = hashes as [_, _, _, _], ...} => {dat = dat_hash, files = hashes}
-    | _ => dep_hashes_with Storage.hol_dat_hash HolbuildHash.file_sha256 stem
+    | _ => dep_hashes_with Storage.hol_dat_hash (Base.dependency_file_hash root) stem
 
 fun same_resident_outputs root (spec : WorkerInputs.action_spec) initial installed =
   let

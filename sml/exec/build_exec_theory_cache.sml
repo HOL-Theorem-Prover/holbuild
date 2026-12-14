@@ -268,7 +268,40 @@ val run_hol_files_to_log = run_hol_files_to_log_with_failure NONE
 
 fun toolchain_base_context tc = HolState (HolbuildToolchain.base_state tc)
 
-val cache_sml_token = "__HOLBUILD_THEORY_DAT_LOAD__"
+val cutoff_version = 1
+
+exception NonportableTheorySml of string
+
+fun require_portable_theory_sml path text =
+  let
+    fun literal_end body =
+      let
+        val (_, rest) = Substring.splitl (fn c => c <> #"\"" andalso c <> #"\\") body
+      in
+        case Substring.first rest of
+            SOME #"\\" => literal_end (Substring.triml 2 rest)
+          | _ => rest
+      end
+    fun has_absolute_dat text =
+      let
+        val (_, quoted) = Substring.position "\"/" text
+      in
+        if Substring.isEmpty quoted then false
+        else
+          let
+            val body = Substring.triml 1 quoted
+            val rest = literal_end body
+            val literal = Substring.slice (body, 0, SOME (Substring.size body - Substring.size rest))
+          in
+            (not (Substring.isEmpty rest) andalso Substring.isSuffix ".dat" literal) orelse
+            has_absolute_dat (Substring.triml 1 rest)
+          end
+      end
+  in
+    if String.isSubstring "__HOLBUILD_THEORY_DAT_LOAD__" text orelse has_absolute_dat (Substring.full text)
+    then raise NonportableTheorySml (path ^ ": Theory.sml names a fixed .dat path")
+    else ()
+  end
 
 fun first_some f values =
   case values of
@@ -462,7 +495,7 @@ fun extra_blob_role path = "extra:" ^ HolbuildAnalysisProtocol.escape path
 fun cache_manifest_text {input_key, sig_hash, sml_hash, dat_hash, trace_hash, extra_hashes,
                          parents, mldeps, proof_timeout} =
   KV.render
-    (["holbuild-cache-action-v4",
+    ([Manifest.header,
       "input_key=" ^ input_key,
       "kind=theory",
       "proof-timeout=" ^ timeout_text proof_timeout,
@@ -883,15 +916,34 @@ fun cache_warning_subject logical source_file =
   String.concat [logical, " (", source_file, ")"]
 
 (* The caller holds the action publication lock, including for a new entry. *)
-fun publish_cache_manifest root cache_key subject staged_sig published_sml staged_dat staged_trace
-                           staged_extras cache_parents cache_mldeps proof_timeout =
+fun write_cutoff_sidecar root key
+      {manifest, dat_digest, sig_sha256, sml_sha256, dat_parents} =
+  let
+    open HolbuildStatus
+    fun parent ({thy, hash} : DatHeader.parent) =
+      "{" ^ json_string_field "name" thy ^ "," ^ json_string_field "digest" hash ^ "}"
+    val fields =
+      [json_int_field "v" cutoff_version,
+       json_string_field "manifest_sha256" (HolbuildHash.string_sha256 manifest),
+       json_string_field "dat_digest" dat_digest,
+       json_string_field "sig_sha256" sig_sha256,
+       json_string_field "sml_sha256" sml_sha256,
+       "\"dat_parents\":[" ^ String.concatWith "," (map parent dat_parents) ^ "]"]
+  in
+    HolbuildFileUtil.write_text_atomic (Path.concat (HolbuildCache.action_dir root key, "cutoff"))
+      ("{" ^ String.concatWith "," fields ^ "}\n")
+  end
+
+fun publish_cache_manifest root cache_key subject staged_sig {path = published_sml, text = sml_text}
+                           {path = staged_dat, parents = dat_parents} staged_trace staged_extras
+                           cache_parents cache_mldeps proof_timeout =
   let
     val manifest_path = HolbuildCache.action_manifest root cache_key
-    fun store path =
-      let val hash = HolbuildHash.file_sha256 path
-      in store_blob root hash path; (hash, path) end
+    val _ = require_portable_theory_sml published_sml sml_text
+    fun store_hashed path hash = (store_blob root hash path; (hash, path))
+    fun store path = store_hashed path (HolbuildHash.file_sha256 path)
     val sig_blob = store staged_sig
-    val sml_blob = store published_sml
+    val sml_blob = store_hashed published_sml (HolbuildHash.string_sha256 sml_text)
     val dat_blob = store staged_dat
     val trace_blob = Option.map store staged_trace
     val extra_blobs = map (fn (path, staged) => (path, store staged)) staged_extras
@@ -909,7 +961,17 @@ fun publish_cache_manifest root cache_key subject staged_sig published_sml stage
                            proof_timeout = timeout}
     val manifest = manifest_with proof_timeout
     val existing = HolbuildCache.get_action root cache_key
-    fun write_manifest text = HolbuildCache.write_action_repair root repair {key = cache_key, text = text}
+    fun sidecar text =
+      write_cutoff_sidecar root cache_key
+        {manifest = text, dat_digest = Storage.written_dat_hash staged_dat sml_text,
+         sig_sha256 = #1 sig_blob, sml_sha256 = #1 sml_blob, dat_parents = dat_parents}
+    fun write_manifest text =
+      (HolbuildCache.write_action_repair root repair {key = cache_key, text = text};
+       sidecar text)
+    fun keep_manifest text =
+      (HolbuildCache.touch_action root cache_key;
+       if Storage.file_exists (Path.concat (HolbuildCache.action_dir root cache_key, "cutoff"))
+       then () else sidecar text)
     fun publish_same_outputs old =
       let
         val old_timeout =
@@ -917,13 +979,13 @@ fun publish_cache_manifest root cache_key subject staged_sig published_sml stage
           handle Manifest.Error msg => raise Base.Error msg
         val best_timeout = timeout_min (old_timeout, proof_timeout)
       in
-        if timeout_equal (old_timeout, best_timeout) then HolbuildCache.touch_action root cache_key
+        if timeout_equal (old_timeout, best_timeout) then keep_manifest old
         else write_manifest (manifest_with best_timeout)
       end
   in
     case existing of
         SOME old =>
-          if old = manifest then HolbuildCache.touch_action root cache_key
+          if old = manifest then keep_manifest old
           else if cache_entry_usable root cache_key old then
             if cache_manifest_outputs_equal cache_key old manifest then publish_same_outputs old
             else if Manifest.stronger_but_for_dat cache_key manifest old then write_manifest manifest
@@ -1074,11 +1136,12 @@ fun install_cache_entry {theory_blob, sml_text, object, refresh} input_key subje
                         {outputs = {sig_path, sml_path, data_path}, install_extra, write_manifests} =
   let
     val trace_path = Base.drop_suffix ".dat" data_path ^ ".tr.gz"
+    val text = sml_text sml_hash sml_path
+    val _ = require_portable_theory_sml sml_path text
     val _ = theory_blob dat_hash data_path
     val _ = object data_path
     val _ = theory_blob sig_hash sig_path
     val _ = object sig_path
-    val text = Base.replace_all cache_sml_token data_path (sml_text sml_hash sml_path)
   in
     Base.write_text sml_path text;
     object sml_path;
@@ -1130,6 +1193,9 @@ fun materialize_theory_cache keep_checkpoints allow_timeout_discrepancy project 
            {outputs = {sig_path = sig_path, sml_path = sml_path, data_path = data_path},
             install_extra = install_extra,
             write_manifests = write_manifests}))
+    handle e as NonportableTheorySml _ =>
+      (ignore (drop_cache_manifest_if_unchanged root HolbuildCacheBackend.Rejected input_key (#manifest_text entry));
+       raise e)
   end
   handle Base.Error "cache entry not found" => CacheMiss
        | e => (remove_failed_cache_outputs keep_checkpoints project node;

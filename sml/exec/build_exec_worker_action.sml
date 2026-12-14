@@ -1111,7 +1111,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             | lines => lines
         val cone =
           Run.spec_cone_cutoff
-            {dep_hashes = Run.resident_hashes snapshots,
+            {dep_hashes = Run.resident_hashes root snapshots,
              skip_loaded = {base_loaded = !base_loaded, follow = true, known_manifest = known_manifest}}
             root spec
       in
@@ -1149,7 +1149,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                   val installed = Inputs.Resident.snapshot (!resident)
                   fun recompute () =
                     Option.map #deps_key (Run.spec_early_cutoff_with
-                      {dep_hashes = Run.resident_hashes [installed],
+                      {dep_hashes = Run.resident_hashes root [installed],
                        skip_loaded = {base_loaded = !base_loaded, follow = true,
                          known_manifest = Inputs.resident_manifests root (Inputs.theory_spec_deps spec) [installed]}}
                       root spec)
@@ -1181,11 +1181,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         fun file name = OS.Path.concat (outline_snapshot, name)
         val _ = Modules.snapshot_outline stage logical outline_snapshot
         val dat = file (logical ^ ".dat")
-        val _ = Actions.read_dat_parent_hashes dat
-        val published_sml = file "published.sml"
-        val _ = Base.copy_rewriting_path {src = file (logical ^ ".sml"), dst = published_sml,
-                                     replacements = Checkpoints.stage_dat_replacements stage logical
-                                                      (#data_path (Actions.action_outputs root action))}
+        val dat_parents = Actions.read_dat_parents dat
+        val sml = file (logical ^ ".sml")
+        val sml_text = Base.read_text sml
         val metadata =
           Cache.read_generated_load_metadata {parents_report = file "holbuild-theory-parents.txt",
                                         mldeps_report = file "holbuild-theory-mldeps.txt"}
@@ -1193,7 +1191,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         (* An entry left from an earlier outline would stay in its place. *)
         HolbuildCache.remove_action cache HolbuildCacheBackend.OutlinePublish key;
         Cache.publish_theory_cache (Cache.cache_warning_subject logical (#source_file action)) key (ProofSetup.tactic_timeout policy)
-          (file (logical ^ ".sig")) published_sml dat NONE [] metadata;
+          (file (logical ^ ".sig")) {path = sml, text = sml_text}
+          {path = dat, parents = dat_parents} NONE [] metadata;
         let val manifest = Inputs.local_entry_manifest key
         in
           ignore (Inputs.upload_entry_blobs remote (fn _ => false) manifest);
@@ -1934,7 +1933,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                else ())
           in
             record (base ^ ".dat") (Checkpoints.hol_dat_hash (staged ^ ".dat"));
-            List.app (fn suffix => record (base ^ suffix) (HolbuildHash.file_sha256 (staged ^ suffix)))
+            List.app (fn suffix => record (base ^ suffix) (Base.dependency_file_hash root (staged ^ suffix)))
               [".sig", ".sml", ".ui", ".uo"];
             List.app copy [".dat", ".sig", ".sml", ".tr.gz"]
           end
