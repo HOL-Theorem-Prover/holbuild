@@ -1,21 +1,13 @@
-(* Load the stored hierarchy by name. Its original parent paths can have been
-   reused by a later check. This phrase runs before compiling against HOL. *)
-val _ =
-  let
-    val chain = TextIO.openIn "chain"
-    val paths = TextIO.inputAll chain before TextIO.closeIn chain
-  in
-    PolyML.SaveState.loadHierarchy
-      (map (valOf o String.fromString) (String.tokens (fn c => c = #"\n") paths))
-  end;
-
-val _ = use (valOf (OS.Process.getEnv "HOLBUILD_CALL_API"));
-
 structure HolbuildCallEntry : sig
-  val entry : (HolbuildCall.input -> unit) option ref
+  val set_entry :
+    ({goals : {goal : 'goal, focused : bool} list, statement : 'goal,
+      arguments : string, emit : {checked : bool, text : string} -> unit} -> unit) ->
+    ('saved -> {statement : 'goal, goals : 'goal list, focus : int}) -> 'saved option -> unit
   val run : unit -> unit
 end =
 struct
+
+structure Thread = Thread.Thread
 
 fun send sock text =
   let
@@ -42,22 +34,49 @@ fun prevent_socket_inheritance fd =
      in if rc = 0 then () else raise Fail "could not guard the call socket" end
    else ())
 
-val entry : (HolbuildCall.input -> unit) option ref = ref NONE
+type invocation = {arguments : string, emit : {checked : bool, text : string} -> unit}
+val entry : (invocation -> unit) option ref = ref NONE
 
-fun resolve name =
+fun set_entry solver project saved =
   let
-    val chars = ref (explode ("val _ = HolbuildCallEntry.entry := SOME " ^ name ^ ";"))
+    val {statement, goals, focus} =
+      project (case saved of SOME point => point | NONE => raise Fail "the saved state has no call point")
+    fun mark _ [] = []
+      | mark n (goal :: rest) = {goal = goal, focused = n > 0} :: mark (n - 1) rest
+    val goals = mark focus goals
+  in
+    entry := SOME (fn {arguments, emit} =>
+      solver {goals = goals, statement = statement, arguments = arguments, emit = emit})
+  end
+
+fun bind name =
+  let
+    val chars = ref (explode ("val _ = HolbuildCallEntry.set_entry " ^ name ^
+      " (fn p => {statement = #statement p, goals = #goals p, focus = #focus p})" ^
+      " (HolbuildProbePoints.saved_point ());"))
     fun reader () = case !chars of [] => NONE | c :: rest => (chars := rest; SOME c)
     val messages = ref ""
     fun message {message, ...} = PolyML.prettyPrint (fn text => messages := !messages ^ text, 70) message
   in
-    (PolyML.compiler (reader, [PolyML.Compiler.CPErrorMessageProc message]) ()
-     handle Fail _ => raise Fail ("could not bind call entry " ^ name ^ ":\n" ^ !messages));
-    valOf (!entry)
+    (PolyML.compiler (reader, [PolyML.Compiler.CPErrorMessageProc message])
+     handle Fail _ => raise Fail ("could not bind call entry " ^ name ^ ":\n" ^ !messages)) ()
+  end
+
+fun load_state () =
+  let
+    (* Keep the compiled transport across the namespace restore. The
+       solver and point are bound together against the restored HOL types. *)
+    val ns = PolyML.globalNameSpace
+    val bridge = valOf (#lookupStruct ns "HolbuildCallEntry")
+    val paths = String.tokens (fn c => c = #"\n") (read_file "chain")
+  in
+    PolyML.SaveState.loadHierarchy (map (valOf o String.fromString) paths);
+    #enterStruct ns ("HolbuildCallEntry", bridge)
   end
 
 fun run () =
   let
+    val _ = load_state ()
     val owner = Thread.self ()
     val _ = Signal.signal (Posix.Signal.int, Signal.SIG_HANDLE (fn _ => Thread.interrupt owner))
     val sock = UnixSock.Strm.socket ()
@@ -83,16 +102,11 @@ fun run () =
         val names = String.tokens (fn c => c = #"\n") (read_file "modules")
         val _ = List.app (fn name => ignore (PolyML.SaveState.loadModule (OS.Path.concat ("files", name)))) names
         val _ = send_frame "loaded" ""
-        val solver = resolve (valOf (OS.Process.getEnv "HOLBUILD_CALL_ENTRY"))
-        val {statement, goals, focus, ...} = valOf (HolbuildProbePoints.saved_point ())
-
-        fun mark _ [] = []
-          | mark n (goal :: rest) = {goal = goal, focused = n > 0} :: mark (n - 1) rest
-        val goals = mark focus goals
-        val input = {goals = goals, statement = statement, arguments = read_file "arguments", emit = emit}
+        val _ = bind (valOf (OS.Process.getEnv "HOLBUILD_CALL_ENTRY"))
+        val arguments = read_file "arguments"
       in
         send_frame "entered" "";
-        solver input;
+        valOf (!entry) {arguments = arguments, emit = emit};
         serial (fn () => send_frame "done" "")
       end
   in

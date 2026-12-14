@@ -17,6 +17,13 @@ runtime=$SCRIPT_DIR/../../../sml/call_runtime.sml
 project=$tmpdir/project
 write_simple_project "$project" call
 
+cat > "$project/src/call.sml" <<'SML'
+structure call = struct end;
+SML
+(cd "$project" && "$HOLBUILD_BIN" call --dry-run && "$HOLBUILD_BIN" call) > "$tmpdir/target.log" 2>&1 ||
+  { cat "$tmpdir/target.log" >&2; exit 1; }
+require_file "$project/.holbuild/obj/src/call.uo"
+
 cat > "$project/src/ParentScript.sml" <<'SML'
 Theory Parent
 Ancestors bool
@@ -31,6 +38,7 @@ SML
 cat > "$project/src/FailScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib ParentTheory;
 val _ = new_theory "Fail";
+structure Socket = struct end;
 
 Theorem failing:
   T /\ T

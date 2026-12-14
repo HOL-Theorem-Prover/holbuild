@@ -276,6 +276,23 @@ with lease.open("a+") as lock:
         check(child, "limit")
         assert json.loads(record.read_text())["local_hol_starts"] == 0
 
+holdir = Path(
+    subprocess.check_output(
+        [binary, "buildhol", "--remote-only"], cwd=project, text=True
+    ).strip()
+)
+locked_cache = root / "locked-toolchain-cache"
+locks = locked_cache / "hol-toolchains" / ".locks"
+locks.mkdir(parents=True)
+for name in ("checkpoint-store", "theory-modules"):
+    (locked_cache / name).symlink_to(cache / name, target_is_directory=True)
+usage = locks / f"hol-toolchain-{holdir.parent.name}.lock.usage"
+with usage.open("w") as lock:
+    fcntl.lockf(lock, fcntl.LOCK_EX)
+    with call(failed, "once", "wall=1", cache_dir=locked_cache) as child:
+        check(child, "limit")
+        assert json.loads(record.read_text())["local_hol_starts"] == 0
+
 lease.unlink()
 lease.mkdir()
 try:

@@ -468,16 +468,18 @@ val held_usage_leases = ref ([] : (string * HolbuildFileLock.t) list)
 
 fun holds_usage_lease k = List.exists (fn (held, _) => held = k) (!held_usage_leases)
 
-fun hold_usage_lease k =
+fun hold_usage_lease_using acquire k =
   if holds_usage_lease k then ()
   else
     let
-      val lease = HolbuildFileLock.acquire_shared_path_wait {path = usage_lease_path k}
+      val lease = acquire {path = usage_lease_path k}
                   handle HolbuildFileLock.Error msg =>
                     die ("could not acquire HOL toolchain usage lease: " ^ msg)
     in
       held_usage_leases := (k, lease) :: !held_usage_leases
     end
+
+val hold_usage_lease = hold_usage_lease_using HolbuildFileLock.acquire_shared_path_wait
 
 fun touch_last_used k = write_file (last_used_for_key k) "" handle IO.Io _ => ()
 
@@ -1023,6 +1025,23 @@ fun reconcile_with_published k =
 
 fun complete k ak =
   hol_source_manifest_built k andalso theory_toolchain_built k andalso analyser_built k ak
+
+fun require_call_runtime check_running req =
+  let
+    val _ = check_running ()
+    val k = key req
+    fun acquire {path} =
+      (check_running ();
+       case HolbuildFileLock.try_acquire_path_as Posix.IO.F_RDLCK {path = path, obsolete_kind = NONE} of
+           SOME lease => lease
+         | NONE => (OS.Process.sleep (Time.fromMilliseconds 20); acquire {path = path}))
+    val _ = hold_usage_lease_using acquire k
+    val holdir = holdir_for_key k
+  in
+    if path_exists (ok_for_key k) andalso built holdir then (touch_last_used k; holdir)
+    else die ("HOL runtime is not ready (HOL rev " ^ #rev req ^ ", toolchain key " ^ k ^
+              "); seed this cache with holbuild buildhol")
+  end
 
 fun require_ready_with_kernel req =
   let

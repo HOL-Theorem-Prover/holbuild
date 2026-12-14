@@ -564,7 +564,8 @@ Common global options:
 
 `holbuild call --request FILE --results FILE` runs a compiled solver in a
 fresh HOL process on the state named by a handle from
-`build --probes-may-follow`. Run it in the project that printed the handle.
+`build --probes-may-follow`. Run it in the project that printed the handle
+with its built HOL runtime in the local toolchain cache.
 The solver sees the saved goals and declaration statement. Each result
 appears in the results file as the solver emits it.
 
@@ -614,7 +615,7 @@ payloads.
 - `cancelled` on SIGTERM, `interrupted` on SIGINT, or `limit` on wall expiry.
 - `unavailable WHY` when the named generation never saved a state or its
   saved hierarchy or theory modules are missing.
-- `failed WHY` when the solver raised or HOL exited early.
+- `failed WHY` when the runtime could not start, the solver raised, or HOL exited early.
 
 A call waits while the saver has marked the named generation as pending.
 It opens the exact saved hierarchy once the ready record appears. If the

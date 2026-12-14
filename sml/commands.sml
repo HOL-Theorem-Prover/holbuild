@@ -40,7 +40,6 @@ fun dispatch identity_context toolchain jobs args =
       [] => Build.run ("build" :: identity_context) toolchain jobs []
     | "execution-plan" :: rest => (reject_json "execution-plan"; HolbuildCliExecutionPlan.run Project.load (toolchain ()) rest)
     | "check" :: rest => (reject_json "check"; HolbuildCliCheck.run (toolchain ()) jobs rest)
-    | "call" :: rest => (reject_json "call"; HolbuildCliCall.run toolchain rest)
     | "build" :: rest => Build.run ("build" :: identity_context) toolchain jobs rest
     | "clean" :: rest => (ignore (toolchain ()); reject_json "clean"; HolbuildCliArtifact.clean rest)
     | "heap" :: rest => (reject_json "heap"; HolbuildCliArtifact.build_image (toolchain ()) jobs "heap" rest)
@@ -52,7 +51,8 @@ fun dispatch identity_context toolchain jobs args =
     | "action-spec" :: rest => (reject_json "action-spec"; Build.action_spec_command (toolchain ()) jobs rest)
     | "run-action" :: rest => (reject_json "run-action"; Build.run_action_command (toolchain ()) jobs rest)
     | cmd :: _ =>
-        if List.exists (fn name => name = cmd) command_names then raise Error ("unknown command: " ^ cmd)
+        if cmd <> "call" andalso List.exists (fn name => name = cmd) command_names then
+          raise Error ("unknown command: " ^ cmd)
         else
           (* A first word that is no target may be a mistyped command. *)
           Build.run ("build" :: identity_context) toolchain jobs args
@@ -78,6 +78,8 @@ fun dispatch_with_options identity_context
      | "cache" :: rest => (reject_json "cache"; HolbuildCliGc.cache rest)
      | "import" :: rest => (reject_json "import"; HolbuildCliArchive.import rest)
      | "buildhol" :: rest => Project.buildhol holdir jobs rest
+     | "call" :: (rest as "--request" :: _) =>
+         (reject_json "call"; HolbuildCliCall.run (Project.call_toolchain holdir maxheap) rest)
      | "exec-action" :: rest =>
          (reject_json "exec-action"; Project.reject_holdir holdir;
           HolbuildCliExecAction.run Build.build_iteration_error_message maxheap jobs rest)

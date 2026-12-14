@@ -1,7 +1,7 @@
 structure HolbuildCallWorker : sig
   datatype ending = Completed | Cancelled | Interrupted | Limit | Unavailable of string | Failed of string
   val ending_text : ending -> string
-  val run : (unit -> HolbuildToolchain.t) -> HolbuildCallRequest.t -> string -> ending
+  val run : ((unit -> unit) -> HolbuildToolchain.t) -> HolbuildCallRequest.t -> string -> ending
 end =
 struct
 
@@ -359,7 +359,6 @@ fun start tc request stop results report report_error chain =
     val _ = OS.FileSys.mkDir dir
     val runtime = HolbuildRuntimePaths.runtime_root ()
     val file = Path.concat (runtime, "sml/call_entry_runtime.sml")
-    val api = Path.concat (runtime, "sml/call_runtime.sml")
     val argv = HolbuildToolchain.theory_run_argv tc @ ["--noconfig", "--poly", file]
     val quote = HolbuildToolchain.quote
     fun run () =
@@ -376,7 +375,7 @@ fun start tc request stop results report report_error chain =
               let
                 val script =
                   "printf '%s\\n' \"$$\" > " ^ quote (Path.concat (dir, "group")) ^ ";\n" ^ prefix ^
-                  HolbuildToolchain.child_script (("HOLBUILD_CALL_API=" ^ api) :: environment request)
+                  HolbuildToolchain.child_script (environment request)
                     (SOME HolbuildBuildExecTheoryCache.theory_child_oom_score)
                     dir argv run (Path.concat (dir, "hol.log")) NONE ^
                   "\nstatus=$?; : > ended; exit \"$status\""
@@ -438,7 +437,7 @@ fun run toolchain (request : Request.t) results_path =
                 with_saved_modules stop chain modules (fn () =>
                   (phase "call-pin" pin_start (Time.now ());
                    require_running stop;
-                   start (toolchain ()) request stop results report report_error chain))
+                   start (toolchain (fn () => require_running stop)) request stop results report report_error chain))
               end)
           end
       in

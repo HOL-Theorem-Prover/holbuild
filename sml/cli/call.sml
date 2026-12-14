@@ -1,5 +1,5 @@
 structure HolbuildCliCall : sig
-  val run : (unit -> HolbuildToolchain.t) -> string list -> unit
+  val run : ((unit -> unit) -> HolbuildToolchain.t) -> string list -> unit
 end =
 struct
 
@@ -18,8 +18,8 @@ fun run toolchain args =
     val _ =
       if isSome (!HolbuildCommandSummary.destination) then ()
       else HolbuildCommandSummary.destination := SOME (results_path ^ ".command.json")
-    fun resolve_toolchain () =
-      toolchain () handle Error msg => raise HolbuildBuildExecBase.Error msg
+    fun resolve_toolchain check_running =
+      toolchain check_running handle Error msg => raise HolbuildBuildExecBase.Error msg
   in
     case HolbuildCallWorker.run resolve_toolchain request results_path of
         HolbuildCallWorker.Completed => ()
