@@ -340,6 +340,7 @@ if grep -q "ATheory built" "$third_log"; then
   cat "$third_log" >&2
   exit 1
 fi
+chmod u+w "$third_cache/tmp"
 
 third_manifest=$(find "$third_cache/actions" -name manifest)
 require_grep '^holbuild-cache-action-v4$' "$third_manifest"
