@@ -458,6 +458,7 @@ class _WithdrawnOutline:
 class _ClaimResult:
     claim: Claim | None = None
     held_until: float | None = None
+    retry_when_room: bool = False
 
 
 @dataclass
@@ -1042,9 +1043,7 @@ class Coordinator:
         remaining = polling.remaining()
         if attempt.claim is not None or remaining <= 0:
             return _ClaimResult(await self._answer_claim(attempt.claim, ctx.disconnected, polling.tracking))
-        await self._wait_for_claim(
-            polling, rank, seen, remaining, attempt.held_until, missing_ahead=polling.ahead and read is None
-        )
+        await self._wait_for_claim(polling, rank, seen, remaining, attempt)
         return _ClaimResult() if await self._disconnected(ctx) else None
 
     async def _poll_claim_attempt(
@@ -1058,7 +1057,7 @@ class Coordinator:
             if woken is not None:
                 self._pass_wake(woken, reading, ahead=polling.ahead)
             polling.wake = None
-            return _ClaimResult()
+            return _ClaimResult(retry_when_room=polling.ahead)
         claim_tiers, ahead_tiers, ctx = eligible
 
         # The line can move during the lock wait.
@@ -1079,10 +1078,12 @@ class Coordinator:
         if read.changes != self.ahead_changes:
             read = await self._ahead_candidates(ctx.host_id)
             if read is None:
-                return _ClaimResult()
+                return _ClaimResult(retry_when_room=True)
             ahead_tiers = self._eligible_tiers(reading.tiers, rank, wake, ahead_only=True)
-        if not ahead_tiers or not self._has_claim_room(ctx.host_id, ctx.kind, self.clock()):
+        if not ahead_tiers:
             return _ClaimResult()
+        if not self._has_claim_room(ctx.host_id, ctx.kind, self.clock()):
+            return _ClaimResult(retry_when_room=True)
         return _ClaimResult(await self._claim_ahead(read, ahead_tiers, ctx, kept=kept))
 
     async def _wait_for_claim(
@@ -1091,16 +1092,14 @@ class Coordinator:
         rank: ClaimRank,
         seen: tuple[int, int],
         remaining: float,
-        held_until: float | None,
-        *,
-        missing_ahead: bool,
+        attempt: _ClaimResult,
     ) -> None:
         ctx = polling.ctx
         reading = polling.tracking.reading
         woken = polling.loop.create_future()
         polling.wake = woken
         if (
-            missing_ahead or self._claim_generation(ctx.kind, ctx.host_id, ahead=polling.ahead) != seen
+            attempt.retry_when_room or self._claim_generation(ctx.kind, ctx.host_id, ahead=polling.ahead) != seen
         ) and self._has_claim_room(ctx.host_id, ctx.kind, self.clock()):
             return
         waiter = ClaimWaiter(reading.tiers, rank, woken, polling.ahead, ctx.worker, ctx.kind)
@@ -1108,8 +1107,8 @@ class Coordinator:
         try:
             with contextlib.suppress(TimeoutError):
                 wait = min(remaining, CLAIM_RECHECK_SECONDS)
-                if held_until is not None:
-                    wait = min(wait, max(0.0, held_until - polling.loop.time()))
+                if attempt.held_until is not None:
+                    wait = min(wait, max(0.0, attempt.held_until - polling.loop.time()))
                 await asyncio.wait_for(asyncio.shield(woken), wait)
         finally:
             with contextlib.suppress(ValueError):
