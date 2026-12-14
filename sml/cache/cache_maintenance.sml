@@ -602,7 +602,6 @@ fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes
         locked lock true
       end
   end
-  handle e => Base.warn ("worker cache sweep failed: " ^ General.exnMessage e)
 
 end
 end

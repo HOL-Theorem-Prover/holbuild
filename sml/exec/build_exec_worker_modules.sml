@@ -876,8 +876,8 @@ fun write_missing_modules transport root tc ({expected, theories, base_theories}
        system, however a worker's containers mount the stores.  The writer
        may write only here, and the store's lock keeps it to one writer. *)
     val output = OS.Path.concat (store, ".writer")
-    val script = Base.in_root root ".holbuild/theory-module-writer.sml"
-    val log = Base.in_root root ".holbuild/theory-module-writer.log"
+    val script = OS.Path.concat (output, "theory-module-writer.sml")
+    val log = OS.Path.concat (output, "theory-module-writer.log")
     (* Tests prepend newline-separated paths to fixtures for the writer. *)
     val test_theories =
       case OS.Process.getEnv "HOLBUILD_TEST_WRITER_THEORY" of
@@ -917,9 +917,7 @@ fun write_missing_modules transport root tc ({expected, theories, base_theories}
         then earliest (limit, publish_by)
         else limit
       end
-    (* An action root keeps no file of the writer's. *)
-    fun clean () =
-      (Base.remove_file script; Base.remove_file log; HolbuildRemoveTree.remove_untrusted output)
+    fun clean () = HolbuildRemoveTree.remove_untrusted output
     (* Whether the child ran, also one killed or that failed: only then
        are the modules it left in OUTPUT stored. *)
     fun write () =
@@ -1054,26 +1052,41 @@ fun write_missing_modules transport root tc ({expected, theories, base_theories}
      published = !published, trace = module_store_trace {files = !listing, expected = expected_names, run = !run}}
   end
 
+fun module_attempt f =
+  SOME (f ()) handle e => (Base.warn ("theory modules not written: " ^ General.exnMessage e); NONE)
+
 fun local_module_store root tc wanted {need, written} =
   if not (Shared.module_writer_supported tc) then fn () => ()
   else
     let
-      val cone as {expected, ...} = expected_modules (fn _ => NONE) root tc wanted
       val store = Base.module_store tc
       fun listing () = map OS.Path.file (HolbuildCache.children store)
-      val keys = module_remote_keys root tc (missing_modules (listing ()) expected)
-      val _ = List.app need keys
-      val stocked = stored_parts (listing ())
-      val missing = List.filter (fn (name, _) => not (Binaryset.member (stocked, name))) keys
+      fun prepare () =
+        let val cone as {expected, ...} = expected_modules (fn _ => NONE) root tc wanted
+        in (cone, module_remote_keys root tc (missing_modules (listing ()) expected)) end
       fun notify files (name, key) =
         case List.find (fn file => theory_part file = SOME name) files of
             SOME file => written (key, OS.Path.concat (store, file))
           | NONE => ()
     in
-      fn () =>
-        (ignore (write_missing_modules LocalModules root tc cone
-                   (Time.+ (Time.now (), module_writer_budget)));
-         List.app (notify (listing ())) missing)
+      case module_attempt prepare of
+          NONE => (fn () => ())
+        | SOME (cone, keys) =>
+            let
+              val _ = List.app need keys
+              val missing = module_attempt (fn () =>
+                let val stocked = stored_parts (listing ())
+                in List.filter (fn (name, _) => not (Binaryset.member (stocked, name))) keys end)
+              fun finish () =
+                let
+                  val _ = write_missing_modules LocalModules root tc cone (Time.+ (Time.now (), module_writer_budget))
+                in listing () end
+            in
+              fn () =>
+                case (missing, module_attempt finish) of
+                    (SOME wanted, SOME files) => List.app (notify files) wanted
+                  | _ => ()
+            end
     end
 
 fun no_module_write why =
@@ -1084,8 +1097,7 @@ fun module_write_result preparation_ms f =
   let
     val started = Time.now ()
     val {installed, missing, probed, fetched, published, trace} =
-      f () handle e =>
-        (Base.warn ("theory modules not written: " ^ General.exnMessage e); no_module_write "failed")
+      getOpt (module_attempt f, no_module_write "failed")
   in
     {ms = preparation_ms + Time.toMilliseconds (Time.- (Time.now (), started)),
      installed = installed, missing = missing,

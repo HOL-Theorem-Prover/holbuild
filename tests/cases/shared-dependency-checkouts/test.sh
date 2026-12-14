@@ -203,13 +203,15 @@ require_grep "y=2" "$tmpdir/copy/src/T.txt"
 # A new pin of the dependency starts its extra-output directory empty: a
 # generated source there from the old pin is not the new one's, though its
 # theory, never built here, still declares it.
+marker="$tmpdir/copy/.holbuild/packages/dep/extra-outputs.source"
+require_grep "$dep_rev" "$marker"
 echo more > "$dep/src/more.txt"
 git -C "$dep" add src/more.txt
 git -C "$dep" commit -q --no-gpg-sign -m more
 dep_rev2=$(git -C "$dep" rev-parse HEAD)
 sed -i "s/$dep_rev/$dep_rev2/" "$tmpdir/copy/holproject.toml"
 run "$tmpdir/copy" copy-repin-plan "plan after a repin failed" plan --json DTheory
-require_file "$tmpdir/copy/.holbuild/packages/dep/extra-outputs.source"
+require_grep "$dep_rev2" "$marker"
 require_no_file "$tmpdir/copy/.holbuild/packages/dep/extra-outputs/src/GenML.sml"
 run "$tmpdir/copy" copy-repin "build after a repin failed" build
 require_grep "y=1" "$tmpdir/copy/src/T.txt"

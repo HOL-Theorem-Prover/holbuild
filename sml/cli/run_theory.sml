@@ -160,7 +160,7 @@ local
          List.foldl sum 0 (String.fields (fn c => c = #"\n") text))
       end
 
-  fun execute emit control (request : request) tc start context options project plan exact_key keys =
+  fun execute emit control token (request : request) tc start context options project plan exact_key keys =
     let
       val {target, key, late, tool_cache, scratch, ...} = request
       val root = Base.project_artifact_root project
@@ -209,6 +209,8 @@ local
       val log = ref (Storage.current_build_log log_dir)
       val observation = ref (ref Cache.unstarted_child)
       fun observe value = observation := value
+      fun use_log dir =
+        (observe (ref Cache.unstarted_child); log := Storage.current_build_log dir)
       val oom = Diagnostics.cgroup_oom_kills ()
       val notified = ref false
       val emit_lock = Mutex.mutex ()
@@ -236,9 +238,9 @@ local
           else
             (case materialize dep NONE of
                  Cache.CacheMiss => missing (input_key dep) ("missing cached dependency " ^ Base.logical_name dep)
-               | Cache.CacheRestored timeout =>
+               | Cache.CacheRestored {proof_timeout, ...} =>
                    (verify_parents dep (#data_path (Base.theory_outputs dep));
-                    Actions.write_metadata false (Actions.checkpoint_policy_for_node options project dep) timeout
+                    Actions.write_metadata false (Actions.checkpoint_policy_for_node options project dep) proof_timeout
                       project plan keys (input_key dep) toolchain_key dep)))
       fun restore_deps () =
         List.app (fn dep =>
@@ -252,7 +254,10 @@ local
           (Plan.selected_nodes plan)
       fun observed_phases () =
         let val {started, outcome} = !(!observation)
-        in Diagnostics.merge_phases (Diagnostics.hol_log_phases false (!log) started (Option.map #ended outcome)) end
+        in
+          if isSome started then Diagnostics.merge_phases (Diagnostics.hol_log_phases false (!log) started (Option.map #ended outcome))
+          else []
+        end
       fun send_verdict phases failed detail =
         let
           val {started, ...} = !(!observation)
@@ -262,39 +267,40 @@ local
             | resume (("resctxn", _) :: _) = SOME "context"
             | resume (_ :: rest) = resume rest
           fun phase name = Option.map #2 (List.find (fn (n, _) => n = name) phases)
-          val (handles, proof_us) = diagnostics policy (!log)
+          val (handles, proof_us) =
+            if isSome started then let val (handles, us) = diagnostics policy (!log) in (handles, SOME us) end
+            else ([], NONE)
+          val resumed = Option.mapPartial (fn _ => resume (!Actions.resume_steps)) started
         in
           send "verdict"
             [Status.json_bool_field "ok" (not (isSome failed)),
              Wire.field "failure" (Wire.nullable Wire.string (Option.map kind failed)),
              Status.json_string_field "detail" detail,
              Wire.field "probe_points" (Wire.array (map Wire.string handles)),
-             Wire.field "proof_exec_us" (LargeInt.toString proof_us),
+             Wire.field "proof_exec_us" (Wire.nullable LargeInt.toString proof_us),
              Wire.field "hol_start_ms" (Wire.nullable LargeInt.toString started),
              Wire.field "replay_ms" (Wire.nullable LargeInt.toString (phase "holreplay")),
              Wire.field "required_steps_ms" (Wire.nullable LargeInt.toString (phase "holtactics")),
-             Wire.field "resume_kind" (Wire.nullable Wire.string (resume (!Actions.resume_steps)))]
+             Wire.field "resume_kind" (Wire.nullable Wire.string resumed)]
         end
-      fun output_fields export_ms =
+      fun output_fields manifest export_ms =
         let
-          val manifest =
-            case HolbuildCache.get_action cache key of SOME text => text | NONE => publication "no cache manifest was published"
           val binding = Cache.cutoff_binding manifest
-          val {sig_hash, sml_hash, dat_hash, ...} = Cache.cache_manifest_blobs_from_lines key (Cache.cache_manifest_lines manifest)
-          val dat_path = HolbuildCache.blob_path cache dat_hash
-          val _ = verify_parents node dat_path
-          fun suffix () = Cache.cutoff_fields cache key (fn () => binding)
+          val {sig_hash, sml_hash, ...} = Cache.cache_manifest_blobs_from_lines key (Cache.cache_manifest_lines manifest)
+          val {sml_path, data_path, ...} = Base.theory_outputs node
+          val _ = verify_parents node data_path
           val suffix =
-            case suffix () of
+            case Cache.cutoff_fields cache key (fn () => binding) of
                 SOME fields => fields
               | NONE =>
-                  (HolbuildCache.with_action_publish_lock_wait cache key (fn () =>
-                    Cache.write_cutoff_sidecar cache key binding
-                      {dat_digest = Storage.written_dat_hash dat_path (Base.read_text (HolbuildCache.blob_path cache sml_hash)),
-                       sig_sha256 = sig_hash, sml_sha256 = sml_hash, dat_parents = Actions.read_dat_parents dat_path});
-                   case suffix () of
-                       SOME fields => fields
-                     | NONE => publication "no cutoff metadata was published for the cache manifest")
+                  let
+                    val fields = Cache.render_cutoff_fields
+                      {dat_digest = Storage.written_dat_hash data_path (Base.read_text sml_path),
+                       sig_sha256 = sig_hash, sml_sha256 = sml_hash, dat_parents = Actions.read_dat_parents data_path}
+                    val _ = HolbuildCache.with_action_publish_lock_wait cache key (fn () =>
+                      if HolbuildCache.get_action cache key = SOME manifest
+                      then Cache.write_cutoff_fields cache key binding fields else ())
+                  in fields end
           val peak = Option.getOpt (Diagnostics.children_peak_rss_mb (), 0)
         in
             [Status.json_string_field "input_key" key,
@@ -388,13 +394,16 @@ local
           val _ = check ()
           val extras = map (fn name => (name, Base.staged_extra_output_path stage name))
                            (Base.source_extra_output_declarations plan node)
+          val published =
+            Cache.publish_theory_cache (Cache.cache_warning_subject target (Base.source_file node)) key
+              (Proof.tactic_timeout policy) sig_path {path = sml_path, text = Base.read_text sml_path}
+              {path = data_path, parents = dat_parents}
+              (if Proof.trknl_enabled policy then SOME (Base.drop_suffix ".dat" data_path ^ ".tr.gz") else NONE)
+              extras generated_metadata
         in
-          Cache.publish_theory_cache (Cache.cache_warning_subject target (Base.source_file node)) key
-            (Proof.tactic_timeout policy) sig_path {path = sml_path, text = Base.read_text sml_path}
-            {path = data_path, parents = dat_parents}
-            (if Proof.trknl_enabled policy then SOME (Base.drop_suffix ".dat" data_path ^ ".tr.gz") else NONE)
-            extras generated_metadata;
-          millis export_started
+          case published of
+              SOME manifest => (manifest, SOME (millis export_started))
+            | NONE => publication "cache publication did not retain this theory's outputs"
         end
       fun publish_outline stage =
         let
@@ -408,7 +417,7 @@ local
           val metadata = Cache.read_generated_load_metadata
             {parents_report = file "holbuild-theory-parents.txt", mldeps_report = file "holbuild-theory-mldeps.txt"}
           val _ = HolbuildCache.remove_action cache HolbuildCacheBackend.OutlinePublish outline
-          val _ = Cache.publish_theory_cache target outline (Proof.tactic_timeout policy)
+          val published = Cache.publish_theory_cache target outline (Proof.tactic_timeout policy)
             sig_path {path = sml_path, text = Base.read_text sml_path}
             {path = dat_path, parents = Actions.read_dat_parents dat_path} NONE [] metadata
         in
@@ -416,7 +425,7 @@ local
             send "outline_ready"
               [Status.json_string_field "outline_key" outline,
                Status.json_string_field "manifest_sha256" (HolbuildHash.string_sha256 manifest)])
-            (HolbuildCache.get_action cache outline)
+            published
         end
         handle e => Base.warn ("could not publish outline: " ^ General.exnMessage e)
       fun aux action_deps loads =
@@ -455,7 +464,7 @@ local
         in fn () => (Option.app (fn publish => publish ()) tools; modules ()) end
       fun plain () =
         let
-          val _ = log := Storage.current_build_log log_dir
+          val _ = use_log log_dir
           val heap_key = Proof.dependency_context_key project toolchain_key plan keys node
           val action = Actions.theory_action root plan keys toolchain_key heap_key node
           val stage = Actions.action_stage root action
@@ -466,27 +475,27 @@ local
           val checkpoints = LocalBuild.action_checkpoints tc policy checkpoint_root action source
           val metadata =
             with_marker marker (fn () => loaded heap_key) (fn () =>
-              LocalBuild.run_theory_action_checkpoints check (fn () => ()) observe NONE NONE NONE false policy
+              LocalBuild.run_theory_action_checkpoints check token (fn () => ()) observe NONE NONE NONE false policy
                 tc root checkpoint_root context action {original_source = source, script_source = source} checkpoints)
           val _ = check ()
-          val export_ms = if check_only then NONE else SOME (publish stage metadata)
+          val published = if check_only then NONE else SOME (publish stage metadata)
           val _ = LocalBuild.finish_theory project plan node action policy metadata
         in
-          finish_aux (); export_ms
+          finish_aux (); published
         end
       fun speculative () =
         let
           val heap_key = Proof.dependency_input_context_key toolchain_key plan keys node
-          val _ = log := Storage.current_build_log (Path.concat (run_dir, "logs/" ^ attempt))
+          val _ = use_log (Path.concat (run_dir, "logs/" ^ attempt))
           val ahead = if null late then NONE else SOME
-            (Schedule.load_ahead_locally {tc = tc, root = root, plan = plan, base_context = context,
+            (Schedule.load_ahead_locally {check = check, token = token, tc = tc, root = root, plan = plan, base_context = context,
               view = view, dir = ahead_dir, late = late_nodes, stand_in = stem_at ahead_dir, arrived = arrive,
               waiting = fn () => loaded heap_key, observe_child = observe})
           val _ = if null late then () else Base.ensure_dir ahead_dir
           val finish_aux = aux (List.filter (not o is_late) theory_deps) []
-          fun outline stage = (loaded heap_key; publish_outline stage)
+          fun outline stage = (check (); loaded heap_key; publish_outline stage)
           val {stage, stage_root, generated_metadata, ...} =
-            (Schedule.build_speculative options tc project context plan keys toolchain_key
+            (Schedule.build_speculative {check = check, token = token} options tc project context plan keys toolchain_key
                run_dir view attempt outline observe ahead node
              handle e =>
                (check ();
@@ -502,10 +511,10 @@ local
                 {stage = stage, logical = target, source_file = Base.source_file node, input_key = key,
                  outputs = {sig_path = sig_path, sml_path = sml_path, data_path = data_path},
                  staged_extra_outputs = [], generated_metadata = generated_metadata, log_dir = log_dir}
-              val time = publish stage generated_metadata
+              val published = publish stage generated_metadata
             in
               Cache.write_local_theory_manifests plan node generated_metadata;
-              finish_aux (); SOME time
+              finish_aux (); SOME published
             end
         in
           (finish () before Base.remove_tree stage_root)
@@ -531,24 +540,23 @@ local
                     if Actions.dat_parent_hashes_match dat_cache plan node (#data_path (Base.theory_outputs node))
                     then hit else Cache.CacheMiss
                 | Cache.CacheMiss => Cache.CacheMiss
-          val (built_timeout, export_ms) =
+          val (built_timeout, published) =
             case restored of
                 Cache.CacheMiss => (Proof.tactic_timeout policy, build ())
-              | Cache.CacheRestored timeout =>
-                  (loaded (Proof.dependency_input_context_key toolchain_key plan keys node); (timeout, NONE))
+              | Cache.CacheRestored {proof_timeout, manifest_text} =>
+                  (loaded (Proof.dependency_input_context_key toolchain_key plan keys node);
+                   (proof_timeout, SOME (manifest_text, NONE)))
+          val phases = observed_phases ()
+          fun fields (manifest, export_ms) =
+            let val hol_export = getOpt (Option.map #2 (List.find (fn (name, _) => name = "holexport") phases), 0)
+            in output_fields manifest (Option.map (fn ms => LargeInt.min (4294967295, ms + hol_export)) export_ms) end
+          val outputs = Option.map fields published
+          val _ = check ()
           val _ =
             if check_only then ()
-            else
-              Actions.write_metadata false policy built_timeout
-                project plan keys key toolchain_key node
-          val phases = observed_phases ()
-          val export_ms =
-            Option.map (fn ms => LargeInt.min (4294967295, ms + getOpt (Option.map #2
-              (List.find (fn (name, _) => name = "holexport") phases), 0))) export_ms
-          val fields = if check_only then NONE else SOME (output_fields export_ms)
-          val _ = check ()
+            else Actions.write_metadata false policy built_timeout project plan keys key toolchain_key node
           val _ = send_verdict phases NONE ""
-          val _ = Option.app (send "outputs") fields
+          val _ = Option.app (send "outputs") outputs
         in
           0
         end
@@ -559,33 +567,34 @@ local
           | Control.Rejected msg => (Failure.SpecRejected, msg)
           | _ =>
               let
-                val {outcome, ...} = !(!observation)
+                val {started, outcome} = !(!observation)
                 val detail = Schedule.build_error_message e
               in
-                Diagnostics.classify_run_failure (Option.map #status outcome) root (!log) oom detail
+                if isSome started then Diagnostics.classify_run_failure (Option.map #status outcome) root (!log) oom detail
+                else Diagnostics.classify_run_failure_with_logs (false, NONE) root [] oom detail
+              end
+      fun report_failure e =
+        case (check (); e) handle stopped => stopped of
+            Control.Cancelled => (send "abandoned" [Status.json_string_field "why" "cancelled"]; 3)
+          | Control.Closed => (send "abandoned" [Status.json_string_field "why" "control fd closed"]; 3)
+          | LocalBuild.AheadAbandoned why => (send "abandoned" [Status.json_string_field "why" why]; 3)
+          | _ =>
+              let val (failure, detail) = classify e
+                  val code = Failure.failure_exit_code failure
+                  val missing = case failure of Failure.InputMissing keys => keys | _ => []
+              in
+                if code = 1 orelse code = 2 then send_verdict (observed_phases ()) (SOME failure) detail else ();
+                send "failed"
+                  [Status.json_string_field "kind" (kind failure),
+                   Status.json_string_field "detail" detail,
+                   Wire.field "missing" (Wire.array (map Wire.string missing)),
+                   Wire.field "memory_cause" (Wire.nullable Wire.string (!Diagnostics.memory_cause))];
+                code
               end
       fun cleanup () = Base.remove_tree run_dir
     in
-      ((lock_theory node success before cleanup ())
-       handle e =>
-         (cleanup ();
-          case (check (); e) handle stopped => stopped of
-              Control.Cancelled => (send "abandoned" [Status.json_string_field "why" "cancelled"]; 3)
-            | Control.Closed => (send "abandoned" [Status.json_string_field "why" "control fd closed"]; 3)
-            | LocalBuild.AheadAbandoned why => (send "abandoned" [Status.json_string_field "why" why]; 3)
-            | _ =>
-                let val (failure, detail) = classify e
-                    val code = Failure.failure_exit_code failure
-                    val missing = case failure of Failure.InputMissing keys => keys | _ => []
-                in
-                  if code = 1 orelse code = 2 then send_verdict (observed_phases ()) (SOME failure) detail else ();
-                  send "failed"
-                    [Status.json_string_field "kind" (kind failure),
-                     Status.json_string_field "detail" detail,
-                     Wire.field "missing" (Wire.array (map Wire.string missing)),
-                     Wire.field "memory_cause" (Wire.nullable Wire.string (!Diagnostics.memory_cause))];
-                  code
-                end))
+      (lock_theory node (fn () => success () handle e => report_failure e) before cleanup ())
+      handle e => (cleanup (); raise e)
     end
 in
 
@@ -603,6 +612,7 @@ fun run holdir maxheap jobs args =
                             Wire.field "missing" "[]", Wire.field "memory_cause" "null"];
        code)
     val code = Wire.with_events event_fd (fn emit =>
+      HolbuildProcessGroup.with_cancellation_token (fn token =>
       (let
          val start = Time.now ()
          val request = parse args
@@ -618,7 +628,7 @@ fun run holdir maxheap jobs args =
          val parsed = HolbuildCliBuildOptions.split_flags (#flags request @ [#target request])
          val result = ref 3
          fun execute_plan project options plan key keys =
-           result := execute emit control request tc start context options project plan key keys
+           result := execute emit control (SOME token) request tc start context options project plan key keys
        in
          HolbuildCliBuild.prebuild
            (HolbuildCliBuild.UsePlan {check = fn () => Control.check control, run = execute_plan,
@@ -629,7 +639,7 @@ fun run holdir maxheap jobs args =
             | Plan.UnknownTarget unknown => report emit "rejected" (Plan.unknown_target_message unknown) 4
             | Control.Cancelled => (event emit "abandoned" [Status.json_string_field "why" "cancelled"]; 3)
             | Control.Rejected msg => report emit "rejected" msg 4
-            | e => report emit "infra" (Schedule.build_error_message e) 3))
+            | e => report emit "infra" (Schedule.build_error_message e) 3)))
   in
     HolbuildCommandSummary.exit_code := code;
     OS.Process.exit (RunCall.unsafeCast code)

@@ -291,12 +291,12 @@ fun action_checkpoints tc policy checkpoint_root action source_text =
   action_checkpoints_with NONE tc policy checkpoint_root action source_text
 
 (* Failed-prefix checkpoints can have descendants created by a successful resume. *)
-fun run_theory_action_checkpoints check_cancelled retrying observe_child observe_checked early_failure speculative_log cache_allowed policy
+fun run_theory_action_checkpoints check_cancelled token retrying observe_child observe_checked early_failure speculative_log cache_allowed policy
                                  tc root checkpoint_root base_context (action : Base.theory_action) sources
       {boundaries, theorem_checkpoints, declaration_checkpoints, termination_diagnostics, declarations, deps = _} =
   let
     fun run_attempt failure policy =
-      TheoryActions.run_theory_action check_cancelled observe_child observe_checked failure speculative_log cache_allowed policy
+      TheoryActions.run_theory_action check_cancelled token observe_child observe_checked failure speculative_log cache_allowed policy
         tc root checkpoint_root base_context NONE action sources
         boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations
     fun run retries_left =
@@ -316,7 +316,7 @@ fun build_theory_action cache_allowed policy tc root checkpoint_root base_contex
     val source_text = Base.read_text (#source_file action)
     val checkpoints = action_checkpoints tc policy checkpoint_root action source_text
     val generated_metadata =
-      run_theory_action_checkpoints (fn () => ()) (fn () => ()) (fn _ => ()) NONE NONE NONE cache_allowed policy tc root checkpoint_root base_context action
+      run_theory_action_checkpoints (fn () => ()) NONE (fn () => ()) (fn _ => ()) NONE NONE NONE cache_allowed policy tc root checkpoint_root base_context action
         {original_source = source_text, script_source = source_text} checkpoints
   in
     if ProofSetup.checkpoint_saves_enabled policy then ProofSetup.remove_failed_prefix_checkpoints (#theorem_checkpoints checkpoints) else ();
@@ -783,7 +783,7 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
        if not cache_restore_allowed then build_from_source ()
        else
          case materialize_valid_cache () of
-             TheoryCache.CacheRestored built_timeout => restore_from_cache built_timeout
+             TheoryCache.CacheRestored {proof_timeout, ...} => restore_from_cache proof_timeout
            | TheoryCache.CacheMiss =>
                (if #restore_only options then
                   (Mutex.lock restore_misses_mutex;

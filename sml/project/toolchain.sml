@@ -200,8 +200,8 @@ fun child_script environment oom_score dir argv run output stderr =
 (* Theory children, generators and heap exports all start here, so this is
    where they take a machine memory reservation (--cooperate-dir).  A theory
    child passes its OOM_SCORE (oom_score_setup). *)
-fun run_scored_in_dir_to_file_prepared token on_lease on_start environment oom_score dir prepare output =
-  HolbuildMachineMemory.reserve (not (Option.isSome token)) on_lease
+fun run_scored_in_dir_to_file_prepared {token, wait} on_lease on_start environment oom_score dir prepare output =
+  HolbuildMachineMemory.reserve wait on_lease
     (fn lease =>
         let val argv = prepare ()
         in
@@ -216,7 +216,7 @@ fun run_scored_in_dir_to_file_prepared token on_lease on_start environment oom_s
   handle HolbuildMachineMemory.Error msg => raise Error msg
 
 fun launch_in_dir_to_file on_start dir argv output =
-  valOf (run_scored_in_dir_to_file_prepared NONE (fn _ => ()) on_start [] NONE dir (fn () => argv) output)
+  valOf (run_scored_in_dir_to_file_prepared {token = NONE, wait = true} (fn _ => ()) on_start [] NONE dir (fn () => argv) output)
 
 val run_in_dir_to_file = launch_in_dir_to_file (fn () => ())
 val run_hol_in_dir_to_file = launch_in_dir_to_file HolbuildHolSharedCache.note_hol_start

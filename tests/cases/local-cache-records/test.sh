@@ -58,6 +58,12 @@ for conflicting in ("--clean-only", "--toolchains-only"):
 assert subprocess.run([exe, "gc", "--cache-only", "--cache-limit-gb", "-1"],
                       capture_output=True).returncode != 0
 
+blocked = cache.parent / "blocked-cache"
+blocked.mkdir()
+(blocked / "locks").touch()
+result = subprocess.run([*command, "--cache-dir", str(blocked)], capture_output=True, timeout=10)
+assert result.returncode != 0, result
+
 manifest = cache / "actions" / first / "manifest"
 for key in (first, alias):
     os.utime(cache / "actions" / key / "manifest", (1, 1))

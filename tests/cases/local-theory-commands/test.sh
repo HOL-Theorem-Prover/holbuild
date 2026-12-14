@@ -16,7 +16,7 @@ cat >> holproject.toml <<'TOML'
 roots = ["ChildTheory"]
 
 [build.groups.requested]
-include_globs = ["src/ChildScript.sml"]
+include_globs = ["src/MiddleScript.sml"]
 TOML
 
 cat > src/SharedLib.sml <<'SML'
@@ -108,8 +108,8 @@ timeout, _ = plan("timeout.json")
 changed, _ = plan("changed.json")
 assert initial["ParentTheory"]["self_key"] != changed["ParentTheory"]["self_key"]
 assert initial["ParentTheory"]["run_contract"] != timeout["ParentTheory"]["run_contract"]
-for graph in (initial, timeout):
-    assert {name for name, node in graph.items() if node["target"]} == {"ChildTheory"}
+assert {name for name, node in initial.items() if node["target"]} == {"ChildTheory"}
+assert {name for name, node in timeout.items() if node["target"]} == {"MiddleTheory"}
 assert timeout["ParentTheory"]["reuse"]["proof_timeout"] == 25
 assert [order[i]["id"] for i in initial["ChildTheory"]["edges"]] == ["MiddleTheory"]
 assert {x["path"] for x in initial["ParentTheory"]["sources"]} == {
@@ -245,8 +245,11 @@ sig_hash = next(line.split()[2].decode() for line in manifest.splitlines() if li
 changed_sig = (cache / "blobs" / sig_hash).read_bytes() + b"\n(* different final signature *)\n"
 changed_hash = hashlib.sha256(changed_sig).hexdigest()
 (cache / "blobs" / changed_hash).write_bytes(changed_sig)
-(parent_action / "manifest").write_bytes(manifest.replace(
-    b"blob sig " + sig_hash.encode(), b"blob sig " + changed_hash.encode()))
+conflict = manifest.replace(b"blob sig " + sig_hash.encode(), b"blob sig " + changed_hash.encode())
+(parent_action / "manifest").write_bytes(conflict)
+events = run("ParentTheory", parent, "--force=theory", expected=3)
+assert [e["type"] for e in events if e["type"] in ("outputs", "verdict", "failed")] == ["failed"], events
+assert (parent_action / "manifest").read_bytes() == conflict
 abandoned = late_run(3)[-1]
 assert abandoned["type"] == "abandoned" and "signature differs" in abandoned["why"], abandoned
 assert not (cache / "actions" / middle / "manifest").exists()
@@ -257,6 +260,24 @@ assert not Path(plan["MiddleTheory"]["stem"] + ".dat").exists()
 assert late_run(3)[-1]["type"] == "abandoned"
 (parent_action / "manifest").write_bytes(manifest)
 assert late_run(0, overlap=True)[-1]["type"] == "outputs"
+
+prior_log = Path(".holbuild/logs/current/local-theory-commands/ParentTheory/build.log")
+prior_log.parent.mkdir(parents=True, exist_ok=True)
+if prior_log.is_symlink():
+    prior_log.unlink()
+prior_log.write_text(
+    "holbuild probe-points:\nprior-handle\nholbuild probe-points-end\n"
+    "holbuild proof-execution\tstep\tproof\t10\t210\t1\tfinished\n"
+)
+cutoff = (parent_action / "cutoff").read_bytes()
+(parent_action / "cutoff").unlink()
+warm_events = run("ParentTheory", parent, "--probes-may-follow")
+warm, outputs = warm_events[-2:]
+assert outputs["cutoff"] == json.loads(cutoff)
+assert (parent_action / "cutoff").read_bytes() == cutoff
+assert warm["type"] == "verdict" and warm["ok"] and warm["probe_points"] == [], warm
+for field in ("proof_exec_us", "hol_start_ms", "replay_ms", "required_steps_ms", "resume_kind"):
+    assert warm[field] is None, warm
 
 middle_script = Path("src/MiddleScript.sml")
 original_middle = middle_script.read_text()
@@ -365,6 +386,17 @@ script.write_text(original_script.replace('val _ = new_theory "Parent";',
                                           'val _ = OS.Process.sleep (Time.fromSeconds 60);\n'
                                           'val _ = new_theory "Parent";'))
 slow_plan = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "ParentTheory"]))
+
+def cancel_before_launch(event):
+    if event["type"] == "tool_cache_need":
+        return message("cancel")
+    return answer(event)
+
+code, cancelled, diagnostics = controlled(
+    "ParentTheory", slow_plan["nodes"][-1]["input_key"], "--tool-cache-dir", str(tool_cache),
+    react=cancel_before_launch)
+assert code == 3 and cancelled[-1] == {"type": "abandoned", "why": "cancelled"}, (code, cancelled, diagnostics)
+assert not any(e["type"] in ("deps_loaded", "outline_ready", "verdict", "outputs") for e in cancelled), cancelled
 
 def cancel_after_load(event):
     return message("cancel") if event["type"] == "deps_loaded" else answer(event)

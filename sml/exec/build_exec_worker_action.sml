@@ -849,7 +849,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                       val child = Actions.start_in_background
                         (fn () => HolbuildProcessGroup.with_cancellation_token
                           (fn token => Cache.run_hol_files_to_log_prepared
-                             {token = SOME token, on_lease = fn await => await_lease := await,
+                             {token = SOME token, wait = false, on_lease = fn await => await_lease := await,
                               child_time = child_time, tools = Option.map tool_path (#tool_cache spec),
                               scratch = map scratch_path (#scratch_inputs spec), ready = ready, missing_loads = true}
                              observation tc Cache.theory_child_oom_score stage stage prepare "holbuild-build.log"
@@ -1191,9 +1191,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       in
         (* An entry left from an earlier outline would stay in its place. *)
         HolbuildCache.remove_action cache HolbuildCacheBackend.OutlinePublish key;
-        Cache.publish_theory_cache (Cache.cache_warning_subject logical (#source_file action)) key (ProofSetup.tactic_timeout policy)
+        ignore (Cache.publish_theory_cache (Cache.cache_warning_subject logical (#source_file action)) key (ProofSetup.tactic_timeout policy)
           (file (logical ^ ".sig")) {path = sml, text = sml_text}
-          {path = dat, parents = dat_parents} NONE [] metadata;
+          {path = dat, parents = dat_parents} NONE [] metadata);
         let val manifest = Inputs.local_entry_manifest key
         in
           ignore (Inputs.upload_entry_blobs remote (fn _ => false) manifest);
@@ -1590,7 +1590,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                if retains_checked then (Actions.captured_deps_heap := NONE; Actions.preloaded_deps_heap := false) else ())
             fun run_hol () =
               (finish_checked false;
-               LocalBuild.run_theory_action_checkpoints check_cancelled reset_checked observe_child
+               LocalBuild.run_theory_action_checkpoints check_cancelled NONE reset_checked observe_child
                 (if #probe_points spec then SOME observe_checked else NONE)
                 early_failure (if pipelined then SOME log_dir else NONE) true policy tc
                 root checkpoint_root base_context action
@@ -1796,7 +1796,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             (List.tabulate (length late, fn n => List.filter (fn parent => length (late_ancestors parent) = n) late))
         fun marker name = OS.Path.concat (dir, name)
         val {launch, observation} =
-          Scheduling.prepare_ahead_child tc root (#loads spec)
+          Scheduling.prepare_ahead_child NONE tc root (#loads spec)
             {stage = stage, dir = dir,
              share = not pipelined andalso share_heaps andalso ProofSetup.saves_progress (Inputs.spec_policy spec) andalso
                      Checkpoints.env_bool "HOLBUILD_SHARE_COMMON_DATA" true}
@@ -2142,7 +2142,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     fun sweep checkpoint_root refresh =
       let val {limit_bytes, reserve_bytes, min_free_bytes} = cache_cap
       in
-        CacheMaintenance.enforce_worker_cache_cap
+        HolbuildBuildExecWorkerCache.enforce_cache_cap
           {cache = cache, checkpoint_root = checkpoint_root, limit_bytes = limit_bytes,
            reserve_bytes = reserve_bytes, min_free_bytes = min_free_bytes, refresh = refresh}
       end

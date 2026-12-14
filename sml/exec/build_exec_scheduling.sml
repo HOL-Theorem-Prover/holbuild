@@ -8,7 +8,7 @@ local
   structure TheoryActions = HolbuildBuildExecTheoryActions
   structure LocalBuild = HolbuildBuildExecLocalBuild
 in
-fun prepare_ahead_child tc root loads {stage, dir, share} =
+fun prepare_ahead_child token tc root loads {stage, dir, share} =
   let
     val preload = OS.Path.concat (stage, "holbuild-ahead-preload.sml")
     val _ = LocalBuild.write_ahead_preload
@@ -22,7 +22,7 @@ fun prepare_ahead_child tc root loads {stage, dir, share} =
       outcome :=
         SOME ((let val {load_context, base_context, log} = context ()
                in
-                 TheoryCache.run_hol_files_to_log observation tc load_context TheoryCache.ahead_child_oom_score stage stage base_context
+                 TheoryCache.run_hol_files_to_log token observation tc load_context TheoryCache.ahead_child_oom_score stage stage base_context
                    files "holbuild-build.log" (SOME log) "hol run failed while building theory script";
                  NONE
                end)
@@ -82,12 +82,12 @@ fun finish_ahead_child marker outcome parents {replace, released, joined, abando
      | _ => ())
 
 (* The local scheduler cancels the caller thread's children. *)
-fun load_ahead_locally {tc, root, plan, base_context, view, dir, late, stand_in, arrived, waiting, observe_child}
+fun load_ahead_locally {check, token, tc, root, plan, base_context, view, dir, late, stand_in, arrived, waiting, observe_child}
                        (action : Base.theory_action) stage log_dir run =
   let
     val _ = (TheoryActions.prepare_theory_stage true false false tc root action; Base.remove_tree dir; Base.ensure_dir dir)
     fun marker name = OS.Path.concat (dir, name)
-    val {launch, observation} = prepare_ahead_child tc root (#loads action) {stage = stage, dir = dir, share = false}
+    val {launch, observation} = prepare_ahead_child token tc root (#loads action) {stage = stage, dir = dir, share = false}
     val _ = observe_child observation
     val child : exn option option ref = ref NONE
     val result = ref NONE
@@ -98,7 +98,7 @@ fun load_ahead_locally {tc, root, plan, base_context, view, dir, late, stand_in,
     fun abandon reason = raise LocalBuild.AheadAbandoned reason
     fun abandon_stopped () = abandon (stopped_ahead_child marker child "before its parents arrived")
     fun wait_until ready =
-      wait_for_ahead {ready = ready, outcome = child, check = fn () => (), stopped = abandon_stopped, pause = ahead_pause}
+      wait_for_ahead {ready = ready, outcome = child, check = check, stopped = abandon_stopped, pause = ahead_pause}
     fun resolve name = Option.map (fn (stem, order) => (LocalBuild.view_stem view stem, order)) (TheoryCache.plan_load_stem plan name)
     fun load (Base.LoadObject stem) = Base.LoadObject (LocalBuild.view_stem view (Base.in_root root stem))
       | load other = other
@@ -169,7 +169,7 @@ fun load_ahead_locally {tc, root, plan, base_context, view, dir, late, stand_in,
     await_result ()
   end
 
-fun build_speculative options tc project base_context plan keys toolchain_key run_dir view name on_outline observe_child ahead node =
+fun build_speculative {check, token} options tc project base_context plan keys toolchain_key run_dir view name on_outline observe_child ahead node =
   let
     val root = Base.project_artifact_root project
     val policy = LocalBuild.speculative_policy (TheoryActions.checkpoint_policy_for_node options project node)
@@ -189,7 +189,7 @@ fun build_speculative options tc project base_context plan keys toolchain_key ru
         val generated_metadata =
           LocalBuild.with_outline_watch stage (fn () => on_outline stage)
             (fn () =>
-                LocalBuild.run_theory_action_checkpoints (fn () => ()) (fn () => ()) observe_child NONE NONE (SOME log_dir) false policy tc root checkpoint_root base_context
+                LocalBuild.run_theory_action_checkpoints check token (fn () => ()) observe_child NONE NONE (SOME log_dir) false policy tc root checkpoint_root base_context
                   action {original_source = source_text, script_source = deferred}
                   (LocalBuild.action_checkpoints tc policy checkpoint_root action deferred))
         val _ =
@@ -200,7 +200,8 @@ fun build_speculative options tc project base_context plan keys toolchain_key ru
          generated_metadata = generated_metadata}
       end
   in
-    (case ahead of
+    (check ();
+     case ahead of
          NONE => run ()
        | SOME start => start action stage log_dir run)
     handle e => (Base.remove_tree (Checkpoints.stage_root_at root key); raise e)
@@ -1251,7 +1252,8 @@ fun build_parallel is_settled is_failed dat_hash_cache status options tc project
           if null late then NONE
           else
             SOME (load_ahead_locally
-                    {tc = tc, root = root, plan = plan, base_context = base_context, view = ahead_view, dir = dir,
+                    {check = fn () => (), token = NONE, tc = tc, root = root, plan = plan,
+                     base_context = base_context, view = ahead_view, dir = dir,
                      late = late_nodes, stand_in = stand_in, waiting = fn () => (), observe_child = fn _ => (),
                      arrived = fn parent =>
                        arrived id gen (valOf (List.find (fn (p, _) => p = node_id parent) late))})
@@ -1261,7 +1263,7 @@ fun build_parallel is_settled is_failed dat_hash_cache status options tc project
                 if not (cold_node id) then NotCold
                 else
                   Succeeded
-                    (build_speculative options tc project base_context plan keys toolchain_key run_dir
+                    (build_speculative {check = fn () => (), token = NONE} options tc project base_context plan keys toolchain_key run_dir
                        (if null late then outlines else ahead_view) (Int.toString gen)
                        (publish_theory_outline id gen) (fn _ => ()) ahead node))
         val _ = if null late then () else Base.remove_tree dir

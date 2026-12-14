@@ -18,7 +18,7 @@ structure Cache = HolbuildBuildExecTheoryCache;
 structure Base = HolbuildBuildExecBase;
 val dir = valOf (OS.Process.getEnv "CHILD_TEST_DIR");
 val tc = {holdir = dir, maxheap = NONE, kernel_variant = HolbuildToolchain.StandardKernel};
-val options = {token = NONE, on_lease = fn _ => (), child_time = fn (start : LargeInt.int, stop) => stop - start,
+val options = {token = NONE, wait = true, on_lease = fn _ => (), child_time = fn (start : LargeInt.int, stop) => stop - start,
                tools = NONE, scratch = [], ready = NONE, missing_loads = false};
 val outer = ref Cache.unstarted_child;
 val inner = ref Cache.unstarted_child;

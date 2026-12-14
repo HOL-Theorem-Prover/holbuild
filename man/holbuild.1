@@ -147,6 +147,9 @@ other theories' outputs must be available in the checkout or the local cache.
 Targets with \fBcache = false\fR or \fBalways_reexecute = true\fR require
 the ordinary build command.
 Events are JSON lines on the given descriptor (use 1 for standard output).
+The output event names the manifest for the installed theory and includes
+cutoff metadata bound to that manifest. On a cache hit, the verdict has no
+probe handles and reports null for timings that require a HOL child.
 .BI \-\-control\-fd " N"
 reads JSON control messages from a separate descriptor.
 When given one or more
@@ -330,6 +333,7 @@ Global cache only; no project is needed.
 .TP
 .BI \-\-cache\-limit\-gb " GB"
 Sweep the cache to a size cap instead of applying the retention period.
+The command exits unsuccessfully if it cannot run the sweep.
 Requires
 .BR \-\-cache\-only .
 .TP
