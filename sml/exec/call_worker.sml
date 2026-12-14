@@ -370,7 +370,7 @@ fun admit stop launch =
       in waiting := false; record "ok" finish; launch lease finish end
     fun wait () =
       (require_running stop;
-       case HolbuildMachineMemory.reserve false (fn _ => ()) admitted of
+       case HolbuildMachineMemory.try_reserve_regular admitted of
            SOME outcome => outcome
          | NONE => (OS.Process.sleep (HolbuildMachineMemory.retry_delay ()); wait ()))
   in

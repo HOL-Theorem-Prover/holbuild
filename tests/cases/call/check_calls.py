@@ -258,6 +258,12 @@ for prefix in (supervisor, timing_override):
     assert captured == saved_results, captured
     assert rejected != 0
 
+saved_request = request.read_bytes()
+with call(failed, "once", result_path=result_parent / request.name) as child:
+    rejected = child.wait(timeout=30)
+assert request.read_bytes() == saved_request
+assert rejected != 0
+
 manifest = project / "holproject.toml"
 original_manifest = manifest.with_suffix(".saved")
 manifest.rename(original_manifest)
@@ -270,6 +276,19 @@ try:
 finally:
     manifest.unlink(missing_ok=True)
     original_manifest.rename(manifest)
+
+cooperation = root / "cooperation"
+cooperation.mkdir()
+os.mkfifo(cooperation / "budget")
+with call(
+    failed,
+    "once",
+    "wall=3",
+    command_prefix=("/usr/bin/env", f"HOLBUILD_COOPERATE_DIR={cooperation}"),
+) as child:
+    assert wait_for_file_error(child) != 0
+    check(child, "failed")
+    assert json.loads(record.read_text())["local_hol_starts"] == 0
 
 for sig, mode, status in (
     (signal.SIGTERM, "hang", "cancelled"),

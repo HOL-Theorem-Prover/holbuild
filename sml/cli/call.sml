@@ -27,19 +27,22 @@ fun run toolchain args =
     val override = !destination
     val record_path = Option.getOpt (override, results_path ^ ".command.json")
     val _ = destination := NONE
+    fun aliases_call_file path = aliases (request_path, path) orelse aliases (results_path, path)
     fun check_destination () =
-      if aliases (results_path, record_path)
-      then raise Error "the call command record must have a different path from the results"
+      if aliases_call_file record_path
+      then raise Error "the call command record must be separate from the request and results"
       else ()
     fun check_timing path =
-      if aliases (results_path, path)
-      then raise Error "the call timing log must have a different path from the results"
+      if aliases_call_file path orelse aliases (record_path, path)
+      then raise Error "the call timing log must be separate from the request, results, and command record"
       else
         (if Posix.FileSys.ST.isReg (Posix.FileSys.stat path) then ()
          else raise Error "the call timing log must be a regular file")
         handle e as OS.SysErr (_, SOME code) => if code = Posix.Error.noent then () else raise e
     fun check_outputs () =
-      (check_destination (); Option.app check_timing (HolbuildToolchain.timing_log_path ()))
+      if aliases (request_path, results_path)
+      then raise Error "the call request and results must be separate files"
+      else (check_destination (); Option.app check_timing (HolbuildToolchain.timing_log_path ()))
     val _ = check_outputs ()
     val request =
       (HolbuildCallRequest.parse (HolbuildFileUtil.read_regular_text request_path)
