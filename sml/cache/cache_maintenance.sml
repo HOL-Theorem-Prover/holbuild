@@ -299,26 +299,26 @@ fun auto_project_gc project threshold =
    is resident, so concurrent eviction only makes a later load use source.
    A store whose writer is filling it is skipped; a file is no store. *)
 fun module_cache_families cache =
-  List.map
-    (fn path =>
-       {mtime = Checkpoints.modified_time path,
-        evict = fn () =>
-          let
-            val remove = evict_path HolbuildRemoveTree.remove
-            (* Moved aside under the lock, so that a writer arriving while
-               it is removed starts a new store instead of filling this one. *)
-            fun move_aside () =
-              let val gone = path ^ ".evicted-" ^ HolbuildTempPath.suffix ()
-              in
-                if (FS.rename {old = path, new = gone}; true) handle OS.SysErr _ => false
-                then remove gone else NONE
-              end
-          in
-            if not (FS.isDir path handle OS.SysErr _ => false) then remove path
-            else
-              Base.with_module_store_writer path {busy = fn () => NONE, held = fn _ => move_aside ()}
-          end})
-    (HolbuildCache.children (HolbuildCache.theory_modules_dir cache))
+  let
+    val remove = evict_path HolbuildRemoveTree.remove_strict
+    fun evict path =
+      let
+        (* Moving the store aside lets a new writer start with an empty one. *)
+        fun move_aside lock =
+          if HolbuildFileLock.at_path lock then
+            let val gone = path ^ ".evicted-" ^ HolbuildTempPath.suffix ()
+            in FS.rename {old = path, new = gone}; remove gone end
+          else NONE
+      in
+        if FileStat.isDir (Posix.FileSys.lstat path) then
+          Base.with_module_store_writer path {busy = fn () => NONE, held = move_aside}
+        else remove path
+      end
+      handle e as OS.SysErr _ => if File.missing_entry e then NONE else raise e
+  in
+    map (fn path => {mtime = Checkpoints.modified_time path, evict = fn () => evict path})
+        (HolbuildCache.children (HolbuildCache.theory_modules_dir cache))
+  end
 
 (* A toolchain retired but not yet removed when its remover stopped. *)
 fun toolchain_trash_family strict =

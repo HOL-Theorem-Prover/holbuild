@@ -207,6 +207,10 @@ bad_numbers = ("--max-heap=0", "--jobs=x", "--jobs=999999999999999999999", "--jo
 invalid_options = [(option, "positive integer") for option in bad_numbers]
 invalid_options.append(("--remote-cache=", "remote cache URL must not be empty"))
 for command, code in ((request, 4), (plan_request, 1)):
+    for option in ("--jobs", "--child-charge", "--cache-dir"):
+        result = subprocess.run([*base, option, *command[len(base):]],
+                                capture_output=True, text=True, timeout=15)
+        assert result.returncode == code and not result.stdout and option in result.stderr, result
     for option, detail in invalid_options:
         for argv in ([*command, option], [bin_path, option, *command[1:]]):
             result = subprocess.run(argv, capture_output=True, text=True,
@@ -215,6 +219,12 @@ for command, code in ((request, 4), (plan_request, 1)):
     result = subprocess.run([*command, "--child-charge=32"], capture_output=True, text=True,
                             env={**os.environ, "HOLBUILD_COOPERATE_DIR": ""}, timeout=15)
     assert result.returncode == code and not result.stdout and "--cooperate-dir" in result.stderr, result
+
+Path("run-theory").symlink_to(cache, target_is_directory=True)
+for option in (["--cache-dir", "run-theory"], ["--cache-dir=run-theory"]):
+    argv = [bin_path, *option, *plan_request[len(base):]]
+    result = subprocess.run(argv, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0 and json.loads(result.stdout)["nodes"][-1]["input_key"] == parent, result
 
 reader, writer = os.pipe()
 os.close(reader)
@@ -411,9 +421,17 @@ installed_parent = parent_dat.read_bytes()
 strict = run("MiddleTheory", middle, "--check-only", "--tactic-timeout", "1", expected=3)
 assert strict[-1]["type"] == "failed" and strict[-1]["missing"] == [f"theory {parent}"], strict
 assert parent_dat.read_bytes() == installed_parent
-late_strict = late_run(3, "--tactic-timeout", "1", use_outline=False)
-assert late_strict[-1]["type"] == "abandoned", late_strict
-assert not any(event["type"] in ("outline_ready", "verdict", "outputs") for event in late_strict), late_strict
+outline_manifest = cache / "actions" / outline / "manifest"
+assert b"proof-timeout=2.5" in outline_manifest.read_bytes().splitlines()
+child_dat = Path(plan["MiddleTheory"]["stem"] + ".dat")
+child_manifest = cache / "actions" / middle / "manifest"
+previous = (child_dat.read_bytes(), child_manifest.read_bytes())
+for use_outline in (False, True):
+    late_strict = late_run(3, "--tactic-timeout", "1", use_outline=use_outline)
+    assert [e["type"] for e in late_strict] == ["deps_loaded", "abandoned"], late_strict
+    assert (child_dat.read_bytes(), child_manifest.read_bytes()) == previous
+allowed = late_run(0, "--tactic-timeout", "1", "--allow-cache-timeout-discrepancy")
+assert allowed[-1]["type"] == "outputs", allowed
 assert run("MiddleTheory", middle, "--check-only", "--tactic-timeout", "1",
            "--allow-cache-timeout-discrepancy")[-1]["ok"]
 assert "proof_timeout=2.5" in metadata.read_text().splitlines(), metadata.read_text()
@@ -529,6 +547,23 @@ if Path(holdir, "tools-poly/poly/theory_modules.ML").is_file():
     needs = {e["key"] for e in tool_events if e["type"] == "module_need" and e["name"].startswith("Middle-")}
     writes = [e for e in tool_events if e["type"] == "module_written" and e["key"] in needs]
     assert writes and all(Path(e["path"]).is_file() for e in writes), (needs, diagnostics)
+    middle_module = writes[0]
+    parent_module = next(e for e in tool_events
+                         if e["type"] == "module_written" and Path(e["path"]).name.startswith("Parent-"))
+    Path(middle_module["path"]).unlink()
+
+    def evict_before_writer(e):
+        if e["type"] == "module_need" and e["key"] == middle_module["key"]:
+            Path(parent_module["path"]).unlink()
+        return answer(e)
+
+    code, events, diagnostics = controlled(
+        "ChildTheory", child, "--force=theory", "--tool-cache-dir", str(tool_cache),
+        "--scratch-input", str(scratch), react=evict_before_writer)
+    assert code == 0, (code, events, diagnostics)
+    assert any(e["type"] == "module_need" and e["key"] == middle_module["key"] for e in events), events
+    assert not any(e["type"] == "module_need" and e["key"] == parent_module["key"] for e in events), events
+    assert parent_module in events and Path(parent_module["path"]).is_file(), events
 
 script = Path("src/ParentScript.sml")
 original_script = script.read_text()
@@ -563,22 +598,31 @@ assert failed[-2]["type"] == "verdict" and not failed[-2]["ok"], failed
 assert failed[-1]["kind"] == "proof", failed
 
 memory_events = temp / "memory.events"
-memory_events.write_text("oom_kill 0\n")
-script.write_text(original_script + '''
+shared_counter_bump = '''
 val _ = let
   val events = TextIO.openOut (valOf (OS.Process.getEnv "HOLBUILD_TEST_MEMORY_EVENTS"))
 in
   TextIO.output (events, "oom_kill 1\\n");
-  TextIO.closeOut events;
-  raise Fail "nested child failed"
+  TextIO.closeOut events
 end;
-''')
-memory_plan = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "ParentTheory"]))
-result = subprocess.run(args("ParentTheory", memory_plan["nodes"][-1]["input_key"], "--force=theory"),
-                        env={**os.environ, "HOLBUILD_TEST_MEMORY_EVENTS": str(memory_events)},
-                        capture_output=True, text=True, timeout=30)
-assert result.returncode == 2, result
-memory = [json.loads(line) for line in result.stdout.splitlines()]
-assert memory[-2]["type"] == "verdict" and memory[-2]["failure"] == "memory", memory
-assert memory[-1]["kind"] == "memory" and memory[-1]["memory_cause"] == "kernel-oom", memory
+'''
+oom_cases = (
+    (shared_counter_bump, 'raise Fail "ordinary child failure"', 1, "proof", None),
+    (shared_counter_bump,
+     "Posix.Process.kill (Posix.Process.K_PROC (Posix.ProcEnv.getpid ()), Posix.Signal.kill)",
+     3, "infra", None),
+    ("", 'raise Fail "Run out of store"', 2, "memory", "poly-out-of-store"),
+)
+for prelude, failure, expected, kind, cause in oom_cases:
+    memory_events.write_text("oom_kill 0\n")
+    script.write_text(original_script + prelude + f"\nval _ = {failure};\n")
+    key = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "ParentTheory"]))["nodes"][-1]["input_key"]
+    result = subprocess.run(args("ParentTheory", key, "--force=theory"),
+                            env={**os.environ, "HOLBUILD_TEST_MEMORY_EVENTS": str(memory_events)},
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == expected, result
+    events = [json.loads(line) for line in result.stdout.splitlines()]
+    assert events[-1]["kind"] == kind and events[-1]["memory_cause"] == cause, events
+    if expected in (1, 2):
+        assert events[-2]["type"] == "verdict" and events[-2]["failure"] == kind, events
 PY

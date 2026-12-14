@@ -123,7 +123,7 @@ fun parse_global_options reject args =
     ({holdir = !holdir, source_dir = !source_dir, cache_dir = !cache_dir,
       remote_cache = !remote_cache, jobs = !jobs, maxheap = !maxheap,
       prefetch_concurrency = !prefetch_concurrency, json = !json, verbosity = !verbosity},
-     rest, List.concat (List.filter (fn group => group <> ["--json"]) taken))
+     rest, taken)
   end
 
 fun parse_cooperation_options reject args =
@@ -140,7 +140,27 @@ fun parse_cooperation_options reject args =
         | _ => Keep (dir, mem, charge)
   in
     let val (options, rest, taken) = scan_options reject parse (NONE, NONE, NONE) args
-    in (options, rest, List.concat taken) end
+    in (options, rest, taken) end
+  end
+
+fun machine_command command = command = "plan" orelse command = "run-theory"
+
+(* A separate option operand can look like the command. An explicit command
+   later on disambiguates it, as does writing the operand with "=". *)
+fun missing_machine_operand groups remaining args =
+  let
+    fun candidate [_, command] = machine_command command
+      | candidate _ = false
+    fun consumed group = List.exists (fn taken => taken = group) groups
+    fun leading (flag :: command :: rest) =
+          if consumed [flag, command] then
+            if machine_command command then SOME (flag, command) else leading rest
+          else if consumed [flag] then leading (command :: rest) else NONE
+      | leading _ = NONE
+    val explicit = case remaining of command :: _ => List.exists (fn name => name = command) HolbuildNames.command_names
+                                   | [] => false
+  in
+    if explicit orelse not (List.exists candidate groups) then NONE else leading args
   end
 
 fun configure_cooperation dir budget_mb charge_mb maxheap =

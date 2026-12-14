@@ -7,8 +7,9 @@ ROOT=${HOLBUILD_ROOT:-$(cd "$SCRIPT_DIR/../../.." && pwd)}
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
 tmp=$(make_temp_dir)
-trap 'cleanup_temp_dir "$tmp" "$?"' EXIT
+trap 'cleanup_test_server "$tmp" "${server_pid:-}" "$?"' EXIT
 export HOLBUILD_CACHE="$tmp/cache"
+start_remote_cache_server "$tmp/remote" "$tmp/server"
 
 cat > "$tmp/records.sml" <<'SML'
 use "sml/holbuild-script.sml";
@@ -29,14 +30,19 @@ val _ = Cache.publish_cache_manifest root k1 "DemoTheory" (file "fixture.sig")
   NONE [] ["ParentTheory"] ["HelperLib"] (SOME 10.0);
 val _ = Cache.alias_theory_cache root
   {old_key = k1, new_key = k2, manifest = valOf (HolbuildCache.get_action root k1)};
+val remote = HolbuildRemoteCache.remote (valOf (OS.Process.getEnv "HOLBUILD_RECORD_FIXTURE_REMOTE"));
+val _ = HolbuildBuildExecWorkerRun.publish_early_cutoff remote k2 k1;
+val _ = HolbuildFileUtil.write_text (file "cutoff-pair")
+  (valOf (HolbuildRemoteCache.get_action remote k2));
 SML
-(cd "$ROOT" && HOLBUILD_RECORD_FIXTURE_DIR="$tmp" \
+(cd "$ROOT" && HOLBUILD_RECORD_FIXTURE_DIR="$tmp" HOLBUILD_RECORD_FIXTURE_REMOTE="$remote_url" \
   "${HOLBUILD_POLY:-poly}" -q --error-exit --script "$tmp/records.sml")
 first=$(printf '1%.0s' {1..64})
 alias=$(printf '2%.0s' {1..64})
 cmp "$SCRIPT_DIR/manifest.golden" "$HOLBUILD_CACHE/actions/$first/manifest"
 cmp "$SCRIPT_DIR/cutoff.golden" "$HOLBUILD_CACHE/actions/$first/cutoff"
 cmp "$SCRIPT_DIR/alias.golden" "$HOLBUILD_CACHE/actions/$alias/manifest"
+cmp "$SCRIPT_DIR/cutoff-pair.golden" "$tmp/cutoff-pair"
 
 python3 - "$HOLBUILD_BIN" "$HOLBUILD_CACHE" "$first" "$alias" "$SCRIPT_DIR/../../lib/exec_action.sh" <<'PY'
 import fcntl
@@ -77,6 +83,22 @@ blocked.mkdir()
 (blocked / "locks").touch()
 result = subprocess.run([*command, "--cache-dir", str(blocked)], capture_output=True, timeout=10)
 assert result.returncode != 0, result
+
+module_cache = cache.parent / "module-cache"
+module_root = module_cache / "theory-modules"
+module_root.mkdir(parents=True)
+overlong = module_root / ("a" * os.pathconf(module_root, "PC_NAME_MAX"))
+overlong.mkdir()
+(overlong / "Parent-module.pmo").write_text("module with an overlong retirement name")
+os.utime(overlong, (1, 1))
+healthy = module_root / "healthy"
+healthy.mkdir()
+with (healthy / "Middle-module.pmo").open("wb") as module:
+    module.truncate(2 << 30)
+result = subprocess.run([exe, "--cache-dir", str(module_cache), "gc", "--cache-only",
+                         "--cache-limit-gb", "1", "--cache-min-free-gb", "0"],
+                        capture_output=True, text=True, timeout=10)
+assert result.returncode != 0 and "File name too long" in result.stderr, result
 
 manifest = cache / "actions" / first / "manifest"
 for key in (first, alias):

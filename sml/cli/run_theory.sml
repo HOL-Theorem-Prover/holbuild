@@ -192,7 +192,6 @@ local
       fun observe value = observation := value
       fun use_log dir =
         (observe (ref Cache.unstarted_child); log := Storage.current_build_log dir)
-      val oom = Diagnostics.cgroup_oom_kills ()
       val notified = ref false
       val emit_lock = Mutex.mutex ()
       fun locked f =
@@ -597,8 +596,8 @@ local
                 val {started, outcome} = !(!observation)
                 val detail = Schedule.build_error_message e
               in
-                if isSome started then Diagnostics.classify_run_failure (Option.map #status outcome) root (!log) oom detail
-                else Diagnostics.classify_run_failure_with_logs (false, NONE) root [] oom detail
+                if isSome started then Diagnostics.classify_run_failure (Option.map #status outcome) root (!log) [] detail
+                else Diagnostics.classify_run_failure_with_logs (false, NONE) root [] [] detail
               end
       fun report_failure (e as Wire.EventOutput _) = raise e
         | report_failure e =

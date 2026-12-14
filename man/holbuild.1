@@ -175,8 +175,10 @@ provides a directory to the theory script.
 Repeat
 .BI \-\-scratch\-input " FILE"
 to supply additional scratch files.
-Exit status is 0 for success, 1 for a final failure, 2 for memory exhaustion,
+Exit status is 0 for success, 1 for a final failure, 2 for HOL heap exhaustion,
 3 for a retryable failure or an abandoned run, and 4 for a rejected request.
+A child killed without a diagnostic gives exit status 3. A shared cgroup's
+OOM counter cannot identify the child that was killed.
 .TP
 .B execution\-plan \fITHEORY\fR:[\fIKIND\fR:]\fINAME\fR
 Print the proof-step execution plan for a theorem or an explicit termination proof.

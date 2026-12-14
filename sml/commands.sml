@@ -127,13 +127,19 @@ fun main raw_args =
        else ()
      val invalid = ref NONE
      fun remember_error msg = if isSome (!invalid) then () else invalid := SOME msg
-     val ((cooperate_dir, machine_max_mem, child_charge), raw_args, cooperation_args) =
+     val ((cooperate_dir, machine_max_mem, child_charge), remaining, cooperation_groups) =
        Options.parse_cooperation_options remember_error raw_args
-     val (options, args, global_args) = Options.parse_global_options remember_error raw_args
+     val (options, args, global_groups) = Options.parse_global_options remember_error remaining
+     val missing = Options.missing_machine_operand (cooperation_groups @ global_groups) args raw_args
+     val command = case missing of SOME (_, command) => command
+                                 | NONE => (case args of command :: _ => command | [] => "build")
      val _ = HolbuildStatus.set_json_mode
-       (#json options andalso (case args of "plan" :: _ => false | "run-theory" :: _ => false | _ => true))
-     val reject = case args of "run-theory" :: _ => HolbuildCliRunTheory.reject | _ => err
+       (#json options andalso not (Options.machine_command command))
+     val reject = if command = "run-theory" then HolbuildCliRunTheory.reject else err
+     val _ = Option.app (fn (flag, name) => reject (flag ^ " requires a value before " ^ name)) missing
      val _ = Option.app reject (!invalid)
+     val cooperation_args = List.concat cooperation_groups
+     val global_args = List.concat (List.filter (fn group => group <> ["--json"]) global_groups)
      val identity_context =
        [Int.toString (length cooperation_args), Int.toString (length global_args)] @
        cooperation_args @ global_args

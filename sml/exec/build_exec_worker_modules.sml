@@ -893,7 +893,8 @@ fun write_missing_modules transport root tc ({expected, theories, base_theories}
       ", output = " ^ HolbuildToolchain.sml_string output ^
       ", limit = " ^ Int.toString (module_writer_limit ()) ^ "};"
     val expected_names = map #1 expected
-    val installed = ref []
+    val installed = ref 0
+    val installed_keys = ref []
     val killed = ref false
     fun move_marker file =
       if file = Shared.module_store_unsupported orelse
@@ -955,13 +956,12 @@ fun write_missing_modules transport root tc ({expected, theories, base_theories}
        again a module it refused; the store keeps the one it has. *)
     fun fill () =
       let
+        val missing = missing_now ()
         val keys = module_remote_keys root tc missing
-          handle e => (Base.warn ("theory modules not fetched: " ^ General.exnMessage e); [])
-        val _ =
-          case transport of
-              LocalModules _ => ()
-            | RemoteModules remote =>
-          (let
+          handle e as Thread.Interrupt => raise e
+               | e => (Base.warn ("theory modules not fetched: " ^ General.exnMessage e); [])
+        fun fetch remote =
+          let
             val {probes, installed, ...} =
               fetch_published_modules remote
                 {store = store, staging = output, wanted = keys,
@@ -970,8 +970,12 @@ fun write_missing_modules transport root tc ({expected, theories, base_theories}
             probed := probes;
             fetched := installed
           end
-          handle e => Base.warn ("theory modules not fetched: " ^ General.exnMessage e))
-        val still = missing_now ()
+          handle e as Thread.Interrupt => raise e
+               | e => Base.warn ("theory modules not fetched: " ^ General.exnMessage e)
+        val still =
+          case transport of
+              LocalModules _ => missing
+            | RemoteModules remote => (fetch remote; missing_now ())
         fun store_written () =
           let
             val report_file = OS.Path.concat (output, module_writer_report)
@@ -1007,14 +1011,15 @@ fun write_missing_modules transport root tc ({expected, theories, base_theories}
                     converge_modules remote {store = store, staging = output, modules = keyed,
                                               deadline = Time.+ (deadline, module_publish_grace)}
                 | LocalModules _ =>
-                    let fun install (file, _) =
+                    let fun install (file, key) =
                           if install_module store {src = OS.Path.concat (output, file), name = file}
-                          then SOME file else NONE
-                    in {installed = List.mapPartial install keyed, won = [], published = 0} end
-            val _ = installed := unkeyed @ #installed result
+                          then SOME (file, key) else NONE
+                        val files = List.mapPartial install keyed
+                    in installed_keys := files; {installed = map #1 files, won = [], published = 0} end
+            val _ = installed := length unkeyed + length (#installed result)
             val _ = fetched := !fetched + length (#won result)
             val _ = published := #published result
-            val added = !installed @ #won result
+            val added = unkeyed @ #installed result @ #won result
             (* Convergence may leave a module uninstalled (no time, a
                failed fetch) whose name a restore stored meanwhile. *)
             val (existing, unstored) =
@@ -1028,7 +1033,7 @@ fun write_missing_modules transport root tc ({expected, theories, base_theories}
                     in List.partition (fn (_, part) => Binaryset.member (parts, part)) unstored end
           in
             run := WriterRan {report = report, killed = !killed, outputs = length outputs, discarded = map #1 discarded,
-                              installed = length (!installed), existing = length existing,
+                              installed = !installed, existing = length existing,
                               other = length other, absent = map #1 absent, won = length (#won result)}
           end
       in
@@ -1047,7 +1052,7 @@ fun write_missing_modules transport root tc ({expected, theories, base_theories}
          held = fn lock => if HolbuildFileLock.at_path lock then fill () else run := WriterNotRun "locked"}
       handle e as Thread.Interrupt => raise e
            | e => Base.warn ("theory modules not written: " ^ General.exnMessage e);
-    {installed = !installed, missing = length missing, probed = !probed, fetched = !fetched,
+    {installed = !installed, installed_keys = !installed_keys, missing = length missing, probed = !probed, fetched = !fetched,
      published = !published, trace = module_store_trace {files = !listing, expected = expected_names, run = !run}}
   end
 
@@ -1065,10 +1070,7 @@ fun local_module_store token root tc wanted {need, written} =
       fun prepare () =
         let val cone as {expected, ...} = expected_modules (fn _ => NONE) root tc wanted
         in (cone, module_remote_keys root tc (missing_modules (listing ()) expected)) end
-      fun notify keys file =
-        case List.find (fn (name, _) => theory_part file = SOME name) keys of
-            SOME (_, key) => written (key, OS.Path.concat (store, file))
-          | NONE => ()
+      fun notify (file, key) = written (key, OS.Path.concat (store, file))
     in
       case module_attempt prepare of
           NONE => (fn () => ())
@@ -1076,24 +1078,24 @@ fun local_module_store token root tc wanted {need, written} =
             let
               val _ = List.app need keys
               fun finish () =
-                #installed (write_missing_modules (LocalModules token) root tc cone (Time.+ (Time.now (), module_writer_budget)))
+                #installed_keys (write_missing_modules (LocalModules token) root tc cone (Time.+ (Time.now (), module_writer_budget)))
             in
-              fn () => Option.app (List.app (notify keys)) (module_attempt finish)
+              fn () => Option.app (List.app notify) (module_attempt finish)
             end
     end
 
 fun no_module_write why =
-  {installed = [], missing = 0, probed = 0, fetched = 0, published = 0,
+  {installed = 0, installed_keys = [], missing = 0, probed = 0, fetched = 0, published = 0,
    trace = " modules_writer=none:" ^ why}
 
 fun module_write_result preparation_ms f =
   let
     val started = Time.now ()
-    val {installed, missing, probed, fetched, published, trace} =
+    val {installed, missing, probed, fetched, published, trace, ...} =
       getOpt (module_attempt f, no_module_write "failed")
   in
     {ms = preparation_ms + Time.toMilliseconds (Time.- (Time.now (), started)),
-     installed = length installed, missing = missing,
+     installed = installed, missing = missing,
      probed = probed, fetched = fetched, published = published, trace = trace}
   end
 
@@ -1121,7 +1123,7 @@ fun prepare_module_writer remote tc cone =
       module_write_result preparation_ms (fn () =>
         if not (Shared.module_writer_supported tc) then no_module_write "unsupported"
         else if stage then write_missing_modules (RemoteModules remote) root tc (refresh_base_theories tc expectations) deadline
-        else {installed = [], missing = length missing, probed = 0, fetched = 0, published = 0,
+        else {installed = 0, installed_keys = [], missing = length missing, probed = 0, fetched = 0, published = 0,
               trace = module_store_trace {files = files, expected = map #1 expected, run = not_worth missing}})
   in
     {inputs = if stage then SOME (List.concat (List.mapPartial sources theories)) else NONE, write = write}
