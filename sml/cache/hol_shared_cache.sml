@@ -1104,17 +1104,11 @@ fun ensure_built_with_kernel jobs req =
   end
 
 
-fun child_names dir =
-  let
-    val stream = FS.openDir dir
-    fun loop acc =
-      case FS.readDir stream of
-          NONE => rev acc
-        | SOME name => loop (if name = "." orelse name = ".." then acc else name :: acc)
-  in
-    (loop [] before FS.closeDir stream) handle e => (FS.closeDir stream; raise e)
-  end
-  handle OS.SysErr _ => []
+fun child_names strict dir =
+  HolbuildFileUtil.directory_names dir
+  handle e as OS.SysErr (msg, _) =>
+    if not strict orelse HolbuildFileUtil.missing_entry e then []
+    else die ("could not list toolchain cache directory " ^ dir ^ ": " ^ msg)
 
 (* 40-character keys are toolchains from before the SHA-256 keys; they are
    never used again, but GC still collects them. *)
@@ -1193,9 +1187,9 @@ fun gc_entry cutoff k =
             handle e => (release_lock build_lock; raise e)
           end
 
-fun toolchain_trash () =
-  List.map (fn name => Path.concat(trash_dir (), name)) (child_names (trash_dir ()))
+fun toolchain_trash strict =
+  List.map (fn name => Path.concat(trash_dir (), name)) (child_names strict (trash_dir ()))
 
-fun toolchain_keys () = List.filter is_toolchain_key (child_names (toolchains_dir ()))
+fun toolchain_keys strict = List.filter is_toolchain_key (child_names strict (toolchains_dir ()))
 
 end

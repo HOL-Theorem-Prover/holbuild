@@ -58,25 +58,9 @@ fun link_or_copy request = HolbuildFSCacheBackend.link_or_copy request
 
 fun children dir =
   if not (File.path_exists dir) then []
-  else
-    let
-      val stream = FS.openDir dir
-      fun loop acc =
-        case FS.readDir stream of
-            NONE => rev acc
-          | SOME name =>
-            if name = "." orelse name = ".." then loop acc
-            else loop (Path.concat(dir, name) :: acc)
-      val result = loop [] handle e => (FS.closeDir stream; raise e)
-    in
-      FS.closeDir stream;
-      result
-    end
+  else map (fn name => Path.concat (dir, name)) (File.directory_names dir)
 
 fun is_link path = FS.isLink path handle OS.SysErr _ => false
-
-fun missing_entry (OS.SysErr (_, SOME err)) = err = Posix.Error.noent
-  | missing_entry _ = false
 
 fun remove_error path msg = Error ("failed to remove cache path: " ^ path ^ ": " ^ msg)
 
@@ -109,7 +93,7 @@ fun is_dir_entry path = not (is_link path) andalso File.is_dir path
    caches. An entry that has already disappeared counts as removed. *)
 fun remove_file path =
   FS.remove path
-  handle e as OS.SysErr (msg, _) => if missing_entry e then () else raise remove_error path msg
+  handle e as OS.SysErr (msg, _) => if File.missing_entry e then () else raise remove_error path msg
 
 fun remove_tree path =
   (check_safe path;
@@ -266,7 +250,7 @@ fun action_modified action_dir =
 
 fun entry_exists path =
   ((ignore (Posix.FileSys.lstat path); true)
-   handle e => if missing_entry e then false else raise e)
+   handle e => if File.missing_entry e then false else raise e)
 
 fun collect_live_actions cutoff root candidates =
   let
@@ -283,7 +267,7 @@ fun collect_live_actions cutoff root candidates =
       in
         (with_manifest_mutation root HolbuildCacheBackend.Stale (fn () => FS.rename {old = action_dir, new = tombstone});
          defer_tree tombstone)
-        handle e => if missing_entry e andalso not (entry_exists action_dir) then () else raise e
+        handle e => if File.missing_entry e andalso not (entry_exists action_dir) then () else raise e
       end
     fun one (action_dir, (candidates, removed)) =
       case action_modified action_dir of
@@ -370,10 +354,10 @@ fun sweep_blobs cutoff candidates paths =
     0
 
 fun gc_toolchains cutoff =
-  (gc_toolchain_stage "toolchain-trash" (HolbuildHolSharedCache.toolchain_trash ())
+  (gc_toolchain_stage "toolchain-trash" (HolbuildHolSharedCache.toolchain_trash false)
      (fn (path, ()) => (HolbuildHolSharedCache.remove_unlocked_tree path; ((), true)))
      ();
-   gc_toolchain_stage "toolchains" (HolbuildHolSharedCache.toolchain_keys ())
+   gc_toolchain_stage "toolchains" (HolbuildHolSharedCache.toolchain_keys false)
      (fn (k, {removed, busy}) =>
          case HolbuildHolSharedCache.gc_entry cutoff k of
              HolbuildHolSharedCache.GcRemoved => ({removed = removed + 1, busy = busy}, true)

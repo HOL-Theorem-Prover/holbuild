@@ -58,6 +58,20 @@ for conflicting in ("--clean-only", "--toolchains-only"):
 assert subprocess.run([exe, "gc", "--cache-only", "--cache-limit-gb", "-1"],
                       capture_output=True).returncode != 0
 
+floor_cache = cache.parent / "floor-cache"
+disk = os.statvfs(floor_cache.parent)
+floor_gb = disk.f_blocks * disk.f_frsize // (1 << 30) + 1
+result = subprocess.run([exe, "--cache-dir", str(floor_cache), "gc", "--cache-only",
+                         "--cache-limit-gb", "1", "--cache-min-free-gb", str(floor_gb)],
+                        capture_output=True, text=True, timeout=10)
+assert result.returncode != 0 and "GB free-space floor" in result.stderr, result
+
+bad_root = cache.parent / "unmeasurable-cache"
+bad_root.mkdir()
+(bad_root / "checkpoint-store").symlink_to("checkpoint-store")
+result = subprocess.run([*command, "--cache-dir", str(bad_root)], capture_output=True, text=True, timeout=10)
+assert result.returncode != 0 and "checkpoint-store" in result.stderr, result
+
 blocked = cache.parent / "blocked-cache"
 blocked.mkdir()
 (blocked / "locks").touch()

@@ -6,6 +6,7 @@ local
   structure FS = OS.FileSys
   structure Path = OS.Path
   structure Base = HolbuildBuildExecBase
+  structure File = HolbuildFileUtil
 in
 
 fun stage_root_at root input_key = Path.concat(Path.concat(root, ".holbuild/stage"), input_key)
@@ -105,37 +106,28 @@ fun remove_deps_checkpoint_descendants base deps_key =
   (remove_theorem_checkpoints_for_deps base deps_key;
    remove_declaration_checkpoints_for_deps base deps_key)
 
-val path_exists = HolbuildFileUtil.path_exists
+val path_exists = File.path_exists
 
+fun list_children dir = map (fn name => Path.concat (dir, name)) (File.directory_names dir)
 fun children dir =
-  if not (path_exists dir) then []
-  else
-    let
-      val stream = FS.openDir dir
-      fun loop acc =
-        case FS.readDir stream of
-            NONE => rev acc
-          | SOME name =>
-              if name = "." orelse name = ".." then loop acc
-              else loop (Path.concat(dir, name) :: acc)
-      val result = loop [] handle e => (FS.closeDir stream; raise e)
-    in
-      FS.closeDir stream;
-      result
-    end
+  if path_exists dir then list_children dir else []
 
 fun file_size path = FS.fileSize path handle OS.SysErr _ => 0
 
-fun tree_bytes_with count path =
+fun measure_tree strict count path =
   let val st = Posix.FileSys.lstat path
   in
     if Posix.FileSys.ST.isLink st then 0
     else if Posix.FileSys.ST.isDir st then
-      List.foldl (fn (child, total) => total + tree_bytes_with count child) (0 : Position.int) (children path)
+      List.foldl (fn (child, total) => total + measure_tree strict count child)
+        (0 : Position.int) (list_children path)
     else count st
   end
-  handle OS.SysErr _ => 0
+  handle e as OS.SysErr (msg, _) =>
+    if not strict orelse File.missing_entry e then 0
+    else raise Base.Error ("could not measure cache path " ^ path ^ ": " ^ msg)
 
+fun tree_bytes_with count = measure_tree false count
 val tree_bytes = tree_bytes_with Posix.FileSys.ST.size
 
 fun modified_time path = FS.modTime path handle OS.SysErr _ => Time.zeroTime

@@ -36,7 +36,7 @@ fun checkpoint_cache_families families =
                            if Checkpoints.checkpoint_family_root_exists base then NONE else SOME bytes)})
     families
 
-fun toolchain_cache_families () =
+fun toolchain_cache_families strict =
   let
     (* Any cutoff after now makes every entry stale, so gc_entry removes it
        unless a process holds its usage lease. *)
@@ -50,7 +50,7 @@ fun toolchain_cache_families () =
            else NONE
          end}
   in
-    List.map family (HolbuildHolSharedCache.toolchain_keys ())
+    List.map family (HolbuildHolSharedCache.toolchain_keys strict)
   end
 
 fun by_age families = Checkpoints.sort_by_mtime_ascending (fn ({mtime, ...} : cache_family) => mtime) families
@@ -325,19 +325,28 @@ fun module_cache_families cache =
     (HolbuildCache.children (HolbuildCache.theory_modules_dir cache))
 
 (* A toolchain retired but not yet removed when its remover stopped. *)
-fun toolchain_trash_family () =
+fun toolchain_trash_family strict =
   {mtime = Time.zeroTime,
    evict = fn () =>
-     SOME (evict_paths HolbuildHolSharedCache.remove_unlocked_tree (HolbuildHolSharedCache.toolchain_trash ()))}
+     SOME (evict_paths HolbuildHolSharedCache.remove_unlocked_tree (HolbuildHolSharedCache.toolchain_trash strict))}
+
+fun measurement_failed strict path fallback e =
+  if not strict orelse File.missing_entry e then fallback
+  else raise Base.Error ("could not measure cache path " ^ path ^ ": " ^ General.exnMessage e)
 
 (* A linked toolchain cache belongs to its target's owner, not this cap. *)
-fun toolchains_owned_by_cache () =
+fun toolchains_owned_by_cache strict =
   let val dir = HolbuildHolSharedCache.toolchains_dir ()
-  in File.path_exists dir andalso not (Posix.FileSys.ST.isLink (Posix.FileSys.lstat dir)) end
-  handle OS.SysErr _ => false
+  in
+    not (Posix.FileSys.ST.isLink (Posix.FileSys.lstat dir))
+    handle e as OS.SysErr _ => measurement_failed strict dir false e
+  end
 
 (* Follow other configured root aliases, but never links found inside a tree. *)
-fun cache_root_bytes path = Checkpoints.tree_bytes (FS.fullPath path) handle OS.SysErr _ => 0
+fun cache_root_bytes strict path =
+  (if strict then ignore (Posix.FileSys.stat path) else ();
+   Checkpoints.measure_tree strict Posix.FileSys.ST.size (FS.fullPath path))
+  handle e as OS.SysErr _ => measurement_failed strict path 0 e
 
 fun cache_root_id path =
   case Checkpoints.file_id path of
@@ -346,9 +355,9 @@ fun cache_root_id path =
         SysWord.toString (Posix.FileSys.devToWord dev) ^ ":" ^
         SysWord.toString (Posix.FileSys.inoToWord ino)
 
-fun worker_cache_roots cache =
+fun worker_cache_roots strict cache =
   let
-    fun tree name path = {name = name, id = fn () => cache_root_id path, measure = fn () => cache_root_bytes path}
+    fun tree name path = {name = name, id = fn () => cache_root_id path, measure = fn () => cache_root_bytes strict path}
     fun toolchain_id () =
       let val path = HolbuildHolSharedCache.toolchains_dir ()
       in
@@ -356,11 +365,14 @@ fun worker_cache_roots cache =
         then "excluded" else cache_root_id path
       end
     fun toolchain_bytes () =
-      if not (toolchains_owned_by_cache ()) then 0 else
-        List.foldl (fn (path, total) => total + Checkpoints.tree_bytes path)
-                   (0 : Position.int) (HolbuildHolSharedCache.toolchain_trash ()) +
-        List.foldl (fn (k, total) => total + Checkpoints.tree_bytes (HolbuildHolSharedCache.entry_dir_for_key k))
-                   (0 : Position.int) (HolbuildHolSharedCache.toolchain_keys ())
+      let
+        val measure = Checkpoints.measure_tree strict Posix.FileSys.ST.size
+        fun sum paths = List.foldl (fn (path, total) => total + measure path) (0 : Position.int) paths
+      in
+        if not (toolchains_owned_by_cache strict) then 0
+        else sum (HolbuildHolSharedCache.toolchain_trash strict) +
+             sum (map HolbuildHolSharedCache.entry_dir_for_key (HolbuildHolSharedCache.toolchain_keys strict))
+      end
   in
     [tree "store" (Checkpoints.share_store cache), {name = "toolchain", id = toolchain_id, measure = toolchain_bytes},
      tree "actions" (HolbuildCache.actions_dir cache), tree "blobs" (HolbuildCache.blobs_dir cache),
@@ -373,8 +385,8 @@ fun worker_cache_roots cache =
    evictable cache. *)
 fun enforce_worker_cache_cap strict {cache, checkpoint_root, limit_bytes, reserve_bytes, min_free_bytes, refresh} =
   let
-    fun private_bytes () = cache_root_bytes checkpoint_root
-    val roots = worker_cache_roots cache
+    fun private_bytes () = cache_root_bytes strict checkpoint_root
+    val roots = worker_cache_roots strict cache
     fun root_ids () = map (fn {id, ...} => id ()) roots
     fun sum sizes = List.foldl (op +) (0 : Position.int) sizes
     val target = limit_bytes - reserve_bytes
@@ -390,7 +402,7 @@ fun enforce_worker_cache_cap strict {cache, checkpoint_root, limit_bytes, reserv
         case HolbuildCacheTransfer.disk_free cache of
             NONE => if strict then raise Base.Error "could not determine free space for the cache sweep" else 0
           | SOME {bytes = free, inodes} =>
-              if free >= min_free_bytes andalso (case inodes of SOME n => n >= 65536 | NONE => true) then 0
+              if free >= min_free_bytes andalso (strict orelse (case inodes of SOME n => n >= 65536 | NONE => true)) then 0
               else
                 let val buffer = Checkpoints.gb_to_bytes 8
                 in LargeInt.max (buffer, min_free_bytes + buffer - free) end
@@ -520,8 +532,8 @@ fun enforce_worker_cache_cap strict {cache, checkpoint_root, limit_bytes, reserv
                     let
                       val families =
                         timed "families" (fn () =>
-                          by_age (kind "toolchain" (if toolchains_owned_by_cache () then
-                                                      toolchain_trash_family () :: toolchain_cache_families () else []) @
+                          by_age (kind "toolchain" (if toolchains_owned_by_cache strict then
+                                                      toolchain_trash_family strict :: toolchain_cache_families strict else []) @
                                   kind "checkpoint" (checkpoint_cache_families (Checkpoints.collect_checkpoint_families checkpoint_root)) @
                                   kind "store" (store_cache_families cache) @ kind "module" (module_cache_families cache)))
                     in

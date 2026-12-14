@@ -10,7 +10,7 @@ datatype 'a flag_action =
 
 (* Keep the original argument for pass-through and diagnostics. Each scan
    decides which spellings it accepts and runs its handlers in argument order. *)
-fun scan_options missing_value parse initial args =
+fun scan_options reject parse initial args =
   let
     fun loop state kept taken [] = (state, rev kept, rev taken)
       | loop state kept taken (arg :: rest) =
@@ -26,14 +26,17 @@ fun scan_options missing_value parse initial args =
                 end
               else (arg, NONE)
           in
-            case parse state (name, value, arg) of
+            case (parse state (name, value, arg) handle Error msg => (reject msg; Consume state)) of
                 Keep next => loop next (arg :: kept) taken rest
               | Consume next => loop next kept ([arg] :: taken) rest
               | ReadValue (missing, read) =>
-                  (case (value, rest) of
-                       (SOME text, _) => loop (read text) kept ([arg] :: taken) rest
-                     | (NONE, text :: tail) => loop (read text) kept ([arg, text] :: taken) tail
-                     | (NONE, []) => (missing_value missing; (state, rev kept, rev taken)))
+                  let fun read_value text = read text handle Error msg => (reject msg; state)
+                  in
+                    case (value, rest) of
+                        (SOME text, _) => loop (read_value text) kept ([arg] :: taken) rest
+                      | (NONE, text :: tail) => loop (read_value text) kept ([arg, text] :: taken) tail
+                      | (NONE, []) => (reject missing; (state, rev kept, rev taken))
+                  end
           end
   in
     loop initial [] [] args
@@ -66,15 +69,22 @@ fun split_switches switches args =
   end
 
 fun positive_int label text =
-  let val n = Option.getOpt (Int.fromString text, 0)
-  in if n >= 1 then n else raise Error (label ^ " must be a positive integer") end
+  let
+    val parsed = Int.scan StringCvt.DEC Substring.getc (Substring.full text) handle Overflow => NONE
+    fun invalid () = raise Error (label ^ " must be a positive integer")
+  in
+    case parsed of
+        SOME (n, rest) => if n >= 1 andalso Substring.isEmpty (Substring.dropl Char.isSpace rest)
+                         then n else invalid ()
+      | NONE => invalid ()
+  end
 
 fun verbosity_value "quiet" = HolbuildStatus.Quiet
   | verbosity_value "normal" = HolbuildStatus.Normal
   | verbosity_value "verbose" = HolbuildStatus.Verbose
   | verbosity_value _ = raise Error "--verbosity must be one of: quiet, normal, verbose"
 
-fun parse_global_options args =
+fun parse_global_options reject args =
   let
     val holdir = ref NONE
     val source_dir = ref NONE
@@ -85,12 +95,9 @@ fun parse_global_options args =
     val prefetch_concurrency = ref NONE
     val json = ref false
     val verbosity = ref HolbuildStatus.Normal
-    val invalid : string option ref = ref NONE
-    fun reject msg = if isSome (!invalid) then () else invalid := SOME msg
-    fun validate read text = (read text handle Error msg => reject msg)
     fun read_path missing target = ReadValue (missing, fn text => target := SOME text)
     fun read_int missing target label =
-      ReadValue (missing, validate (fn text => target := SOME (positive_int label text)))
+      ReadValue (missing, fn text => target := SOME (positive_int label text))
     fun parse () (name, value, arg) =
       case (name, value) of
           ("--offline", NONE) => (HolbuildOffline.enable (); Consume ())
@@ -98,7 +105,7 @@ fun parse_global_options args =
         | ("--quiet", NONE) => (verbosity := HolbuildStatus.Quiet; Consume ())
         | ("--verbose", NONE) => (verbosity := HolbuildStatus.Verbose; Consume ())
         | ("--verbosity", _) =>
-            ReadValue ("--verbosity requires LEVEL", validate (fn level => verbosity := verbosity_value level))
+            ReadValue ("--verbosity requires LEVEL", fn level => verbosity := verbosity_value level)
         | ("--holdir", _) => read_path "--holdir requires PATH" holdir
         | ("--source-dir", _) => read_path "--source-dir requires PATH" source_dir
         | ("--cache-dir", _) => read_path "--cache-dir requires PATH" cache_dir
@@ -109,17 +116,17 @@ fun parse_global_options args =
         | ("--prefetch-concurrency", _) => read_int "--prefetch-concurrency requires N" prefetch_concurrency name
         | _ =>
             if String.isPrefix "-j" arg andalso size arg > 2 then
-              (validate (fn n => jobs := SOME (positive_int "-j" n)) (String.extract (arg, 2, NONE)); Consume ())
+              (jobs := SOME (positive_int "-j" (String.extract (arg, 2, NONE))); Consume ())
             else Keep ()
     val ((), rest, taken) = scan_options reject parse () args
   in
     ({holdir = !holdir, source_dir = !source_dir, cache_dir = !cache_dir,
       remote_cache = !remote_cache, jobs = !jobs, maxheap = !maxheap,
       prefetch_concurrency = !prefetch_concurrency, json = !json, verbosity = !verbosity},
-     rest, List.concat (List.filter (fn group => group <> ["--json"]) taken), !invalid)
+     rest, List.concat (List.filter (fn group => group <> ["--json"]) taken))
   end
 
-fun parse_cooperation_options args =
+fun parse_cooperation_options reject args =
   let
     fun parse (dir, mem, charge) (name, _, _) =
       case name of
@@ -132,7 +139,7 @@ fun parse_cooperation_options args =
             ReadValue ("--child-charge requires MB", fn n => (dir, mem, SOME (positive_int "--child-charge" n)))
         | _ => Keep (dir, mem, charge)
   in
-    let val (options, rest, taken) = split_options_with_taken parse (NONE, NONE, NONE) args
+    let val (options, rest, taken) = scan_options reject parse (NONE, NONE, NONE) args
     in (options, rest, List.concat taken) end
   end
 

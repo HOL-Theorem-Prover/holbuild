@@ -175,6 +175,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import time
 
 bin_path, temp_path, holdir, lock_helpers = sys.argv[1:]
 temp = Path(temp_path)
@@ -200,9 +201,20 @@ def run(target, key, *extra, expected=0):
     return [json.loads(line) for line in result.stdout.splitlines()]
 
 request = args("ParentTheory", parent)
-for command in ([*request, "--max-heap=0"], [bin_path, "--jobs=x", *request[1:]]):
-    result = subprocess.run(command, capture_output=True, text=True, timeout=15)
-    assert result.returncode == 4 and not result.stdout and "positive integer" in result.stderr, result
+plan_request = [*base, "plan", "--json", "ParentTheory"]
+bad_numbers = ("--max-heap=0", "--jobs=x", "--jobs=999999999999999999999", "--jobs=1x",
+               "--child-charge=0", "--machine-max-mem=0")
+invalid_options = [(option, "positive integer") for option in bad_numbers]
+invalid_options.append(("--remote-cache=", "remote cache URL must not be empty"))
+for command, code in ((request, 4), (plan_request, 1)):
+    for option, detail in invalid_options:
+        for argv in ([*command, option], [bin_path, option, *command[1:]]):
+            result = subprocess.run(argv, capture_output=True, text=True,
+                                    env={**os.environ, "HOLBUILD_OFFLINE": ""}, timeout=15)
+            assert result.returncode == code and not result.stdout and detail in result.stderr, result
+    result = subprocess.run([*command, "--child-charge=32"], capture_output=True, text=True,
+                            env={**os.environ, "HOLBUILD_COOPERATE_DIR": ""}, timeout=15)
+    assert result.returncode == code and not result.stdout and "--cooperate-dir" in result.stderr, result
 
 reader, writer = os.pipe()
 os.close(reader)
@@ -221,6 +233,57 @@ def timed_out(_signum, _frame):
     raise TimeoutError("no theory event before the test deadline")
 
 signal.signal(signal.SIGALRM, timed_out)
+
+if sys.platform == "linux":
+    script = Path("src/WatcherScript.sml")
+    script.write_text("""open HolKernel Parse boolLib bossLib;
+val _ = new_theory "Watcher";
+Theorem watcher_true: T
+Proof
+  (fn goal =>
+     let
+       val dir = valOf (OS.Process.getEnv "HOLBUILD_TOOL_CACHE_DIR")
+       val gate = TextIO.openIn (OS.Path.concat (dir, "release"))
+       val _ = TextIO.closeIn gate
+     in ACCEPT_TAC TRUTH goal end)
+QED
+val _ = export_theory ();
+""")
+    watcher = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "WatcherTheory"]))["nodes"][-1]
+    assert watcher["pipeline"], watcher
+    tools = temp / "watcher-tools"
+    tools.mkdir()
+    gate = tools / "release"
+    os.mkfifo(gate)
+    trace = temp / "watcher.trace"
+    command = ["strace", "-f", "-qq", "-y", "-e", "trace=write", "-o", str(trace),
+               *args("WatcherTheory", watcher["input_key"], "--control-fd", "0", "--tool-cache-dir", str(tools))]
+    with (temp / "watcher.stderr").open("w+") as diagnostics:
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=diagnostics,
+                              text=True, start_new_session=True) as process:
+            try:
+                signal.alarm(60)
+                need = json.loads(process.stdout.readline())
+                assert need["type"] == "tool_cache_need", need
+                pipe = os.readlink(f"/proc/self/fd/{process.stdout.fileno()}")
+                process.stdout.close()
+                process.stdin.write(message("tool_cache_ready", key=need["key"], found=False))
+                process.stdin.flush()
+                while not any(pipe in line and "EPIPE" in line for line in trace.read_text().splitlines()):
+                    assert process.poll() is None, process.returncode
+                    time.sleep(0.02)
+                with gate.open("w"):
+                    pass
+                code = process.wait(timeout=10)
+                diagnostics.seek(0)
+                assert code == 3, (code, diagnostics.read())
+            finally:
+                signal.alarm(0)
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGTERM)
+    assert not (cache / "actions" / watcher["input_key"] / "manifest").exists()
+    assert not Path(watcher["stem"] + ".dat").exists()
+    script.unlink()
 
 def controlled(target, key, *extra, react):
     with (temp / "controlled.stderr").open("w+") as diagnostics:
@@ -357,7 +420,8 @@ assert "proof_timeout=2.5" in metadata.read_text().splitlines(), metadata.read_t
 if sys.platform == "linux":
     entry = Path(holdir).resolve().parent
     usage = entry.parent / ".locks" / f"hol-toolchain-{entry.name}.lock.usage"
-    for lock_path in (Path(".holbuild/locks/project.lock"), Path(str(metadata) + ".run.lock")):
+    for lock_path in (Path(".holbuild/locks/project.lock.plan"), Path(".holbuild/locks/project.lock"),
+                      Path(str(metadata) + ".run.lock")):
         trace = temp / "cancel-lock.trace"
         trace.unlink(missing_ok=True)
         with lock_path.open("a+") as lock:

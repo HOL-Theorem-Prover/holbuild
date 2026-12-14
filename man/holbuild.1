@@ -134,7 +134,7 @@ input keys and direct theory dependencies. Each edge is an index into the
 node array. Each node's \fBtarget\fR boolean marks a requested or default
 target after expansion. The plan gives source and input paths relative to
 the checkout when they are inside it, and absolute paths for external inputs.
-Diagnostics go to standard error.
+Diagnostics go to standard error, including errors in global options.
 The optional
 .BI \-\-holdir " PATH"
 selects a HOL toolchain built in a holbuild toolchain cache.
@@ -152,6 +152,7 @@ Targets with \fBcache = false\fR or \fBalways_reexecute = true\fR require
 the ordinary build command.
 Events are JSON lines on the given descriptor (use 1 for standard output).
 A write failure on the event descriptor gives exit status 3.
+Invalid options give exit status 4.
 The output event names the manifest for the installed theory and includes
 cutoff metadata bound to that manifest. On a cache hit, the verdict has no
 probe handles and reports null for timings that require a HOL child.
@@ -340,8 +341,8 @@ Global cache only; no project is needed.
 .TP
 .BI \-\-cache\-limit\-gb " GB"
 Sweep the cache to a size cap instead of applying the retention period.
-The command exits unsuccessfully if eviction fails or the requested limit
-or free-space floor cannot be met.
+The command exits unsuccessfully if it cannot measure the cache, an eviction
+fails, or the size cap or free-space floor remains unmet.
 Requires
 .BR \-\-cache\-only .
 .TP

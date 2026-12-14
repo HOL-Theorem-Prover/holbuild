@@ -59,14 +59,14 @@ fun dispatch identity_context toolchain jobs args =
             raise HolbuildBuildPlan.UnknownTarget
                     (target, if target = cmd then command_names @ candidates else candidates)
 
-fun dispatch_with_options identity_context
+fun dispatch_with_options reject identity_context
     {holdir, source_dir, cache_dir, remote_cache, jobs, maxheap, prefetch_concurrency, json, verbosity} args =
-  (HolbuildStatus.set_json_mode (json andalso (case args of "plan" :: _ => false | "run-theory" :: _ => false | _ => true));
-   HolbuildStatus.set_verbosity verbosity;
+  (HolbuildStatus.set_verbosity verbosity;
    HolbuildStatus.set_retain_debug_artifacts false;
    Option.app HolbuildProject.set_source_dir source_dir;
    Option.app HolbuildCacheConfig.set_cache_root cache_dir;
-   Option.app HolbuildRemoteCacheConfig.set_url remote_cache;
+   (Option.app HolbuildRemoteCacheConfig.set_url remote_cache
+    handle HolbuildRemoteCacheConfig.Error msg => reject msg);
    Option.app HolbuildRemoteCacheConfig.set_prefetch_concurrency prefetch_concurrency;
    if HolbuildHelp.handle_global args orelse HolbuildHelp.handle_command args then () else
    (HolbuildHolSharedCache.restore_only := List.exists (fn arg => arg = "--remote-only") args;
@@ -120,26 +120,29 @@ fun main raw_args =
      (* exec-action leaves through Posix.Process.exit, which skips this, so
         fleet workers, whose cache their cap sweep bounds, keep no journal. *)
      val _ = OS.Process.atExit HolbuildFSCacheBackend.flush_growth
-     val _ = HolbuildStatus.set_json_mode (List.exists (fn s => s = "--json") raw_args)
      val runtime_options = Options.runtime_options raw_args
      val _ =
        if HolbuildHelp.handle_global raw_args then
          (HolbuildCommandSummary.exit_code := 0; OS.Process.exit OS.Process.success)
        else ()
+     val invalid = ref NONE
+     fun remember_error msg = if isSome (!invalid) then () else invalid := SOME msg
      val ((cooperate_dir, machine_max_mem, child_charge), raw_args, cooperation_args) =
-       Options.parse_cooperation_options raw_args
-     val (options, args, global_args, invalid) = Options.parse_global_options raw_args
-     val _ =
-       Option.app (case args of "run-theory" :: _ => HolbuildCliRunTheory.reject | _ => err) invalid
+       Options.parse_cooperation_options remember_error raw_args
+     val (options, args, global_args) = Options.parse_global_options remember_error raw_args
+     val _ = HolbuildStatus.set_json_mode
+       (#json options andalso (case args of "plan" :: _ => false | "run-theory" :: _ => false | _ => true))
+     val reject = case args of "run-theory" :: _ => HolbuildCliRunTheory.reject | _ => err
+     val _ = Option.app reject (!invalid)
      val identity_context =
        [Int.toString (length cooperation_args), Int.toString (length global_args)] @
        cooperation_args @ global_args
      val _ =
        if HolbuildOffline.enabled () then
          (if Option.isSome (#remote_cache options) then
-            raise Error "--offline conflicts with explicit --remote-cache" else ();
+            reject "--offline conflicts with explicit --remote-cache" else ();
           if List.exists (fn arg => arg = "--remote-exec") args then
-            raise Error "--offline conflicts with explicit --remote-exec" else ();
+            reject "--offline conflicts with explicit --remote-exec" else ();
           if HolbuildHelp.has_flag args then () else case args of
               "exec-action" :: _ => HolbuildOffline.require_online "execute a remote action"
             | "action-spec" :: rest =>
@@ -147,10 +150,12 @@ fun main raw_args =
                   HolbuildOffline.require_online "upload action specs" else ()
             | _ => ())
        else ()
-     val _ = Options.reject_runtime_options runtime_options args
+     val _ =
+       (Options.reject_runtime_options runtime_options args;
+        Options.configure_cooperation cooperate_dir machine_max_mem child_charge (#maxheap options))
+       handle Error msg => reject msg
    in
-     Options.configure_cooperation cooperate_dir machine_max_mem child_charge (#maxheap options);
-     dispatch_with_options identity_context options args;
+     dispatch_with_options reject identity_context options args;
      HolbuildCommandSummary.exit_code := 0
    end)
   handle Thread.Interrupt => (interrupted := true; HolbuildToolchain.cleanup_active_children (); err "interrupted")
