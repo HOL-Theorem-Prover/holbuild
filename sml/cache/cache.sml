@@ -35,6 +35,10 @@ fun try_with_module_store_mutation store f =
         (SOME (f () before HolbuildFileLock.release lock))
         handle e => (HolbuildFileLock.release lock; raise e)
 
+fun retire_module_store store =
+  let val retired = store ^ ".evicted-" ^ HolbuildTempPath.suffix ()
+  in FS.rename {old = store, new = retired}; retired end
+
 fun analysis_dir root = Path.concat(root, "analysis")
 fun action_dir root key = HolbuildFSCacheBackend.action_dir (filesystem_cache root) key
 fun action_manifest root key = HolbuildFSCacheBackend.action_manifest (filesystem_cache root) key
@@ -315,9 +319,7 @@ fun remove_stale_children stage cutoff dir =
 
 fun remove_stale_module_stores root cutoff =
   let
-    fun vacate path =
-      let val gone = Path.concat (tmp_dir root, Path.file path ^ "." ^ HolbuildTempPath.suffix ())
-      in File.ensure_parent gone; FS.rename {old = path, new = gone}; defer_tree gone end
+    fun vacate path = defer_tree (retire_module_store path)
       handle e => if missing_entry e andalso not (entry_exists path) then () else raise e
     fun remove path =
       if is_dir_entry path then isSome (try_with_module_store_mutation path (fn () => vacate path))

@@ -300,11 +300,8 @@ fun module_cache_families cache =
             (* Moved aside under the lock, so that a writer arriving while
                it is removed starts a new store instead of filling this one. *)
             fun move_aside () =
-              let val gone = path ^ ".evicted-" ^ HolbuildTempPath.suffix ()
-              in
-                if (FS.rename {old = path, new = gone}; true) handle OS.SysErr _ => false
-                then remove gone else NONE
-              end
+              Option.mapPartial remove
+                (SOME (HolbuildCache.retire_module_store path) handle OS.SysErr _ => NONE)
           in
             if not (FS.isDir path handle OS.SysErr _ => false) then remove path
             else
