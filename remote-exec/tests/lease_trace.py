@@ -66,6 +66,7 @@ NESTED = {
     ("_grant_ready_build", "claim"),
     ("_claim_run", "claim"),
     ("_grant_ahead", "claim"),
+    ("_record_outline_withdrawal", "withdraw_outline"),
     ("_end_lease", "give_back"),
     ("_end_lease", "_end_unheld"),
     ("_end_lease", "_finish_unheld_in_background"),
@@ -73,7 +74,7 @@ NESTED = {
     ("_finish_with_batch_lock", "finish_done"),
 }
 CROSS_ACTION_HELPERS = ("_requeue", "_skip", "_end_batch", "_cancel_unfinished", "_finish_if_done", "_add_edge")
-WORKER_REQUESTS = ("heartbeat", "complete", "outlined")
+WORKER_REQUESTS = ("heartbeat", "complete", "outlined", "withdraw_outline")
 COORDINATOR_METHODS = (
     "submit", "cancel", "give_back", "release_unheld", "_end_unheld", "_finish_unheld_in_background",
     "release", "_release_batch", "_run_releases",

@@ -106,6 +106,11 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     val _ = HolbuildActionSandbox.enable (root, checkpoint_root)
     val _ = HolbuildActionSandbox.result_file :=
               Option.map (fn file => if OS.Path.isAbsolute file then file else OS.FileSys.getDir () ^ "/" ^ file) result_file
+    fun withdraw_outline () =
+      Option.app (fn file =>
+        if Checkpoints.file_exists (file ^ ".outline") then Base.write_text (file ^ ".outline-withdrawn") ""
+        else ()) (!HolbuildActionSandbox.result_file)
+      handle Base.Error msg => Base.warn ("could not mark the outline withdrawn: " ^ msg)
     val input_key = ref ""
     val target = ref ("", "")
     val peak = ref NONE
@@ -760,7 +765,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         in
           if heap_exhaustion orelse kind = Inputs.ProofFailure orelse
              kind = Inputs.TacticTimeoutFailure orelse kind = Inputs.ScriptFailure then
-            (HolbuildStatus.message_stderr ("holbuild: pipeline: building plain: " ^ msg ^ "\n");
+            (withdraw_outline ();
+             HolbuildStatus.message_stderr ("holbuild: pipeline: building plain: " ^ msg ^ "\n");
              phases := ("fallback", 1) :: !phases;
              if heap_exhaustion then phases := ("fallbackmemory", 1) :: !phases else ();
              fallback := SOME msg;

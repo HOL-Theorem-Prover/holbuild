@@ -508,6 +508,10 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
     async def outlined(attempt_token: UUID) -> None:
         await coordinator.outlined(attempt_token)
 
+    @app.post("/v1/work/{attempt_token}/outline-withdrawn", status_code=204, dependencies=worker)
+    async def outline_withdrawn(attempt_token: UUID) -> None:
+        await coordinator.withdraw_outline(attempt_token)
+
     @app.post("/v1/work/{attempt_token}/published", status_code=204, dependencies=worker)
     async def published(attempt_token: UUID, body: PublishedRequest) -> None:
         await coordinator.published(attempt_token, body.ok)

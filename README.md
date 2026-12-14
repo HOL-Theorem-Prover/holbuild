@@ -2564,6 +2564,9 @@ the latter is taken even when N others wait. The coordinator doesn't know
 whether such a theory can build pipelined; one that can't (a build target
 that saves theorem checkpoints, or one with extra outputs) waits for its
 parents' final outputs without counting against N.
+When a pipelined parent falls back to building with proofs in place, its
+worker withdraws the outline. The coordinator releases the speculative
+leases below it and returns that work to the ordinary speculative limit.
 
 `build --remote-exec URL` hands the theories the remote cache lacks, and
 that aren't already built here, to a remote-execution coordinator, which runs them on its workers with
@@ -3135,6 +3138,8 @@ sizes, and `exec-action-share-heaps` checks that restored states are linked
 from the checkpoint store. The large-cache checks run in `verified-module-record`
 and `gc`. The `deps-heap-modules` case also checks large-cache behavior when
 `HOLBUILD_TEST_REQUIRE_THEORY_MODULES=1`.
+The `exec-action-pipeline` case starts a remote-exec worker and needs Python
+3.12 or newer as `python3`.
 The `bounded-writes` case needs OpenSSL 3's `libcrypto` to exercise the
 in-memory copy path for its test blob.
 

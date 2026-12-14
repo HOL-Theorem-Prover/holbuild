@@ -29,7 +29,8 @@ class Server:
     protection: list[dict[str, object]] = field(default_factory=list)
     claims: list[dict[str, object]] = field(default_factory=list)
     heartbeats: list[dict[str, object]] = field(default_factory=list)
-    lease_posts: list[str] = field(default_factory=list)  # "heartbeat", "outlined", "complete", "published", in order
+    lease_posts: list[str] = field(default_factory=list)
+    outline_response: Callable[[str], int] = field(default=lambda _: 204)
     published: list[tuple[str, bool, int]] = field(default_factory=list)
     reports: list[dict[str, object]] = field(default_factory=list)
     report_status: int = 204  # 404 from a coordinator older than /v1/work/report
@@ -133,10 +134,11 @@ def server() -> Iterator[Server]:
             if self.path == "/v1/work/report":
                 state.reports.append(json.loads(body))
                 return self.reply(state.report_status)
-            if self.path.endswith(("/heartbeat", "/complete", "/outlined", "/published")):
-                state.lease_posts.append(self.path.rsplit("/", 1)[1])
-            if self.path.endswith("/outlined"):
-                return self.reply(204)
+            if self.path.endswith(("/heartbeat", "/complete", "/outlined", "/outline-withdrawn", "/published")):
+                event = self.path.rsplit("/", 1)[1]
+                state.lease_posts.append(event)
+                if event in ("outlined", "outline-withdrawn"):
+                    return self.reply(state.outline_response(event))
             if self.path.endswith("/published"):
                 state.published.append((self.path.split("/")[3], json.loads(body)["ok"], len(state.claims)))
                 return self.reply(204)

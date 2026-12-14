@@ -880,6 +880,52 @@ async def test_a_parent_back_to_waiting_revokes_what_was_claimed_ahead_of_it_and
     assert coordinator.outlined_tokens == {}
 
 
+async def test_withdrawing_an_outline_releases_its_ahead_cone_without_ending_the_parent(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, remote_exec_engine: AsyncEngine,
+) -> None:
+    coordinator.settings.ahead_depth = 0
+    leaves = [f"leaf{i}" for i in range(256)]
+    descendants = ["branch", *leaves]
+    batch_id = await submit(
+        http, ["root", *descendants], [("branch", "root"), *((leaf, "branch") for leaf in leaves)],
+        speculative_loading="1",
+    )
+    root = await claim_named(http, "root")
+    assert (await http.post(f"/v1/work/{root}/outlined", headers=WORKER)).status_code == 204
+
+    held: dict[str, str] = {}
+    for _ in descendants:
+        claimed = await claim_ahead(http)
+        assert claimed is not None
+        name = claimed["theory"].removeprefix("pkg:")
+        token = held[name] = claimed["attempt_token"]
+        if name == "branch":
+            assert claimed["pipeline"] is True
+            assert (await http.post(f"/v1/work/{token}/outlined", headers=WORKER)).status_code == 204
+    assert set(held) == set(descendants)
+
+    assert (await http.post(f"/v1/work/{root}/outline-withdrawn", headers=WORKER)).status_code == 204
+    assert (await http.post(f"/v1/work/{root}/heartbeat", headers=WORKER)).status_code == 200
+    for name, token in held.items():
+        assert (await http.post(f"/v1/work/{token}/heartbeat", headers=WORKER)).status_code == 409
+        assert await ahead_state(remote_exec_engine, name) == ("waiting", "no", 0, 1)
+
+    branch = await claim_ahead(http)
+    assert branch is not None and branch["theory"] == "pkg:branch"
+    assert branch["pipeline"] is False
+    assert (await http.post(f"/v1/work/{root}/outlined", headers=WORKER)).status_code == 204
+    assert (await http.post(f"/v1/work/{root}/outline-withdrawn", headers=WORKER)).status_code == 204
+    assert await claim_ahead(http) is None
+    assert (await http.post(f"/v1/work/{branch['attempt_token']}/heartbeat", headers=WORKER)).status_code == 200
+
+    await complete_built(http, cache, root, "root")
+    await complete_built(http, cache, branch["attempt_token"], "branch")
+    for name, token in (await claim_all(http, len(leaves))).items():
+        await complete_built(http, cache, token, name)
+    assert (await batch(http, batch_id))["state"] == "done"
+    assert await states(http, batch_id) == dict.fromkeys(["root", *descendants], "done")
+
+
 async def test_a_chain_revoked_by_its_root_s_retry_is_claimed_ahead_again_once_the_root_runs_again(
     http: httpx.AsyncClient, coordinator: Coordinator, remote_exec_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,

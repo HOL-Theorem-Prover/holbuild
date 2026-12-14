@@ -735,31 +735,39 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   release. An older one may abandon such a claim (`ahead-abandoned`), which is
   then built plain.
 - **Pipelining**: a claim of a build action of a batch that loads ahead
-  carries `"pipeline": true` unless `REMOTE_EXEC_PIPELINE=0` or it is a plain
-  claim of an action nothing in its batch depends on, and the worker
+  carries `"pipeline": true` unless `REMOTE_EXEC_PIPELINE=0`, it is a plain
+  claim of an action nothing in its batch depends on, or the serving
+  coordinator recorded a withdrawal by an unfinished ancestor. The worker
   runs it with `exec-action --pipeline` (releases 0.14.75 and later). Such an
   action, when its spec allows it, publishes its theory's outline (its
   statements, with the proofs still to check) under a key of its own before
   proving, and a child claimed ahead of it may start on that outline; the
   child commits nothing until the parent's own entry passes its gate. Once the
-  outline is out, the worker posts `outlined` (below), and until its lease
-  ends the action no longer counts against its batch's `<cap>` or as a
+  outline is out, the worker posts `outlined` (below). Until the outline is
+  withdrawn or its lease ends, the action no longer counts against its batch's `<cap>` or as a
   generation against `REMOTE_EXEC_AHEAD_DEPTH`, and nor does a child claimed
-  ahead whose unfinished parents have all posted it count against `<cap>`, or
+  ahead whose unfinished parents all have a current outline count against `<cap>`, or
   as waiting in burst demand. The coordinator doesn't know which children's
   specs allow pipelining: a child whose spec doesn't (a build target that
   saves theorem checkpoints, a theory with extra outputs, a forced one)
   waits on its worker for its parents' final outputs all the same, without
   taking a slot of `<cap>`. A batch built with pipelining off throughout
-  posts no `outlined`, so all its children claimed ahead count. A candidate ranks among its
+  posts no `outlined`, so all its children claimed ahead count. A parent that
+  falls back to building plain withdraws its outline. Claims ahead of it are
+  revoked without counting against the retry limit. The coordinator process
+  that received the withdrawal makes new claims ahead of the parent wait
+  for its final entry. That in-memory record is lost on restart. Revocations
+  committed to the database survive. A retry while the parent lease is live
+  also retries any peer wake that failed after the revocation committed.
+  A candidate ranks among its
   batch's ready builds by its chain of dependents (`critical_depth`, then
   `descendant_count`, a ready build first on a tie), whether or not its
   parents have posted `outlined`: one on a longer chain than every ready build
   loads its ancestors while its parents finish their outlines, rather than
   after. So it does before a ready build held for the claiming host (see
   Claims), which waits out its hold. Among candidates with the same `critical_depth` and
-  `descendant_count`, those whose unfinished parents have all posted
-  `outlined` go first, since they start at once. Candidates of
+  `descendant_count`, those whose unfinished parents all have a current
+  outline go first, since they start at once. Candidates of
   other batches come after the ready builds of their priority. The record is kept in
   memory, by attempt token, and names an action only while that lease is
   live; each replica keeps the reports it received, as it does host reports,
@@ -1299,9 +1307,10 @@ nested phase durations. Do not add their totals to obtain elapsed wall time.
   ```
   Tier counts include both classes; `ready_run` and `running_run` are the
   run subsets across tiers. `waiting_ahead_standard` and `waiting_ahead_high`
-  count the running actions claimed ahead that still wait: they haven't posted
-  `outlined` themselves, and an unfinished parent has no live lease that posted
-  it (one that expired or was retried no longer counts). A phase's share of the workers' time is its
+  count running actions claimed ahead that have no current outline of their
+  own and have an unfinished parent with no current outline. A current outline
+  is one reported to this coordinator by a live lease and still recorded
+  there. A phase's share of the workers' time is its
   seconds over the sum of all. A host is its workers' latest report,
   `age_s` seconds old,
   except that `cpu_idle_pct` is the latest one measured:
@@ -1359,11 +1368,21 @@ its inputs, and passes `--inline-log` (see `complete`, below).
 - 409 when the lease expired or was revoked (the batch was cancelled,
   failed or passed its deadline); the worker stops the action
 
-`POST /v1/work/<attempt_token>/outlined`, with no body, once `exec-action
+`POST /v1/work/<attempt_token>/outlined`, once `exec-action
 --pipeline` has published the action's outline (it then creates
 `<result>.outline` beside its result file)
 
 - 204, also for a token that is no longer live, which records nothing
+
+`POST /v1/work/<attempt_token>/outline-withdrawn`, when an outlined action
+falls back to building plain (the driver creates `<result>.outline-withdrawn`)
+
+- 204, including repeated reports and reports for stale tokens. The first
+  withdrawal of a live lease revokes its speculative descendants.
+- 404 or 405 from an older coordinator. The worker continues the plain build.
+- The worker retries other replies and transport failures with backoff until
+  acknowledged or the lease ends. Reporting runs in the background while
+  the worker monitors the action and its lease.
 
 `POST /v1/work/report` with `{"tier": …, "also_claim": […], "worker": "<name>", "host": <report>}`,
 the fields as for a claim, from a worker that isn't claiming, as while it waits for disk
@@ -1568,9 +1587,11 @@ overlap. Earlier processes without a clean stop are listed in
 `uncertified_prior` because their outline reports cannot be attributed to
 a replica. An `observation_gap` row identifies the affected attempt and
 why its history is incomplete, including an outline reported during an
-earlier overlap while that lease still lives. Exact replay requires a
-certified interval and complete records for the affected batches and
-attempts. Use an observation window after every serving coordinator has
+earlier overlap while that lease still lives. Withdrawing a live outline
+records an `outline_evicted` gap from that time on the recording coordinator
+until the attempt lease ends. Exact replay requires a certified interval
+and complete records for the affected batches and attempts. Use an
+observation window after every serving coordinator has
 been confirmed to run a version with attempt recording. Older versions
 leave no process epoch during a rolling upgrade or rollback.
 

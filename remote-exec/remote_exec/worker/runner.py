@@ -104,6 +104,11 @@ class Lease:
         self.renewals_done.set()
         self.coordinator.drain.heartbeat_wake.set()
 
+    def withdraw_outline(self, outline_report: threading.Thread | None) -> None:
+        if outline_report is not None:
+            outline_report.join()
+        self.coordinator.withdraw_outline(self.token, self.renewals_done)
+
     def protected(self, phases: Phases) -> bool:
         with phases.timed("lease"):
             self.enabled.wait()
@@ -176,6 +181,7 @@ class Lease:
 
     def _lose(self) -> None:
         self.lost.set()
+        self.stop_renewing()
         self.coordinator.drain.wake.set()
 
 
@@ -695,7 +701,9 @@ def _watch_action(
     # Posting may retry while the lease holds. The kill timer bounds the child separately.
     hard_stop: threading.Timer | None = None
     outline = result + ".outline"
-    told_outline = False
+    outline_withdrawn = result + ".outline-withdrawn"
+    outline_report: threading.Thread | None = None
+    withdrawal_started = False
     # Pending keeps the action lock and the coordinator's host hold until the upload ends.
     pending = told_published = False
 
@@ -706,15 +714,23 @@ def _watch_action(
             if pending and not told_published and (ok := read_published(result)) is not None:
                 told_published = True
                 _tell_published(lease, theory, seen, ok)
+            published_outline = claim.pipeline and reported is None and not withdrawal_started and (
+                outline_report is not None or os.path.exists(outline)
+            )
+            if published_outline and os.path.exists(outline_withdrawn):
+                withdrawal_started = True
+                threading.Thread(target=lease.withdraw_outline, args=(outline_report,), daemon=True).start()
             if process.poll() is not None or memory.detail is not None:
                 break
             if reported is None:
                 if lease.check():
                     lost = True
                     break
-                if not told_outline and os.path.exists(outline):
-                    told_outline = True
-                    threading.Thread(target=lease.coordinator.outlined, args=(lease.token,), daemon=True).start()
+                if published_outline and outline_report is None and not withdrawal_started:
+                    outline_report = threading.Thread(
+                        target=lease.coordinator.outlined, args=(lease.token,), daemon=True,
+                    )
+                    outline_report.start()
                 if (record := read_result(result)) is not None:
                     now = time.monotonic()
                     if cooperate_dir is None:
