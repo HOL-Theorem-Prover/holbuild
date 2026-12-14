@@ -1011,11 +1011,14 @@ fun write_missing_modules transport root tc ({expected, theories, base_theories}
                     converge_modules remote {store = store, staging = output, modules = keyed,
                                               deadline = Time.+ (deadline, module_publish_grace)}
                 | LocalModules _ =>
-                    let fun install (file, key) =
-                          if install_module store {src = OS.Path.concat (output, file), name = file}
-                          then SOME (file, key) else NONE
-                        val files = List.mapPartial install keyed
-                    in installed_keys := files; {installed = map #1 files, won = [], published = 0} end
+                    let
+                      val ordered = List.foldl (fn ((file, key), files) => Binarymap.insert (files, file, key))
+                                      (Binarymap.mkDict String.compare) keyed
+                      fun install (file, key) =
+                        if install_module store {src = OS.Path.concat (output, file), name = file}
+                        then installed_keys := (file, key) :: !installed_keys else ()
+                      val _ = List.app install (Binarymap.listItems ordered)
+                    in {installed = map #1 (rev (!installed_keys)), won = [], published = 0} end
             val _ = installed := length unkeyed + length (#installed result)
             val _ = fetched := !fetched + length (#won result)
             val _ = published := #published result
@@ -1052,7 +1055,7 @@ fun write_missing_modules transport root tc ({expected, theories, base_theories}
          held = fn lock => if HolbuildFileLock.at_path lock then fill () else run := WriterNotRun "locked"}
       handle e as Thread.Interrupt => raise e
            | e => Base.warn ("theory modules not written: " ^ General.exnMessage e);
-    {installed = !installed, installed_keys = !installed_keys, missing = length missing, probed = !probed, fetched = !fetched,
+    {installed = !installed, installed_keys = rev (!installed_keys), missing = length missing, probed = !probed, fetched = !fetched,
      published = !published, trace = module_store_trace {files = !listing, expected = expected_names, run = !run}}
   end
 

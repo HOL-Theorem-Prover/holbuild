@@ -123,11 +123,15 @@ fun expect_interrupt run =
   (run (); raise Fail "cancelled request returned without an interrupt") handle Thread.Interrupt => ();
 val launch = ["sh", "-c", ": > cancelled-child-started"];
 val _ = configure (tmp ^ "/coordinator");
-val _ = G.with_cancellation_token (fn token =>
-  (G.kill_thread_children (Thread.self ());
+val coordinator = start (fn () => G.with_cancellation_token (fn token =>
    expect_interrupt (fn () =>
      ignore (Toolchain.run_scored_in_dir_to_file_prepared {token = SOME token, wait = true}
        (fn _ => ()) (fn () => ()) [] NONE tmp (fn () => launch) (tmp ^ "/coordinator-child.log")))));
+val _ = wait "child did not wait for the held coordinator lock"
+  (fn () => String.isSubstring "for machine-memory lock" (read (tmp ^ "/check.log")))
+  (Time.+ (Time.now (), Time.fromSeconds 45));
+val _ = G.kill_thread_children (#1 coordinator);
+val _ = finish "coordinator lock admission" coordinator;
 
 val _ = configure (tmp ^ "/budget");
 val _ = Memory.with_reservation NONE (fn _ =>

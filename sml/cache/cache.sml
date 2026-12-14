@@ -355,11 +355,11 @@ fun sweep_blobs cutoff candidates paths =
 
 fun gc_toolchains cutoff =
   (gc_toolchain_stage "toolchain-trash" (HolbuildHolSharedCache.toolchain_trash false)
-     (fn (path, ()) => (HolbuildHolSharedCache.remove_unlocked_tree path; ((), true)))
+     (fn (path, ()) => (HolbuildHolSharedCache.remove_unlocked_tree false path; ((), true)))
      ();
    gc_toolchain_stage "toolchains" (HolbuildHolSharedCache.toolchain_keys false)
      (fn (k, {removed, busy}) =>
-         case HolbuildHolSharedCache.gc_entry cutoff k of
+         case HolbuildHolSharedCache.gc_entry false cutoff k of
              HolbuildHolSharedCache.GcRemoved => ({removed = removed + 1, busy = busy}, true)
            | HolbuildHolSharedCache.GcBusy => ({removed = removed, busy = busy + 1}, false)
            | HolbuildHolSharedCache.GcKept => ({removed = removed, busy = busy}, false))

@@ -515,7 +515,9 @@ local
               view = view, dir = ahead_dir, late = late_nodes, stand_in = stem_at ahead_dir, arrived = arrive,
               waiting = fn () => loaded heap_key, observe_child = observe})
           val _ = if null late then () else Base.ensure_dir ahead_dir
-          val finish_aux = aux (List.filter (not o is_late) theory_deps) []
+          val loads = Base.ordered_loads plan node (Base.root_relative root o Base.load_stem)
+                        (List.filter (not o is_late) (Base.project_preload_deps plan node))
+          val finish_aux = aux (List.filter (not o is_late) theory_deps) loads
           fun outline stage = (check (); loaded heap_key; publish_outline stage)
           val {stage, stage_root, generated_metadata, ...} =
             (Schedule.build_speculative {check = check, token = token} options tc project context plan keys toolchain_key

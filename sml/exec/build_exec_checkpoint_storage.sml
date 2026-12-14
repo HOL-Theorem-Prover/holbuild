@@ -215,24 +215,24 @@ fun evicted_checked_generation dir =
   let val path = dir ^ ".generation"
   in if path_exists path then SOME (Base.read_text path) else NONE end
 
-fun remove_store_family dir =
+fun remove_store_family strict dir =
   (if String.isPrefix checked_index_prefix (Path.file dir) then
      Option.app (fn generation =>
        if Option.getOpt (evicted_checked_generation dir, "") < generation
        then HolbuildFileUtil.write_text_atomic (dir ^ ".generation") generation else ()) (checked_generation dir)
    else ();
-   Base.remove_tree dir)
+   (if strict then HolbuildRemoveTree.remove_strict else Base.remove_tree) dir)
 
 (* Removes a store family no process leases when ELIGIBLE () holds under the
    exclusive lease lock; the bytes freed, or NONE if kept. *)
-fun evict_store_family_if eligible dir =
+fun evict_store_family_if strict eligible dir =
   let val lease = store_lease_path dir
   in
     with_store_leases (fn () =>
       if Option.isSome (find_store_lease lease) then NONE
       else
         case HolbuildFileLock.try_acquire_removable {path = lease}
-             handle HolbuildFileLock.Error _ => NONE of
+             handle e as HolbuildFileLock.Error _ => if strict then raise e else NONE of
             NONE => NONE
           | SOME lock =>
               if not (eligible () handle e => (HolbuildFileLock.release lock; raise e)) then
@@ -240,16 +240,16 @@ fun evict_store_family_if eligible dir =
               else
                 let val bytes = tree_bytes dir
                 in
-                  (remove_store_family dir handle e => (HolbuildFileLock.release lock; raise e));
+                  (remove_store_family strict dir handle e => (HolbuildFileLock.release lock; raise e));
                   HolbuildFileLock.release lock;
                   if path_exists dir then NONE else SOME bytes
                 end)
   end
 
-fun evict_store_family dir = evict_store_family_if (fn () => true) dir
+fun evict_store_family strict dir = evict_store_family_if strict (fn () => true) dir
 
 fun try_evict_store_family_if eligible dir =
-  evict_store_family_if eligible dir
+  evict_store_family_if false eligible dir
   handle e => (Base.warn ("could not remove store family " ^ dir ^ ": " ^ General.exnMessage e); NONE)
 
 fun store_families store =
@@ -423,13 +423,18 @@ fun checkpoint_family_base path =
       | NONE => checkpoint_save_artifact_base path
   end
 
-fun remove_checkpoint_family_base_without_store_eviction base =
-  (Base.remove_trees [base ^ ".theorems", base ^ ".decls", base ^ ".deps"];
-   Base.remove_checkpoint base)
+fun remove_checkpoint_family_base_without_store_eviction strict base =
+  let
+    val remove_tree = if strict then HolbuildRemoveTree.remove_strict else Base.remove_tree
+    val remove_file = if strict then HolbuildRemoveTree.strict Base.remove_file else Base.remove_file
+  in
+    List.app remove_tree [base ^ ".theorems", base ^ ".decls", base ^ ".deps"];
+    HolbuildCheckpointStore.remove_checkpoint_with remove_file base
+  end
 
 fun remove_checkpoint_family_base base =
   with_unlinked_store_eviction (base_deps_loaded_paths base)
-    (fn () => remove_checkpoint_family_base_without_store_eviction base)
+    (fn () => remove_checkpoint_family_base_without_store_eviction false base)
 
 type checkpoint_family = {base : string, mtime : Time.time, bytes : Position.int}
 

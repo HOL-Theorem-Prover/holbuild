@@ -100,6 +100,32 @@ result = subprocess.run([exe, "--cache-dir", str(module_cache), "gc", "--cache-o
                         capture_output=True, text=True, timeout=10)
 assert result.returncode != 0 and "File name too long" in result.stderr, result
 
+cap = [exe, "gc", "--cache-only", "--cache-limit-gb", "1"]
+eviction_errors = []
+for entry in ("actions/retained", "blobs", "checkpoints/retained.deps",
+              "checkpoint-store/retained", "theory-modules/retained",
+              "hol-toolchains/" + "a" * 64, "hol-toolchains/.trash/retained"):
+    owned_cache = cache.parent / ("delete-" + entry.replace("/", "-"))
+    retained = owned_cache / entry
+    readonly = retained / "protected" if entry.startswith(("theory-modules/", "hol-toolchains/")) else retained
+    readonly.mkdir(parents=True)
+    payload = readonly / ("base.save" if entry.startswith("checkpoints/") else "retained")
+    payload.write_text("cannot delete while the directory is read-only")
+    for path in (payload, retained):
+        os.utime(path, (1, 1))
+    younger = owned_cache / "actions" / "younger"
+    younger.mkdir(parents=True)
+    with (younger / "data").open("wb") as data:
+        data.truncate(2 << 30)
+    os.utime(younger, (600, 600))
+
+    readonly.chmod(0o555)
+    result = subprocess.run([*cap, "--cache-dir", str(owned_cache)],
+                            capture_output=True, text=True, timeout=10)
+    if result.returncode == 0 or "failed to remove path:" not in result.stderr or retained.name not in result.stderr:
+        eviction_errors.append((entry, result.returncode, result.stderr))
+assert not eviction_errors, eviction_errors
+
 manifest = cache / "actions" / first / "manifest"
 for key in (first, alias):
     os.utime(cache / "actions" / key / "manifest", (1, 1))
@@ -126,6 +152,13 @@ with action_lock(first) as first_lock, action_lock(alias) as alias_lock:
     result = subprocess.run(command, capture_output=True, text=True, timeout=10)
     assert result.returncode != 0 and "over the" in result.stderr, result
     assert manifest.is_file()
+    younger = cache / "actions" / "younger"
+    younger.mkdir()
+    with (younger / "data").open("wb") as data:
+        data.truncate(2 << 30)
+    os.utime(younger, (600, 600))
+    result = subprocess.run(cap, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0 and manifest.is_file() and not younger.exists(), result
 
 with (locks / "manifests.lock").open("a+") as lock:
     fcntl.lockf(lock, fcntl.LOCK_EX)

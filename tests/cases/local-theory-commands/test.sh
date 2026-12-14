@@ -43,7 +43,7 @@ QED
 val _ = export_theory ();
 SML
 cat > src/MiddleScript.sml <<'SML'
-open HolKernel Parse boolLib bossLib;
+open HolKernel Parse boolLib bossLib listRangeTheory;
 val _ = new_theory "Middle";
 val _ = ParentFacts.fact;
 Definition middle_def:
@@ -125,6 +125,7 @@ assert timeout["ParentTheory"]["reuse"]["proof_timeout"] == 25
 assert [order[i]["id"] for i in initial["ChildTheory"]["edges"]] == ["MiddleTheory"]
 assert {x["path"] for x in initial["ParentTheory"]["sources"]} == {
     "src/ParentScript.sml", "src/LocalLib.sml", "src/SharedLib.sml"}
+assert "listRangeTheory" not in initial
 assert initial["ParentTheory"]["extra_inputs"][0]["path"] == "data/message"
 (temp / "parent-key").write_text(changed["ParentTheory"]["input_key"])
 PY
@@ -167,6 +168,7 @@ link_hol_toolchain_cache "$tmp/ordinary-cache"
 cmp "$tmp/cache/actions/$key/manifest" "$tmp/ordinary-cache/actions/$key/manifest"
 
 python3 - "$HOLBUILD_BIN" "$tmp" "$managed_holdir" "$SCRIPT_DIR/../../lib/exec_action.sh" <<'PY'
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import hashlib
 import json
@@ -180,6 +182,7 @@ import time
 bin_path, temp_path, holdir, lock_helpers = sys.argv[1:]
 temp = Path(temp_path)
 cache = temp / "cache"
+has_modules = Path(holdir, "tools-poly/poly/theory_modules.ML").is_file()
 base = [bin_path, "--cache-dir", str(cache)]
 flags = ["--skip-checkpoints"]
 plan = {n["id"]: n for n in json.loads((temp / "changed.json").read_text())["nodes"]}
@@ -305,11 +308,11 @@ val _ = export_theory ();
     assert not Path(watcher["stem"] + ".dat").exists()
     script.unlink()
 
-def controlled(target, key, *extra, react):
+def controlled(target, key, *extra, react, env=None):
     with (temp / "controlled.stderr").open("w+") as diagnostics:
         process = subprocess.Popen(
             args(target, key, "--control-fd", "0", *extra), stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=diagnostics, text=True)
+            stdout=subprocess.PIPE, stderr=diagnostics, text=True, env=env)
         events = []
         try:
             signal.alarm(90)
@@ -333,6 +336,8 @@ def controlled(target, key, *extra, react):
 
 def late_run(expected, *options, input_key=middle, use_outline=True, overlap=False, tool_dir=None):
     def release(event):
+        if event["type"] == "module_need":
+            return message("module_ready", key=event["key"], found=False)
         if event["type"] == "tool_cache_need":
             return message("tool_cache_ready", key=event["key"], found=False)
         if event["type"] == "deps_loaded":
@@ -376,8 +381,14 @@ assert not Path(plan["MiddleTheory"]["stem"] + ".dat").exists()
 assert late_run(3)[-1]["type"] == "abandoned"
 (parent_action / "manifest").write_bytes(manifest)
 late_tools = temp / "middle-tools"
+for file in cache.glob("theory-modules/*/*-listRange-*.pmo"):
+    file.unlink()
 late_events = late_run(0, tool_dir=late_tools)
 assert late_events[-1]["type"] == "outputs"
+if has_modules:
+    names = [event["name"] for event in late_events if event["type"] == "module_need"]
+    assert any(name.startswith("listRange-") for name in names), ("missing listRange module request", late_events)
+    assert not any(name.startswith("Parent-") for name in names), late_events
 assert late_run(0, overlap=True)[-1]["type"] == "outputs"
 code, plain_events, diagnostics = controlled(
     "MiddleTheory", middle, "--check-only", "--tool-cache-dir", str(late_tools),
@@ -545,7 +556,6 @@ def answer(e):
     if e["type"] == "module_need":
         return message("module_ready", key=e["key"], found=False)
 
-has_modules = Path(holdir, "tools-poly/poly/theory_modules.ML").is_file()
 if has_modules:
     for file in cache.glob("theory-modules/*/*-Parent-*.pmo"):
         file.unlink()
@@ -586,6 +596,39 @@ if has_modules:
     assert any(e["type"] == "module_need" and e["key"] == middle_module["key"] for e in events), events
     assert not any(e["type"] == "module_need" and e["key"] == parent_module["key"] for e in events), events
     assert parent_module in events and Path(parent_module["path"]).is_file(), events
+
+    pause = temp / "module-link-pause"
+    pause.mkdir()
+    installed = sorted(Path(event["path"]) for event in (middle_module, parent_module))
+    for file in installed:
+        file.unlink()
+    child_script.write_text(child_script.read_text().replace("child_tool_again:", "child_tool_partial:"))
+    partial_child = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "ChildTheory"]))["nodes"][-1]
+
+    def break_second_link():
+        try:
+            deadline = time.monotonic() + 20
+            while not (pause / "reached").exists():
+                assert time.monotonic() < deadline, "module writer did not reach installation"
+                time.sleep(0.02)
+            first, second = [path.parent / ".writer" / path.name for path in installed]
+            assert first.is_file() and second.is_file(), (first, second)
+            second.unlink()
+            second.mkdir()
+        finally:
+            (pause / "release").touch()
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        sabotage = executor.submit(break_second_link)
+        code, events, diagnostics = controlled(
+            "ChildTheory", partial_child["input_key"], "--tool-cache-dir", str(tool_cache),
+            "--scratch-input", str(scratch), react=answer,
+            env={**os.environ, "HOLBUILD_TEST_WRITER_PAUSE": str(pause)})
+        sabotage.result()
+    assert code == 0 and "theory modules not written" in diagnostics, (code, events, diagnostics)
+    assert installed[0].is_file() and not installed[1].exists(), ("wrong partial install", installed, diagnostics)
+    assert any(e["type"] == "module_written" and e["path"] == str(installed[0])
+               and e in (middle_module, parent_module) for e in events), ("missing installed module event", events, diagnostics)
 
 script = Path("src/ParentScript.sml")
 original_script = script.read_text()

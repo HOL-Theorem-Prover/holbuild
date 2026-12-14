@@ -1115,7 +1115,9 @@ fun child_names strict dir =
 fun is_toolchain_key name =
   (size name = 64 orelse size name = 40) andalso CharVector.all Char.isHexDigit name
 
-fun remove_unlocked_tree path = remove_tree OS.Process.system path
+fun remove_unlocked_tree strict =
+  let val remove = remove_tree OS.Process.system
+  in if strict then HolbuildRemoveTree.strict remove else remove end
 
 fun last_use_time k =
   let fun mtime path = SOME (FS.modTime path) handle OS.SysErr _ => NONE
@@ -1137,11 +1139,12 @@ fun entry_stale cutoff k =
 (* Renames the entry out of hol-toolchains under a non-blocking mutation lease,
    so an interrupted GC never leaves a half-deleted entry in place and a
    surviving child of a crashed builder keeps the entry busy. *)
-fun retire_entry k =
+fun retire_entry strict k =
   let
     val trash = Path.concat(trash_dir (), k ^ "." ^ HolbuildFileLock.current_pid_text ())
     val _ = ensure_dir (trash_dir ())
-    val _ = if path_exists trash then remove_unlocked_tree trash else ()
+    val remove = remove_unlocked_tree strict
+    val _ = if path_exists trash then remove trash else ()
     val script =
       String.concatWith "\n"
         ["exec 9>" ^ quote (mutation_lease_path k),
@@ -1151,7 +1154,7 @@ fun retire_entry k =
   in
     if not (OS.Process.isSuccess status) then
       die ("could not remove HOL toolchain cache entry: " ^ entry_dir_for_key k)
-    else if path_exists trash then (remove_unlocked_tree trash; true)
+    else if path_exists trash then (remove trash; true)
     else false
   end
 
@@ -1165,7 +1168,7 @@ fun with_try_lock path f =
         (f () before HolbuildFileLock.release lock)
         handle e => (HolbuildFileLock.release lock; raise e)
 
-fun gc_entry cutoff k =
+fun gc_entry strict cutoff k =
   (* fcntl locks never conflict within one process, so an entry this process
      uses must be skipped explicitly. *)
   if holds_usage_lease k orelse not (entry_stale cutoff k) then GcKept
@@ -1180,7 +1183,7 @@ fun gc_entry cutoff k =
                with_try_lock (usage_lease_path k)
                  (fn () =>
                      if not (entry_stale cutoff k) then GcKept
-                     else if retire_entry k then GcRemoved
+                     else if retire_entry strict k then GcRemoved
                      else GcBusy))
           in
             (sweep () before release_lock build_lock)

@@ -10,6 +10,8 @@ local
   structure KV = HolbuildKVCodec
   structure Path = OS.Path
 
+  fun cache_remover strict = if strict then HolbuildRemoveTree.remove_strict else HolbuildRemoveTree.remove
+
   fun evict_path remove path =
     let val bytes = Checkpoints.tree_bytes path
     in
@@ -28,11 +30,11 @@ in
 (* A family's eviction returns the bytes it freed, or NONE if it was kept. *)
 type cache_family = {mtime : Time.time, evict : unit -> Position.int option}
 
-fun checkpoint_cache_families families =
+fun checkpoint_cache_families strict families =
   List.map
     (fn ({base, mtime, bytes} : Checkpoints.checkpoint_family) =>
         {mtime = mtime,
-         evict = fn () => (Checkpoints.remove_checkpoint_family_base_without_store_eviction base;
+         evict = fn () => (Checkpoints.remove_checkpoint_family_base_without_store_eviction strict base;
                            if Checkpoints.checkpoint_family_root_exists base then NONE else SOME bytes)})
     families
 
@@ -46,7 +48,7 @@ fun toolchain_cache_families strict =
        evict = fn () =>
          let val bytes = Checkpoints.tree_bytes (HolbuildHolSharedCache.entry_dir_for_key k)
          in
-           if HolbuildHolSharedCache.gc_entry cutoff k = HolbuildHolSharedCache.GcRemoved then SOME bytes
+           if HolbuildHolSharedCache.gc_entry strict cutoff k = HolbuildHolSharedCache.GcRemoved then SOME bytes
            else NONE
          end}
   in
@@ -97,10 +99,11 @@ fun live_cone_bundles cache =
    entries go in.  Entries come by age, those a live cone depends on last and
    then the live cones' bundles. *)
 local
-fun local_cache_families_at cache action_scan_start scanned_at =
+fun local_cache_families_at strict cache action_scan_start scanned_at =
   let
     val action_cutoff_ns = Time.toNanoseconds action_scan_start - 1000000000
     val blobs_dir = HolbuildCache.blobs_dir cache
+    val remove = cache_remover strict
     fun entry_stamp dir =
       case Stat.stat_ident (HolbuildCache.manifest_path dir) of
           SOME stamp => SOME (true, stamp)
@@ -115,7 +118,7 @@ fun local_cache_families_at cache action_scan_start scanned_at =
                                 (Redblackmap.mkDict String.compare) entries)
     (* Publication touches referenced blobs before writing the manifest. *)
     fun remove_blob path =
-      if HolbuildCache.stale scanned_at path then HolbuildRemoveTree.remove path else ()
+      if HolbuildCache.stale scanned_at path then remove path else ()
     fun evict_blobs [] = 0
       | evict_blobs paths =
           getOpt (HolbuildCache.try_evict_action_blobs cache (fn () => evict_paths remove_blob paths), 0)
@@ -132,7 +135,7 @@ fun local_cache_families_at cache action_scan_start scanned_at =
           else
             Option.map
               (fn freed => freed + evict_blobs (List.concat (map release (Redblackset.listItems blobs))))
-              (HolbuildCache.with_manifest_mutation cache HolbuildCacheBackend.Evict (fn () => evict_path HolbuildRemoveTree.remove dir))
+              (HolbuildCache.with_manifest_mutation cache HolbuildCacheBackend.Evict (fn () => evict_path remove dir))
         fun evict () =
           (* An in-place refresh in the same timestamp tick may keep its stamp. *)
           if mtime_ns >= action_cutoff_ns then NONE
@@ -173,7 +176,7 @@ fun local_cache_families_for_cap strict cache action_scan_start =
            | e as OS.SysErr _ => unavailable e
   in
     case cutoff of
-        SOME scanned_at => local_cache_families_at cache action_scan_start scanned_at
+        SOME scanned_at => local_cache_families_at strict cache action_scan_start scanned_at
       | NONE => {entries = [], old_orphans = [], young_orphans = []}
   end
 
@@ -201,8 +204,8 @@ fun checked_store_bytes cache =
                     List.filter Checkpoints.is_probe_family (HolbuildCache.children store))
   end
 
-fun store_cache_families cache =
-  List.map (fn dir => {mtime = Checkpoints.modified_time dir, evict = fn () => Checkpoints.evict_store_family dir})
+fun store_cache_families strict cache =
+  List.map (fn dir => {mtime = Checkpoints.modified_time dir, evict = fn () => Checkpoints.evict_store_family strict dir})
            (Checkpoints.evictable_store_families (Checkpoints.share_store cache))
 
 (* The store's families no build used within DAYS, except one a running
@@ -324,7 +327,7 @@ fun module_cache_families cache =
 fun toolchain_trash_family strict =
   {mtime = Time.zeroTime,
    evict = fn () =>
-     SOME (evict_paths HolbuildHolSharedCache.remove_unlocked_tree (HolbuildHolSharedCache.toolchain_trash strict))}
+     SOME (evict_paths (HolbuildHolSharedCache.remove_unlocked_tree strict) (HolbuildHolSharedCache.toolchain_trash strict))}
 
 fun measurement_failed strict path fallback e =
   if not strict orelse File.missing_entry e then fallback
@@ -530,8 +533,8 @@ fun enforce_worker_cache_cap strict {cache, checkpoint_root, limit_bytes, reserv
                         timed "families" (fn () =>
                           by_age (kind "toolchain" (if toolchains_owned_by_cache strict then
                                                       toolchain_trash_family strict :: toolchain_cache_families strict else []) @
-                                  kind "checkpoint" (checkpoint_cache_families (Checkpoints.collect_checkpoint_families checkpoint_root)) @
-                                  kind "store" (store_cache_families cache) @ kind "module" (module_cache_families cache)))
+                                  kind "checkpoint" (checkpoint_cache_families strict (Checkpoints.collect_checkpoint_families checkpoint_root)) @
+                                  kind "store" (store_cache_families strict cache) @ kind "module" (module_cache_families cache)))
                     in
                       timed "evict" (fn () => Checkpoints.evict_to_budget needs_eviction evict_family total families)
                     end
