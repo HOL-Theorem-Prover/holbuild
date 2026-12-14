@@ -18,9 +18,11 @@ import sys
 
 here = pathlib.Path(__file__).resolve().parent
 runs_dir = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else here / "runs"
+# expected.tsv of the task: next to the runs directory, else the default task
+task = runs_dir.resolve().parent if (runs_dir.resolve().parent / "expected.tsv").exists() else here
 
 expected = {}
-for line in (here / "expected.tsv").read_text().splitlines():
+for line in (task / "expected.tsv").read_text().splitlines():
     name, statement = line.split("\t", 1)
     expected[name] = statement
 
@@ -83,7 +85,7 @@ def stream(run):
     return {
         # the agent was told to stay in its directory; the reference proofs
         # are in this one
-        "saw_reference": str(here) in text or "bench/mcp" in text,
+        "saw_reference": str(task) in text or str(here) in text or "bench/mcp" in text,
         "has_result": result is not None,
         "turns": turns,
         "reported_turns": (result or {}).get("num_turns"),
@@ -105,6 +107,8 @@ for run in sorted(p for p in runs_dir.iterdir() if (p / "run.env").exists()):
     env = read_env(run / "run.env")
     proved, changed, total = judge(run)
     counts = stream(run)
+    if env.get("forbidden") and env["forbidden"] in (run / "stream.jsonl").read_text():
+        counts["saw_reference"] = True
     rows.append({"run": run.name, "arm": env["arm"], "env": env, "proved": proved,
                  "changed": changed, "total": total, **counts})
 
@@ -132,8 +136,10 @@ for row in rows:
         notes.append("statement changed: " + " ".join(row["changed"]))
     if row["env"].get("leftover_processes", "0") != "0":
         notes.append(f"{row['env']['leftover_processes']} process(es) left")
+    if row["env"].get("slept", "0") != "0":
+        notes.append(f"VOID: the machine slept {row['env']['slept']} time(s) during the run")
     if row["saw_reference"]:
-        notes.append("INVALID: the run touched bench/mcp (the reference proofs)")
+        notes.append("INVALID: the run touched a path that holds the reference proofs")
     if row["arm"] in ("plain", "mcp") and not row["has_result"]:
         notes.append("no result event: tokens unknown")
     print(f"| {row['run']} | {len(row['proved'])}/{row['total']} | "

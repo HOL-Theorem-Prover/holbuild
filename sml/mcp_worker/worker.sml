@@ -218,6 +218,71 @@ fun compile_tactic text =
    then !tactic_ref
    else NONE)
 
+(* --- a limit on one tactic ---------------------------------------------- *)
+
+(* A tactic that does not terminate must cost the caller one request, not the
+   session: without a limit of its own it runs until the supervisor's wall
+   budget kills the worker, and every state of the session is lost with it.
+   So the tactic runs on a thread of its own and is interrupted at its limit;
+   the worker, its loaded theories and its states stay. (The scheme is the
+   one of HOL's smlTimeout and of holbuild's proof runtime.) *)
+exception TacticTimeout of int
+
+val default_tactic_ms = 30000
+val longest_tactic_ms = 240000
+
+fun tactic_limit request =
+  let val asked = int_field request "timeout_ms" default_tactic_ms
+  in if asked < 1 then default_tactic_ms else Int.min (asked, longest_tactic_ms) end
+
+datatype 'a outcome = Returned of 'a | Raised of exn
+
+fun stop_thread thread =
+  let
+    fun wait 0 = (Thread.kill thread handle Thread _ => ())
+      | wait n = if Thread.isActive thread
+                 then (OS.Process.sleep (Time.fromMilliseconds 10); wait (n - 1))
+                 else ()
+  in
+    (Thread.interrupt thread handle Thread _ => ());
+    wait 200
+  end
+
+fun within ms f =
+  let
+    val lock = Mutex.mutex ()
+    val finished = ConditionVar.conditionVar ()
+    val result = ref NONE
+    fun run () =
+      let val outcome = Returned (f ()) handle e => Raised e
+      in
+        Thread.setAttributes [Thread.InterruptState Thread.InterruptDefer];
+        Mutex.lock lock; result := SOME outcome;
+        ConditionVar.signal finished; Mutex.unlock lock
+      end
+    val deadline = Time.+ (Time.now (), Time.fromMilliseconds (IntInf.fromInt ms))
+    val _ = Mutex.lock lock
+    val thread = Thread.fork (run, [Thread.InterruptState Thread.InterruptAsynch,
+                                    Thread.EnableBroadcastInterrupt false])
+    fun await () =
+      case !result of
+          SOME outcome => SOME outcome
+        | NONE => if ConditionVar.waitUntil (finished, lock, deadline) then await () else !result
+    val outcome = await ()
+    val _ = Mutex.unlock lock
+  in
+    case outcome of
+        SOME (Returned value) => value
+      | SOME (Raised e) => raise e
+      | NONE => (stop_thread thread; raise TacticTimeout ms)
+  end
+
+fun timeout_refusal id ms =
+  refusal id "tactic_timeout"
+    ("the tactic did not finish in " ^ Int.toString ms ^
+     " ms and was stopped; the session and its states are unchanged. Split it into smaller steps to find the one that does not terminate, or pass a larger timeout_ms (at most " ^
+     Int.toString longest_tactic_ms ^ ").")
+
 (* A tactic applies to one goal and a context; a state holds the whole list of
    a theorem's goals, so each is taken in turn and the subgoals joined. *)
 fun split_at n xs = (List.take (xs, n), List.drop (xs, n))
@@ -262,13 +327,15 @@ fun apply id request =
               NONE => refusal id "compile_failed" ("the tactic did not compile: " ^ text)
             | SOME tactic =>
                 (let
-                   val (subgoals, validate) = apply_to_goals (tactic, goals)
+                   val (subgoals, validate) =
+                     within (tactic_limit request) (fn () => apply_to_goals (tactic, goals))
                    val (new_id, state) =
                      new_state (statement, subgoals, fn ths => validation (validate ths))
                  in
                    reply id (str "from" state_id :: state_fields (new_id, state))
                  end
                  handle Interrupt => raise Interrupt
+                      | TacticTimeout ms => timeout_refusal id ms
                       | e => refusal id "tactic_failed" (General.exnMessage e))
   end
 
@@ -318,7 +385,8 @@ fun verify id request =
               NONE => refusal id "compile_failed" ("the proof did not compile: " ^ text)
             | SOME tactic =>
                 (let
-                   val (subgoals, validate) = apply_to_goals (tactic, goals)
+                   val (subgoals, validate) =
+                     within (tactic_limit request) (fn () => apply_to_goals (tactic, goals))
                  in
                    if not (null subgoals) then
                      refusal id "goals_open"
@@ -343,6 +411,7 @@ fun verify id request =
                      end
                  end
                  handle Interrupt => raise Interrupt
+                      | TacticTimeout ms => timeout_refusal id ms
                       | e => refusal id "tactic_failed" (General.exnMessage e))
   end
 

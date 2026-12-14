@@ -138,6 +138,24 @@ lines=$(printf '%s\n' "$out")
 printf '%s\n' "$lines" | sed -n 3p | grep -q 'compile_failed' || { echo "$out" >&2; exit 1; }
 printf '%s\n' "$lines" | sed -n 4p | grep -q 'tactic_failed' || { echo "$out" >&2; exit 1; }
 
+# --- a tactic that does not terminate is stopped at its own limit, well
+#     before the worker's budget, and the session and its states stay usable
+started=$(date +%s)
+out=$(ask 180000 \
+        '{"id":"s","op":"scope","theory":"ATheory","opens":["HolKernel","Parse","boolLib","bossLib"]}' \
+        '{"id":"t1","op":"state_at","theorem":"ADD_ZERO","statement":"!n. n + 0 = n"}' \
+        '{"id":"t2","op":"apply","state":"s0","tactic":"rpt (pop_assum mp_tac >> strip_tac) >> REPEAT (CONV_TAC (DEPTH_CONV ALL_CONV))","timeout_ms":1500}' \
+        '{"id":"t3","op":"verify","state":"s0","tactic":"REPEAT (CONV_TAC (DEPTH_CONV ALL_CONV))","timeout_ms":1500}' \
+        '{"id":"t4","op":"apply","state":"s0","tactic":"Induct >> simp[]"}')
+elapsed=$(( $(date +%s) - started ))
+lines=$(printf '%s\n' "$out")
+test "$(printf '%s\n' "$lines" | wc -l | tr -d ' ')" = "5" || { echo "$out" >&2; exit 1; }
+printf '%s\n' "$lines" | sed -n 3p | grep -q '"kind":"tactic_timeout"' || { echo "$out" >&2; exit 1; }
+printf '%s\n' "$lines" | sed -n 3p | grep -q '1500 ms' || { echo "$out" >&2; exit 1; }
+printf '%s\n' "$lines" | sed -n 4p | grep -q '"kind":"tactic_timeout"' || { echo "$out" >&2; exit 1; }
+printf '%s\n' "$lines" | sed -n 5p | grep -q '"goals":\[\]' || { echo "$out" >&2; exit 1; }
+test "$elapsed" -lt 120 || { echo "a stopped tactic took ${elapsed}s" >&2; exit 1; }
+
 # --- a statement that does not parse names the theorem, and the session
 #     stays usable
 out=$(ask 180000 \

@@ -183,6 +183,13 @@ fun int_arg args name = case Json.find name [args] of
                             SOME (JSON.INT n) => SOME (IntInf.toInt n)
                           | _ => NONE
 
+(* A request's own limit on its tactic (timeout_ms), handed to the worker,
+   which stops the tactic and keeps the session. *)
+fun with_timeout args request =
+  case (int_arg args "timeout_ms", request) of
+      (SOME ms, JSON.OBJECT fields) => JSON.OBJECT (fields @ [("timeout_ms", JSON.INT (IntInf.fromInt ms))])
+    | _ => request
+
 (* The per-request budgets a worker is given. *)
 fun worker_limits () =
   let val c = HolbuildMcpConfig.defaults
@@ -364,10 +371,11 @@ fun apply_tool args =
         (SOME state, SOME tactic) =>
           let
             val answer = ask_worker (channel,
-                           JSON.OBJECT [("id", JSON.STRING "step"),
-                                        ("op", JSON.STRING "apply"),
-                                        ("state", JSON.STRING state),
-                                        ("tactic", JSON.STRING tactic)],
+                           with_timeout args
+                             (JSON.OBJECT [("id", JSON.STRING "step"),
+                                           ("op", JSON.STRING "apply"),
+                                           ("state", JSON.STRING state),
+                                           ("tactic", JSON.STRING tactic)]),
                            worker_limits ())
           in
             if #ok answer then text_result (Json.encode (#value answer))
@@ -452,10 +460,11 @@ fun write_proof_tool args =
                              val verified =
                                if not (#ok start) then start
                                else ask_worker (channel,
-                                      JSON.OBJECT [("id", JSON.STRING "write"),
-                                                   ("op", JSON.STRING "verify"),
-                                                   ("state", JSON.STRING (state_of (#value start))),
-                                                   ("tactic", JSON.STRING text)],
+                                      with_timeout args
+                                        (JSON.OBJECT [("id", JSON.STRING "write"),
+                                                      ("op", JSON.STRING "verify"),
+                                                      ("state", JSON.STRING (state_of (#value start))),
+                                                      ("tactic", JSON.STRING text)]),
                                       worker_limits ())
                            in
                              if not (#ok verified) then
@@ -574,10 +583,11 @@ val tools =
    tool "hol_proof_state" "The goals of a state."
      (JSON.OBJECT [("session", property "string" "session"),
                    ("state", property "string" "state")]) ["session", "state"],
-   tool "hol_apply_tactic" "Apply tactic text to a state's goals; answers a new state."
+   tool "hol_apply_tactic" "Apply tactic text to a state's goals; answers a new state. A tactic that does not finish in time is stopped and answers tactic_timeout; the state is unchanged."
      (JSON.OBJECT [("session", property "string" "session"),
                    ("state", property "string" "state"),
-                   ("tactic", property "string" "tactic text, in the script's scope")]) ["session", "state", "tactic"],
+                   ("tactic", property "string" "tactic text, in the script's scope"),
+                   ("timeout_ms", property "integer" "stop the tactic after this many ms (default 30000, at most 240000); the session survives")]) ["session", "state", "tactic"],
    tool "hol_prove" "Check a state with no goals against the kernel, and report the theorem's statement, hypotheses and oracles."
      (JSON.OBJECT [("session", property "string" "session"),
                    ("state", property "string" "state")]) ["session", "state"],
@@ -587,7 +597,8 @@ val tools =
      (JSON.OBJECT [("session", property "string" "session"),
                    ("theorem", property "string" "theorem name, as declared in the script"),
                    ("tactic_text", property "string" "the proof body: tactic text, in the script's scope"),
-                   ("expected_file_hash", property "string" "refuse unless the script has this hash")])
+                   ("expected_file_hash", property "string" "refuse unless the script has this hash"),
+                   ("timeout_ms", property "integer" "stop the tactic after this many ms (default 30000, at most 240000); the session survives")])
      ["session", "theorem", "tactic_text"],
    tool "hol_search" "Find theorems by name (prefix or exact), constants by type, or theorems by term pattern; exactly one of name, type, pattern. Ordered by theory, then name; at most limit (default 20, at most 100)."
      (JSON.OBJECT [("session", property "string" "session"),
