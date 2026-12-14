@@ -160,6 +160,7 @@ with action_lock(first) as first_lock, action_lock(alias) as alias_lock:
     result = subprocess.run(cap, capture_output=True, text=True, timeout=10)
     assert result.returncode == 0 and manifest.is_file() and not younger.exists(), result
 
+before = generation.read_bytes()
 with (locks / "manifests.lock").open("a+") as lock:
     fcntl.lockf(lock, fcntl.LOCK_EX)
     trace = cache / "sweep.trace"
