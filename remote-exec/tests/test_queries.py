@@ -17,7 +17,7 @@ import hashlib
 import json
 import os
 import random
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -30,7 +30,7 @@ import pytest
 import pytest_asyncio
 import sqlalchemy as sa
 from conftest import upgrade
-from helpers import FakeCache, SqlParameter, ac_key, complete, explain, input_key, lease_tokens, result, spec
+from helpers import FakeCache, SqlParameter, ac_key, complete, explain, input_key, lease_tokens, result, spec, sql_listener
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
@@ -911,6 +911,22 @@ async def test_revocation_traverses_only_ahead_descendants_of_each_root(remote_e
         )
 
 
+@pytest.fixture
+def revocation_planner(remote_exec_engine: AsyncEngine, nested_loops: bool) -> Iterator[None]:
+    if not nested_loops:
+        yield
+        return
+
+    def prefer_nested_loops(connection: sa.Connection) -> None:
+        connection.exec_driver_sql("SET LOCAL enable_hashjoin = off")
+        connection.exec_driver_sql("SET LOCAL enable_mergejoin = off")
+
+    with sql_listener(remote_exec_engine.sync_engine, "begin", prefer_nested_loops):
+        yield
+
+
+@pytest.mark.parametrize("nested_loops", [False, True], ids=["default", "nested-loops"])
+@pytest.mark.usefixtures("revocation_planner")
 async def test_completing_speculative_leaves_does_not_read_done_ahead_history(
     http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
 ) -> None:
@@ -934,13 +950,9 @@ async def test_completing_speculative_leaves_does_not_read_done_ahead_history(
         )
         leases = await lease_tokens(connection, batch_id)
         params = {"batch_id": batch_id, "keys": [key(history)]}
-        for nested_loops in (False, True):
-            if nested_loops:
-                await connection.exec_driver_sql("SET LOCAL enable_hashjoin = off")
-                await connection.exec_driver_sql("SET LOCAL enable_mergejoin = off")
-            plan = await explain(connection, sql.REVOKE_AHEAD, params, buffers=True)
-            assert plan.plan.rows_handled() < 32, plan
-            assert plan.plan.hit_blocks + plan.plan.read_blocks < 32, plan
+        plan = await explain(connection, sql.REVOKE_AHEAD, params, buffers=True)
+        assert plan.plan.rows_handled() < 32, plan
+        assert plan.plan.hit_blocks + plan.plan.read_blocks < 32, plan
     cache.keys.update("ac" + key(i) for i in range(end))
     async with asyncio.timeout(10):
         replies = await asyncio.gather(*(
