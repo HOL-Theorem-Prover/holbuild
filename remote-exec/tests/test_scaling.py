@@ -44,6 +44,7 @@ from helpers import (
     claim,
     complete,
     complete_built,
+    configure_shadow_scaling,
     database_now,
     input_key,
     make_host_report,
@@ -279,12 +280,9 @@ async def test_shadow_scales_up_for_blocked_burst_workers_and_drops_after_ready_
     coordinator: Coordinator, tmp_path: Path, caplog: pytest.LogCaptureFixture,
 ) -> None:
     scaled, calls = scaled_coordinator(coordinator, tmp_path, "")
+    configure_shadow_scaling(scaled.settings)
     scaled.settings.warm_workers = 2
-    scaled.settings.max_burst_workers = 576
     scaled.settings.lease_seconds = 600
-    scaled.settings.scale_up_free_workers = 96
-    scaled.settings.scale_up_hold_s = 180
-    scaled.settings.scale_down_hold_s = 60
     caplog.set_level(logging.INFO, logger="uvicorn.scaling")
     scale_cmd = scaled.settings.scale_cmd
     scaled.settings.scale_cmd = None
@@ -354,10 +352,7 @@ async def test_shadow_counts_ready_runs_only_when_a_run_slot_is_available(
     http: httpx.AsyncClient, coordinator: Coordinator, caplog: pytest.LogCaptureFixture, run_slots: int,
 ) -> None:
     coordinator.settings.run_slots = run_slots
-    coordinator.settings.max_burst_workers = 576
-    coordinator.settings.scale_up_free_workers = 96
-    coordinator.settings.scale_up_hold_s = 180
-    coordinator.settings.scale_down_hold_s = 60
+    configure_shadow_scaling(coordinator.settings)
     now = START
     coordinator.clock = lambda: now
     await submit(http, ["running", "waiting"], **{"class": "run"})

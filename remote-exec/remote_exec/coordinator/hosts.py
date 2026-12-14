@@ -588,8 +588,8 @@ class HostTracker:
         if not blocked:
             return MemoryBlockedWorkers()
         leased = {
-            (lease.host, lease.worker) for lease in self._room_leases(now)
-            if lease.kind != "check" and lease.host in blocked
+            (host, lease.worker) for host in blocked
+            for lease in self._room_leases(now, host=host) if lease.kind != "check"
         }
         # A stopped worker and its replacement cannot both span the same instant.
         boundary = now - MEMORY_WINDOW
@@ -597,12 +597,14 @@ class HostTracker:
         for host in blocked:
             for worker, sighting in self.ordinary_workers(host):
                 if (
-                    sighting.tiers and sighting.first_seen <= boundary < sighting.at
-                    and (host, worker) not in leased and (host, worker) not in claiming
+                    not sighting.tiers or not (sighting.first_seen <= boundary < sighting.at)
+                    or (host, worker) in leased or (host, worker) in claiming
                 ):
-                    high = "high" in sighting.tiers
-                    burst += high
-                    warm += not high
+                    continue
+                if "high" in sighting.tiers:
+                    burst += 1
+                else:
+                    warm += 1
         return MemoryBlockedWorkers(warm=warm, burst=burst)
 
     def memory_short(self, host_id: str, clock: Callable[[], datetime]) -> bool:

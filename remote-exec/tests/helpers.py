@@ -391,6 +391,13 @@ def make_host_report(
     )
 
 
+def configure_shadow_scaling(settings: Settings) -> None:
+    settings.max_burst_workers = 576
+    settings.scale_up_free_workers = 96
+    settings.scale_up_hold_s = 180
+    settings.scale_down_hold_s = 60
+
+
 def make_settings(
     database_url: str = "unused", *, client_token: str = CLIENT_TOKEN, worker_token: str = WORKER_TOKEN,
     **overrides: Any,
