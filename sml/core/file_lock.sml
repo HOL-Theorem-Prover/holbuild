@@ -122,6 +122,16 @@ fun at_path (FileLock {fd, path}) =
   let val held = Posix.FileSys.fstat fd val named = Posix.FileSys.stat path
   in Posix.FileSys.ST.dev held = Posix.FileSys.ST.dev named andalso Posix.FileSys.ST.ino held = Posix.FileSys.ST.ino named end
   handle OS.SysErr _ => false
+fun with_regular_exclusive {path, open_file} use =
+  let
+    val fd = open_file ()
+    fun run () =
+      if Posix.FileSys.ST.isReg (Posix.FileSys.fstat fd) then
+        (Posix.IO.setfd (fd, Posix.IO.FD.cloexec);
+         if try_lock_type Posix.IO.F_WRLCK fd andalso at_path (FileLock {fd = fd, path = path})
+         then SOME (use fd) else NONE)
+      else raise OS.SysErr ("not a regular file: " ^ path, NONE)
+  in (run () handle e => (close_fd fd; raise e)) before close_fd fd end
 fun path (FileLock {path, ...}) = path
 (* Lock files that remove_unheld may unlink. A remover unlinks only while it
    holds the lock, and these lockers retry when the inode they locked is no

@@ -494,16 +494,17 @@ fun run toolchain (request : Request.t) {path, check} =
     fun open_results () =
       let
         val permissions = Posix.FileSys.S.flags [Posix.FileSys.S.irusr, Posix.FileSys.S.iwusr]
-        val fd = Posix.FileSys.createf (path, Posix.FileSys.O_WRONLY, Posix.FileSys.O.nonblock, permissions)
-        fun write_results () =
-          if Posix.FileSys.ST.isReg (Posix.FileSys.fstat fd)
-          then (Posix.IO.setfd (fd, Posix.IO.FD.cloexec);
-                check ();
-                if HolbuildFileLock.try_lock_type Posix.IO.F_WRLCK fd then () else raise ResultsBusy;
-                Posix.FileSys.ftruncate (fd, 0);
-                call {fd = fd, offset = ref (SOME 0)})
-          else raise Base.Error ("call results must be a regular file: " ^ path)
-      in finally write_results (fn () => Posix.IO.close fd) end
+        fun open_file () =
+          Posix.FileSys.createf (path, Posix.FileSys.O_WRONLY, Posix.FileSys.O.nonblock, permissions)
+        fun write_results fd =
+          (check ();
+           Posix.FileSys.ftruncate (fd, 0);
+           call {fd = fd, offset = ref (SOME 0)})
+      in
+        case HolbuildFileLock.with_regular_exclusive {path = path, open_file = open_file} write_results of
+            SOME ending => ending
+          | NONE => raise ResultsBusy
+      end
   in finally open_results restore end
 
 end

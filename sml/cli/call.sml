@@ -42,11 +42,11 @@ fun run toolchain override args =
       then raise Error "the call request and results must be separate files"
       else (check_destination (); Option.app check_timing (HolbuildToolchain.timing_log_path ()))
     val _ = check_outputs ()
+    val _ = HolbuildCommandSummary.command_kind := SOME "call"
     val request =
       (HolbuildCallRequest.parse (HolbuildFileUtil.read_regular_text request_path)
        handle HolbuildCallRequest.Error msg => raise Error msg)
       handle e => (destination := override; raise e)
-    val _ = HolbuildCommandSummary.command_kind := SOME "call"
     fun resolve_toolchain check_running =
       toolchain check_running handle Error msg => raise HolbuildBuildExecBase.Error msg
     fun finish_record () = (check_destination (); destination := SOME record_path)

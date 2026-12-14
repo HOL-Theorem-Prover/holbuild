@@ -207,12 +207,13 @@ fun rename_replace {old, new} =
     (remove_file new;
      FS.rename {old = old, new = new} handle _ => raise e)
 
-fun write_text_atomic path text =
+fun write_text_atomic_using publish path text =
   let val tmp = HolbuildTempPath.near path ".tmp"
   in
-    (write_text tmp text; rename_replace {old = tmp, new = path})
+    (write_text tmp text; publish {old = tmp, new = path})
     handle e => (remove_file tmp; raise e)
   end
+val write_text_atomic = write_text_atomic_using rename_replace
 
 (* The largest file a fleet message carries inline. *)
 val inline_max_bytes = 65536

@@ -63,11 +63,13 @@ def put_blob(data: bytes) -> str:
     return key
 
 
-def frames(*, partial: bool = False) -> list[tuple[str, str]]:
+def frames(
+    *, partial: bool = False, result_path: Path = results
+) -> list[tuple[str, str]]:
     seen: list[tuple[str, str]] = []
-    if not results.exists():
+    if not result_path.exists():
         return seen
-    with results.open("rb") as stream:
+    with result_path.open("rb") as stream:
         while line := stream.readline():
             if not line.endswith(b"\n") and partial:
                 break
@@ -155,9 +157,13 @@ def wait_until(
         sleep(0.01)
 
 
-def wait_for(tag: str, process: subprocess.Popen[bytes]) -> None:
+def wait_for(
+    tag: str, process: subprocess.Popen[bytes], *, result_path: Path = results
+) -> None:
     wait_until(
-        lambda: any(name == tag for name, _ in frames(partial=True)),
+        lambda: any(
+            name == tag for name, _ in frames(partial=True, result_path=result_path)
+        ),
         process,
         root / "call.log",
     )
@@ -173,10 +179,13 @@ def wait_for_file_case(process: subprocess.Popen[bytes]) -> int:
 
 
 def check(
-    process: subprocess.Popen[bytes], status: str, *expected: tuple[str, str]
+    process: subprocess.Popen[bytes],
+    status: str,
+    *expected: tuple[str, str],
+    result_path: Path = results,
 ) -> None:
     code = process.wait(timeout=30)
-    captured = frames()
+    captured = frames(result_path=result_path)
     assert (code == 0) == (status == "completed"), (
         captured,
         (root / "call.log").read_text(),
@@ -314,6 +323,17 @@ with call(failed, "hang") as child:
     assert not record.exists()
     child.terminate()
     check(child, "cancelled", candidate)
+
+separate_results = root / "separate-results"
+overlapped_record = Path(f"{separate_results}.command.json")
+with call(failed, "hang", result_path=overlapped_record) as child:
+    wait_for("candidate", child, result_path=overlapped_record)
+    prior = overlapped_record.read_bytes()
+    with call(failed, "once", result_path=separate_results) as concurrent:
+        check(concurrent, "completed", candidate, result_path=separate_results)
+    assert overlapped_record.read_bytes() == prior
+    child.terminate()
+    check(child, "cancelled", candidate, result_path=overlapped_record)
 
 manifest = project / "holproject.toml"
 original_manifest = manifest.with_suffix(".saved")
