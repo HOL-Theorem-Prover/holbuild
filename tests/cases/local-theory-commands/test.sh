@@ -220,11 +220,15 @@ for command, code in ((request, 4), (plan_request, 1)):
                             env={**os.environ, "HOLBUILD_COOPERATE_DIR": ""}, timeout=15)
     assert result.returncode == code and not result.stdout and "--cooperate-dir" in result.stderr, result
 
-Path("run-theory").symlink_to(cache, target_is_directory=True)
-for option in (["--cache-dir", "run-theory"], ["--cache-dir=run-theory"]):
-    argv = [bin_path, *option, *plan_request[len(base):]]
-    result = subprocess.run(argv, capture_output=True, text=True, timeout=15)
-    assert result.returncode == 0 and json.loads(result.stdout)["nodes"][-1]["input_key"] == parent, result
+cache_alias = Path("run-theory")
+cache_alias.symlink_to(cache, target_is_directory=True)
+try:
+    for option in (["--cache-dir", "run-theory"], ["--cache-dir=run-theory"]):
+        argv = [bin_path, *option, *plan_request[len(base):]]
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=15)
+        assert result.returncode == 0 and json.loads(result.stdout)["nodes"][-1]["input_key"] == parent, result
+finally:
+    cache_alias.unlink()
 
 reader, writer = os.pipe()
 os.close(reader)
