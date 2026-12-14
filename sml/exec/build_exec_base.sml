@@ -790,19 +790,9 @@ fun module_store tc =
                            exact_toolchain_key tc))
 
 local
-  val claims = ref ([] : string list)
-  val mutex = Mutex.mutex ()
-
-  fun with_claims f =
-    (Mutex.lock mutex;
-     (f () handle e => (Mutex.unlock mutex; raise e)) before Mutex.unlock mutex)
-
-  fun claim key =
-    with_claims (fn () =>
-      if List.exists (fn held => held = key) (!claims) then false
-      else (claims := key :: !claims; true))
-
-  fun unclaim key = with_claims (fn () => claims := List.filter (fn held => held <> key) (!claims))
+  val claims = HolbuildSyncSet.create ()
+  val claim = HolbuildSyncSet.try_add claims
+  val unclaim = HolbuildSyncSet.remove claims
 in
   (* fcntl locks are per process. Claim the path before opening it, since
      even closing a probe descriptor would drop the writer's lock. *)
