@@ -384,11 +384,24 @@ async def test_stale_ahead_ordering_still_grants_an_available_ready_build(
     assert attempts > 0
 
 
+@pytest.fixture
+async def capped_ahead_parent(http: httpx.AsyncClient, coordinator: Coordinator) -> str:
+    coordinator.settings.claim_ranking_seconds = 3600
+    await submit(
+        http, ["parent", "ahead", "child"], [("ahead", "parent"), ("child", "parent")],
+        speculative_loading=1, priority=2,
+    )
+    parent = await claim_named(http, "parent")
+    loading = await claim_ahead(http)
+    assert loading is not None and loading["theory"] == "pkg:ahead"
+    assert await claim_ahead(http) is None
+    return parent
+
+
 @pytest.mark.parametrize("handoff", [False, True])
 async def test_an_ahead_wake_refreshes_ordering_after_parking_on_a_full_host(
-    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, handoff: bool,
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, handoff: bool, capped_ahead_parent: str,
 ) -> None:
-    coordinator.settings.claim_ranking_seconds = 3600
     tiers = ["standard"]
     host = make_host_report("home")
     coordinator.report_host(host)
@@ -398,17 +411,8 @@ async def test_an_ahead_wake_refreshes_ordering_after_parking_on_a_full_host(
     assert finishing is not None
     await complete_built(http, cache, finishing["attempt_token"], "finishing")
 
-    await submit(
-        http, ["parent", "ahead", "child"], [("ahead", "parent"), ("child", "parent")],
-        speculative_loading=1, priority=2,
-    )
-    parent = await claim_named(http, "parent")
-    loading = await claim_ahead(http)
-    assert loading is not None and loading["theory"] == "pkg:ahead"
-    assert await claim_ahead(http) is None
-
     async def outline_parent() -> None:
-        assert (await http.post(f"/v1/work/{parent}/outlined", headers=WORKER)).status_code == 204
+        assert (await http.post(f"/v1/work/{capped_ahead_parent}/outlined", headers=WORKER)).status_code == 204
 
     leaving = False
     leave = asyncio.Event()
@@ -440,6 +444,64 @@ async def test_an_ahead_wake_refreshes_ordering_after_parking_on_a_full_host(
         assert parked.result() == Wake("standard", True)
         claimed = await waiting
         assert claimed is not None and claimed.theory == "pkg:child"
+
+
+@pytest.mark.parametrize("fill_at_checkout", [False, True])
+async def test_ahead_ordering_refresh_survives_losing_host_room(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, capped_ahead_parent: str,
+    fill_at_checkout: bool,
+) -> None:
+    clock = coordinator.clock
+    coordinator.clock = lambda: clock() - timedelta(minutes=3)
+    coordinator.settings.lease_seconds = 600
+    tiers = ["standard"]
+    host = make_host_report("home")
+
+    def set_capacity(workers: int) -> None:
+        coordinator.report_worker(host.id, "check", tiers, kind="check", host_workers=workers)
+
+    coordinator.report_host(host)
+    set_capacity(2)
+    await submit(http, ["finishing", "resident"])
+    finishing = await claim(http, worker="finishing", host=asdict(host))
+    resident = await claim(http, worker="resident", host=asdict(host))
+    assert finishing is not None and finishing["theory"] == "pkg:finishing"
+    assert resident is not None and resident["theory"] == "pkg:resident"
+    await complete_built(http, cache, finishing["attempt_token"], "finishing")
+    await submit(http, ["ready"], priority=1)
+
+    filled = False
+    parked: asyncio.Future[Wake | None] | None = None
+
+    async def disconnected() -> bool:
+        nonlocal filled
+        if fill_at_checkout:
+            if filled:
+                set_capacity(2)
+        elif not filled and parked is not None and parked.done():
+            set_capacity(1)
+            filled = True
+        return False
+
+    def checked_out(*_args: object) -> None:
+        nonlocal filled
+        if fill_at_checkout and not filled and asyncio.current_task() is waiting:
+            set_capacity(1)
+            filled = True
+
+    async with asyncio.timeout(4), asyncio.TaskGroup() as group:
+        waiting = group.create_task(coordinator.claim(tiers, "waiting", 30, disconnected, host_id=host.id, ahead=True))
+        await wait_until(lambda: bool(coordinator.claim_waiters), 2)
+        parked = coordinator.claim_waiters[0].wake
+        with sql_listener(coordinator.engine.sync_engine, "checkout", checked_out):
+            coordinator.clock = clock
+            assert (await http.post(f"/v1/work/{capped_ahead_parent}/outlined", headers=WORKER)).status_code == 204
+            assert parked.result() == Wake("standard", True)
+            if not fill_at_checkout:
+                await wait_until(lambda: bool(coordinator.claim_waiters), 2)
+                set_capacity(2)
+            claimed = await waiting
+        assert filled and claimed is not None and claimed.theory == "pkg:child"
 
 
 async def test_empty_ahead_ordering_refreshes_the_burst_scale_in_line(

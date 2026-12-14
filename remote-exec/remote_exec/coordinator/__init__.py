@@ -543,15 +543,10 @@ class _ClaimPolling:
     deadline: float
     ahead: bool
     wake: asyncio.Future[Wake | None] | None
-    seen_ahead: int | None = None
+    first_ahead_poll: bool = True
 
     def remaining(self) -> float:
         return self.deadline - self.loop.time()
-
-    def reuse_ahead_ordering(self, generation: int, wake: Wake | None) -> bool:
-        previous = self.seen_ahead
-        self.seen_ahead = generation
-        return previous in (None, generation) and (wake is None or not wake.ahead)
 
 
 class ClaimWaiter(NamedTuple):
@@ -1031,7 +1026,8 @@ class Coordinator:
         wake = woken.result() if woken is not None and woken.done() else None
         read = None
         if polling.ahead:
-            ordering = polling.reuse_ahead_ordering(seen[1], wake)
+            ordering = polling.first_ahead_poll
+            polling.first_ahead_poll = False
             if self._has_claim_room(ctx.host_id, ctx.kind, self.clock()):
                 read = await self._ahead_candidates(ctx.host_id, for_ordering=ordering)
                 if await self._disconnected(ctx):
@@ -1046,7 +1042,9 @@ class Coordinator:
         remaining = polling.remaining()
         if attempt.claim is not None or remaining <= 0:
             return _ClaimResult(await self._answer_claim(attempt.claim, ctx.disconnected, polling.tracking))
-        await self._wait_for_claim(polling, rank, seen, remaining, attempt.held_until)
+        await self._wait_for_claim(
+            polling, rank, seen, remaining, attempt.held_until, missing_ahead=polling.ahead and read is None
+        )
         return _ClaimResult() if await self._disconnected(ctx) else None
 
     async def _poll_claim_attempt(
@@ -1055,17 +1053,7 @@ class Coordinator:
         ctx = polling.ctx
         reading = polling.tracking.reading
         woken = polling.wake
-        eligible = self._claim_eligibility(
-            reading.tiers,
-            rank,
-            wake,
-            ctx.worker,
-            ctx.host_id,
-            ctx.disconnected,
-            ahead=polling.ahead,
-            observation=polling.tracking,
-            kind=ctx.kind,
-        )
+        eligible = self._claim_eligibility(polling, read, rank, wake)
         if eligible is None:
             if woken is not None:
                 self._pass_wake(woken, reading, ahead=polling.ahead)
@@ -1104,14 +1092,16 @@ class Coordinator:
         seen: tuple[int, int],
         remaining: float,
         held_until: float | None,
+        *,
+        missing_ahead: bool,
     ) -> None:
         ctx = polling.ctx
         reading = polling.tracking.reading
         woken = polling.loop.create_future()
         polling.wake = woken
-        if self._claim_generation(ctx.kind, ctx.host_id, ahead=polling.ahead) != seen and self._has_claim_room(
-            ctx.host_id, ctx.kind, self.clock()
-        ):
+        if (
+            missing_ahead or self._claim_generation(ctx.kind, ctx.host_id, ahead=polling.ahead) != seen
+        ) and self._has_claim_room(ctx.host_id, ctx.kind, self.clock()):
             return
         waiter = ClaimWaiter(reading.tiers, rank, woken, polling.ahead, ctx.worker, ctx.kind)
         self.claim_waiters.append(waiter)
@@ -1140,19 +1130,18 @@ class Coordinator:
 
     def _claim_eligibility(
         self,
-        tiers: list[str],
+        polling: _ClaimPolling,
+        read: AheadRead | None,
         rank: ClaimRank,
         wake: Wake | None,
-        worker: str,
-        host_id: str | None,
-        disconnected: Callable[[], Awaitable[bool]] | None,
-        *,
-        ahead: bool,
-        observation: ClaimObservation,
-        kind: WorkerKind,
     ) -> tuple[list[str], list[str], ClaimCtx] | None:
+        if polling.ahead and read is None:
+            return None
+        ctx = polling.ctx
+        tiers = polling.tracking.reading.tiers
+        host_id, kind = ctx.host_id, ctx.kind
         if host_id is not None and (
-            (kind == "check" and self.hosts.draining(host_id, worker))
+            (kind == "check" and self.hosts.draining(host_id, ctx.worker))
             or not self._has_claim_room(host_id, kind, self.clock())
         ):
             return None
@@ -1161,16 +1150,16 @@ class Coordinator:
                 tiers,
                 [],
                 ClaimCtx(
-                    worker,
+                    ctx.worker,
                     host_id=host_id,
                     worker_tiers=tiers,
-                    disconnected=disconnected,
-                    observation=observation,
+                    disconnected=ctx.disconnected,
+                    observation=polling.tracking,
                     kind=kind,
                 ),
             )
         eligible = self._eligible_tiers(tiers, rank, wake, ahead_only=False)
-        ahead_tiers = self._eligible_tiers(tiers, rank, wake, ahead_only=True) if ahead else []
+        ahead_tiers = self._eligible_tiers(tiers, rank, wake, ahead_only=True) if polling.ahead else []
         hint, held_tiers = None, frozenset[str]()
         if wake is None:
             held_tiers = self._held_for(tiers, host_id)
@@ -1184,14 +1173,14 @@ class Coordinator:
         hint_only = held_tiers.difference(eligible)
         claim_tiers = [tier for tier in tiers if tier in eligible or tier in hint_only]
         ctx = ClaimCtx(
-            worker,
+            ctx.worker,
             host_id=host_id,
             hint=hint,
             hint_only=hint_only,
             held_tiers=held_tiers,
             worker_tiers=tiers,
-            disconnected=disconnected,
-            observation=observation,
+            disconnected=ctx.disconnected,
+            observation=polling.tracking,
         )
         return claim_tiers, ahead_tiers, ctx
 
