@@ -89,6 +89,7 @@ def call(
     cache_dir: Path = cache,
     cwd: Path = project,
     command_prefix: tuple[str, ...] = (),
+    tmpdir: str | None = None,
 ) -> Iterator[subprocess.Popen[bytes]]:
     tags = fields(point)
     request.write_text(
@@ -110,13 +111,16 @@ def call(
     results.unlink(missing_ok=True)
     record.unlink(missing_ok=True)
     argv = [binary, "call", "--request", str(request), "--results", str(results)]
+    env = os.environ | {"HOLBUILD_CACHE": str(cache_dir)}
+    if tmpdir is not None:
+        env["TMPDIR"] = tmpdir
     with (root / "call.log").open("wb") as log:
         process = subprocess.Popen(
             [*command_prefix, *argv],
             cwd=cwd,
             stdout=log,
             stderr=log,
-            env=os.environ | {"HOLBUILD_CACHE": str(cache_dir)},
+            env=env,
         )
         try:
             yield process
@@ -175,13 +179,19 @@ module = put_blob((root / "CallTest.pmo").read_bytes())
 candidate = ("candidate", "T ∧ T | T*,T*")
 
 
-def check_saved_points() -> None:
+def check_saved_points(*, tmpdir: str | None = None) -> None:
     for point, expected in ((failed, candidate), (hole, ("candidate", "T ∧ T | T*"))):
-        with call(point, "once") as child:
+        with call(point, "once", tmpdir=tmpdir) as child:
             check(child, "completed", expected)
 
 
-check_saved_points()
+(project / "relative-temp").mkdir()
+check_saved_points(tmpdir="relative-temp")
+for duplicate in (("wall=5", "wall=1"), ("invocation=duplicate",)):
+    with call(failed, "once", *duplicate) as child:
+        assert child.wait(timeout=30) != 0
+        assert not results.exists()
+        assert "duplicate" in (root / "call.log").read_text()
 shutil.rmtree(project / ".holbuild" / "checkpoints")
 check_saved_points()
 

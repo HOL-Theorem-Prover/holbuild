@@ -87,7 +87,10 @@ fun state_chain store family reference =
 
 fun with_saved_modules stop chain modules launch =
   let
-    fun unavailable () = raise Ended (Unavailable "the saved state's theory modules are missing or changed")
+    fun check () = require_running stop
+    fun unavailable () =
+      (check (); raise Ended (Unavailable "the saved state's theory modules are missing or changed"))
+    val _ = check ()
     val loaded =
       Actions.chain_module_ids chain
       handle Fail _ => unavailable () | OS.SysErr _ => unavailable ()
@@ -105,14 +108,19 @@ fun with_saved_modules stop chain modules launch =
         map (fn {id, digest, file} => id ^ " " ^ digest ^ " " ^ file) references)
     val recorded = module_set modules
     fun module_reference (id, path) =
-      if Actions.module_file_id path = SOME id
-      then {id = Actions.module_id_hex id, digest = HolbuildHash.file_sha256 path, file = Path.file path}
-      else unavailable ()
+      (check ();
+       if Actions.module_file_id path = SOME id
+       then {id = Actions.module_id_hex id,
+             digest = HolbuildFileUtil.checked_regular_sha256 check {source = path, copy_to = NONE},
+             file = Path.file path}
+       else unavailable ())
       handle IO.Io _ => unavailable () | OS.SysErr _ => unavailable ()
     fun verify () = Redblackset.equal (recorded, module_set (map module_reference loaded))
-    fun pin [] = if verify () then launch () else unavailable ()
+    fun pin [] =
+          let val valid = verify ()
+          in check (); if valid then launch () else unavailable () end
       | pin (store :: rest) =
-          (require_running stop;
+          (check ();
            case HolbuildFileLock.try_acquire_shared_removable {path = HolbuildCache.module_store_lease_path store} of
                SOME lock => finally (fn () => pin rest) (fn () => HolbuildFileLock.release lock)
              | NONE => (OS.Process.sleep poll; pin (store :: rest)))
@@ -128,7 +136,8 @@ fun materialize stop dir chain (request : Request.t) =
         val source = HolbuildCache.blob_path cache sha
       in
         if not (Storage.file_exists source) then raise Ended (Failed ("the cache has no blob " ^ sha))
-        else if HolbuildFileUtil.copy_regular_sha256 (fn () => require_running stop) source destination = sha
+        else if HolbuildFileUtil.checked_regular_sha256 (fn () => require_running stop)
+          {source = source, copy_to = SOME destination} = sha
         then () else raise Ended (Failed ("the cache blob " ^ sha ^ " is corrupt"))
       end
     fun put {sha, name} =
@@ -357,14 +366,15 @@ fun admit stop launch =
 
 fun start tc request stop results report report_error chain =
   let
-    val dir = HolbuildTempPath.temporary "call"
-    val _ = OS.FileSys.mkDir dir
-    val runtime = HolbuildRuntimePaths.runtime_root ()
-    val file = Path.concat (runtime, "sml/call_entry_runtime.sml")
-    val argv = HolbuildToolchain.theory_run_argv tc @ ["--noconfig", "--poly", file]
-    val quote = HolbuildToolchain.quote
+    val scratch = HolbuildTempPath.temporary "call"
+    val _ = OS.FileSys.mkDir scratch
     fun run () =
       let
+        val dir = OS.FileSys.fullPath scratch
+        val runtime = HolbuildRuntimePaths.runtime_root ()
+        val file = Path.concat (runtime, "sml/call_entry_runtime.sml")
+        val argv = HolbuildToolchain.theory_run_argv tc @ ["--noconfig", "--poly", file]
+        val quote = HolbuildToolchain.quote
         val _ = materialize stop dir chain request
         val channel = listen_in dir
         val admit_start = Time.now ()
@@ -387,7 +397,7 @@ fun start tc request stop results report report_error chain =
               end)
           in HolbuildActionSandbox.launch argv launch_child #status end
       in finally (fn () => #ending (admit stop launch)) (fn () => Channel.close channel) end
-  in finally run (fn () => HolbuildRemoveTree.remove_untrusted dir) end
+  in finally run (fn () => HolbuildRemoveTree.remove_untrusted scratch) end
 
 fun run toolchain (request : Request.t) results_path =
   let

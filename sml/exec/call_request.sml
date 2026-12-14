@@ -82,6 +82,11 @@ fun parse text =
   case KV.lines text of
       "holbuild-call-request-v1" :: lines =>
         let
+          val scalars = List.filter (fn key => key <> "module" andalso key <> "data")
+            (List.mapPartial (Option.map #1 o KV.split_field) lines)
+          val _ =
+            if length scalars = length (HolbuildBuildExecBase.unique_strings scalars)
+            then () else raise Error "duplicate scalar call field"
           val field = required lines
           val modules = map blob (KV.values "module" lines)
           val data = map blob (KV.values "data" lines)
