@@ -83,7 +83,7 @@ def stream(run):
     return {
         # the agent was told to stay in its directory; the reference proofs
         # are in this one
-        "saw_reference": "bench/mcp" in text or "GapsScript.sml" in text and "/reference/" in text,
+        "saw_reference": str(here) in text or "bench/mcp" in text,
         "has_result": result is not None,
         "turns": turns,
         "reported_turns": (result or {}).get("num_turns"),

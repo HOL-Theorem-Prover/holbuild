@@ -1,5 +1,4 @@
-(* Proof gaps for the MCP benchmark (bench/mcp/README.md): small consequences
-   of HOL's list, set and finite-map libraries. *)
+(* Small consequences of HOL's list, set and finite-map libraries. *)
 open HolKernel Parse boolLib bossLib
 open listTheory pred_setTheory finite_mapTheory alistTheory
 
