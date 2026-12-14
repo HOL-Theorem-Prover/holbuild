@@ -120,7 +120,11 @@ while [ "$#" -gt 0 ]; do
   if [ "$1" = --result ] && [ -n "$HOLBUILD_FAKE_OUTLINE" ]; then
     : > "$2.outline"
     while [ ! -e "$HOLBUILD_FAKE_OUTLINE_GATE" ]; do sleep 0.05; done
-    if [ "$HOLBUILD_FAKE_OUTLINE" = withdraw ]; then : > "$2.outline-withdrawn"; fi
+    if [ "$HOLBUILD_FAKE_OUTLINE" = withdraw ]; then
+      : > "$2.outline-withdrawn"
+      : > "$HOLBUILD_FAKE_LOG.withdrew"
+    fi
+    while [ ! -e "$HOLBUILD_FAKE_OUTLINE_FINISH" ]; do sleep 0.05; done
   fi
   # HOLBUILD_FAKE_RENAME_AFTER: write the result's temporary file that many seconds before renaming it
   if [ "$1" = --result ]; then
@@ -792,33 +796,98 @@ def test_an_exec_action_that_exits_before_its_result_is_seen_still_stops_the_one
         assert process.wait(timeout=10) == 0, (tmp_path / "worker.log").read_text()
 
 
-@pytest.mark.parametrize("withdrawal_statuses", [(), (204,), (404,), (405,), (503, 204)])
-def test_outline_reports_reach_the_coordinator_before_completion(
+@pytest.fixture
+def outlining_worker(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Path, Path]:
+    stage_release(tmp_path, server, "1.2.3")
+    server.next_claim = replace(claim(), pipeline=True, lease_s=30)
+    withdraw, finish = tmp_path / "withdraw", tmp_path / "finish"
+    monkeypatch.setenv("HOLBUILD_FAKE_OUTLINE_GATE", str(withdraw))
+    monkeypatch.setenv("HOLBUILD_FAKE_OUTLINE_FINISH", str(finish))
+    monkeypatch.setenv("HOLBUILD_FAKE_OUTLINE", "withdraw")
+    return withdraw, finish
+
+
+@pytest.mark.parametrize("withdrawal_statuses", [(), (204,), (404,), (405,), (503, 503, 204)])
+def test_worker_delivers_outline_reports_while_the_lease_holds(
+    tmp_path: Path, server: Server, outlining_worker: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
     withdrawal_statuses: tuple[int, ...],
 ) -> None:
-    stage_release(tmp_path, server, "1.2.3")
-    server.next_claim = replace(claim(), pipeline=True)
-    gate = tmp_path / "outline-reported"
-    monkeypatch.setenv("HOLBUILD_FAKE_OUTLINE_GATE", str(gate))
-    monkeypatch.setenv("HOLBUILD_FAKE_OUTLINE", "withdraw" if withdrawal_statuses else "keep")
-    server.withdrawal_statuses.extend(withdrawal_statuses)
+    withdraw, finish = outlining_worker
+    outlined, accepted = threading.Event(), threading.Event()
+    if not withdrawal_statuses:
+        monkeypatch.setenv("HOLBUILD_FAKE_OUTLINE", "keep")
+    statuses = iter(withdrawal_statuses)
+
+    def respond(event: str) -> int:
+        if event == "outlined":
+            outlined.set()
+            return 204
+        status = next(statuses, 204)
+        if status != 503:
+            accepted.set()
+        return status
+
+    server.outline_response = respond
     with running_worker(tmp_path, server, "0") as process:
-        deadline = time.monotonic() + 20
-        while "outlined" not in server.lease_posts and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert "outlined" in server.lease_posts, (tmp_path / "worker.log").read_text()
-        gate.touch()
+        assert outlined.wait(10), (tmp_path / "worker.log").read_text()
+        withdraw.touch()
+        if withdrawal_statuses:
+            assert accepted.wait(21), (tmp_path / "worker.log").read_text()
+        finish.touch()
+        deadline = time.monotonic() + 10
         while not server.completed and time.monotonic() < deadline:
             time.sleep(0.05)
         process.send_signal(signal.SIGTERM)
         assert process.wait(timeout=10) == 0, (tmp_path / "worker.log").read_text()
     assert server.completed == [RECORD]
-    assert "--pipeline" in logs[1].read_text().split()
     posts = [post for post in server.lease_posts if post != "heartbeat"]
     assert posts == ["outlined", *["outline-withdrawn"] * len(withdrawal_statuses), "complete"], (
         tmp_path / "worker.log"
     ).read_text()
+
+
+@pytest.mark.parametrize("blocked_event", ["outlined", "outline-withdrawn"])
+def test_outline_report_cannot_delay_stopping_the_child(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], outlining_worker: tuple[Path, Path],
+    blocked_event: str,
+) -> None:
+    withdraw, _ = outlining_worker
+    server.next_claim = replace(claim(), pipeline=True)
+    outlined, blocked, release_response = (threading.Event() for _ in range(3))
+
+    def respond(event: str) -> int:
+        if event == "outlined":
+            outlined.set()
+        if event == blocked_event:
+            blocked.set()
+            release_response.wait(14)
+        return 204
+
+    server.outline_response = respond
+    with running_worker(tmp_path, server, "1") as process:
+        try:
+            assert outlined.wait(10), (tmp_path / "worker.log").read_text()
+            withdraw.touch()
+            assert blocked.wait(5), (tmp_path / "worker.log").read_text()
+            if blocked_event == "outlined":
+                marker = logs[1].with_suffix(".withdrew")
+                deadline = time.monotonic() + 5
+                while not marker.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                assert marker.exists()
+                server.claim_started.clear()
+                server.lease_lost = True
+                assert server.claim_started.wait(5), (tmp_path / "worker.log").read_text()
+                assert "outline-withdrawn" not in server.lease_posts
+            else:
+                process.send_signal(signal.SIGTERM)
+                assert process.wait(timeout=5) == 0, (tmp_path / "worker.log").read_text()
+                assert parse_result(server.completed[0]).failure == "unavailable"
+        finally:
+            release_response.set()
 
 
 

@@ -413,28 +413,33 @@ class Coordinator:
             raise RuntimeError(f"heartbeat answered {reply.status}: {reply.body}")
         return reply.status == 200
 
-    def outlined(self, token: str, *, withdrawn: bool = False) -> None:
-        event = "outline-withdrawn" if withdrawn else "outlined"
-        retry = withdrawn
-        while True:
-            try:
-                reply = self._post_json(
-                    f"/v1/work/{token}/{event}",
-                    _HostReport(self._host_report()),
-                    REQUEST_TIMEOUT_S,
-                )
-            except COORDINATOR_ERRORS as error:
-                failure = f"could not report {event}: {error}"
-            else:
-                if reply.status in (204, 404, 405):
-                    return
-                failure = f"{event} report answered {reply.status}: {reply.body}"
-                retry = retry and reply.status >= 500
-            if not retry:
-                print(failure, file=sys.stderr)
+    def _outline_failure(self, token: str, event: str) -> str | None:
+        try:
+            reply = self._post_json(
+                f"/v1/work/{token}/{event}",
+                _HostReport(self._host_report()),
+                REQUEST_TIMEOUT_S,
+            )
+        except COORDINATOR_ERRORS as error:
+            return f"could not report {event}: {error}"
+        if reply.status in (204, 404, 405):
+            return None
+        return f"{event} report answered {reply.status}: {reply.body}"
+
+    def outlined(self, token: str) -> None:
+        if failure := self._outline_failure(token, "outlined"):
+            print(failure, file=sys.stderr)
+
+    def withdraw_outline(self, token: str, stop: threading.Event) -> None:
+        delay = 5  # The coordinator asks for five seconds when the database is busy.
+        while not stop.is_set():
+            failure = self._outline_failure(token, "outline-withdrawn")
+            if failure is None:
                 return
-            retry = False
-            time.sleep(1)
+            print(f"{failure}; retrying in {delay} s", file=sys.stderr)
+            if stop.wait(delay):
+                return
+            delay = min(delay * 2, 20)
 
     def published(self, token: str, ok: bool) -> None:
         try:

@@ -753,8 +753,10 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   taking a slot of `<cap>`. A batch built with pipelining off throughout
   posts no `outlined`, so all its children claimed ahead count. A parent that
   falls back to building plain withdraws its outline. Claims ahead of it are
-  revoked without counting against the retry limit. New claims ahead of it
-  wait for the final entry instead of loading its cached outline.
+  revoked without counting against the retry limit. The coordinator process
+  that received the withdrawal makes new claims ahead of the parent wait
+  for its final entry. That in-memory record is lost on restart. Revocations
+  committed to the database survive.
   A candidate ranks among its
   batch's ready builds by its chain of dependents (`critical_depth`, then
   `descendant_count`, a ready build first on a tie), whether or not its
@@ -1375,6 +1377,9 @@ falls back to building plain (the driver creates `<result>.outline-withdrawn`)
 - 204, including repeated reports and reports for stale tokens. The first
   withdrawal of a live lease revokes its speculative descendants.
 - 404 or 405 from an older coordinator. The worker continues the plain build.
+- The worker retries other replies and transport failures with backoff until
+  acknowledged or the lease ends. Reporting runs in the background while
+  the worker monitors the action and its lease.
 
 `POST /v1/work/report` with `{"tier": …, "also_claim": […], "worker": "<name>", "host": <report>}`,
 the fields as for a claim, from a worker that isn't claiming, as while it waits for disk
