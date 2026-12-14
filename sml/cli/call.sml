@@ -31,7 +31,16 @@ fun run toolchain args =
       if aliases (results_path, record_path)
       then raise Error "the call command record must have a different path from the results"
       else ()
-    val _ = check_destination ()
+    fun check_timing path =
+      if aliases (results_path, path)
+      then raise Error "the call timing log must have a different path from the results"
+      else
+        (if Posix.FileSys.ST.isReg (Posix.FileSys.stat path) then ()
+         else raise Error "the call timing log must be a regular file")
+        handle e as OS.SysErr (_, SOME code) => if code = Posix.Error.noent then () else raise e
+    fun check_outputs () =
+      (check_destination (); Option.app check_timing (HolbuildToolchain.timing_log_path ()))
+    val _ = check_outputs ()
     val request =
       (HolbuildCallRequest.parse (HolbuildFileUtil.read_regular_text request_path)
        handle HolbuildCallRequest.Error msg => raise Error msg)
@@ -41,7 +50,7 @@ fun run toolchain args =
       toolchain check_running handle Error msg => raise HolbuildBuildExecBase.Error msg
     fun finish_record () = (check_destination (); destination := SOME record_path)
     val ending =
-      (HolbuildCallWorker.run resolve_toolchain request results_path
+      (HolbuildCallWorker.run resolve_toolchain request {path = results_path, check = check_outputs}
        handle e => (finish_record (); raise e))
       before finish_record ()
   in

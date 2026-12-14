@@ -81,6 +81,7 @@ fun toolchain_for_command holdir maxheap jobs args =
 fun call_toolchain holdir maxheap check_running : HolbuildToolchain.t =
   let
     val _ = reject_holdir holdir
+    val _ = HolbuildManifestUtil.track_checkout_reads ()
     val resolution = HolbuildProject.standard_resolution
     val kernel_variant = #kernel_variant resolution
     val dependency = HolbuildProject.local_hol_dependency check_running resolution (HolbuildProject.discover ())

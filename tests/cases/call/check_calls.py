@@ -245,13 +245,31 @@ supervisor = (
     "sh",
     str(result_parent / guarded_results.name),
 )
-with call(
-    failed, "once", command_prefix=supervisor, result_path=guarded_results
-) as child:
-    rejected = child.wait(timeout=30)
-captured = guarded_results.read_bytes()
-assert captured == saved_results, captured
-assert rejected != 0
+timing_override = (
+    "/usr/bin/env",
+    f"HOLBUILD_TIMING_LOG={result_parent / guarded_results.name}",
+)
+for prefix in (supervisor, timing_override):
+    with call(
+        failed, "once", command_prefix=prefix, result_path=guarded_results
+    ) as child:
+        rejected = child.wait(timeout=30)
+    captured = guarded_results.read_bytes()
+    assert captured == saved_results, captured
+    assert rejected != 0
+
+manifest = project / "holproject.toml"
+original_manifest = manifest.with_suffix(".saved")
+manifest.rename(original_manifest)
+try:
+    os.mkfifo(manifest)
+    with call(failed, "once", "wall=3") as child:
+        assert wait_for_file_error(child) != 0
+        check(child, "failed")
+        assert json.loads(record.read_text())["local_hol_starts"] == 0
+finally:
+    manifest.unlink(missing_ok=True)
+    original_manifest.rename(manifest)
 
 for sig, mode, status in (
     (signal.SIGTERM, "hang", "cancelled"),

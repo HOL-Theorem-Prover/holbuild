@@ -1,7 +1,8 @@
 structure HolbuildCallWorker : sig
   datatype ending = Completed | Cancelled | Interrupted | Limit | Unavailable of string | Failed of string
   val ending_text : ending -> string
-  val run : ((unit -> unit) -> HolbuildToolchain.t) -> HolbuildCallRequest.t -> string -> ending
+  val run : ((unit -> unit) -> HolbuildToolchain.t) -> HolbuildCallRequest.t ->
+    {path : string, check : unit -> unit} -> ending
 end =
 struct
 
@@ -408,7 +409,7 @@ fun start tc request stop results report report_error chain =
       in finally (fn () => #ending (admit stop launch)) (fn () => Channel.close channel) end
   in finally run (fn () => HolbuildRemoveTree.remove_untrusted scratch) end
 
-fun run toolchain (request : Request.t) results_path =
+fun run toolchain (request : Request.t) {path, check} =
   let
     val started = Time.now ()
     val deadline = Option.map (fn wall => Time.+ (started, wall)) (#wall request)
@@ -474,13 +475,14 @@ fun run toolchain (request : Request.t) results_path =
     fun open_results () =
       let
         val permissions = Posix.FileSys.S.flags [Posix.FileSys.S.irusr, Posix.FileSys.S.iwusr]
-        val fd = Posix.FileSys.createf (results_path, Posix.FileSys.O_WRONLY, Posix.FileSys.O.nonblock, permissions)
+        val fd = Posix.FileSys.createf (path, Posix.FileSys.O_WRONLY, Posix.FileSys.O.nonblock, permissions)
         fun write_results () =
           if Posix.FileSys.ST.isReg (Posix.FileSys.fstat fd)
           then (Posix.IO.setfd (fd, Posix.IO.FD.cloexec);
+                check ();
                 Posix.FileSys.ftruncate (fd, 0);
                 call fd)
-          else raise Base.Error ("call results must be a regular file: " ^ results_path)
+          else raise Base.Error ("call results must be a regular file: " ^ path)
       in finally write_results (fn () => Posix.IO.close fd) end
   in finally open_results restore end
 
