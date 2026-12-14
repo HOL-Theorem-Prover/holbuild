@@ -308,11 +308,7 @@ fun module_cache_families cache =
           in
             if not (FS.isDir path handle OS.SysErr _ => false) then remove path
             else
-              case HolbuildFileLock.try_acquire_path
-                     {path = Path.concat (path, Base.module_store_writer_lock), obsolete_kind = NONE} of
-                  NONE => NONE
-                | SOME lock => (move_aside () before HolbuildFileLock.release lock)
-                               handle e => (HolbuildFileLock.release lock; raise e)
+              Base.with_module_store_writer path {busy = fn () => NONE, held = fn _ => move_aside ()}
           end})
     (HolbuildCache.children (HolbuildCache.theory_modules_dir cache))
 
