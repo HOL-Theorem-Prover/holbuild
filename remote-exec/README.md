@@ -742,8 +742,8 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   statements, with the proofs still to check) under a key of its own before
   proving, and a child claimed ahead of it may start on that outline; the
   child commits nothing until the parent's own entry passes its gate. Once the
-  outline is out, the worker posts `outlined` (below), and until its lease
-  ends the action no longer counts against its batch's `<cap>` or as a
+  outline is out, the worker posts `outlined` (below). Until the outline is
+  withdrawn or its lease ends, the action no longer counts against its batch's `<cap>` or as a
   generation against `REMOTE_EXEC_AHEAD_DEPTH`, and nor does a child claimed
   ahead whose unfinished parents have all posted it count against `<cap>`, or
   as waiting in burst demand. The coordinator doesn't know which children's
@@ -751,7 +751,11 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   saves theorem checkpoints, a theory with extra outputs, a forced one)
   waits on its worker for its parents' final outputs all the same, without
   taking a slot of `<cap>`. A batch built with pipelining off throughout
-  posts no `outlined`, so all its children claimed ahead count. A candidate ranks among its
+  posts no `outlined`, so all its children claimed ahead count. A parent that
+  falls back to building plain withdraws its outline. Claims ahead of it are
+  revoked without counting against the retry limit. New claims ahead of it
+  wait for the final entry instead of loading its cached outline.
+  A candidate ranks among its
   batch's ready builds by its chain of dependents (`critical_depth`, then
   `descendant_count`, a ready build first on a tie), whether or not its
   parents have posted `outlined`: one on a longer chain than every ready build
@@ -1359,11 +1363,18 @@ its inputs, and passes `--inline-log` (see `complete`, below).
 - 409 when the lease expired or was revoked (the batch was cancelled,
   failed or passed its deadline); the worker stops the action
 
-`POST /v1/work/<attempt_token>/outlined`, with no body, once `exec-action
+`POST /v1/work/<attempt_token>/outlined`, once `exec-action
 --pipeline` has published the action's outline (it then creates
 `<result>.outline` beside its result file)
 
 - 204, also for a token that is no longer live, which records nothing
+
+`POST /v1/work/<attempt_token>/outline-withdrawn`, when an outlined action
+falls back to building plain (the driver creates `<result>.outline-withdrawn`)
+
+- 204, including repeated reports and reports for stale tokens. The first
+  withdrawal of a live lease revokes its speculative descendants.
+- 404 or 405 from an older coordinator. The worker continues the plain build.
 
 `POST /v1/work/report` with `{"tier": …, "also_claim": […], "worker": "<name>", "host": <report>}`,
 the fields as for a claim, from a worker that isn't claiming, as while it waits for disk
