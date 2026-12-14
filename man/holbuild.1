@@ -229,6 +229,8 @@ Every command using this option requires a ready local toolchain.
 To prepare one, run
 .B holbuild buildhol
 with the same project and cache.
+If the diagnostic identifies an entry with a missing heap, remove that entry
+before seeding.
 .TP
 .BI heap " NAME " [ \-\-remote\-exec " URL " [ \-\-remote\-only ]]
 Build a heap the manifest configures.

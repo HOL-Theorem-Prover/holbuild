@@ -905,7 +905,7 @@ C
   [[ ! -e "$tmpdir/static-hol-executed" ]]
 )
 
-# A prebuilt toolchain can still need to provision its HOL source manifest.
+# A prebuilt toolchain with no source manifest needs explicit seeding.
 (
   cp -a "$project" "$tmpdir/cold-manifest-project"
   project=$tmpdir/cold-manifest-project
@@ -918,9 +918,14 @@ C
   done
   cp -a "$built_entry/analysers" "$entry/"
   write_marked cold-manifest 'FAIL_TAC "first verdict with provisioned manifest"'
+  check marked-cold-manifest-unseeded 75 "${marked_options[@]}"
+  require_grep 'seed this cache with holbuild buildhol' "$tmpdir/marked-cold-manifest-unseeded.log"
+  require_grep '"local_hol_starts":[[:space:]]*0,' "$tmpdir/marked-cold-manifest-unseeded.json"
+  require_no_file "$entry/hol-source.manifest.toml"
+  (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" buildhol)
+  require_file "$entry/hol-source.manifest.toml"
   check marked-cold-manifest 1 "${marked_options[@]}"
   require_grep 'first verdict with provisioned manifest' "$tmpdir/marked-cold-manifest.log"
-  require_file "$entry/hol-source.manifest.toml"
   python_marked accept
   check marked-cold-manifest-repeat 1 "${marked_options[@]}"
   resubmit marked-cold-manifest-repeat submitted

@@ -288,6 +288,8 @@ Commands using `--remote-only` require a ready toolchain in the local cache.
 If the entry is absent, available only as an archive, or incomplete, the
 command exits 75 without restoring the toolchain or testing its saved heap.
 Run `holbuild buildhol` with the same cache and project to prepare it.
+If the diagnostic identifies an entry with a missing heap, remove that entry
+before seeding.
 `holbuild buildhol --remote-only` prints the ready toolchain's path.
 An unusable Poly/ML installation or a cache lease error is a configuration
 error and exits 1.
