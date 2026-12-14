@@ -15,8 +15,8 @@ use_case_cache "$tmpdir/cache"
 runtime=$SCRIPT_DIR/../../../sml/call_runtime.sml
 
 if [[ $(uname -s) == Linux ]]; then
-  cc -shared -fPIC -Wall -Wextra -Werror "$SCRIPT_DIR/../../fixtures/call_eof_delay.c" \
-    -ldl -o "$tmpdir/call-eof-delay.so"
+  cc -shared -fPIC -Wall -Wextra -Werror "$SCRIPT_DIR/../../fixtures/call_delay.c" \
+    -ldl -o "$tmpdir/call-delay.so"
 fi
 
 project=$tmpdir/project
@@ -121,6 +121,9 @@ fun entry ({goals, statement, arguments, emit} : HolbuildCall.input) =
       | "hang" => hang ()
       | "stubborn" => stubborn ()
       | "kill" => Posix.Process.kill (Posix.Process.K_PROC (Posix.ProcEnv.getpid ()), Posix.Signal.kill)
+      | "fifo-log" =>
+          (OS.FileSys.remove "hol.log"; Posix.FileSys.mkfifo ("hol.log", Posix.FileSys.S.irwxu);
+           OS.Process.exit OS.Process.success)
       | "exit" => OS.Process.exit OS.Process.success
       | "partial" => partial emit
       | "detached-helper" => detached_helper ()

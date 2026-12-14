@@ -484,7 +484,17 @@ fun hold_usage_lease_using acquire k =
 
 val hold_usage_lease = hold_usage_lease_using HolbuildFileLock.acquire_shared_path_wait
 
-fun touch_last_used k = write_file (last_used_for_key k) "" handle IO.Io _ => ()
+fun touch_last_used k =
+  let
+    open Posix.FileSys
+    val path = last_used_for_key k
+    val mode = S.flags [S.irusr, S.iwusr, S.irgrp, S.iwgrp, S.iroth, S.iwoth]
+  in
+    utime (path, NONE)
+    handle OS.SysErr (_, SOME code) =>
+      if code = Posix.Error.noent then Posix.IO.close (createf (path, O_WRONLY, O.excl, mode)) else ()
+  end
+  handle OS.SysErr _ => ()
 
 fun analyser_source_dir () =
   case OS.Process.getEnv "HOLBUILD_ANALYSER_SRC" of

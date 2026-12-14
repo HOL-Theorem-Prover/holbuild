@@ -319,10 +319,9 @@ fun serve stop dir channel results report report_error admitted reap_writers (pr
             | Channel.Waiting => drain deadline
       end
     fun failure () =
-      let
-        val input = BinIO.openIn (Path.concat (dir, "hol.log"))
-        val bytes = finally (fn () => BinIO.inputN (input, 4096)) (fn () => BinIO.closeIn input)
-      in "HOL exited before the solver finished\n" ^ Byte.bytesToString bytes end
+      let val (input, _) = HolbuildFileUtil.open_regular (Path.concat (dir, "hol.log"))
+          val text = finally (fn () => TextIO.inputN (input, 4096)) (fn () => TextIO.closeIn input)
+      in "HOL exited before the solver finished\n" ^ text end
       handle IO.Io _ => "HOL exited before the solver finished"
     fun answer () =
       let
@@ -369,7 +368,7 @@ fun admit stop launch =
         (HolbuildToolchain.phase_line {name = "call-admit", status = status, start = started, finish = finish})
     fun admitted lease =
       let val finish = Time.now ()
-      in waiting := false; record "ok" finish; launch lease finish end
+      in require_running stop; waiting := false; record "ok" finish; launch lease finish end
     fun wait () =
       (require_running stop;
        case HolbuildMachineMemory.try_reserve_regular admitted of

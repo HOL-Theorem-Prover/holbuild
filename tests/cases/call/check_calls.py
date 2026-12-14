@@ -89,6 +89,7 @@ def call(
     cache_dir: Path = cache,
     cwd: Path = project,
     command_prefix: tuple[str, ...] = (),
+    driver_options: tuple[str, ...] = (),
     tmpdir: str | None = None,
     invocation: str = "test",
     result_path: Path = results,
@@ -112,7 +113,15 @@ def call(
     )
     results.unlink(missing_ok=True)
     record.unlink(missing_ok=True)
-    argv = [binary, "call", "--request", str(request), "--results", str(result_path)]
+    argv = [
+        binary,
+        *driver_options,
+        "call",
+        "--request",
+        str(request),
+        "--results",
+        str(result_path),
+    ]
     env = os.environ | {"HOLBUILD_CACHE": str(cache_dir)}
     if tmpdir is not None:
         env["TMPDIR"] = tmpdir
@@ -154,7 +163,7 @@ def wait_for(tag: str, process: subprocess.Popen[bytes]) -> None:
     )
 
 
-def wait_for_file_error(process: subprocess.Popen[bytes]) -> int:
+def wait_for_file_case(process: subprocess.Popen[bytes]) -> int:
     try:
         return process.wait(timeout=5)
     except subprocess.TimeoutExpired:
@@ -270,7 +279,7 @@ manifest.rename(original_manifest)
 try:
     os.mkfifo(manifest)
     with call(failed, "once", "wall=3") as child:
-        assert wait_for_file_error(child) != 0
+        assert wait_for_file_case(child) != 0
         check(child, "failed")
         assert json.loads(record.read_text())["local_hol_starts"] == 0
 finally:
@@ -279,16 +288,28 @@ finally:
 
 cooperation = root / "cooperation"
 cooperation.mkdir()
-os.mkfifo(cooperation / "budget")
-with call(
-    failed,
-    "once",
-    "wall=3",
-    command_prefix=("/usr/bin/env", f"HOLBUILD_COOPERATE_DIR={cooperation}"),
-) as child:
-    assert wait_for_file_error(child) != 0
+memory_options = ("--cooperate-dir", str(cooperation), "--child-charge", "256")
+budget = cooperation / "budget"
+os.mkfifo(budget)
+with call(failed, "once", "wall=3", driver_options=memory_options) as child:
+    assert wait_for_file_case(child) != 0
     check(child, "failed")
     assert json.loads(record.read_text())["local_hol_starts"] == 0
+budget.unlink()
+budget.write_text("1073741824\n")
+
+if linux:
+    preload = ("/usr/bin/env", f"LD_PRELOAD={root / 'call-delay.so'}")
+    with call(
+        failed,
+        "once",
+        "wall=5",
+        command_prefix=(*preload, "HOLBUILD_TEST_CALL_ADMIT=1"),
+        driver_options=memory_options,
+    ) as child:
+        check(child, "limit")
+        assert json.loads(record.read_text())["local_hol_starts"] == 0
+    assert "delaying call memory admission" in (root / "call.log").read_text()
 
 for sig, mode, status in (
     (signal.SIGTERM, "hang", "cancelled"),
@@ -325,12 +346,15 @@ if linux:
         for line in shutdown_trace.read_text().splitlines()
     )
 
-    delay_eof = ("/usr/bin/env", f"LD_PRELOAD={root / 'call-eof-delay.so'}")
-    with call(failed, "once", "wall=5", command_prefix=delay_eof) as child:
+    with call(failed, "once", "wall=5", command_prefix=preload) as child:
         check(child, "limit", candidate)
     assert "delaying call result EOF" in (root / "call.log").read_text()
 
 with call(failed, "kill") as child:
+    check(child, "failed", candidate)
+
+with call(failed, "fifo-log", "wall=3") as child:
+    assert wait_for_file_case(child) != 0
     check(child, "failed", candidate)
 
 family = generation(failed).parent
@@ -391,6 +415,16 @@ with usage.open("w") as lock:
     with call(failed, "once", "wall=1", cache_dir=locked_cache) as child:
         check(child, "limit")
         assert json.loads(record.read_text())["local_hol_starts"] == 0
+
+entry_path = locked_cache / "hol-toolchains" / holdir.parent.name
+entry_path.mkdir()
+(entry_path / "hol").symlink_to(holdir, target_is_directory=True)
+(entry_path / "build.ok").touch()
+os.mkfifo(entry_path / "last-used")
+(locked_cache / "blobs").symlink_to(cache / "blobs", target_is_directory=True)
+with call(failed, "once", "wall=3", cache_dir=locked_cache) as child:
+    assert wait_for_file_case(child) == 0
+    check(child, "completed", candidate)
 
 lease.unlink()
 lease.mkdir()
@@ -461,7 +495,7 @@ ready = generation(failed)
 result_pipe = root / "results-pipe"
 os.mkfifo(result_pipe)
 with call(failed, "once", "wall=1", result_path=result_pipe) as child:
-    assert wait_for_file_error(child) != 0
+    assert wait_for_file_case(child) != 0
     assert result_pipe.is_fifo()
     rejected = json.loads(Path(f"{result_pipe}.command.json").read_text())
     assert rejected["local_hol_starts"] == 0
@@ -474,7 +508,7 @@ with subprocess.Popen(
     stdout=subprocess.DEVNULL,
     stderr=subprocess.DEVNULL,
 ) as child:
-    assert wait_for_file_error(child) != 0
+    assert wait_for_file_case(child) != 0
 
 point_state = ready.parent / next(
     row.removeprefix("state ")
@@ -487,7 +521,7 @@ for path in (ready, point_state):
     try:
         os.mkfifo(path)
         with call(failed, "once", "wall=1") as child:
-            assert wait_for_file_error(child) != 0
+            assert wait_for_file_case(child) != 0
             check(child, "unavailable")
             assert json.loads(record.read_text())["local_hol_starts"] == 0
     finally:
