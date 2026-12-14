@@ -81,6 +81,12 @@ class HostObservation:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class MemoryBlockedWorkers:
+    warm: int = 0
+    burst: int = 0
+
+
 @dataclass(frozen=True)
 class RoomAdmission:
     allowed: bool
@@ -574,25 +580,30 @@ class HostTracker:
                         warm += "high" not in tiers
         return warm, burst
 
-    def memory_blocked_warm_workers(self, now: datetime, claiming: Set[tuple[str, str]]) -> int:
+    def memory_blocked_workers(self, now: datetime, claiming: Set[tuple[str, str]]) -> MemoryBlockedWorkers:
         blocked = {
             host for host, observation in self.reports.items()
             if observation.sustained_memory_short(now) and self.quarantine(host, lambda: now) is None
         }
         if not blocked:
-            return 0
+            return MemoryBlockedWorkers()
         leased = {
             (lease.host, lease.worker) for lease in self._room_leases(now)
             if lease.kind != "check" and lease.host in blocked
         }
         # A stopped worker and its replacement cannot both span the same instant.
         boundary = now - MEMORY_WINDOW
-        return sum(
-            1 for host in blocked for worker, sighting in self.ordinary_workers(host)
-            if sighting.tiers and "high" not in sighting.tiers
-            and sighting.first_seen <= boundary < sighting.at
-            and (host, worker) not in leased and (host, worker) not in claiming
-        )
+        warm = burst = 0
+        for host in blocked:
+            for worker, sighting in self.ordinary_workers(host):
+                if (
+                    sighting.tiers and sighting.first_seen <= boundary < sighting.at
+                    and (host, worker) not in leased and (host, worker) not in claiming
+                ):
+                    high = "high" in sighting.tiers
+                    burst += high
+                    warm += not high
+        return MemoryBlockedWorkers(warm=warm, burst=burst)
 
     def memory_short(self, host_id: str, clock: Callable[[], datetime]) -> bool:
         entry = self.reports.get(host_id)
