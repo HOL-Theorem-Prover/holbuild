@@ -13,7 +13,7 @@ if [[ ${HOLBUILD_TEST_REQUIRE_THEORY_MODULES:-0} == 1 ]] &&
 fi
 
 tmpdir=$(make_temp_dir)
-trap 'cleanup_temp_dir "$tmpdir"' EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 use_case_cache "$tmpdir/cache"
 project="$tmpdir/project"
 write_simple_project "$project" local-proof-steps

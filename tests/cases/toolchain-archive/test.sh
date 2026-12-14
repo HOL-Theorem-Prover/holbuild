@@ -24,7 +24,7 @@ archive_temp_snapshot() (
   done | sort
 )
 
-trap 'cleanup_test_server "$tmpdir" "${server_pid:-}"' EXIT
+trap 'cleanup_test_server "$tmpdir" "${server_pid:-}" "$?"' EXIT
 
 physical_dir() (cd "$1" && pwd -P)
 

@@ -7,7 +7,7 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
-trap 'cleanup_test_server "$tmpdir" "${server_pid:-}"' EXIT
+trap 'cleanup_test_server "$tmpdir" "${server_pid:-}" "$?"' EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project

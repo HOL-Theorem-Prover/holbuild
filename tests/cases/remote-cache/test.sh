@@ -24,9 +24,9 @@ cleanup() {
     kill "$pid" 2>/dev/null || true
   done
   stop_remote_cache_server
-  cleanup_temp_dir "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 
 write_project() {
   write_simple_project "$1" remote-cache-test

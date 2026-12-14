@@ -20,9 +20,9 @@ tmpdir=$(make_temp_dir)
 server_pids=()
 cleanup() {
   cleanup_pids TERM ${server_pids[@]+"${server_pids[@]}"}
-  cleanup_temp_dir "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 
 if [[ -n ${HOLBUILD_LAYOUT_REMOTE_URL:-} ]]; then
   remote_url=$HOLBUILD_LAYOUT_REMOTE_URL

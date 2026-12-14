@@ -11,9 +11,9 @@ tmpdir=$(make_temp_dir)
 cleanup() {
   touch "$tmpdir/control/action-get-release" 2>/dev/null || true
   cleanup_pids TERM "${mutation_pid:-}" "${server_pid:-}"
-  cleanup_temp_dir "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 unset HOLBUILD_REMOTE_CACHE_URL
 
 remote_root=$tmpdir/remote

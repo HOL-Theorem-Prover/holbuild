@@ -23,8 +23,8 @@ source "$SCRIPT_DIR/../../lib/exec_action.sh"
 tmpdir=$(make_temp_dir)
 server_pid=
 # A held writer is let go, so that it doesn't outlive the test.
-trap '[[ ! -d $tmpdir/writer ]] || { touch "$tmpdir/writer/release"; sleep 1; }
-      [[ -z $server_pid ]] || kill "$server_pid" 2>/dev/null; cleanup_temp_dir "$tmpdir"' EXIT
+trap 'status=$?; [[ ! -d $tmpdir/writer ]] || { touch "$tmpdir/writer/release"; sleep 1; }
+      cleanup_test_server "$tmpdir" "$server_pid" "$status"' EXIT
 use_case_cache "$tmpdir/cache"
 project=$tmpdir/project
 write_simple_project "$project" module-refusal

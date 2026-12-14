@@ -3,7 +3,7 @@ set -euo pipefail
 source "$(dirname "$0")/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
-trap 'cleanup_temp_dir "$tmpdir"' EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 cat > "$tmpdir/poly" <<'SH'
 #!/bin/sh
 printf 'Poly/ML 1.0 Release    RTS version: %s-old\n' "${0##*/}"

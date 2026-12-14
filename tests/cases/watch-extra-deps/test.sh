@@ -11,9 +11,9 @@ watch_pid=""
 
 cleanup() {
   cleanup_pids TERM "$watch_pid"
-  rm -rf "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 
 command -v inotifywait >/dev/null || {
   echo "watch-extra-deps test requires inotifywait" >&2

@@ -12,9 +12,9 @@ cleanup() {
   touch "$tmpdir/control/action-get-release" 2>/dev/null || true
   touch "$tmpdir/control/cas-put-release" 2>/dev/null || true
   cleanup_pids TERM "${export_pid:-}" "${server_pid:-}"
-  cleanup_temp_dir "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 
 remote_root=$tmpdir/remote
 start_remote_cache_server "$remote_root" "$tmpdir/server" "$tmpdir/control"

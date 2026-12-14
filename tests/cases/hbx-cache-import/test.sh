@@ -9,7 +9,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 source "$SCRIPT_DIR/../../lib/hbx.sh"
 
 tmpdir=$(make_temp_dir)
-trap 'cleanup_temp_dir "$tmpdir"' EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 
 project=$tmpdir/project
 source_cache=$tmpdir/source-cache

@@ -9,7 +9,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 tmpdir=$(make_temp_dir)
 server_pid=
 module_deliver_pid=
-trap 'cleanup_pids TERM "$module_deliver_pid" "$server_pid"; cleanup_temp_dir "$tmpdir"' EXIT
+trap 'exit_status=$?; cleanup_pids TERM "$module_deliver_pid"; cleanup_test_server "$tmpdir" "$server_pid" "$exit_status"' EXIT
 use_case_cache "$tmpdir/cache"
 project=$tmpdir/project
 write_simple_project "$project" theory-modules
