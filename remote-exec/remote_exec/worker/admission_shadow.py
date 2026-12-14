@@ -107,20 +107,22 @@ class AdmissionShadow:
     def finish(self, pid: int, record: str | None) -> None:
         if self.event_ms is None:
             return
-        timings: dict[str, int] = {}
+        holadmit_ms = "missing"
+        started_before = "unknown"
         if record is not None:
             with contextlib.suppress(ValueError):
                 timings = parse_result(record).timings or {}
-        holadmit = timings.get("holadmit")
-        holend = timings.get("holend")
-        started_before = "unknown"
-        if holadmit is not None and holend is not None:
-            started_before = "true" if holend < self.event_ms else "false"
+                holadmit = timings.get("holadmit")
+                holend = timings.get("holend")
+                if holadmit is not None:
+                    holadmit_ms = str(holadmit)
+                    if holend is not None:
+                        started_before = "true" if holend < self.event_ms else "false"
         lease_seconds = self.seconds_to_first_lease
         first_lease = "missing" if lease_seconds is None else f"{lease_seconds:.3f}"
         with contextlib.suppress(OSError):
             print(
-                f"would-release-end {self.identity} exec_pid={pid} holadmit_ms={holadmit if holadmit is not None else 'missing'} "
+                f"would-release-end {self.identity} exec_pid={pid} holadmit_ms={holadmit_ms} "
                 f"seconds_to_first_lease={first_lease} lease_seen_before_would_release=false "
                 f"hol_started_before_would_release={started_before}",
                 file=sys.stderr,

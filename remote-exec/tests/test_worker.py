@@ -454,6 +454,7 @@ HOL_AFTER_SHADOW = ShadowResult("holstart:1,holadmit:6,holend:1100", "6", "false
         ("ordinary", 0, None, 40, None, 62, HOL_AFTER_SHADOW),
         ("ordinary", 10, None, None, 5, None, HOL_AFTER_SHADOW),
         ("directory-replaced", 0, None, None, None, None, HOL_AFTER_SHADOW),
+        ("invalid-lease-pid", 0, None, None, None, 60, HOL_AFTER_SHADOW),
         ("checks-only", 0, None, None, None, None, HOL_AFTER_SHADOW),
         ("no-cooperate-dir", 0, None, None, None, None, HOL_AFTER_SHADOW),
         pytest.param("ordinary", 0, None, None, None, 60,
@@ -466,6 +467,9 @@ HOL_AFTER_SHADOW = ShadowResult("holstart:1,holadmit:6,holend:1100", "6", "false
                      ShadowResult(None, "missing", "unknown"), id="missing-result"),
         pytest.param("ordinary", 0, None, None, None, 60,
                      ShadowResult("holadmit:" + "9" * 5000, "missing", "unknown"), id="invalid-phase-integer"),
+        pytest.param("ordinary", 0, None, None, None, 60,
+                     ShadowResult(f"holadmit:{'9' * 4300},holadmit:1,holend:900", "missing", "unknown"),
+                     id="invalid-summed-phase-integer"),
     ],
 )
 def test_worker_shadows_only_continuous_shortage_before_the_first_admission(
@@ -553,6 +557,8 @@ def test_worker_shadows_only_continuous_shortage_before_the_first_admission(
                 host.dir.mkdir()
                 (host.dir / "lock").touch()
                 host.lease(3 * GIB)
+            if tick == 30 and mode == "invalid-lease-pid":
+                (host.dir / "lease-FFFFFFFF-test-1").touch()
             if tick == admitted_at or (expected is not None and admitted_at is None and tick == 75):
                 pid = int(pid_file.read_text())
                 lease_file = host.dir / f"lease-{pid:X}-test-1"

@@ -94,7 +94,7 @@ class _HeldCharge:
 
 
 def lease_session(name: str) -> int | None:
-    with contextlib.suppress(ProcessLookupError, ValueError):
+    with contextlib.suppress(ProcessLookupError, ValueError, OverflowError):
         return os.getsid(int(name.split("-")[1], 16))
     return None
 
