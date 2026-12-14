@@ -227,6 +227,8 @@ datatype toolchain_lock = ToolchainLock of HolbuildFileLock.t
 fun holdir_for_with_kernel req = holdir_for_key (key req)
 fun hol_source_manifest_for_holdir holdir = Path.concat(Path.dir holdir, "hol-source.manifest.toml")
 fun theory_toolchain_for_holdir holdir = Path.concat(Path.dir holdir, "theory-toolchain")
+fun base_loaded_for_holdir holdir exact_key =
+  Path.concat (Path.concat (Path.dir holdir, HolbuildToolchainArchive.base_loaded_dir), exact_key)
 
 fun built holdir =
   executable (Path.concat(holdir, "bin/hol")) andalso
