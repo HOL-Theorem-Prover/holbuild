@@ -31,11 +31,13 @@ fun remote url =
 
 fun base_url (RemoteCache {urls, ...}) = String.concatWith "," urls
 
+fun current_urls (RemoteCache {urls, ...}) = HolbuildCacheDiscovery.urls urls
+
 (* Authentication does not change node identity; full URLs are kept for requests.
    Preferred nodes come first, each group in rendezvous order. *)
-fun ranked_urls (RemoteCache {urls, ...}) digest =
+fun ranked_urls cache digest =
   let
-    val urls = HolbuildCacheDiscovery.urls urls
+    val urls = current_urls cache
     fun score url =
       let val identity = HolbuildRemoteCacheConfig.node_identity url
       in ((HolbuildHash.string_sha256 (identity ^ ":" ^ digest), identity), url) end
@@ -205,14 +207,6 @@ fun get_status_parallel_decode (request as {url, dst, timeout}) =
              get_status request)
         | _ => (remove (); result)
     end
-
-fun put_status_within timeout headers {url, src} =
-  if HolbuildRemoteCacheConfig.uses_libcurl () then
-    HolbuildHttp.put {url = url, src = src, headers = headers, timeout = timeout}
-  else
-    cli_status timeout (curl_headers headers @ ["-T", src, "-o", "/dev/null"]) url
-
-fun put_status headers request = put_status_within stall_timeout_seconds headers request
 
 (* No HTTP response counts as a transport failure; any HTTP status resets
    the count. After tripping, only one request probes each cooldown. *)
@@ -410,6 +404,60 @@ fun with_mutex mutex f =
   (Mutex.lock mutex; f () before Mutex.unlock mutex)
   handle e => (Mutex.unlock mutex; raise e)
 
+datatype write_access = Unknown | Writable | Refused of int
+
+val write_accesses : (string, write_access) Redblackmap.dict ref =
+  ref (Redblackmap.mkDict String.compare)
+val write_access_mutex = Mutex.mutex ()
+
+fun write_access endpoint =
+  with_mutex write_access_mutex (fn () =>
+    Option.getOpt (Redblackmap.peek (!write_accesses, endpoint), Unknown))
+
+fun put_endpoint url = OS.Path.dir (OS.Path.dir url)
+fun cas_request url = OS.Path.file (OS.Path.dir url) = "cas"
+
+fun put_refused url code = code = 405 orelse (code = 403 andalso cas_request url)
+fun successful_put_code code = code = 200 orelse code = 201 orelse code = 204
+
+fun refused endpoint =
+  case write_access endpoint of Refused _ => true | _ => false
+
+fun read_only cache = List.all refused (current_urls cache)
+fun write_urls urls = List.filter (not o refused o put_endpoint) urls
+
+fun remember_write_access endpoint access =
+  with_mutex write_access_mutex (fn () =>
+    case Redblackmap.peek (!write_accesses, endpoint) of
+        SOME (Refused _) => ()
+      | _ => write_accesses := Redblackmap.insert (!write_accesses, endpoint, access))
+
+fun put_status_within timeout headers {url, src} =
+  let val endpoint = put_endpoint url
+  in
+    case write_access endpoint of
+        Refused code => HolbuildHttp.Response code
+      | _ =>
+          let
+            val result =
+              if HolbuildRemoteCacheConfig.uses_libcurl () then
+                HolbuildHttp.put {url = url, src = src, headers = headers, timeout = timeout}
+              else
+                cli_status timeout (curl_headers headers @ ["-T", src, "-o", "/dev/null"]) url
+          in
+            (case result of
+                 HolbuildHttp.Response code =>
+                   if put_refused url code then remember_write_access endpoint (Refused code)
+                   else if successful_put_code code andalso cas_request url
+                   then remember_write_access endpoint Writable
+                   else ()
+               | _ => ());
+            result
+          end
+  end
+
+val put_status = put_status_within stall_timeout_seconds
+
 fun probe_all probe urls =
   let
     val nodes = Vector.fromList urls
@@ -450,8 +498,8 @@ fun probe_all probe urls =
   end
 
 (* The breaker observes the whole request: a dead primary must not disable a healthy backup.
-   A write goes past the first two nodes only while none of them answered at all
-   (a member whose name doesn't resolve yet, say), and stops at the first answer.
+   A write passes over read-only nodes and goes past the first two remaining
+   nodes only while neither has answered (a name that doesn't resolve yet, say).
    Every node serves what the shared backing store holds, and a node writes an
    entry there shortly after it answers the PUT, so until then only the
    writer's node holds it.  A read goes past a node that failed and ends at
@@ -487,10 +535,14 @@ fun routed_status_using usable method probe urls path request =
           (nodes, probe_all (fn node => traced "HEAD" node "" (fn () => probe node)) nodes)
       end
     val required = read andalso reads_required ()
+    fun write_refusal (node, HolbuildHttp.Response code) = not read andalso put_refused node code
+      | write_refusal _ = false
     fun outcome missing failed last =
-      case (missing, failed) of
-          (SOME found, SOME failure) => if required then failure else found
-        | _ => Option.getOpt (missing, last)
+      if write_refusal last then Option.getOpt (failed, last)
+      else
+        case (missing, failed) of
+            (SOME found, SOME failure) => if required then failure else found
+          | _ => Option.getOpt (missing, last)
     fun loop [] _ _ _ _ missing failed last = outcome missing failed last
       | loop ((node, answer) :: rest) count misses silent passed missing failed last =
           if not read andalso count >= 2 andalso not silent then
@@ -516,7 +568,9 @@ fun routed_status_using usable method probe urls path request =
                 else rest
               val failed = if transient result then SOME (node, result) else failed
             in
-              if miss andalso not required andalso not passed then outcome missing failed (node, result)
+              if write_refusal (node, result) then
+                loop rest count misses silent passed missing failed (node, result)
+              else if miss andalso not required andalso not passed then outcome missing failed (node, result)
               else if transient result orelse (read andalso result = HolbuildHttp.Response 404) then
                 loop (if miss andalso misses = 2 andalso not (null rest) then probe_rest rest else rest)
                      (count + 1) misses (silent andalso unanswered result) passed missing failed (node, result)
@@ -655,18 +709,28 @@ fun curl_get_urls request = curl_get_urls_using (fn _ => true) request
 
 fun curl_get {url, dst} = curl_get_urls {urls = [url], dst = dst}
 
-fun successful_put_code code =
-  code = 200 orelse code = 201 orelse code = 204
+fun put_conflict url code =
+  HolbuildCacheBackend.Conflict ("HTTP " ^ Int.toString code ^ " from " ^ redact_userinfo url)
+
+fun with_write_urls [] _ = (NONE, HolbuildCacheBackend.Skipped)
+  | with_write_urls (url :: rest) put =
+      let val eligible = write_urls rest
+      in
+        case write_access (put_endpoint url) of
+            Refused code => if null eligible then (SOME url, put_conflict url code) else put eligible
+          | _ => put (url :: eligible)
+      end
 
 fun curl_put_urls_at headers {urls, src} =
-  (case send_urls "PUT" urls src (fn url => put_status headers {url = url, src = src}) of
+  (with_write_urls urls (fn eligible =>
+     case send_urls "PUT" eligible src (fn url => put_status headers {url = url, src = src}) of
         NONE => (NONE, HolbuildCacheBackend.Skipped)
       | SOME (url, HolbuildHttp.Failed message) =>
           (SOME url, HolbuildCacheBackend.Conflict ("PUT " ^ redact_userinfo url ^ " failed: " ^ message))
       | SOME (url, HolbuildHttp.Response code) =>
           (SOME url,
            if successful_put_code code then HolbuildCacheBackend.Published
-           else HolbuildCacheBackend.Conflict ("HTTP " ^ Int.toString code ^ " from " ^ redact_userinfo url)))
+           else put_conflict url code)))
   handle e as Unavailable _ => raise e
        | e => (NONE, HolbuildCacheBackend.Conflict (General.exnMessage e))
 
@@ -684,19 +748,18 @@ fun transient_put_failure message =
      | _ => false)
 
 fun curl_put_zstd {urls, src, size} =
-  let
-    val compressed = temp_path "zstd-put"
-    fun put () =
-      if zstd_compress (hd urls) src compressed then
-        curl_put_urls (zstd_content_headers size)
-          {urls = urls, src = compressed}
-      else
-        curl_put_urls [] {urls = urls, src = src}
-  in
-    if disabled () then HolbuildCacheBackend.Skipped
-    else
+  if disabled () then HolbuildCacheBackend.Skipped
+  else #2 (with_write_urls urls (fn eligible =>
+    let
+      val compressed = temp_path "zstd-put"
+      fun put () =
+        if zstd_compress (hd eligible) src compressed then
+          curl_put_urls_at (zstd_content_headers size) {urls = eligible, src = compressed}
+        else
+          curl_put_urls_at [] {urls = eligible, src = src}
+    in
       remove_file_before (put () handle e => (File.remove_file compressed; raise e)) compressed
-  end
+    end))
   handle e as Unavailable _ => raise e
        | e => HolbuildCacheBackend.Conflict (General.exnMessage e)
 
@@ -705,6 +768,33 @@ fun remote_action_key key =
 
 fun action_urls cache key = request_urls cache "ac" (remote_action_key key)
 fun cas_urls cache sha256 = request_urls cache "cas" sha256
+
+val write_probe_mutex = Mutex.mutex ()
+
+(* A real CAS PUT exercises the write policy applied by HTTP proxies. Keep
+   its payload small, fixed and nonempty so a successful probe is harmless. *)
+fun probe_write_access cache =
+  with_mutex write_probe_mutex (fn () =>
+    if !fail_closed orelse disabled () then ()
+    else
+      let
+        val payload = "holbuild cache write probe\n"
+        val urls = cas_urls cache (HolbuildHash.string_sha256 payload)
+        fun access url = write_access (put_endpoint url)
+      in
+        if List.exists (fn url => access url = Writable) urls then ()
+        else
+          case List.filter (fn url => access url = Unknown) urls of
+              [] => ()
+            | unknown =>
+                let val tmp = temp_path "write-probe"
+                in
+                  (write_text tmp payload;
+                   ignore (curl_put_urls [] {urls = unknown, src = tmp});
+                   File.remove_file tmp)
+                  handle e => (File.remove_file tmp; raise e)
+                end
+      end)
 
 fun lookup_blob cache sha256 =
   Redblackmap.peek (!(blob_map cache), sha256)
@@ -871,6 +961,7 @@ fun repair_action_replicas cache {key, text, attempts, should_replace} =
   if tripped () then ()
   else
     let
+      val urls = write_urls (action_urls cache key)
       val download = temp_path "action-repair-get"
       val upload = temp_path "action-repair-put"
       fun cleanup () = (File.remove_file download; File.remove_file upload)
@@ -905,12 +996,14 @@ fun repair_action_replicas cache {key, text, attempts, should_replace} =
                              | OS.SysErr (detail, _) => warning detail
         end
     in
-      (write_text upload (action_metadata cache key text);
-       List.app repair (action_urls cache key);
-       cleanup ())
-      handle Error detail => (cleanup (); warn_restore_once detail)
-           | IO.Io {name, function, ...} => (cleanup (); warn_restore_once (function ^ ": " ^ name))
-           | OS.SysErr (detail, _) => (cleanup (); warn_restore_once detail)
+      if null urls then ()
+      else
+        (write_text upload (action_metadata cache key text);
+         List.app repair urls;
+         cleanup ())
+        handle Error detail => (cleanup (); warn_restore_once detail)
+             | IO.Io {name, function, ...} => (cleanup (); warn_restore_once (function ^ ": " ^ name))
+             | OS.SysErr (detail, _) => (cleanup (); warn_restore_once detail)
     end
 
 fun publish_action_metadata_at cache key metadata =
@@ -940,7 +1033,7 @@ fun publish_action cache {key, text} =
 val replica_stall_seconds = 2
 val refresh_replicas = ref true
 fun refresh_action_replicas cache key metadata taken =
-  case List.filter (fn url => SOME url <> taken) (action_urls cache key) of
+  case List.filter (fn url => SOME url <> taken) (write_urls (action_urls cache key)) of
       [] => ()
     | urls =>
         if tripped () orelse not (!refresh_replicas) then ()

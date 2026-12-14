@@ -1026,12 +1026,14 @@ fun write_missing_modules remote root tc ({expected, theories, base_theories} : 
                               other = length other, absent = map #1 absent, won = length (#won result)}
           end
       in
-        if worth_writing base_theories still then
+        if not (worth_writing base_theories still) then run := not_worth still
+        else if (HolbuildRemoteCache.probe_write_access remote; HolbuildRemoteCache.read_only remote) then
+          run := WriterNotRun "read-only"
+        else
           (* Tests hold the writer (HOLBUILD_TEST_WRITER_PAUSE) past its
              check for missing modules, for a restore to store one. *)
           ((if write () then (Actions.test_pause "HOLBUILD_TEST_WRITER_PAUSE"; store_written ()) else ()) before clean ())
           handle e => (clean (); raise e)
-        else run := not_worth still
       end
   in
     if not (worth_writing base_theories missing) then run := not_worth missing
@@ -1108,7 +1110,8 @@ fun fill_module_store_before_child {root, tc, wanted} =
                 val {fetched, published, ...} =
                   fill_module_store remote root tc wanted (Time.+ (Time.now (), module_writer_budget))
               in
-                if fetched + published > 0 then fill () else ()
+                if fetched + published > 0 andalso not (HolbuildRemoteCache.read_only remote)
+                then fill () else ()
               end
         in
           fill ()
