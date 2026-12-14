@@ -300,8 +300,9 @@ async def claim_all(http: httpx.AsyncClient, count: int) -> dict[str, str]:
     return tokens
 
 
-async def complete(http: httpx.AsyncClient, token: str, record: str) -> httpx.Response:
-    return await http.post(f"/v1/work/{token}/complete", content=record, headers=WORKER)
+async def complete(http: httpx.AsyncClient, token: str, record: str, *, draining: bool = False) -> httpx.Response:
+    headers = {**WORKER, "Holbuild-Draining": "1"} if draining else WORKER
+    return await http.post(f"/v1/work/{token}/complete", content=record, headers=headers)
 
 
 async def complete_built(
