@@ -34,6 +34,13 @@ SqlScalar = str | bytes | int | float | UUID | datetime | timedelta | None
 SqlParameter = SqlScalar | Sequence[SqlScalar | tuple[SqlScalar, ...]]
 
 
+async def lease_tokens(connection: AsyncConnection, batch_id: UUID) -> dict[str, UUID]:
+    rows = await connection.execute(
+        select(records.lease_key, records.lease_token).where(records.lease_batch == batch_id)
+    )
+    return dict(rows.tuples().all())
+
+
 async def database_now(engine: AsyncEngine) -> datetime:
     async with engine.connect() as conn:
         result = await conn.execute(select(func.clock_timestamp(type_=DateTime(timezone=True))))
@@ -300,8 +307,9 @@ async def claim_all(http: httpx.AsyncClient, count: int) -> dict[str, str]:
     return tokens
 
 
-async def complete(http: httpx.AsyncClient, token: str, record: str) -> httpx.Response:
-    return await http.post(f"/v1/work/{token}/complete", content=record, headers=WORKER)
+async def complete(http: httpx.AsyncClient, token: str, record: str, *, draining: bool = False) -> httpx.Response:
+    headers = {**WORKER, "Holbuild-Draining": "1"} if draining else WORKER
+    return await http.post(f"/v1/work/{token}/complete", content=record, headers=headers)
 
 
 async def complete_built(

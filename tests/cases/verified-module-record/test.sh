@@ -7,7 +7,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
 tmpdir=$(cd "$tmpdir" && pwd -P)
-trap 'cleanup_temp_dir "$tmpdir"' EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 cd "$HOLBUILD_ROOT"
 store=$tmpdir/store
 mkdir "$store"

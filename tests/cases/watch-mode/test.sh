@@ -12,9 +12,9 @@ watch_status=""
 
 cleanup() {
   cleanup_pids TERM "$watch_pid"
-  rm -rf "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 
 command -v inotifywait >/dev/null || {
   echo "watch-mode test requires inotifywait" >&2

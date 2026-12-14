@@ -17,7 +17,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 # dry run does not reach).
 
 tmpdir=$(make_temp_dir)
-trap 'cleanup_temp_dir "$tmpdir"' EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 
 hol=$tmpdir/hol
 fakebin=$tmpdir/fakebin

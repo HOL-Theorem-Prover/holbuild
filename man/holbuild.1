@@ -16,6 +16,7 @@ holbuild \- project-aware build tool for HOL4
 .RI [ ARGS ]
 .br
 .B holbuild \-\-version
+.RB [ \-\-json ]
 .br
 .B holbuild \-\-help
 .br
@@ -775,7 +776,13 @@ Print help.
 With a command name, print that command's help.
 .TP
 .B \-\-version
-Print the version.
+Print the version. With
+.B \-\-json ,
+print one JSON line containing
+.BR release ", " api_version ", " runtime ", " manifest ", " cutoff ,
+and
+.B theory_manifest .
+These fields identify the release, runtime sources, and supported cache formats.
 .
 .SH BUILD OPTIONS
 Options of

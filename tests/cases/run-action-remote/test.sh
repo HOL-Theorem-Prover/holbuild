@@ -16,9 +16,9 @@ source "$SCRIPT_DIR/../../lib/remote_exec.sh"
 tmpdir=$(make_temp_dir)
 cleanup() {
   cleanup_pids TERM "${run_pid:-}" "${server_pid:-}" "${coordinator_pid:-}"
-  cleanup_temp_dir "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 unset HOLBUILD_REMOTE_CACHE_URL
 
 remote_root=$tmpdir/remote

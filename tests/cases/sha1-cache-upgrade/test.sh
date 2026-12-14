@@ -12,8 +12,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 # warning and no wrong cache hit.
 
 tmpdir=$(make_temp_dir)
-cleanup() { rm -rf "$tmpdir"; }
-trap cleanup EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 cache=$tmpdir/cache
 use_case_cache "$cache"
 

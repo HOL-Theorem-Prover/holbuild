@@ -18,8 +18,7 @@ fi
 command -v strace > /dev/null || { echo "strace is required" >&2; exit 1; }
 
 tmpdir=$(make_temp_dir)
-cleanup() { rm -rf "$tmpdir"; }
-trap cleanup EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 mkdir -p "$tmpdir"/out/{file-util,remote-cache,blob,zstd} "$tmpdir/cache"
 
 python3 - "$SCRIPT_DIR/../../fixtures" "$tmpdir" <<'PY'

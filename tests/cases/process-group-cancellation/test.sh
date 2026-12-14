@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
 tmpdir=$(make_temp_dir)
-trap 'rm -rf "$tmpdir"' EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 
 export HOLBUILD_PROCESS_TEST_DIR="$tmpdir"
 poly=$(command -v "${HOLBUILD_POLY:-poly}")

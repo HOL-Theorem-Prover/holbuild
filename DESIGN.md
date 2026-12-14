@@ -685,9 +685,10 @@ there and reports `cached`. On a miss or any doubt it builds, and then points
 the pair at its own entry. The build's dependency context, which keys its
 checkpoints and its shared heap, is keyed on the same hash of dependency
 outputs, so a theory edited after an output-neutral upstream edit resumes
-from the heap and checkpoints shared before it. These hashes cover files
-that name the action root, so they hold for one cache root, as shared heaps
-do; local builds publish no pairs.
+from the heap and checkpoints shared before it. The dependency digest uses
+root-relative theory paths and load manifest lines, so workers can reuse
+cutoff pairs across action roots. The legacy shared-heap key includes the
+action root. Local builds publish no pairs.
 
 Forced and traced specs skip whole-action cache reuse and early cutoff.
 They still compute the dependency-output context key, so valid dependency

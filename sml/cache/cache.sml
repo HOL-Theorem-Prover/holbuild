@@ -35,20 +35,37 @@ fun try_with_module_store_mutation store f =
         (SOME (f () before HolbuildFileLock.release lock))
         handle e => (HolbuildFileLock.release lock; raise e)
 
-fun try_acquire_module_writer store =
-  HolbuildFileLock.try_acquire_path {path = Path.concat (store, "writer.lock"), obsolete_kind = NONE}
+local
+  val claims = HolbuildSyncSet.create ()
+  val claim = HolbuildSyncSet.try_add claims
+  val unclaim = HolbuildSyncSet.remove claims
+in
+  (* fcntl locks are per process. Claim the path before opening it, since
+     even closing a probe descriptor would drop the writer's lock. *)
+  fun with_module_store_writer store {busy, held} =
+    let
+      val path = Path.concat (store, "writer.lock")
+      val key = Path.mkCanonical (Path.mkAbsolute {path = path, relativeTo = FS.getDir ()})
+    in
+      if not (claim key) then busy ()
+      else
+        case (HolbuildFileLock.try_acquire_path {path = path, obsolete_kind = NONE}
+              handle e => (unclaim key; raise e)) of
+            NONE => (unclaim key; busy ())
+          | SOME lock =>
+              let fun release () = (HolbuildFileLock.release lock; unclaim key)
+              in (held lock handle e => (release (); raise e)) before release () end
+    end
+end
 
 fun try_retire_module_store store =
   let
     fun retire () =
-      case try_acquire_module_writer store of
-          NONE => NONE
-        | SOME writer =>
-            let val retired = store ^ ".evicted-" ^ HolbuildTempPath.suffix ()
-            in
-              (FS.rename {old = store, new = retired}; SOME retired before HolbuildFileLock.release writer)
-              handle e => (HolbuildFileLock.release writer; raise e)
-            end
+      with_module_store_writer store
+        {busy = fn () => NONE,
+         held = fn _ =>
+           let val retired = store ^ ".evicted-" ^ HolbuildTempPath.suffix ()
+           in FS.rename {old = store, new = retired}; SOME retired end}
   in Option.join (try_with_module_store_mutation store retire) end
 
 fun analysis_dir root = Path.concat(root, "analysis")

@@ -7,7 +7,7 @@ import pstats
 import socket
 import sys
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import AsyncExitStack, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -76,6 +76,7 @@ async def run_claimers(coordinator: Coordinator, workload: str) -> None:
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
     )
     communicating = None
+    started = time.monotonic()
     try:
         # This watchdog runs outside the server process, including when its loop stops yielding.
         async with asyncio.timeout(60 if mixed else 18):
@@ -83,6 +84,8 @@ async def run_claimers(coordinator: Coordinator, workload: str) -> None:
             address = (await process.stdout.readline()).decode().strip()
             communicating = asyncio.create_task(process.communicate())
             assert address.startswith("http://127.0.0.1:"), address
+            if mixed:
+                print(f"mixed setup server ready: {time.monotonic() - started:.3f}s", flush=True)
             connections = 600 if mixed else 490
             limits = httpx.Limits(max_connections=connections, max_keepalive_connections=connections)
             async with httpx.AsyncClient(base_url=address, limits=limits, timeout=8 if mixed else 4,
@@ -300,14 +303,20 @@ async def count_polls_across_room_release(coordinator: Coordinator) -> int:
 async def check_worker_herd(http: httpx.AsyncClient) -> None:
     """Keep parked checkers across shared ranking rechecks and ordinary releases."""
     for host in ("foreign-saver", "checks-0"):
-        await submit_as(http, f"seed-{host}", f"repeat-{host}")
+        seed = f"seed-{host}"
+        await submit_as(http, seed, f"repeat-{host}")
         source = await post_claim(http, {"tier": "standard", "worker": f"seeder-{host}", "host": host_report(host)})
         assert source.status_code == 200, source.text
         claimed = source.json()
         assert claimed["theory"] == f"pkg:repeat-{host}", source.text
-        response = await complete(http, claimed["attempt_token"], result(
-            f"seed-{host}", "failed", "proof", publication="pending",
-        ))
+        # The foreign hold must outlast the watchdog, which exceeds the prefix publication cap.
+        if host == "foreign-saver":
+            record = result(
+                seed, "failed", "proof", publication="pending", publication_scope="deps", deps_key=input_key(f"{seed}-deps"),
+            )
+        else:
+            record = result(seed, "failed", "proof", publication="pending")
+        response = await complete(http, claimed["attempt_token"], record)
         assert response.status_code == 200, response.text
         response = await http.post("/v1/work/report", headers=WORKER, json={
             "tier": "standard", "worker": f"seeder-{host}", "idle": True, "host": host_report(host),
@@ -446,6 +455,7 @@ class LeaseReply:
 
 
 async def mixed_lease_herd(http: httpx.AsyncClient) -> None:
+    started = last_phase = time.monotonic()
     hosts = [make_host_report(f"mixed-{i}", rank=1) for i in range(30)]
     host_workers = 24
     theories = [f"recheck-{i}" for i in range(len(hosts))]
@@ -456,6 +466,12 @@ async def mixed_lease_herd(http: httpx.AsyncClient) -> None:
     edit_submitted_at: dict[str, float] = {}
     ordinary_completions: list[float] = []
     check_completions: list[float] = []
+
+    def report_setup(phase: str) -> None:
+        nonlocal last_phase
+        now = time.monotonic()
+        print(f"mixed setup {phase}: {now - last_phase:.3f}s, elapsed={now - started:.3f}s", flush=True)
+        last_phase = now
 
     async def claim_mixed(worker: ClaimRequest, *, timed: bool = True) -> LeaseReply | None:
         started = time.monotonic()
@@ -498,12 +514,14 @@ async def mixed_lease_herd(http: httpx.AsyncClient) -> None:
         await finish(lease, save=True)
         published = await http.post(f"/v1/work/{lease.attempt_token}/published", headers=WORKER, json={"ok": True})
         assert published.status_code == 204, published.text
+    report_setup("saver seeds")
 
     ordinary = [ClaimRequest(tier="high", also_claim=["standard"], worker=f"mixed-ordinary-{i}",
                              host=hosts[i % len(hosts)], ahead=True) for i in range(540)]
     for dag in mixed_dags():
         names.update((input_key(name), name) for name in dag.actions)
         await submit(http, dag.actions, dag.edges, speculative_loading=8)
+    report_setup("mixed DAG submissions")
     leases: list[tuple[ClaimRequest, LeaseReply]] = []
     for first in range(0, len(ordinary), 30):
         workers = ordinary[first:first + 30]
@@ -511,6 +529,7 @@ async def mixed_lease_herd(http: httpx.AsyncClient) -> None:
             claim_mixed(worker.model_copy(update={"wait_s": 2}), timed=False) for worker in workers
         ))
         leases.extend((worker, lease) for worker, lease in zip(workers, answers, strict=True) if lease is not None)
+    report_setup(f"initial claims ({len(leases)}/{len(ordinary)} leased)")
     assert len(leases) >= 480
 
     dag = gate_dag()
@@ -548,24 +567,39 @@ async def mixed_lease_herd(http: httpx.AsyncClient) -> None:
     response = await http.post("/v1/work/report", headers=WORKER, json=reporting_checker)
     assert response.status_code == 204, response.text
     async with asyncio.TaskGroup() as group:
-        for i in range(check_workers):
-            group.create_task(recheck(i))
+        tasks: list[asyncio.Task[None | str]] = [
+            group.create_task(recheck(i), name="check poll and completion") for i in range(check_workers)
+        ]
         parked = await http.post("/_test/parked-checks", params={"count": check_workers})
         assert parked.status_code == 200, parked.text
+        report_setup("check polls parked")
         # The reporter's repeat stays ready while other hosts' checkers are polling.
         await edit(0)
         report = await http.post("/_test/report-work", json=reporting_checker)
         assert report.status_code == 200, report.text
+        report_setup("profiled report")
         work = TypeAdapter(ReportWork).validate_json(report.content)
         print(f"mixed report: {work.saver_checks} saver checks, {work.room_steps} room steps", flush=True)
         assert work.saver_checks == 1, work
         # The saver liveliness probe consumes one child before the full local room count.
         assert 0 < work.room_steps <= host_workers + 2, work
-        group.create_task(submit_text(http, gate, params={"priority": 2, "speculative_loading": 8}, timeout=30))
+        tasks.append(group.create_task(
+            submit_text(http, gate, params={"priority": 2, "speculative_loading": 8}, timeout=30), name="large graph submit",
+        ))
         for i in range(1, 48):
-            group.create_task(edit(i))
+            tasks.append(group.create_task(edit(i), name="scheduled edit"))
         for i, (worker, lease) in enumerate(recycled):
-            group.create_task(recycle(i, worker, lease))
+            tasks.append(group.create_task(recycle(i, worker, lease), name="ordinary recycle"))
+        try:
+            await asyncio.wait(tasks)
+        except asyncio.CancelledError:
+            pending = Counter(
+                f"{task.get_name()} ({frame.f_code.co_name}:{frame.f_lineno})"
+                for task in tasks if not task.done()
+                for frame in task.get_stack(limit=1)
+            )
+            print(f"mixed workload cancelled with pending tasks: {dict(pending)}", flush=True)
+            raise
     assert 4 * len(ordinary_claims) >= 3 * len(recycled), f"{len(ordinary_claims)}/{len(recycled)} ordinary reclaims"
     assert len(check_grants) >= len(hosts), f"{len(check_grants)} check grants"
     slow: list[str] = []

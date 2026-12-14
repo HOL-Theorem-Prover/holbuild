@@ -3,6 +3,7 @@ structure HolbuildSyncSet : sig
   val create : unit -> t
   val create_with_mutex : Mutex.mutex -> t
   val add : t -> string -> unit
+  val try_add : t -> string -> bool
   val remove : t -> string -> unit
   val member : t -> string -> bool
   val clear : t -> unit
@@ -21,6 +22,11 @@ struct
 
   fun add (Set (mutex, keys)) key =
     with_lock mutex (fn () => keys := Redblackset.add (!keys, key))
+
+  fun try_add (Set (mutex, keys)) key =
+    with_lock mutex (fn () =>
+      if Redblackset.member (!keys, key) then false
+      else (keys := Redblackset.add (!keys, key); true))
   fun remove (Set (mutex, keys)) key =
     with_lock mutex (fn () =>
       if Redblackset.member (!keys, key) then keys := Redblackset.delete (!keys, key) else ())

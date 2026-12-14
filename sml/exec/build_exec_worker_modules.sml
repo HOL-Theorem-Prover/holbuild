@@ -1066,12 +1066,9 @@ fun write_missing_modules remote root tc ({expected, theories, base_theories} : 
   in
     if not (worth_writing base_theories missing) then run := not_worth missing
     else
-      (case HolbuildCache.try_acquire_module_writer store of
-           NONE => run := WriterNotRun "locked"
-         | SOME lock =>
-             ((if HolbuildFileLock.at_path lock then fill () else run := WriterNotRun "locked")
-              before HolbuildFileLock.release lock)
-             handle e => (HolbuildFileLock.release lock; raise e))
+      HolbuildCache.with_module_store_writer store
+        {busy = fn () => run := WriterNotRun "locked",
+         held = fn lock => if HolbuildFileLock.at_path lock then fill () else run := WriterNotRun "locked"}
       handle e => Base.warn ("theory modules not written: " ^ General.exnMessage e);
     {installed = length (!installed), missing = length missing, probed = !probed, fetched = !fetched,
      published = !published, trace = module_store_trace {files = !listing, expected = expected_names, run = !run}}
@@ -1189,12 +1186,6 @@ fun prefetch_modules remote root tc cone =
           if length missing >= Shared.module_writer_min_missing () then missing else []
         end
       val give_up = Time.+ (Time.now (), module_prefetch_lock_wait)
-      fun acquire () =
-        case HolbuildCache.try_acquire_module_writer store of
-            SOME lock => SOME lock
-          | NONE =>
-              if Time.>= (Time.now (), give_up) then NONE
-              else (OS.Process.sleep (Time.fromMilliseconds 200); acquire ())
       fun fetch () =
         case unprobed
                (if not (isSome base_theories) andalso store_lists_base_theories tc
@@ -1220,14 +1211,15 @@ fun prefetch_modules remote root tc cone =
                    OS.FileSys.rename {old = tmp, new = probed_file})
                   handle e => (Base.remove_file tmp; raise e)
               end
+      fun fetch_with_lock () =
+        HolbuildCache.with_module_store_writer store
+          {busy = fn () =>
+             if Time.>= (Time.now (), give_up) then fetch ()
+             else (OS.Process.sleep (Time.fromMilliseconds 200); fetch_with_lock ()),
+           held = fn lock => if HolbuildFileLock.at_path lock then fetch () else ()}
     in
       if null (unprobed expected) then ()
-      else
-        case acquire () of
-            NONE => fetch ()
-          | SOME lock =>
-              ((if HolbuildFileLock.at_path lock then fetch () else ()) before HolbuildFileLock.release lock)
-              handle e => (HolbuildFileLock.release lock; raise e)
+      else fetch_with_lock ()
     end
     handle e => Base.warn ("theory modules not prefetched: " ^ General.exnMessage e)
 

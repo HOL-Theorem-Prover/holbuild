@@ -24,6 +24,7 @@ class Server:
     zstd_specs: dict[str, str] = field(default_factory=dict)  # as 0.15.0 and later write them, compressed under /ac/
     start_memory: list[str] = field(default_factory=list)
     completed: list[str] = field(default_factory=list)  # without the memory lines, which go in ``memory``
+    completion_draining: list[str | None] = field(default_factory=list)
     memory: list[dict[str, int]] = field(default_factory=list)  # each completion's anon-cap-mb and peak-anon-mb
     protection: list[dict[str, object]] = field(default_factory=list)
     claims: list[dict[str, object]] = field(default_factory=list)
@@ -140,6 +141,7 @@ def server() -> Iterator[Server]:
                 state.published.append((self.path.split("/")[3], json.loads(body)["ok"], len(state.claims)))
                 return self.reply(204)
             if self.path.endswith("/complete"):
+                state.completion_draining.append(self.headers.get("Holbuild-Draining"))
                 if state.disconnect_complete:
                     state.disconnect_complete = False
                     self.close_connection = True

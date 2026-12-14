@@ -18,10 +18,9 @@ server_pid=""
 ahead_pid=""
 cleanup() {
   if [[ -n "$ahead_pid" ]]; then wait "$ahead_pid" 2>/dev/null || true; fi
-  cleanup_pids TERM "$server_pid"
-  cleanup_temp_dir "$tmpdir"
+  cleanup_test_server "$tmpdir" "$server_pid" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 
 control=$tmpdir/control
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server" "$control"
@@ -129,15 +128,15 @@ require_grep "published tool cache (1 files)" "$tmpdir/v1.log"
 # The documented key uses the outputs of T's sole dependency, A.
 spec_file=$specs/$spec_t
 a_stem=$(awk '$1 == "dep" && $2 == "theory" && $3 == "tools:ATheory" { print $4 }' "$spec_file")
-a_live=$tmpdir/action-worker/action/$a_stem
+action_root=$tmpdir/action-worker/action
 a_saved=$tmpdir/worker-v1/action/$a_stem
 toolchain=$(sed -n 's/^toolchain=//p' "$spec_file")
 deps_output=$(
   {
     printf 'holbuild-remote-deps-output-v1\n'
-    printf 'theory-file %s.dat %s\n' "$a_live" "$(sed -n 's/.*hash = "\([0-9a-f]\{40\}\)".*/\1/p' "$a_saved.sml")"
+    printf 'theory-file %s.dat %s\n' "$a_stem" "$(sed -n 's/.*hash = "\([0-9a-f]\{40\}\)".*/\1/p' "$a_saved.sml")"
     for ext in sig sml ui uo; do
-      printf 'theory-file %s.%s %s\n' "$a_live" "$ext" "$(sha256sum "$a_saved.$ext" | cut -d' ' -f1)"
+      printf 'theory-file %s.%s %s\n' "$a_stem" "$ext" "$(exec_action_output_hash "$a_saved.$ext" "$action_root")"
     done
   } | sha256sum | cut -d' ' -f1
 )

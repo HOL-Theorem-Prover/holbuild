@@ -298,8 +298,10 @@ class Coordinator:
         # This On-Demand host fills after Spot and should empty on an idle claim.
         self.spilled = False
 
-    def _post(self, path: str, body: bytes, content_type: str, timeout: float) -> _Reply:
+    def _post(self, path: str, body: bytes, content_type: str, timeout: float, *, draining: bool = False) -> _Reply:
         headers = {"Authorization": f"Bearer {self.token}", "Content-Type": content_type}
+        if draining:
+            headers["Holbuild-Draining"] = "1"
         claim = path == "/v1/work/claim"
         interruptible = self.drain.interruptible() if claim else contextlib.nullcontext()
         if self._connections is None:
@@ -439,7 +441,13 @@ class Coordinator:
 
     def _complete_once(self, token: str, payload: str, timeout: float) -> str | None:
         try:
-            reply = self._post(f"/v1/work/{token}/complete", payload.encode(), "text/plain", timeout)
+            reply = self._post(
+                f"/v1/work/{token}/complete",
+                payload.encode(),
+                "text/plain",
+                timeout,
+                draining=self.drain.stop.is_set(),
+            )
         except COORDINATOR_ERRORS as error:
             return f"complete failed: {error}"
         if reply.status == 200:

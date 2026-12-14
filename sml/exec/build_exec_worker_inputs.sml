@@ -559,47 +559,70 @@ fun resolve_under root resolver name = Option.map (fn (stem, order) => (Base.in_
 
 fun theory_uo resolve path metadata = Cache.generated_theory_loads resolve metadata @ [path ^ ".sml"]
 
+fun with_portable_entry cache key restore =
+  let
+    fun check manifest f =
+      f () handle e as Cache.NonportableTheorySml _ =>
+        (ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Rejected key manifest);
+         raise e)
+    fun missing msg = ActionFailed (InputMissing ["theory " ^ key], msg)
+  in
+    restore false check
+    handle Cache.NonportableTheorySml msg =>
+      if HolbuildRemoteCache.reads_revalidate () then raise missing msg
+      else HolbuildRemoteCache.revalidating (fn () => restore true check)
+           handle Cache.NonportableTheorySml msg => raise missing msg
+  end
+
 fun restore_spec_theory_using preferred remote {files, named} resolver
                               {key, subject, stem, extra_outputs, requested_timeout} =
   let
     val cache = Cache.cache_root ()
-    val entry =
-      Cache.checked_cache_entry_with (Option.map (fn text => (remote, text)) preferred) false
-        {root = cache, input_key = key, subject = subject,
-         expected_extra_outputs = extra_outputs,
-         requested_timeout = requested_timeout, require_trace = false}
-    val manifest_text = #manifest_text entry
-    val resolve = resolve_under named resolver
-    val stem_path = Base.in_root files stem
-    val written = ref {parents = [] : string list, mldeps = [] : string list}
-    fun write_manifests metadata =
-      (written := metadata;
-       Base.write_root_object_manifest (stem_path ^ ".ui") [Base.in_root named stem ^ ".sig"];
-       Base.write_root_object_manifest (stem_path ^ ".uo")
-         (theory_uo resolve (Base.in_root named stem) metadata))
-    val {sml_text, ...} =
-      Cache.install_cache_entry
-        {theory_blob = fn hash => fn dst => fetch_spec_blob remote {hash = hash, dst = dst},
-         sml_text = fn hash => fn dst => fetch_spec_text remote {hash = hash, dst = dst},
-         object = Base.place_root_object,
-         (* The fetches refreshed every blob the entry names. *)
-         refresh = fn () => HolbuildCache.touch (HolbuildCache.action_manifest cache key)}
-        key subject entry
-        {outputs = {sig_path = stem_path ^ ".sig", sml_path = stem_path ^ ".sml", data_path = stem_path ^ ".dat"},
-         (* Apart from the sources, so a restored output never replaces an
-            input the action fetched by its hash; the build reads none. *)
-         install_extra = fn (decl, hash) =>
-           if escapes decl then raise Base.Error ("cache entry " ^ key ^ " has an extra output outside the action root: " ^ decl)
-           else
-             let val path = String.concatWith "/" [".holbuild/action-extra", key, decl]
-             in fetch_spec_blob remote {hash = hash, dst = Base.in_root files (Base.normalize_path path)} end,
-         write_manifests = write_manifests}
-      handle e as ActionFailed (InputMissing _, _) =>
-        (ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.BlobMissing key manifest_text);
-         raise e)
+    fun restore revalidate check =
+      let
+        val hint = if revalidate then NONE else Option.map (fn text => (remote, text)) preferred
+        val entry =
+          Cache.checked_cache_entry_with hint false
+            {root = cache, input_key = key, subject = subject,
+             expected_extra_outputs = extra_outputs,
+             requested_timeout = requested_timeout, require_trace = false}
+        val manifest_text = #manifest_text entry
+        val resolve = resolve_under named resolver
+        val stem_path = Base.in_root files stem
+        val written = ref {parents = [] : string list, mldeps = [] : string list}
+        fun write_manifests metadata =
+          (written := metadata;
+           Base.write_root_object_manifest (stem_path ^ ".ui") [Base.in_root named stem ^ ".sig"];
+           Base.write_root_object_manifest (stem_path ^ ".uo")
+             (theory_uo resolve (Base.in_root named stem) metadata))
+        val {sml_text, ...} =
+          check manifest_text (fn () =>
+            Cache.install_cache_entry
+            {theory_blob = fn hash => fn dst => fetch_spec_blob remote {hash = hash, dst = dst},
+             sml_text = fn hash => fn dst => fetch_spec_text remote {hash = hash, dst = dst},
+             object = Base.place_root_object,
+             (* The fetches refreshed every blob the entry names. *)
+             refresh = fn () => HolbuildCache.touch (HolbuildCache.action_manifest cache key)}
+            key subject entry
+            {outputs = {sig_path = stem_path ^ ".sig", sml_path = stem_path ^ ".sml", data_path = stem_path ^ ".dat"},
+             (* Apart from the sources, so a restored output never replaces an
+                input the action fetched by its hash; the build reads none. *)
+             install_extra = fn (decl, hash) =>
+               if escapes decl then raise Base.Error ("cache entry " ^ key ^ " has an extra output outside the action root: " ^ decl)
+               else
+                 let val path = String.concatWith "/" [".holbuild/action-extra", key, decl]
+                 in fetch_spec_blob remote {hash = hash, dst = Base.in_root files (Base.normalize_path path)} end,
+             write_manifests = write_manifests}
+            handle e as ActionFailed (InputMissing _, _) =>
+              (ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.BlobMissing key manifest_text);
+               raise e))
+        val {sig_hash, sml_hash, ...} = #blobs entry
+      in
+        {manifest_text = manifest_text, metadata = !written,
+         sig_hash = sig_hash, sml_hash = sml_hash, sml_text = sml_text}
+      end
   in
-    {manifest_text = manifest_text, metadata = !written,
-     sig_hash = #sig_hash (#blobs entry), sml_text = sml_text}
+    with_portable_entry cache key restore
   end
 
 val restore_spec_theory_in = restore_spec_theory_using NONE
@@ -836,7 +859,8 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
         else (Base.ensure_parent path; Base.write_root_object_manifest path lines; Resident.put resident path (Resident.Manifest sha))
       end
     val resolver = spec_resolver spec
-    val uo_lines = theory_uo (resolve_under root resolver)
+    val uo_lines = theory_uo resolver
+    val manifest_hash = HolbuildHash.string_sha256 o Base.manifest_text
     (* The hashes of the cache manifests the kept dependencies came from, by
        the manifests' stat: holbuild's stat cache never returns a source's
        hash from its stat, as a same-size write in one timestamp tick can
@@ -888,9 +912,9 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
         (HolbuildCache.get_action cache key)
     (* A dependency installed from the local cache's current entry for its
        key, with the .uo this spec would write, stays. *)
-    fun kept seen known hit (path, key, source, parents, mldeps, uo) =
+    fun kept seen known hit (stem, path, key, source, parents, mldeps, uo) =
       source_sha seen known key hit = SOME source andalso
-      uo = HolbuildHash.string_sha256 (Base.manifest_text (uo_lines path {parents = parents, mldeps = mldeps})) andalso
+      uo = manifest_hash (uo_lines stem {parents = parents, mldeps = mldeps}) andalso
       let val remapped = Base.hfs_remapped_path path
       in present (List.concat (map (fn suffix => [path ^ suffix, remapped ^ suffix]) [".sig", ".sml", ".dat", ".ui", ".uo"]))
       end
@@ -901,15 +925,11 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
       let
         val path = Base.in_root root stem
         val _ = Base.ensure_parent path
-        val {manifest_text = source_text, metadata = metadata as {parents, mldeps}, sig_hash, sml_text} =
+        val {manifest_text = source_text, metadata = metadata as {parents, mldeps}, sig_hash, sml_hash, sml_text} =
           restore_spec_theory_using (hint key) remote {files = root, named = root} resolver
             {key = key, subject = target, stem = stem, extra_outputs = NONE, requested_timeout = NONE}
-        (* Those of Resident.hashed_suffixes: the .sml has its .dat path
-           written in, and the .ui and .uo are the manifests just written. *)
         val hashes =
-          [sig_hash, HolbuildHash.string_sha256 sml_text,
-           HolbuildHash.string_sha256 (Base.manifest_text [path ^ ".sig"]),
-           HolbuildHash.string_sha256 (Base.manifest_text (uo_lines path metadata))]
+          [sig_hash, sml_hash, manifest_hash [stem ^ ".sig"], manifest_hash (uo_lines stem metadata)]
         val dat_parents = Binarymap.listItems (Actions.read_dat_parent_hashes (path ^ ".dat"))
           handle Actions.DatParentHeaderError msg =>
             (ignore (Cache.drop_cache_manifest_if_unchanged (Cache.cache_root ()) HolbuildCacheBackend.BadParent key source_text);
@@ -952,7 +972,7 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
             in
               case find path of
                   SOME {target = t, key = k, source, parents, mldeps, hashes = [_, _, _, uo], ...} =>
-                    if t = target andalso k = key then SOME (path, key, source, parents, mldeps, uo) else NONE
+                    if t = target andalso k = key then SOME (stem, path, key, source, parents, mldeps, uo) else NONE
                 | _ => NONE
             end
           val checks = map (fn dep => (dep, candidate dep, ref false, ref false)) (#deps spec)
@@ -1015,7 +1035,7 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
           (Mutex.lock hints_lock;
            hints := Binarymap.insert (!hints, key, text);
            Mutex.unlock hints_lock)
-        fun record {target, stem, key} =
+        fun record {target, stem, key} = with_portable_entry cache key (fn _ => fn check =>
           let
             val path = Base.in_root root stem
             (* The remote's manifest is read, not copied with its blobs, as
@@ -1046,12 +1066,12 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
             (* A local manifest whose blob is gone is dropped, as the full
                restore drops it, so a retry finds the remote's entry. *)
             val sml_text =
-              Base.replace_all Cache.cache_sml_token (path ^ ".dat")
-                (fetch_spec_text remote {hash = sml_hash, dst = fetched} before Base.remove_file fetched)
+              fetch_spec_text remote {hash = sml_hash, dst = fetched} before Base.remove_file fetched
               handle e as ActionFailed (InputMissing _, _) =>
                 (ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.BlobMissing key source_text); raise e)
-            val ui = [path ^ ".sig"]
-            val uo = uo_lines path {parents = parents, mldeps = mldeps}
+            val _ = check source_text (fn () => Cache.require_portable_theory_sml (path ^ ".sml") sml_text)
+            val ui = [stem ^ ".sig"]
+            val uo = uo_lines stem {parents = parents, mldeps = mldeps}
           in
             case Checkpoints.theory_sml_hash_literal sml_text of
                 NONE => unknown := true
@@ -1059,10 +1079,8 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
                   Resident.put records path
                      (Resident.Theory {target = target, key = key, source = HolbuildHash.string_sha256 source_text,
                                        parents = parents, mldeps = mldeps, dat_hash = dat_hash, dat_parents = [],
-                                       hashes = [sig_hash, HolbuildHash.string_sha256 sml_text,
-                                                 HolbuildHash.string_sha256 (Base.manifest_text ui),
-                                                 HolbuildHash.string_sha256 (Base.manifest_text uo)]})
-          end
+                                       hashes = [sig_hash, sml_hash, manifest_hash ui, manifest_hash uo]})
+          end)
       in
         hydrate_count "hydlightn" (length stale);
         hydrate_step "hydforget" (fn () =>
@@ -1295,7 +1313,8 @@ fun resident_misfits_parents remote root (spec : action_spec) resident =
       (* The worker restored the parent, so its entry exists, maybe on another
          node only. *)
       case (HolbuildCache.get_action (Cache.cache_root ()) key,
-            HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.get_action remote key)) of
+            HolbuildRemoteCache.required (fn () =>
+              HolbuildRemoteCache.revalidating (fn () => HolbuildRemoteCache.get_action remote key))) of
           (SOME mine, SOME theirs) => Cache.cache_manifest_outputs_equal key mine theirs
         | _ => false
   in
@@ -1385,6 +1404,18 @@ fun publish_action_entry remote root (spec : action_spec) =
          {key = key, text = manifest, attempts = Cache.remote_theory_publish_attempts,
           should_replace = should_replace};
        read_back ())
+    fun repair_rejected resident msg =
+      let
+        val _ = Base.warn ("replacing remote cache entry " ^ key ^ ": " ^ msg)
+        fun checked observed =
+          if observed = SOME resident then
+            raise HolbuildRemoteCache.Unavailable
+              ("could not replace remote cache entry " ^ key ^ ": " ^ msg)
+          else observed
+      in
+        HolbuildRemoteCache.revalidating (fn () =>
+          checked (publish (checked (repair_and_read (fn text => text = resident)))))
+      end
     fun publish_resident resident =
       if Manifest.retired_theory_manifest key resident orelse matches resident then publish (SOME resident)
       else if remote_entry_lost_blob remote resident then
@@ -1403,22 +1434,9 @@ fun publish_action_entry remote root (spec : action_spec) =
         end
       else
         ((if resident_misfits_parents remote root spec resident then
-            (Base.warn ("replacing remote cache entry " ^ key ^ ": its recorded parents differ from the cache's");
-             ignore (HolbuildRemoteCache.replace_action_unconditionally remote {key = key, text = manifest});
-             publish (read_back ()))
+            repair_rejected resident "its recorded parents differ from the cache's"
           else publish (SOME resident))
-         handle Actions.DatParentHeaderError msg =>
-           let
-             val _ = Base.warn ("replacing remote cache entry " ^ key ^ ": " ^ msg)
-             fun checked observed =
-               if observed = SOME resident then
-                 raise HolbuildRemoteCache.Unavailable
-                   ("could not replace remote cache entry " ^ key ^ ": " ^ msg)
-               else observed
-           in
-             HolbuildRemoteCache.revalidating (fn () =>
-               checked (publish (checked (repair_and_read (fn text => text = resident)))))
-           end)
+         handle Actions.DatParentHeaderError msg => repair_rejected resident msg)
     val observed = case resident of SOME text => publish_resident text | NONE => publish NONE
   in
     (manifest, observed)
@@ -1432,25 +1450,31 @@ fun check_remote_publication remote root (spec : action_spec) =
     val key = #input_key spec
     val (mine, remote_manifest) = publish_action_entry remote root spec
     fun fail msg = raise ActionFailed (PublishFailure, msg)
+    fun verify revalidate observed =
+      case observed of
+          NONE => fail "the remote cache holds no entry for the action after publishing"
+        | SOME theirs =>
+            if not (Cache.cache_manifest_outputs_equal key mine theirs) andalso
+               not (resident_differs_only_in_dat remote root spec mine theirs) then
+              if revalidate then
+                verify false (HolbuildRemoteCache.required (fn () =>
+                  HolbuildRemoteCache.revalidating (fn () => HolbuildRemoteCache.get_action remote key)))
+              else
+                (* The retry then restores the remote's entry, not this one. *)
+                (ignore (Cache.drop_cache_manifest_if_unchanged (Cache.cache_root ()) HolbuildCacheBackend.Mismatch key mine);
+                 fail ("the remote cache holds different outputs for the action" ^
+                       "\n  existing outputs: " ^
+                       Cache.cache_manifest_output_summary (Cache.cache_manifest_blobs_from_lines key (Cache.cache_manifest_lines theirs)) ^
+                       "\n  new outputs: " ^
+                       Cache.cache_manifest_output_summary (Cache.cache_manifest_blobs_from_lines key (Cache.cache_manifest_lines mine)) ^
+                       "\nThe same inputs must produce identical outputs, including declared extra outputs; " ^
+                       "put timings in the build log instead."))
+            else if not (Cache.timeout_satisfies (#tactic_timeout spec)
+                           (Cache.cache_manifest_proof_timeout (Cache.cache_manifest_lines theirs))) then
+              fail "the remote cache's entry has a weaker timeout contract than requested"
+            else ()
   in
-    case remote_manifest of
-        NONE => fail "the remote cache holds no entry for the action after publishing"
-      | SOME theirs =>
-          if not (Cache.cache_manifest_outputs_equal key mine theirs) andalso
-             not (resident_differs_only_in_dat remote root spec mine theirs) then
-            (* The retry then restores the remote's entry, not this one. *)
-            (ignore (Cache.drop_cache_manifest_if_unchanged (Cache.cache_root ()) HolbuildCacheBackend.Mismatch key mine);
-             fail ("the remote cache holds different outputs for the action" ^
-                   "\n  existing outputs: " ^
-                   Cache.cache_manifest_output_summary (Cache.cache_manifest_blobs_from_lines key (Cache.cache_manifest_lines theirs)) ^
-                   "\n  new outputs: " ^
-                   Cache.cache_manifest_output_summary (Cache.cache_manifest_blobs_from_lines key (Cache.cache_manifest_lines mine)) ^
-                   "\nThe same inputs must produce identical outputs, including declared extra outputs; " ^
-                   "put timings in the build log instead."))
-          else if not (Cache.timeout_satisfies (#tactic_timeout spec)
-                         (Cache.cache_manifest_proof_timeout (Cache.cache_manifest_lines theirs))) then
-            fail "the remote cache's entry has a weaker timeout contract than requested"
-          else ()
+    verify true remote_manifest
   end
 
 end

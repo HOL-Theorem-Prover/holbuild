@@ -17,8 +17,7 @@ unset HOLBUILD_REMOTE_CACHE_URL
 # two project directories with separate artifact caches and compare the bytes.
 
 tmpdir=$(make_temp_dir)
-cleanup() { rm -rf "$tmpdir"; }
-trap cleanup EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 
 theories=(ATheory BTheory CTheory)
 
