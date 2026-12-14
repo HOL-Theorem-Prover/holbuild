@@ -60,10 +60,9 @@ fun acquire_toolchain remote_only jobs =
   if remote_only then HolbuildHolSharedCache.require_ready_with_kernel
   else HolbuildHolSharedCache.ensure_built_with_kernel jobs
 
-fun effective_toolchain remote_only kernel_variant holdir maxheap jobs : HolbuildToolchain.t =
+fun effective_toolchain acquire kernel_variant holdir maxheap : HolbuildToolchain.t =
   let
-    val root = project_hol_holdir (acquire_toolchain remote_only jobs)
-                  kernel_variant (load_without_holdir holdir)
+    val root = project_hol_holdir acquire kernel_variant (load_without_holdir holdir)
     val _ = HolbuildManifestUtil.forget_checkout_absence (HolbuildHolSharedCache.hol_source_manifest_for_holdir root)
   in
     {holdir = root, maxheap = maxheap, kernel_variant = kernel_variant}
@@ -76,7 +75,7 @@ fun toolchain_for_command holdir maxheap jobs args =
                  else HolbuildHolToolchainConfig.StandardKernel
     val remote_only = List.exists (fn arg => arg = "--remote-only") args
   in
-    effective_toolchain remote_only kernel holdir maxheap jobs
+    effective_toolchain (acquire_toolchain remote_only jobs) kernel holdir maxheap
   end
 
 fun parse_kernel_variant command args =
