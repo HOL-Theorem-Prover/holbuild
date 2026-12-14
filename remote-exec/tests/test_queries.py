@@ -30,7 +30,7 @@ import pytest
 import pytest_asyncio
 import sqlalchemy as sa
 from conftest import upgrade
-from helpers import FakeCache, SqlParameter, ac_key, complete, explain, input_key, result, spec
+from helpers import FakeCache, SqlParameter, ac_key, complete, explain, input_key, lease_tokens, result, spec
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
@@ -890,14 +890,13 @@ async def test_revocation_traverses_only_ahead_descendants_of_each_root(remote_e
     batch_id = uuid4()
     async with remote_exec_engine.begin() as connection:
         await insert(connection, batch_id, parents, arrival, ahead_cap=64)
-        leases = dict((await connection.execute(
-            sa.select(r.lease_key, r.lease_token).where(r.lease_batch == batch_id)
-        )).tuples().all())
+        leases = await lease_tokens(connection, batch_id)
         rows = (await connection.execute(
             sql.REVOKE_AHEAD, {"batch_id": batch_id, "keys": [key(i) for i in (0, 1, 2, 3)]}
         )).mappings().all()
+        revoked = {3, 7, 9}
         assert sorted((row.input_key, row.attempt_token) for row in rows) == sorted(
-            (key(i), leases[key(i)]) for i in (3, 7, 9)
+            (key(i), leases[key(i)]) for i in revoked
         )
         assert set(await connection.scalars(sa.select(r.lease_key).where(r.lease_batch == batch_id))) == {
             key(2), key(8)
@@ -906,7 +905,7 @@ async def test_revocation_traverses_only_ahead_descendants_of_each_root(remote_e
             sa.select(r.action_key, r.action_state, r.action_ahead, r.action_attempts).where(r.action_batch == batch_id)
         )).tuples().all()
         assert sorted(actions) == sorted(
-            (key(i), "waiting", "no", 0) if i in (3, 7, 9)
+            (key(i), "waiting", "no", 0) if i in revoked
             else (key(i), state, ahead[i], int(state in ("done", "running")))
             for i, state in enumerate(states)
         )
@@ -918,7 +917,8 @@ async def test_completing_speculative_leaves_does_not_read_done_ahead_history(
     group_size, history, ahead_running, ordinary_running = 460, 9200, 136, 60
     end = history + ahead_running + ordinary_running
     parents = [list(range(i - min(i % group_size, 2), i)) for i in range(history)]
-    parents += [[(i % (history // group_size) + 1) * group_size - 1] for i in range(ahead_running)]
+    group_ends = range(group_size - 1, history, group_size)
+    parents += [[group_ends[i % len(group_ends)]] for i in range(ahead_running)]
     parents += [[] for _ in range(ordinary_running)]
     states = ["done"] * history + ["running"] * (ahead_running + ordinary_running)
     arrival = Arrival(states, ["ahead"] * (history + ahead_running) + ["no"] * ordinary_running, [0] * end)
@@ -932,9 +932,7 @@ async def test_completing_speculative_leaves_does_not_read_done_ahead_history(
             .values({r.action_class: "build", r.action_spec: sa.bindparam("digest")}),
             [{"key": key(i), "digest": spec(f"k{i}")} for i in range(history, end)],
         )
-        leases = dict((await connection.execute(
-            sa.select(r.lease_key, r.lease_token).where(r.lease_batch == batch_id)
-        )).tuples().all())
+        leases = await lease_tokens(connection, batch_id)
         params = {"batch_id": batch_id, "keys": [key(history)]}
         for nested_loops in (False, True):
             if nested_loops:
