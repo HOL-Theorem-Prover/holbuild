@@ -328,9 +328,11 @@ fun serve stop dir channel results report report_error admitted reap_writers (pr
       let
         val _ = Thread.fork (launch_output, [])
         val _ = drain NONE
+        val stopped =
+          case !stopping of SOME (ending, _) => SOME ending | NONE => stop ()
         val ending =
-          case (!stopping, !terminal) of
-              (SOME (ending, _), _) => ending
+          case (stopped, !terminal) of
+              (SOME ending, _) => ending
             | (NONE, SOME ending) => ending
             | _ => Failed (failure ())
         val _ = Option.app (phase "call-first-result" (!last_mark)) (!first_result)

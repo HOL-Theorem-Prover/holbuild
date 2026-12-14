@@ -325,6 +325,11 @@ if linux:
         for line in shutdown_trace.read_text().splitlines()
     )
 
+    delay_eof = ("/usr/bin/env", f"LD_PRELOAD={root / 'call-eof-delay.so'}")
+    with call(failed, "once", "wall=5", command_prefix=delay_eof) as child:
+        check(child, "limit", candidate)
+    assert "delaying call result EOF" in (root / "call.log").read_text()
+
 with call(failed, "kill") as child:
     check(child, "failed", candidate)
 

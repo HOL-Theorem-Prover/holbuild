@@ -14,6 +14,11 @@ trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 use_case_cache "$tmpdir/cache"
 runtime=$SCRIPT_DIR/../../../sml/call_runtime.sml
 
+if [[ $(uname -s) == Linux ]]; then
+  cc -shared -fPIC -Wall -Wextra -Werror "$SCRIPT_DIR/../../fixtures/call_eof_delay.c" \
+    -ldl -o "$tmpdir/call-eof-delay.so"
+fi
+
 project=$tmpdir/project
 write_simple_project "$project" call
 
