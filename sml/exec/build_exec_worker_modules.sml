@@ -1065,8 +1065,7 @@ fun write_missing_modules remote root tc ({expected, theories, base_theories} : 
   in
     if not (worth_writing base_theories missing) then run := not_worth missing
     else
-      (case HolbuildFileLock.try_acquire_path
-              {path = OS.Path.concat (store, Base.module_store_writer_lock), obsolete_kind = NONE} of
+      (case HolbuildCache.try_acquire_module_writer store of
            NONE => run := WriterNotRun "locked"
          | SOME lock =>
              ((if HolbuildFileLock.at_path lock then fill () else run := WriterNotRun "locked")
@@ -1190,8 +1189,7 @@ fun prefetch_modules remote root tc cone =
         end
       val give_up = Time.+ (Time.now (), module_prefetch_lock_wait)
       fun acquire () =
-        case HolbuildFileLock.try_acquire_path
-               {path = OS.Path.concat (store, Base.module_store_writer_lock), obsolete_kind = NONE} of
+        case HolbuildCache.try_acquire_module_writer store of
             SOME lock => SOME lock
           | NONE =>
               if Time.>= (Time.now (), give_up) then NONE

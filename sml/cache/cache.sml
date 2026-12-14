@@ -35,9 +35,21 @@ fun try_with_module_store_mutation store f =
         (SOME (f () before HolbuildFileLock.release lock))
         handle e => (HolbuildFileLock.release lock; raise e)
 
-fun retire_module_store store =
-  let val retired = store ^ ".evicted-" ^ HolbuildTempPath.suffix ()
-  in FS.rename {old = store, new = retired}; retired end
+fun try_acquire_module_writer store =
+  HolbuildFileLock.try_acquire_path {path = Path.concat (store, "writer.lock"), obsolete_kind = NONE}
+
+fun try_retire_module_store store =
+  let
+    fun retire () =
+      case try_acquire_module_writer store of
+          NONE => NONE
+        | SOME writer =>
+            let val retired = store ^ ".evicted-" ^ HolbuildTempPath.suffix ()
+            in
+              (FS.rename {old = store, new = retired}; SOME retired before HolbuildFileLock.release writer)
+              handle e => (HolbuildFileLock.release writer; raise e)
+            end
+  in Option.join (try_with_module_store_mutation store retire) end
 
 fun analysis_dir root = Path.concat(root, "analysis")
 fun action_dir root key = HolbuildFSCacheBackend.action_dir (filesystem_cache root) key
@@ -319,10 +331,13 @@ fun remove_stale_children stage cutoff dir =
 
 fun remove_stale_module_stores root cutoff =
   let
-    fun vacate path = defer_tree (retire_module_store path)
-      handle e => if missing_entry e andalso not (entry_exists path) then () else raise e
+    fun vacate path =
+      (case try_retire_module_store path of
+           SOME retired => (defer_tree retired; true)
+         | NONE => false)
+      handle e => if missing_entry e andalso not (entry_exists path) then true else raise e
     fun remove path =
-      if is_dir_entry path then isSome (try_with_module_store_mutation path (fn () => vacate path))
+      if is_dir_entry path then vacate path
       else (remove_file path; true)
   in
     gc_stage "theory modules" (children (theory_modules_dir root))

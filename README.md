@@ -378,7 +378,7 @@ States remain after later checks. The store evicts a family at a time.
 A marked build replays every proof it runs, so it reports every point; a
 theory served whole from a cache runs no proof and reports none.
 
-Handles print after the states they name are stored, and the build's log ends
+Handles can print while their states are still saving. The build's log ends
 with a block of them (the line `holbuild probe-points:`, the handles, the line
 `holbuild probe-points-end`). With `--remote-exec` the workers store the states
 and upload that log, and the client prints the handles from the logs of the

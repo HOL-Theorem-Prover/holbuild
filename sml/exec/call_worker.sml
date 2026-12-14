@@ -63,7 +63,7 @@ fun wait_for_save stop gen =
   if Storage.file_exists gen then ()
   else
     (require_running stop;
-     if HolbuildFileLock.is_locked {path = Actions.probe_pending_path gen}
+     if HolbuildFileLock.probe_locked {path = Actions.probe_pending_path gen}
      then (OS.Process.sleep poll; wait_for_save stop gen)
      else if Storage.file_exists gen then ()
      else raise Ended (Unavailable "the saved generation is absent"))

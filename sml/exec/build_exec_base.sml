@@ -732,7 +732,6 @@ fun module_store tc =
 
 (* Held by the worker process whose writer is filling a store
    (write_missing_modules); the cache cap's sweep leaves that store alone. *)
-val module_store_writer_lock = "writer.lock"
 
 (* Older HOL installations lack some of what a child uses.  Compile [code]
    only after checking that [name] has the optional [values]. *)

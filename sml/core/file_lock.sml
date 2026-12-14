@@ -67,17 +67,17 @@ fun blocking_lock_owner fd =
 fun lock_holder_pid {path} =
   let val fd = open_lock_file path in blocking_lock_owner fd before close_fd fd end
   handle OS.SysErr _ => NONE
-(* Whether another process holds a conflicting lock, by type rather
-   than pid, which reads 0 across PID namespaces. Fails closed. Closing the
-   probe drops this process's own locks on the file, so callers must hold none. *)
-fun lock_conflicts ltype {path} =
-  let val fd = Posix.FileSys.openf (path, Posix.FileSys.O_RDONLY, Posix.FileSys.O.flags [])
+(* Probe by lock type, since the pid can be 0 across PID namespaces.
+   Closing the probe drops this process's own locks on the file. *)
+fun probe_conflict ltype {path} =
+  let val fd = Posix.FileSys.openf (path, Posix.FileSys.O_RDONLY, Posix.FileSys.O.nonblock)
+      fun query () = Posix.IO.FLock.ltype (Posix.IO.getlk (fd, whole_file_lock ltype)) <> Posix.IO.F_UNLCK
   in
-    (Posix.IO.FLock.ltype (Posix.IO.getlk (fd, whole_file_lock ltype)) <> Posix.IO.F_UNLCK
-     handle OS.SysErr _ => true) before close_fd fd
+    (query () before close_fd fd) handle e => (close_fd fd; raise e)
   end
-  handle OS.SysErr (_, SOME err) => err <> Posix.Error.noent
-       | OS.SysErr _ => true
+  handle e as OS.SysErr (_, SOME err) => if err = Posix.Error.noent then false else raise e
+val probe_locked = probe_conflict Posix.IO.F_WRLCK
+fun lock_conflicts ltype path = probe_conflict ltype path handle OS.SysErr _ => true
 val is_locked = lock_conflicts Posix.IO.F_WRLCK
 val is_write_locked = lock_conflicts Posix.IO.F_RDLCK
 fun try_acquire_path_as ltype {path, obsolete_kind} =
