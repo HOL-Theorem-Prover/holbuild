@@ -537,11 +537,13 @@ class HostTracker:
         return count >= QUARANTINE_FAILURES and batch is None
 
     def record_result(
-        self, host_id: str, batch_id: UUID, result: Result, clock: Callable[[], datetime], *, kind: WorkerKind,
+        self, host_id: str, batch_id: UUID, result: Result, clock: Callable[[], datetime], *,
+        kind: WorkerKind, worker: str | None = None, draining: bool = False,
     ) -> None:
         """Only evidence the action ran clears a failure quarantine."""
+        if result.failure == "unavailable" and (draining or (worker is not None and self.draining(host_id, worker))):
+            return
         streak = self.infra_streak if kind == "ordinary" else self.check_infra_streak
-        failing = self._failing(host_id, kind)
         probe_key = host_id, kind
         if result.status != "failed" or result.failure in RAN_FAILURES:
             streak.pop(host_id, None)
@@ -551,11 +553,12 @@ class HostTracker:
             streak[host_id] = (count + 1, batch if batch == batch_id else None)
             if self._failing(host_id, kind):
                 self.probe_at[probe_key] = clock()
-        elif result.failure not in ("ahead-abandoned", "declined", "memory_refused"):
-            if not failing:
-                streak.pop(host_id, None)
-            else:
-                self.probe_at[probe_key] = clock()
+        elif result.failure in ("ahead-abandoned", "declined", "memory_refused"):
+            return
+        elif self._failing(host_id, kind):
+            self.probe_at[probe_key] = clock()
+        else:
+            streak.pop(host_id, None)
 
     def quarantined_workers(self, clock: Callable[[], datetime]) -> tuple[int, int]:
         """Leased workers still count toward capacity for their running actions."""

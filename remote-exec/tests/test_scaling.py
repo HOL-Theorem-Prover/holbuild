@@ -32,7 +32,7 @@ from remote_exec.coordinator import (
     held_target,
     is_auth_failure,
 )
-from remote_exec.formats import DISK_FLOOR, PROCESS_STOP_GRACE_SECONDS, Result
+from remote_exec.formats import DISK_FLOOR, PROCESS_STOP_GRACE_SECONDS, Result, WorkerKind
 from helpers import (
     CLIENT,
     WORKER,
@@ -55,6 +55,7 @@ from helpers import (
     sql_listener,
     submit,
     submit_as,
+    submit_text,
     wait_until,
     watch_batch_turn,
 )
@@ -1498,6 +1499,42 @@ async def test_a_recheck_first_seen_after_point_four_seconds_keeps_only_the_time
             assert claim_result is None
         else:
             assert claim_result["theory"] == "pkg:repeat"
+
+
+@pytest.mark.parametrize("kind", ["ordinary", "check"])
+@pytest.mark.parametrize(("drains", "quarantine"), [
+    pytest.param(["completion"] * 5, None, id="drain-before-heartbeat"),
+    pytest.param(["none"] * 5, "failures", id="ordinary-outage"),
+    pytest.param(["none"] * 4 + ["completion", "heartbeat", "none"], "failures", id="preserve-streak"),
+])
+async def test_unavailable_completions_count_toward_quarantine_only_while_not_draining(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+    kind: WorkerKind, drains: list[str], quarantine: str | None,
+) -> None:
+    host = asdict(make_host_report("home"))
+    batch_id = ""
+    for index, drain in enumerate(drains):
+        name = "first" if index < 3 else "second"
+        if kind == "check":
+            # An unavailable result forgets the saver. Publish another checkpoint for the retry.
+            seed_name = f"seed-{index}"
+            seed_batch = await submit_text(http, batch_text([seed_name], theories={seed_name: name}),
+                                           params={"priority": 10, "probe": "false"})
+            seed = await claim(http, host=host)
+            assert seed is not None and seed["batch_id"] == seed_batch
+            await complete_built(http, cache, seed["attempt_token"], seed_name, checkpoint_target="true")
+        if index in (0, 3):
+            batch_id = await submit(http, [name], priority=index)
+        claimed = await claim(http, host=host, kind=kind, host_workers=16 if kind == "check" else None)
+        assert claimed is not None and claimed["batch_id"] == batch_id
+        token = claimed["attempt_token"]
+        if drain == "heartbeat":
+            assert (await http.post(f"/v1/work/{token}/heartbeat", json={"draining": True}, headers=WORKER)).is_success
+        record = result(name, "failed", "unavailable")
+        assert (await complete(http, token, record, draining=drain == "completion")).is_success
+        assert coordinator.hosts.quarantine("home", coordinator.clock, kind=kind) == (
+            quarantine if index == len(drains) - 1 else None
+        )
 
 
 async def test_failure_quarantined_check_workers_probe_only_rechecks_on_their_saver(

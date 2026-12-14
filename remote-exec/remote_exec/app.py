@@ -481,11 +481,13 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
         await coordinator.published(attempt_token, body.ok)
 
     @app.post("/v1/work/{attempt_token}/complete", dependencies=worker)
-    async def complete(attempt_token: UUID, request: Request) -> dict[str, bool]:
+    async def complete(
+        attempt_token: UUID, request: Request, draining: bool = Header(default=False, alias="Holbuild-Draining"),
+    ) -> dict[str, bool]:
         arrived = datetime.now(UTC)
         try:
             result = parse_result(await text_body(request))
-            accepted = await coordinator.complete(attempt_token, result, arrived)
+            accepted = await coordinator.complete(attempt_token, result, arrived, draining=draining)
         except (FormatError, ResultMismatch) as error:
             raise HTTPException(400, str(error)) from error
         if not accepted:

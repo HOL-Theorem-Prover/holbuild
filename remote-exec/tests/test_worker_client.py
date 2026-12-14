@@ -76,6 +76,8 @@ def test_check_worker_claim_and_drain_have_typed_metadata(telemetry: tuple[HostT
     assert claim["kind"] == "check" and claim["host_workers"] == 32
     assert claim["host"] == {"id": reporter.id, "rank": reporter.rank}
     worker.drain.stop.set()
+    worker.complete("t", RECORD, 4)
+    assert server.completion_draining == ["1"] and server.completed == [RECORD]
     worker.report(["high", "standard"], "checker")
     reported = server.reports[-1]
     assert reported["kind"] == "check" and reported["host_workers"] == 32

@@ -3828,7 +3828,14 @@ class Coordinator:
                 self.hosts.finish_revoked_room(stopping, at, spawned=spawned)
         self._stopped_child(token, stopping or origin)
 
-    async def complete(self, token: UUID, result: Result, arrived: datetime | None = None) -> bool:
+    async def complete(
+        self,
+        token: UUID,
+        result: Result,
+        arrived: datetime | None = None,
+        *,
+        draining: bool = False,
+    ) -> bool:
         """Apply a worker's result record; False when its lease is stale, and the record is dropped.
 
         Raises ResultMismatch when the record is for another action than the lease's.
@@ -3881,7 +3888,7 @@ class Coordinator:
             ):
                 self._queue_effects.get().refusals[(batch_id, action.input_key)] = origin.host
         self.hosts.finish_room(token, self.clock(), spawned=not gave_back)
-        self._settle_result(batch_id, token, completion, result, leased)
+        self._settle_result(batch_id, token, completion, result, leased, draining=draining)
         peer_read = self._reading_check_wakes() if action.action_class == "build" else contextlib.nullcontext()
         with peer_read as read:
             try:
@@ -4101,7 +4108,14 @@ class Coordinator:
             await self._finish_failed_action(conn, batch_id, completion.batch_failure)
 
     def _settle_result(
-        self, batch_id: UUID, token: UUID, completion: _Completion, result: Result, leased: HostLease | None
+        self,
+        batch_id: UUID,
+        token: UUID,
+        completion: _Completion,
+        result: Result,
+        leased: HostLease | None,
+        *,
+        draining: bool,
     ) -> None:
         action = completion.action
         if action.action_class == "run":
@@ -4120,7 +4134,15 @@ class Coordinator:
         self._forget_lease(token)
         if leased is not None:
             # Seen now, so its host keeps the worker's slot on the scale-in line until it claims again.
-            self.hosts.record_result(leased.host, batch_id, result, self.clock, kind=leased.kind)
+            self.hosts.record_result(
+                leased.host,
+                batch_id,
+                result,
+                self.clock,
+                kind=leased.kind,
+                worker=leased.worker,
+                draining=draining,
+            )
             self.report_worker(leased.host, leased.worker, leased.tiers, kind=leased.kind)
             self._end_quarantined_publications(leased.host)
             self._learn_locality(
