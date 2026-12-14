@@ -1043,7 +1043,8 @@ fun write_missing_modules remote root tc ({expected, theories, base_theories} : 
       Base.with_module_store_writer store
         {busy = fn () => run := WriterNotRun "locked",
          held = fn lock => if HolbuildFileLock.at_path lock then fill () else run := WriterNotRun "locked"}
-      handle e => Base.warn ("theory modules not written: " ^ General.exnMessage e);
+      handle Thread.Interrupt => raise Thread.Interrupt
+           | e => Base.warn ("theory modules not written: " ^ General.exnMessage e);
     {installed = length (!installed), missing = length missing, probed = !probed, fetched = !fetched,
      published = !published, trace = module_store_trace {files = !listing, expected = expected_names, run = !run}}
   end
@@ -1056,8 +1057,8 @@ fun module_write_result preparation_ms f =
   let
     val started = Time.now ()
     val {installed, missing, probed, fetched, published, trace} =
-      f () handle e =>
-        (Base.warn ("theory modules not written: " ^ General.exnMessage e); no_module_write "failed")
+      f () handle Thread.Interrupt => raise Thread.Interrupt
+                | e => (Base.warn ("theory modules not written: " ^ General.exnMessage e); no_module_write "failed")
   in
     {ms = preparation_ms + Time.toMilliseconds (Time.- (Time.now (), started)),
      installed = installed, missing = missing,

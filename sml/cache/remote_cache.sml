@@ -66,7 +66,8 @@ fun write_text path text =
   let
     val _ = File.ensure_parent path
     val output = TextIO.openOut path
-      handle e => raise Error ("could not write " ^ path ^ ": " ^ General.exnMessage e)
+      handle Thread.Interrupt => raise Thread.Interrupt
+           | e => raise Error ("could not write " ^ path ^ ": " ^ General.exnMessage e)
   in File.write_text_and_close (output, text) end
 
 fun temp_path label =
@@ -145,7 +146,7 @@ fun warn_restore_once message =
     else ()
   end
 
-fun cli_status timeout options url =
+fun cli_request timeout options url =
   let
     val _ = HolbuildOffline.require_online "contact the remote cache"
     val (default_limit, scoped_limit) =
@@ -153,17 +154,29 @@ fun cli_status timeout options url =
           NONE => (["--max-time", Int.toString HolbuildHttp.max_transfer_seconds], [])
         | SOME _ => ([], ["--max-time",
                      Time.fmt 3 (Time.fromMilliseconds (Int.toLarge (HolbuildHttp.transfer_timeout_ms ())))])
-    val result =
-      run "curl" (["-q", "-sS", "-L", "--connect-timeout", Int.toString HolbuildHttp.connect_timeout_seconds,
-                   "--speed-limit", "1", "--speed-time", Int.toString timeout] @ default_limit @
-                  curl_config_args () @ options @ scoped_limit @ ["-w", "%{http_code}", url])
   in
-    case (HolbuildSpawn.succeeded result, Int.fromString (first_token (#output result))) of
-        (true, SOME http_code) => HolbuildHttp.Response http_code
-      | _ => HolbuildHttp.Failed "the curl command failed"
+    run "curl" (["-q", "-sS", "-L", "--connect-timeout", Int.toString HolbuildHttp.connect_timeout_seconds,
+                 "--speed-limit", "1", "--speed-time", Int.toString timeout] @ default_limit @
+                curl_config_args () @ options @ scoped_limit @ ["-w", "%{http_code}", url])
   end
 
+fun cli_response result =
+  case (HolbuildSpawn.succeeded result, Int.fromString (first_token (#output result))) of
+      (true, SOME http_code) => HolbuildHttp.Response http_code
+    | _ => HolbuildHttp.Failed "the curl command failed"
+
+fun cli_status timeout options url = cli_response (cli_request timeout options url)
+
 fun curl_headers headers = List.concat (map (fn header => ["-H", header]) headers)
+
+fun cli_put timeout headers {url, src} =
+  let
+    val read_error = Posix.Process.W_EXITSTATUS 0w26
+    val result = cli_request timeout (curl_headers headers @ ["-T", src, "-o", "/dev/null"]) url
+  in
+    if #status result = read_error then raise Error ("could not open or read " ^ src)
+    else cli_response result
+  end
 
 fun get_status_with_headers headers {url, dst, timeout} =
   if HolbuildRemoteCacheConfig.uses_libcurl () then
@@ -443,7 +456,7 @@ fun put_status_within timeout observe headers {url, src} =
               if HolbuildRemoteCacheConfig.uses_libcurl () then
                 HolbuildHttp.put {url = url, src = src, headers = headers, timeout = timeout}
               else
-                cli_status timeout (curl_headers headers @ ["-T", src, "-o", "/dev/null"]) url)
+                cli_put timeout headers {url = url, src = src})
           in
             observe result;
             (case result of
@@ -744,7 +757,8 @@ fun curl_put_urls_at headers {urls, src} =
            if successful_put_code code then HolbuildCacheBackend.Published
            else put_conflict url code)
   end
-  handle e as Unavailable _ => raise e
+  handle Thread.Interrupt => raise Thread.Interrupt
+       | e as Unavailable _ => raise e
        | e => (NONE, HolbuildCacheBackend.Conflict (General.exnMessage e))
 
 fun curl_put_urls headers request = #2 (curl_put_urls_at headers request)
