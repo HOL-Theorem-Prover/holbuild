@@ -7,7 +7,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 inventory="$HOLBUILD_ROOT/tools/release-key-inventory.sh"
 
 tmpdir=$(make_temp_dir)
-trap 'cleanup_temp_dir "$tmpdir"' EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 
 cat > "$tmpdir/old" <<'SH'
 #!/usr/bin/env bash

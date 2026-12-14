@@ -14,7 +14,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
 server_pid=""
-trap 'cleanup_test_server "$tmpdir" "$server_pid"' EXIT
+trap 'cleanup_test_server "$tmpdir" "$server_pid" "$?"' EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project

@@ -18,9 +18,9 @@ tmpdir=$(make_temp_dir)
 server_pids=()
 cleanup() {
   cleanup_pids TERM ${server_pids[@]+"${server_pids[@]}"}
-  cleanup_temp_dir "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
 server_pids+=("$server_pid")

@@ -7,10 +7,10 @@ other_fs=
 server_pids=()
 cleanup() {
   cleanup_pids TERM ${server_pids[@]+"${server_pids[@]}"}
-  cleanup_temp_dir "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
   [[ -z $other_fs ]] || rm -rf "$other_fs"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 mkdir -p "$tmpdir/cache" "$tmpdir/root/src" "$tmpdir/root/.holbuild"
 start_remote_cache_server "$tmpdir/remote2" "$tmpdir/server2"
 server_pids+=("$server_pid")

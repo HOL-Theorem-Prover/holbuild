@@ -15,7 +15,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 # checkout and CI do not share.
 
 tmpdir=$(make_temp_dir)
-trap 'cleanup_temp_dir "$tmpdir"' EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 
 hol=$tmpdir/hol
 fakebin=$tmpdir/fakebin

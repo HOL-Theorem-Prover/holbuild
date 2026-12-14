@@ -6,7 +6,7 @@ source "$(dirname "$0")/../../lib.sh"
 HOLBUILD_BIN=$1
 
 tmpdir=$(make_temp_dir)
-trap 'rm -rf "$tmpdir"' EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 
 project=$tmpdir/project
 mkdir -p "$project"
