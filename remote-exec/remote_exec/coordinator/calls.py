@@ -589,9 +589,10 @@ class CallCoordinator:
             if call.control.latest != token or call.state != "running":
                 return call.tail()
             ended = _token.validate_python(await conn.scalar(q.LEASE_END, vars(_AttemptKey(call_id, token))))
+            if ended is None:
+                return call.tail()
             await self._finish_attempt(conn, call, token, finish)
-        if ended is not None:
-            self._room_released(ended, finish.outcome != "memory_refused")
+        self._room_released(ended, finish.outcome != "memory_refused")
         return call.tail()
 
     async def _finish_attempt(self, conn: AsyncConnection, call: _Call, token: UUID, finish: CallFinish) -> None:

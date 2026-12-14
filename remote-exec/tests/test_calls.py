@@ -194,7 +194,7 @@ async def follow(http: httpx.AsyncClient, call_id: str, cursor: int = 0) -> list
     return [json.loads(line) for line in response.text.splitlines() if line]
 
 
-async def expire(coordinator: Coordinator, attempt: str, *, previous_image: bool) -> None:
+async def expire(coordinator: Coordinator, attempt: str, *, previous_image: bool, sweep: bool = True) -> None:
     async with coordinator.engine.begin() as conn:
         params = {"token": UUID(attempt)}
         if previous_image:
@@ -208,7 +208,8 @@ async def expire(coordinator: Coordinator, attempt: str, *, previous_image: bool
                 sa.text("UPDATE leases SET expires_at = now() - interval '1 second' WHERE attempt_token = :token"),
                 params,
             )
-    await coordinator.expire_leases()
+    if sweep:
+        await coordinator.expire_leases()
 
 
 @asynccontextmanager
@@ -278,8 +279,12 @@ async def test_invocation_retries_join_and_frames_survive_expired_and_replaced_a
     assert conflict.status_code == 409 and conflict.json()["detail"] == "invocation_conflict"
     assert (await call_claim(replica)).status_code == 204
 
-    await expire(coordinator, original, previous_image=previous_image)
+    await expire(coordinator, original, previous_image=previous_image, sweep=False)
+    assert (await finish(replica, first, original, "failed")).json()["state"] == "running"
+    await coordinator.expire_leases()
     assert (await send_frame(replica, first, original, 0)).json() == {"cursor": 1}
+    stale = (await finish(replica, first, original, "failed")).json()
+    assert stale["state"] == "running" and stale["cursor"] == 1
     async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
         async with lock_call(coordinator, first) as (observer, blocker):
             claim_work = tasks.create_task(take_call(http, first))

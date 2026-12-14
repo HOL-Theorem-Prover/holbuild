@@ -689,10 +689,11 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   A heartbeat or completion with an expired token is refused, and the
   completion is dropped. A batch that ends (cancelled, or failed for good)
   revokes its leases: their heartbeats are refused at once, and for a lease's
-  length a completion still records the log of the action its worker stopped,
-  on the cancelled action, and changes nothing else. Since a worker may run an action twice after a
-  network partition, nothing depends on exactly-once execution: a second run
-  finds the result cached.
+  length a completion still records the stopped action's log and any checked
+  file and dependency digests supplied for its proof point. The action keeps
+  its terminal status. Since a worker may run an action twice after a network
+  partition, nothing depends on exactly-once execution: a second run finds the
+  result cached.
 - **Loading ahead**, for a batch submitted with `speculative_loading=<cap>`:
   a worker that says it can (`"ahead": true`) and finds nothing ready of the
   batch's priority or higher (of any of its tiers), or a
@@ -1396,8 +1397,9 @@ only. The coordinator refuses (400) one with bad hex, bytes that don't hash
 to `log=`, or another status or failure, and keeps it as the action's
 `log_inline` until the next result.
 
-- 200 `{"accepted": true}`; for a lease its batch revoked, only the record's
-  log is kept
+- 200 `{"accepted": true}`. For a lease its batch revoked, the coordinator
+  keeps the record's log and any checked file and dependency digests supplied
+  for its proof point.
 - 400 when the record is malformed or is for another action than the lease's
   (a record with an empty `input-key`, which `exec-action` writes when it
   couldn't read the spec, is matched by its spec alone)

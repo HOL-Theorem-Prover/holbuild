@@ -106,7 +106,8 @@ completion endpoints refuse it, and ordinary build hints have no effect.
   (`done`, `failed`, `cancelled`, `stale_handle`, `unavailable` or `memory_refused`)
   and optional booleans `replayed` and `saved`. A save must come from a
   replay. Send finish after draining the child. The newest attempt may set the
-  call's status. `unavailable` reports that the named generation cannot be
+  call's status while it holds a lease. A finish without that lease returns
+  the current tail. `unavailable` reports that the named generation cannot be
   opened. `memory_refused` returns the call for another worker.
 - `POST /v1/call-work/pins` takes `{"call_ids":[...]}` and returns
   `{"release":[...]}` for the collected or expired calls in the list.

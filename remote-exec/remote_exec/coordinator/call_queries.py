@@ -192,7 +192,11 @@ LAST_CLAIM = (
         last_claimed_at=sa.func.clock_timestamp(),
     )
 )
-LEASE_END = r.leases.delete().where(r.lease_batch == _id, r.lease_token == _token).returning(r.lease_token)
+LEASE_END = (
+    r.leases.delete()
+    .where(r.lease_batch == _id, r.lease_token == _token, r.lease_expiry > sa.func.statement_timestamp())
+    .returning(r.lease_token)
+)
 BATCH_END = (
     r.batches.update()
     .where(r.batch_id == _id)
