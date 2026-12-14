@@ -37,7 +37,7 @@ Everything runs inside an environment where holbuild works (Poly/ML on
     python3 -I bench/mcp/report.py        # the table
 
 Three runs per arm, alternating arms (`plain 1`, `mcp 1`, `plain 2`, ...) so
-that a slow hour hits both. `BENCH_MODEL` (default the `opus` alias; the model that answered is in the stream),
+that a slow hour hits both. `BENCH_MODEL` (default `claude-opus-5-5`; the model that answered is in the stream),
 `BENCH_BUDGET_USD` (default 5 per run) and `BENCH_TIMEOUT_S` (default 1800)
 override the defaults.
 
