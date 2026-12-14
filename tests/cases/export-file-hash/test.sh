@@ -28,6 +28,8 @@ val tmp = valOf (OS.Process.getEnv "EXPORT_HASH_TMP");
 val _ = OS.FileSys.chDir root;
 use "sml/holbuild-script.sml";
 fun assert msg ok = if ok then () else raise Fail msg;
+fun reject hash path msg =
+  (ignore (hash path); raise Fail msg) handle HolbuildBuildExecBase.Error _ => ();
 fun write path char =
   let val out = TextIO.openOut path
   in TextIO.output(out, CharVector.tabulate (256 * 1024, fn _ => char)); TextIO.closeOut out end;
@@ -50,25 +52,31 @@ val _ = (let
   val _ = write path #"a"
   val old_time = OS.FileSys.modTime path
   val _ = OS.Process.sleep (Time.fromSeconds 2)
-  val hash = #hash (HolbuildBuildExecRemoteClient.export_file_hash [])
+  val {hash, recorded} = HolbuildBuildExecRemoteClient.export_file_hash []
   val first = hash path
   val _ = assert "portable file hash differs" (first = HolbuildHash.string_sha256 (CharVector.tabulate (256 * 1024, fn _ => #"a")))
   val _ = assert "stable file was not reused" (hash path = first andalso calls () = 1)
   val _ = write path #"b"
   val _ = OS.FileSys.setTime(path, SOME old_time)
-  val _ = assert "same-size rewrite with restored mtime reused old bytes"
-    (hash path <> first andalso calls () = 2)
+  val _ = reject hash path "a same-size rewrite with restored mtime was accepted in the same export"
+  val _ = assert "same-size rewrite was not rehashed" (calls () = 2)
   val fresh = tmp ^ "/fresh.sml"
   val _ = write fresh #"c"
   val recent = hash fresh
   val _ = assert "racy file reused a hash" (hash fresh = recent andalso calls () = 4)
+  val _ = assert "racy file was recorded" (not (Option.isSome (recorded fresh)))
+  val _ = OS.Process.sleep (Time.fromSeconds 2)
+  val _ = assert "settled file was not recorded and reused"
+    (hash fresh = recent andalso Option.isSome (recorded fresh) andalso
+     hash fresh = recent andalso calls () = 5)
   val _ = OS.FileSys.remove path
   val _ = write path #"d"
   val _ = OS.FileSys.setTime(path, SOME old_time)
-  val _ = assert "replacement file reused an old identity" (hash path <> first andalso calls () = 5)
+  val _ = reject hash path "a replacement file was accepted in the same export"
+  val _ = assert "replacement file was not rehashed" (calls () = 6)
+  val unstable = #hash (HolbuildBuildExecRemoteClient.export_file_hash [])
   val _ = HolbuildFileUtil.write_text (tmp ^ "/replace") fresh
-  val _ = (ignore (hash fresh); raise Fail "file replaced during hashing was accepted")
-          handle HolbuildBuildExecBase.Error _ => ()
+  val _ = reject unstable fresh "file replaced during hashing was accepted"
 in print "export file hash tests passed\n" end)
 handle e => (TextIO.output(TextIO.stdErr, General.exnMessage e ^ "\n");
              OS.Process.exit OS.Process.failure);

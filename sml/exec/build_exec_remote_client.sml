@@ -191,50 +191,82 @@ fun library_manifest root plan node =
       | HolbuildSourceIndex.TheoryScript => []
   end
 
-(* One export can name a shared library thousands of times. Reuse only
-   identities outside the filesystem's racy timestamp window; this table is
-   discarded after export and never substitutes for a planned source hash.
-   SEED holds hashes an earlier export recorded the same way, reused while
-   the file's stat still matches; RECORDED gives what this one holds. *)
+(* Racy digests can detect disagreement without serving as cache hits.
+   Seeds become evidence for this export only when their full stamp matches. *)
+local
+structure Stat = HolbuildStatCache
+datatype export_hash = Seed of Stat.entry | Settled of Stat.entry | Racy of string
+in
 fun export_file_hash seed =
   let
-    val start_ns = Time.toNanoseconds (Time.now ())
-    val hashes = ref (Redblackmap.fromList String.compare seed)
+    val hashes = ref (Redblackmap.fromList String.compare (map (fn (path, entry) => (path, Seed entry)) seed))
     val mutex = Mutex.mutex ()
     fun locked f =
       (Mutex.lock mutex;
        (f () before Mutex.unlock mutex)
        handle e => (Mutex.unlock mutex; raise e))
+    fun put path entry = hashes := Redblackmap.insert (!hashes, path, entry)
+    fun cached path ident =
+      locked (fn () =>
+        case Redblackmap.peek (!hashes, path) of
+            SOME (Settled (stamp, digest)) =>
+              if Stat.same_ident (ident, stamp) then SOME digest else NONE
+          | SOME (Seed (entry as (stamp, digest))) =>
+              if Stat.same_ident (ident, stamp) then (put path (Settled entry); SOME digest) else NONE
+          | _ => NONE)
+    fun agree path digest expected =
+      if digest = expected then ()
+      else raise Base.Error ("file content changed while exporting: " ^ path)
+    fun remember path stamp digest scan_ns =
+      let val entry = if Stat.racy_at scan_ns stamp then Racy digest else Settled (stamp, digest)
+      in locked (fn () =>
+           ((case Redblackmap.peek (!hashes, path) of
+                 SOME (Settled (_, expected)) => agree path digest expected
+               | SOME (Racy expected) => agree path digest expected
+               | _ => ());
+            put path entry))
+      end
+    fun same_except_ctime (left : Stat.ident, right : Stat.ident) =
+      #dev left = #dev right andalso #ino left = #ino right andalso
+      #size left = #size right andalso #mtime_ns left = #mtime_ns right
+    fun compute path ident first retries =
+      let
+        val scan_ns = Time.toNanoseconds (Time.now ())
+        fun check_open st =
+          let val opened = Stat.ident_of_stat st
+          in
+            if same_except_ctime (ident, opened) then opened
+            else raise Base.Error ("file changed while opening for export: " ^ path)
+          end
+        val (opened, digest) = HolbuildFileUtil.hash_regular_checked path check_open
+              handle IO.Io {cause, ...} =>
+                raise Base.Error ("cannot hash export input " ^ path ^ ": " ^ General.exnMessage cause)
+        val final =
+          case Stat.regular_ident path of
+              SOME stamp => stamp
+            | NONE => raise Base.Error ("file disappeared or stopped being regular while exporting: " ^ path)
+        val _ = Option.app (agree path digest) first
+      in
+        if not (same_except_ctime (opened, final)) then
+          raise Base.Error ("file changed while exporting: " ^ path)
+        else if #ctime_ns opened = #ctime_ns final then
+          (remember path final digest scan_ns; digest)
+        else if retries = 0 then
+          raise Base.Error ("file kept changing while exporting: " ^ path)
+        else compute path final (SOME digest) (retries - 1)
+      end
     fun hash path =
-      case HolbuildStatCache.regular_ident path of
+      case Stat.regular_ident path of
           NONE => raise Base.Error ("not a regular file: " ^ path)
         | SOME ident =>
-            let
-              val cached = locked (fn () => Redblackmap.peek (!hashes, path))
-              fun compute () =
-                let val (opened, digest) = HolbuildFileUtil.hash_regular_with_stat path
-                          handle IO.Io {cause, ...} => raise Base.Error (General.exnMessage cause)
-                    val _ = if HolbuildStatCache.same_ident (ident, HolbuildStatCache.ident_of_stat opened) then ()
-                            else raise Base.Error ("file changed while opening for export: " ^ path)
-                in
-                  case HolbuildStatCache.regular_ident path of
-                      SOME final_ident =>
-                        if not (HolbuildStatCache.same_ident (ident, final_ident)) then
-                          raise Base.Error ("file changed while exporting: " ^ path)
-                        else
-                          (if HolbuildPlanRecord.racy_at start_ns ident then ()
-                           else locked (fn () => hashes := Redblackmap.insert (!hashes, path, (ident, digest)));
-                           digest)
-                    | NONE => raise Base.Error ("file disappeared while exporting: " ^ path)
-                end
-            in
-              case cached of
-                  SOME (recorded, digest) =>
-                    if HolbuildStatCache.same_ident (ident, recorded) then digest else compute ()
-                | NONE => compute ()
-            end
-    fun recorded path = locked (fn () => Redblackmap.peek (!hashes, path))
+            (case cached path ident of
+                 SOME digest => digest
+               | NONE => compute path ident NONE 2)
+    fun recorded path =
+      locked (fn () =>
+        case Redblackmap.peek (!hashes, path) of SOME (Settled entry) => SOME entry | _ => NONE)
   in {hash = hash, recorded = recorded} end
+end
 
 (* build --scratch-input's hashes are kept from export to export, under
    git's index scheme (export_file_hash), so an unchanged file isn't read
