@@ -11,8 +11,6 @@ exception Error of string
 exception Rejected of string
 
 val archive_format = "holbuild-toolchain-archive-v1"
-val base_loaded_dir = "base-loaded"
-val local_only_entries = ["build.ok", "last-used", "archive-blob", "analysers", base_loaded_dir]
 val internal_manifest_path = ".holbuild-toolchain-archive-manifest"
 val manifest_marker = "identity-text-v1\n"
 val max_manifest_size = 65536
@@ -178,8 +176,8 @@ fun create_archive {entry_dir, identity, archive_path} =
             sources = [(manifest_dir, [internal_manifest_path]), (entry_dir, ["."])] @ git_sources,
             (* The staged config is added by its name without the "./" prefix.
                Reflogs and fetch state can also record the original URL. *)
-            excludes = map (fn name => "./" ^ name) local_only_entries @
-                       ["*/.hol/locks", "*/.hol/locks/*", "./" ^ git_config_path,
+            excludes = ["./build.ok", "./last-used", "./archive-blob", "./analysers",
+                        "*/.hol/locks", "*/.hol/locks/*", "./" ^ git_config_path,
                         "./hol/.git/config.lock", "./hol/.git/config.worktree",
                         "./hol/.git/config.worktree.lock", "./hol/.git/logs", "./hol/.git/FETCH_HEAD"],
             hard_dereference = true})
@@ -214,7 +212,7 @@ fun stage_archive {archive_path, identity, final_dir} =
     (FS.mkDir staging_dir;
      (extract_archive {archive_path = archive_path, staging_dir = staging_dir};
       List.app (fn name => if member name then die ("archive contains " ^ name) else ())
-        local_only_entries;
+        ["build.ok", "last-used", "archive-blob", "analysers"];
       validate_extracted_manifest {staging_dir = staging_dir, identity = identity})
      handle Error message => reject message;
      staging_dir)

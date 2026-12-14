@@ -91,7 +91,11 @@ has_shared_toolchain_cache() {
 
 # The second worker must wait for publication without trying to admit a probe.
 cold_base_state() {
-  local coop=$tmpdir/base-cooperate keep_pids=${#server_pids[@]}
+  local coop=$tmpdir/base-cooperate keep_pids=${#server_pids[@]} reader_spec
+  write_action_theorem "$project" B bool b_thm 'simp[]'
+  exec_action_client action-spec --upload BTheory > "$tmpdir/base-reader.batch"
+  reader_spec=$(action_field "$tmpdir/base-reader.batch" rec:BTheory 4)
+  [[ -n "$reader_spec" ]]
   mkdir "$coop"
   printf '%s\n' "$((1024 * 1024 * 1024))" > "$coop/lease-held"
   mkfifo "$coop/release"
@@ -107,15 +111,16 @@ cold_base_state() {
   (
     HOLBUILD_LAYOUT_SLOT=ordinary worker base-writer "$host_a" \
       --cooperate-dir "$coop" --machine-max-mem 1024 --child-charge 1024
-    expect_exec_action_exit base-writer 0
+    expect_exec_action base-writer 0 "status=built"
   ) &
   local writer=$!
   server_pids+=("$writer")
   wait_for_log_count 'waiting for machine memory' "$tmpdir/base-writer.log" 1 30 "$writer"
 
   (
+    spec=$reader_spec
     HOLBUILD_LAYOUT_SLOT=check-0 worker base-reader "$host_a"
-    expect_exec_action_exit base-reader 0
+    expect_exec_action base-reader 0 "status=built"
   ) &
   local reader=$!
   server_pids+=("$reader")
@@ -140,12 +145,10 @@ assert 0 < writer["baseadmit"] <= writer["baseload"], writer
 assert writer["baseadmit"] + writer["baseprobe"] + writer["baselock"] <= writer["baseload"], writer
 assert 0 < reader["baselock"] <= reader["baseload"], reader
 assert "baseadmit" not in reader and "baseprobe" not in reader, reader
-if "holstart" in writer:
-    assert writer["holstart"] - writer["started"] >= writer["baseload"], writer
-if "holadmit" in writer:
-    parts = ("holdriver holadmit holload holplan holreplay holresume holgap holsalvage "
-             "holrewind holleaves holtactics holprint holsave holtail holexit").split()
-    assert abs(writer["hol"] - sum(writer.get(part, 0) for part in parts)) <= 20, writer
+assert writer["holstart"] - writer["started"] >= writer["baseload"], writer
+parts = ("holdriver holload holplan holreplay holresume holgap holsalvage holrewind "
+         "holleaves holtactics holprint holsave holtail holexit").split()
+assert abs(writer["hol"] - writer["holadmit"] - sum(writer.get(part, 0) for part in parts)) <= 20, writer
 PYTHON
 }
 

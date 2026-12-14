@@ -274,7 +274,7 @@ chmod +x "$HOLBUILD_LAYOUT_DIR/holbuild"
   bash "$root/tests/cases/exec-action-last-host-record/test.sh" "$HOLBUILD_LAYOUT_DIR/holbuild" ""
 )
 if [[ ! -L "$HOLBUILD_LAYOUT_SHARED/hol-toolchains" ]]; then
-  mapfile -t records < <(find "$HOLBUILD_LAYOUT_SHARED/hol-toolchains" -path '*/base-loaded/*' -type f ! -name '*.lock')
+  mapfile -t records < <(find "$HOLBUILD_LAYOUT_SHARED/hol-toolchains" -path '*/analysers/.base-loaded/*' -type f ! -name '*.lock')
   if [[ ${#records[@]} != 1 || ! -s "${records[0]}" ]]; then
     printf 'Expected one base-state list in the shared toolchain cache\n' >&2
     exit 1
