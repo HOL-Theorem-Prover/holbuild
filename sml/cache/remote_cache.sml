@@ -594,24 +594,24 @@ fun send_result transport method url request =
         else NONE
     | SOME (admission as (generation, probe)) =>
         let
+          fun finish fallback =
+            case transport fallback of
+                SOME outcome => record_transport_outcome admission outcome
+              | NONE => if probe then with_mutex transport_mutex (fn () =>
+                          if generation = !transport_generation then probe_in_flight := false else ())
+                        else ()
           val (answered_url, result) = request ()
             handle e =>
-              ((if probe then
-                  record_transport_outcome admission (HolbuildHttp.Failed (General.exnMessage e))
-                else ());
+              (finish (if probe then SOME (HolbuildHttp.Failed (General.exnMessage e)) else NONE);
                raise e)
         in
-          (case transport result of
-               SOME outcome => record_transport_outcome admission outcome
-             | NONE => if probe then with_mutex transport_mutex (fn () =>
-                         if generation = !transport_generation then probe_in_flight := false else ())
-                       else ());
+          finish (SOME result);
           if !fail_closed then require_answer method answered_url result else ();
           SOME (answered_url, result)
         end
 
 fun send method url path request =
-  Option.map #2 (send_result SOME method url (fn () => (url, traced method url path request)))
+  Option.map #2 (send_result (fn result => result) method url (fn () => (url, traced method url path request)))
 
 (* exec-action's cache of one node, as each fleet host's own: a request it
    leaves without a usable answer (none at all, 429 or 5xx), as while that
@@ -695,10 +695,12 @@ fun send_urls_using transport usable method urls path request =
       retrying_one_node method urls (fn () => routed_status_using usable method probe urls path request))
   end
 
-fun send_urls method urls path request = send_urls_using SOME (fn _ => true) method urls path request
+fun send_urls method urls path request =
+  send_urls_using (fn result => result) (fn _ => true) method urls path request
 
 fun curl_get_urls_by get usable {urls, dst, timeout} =
-  (case send_urls_using SOME usable "GET" urls dst (fn url => get {url = url, dst = dst, timeout = timeout}) of
+  (case send_urls_using (fn result => result) usable "GET" urls dst
+          (fn url => get {url = url, dst = dst, timeout = timeout}) of
         NONE => HolbuildCacheBackend.Miss
       | SOME (url, HolbuildHttp.Failed message) =>
           HolbuildCacheBackend.Corrupt ("GET " ^ redact_userinfo url ^ " failed: " ^ message)
@@ -795,14 +797,15 @@ fun probe_write_access cache deadline =
         case List.filter (fn url => access url = Unknown) urls of
             [] => ()
           | unknown =>
-              let val tmp = temp_path "write-probe"
-              in
-                (write_text tmp payload;
-                 HolbuildHttp.with_deadline (SOME deadline) (fn () =>
-                   ignore (curl_put_urls [] {urls = unknown, src = tmp}));
-                 File.remove_file tmp)
-                handle e => (File.remove_file tmp; raise e)
-              end
+              (let val tmp = temp_path "write-probe"
+               in
+                 (write_text tmp payload;
+                  HolbuildHttp.with_deadline (SOME deadline) (fn () =>
+                    ignore (curl_put_urls [] {urls = unknown, src = tmp}));
+                  File.remove_file tmp)
+                 handle e => (File.remove_file tmp; raise e)
+               end
+               handle Error _ => () | IO.Io _ => () | OS.SysErr _ => ())
     end
 
 fun lookup_blob cache sha256 =

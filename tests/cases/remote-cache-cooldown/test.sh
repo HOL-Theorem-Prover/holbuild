@@ -131,6 +131,16 @@ val _ = ((ignore (HolbuildRemoteCache.send "GET" "stub" "" (fn () => raise Reque
 val _ = assert "exception starts cooldown" (send missing = NONE);
 val _ = advance 60;
 val _ = assert "probe recovers after exception" (send missing = SOME missing);
+
+val _ = List.tabulate (3, fn _ => send failed);
+val _ = advance 60;
+val absent = OS.FileSys.tmpName ();
+val _ = HolbuildFileUtil.remove_file absent;
+val _ = assert "a PUT without an input file fails locally"
+  (case HolbuildRemoteCache.curl_put_urls [] {urls = ["http://stub/cas/missing"], src = absent} of
+        HolbuildCacheBackend.Conflict detail => String.isSubstring "could not open" detail
+      | _ => false);
+val _ = assert "a local PUT exception leaves recovery available" (send missing = SOME missing);
 val _ = print "remote cache cooldown passed\n";
 SML
 poly --script "$tmpdir/test.sml" > "$tmpdir/test.log" 2>&1 || {
@@ -138,6 +148,6 @@ poly --script "$tmpdir/test.sml" > "$tmpdir/test.log" 2>&1 || {
   exit 1
 }
 require_grep 'remote cache cooldown passed' "$tmpdir/test.log"
-[[ $(grep -c 'remote cache disabled for 60 seconds after 3 requests in a row failed' "$tmpdir/test.log") == 3 ]]
+[[ $(grep -c 'remote cache disabled for 60 seconds after 3 requests in a row failed' "$tmpdir/test.log") == 4 ]]
 [[ $(grep -c 'remote cache disabled for 60 seconds after a recovery probe failed' "$tmpdir/test.log") == 2 ]]
-[[ $(grep -c 'remote cache available again' "$tmpdir/test.log") == 3 ]]
+[[ $(grep -c 'remote cache available again' "$tmpdir/test.log") == 4 ]]
