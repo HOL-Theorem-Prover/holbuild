@@ -2,6 +2,7 @@ import json
 import socket
 import subprocess
 import threading
+from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field
@@ -29,7 +30,8 @@ class Server:
     protection: list[dict[str, object]] = field(default_factory=list)
     claims: list[dict[str, object]] = field(default_factory=list)
     heartbeats: list[dict[str, object]] = field(default_factory=list)
-    lease_posts: list[str] = field(default_factory=list)  # "heartbeat", "outlined", "complete", "published", in order
+    lease_posts: list[str] = field(default_factory=list)
+    withdrawal_statuses: deque[int] = field(default_factory=deque)
     published: list[tuple[str, bool, int]] = field(default_factory=list)
     reports: list[dict[str, object]] = field(default_factory=list)
     report_status: int = 204  # 404 from a coordinator older than /v1/work/report
@@ -133,10 +135,12 @@ def server() -> Iterator[Server]:
             if self.path == "/v1/work/report":
                 state.reports.append(json.loads(body))
                 return self.reply(state.report_status)
-            if self.path.endswith(("/heartbeat", "/complete", "/outlined", "/published")):
+            if self.path.endswith(("/heartbeat", "/complete", "/outlined", "/outline-withdrawn", "/published")):
                 state.lease_posts.append(self.path.rsplit("/", 1)[1])
             if self.path.endswith("/outlined"):
                 return self.reply(204)
+            if self.path.endswith("/outline-withdrawn"):
+                return self.reply(state.withdrawal_statuses.popleft() if state.withdrawal_statuses else 204)
             if self.path.endswith("/published"):
                 state.published.append((self.path.split("/")[3], json.loads(body)["ok"], len(state.claims)))
                 return self.reply(204)

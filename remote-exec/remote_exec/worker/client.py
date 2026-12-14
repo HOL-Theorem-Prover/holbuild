@@ -413,18 +413,28 @@ class Coordinator:
             raise RuntimeError(f"heartbeat answered {reply.status}: {reply.body}")
         return reply.status == 200
 
-    def outlined(self, token: str) -> None:
-        try:
-            reply = self._post_json(
-                f"/v1/work/{token}/outlined",
-                _HostReport(self._host_report()),
-                REQUEST_TIMEOUT_S,
-            )
-        except COORDINATOR_ERRORS as error:
-            print(f"could not report the outline: {error}", file=sys.stderr)
-            return
-        if reply.status not in (204, 404):
-            print(f"outline report answered {reply.status}: {reply.body}", file=sys.stderr)
+    def outlined(self, token: str, *, withdrawn: bool = False) -> None:
+        event = "outline-withdrawn" if withdrawn else "outlined"
+        retry = withdrawn
+        while True:
+            try:
+                reply = self._post_json(
+                    f"/v1/work/{token}/{event}",
+                    _HostReport(self._host_report()),
+                    REQUEST_TIMEOUT_S,
+                )
+            except COORDINATOR_ERRORS as error:
+                failure = f"could not report {event}: {error}"
+            else:
+                if reply.status in (204, 404, 405):
+                    return
+                failure = f"{event} report answered {reply.status}: {reply.body}"
+                retry = retry and reply.status >= 500
+            if not retry:
+                print(failure, file=sys.stderr)
+                return
+            retry = False
+            time.sleep(1)
 
     def published(self, token: str, ok: bool) -> None:
         try:

@@ -684,6 +684,7 @@ class Coordinator:
         self.memory_withheld = 0
         # The attempt tokens of the leases whose action published its outline (see outlined), oldest first.
         self.outlined_tokens: dict[UUID, None] = {}
+        self._withdrawn_outlines: dict[UUID, records.LeaseAction] = {}
         # Per running batch, oldest first, the inputs each of its actions last found missing that the batch doesn't
         # rebuild itself, for a resubmission to name those of its unfinished ones (see _also_missing). Ones lost to a
         # restart or another replica only leave that resubmission naming fewer.
@@ -1517,6 +1518,7 @@ class Coordinator:
         ahead_parents: tuple[AheadParent, ...] = (),
         *,
         last_host: bool = False,
+        pipeline: bool = True,
     ) -> Claim | None:
         """Record a lease for the action locked by this transaction, claimed ahead of ``ahead_parents`` when there
         are any, from the theory's last host if ``last_host`` (see Claim.last_host).
@@ -1567,7 +1569,7 @@ class Coordinator:
             self.settings.lease_seconds,
             row.max_heap_mb,
             ahead_parents,
-            self.settings.pipeline and row_state.pipelined,
+            self.settings.pipeline and row_state.pipelined and pipeline,
             last_host,
             checkout,
             tuple(row_state.inline or ()),
@@ -1775,11 +1777,19 @@ class Coordinator:
                 if not kept(tier):  # the line moved past this host while it waited for the batch's lock
                     return None
                 row = locked.action
+                pipeline = True
+                if self._withdrawn_outlines:
+                    parent_keys = {parent.input_key for parent in ahead_parents}
+                    pipeline = not any(
+                        lease.batch_id == batch_id and lease.input_key in parent_keys
+                        for lease in self._withdrawn_outlines.values()
+                    )
                 claimed = await self._lease(
                     conn,
                     Claimed(batch_id, row.input_key, row.spec_sha256, row.theory, locked.batch.max_heap_mb),
                     ctx,
                     ahead_parents,
+                    pipeline=pipeline,
                 )
             if claimed is None:
                 return None
@@ -3785,6 +3795,8 @@ class Coordinator:
         theirs, so that its children may be claimed ahead too. Kept in memory, as
         ``HostTracker.leases`` is: a restart forgets it, and the action counts against the cap again until it ends. A stale
         token records nothing: its heartbeat stops the action."""
+        if token in self._withdrawn_outlines:
+            return
         try:
             async with self.engine.begin() as conn:
                 live = await records.outlined(conn, token, reported=token in self.outlined_tokens)
@@ -3794,7 +3806,7 @@ class Coordinator:
                 live = await conn.scalar(records.live_lease(token)) is not None
             if live and token not in self.outlined_tokens:
                 self.hosts.spans.gap(token, "outline", self.clock())
-        if not live:
+        if not live or token in self._withdrawn_outlines:
             return
         self.outlined_tokens[token] = None
         if len(self.outlined_tokens) > MAX_LEASE_HOSTS:
@@ -3803,10 +3815,33 @@ class Coordinator:
             self.hosts.spans.gap(evicted, "outline_evicted", self.clock())
         self._ahead_changed()
 
+    async def withdraw_outline(self, token: UUID) -> None:
+        """Remove a live parent's outline and refund its speculative descendants."""
+        if token in self._withdrawn_outlines:
+            return
+        async with self.engine.connect() as conn:
+            row = (await conn.execute(sql.LEASE_BATCH, {"token": token})).mappings().one_or_none()
+        if row is None:
+            return
+        lease = records.LeaseAction.model_validate(row)
+        batch_id = lease.batch_id
+        async with self._revoking_transaction(batch_id) as (conn, revoked):
+            if token in self._withdrawn_outlines or await self._lock_batch(conn, batch_id) != "running":
+                return
+            if await conn.scalar(records.live_lease(token)) is None:
+                return
+            await self._revoke_ahead(conn, batch_id, lease.input_key)
+        remember_recent(self._withdrawn_outlines, token, lease, limit=MAX_LEASE_HOSTS)
+        self.outlined_tokens.pop(token, None)
+        self._ahead_changed()
+        self._batch_changed(batch_id)
+        await self._wake_revocation_peers(batch_id, revoked)
+
     def _forget_outlined(self, tokens: Iterable[UUID]) -> None:
         """Drop the outline records of the leases with ``tokens``, which a statement ended."""
         for token in tokens:
             self.outlined_tokens.pop(token, None)
+            self._withdrawn_outlines.pop(token, None)
 
     def _forget_lease(self, token: UUID) -> None:
         self.hosts.leases.pop(token, None)
@@ -3814,6 +3849,7 @@ class Coordinator:
         self.hosts.revoked.discard(token)
         self.hosts.pending.pop(token, None)
         self.outlined_tokens.pop(token, None)
+        self._withdrawn_outlines.pop(token, None)
 
     async def give_back_call(self, claim: CallClaim) -> None:
         await self._end_lease(claim.attempt_token, claim.call_id, given_back=True)

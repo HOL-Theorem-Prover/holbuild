@@ -117,8 +117,11 @@ else sleep 2; fi
 [ -z "$HOLBUILD_FAKE_CRASH" ] || [ "$HOLBUILD_FAKE_CRASH" != 1 ] || exit 70
 [ -z "$HOLBUILD_FAKE_CRASH" ] || kill -s "$HOLBUILD_FAKE_CRASH" $$
 while [ "$#" -gt 0 ]; do
-  # HOLBUILD_FAKE_OUTLINE: publish an outline a second before the result, as exec-action --pipeline does
-  if [ "$1" = --result ] && [ -n "$HOLBUILD_FAKE_OUTLINE" ]; then : > "$2.outline"; sleep 1; fi
+  if [ "$1" = --result ] && [ -n "$HOLBUILD_FAKE_OUTLINE" ]; then
+    : > "$2.outline"
+    while [ ! -e "$HOLBUILD_FAKE_OUTLINE_GATE" ]; do sleep 0.05; done
+    if [ "$HOLBUILD_FAKE_OUTLINE" = withdraw ]; then : > "$2.outline-withdrawn"; fi
+  fi
   # HOLBUILD_FAKE_RENAME_AFTER: write the result's temporary file that many seconds before renaming it
   if [ "$1" = --result ]; then
     printf '%s' "${{HOLBUILD_FAKE_RECORD:-{RECORD}}}" > "$2.tmp"
@@ -789,22 +792,34 @@ def test_an_exec_action_that_exits_before_its_result_is_seen_still_stops_the_one
         assert process.wait(timeout=10) == 0, (tmp_path / "worker.log").read_text()
 
 
-def test_an_outline_exec_action_published_is_reported_once_before_the_result(
+@pytest.mark.parametrize("withdrawal_statuses", [(), (204,), (404,), (405,), (503, 204)])
+def test_outline_reports_reach_the_coordinator_before_completion(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+    withdrawal_statuses: tuple[int, ...],
 ) -> None:
     stage_release(tmp_path, server, "1.2.3")
     server.next_claim = replace(claim(), pipeline=True)
-    monkeypatch.setenv("HOLBUILD_FAKE_OUTLINE", "1")
+    gate = tmp_path / "outline-reported"
+    monkeypatch.setenv("HOLBUILD_FAKE_OUTLINE_GATE", str(gate))
+    monkeypatch.setenv("HOLBUILD_FAKE_OUTLINE", "withdraw" if withdrawal_statuses else "keep")
+    server.withdrawal_statuses.extend(withdrawal_statuses)
     with running_worker(tmp_path, server, "0") as process:
         deadline = time.monotonic() + 20
+        while "outlined" not in server.lease_posts and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert "outlined" in server.lease_posts, (tmp_path / "worker.log").read_text()
+        gate.touch()
         while not server.completed and time.monotonic() < deadline:
             time.sleep(0.05)
         process.send_signal(signal.SIGTERM)
-        assert process.wait(timeout=20) == 0, (tmp_path / "worker.log").read_text()
+        assert process.wait(timeout=10) == 0, (tmp_path / "worker.log").read_text()
     assert server.completed == [RECORD]
     assert "--pipeline" in logs[1].read_text().split()
     posts = [post for post in server.lease_posts if post != "heartbeat"]
-    assert posts == ["outlined", "complete"], (tmp_path / "worker.log").read_text()
+    assert posts == ["outlined", *["outline-withdrawn"] * len(withdrawal_statuses), "complete"], (
+        tmp_path / "worker.log"
+    ).read_text()
+
 
 
 def test_a_drain_after_the_result_completes_the_action_once(

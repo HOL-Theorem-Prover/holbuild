@@ -171,6 +171,7 @@ require_file "$tmpdir/remote/ac/$(outline_ac_of "$key_A")"
 worker_wait a
 expect a 0 "status=built"
 require_grep 'pipeline: published the outline' "$tmpdir/a.log"
+require_no_file "$tmpdir/a.result.outline-withdrawn"
 worker_wait b
 expect b 0 "status=built"
 grep -qE '^phase-ms=(.*,)?outlined:1(,|$)' "$tmpdir/b.result" || {
@@ -218,6 +219,8 @@ require_grep 'deferred proofs depend on each other' "$tmpdir/remote/cas/$r_log"
 run_exec_action_in_worker_dir s "$spec_S" --pipeline
 expect s 0 "status=built"
 require_grep 'pipeline: building plain: tactic timed out' "$tmpdir/s.log"
+require_file "$tmpdir/s.result.outline"
+require_file "$tmpdir/s.result.outline-withdrawn"
 
 # Deferral makes M retain more arrays than the child's heap can hold.
 cat > "$project/src/MScript.sml" <<'SML'
