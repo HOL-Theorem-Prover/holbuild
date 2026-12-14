@@ -34,6 +34,7 @@ cat > "$tmpdir/shims/curl" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$*" >> "$HOLBUILD_TEST_CURL_LOG"
+url=${!#}
 connect_timeout=
 speed_limit=
 speed_time=
@@ -49,7 +50,10 @@ while [[ $# -gt 0 ]]; do
     *) shift ;;
   esac
 done
-[[ "$connect_timeout" == 5 && "$speed_limit" == 1 && "$speed_time" == 30 && "$max_time" == 1800 ]] || {
+# CAS write probes can use a deadline under 100 seconds.
+[[ "$connect_timeout" == 5 && "$speed_limit" == 1 && "$speed_time" == 30 ]] &&
+  { [[ "$max_time" == 1800 ]] ||
+    [[ "$put" == 1 && "$url" == */cas/* && "$max_time" =~ ^[0-9]{1,2}\.[0-9]{3}$ && "$max_time" != 0.000 ]]; } || {
   echo "missing curl timeout policy" >&2
   exit 99
 }
