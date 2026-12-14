@@ -450,7 +450,7 @@ fun put_status_within timeout observe headers {url, src} =
   in
     case write_access endpoint of
         Refused code => HolbuildHttp.Response code
-      | _ =>
+      | access =>
           let
             val result = traced "PUT" url src (fn () =>
               if HolbuildRemoteCacheConfig.uses_libcurl () then
@@ -462,7 +462,7 @@ fun put_status_within timeout observe headers {url, src} =
             (case result of
                  HolbuildHttp.Response code =>
                    if put_refused url code then remember_write_access endpoint (Refused code)
-                   else if successful_put_code code andalso cas_request url
+                   else if access = Unknown andalso successful_put_code code andalso cas_request url
                    then remember_write_access endpoint Writable
                    else ()
                | _ => ());
@@ -996,9 +996,8 @@ fun repair_action_replicas cache {key, text, attempts, should_replace} =
         let
           fun warning detail =
             warn_restore_once ("could not reconcile cache replica " ^ redact_userinfo url ^ ": " ^ detail)
-          fun request method path call = traced method url path call
           fun loop remaining =
-            case request "GET" download (fn () => get {url = url, dst = download, timeout = stall_timeout_seconds}) of
+            case traced "GET" url download (fn () => get {url = url, dst = download, timeout = stall_timeout_seconds}) of
                 HolbuildHttp.Response 404 => ()
               | HolbuildHttp.Response 200 =>
                   if not (should_replace (#manifest (metadata_manifest (File.read_text download)))) then ()
@@ -1006,8 +1005,7 @@ fun repair_action_replicas cache {key, text, attempts, should_replace} =
                   else
                     (case put_status ignore [] {url = url, src = upload} of
                          HolbuildHttp.Response code =>
-                           if successful_put_code code then loop (remaining - 1)
-                           else if remaining > 1 then loop (remaining - 1)
+                           if successful_put_code code orelse remaining > 1 then loop (remaining - 1)
                            else warning ("HTTP " ^ Int.toString code ^ " during repair")
                        | HolbuildHttp.Failed message =>
                            if remaining > 1 then loop (remaining - 1) else warning message)

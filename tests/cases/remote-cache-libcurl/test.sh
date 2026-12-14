@@ -429,7 +429,7 @@ val _ = wait_for "a deadline-bounded PUT to return while all slots are held"
           (fn () => isSome (!admission_expired)) (in_10s ())
 val _ = assert "an expired wait leaves the reserved slots unchanged"
   ((HolbuildHttp.enter HolbuildHttp.NoWait; false) handle HolbuildHttp.PoolBusy => true)
-val _ = List.app (fn () => HolbuildHttp.leave ()) slots
+val _ = List.app HolbuildHttp.leave slots
 val _ = assert "pool admission reports the deadline" (valOf (!admission_expired))
 
 (* The pooled connections stay open for the next requests, and a child

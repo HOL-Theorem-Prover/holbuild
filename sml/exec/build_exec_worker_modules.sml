@@ -960,19 +960,18 @@ fun write_missing_modules remote root tc ({expected, theories, base_theories} : 
       let
         val keys = module_remote_keys root tc missing
           handle e => (Base.warn ("theory modules not fetched: " ^ General.exnMessage e); [])
+        val probe_by = Time.- (deadline, module_writer_min_time)
         val _ =
           let
             val {probes, installed, ...} =
               fetch_published_modules remote
-                {store = store, staging = output, wanted = keys,
-                 deadline = Time.- (deadline, module_writer_min_time)}
+                {store = store, staging = output, wanted = keys, deadline = probe_by}
           in
             probed := probes;
             fetched := installed
           end
           handle e => Base.warn ("theory modules not fetched: " ^ General.exnMessage e)
         val still = missing_now ()
-        val probe_by = Time.- (deadline, module_writer_min_time)
         fun store_written () =
           let
             val report_file = OS.Path.concat (output, module_writer_report)
