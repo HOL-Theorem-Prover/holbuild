@@ -67,6 +67,7 @@ fun try_retire_module_store store =
            let val retired = store ^ ".evicted-" ^ HolbuildTempPath.suffix ()
            in FS.rename {old = store, new = retired}; SOME retired end}
   in Option.join (try_with_module_store_mutation store retire) end
+  handle HolbuildFileLock.Error _ => NONE
 
 fun analysis_dir root = Path.concat(root, "analysis")
 fun action_dir root key = HolbuildFSCacheBackend.action_dir (filesystem_cache root) key
