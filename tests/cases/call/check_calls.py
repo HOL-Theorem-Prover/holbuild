@@ -232,6 +232,27 @@ assert {phase["name"] for phase in report["client_phases"]} >= {
 }, report
 print(json.dumps(report))
 
+guarded_results = root / "guarded-results"
+with call(failed, "once", result_path=guarded_results) as child:
+    assert child.wait(timeout=30) == 0
+saved_results = guarded_results.read_bytes()
+result_parent = root / "result-parent-alias"
+result_parent.symlink_to(root, target_is_directory=True)
+supervisor = (
+    "/bin/sh",
+    "-c",
+    'export HOLBUILD_COMMAND_RECORD="$1" HOLBUILD_COMMAND_RECORD_PID=$$; shift; exec "$@"',
+    "sh",
+    str(result_parent / guarded_results.name),
+)
+with call(
+    failed, "once", command_prefix=supervisor, result_path=guarded_results
+) as child:
+    rejected = child.wait(timeout=30)
+captured = guarded_results.read_bytes()
+assert captured == saved_results, captured
+assert rejected != 0
+
 for sig, mode, status in (
     (signal.SIGTERM, "hang", "cancelled"),
     (signal.SIGINT, "hang", "interrupted"),

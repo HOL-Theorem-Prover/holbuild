@@ -631,7 +631,8 @@ group must keep its inherited file descriptors open until it exits.
 The command record uses `"kind":"call"` and includes the timings for finding
 the state, waiting for the save, pinning the hierarchy, memory admission,
 starting HOL, loading modules, entering the solver, and writing the first
-and last results. It defaults to `RESULTS.command.json`.
+and last results. It defaults to `RESULTS.command.json`. A command record
+destination must be separate from the results file.
 
 ### Offline builds
 
