@@ -2,7 +2,7 @@ import contextlib
 import sys
 import time
 
-from remote_exec.formats import FormatError, parse_result
+from remote_exec.formats import parse_result
 
 from .client import Claim
 from .directory_watch import IN_CREATE, IN_MOVE_SELF, DirectoryWatch
@@ -109,18 +109,20 @@ class AdmissionShadow:
             return
         timings: dict[str, int] = {}
         if record is not None:
-            with contextlib.suppress(FormatError):
+            with contextlib.suppress(ValueError):
                 timings = parse_result(record).timings or {}
         holadmit = timings.get("holadmit")
         holend = timings.get("holend")
-        started_before = holadmit is not None and holend is not None and holend < self.event_ms
+        started_before = "unknown"
+        if holadmit is not None and holend is not None:
+            started_before = "true" if holend < self.event_ms else "false"
         lease_seconds = self.seconds_to_first_lease
         first_lease = "missing" if lease_seconds is None else f"{lease_seconds:.3f}"
         with contextlib.suppress(OSError):
             print(
                 f"would-release-end {self.identity} exec_pid={pid} holadmit_ms={holadmit if holadmit is not None else 'missing'} "
                 f"seconds_to_first_lease={first_lease} lease_seen_before_would_release=false "
-                f"hol_started_before_would_release={str(started_before).lower()}",
+                f"hol_started_before_would_release={started_before}",
                 file=sys.stderr,
                 flush=True,
             )

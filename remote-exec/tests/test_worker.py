@@ -16,7 +16,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import IO, Any
@@ -33,7 +33,7 @@ from remote_exec.coordinator import Coordinator as FleetCoordinator
 from remote_exec.coordinator.locality import theory_key
 from remote_exec.formats import DISK_FLOOR, AheadParent, InlineBlob, parse_result
 from remote_exec.memory_shadow import StartSample
-from remote_exec.worker import cli, client, lifecycle, runner
+from remote_exec.worker import admission_shadow, cli, client, lifecycle, runner
 from remote_exec.worker.cli import parse_args
 from remote_exec.worker.client import Claim, ClaimResult, Coordinator
 from remote_exec.worker.protection import Protection
@@ -433,33 +433,57 @@ def test_eight_check_workers_start_only_four_actions_under_memory_pressure(
             action.result(timeout=10)
 
 
+@dataclass(frozen=True)
+class ShadowResult:
+    phase_ms: str | None
+    holadmit_ms: str
+    started_before: str
+
+
+HOL_AFTER_SHADOW = ShadowResult("holstart:1,holadmit:6,holend:1100", "6", "false")
+
+
 @pytest.mark.parametrize(
-    ("mode", "short_from", "healthy_at", "busy_at", "admitted_at", "expected"),
+    ("mode", "short_from", "healthy_at", "busy_at", "admitted_at", "expected", "result"),
     [
-        ("ordinary", 0, None, None, None, 60),
-        pytest.param("ordinary", 0, None, None, 80, 60, id="lease-arrives-with-result"),
-        ("ordinary", 10, None, None, None, 70),
-        ("ordinary", 0, 45, None, None, None),
-        ("ordinary", 0, None, 0, None, 61),
-        ("ordinary", 0, None, 40, None, 62),
-        ("ordinary", 10, None, None, 5, None),
-        ("directory-replaced", 0, None, None, None, None),
-        ("checks-only", 0, None, None, None, None),
-        ("no-cooperate-dir", 0, None, None, None, None),
+        ("ordinary", 0, None, None, None, 60, HOL_AFTER_SHADOW),
+        pytest.param("ordinary", 0, None, None, 80, 60, HOL_AFTER_SHADOW, id="lease-arrives-with-result"),
+        ("ordinary", 10, None, None, None, 70, HOL_AFTER_SHADOW),
+        ("ordinary", 0, 45, None, None, None, HOL_AFTER_SHADOW),
+        ("ordinary", 0, None, 0, None, 61, HOL_AFTER_SHADOW),
+        ("ordinary", 0, None, 40, None, 62, HOL_AFTER_SHADOW),
+        ("ordinary", 10, None, None, 5, None, HOL_AFTER_SHADOW),
+        ("directory-replaced", 0, None, None, None, None, HOL_AFTER_SHADOW),
+        ("checks-only", 0, None, None, None, None, HOL_AFTER_SHADOW),
+        ("no-cooperate-dir", 0, None, None, None, None, HOL_AFTER_SHADOW),
+        pytest.param("ordinary", 0, None, None, None, 60,
+                     ShadowResult("holstart:1,holadmit:6,holend:900", "6", "true"), id="hol-ended-before-event"),
+        pytest.param("ordinary", 0, None, None, None, 60,
+                     ShadowResult("holstart:1,holadmit:6", "6", "unknown"), id="missing-holend"),
+        pytest.param("ordinary", 0, None, None, None, 60,
+                     ShadowResult("holstart:1,holend:900", "missing", "unknown"), id="missing-holadmit"),
+        pytest.param("ordinary", 0, None, None, None, 60,
+                     ShadowResult(None, "missing", "unknown"), id="missing-result"),
+        pytest.param("ordinary", 0, None, None, None, 60,
+                     ShadowResult("holadmit:" + "9" * 5000, "missing", "unknown"), id="invalid-phase-integer"),
     ],
 )
 def test_worker_shadows_only_continuous_shortage_before_the_first_admission(
     tmp_path: Path, server: Server, host: Host, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str], mode: str, short_from: int, healthy_at: int | None, busy_at: int | None,
-    admitted_at: int | None, expected: int | None,
+    admitted_at: int | None, expected: int | None, result: ShadowResult,
 ) -> None:
     stage_release(tmp_path, server, "0.15.70")
     gate = tmp_path / "action-gate"
     pid_file = logs[1].with_suffix(".pid")
-    record = RECORD + "phase-ms=holstart:1,holadmit:6\n"
     monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
     monkeypatch.setenv("HOLBUILD_FAKE_LEASE", str(gate))
-    monkeypatch.setenv("HOLBUILD_FAKE_RECORD", record)
+    if result.phase_ms is None:
+        monkeypatch.setenv("HOLBUILD_FAKE_CRASH", "TERM")
+        record = failed_record(SPEC, "unavailable", "exec-action was stopped by SIGTERM without a result")
+    else:
+        record = RECORD + f"phase-ms={result.phase_ms}\n"
+        monkeypatch.setenv("HOLBUILD_FAKE_RECORD", record)
     host.lease(3 * GIB)
     if short_from == 0:
         host.available(10 * GIB)
@@ -476,6 +500,7 @@ def test_worker_shadows_only_continuous_shortage_before_the_first_admission(
     clock = 1000.0
     tick = 0
     monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(admission_shadow, "time", SimpleNamespace(time_ns=lambda: 1_000_000_000))
 
     if admitted_at == 80:
         unlock_result = tmp_path / "reported"
@@ -548,7 +573,7 @@ def test_worker_shadows_only_continuous_shortage_before_the_first_admission(
         retry = run_one(worker, worker_args(tmp_path, server, *extra), releases(tmp_path, server),
                         Protection(None, None), action, Phases())
 
-    assert not retry
+    assert retry == (result.phase_ms is None)
     assert server.completed == [record]
     assert server.lease_posts == ["complete"]
     messages = [line for line in capsys.readouterr().err.splitlines() if line.startswith("would-release")]
@@ -563,8 +588,8 @@ def test_worker_shadows_only_continuous_shortage_before_the_first_admission(
         assert f"short_at_spawn={spawn}" in event
         first_lease = 79.25 if admitted_at == 80 else 75
         assert end == (
-            f"would-release-end {identity} holadmit_ms=6 seconds_to_first_lease={first_lease:.3f} "
-            "lease_seen_before_would_release=false hol_started_before_would_release=false"
+            f"would-release-end {identity} holadmit_ms={result.holadmit_ms} seconds_to_first_lease={first_lease:.3f} "
+            f"lease_seen_before_would_release=false hol_started_before_would_release={result.started_before}"
         )
 
 
