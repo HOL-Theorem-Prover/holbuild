@@ -943,14 +943,20 @@ fun write_cutoff_sidecar root key binding {dat_digest, sig_sha256, sml_sha256, d
     write_cutoff_fields root key binding (String.concatWith "," fields ^ "}\n")
   end
 
+fun require_portable_cache_entry root key manifest =
+  let val {sml_hash, ...} = cache_manifest_blobs_from_lines key (cache_manifest_lines manifest)
+      val path = HolbuildCache.blob_path root sml_hash
+  in require_portable_theory_sml path (Base.read_text path) end
+
 (* The caller holds the new action's publication lock. *)
 fun alias_theory_cache root {old_key, new_key, manifest} =
   let
     val text = Base.replace_all ("\ninput_key=" ^ old_key ^ "\n") ("\ninput_key=" ^ new_key ^ "\n") manifest
     val _ = HolbuildCache.write_action root {key = new_key, text = text}
   in
-    Option.app (fn fields => write_cutoff_fields root new_key (cutoff_binding text) fields)
-      (cutoff_fields root old_key (fn () => cutoff_binding manifest))
+    (Option.app (fn fields => write_cutoff_fields root new_key (cutoff_binding text) fields)
+       (cutoff_fields root old_key (fn () => cutoff_binding manifest))
+     handle e => Base.warn ("could not publish cutoff sidecar: " ^ General.exnMessage e))
   end
 
 fun publish_cache_manifest root cache_key subject staged_sig {path = published_sml, text = sml_text}

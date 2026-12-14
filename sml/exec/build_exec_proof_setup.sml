@@ -606,7 +606,7 @@ fun output_digest_parts toolchain_key plan node =
     (* HOL's loader reads the remapped copies, which are separate files. *)
     fun with_remapped files =
       files @ map (fn (role, path, owner) => ("remapped " ^ role, Base.hfs_remapped_path path, owner)) files
-    fun owner path relative = SOME {path = path, relative = relative}
+    fun owner path package_relative = SOME {path = path, package_relative = package_relative}
     val extras =
       ListPair.map (fn (declaration, path) => ("extra " ^ declaration, path, NONE))
         (Base.source_extra_output_declarations plan node, Base.source_extra_output_paths plan node)
@@ -619,7 +619,7 @@ fun output_digest_parts toolchain_key plan node =
           in
             ([], with_remapped
                    ([("dat", data_path, NONE), ("sig", sig_path, NONE), ("sml", sml_path, NONE),
-                     ("ui", theory_ui, owner sig_path sig_path), ("uo", theory_uo, owner sml_path sml_path)] @
+                     ("ui", theory_ui, owner sig_path NONE), ("uo", theory_uo, owner sml_path NONE)] @
                     (if Storage.file_exists trace_path then [("trace", trace_path, NONE)] else [])) @
                  extras)
           end
@@ -631,8 +631,8 @@ fun output_digest_parts toolchain_key plan node =
             fun object path =
               let
                 val source_owner =
-                  if Base.has_suffix ".ui" path then owner (signature_path source) (signature_path relative)
-                  else owner source relative
+                  if Base.has_suffix ".ui" path then owner (signature_path source) (SOME (signature_path relative))
+                  else owner source (SOME relative)
               in
                 ("object", path, source_owner)
               end

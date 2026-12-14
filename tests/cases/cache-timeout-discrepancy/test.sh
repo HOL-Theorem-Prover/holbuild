@@ -98,6 +98,7 @@ cutoff=${manifest%/manifest}/cutoff
 cp "$manifest" "$tmpdir/kept-manifest"
 cp "$cutoff" "$tmpdir/current-cutoff"
 sed -E 's/"manifest_sha256":"[a-f0-9]{64}"/"manifest_sha256":"stale"/' "$tmpdir/current-cutoff" > "$cutoff"
+require_grep '"manifest_sha256":"stale"' "$cutoff"
 
 refresh_build_log=$tmpdir/refresh-build.log
 (cd "$project" && "$HOLBUILD_BIN" build --force \

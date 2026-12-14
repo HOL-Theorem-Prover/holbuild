@@ -85,6 +85,14 @@ require_grep 'SplitTheory built' "$tmpdir/split-build.log"
 require_grep 'SplitTheory restored from cache' "$tmpdir/split-restore.log"
 same_keys "$split_first" "$split_second" split Split
 
+split_nested=$tmpdir/split-nested
+mkdir -p "$split_nested"
+cp -R "$split_sources" "$split_nested/sources"
+(cd "$split_nested" && "$HOLBUILD_BIN" --source-dir sources build SplitTheory) > "$tmpdir/split-nested.log" 2>&1 ||
+  { cat "$tmpdir/split-nested.log" >&2; exit 1; }
+require_grep 'SplitTheory restored from cache' "$tmpdir/split-nested.log"
+same_keys "$split_first" "$split_nested" split Split
+
 # The restored loader files should work when HOL actually loads B from
 # the second checkout. An existing exact cache hit would skip that load.
 write_action_theorem "$second" C B c_thm 'ACCEPT_TAC b_thm'

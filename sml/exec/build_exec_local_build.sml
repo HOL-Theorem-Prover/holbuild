@@ -557,7 +557,8 @@ fun alias_cache_entry old_key new_key =
       case (HolbuildCache.get_action root new_key, HolbuildCache.get_action root old_key) of
           (NONE, SOME old_text) =>
             if TheoryCache.cache_entry_usable root old_key old_text then
-              (TheoryCache.alias_theory_cache root {old_key = old_key, new_key = new_key, manifest = old_text};
+              (TheoryCache.require_portable_cache_entry root old_key old_text;
+               TheoryCache.alias_theory_cache root {old_key = old_key, new_key = new_key, manifest = old_text};
                true)
             else false
         | _ => false

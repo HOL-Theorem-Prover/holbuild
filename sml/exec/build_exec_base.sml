@@ -158,27 +158,31 @@ val manifest_text = KV.render
 fun load_manifest_hash root owner text =
   let
     val prefix = if has_suffix "/" root then root else root ^ "/"
-    val (manifest_prefix, external_owner) =
+    val (manifest_prefix, source_owner) =
       case owner of
           NONE => (prefix, NONE)
-        | SOME {path, relative} =>
+        | SOME {path, package_relative} =>
             let
               val artifact_owner = KV.strip_prefix prefix path
-              val relative_owner = Option.getOpt (artifact_owner, relative)
               val body = Substring.dropr (fn c => c = #"\n") (Substring.full text)
               val source = Substring.taker (fn c => c <> #"\n") body
-            in
+              fun recorded_prefix relative =
+                if Substring.isPrefix "/" source andalso Substring.isSuffix ("/" ^ relative) source
+                then SOME (Substring.trimr (size relative) source)
+                else NONE
               (* A moved checkout's manifest still ends in the original source path. *)
-              if Substring.isPrefix "/" source andalso Substring.isSuffix ("/" ^ relative_owner) source
-              then
-                case artifact_owner of
-                    SOME _ => (Substring.string (Substring.trimr (size relative_owner) source), NONE)
-                  | NONE => (prefix, SOME (Substring.string source, relative_owner))
-              else (prefix, NONE)
+              val manifest_prefix = Option.getOpt
+                (Option.map Substring.string (Option.mapPartial recorded_prefix artifact_owner), prefix)
+              val source_owner =
+                Option.mapPartial
+                  (fn relative => Option.map (fn _ => (Substring.string source, relative)) (recorded_prefix relative))
+                  package_relative
+            in
+              (manifest_prefix, source_owner)
             end
     fun artifact_relative line = Option.getOpt (KV.strip_prefix manifest_prefix line, line)
     fun relative line =
-      case external_owner of
+      case source_owner of
           SOME (source, path) => if line = source then path else artifact_relative line
         | NONE => artifact_relative line
   in
