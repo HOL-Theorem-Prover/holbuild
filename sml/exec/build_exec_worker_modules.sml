@@ -521,7 +521,8 @@ fun fetch_heap_modules remote tc wanted =
           (case get () of
               HolbuildCacheBackend.Hit =>
                 if not (Actions.module_file_has_id (id, tmp)) then problem := SOME OtherId
-                else if replace tmp file then () else problem := SOME Blocked
+                else if install_module store {src = tmp, name = file} orelse replace tmp file then ()
+                else problem := SOME Blocked
             | HolbuildCacheBackend.Miss => problem := SOME Lost
             | _ => ());
           Base.remove_file tmp

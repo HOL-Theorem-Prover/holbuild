@@ -108,12 +108,12 @@ fun with_saved_modules stop chain modules launch =
         map (fn {id, digest, file} => id ^ " " ^ digest ^ " " ^ file) references)
     val recorded = module_set modules
     fun module_reference (id, path) =
-      (check ();
-       if Actions.module_file_id path = SOME id
-       then {id = Actions.module_id_hex id,
-             digest = HolbuildFileUtil.checked_regular_sha256 check {source = path, copy_to = NONE},
-             file = Path.file path}
-       else unavailable ())
+      (let val digest = HolbuildFileUtil.checked_regular_sha256 check {source = path, copy_to = NONE}
+       in
+         if Actions.module_file_id path = SOME id
+         then {id = Actions.module_id_hex id, digest = digest, file = Path.file path}
+         else unavailable ()
+       end)
       handle IO.Io _ => unavailable () | OS.SysErr _ => unavailable ()
     fun verify () = Redblackset.equal (recorded, module_set (map module_reference loaded))
     fun pin [] =
