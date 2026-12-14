@@ -52,7 +52,8 @@ fun run toolchain override args =
     fun finish_record () = (check_destination (); destination := SOME record_path)
     val ending =
       (HolbuildCallWorker.run resolve_toolchain request {path = results_path, check = check_outputs}
-       handle e => (finish_record (); raise e))
+       handle HolbuildCallWorker.ResultsBusy => raise Error ("call results are already in use: " ^ results_path)
+            | e => (finish_record (); raise e))
       before finish_record ()
   in
     case ending of

@@ -1,5 +1,6 @@
 structure HolbuildCallWorker : sig
   datatype ending = Completed | Cancelled | Interrupted | Limit | Unavailable of string | Failed of string
+  exception ResultsBusy
   val ending_text : ending -> string
   val run : ((unit -> unit) -> HolbuildToolchain.t) -> HolbuildCallRequest.t ->
     {path : string, check : unit -> unit} -> ending
@@ -17,6 +18,7 @@ structure P = Posix.Process
 
 datatype ending = Completed | Cancelled | Interrupted | Limit | Unavailable of string | Failed of string
 exception Ended of ending
+exception ResultsBusy
 
 fun ending_text Completed = "completed"
   | ending_text Cancelled = "cancelled"
@@ -335,22 +337,26 @@ fun serve stop dir channel results report report_error admitted reap_writers (pr
           val text = finally (fn () => TextIO.inputN (input, 4096)) (fn () => TextIO.closeIn input)
       in "HOL exited before the solver finished\n" ^ text end
       handle IO.Io _ => "HOL exited before the solver finished"
-    fun answer () =
+    fun result_phases () =
+      case (!first_result, !last_result) of
+          (SOME first, SOME last) =>
+            (phase "call-first-result" (!last_mark) first; phase "call-last-result" first last)
+        | _ => ()
+    fun drain_ending () =
       let
-        val _ = Thread.fork (launch_output, [])
         val _ = drain NONE
         val stopped =
           case !stopping of SOME (ending, _) => SOME ending | NONE => stop ()
-        val ending =
-          case (stopped, !terminal) of
-              (SOME ending, _) => ending
-            | (NONE, SOME ending) => ending
-            | _ => Failed (failure ())
-        val _ = Option.app (phase "call-first-result" (!last_mark)) (!first_result)
-        val _ =
-          case (!first_result, !last_result) of
-              (SOME first, SOME last) => phase "call-last-result" first last
-            | _ => ()
+      in
+        case (stopped, !terminal) of
+            (SOME ending, _) => ending
+          | (NONE, SOME ending) => ending
+          | _ => Failed (failure ())
+      end
+    fun answer () =
+      let
+        val _ = Thread.fork (launch_output, [])
+        val ending = finally drain_ending result_phases
       in report ending; ending end
     fun failed error =
       ((ignore (reap_launch true) handle cleanup => (ignore (report_error error); raise cleanup));
@@ -493,6 +499,7 @@ fun run toolchain (request : Request.t) {path, check} =
           if Posix.FileSys.ST.isReg (Posix.FileSys.fstat fd)
           then (Posix.IO.setfd (fd, Posix.IO.FD.cloexec);
                 check ();
+                if HolbuildFileLock.try_lock_type Posix.IO.F_WRLCK fd then () else raise ResultsBusy;
                 Posix.FileSys.ftruncate (fd, 0);
                 call {fd = fd, offset = ref (SOME 0)})
           else raise Base.Error ("call results must be a regular file: " ^ path)

@@ -290,6 +290,31 @@ with call(failed, "once", result_path=result_parent / request.name) as child:
 assert request.read_bytes() == saved_request
 assert rejected != 0
 
+parallel_request = root / "parallel-request"
+parallel_request.write_bytes(saved_request)
+with call(failed, "hang") as child:
+    wait_for("candidate", child)
+    prior = results.read_bytes()
+    rejected = subprocess.run(
+        [
+            binary,
+            "call",
+            "--request",
+            str(parallel_request),
+            "--results",
+            str(result_parent / results.name),
+        ],
+        cwd=project,
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert rejected.returncode != 0, rejected
+    assert results.read_bytes() == prior
+    assert not record.exists()
+    child.terminate()
+    check(child, "cancelled", candidate)
+
 manifest = project / "holproject.toml"
 original_manifest = manifest.with_suffix(".saved")
 manifest.rename(original_manifest)
@@ -332,6 +357,11 @@ if linux:
         failed, "two", command_prefix=(*preload, "HOLBUILD_TEST_CALL_SHORT_WRITE=1")
     ) as child:
         check(child, "failed", candidate)
+    phases = json.loads(record.read_text())["client_phases"]
+    assert {phase["name"] for phase in phases} >= {
+        "call-first-result",
+        "call-last-result",
+    }
 
 for sig, mode, status in (
     (signal.SIGTERM, "hang", "cancelled"),

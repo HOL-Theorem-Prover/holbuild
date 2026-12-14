@@ -632,7 +632,8 @@ The command record uses `"kind":"call"` and includes the timings for finding
 the state, waiting for the save, pinning the hierarchy, memory admission,
 starting HOL, loading modules, entering the solver, and writing the first
 and last results. It defaults to `RESULTS.command.json`. Use separate paths
-for the request, results, command record, and any timing log.
+for the request, results, command record, and any timing log. A second call
+using the same results file fails while the first holds it open.
 
 ### Offline builds
 
