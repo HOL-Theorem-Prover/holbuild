@@ -130,7 +130,12 @@ if ! kill -0 "$worker"; then
   ps -axo pid,ppid,pgid,command | grep -F "$STANDIN" | grep -v grep >&2
   exit 1
 fi
-kill -KILL "$supervisor"
+# The supervisor is the owner the record names: under tests/run.sh,
+# HOLBUILD_BIN is a wrapper script that runs holbuild as its child, so $! is
+# the wrapper, and killing it would leave the owner (and so its worker) alive.
+owner=$(grep '^owner=' "$record" | cut -d= -f2-)
+test -n "$owner"
+kill -KILL "$owner"
 wait "$supervisor" 2>/dev/null || true
 for _ in $(seq 1 50); do
   kill -0 "$worker" 2>/dev/null || break
@@ -183,7 +188,9 @@ for _ in $(seq 1 100); do
   test -n "$(ls "$registry"/*.rec 2>/dev/null)" && break
   sleep 0.1
 done
-kill -INT "$supervisor"
+# As above: the signal goes to the owner the record names, not to a wrapper.
+record=$(ls "$registry"/*.rec 2>/dev/null | head -n 1)
+kill -INT "$(grep '^owner=' "$record" | cut -d= -f2-)"
 wait "$supervisor" && status=0 || status=$?
 test "$status" -ne 0
 grep -q 'kind=cancelled ' "$tmpdir/interrupted.out"
