@@ -324,8 +324,12 @@ fun await (child as {pid, started, active = {process, ...}, ...} : child) ({wall
     fun wait_ahead until =
       let
         val _ = Mutex.lock lock
-        (* A wait reacquires the mutex before it raises, so it is held here. *)
-        val _ = (ignore (ConditionVar.waitUntil (condition, lock, until)); true)
+        (* Wait only when nothing has arrived: a line that came in since the
+           last look was announced to nobody, and waiting for the next
+           announcement would cost the whole interval.
+           A wait reacquires the mutex before it raises, so it is held here. *)
+        val _ = (if null (!lines) andalso not (!ended)
+                 then ignore (ConditionVar.waitUntil (condition, lock, until)) else (); true)
                   handle e => (Mutex.unlock lock; raise e)
         val _ = Mutex.unlock lock
       in () end
@@ -453,7 +457,9 @@ fun receive (channel as {child, lock, cv, lines, ended, ...} : channel)
     fun wait_ahead until =
       let
         val _ = Mutex.lock lock
-        val _ = (ignore (ConditionVar.waitUntil (cv, lock, until)); true)
+        (* as in await: wait only when nothing has arrived *)
+        val _ = (if null (!lines) andalso not (!ended)
+                 then ignore (ConditionVar.waitUntil (cv, lock, until)) else (); true)
                   handle e => (Mutex.unlock lock; raise e)
         val _ = Mutex.unlock lock
       in () end

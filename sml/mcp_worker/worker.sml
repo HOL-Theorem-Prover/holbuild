@@ -162,8 +162,17 @@ fun scope id request =
     val opens = strings_field request "opens"
     val names = opens @ (if theory = "" then [] else [theory])
     val text = if null names then "" else "open " ^ String.concatWith " " names ^ ";"
+    (* A worker started from the theory's checkpoint has all of them loaded;
+       one started from the HOL base state (no checkpoint) has none, so each
+       is loaded first. Loading what is already there does nothing. *)
+    fun quoted name = "\"" ^ String.toString name ^ "\""
+    val unloaded = List.filter (fn name => not (compile_text ("val _ = load " ^ quoted name ^ ";"))) names
   in
-    if compile_text text then
+    if not (null unloaded) then
+      refusal id "load_failed"
+        ("could not load: " ^ String.concatWith " " unloaded ^
+         " (is the theory built? run holbuild build first)")
+    else if compile_text text then
       reply id [str "scope" "ok", str "opened" (String.concatWith " " names)]
     else
       refusal id "compile_failed"

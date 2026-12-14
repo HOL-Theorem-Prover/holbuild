@@ -95,7 +95,19 @@ lines=$(printf '%s\n' "$out")
 test "$(printf '%s\n' "$lines" | wc -l | tr -d ' ')" = "3" || { echo "$out" >&2; exit 1; }
 printf '%s\n' "$lines" | sed -n 1p | grep -q '"pong":"true"' || { echo "$out" >&2; exit 1; }
 printf '%s\n' "$lines" | sed -n 2p | grep -q '"scope":"ok"' || { echo "$out" >&2; exit 1; }
-printf '%s\n' "$lines" | sed -n 3p | grep -q 'compile_failed' || { echo "$out" >&2; exit 1; }
+# a theory that is not there is refused by name, before anything is opened
+printf '%s\n' "$lines" | sed -n 3p | grep -q 'load_failed' || { echo "$out" >&2; exit 1; }
+printf '%s\n' "$lines" | sed -n 3p | grep -q 'NoSuchTheory' || { echo "$out" >&2; exit 1; }
+
+# --- a reply is taken when it arrives, not at the next resource sample: ten
+#     pings cost about what one does (a missed wake-up cost a second each).
+now_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time * 1000'; }
+t0=$(now_ms); ask 120000 '{"id":"p","op":"ping"}' > /dev/null; t1=$(now_ms)
+ask 120000 '{"id":"p","op":"ping"}' '{"id":"p","op":"ping"}' '{"id":"p","op":"ping"}' '{"id":"p","op":"ping"}' \
+           '{"id":"p","op":"ping"}' '{"id":"p","op":"ping"}' '{"id":"p","op":"ping"}' '{"id":"p","op":"ping"}' \
+           '{"id":"p","op":"ping"}' '{"id":"p","op":"ping"}' > /dev/null; t2=$(now_ms)
+test $(( (t2 - t1) - (t1 - t0) )) -lt 3000 || {
+  echo "nine more pings cost $(( (t2 - t1) - (t1 - t0) )) ms: replies wait for the sampler" >&2; exit 1; }
 
 # --- a request that is not JSON, and an op the worker does not have
 out=$(ask 120000 '{not json' '{"id":"5","op":"fly"}')

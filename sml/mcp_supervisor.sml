@@ -55,12 +55,24 @@ fun script_opens text =
           in
             if word = "" then rev acc else words more (word :: acc)
           end
+    (* An open line ends at a semicolon, or, written without one, at the
+       first word that is not a structure name: a keyword or other code. *)
+    val keywords = ["val", "fun", "local", "in", "end", "open", "structure", "type",
+                    "datatype", "exception", "infix", "infixl", "infixr", "let",
+                    "Theorem", "Triviality", "Definition", "Inductive", "CoInductive",
+                    "Datatype", "Type", "Overload", "Proof", "QED", "End"]
+    fun is_name word =
+      word <> "" andalso Char.isAlpha (String.sub (word, 0)) andalso
+      List.all (fn c => Char.isAlphaNum c orelse c = #"_" orelse c = #"'" orelse c = #".")
+               (String.explode word) andalso
+      not (List.exists (fn k => k = word) keywords)
     fun names [] acc = rev acc
       | names ("open" :: rest) acc =
           let
             fun take [] found = (rev found, [])
               | take (";" :: more) found = (rev found, more)
-              | take (name :: more) found = take more (name :: found)
+              | take (name :: more) found =
+                  if is_name name then take more (name :: found) else (rev found, name :: more)
             val (found, more) = take rest []
           in
             names more (rev found @ acc)

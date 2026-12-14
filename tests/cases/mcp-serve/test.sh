@@ -21,8 +21,10 @@ use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
 write_simple_project "$project" mcpserve
+# open lines without a semicolon, as gp2-hol writes them: the next keyword ends them
 cat > "$project/src/AScript.sml" <<'SML'
-open HolKernel Parse boolLib bossLib;
+open HolKernel Parse boolLib bossLib
+open arithmeticTheory
 val _ = new_theory "A";
 Theorem ADD_ZERO:
   !n. n + 0 = n
@@ -108,7 +110,7 @@ expect 2 '"hol_prove"'
 expect 3 '"sessions":0'
 expect 4 '"session":"ses0"'
 expect 4 '"theory":"ATheory"'
-expect 4 '"opens":\["HolKernel","Parse","boolLib","bossLib"\]'
+expect 4 '"opens":\["HolKernel","Parse","boolLib","bossLib","arithmeticTheory"\]'
 expect 5 '"goals":\[{"hyps":\[\],"concl":"∀n. n + 0 = n"}\]'
 expect 6 '"goals":\[\]'
 expect 7 '"state":"s1"'
@@ -158,6 +160,36 @@ done
 test "$(names 23)" = "$(names 23 | LC_ALL=C sort)" || { echo "search results are not ordered" >&2; exit 1; }
 # the same query twice: the same bytes
 test "$(line 27 | sed 's/"id":27,//')" = "$(line 29 | sed 's/"id":29,//')" || { echo "two answers to one query differ" >&2; exit 1; }
+
+# --- a theory with no checkpoint: the worker starts from the HOL base state,
+#     where nothing the script opens is loaded, and loads the script's scope itself.
+bare=$tmpdir/bare
+write_simple_project "$bare" mcpbare
+cat > "$bare/src/BScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib
+open finite_mapTheory
+val _ = new_theory "B";
+Theorem FUPDATE_SAME:
+  !f k v. (f |+ (k, v)) ' k = v
+Proof
+  simp[FAPPLY_FUPDATE]
+QED
+val _ = export_theory();
+SML
+(cd "$bare" && "$HOLBUILD_BIN" build --skip-checkpoints -j2 > "$tmpdir/bare-build.log" 2>&1) || {
+  echo "the project without checkpoints did not build" >&2; tail -n 20 "$tmpdir/bare-build.log" >&2; exit 1; }
+answers=$tmpdir/bare-answers.jsonl
+(
+  request '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
+  request '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hol_open_session","arguments":{"script":"src/BScript.sml"}}}'
+  request '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hol_search","arguments":{"session":"ses0","name":"FUPDATE_SAME"}}}'
+  request '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"hol_goal","arguments":{"session":"ses0","theorem":"X","statement":"!f k v. (f |+ (k, v)) '"'"' k = v"}}}'
+  request '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"hol_apply_tactic","arguments":{"session":"ses0","state":"s0","tactic":"simp[FAPPLY_FUPDATE]"}}}'
+) | ( cd "$bare" && exec "$HOLBUILD_BIN" mcp serve ) > "$answers" 2> "$tmpdir/serve.err"
+expect 2 '"session":"ses0"'
+expect 2 '"opens":\["HolKernel","Parse","boolLib","bossLib","finite_mapTheory"\]'
+expect 3 '"name":"FUPDATE_SAME","theory":"B","kind":"theorem"'
+expect 5 '"goals":\[\]'
 
 # The end of the input ends the server and every worker of its sessions.
 sleep 1
