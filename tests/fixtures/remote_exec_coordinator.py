@@ -3,6 +3,9 @@
 
 POST /v1/batches stores the batch as STATE/<id>.batch and answers 201 with its
 id; GET /v1/batches answers 405, as the coordinator's POST-only route does.
+If STATE/worker-claim holds a claim, a worker can take it once. Its heartbeats
+renew the lease until STATE/worker-revoke appears. Its completion is written
+to STATE/worker-complete.
 Answers keep their connection open, as HTTP/1.1 does; an event stream closes it.  GET /v1/batches/<id>/events runs `RUN <batch file>` (a stand-in for the
 workers), then streams one action event per action and the batch's final
 event: done when RUN exits 0, failed otherwise.  In a failed batch, an action
@@ -91,12 +94,29 @@ class Handler(BaseHTTPRequestHandler):
             log.write(f"{self.client_address[1]} {self.command} {self.path}\n")
 
     def answer(self, code, body, separators=(",", ":")):
-        data = json.dumps(body, separators=separators).encode()
+        data = b"" if code == 204 else json.dumps(body, separators=separators).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def worker_request(self, path: str, body: str) -> None:
+        operation = path.rsplit("/", 1)[-1]
+        if operation == "claim" and not (state / "worker-claimed").exists():
+            (state / "worker-claimed").touch()
+            return self.answer(200, json.loads((state / "worker-claim").read_text()))
+        if operation == "heartbeat":
+            if (state / "worker-revoke").exists():
+                return self.answer(409, {"detail": "lease lost"})
+            return self.answer(200, {"lease_s": 3})
+        if operation == "complete":
+            result = state / "worker-complete"
+            staged = result.with_suffix(".tmp")
+            staged.write_text(body)
+            staged.replace(result)
+            return self.answer(409, {"detail": "lease lost"})
+        return self.answer(204, None)
 
     def start_stream(self, length: int | None = None) -> None:
         self.send_response(200)
@@ -123,6 +143,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/v1/batches/") and self.path.endswith("/cancel"):
             return self.cancel()
         path, _, query = self.path.partition("?")
+        if path.startswith("/v1/work/") and (state / "worker-claim").exists():
+            return self.worker_request(path, body)
         if path != "/v1/batches":
             return self.answer(404, {"detail": "Not Found"})
         with open(state / "submitted-ids", "a") as ids:

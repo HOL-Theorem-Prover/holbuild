@@ -960,12 +960,12 @@ fun write_missing_modules transport root tc ({expected, theories, base_theories}
         val keys = module_remote_keys root tc missing
           handle e as Thread.Interrupt => raise e
                | e => (Base.warn ("theory modules not fetched: " ^ General.exnMessage e); [])
+        val probe_by = Time.- (deadline, module_writer_min_time)
         fun fetch remote =
           let
             val {probes, installed, ...} =
               fetch_published_modules remote
-                {store = store, staging = output, wanted = keys,
-                 deadline = Time.- (deadline, module_writer_min_time)}
+                {store = store, staging = output, wanted = keys, deadline = probe_by}
           in
             probed := probes;
             fetched := installed
@@ -1039,13 +1039,23 @@ fun write_missing_modules transport root tc ({expected, theories, base_theories}
                               installed = !installed, existing = length existing,
                               other = length other, absent = map #1 absent, won = length (#won result)}
           end
+        val skip =
+          if not (worth_writing base_theories still) then SOME (not_worth still)
+          else
+            case transport of
+                LocalModules _ => NONE
+              | RemoteModules remote =>
+                  if Time.>= (Time.now (), probe_by) then SOME (WriterNotRun "time")
+                  else (HolbuildRemoteCache.probe_write_access remote probe_by;
+                        if HolbuildRemoteCache.read_only remote then SOME (WriterNotRun "read-only") else NONE)
       in
-        if worth_writing base_theories still then
-          (* Tests hold the writer (HOLBUILD_TEST_WRITER_PAUSE) past its
-             check for missing modules, for a restore to store one. *)
-          ((if write () then (Actions.test_pause "HOLBUILD_TEST_WRITER_PAUSE"; store_written ()) else ()) before clean ())
-          handle e => (clean (); raise e)
-        else run := not_worth still
+        case skip of
+            SOME reason => run := reason
+          | NONE =>
+              (* Tests hold the writer (HOLBUILD_TEST_WRITER_PAUSE) past its
+                 check for missing modules, for a restore to store one. *)
+              ((if write () then (Actions.test_pause "HOLBUILD_TEST_WRITER_PAUSE"; store_written ()) else ()) before clean ())
+              handle e => (clean (); raise e)
       end
   in
     if not (worth_writing base_theories missing) then run := not_worth missing

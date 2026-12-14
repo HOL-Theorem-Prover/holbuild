@@ -57,6 +57,7 @@ from .hosts import (
     HostLease,
     HostObservation,
     HostTracker,
+    MemoryBlockedWorkers,
     RoomAdmission,
     revoked_room_ttl,
 )
@@ -449,6 +450,12 @@ class _AheadAttempt:
 
 
 @dataclass(frozen=True)
+class _WithdrawnOutline:
+    lease: records.LeaseAction
+    pending_wakes: set[records.BuildRelease]
+
+
+@dataclass(frozen=True)
 class _ClaimResult:
     claim: Claim | None = None
     held_until: float | None = None
@@ -604,6 +611,12 @@ class _PackingRead:
     leased: Counter[str] = field(default_factory=Counter)
 
 
+@dataclass(frozen=True, slots=True)
+class _QueueRead:
+    counts: QueueCounts
+    ready_calls: int
+
+
 @dataclass(eq=False)
 class _CheckWakeRead:
     retired: set[tuple[UUID, str]] = field(default_factory=set)
@@ -684,6 +697,7 @@ class Coordinator:
         self.memory_withheld = 0
         # The attempt tokens of the leases whose action published its outline (see outlined), oldest first.
         self.outlined_tokens: dict[UUID, None] = {}
+        self._withdrawn_outlines: dict[UUID, _WithdrawnOutline] = {}
         # Per running batch, oldest first, the inputs each of its actions last found missing that the batch doesn't
         # rebuild itself, for a resubmission to name those of its unfinished ones (see _also_missing). Ones lost to a
         # restart or another replica only leave that resubmission naming fewer.
@@ -1517,6 +1531,7 @@ class Coordinator:
         ahead_parents: tuple[AheadParent, ...] = (),
         *,
         last_host: bool = False,
+        pipeline: bool = True,
     ) -> Claim | None:
         """Record a lease for the action locked by this transaction, claimed ahead of ``ahead_parents`` when there
         are any, from the theory's last host if ``last_host`` (see Claim.last_host).
@@ -1567,7 +1582,7 @@ class Coordinator:
             self.settings.lease_seconds,
             row.max_heap_mb,
             ahead_parents,
-            self.settings.pipeline and row_state.pipelined,
+            self.settings.pipeline and row_state.pipelined and pipeline,
             last_host,
             checkout,
             tuple(row_state.inline or ()),
@@ -1775,11 +1790,19 @@ class Coordinator:
                 if not kept(tier):  # the line moved past this host while it waited for the batch's lock
                     return None
                 row = locked.action
+                pipeline = True
+                if self._withdrawn_outlines:
+                    parent_keys = {parent.input_key for parent in ahead_parents}
+                    pipeline = not any(
+                        withdrawal.lease.batch_id == batch_id and withdrawal.lease.input_key in parent_keys
+                        for withdrawal in self._withdrawn_outlines.values()
+                    )
                 claimed = await self._lease(
                     conn,
                     Claimed(batch_id, row.input_key, row.spec_sha256, row.theory, locked.batch.max_heap_mb),
                     ctx,
                     ahead_parents,
+                    pipeline=pipeline,
                 )
             if claimed is None:
                 return None
@@ -3785,6 +3808,8 @@ class Coordinator:
         theirs, so that its children may be claimed ahead too. Kept in memory, as
         ``HostTracker.leases`` is: a restart forgets it, and the action counts against the cap again until it ends. A stale
         token records nothing: its heartbeat stops the action."""
+        if token in self._withdrawn_outlines:
+            return
         try:
             async with self.engine.begin() as conn:
                 live = await records.outlined(conn, token, reported=token in self.outlined_tokens)
@@ -3794,7 +3819,7 @@ class Coordinator:
                 live = await conn.scalar(records.live_lease(token)) is not None
             if live and token not in self.outlined_tokens:
                 self.hosts.spans.gap(token, "outline", self.clock())
-        if not live:
+        if not live or token in self._withdrawn_outlines:
             return
         self.outlined_tokens[token] = None
         if len(self.outlined_tokens) > MAX_LEASE_HOSTS:
@@ -3803,17 +3828,50 @@ class Coordinator:
             self.hosts.spans.gap(evicted, "outline_evicted", self.clock())
         self._ahead_changed()
 
+    async def withdraw_outline(self, token: UUID) -> None:
+        """Remove a live parent's outline and refund its speculative descendants."""
+        withdrawal = self._withdrawn_outlines.get(token)
+        if withdrawal is None:
+            withdrawal = await self._record_outline_withdrawal(token)
+        if withdrawal is not None and withdrawal.pending_wakes:
+            await self._wake_revocation_peers(withdrawal.lease.batch_id, withdrawal.pending_wakes)
+            withdrawal.pending_wakes.clear()
+
+    async def _record_outline_withdrawal(self, token: UUID) -> _WithdrawnOutline | None:
+        async with self.engine.connect() as conn:
+            row = (await conn.execute(sql.LEASE_BATCH, {"token": token})).mappings().one_or_none()
+        if row is None:
+            return None
+        lease = records.LeaseAction.model_validate(row)
+        batch_id = lease.batch_id
+        async with self._revoking_transaction(batch_id) as (conn, revoked):
+            if (withdrawal := self._withdrawn_outlines.get(token)) is not None:
+                return withdrawal
+            if await self._lock_batch(conn, batch_id) != "running":
+                return None
+            if await conn.scalar(records.live_lease(token)) is None:
+                return None
+            await self._revoke_ahead(conn, batch_id, lease.input_key)
+        withdrawal = _WithdrawnOutline(lease, revoked)
+        remember_recent(self._withdrawn_outlines, token, withdrawal, limit=MAX_LEASE_HOSTS)
+        self.outlined_tokens.pop(token, None)
+        self.hosts.spans.gap(token, "outline_evicted", self.clock())
+        self._ahead_changed()
+        self._batch_changed(batch_id)
+        return withdrawal
+
     def _forget_outlined(self, tokens: Iterable[UUID]) -> None:
         """Drop the outline records of the leases with ``tokens``, which a statement ended."""
         for token in tokens:
             self.outlined_tokens.pop(token, None)
+            self._withdrawn_outlines.pop(token, None)
 
     def _forget_lease(self, token: UUID) -> None:
         self.hosts.leases.pop(token, None)
         self.hosts.restored_leases.pop(token, None)
         self.hosts.revoked.discard(token)
         self.hosts.pending.pop(token, None)
-        self.outlined_tokens.pop(token, None)
+        self._forget_outlined((token,))
 
     async def give_back_call(self, claim: CallClaim) -> None:
         await self._end_lease(claim.attempt_token, claim.call_id, given_back=True)
@@ -4878,7 +4936,7 @@ class Coordinator:
         """Unfinished actions, the burst target including current demand, recent hosts, and the last scale run."""
         async with self.engine.connect() as conn:
             samples = await self._burst_samples(conn, self.clock())
-            counts = await self._read_counts(conn, sql.COUNT_UNFINISHED)
+            counts = (await self._read_counts(conn, sql.COUNT_UNFINISHED)).counts
         now = self.clock()
         self._forget_silent_hosts(now)
         warm, burst = self.hosts.quarantined_workers(lambda: now)
@@ -4929,7 +4987,7 @@ class Coordinator:
         if forgotten or gone:
             self._refresh_check_wakes()
 
-    async def _read_counts(self, conn: AsyncConnection, statement: sa.TextClause) -> QueueCounts:
+    async def _read_counts(self, conn: AsyncConnection, statement: sa.TextClause) -> _QueueRead:
         now = self.clock()
         tracked = self.holds.checks.copy()
         excluded = {
@@ -4943,7 +5001,8 @@ class Coordinator:
         finally:
             self.packing_reads.remove(read)
         self._count_ready(counts, read)
-        return await self.calls.count_work(conn, counts)
+        total = await self.calls.count_work(conn, counts)
+        return _QueueRead(total, ready_calls=total.ready_standard - counts.ready_standard)
 
     async def _counts(
         self,
@@ -5048,15 +5107,31 @@ class Coordinator:
         """Sample demand and apply its held target, serialized with intake and periodic checks."""
         async with self.scale_lock:
             async with self.engine.connect() as conn:
-                counts = await self._read_counts(conn, sql.COUNT_ACTIVE)
+                read = await self._read_counts(conn, sql.COUNT_ACTIVE)
+                counts = read.counts
                 now = self.clock()
                 await self._report_ready_starvation(conn, counts, now)
             self._forget_silent_hosts(now)
             warm, burst = self.hosts.quarantined_workers(lambda: now)
             demand = self._burst_demand(counts, warm, burst)
             scale_cmd = self.settings.scale_cmd
-            blocked = self.hosts.memory_blocked_warm_workers(now, self.claiming.keys()) if scale_cmd is not None else 0
-            shadow_demand = self._burst_demand(counts, warm + blocked, burst) if blocked else demand
+            blocked = (
+                self.hosts.memory_blocked_workers(now, self.claiming.keys())
+                if scale_cmd is not None
+                else MemoryBlockedWorkers()
+            )
+            claimable = (
+                counts.claimable_standard
+                or counts.claimable_high
+                or read.ready_calls
+                or (counts.ready_run and counts.running_run < self.settings.run_slots)
+            )
+            blocked_burst = blocked.burst if claimable else 0
+            shadow_demand = (
+                self._burst_demand(counts, warm + blocked.warm, burst + blocked_burst)
+                if blocked.warm or blocked_burst
+                else demand
+            )
             async with self.engine.begin() as conn:
                 await conn.execute(
                     sa.text(
@@ -5074,12 +5149,13 @@ class Coordinator:
                 return
             shadow = self._shadow_burst_target(samples, now, demand, shadow_demand)
             scaling_logger.info(
-                "would-target=%d target=%d candidate-demand=%d demand=%d blocked-warm=%d ready-standard=%d",
+                "would-target=%d target=%d candidate-demand=%d demand=%d blocked-warm=%d blocked-burst=%d ready-standard=%d",
                 desired if shadow is None else shadow,
                 desired,
                 shadow_demand,
                 demand,
-                blocked,
+                blocked.warm,
+                blocked_burst,
                 counts.ready_standard,
             )
             last = self.scaler

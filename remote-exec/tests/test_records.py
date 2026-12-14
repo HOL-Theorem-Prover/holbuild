@@ -43,6 +43,7 @@ from helpers import (
 from remote_exec.app import create_app
 from remote_exec.coordinator import Coordinator
 from remote_exec.coordinator import records as r
+from remote_exec.coordinator import sql
 from remote_exec.coordinator.export import (
     ActionEventRow,
     ActionRow,
@@ -795,6 +796,75 @@ async def test_export_rebuilds_queue_between_cache_outline_and_expiry_transition
         rows = await export(coordinator, start, snapshots[-1][0])
         for at, live in expected:
             assert rebuild(rows, at) == live
+
+
+async def test_export_flags_a_withdrawn_outline_until_its_lease_ends(
+    http: httpx.AsyncClient,
+    coordinator: Coordinator,
+) -> None:
+    await coordinator.record_startup()
+    await submit(http, ["parent", "child"], [("child", "parent")], speculative_loading=1)
+    parent = UUID(await claim_named(http, "parent"))
+    work = f"/v1/work/{parent}"
+    assert (await http.post(f"{work}/outlined", headers=WORKER)).status_code == 204
+    before, outlined = await queue_at(coordinator)
+    assert outlined.outlined == {parent}
+
+    for _ in range(2):
+        assert (await http.post(f"{work}/outline-withdrawn", headers=WORKER)).status_code == 204
+    during, withdrawn = await queue_at(coordinator)
+    assert parent in withdrawn.leases and not withdrawn.outlined
+    await expire(coordinator, parent)
+    after, expired = await queue_at(coordinator)
+    await coordinator.flush_spans()
+
+    rows = await export(coordinator, before, after)
+    assert rebuild(rows, before) == outlined
+    gaps = [row for row in rows if isinstance(row, ObservationGapRow)]
+    epoch = next(row for row in rows if isinstance(row, ProcessEpochRow))
+    assert len(gaps) == 1
+    gap = gaps[0]
+    assert gap.attempt_token == parent and gap.reason == "outline_evicted"
+    assert gap.process_id == epoch.process_id and before <= gap.at <= during
+    with pytest.raises(AssertionError, match="uncertain outline"):
+        rebuild(rows, during)
+    assert rebuild(rows, after) == expired
+
+
+async def test_withdrawal_retries_a_failed_peer_lookup(
+    http: httpx.AsyncClient,
+    coordinator: Coordinator,
+) -> None:
+    await submit(http, ["parent", "child"], [("child", "parent")], speculative_loading=1)
+    coordinator.report_worker("check-host", "check-worker", ["standard"], kind="check", host_workers=16)
+    parent = f"/v1/work/{await claim_named(http, 'parent')}"
+    assert (await http.post(f"{parent}/outlined", headers=WORKER)).status_code == 204
+    ahead = await claim(http, ahead=True)
+    assert ahead is not None and ahead["theory"] == "pkg:child"
+    heartbeat = f"/v1/work/{ahead['attempt_token']}/heartbeat"
+    await submit(http, ["child"])
+    peer_reads = 0
+
+    def before_peers(
+        _conn: sa.Connection,
+        _cursor: DBAPICursor,
+        _statement: str,
+        _parameters: tuple[str, ...],
+        context: sa.engine.ExecutionContext | None,
+        _executemany: bool,
+    ) -> None:
+        nonlocal peer_reads
+        if context is not None and context.compiled is not None and context.compiled.statement is sql.REVOKED_PEERS:
+            peer_reads += 1
+            if peer_reads == 1:
+                raise sa.exc.TimeoutError("peer lookup unavailable")
+
+    with sql_listener(coordinator.engine.sync_engine, "before_cursor_execute", before_peers):
+        assert (await http.post(f"{parent}/outline-withdrawn", headers=WORKER)).status_code == 503
+        assert (await http.post(heartbeat, headers=WORKER)).status_code == 409
+        assert (await http.post(f"{parent}/outline-withdrawn", headers=WORKER)).status_code == 204
+        assert (await http.post(f"{parent}/outline-withdrawn", headers=WORKER)).status_code == 204
+    assert peer_reads == 2
 
 
 @pytest.mark.parametrize("finish", ("built", "proof", "fail_fast", "input-missing", "expired"))
