@@ -247,13 +247,13 @@ class _Notifications:
             self._dsn,
             timeout=5,
             command_timeout=5,
-            server_settings=dict(application_name="holbuild-call-listener"),
         )
         try:
             conn.add_termination_listener(lambda _: closed.set())
             await conn.add_listener(
                 q.CHANNEL, lambda _c, _pid, _ch, payload: self._received(_uuid.validate_python(payload))
             )
+            await conn.execute(str(q.LISTENER_READY.compile(compile_kwargs={"literal_binds": True})))
             for watchers in self._followers.values():
                 for event in watchers:
                     event.set()

@@ -758,6 +758,7 @@ STATEMENTS = [
     Statement(calls.FRAME_CURSOR, lambda f: {"call_id": LEASED_CALL, "token": CALL_TOKEN, "seq": 0}, 8),
     Statement(calls.LAST_CLAIM, lambda f: {"call_id": READY_CALL}, 8),
     Statement(calls.LEASE_END, lambda f: {"call_id": LEASED_CALL, "token": CALL_TOKEN}, 8),
+    Statement(calls.LISTENER_READY, lambda f: {}, 8),
     Statement(calls.LOCK_CALL, lambda f: {"call_id": READY_CALL}, 8),
     Statement(calls.MARK_COLLECTED, lambda f: {"call_id": RETAINED_CALL}, 8),
     Statement(calls.METRICS, lambda f: {}, 2 * (FINISHED_BATCHES + 30)),

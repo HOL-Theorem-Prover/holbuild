@@ -332,7 +332,7 @@ async def notify_backend(coordinator: Coordinator, *, previous: int = 0, timeout
             observer,
             text(
                 "SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND pid <> :previous "
-                "AND application_name = 'holbuild-call-listener' AND query = 'LISTEN \"holbuild_call_results\"'"
+                "AND application_name = 'holbuild-call-listener'"
             ).bindparams(previous=previous),
         )
 

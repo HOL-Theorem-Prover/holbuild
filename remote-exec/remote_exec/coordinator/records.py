@@ -1181,6 +1181,7 @@ DEADLINE_SNAPSHOT = (
 CLAIMED_WITHIN = sa.select(
     sa.exists().where(
         attempt_leased > sa.func.now() - sa.bindparam("window", type_=sa.Interval()),
+        attempt_key != CALL_ACTION,
         _successful_claim,
     )
 )

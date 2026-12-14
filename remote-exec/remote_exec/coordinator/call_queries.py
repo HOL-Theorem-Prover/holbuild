@@ -23,6 +23,7 @@ __all__ = [
     "FRAME_CURSOR",
     "LAST_CLAIM",
     "LEASE_END",
+    "LISTENER_READY",
     "LOCK_CALL",
     "MARK_COLLECTED",
     "METRICS",
@@ -249,6 +250,7 @@ PINS = (
     )
 )
 NOTIFY = sa.select(sa.func.pg_notify(sa.literal(CHANNEL), sa.cast(_id, r.string)))
+LISTENER_READY = sa.select(sa.func.set_config("application_name", "holbuild-call-listener", False))
 METRICS = (
     sa.select(
         _outcome.label("outcome"),

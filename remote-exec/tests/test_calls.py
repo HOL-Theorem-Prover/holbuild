@@ -34,7 +34,7 @@ from helpers import (
     submit,
 )
 
-from remote_exec.coordinator import Coordinator
+from remote_exec.coordinator import Coordinator, records
 
 
 @dataclass(frozen=True)
@@ -572,6 +572,27 @@ async def test_memory_short_claim_is_refused_after_a_healthy_sibling_reports(
             assert healthy.status_code == 204
     assert claiming.result().status_code == 204
     await take_call(http, call_id, "elsewhere")
+
+
+async def test_recent_call_grant_does_not_hide_build_starvation(
+    http: httpx.AsyncClient, point: Point, coordinator: Coordinator, caplog: pytest.LogCaptureFixture
+) -> None:
+    async with coordinator.engine.begin() as conn:
+        await conn.execute(
+            records.attempts.update()
+            .where(records.attempt_token == UUID(point.attempt))
+            .values(leased_at=sa.func.now() - timedelta(minutes=11))
+        )
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    await submit(http, ["starved-build"])
+    await coordinator.scale()
+    call_id = await start_call(http, point.request("starved-build"))
+    await take_call(http, call_id)
+
+    coordinator.clock = lambda: now + timedelta(minutes=10)
+    await coordinator.scale()
+    assert any(line.startswith("ready_starved ") for line in caplog.messages)
 
 
 async def test_check_claim_reaches_runnable_work_after_a_page_of_stale_points(
