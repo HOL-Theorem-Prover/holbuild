@@ -109,7 +109,7 @@ class _Attempt:
 
     def _wait_for_frame_retry(self, delay: float, tick: Callable[[], bool]) -> None:
         until = time.monotonic() + delay
-        while tick() and self.stopping_at is None and time.monotonic() < until:
+        while tick() and time.monotonic() < until:
             time.sleep(_POLL_SECONDS)
 
     def append(
@@ -126,8 +126,6 @@ class _Attempt:
             try:
                 committed = self.coordinator.call_frame(self.claim, self.seq, kind, content, timeout)
             except COORDINATOR_ERRORS as error:
-                if self.stopping_at is not None:
-                    return False
                 delay = COMPLETE_RETRY_DELAYS[delay_index]
                 delay_index = min(delay_index + 1, len(COMPLETE_RETRY_DELAYS) - 1)
                 print(f"call frame {self.seq} could not be posted ({error}), retrying", file=sys.stderr)

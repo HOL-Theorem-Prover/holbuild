@@ -9,6 +9,8 @@ exception Error = HolbuildCliOptions.Error
 
 fun run maxheap [spec_digest, attempt] =
   let
+    val cwd = OS.FileSys.getDir ()
+    val _ = HolbuildActionSandbox.enable (cwd, cwd)
     val _ = HolbuildRemoteCacheConfig.setup_client ()
     val _ = HolbuildRemoteCache.fail_closed := true
     val remote =
