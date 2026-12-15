@@ -37,6 +37,9 @@ val build_cache_valued =
    ("--checkpoint-seconds", Nothing),
    ("--tool-cache", Nothing), ("--scratch-input", Nothing)]
 
+val theory_run_flags = HolbuildCliOptions.theory_run_flags
+val theory_run_valued = [("--holdir", Nothing), ("--tactic-timeout", Words ["none"])]
+
 fun command name : command =
   case name of
       "build" =>
@@ -45,6 +48,11 @@ fun command name : command =
                  build_cache_flags,
          valued = build_cache_valued @ remote_valued @ [("--priority", Nothing), ("--batch-deadline", Nothing), ("--attach", Nothing)],
          operands = Targets}
+    | "plan" => {flags = theory_run_flags, valued = theory_run_valued, operands = Targets}
+    | "run-theory" =>
+        {flags = ["--checkpoint-target", "--force=theory", "--allow-cache-timeout-discrepancy"] @ theory_run_flags,
+         valued = theory_run_valued @ [("--target", Theories), ("--input-key", Nothing),
+                   ("--event-fd", Nothing), ("--tool-cache-dir", Nothing), ("--scratch-input", Nothing)], operands = Nothing}
     | "action-spec" =>
         {flags = ["--upload", "--remote-only"] @ build_cache_flags, valued = build_cache_valued, operands = Targets}
     | "context" => {flags = ["--trknl"], valued = [], operands = Nothing}

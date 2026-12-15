@@ -49,11 +49,13 @@ structure HolbuildBuildPlan : sig
   val extra_output_path: node -> string -> string
   val forget_output_digest: t -> node -> unit
   val forget_output_digests: t -> unit
+  val generated_extra_input_consumer: t -> node option
   val generated_source_owner_nodes: t -> node list
   val generated_source_owners: t -> string list
   val generated_sources: t -> node -> string list
   val indexed_key_id: (string * 'a) vector -> string -> 'a
   val input_expansions: t -> (string * string * string * input_expansion) list
+  val input_hash: t -> string -> string
   val input_hashes: t -> (string * string) list
   val input_key_for: (string, 'a) Binarymap.dict -> node -> 'a
   val input_keys: (node -> string list) -> string -> t -> (string, string) Binarymap.dict
@@ -65,6 +67,7 @@ structure HolbuildBuildPlan : sig
   val lookup: t -> string -> node list
   val node_named: t -> string -> node option
   val package: node -> string
+  val plan_node_id: t -> node -> int
   val plan_roots: HolbuildComponentProvider.project_components -> HolbuildComponentProvider.analysis_state ->
    string -> HolbuildSourceIndex.source list -> ((string -> node list) -> node list -> node list) -> t
   val plan_targets: HolbuildComponentProvider.project_components -> string -> HolbuildSourceIndex.source list -> string list -> t
@@ -1289,6 +1292,38 @@ fun extra_input_decls plan node =
         (#extra_deps (dependencies plan node))
   in
     manifest @ declared
+  end
+
+(* A selected theory whose extra input names a selected theory's extra
+   output: directly, through a directory holding it or with a glob. *)
+fun generated_extra_input_consumer plan =
+  let
+    val selected = selected_nodes plan
+    fun outputs node =
+      if #kind (source_of node) = HolbuildSourceIndex.TheoryScript then
+        map (normalize_path o extra_output_path node) (#extra_outputs (dependencies plan node))
+      else []
+    val files = List.concat (map outputs selected)
+    fun inside dir path =
+      if path = dir then SOME ""
+      else HolbuildKVCodec.strip_prefix (if String.isSuffix "/" dir then dir else dir ^ "/") path
+    fun matches base decl =
+      if path_has_glob decl then
+        List.exists (fn file => case inside (normalize_path base) file of
+                                    SOME rel => HolbuildSourceIndex.glob_match decl rel
+                                  | NONE => false) files
+      else
+        let val root = normalize_path (if Path.isAbsolute decl then decl else Path.concat (base, decl))
+        in List.exists (isSome o inside root) files end
+    fun generated node (label, base, decl) =
+      matches base decl orelse
+      (not (Path.isAbsolute decl) andalso
+       (case input_overlay plan node (input_dir node label) of
+          SOME dir => matches dir decl
+        | NONE => false))
+  in
+    if null files then NONE
+    else List.find (fn node => List.exists (generated node) (extra_input_decls plan node)) selected
   end
 
 (* Watch the declaring scripts and nearest existing overlay ancestor for outputs not on disk yet. *)

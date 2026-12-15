@@ -111,6 +111,9 @@ fun acquire_shared_path_wait {path} = acquire_path_wait Posix.IO.F_RDLCK path
 (* Blocks until no other process holds any lock on the path. *)
 fun acquire_exclusive_path_wait {path} = acquire_path_wait Posix.IO.F_WRLCK path
 fun release (FileLock {fd, ...}) = close_fd fd
+fun with_exclusive_path_wait path f =
+  let val lock = acquire_exclusive_path_wait path
+  in (f () before release lock) handle e => (release lock; raise e) end
 (* Turns a held lock exclusive in place, without waiting: false while another
    process holds one on the path.  A failed attempt keeps the lock held. *)
 fun try_exclusive (FileLock {fd, ...}) = try_lock_fd fd

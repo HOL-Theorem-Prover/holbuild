@@ -5,7 +5,7 @@ structure HolbuildNames =
 struct
 
 val command_names =
-  ["build", "context", "repl", "run", "execution-plan", "check", "call", "buildhol", "heap", "executable",
+  ["build", "plan", "run-theory", "context", "repl", "run", "execution-plan", "check", "call", "buildhol", "heap", "executable",
    "clean", "export", "import", "gc", "cache", "action-spec", "exec-action", "run-action"]
 
 fun target_names (sources : HolbuildSourceIndex.source list) =
