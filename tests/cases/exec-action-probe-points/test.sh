@@ -87,7 +87,7 @@ for mode in ordinary marked; do
   require_grep '^script-lines: 101,101,200,0$' <(log_of "location-$mode")
 done
 
-worker built "$spec_a" --checkout kept
+HOLBUILD_PROBE_LEASE=31fae0b5-7beb-4730-a417-65d837036cac worker built "$spec_a" --checkout kept
 expect_exec_action built 0 "status=built"
 [[ $(log_of built | tail -n 1) == "holbuild probe-points-end" ]]
 [[ $(log_of built | tail -n 2 | head -n 1) == $'holbuild probe-point\t'*$'\tstate=saved\t'* ]]
@@ -114,7 +114,7 @@ for spec in "$spec_a" "$spec_cached_check"; do
   assert_cached_spec "$tmpdir/worker-built" kept "$spec"
 done
 
-worker failed "$spec_b" --inline-log
+HOLBUILD_PROBE_LEASE=2a5918a1-5be9-48f2-aa0b-9716363e789e worker failed "$spec_b" --inline-log
 expect_exec_action failed 1 "status=failed" "failure=proof"
 [[ $(log_of failed | tail -n 1) == "holbuild probe-points-end" ]]
 [[ $(block_of failed | grep -c $'^holbuild probe-point\t.*\tkind=failed\t.*\tstate=saved\t') == 1 ]]
@@ -122,49 +122,32 @@ expect_exec_action failed 1 "status=failed" "failure=proof"
 log_of failed > "$tmpdir/marked-failure.log"
 [[ $(grep -c $'^holbuild proof-execution\t' "$tmpdir/marked-failure.log") == 87 ]]
 
-mkdir "$tmpdir/missing-call"
-cp "$tmpdir/remote/cas/$spec_b" "$tmpdir/missing-call/spec"
-(
-  cd "$tmpdir/missing-call"
-  python3 - "$HOLBUILD_BIN" "$remote_url" "$spec_b" "$(block_of failed)" <<'PY'
-import os
-import socket
-import subprocess
-import sys
-from pathlib import Path
-
-binary, cache, spec, handle = sys.argv[1:]
-fields = dict(field.split("=", 1) for field in handle.split("\t")[1:])
-Path("request").write_text(
-    f"holbuild-call-request-v1\nhandle={handle}\nfile={fields['file']}\n"
-    f"deps={fields['deps']}\nentry=Solver.run\narguments={'a' * 64}\n"
-    "invocation=missing-generation\nwall=5\n"
-)
-with socket.socket(socket.AF_UNIX) as listener:
-    listener.bind("bridge")
-    listener.listen(1)
-    listener.settimeout(10)
-    with subprocess.Popen(
-        [binary, "--remote-cache", cache, "exec-call", spec, fields["attempt"]],
-        env={**os.environ, "HOLBUILD_CACHE": str(Path("cache").resolve())},
-    ) as worker:
-        try:
-            with listener.accept()[0] as peer, peer.makefile("rb") as stream:
-                peer.settimeout(10)
-                for tag, content in [
-                    (b"family", fields["family"].encode()),
-                    (b"status", b"unavailable the saved generation is absent"),
-                ]:
-                    assert stream.readline().split() == [tag, str(len(content)).encode()]
-                    assert stream.read(len(content)) == content
-                    peer.sendall(b"A")
-                assert stream.read() == b""
-            assert worker.wait(timeout=10) == 0
-        finally:
-            if worker.poll() is None:
-                worker.kill()
-PY
-)
+cat > "$tmpdir/compile-call.sml" <<SML
+use "$HOLBUILD_ROOT/sml/call_runtime.sml";
+structure FleetTest =
+struct
+  fun run ({goals, arguments, emit, ...} : HolbuildCall.input) =
+    case arguments of
+        "find" => emit {checked = false, text = "ACCEPT_TAC TRUTH"}
+      | "ACCEPT_TAC TRUTH" =>
+          if null goals then raise Fail "no goals were restored"
+          else
+            (List.app (fn {goal, ...} =>
+               ignore (Tactical.TAC_PROOF (goal, Tactic.ACCEPT_TAC boolTheory.TRUTH))) goals;
+             emit {checked = true, text = arguments})
+      | other => raise Fail ("unexpected arguments " ^ other)
+end;
+val (base_id, _) = hd (PolyML.SaveState.showHierarchyWithIds ());
+PolyML.SaveState.saveDependentModule
+  ("$tmpdir/FleetTest.pmo", {sigs = [], structs = ["FleetTest"], functors = [], onStartup = NONE}, [(base_id, "")]);
+SML
+(cd "$project" && "$HOLBUILD_BIN" run "$tmpdir/compile-call.sml") > "$tmpdir/compile-call.log" 2>&1 ||
+  { cat "$tmpdir/compile-call.log" >&2; exit 1; }
+use_call_cache=$tmpdir/call-worker
+link_hol_toolchain_cache "$use_call_cache"
+PYTHONPATH="$HOLBUILD_ROOT/remote-exec" HOLBUILD_CACHE="$use_call_cache" \
+  timeout 120 python3 "$SCRIPT_DIR/check_calls.py" "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$remote_url" "$tmpdir" \
+    "$spec_b" "$(block_of failed)" "$spec_a" "$(block_of built)"
 
 # The same bytes at a different source path need a new point generation.
 mkdir "$project/moved"

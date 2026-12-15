@@ -9,6 +9,7 @@ end =
 struct
 
 structure Actions = HolbuildBuildExecTheoryActions
+structure Modules = HolbuildBuildExecWorkerModules
 structure Base = HolbuildBuildExecBase
 structure Cache = HolbuildRemoteCache
 structure Backend = HolbuildCacheBackend
@@ -144,9 +145,11 @@ fun restore_modules remote stop loaded modules =
                       else (OS.Process.sleep (Time.fromMilliseconds 10); replace deadline))
       in
         ((fetch remote digest tmp;
-          if Actions.module_file_id tmp = SOME id
-          then replace (Time.+ (Time.now (), Time.fromMilliseconds 100))
-          else raise Missing)
+          stop ();
+          if Actions.module_file_id tmp <> SOME id then raise Missing
+          else if Modules.install_module store {src = tmp, name = OS.Path.file path} then
+            Base.remove_file tmp
+          else replace (Time.+ (Time.now (), Time.fromMilliseconds 100)))
          handle e => (Base.remove_file tmp; raise e))
       end
     fun install (id, path) =
