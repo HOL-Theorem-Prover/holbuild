@@ -14,11 +14,20 @@ local
 
   fun path_bytes strict = Checkpoints.measure_tree strict FileStat.size
 
+  (* An explicit sweep credits only a path it sees is gone. *)
+  fun present strict path =
+    if not strict then File.path_exists path
+    else
+      (ignore (Posix.FileSys.lstat path); true)
+      handle e as OS.SysErr _ =>
+        if File.missing_entry e then false
+        else raise Base.Error ("could not inspect cache path " ^ path ^ ": " ^ General.exnMessage e)
+
   fun evict_path strict remove path =
     let val bytes = path_bytes strict path
     in
       remove path;
-      if File.path_exists path then NONE else SOME bytes
+      if present strict path then NONE else SOME bytes
     end
 
   fun evict_paths strict remove =
@@ -134,9 +143,14 @@ fun local_cache_families_at strict cache action_scan_start scanned_at =
       Redblackmap.insert (users, blob, 1 + Option.getOpt (Redblackmap.peek (users, blob), 0))
     val users = ref (List.foldl (fn ((_, _, blobs), users) => Redblackset.foldl count_blob users blobs)
                                 (Redblackmap.mkDict String.compare) entries)
-    (* Publication touches referenced blobs before writing the manifest. *)
+    (* Publication touches referenced blobs before writing the manifest.  The
+       worker keeps a blob whose age it cannot read; an explicit sweep fails. *)
     fun remove_blob path =
-      if HolbuildCache.stale scanned_at path then remove path else ()
+      if (Time.<(FS.modTime path, scanned_at)
+          handle e as OS.SysErr _ =>
+            if not strict orelse File.missing_entry e then false
+            else raise Base.Error ("could not stat cache blob " ^ path ^ ": " ^ General.exnMessage e))
+      then remove path else ()
     fun evict_blobs [] = 0
       | evict_blobs paths =
           getOpt (HolbuildCache.try_evict_action_blobs cache (fn () => evict_paths strict remove_blob paths), 0)

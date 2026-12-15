@@ -322,6 +322,37 @@ if sys.platform == "linux":
     assert result.returncode != 0 and "could not determine free space" in result.stderr, result
     assert held.is_dir()
 
+    # Only a SHA-256 token names a blob, so a manifest cannot point a sweep outside blobs/.
+    token_cache = cache.parent / "blob-token"
+    token_sentinel = token_cache / "sentinel" / "keep"
+    token_sentinel.parent.mkdir(parents=True)
+    token_sentinel.write_text(outside)
+    os.utime(token_sentinel.parent, (1, 1))
+    (token_cache / "blobs").mkdir()
+    token_entry = token_cache / "actions" / ("c" * 64)
+    sparse_artifact(token_entry / "data", 2 << 30)
+    (token_entry / "manifest").write_text("holbuild-cache-action-v2\nblob sig ../sentinel\n")
+    os.utime(token_entry / "manifest", (1, 1))
+    result = capped_sweep(token_cache)
+    assert result.returncode == 0 and not token_entry.exists() and token_sentinel.read_text() == outside, result
+
+    # An explicit sweep fails on a blob whose age it cannot read.
+    unreadable_blob = cache.parent / "blob-stat" / "blobs" / ("d" * 64)
+    sparse_artifact(unreadable_blob, 2 << 30)
+    result = subprocess.run([*cap, "--cache-dir", str(unreadable_blob.parent.parent)], capture_output=True, text=True,
+                            env=os.environ | {"LD_PRELOAD": str(stat_preload), "HOLBUILD_TEST_STAT_EIO": str(unreadable_blob)},
+                            timeout=20)
+    assert result.returncode != 0 and "could not stat cache blob " + str(unreadable_blob) in result.stderr, result
+
+    # It credits a removed path only once it sees the path missing.
+    gone_entry = cache.parent / "gone-eio" / "actions" / ("e" * 64)
+    sparse_artifact(gone_entry / "data", 2 << 30)
+    os.utime(gone_entry, (1, 1))
+    result = subprocess.run([*cap, "--cache-dir", str(gone_entry.parent.parent)], capture_output=True, text=True,
+                            env=os.environ | {"LD_PRELOAD": str(stat_preload), "HOLBUILD_TEST_GONE_EIO": str(gone_entry)},
+                            timeout=20)
+    assert result.returncode != 0 and "could not inspect removed path: " + str(gone_entry) in result.stderr, result
+
     strace = shutil.which("strace")
     perl_path = cache.parent / "perl-path"
     perl_path.mkdir()
