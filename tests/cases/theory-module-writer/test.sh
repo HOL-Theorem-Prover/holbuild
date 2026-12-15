@@ -230,7 +230,7 @@ val _ = check "a writer ran for an unsupported toolchain" (runs "hol2" = 1);
 
 (* The cache cap's sweep skips a store while its writer holds the lock. *)
 fun sweep () =
-  List.app (fn {evict, ...} => ignore (evict ())) (HolbuildCacheMaintenance.module_cache_families false "$tmpdir/cache");
+  List.app (fn {evict, ...} => ignore (evict ())) (HolbuildCacheMaintenance.module_cache_families false "$tmpdir/cache" []);
 val writer = lock_store "hol1";
 val _ = sweep ();
 val _ = check "the sweep evicted a store its writer was filling" (stored "hol1" b);

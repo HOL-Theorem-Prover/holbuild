@@ -771,6 +771,7 @@ STATEMENTS = [
     Statement(calls.MARK_COLLECTED, lambda f: {"call_id": RETAINED_CALL}, 8),
     Statement(calls.METRICS, lambda f: {}, 2 * (FINISHED_BATCHES + 30)),
     Statement(calls.NOTIFY, lambda f: {"call_id": READY_CALL}, 8),
+    Statement(calls.NOTIFY_READY, lambda f: {}, 8),
     Statement(calls.ORPHANED_LEASES, lambda f: {}, 24),
     Statement(calls.OVERDUE_PENDING, lambda f: {"age": timedelta(hours=12)}, 24),
     Statement(calls.PAGE, lambda f: {"call_id": LEASED_CALL, "cursor": 0}, 20),
