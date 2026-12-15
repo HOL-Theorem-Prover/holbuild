@@ -438,7 +438,7 @@ def main() -> None:
                     coordinator.spilled or time.monotonic() - idle_since >= IDLE_EXIT_SECONDS
                 )
                 if (idle_long and waited_out and protection.spells and tiers[0] != "standard"
-                        and not reaper.busy() and not pins):
+                        and not reaper.busy()):
                     print("no work after an action: exiting so the task can go or move", file=sys.stderr, flush=True)
                     break
                 # A claim that failed at once, or a coordinator that doesn't wait, isn't retried in a tight loop.

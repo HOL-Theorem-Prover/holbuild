@@ -80,6 +80,7 @@ class _Attempt:
         self.claim = claim
         self.pins = pins
         self.cancelled = False
+        self.deadline: float | None = None
         self.stopping_at: float | None = None
         self.family: str | None = None
         self.seq = 0
@@ -92,11 +93,24 @@ class _Attempt:
         return True
 
     def tick(self, process: subprocess.Popen[bytes], lease: Lease) -> bool:
-        if self.stopping_at is None and (self.cancelled or lease.check() or self.coordinator.drain.remaining() == 0):
-            self.stopping_at = time.monotonic()
+        now = time.monotonic()
+        reached_limit = self.deadline is not None and now >= self.deadline
+        if self.stopping_at is None and (
+            reached_limit or self.cancelled or lease.check() or self.coordinator.drain.remaining() == 0
+        ):
+            self.stopping_at = now
             with contextlib.suppress(ProcessLookupError):
                 process.terminate()
-        return self.stopping_at is None or time.monotonic() < self.stopping_at + _DRAIN_GRACE
+        return self.stopping_at is None or now < self.stopping_at + _DRAIN_GRACE
+
+    def _frame_timeout(self) -> float:
+        limit = self.deadline if self.stopping_at is None else self.stopping_at + _DRAIN_GRACE
+        return _FRAME_TIMEOUT if limit is None else min(_FRAME_TIMEOUT, limit - time.monotonic())
+
+    def _wait_for_frame_retry(self, delay: float, tick: Callable[[], bool]) -> None:
+        until = time.monotonic() + delay
+        while tick() and self.stopping_at is None and time.monotonic() < until:
+            time.sleep(_POLL_SECONDS)
 
     def append(
         self,
@@ -106,15 +120,18 @@ class _Attempt:
     ) -> bool:
         delay_index = 0
         while tick():
+            timeout = self._frame_timeout()
+            if timeout <= 0:
+                continue
             try:
-                committed = self.coordinator.call_frame(self.claim, self.seq, kind, content, _FRAME_TIMEOUT)
+                committed = self.coordinator.call_frame(self.claim, self.seq, kind, content, timeout)
             except COORDINATOR_ERRORS as error:
+                if self.stopping_at is not None:
+                    return False
                 delay = COMPLETE_RETRY_DELAYS[delay_index]
                 delay_index = min(delay_index + 1, len(COMPLETE_RETRY_DELAYS) - 1)
                 print(f"call frame {self.seq} could not be posted ({error}), retrying", file=sys.stderr)
-                until = time.monotonic() + delay
-                while tick() and time.monotonic() < until:
-                    time.sleep(_POLL_SECONDS)
+                self._wait_for_frame_retry(delay, tick)
                 continue
             if not committed:
                 return False
@@ -257,6 +274,8 @@ def _driver(
     heap: int,
     attempt: _Attempt,
 ) -> Generator[subprocess.Popen[bytes]]:
+    if attempt.claim.wall_s is not None:
+        attempt.deadline = time.monotonic() + attempt.claim.wall_s
     process = subprocess.Popen(command, cwd=root, env=env, start_new_session=True, stdin=subprocess.DEVNULL)
     try:
         memory = ActionMemory(process, heap + ANON_HEADROOM_MIB, "proof call")

@@ -23,6 +23,7 @@ class CallClaim:
     lease_s: int
     off_host: bool
     max_heap_mb: int | None = None
+    wall_s: int | None = None
 
     @classmethod
     def from_wire(cls, body: JsonValue) -> "CallClaim":
@@ -45,6 +46,15 @@ class CallClaim:
                         heap = None
                     case _:
                         raise FormatError("invalid heap cap in call claim")
-                return cls(UUID(call_id), UUID(attempt), UUID(source), spec, request, lease, off_host, heap)
+                match body:
+                    case {"wall_s": int(value)} if type(value) is int and value > 0:
+                        wall = value
+                    case {"wall_s": None}:
+                        wall = None
+                    case _ if "wall_s" not in body:
+                        wall = None
+                    case _:
+                        raise FormatError("invalid wall limit in call claim")
+                return cls(UUID(call_id), UUID(attempt), UUID(source), spec, request, lease, off_host, heap, wall)
             case _:
                 raise FormatError("invalid call claim")

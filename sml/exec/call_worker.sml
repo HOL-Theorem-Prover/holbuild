@@ -117,16 +117,22 @@ fun with_saved_modules stop restore chain modules launch =
        end)
       handle IO.Io _ => unavailable () | OS.SysErr _ => unavailable ()
     fun verify () = Redblackset.equal (recorded, module_set (map module_reference loaded))
-    fun pin [] =
-          let val _ = Option.app (fn fetch => fetch loaded) restore
-              val valid = verify ()
-          in check (); if valid then launch () else unavailable () end
+    fun ready () =
+      let val valid = verify () handle Ended (Unavailable _) => false
+      in check (); if valid then SOME (launch ()) else NONE end
+    fun pin [] = ready ()
       | pin (store :: rest) =
-          (check ();
-           case HolbuildFileLock.try_acquire_shared_removable {path = HolbuildCache.module_store_lease_path store} of
-               SOME lock => finally (fn () => pin rest) (fn () => HolbuildFileLock.release lock)
-             | NONE => (OS.Process.sleep poll; pin (store :: rest)))
-  in pin stores end
+          HolbuildCache.with_module_store_pin store check (fn () => pin rest)
+  in
+    case pin stores of
+        SOME result => result
+      | NONE =>
+          (case restore of
+               NONE => unavailable ()
+             | SOME fetch =>
+                 (fetch loaded;
+                  case pin stores of SOME result => result | NONE => unavailable ()))
+  end
 
 fun materialize stop remote dir chain (request : Request.t) =
   let
@@ -488,7 +494,7 @@ fun execute toolchain (request : Request.t) (fleet : fleet option) deliver can_w
                      | NONE => raise Ended (Unavailable "the saved generation is absent")
             val (chain, modules) = state_chain store family reference
             fun restore_modules (transport : fleet) loaded =
-              if HolbuildRemoteCallState.restore_modules (#remote transport) loaded modules then ()
+              if HolbuildRemoteCallState.restore_modules (#remote transport) check loaded modules then ()
               else raise Ended (Unavailable "the saved state's theory modules are missing or changed")
           in
             with_saved_modules stop (Option.map restore_modules fleet) chain modules (fn () =>

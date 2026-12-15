@@ -3,7 +3,7 @@ structure HolbuildRemoteCallState : sig
     {store : string, family : string, handles : string list, stop : unit -> unit} -> unit
   val restore : HolbuildRemoteCache.t ->
     {store : string, family : string, reference : string, attempt : string, stop : unit -> unit} -> bool
-  val restore_modules : HolbuildRemoteCache.t -> (string * string) list ->
+  val restore_modules : HolbuildRemoteCache.t -> (unit -> unit) -> (string * string) list ->
     HolbuildBuildExecTheoryActions.module_reference list -> bool
 end =
 struct
@@ -12,6 +12,7 @@ structure Actions = HolbuildBuildExecTheoryActions
 structure Base = HolbuildBuildExecBase
 structure Cache = HolbuildRemoteCache
 structure Backend = HolbuildCacheBackend
+structure LocalCache = HolbuildCache
 structure Storage = HolbuildBuildExecCheckpointStorage
 structure KV = HolbuildKVCodec
 
@@ -27,7 +28,7 @@ fun publish remote tc {store, family, handles, stop} =
       if Redblackset.member (!published, hash) then ()
       else
         (stop ();
-         (if Cache.blob_confirmed remote hash then
+         (if Cache.revalidating (fn () => Cache.blob_confirmed remote hash) then
             Cache.remember_blob remote {sha256 = hash, size = Position.toString (OS.FileSys.fileSize path)}
           else case Cache.put_blob remote {hash = hash, src = path} of
                    Backend.Published => ()
@@ -48,11 +49,18 @@ fun publish remote tc {store, family, handles, stop} =
               if Actions.store_module_file module_store path then
                 case List.find (fn row => #id row = Actions.module_id_hex id andalso
                                           #file row = OS.Path.file path) modules of
-                    SOME {digest, ...} => put (path, digest)
+                    SOME {digest, ...} =>
+                      if HolbuildFileUtil.checked_regular_sha256 stop {source = path, copy_to = NONE} = digest
+                      then put (path, digest)
+                      else raise Base.Error "a saved proof point module changed before publication"
                   | NONE => raise Base.Error "missing saved proof point module record"
               else raise Base.Error "a saved proof point references a module outside its toolchain store"
             val _ = ListPair.appEq put (chain, states)
-            val _ = List.app upload_module (Actions.chain_module_ids chain)
+            val _ =
+              case Actions.chain_module_ids chain of
+                  [] => ()
+                | loaded =>
+                    LocalCache.with_module_store_pin module_store stop (fn () => List.app upload_module loaded)
             val digest = HolbuildHash.file_sha256 generation
             val _ = put (generation, digest)
             val entry = HolbuildBuildExecSharedCheckpoints.shared_manifest header NONE
@@ -112,27 +120,39 @@ fun restore remote {store, family, reference, attempt, stop} =
          | NONE => (OS.Process.sleep (Time.fromMilliseconds 50); restore_locked ()))
   in restore_locked () handle Missing => false end
 
-fun restore_modules remote loaded modules =
+fun restore_modules remote stop loaded modules =
   let
+    fun install_file store path id digest =
+      let
+        val tmp = Actions.store_temp path
+        fun replace () =
+          (stop ();
+           case LocalCache.try_with_module_store_mutation store
+                  (fn () => OS.FileSys.rename {old = tmp, new = path}) of
+               SOME () => ()
+             | NONE => (OS.Process.sleep (Time.fromMilliseconds 50); replace ()))
+      in
+        ((fetch remote digest tmp;
+          if Actions.module_file_id tmp = SOME id then replace () else raise Missing)
+         handle e => (Base.remove_file tmp; raise e))
+      end
+    fun matches id path digest =
+      Actions.module_file_id path = SOME id andalso
+      HolbuildFileUtil.checked_regular_sha256 stop {source = path, copy_to = NONE} = digest
+      handle IO.Io _ => false | OS.SysErr _ => false
     fun install (id, path) =
       case List.find (fn row => #id row = Actions.module_id_hex id andalso
                                 #file row = OS.Path.file path) modules of
           NONE => raise Missing
         | SOME {digest, ...} =>
-            if Actions.module_file_id path = SOME id then ()
+            if matches id path digest then ()
             else
               let
                 val _ = Base.ensure_parent path
                 val dir = OS.FileSys.fullPath (OS.Path.dir path)
                 val _ = if OS.Path.dir dir = OS.FileSys.fullPath (Base.module_stores ()) then ()
                         else raise Missing
-                val tmp = Actions.store_temp path
-                fun put () =
-                  (fetch remote digest tmp;
-                   if Actions.module_file_id tmp <> SOME id then raise Missing
-                   else ignore (HolbuildBuildExecWorkerModules.install_module dir
-                                  {src = tmp, name = OS.Path.file path}))
-              in (put () handle e => (Base.remove_file tmp; raise e)) before Base.remove_file tmp end
+              in install_file dir path id digest end
   in (List.app install loaded; true) handle Missing => false end
 
 end
