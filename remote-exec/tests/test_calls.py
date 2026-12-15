@@ -39,7 +39,7 @@ from helpers import (
     submit,
 )
 
-from remote_exec.call_protocol import CallClaim, CallFrame
+from remote_exec.call_work import CallClaim, FrameKind
 from remote_exec.coordinator import Coordinator, records
 from remote_exec.worker.call_pins import CallPins
 from remote_exec.worker.calls import run_call
@@ -843,8 +843,8 @@ def sweep_can_lock(path: Path) -> bool:
 class LostFrameAnswer(WorkerCoordinator):
     posts = 0
 
-    def call_frame(self, claim: CallClaim, seq: int, frame: CallFrame, timeout: float) -> bool:
-        committed = super().call_frame(claim, seq, frame, timeout)
+    def call_frame(self, claim: CallClaim, seq: int, kind: FrameKind, content: bytes, timeout: float) -> bool:
+        committed = super().call_frame(claim, seq, kind, content, timeout)
         self.posts += 1
         if self.posts == 1:
             assert committed
@@ -856,7 +856,7 @@ async def worker_claim(http: httpx.AsyncClient, server: Server, request: str) ->
     call_id = await start_call(http, request)
     response = await call_claim(http, worker="proof-worker")
     assert response.status_code == 200, response.text
-    claim = CallClaim.model_validate(response.json())
+    claim = CallClaim.from_wire(response.json())
     assert str(claim.call_id) == call_id
     server.specs[claim.source_spec_sha256] = "holbuild-version=0.15.72\n"
     return claim
@@ -935,11 +935,12 @@ async def test_worker_killed_after_emit_leaves_the_frame_deliverable(
         "-c",
         """
 import argparse
+import json
 import os
 import sys
 import time
 from pathlib import Path
-from remote_exec.call_protocol import CallClaim
+from remote_exec.call_work import CallClaim
 from remote_exec.worker.call_pins import CallPins
 from remote_exec.worker.calls import run_call
 from remote_exec.worker.client import Coordinator
@@ -952,14 +953,14 @@ worker = Coordinator(url, os.environ["REMOTE_EXEC_WORKER_TOKEN"])
 root = Path(os.environ["HOLBUILD_CACHE"])
 release = Releases(release_root, "", cache, None, baked_root=baked, drain=worker.drain)
 run_call(worker, argparse.Namespace(max_heap=1000, cooperate_dir=None), release,
-         Protection(None, None), CallClaim.model_validate_json(data), CallPins(root, worker),
+         Protection(None, None), CallClaim.from_wire(json.loads(data)), CallPins(root, worker),
          Phases(), time.monotonic())
 """,
         str(replica.base_url),
         proof_call_driver.remote_cache,
         proof_call_driver.baked_root,
         proof_call_driver.root,
-        claim.model_dump_json(),
+        json.dumps(asdict(claim), default=str),
         env={**os.environ, "REMOTE_EXEC_WORKER_TOKEN": WORKER_TOKEN},
     )
     try:

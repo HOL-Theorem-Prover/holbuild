@@ -10,9 +10,9 @@ import time
 from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, cast
+from typing import cast
 
-from remote_exec.call_protocol import CallClaim, CallFinish, CallFrame, FinishOutcome
+from remote_exec.call_work import CallClaim, FinishOutcome, FrameKind
 
 from .call_pins import CallPins
 from .client import COMPLETE_RETRY_DELAYS, COORDINATOR_ERRORS, Coordinator
@@ -88,7 +88,7 @@ class _Attempt:
         response = self.coordinator.heartbeat_call(self.claim, draining=draining)
         if response is None:
             return False
-        self.cancelled |= response.stop
+        self.cancelled |= response
         return True
 
     def tick(self, process: subprocess.Popen[bytes], lease: Lease) -> bool:
@@ -100,15 +100,14 @@ class _Attempt:
 
     def append(
         self,
-        kind: Literal["candidate", "checked"],
+        kind: FrameKind,
         content: bytes,
         tick: Callable[[], bool],
     ) -> bool:
-        frame = CallFrame.model_construct(kind=kind, content=content)
         delay_index = 0
         while tick():
             try:
-                committed = self.coordinator.call_frame(self.claim, self.seq, frame, _FRAME_TIMEOUT)
+                committed = self.coordinator.call_frame(self.claim, self.seq, kind, content, _FRAME_TIMEOUT)
             except COORDINATOR_ERRORS as error:
                 delay = COMPLETE_RETRY_DELAYS[delay_index]
                 delay_index = min(delay_index + 1, len(COMPLETE_RETRY_DELAYS) - 1)
@@ -127,7 +126,6 @@ class _Attempt:
         return False
 
     def finish(self, outcome: FinishOutcome) -> None:
-        ended = CallFinish(outcome=outcome)
         deadline = time.monotonic() + self.claim.lease_s
         drain = self.coordinator.drain
         delay_index = 0
@@ -136,7 +134,7 @@ class _Attempt:
             left = min(deadline, drain_deadline + _DRAIN_GRACE if drain_deadline is not None else deadline)
             timeout = max(0.1, min(_FRAME_TIMEOUT, left - time.monotonic()))
             try:
-                self.coordinator.finish_call(self.claim, ended, timeout)
+                self.coordinator.finish_call(self.claim, outcome, timeout)
                 return
             except COORDINATOR_ERRORS:
                 delay = COMPLETE_RETRY_DELAYS[delay_index]

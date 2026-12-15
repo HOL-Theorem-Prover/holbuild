@@ -30,8 +30,11 @@ from sqlalchemy.exc import TimeoutError as DatabaseTimeoutError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from remote_exec.cache import cache_nodes, node_identity, ranked_nodes
-from remote_exec.call_protocol import (
-    CallClaim,
+from remote_exec.call_work import CallClaim
+from remote_exec.formats import PHASE_FIELDS, AheadParent, Batch, Result, WorkerKind
+
+from . import records, sql
+from .call_protocol import (
     CallError,
     CallFinish,
     CallFrame,
@@ -44,9 +47,6 @@ from remote_exec.call_protocol import (
     PinQuery,
     PinRelease,
 )
-from remote_exec.formats import PHASE_FIELDS, AheadParent, Batch, Result, WorkerKind
-
-from . import records, sql
 from .calls import CALL_ACTION, CallCoordinator, CallMetrics
 from .database import BatchTurns, DatabaseAuth, create_database_engine, is_auth_failure
 from .holds import CheckRouting, Holds, publication_cap

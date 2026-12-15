@@ -14,9 +14,13 @@ import asyncpg
 from pydantic import BaseModel, TypeAdapter
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from remote_exec.call_protocol import (
+from remote_exec.call_work import CallClaim
+from remote_exec.formats import ProofSource, WorkerKind
+
+from . import call_queries as q
+from . import records as r
+from .call_protocol import (
     BatchState,
-    CallClaim,
     CallError,
     CallFinish,
     CallFrame,
@@ -28,10 +32,6 @@ from remote_exec.call_protocol import (
     Outcome,
     PinRelease,
 )
-from remote_exec.formats import ProofSource, WorkerKind
-
-from . import call_queries as q
-from . import records as r
 from .database import BatchTurns, probe_connection
 from .holds import LOCALITY_HOLD_SECONDS, Holds
 from .hosts import HostLease, HostTracker
