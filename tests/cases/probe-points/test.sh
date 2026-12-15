@@ -537,17 +537,22 @@ nested=$(failed_of "$tmpdir/r.log" nested_arg)
 [[ $(field "$nested" kind) == failed && $(field "$nested" note) == construction ]]
 [[ $(field "$nested" path) == step:2/select/step:0 && $(field "$nested" state) == saved ]]
 
-# Points in several theorems of one file, whose context saves the time gate
-# skips, store and load: no state hangs under another.
-HOLBUILD_CHECKPOINT_EVERY_CONTEXT=0 build "$tmpdir/m.log" --probes-may-follow MTheory
-[[ $(handles "$tmpdir/m.log" | wc -l) == 2 ]]
-for name in first_hole second_hole; do
-  [[ $(state_value "$(handle_of "$tmpdir/m.log" "$name")" 'Theory.current_theory ()') == M ]]
-done
+# Both point states load even when the context checkpoint is skipped.
+(cd "$project" && HOLBUILD_CHECKPOINT_EVERY_CONTEXT=0 HOLBUILD_ECHO_CHILD_LOGS=1 \
+  "$HOLBUILD_BIN" --json build --probes-may-follow MTheory) >"$tmpdir/m.log" 2>&1
+python3 - "$tmpdir/m.log" > "$tmpdir/m.handles" <<'PYTHON'
+import json
+import sys
 
-# A JSON build that echoes child logs prints each handle once.
-(cd "$project" && HOLBUILD_ECHO_CHILD_LOGS=1 "$HOLBUILD_BIN" --json build --force --probes-may-follow MTheory) >"$tmpdir/mj.log" 2>&1
-[[ $(grep -ac 'decl=first_hole' "$tmpdir/mj.log") == 1 ]]
+with open(sys.argv[1]) as stream:
+    for event in map(json.loads, stream):
+        if event["event"] == "message" and event["message"].startswith("holbuild probe-point\t"):
+            print(event["message"], end="")
+PYTHON
+[[ $(handles "$tmpdir/m.handles" | wc -l) == 2 ]]
+for name in first_hole second_hole; do
+  [[ $(state_value "$(handle_of "$tmpdir/m.handles" "$name")" 'Theory.current_theory ()') == M ]]
+done
 
 # A timeout inside TRY saves at the outer combinator, and the handle says so.
 build "$tmpdir/d.log" --probes-may-follow --tactic-timeout 0.5 DTheory && { echo "expected a failure" >&2; exit 1; }

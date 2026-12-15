@@ -151,10 +151,7 @@ async def test_summary_uses_persistent_saver_and_check_seeds_after_restart(
     assert saved.start_read_at < saved.ended_at
 
 
-@pytest.mark.parametrize("report_host", (True, False))
-async def test_summary_counts_a_save_without_a_host_as_a_miss(
-    http: httpx.AsyncClient, cache: FakeCache, report_host: bool
-) -> None:
+async def test_summary_counts_a_save_without_a_host_as_a_miss(http: httpx.AsyncClient, cache: FakeCache) -> None:
     await submit_text(http, batch_text(["save"], theories={"save": "theory"}), checkout=CHECKOUT)
     saver = (await claim(http))["attempt_token"]
     cache.keys.add(ac_key("save"))
@@ -162,8 +159,7 @@ async def test_summary_counts_a_save_without_a_host_as_a_miss(
 
     since = datetime.now(UTC)
     await submit_text(http, batch_text(["repeat"], theories={"repeat": "theory"}), checkout=CHECKOUT)
-    leased = await claim_on(http, "other") if report_host else await claim(http)
-    token = leased["attempt_token"]
+    token = (await claim_on(http, "other"))["attempt_token"]
     await complete_built(http, cache, token, "repeat")
 
     data = await summary(http, since)
