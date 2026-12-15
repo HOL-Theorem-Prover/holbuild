@@ -1,10 +1,4 @@
-structure HolbuildCheckpointStore : sig
-  val ok_current: string -> (string * string) list -> bool
-  val ok_matches: (string -> 'a) -> string -> (string * string) list -> bool
-  val ok_path: string -> string
-  val ok_text: string -> (string * string) list -> string
-  val remove_checkpoint: string -> unit
-end =
+structure HolbuildCheckpointStore =
 struct
 
 structure FS = OS.FileSys
@@ -14,6 +8,8 @@ fun ok_path path = path ^ ".ok"
 val remove_file = HolbuildFileUtil.remove_file
 
 val file_exists = HolbuildFileUtil.readable
+
+fun rename_file old new = FS.rename {old = old, new = new}
 
 val read_text = HolbuildFileUtil.read_text_by_line
 
