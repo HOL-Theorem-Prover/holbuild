@@ -291,7 +291,8 @@ SML
   done
   rm "$p/src/ChainScript.sml" "$p/src/input.txt"
   rm "$p/src/results/message.txt"
-  # An input below the output's place goes when the output replaces it.
+  # An input below the output's place would go when the output replaces it;
+  # the output's place being a directory rejects the plan.
   mkdir "$p/src/results/message.txt"
   echo stale > "$p/src/results/message.txt/data.txt"
   for name in Below AliasBelow; do
@@ -303,7 +304,7 @@ val () = holbuild_extra_deps ["$decl/message.txt/data.txt"];
 val _ = new_theory "$name";
 val _ = export_theory ();
 SML
-    reject_machine_plan "$p" "machine plan cannot key theory-generated extra inputs for ${name}Theory" "${name}Theory"
+    reject_machine_plan "$p" "holbuild_extra_outputs path is a directory: .*/src/results/message.txt" "${name}Theory"
     rm "$p/src/${name}Script.sml"
   done
   rm -r "$p/src/results/message.txt"
