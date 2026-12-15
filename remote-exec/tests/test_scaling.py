@@ -2054,34 +2054,43 @@ async def test_first_check_ranking_keeps_full_hosts_only_inside_the_packing_line
 async def test_pending_upload_extends_a_check_hold_and_records_the_wait(
     http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, seconds: float,
 ) -> None:
-    since = datetime.now(UTC)
+    since = coordinator.clock()
     token = await save_repeat(http, cache, pending=True)
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
     coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
-    start = asyncio.get_running_loop().time()
-    await submit_as(http, "edit", "repeat")
-    away = asyncio.create_task(claim(
-        http, worker="away", host=asdict(make_host_report("away")), wait_s=10,
-    ))
+    batch_id = await submit_as(http, "edit", "repeat")
+    async with coordinator.engine.connect() as conn:
+        ready_at = await conn.scalar(sa.select(records.action_ready).where(records.action_batch == batch_id))
+    assert ready_at is not None
+    now = ready_at + timedelta(seconds=seconds)
+    away_host = asdict(make_host_report("away"))
+    away = asyncio.create_task(claim(http, worker="away", host=away_host, wait_s=10))
     try:
-        await asyncio.sleep(seconds)
+        await wait_until(lambda: away.done() or bool(coordinator.claim_waiters), timeout=5)
         assert not away.done()
-        if seconds < 0.5:
+        hold_seconds = 0.5
+        if seconds < hold_seconds:
             await published(http, token)
+            assert await claim(http, worker="away-probe", host=away_host) is None
             assert not away.done()
+            now = ready_at + timedelta(seconds=hold_seconds)
             lease = await away
-            assert asyncio.get_running_loop().time() - start >= 0.5
+            expected_miss = "target_not_waiting"
         else:
             lease = await claim(http, worker="check", host={"id": "home"}, kind="check", host_workers=16)
-            assert lease["last_host"]
+            assert lease is not None and lease["last_host"]
             await published(http, token)
-        assert lease["theory"] == "pkg:repeat"
+            expected_miss = "held"
+        assert lease is not None and lease["theory"] == "pkg:repeat"
         cache.keys.add(ac_key("edit"))
         assert (await complete(http, lease["attempt_token"], result("edit", "built"))).is_success
         status = await coordinator.queue()
         assert status.locality.pending_held == 1
         assert status.locality.pending_held_ms_total >= int(seconds * 1000)
+        await set_attempt_wait(coordinator.engine, lease["attempt_token"], now - ready_at)
         summary = await coordinator.check_summary(since, datetime.now(UTC))
-        assert summary.misses == ({"target_not_waiting": 1} if seconds < 0.5 else {"held": 1})
+        assert summary.misses == {expected_miss: 1}
     finally:
         away.cancel()
         await asyncio.gather(away, return_exceptions=True)
