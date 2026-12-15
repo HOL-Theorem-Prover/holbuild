@@ -399,11 +399,8 @@ WITH RECURSIVE {outlines}walk(batch_id, root, input_key, distance, generation, o
 # ``remaining_deps``. An action's generation is its longest chain of running actions claimed ahead and without an
 # outline, down from one of generation 0: one that waits for no parent or published its outline. Candidates of the same
 # depth whose unfinished parents all published their outline come first, since they start at once. CLAIM_AHEAD_ACTION
-# checks the rule itself under the batch's lock. Every read is by key, whatever the planner guesses of a batch inserted
-# since its last statistics: the few actions waiting ahead are read once with their parents, which the generations are
-# matched against; each running parent's children are read from its edges; and each child's row is read alone. A join of
-# the children with actions was once planned per waiting action of every batch, rereading all the children for each:
-# seconds per read when a large batch arrived.
+# checks the rule itself under the batch's lock. Aggregate the running edges before looking up children by key.
+# Keep the waiting-state predicate outside the child lookup so a fresh batch cannot cause a scan per child.
 AHEAD_CANDIDATES = sa.text(f"""
 WITH RECURSIVE outlined AS MATERIALIZED ({OUTLINED_LEASES}), capped AS MATERIALIZED (
     SELECT b.id, b.priority, (
@@ -431,26 +428,28 @@ WITH RECURSIVE outlined AS MATERIALIZED ({OUTLINED_LEASES}), capped AS MATERIALI
     FROM generations g JOIN waiting_ahead w ON w.batch_id = g.batch_id AND g.input_key = ANY(w.parents)
     WHERE CAST(:depth AS integer) IS NULL OR g.generation < :depth
 ), running AS MATERIALIZED (
-    SELECT batch_id, input_key FROM generations GROUP BY batch_id, input_key
+    SELECT batch_id, input_key, (batch_id, input_key) IN (SELECT batch_id, input_key FROM outlined) AS outlined
+    FROM generations GROUP BY batch_id, input_key
     HAVING CAST(:depth AS integer) IS NULL OR max(generation) < :depth
 ), children AS MATERIALIZED (
-    SELECT r.batch_id, count(*) AS running_parents,
-    count(*) FILTER (WHERE (r.batch_id, r.input_key) IN (SELECT batch_id, input_key FROM outlined)) AS outlined_parents, (
-        SELECT a FROM actions a WHERE a.batch_id = r.batch_id AND a.input_key = e.input_key
-    ) AS a
-    FROM running r CROSS JOIN LATERAL unnest(ARRAY(
+    SELECT r.batch_id, e.input_key, count(*) AS running_parents, bool_and(r.outlined) AS outlined
+    FROM running r CROSS JOIN LATERAL (
         SELECT e.input_key FROM edges e WHERE e.batch_id = r.batch_id AND e.parent_key = r.input_key
-    )) AS e(input_key)
+        OFFSET 0
+    ) AS e
     GROUP BY r.batch_id, e.input_key
 )
-SELECT (c.a).batch_id, (c.a).input_key, (c.a).tier, b.priority, (c.a).critical_depth, (c.a).descendant_count,
-    c.outlined_parents = c.running_parents AS outlined, (c.a).spec_sha256
+SELECT c.batch_id, c.input_key, a.tier, b.priority, a.critical_depth, a.descendant_count, c.outlined, a.spec_sha256
 FROM children c JOIN ahead_batches b ON b.id = c.batch_id
-WHERE (c.a).state = 'waiting' AND (c.a).class = 'build' AND (c.a).ahead <> 'abandoned'
-AND (c.a).remaining_deps = c.running_parents AND (b.under_cap OR c.outlined_parents = c.running_parents)
-AND ((c.a).input_key, (c.a).spec_sha256) NOT IN {LEASED_SPECS}
-ORDER BY b.priority DESC, (c.a).critical_depth DESC, (c.a).descendant_count DESC,
-    c.outlined_parents = c.running_parents DESC, (c.a).theory, (c.a).input_key
+CROSS JOIN LATERAL (
+    SELECT a.state, a.tier, a.critical_depth, a.descendant_count, a.spec_sha256, a.theory
+    FROM actions a WHERE a.batch_id = c.batch_id AND a.input_key = c.input_key
+    AND a.class = 'build' AND a.ahead <> 'abandoned' AND a.remaining_deps = c.running_parents
+    OFFSET 0
+) AS a
+WHERE a.state = 'waiting' AND (b.under_cap OR c.outlined)
+AND (c.input_key, a.spec_sha256) NOT IN {LEASED_SPECS}
+ORDER BY b.priority DESC, a.critical_depth DESC, a.descendant_count DESC, c.outlined DESC, a.theory, c.input_key
 """)
 
 # Lock the best of a batch's candidates ``keys`` of ``tier`` that may still be claimed ahead, but not one whose key
