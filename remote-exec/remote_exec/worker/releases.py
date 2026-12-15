@@ -359,7 +359,7 @@ class Releases:
                 if check is None:
                     process.wait()
                 else:
-                    self._communicate(process, check, None)
+                    self._communicate(process, check)
                 if process.returncode:
                     raise subprocess.CalledProcessError(process.returncode, process.args)
         finally:
