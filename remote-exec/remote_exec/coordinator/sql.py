@@ -399,8 +399,8 @@ WITH RECURSIVE {outlines}walk(batch_id, root, input_key, distance, generation, o
 # ``remaining_deps``. An action's generation is its longest chain of running actions claimed ahead and without an
 # outline, down from one of generation 0: one that waits for no parent or published its outline. Candidates of the same
 # depth whose unfinished parents all published their outline come first, since they start at once. CLAIM_AHEAD_ACTION
-# checks the rule itself under the batch's lock. Aggregate the running edges before looking up children by key.
-# Keep the waiting-state predicate outside the child lookup so a fresh batch cannot cause a scan per child.
+# checks the rule itself under the batch's lock. Keep the waiting-state predicate outside the child lookup so a
+# fresh batch cannot cause a scan per child.
 AHEAD_CANDIDATES = sa.text(f"""
 WITH RECURSIVE outlined AS MATERIALIZED ({OUTLINED_LEASES}), capped AS MATERIALIZED (
     SELECT b.id, b.priority, (
@@ -447,7 +447,7 @@ CROSS JOIN LATERAL (
     AND a.class = 'build' AND a.ahead <> 'abandoned' AND a.remaining_deps = c.running_parents
     OFFSET 0
 ) AS a
-WHERE a.state = 'waiting' AND (b.under_cap OR c.outlined)
+WHERE a.state = 'waiting'
 AND (c.input_key, a.spec_sha256) NOT IN {LEASED_SPECS}
 ORDER BY b.priority DESC, a.critical_depth DESC, a.descendant_count DESC, c.outlined DESC, a.theory, c.input_key
 """)
