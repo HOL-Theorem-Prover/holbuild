@@ -1897,6 +1897,24 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           if Checkpoints.file_exists (marker "finishing") orelse child_done () then ()
           else (check_cancelled (); Scheduling.ahead_pause (); await_preload ())
         val arrived = ref ([] : string list)
+        val staged_manifests = ref (Binarymap.mkDict String.compare)
+        fun staged_cutoff () =
+          let
+            val resident_manifest = Inputs.resident_manifests root (Inputs.theory_spec_deps spec)
+                                      [Inputs.Resident.snapshot (!resident)]
+            fun known_manifest path =
+              case Binarymap.peek (!staged_manifests, path) of
+                  SOME staged =>
+                    SOME (LocalBuild.lines_of
+                            (Base.read_text (if Checkpoints.file_exists staged then staged
+                                             else Base.hfs_remapped_path staged)))
+                | NONE => resident_manifest path
+          in
+            Run.spec_early_cutoff_with
+              {dep_hashes = Run.dep_hashes_with hash_of hash_of,
+               skip_loaded = {base_loaded = !base_loaded, follow = true, known_manifest = known_manifest}}
+              root spec
+          end
         (* Restores the entry KEY of a late parent, its own or its outline's,
            in DIR: true if it records the parents the root has. *)
         fun restore_late dir ({target, stem, ...} : {target : string, stem : string, key : string}) key =
@@ -1944,6 +1962,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             record (base ^ ".dat") (Checkpoints.hol_dat_hash (staged ^ ".dat"));
             List.app (fn suffix => record (base ^ suffix) (Base.dependency_file_hash root (staged ^ suffix)))
               Inputs.Resident.hashed_suffixes;
+            (* The root can still hold the child's stand-ins. *)
+            List.app (fn suffix => staged_manifests := Binarymap.insert (!staged_manifests, base ^ suffix, staged ^ suffix))
+              [".ui", ".uo"];
             List.app copy [".dat", ".sig", ".sml", ".tr.gz"]
           end
         fun arrive_from dir ({stem, key, ...} : {target : string, stem : string, key : string}) =
@@ -2032,21 +2053,14 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                late
              handle e => (phases := ("finalswait", !finals_waited) :: !phases; raise e);
              phases := ("finalswait", !finals_waited) :: ("outlined", LargeInt.fromInt (length (!outlined))) :: !phases;
-             Run.spec_early_cutoff_with
-               {dep_hashes = Run.dep_hashes_with hash_of hash_of,
-                skip_loaded = {base_loaded = !base_loaded, follow = false, known_manifest = fn _ => NONE}}
-               root spec)
+             staged_cutoff ())
         fun continue_ahead () =
           let
             val cutoff =
               (wait_until (fn () => Checkpoints.file_exists (marker "base-loaded")) (Time.fromMilliseconds 50);
                Scheduling.publish_ahead_stand_ins marker stand_in late;
                wait_until poll Modules.ahead_poll_interval;
-               (* The late parents' manifests in the root are stand-ins. *)
-               Run.spec_early_cutoff_with
-                 {dep_hashes = Run.dep_hashes_with hash_of hash_of,
-                  skip_loaded = {base_loaded = !base_loaded, follow = false, known_manifest = fn _ => NONE}}
-                 root spec)
+               staged_cutoff ())
             val built_action =
               Inputs.spec_theory_action root spec (Run.cutoff_context spec cutoff)
             val _ = note_heap_key_inputs tc spec cutoff built_action

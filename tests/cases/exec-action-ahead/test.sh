@@ -25,7 +25,7 @@ trap 'cleanup "$?"' EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src"
+mkdir -p "$project/src/parents"
 cat > "$project/holproject.toml" <<TOML
 $(write_schema2_prelude)
 [project]
@@ -38,7 +38,7 @@ members = ["src"]
 [actions.GTheory]
 deps = ["ATheory"]
 TOML
-cat > "$project/src/AScript.sml" <<'SML'
+cat > "$project/src/parents/AScript.sml" <<'SML'
 Theory A
 Ancestors bool
 
@@ -94,7 +94,8 @@ QED
 SML
 write_action_theorem "$project" C B c_thm 'ACCEPT_TAC b_thm'
 # J is two generations ahead of A: its parent B is built ahead of A too.
-write_action_theorem "$project" J B j_thm 'ACCEPT_TAC b_thm'
+# B loads A transitively before J's own preload of A.
+write_action_theorem "$project" J 'B A' j_thm 'ACCEPT_TAC b_thm'
 # D records an ML dependency its source doesn't name literally, so the
 # manifest predicted for it misses one its load evaluates.
 cat > "$project/src/DScript.sml" <<'SML'
@@ -120,7 +121,7 @@ Ancestors bool
 
 val _ =
   let val (root, _) = Substring.position "/.holbuild/stage/" (Substring.full (OS.FileSys.getDir ()))
-  in Meta.load (Substring.string root ^ "/.holbuild/obj/src/ATheory") end
+  in Meta.load (Substring.string root ^ "/.holbuild/obj/src/parents/ATheory") end
 
 Theorem g_thm:
   T /\ T
@@ -215,7 +216,7 @@ mv "$tmpdir/bundle-A" "$tmpdir/remote/cas/$bundle_A"
 # at the end of its preload, then loads it from its script, and the one two
 # generations ahead, whose parent B builds ahead of A meanwhile.
 worker_start ahead "$spec_B" --ahead-parent "$key_A:$spec_A"
-worker_start ahead2 "$spec_J" --ahead-parent "$key_B:$spec_B" --ahead-parent "$key_A:$spec_A"
+worker_start ahead2 "$spec_J" --share-heaps --ahead-parent "$key_B:$spec_B" --ahead-parent "$key_A:$spec_A"
 worker_start ahead-lib "$spec_F" --ahead-parent "$key_A:$spec_A"
 worker_start ahead-order "$spec_G" --ahead-parent "$key_A:$spec_A"
 worker_start ahead-fails "$spec_K" --ahead-parent "$key_A:$spec_A"
@@ -240,6 +241,17 @@ for name in ahead ahead-lib ahead-order ahead2; do
     echo "no holload for the child loaded ahead:" >&2; cat "$tmpdir/$name.result" >&2; exit 1
   }
 done
+# An edit check in the same action root can resume from J's load-ahead heap.
+cp "$project/src/JScript.sml" "$tmpdir/JScript.sml"
+write_action_theorem "$project" J 'B A' j_thm 'ALL_TAC >> ACCEPT_TAC b_thm'
+exec_action_client action-spec --upload --check-only JTheory > "$tmpdir/check-j.batch"
+spec_check_j=$(action_field "$tmpdir/check-j.batch" ahead:JTheory 4)
+mv "$tmpdir/JScript.sml" "$project/src/JScript.sml"
+run_exec_action_worker check-j "$tmpdir/worker-ahead2" "$spec_check_j" "$tmpdir/cwd-ahead2" --share-heaps
+expect check-j 0
+require_grep 'restored shared deps-loaded heap' "$tmpdir/check-j.log"
+require_grep 'from: deps-loaded checkpoint' "$tmpdir/check-j.log"
+
 # holload leaves out the wait for the late parent, seconds here.
 holload_ms=$(exec_action_phase_ms ahead-order holload)
 aheadwait_ms=$(exec_action_phase_ms ahead-order aheadwait)
@@ -379,12 +391,35 @@ run_exec_action_in_worker_dir plain-b "$spec_B"
 expect plain-b 0 "status=built"
 run_exec_action_in_worker_dir plain-g "$spec_G"
 expect plain-g 0 "status=built"
-run_exec_action_in_worker_dir plain-j "$spec_J"
+# The heap key hashes absolute preload paths, so keep J's action root path.
+mv "$tmpdir/worker-ahead2" "$tmpdir/ahead-j-cache"
+link_hol_toolchain_cache "$tmpdir/worker-ahead2"
+run_exec_action_worker plain-j "$tmpdir/worker-ahead2" "$spec_J" "$tmpdir/cwd-ahead2" --share-heaps
 expect plain-j 0 "status=built"
+expect_equal_exec_action_phases ahead2 plain-j heapdepsout heapskipn heaploads heapdepskey
 for key in "$key_B" "$key_G" "$key_J"; do
   ac=$(exec_action_cache_key "$key")
   cmp "$first_remote/ac/$ac" "$tmpdir/remote2/ac/$ac"
 done
+
+# Conversely, loading ahead of B finds J's plain heap before joining.
+write_action_theorem "$project" J 'B A' j_thm 'ALL_TAC >> ACCEPT_TAC b_thm'
+exec_action_client action-spec --upload JTheory > "$tmpdir/edit-j.batch"
+spec_edit_j=$(action_field "$tmpdir/edit-j.batch" ahead:JTheory 4)
+mv "$tmpdir/remote2/ac/$ac_B" "$tmpdir/ac-B"
+worker_start ahead2 "$spec_edit_j" --share-heaps --ahead-parent "$key_B:$spec_B"
+await_marker ahead2 waiting-BTheory
+mv "$tmpdir/ac-B" "$tmpdir/remote2/ac/$ac_B"
+worker_wait ahead2
+expect ahead2 0 status=built
+ahead_phases ahead2
+require_grep 'loading ahead found a build to reuse; building plain' "$tmpdir/ahead2.log"
+[[ $(grep -c '^holbuild shared-heap lookup theory=ahead:JTheory .* result=hit$' "$tmpdir/ahead2.log") == 2 ]] || {
+  echo "J did not hit its shared heap in both lookups" >&2
+  cat "$tmpdir/ahead2.log" >&2
+  exit 1
+}
+require_grep 'from: deps-loaded checkpoint' "$tmpdir/ahead2.log"
 
 # The heap is shared at the first wait step that has to wait, and only there:
 # Z waits for X, then for Y, which arrives only after Z waits for it.  Only
