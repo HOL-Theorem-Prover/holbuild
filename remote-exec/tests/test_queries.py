@@ -29,8 +29,11 @@ import httpx
 import pytest
 import pytest_asyncio
 import sqlalchemy as sa
-from conftest import upgrade
-from helpers import FakeCache, SqlParameter, ac_key, complete, explain, input_key, lease_tokens, result, spec, sql_listener
+from conftest import single_action_statistics, upgrade
+from helpers import (
+    FakeCache, SqlParameter, ac_key, batch_text, complete, explain, gate_dag, input_key, lease_tokens, result, spec,
+    sql_listener,
+)
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
@@ -40,6 +43,7 @@ from remote_exec.coordinator import call_queries as calls
 from remote_exec.coordinator import calls as call_service
 from remote_exec.coordinator import records as r
 from remote_exec.coordinator import sql
+from remote_exec.formats import parse_batch
 
 # The shape of a gate batch: its actions, the first ROOTS of which have no parents, and each later one up to FAN
 # parents among those before it (about 85,000 edges).
@@ -914,6 +918,64 @@ async def test_revocation_traverses_only_ahead_descendants_of_each_root(remote_e
             else (key(i), state, ahead[i], int(state in ("done", "running")))
             for i, state in enumerate(states)
         )
+
+
+@pytest.mark.parametrize("nested_loops", [False, True], ids=["default", "nested-loops"])
+async def test_ready_claim_reads_only_the_winning_actions_parents(
+    coordinator: Coordinator, nested_loops: bool,
+) -> None:
+    dag = gate_dag()
+    async with single_action_statistics(coordinator):
+        active = await coordinator.submit(parse_batch(batch_text([f"lease-{i}" for i in range(512)])), "default")
+        batch = await coordinator.submit(parse_batch(batch_text(dag.actions, dag.edges)), "default")
+        async with coordinator.engine.begin() as conn:
+            running = (
+                sa.update(r.actions).where(r.action_batch == active).values(state="running")
+                .returning(r.action_key).cte("running")
+            )
+            await conn.execute(r.leases.insert().from_select(
+                [r.lease_token, r.lease_batch, r.lease_key, r.lease_worker, r.lease_expiry],
+                sa.select(sa.func.gen_random_uuid(), sa.literal(active), running.c.input_key,
+                          running.c.input_key, sa.func.now() + timedelta(minutes=5)),
+            ))
+            await conn.exec_driver_sql("ANALYZE edges")
+        ready = (
+            sa.select(r.action_key).where(r.action_batch == batch, r.action_state == "ready")
+            .order_by(r.action_depth.desc(), r.action_descendants.desc(), r.action_theory, r.action_key).limit(14)
+        )
+        async with coordinator.engine.begin() as blockers:
+            roots = list(await blockers.scalars(ready))
+            await blockers.execute(sa.select(r.action_key).where(
+                r.action_batch == batch, r.action_key.in_(roots[:-1]),
+            ).with_for_update())
+            async with coordinator.engine.begin() as conn:
+                await check_ready_claim_plan(conn, batch, "standard", roots[-1], nested_loops=nested_loops)
+        child = dag.edges[0][0]
+        parents = [input_key(parent) for action, parent in dag.edges if action == child]
+        async with coordinator.engine.begin() as conn:
+            await conn.execute(sa.update(r.actions).where(
+                r.action_batch == batch, r.action_key.in_(parents),
+            ).values(state="done", finished_at=sa.func.now() - timedelta(seconds=7)))
+            await conn.execute(sa.update(r.actions).where(
+                r.action_batch == batch, r.action_key == input_key(child),
+            ).values(state="ready", tier="high", remaining_deps=0, critical_depth=1, ready_at=sa.func.now()))
+            age = await check_ready_claim_plan(conn, batch, "high", input_key(child), nested_loops=nested_loops)
+            assert age == pytest.approx(7)
+
+
+async def check_ready_claim_plan(
+    conn: sa.ext.asyncio.AsyncConnection, batch: UUID, tier: str, expected: str, *, nested_loops: bool,
+) -> float:
+    if nested_loops:
+        await conn.execute(sa.select(sa.func.set_config("enable_hashjoin", "off", True)))
+        await conn.execute(sa.select(sa.func.set_config("enable_mergejoin", "off", True)))
+    params = {"batch_id": batch, "class": "build", "tier": tier, "taken": []}
+    plan = await explain(conn, sql.CLAIM_ACTION, params, buffers=True)
+    assert plan.plan.rows_handled() < 2_000, plan
+    assert plan.plan.hit_blocks + plan.plan.read_blocks < 6_000, plan
+    claimed = await sql.lock_ready_action(conn, batch, tier, "build", [])
+    assert claimed is not None and claimed.input_key == expected and claimed.ready_s is not None
+    return claimed.ready_s
 
 
 @pytest.fixture

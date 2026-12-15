@@ -1,4 +1,10 @@
-structure HolbuildTar =
+structure HolbuildTar : sig
+  exception Error of string
+  val checked_names: string -> string list
+  val create: {archive_path: string, excludes: string list, hard_dereference: bool, sources: (string * string list) list} -> unit
+  val extract: {archive_path: string, destination: string} -> unit
+  val extract_members: {archive_path: string, destination: string, members: string list} -> unit
+end =
 struct
 
 exception Error of string

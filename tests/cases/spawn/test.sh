@@ -17,7 +17,8 @@ val root =
     | NONE => raise Fail "HOLBUILD_ROOT not set";
 
 val _ = OS.FileSys.chDir root;
-use "sml/holbuild-script.sml";
+open Thread;
+use "sml/spawn.sml";
 
 fun fail message = (TextIO.output (TextIO.stdErr, message ^ "\n");
                     OS.Process.exit OS.Process.failure)
@@ -58,7 +59,7 @@ val _ = assert "large output is read completely" (size (#output big) = 1000000)
 val _ = print "spawn tests passed\n"
 SML
 
-"${HOLBUILD_POLY:-poly}" < "$tmpdir/spawn-test.sml" > "$tmpdir/spawn-test.log" 2>&1 || {
+"${HOLBUILD_POLY:-poly}" -q --error-exit < "$tmpdir/spawn-test.sml" > "$tmpdir/spawn-test.log" 2>&1 || {
   cat "$tmpdir/spawn-test.log" >&2
   exit 1
 }
