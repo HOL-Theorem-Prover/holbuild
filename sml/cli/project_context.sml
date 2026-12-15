@@ -184,11 +184,10 @@ fun prepare_source_index phase_prefix resolution project =
   end
 
 (* A reset invalidates any source index prepared before taking the lock. *)
-fun reset_extra_output_roots resolution project require_exclusive =
+fun reset_extra_output_roots resolution project =
   time "extra_outputs.reset"
     (fn () => not (null (HolbuildBuildExecBase.reset_extra_output_roots project
-                           (HolbuildProjectGraph.resolve {project = project, resolution = resolution})
-                           require_exclusive)))
+                           (HolbuildProjectGraph.resolve {project = project, resolution = resolution}))))
 
 (* Plan again after an owner runs so dependencies and keys use the generated sources. *)
 fun build_generated_source_owners build components holdir index plan =

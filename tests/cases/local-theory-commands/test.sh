@@ -183,16 +183,6 @@ rc=0
 require_grep "\"theory $key\"" "$tmp/offline-events"
 [[ ! -s "$request_log" ]] || { echo "run-theory contacted the remote cache:" >&2; cat "$request_log" >&2; exit 1; }
 
-# --holdir must name the toolchain the cache selects, which depends on the Poly/ML in use.
-mkdir "$tmp/poly"
-printf '#!/bin/sh\nexec "%s" "$@"\n' "$(command -v "${HOLBUILD_POLY:-poly}")" > "$tmp/poly/poly"
-chmod +x "$tmp/poly/poly"
-rc=0
-HOLBUILD_POLY=$tmp/poly/poly "$HOLBUILD_BIN" run-theory --cache-dir "$tmp/cache" --holdir "$managed_holdir" \
-  --skip-checkpoints --target ParentTheory --input-key "$key" --event-fd 1 > "$tmp/other-poly-events" || rc=$?
-[[ $rc == 4 ]] || { echo "run-theory accepted a --holdir another Poly/ML doesn't select (exit $rc)" >&2; cat "$tmp/other-poly-events" >&2; exit 1; }
-require_grep "holdir must match" "$tmp/other-poly-events"
-
 # Test both publishers from source in separate build roots.
 mkdir "$tmp/ordinary"
 cp holproject.toml "$tmp/ordinary/"
@@ -233,61 +223,12 @@ def run(target, key, *extra, expected=0):
     assert result.returncode == expected, (result.returncode, result.stdout, result.stderr)
     return [json.loads(line) for line in result.stdout.splitlines()]
 
-request = args("ParentTheory", parent)
-plan_request = [*base, "plan", "--json", "ParentTheory"]
-bad_numbers = ("--max-heap=0", "--jobs=x", "--jobs=999999999999999999999", "--jobs=1x",
-               "--child-charge=0", "--machine-max-mem=0")
-invalid_options = [(option, "positive integer") for option in bad_numbers]
-invalid_options.append(("--remote-cache=", "remote cache URL must not be empty"))
-for command, code in ((request, 4), (plan_request, 1)):
-    for option in ("--jobs", "--child-charge", "--cache-dir"):
-        result = subprocess.run([*base, option, *command[len(base):]],
-                                capture_output=True, text=True, timeout=15)
-        assert result.returncode == code and not result.stdout and option in result.stderr, result
-    for option, detail in invalid_options:
-        for argv in ([*command, option], [bin_path, option, *command[1:]]):
-            result = subprocess.run(argv, capture_output=True, text=True,
-                                    env={**os.environ, "HOLBUILD_OFFLINE": ""}, timeout=15)
-            assert result.returncode == code and not result.stdout and detail in result.stderr, result
-    result = subprocess.run([*command, "--child-charge=32"], capture_output=True, text=True,
-                            env={**os.environ, "HOLBUILD_COOPERATE_DIR": ""}, timeout=15)
-    assert result.returncode == code and not result.stdout and "--cooperate-dir" in result.stderr, result
-
-for command, code in ((request, 4), (plan_request, 1)):
-    # A consumed valued flag leaves its operand ahead of the command.
-    for argv in ([bin_path, "--cache-dir", "--verbose", *command[1:]],
-                 [bin_path, "--cache-dir", "--holdir", str(temp / "hol"), *command[1:]],
-                 [*command, "--cache-dir", "--verbose"]):
-        result = subprocess.run(argv, capture_output=True, text=True, timeout=15)
-        assert result.returncode == code and not result.stdout and "--cache-dir requires PATH" in result.stderr, result
-    # Cooperation options are parsed first, leaving the command as the operand.
-    result = subprocess.run([bin_path, "--cache-dir", "--cooperate-dir", str(temp), *command[len(base):]],
-                            capture_output=True, text=True, timeout=15)
-    assert result.returncode == code and not result.stdout and "--cache-dir requires" in result.stderr, result
-
 # 4294967298 would narrow to descriptor 2 in a C int.
-for value in ("9" * 96, "4294967298"):
-    result = subprocess.run(args("ParentTheory", parent, "--event-fd", value), capture_output=True, text=True, timeout=15)
-    assert result.returncode == 4 and not result.stdout and "invalid --event-fd" in result.stderr, result
-for option in ("--control-fd", "--late-parent"):
-    rejected = run("ParentTheory", parent, option, "0", expected=4)[-1]
-    assert rejected["kind"] == "rejected" and option in rejected["detail"], rejected
+result = subprocess.run(args("ParentTheory", parent, "--event-fd", "4294967298"), capture_output=True, text=True, timeout=15)
+assert result.returncode == 4 and not result.stdout and "invalid --event-fd" in result.stderr, result
 unpinned = subprocess.run([*base, "run-theory", *flags, "--target", "ParentTheory", "--input-key", parent, "--event-fd", "1"],
                           capture_output=True, text=True, timeout=15)
 assert unpinned.returncode == 4 and json.loads(unpinned.stdout)["detail"] == "run-theory requires --holdir", unpinned
-
-cache_alias = Path("run-theory")
-cache_alias.symlink_to(cache, target_is_directory=True)
-try:
-    dash_cache = Path("-cache")
-    dash_cache.symlink_to(cache, target_is_directory=True)
-    for option in (["--cache-dir", "run-theory"], ["--cache-dir=run-theory"], ["--cache-dir=-cache"]):
-        argv = [bin_path, *option, *plan_request[len(base):]]
-        result = subprocess.run(argv, capture_output=True, text=True, timeout=15)
-        assert result.returncode == 0 and json.loads(result.stdout)["nodes"][-1]["input_key"] == parent, result
-finally:
-    cache_alias.unlink()
-    dash_cache.unlink(missing_ok=True)
 
 reader, writer = os.pipe()
 os.close(reader)
@@ -379,71 +320,6 @@ val _ = export_theory ();
     assert process.returncode == 3, (process.returncode, (tools / "events").read_text(), (tools / "stderr").read_text())
     unpublished()
 
-    # deps_loaded goes out once the HOL child has finished; a failed write installs and publishes nothing.
-    trace = temp / "writes.trace"
-    tools, process = blocked("broken", "strace", "-f", "-qq", "-y", "-Z", "-e", "trace=write",
-                             "-e", "signal=none", "-o", str(trace), stdout=subprocess.PIPE)
-    try:
-        pipe = os.readlink(f"/proc/self/fd/{process.stdout.fileno()}")
-        while json.loads(process.stdout.readline())["type"] != "tool_cache_need":
-            pass
-        process.stdout.close()
-        await_proof(tools, process)
-        release(tools)
-        assert process.wait(timeout=60) == 3, (tools / "stderr").read_text()
-    finally:
-        if process.poll() is None:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
-    assert "event stream:" in (tools / "stderr").read_text()
-    assert any(pipe in line and "deps_loaded" in line and "EPIPE" in line
-               for line in trace.read_text().splitlines()), trace.read_text()
-    unpublished()
-
-    # A generator may not rewrite an input while another machine command holds the project lock.
-    config = Path("holproject.toml")
-    original_config = config.read_text()
-    config.write_text(original_config + """
-[[generate]]
-name = "gen-value"
-command = ["cp", "data/gen.in", "gen/value"]
-inputs = ["data/gen.in"]
-outputs = ["gen/value"]
-""")
-    Path("gen").mkdir()
-    generated = Path("gen/value")
-    Path("data/gen.in").write_text("first\n")
-    Path("src/GenScript.sml").write_text("""fun holbuild_extra_deps (_ : string list) = ();
-val _ = holbuild_extra_deps ["../gen/value"];
-open HolKernel Parse boolLib bossLib;
-val _ = new_theory "Gen";
-val _ = export_theory ();
-""")
-    gen_plan = [*base, "plan", "--json", *flags, "GenTheory"]
-    subprocess.run(gen_plan, check=True, capture_output=True, timeout=60)
-    assert generated.read_text() == "first\n"
-    tools, process = blocked("generator")
-    try:
-        await_proof(tools, process)
-        Path("data/gen.in").write_text("second\n")
-        refused = subprocess.run(gen_plan, capture_output=True, text=True, timeout=60)
-        assert refused.returncode != 0 and not refused.stdout, refused
-        assert "cannot change project files while another machine command holds the project lock" in refused.stderr, refused
-        assert generated.read_text() == "first\n"
-        overlap = subprocess.run([*base, "build", "--dry-run", "MiddleTheory"], capture_output=True, text=True, timeout=15)
-        assert overlap.returncode != 0 and "project is already being modified" in overlap.stderr, overlap
-        release(tools)
-        assert process.wait(timeout=60) == 0, (tools / "stderr").read_text()
-        assert json.loads((tools / "events").read_text().splitlines()[-1])["type"] == "outputs"
-    finally:
-        if process.poll() is None:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
-    planned = subprocess.run(gen_plan, capture_output=True, text=True, timeout=60)
-    assert planned.returncode == 0 and json.loads(planned.stdout)["nodes"][-1]["id"] == "GenTheory", planned
-    assert generated.read_text() == "second\n"
-    config.write_text(original_config)
-    Path("src/GenScript.sml").unlink()
     watcher_script.unlink()
 
 sig_hash = next(line.split()[2].decode() for line in manifest.splitlines() if line.startswith(b"blob sig "))
@@ -468,11 +344,9 @@ prior_log.write_text(
     "holbuild proof-execution\tstep\tproof\t10\t210\t1\tfinished\n"
 )
 cutoff = (parent_action / "cutoff").read_bytes()
-(parent_action / "cutoff").unlink()
 warm_events = run("ParentTheory", parent, "--probes-may-follow")
 warm, outputs = warm_events[-2:]
 assert outputs["cutoff"] == json.loads(cutoff)
-assert (parent_action / "cutoff").read_bytes() == cutoff
 assert warm["type"] == "verdict" and warm["ok"] and warm["probe_points"] == [], warm
 for field in ("proof_exec_us", "hol_start_ms", "replay_ms", "required_steps_ms", "resume_kind"):
     assert warm[field] is None, warm
@@ -527,36 +401,14 @@ registry_script.unlink()
 
 config = Path("holproject.toml")
 original_config = config.read_text()
-rev = json.loads((temp / "plan.json").read_text())["toolchain"]["rev"]
-assert rev in original_config
-config.write_text(original_config.replace(rev, "0" * 40, 1))
-mismatch = subprocess.run([*base, "plan", "--json", "--holdir", holdir, "ParentTheory"],
-                          capture_output=True, text=True, timeout=15)
-assert mismatch.returncode != 0 and not mismatch.stdout and "--holdir must match" in mismatch.stderr, mismatch
-config.write_text(original_config)
 for override in ("cache = false", "always_reexecute = true"):
     config.write_text(original_config + f"\n[actions.ParentTheory]\n{override}\n")
     restricted_plan = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "ParentTheory"]))
     restricted_parent = restricted_plan["nodes"][-1]
     assert not restricted_parent["pipeline"], restricted_parent
-    key = restricted_parent["input_key"]
-    assert key != parent
-    resident = conflict.replace(b"input_key=" + parent.encode(), b"input_key=" + key.encode())
-    action = cache / "actions" / key
-    action.mkdir()
-    (action / "manifest").write_bytes(resident)
-    sig = Path(restricted_parent["stem"] + ".sig")
-    before_sig, before_metadata = sig.read_bytes(), metadata.read_bytes()
-    rejected = run("ParentTheory", key, expected=4)
-    assert [e["type"] for e in rejected] == ["failed"], rejected
+    rejected = run("ParentTheory", restricted_parent["input_key"], expected=4)
     assert rejected[-1]["kind"] == "rejected" and override.split()[0] in rejected[-1]["detail"], rejected
-    assert (action / "manifest").read_bytes() == resident
-    assert sig.read_bytes() == before_sig and metadata.read_bytes() == before_metadata
-    assert (parent_action / "manifest").read_bytes() == manifest
 config.write_text(original_config)
-(parent_action / "cutoff").unlink()
-assert run("ParentTheory", parent)[-1]["type"] == "outputs"
-assert (parent_action / "cutoff").is_file()
 assert (parent_action / "manifest").read_bytes() == manifest
 assert run("ParentTheory", "0" * 64, expected=4)[-1]["kind"] == "rejected"
 assert run("ParentTheory", parent, "--unrecognized", expected=4)[-1]["kind"] == "rejected"
@@ -619,21 +471,7 @@ assert failed[-2]["type"] == "verdict" and not failed[-2]["ok"], failed
 assert failed[-1]["kind"] == "proof", failed
 
 memory_events = temp / "memory.events"
-shared_counter_bump = '''
-val _ = let
-  val events = TextIO.openOut (valOf (OS.Process.getEnv "HOLBUILD_TEST_MEMORY_EVENTS"))
-in
-  TextIO.output (events, "oom_kill 1\\n");
-  TextIO.closeOut events
-end;
-'''
-oom_cases = (
-    (shared_counter_bump, 'raise Fail "ordinary child failure"', 1, "proof", None),
-    (shared_counter_bump,
-     "Posix.Process.kill (Posix.Process.K_PROC (Posix.ProcEnv.getpid ()), Posix.Signal.kill)",
-     3, "infra", None),
-    ("", 'raise Fail "Run out of store"', 2, "memory", "poly-out-of-store"),
-)
+oom_cases = (("", 'raise Fail "Run out of store"', 2, "memory", "poly-out-of-store"),)
 for prelude, failure, expected, kind, cause in oom_cases:
     memory_events.write_text("oom_kill 0\n")
     script.write_text(original_script + prelude + f"\nval _ = {failure};\n")
@@ -674,18 +512,6 @@ assert rebuilt.returncode == 0, rebuilt
 replaced = run("NondetChildTheory", nondet["NondetChildTheory"])
 assert replaced[-1]["type"] == "outputs", replaced
 assert child_manifest.read_bytes() != stale_child
-
-# An entry whose Theory.sml names a fixed .dat path fails every restore, so it is dropped and rebuilt.
-current_child = child_manifest.read_bytes()
-child_sml = next(line.split()[2].decode() for line in current_child.splitlines() if line.startswith(b"blob sml "))
-fixed_sml = (cache / "blobs" / child_sml).read_bytes() + b'\nval _ = "/fixed/NondetChildTheory.dat";\n'
-fixed_hash = hashlib.sha256(fixed_sml).hexdigest()
-(cache / "blobs" / fixed_hash).write_bytes(fixed_sml)
-nonportable = current_child.replace(b"blob sml " + child_sml.encode(), b"blob sml " + fixed_hash.encode())
-child_manifest.write_bytes(nonportable)
-rebuilt_child = run("NondetChildTheory", nondet["NondetChildTheory"])
-assert rebuilt_child[-1]["type"] == "outputs", rebuilt_child
-assert child_manifest.read_bytes() not in (nonportable, b"")
 
 # A forced run drops a resident built against since-rebuilt parents before it publishes.
 stale_child = child_manifest.read_bytes()

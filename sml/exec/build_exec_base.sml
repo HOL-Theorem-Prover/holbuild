@@ -1428,7 +1428,7 @@ fun drop_extra_output_records project packages =
    and drops its theories' ownership records, then records the identity of
    its source, last, so a reset cut short is redone.  The names of the
    packages whose roots it emptied. *)
-fun reset_extra_output_roots project graph require_exclusive =
+fun reset_extra_output_roots project graph =
   List.mapPartial
     (fn package =>
        case HolbuildProject.package_extra_output_root package of
@@ -1438,7 +1438,6 @@ fun reset_extra_output_roots project graph require_exclusive =
              else
                let val name = HolbuildProject.package_name package
                in
-                 require_exclusive ();
                  HolbuildRemoveTree.remove root;
                  if extra_output_registry_path_exists root then
                    raise Error ("could not empty the extra-output directory " ^ root)

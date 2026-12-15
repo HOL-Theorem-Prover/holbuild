@@ -1238,9 +1238,7 @@ fun materialize_theory_cache keep_checkpoints allow_timeout_discrepancy project 
        write_local_theory_manifests plan node metadata)
     val {proof_timeout, ...} = (install_cache_entry
            {theory_blob = install_blob (HolbuildCache.restore_blob root),
-            sml_text = fn hash => fn _ =>
-              if HolbuildCache.verify_blob root hash then Base.read_text (HolbuildCache.blob_path root hash)
-              else raise Base.Error ("cache blob missing or corrupt: " ^ hash),
+            sml_text = fn hash => fn dst => (copy_blob hash dst; Base.read_text dst),
             object = fn path => Base.link_or_copy_file path (Base.hfs_remapped_path path),
             refresh = fn () => HolbuildCache.touch_action root input_key}
            input_key subject entry

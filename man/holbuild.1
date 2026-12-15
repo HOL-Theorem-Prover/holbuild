@@ -134,7 +134,7 @@ input keys and direct theory dependencies. Each edge is an index into the
 node array. Each node's \fBtarget\fR boolean marks a requested or default
 target after expansion. The plan gives source and input paths relative to
 the checkout when they are inside it, and absolute paths for external inputs.
-Diagnostics go to standard error, including errors in global options.
+Diagnostics go to standard error.
 The machine plan rejects selected theories that generate discoverable SML sources
 and actions whose extra inputs include outputs from selected theories.
 The plan uses the HOL toolchain that the cache selects for the project pin,
@@ -194,8 +194,7 @@ Repeat
 to supply additional scratch files.
 Exit status is 0 for success, 1 for a final failure, 2 for HOL heap exhaustion,
 3 for a retryable failure or an interrupted run, and 4 for a rejected request.
-A child killed without a diagnostic gives exit status 3. A shared cgroup's
-OOM counter cannot identify the child that was killed.
+A child killed without a diagnostic gives exit status 3.
 .TP
 .B execution\-plan \fITHEORY\fR:[\fIKIND\fR:]\fINAME\fR
 Print the proof-step execution plan for a theorem or an explicit termination proof.

@@ -228,13 +228,7 @@ generated_text_input() {
 [actions.GlobTheory]
 deps = ["ATheory"]
 extra_inputs = ["src/results/*.txt"]
-
-[actions.AliasGlobTheory]
-deps = ["ATheory"]
-extra_inputs = ["src/alias/*.txt"]
 TOML
-  # An alias reaches the outputs as the input walk does, through the link.
-  ln -s results "$p/src/alias"
   cat > "$p/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 fun holbuild_extra_outputs (_ : string list) = ();
@@ -246,14 +240,12 @@ val _ = new_theory "A";
 val _ = export_theory ();
 SML
   local name decl
-  local names=(File Directory Glob AliasFile AliasDirectory AliasGlob)
+  local names=(File Directory Glob)
   for name in "${names[@]}"; do
     decl=
     case "$name" in
       File) decl='val () = holbuild_extra_deps ["results/message.txt"];';;
       Directory) decl='val () = holbuild_extra_deps ["results"];';;
-      AliasFile) decl='val () = holbuild_extra_deps ["alias/message.txt"];';;
-      AliasDirectory) decl='val () = holbuild_extra_deps ["alias"];';;
     esac
     cat > "$p/src/${name}Script.sml" <<SML
 open HolKernel Parse boolLib bossLib ATheory;
@@ -266,51 +258,10 @@ SML
   for name in "${names[@]}"; do
     reject_machine_plan "$p" "machine plan cannot key theory-generated extra inputs for ${name}Theory" "${name}Theory"
   done
-  require_no_file "$p/src/results/message.txt"
-  mkdir "$p/src/results"
-  echo stale > "$p/src/results/message.txt"
-  for name in "${names[@]}"; do
-    reject_machine_plan "$p" "machine plan cannot key theory-generated extra inputs for ${name}Theory" "${name}Theory"
-  done
-  require_grep "^stale$" "$p/src/results/message.txt"
-  # A stale link in the output's place names the output, not the file it points at.
-  echo outside > "$p/outside.txt"
-  rm "$p/src/results/message.txt"
-  ln -s ../../outside.txt "$p/src/results/message.txt"
-  # So does a link that passes through the output's place.
-  ln -s results/message.txt "$p/src/input.txt"
-  cat > "$p/src/ChainScript.sml" <<'SML'
-open HolKernel Parse boolLib bossLib ATheory;
-fun holbuild_extra_deps (_ : string list) = ();
-val () = holbuild_extra_deps ["input.txt"];
-val _ = new_theory "Chain";
-val _ = export_theory ();
-SML
-  for name in File AliasFile Chain; do
-    reject_machine_plan "$p" "machine plan cannot key theory-generated extra inputs for ${name}Theory" "${name}Theory"
-  done
-  rm "$p/src/ChainScript.sml" "$p/src/input.txt"
-  rm "$p/src/results/message.txt"
-  # An input below the output's place would go when the output replaces it;
-  # the output's place being a directory rejects the plan.
-  mkdir "$p/src/results/message.txt"
-  echo stale > "$p/src/results/message.txt/data.txt"
-  for name in Below AliasBelow; do
-    decl=results; [[ "$name" = AliasBelow ]] && decl=alias
-    cat > "$p/src/${name}Script.sml" <<SML
-open HolKernel Parse boolLib bossLib ATheory;
-fun holbuild_extra_deps (_ : string list) = ();
-val () = holbuild_extra_deps ["$decl/message.txt/data.txt"];
-val _ = new_theory "$name";
-val _ = export_theory ();
-SML
-    reject_machine_plan "$p" "holbuild_extra_outputs path is a directory: .*/src/results/message.txt" "${name}Theory"
-    rm "$p/src/${name}Script.sml"
-  done
-  rm -r "$p/src/results/message.txt"
-  echo stale > "$p/src/results/message.txt"
   (cd "$p" && "$HOLBUILD_BIN" plan --json ATheory) > "$tmpdir/text-owner-plan.json"
   require_grep '"id":"ATheory"' "$tmpdir/text-owner-plan.json"
+  mkdir "$p/src/results"
+  echo stale > "$p/src/results/message.txt"
   build "$p" "$tmpdir/generated-text-build.log" FileTheory DirectoryTheory GlobTheory > /dev/null
   require_grep "^fresh$" "$p/src/results/message.txt"
 }

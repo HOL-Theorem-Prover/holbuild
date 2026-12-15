@@ -1295,87 +1295,27 @@ fun extra_input_decls plan node =
     manifest @ declared
   end
 
-(* Linux's limit on the links one lookup follows. *)
-val max_link_hops = 40
-
-(* Where PATH resolves through symbolic links, dangling ones included, once
-   it exists; a cycle stays where it is.  Each link's target is resolved
-   from its directory's physical path. *)
-fun real_path path =
-  let
-    fun resolve 0 path = path
-      | resolve depth path =
-          FS.fullPath path handle OS.SysErr _ =>
-            let val parent = Path.dir path
-            in
-              if parent = path orelse parent = "" then path
-              else if (FS.isLink path handle OS.SysErr _ => false) then
-                let val target = FS.readLink path
-                in resolve (depth - 1) (if Path.isAbsolute target then target else Path.concat (resolve depth parent, target)) end
-              else Path.concat (resolve depth parent, Path.file path)
-            end
-  in
-    (* What is left to normalize past the existing prefix holds no links. *)
-    normalize_path (resolve max_link_hops path)
-  end
-
-(* Each physical slot PATH passes through on its way to a file: the slot
-   itself and every link it follows, each with its directory resolved, then
-   where the chain ends. *)
-fun link_slots path =
-  let
-    fun walk 0 _ slots = slots
-      | walk depth path slots =
-          let val slot = Path.concat (real_path (Path.dir path), Path.file path)
-          in
-            if (FS.isLink slot handle OS.SysErr _ => false) then
-              let val target = FS.readLink slot
-              in walk (depth - 1) (if Path.isAbsolute target then target else Path.concat (Path.dir slot, target)) (slot :: slots) end
-            else slot :: slots
-          end
-  in
-    real_path path :: walk max_link_hops path []
-  end
-
-(* Walks each declaration as the input hash does, following symbolic links, so an
-   alias of a selected theory's extra output is found as the output itself. *)
+(* A selected theory whose extra input names a selected theory's extra
+   output: directly, through a directory holding it or with a glob. *)
 fun generated_extra_input_consumer plan =
   let
     val selected = selected_nodes plan
     fun outputs node =
       if #kind (source_of node) = HolbuildSourceIndex.TheoryScript then
-        map (fn decl => let val path = extra_output_path node decl
-                        in Path.concat (real_path (Path.dir path), Path.file path) end)
-          (#extra_outputs (dependencies plan node))
+        map (normalize_path o extra_output_path node) (#extra_outputs (dependencies plan node))
       else []
     val files = List.concat (map outputs selected)
     fun inside dir path =
       if path = dir then SOME ""
-      else
-        let val prefix = if String.isSuffix "/" dir then dir else dir ^ "/"
-        in HolbuildKVCodec.strip_prefix prefix path end
+      else HolbuildKVCodec.strip_prefix (if String.isSuffix "/" dir then dir else dir ^ "/") path
     fun matches base decl =
-      let
-        val glob = path_has_glob decl
-        val root = normalize_path (if glob then base else if Path.isAbsolute decl then decl else Path.concat (base, decl))
-        val top = if glob then "" else decl
-        val {files = found, dirs} = walked_files_under root top
-        fun rel abs = case inside root abs of SOME inner => join top inner | NONE => top
-        (* A path names every slot an output could replace on its way to a file. *)
-        fun reaches (abs, rel) =
-          let fun output dir file =
-                case inside dir file of
-                    SOME inner =>
-                      not (List.exists (fn part => part = ".holbuild") (path_components inner)) andalso
-                      (not glob orelse HolbuildSourceIndex.glob_match decl (join rel inner))
-                  | NONE => false
-          in
-            List.exists (fn dir => List.exists (output dir) files) (link_slots abs)
-          end
-      in
-        List.exists (fn (rel, abs) => reaches (abs, rel)) found orelse
-        List.exists (fn (abs, _) => reaches (abs, rel abs)) dirs
-      end
+      if path_has_glob decl then
+        List.exists (fn file => case inside (normalize_path base) file of
+                                    SOME rel => HolbuildSourceIndex.glob_match decl rel
+                                  | NONE => false) files
+      else
+        let val root = normalize_path (if Path.isAbsolute decl then decl else Path.concat (base, decl))
+        in List.exists (isSome o inside root) files end
     fun generated node (label, base, decl) =
       matches base decl orelse
       (not (Path.isAbsolute decl) andalso

@@ -221,15 +221,9 @@ local
           val {sig_hash, sml_hash, ...} = Cache.cache_manifest_blobs_from_lines key (Cache.cache_manifest_lines manifest)
           val {sml_path, data_path, ...} = Base.theory_outputs node
           val _ = verify_parents node data_path
-          (* The installed outputs give the fields; a missing or different sidecar is rewritten. *)
           val suffix = Cache.render_cutoff_fields
             {dat_digest = Storage.written_dat_hash data_path (Base.read_text sml_path),
              sig_sha256 = sig_hash, sml_sha256 = sml_hash, dat_parents = Actions.read_dat_parents data_path}
-          val _ =
-            if Cache.cutoff_fields cache key (fn () => binding) = SOME suffix then ()
-            else HolbuildCache.with_action_publish_lock_wait cache key (fn () =>
-              if HolbuildCache.get_action cache key = SOME manifest
-              then Cache.write_cutoff_fields cache key binding suffix else ())
           val peak = Option.getOpt (Diagnostics.children_peak_rss_mb (), 0)
         in
             [Status.json_string_field "input_key" key,
@@ -303,9 +297,7 @@ local
           val source = Base.read_text (#source_file action)
           val finish_aux = aux theory_deps (#loads action)
           val checkpoints = LocalBuild.action_checkpoints tc policy checkpoint_root action source
-          fun written name =
-            Posix.FileSys.ST.isReg (Posix.FileSys.stat (Base.staged_extra_output_path stage name))
-            handle OS.SysErr _ => false
+          fun written name = Storage.file_exists (Base.staged_extra_output_path stage name)
           (* A script that exits cleanly without a declared output fails the same way on every retry. *)
           fun script_failure (e as Base.Error msg) =
                 (case #outcome (!(!observation)) of

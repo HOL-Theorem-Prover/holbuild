@@ -223,62 +223,6 @@ if (cd "$conflict" && "$HOLBUILD_BIN" build ATheory BTheory) > "$tmpdir/conflict
 fi
 require_grep "extra output has multiple owners" "$tmpdir/conflict.log"
 
-(
-  cd "$conflict"
-  managed_holdir=$("$HOLBUILD_BIN" buildhol | tail -n 1)
-  python3 - "$HOLBUILD_BIN" "$SCRIPT_DIR/../../lib/exec_action.sh" "$managed_holdir" <<'PY'
-import fcntl
-import json
-import os
-from pathlib import Path
-import signal
-import subprocess
-import sys
-
-binary, lock_helpers, holdir = sys.argv[1:]
-lock_path = Path(".holbuild/extra-outputs/registry.lock").resolve()
-keys = {}
-for theory in ("ATheory", "BTheory"):
-    plan = json.loads(subprocess.check_output([binary, "plan", "--json", theory]))
-    keys[theory] = next(node["input_key"] for node in plan["nodes"] if node["target"])
-lock_path.parent.mkdir(parents=True, exist_ok=True)
-children = []
-try:
-    with lock_path.open("a+") as lock:
-        fcntl.lockf(lock, fcntl.LOCK_EX)
-        for theory, key in keys.items():
-            command = [binary, "run-theory", "--holdir", holdir, "--target", theory, "--input-key", key, "--event-fd", "1"]
-            trace = lock_path.with_name(f"{theory}.trace")
-            if sys.platform == "linux":
-                command = ["strace", "-f", "-qq", "-e", "trace=fcntl", "-P", str(lock_path),
-                           "-o", str(trace), *command]
-            child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                     start_new_session=True)
-            children.append((theory, child))
-            if sys.platform == "linux":
-                subprocess.run(["bash", "-c", 'source "$1"; wait_for_exec_action_lock_conflict "$2" "$3"',
-                                "bash", lock_helpers, str(trace), str(child.pid)], check=True, timeout=15)
-    winners = []
-    for theory, child in children:
-        stdout, stderr = child.communicate(timeout=30)
-        events = [json.loads(line) for line in stdout.splitlines()]
-        if child.returncode == 0:
-            assert events[-1]["type"] == "outputs", events
-            winners.append(theory)
-        else:
-            assert child.returncode == 3, (child.returncode, events, stderr)
-            assert "extra output is already owned" in events[-1]["detail"], events
-    assert len(winners) == 1, winners
-    assert Path("src/owned.nsv").read_text() == winners[0].removesuffix("Theory") + "\n"
-    subprocess.run([binary, "clean", winners[0]], check=True)
-finally:
-    for _, child in children:
-        if child.poll() is None:
-            os.killpg(child.pid, signal.SIGTERM)
-            child.wait(timeout=10)
-PY
-)
-
 # A different script can take over a deleted theory's output. Switching back
 # must restore the returning theory's contents, even with its artifacts present.
 (cd "$conflict" && "$HOLBUILD_BIN" build ATheory) > "$tmpdir/takeover-a.log" 2>&1

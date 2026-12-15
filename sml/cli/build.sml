@@ -187,11 +187,11 @@ fun run_once mode tc cli_jobs prepared
        restore_only = (case mode of RemoteExec {remote_only, ...} => remote_only | _ => false),
        promote_preload = promote_preload}
     val prepared_stale = ref false
-    fun reset_extra_output_roots require_exclusive =
-      if Project.reset_extra_output_roots resolution project require_exclusive then prepared_stale := true else ()
+    fun reset_extra_output_roots () =
+      if Project.reset_extra_output_roots resolution project then prepared_stale := true else ()
     fun with_build_lock label f =
       HolbuildBuildExecCheckpointStorage.with_project_lock project label
-        (fn () => (reset_extra_output_roots (fn () => ()); f ()))
+        (fn () => (reset_extra_output_roots (); f ()))
     fun prepared_sources () =
       case (prepared, !prepared_stale) of
           (SOME {index, components, ...}, false) => {index = index, components = components}
@@ -500,10 +500,9 @@ fun run_once mode tc cli_jobs prepared
     case mode of
         UsePlan {run, ...} =>
           HolbuildProjectLock.with_machine_plan project
-            (fn require_exclusive =>
+            (fn () =>
               let
-                val _ = reset_extra_output_roots require_exclusive
-                val _ = HolbuildGenerators.before_command := require_exclusive
+                val _ = reset_extra_output_roots ()
                 val (planned, options, keys) = plan_build_with false
               in (planned, options, keys ()) end)
             (fn ({plan, toolchain_key, ...}, options, keys) => run project options plan toolchain_key keys)

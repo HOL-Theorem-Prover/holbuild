@@ -511,9 +511,7 @@ process no longer exists, holbuild removes the stale lock and retries. The machi
 commands (`plan --json` and `run-theory`) instead hold that lock shared, so several
 can run against one checkout while no build does. They plan one at a time under a
 planner lock, run each theory under its own lock and claim extra outputs under the
-registry lock. Changing project files while planning, as a manifest generator or an
-extra-output reset does, takes the project lock exclusively and fails while another
-machine command holds it. `run-theory` runs offline: its
+registry lock. `run-theory` runs offline: its
 dependencies come from the checkout and the local cache only. The default
 job count may come from local config or CPU detection because HOL/PolyML heaps can
 be memory-heavy and path-sensitive artifact installs need conservative discipline.

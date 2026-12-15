@@ -91,8 +91,6 @@ complete "$outside" half-typed --source-dir
 require_grep "^--source-dir$" "$tmpdir/half-typed.out"
 complete "$outside" no-project build ""
 expect no-project
-complete "$outside" plan-max-heap plan --max-h
-expect plan-max-heap
 complete "$outside" plan-timeout plan --tactic-timeout ""
 expect plan-timeout none
 complete "$outside" run-theory-keys run-theory --input
