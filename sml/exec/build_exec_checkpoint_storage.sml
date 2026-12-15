@@ -197,10 +197,10 @@ val checked_index_prefix = "checked-"
 (* Older workers skip entries ending in .lease when evicting families. *)
 fun checked_index_store store = Path.concat (store, "checked-index.lease")
 
-fun checked_generation dir =
+fun checked_generation strict dir =
   let val path = Path.concat (dir, "current")
   in
-    if not (path_exists path) then NONE
+    if not (File.entry_exists strict path) then NONE
     else
       let
         val input = TextIO.openIn path
@@ -210,17 +210,17 @@ fun checked_generation dir =
       in (read () before TextIO.closeIn input) handle e => (TextIO.closeIn input; raise e) end
   end
 
-fun evicted_checked_generation dir =
+fun evicted_checked_generation strict dir =
   let val path = dir ^ ".generation"
-  in if path_exists path then SOME (Base.read_text path) else NONE end
+  in if File.entry_exists strict path then SOME (Base.read_text path) else NONE end
 
 fun is_checked_index_family dir = String.isPrefix checked_index_prefix (Path.file dir)
 
 fun remove_store_family strict dir =
   (if is_checked_index_family dir then
      Option.app (fn generation =>
-       if Option.getOpt (evicted_checked_generation dir, "") < generation
-       then HolbuildFileUtil.write_text_atomic (dir ^ ".generation") generation else ()) (checked_generation dir)
+       if Option.getOpt (evicted_checked_generation strict dir, "") < generation
+       then HolbuildFileUtil.write_text_atomic (dir ^ ".generation") generation else ()) (checked_generation strict dir)
    else ();
    (if strict then HolbuildRemoveTree.remove_strict else Base.remove_tree) dir)
 
@@ -247,7 +247,7 @@ fun evict_store_family_if strict eligible dir =
                       val previous_fence = fence_bytes ()
                     in
                       remove_store_family strict dir;
-                      if path_exists dir then NONE else SOME (bytes + previous_fence - fence_bytes ())
+                      if File.entry_exists strict dir then NONE else SOME (bytes + previous_fence - fence_bytes ())
                     end
               in
                 (evict () before HolbuildFileLock.release lock)
@@ -269,7 +269,7 @@ fun store_directory strict dir =
 
 fun store_families strict store =
   List.filter (fn path => not (Base.has_suffix ".lease" path) andalso store_directory strict path)
-              (HolbuildCache.children store)
+              (HolbuildCache.children_of strict store)
 
 fun evictable_store_families strict store =
   let val checked = checked_index_store store

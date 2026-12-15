@@ -15,6 +15,15 @@ fun is_dir path = FS.isDir path handle OS.SysErr _ => false
 fun missing_entry (OS.SysErr (_, SOME err)) = err = Posix.Error.noent
   | missing_entry _ = false
 
+(* As path_exists, but under STRICT only a missing entry reads as absent: any
+   other failure to inspect PATH raises. *)
+fun entry_exists strict path =
+  if not strict then path_exists path
+  else (ignore (Posix.FileSys.stat path); true)
+       handle e as OS.SysErr (msg, err) =>
+         if missing_entry e orelse err = SOME Posix.Error.notdir then false
+         else raise OS.SysErr ("could not inspect " ^ path ^ ": " ^ msg, err)
+
 fun directory_names dir =
   let
     val stream = FS.openDir dir

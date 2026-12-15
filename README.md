@@ -3014,7 +3014,11 @@ cleanup and the action/blob scan, which can take minutes on a large cache. Like
 
 `gc --cache-only --cache-limit-gb N [--cache-min-free-gb M]` sweeps the cache
 to an N GiB size cap, and optionally to M GiB of free disk space, instead of
-applying the retention period. It first evicts retired and unused toolchains,
+applying the retention period, so it takes no `--retention-days`. The size
+counts the checkpoint store, HOL toolchains and retired ones awaiting removal,
+cache entries and blobs, theory modules, and an unlinked `checkpoints`
+directory. Git mirrors and checkouts, analysis results and temporary files
+don't count. It first evicts retired and unused toolchains,
 checkpoints, checkpoint stores and theory modules, oldest first. Only if a
 bound is still unmet does it evict local cache entries: blobs no entry names
 that are over five minutes old, then entries oldest first, keeping those a live

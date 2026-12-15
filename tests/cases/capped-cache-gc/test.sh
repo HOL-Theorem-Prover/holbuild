@@ -36,7 +36,9 @@ assert subprocess.run([exe, "gc", "--cache-only", "--cache-limit-gb", "-1"],
 
 for options, detail in (
         (("--cache-limit-gb", "1"), "--cache-limit-gb and --cache-min-free-gb require --cache-only"),
-        (("--cache-only", "--cache-min-free-gb", "1"), "--cache-min-free-gb requires --cache-limit-gb")):
+        (("--cache-only", "--cache-min-free-gb", "1"), "--cache-min-free-gb requires --cache-limit-gb"),
+        (("--cache-only", "--cache-limit-gb", "1", "--days", "30"), "--retention-days does not apply with --cache-limit-gb"),
+        (("--cache-only", "--days", "--cache-limit-gb", "1", "30"), "--cache-limit-gb")):
     result = subprocess.run([exe, "gc", *options], capture_output=True, text=True, timeout=10)
     assert result.returncode != 0 and detail in result.stderr, result
 assert not cache.exists()
@@ -352,6 +354,42 @@ if sys.platform == "linux":
                             env=os.environ | {"LD_PRELOAD": str(stat_preload), "HOLBUILD_TEST_GONE_EIO": str(gone_entry)},
                             timeout=20)
     assert result.returncode != 0 and "could not inspect removed path: " + str(gone_entry) in result.stderr, result
+
+    def probe_failure(root: Path, prefix: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([*cap, "--cache-dir", str(root)], capture_output=True, text=True, timeout=20,
+                              env=os.environ | {"LD_PRELOAD": str(stat_preload), "HOLBUILD_TEST_PROBE_EIO": str(prefix)})
+
+    # A checked family whose live generation cannot be inspected keeps its fence and fails the sweep.
+    unreadable_checked = cache.parent / "checked-eio" / "checkpoint-store" / "checked-index.lease" / "checked-old"
+    unreadable_checked.mkdir(parents=True)
+    (unreadable_checked / "current").write_text(f"holbuild-checked-index\nrun={generation_token}\n")
+    os.utime(unreadable_checked, (1, 1))
+    oversized_action(cache.parent / "checked-eio")
+    result = probe_failure(cache.parent / "checked-eio", unreadable_checked / "current")
+    assert result.returncode != 0 and "could not inspect " + str(unreadable_checked / "current") in result.stderr, result
+    assert unreadable_checked.is_dir()
+
+    # A retired toolchain whose trash path cannot be inspected is an error, not a busy entry.
+    trash_cache = cache.parent / "trash-eio"
+    trash_key = "f" * 64
+    trash_toolchain = trash_cache / "hol-toolchains" / trash_key
+    sparse_artifact(trash_toolchain / "payload", 1)
+    os.utime(trash_toolchain, (1, 1))
+    oversized_action(trash_cache)
+    trash_prefix = trash_cache / "hol-toolchains" / ".trash" / (trash_key + ".")
+    result = probe_failure(trash_cache, trash_prefix)
+    assert result.returncode != 0 and "could not inspect " + str(trash_prefix) in result.stderr, result
+    assert trash_toolchain.is_dir()
+
+    # An explicit sweep measures again even when it evicted nothing.
+    grown_cache = cache.parent / "grown-during-sweep"
+    grown = grown_cache / "actions" / "grown"
+    grown.mkdir(parents=True)
+    result = subprocess.run([*cap, "--cache-dir", str(grown_cache), "--cache-min-free-gb", "1"],
+                            capture_output=True, text=True, timeout=20,
+                            env=os.environ | {"LD_PRELOAD": str(preload), "HOLBUILD_TEST_STATVFS_ROOT": str(grown_cache),
+                                              "HOLBUILD_TEST_STATVFS_GROW": str(grown / "data")})
+    assert result.returncode != 0 and "over the 1.0 GB cap" in result.stderr, result
 
     strace = shutil.which("strace")
     perl_path = cache.parent / "perl-path"

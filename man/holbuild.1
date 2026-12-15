@@ -297,7 +297,14 @@ Project state only.
 Global cache only; no project is needed.
 .TP
 .BI \-\-cache\-limit\-gb " GB"
-Sweep the cache to a size cap instead of applying the retention period.
+Sweep the cache to a size cap instead of applying the retention period;
+.B \-\-retention\-days
+is rejected.
+The size counts the checkpoint store, HOL toolchains and retired ones
+awaiting removal, cache entries and blobs, theory modules, and an unlinked
+.I checkpoints
+directory; Git mirrors and checkouts, analysis results and temporary files
+don't count.
 The command exits unsuccessfully if it cannot measure the cache, an eviction
 fails, or the size cap or free-space floor remains unmet.
 Entries with busy leases are skipped. The sweep waits for the worker action

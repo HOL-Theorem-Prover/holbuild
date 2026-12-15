@@ -99,9 +99,11 @@ fun restore_blob root request = HolbuildFSCacheBackend.restore_blob (filesystem_
 fun publish_blob root request = HolbuildFSCacheBackend.publish_blob (filesystem_cache root) request
 fun link_or_copy request = HolbuildFSCacheBackend.link_or_copy request
 
-fun children dir =
-  if not (File.path_exists dir) then []
+fun children_of strict dir =
+  if not (File.entry_exists strict dir) then []
   else map (fn name => Path.concat (dir, name)) (File.directory_names dir)
+
+val children = children_of false
 
 fun is_link path = FS.isLink path handle OS.SysErr _ => false
 

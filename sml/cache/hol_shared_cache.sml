@@ -1160,7 +1160,7 @@ fun retire_entry strict k =
       val trash = Path.concat(trash_dir (), k ^ "." ^ HolbuildFileLock.current_pid_text ())
       val _ = ensure_dir (trash_dir ())
       val remove = remove_unlocked_tree strict
-      val _ = if path_exists trash then remove trash else ()
+      val _ = if HolbuildFileUtil.entry_exists strict trash then remove trash else ()
       val script =
         String.concatWith "\n"
           ["exec 9>" ^ quote (mutation_lease_path k),
@@ -1172,7 +1172,7 @@ fun retire_entry strict k =
     in
       if not (OS.Process.isSuccess status) then
         die ("could not remove HOL toolchain cache entry: " ^ entry_dir_for_key k)
-      else if path_exists trash then (remove trash; true)
+      else if HolbuildFileUtil.entry_exists strict trash then (remove trash; true)
       else false
     end
 

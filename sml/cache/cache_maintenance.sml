@@ -15,19 +15,11 @@ local
   fun path_bytes strict = Checkpoints.measure_tree strict FileStat.size
 
   (* An explicit sweep credits only a path it sees is gone. *)
-  fun present strict path =
-    if not strict then File.path_exists path
-    else
-      (ignore (Posix.FileSys.lstat path); true)
-      handle e as OS.SysErr _ =>
-        if File.missing_entry e then false
-        else raise Base.Error ("could not inspect cache path " ^ path ^ ": " ^ General.exnMessage e)
-
   fun evict_path strict remove path =
     let val bytes = path_bytes strict path
     in
       remove path;
-      if present strict path then NONE else SOME bytes
+      if File.entry_exists strict path then NONE else SOME bytes
     end
 
   fun evict_paths strict remove =
@@ -55,7 +47,8 @@ fun checkpoint_cache_families strict families =
                else bytes
            in
              Checkpoints.remove_checkpoint_family_base_without_store_eviction strict base;
-             if Checkpoints.checkpoint_family_root_exists base then NONE else SOME freed
+             if List.exists (File.entry_exists strict) (Checkpoints.checkpoint_family_artifact_roots base)
+             then NONE else SOME freed
            end})
     families
 
@@ -99,16 +92,17 @@ fun bundle_theory_keys text =
     (fn line => case String.tokens (fn c => c = #" ") line of ["dep", "theory", _, _, key] => SOME key | _ => NONE)
     (KV.lines text)
 
-fun live_cone_bundles cache =
+fun live_cone_bundles strict cache =
   let
     val cutoff = Time.-(Time.now (), Time.fromSeconds 86400)
     val (live, old) =
       List.partition (fn path => Time.>=(Checkpoints.modified_time path, cutoff))
-                     (HolbuildCache.children (cone_bundles_dir cache) handle OS.SysErr _ => [])
+                     (HolbuildCache.children_of strict (cone_bundles_dir cache)
+                      handle e as OS.SysErr _ => if strict then raise e else [])
     val bundles = map Path.file live
     fun keys bundle =
       bundle_theory_keys (Base.read_text (HolbuildCache.blob_path cache bundle))
-      handle IO.Io _ => []
+      handle e as IO.Io {cause, ...} => if not strict orelse File.missing_entry cause then [] else raise e
   in
     List.app File.remove_file old;
     {bundles = Redblackset.addList (Redblackset.empty String.compare, bundles),
@@ -138,7 +132,7 @@ fun local_cache_families_at strict cache action_scan_start scanned_at =
     val entries =
       List.mapPartial
         (fn dir => Option.map (fn stamp => (dir, stamp, HolbuildCache.action_live_blobs dir)) (entry_stamp dir))
-        (HolbuildCache.children (HolbuildCache.actions_dir cache))
+        (HolbuildCache.children_of strict (HolbuildCache.actions_dir cache))
     fun count_blob (blob, users) =
       Redblackmap.insert (users, blob, 1 + Option.getOpt (Redblackmap.peek (users, blob), 0))
     val users = ref (List.foldl (fn ((_, _, blobs), users) => Redblackset.foldl count_blob users blobs)
@@ -185,10 +179,10 @@ fun local_cache_families_at strict cache action_scan_start scanned_at =
        evict = fn () => getOpt (HolbuildCache.try_evict_action_blobs cache (fn () => evict_path strict remove_blob path), NONE)}
     val orphans =
       List.filter (fn path => not (Option.isSome (Redblackmap.peek (!users, Path.file path))))
-                  (HolbuildCache.children blobs_dir)
+                  (HolbuildCache.children_of strict blobs_dir)
     val cutoff = Time.-(Time.now (), Time.fromSeconds 300)
     val (young, old) = List.partition (fn path => Time.>=(Checkpoints.modified_time path, cutoff)) orphans
-    val {bundles, keys} = live_cone_bundles cache
+    val {bundles, keys} = live_cone_bundles strict cache
     val (live_entries, other_entries) =
       List.partition (fn (key, _) => Redblackset.member (keys, key)) (List.map entry_family entries)
     val (live_bundles, other_orphans) = List.partition (fn path => Redblackset.member (bundles, Path.file path)) old
@@ -343,7 +337,7 @@ fun module_cache_families strict cache =
       handle e as OS.SysErr _ => if File.missing_entry e then NONE else raise e
   in
     map (fn path => {mtime = Checkpoints.modified_time path, evict = fn () => evict path})
-        (HolbuildCache.children (HolbuildCache.theory_modules_dir cache))
+        (HolbuildCache.children_of strict (HolbuildCache.theory_modules_dir cache))
   end
 
 (* Toolchains retired but not yet removed when their remover stopped. *)
@@ -499,7 +493,9 @@ fun cache_sweep strict label {cache, checkpoint_root} =
               end)
           end
       end
-    fun remeasure shared = if !evicted_any then timed "rewalk" measure_shared else shared
+    (* Concurrent publication can grow a root while an explicit sweep finds
+       every candidate busy, so it always walks again. *)
+    fun remeasure shared = if strict orelse !evicted_any then timed "rewalk" measure_shared else shared
     (* gc.lock is also shared by explicit cache gc. The action-root
        lock lives outside locks/ and can be container-private. *)
     val lock_path = HolbuildCache.gc_lock_path cache
