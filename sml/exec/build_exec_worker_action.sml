@@ -360,10 +360,12 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         | SOME name =>
             let
               val (deps_key, context) = Modules.tool_cache_deps_keys (#deps_key spec) cutoff
-              val key = Modules.tool_cache_key spec deps_key name
+              val toolchain = Inputs.action_text_value spec "toolchain"
+              fun cache_key deps = HolbuildActionAuxKeys.tool_cache_key toolchain deps name
+              val key = cache_key deps_key
               val dir = prepare_tool_cache_dir name
               val restored = phase "toolrestore" (fn () => Modules.restore_tool_cache remote (Checkpoints.share_store cache) key dir)
-              val context_key = Option.map (fn k => Modules.tool_cache_key spec k name) context
+              val context_key = Option.map cache_key context
             in
               tool_cache_restore := SOME {key = key, context_key = context_key, files = length (#files restored)};
               SOME (key, dir, restored)
@@ -1199,9 +1201,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       in
         (* An entry left from an earlier outline would stay in its place. *)
         HolbuildCache.remove_action cache HolbuildCacheBackend.OutlinePublish key;
-        Cache.publish_theory_cache (Cache.cache_warning_subject logical (#source_file action)) key (ProofSetup.tactic_timeout policy)
+        ignore (Cache.publish_theory_cache (Cache.cache_warning_subject logical (#source_file action)) key (ProofSetup.tactic_timeout policy)
           (file (logical ^ ".sig")) {path = sml, text = sml_text}
-          {path = dat, parents = dat_parents} NONE [] metadata;
+          {path = dat, parents = dat_parents} NONE [] metadata);
         let val manifest = Inputs.local_entry_manifest key
         in
           ignore (Inputs.upload_entry_blobs remote (fn _ => false) manifest);

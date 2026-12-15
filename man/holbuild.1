@@ -128,6 +128,74 @@ With
 fail instead of building locally.
 .RE
 .TP
+.B plan \-\-json \fR[\fIRUN OPTIONS\fR] [\fITARGET ...\fR]
+Write one JSON line to standard output with the selected theories' sources,
+input keys and direct theory dependencies. Each edge is an index into the
+node array. Each node's \fBtarget\fR boolean marks a requested or default
+target after expansion. The plan gives source and input paths relative to
+the checkout when they are inside it, and absolute paths for external inputs.
+Diagnostics go to standard error.
+The machine plan rejects selected theories that generate discoverable SML sources
+and actions whose extra inputs include outputs from selected theories.
+The plan uses the HOL toolchain that the cache selects for the project pin,
+the requested kernel and the Poly/ML in use, and holds its usage lease.
+It never builds that toolchain: a missing or incomplete one gives exit status 3.
+The optional
+.BI \-\-holdir " PATH"
+must name that toolchain's directory.
+Run options are
+.BR \-\-trknl ", " \-\-tactic\-timeout " \fISECONDS\fR|none, "
+.BR \-\-skip\-proof\-steps ", " \-\-check\-only ", " \-\-skip\-checkpoints ", "
+.BR \-\-no\-checkpoint\-saves ", and " \-\-probes\-may\-follow .
+.TP
+.B run\-theory \-\-target \fITHEORY\fR \-\-input\-key \fISHA256\fR \-\-event\-fd \fIN\fR [\fIOPTIONS\fR]
+Run one theory locally. The supplied input key must match the plan and the
+other theories' outputs must be available in the checkout or the local cache.
+Targets with \fBcache = false\fR or \fBalways_reexecute = true\fR require
+the ordinary build command.
+Events are JSON lines on the given descriptor (use 1 for standard output).
+A write failure on the event descriptor stops the run and gives exit status 3.
+When a write fails before the theory is ready to install, the command leaves its
+checkout outputs in place.
+Invalid options give exit status 4.
+The output event names the manifest for the installed theory and includes
+cutoff metadata bound to that manifest. On a cache hit, the verdict has no
+probe handles and reports null for timings that require a HOL child.
+It requires
+.BI \-\-holdir " PATH"
+naming the toolchain that
+.B plan
+uses; a missing or incomplete toolchain gives exit status 3.
+The command runs offline, as with
+.BR \-\-offline :
+a dependency found only in a remote cache is missing, which gives exit status 3.
+SIGTERM or SIGINT stops the run and its HOL child with exit status 3.
+A run stopped before it publishes leaves no cache entry.
+The
+.B module_need
+and
+.B tool_cache_need
+events are informational; the run does not wait for an answer.
+The HOL child writes missing theory modules to the store as in an ordinary
+build, and the run reports each one it added in a
+.B module_written
+event.
+In addition to the run options of
+.B plan ,
+this command accepts
+.BR \-\-max\-heap ", " \-\-force=theory ", and " \-\-allow\-cache\-timeout\-discrepancy .
+.B \-\-checkpoint\-target
+saves per-theorem checkpoints for the requested target if checkpoint saves
+are enabled.
+.BI \-\-tool\-cache\-dir " PATH"
+provides a directory to the theory script.
+Repeat
+.BI \-\-scratch\-input " FILE"
+to supply additional scratch files.
+Exit status is 0 for success, 1 for a final failure, 2 for HOL heap exhaustion,
+3 for a retryable failure or an interrupted run, and 4 for a rejected request.
+A child killed without a diagnostic gives exit status 3.
+.TP
 .B execution\-plan \fITHEORY\fR:[\fIKIND\fR:]\fINAME\fR
 Print the proof-step execution plan for a theorem or an explicit termination proof.
 Use

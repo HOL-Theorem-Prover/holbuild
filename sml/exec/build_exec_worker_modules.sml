@@ -194,13 +194,6 @@ fun module_writer_script {output, base_state, base_theories, call} =
    the store (named by the HOL directory, whose module helper writes the
    modules) and by the theory's .dat.  The entry lists the one module
    file, under the name HOL gave it. *)
-val module_remote_header = "holbuild-theory-module-v2"
-
-fun module_remote_key {toolchain, store, wanted, dat_sha256} =
-  HolbuildHash.string_sha256
-    (KV.render [module_remote_header, "toolchain=" ^ toolchain, "store=" ^ store,
-                "module=" ^ wanted, "dat-sha256=" ^ dat_sha256])
-
 (* Publishing may go on this long past the writer's deadline: the worker
    kills exec-action 20 s after module_writer_budget. *)
 val module_publish_grace = Time.fromSeconds 10
@@ -344,7 +337,7 @@ fun converge_modules remote {store, staging, modules, deadline} =
       if install_module store {src = OS.Path.concat (staging, file), name = file}
       then count (fn () => installed := file :: !installed) else ()
     fun fall_back file = (if remote_required then () else install_own file; NONE)
-    fun manifest file sha = Shared.shared_manifest module_remote_header NONE [("file", sha, file)]
+    fun manifest file sha = Shared.shared_manifest HolbuildActionAuxKeys.module_remote_header NONE [("file", sha, file)]
     fun lookup key = revalidate_module_action remote key
     fun upload file =
       let
@@ -462,11 +455,12 @@ fun module_remote_keys _ _ [] = []
       let
         val toolchain = Base.exact_toolchain_key tc
         val shas = HolbuildHash.files_sha256 (map (Base.in_root root o #2) missing)
+        val store = Base.module_store_id (#holdir tc)
       in
         ListPair.mapEq
           (fn ((wanted, _), sha) =>
-              (wanted, module_remote_key {toolchain = toolchain, store = Base.module_store_id (#holdir tc),
-                                          wanted = wanted, dat_sha256 = sha}))
+              (wanted, HolbuildActionAuxKeys.module_remote_key {toolchain = toolchain, store = store,
+                                                              wanted = wanted, dat_sha256 = sha}))
           (missing, shas)
       end
 
@@ -1126,6 +1120,29 @@ fun prepare_module_writer remote tc cone =
   end
 
 (* Writing modules costs more than loading them saves on this run. The remote cache spreads that cost across later runs. *)
+(* The modules a child loading WANTED may use that the store lacks, each
+   with its key. *)
+fun missing_module_keys root tc wanted =
+  if Shared.module_writer_supported tc then
+    module_remote_keys root tc
+      (missing_modules (map OS.Path.file (HolbuildCache.children (Base.module_store tc)))
+         (#expected (expected_modules (fn _ => NONE) root tc wanted)))
+  else []
+
+(* The store's files for modules of MISSING (missing_module_keys), each as
+   its key and path. *)
+fun stored_module_keys tc missing =
+  let
+    val keys = List.foldr (fn ((name, key), acc) => Binarymap.insert (acc, name, key))
+                          (Binarymap.mkDict String.compare) missing
+    fun stored path =
+      Option.mapPartial
+        (fn part => Option.map (fn key => (key, path)) (Binarymap.peek (keys, part)))
+        (theory_part (OS.Path.file path))
+  in
+    List.mapPartial stored (HolbuildCache.children (Base.module_store tc))
+  end
+
 fun fill_module_store_before_child {root, tc, wanted} =
   case HolbuildRemoteCacheConfig.url () of
       NONE => ()
@@ -1238,7 +1255,6 @@ fun prefetch_modules remote root tc cone =
    each file whole (to a temporary name, then renamed), as a failed build's
    files are published too; a link or special file there fails the
    publish.  Neither step fails the action: the child starts empty, or the cache keeps its entry. *)
-val tool_cache_header = "holbuild-tool-cache-v1"
 val tool_cache_max_files = 16
 val tool_cache_max_bytes = 256 * 1024 * 1024
 
@@ -1247,11 +1263,6 @@ fun tool_cache_deps_keys spec_key (cutoff : HolbuildBuildExecWorkerRun.early_cut
   case cutoff of
       SOME {deps_output_key, deps_key, ...} => (deps_output_key, SOME deps_key)
     | NONE => (spec_key, NONE)
-
-fun tool_cache_key (spec : Inputs.action_spec) deps_key name =
-  HolbuildHash.string_sha256
-    (KV.join [tool_cache_header, "name=" ^ name, "deps_key=" ^ deps_key,
-              "toolchain=" ^ Inputs.action_text_value spec "toolchain"])
 
 fun tool_cache_failure (Base.Error msg) = msg
   | tool_cache_failure e = General.exnMessage e
@@ -1372,7 +1383,7 @@ fun publish_tool_cache stop remote store key dir {files = restored, lost, stale}
              handle Base.Error _ => [])
         | _ => []
     fun manifest files =
-      Shared.shared_manifest tool_cache_header NONE
+      Shared.shared_manifest HolbuildActionAuxKeys.tool_cache_header NONE
         (map (fn name => ("file", #2 (valOf (List.find (fn (n, _) => n = name) files)), name))
              (Checkpoints.sort_strings (map #1 files)))
   in

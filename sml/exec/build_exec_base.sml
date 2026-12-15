@@ -145,6 +145,11 @@ fun status_identity node : HolbuildStatus.node_identity =
   {key = HolbuildBuildPlan.key node, label = logical_name node, source_path = source_file node}
 fun cache_enabled node = HolbuildProject.action_cache_enabled (source_policy node)
 fun always_reexecute node = HolbuildProject.action_always_reexecute (source_policy node)
+
+fun cache_only_restriction node =
+  if always_reexecute node then SOME "always_reexecute"
+  else if not (cache_enabled node) then SOME "cache = false"
+  else NONE
 fun impure node = HolbuildProject.action_impure (source_policy node)
 
 fun one_with_suffix suffix paths =
@@ -487,12 +492,12 @@ fun probe_block handles =
 fun proof_execution_block run_id rows =
   String.concat ["\n", proof_execution_marker, run_id, "\n", rows, proof_execution_end, "\n"]
 
-fun probe_handle_block log =
+fun last_log_block opens close log =
   let
     fun step (line, (open_block, done)) =
-      if line = probe_block_marker then (SOME [], done)
+      if opens line then (SOME [], done)
       else if String.isPrefix "... [holbuild: truncated" line then (NONE, done)
-      else if line = probe_block_end then (NONE, case open_block of SOME block => SOME (rev block) | NONE => done)
+      else if line = close then (NONE, case open_block of SOME block => SOME (rev block) | NONE => done)
       else
         (case open_block of
              SOME block => (SOME (line :: block), done)
@@ -500,6 +505,9 @@ fun probe_handle_block log =
   in
     #2 (List.foldl step (NONE, NONE) (String.fields (fn c => c = #"\n") log))
   end
+
+val probe_handle_block = last_log_block (fn line => line = probe_block_marker) probe_block_end
+val proof_execution_rows = last_log_block (String.isPrefix proof_execution_marker) proof_execution_end
 
 val proof_log_row_prefixes = [probe_handle_prefix, "holbuild proof-execution\t", proof_execution_marker]
 val proof_log_delimiters = [probe_block_marker, probe_block_end, proof_execution_end]
@@ -1064,6 +1072,8 @@ val script_start_file = "holbuild-script-start.sml"
 val generated_script_file = ".hol/holbuild-script.sml"
 val script_active_file = ".hol/holbuild-script-active"
 val script_finished_file = ".hol/holbuild-script-finished"
+val deps_loaded_marker = ".hol/holbuild-deps-loaded"
+val mark_deps_loaded = ref false
 
 fun write_theory_script_start time_declarations path source_file =
   (* QUse checks for parse errors after evaluating the translated declaration.
@@ -1075,6 +1085,9 @@ fun write_theory_script_start time_declarations path source_file =
   write_text path (String.concatWith "\n" (
     [phase_mark_line "holscriptstart",
      "val HolbuildQUseFailOnError = ref false;"] @
+    (if !mark_deps_loaded then
+       ["val _ = TextIO.closeOut (TextIO.openOut " ^ HolbuildToolchain.sml_string deps_loaded_marker ^ ");"]
+     else []) @
     (if time_declarations then ["val HolbuildAbortDeclaration = ref (fn () => ());"] else []) @
     [if_structure_has "QUse" ["failOnError"] "val HolbuildQUseFailOnError = QUse.failOnError;",
      "val _ = let",
@@ -1263,9 +1276,12 @@ fun member_string value values = List.exists (fn existing => existing = value) v
 local
   val claim_mutex = Mutex.mutex ()
 
-  fun with_claim_lock f =
+  fun with_claim_lock project f =
     (Mutex.lock claim_mutex;
-     (f () handle e => (Mutex.unlock claim_mutex; raise e)) before Mutex.unlock claim_mutex)
+     (HolbuildFileLock.with_exclusive_path_wait
+        {path = Path.concat (extra_output_registry_root project, "registry.lock")} f
+      handle e => (Mutex.unlock claim_mutex; raise e))
+     before Mutex.unlock claim_mutex)
 
   fun owner_declares plan (owner as ExtraOutputOwner {logical, ...}) output =
     List.exists
@@ -1329,14 +1345,14 @@ fun claim_extra_outputs project plan node outputs =
                 | NONE => false
           in
             if already_owned then scan rest
-            else with_claim_lock (fn () => update remaining)
+            else with_claim_lock project (fn () => update remaining)
           end
   in
     scan outputs
   end
 
 fun release_extra_output project owner strict output =
-  with_claim_lock (fn () =>
+  with_claim_lock project (fn () =>
     let val claim_path = extra_output_claim_path project output
     in
       case read_extra_output_claim claim_path output of

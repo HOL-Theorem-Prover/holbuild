@@ -458,6 +458,8 @@ holbuild repl --from MyTheory
 holbuild context
 holbuild context --trknl
 holbuild execution-plan MyTheory:my_theorem
+holbuild plan --json MyTheory
+holbuild --holdir PATH run-theory --target MyTheory --input-key SHA256 --event-fd 1
 holbuild check MyTheory OtherTheory:my_theorem
 holbuild check --fingerprint MyTheory OtherTheory
 holbuild check --with-fingerprints MyTheory:my_theorem

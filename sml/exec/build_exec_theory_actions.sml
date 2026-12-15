@@ -747,13 +747,13 @@ fun install_theory_stage check_cancelled cache_allowed policy {stage, logical, s
     val _ =
       if cache_allowed then
         Base.detail_time_phase "build.exec.publish_cache"
-          (fn () => TheoryCache.publish_theory_cache (TheoryCache.cache_warning_subject logical source_file)
+          (fn () => ignore (TheoryCache.publish_theory_cache (TheoryCache.cache_warning_subject logical source_file)
                                       input_key
                                       (ProofSetup.tactic_timeout policy)
                                       staged_sig {path = sml_path, text = sml_text}
                                       {path = staged_dat, parents = dat_parents}
                                       (if ProofSetup.trknl_enabled policy then SOME staged_trace else NONE)
-                                      staged_extra_outputs generated_metadata)
+                                      staged_extra_outputs generated_metadata))
       else ()
   in
     Base.remove_file (Storage.current_checkpoint_failure_log log_dir)
