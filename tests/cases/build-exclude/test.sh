@@ -106,7 +106,7 @@ fi
 vendored=$tmpdir/vendored
 write_simple_project "$vendored" vendored-toolkit
 cat >> "$vendored/holproject.toml" <<'TOML'
-exclude = ["*Theory.sml", "src/*Draft.sml"]
+exclude = ["*Theory.sml", "src/OldDraf?.sml"]
 TOML
 printf 'val kept = 1;\n' > "$vendored/src/Kept.sml"
 printf 'val draft = 1;\n' > "$vendored/src/OldDraft.sml"
