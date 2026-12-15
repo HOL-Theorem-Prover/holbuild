@@ -1439,6 +1439,7 @@ fun outline_action_key input_key = HolbuildHash.string_sha256 (KV.render ["holbu
 (* Copies into SNAPSHOT the outline that the theory child in STAGE
    published, and its load metadata, while the child may still write the
    stage: only regular files, from the outline's own directory. *)
+local
 fun snapshot_outline stage logical snapshot =
   let
     val names = [logical ^ ".dat", logical ^ ".sig", logical ^ ".sml",
@@ -1455,5 +1456,21 @@ fun snapshot_outline stage logical snapshot =
     ListPair.appEq (fn (src, name) => Base.copy_binary src (OS.Path.concat (snapshot, name))) (sources, names)
   end
 
+in
+fun cache_outline input_key logical policy stage snapshot =
+  let
+    val key = outline_action_key input_key
+    val _ = snapshot_outline stage logical snapshot
+    fun file name = OS.Path.concat (snapshot, name)
+    val metadata = Cache.read_generated_load_metadata
+      {parents_report = file "holbuild-theory-parents.txt", mldeps_report = file "holbuild-theory-mldeps.txt"}
+    val outputs = {sig_path = file (logical ^ ".sig"), sml_path = file (logical ^ ".sml"),
+                   data_path = file (logical ^ ".dat")}
+  in
+    Option.map (fn manifest => {key = key, manifest = manifest})
+      (Cache.publish_outline_cache key logical (ProofSetup.tactic_timeout policy) outputs metadata)
+  end
+
+end
 end
 end
