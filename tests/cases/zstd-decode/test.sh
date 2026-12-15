@@ -41,14 +41,9 @@ val dir =
     | NONE => raise Fail "ZSTD_DECODE_DIR not set";
 
 val _ = OS.FileSys.chDir root;
-open Thread;
 use "vendor/hol/tools-poly/poly/Binarymap.sig";
 use "vendor/hol/tools-poly/poly/Binarymap.sml";
-use "sml/sha256.sml";
-use "sml/bounded_output.sml";
-use "sml/spawn.sml";
-use "sml/temp_path.sml";
-use "sml/hash.sml";
+use "tests/lib/cache-primitives.sml";
 use "sml/core/process_group.sml";
 use "sml/core/file_util.sml";
 use "sml/core/offline.sml";

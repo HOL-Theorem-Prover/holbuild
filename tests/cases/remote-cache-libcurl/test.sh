@@ -514,6 +514,7 @@ val setenv =
   Foreign.buildCall3 (libc "setenv", (Foreign.cString, Foreign.cString, Foreign.cInt), Foreign.cInt)
 val unsetenv = Foreign.buildCall1 (libc "unsetenv", Foreign.cString, Foreign.cInt)
 val _ = wait_for_empty_pool ()
+val _ = setenv ("HOLBUILD_TEST_HTTP_IDLE_MS", "0", 1)
 val _ = setenv ("SSL_CERT_DIR", dir ^ "/missing-ca-dir", 1)
 val _ = setenv ("SSL_CERT_FILE", dir ^ "/missing-ca-file", 1)
 val _ = setenv ("CURL_CA_BUNDLE", dir ^ "/cert.pem", 1)

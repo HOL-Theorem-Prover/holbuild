@@ -20,13 +20,7 @@ structure HolbuildTheoryDiagnostics : sig
 end =
 struct
 
-fun first_some f values =
-  case values of
-      [] => NONE
-    | x :: xs =>
-        case f x of
-            SOME y => SOME y
-          | NONE => first_some f xs
+val first_some = HolbuildStatus.first_some
 
 fun find_substring needle haystack =
   let

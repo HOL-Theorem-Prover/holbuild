@@ -14,14 +14,9 @@ printf 'content\n' > "$tmpdir/file with spaces.txt"
 (
 cd "$HOLBUILD_ROOT"
 STAT_CACHE_TEST_TMP="$tmpdir" "${HOLBUILD_POLY:-poly}" -q --error-exit <<'SML'
-open Thread;
 use "vendor/hol/tools-poly/poly/Binarymap.sig";
 use "vendor/hol/tools-poly/poly/Binarymap.sml";
-use "sml/sha256.sml";
-use "sml/bounded_output.sml";
-use "sml/spawn.sml";
-use "sml/temp_path.sml";
-use "sml/hash.sml";
+use "tests/lib/cache-primitives.sml";
 use "sml/core/process_group.sml";
 use "sml/core/file_util.sml";
 use "sml/core/stat_cache.sml";
