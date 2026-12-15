@@ -123,18 +123,22 @@ fun observe_plan project plan = best_effort (fn () =>
                 in visit (next @ rest, Binaryset.add (seen, key)) end
         val reached = visit ([BP.key node], Binaryset.empty String.compare)
       in length (List.filter (fn n => kind n = "theory" andalso Binaryset.member (reached, BP.key n)) selected) end
-    fun changed (node, hash) =
-      case Binarymap.peek (previous, BP.key node) of SOME old_hash => old_hash <> hash | NONE => false
-    fun unseen (node, _) = not (Option.isSome (Binarymap.peek (previous, BP.key node)))
+    fun classify (item as (node, hash), (changed, unseen)) =
+      case Binarymap.peek (previous, BP.key node) of
+          NONE => (changed, item :: unseen)
+        | SOME old_hash =>
+            if old_hash = hash then (changed, unseen) else (item :: changed, unseen)
+    val (changed, unseen) = List.foldr classify ([], []) current
     fun source affected (node, hash) =
       source_json {package = BP.package node, path = BP.relative_path node,
                    name = BP.logical_name node, kind = kind node, hash = hash,
                    affected = affected node}
+    val selected_count = length selected
     val entry = plan_json
-      {root = root, cold = not (Option.isSome old), selected = length selected,
-       complete = length current = length selected, universe = length (BP.universe_nodes plan),
-       changed = map (source (SOME o cone)) (List.filter changed current),
-       newly_observed = map (source (fn _ => NONE)) (List.filter unseen current)}
+      {root = root, cold = not (Option.isSome old), selected = selected_count,
+       complete = length current = selected_count, universe = length (BP.universe_nodes plan),
+       changed = map (source (SOME o cone)) changed,
+       newly_observed = map (source (fn _ => NONE)) unseen}
     val text = String.concat (map (fn (key, hash) => PR.line "" [PR.check_text key, hash]) (Binarymap.listItems updated))
     val _ = PR.write_record state text
   in
@@ -174,7 +178,7 @@ fun observe_resubmit_plan project {root_key, package, path, name, hash, selected
                 TextIO.closeOut out
               end
           in
-            if old_hash = hash then () else append ();
+            if null changed then () else append ();
             add_plan root entry;
             true
           end
