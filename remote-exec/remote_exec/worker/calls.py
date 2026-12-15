@@ -1,0 +1,313 @@
+import argparse
+import contextlib
+import os
+import select
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Callable, Generator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal, cast
+
+from remote_exec.call_protocol import CallClaim, CallFinish, CallFrame, FinishOutcome
+
+from .call_pins import CallPins
+from .client import COMPLETE_RETRY_DELAYS, COORDINATOR_ERRORS, Coordinator
+from .lifecycle import DrainStopped, stop_group
+from .protection import Protection
+from .releases import Releases, exec_action_env
+from .runner import ANON_HEADROOM_MIB, DEFAULT_MAX_HEAP_MB, Lease, effective_max_heap
+from .telemetry import ActionMemory, CheckMemory, Phases
+
+__all__ = ["run_call"]
+
+_POLL_SECONDS = 0.1
+_DRAIN_GRACE = 8.0
+_FRAME_TIMEOUT = 4.0
+
+
+@dataclass(frozen=True)
+class _Frame:
+    tag: str
+    body: bytes
+
+
+class _Bridge:
+    def __init__(self, socket_: socket.socket, tick: Callable[[], bool]) -> None:
+        self._socket = socket_
+        self._tick = tick
+        self._buffer = bytearray()
+
+    def _read(self) -> bool:
+        while self._tick():
+            if select.select([self._socket], [], [], _POLL_SECONDS)[0]:
+                data = self._socket.recv(65536)
+                if not data:
+                    return False
+                self._buffer.extend(data)
+                return True
+        return False
+
+    def frame(self) -> _Frame | None:
+        split = self._buffer.find(b"\n")
+        while split < 0:
+            if not self._read():
+                return None
+            split = self._buffer.find(b"\n")
+        tag, size = self._buffer[:split].decode("ascii").split()
+        length = int(size)
+        if length < 0:
+            raise ValueError("invalid proof call frame length")
+        end = split + 1 + length
+        while len(self._buffer) < end:
+            if not self._read():
+                return None
+        payload = bytes(self._buffer[split + 1 : end])
+        del self._buffer[:end]
+        return _Frame(tag, payload)
+
+    def answer(self, accepted: bool = True) -> None:
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            self._socket.sendall(b"A" if accepted else b"S")
+
+
+class _Attempt:
+    def __init__(self, coordinator: Coordinator, claim: CallClaim, pins: CallPins) -> None:
+        self.coordinator = coordinator
+        self.claim = claim
+        self.pins = pins
+        self.cancelled = False
+        self.stopping_at: float | None = None
+        self.family: str | None = None
+        self.seq = 0
+
+    def heartbeat(self, draining: bool) -> bool:
+        response = self.coordinator.heartbeat_call(self.claim, draining=draining)
+        if response is None:
+            return False
+        self.cancelled |= response.stop
+        return True
+
+    def tick(self, process: subprocess.Popen[bytes], lease: Lease) -> bool:
+        if self.stopping_at is None and (self.cancelled or lease.check() or self.coordinator.drain.remaining() == 0):
+            self.stopping_at = time.monotonic()
+            with contextlib.suppress(ProcessLookupError):
+                process.terminate()
+        return self.stopping_at is None or time.monotonic() < self.stopping_at + _DRAIN_GRACE
+
+    def append(
+        self,
+        kind: Literal["candidate", "checked"],
+        content: bytes,
+        tick: Callable[[], bool],
+    ) -> bool:
+        frame = CallFrame.model_construct(kind=kind, content=content)
+        delay_index = 0
+        while tick():
+            try:
+                committed = self.coordinator.call_frame(self.claim, self.seq, frame, _FRAME_TIMEOUT)
+            except COORDINATOR_ERRORS as error:
+                delay = COMPLETE_RETRY_DELAYS[delay_index]
+                delay_index = min(delay_index + 1, len(COMPLETE_RETRY_DELAYS) - 1)
+                print(f"call frame {self.seq} could not be posted ({error}), retrying", file=sys.stderr)
+                until = time.monotonic() + delay
+                while tick() and time.monotonic() < until:
+                    time.sleep(_POLL_SECONDS)
+                continue
+            if not committed:
+                return False
+            if self.family is None:
+                raise ValueError("proof call driver did not name the saved state family")
+            self.pins.pin(self.claim.call_id, self.family)
+            self.seq += 1
+            return True
+        return False
+
+    def finish(self, outcome: FinishOutcome) -> None:
+        ended = CallFinish(outcome=outcome)
+        deadline = time.monotonic() + self.claim.lease_s
+        drain = self.coordinator.drain
+        delay_index = 0
+        while True:
+            drain_deadline = drain.deadline
+            left = min(deadline, drain_deadline + _DRAIN_GRACE if drain_deadline is not None else deadline)
+            timeout = max(0.1, min(_FRAME_TIMEOUT, left - time.monotonic()))
+            try:
+                self.coordinator.finish_call(self.claim, ended, timeout)
+                return
+            except COORDINATOR_ERRORS:
+                delay = COMPLETE_RETRY_DELAYS[delay_index]
+                if time.monotonic() + delay >= left:
+                    raise
+                delay_index = min(delay_index + 1, len(COMPLETE_RETRY_DELAYS) - 1)
+                time.sleep(delay)
+
+
+def _outcome(status: bytes) -> FinishOutcome:
+    match status.split(b" ", 1):
+        case [b"completed"]:
+            return "done"
+        case [b"unavailable", _]:
+            return "unavailable"
+        case [b"cancelled"] | [b"interrupted"]:
+            return "cancelled"
+        case [b"memory-refused"]:
+            return "memory_refused"
+        case _:
+            return "failed"
+
+
+def _serve(
+    bridge: _Bridge,
+    attempt: _Attempt,
+    tick: Callable[[], bool],
+    cooperate_dir: str | None,
+    process: subprocess.Popen[bytes],
+) -> FinishOutcome:
+    status: FinishOutcome = "failed"
+    while (frame := bridge.frame()) is not None:
+        match frame.tag:
+            case "family":
+                attempt.family = frame.body.decode("ascii")
+                bridge.answer()
+            case "admit":
+                if cooperate_dir is None:
+                    bridge.answer()
+                else:
+                    with CheckMemory(cooperate_dir).reserve() as pending:
+                        accepted = pending.refusal is None
+                        if accepted:
+                            pending.track(process)
+                        bridge.answer(accepted)
+            case "candidate" | "checked":
+                if not attempt.append(frame.tag, frame.body, tick):
+                    bridge.answer(False)
+                    return "failed"
+                bridge.answer()
+            case "status":
+                status = _outcome(frame.body)
+                bridge.answer()
+            case _:
+                raise ValueError("unknown proof call worker frame")
+    return status
+
+
+def _drive(
+    args: argparse.Namespace,
+    releases: Releases,
+    lease: Lease,
+    attempt: _Attempt,
+    phases: Phases,
+) -> FinishOutcome:
+    with phases.timed("release"):
+        head = releases.read_spec(attempt.claim.source_spec_sha256)
+        holbuild = releases.holbuild(head.version)
+    if not lease.protected(phases):
+        return "memory_refused"
+    if lease.check() or attempt.cancelled or releases.drain.stop.is_set():
+        return "cancelled" if attempt.cancelled else "memory_refused"
+    with tempfile.TemporaryDirectory(prefix="holbuild-call-") as scratch, socket.socket(socket.AF_UNIX) as listener:
+        root = Path(scratch)
+        (root / "request").write_text(attempt.claim.request)
+        (root / "spec").write_bytes(head.text)
+        listener.bind(str(root / "bridge"))
+        listener.listen(1)
+        cooperate_dir = cast(str | None, args.cooperate_dir)
+        if cooperate_dir is not None:
+            cooperate_dir = os.path.realpath(cooperate_dir)
+        heap = effective_max_heap(args, attempt.claim.max_heap_mb) or DEFAULT_MAX_HEAP_MB
+        command = [holbuild, "--remote-cache", releases.remote_cache, "--max-heap", str(heap)]
+        if cooperate_dir is not None:
+            command += ["--cooperate-dir", cooperate_dir]
+        command += ["exec-call", attempt.claim.source_spec_sha256, str(attempt.claim.source_attempt)]
+        env = exec_action_env(version=head.version, discovery_config=releases.discovery_config)
+        env.pop("HOLBUILD_PROBE_LEASE", None)
+        for name in ("HOLBUILD_CACHE", "HOLBUILD_REMOTE_CACHE_CURL_CONFIG"):
+            if name in env:
+                env[name] = os.path.abspath(env[name])
+        with _driver(command, root, env, heap, attempt) as process:
+            return _run_bridge(listener, process, lease, attempt, cooperate_dir)
+
+
+def _run_bridge(
+    listener: socket.socket,
+    process: subprocess.Popen[bytes],
+    lease: Lease,
+    attempt: _Attempt,
+    cooperate_dir: str | None,
+) -> FinishOutcome:
+    def tick() -> bool:
+        return attempt.tick(process, lease)
+
+    while tick():
+        if select.select([listener], [], [], _POLL_SECONDS)[0]:
+            with listener.accept()[0] as conn:
+                return _serve(_Bridge(conn, tick), attempt, tick, cooperate_dir, process)
+        if process.poll() is not None:
+            break
+    return "failed"
+
+
+@contextlib.contextmanager
+def _driver(
+    command: list[str],
+    root: Path,
+    env: dict[str, str],
+    heap: int,
+    attempt: _Attempt,
+) -> Generator[subprocess.Popen[bytes]]:
+    process = subprocess.Popen(command, cwd=root, env=env, start_new_session=True, stdin=subprocess.DEVNULL)
+    try:
+        memory = ActionMemory(process, heap + ANON_HEADROOM_MIB, "proof call")
+        try:
+            yield process
+        finally:
+            memory.stop()
+    except BaseException:
+        with contextlib.suppress(ProcessLookupError):
+            process.terminate()
+        raise
+    finally:
+        if process.poll() is None:
+            stopped = attempt.stopping_at
+            remaining = _DRAIN_GRACE if stopped is None else stopped + _DRAIN_GRACE - time.monotonic()
+            try:
+                process.wait(timeout=max(0.1, remaining))
+            except subprocess.TimeoutExpired:
+                stop_group(process)
+
+
+def run_call(
+    coordinator: Coordinator,
+    args: argparse.Namespace,
+    releases: Releases,
+    protection: Protection,
+    claim: CallClaim,
+    pins: CallPins,
+    phases: Phases,
+    started: float,
+) -> bool:
+    attempt = _Attempt(coordinator, claim, pins)
+    with Lease(
+        coordinator, str(claim.attempt_token), claim.lease_s, protection, claimed=started, renew=attempt.heartbeat
+    ).held(phases) as lease:
+        try:
+            outcome = _drive(args, releases, lease, attempt, phases)
+        except DrainStopped:
+            outcome = "memory_refused"
+        except (OSError, RuntimeError, ValueError) as error:
+            print(f"proof call {claim.call_id} failed: {error}", file=sys.stderr)
+            outcome = "failed"
+        if attempt.cancelled:
+            outcome = "cancelled"
+        elif coordinator.drain.stop.is_set() and outcome != "done":
+            outcome = "memory_refused"
+        lease.completing.set()
+        try:
+            attempt.finish(outcome)
+        finally:
+            lease.stop_renewing()
+    return outcome == "memory_refused"

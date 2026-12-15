@@ -19,6 +19,7 @@ import tempfile
 import time
 from contextlib import ExitStack
 from dataclasses import replace
+from pathlib import Path
 
 from remote_exec.auth import cache_discovery_token
 from remote_exec.cache import cache_nodes
@@ -26,6 +27,8 @@ from remote_exec.formats import MAX_HOST_RANK, MAX_PG_INT
 from remote_exec.membership import Membership, check_plain_http
 
 from . import client, runner, telemetry
+from .call_pins import CallPins
+from .calls import run_call
 from .client import COORDINATOR_ERRORS, Coordinator
 from .lifecycle import Drain, DrainStopped
 from .protection import MAX_PROTECTION_MINUTES, MIN_PROTECTION_MINUTES, PROTECTION_MINUTES, Protection
@@ -358,6 +361,8 @@ def main() -> None:
     membership = None
     with ExitStack() as resources:
         resources.callback(coordinator.close)
+        pins = CallPins(Path(os.environ["HOLBUILD_CACHE"]), coordinator)
+        resources.callback(pins.close)
         resources.enter_context(drain.installed())
         if discovery_url:
             membership, releases = _prepare_discovery(resources, coordinator, releases, discovery_url)
@@ -415,16 +420,25 @@ def main() -> None:
                         drain.stop.wait(CLAIM_RETRY_SECONDS)
                     continue
             started = time.monotonic()
-            claim = coordinator.claim(tiers, args.name, args.claim_wait_seconds, phases)
-            if claim.action is None:
-                waited_out = claim.timed_out and time.monotonic() - started >= args.claim_wait_seconds
+            try:
+                call = coordinator.claim_call(tiers, args.name)
+            except COORDINATOR_ERRORS as error:
+                print(f"proof call claim failed: {error}", file=sys.stderr)
+                call = None
+            except DrainStopped:
+                break
+            claim = coordinator.claim(tiers, args.name, args.claim_wait_seconds, phases) if call is None else None
+            action = None if claim is None else claim.action
+            if call is None and action is None:
+                waited_out = claim is not None and claim.timed_out and time.monotonic() - started >= args.claim_wait_seconds
                 protect_first = False
                 with phases.timed("lease"):
                     unprotect()
                 idle_long = idle_since is not None and (
                     coordinator.spilled or time.monotonic() - idle_since >= IDLE_EXIT_SECONDS
                 )
-                if idle_long and waited_out and protection.spells and tiers[0] != "standard" and not reaper.busy():
+                if (idle_long and waited_out and protection.spells and tiers[0] != "standard"
+                        and not reaper.busy() and not pins):
                     print("no work after an action: exiting so the task can go or move", file=sys.stderr, flush=True)
                     break
                 # A claim that failed at once, or a coordinator that doesn't wait, isn't retried in a tight loop.
@@ -436,9 +450,13 @@ def main() -> None:
                 nodes = client.refresh_cache_members(coordinator, membership, discovery_url, now)
                 releases = replace(releases, remote_cache=",".join(nodes))
             try:
-                unavailable = runner.run_one(
-                    coordinator, args, releases, protection, claim.action, phases, claimed=started, reaper=reaper
-                )
+                if call is not None:
+                    unavailable = run_call(coordinator, args, releases, protection, call, pins, phases, started)
+                else:
+                    assert action is not None
+                    unavailable = runner.run_one(
+                        coordinator, args, releases, protection, action, phases, claimed=started, reaper=reaper
+                    )
             except Exception as error:  # noqa: BLE001
                 print(f"action failed in the worker: {error}", file=sys.stderr)
                 unavailable = True

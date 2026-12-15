@@ -1,0 +1,138 @@
+structure HolbuildRemoteCallState : sig
+  val publish : HolbuildRemoteCache.t -> HolbuildToolchain.t ->
+    {store : string, family : string, handles : string list, stop : unit -> unit} -> unit
+  val restore : HolbuildRemoteCache.t ->
+    {store : string, family : string, reference : string, attempt : string, stop : unit -> unit} -> bool
+  val restore_modules : HolbuildRemoteCache.t -> (string * string) list ->
+    HolbuildBuildExecTheoryActions.module_reference list -> bool
+end =
+struct
+
+structure Actions = HolbuildBuildExecTheoryActions
+structure Base = HolbuildBuildExecBase
+structure Cache = HolbuildRemoteCache
+structure Backend = HolbuildCacheBackend
+structure Storage = HolbuildBuildExecCheckpointStorage
+structure KV = HolbuildKVCodec
+
+val header = "holbuild-shared-probe-generation-v1"
+
+fun key attempt family reference =
+  HolbuildHash.string_sha256 (KV.render [header, attempt, family, reference])
+
+fun publish remote tc {store, family, handles, stop} =
+  let
+    val published = ref (Redblackset.empty String.compare)
+    fun put (path, hash) =
+      if Redblackset.member (!published, hash) then ()
+      else
+        (stop ();
+         (if Cache.blob_confirmed remote hash then
+            Cache.remember_blob remote {sha256 = hash, size = Position.toString (OS.FileSys.fileSize path)}
+          else case Cache.put_blob remote {hash = hash, src = path} of
+                   Backend.Published => ()
+                 | Backend.AlreadyPresent => ()
+                 | _ => raise Base.Error "could not publish a saved proof point blob");
+         published := Redblackset.add (!published, hash))
+    fun point attempt line =
+      let val fields = String.fields (fn c => c = #"\t") line in
+        if KV.find "state" fields <> SOME "saved" then ()
+        else
+          let
+            val reference = Actions.probe_generation_reference fields
+            val generation = Actions.probe_generation_path store family reference
+            val {states, modules, ...} = Actions.probe_generation store family reference
+            val chain = map (Actions.store_path store family) states
+            val module_store = Base.module_store tc
+            fun upload_module (id, path) =
+              if Actions.store_module_file module_store path then
+                case List.find (fn row => #id row = Actions.module_id_hex id andalso
+                                          #file row = OS.Path.file path) modules of
+                    SOME {digest, ...} => put (path, digest)
+                  | NONE => raise Base.Error "missing saved proof point module record"
+              else raise Base.Error "a saved proof point references a module outside its toolchain store"
+            val _ = ListPair.appEq put (chain, states)
+            val _ = List.app upload_module (Actions.chain_module_ids chain)
+            val digest = HolbuildHash.file_sha256 generation
+            val _ = put (generation, digest)
+            val entry = HolbuildBuildExecSharedCheckpoints.shared_manifest header NONE
+              (("generation", digest, "") ::
+                map (fn sha => ("state", sha, "")) states @
+                map (fn row => ("module", #digest row, #file row)) modules)
+          in
+            case Cache.publish_action remote {key = key attempt family reference, text = entry} of
+                Backend.Published => ()
+              | Backend.AlreadyPresent => ()
+              | _ => raise Base.Error "could not publish a saved proof point generation"
+          end
+      end
+  in
+    Option.app (fn attempt => List.app (point attempt) handles)
+      (OS.Process.getEnv "HOLBUILD_PROBE_LEASE")
+  end
+
+exception Missing
+
+fun fetch remote hash dst =
+  case Cache.required (fn () => Cache.fetch_unlisted_blob remote {hash = hash, dst = dst}) of
+      Backend.Hit => ()
+    | Backend.Miss => raise Missing
+    | Backend.Corrupt msg => raise Base.Error msg
+
+fun restore remote {store, family, reference, attempt, stop} =
+  let
+    val generation = Actions.probe_generation_path store family reference
+    fun get () =
+      case Cache.required (fn () => Cache.get_action remote (key attempt family reference)) of
+          NONE => false
+        | SOME text =>
+            let
+              val parts = HolbuildBuildExecSharedCheckpoints.shared_manifest_entries text
+              val digest = case parts of ("generation", sha, "") :: _ => sha
+                                        | _ => raise Base.Error "missing remote proof point generation"
+              fun place (role, sha, _) =
+                if role <> "state" then ()
+                else
+                  (stop (); Actions.write_store_blob store family sha (fetch remote sha))
+              val _ = if String.isPrefix (header ^ "\n") text then ()
+                      else raise Base.Error "invalid remote proof point generation"
+              val _ = List.app place parts
+              val tmp = Actions.store_temp generation
+            in
+              ((stop (); fetch remote digest tmp; OS.FileSys.rename {old = tmp, new = generation})
+               handle e => (Base.remove_file tmp; raise e));
+              true
+            end
+    fun restore_locked () =
+      (stop ();
+       case HolbuildFileLock.try_acquire_path {path = generation ^ ".lock", obsolete_kind = NONE} of
+           SOME lock =>
+             (((Storage.file_exists generation orelse get ()) before HolbuildFileLock.release lock)
+               handle e => (HolbuildFileLock.release lock; raise e))
+         | NONE => (OS.Process.sleep (Time.fromMilliseconds 50); restore_locked ()))
+  in restore_locked () handle Missing => false end
+
+fun restore_modules remote loaded modules =
+  let
+    fun install (id, path) =
+      case List.find (fn row => #id row = Actions.module_id_hex id andalso
+                                #file row = OS.Path.file path) modules of
+          NONE => raise Missing
+        | SOME {digest, ...} =>
+            if Actions.module_file_id path = SOME id then ()
+            else
+              let
+                val _ = Base.ensure_parent path
+                val dir = OS.FileSys.fullPath (OS.Path.dir path)
+                val _ = if OS.Path.dir dir = OS.FileSys.fullPath (Base.module_stores ()) then ()
+                        else raise Missing
+                val tmp = Actions.store_temp path
+                fun put () =
+                  (fetch remote digest tmp;
+                   if Actions.module_file_id tmp <> SOME id then raise Missing
+                   else ignore (HolbuildBuildExecWorkerModules.install_module dir
+                                  {src = tmp, name = OS.Path.file path}))
+              in (put () handle e => (Base.remove_file tmp; raise e)) before Base.remove_file tmp end
+  in (List.app install loaded; true) handle Missing => false end
+
+end

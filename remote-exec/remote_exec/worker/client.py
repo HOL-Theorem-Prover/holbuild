@@ -15,7 +15,9 @@ import urllib.request
 from dataclasses import dataclass
 from email.message import Message
 from typing import IO, cast, override
+from uuid import UUID
 
+from remote_exec.call_protocol import CallClaim, CallFinish, CallFrame, CallHeartbeat, CursorAck, PinQuery, PinRelease
 from remote_exec.formats import AheadParent, FormatError, InlineBlob, WorkerKind
 from remote_exec.membership import REFRESH_SECONDS, Membership
 from remote_exec.memory_shadow import StartSample
@@ -303,7 +305,9 @@ class Coordinator:
         if draining:
             headers["Holbuild-Draining"] = "1"
         claim = path == "/v1/work/claim"
-        interruptible = self.drain.interruptible() if claim else contextlib.nullcontext()
+        interruptible = (
+            self.drain.interruptible() if claim or path == "/v1/call-work/claim" else contextlib.nullcontext()
+        )
         if self._connections is None:
             request = urllib.request.Request(self.url + path, data=body, method="POST", headers=headers)
             try:
@@ -384,6 +388,71 @@ class Coordinator:
         else:
             print(f"claim failed: claim answered {reply.status}: {reply.body}", file=sys.stderr)
         return ClaimResult()
+
+    def claim_call(self, tiers: list[str], worker: str) -> CallClaim | None:
+        if self.host is None or "standard" not in tiers:
+            return None
+        body = _WorkerReport(
+            tier=tiers[0],
+            also_claim=tiers[1:],
+            worker=worker,
+            kind=self.kind,
+            host_workers=self.host_workers,
+            host=self._host_report(),
+        )
+        reply = self._post_json("/v1/call-work/claim", body, REQUEST_TIMEOUT_S)
+        if reply.status in (204, 404, 405):
+            return None
+        if reply.status != 200:
+            raise RuntimeError(f"call claim answered HTTP {reply.status}")
+        return CallClaim.model_validate(reply.body)
+
+    def heartbeat_call(self, claim: CallClaim, *, draining: bool) -> CallHeartbeat | None:
+        reply = self._post_json(
+            f"/v1/call-work/{claim.call_id}/{claim.attempt_token}/heartbeat",
+            _Heartbeat(self._host_report(), draining),
+            REQUEST_TIMEOUT_S,
+        )
+        if reply.status == 409:
+            return None
+        if reply.status != 200:
+            raise RuntimeError(f"call heartbeat answered HTTP {reply.status}")
+        return CallHeartbeat.model_validate(reply.body)
+
+    def call_frame(self, claim: CallClaim, seq: int, frame: CallFrame, timeout: float) -> bool:
+        reply = self._post(
+            f"/v1/call-work/{claim.call_id}/{claim.attempt_token}/frames/{seq}",
+            frame.model_dump_json().encode(),
+            "application/json",
+            timeout,
+        )
+        if reply.status in (404, 409, 410):
+            return False
+        if reply.status != 200:
+            raise RuntimeError(f"call frame answered HTTP {reply.status}")
+        CursorAck.model_validate(reply.body)
+        return True
+
+    def finish_call(self, claim: CallClaim, finish: CallFinish, timeout: float) -> None:
+        reply = self._post(
+            f"/v1/call-work/{claim.call_id}/{claim.attempt_token}/finish",
+            finish.model_dump_json().encode(),
+            "application/json",
+            timeout,
+        )
+        if reply.status not in (200, 404):
+            raise RuntimeError(f"call finish answered HTTP {reply.status}")
+
+    def call_pins_to_release(self, call_ids: list[UUID]) -> list[UUID]:
+        reply = self._post(
+            "/v1/call-work/pins",
+            PinQuery(call_ids=call_ids).model_dump_json().encode(),
+            "application/json",
+            2,
+        )
+        if reply.status != 200:
+            raise RuntimeError(f"call pin query answered HTTP {reply.status}")
+        return PinRelease.model_validate(reply.body).release
 
     def report(self, tiers: list[str], worker: str, *, idle: bool = True) -> None:
         draining = self.drain.stop.is_set()

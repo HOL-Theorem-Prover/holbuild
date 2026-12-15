@@ -64,10 +64,12 @@ class Lease:
     def __init__(
         self, coordinator: Coordinator, token: str, lease_s: float, protection: Protection,
         *, claimed: float | None = None, report_busy_drain: Callable[[], None] | None = None,
+        renew: Callable[[bool], bool] | None = None,
     ) -> None:
         self.coordinator = coordinator
         self.report_busy_drain = report_busy_drain
         self.token = token
+        self.renew = renew
         self.lease_s = lease_s
         self.interval = max(1.0, lease_s / 3)
         # Measure expiry from the request send time to allow for time spent in transit.
@@ -144,7 +146,8 @@ class Lease:
                 break
             sent = time.monotonic()
             try:
-                alive = self.coordinator.heartbeat(self.token, draining=draining)
+                alive = (self.coordinator.heartbeat(self.token, draining=draining)
+                         if self.renew is None else self.renew(draining))
             except COORDINATOR_ERRORS as error:
                 wait = min(retry, self.interval) * random.uniform(0.5, 1.0)
                 retry *= 2

@@ -23,6 +23,7 @@ __all__ = [
     "Cursor",
     "CursorAck",
     "FollowFrame",
+    "FinishOutcome",
     "Outcome",
     "PinQuery",
     "PinRelease",
@@ -170,6 +171,7 @@ class CallClaim(CallId):
     request: str
     lease_s: int
     off_host: bool
+    max_heap_mb: int | None = None
 
 
 class CallHeartbeat(BaseModel):
@@ -211,8 +213,11 @@ class Collected(CursorAck):
     collected: bool
 
 
+type FinishOutcome = Literal["done", "failed", "cancelled", "stale_handle", "unavailable", "memory_refused"]
+
+
 class CallFinish(BaseModel):
-    outcome: Literal["done", "failed", "cancelled", "stale_handle", "unavailable", "memory_refused"]
+    outcome: FinishOutcome
     replayed: bool = False
     saved: bool = False
 

@@ -134,8 +134,12 @@ WORK_COUNTS = (
 # Keep provenance by lease even when another attempt replaces the displayed log.
 _source = sa.cast(sa.bindparam("source", type_=r.string), JSONB())
 FIND_ANCHOR = (
-    sa.select(r.attempt_host.label("host"), r.attempt_spec.label("spec"))
-    .select_from(r.attempts.join(r.actions, (r.action_batch == r.attempt_batch) & (r.action_key == r.attempt_key)))
+    sa.select(r.attempt_host.label("host"), r.attempt_spec.label("spec"), r.batches.c.max_heap_mb)
+    .select_from(
+        r.attempts.join(r.actions, (r.action_batch == r.attempt_batch) & (r.action_key == r.attempt_key)).join(
+            r.batches, r.batch_id == r.attempt_batch
+        )
+    )
     .where(
         r.attempt_token == _token,
         r.attempt_key == sa.bindparam("action", type_=r.string),

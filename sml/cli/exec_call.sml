@@ -1,0 +1,57 @@
+structure HolbuildCliExecCall : sig
+  val run : int option -> string list -> unit
+end =
+struct
+
+structure Channel = HolbuildCallChannel
+structure Inputs = HolbuildBuildExecWorkerInputs
+exception Error = HolbuildCliOptions.Error
+
+fun run maxheap [spec_digest, attempt] =
+  let
+    val _ = HolbuildRemoteCacheConfig.setup_client ()
+    val _ = HolbuildRemoteCache.fail_closed := true
+    val remote =
+      case HolbuildRemoteCacheConfig.url () of
+          SOME url => HolbuildRemoteCache.remote url
+        | NONE => raise Error "exec-call requires a remote cache"
+    val body = HolbuildFileUtil.read_regular_text "request"
+    val request = HolbuildCallRequest.parse body handle HolbuildCallRequest.Error msg => raise Error msg
+    fun toolchain check : HolbuildToolchain.t =
+      let
+        val spec = HolbuildFileUtil.read_regular_text "spec"
+        val _ = check ()
+        val _ = if HolbuildHash.string_sha256 spec = spec_digest then ()
+                else raise Error "the source build's spec does not match its digest"
+        val (lines, _) = Inputs.spec_lines "action-text" HolbuildBuildExecRemoteClient.action_spec_header "an ActionSpec" spec
+        val options = List.mapPartial (HolbuildKVCodec.strip_prefix "toolchain ") lines
+        val {git, rev, kernel} =
+          case options of
+              [line] => Inputs.spec_toolchain (String.tokens Char.isSpace line)
+            | _ => raise Error "the source build needs a toolchain"
+        val _ = if kernel = "stdknl" then () else raise Error "exec-call needs the standard kernel"
+        val _ = HolbuildActionSandbox.require_trusted_repository {git = git, rev = rev}
+        val kernel_variant = HolbuildHolToolchainConfig.StandardKernel
+        val dependency = {git = git, rev = rev, kernel_variant = kernel_variant}
+        val holdir =
+          HolbuildHolSharedCache.require_call_runtime check dependency
+          handle HolbuildHolSharedCache.Error _ =>
+            (check (); HolbuildHolSharedCache.adopt_published_archive := true;
+             HolbuildHolSharedCache.ensure_built_with_kernel (SOME 1) dependency)
+      in {holdir = holdir, maxheap = maxheap, kernel_variant = kernel_variant} end
+    fun connect channel =
+      let
+        fun send tag text = Channel.send_frame channel tag text
+        fun deliver "invocation" _ = ()
+          | deliver tag text =
+              if send tag text then () else raise Error "the call worker stopped accepting frames"
+        val _ = deliver "family" (#family (#point request))
+      in
+        ignore (HolbuildCallWorker.run_fleet toolchain request
+          {remote = remote, attempt = attempt, lost = fn () => Channel.disconnected channel,
+           admit = fn () => send "admit" "", emit = deliver})
+      end
+  in Channel.with_sender "bridge" connect end
+  | run _ _ = raise Error "usage: holbuild exec-call SOURCE-SPEC-SHA256 SOURCE-ATTEMPT"
+
+end

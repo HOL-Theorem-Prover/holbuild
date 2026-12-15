@@ -14,11 +14,7 @@ import asyncpg
 from pydantic import BaseModel, TypeAdapter
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from remote_exec.formats import ProofSource, WorkerKind
-
-from . import call_queries as q
-from . import records as r
-from .call_protocol import (
+from remote_exec.call_protocol import (
     BatchState,
     CallClaim,
     CallError,
@@ -32,6 +28,10 @@ from .call_protocol import (
     Outcome,
     PinRelease,
 )
+from remote_exec.formats import ProofSource, WorkerKind
+
+from . import call_queries as q
+from . import records as r
 from .database import BatchTurns, probe_connection
 from .holds import LOCALITY_HOLD_SECONDS, Holds
 from .hosts import HostLease, HostTracker
@@ -109,6 +109,7 @@ class _Page:
 class _Anchor(BaseModel):
     host: str | None
     spec: str
+    max_heap_mb: int | None
 
 
 class _Ready(BaseModel):
@@ -501,6 +502,7 @@ class CallCoordinator:
             request=request.text,
             lease_s=self._settings.lease_seconds,
             off_host=off_host,
+            max_heap_mb=anchor.max_heap_mb,
         )
 
     def _worker_available(self, host: str, worker: str, kind: WorkerKind) -> bool:

@@ -9,6 +9,11 @@ structure HolbuildCallChannel : sig
   val drain_buffered : t -> (frame list -> unit) -> unit
   val acknowledge : t -> bool -> unit
   val close : t -> unit
+
+  type sender
+  val with_sender : string -> (sender -> 'a) -> 'a
+  val send_frame : sender -> string -> string -> bool
+  val disconnected : sender -> bool
 end =
 struct
 
@@ -109,5 +114,40 @@ fun acknowledge ({connection, ...} : t) keep_going =
 
 fun close ({listener, connection, ...} : t) =
   (Option.app Socket.close (!connection); Socket.close listener)
+
+type sender = (UnixSock.unix, Socket.active Socket.stream) Socket.sock
+
+fun with_sender path use =
+  let
+    val sock = UnixSock.Strm.socket ()
+    fun connect () =
+      let val fd = valOf (Posix.FileSys.iodToFD (Socket.ioDesc sock))
+      in
+        Posix.IO.setfd (fd, Posix.IO.FD.cloexec);
+        Socket.connect (sock, UnixSock.toAddr path);
+        use sock
+      end
+  in (connect () handle e => (Socket.close sock; raise e)) before Socket.close sock end
+
+fun send_frame sock tag text =
+  let
+    fun send slice =
+      if Word8VectorSlice.isEmpty slice then ()
+      else
+        let val n = Socket.sendVec (sock, slice)
+        in if n > 0 then send (Word8VectorSlice.subslice (slice, n, NONE))
+           else raise Fail "the call worker connection closed" end
+    fun write value = send (Word8VectorSlice.full (Byte.stringToBytes value))
+  in
+    write (header tag text);
+    write text;
+    Byte.bytesToString (Socket.recvVec (sock, 1)) = "A"
+  end
+
+fun disconnected sock =
+  on_reset true (fn () =>
+    case Socket.recvVecNB (sock, 1) of
+        NONE => false
+      | SOME data => Word8Vector.length data = 0)
 
 end
