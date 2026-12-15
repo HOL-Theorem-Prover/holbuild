@@ -259,17 +259,17 @@ _ready_since = sa.select(sa.case(
     r.edge_batch == _claim_batch, r.edge_child == _claim_key,
 ).correlate(_claim_action).scalar_subquery()
 
+_claim_is_build = _claim_action.c.action_class == sa.literal_column("'build'")
 CLAIM_ACTION = sa.select(
     _claim_action,
     sa.case((
-        (_claim_action.c.action_class == sa.literal_column("'build'"))
-        & (_claim_action.c.critical_depth > 0) & _claim_action.c.last_claimed_at.is_(None),
+        _claim_is_build & (_claim_action.c.critical_depth > 0) & _claim_action.c.last_claimed_at.is_(None),
         sa.extract("epoch", sa.func.now() - _ready_since).cast(sa.Double[float]()),
     )).label("ready_s"),
     sa.case(
-        (_claim_action.c.action_class == sa.literal_column("'build'"), claimable_time(
-            r.alias_column(_claim_action, _candidate_ready), r.alias_column(_claim_action, _candidate_batch),
-            r.alias_column(_claim_action, _candidate_key), r.alias_column(_claim_action, _candidate_spec),
+        (_claim_is_build, claimable_time(
+            r.alias_column(_claim_action, _candidate_ready), _claim_batch,
+            _claim_key, r.alias_column(_claim_action, _candidate_spec),
         )),
         else_=_claim_action.c.ready_at,
     ).label("claimable_at"),
