@@ -684,17 +684,22 @@ def test_the_result_is_reported_before_exec_action_exits_and_a_lost_lease_then_s
     stage_release(tmp_path, server, "1.2.3")
     server.next_claim = claim()
     monkeypatch.setenv("HOLBUILD_FAKE_AFTER", "4")
+    log = tmp_path / "worker.log"
     with running_worker(tmp_path, server, "0", "--share-heaps") as process:
         deadline = time.monotonic() + 20
         while not server.completed and time.monotonic() < deadline:
             time.sleep(0.05)
-        assert server.completed == [RECORD], (tmp_path / "worker.log").read_text()
+        assert server.completed == [RECORD], log.read_text()
         assert not Path(f"{logs[1]}.after").exists()
         # The token is stale once completed; the worker no longer heartbeats, so this is never seen.
         server.lease_lost = True
-        wait_for_file(Path(f"{logs[1]}.after"))
+        exit_message = "exit 0 after the result"
+        deadline = time.monotonic() + 10
+        while exit_message not in (output := log.read_text()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert exit_message in output, output
         process.send_signal(signal.SIGTERM)
-        assert process.wait(timeout=10) == 0, (tmp_path / "worker.log").read_text()
+        assert process.wait(timeout=10) == 0, log.read_text()
     assert server.completed == [RECORD]
     assert not Path(f"{logs[1]}.termed").exists()
 
