@@ -120,11 +120,20 @@ fun try_exclusive (FileLock {fd, ...}) = try_lock_fd fd
 (* Turns a held lock back to shared in place; it is never released between. *)
 fun make_shared (FileLock {fd, ...}) = wait_lock_fd Posix.IO.F_RDLCK fd
 (* Whether the locked file is still the one at the lock's path: a remover may
-   have unlinked it between this process opening it and locking it. *)
-fun at_path (FileLock {fd, path}) =
-  let val held = Posix.FileSys.fstat fd val named = Posix.FileSys.stat path
-  in Posix.FileSys.ST.dev held = Posix.FileSys.ST.dev named andalso Posix.FileSys.ST.ino held = Posix.FileSys.ST.ino named end
-  handle OS.SysErr _ => false
+   have unlinked it between this process opening it and locking it.  Any other
+   failure to inspect either file is an error, not a replaced lock. *)
+fun located (FileLock {fd, path}) =
+  let val held = Posix.FileSys.fstat fd
+      val named = SOME (Posix.FileSys.stat path)
+        handle e => if HolbuildFileUtil.missing_entry e then NONE else raise e
+  in
+    case named of
+        SOME named => Posix.FileSys.ST.dev held = Posix.FileSys.ST.dev named andalso
+                      Posix.FileSys.ST.ino held = Posix.FileSys.ST.ino named
+      | NONE => false
+  end
+  handle OS.SysErr (msg, _) => raise Error ("could not inspect lock: " ^ path ^ ": " ^ msg)
+fun at_path lock = located lock handle Error _ => false
 fun with_regular_exclusive {path, open_file} use =
   let
     val fd = open_file ()
@@ -141,13 +150,18 @@ fun path (FileLock {path, ...}) = path
    longer the one at the path, so no holder is split from a new opener. *)
 fun try_acquire_removable_as ltype {path} =
   case try_acquire_path_as ltype {path = path, obsolete_kind = NONE} of
-      SOME lock => if at_path lock then SOME lock else (release lock; try_acquire_removable_as ltype {path = path})
+      SOME lock =>
+        if (located lock handle e => (release lock; raise e)) then SOME lock
+        else (release lock; try_acquire_removable_as ltype {path = path})
     | NONE => NONE
 val try_acquire_removable = try_acquire_removable_as Posix.IO.F_WRLCK
 val try_acquire_shared_removable = try_acquire_removable_as Posix.IO.F_RDLCK
 fun acquire_removable_wait_as ltype {path} =
   let val lock = acquire_path_wait ltype path
-  in if at_path lock then lock else (release lock; acquire_removable_wait_as ltype {path = path}) end
+  in
+    if (located lock handle e => (release lock; raise e)) then lock
+    else (release lock; acquire_removable_wait_as ltype {path = path})
+  end
 val acquire_removable_wait = acquire_removable_wait_as Posix.IO.F_WRLCK
 val acquire_shared_removable_wait = acquire_removable_wait_as Posix.IO.F_RDLCK
 (* Unlinks a removable lock file unless a process holds its lock, and returns

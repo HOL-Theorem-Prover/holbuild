@@ -16,6 +16,7 @@ on:
       - sml/cli/machine_output.sml
       - sml/cli/machine_plan.sml
       - sml/cli/run_theory.sml
+      - sml/cache/cache_maintenance.sml
       - sml/driver_main.c
       - sml/ahead_load_runtime.sml
       - sml/checkpoint_save_runtime.sml
