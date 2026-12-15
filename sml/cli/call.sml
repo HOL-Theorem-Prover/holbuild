@@ -35,9 +35,8 @@ fun append_timing path entries =
   end
   handle OS.SysErr _ => ()
 
-fun selects args =
-  List.exists (fn arg => List.exists (fn name => arg = name orelse String.isPrefix (name ^ "=") arg)
-    ["--request", "--results", "--build-record"]) args
+fun selects (arg :: _) = arg = "--request" orelse String.isPrefix "--request=" arg
+  | selects [] = false
 
 fun run toolchain override args =
   let

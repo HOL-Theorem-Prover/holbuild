@@ -71,7 +71,7 @@ class OtherOrigin(Handler):
 
 def run(*args):
     return subprocess.run(
-        [BINARY, "call", "--request", str(WORK / "request"), "--results", str(WORK / "results"), *args],
+        [BINARY, "call", f"--request={WORK / 'request'}", "--results", str(WORK / "results"), *args],
         env={**os.environ, "HOLBUILD_TEST_RETRY_DELAYS": "0,0", "HOLBUILD_REMOTE_EXEC_CURL_CONFIG": "/nonexistent"},
         capture_output=True,
         check=False,
