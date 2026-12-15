@@ -16,7 +16,30 @@ from sqlalchemy.pool import AsyncAdaptedQueuePool, ConnectionPoolEntry
 
 from helpers import CLIENT, make_settings, notify_backend, post_claim, submit
 from remote_exec.app import create_app
-from remote_exec.coordinator import Coordinator
+from remote_exec.coordinator import Coordinator, sql
+
+
+async def test_coordinator_ranks_without_compiling_queries(coordinator: Coordinator, http: httpx.AsyncClient) -> None:
+    batch = await submit(http, ["ready"])
+    settings = make_settings(
+        coordinator.engine.url.render_as_string(hide_password=False), cache_url="http://cache.test"
+    )
+    observer = Coordinator.from_settings(settings)
+    try:
+        async with observer.engine.begin() as conn:
+            await conn.execute(sa.select(sa.func.set_config("jit_above_cost", "0", True)))
+            ranking = await conn.execute(
+                sql.CLAIM_CANDIDATES,
+                {
+                    "tiers": ["standard"],
+                    "classes": ["build"],
+                    "run_slots": settings.run_slots,
+                },
+            )
+            assert str(ranking.one().batch_id) == batch
+            assert await conn.scalar(sa.select(sa.func.current_setting("jit"))) == "off"
+    finally:
+        await observer.aclose()
 
 
 class DatabaseProxy:
