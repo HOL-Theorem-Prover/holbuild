@@ -172,12 +172,17 @@ fun verify_outputs package generator =
    move knows a generator may have rewritten a file it had already read. *)
 val runs = ref 0
 
+(* Runs before each generator command.  A machine planner sets it to take the
+   project lock exclusively: running machine commands keyed the old outputs. *)
+val before_command = ref (fn () => ())
+
 fun run_one package dep_results generator =
   let
     val key = input_key package dep_results generator
     val _ =
       if metadata_up_to_date package generator key then ()
       else (runs := !runs + 1;
+            !before_command ();
             run_command package generator;
             verify_outputs package generator;
             write_text (metadata_path package generator) (metadata_text package generator key))

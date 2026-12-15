@@ -17,6 +17,4 @@ fun tool_cache_key toolchain deps_key name =
     (KV.join [tool_cache_header, "name=" ^ name, "deps_key=" ^ deps_key,
               "toolchain=" ^ toolchain])
 
-fun outline_action_key input_key = HolbuildHash.string_sha256 (KV.render ["holbuild-outline-v1", input_key])
-
 end

@@ -15,7 +15,6 @@ on:
       - sml/cache/action_aux_keys.sml
       - sml/cli/machine_output.sml
       - sml/cli/machine_plan.sml
-      - sml/cli/theory_control.sml
       - sml/cli/run_theory.sml
       - sml/driver_main.c
       - sml/ahead_load_runtime.sml

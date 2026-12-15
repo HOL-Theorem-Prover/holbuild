@@ -85,11 +85,6 @@ use_hol("src/portableML/Redblackset.sml");
 use_hol("src/portableML/Redblackmap.sig");
 use_hol("src/portableML/Redblackmap.sml");
 
-use_hol("src/portableML/json/JSON.sml");
-use_hol("src/portableML/json/JSONSource.sml");
-use_hol("src/portableML/json/JSONParser.sig");
-use_hol("src/portableML/json/JSONParser.sml");
-
 use "sml/sha256.sml";
 use "sml/bounded_output.sml";
 
@@ -192,7 +187,6 @@ use "sml/cli/project_context.sml";
 use "sml/cli/machine_output.sml";
 use "sml/cli/machine_plan.sml";
 use "sml/cli/build.sml";
-use "sml/cli/theory_control.sml";
 use "sml/cli/run_theory.sml";
 use "sml/cli/archive.sml";
 use "sml/cli/session.sml";

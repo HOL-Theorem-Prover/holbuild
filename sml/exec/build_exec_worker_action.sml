@@ -1186,7 +1186,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     and publish_outline (action : Base.theory_action) policy stage =
       let
         val logical = #logical action
-        val key = HolbuildActionAuxKeys.outline_action_key (#input_key action)
+        val key = Modules.outline_action_key (#input_key action)
         fun file name = OS.Path.concat (outline_snapshot, name)
         val _ = Modules.snapshot_outline stage logical outline_snapshot
         val dat = file (logical ^ ".dat")
@@ -1804,7 +1804,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             (List.tabulate (length late, fn n => List.filter (fn parent => length (late_ancestors parent) = n) late))
         fun marker name = OS.Path.concat (dir, name)
         val {launch, observation} =
-          Scheduling.prepare_ahead_child NONE tc root (#loads spec)
+          Scheduling.prepare_ahead_child tc root (#loads spec)
             {stage = stage, dir = dir,
              share = not pipelined andalso share_heaps andalso ProofSetup.saves_progress (Inputs.spec_policy spec) andalso
                      Checkpoints.env_bool "HOLBUILD_SHARE_COMMON_DATA" true}
@@ -1961,7 +1961,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         (* An outline that can't be restored or doesn't match the parents
            in the root is ignored: the child waits for the entry. *)
         fun arrive_outline (dep as {key, ...}, _) =
-          let val outline = HolbuildActionAuxKeys.outline_action_key key
+          let val outline = Modules.outline_action_key key
           in
             (* A copy the host kept may be of an earlier outline. *)
             HolbuildCache.remove_action cache HolbuildCacheBackend.Outline outline;
@@ -1980,7 +1980,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                        then ()
                        else if cached (#key dep) then arrive parent
                        else if pipelined andalso not (List.exists (fn k => k = #key dep) (!ignored)) andalso
-                               cached (HolbuildActionAuxKeys.outline_action_key (#key dep))
+                               cached (Modules.outline_action_key (#key dep))
                        then arrive_outline parent
                        else ())
                     late;

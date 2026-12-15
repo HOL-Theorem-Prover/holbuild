@@ -225,7 +225,8 @@ require_grep "extra output has multiple owners" "$tmpdir/conflict.log"
 
 (
   cd "$conflict"
-  python3 - "$HOLBUILD_BIN" "$SCRIPT_DIR/../../lib/exec_action.sh" <<'PY'
+  managed_holdir=$("$HOLBUILD_BIN" buildhol | tail -n 1)
+  python3 - "$HOLBUILD_BIN" "$SCRIPT_DIR/../../lib/exec_action.sh" "$managed_holdir" <<'PY'
 import fcntl
 import json
 import os
@@ -234,7 +235,7 @@ import signal
 import subprocess
 import sys
 
-binary, lock_helpers = sys.argv[1:]
+binary, lock_helpers, holdir = sys.argv[1:]
 lock_path = Path(".holbuild/extra-outputs/registry.lock").resolve()
 keys = {}
 for theory in ("ATheory", "BTheory"):
@@ -246,7 +247,7 @@ try:
     with lock_path.open("a+") as lock:
         fcntl.lockf(lock, fcntl.LOCK_EX)
         for theory, key in keys.items():
-            command = [binary, "run-theory", "--target", theory, "--input-key", key, "--event-fd", "1"]
+            command = [binary, "run-theory", "--holdir", holdir, "--target", theory, "--input-key", key, "--event-fd", "1"]
             trace = lock_path.with_name(f"{theory}.trace")
             if sys.platform == "linux":
                 command = ["strace", "-f", "-qq", "-e", "trace=fcntl", "-P", str(lock_path),

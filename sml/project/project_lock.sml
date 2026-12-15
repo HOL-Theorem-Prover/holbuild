@@ -94,7 +94,7 @@ fun with_machine_plan project check prepare run =
         val lock = Lock.acquire_wait shared check
         fun require_exclusive () =
           if Lock.try_exclusive lock then ()
-          else raise Error "cannot reset dependency outputs while another machine command holds the project lock"
+          else raise Error "cannot change project files while another machine command holds the project lock"
       in
         (lock, prepare require_exclusive before Lock.make_shared lock)
         handle e => (HolbuildToolchain.cleanup_active_children (); Lock.release lock; raise e)

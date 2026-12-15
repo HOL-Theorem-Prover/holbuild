@@ -847,7 +847,8 @@ fun module_loader_line release =
      "then release (OS.Path.base file) else ()); loader use file)) end;")
 
 (* The child policy's theory-module lines.  A remote action only reads the
-   host's modules: the worker writes them (fill_module_store).  quietbind
+   host's modules: the worker writes them (fill_module_store), as run-theory
+   does to report each one it adds.  quietbind
    runs only the first declaration of its code, so each policy is one
    declaration; the loader's runs once the configuration has loaded HOL's
    module helper. *)
@@ -980,6 +981,8 @@ fun artifact_layout_line tc stage =
       else "(SOME {srcroot = " ^ HolbuildToolchain.sml_string stage ^
            ", objroot = " ^ HolbuildToolchain.sml_string (Path.concat(stage, ".hol")) ^ "})") ^ ";")
 
+val children_read_modules = ref false
+
 (* The policy file PATH of a child run in the stage holding it.  A
    speculative child (pipelined builds) configures no theory module cache,
    so nothing it compiles is published there; a remote one only reads
@@ -988,7 +991,7 @@ fun write_child_policy_with {module_cache = use_module_cache} tc path =
   let
     val store = module_store tc
     val module_cache =
-      module_policy {remote = HolbuildActionSandbox.active (), store = store,
+      module_policy {remote = HolbuildActionSandbox.active () orelse !children_read_modules, store = store,
                      base_state = HolbuildToolchain.base_state tc}
   in
     (* The cache sweeps evict the stores used least recently, and reading

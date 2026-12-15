@@ -1735,12 +1735,10 @@ fun with_outline_watch stage on_outline f =
       if locked (fn () => !finished) then ()
       else if published () then (if claim () then on_outline () else ())
       else (OS.Process.sleep (Time.fromMilliseconds 30); watch ())
-    val error = ref NONE
-    val watcher = Thread.fork (fn () => watch () handle e => error := SOME e, [])
+    val watcher = Thread.fork (watch, [])
     fun stop () =
       (locked (fn () => finished := true);
-       while Thread.isActive watcher do OS.Process.sleep (Time.fromMilliseconds 10);
-       case !error of NONE => () | SOME e => raise e)
+       while Thread.isActive watcher do OS.Process.sleep (Time.fromMilliseconds 10))
     val result = f () handle e => (stop (); raise e)
   in
     stop ();

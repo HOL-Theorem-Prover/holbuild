@@ -160,20 +160,23 @@ Invalid options give exit status 4.
 The output event names the manifest for the installed theory and includes
 cutoff metadata bound to that manifest. On a cache hit, the verdict has no
 probe handles and reports null for timings that require a HOL child.
-.BI \-\-control\-fd " N"
-reads JSON control messages from a separate descriptor.
 It requires
-.BR \-\-holdir ,
-whose usage lease wait observes cancellation.
-When given one or more
-.BI \-\-late\-parent " THEORY"
-options, the command waits for those dependencies on the control descriptor.
-Each must be a dependency the theory loads, directly or through what it loads.
-Libraries that depend on a late parent load it through the same private
-run directory as the theory.
-Late parents are refused under
-.B \-\-cooperate\-dir
-memory admission, where the waiting child would hold a lease its parent may need.
+.BI \-\-holdir " PATH"
+and holds that toolchain's usage lease as
+.B plan
+does.
+SIGTERM or SIGINT cancels the run: it stops the HOL child, emits an
+.B abandoned
+event, publishes nothing, and exits with status 3.
+The
+.B module_need
+and
+.B tool_cache_need
+events are informational; the run does not wait for an answer.
+Its HOL child only reads the theory module store: the run writes the
+missing modules after the child and reports each in a
+.B module_written
+event.
 In addition to the run options of
 .B plan ,
 this command accepts

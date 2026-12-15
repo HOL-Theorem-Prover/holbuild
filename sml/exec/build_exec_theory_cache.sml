@@ -264,7 +264,7 @@ fun run_hol_files_to_log_with_failure token ready observation tc load_context oo
      missing_loads = !Base.report_missing_loads}
     observation tc oom_score stage workdir (fn () => (load_context, context, files)) log_name current_log error_message
 
-fun run_hol_files_to_log token = run_hol_files_to_log_with_failure token NONE
+val run_hol_files_to_log = run_hol_files_to_log_with_failure NONE NONE
 
 fun toolchain_base_context tc = HolState (HolbuildToolchain.base_state tc)
 

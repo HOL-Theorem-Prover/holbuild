@@ -1465,6 +1465,8 @@ val ahead_poll_interval = Time.fromSeconds 2
    loaded; else the child is ahead-abandoned and builds again plain.  A
    pipelined build whose dependencies are all built that fails in a way a
    plain build might not builds again plain in the same action. *)
+fun outline_action_key input_key = HolbuildHash.string_sha256 (KV.render ["holbuild-outline-v1", input_key])
+
 (* Copies into SNAPSHOT the outline that the theory child in STAGE
    published, and its load metadata, while the child may still write the
    stage: only regular files, from the outline's own directory. *)

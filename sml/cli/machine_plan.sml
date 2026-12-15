@@ -119,31 +119,18 @@ fun render tc project options plan exact_key keys =
       in Binaryset.listItems (Binaryset.addList (Binaryset.empty Int.compare, edges)) end
     val _ = List.app (fn node => if is_theory node then () else
               Array.update (library_edges, Plan.plan_node_id plan node, direct node)) all
-    val library_ids = Array.array (length all, Binaryset.empty Int.compare)
-    val all_nodes = Vector.fromList all
     val library_nodes = Array.array (length all, NONE)
-    fun direct_libraries node =
-      List.foldl (fn (dep, acc) =>
-        if is_theory dep then acc
-        else
-          let val id = Plan.plan_node_id plan dep
-          in Binaryset.add (Binaryset.union (acc, Array.sub (library_ids, id)), id) end)
-        (Binaryset.empty Int.compare) (Plan.direct_project_deps plan node)
-    val _ = Vector.app (fn node =>
-      let val id = Plan.plan_node_id plan node
-      in
-        Array.update (library_ids, id, direct_libraries node);
-        if is_theory node then () else Array.update (library_nodes, id,
-          SOME (node, "lib " ^ Plan.self_input_key plan config theory_key node))
-      end) all_nodes
+    val _ = List.app (fn node =>
+      if is_theory node then () else Array.update (library_nodes, Plan.plan_node_id plan node,
+        SOME (node, "lib " ^ Plan.self_input_key plan config theory_key node))) all
     fun source dep = file source_root (Base.source_file dep) (Plan.source_hash plan dep)
     fun json_real value = String.map (fn #"~" => #"-" | c => c) (Real.toString value)
     fun node_json node =
       let
         val policy = Actions.checkpoint_policy_for_node options project node
         val libraries =
-          List.mapPartial (fn id => Array.sub (library_nodes, id))
-            (Binaryset.listItems (Array.sub (library_ids, Plan.plan_node_id plan node)))
+          List.mapPartial (fn dep => Array.sub (library_nodes, Plan.plan_node_id plan dep))
+            (Plan.transitive_project_deps plan node)
         val self = Plan.self_input_key plan config theory_key node
         val self_key =
           if null libraries then self

@@ -503,6 +503,7 @@ fun run_once mode tc cli_jobs prepared
             (fn require_exclusive =>
               let
                 val _ = reset_extra_output_roots require_exclusive
+                val _ = HolbuildGenerators.before_command := require_exclusive
                 val (planned, options, keys) = plan_build_with false
               in (planned, options, keys ()) end)
             (fn ({plan, toolchain_key, ...}, options, keys) => run project options plan toolchain_key keys)
