@@ -28,7 +28,8 @@ local
 
   fun fd name text =
     case (Int.fromString text handle Overflow => NONE) of
-        SOME n => if HolbuildVersion.all_digits text then n else raise Options.Error ("invalid " ^ name)
+        SOME n => if HolbuildVersion.all_digits text andalso n <= 2147483647 then n
+                  else raise Options.Error ("invalid " ^ name)
       | NONE => raise Options.Error ("invalid " ^ name)
 
   fun required name value =
@@ -152,7 +153,7 @@ local
             | _ => total
       in
         (getOpt (Base.probe_handle_block text, []),
-         List.foldl sum NONE (String.fields (fn c => c = #"\n") text))
+         List.foldl sum NONE (getOpt (Base.proof_execution_rows text, [])))
       end
 
   fun execute emit control token (request : request) tc start context options project plan exact_key keys =
@@ -194,6 +195,10 @@ local
                              LocalBuild.has_context_tactics tc andalso LocalBuild.pipeline_enabled options andalso
                              LocalBuild.pipelinable_machine_theory policy plan node)
         then () else raise Options.Error "--late-parent requires --control-fd and a theory eligible for speculative execution"
+      (* An admitted child waiting for its parent would hold a lease the parent may need. *)
+      val _ =
+        if null late orelse not (isSome (!HolbuildMachineMemory.settings)) then ()
+        else raise Options.Error "--late-parent cannot be used with --cooperate-dir machine memory admission"
       val dat_cache = Storage.new_file_hash_cache ()
       fun lock_theory n f =
         HolbuildFileLock.with_lock_wait (fn () =>
@@ -512,7 +517,7 @@ local
                 tc root checkpoint_root context action {original_source = source, script_source = source} checkpoints)
           val _ = check ()
           val published = if check_only then NONE else SOME (publish stage metadata)
-          val _ = LocalBuild.finish_theory project plan node action policy metadata
+          val _ = LocalBuild.finish_theory check project plan node action policy metadata
         in
           finish_aux (); published
         end

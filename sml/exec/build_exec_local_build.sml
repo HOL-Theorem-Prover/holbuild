@@ -485,14 +485,14 @@ val fill_modules_before_child =
                 wanted : {deps : {target : string, stem : string, key : string} list,
                           loads : Base.theory_load list}}) => ())
 
-fun finish_theory project plan node (action : Base.theory_action) policy generated_metadata =
+fun finish_theory check project plan node (action : Base.theory_action) policy generated_metadata =
   let
     val root = Base.project_artifact_root project
     val stage = TheoryActions.action_stage root action
     val extra_output_paths = Base.source_extra_output_paths plan node
   in
     if ProofSetup.checks_only policy then Base.remove_tree (Checkpoints.stage_root_at root (#input_key action)) else
-    (Base.claim_extra_outputs (fn () => ()) project plan node extra_output_paths;
+    (Base.claim_extra_outputs check project plan node extra_output_paths;
     List.app
       (fn declaration =>
           let
@@ -506,7 +506,7 @@ fun finish_theory project plan node (action : Base.theory_action) policy generat
             if matches then () else Base.copy_binary staged destination
           end)
       (#extra_outputs action);
-    Base.record_materialized_extra_outputs project node extra_output_paths;
+    Base.record_materialized_extra_outputs check project node extra_output_paths;
     TheoryCache.write_local_theory_manifests plan node generated_metadata;
     Base.remove_tree (Checkpoints.stage_root_at root (#input_key action)))
   end
@@ -550,7 +550,7 @@ fun build_theory dat_hash_cache cache_allowed policy tc project base_context pla
     val generated_metadata = run_action () handle e => (publish_heap (); raise e)
     val _ = publish_heap ()
   in
-    finish_theory project plan node action policy generated_metadata
+    finish_theory (fn () => ()) project plan node action policy generated_metadata
   end
 
 (* Deferred settlement leaves aliases for the next export to publish in parallel. *)

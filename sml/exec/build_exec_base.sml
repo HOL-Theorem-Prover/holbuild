@@ -492,12 +492,12 @@ fun probe_block handles =
 fun proof_execution_block run_id rows =
   String.concat ["\n", proof_execution_marker, run_id, "\n", rows, proof_execution_end, "\n"]
 
-fun probe_handle_block log =
+fun last_log_block opens close log =
   let
     fun step (line, (open_block, done)) =
-      if line = probe_block_marker then (SOME [], done)
+      if opens line then (SOME [], done)
       else if String.isPrefix "... [holbuild: truncated" line then (NONE, done)
-      else if line = probe_block_end then (NONE, case open_block of SOME block => SOME (rev block) | NONE => done)
+      else if line = close then (NONE, case open_block of SOME block => SOME (rev block) | NONE => done)
       else
         (case open_block of
              SOME block => (SOME (line :: block), done)
@@ -505,6 +505,9 @@ fun probe_handle_block log =
   in
     #2 (List.foldl step (NONE, NONE) (String.fields (fn c => c = #"\n") log))
   end
+
+val probe_handle_block = last_log_block (fn line => line = probe_block_marker) probe_block_end
+val proof_execution_rows = last_log_block (String.isPrefix proof_execution_marker) proof_execution_end
 
 val proof_log_row_prefixes = [probe_handle_prefix, "holbuild proof-execution\t", proof_execution_marker]
 val proof_log_delimiters = [probe_block_marker, probe_block_end, proof_execution_end]
@@ -1350,8 +1353,8 @@ fun claim_extra_outputs check project plan node outputs =
     scan outputs
   end
 
-fun release_extra_output project owner strict output =
-  with_claim_lock project (fn () => ()) (fn () =>
+fun release_extra_output check project owner strict output =
+  with_claim_lock project check (fn () =>
     let val claim_path = extra_output_claim_path project output
     in
       case read_extra_output_claim claim_path output of
@@ -1367,12 +1370,12 @@ fun release_extra_output project owner strict output =
 
 end
 
-fun record_materialized_extra_outputs project node outputs =
+fun record_materialized_extra_outputs check project node outputs =
   let
     val owner = extra_output_owner node
     val previous = recorded_extra_outputs project node
     val obsolete = List.filter (fn output => not (member_string output outputs)) previous
-    val _ = List.app (release_extra_output project owner true) obsolete
+    val _ = List.app (release_extra_output check project owner true) obsolete
     val action_path = extra_output_action_path project node
   in
     if null outputs then remove_file action_path
@@ -1456,8 +1459,8 @@ fun clean_registered_extra_outputs project plan node =
     val recorded = recorded_extra_outputs project node
     val current = source_extra_output_paths plan node
     val unrecorded = List.filter (fn output => not (member_string output recorded)) current
-    val _ = List.app (release_extra_output project owner true) recorded
-    val _ = List.app (release_extra_output project owner false) unrecorded
+    val _ = List.app (release_extra_output (fn () => ()) project owner true) recorded
+    val _ = List.app (release_extra_output (fn () => ()) project owner false) unrecorded
   in
     remove_file (extra_output_action_path project node)
   end

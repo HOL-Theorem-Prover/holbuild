@@ -226,7 +226,13 @@ generated_text_input() {
 [actions.GlobTheory]
 deps = ["ATheory"]
 extra_inputs = ["src/results/*.txt"]
+
+[actions.AliasGlobTheory]
+deps = ["ATheory"]
+extra_inputs = ["src/alias/*.txt"]
 TOML
+  # An alias reaches the outputs as the input walk does, through the link.
+  ln -s results "$p/src/alias"
   cat > "$p/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 fun holbuild_extra_outputs (_ : string list) = ();
@@ -238,11 +244,14 @@ val _ = new_theory "A";
 val _ = export_theory ();
 SML
   local name decl
-  for name in File Directory Glob; do
+  local names=(File Directory Glob AliasFile AliasDirectory AliasGlob)
+  for name in "${names[@]}"; do
     decl=
     case "$name" in
       File) decl='val () = holbuild_extra_deps ["results/message.txt"];';;
       Directory) decl='val () = holbuild_extra_deps ["results"];';;
+      AliasFile) decl='val () = holbuild_extra_deps ["alias/message.txt"];';;
+      AliasDirectory) decl='val () = holbuild_extra_deps ["alias"];';;
     esac
     cat > "$p/src/${name}Script.sml" <<SML
 open HolKernel Parse boolLib bossLib ATheory;
@@ -252,13 +261,13 @@ val _ = new_theory "$name";
 val _ = export_theory ();
 SML
   done
-  for name in File Directory Glob; do
+  for name in "${names[@]}"; do
     reject_machine_plan "$p" "machine plan cannot key theory-generated extra inputs for ${name}Theory" "${name}Theory"
   done
   require_no_file "$p/src/results/message.txt"
   mkdir "$p/src/results"
   echo stale > "$p/src/results/message.txt"
-  for name in File Directory Glob; do
+  for name in "${names[@]}"; do
     reject_machine_plan "$p" "machine plan cannot key theory-generated extra inputs for ${name}Theory" "${name}Theory"
   done
   require_grep "^stale$" "$p/src/results/message.txt"

@@ -1189,34 +1189,60 @@ fun extra_input_decls plan node =
     manifest @ declared
   end
 
+(* Where PATH resolves through symbolic links, dangling ones included, once
+   it exists; a cycle stays where it is. *)
+fun real_path path =
+  let
+    fun resolve 0 path = path
+      | resolve depth path =
+          FS.fullPath path handle OS.SysErr _ =>
+            let val parent = Path.dir path
+            in
+              if parent = path orelse parent = "" then path
+              else if (FS.isLink path handle OS.SysErr _ => false) then
+                let val target = FS.readLink path
+                in resolve (depth - 1) (normalize_path (if Path.isAbsolute target then target else Path.concat (parent, target))) end
+              else Path.concat (resolve depth parent, Path.file path)
+            end
+  in
+    resolve 32 path
+  end
+
+(* Walks each declaration as the input hash does, following symbolic links, so an
+   alias of a selected theory's extra output is found as the output itself. *)
 fun generated_extra_input_consumer plan =
   let
     val selected = selected_nodes plan
     fun outputs node =
       if #kind (source_of node) = HolbuildSourceIndex.TheoryScript then
-        map (extra_output_path node) (#extra_outputs (dependencies plan node))
+        map (real_path o extra_output_path node) (#extra_outputs (dependencies plan node))
       else []
     val files = List.concat (map outputs selected)
-    fun add_path (path, paths) =
-      if Redblackset.member (paths, path) then paths
+    fun inside dir path =
+      if path = dir then SOME ""
       else
-        let
-          val paths = Redblackset.add (paths, path)
-          val parent = Path.dir path
-        in
-          if parent = path orelse Path.file path = ".holbuild" then paths else add_path (parent, paths)
-        end
-    val paths = List.foldl add_path (Redblackset.empty String.compare) files
+        let val prefix = if String.isSuffix "/" dir then dir else dir ^ "/"
+        in if String.isPrefix prefix path then SOME (String.extract (path, size prefix, NONE)) else NONE end
     fun matches base decl =
-      if path_has_glob decl then
-        let val prefix = if String.isSuffix "/" base then base else base ^ "/"
-            fun matches_file file =
-              String.isPrefix prefix file andalso
-              let val rel = String.extract (file, size prefix, NONE)
-              in not (List.exists (fn part => part = ".holbuild") (path_components rel)) andalso
-                 HolbuildSourceIndex.glob_match decl rel end
-        in List.exists matches_file files end
-      else Redblackset.member (paths, normalize_path (if Path.isAbsolute decl then decl else Path.concat (base, decl)))
+      let
+        val glob = path_has_glob decl
+        val root = normalize_path (if glob then base else if Path.isAbsolute decl then decl else Path.concat (base, decl))
+        val top = if glob then "" else decl
+        val {files = found, dirs} = walked_files_under root top
+        fun rel abs = case inside root abs of SOME inner => join top inner | NONE => top
+        fun reaches (abs, rel) =
+          let val dir = real_path abs
+              fun output file =
+                case inside dir file of
+                    SOME inner =>
+                      not (List.exists (fn part => part = ".holbuild") (path_components inner)) andalso
+                      (not glob orelse HolbuildSourceIndex.glob_match decl (join rel inner))
+                  | NONE => false
+          in List.exists output files end
+      in
+        List.exists (fn (rel, abs) => reaches (abs, rel)) found orelse
+        List.exists (fn (abs, _) => reaches (abs, rel abs)) dirs
+      end
     fun generated node (label, base, decl) =
       matches base decl orelse
       (not (Path.isAbsolute decl) andalso

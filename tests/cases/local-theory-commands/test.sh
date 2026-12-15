@@ -230,15 +230,17 @@ for command, code in ((request, 4), (plan_request, 1)):
         result = subprocess.run(argv, capture_output=True, text=True, timeout=15)
         assert result.returncode == code and not result.stdout and "--cache-dir requires PATH" in result.stderr, result
 
+# 4294967298 would narrow to descriptor 2 in a C int.
 for option in ("--event-fd", "--control-fd"):
-    invalid = args("ParentTheory", parent, option, "9" * 96)
-    result = subprocess.run(invalid, capture_output=True, text=True, timeout=15)
-    assert result.returncode == 4, result
-    if option == "--event-fd":
-        assert not result.stdout and "invalid --event-fd" in result.stderr, result
-    else:
-        failure = json.loads(result.stdout)
-        assert failure["type"] == "failed" and failure["detail"] == "invalid --control-fd", failure
+    for value in ("9" * 96, "4294967298"):
+        invalid = args("ParentTheory", parent, option, value)
+        result = subprocess.run(invalid, capture_output=True, text=True, timeout=15)
+        assert result.returncode == 4, result
+        if option == "--event-fd":
+            assert not result.stdout and "invalid --event-fd" in result.stderr, result
+        else:
+            failure = json.loads(result.stdout)
+            assert failure["type"] == "failed" and failure["detail"] == "invalid --control-fd", failure
 result = subprocess.run(args("ParentTheory", parent, "--control-fd", "0"), stdin=subprocess.DEVNULL,
                         capture_output=True, text=True, timeout=15)
 assert result.returncode == 4, result
@@ -427,6 +429,10 @@ assert (parent_action / "manifest").read_bytes() == conflict
 clean = subprocess.run([*base, "clean", "ParentTheory"], capture_output=True, text=True, timeout=15)
 assert clean.returncode == 0, clean
 assert not Path(plan["ParentTheory"]["stem"] + ".dat").exists()
+cooperate = temp / "cooperate"
+cooperate.mkdir()
+admitted = late_run(4, "--cooperate-dir", str(cooperate))[-1]
+assert admitted["type"] == "failed" and "machine memory admission" in admitted["detail"], admitted
 abandoned = late_run(3)[-1]
 assert abandoned["type"] == "abandoned" and "signature differs" in abandoned["why"], abandoned
 assert not (cache / "actions" / middle / "manifest").exists()
@@ -545,32 +551,51 @@ val _ = export_theory ();
              (Path(".holbuild/locks/project.lock"), "ParentTheory", parent),
              (Path(str(metadata) + ".run.lock"), "ParentTheory", parent),
              (registry_lock, "RegistryTheory", registry["input_key"])]
-    for lock_path, target, key in locks:
+    def cancel_while_locked(lock_path, target, key, *extra, timeout=15):
         trace = temp / "cancel-lock.trace"
         trace.unlink(missing_ok=True)
         with lock_path.open("a+") as lock:
             fcntl.lockf(lock, fcntl.LOCK_EX)
             command = ["strace", "-f", "-qq", "-yy", "-e", "trace=fcntl", "-P", str(lock_path.resolve()),
                        "-P", str(usage), "-o", str(trace),
-                       *args(target, key, "--holdir", holdir, "--control-fd", "0")]
+                       *args(target, key, "--holdir", holdir, "--control-fd", "0", *extra)]
             with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                   text=True, start_new_session=True) as process:
                 try:
                     subprocess.run(["bash", "-c",
                                     'source "$1"; wait_for_exec_action_lock_conflict "$2" "$3"',
-                                    "bash", lock_helpers, str(trace), str(process.pid)], check=True, timeout=15)
+                                    "bash", lock_helpers, str(trace), str(process.pid)], check=True, timeout=timeout)
                     assert any(str(usage) in line and "F_SETLK" in line and "l_type=F_RDLCK" in line
                                and line.rstrip().endswith("= 0") for line in trace.read_text().splitlines())
                     stdout, stderr = process.communicate(message("cancel"), timeout=10)
                     assert process.returncode == 3, (process.returncode, stdout, stderr)
-                    assert json.loads(stdout) == {"type": "abandoned", "why": "cancelled"}, stdout
+                    events = [json.loads(line) for line in stdout.splitlines()]
+                    assert events[-1] == {"type": "abandoned", "why": "cancelled"}, stdout
                 finally:
                     if process.poll() is None:
                         os.killpg(process.pid, signal.SIGTERM)
+
+    for lock_path, target, key in locks:
+        cancel_while_locked(lock_path, target, key)
     assert {p for p in registry_lock.parent.rglob("*") if p.is_file()} == {registry_lock}
     assert not Path(registry["stem"] + ".dat").exists()
     assert not Path("src/result.txt").exists()
     assert not Path(".holbuild/dep/local-theory-commands/src/RegistryScript.sml.key").exists()
+
+    # Retiring an output the theory no longer declares waits on the registry lock too.
+    # A forced run takes the plain path, which records the theory's outputs.
+    write_result = 'val () = TextIO.closeOut (TextIO.openOut "result.txt");\n'
+    registry_script.write_text(registry_script.read_text() + write_result)
+    declared = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "RegistryTheory"]))["nodes"][-1]
+    assert run("RegistryTheory", declared["input_key"])[-1]["type"] == "outputs"
+    assert Path("src/result.txt").exists()
+    registry_script.write_text(registry_script.read_text().replace('["result.txt"]', "[]").replace(write_result, ""))
+    retired = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "RegistryTheory"]))["nodes"][-1]
+    cancel_while_locked(registry_lock, "RegistryTheory", retired["input_key"], "--force=theory", timeout=60)
+    assert Path("src/result.txt").exists()
+    assert run("RegistryTheory", retired["input_key"], "--force=theory")[-1]["type"] == "outputs"
+    assert not Path("src/result.txt").exists()
+    subprocess.run([*base, "clean", "RegistryTheory"], check=True, capture_output=True, timeout=30)
     registry_script.unlink()
 
 config = Path("holproject.toml")

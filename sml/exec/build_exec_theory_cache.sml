@@ -1235,7 +1235,7 @@ fun materialize_theory_cache check keep_checkpoints allow_timeout_discrepancy pr
         else raise Base.Error ("cache blob missing or corrupt: " ^ hash)
       end
     fun write_manifests metadata =
-      (Base.record_materialized_extra_outputs project node extra_output_paths;
+      (Base.record_materialized_extra_outputs check project node extra_output_paths;
        write_local_theory_manifests plan node metadata)
     val {proof_timeout, ...} = (install_cache_entry
            {theory_blob = install_blob (HolbuildCache.restore_blob root),
