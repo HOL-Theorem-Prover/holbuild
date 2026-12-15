@@ -142,11 +142,12 @@ block, then a termination proof in a
 .B local
 block.
 .TP
-.B call \fB\-\-request\fR \fIFILE\fR \fB\-\-results\fR \fIFILE\fR
+.B call \fB\-\-request\fR \fIFILE\fR \fB\-\-results\fR \fIFILE\fR [\fB\-\-remote\-exec\fR \fIURL\fR] [\fB\-\-build\-record\fR \fIFILE\fR]
 Run a compiled solver at a saved probe point in a fresh HOL process.
 The request names the point, the solver's content-addressed files and arguments,
 and its limits. The results file receives framed records as the solver emits
-them and ends with the call status. See the README for the request, result and
+them and ends with the call status. For fleet execution, the build record
+supplies the coordinator and the path to its header file. See the README for the request, result and
 SML entry formats.
 .TP
 .B check \fITHEORY\fR[:\fITHEOREM\fR] ...

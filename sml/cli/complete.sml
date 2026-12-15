@@ -55,7 +55,8 @@ fun command name : command =
     | "check" =>
         {flags = ["--fingerprint", "--with-fingerprints", "--remote-only"], valued = ("--priority", Nothing) :: remote_valued,
          operands = Theories}
-    | "call" => {flags = [], valued = [("--request", Nothing), ("--results", Nothing)], operands = Nothing}
+    | "call" => {flags = [], valued = [("--request", Nothing), ("--results", Nothing),
+                               ("--remote-exec", Nothing), ("--build-record", Nothing)], operands = Nothing}
     | "heap" => {flags = ["--remote-only"], valued = remote_valued, operands = Heaps}
     | "executable" => {flags = ["--remote-only"], valued = remote_valued, operands = Executables}
     | "clean" => {flags = [], valued = [], operands = Theories}
@@ -91,11 +92,11 @@ fun select_command "call" words =
         val (_, words, _) = HolbuildCliOptions.parse_cooperation_options words
         val (_, args, _) = HolbuildCliOptions.parse_global_options words
       in
-        case args of
-            "--request" :: _ => command "call"
-          | [] => {flags = #flags build, valued = ("--request", Nothing) :: #valued build,
-                   operands = #operands build}
-          | _ => build
+        if HolbuildCliCall.selects args then command "call"
+        else if null args then
+          {flags = #flags build, valued = ("--request", Nothing) :: #valued build,
+           operands = #operands build}
+        else build
       end
       handle HolbuildCliOptions.Error _ => command "build")
   | select_command word _ =

@@ -570,6 +570,23 @@ The solver sees the saved goals and declaration statement. Each result
 appears in the results file as the solver emits it. The request and results
 paths must be regular files. The call creates the results file if needed.
 
+For a fleet point, add `--remote-exec URL` or `--build-record FILE`.
+A marked build that submits fleet work writes `call_coordinator` and, if
+configured, the absolute `call_curl_config` path in its command record.
+`--build-record` uses those fields. If you also give a URL, it must match the
+record. With just a URL, the client uses `HOLBUILD_REMOTE_EXEC_CURL_CONFIG`.
+The file must be regular and contain only curl `header` options with literal
+values. The call sends these headers only to its coordinator and follows no
+redirects. The fleet fetches call inputs from the remote cache.
+
+The fleet acknowledges each solver frame after the coordinator commits it.
+The client writes those frames to the results file in cursor order and can
+resume following after a dropped stream. Its command record includes
+`call_id` and `call_cursor`. Use those fields with the
+[fleet call protocol](remote-exec/CALLS.md) to collect results after accepting
+or dropping every candidate. Until collection or expiry, a running worker may
+keep its saved-state pin after it starts another job.
+
 Start the request with `holbuild-call-request-v1`, followed by one field
 per line.
 
@@ -579,7 +596,8 @@ per line.
 - `entry=` names the solver function as `Structure.function`.
 - `arguments=` gives the SHA-256 of the byte string passed to the solver.
 - Each `module=SHA256 NAME` or `data=SHA256 NAME` names a blob in the local
-  cache at `blobs/SHA256`. Names are distinct single path components.
+  cache at `blobs/SHA256` for a local call or in the remote cache for a
+  fleet call. Names are distinct single path components.
   The worker copies them under `files/NAME` relative to the solver's working
   directory and loads the modules in request order.
 - `cores=` is the solver's core budget, defaulting to 1. `limits=` is the
@@ -604,8 +622,8 @@ against the same HOL base as the saved point. When using
 `PolyML.SaveState.saveDependentModule`, include the base state's ID from
 `PolyML.SaveState.showHierarchyWithIds ()` as a dependency with an empty
 path. That lets the module share the loaded kernel's term types. Use
-`checked = true` only for a result the solver checked. `emit` returns after the
-call has written and synced the record to the results file.
+`checked = true` only for a result the solver checked. `emit` returns after the local call syncs the record to the results file
+or the fleet coordinator commits it.
 
 Each result frame consists of `TAG LENGTH`, a newline, and exactly `LENGTH`
 payload bytes. The first frame is `invocation`. Solver frames use
@@ -628,7 +646,7 @@ the final status after draining and retains the checkpoint lease until
 its process group has finished. On macOS a helper that leaves the process
 group must keep its inherited file descriptors open until it exits.
 
-The command record uses `"kind":"call"` and includes the timings for finding
+The local command record uses `"kind":"call"` and includes the timings for finding
 the state, waiting for the save, pinning the hierarchy, memory admission,
 starting HOL, loading modules, entering the solver, and writing the first
 and last results. It defaults to `RESULTS.command.json`. Use separate paths

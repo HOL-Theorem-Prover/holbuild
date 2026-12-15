@@ -190,6 +190,7 @@ use "sml/cli/build.sml";
 use "sml/cli/archive.sml";
 use "sml/cli/session.sml";
 use "sml/cli/check.sml";
+use "sml/remote/call.sml";
 use "sml/cli/call.sml";
 use "sml/cli/artifact.sml";
 use "sml/commands.sml";
