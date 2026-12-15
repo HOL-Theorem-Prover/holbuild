@@ -297,15 +297,15 @@ if sys.platform == "linux":
     assert retained.is_dir() and younger.is_dir()
 
     # A lease whose name cannot be inspected is an eviction error, not a replaced lock.
-    trace = fault_cache / "eviction-stat.trace"
-    fault = ["strace", "-f", "-qq", "-e", "trace=%stat", "-e", "inject=%stat:error=EIO",
-             "-P", str(lock_path), "-o", str(trace)]
+    stat_preload = cache.parent / "stat.so"
+    subprocess.run(["cc", "-shared", "-fPIC", "-o", str(stat_preload), str(Path(script_dir) / "stat.c"), "-ldl"],
+                   check=True)
+    stat_env = os.environ | {"LD_PRELOAD": str(stat_preload), "HOLBUILD_TEST_STAT_EIO": str(lock_path)}
     try:
-        result = subprocess.run([*fault, *cap, "--cache-dir", str(fault_cache)],
-                                capture_output=True, text=True, timeout=20)
+        result = subprocess.run([*cap, "--cache-dir", str(fault_cache)],
+                                capture_output=True, text=True, env=stat_env, timeout=20)
     except subprocess.TimeoutExpired as expired:
         raise AssertionError("sweep kept retrying an uninspectable lease") from expired
-    assert any("EIO" in call for call in trace.read_text().splitlines()), trace.read_text()
     assert result.returncode != 0 and "could not inspect lock: " + str(lock_path) in result.stderr, result
     assert retained.is_dir() and younger.is_dir()
 
