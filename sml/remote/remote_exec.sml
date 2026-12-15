@@ -100,7 +100,7 @@ fun libcurl_lines admission headers {url, body, max_time} on_line =
         lines (String.fields (fn c => c = #"\n") (!partial ^ text))
       end
     val {status, failure} =
-      HolbuildHttp.stream admission
+      HolbuildHttp.stream NONE admission
         {url = url, headers = headers, body = body, connect_timeout = connect_timeout_seconds,
          max_time = max_time, on_data = on_data}
       handle HolbuildHttp.Error message => {status = 0, failure = SOME message}

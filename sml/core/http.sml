@@ -15,7 +15,7 @@ structure HolbuildHttp : sig
   val put: {headers: string list, src: string, timeout: int, url: string} -> result
   val refresh_mark_line: string -> bool
   val setup: {user: string option} -> unit
-  val stream: admission ->
+  val stream: (unit -> unit) option -> admission ->
     {body: string option, connect_timeout: int, headers: string list,
      max_time: int option, on_data: string -> unit, url: string} ->
     {failure: string option, status: int}
@@ -776,11 +776,8 @@ fun stream_once running admission {url, headers, body, connect_timeout, max_time
     before leave ())
     handle e => (leave (); raise e)))
 
-fun stream_with_check running admission args =
+fun stream running admission args =
   stream_once running admission args
   handle CaDirectoryNeeded => (clear_ca_directory := false; stream_once running admission args)
-
-val stream = stream_with_check NONE
-fun stream_checking check = stream_with_check (SOME check)
 
 end

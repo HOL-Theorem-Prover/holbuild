@@ -219,7 +219,7 @@ fun run ({url, headers} : remote) body (request : HolbuildCallRequest.t) output 
   let
     val calls = HTTP.endpoint url "/v1/calls"
     fun libcurl_stream check url body timeout =
-      response_lines (fn on_data => HolbuildHttp.stream_checking check HolbuildHttp.WaitForSlot
+      response_lines (fn on_data => HolbuildHttp.stream (SOME check) HolbuildHttp.WaitForSlot
         {url = url, body = body, headers = headers, connect_timeout = HTTP.connect_timeout_seconds,
          max_time = timeout, on_data = on_data})
     fun with_transport use =
