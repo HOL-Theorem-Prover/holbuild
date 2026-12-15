@@ -36,7 +36,9 @@ val () = if first_token = token andalso first_counter <> n then ()
 val planted = OS.Path.concat (valOf (OS.Process.getEnv "TMPDIR"),
                 "holbuild-" ^ pid ^ "-" ^ token ^ "-" ^ Int.toString (valOf (Int.fromString n) + 1));
 val () = Posix.FileSys.symlink {old = "/", new = planted};
-val dir = OS.Path.dir (HolbuildTempPath.temporary "probe");
+val path = HolbuildTempPath.temporary "probe";
+val () = if OS.FileSys.access (path, []) then raise Fail "temporary created the returned file" else ();
+val dir = OS.Path.dir path;
 val () = if dir <> planted andalso
              Posix.FileSys.ST.mode (Posix.FileSys.lstat dir) = Posix.FileSys.S.irwxu then ()
          else raise Fail "temporary paths must skip existing names and reserve a private directory";

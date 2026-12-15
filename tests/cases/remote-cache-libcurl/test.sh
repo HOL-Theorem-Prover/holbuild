@@ -536,21 +536,33 @@ val curl_name = Option.getOpt (OS.Process.getEnv "HOLBUILD_TEST_LIBCURL",
   then "/usr/lib/libcurl.4.dylib" else "libcurl.so.4")
 val version_info = Foreign.buildCall1
   (Foreign.getSymbol (Foreign.loadLibrary curl_name) "curl_version_info", Foreign.cInt, Foreign.cPointer)
-val curl_version = Word32.toInt (Foreign.Memory.get32 (version_info 0, 0w4))
+val clears_ca_directory = Foreign.Memory.get32 (version_info 0, 0w4) >= 0wx075700
+
+(* Keep a connection made before the fallback alive across the untrusted requests. *)
+val _ = setenv ("HOLBUILD_TEST_HTTP_IDLE_MS", "60000", 1)
+val _ = setenv ("SSL_CERT_FILE", dir ^ "/cert.pem", 1)
+val _ = assert "SSL_CERT_FILE trusts the server when CURL_CA_BUNDLE is absent"
+  (tls_get () = HolbuildHttp.Response 200)
+val trusted_accepted = tls_accepted ()
+val _ = assert "the verified connection is reusable before the fallback"
+  (tls_get () = HolbuildHttp.Response 200 andalso tls_accepted () = trusted_accepted)
+val _ = unsetenv "SSL_CERT_FILE"
 
 fun expect_untrusted () =
   assert "an untrusted certificate fails verification"
     (case tls_get () of HolbuildHttp.Failed _ => true | _ => false)
-val accepted_before = tls_accepted ()
 val _ = expect_untrusted ()
 val accepted_after = tls_accepted ()
 val _ = assert "the first untrusted request retries when the default CA directory was cleared"
-  (accepted_after - accepted_before = (if curl_version >= 0x075700 then 2 else 1))
+  (accepted_after - trusted_accepted = (if clears_ca_directory then 2 else 1))
 val _ = expect_untrusted ()
 val _ = assert "a later untrusted request connects once" (tls_accepted () = accepted_after + 1)
+val _ = if has_proc then assert "the verified connection is still pooled" (sockets () = 1) else ()
 val _ = setenv ("SSL_CERT_FILE", dir ^ "/cert.pem", 1)
-val _ = assert "SSL_CERT_FILE trusts the server when CURL_CA_BUNDLE is absent"
+val _ = assert "a verified request after the fallback succeeds"
   (tls_get () = HolbuildHttp.Response 200)
+val _ = assert "a changed CA-directory policy requires a new connection"
+  (tls_accepted () = accepted_after + (if clears_ca_directory then 2 else 1))
 
 SML
 
