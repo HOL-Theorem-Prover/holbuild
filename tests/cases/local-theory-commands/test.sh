@@ -652,15 +652,12 @@ if plan["ParentTheory"]["pipeline"] and plan["MiddleTheory"]["pipeline"]:
     assert not (cache / "actions" / middle / "manifest").exists(), events
 
     parent_manifest.write_bytes(manifest)
-    def verify_final_events(event, send):
-        finish_parent(event, send)
-        if event["type"] == "verdict":
-            assert event["ok"] and not (cache / "actions" / middle / "manifest").exists(), event
-
     code, events, details = streamed("MiddleTheory", middle, "--late-parent", "ParentTheory",
-                                    early=(early_outline,), react=verify_final_events)
+                                    early=(early_outline,), react=finish_parent)
     assert code == 0 and event_types(events).count("deps_loaded") == 1, (events, details)
-    assert event_types(events)[-2:] == ["verdict", "outputs"], events
+    assert event_types(events)[-2:] == ["verdict", "outputs"] and events[-2]["ok"], events
+    published = (cache / "actions" / middle / "manifest").read_bytes()
+    assert events[-1]["manifest_sha256"] == hashlib.sha256(published).hexdigest(), events
 
     code, events, details = streamed("MiddleTheory", middle, "--late-parent", "ParentTheory",
                                     early=(final_parent,), react=miss)
