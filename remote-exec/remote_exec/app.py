@@ -77,6 +77,7 @@ class ClaimRequest(WorkerRequest):
     wait_s: float = Field(default=0, ge=0, le=50)
     phases: PhaseReport | None = None
     ahead: bool = False
+    accept_calls: bool = False
 
 
 class HeartbeatRequest(BaseModel):
@@ -447,12 +448,9 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
             )
         if body.phases is not None:
             coordinator.report_phases(body.phases)
-        claimed = await coordinator.claim(
+        claimed = await coordinator.claim_work(
             tiers, body.worker, body.wait_s, request.is_disconnected,
-            host_id=None if body.host is None else body.host.id,
-            host_rank=0 if body.host is None else body.host.rank,
-            ahead=body.ahead, arrived=arrived, kind=body.kind,
-            claim_mem_available=None if body.host is None else body.host.mem_available,
+            host=body.host, ahead=body.ahead, arrived=arrived, kind=body.kind, accept_calls=body.accept_calls,
         )
         if claimed is None and body.host is not None and not await request.is_disconnected():
             # Seen again as the wait ends, so until its next claim the worker still counts as a free slot on the
@@ -466,7 +464,9 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
         await coordinator.release_unheld(body.worker, None if claimed is None else str(claimed.attempt_token), arrived)
         if await request.is_disconnected():
             # The worker went as the claim returned: nobody gets the answer.
-            if claimed is not None:
+            if isinstance(claimed, CallClaim):
+                await coordinator.give_back_call(claimed)
+            elif claimed is not None:
                 await coordinator.give_back(claimed)
             return Response(status_code=204)
         if claimed is None:

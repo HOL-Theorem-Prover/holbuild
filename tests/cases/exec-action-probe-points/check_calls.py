@@ -45,6 +45,7 @@ class Point:
 class Sweep:
     binary: str
     generation: Path
+    evictable: Path
 
     def run(self) -> None:
         subprocess.run(
@@ -65,6 +66,7 @@ class CallCoordinator(Coordinator):
     def call_frame(self, claim: CallClaim, seq: int, kind: FrameKind, content: bytes, timeout: float) -> bool:
         assert seq == len(self.frames)
         if self.sweep is not None:
+            assert not self.sweep.evictable.exists(), "call admitted HOL before enforcing its cache cap"
             self.sweep.run()
             assert self.sweep.generation.is_file(), "sweep removed the first call's pinned generation"
         self.frames.append((kind, content))
@@ -99,6 +101,7 @@ def main(binary: str, url: str, root: Path, point: Point, unrelated: Point) -> N
     module = put_blob(remote, (root / "FleetTest.pmo").read_bytes())
     worker = CallCoordinator(url)
     releases = Releases(str(root / "releases"), "", url, None, baked_root=str(baked), drain=worker.drain)
+    worker_args = argparse.Namespace(max_heap=1000, cooperate_dir=None, cache_limit_gb=0, cache_min_free_gb=0)
 
     def call(pins: CallPins, saved: Point, invocation: str, arguments: str) -> None:
         argument_sha = put_blob(remote, arguments.encode())
@@ -110,7 +113,7 @@ def main(binary: str, url: str, root: Path, point: Point, unrelated: Point) -> N
         worker.frames.clear()
         worker.outcome = None
         assert not run_call(
-            worker, argparse.Namespace(max_heap=1000, cooperate_dir=None), releases,
+            worker, worker_args, releases,
             Protection(None, None), claim, pins, Phases(), time.monotonic(),
         )
 
@@ -120,7 +123,8 @@ def main(binary: str, url: str, root: Path, point: Point, unrelated: Point) -> N
     published = point.published(remote)
     assert published.is_file()
     tactic = b"ACCEPT_TAC TRUTH"
-    sweep = Sweep(binary, generation)
+    evictable = cache / "actions" / "unused-call-cache-entry"
+    sweep = Sweep(binary, generation, evictable)
     with closing(CallPins(cache, worker)) as pins:
         call(pins, point, "find", "find")
         assert worker.outcome == "done" and worker.frames == [("candidate", tactic)]
@@ -128,6 +132,12 @@ def main(binary: str, url: str, root: Path, point: Point, unrelated: Point) -> N
         # Subsequent calls must use this worker's saved copy.
         published.unlink()
         with (generation.parent / "sweep-pressure").open("wb") as pressure:
+            pressure.truncate(2 * 1024**3)
+        evictable.mkdir(parents=True)
+        manifest = evictable / "manifest"
+        manifest.touch()
+        os.utime(manifest, (1, 1))
+        with (evictable / "sweep-pressure").open("wb") as pressure:
             pressure.truncate(2 * 1024**3)
         worker.sweep = sweep
         call(pins, unrelated, "unrelated", "find")

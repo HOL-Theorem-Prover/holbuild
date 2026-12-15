@@ -290,7 +290,13 @@ fun auto_project_gc project threshold =
 (* Factory modules have no on-disk module parents.  Once loaded their code
    is resident, so concurrent eviction only makes a later load use source.
    A store whose writer is filling it is skipped; a file is no store. *)
-fun module_cache_families cache =
+fun module_cache_families cache pinned =
+  let
+    fun store_name path = Path.mkAbsolute {path = path, relativeTo = FS.getDir ()}
+    val pinned = map store_name pinned
+    (* The collector must not open a same-process fcntl lease, even to probe it. *)
+    fun evictable path = not (List.exists (fn path' => path' = store_name path) pinned)
+  in
   List.map
     (fn path =>
        {mtime = Checkpoints.modified_time path,
@@ -301,7 +307,8 @@ fun module_cache_families cache =
             if not (FS.isDir path handle OS.SysErr _ => false) then remove path
             else Option.mapPartial remove (HolbuildCache.try_retire_module_store path handle OS.SysErr _ => NONE)
           end})
-    (HolbuildCache.children (HolbuildCache.theory_modules_dir cache))
+    (List.filter evictable (HolbuildCache.children (HolbuildCache.theory_modules_dir cache)))
+  end
 
 (* A toolchain retired but not yet removed when its remover stopped. *)
 fun toolchain_trash_family () =
@@ -350,7 +357,8 @@ fun worker_cache_roots cache =
    starts at half the stamp's lifetime and skips a held lock. A stamp that
    handled the disk floor prevents repeat scans for space held outside the
    evictable cache. *)
-fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes, min_free_bytes, refresh} =
+fun enforce_worker_cache_cap
+    {cache, checkpoint_root, pinned_module_stores, limit_bytes, reserve_bytes, min_free_bytes, refresh} =
   let
     fun private_bytes () = cache_root_bytes checkpoint_root
     val roots = worker_cache_roots cache
@@ -500,7 +508,8 @@ fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes
                           by_age (kind "toolchain" (if toolchains_owned_by_cache () then
                                                       toolchain_trash_family () :: toolchain_cache_families () else []) @
                                   kind "checkpoint" (checkpoint_cache_families (Checkpoints.collect_checkpoint_families checkpoint_root)) @
-                                  kind "store" (store_cache_families cache) @ kind "module" (module_cache_families cache)))
+                                  kind "store" (store_cache_families cache) @
+                                  kind "module" (module_cache_families cache pinned_module_stores)))
                     in
                       timed "evict" (fn () => Checkpoints.evict_to_budget needs_eviction evict_family total families)
                     end
@@ -602,7 +611,8 @@ fun sweep_worker_cache {limit_bytes, reserve_bytes, min_free_bytes} =
   in
     with_action_root_lock cache (fn () =>
       enforce_worker_cache_cap
-        {cache = cache, checkpoint_root = Path.concat(cache, "checkpoints"), limit_bytes = limit_bytes,
+        {cache = cache, checkpoint_root = Path.concat(cache, "checkpoints"), pinned_module_stores = [],
+         limit_bytes = limit_bytes,
          reserve_bytes = reserve_bytes, min_free_bytes = min_free_bytes, refresh = false})
   end
 end

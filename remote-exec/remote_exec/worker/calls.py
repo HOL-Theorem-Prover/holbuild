@@ -18,7 +18,7 @@ from .call_pins import CallPins
 from .client import COMPLETE_RETRY_DELAYS, COORDINATOR_ERRORS, Coordinator
 from .lifecycle import DrainStopped, stop_group
 from .protection import Protection
-from .releases import RELEASE, Releases, Unreleased, exec_action_env
+from .releases import RELEASE, MissingSpec, Releases, Unreleased, exec_action_env
 from .runner import ANON_HEADROOM_MIB, DEFAULT_MAX_HEAP_MB, Lease, effective_max_heap
 from .telemetry import ActionMemory, CheckMemory, Phases
 
@@ -91,6 +91,7 @@ class _Attempt:
         self.deadline = None if claim.wall_s is None else time.monotonic() + claim.wall_s
         self.stopping_at: float | None = None
         self.family: str | None = None
+        self.pin_failed = False
         self.seq = 0
 
     def heartbeat(self, draining: bool) -> bool:
@@ -154,7 +155,10 @@ class _Attempt:
             try:
                 self.pins.pin(self.claim.call_id, self.family)
             except OSError as error:
+                self.pin_failed = True
                 print(f"call {self.claim.call_id} could not retain its saved point: {error}", file=sys.stderr)
+            else:
+                self.pin_failed = False
             self.seq += 1
             return True
         return False
@@ -261,7 +265,15 @@ def _drive(
         command = [holbuild, "--remote-cache", releases.remote_cache, "--max-heap", str(heap)]
         if cooperate_dir is not None:
             command += ["--cooperate-dir", cooperate_dir]
-        command += ["exec-call", attempt.claim.source_spec_sha256, str(attempt.claim.source_attempt)]
+        command += [
+            "exec-call",
+            attempt.claim.source_spec_sha256,
+            str(attempt.claim.source_attempt),
+            "--cache-limit-gb",
+            str(cast(int, args.cache_limit_gb)),
+            "--cache-min-free-gb",
+            str(cast(int, args.cache_min_free_gb)),
+        ]
         env = exec_action_env(version=head.version, discovery_config=releases.discovery_config)
         env.pop("HOLBUILD_PROBE_LEASE", None)
         for name in ("HOLBUILD_CACHE", "HOLBUILD_REMOTE_CACHE_CURL_CONFIG"):
@@ -342,7 +354,7 @@ def run_call(
             outcome = "memory_refused"
         except _PreparationStopped as stopped:
             outcome = stopped.outcome
-        except Unreleased:
+        except (Unreleased, MissingSpec):
             outcome = "unavailable"
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             print(f"proof call {claim.call_id} failed: {error}", file=sys.stderr)
@@ -351,6 +363,8 @@ def run_call(
             outcome = "cancelled"
         elif coordinator.drain.stop.is_set() and outcome != "done":
             outcome = "memory_refused"
+        elif outcome == "done" and attempt.pin_failed:
+            outcome = "failed"
         lease.completing.set()
         try:
             attempt.finish(outcome)

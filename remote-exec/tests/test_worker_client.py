@@ -64,6 +64,7 @@ def test_claim_asks_the_coordinator_to_wait(server: Server) -> None:
     assert Coordinator(server.url, "w").claim(["standard", "high"], "w", 20, phases).timed_out
     assert server.claims == [{
         "tier": "standard", "also_claim": ["high"], "worker": "w", "wait_s": 20, "phases": report, "host": None, "kind": "ordinary", "host_workers": None,
+        "accept_calls": False,
     }]
 
 
@@ -74,14 +75,15 @@ def test_check_worker_claim_and_drain_have_typed_metadata(telemetry: tuple[HostT
     assert worker.claim(["high", "standard"], "checker", 0, Phases()).timed_out
     claim = server.claims[0]
     assert claim["kind"] == "check" and claim["host_workers"] == 32
-    assert claim["host"] == {"id": reporter.id, "rank": reporter.rank}
+    assert claim["accept_calls"] and claim["host"]["id"] == reporter.id
+    assert claim["host"]["memory_short"] is False
     worker.drain.stop.set()
     worker.complete("t", RECORD, 4)
     assert server.completion_draining == ["1"] and server.completed == [RECORD]
     worker.report(["high", "standard"], "checker")
     reported = server.reports[-1]
     assert reported["kind"] == "check" and reported["host_workers"] == 32
-    assert reported["draining"] is True and reported["host"] == claim["host"]
+    assert reported["draining"] is True and reported["host"] == {"id": reporter.id, "rank": reporter.rank}
     assert worker.heartbeat("t")
     assert server.heartbeats[-1]["draining"] is True
 

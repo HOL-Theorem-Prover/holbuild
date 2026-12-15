@@ -39,6 +39,7 @@ from helpers import (
     result,
     spec,
     submit,
+    wait_until,
 )
 
 from remote_exec.call_work import CallClaim, FrameKind
@@ -656,11 +657,50 @@ async def test_check_worker_claims_a_call_with_its_memory_sample(
     worker = WorkerCoordinator(str(replica.base_url), WORKER_TOKEN, host, host_workers=32, kind="check")
     try:
         call_id = await start_call(replica, point.request("check-worker-memory"))
-        granted = await asyncio.to_thread(worker.claim_call, ["standard"], "check-worker")
+        result = await asyncio.to_thread(worker.claim, ["standard"], "check-worker", 0, Phases())
+        granted = result.call
         assert granted is not None
         assert str(granted.call_id) == call_id
+        assert result.action is None
     finally:
         worker.close()
+
+
+@pytest.mark.parametrize("host", ["saver", "elsewhere"])
+async def test_idle_claim_wakes_for_a_call_submitted_to_another_replica(
+    http: httpx.AsyncClient,
+    replica: httpx.AsyncClient,
+    point: Point,
+    coordinator: Coordinator,
+    host: str,
+) -> None:
+    async with asyncio.TaskGroup() as tasks:
+        listener = tasks.create_task(coordinator.calls.listen())
+        try:
+            other_listener = await notify_backend(coordinator)
+            await notify_backend(coordinator, previous=other_listener)
+            pending = tasks.create_task(
+                http.post(
+                    "/v1/work/claim",
+                    json={
+                        "tier": "standard",
+                        "worker": "idle-worker",
+                        "wait_s": 20,
+                        "host": asdict(make_host_report(host, memory_short=False)),
+                        "accept_calls": True,
+                    },
+                    headers=WORKER,
+                )
+            )
+            await wait_until(lambda: bool(coordinator.claim_waiters), timeout=3)
+            call_id = await start_call(replica, point.request("idle-claim"))
+            response = await asyncio.wait_for(pending, timeout=3)
+            assert response.status_code == 200, response.text
+            claimed = CallClaim.from_wire(response.json())
+            assert str(claimed.call_id) == call_id
+            assert claimed.off_host == (host != "saver")
+        finally:
+            listener.cancel()
 
 
 async def test_batch_deadline_ends_only_pending_calls(http, point, coordinator: Coordinator) -> None:
@@ -903,22 +943,26 @@ async def worker_claim(
     return claim
 
 
-async def test_worker_reports_old_source_release_unavailable(
+@pytest.mark.parametrize("source_missing", [False, True], ids=["old-release", "missing-spec"])
+async def test_worker_reports_source_unavailable(
     http: httpx.AsyncClient,
     replica: httpx.AsyncClient,
     point: Point,
     proof_call_driver: Releases,
     server: Server,
     tmp_path: Path,
+    source_missing: bool,
 ) -> None:
     claim = await worker_claim(http, server, point.request("old-release"), version="0.15.72")
+    if source_missing:
+        del server.specs[claim.source_spec_sha256]
     worker = WorkerCoordinator(str(replica.base_url), WORKER_TOKEN, drain=proof_call_driver.drain)
     pins = CallPins(tmp_path, worker)
     try:
         await asyncio.to_thread(
             run_call,
             worker,
-            argparse.Namespace(max_heap=1000, cooperate_dir=None),
+            argparse.Namespace(max_heap=1000, cooperate_dir=None, cache_limit_gb=32, cache_min_free_gb=0),
             proof_call_driver,
             Protection(None, None),
             claim,
@@ -959,7 +1003,7 @@ async def test_worker_acks_committed_frame_even_if_taking_the_pin_fails(
         await asyncio.to_thread(
             run_call,
             worker,
-            argparse.Namespace(max_heap=1000, cooperate_dir=None),
+            argparse.Namespace(max_heap=1000, cooperate_dir=None, cache_limit_gb=32, cache_min_free_gb=0),
             proof_call_driver,
             Protection(None, None),
             claim,
@@ -970,7 +1014,7 @@ async def test_worker_acks_committed_frame_even_if_taking_the_pin_fails(
         assert last_pin.is_set()
         frame, tail = await follow(http, str(claim.call_id))
         assert frame["type"] == "frame"
-        assert tail["state"] == "done"
+        assert tail["state"] == tail["outcome"] == "failed"
     finally:
         await asyncio.to_thread(pins.close)
         worker.close()
@@ -1005,7 +1049,7 @@ async def test_worker_stops_during_release_preparation(
                 asyncio.to_thread(
                     run_call,
                     worker,
-                    argparse.Namespace(max_heap=1000, cooperate_dir=None),
+                    argparse.Namespace(max_heap=1000, cooperate_dir=None, cache_limit_gb=32, cache_min_free_gb=0),
                     releases,
                     Protection(None, None),
                     claim,
@@ -1047,7 +1091,7 @@ async def test_worker_drains_when_frame_posts_outlast_the_call_limit(
         asyncio.to_thread(
             run_call,
             worker,
-            argparse.Namespace(max_heap=1000, cooperate_dir=None),
+            argparse.Namespace(max_heap=1000, cooperate_dir=None, cache_limit_gb=32, cache_min_free_gb=0),
             proof_call_driver,
             Protection(None, None),
             claimed,
@@ -1087,7 +1131,7 @@ async def test_worker_retries_a_lost_frame_answer_during_drain(
         await asyncio.to_thread(
             run_call,
             worker,
-            argparse.Namespace(max_heap=1000, cooperate_dir=None),
+            argparse.Namespace(max_heap=1000, cooperate_dir=None, cache_limit_gb=32, cache_min_free_gb=0),
             proof_call_driver,
             Protection(None, None),
             claim,
@@ -1121,7 +1165,7 @@ async def test_worker_retries_a_frame_and_releases_pins_after_collection_and_exp
             assert not await asyncio.to_thread(
                 run_call,
                 worker,
-                argparse.Namespace(max_heap=1000, cooperate_dir=None),
+                argparse.Namespace(max_heap=1000, cooperate_dir=None, cache_limit_gb=32, cache_min_free_gb=0),
                 proof_call_driver,
                 Protection(None, None),
                 claimed,
@@ -1196,7 +1240,7 @@ while os.open(os.devnull, os.O_RDONLY) < 1024:
 worker = Coordinator(url, os.environ["REMOTE_EXEC_WORKER_TOKEN"])
 root = Path(os.environ["HOLBUILD_CACHE"])
 release = Releases(release_root, "", cache, None, baked_root=baked, drain=worker.drain)
-run_call(worker, argparse.Namespace(max_heap=1000, cooperate_dir=None), release,
+run_call(worker, argparse.Namespace(max_heap=1000, cooperate_dir=None, cache_limit_gb=32, cache_min_free_gb=0), release,
          Protection(None, None), CallClaim.from_wire(json.loads(data)), CallPins(root, worker),
          Phases(), time.monotonic())
 """,

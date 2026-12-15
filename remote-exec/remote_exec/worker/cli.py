@@ -420,17 +420,11 @@ def main() -> None:
                         drain.stop.wait(CLAIM_RETRY_SECONDS)
                     continue
             started = time.monotonic()
-            try:
-                call = coordinator.claim_call(tiers, args.name)
-            except COORDINATOR_ERRORS as error:
-                print(f"proof call claim failed: {error}", file=sys.stderr)
-                call = None
-            except DrainStopped:
-                break
-            claim = coordinator.claim(tiers, args.name, args.claim_wait_seconds, phases) if call is None else None
-            action = None if claim is None else claim.action
+            claim = coordinator.claim(tiers, args.name, args.claim_wait_seconds, phases)
+            call = claim.call
+            action = claim.action
             if call is None and action is None:
-                waited_out = claim is not None and claim.timed_out and time.monotonic() - started >= args.claim_wait_seconds
+                waited_out = claim.timed_out and time.monotonic() - started >= args.claim_wait_seconds
                 protect_first = False
                 with phases.timed("lease"):
                     unprotect()

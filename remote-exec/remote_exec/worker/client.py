@@ -125,6 +125,7 @@ class Claim:
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ClaimResult:
     action: Claim | None = None
+    call: CallClaim | None = None
     timed_out: bool = False
 
 
@@ -213,6 +214,7 @@ class _WorkerReport:
 class _ClaimRequest(_WorkerReport):
     wait_s: float
     phases: dict[str, float]
+    accept_calls: bool
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -382,6 +384,7 @@ class Coordinator:
     def claim(self, tiers: list[str], worker: str, wait_s: float, phases: Phases) -> ClaimResult:
         report = phases.take()
         self.spilled = False
+        accept_calls = self.host is not None and "standard" in tiers
         try:
             with phases.timed("claim"):
                 request = _AheadClaimRequest if self.load_ahead else _ClaimRequest
@@ -393,7 +396,8 @@ class Coordinator:
                     phases=report,
                     kind=self.kind,
                     host_workers=self.host_workers,
-                    host=self._host_report(),
+                    host=self._host_report(for_call=accept_calls),
+                    accept_calls=accept_calls,
                 )
                 reply = self._post_json("/v1/work/claim", body, 30 + wait_s)
         except COORDINATOR_ERRORS as error:
@@ -406,30 +410,16 @@ class Coordinator:
             return ClaimResult(timed_out=True)
         if reply.status == 200:
             try:
-                return ClaimResult(action=Claim.from_wire(reply.body))
-            except FormatError as error:
+                match reply.body:
+                    case {"call_id": str()} if accept_calls:
+                        return ClaimResult(call=CallClaim.from_wire(reply.body))
+                    case _:
+                        return ClaimResult(action=Claim.from_wire(reply.body))
+            except ValueError as error:
                 print(f"claim failed: {error}", file=sys.stderr)
         else:
             print(f"claim failed: claim answered {reply.status}: {reply.body}", file=sys.stderr)
         return ClaimResult()
-
-    def claim_call(self, tiers: list[str], worker: str) -> CallClaim | None:
-        if self.host is None or "standard" not in tiers:
-            return None
-        body = _WorkerReport(
-            tier=tiers[0],
-            also_claim=tiers[1:],
-            worker=worker,
-            kind=self.kind,
-            host_workers=self.host_workers,
-            host=self._host_report(for_call=True),
-        )
-        reply = self._post_json("/v1/call-work/claim", body, REQUEST_TIMEOUT_S)
-        if reply.status in (204, 404, 405):
-            return None
-        if reply.status != 200:
-            raise RuntimeError(f"call claim answered HTTP {reply.status}")
-        return CallClaim.from_wire(reply.body)
 
     def heartbeat_call(self, claim: CallClaim, *, draining: bool) -> bool | None:
         reply = self._post_json(
