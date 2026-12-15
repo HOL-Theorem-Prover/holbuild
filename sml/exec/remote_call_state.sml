@@ -25,17 +25,43 @@ fun key attempt family reference =
 fun publish remote tc {store, family, handles, stop} =
   let
     val published = ref (Redblackset.empty String.compare)
+    fun seen hash = Redblackset.member (!published, hash)
+    fun remember hash = published := Redblackset.add (!published, hash)
+    fun remember_size hash path =
+      Cache.remember_blob remote {sha256 = hash, size = Position.toString (OS.FileSys.fileSize path)}
     fun put (path, hash) =
-      if Redblackset.member (!published, hash) then ()
+      if seen hash then ()
       else
         (stop ();
          (if Cache.revalidating (fn () => Cache.blob_confirmed remote hash) then
-            Cache.remember_blob remote {sha256 = hash, size = Position.toString (OS.FileSys.fileSize path)}
+            remember_size hash path
           else case Cache.put_blob remote {hash = hash, src = path} of
                    Backend.Published => ()
                  | Backend.AlreadyPresent => ()
                  | _ => raise Base.Error "could not publish a saved proof point blob");
-         published := Redblackset.add (!published, hash))
+         remember hash)
+    fun fetch_module_metadata hash =
+      let
+        val path = Cache.temp_path "probe-module"
+        fun read () =
+          case Cache.fetch_unlisted_blob remote {hash = hash, dst = path} of
+              Backend.Hit => (remember_size hash path; true)
+            | Backend.Miss => false
+            | Backend.Corrupt msg => raise Base.Error msg
+        fun cleanup () = HolbuildFileUtil.remove_file path
+      in
+        (read () before cleanup ()) handle e => (cleanup (); raise e)
+      end
+    fun reuse_module (_, hash) =
+      if seen hash then ()
+      else
+        (stop ();
+         if Cache.revalidating (fn () =>
+              case Cache.lookup_blob remote hash of
+                  SOME _ => Cache.blob_confirmed remote hash
+                | NONE => fetch_module_metadata hash)
+         then remember hash
+         else raise Base.Error "a saved proof point module is absent or changed")
     fun point attempt line =
       let val fields = String.fields (fn c => c = #"\t") line in
         if KV.find "state" fields <> SOME "saved" then ()
@@ -46,22 +72,28 @@ fun publish remote tc {store, family, handles, stop} =
             val {states, modules, ...} = Actions.probe_generation store family reference
             val chain = map (Actions.store_path store family) states
             val module_store = Base.module_store tc
-            fun upload_module (id, path) =
-              if Actions.store_module_file module_store path then
+            fun module_source (id, path) =
+              if OS.Path.dir path = module_store andalso Actions.heap_module_name (OS.Path.file path) then
                 case List.find (fn row => #id row = Actions.module_id_hex id andalso
                                           #file row = OS.Path.file path) modules of
-                    SOME {digest, ...} =>
-                      if HolbuildFileUtil.checked_regular_sha256 stop {source = path, copy_to = NONE} = digest
-                      then put (path, digest)
-                      else raise Base.Error "a saved proof point module changed before publication"
+                    SOME {digest, ...} => (path, digest)
                   | NONE => raise Base.Error "missing saved proof point module record"
               else raise Base.Error "a saved proof point references a module outside its toolchain store"
+            val local_file = Actions.store_module_file module_store o #1
+            fun upload_module (source as (path, digest)) =
+              seen digest orelse
+              (local_file source andalso
+               HolbuildFileUtil.checked_regular_sha256 stop {source = path, copy_to = NONE} = digest andalso
+               (put source; true))
             val _ = ListPair.appEq put (chain, states)
-            val _ =
-              case Actions.chain_module_ids chain of
-                  [] => ()
-                | loaded =>
-                    LocalCache.with_module_store_pin module_store stop (fn () => List.app upload_module loaded)
+            val (local_modules, absent) =
+              List.partition local_file (map module_source (Actions.chain_module_ids chain))
+            val changed =
+              case local_modules of
+                  [] => []
+                | _ => LocalCache.with_module_store_pin module_store stop
+                         (fn () => List.filter (not o upload_module) local_modules)
+            val _ = List.app reuse_module (absent @ changed)
             val digest = HolbuildHash.file_sha256 generation
             val _ = put (generation, digest)
             val entry = HolbuildBuildExecSharedCheckpoints.shared_manifest header NONE

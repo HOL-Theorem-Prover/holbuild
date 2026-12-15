@@ -124,6 +124,9 @@ opens the call to ordinary workers elsewhere. A call counts against the same
 host room as a check. A check worker's memory sample applies to its own call
 claim. Ordinary worker observations continue to drive build admission and packing.
 
+When a build republishes a saved generation, it can reuse the shared cache's
+exact theory module blobs after the local copies have been evicted.
+
 Before starting HOL, the worker applies its cache size and free space limits
 while holding the saved generation. The sweep counts the call's scratch bytes
 toward the size limit and leaves all request inputs in place.

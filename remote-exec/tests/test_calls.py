@@ -19,6 +19,7 @@ from hashlib import sha256
 from pathlib import Path
 from uuid import UUID, uuid4
 
+import asyncpg
 import httpx
 import pytest
 import pytest_asyncio
@@ -263,6 +264,24 @@ async def test_remote_follower_gets_results_during_a_call_and_after_listener_rec
         assert (await finish(http, call_id, attempt)).json()["state"] == "done"
         async with asyncio.timeout(2):
             assert json.loads(await anext(lines))["state"] == "done"
+
+
+async def test_result_channel_carries_only_call_ids_to_older_listeners(
+    http: httpx.AsyncClient,
+    point: Point,
+    coordinator: Coordinator,
+) -> None:
+    dsn = coordinator.engine.url.set(drivername="postgresql").render_as_string(hide_password=False)
+    conn = await asyncpg.connect(dsn)
+    received: asyncio.Queue[str] = asyncio.Queue()
+    try:
+        await conn.add_listener("holbuild_call_results", lambda _c, _pid, _ch, payload: received.put_nowait(payload))
+        call_id = await start_call(http, point.request("legacy-result-listener"))
+        attempt = await take_call(http, call_id)
+        assert (await send_frame(http, call_id, attempt, 0)).json() == {"cursor": 1}
+        assert await asyncio.wait_for(received.get(), timeout=2) == call_id
+    finally:
+        await conn.close()
 
 
 async def test_quiet_follow_uses_the_keepalive_interval(

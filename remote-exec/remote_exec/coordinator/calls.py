@@ -241,11 +241,11 @@ class _Notifications:
             self._ready.set_result(None)
             self._ready = None
 
+    def _received_ready(self) -> None:
+        self._wake_ready()
+        asyncio.get_running_loop().call_later(LOCALITY_HOLD_SECONDS, self._wake_ready)
+
     def _received(self, payload: str) -> None:
-        if payload == q.READY:
-            self._wake_ready()
-            asyncio.get_running_loop().call_later(LOCALITY_HOLD_SECONDS, self._wake_ready)
-            return
         call_id = _uuid.validate_python(payload)
         for event in self._followers.get(call_id, ()):
             event.set()
@@ -268,6 +268,7 @@ class _Notifications:
         try:
             conn.add_termination_listener(lambda _: closed.set())
             await conn.add_listener(q.CHANNEL, lambda _c, _pid, _ch, payload: self._received(cast(str, payload)))
+            await conn.add_listener(q.READY_CHANNEL, lambda _c, _pid, _ch, _payload: self._received_ready())
             await conn.execute(str(q.LISTENER_READY.compile(compile_kwargs={"literal_binds": True})))
             self._wake_ready()
             for watchers in self._followers.values():
