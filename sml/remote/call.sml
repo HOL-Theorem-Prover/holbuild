@@ -141,12 +141,49 @@ fun uuid text =
       parts => ListPair.allEq (fn (part, width) => HolbuildHash.valid_hex width part)
                  (parts, [8, 4, 4, 4, 12])
 
+fun curl_headers [] = []
+  | curl_headers headers =
+      let
+        val path = HolbuildTempPath.temporary "call-headers"
+        fun escape #"\"" = "\\\""
+          | escape #"\\" = "\\\\"
+          | escape #"\t" = "\\t"
+          | escape #"\v" = "\\v"
+          | escape c = str c
+        fun line value = "header = \"" ^ String.translate escape value ^ "\"\n"
+      in
+        HolbuildFileUtil.write_text path (String.concat (map line headers));
+        ["--config", path]
+      end
+
+fun curl_stream config url body timeout on_line =
+  let
+    val status = ref 0
+    val marker = "holbuild-http-status:"
+    val payload =
+      case body of
+          NONE => []
+        | SOME text =>
+            let val path = HolbuildTempPath.temporary "call-body"
+            in HolbuildFileUtil.write_text path text; ["--data-binary", "@" ^ path] end
+    val limit = case timeout of NONE => [] | SOME n => ["--max-time", Int.toString n]
+    val result = HolbuildSpawn.run_lines
+      {program = "curl",
+       args = ["--disable", "--globoff", "--silent", "--no-buffer", "--connect-timeout",
+               Int.toString HTTP.connect_timeout_seconds] @ config @ payload @ limit @
+              ["--write-out", "\n" ^ marker ^ "%{http_code}\n", url],
+       stderr = HolbuildSpawn.Discard}
+      (fn line =>
+        if String.isPrefix marker line then
+          status := Option.getOpt (Int.fromString (String.extract (line, size marker, NONE)), 0)
+        else on_line (Substring.string (Substring.dropr (fn c => c = #"\n") (Substring.full line))))
+    val failure = if result = Posix.Process.W_EXITED then NONE else SOME "curl request failed"
+  in ({status = !status, failure = failure}, "") end
+
 fun run ({url, headers} : remote) body (request : HolbuildCallRequest.t) output =
   let
-    val _ = HolbuildHttp.setup {user = NONE}
-      handle HolbuildHttp.Error _ => raise Error "the call coordinator needs a working libcurl"
     val calls = HTTP.endpoint url "/v1/calls"
-    fun stream url body timeout on_line =
+    fun libcurl_stream url body timeout on_line =
       let
         val chunks = ref []
         fun on_data text =
@@ -160,11 +197,15 @@ fun run ({url, headers} : remote) body (request : HolbuildCallRequest.t) output 
           {url = url, body = body, headers = headers, connect_timeout = HTTP.connect_timeout_seconds,
            max_time = timeout, on_data = on_data}
       in (reply, String.concat (rev (!chunks))) end
+    fun transport () =
+      (HolbuildHttp.setup {user = NONE}; libcurl_stream)
+      handle HolbuildHttp.Error _ => curl_stream (curl_headers headers)
+           | Foreign.Foreign _ => curl_stream (curl_headers headers)
     fun retry (delay :: rest) run =
           (HTTP.retry_after delay; run rest)
       | retry [] _ = raise Error "the call coordinator did not answer"
     fun transient status = status = 0 orelse status = 429 orelse status >= 500
-    fun submit delays =
+    fun submit stream delays =
       let
         val lines = ref []
         val ({status, failure}, last) = stream calls (SOME body) (SOME HTTP.request_max_time_seconds)
@@ -174,58 +215,69 @@ fun run ({url, headers} : remote) body (request : HolbuildCallRequest.t) output 
           let val id = required "call_id" (String.concat (rev (last :: !lines)))
           in if uuid id then id else raise Error "invalid call ID from the coordinator" end
         else if status = 409 then raise Error "the call coordinator rejected the handle or invocation (HTTP 409)"
-        else if transient status orelse isSome failure then retry delays submit
+        else if transient status orelse isSome failure then retry delays (submit stream)
         else raise Error ("the call coordinator rejected the request (HTTP " ^ Int.toString status ^ ")")
       end
     fun execute results =
       let
         val write = Results.write results
         val _ = write "invocation" (#invocation request)
-        val cursor = ref (0 : LargeInt.int)
-        val id = submit (HTTP.retry_delays_seconds ())
-        val _ = Record.call_id := SOME id
-        val _ = Record.call_cursor := SOME 0
-        val tail = ref NONE
-        fun ending text =
-          case HTTP.json_string_field "outcome" text of
-              SOME "unavailable" => Worker.Unavailable "the saved generation is absent"
-            | SOME "stale_handle" => Worker.Unavailable "the checked point is stale"
-            | _ => case required "state" text of
-                       "done" => Worker.Completed
-                     | "cancelled" => Worker.Cancelled
-                     | _ => Worker.Failed "the fleet solver did not finish"
-        fun consume "" = ()
-          | consume line =
-              case HTTP.json_string_field "type" line of
-                  SOME "frame" =>
-                    let
-                      val next = valOf (HTTP.json_int_field "cursor" line)
-                      val kind = required "kind" line
-                      val _ = if kind = "candidate" orelse kind = "checked" then ()
-                              else raise Error "invalid call result kind"
-                    in
-                      if next <= !cursor then ()
-                      else (write kind (base64 (required "content" line));
-                            cursor := next; Record.call_cursor := SOME next)
-                    end
-                | SOME "tail" =>
-                    if HTTP.json_int_field "cursor" line = SOME (!cursor) then tail := SOME (ending line)
-                    else raise Error "the call coordinator did not return all result frames"
-                | NONE => ()
-                | _ => raise Error "invalid call follow record"
-        fun follow delays =
+        fun solve () =
           let
-            val previous = !cursor
-            val path = calls ^ "/" ^ id ^ "/follow?cursor=" ^ LargeInt.toString previous
-            val ({status, ...}, _) = stream path NONE NONE consume
-          in
-            case !tail of
-                SOME result => if status = 200 then result else raise Error "invalid call follow response"
-              | NONE => if status = 200 orelse transient status then
-                          retry (if !cursor > previous then HTTP.retry_delays_seconds () else delays) follow
-                        else raise Error ("could not follow the call (HTTP " ^ Int.toString status ^ ")")
-          end
-        val result = follow (HTTP.retry_delays_seconds ())
+            val stream = transport ()
+            val cursor = ref (0 : LargeInt.int)
+            val id = submit stream (HTTP.retry_delays_seconds ())
+            val _ = Record.call_id := SOME id
+            val _ = Record.call_cursor := SOME 0
+            val tail = ref NONE
+            fun ending text =
+              case HTTP.json_string_field "outcome" text of
+                  SOME "unavailable" => Worker.Unavailable "the saved generation is absent"
+                | SOME "stale_handle" => Worker.Unavailable "the checked point is stale"
+                | _ => case required "state" text of
+                           "done" => Worker.Completed
+                         | "cancelled" => Worker.Cancelled
+                         | _ => Worker.Failed "the fleet solver did not finish"
+            fun consume "" = ()
+              | consume line =
+                  case HTTP.json_string_field "type" line of
+                      SOME "frame" =>
+                        let
+                          val next = valOf (HTTP.json_int_field "cursor" line)
+                          val kind = required "kind" line
+                          val _ = if kind = "candidate" orelse kind = "checked" then ()
+                                  else raise Error "invalid call result kind"
+                        in
+                          if next <= !cursor then ()
+                          else (write kind (base64 (required "content" line));
+                                cursor := next; Record.call_cursor := SOME next)
+                        end
+                    | SOME "tail" =>
+                        if HTTP.json_int_field "cursor" line = SOME (!cursor) then tail := SOME (ending line)
+                        else raise Error "the call coordinator did not return all result frames"
+                    | NONE => ()
+                    | _ => raise Error "invalid call follow record"
+            fun follow delays =
+              let
+                val previous = !cursor
+                val path = calls ^ "/" ^ id ^ "/follow?cursor=" ^ LargeInt.toString previous
+                fun complete line =
+                  if Substring.isSuffix "}" (Substring.dropr Char.isSpace (Substring.full line)) then consume line
+                  else ()
+                val ({status, ...}, _) = stream path NONE NONE complete
+              in
+                case !tail of
+                    SOME result => if status = 200 then result else raise Error "invalid call follow response"
+                  | NONE => if status = 200 orelse transient status then
+                              retry (if !cursor > previous then HTTP.retry_delays_seconds () else delays) follow
+                            else raise Error ("could not follow the call (HTTP " ^ Int.toString status ^ ")")
+              end
+          in follow (HTTP.retry_delays_seconds ()) end
+        fun failure e =
+          if Results.can_write results then
+            Worker.Failed (case e of Error why => why | _ => General.exnMessage e)
+          else raise e
+        val result = solve () handle Thread.Interrupt => raise Thread.Interrupt | e => failure e
         val _ = write "status" (Worker.ending_text result)
       in result end
   in Results.with_file output execute end

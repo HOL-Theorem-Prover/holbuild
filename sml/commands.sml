@@ -116,8 +116,7 @@ fun install_signal_handlers () =
   end
 
 fun may_select_call [] = false
-  | may_select_call ("call" :: rest) =
-      List.exists (fn arg => arg = "--request" orelse String.isPrefix "--request=" arg) rest
+  | may_select_call ("call" :: rest) = HolbuildCliCall.selects rest
   | may_select_call (_ :: rest) = may_select_call rest
 
 fun main raw_args =

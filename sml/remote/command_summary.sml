@@ -15,12 +15,15 @@ val call_cursor = ref (NONE : LargeInt.int option)
 val call_fleet = ref (NONE : {coordinator : string, curl_config : string option} option)
 
 fun record_call_fleet url =
-  Option.app (fn coordinator =>
-    call_fleet := SOME
-      {coordinator = coordinator,
-       curl_config = Option.map (fn path => OS.Path.mkAbsolute {path = path, relativeTo = OS.FileSys.getDir ()})
-         (HolbuildRemoteExec.curl_config_path ())})
-    (HolbuildRemoteExec.call_coordinator_url url)
+  let
+    fun absolute path =
+      if OS.Path.isAbsolute path then path else OS.FileSys.getDir () ^ "/" ^ path
+  in
+    Option.app (fn coordinator =>
+      call_fleet := SOME
+        {coordinator = coordinator, curl_config = Option.map absolute (HolbuildRemoteExec.curl_config_path ())})
+      (HolbuildRemoteExec.call_coordinator_url url)
+  end
 
 val plans = ref ([] : string list)
 val follows = ref ([] : string list)
