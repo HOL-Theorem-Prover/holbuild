@@ -64,6 +64,7 @@ action_spec = sa.column("spec_sha256", string)
 action_class = sa.column("class", string)
 action_ready = sa.column("ready_at", ts)
 action_last_claimed = sa.column("last_claimed_at", ts)
+action_finished = sa.column("finished_at", ts)
 action_state = sa.column("state", string)
 action_attempts = sa.column("attempts", integer)
 action_ahead = sa.column("ahead", string)
@@ -89,7 +90,7 @@ actions = sa.table(
     action_ahead,
     action_depth,
     action_last_claimed,
-    sa.column("finished_at", ts),
+    action_finished,
     action_display_timings,
     sa.column("worker", string),
     action_descendants,

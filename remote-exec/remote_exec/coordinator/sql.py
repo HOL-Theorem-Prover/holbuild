@@ -231,15 +231,7 @@ CLAIM_CANDIDATES = sa.select(
 _LOCKED_ACTION_ROW = sa.text(f"""
 SELECT input_key, spec_sha256, theory, critical_depth, batch_id, class AS action_class, ready_at, last_claimed_at,
 (SELECT check_mark FROM batches WHERE id = actions.batch_id) AS check_mark,
-(SELECT checkout FROM batches WHERE id = actions.batch_id) AS checkout,
-CASE WHEN class = 'build' AND critical_depth > 0 AND last_claimed_at IS NULL THEN (
-    SELECT CAST(extract(epoch FROM now() - CASE
-        WHEN count(*) = 0 THEN (SELECT created_at FROM batches WHERE id = actions.batch_id)
-        WHEN count(p.finished_at) = count(*) THEN max(p.finished_at)
-    END) AS double precision)
-    FROM edges e JOIN actions p ON p.batch_id = e.batch_id AND p.input_key = e.parent_key
-    WHERE e.batch_id = actions.batch_id AND e.input_key = actions.input_key
-) END AS ready_s
+(SELECT checkout FROM batches WHERE id = actions.batch_id) AS checkout
 FROM actions
 WHERE batch_id = :batch_id AND state = 'ready' AND class = :class AND tier = :tier
 AND (class = 'run' OR (input_key, spec_sha256) NOT IN {LEASED_SPECS})
@@ -250,10 +242,30 @@ LIMIT 1 FOR UPDATE SKIP LOCKED
 _claim_action = _LOCKED_ACTION_ROW.columns(
     _candidate_key, _candidate_spec, sa.column("theory", r.string), r.action_depth, _candidate_batch,
     sa.column("action_class", r.string), _candidate_ready, r.action_last_claimed, _candidate_mark, r.batch_checkout,
-    sa.column("ready_s", sa.Float),
 ).subquery("locked_action")
+# Read only the winning action's parents. OFFSET 0 keeps the parent lookup keyed.
+_parent_result = sa.select(r.action_finished).where(
+    r.action_batch == r.edge_batch, r.action_key == r.edge_parent,
+).correlate(r.edges).offset(0).lateral()
+_parent_finished = r.alias_column(_parent_result, r.action_finished)
+_parent_count = sa.func.count()
+_claim_batch = r.alias_column(_claim_action, _candidate_batch)
+_claim_key = r.alias_column(_claim_action, _candidate_key)
+_batch_created = sa.select(r.batch_created).where(r.batch_id == _claim_batch).correlate(_claim_action).scalar_subquery()
+_ready_since = sa.select(sa.case(
+    (_parent_count == 0, _batch_created),
+    (sa.func.count(_parent_finished) == _parent_count, sa.func.max(_parent_finished)),
+)).select_from(r.edges.join(_parent_result, sa.true())).where(
+    r.edge_batch == _claim_batch, r.edge_child == _claim_key,
+).correlate(_claim_action).scalar_subquery()
+
 CLAIM_ACTION = sa.select(
     _claim_action,
+    sa.case((
+        (_claim_action.c.action_class == sa.literal_column("'build'"))
+        & (_claim_action.c.critical_depth > 0) & _claim_action.c.last_claimed_at.is_(None),
+        sa.extract("epoch", sa.func.now() - _ready_since).cast(sa.Double[float]()),
+    )).label("ready_s"),
     sa.case(
         (_claim_action.c.action_class == sa.literal_column("'build'"), claimable_time(
             r.alias_column(_claim_action, _candidate_ready), r.alias_column(_claim_action, _candidate_batch),
