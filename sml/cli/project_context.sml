@@ -162,6 +162,63 @@ fun prepare_targets resolution components holdir project index requested =
 fun resolution_for_toolchain (tc : HolbuildToolchain.t) =
   {kernel_variant = #kernel_variant tc}
 
+(* Source-index IDs distinguish the implicit HOL package from project dependencies. *)
+fun hol_package_id tc project =
+  let
+    val graph = HolbuildProjectGraph.resolve {project = project, resolution = resolution_for_toolchain tc}
+    val hol = HolbuildProjectGraph.hol graph
+  in
+    case List.find (fn package => HolbuildProjectGraph.package_id package = hol)
+                   (HolbuildProjectGraph.packages graph) of
+        SOME package => HolbuildSourceIndex.source_graph_package_id package
+      | NONE => raise Error "dependency graph has no hol package"
+  end
+
+fun load_stems (index : HolbuildSourceIndex.t) name =
+  let
+    val sources = List.filter (fn source => #logical_name source = name) index
+    val (signatures, implementations) =
+      List.partition (fn source => #kind source = HolbuildSourceIndex.Sig) sources
+    val implementation =
+      case implementations of
+          source :: _ => HolbuildBuildExecBase.source_load_stem source
+        | [] => raise Error ("run load has no theory or structure: " ^ name)
+    val interface =
+      case signatures of
+          companion :: _ => HolbuildBuildExecBase.source_load_stem companion
+        | [] => implementation
+  in
+    {interface = interface, implementation = implementation}
+  end
+
+fun with_load_stems index names body =
+  let
+    val stems = map (load_stems index) names
+    fun split {interface, implementation} = interface <> implementation
+  in
+    if List.exists split stems then
+      let
+        val dir = HolbuildTempPath.temporary "check-loads"
+        fun place from to =
+          (HolbuildBuildExecBase.link_or_copy_file from to; HolbuildBuildExecBase.place_root_object to)
+        (* Meta.load opens both manifests at one stem. *)
+        fun load_stem (pair as {interface, implementation}) =
+          if split pair then
+            let val stem = OS.Path.concat (dir, OS.Path.file implementation)
+            in
+              place (interface ^ ".ui") (stem ^ ".ui");
+              place (implementation ^ ".uo") (stem ^ ".uo");
+              stem
+            end
+          else implementation
+        fun cleanup () = HolbuildBuildExecBase.remove_tree dir
+      in
+        (body (map load_stem stems) before cleanup ())
+        handle e => (cleanup (); raise e)
+      end
+    else body (map #implementation stems)
+  end
+
 fun prepare_source_index phase_prefix resolution project =
   let
     val graph = time (phase_prefix ^ ".graph.resolve")

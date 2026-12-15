@@ -78,6 +78,14 @@ fi
 (cd "$project" && "$HOLBUILD_BIN" build --dry-run --warn-unreachable) > "$tmpdir/warn-unreachable.log" 2> "$tmpdir/warn-unreachable.err"
 require_grep "discoverable theory script(s) are not reachable from build.roots" "$tmpdir/warn-unreachable.err"
 require_grep "unreachable: build-roots:src/ExtraScript.sml (ExtraTheory)" "$tmpdir/warn-unreachable.err"
+
+if (cd "$project" && "$HOLBUILD_BIN" build --deny-unreachable) > "$tmpdir/deny.log" 2>&1; then
+  echo "build with unreachable script unexpectedly succeeded" >&2
+  exit 1
+fi
+require_grep 'unreachable: build-roots:src/ExtraScript.sml (ExtraTheory)' "$tmpdir/deny.log"
+(cd "$project" && "$HOLBUILD_BIN" build --deny-unreachable MainTheory) > "$tmpdir/explicit-deny.log" 2>&1
+require_no_grep 'unreachable:' "$tmpdir/explicit-deny.log"
 require_file "$project/.holbuild/obj/src/DepTheory.dat"
 require_file "$project/.holbuild/obj/src/MainTheory.dat"
 if [[ -e "$project/.holbuild/obj/src/ExtraTheory.dat" ]]; then
@@ -154,5 +162,14 @@ cat > "$symlink_target/BadScript.sml" <<'SML'
 this symlink directory should not be scanned
 SML
 
-(cd "$dot" && "$HOLBUILD_BIN" build) > "$tmpdir/dot.log"
+(cd "$dot" && "$HOLBUILD_BIN" build --deny-unreachable) > "$tmpdir/dot.log" 2>&1
 require_file "$dot/.holbuild/obj/MainTheory.dat"
+
+require_no_grep 'unreachable:' "$tmpdir/dot.log"
+
+rootless=$tmpdir/rootless
+write_simple_project "$rootless" rootless
+cp "$project/src/"{Main,Dep}Script.sml "$rootless/src/"
+(cd "$rootless" && "$HOLBUILD_BIN" build --deny-unreachable) > "$tmpdir/rootless.log" 2>&1
+require_file "$rootless/.holbuild/obj/src/MainTheory.dat"
+require_no_grep 'unreachable:' "$tmpdir/rootless.log"

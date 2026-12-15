@@ -52,6 +52,7 @@ structure HolbuildBuildPlan : sig
   val generated_source_owner_nodes: t -> node list
   val generated_source_owners: t -> string list
   val generated_sources: t -> node -> string list
+  val is_generated_source: t -> node -> bool
   val indexed_key_id: (string * 'a) vector -> string -> 'a
   val input_expansions: t -> (string * string * string * input_expansion) list
   val input_hashes: t -> (string * string) list
@@ -1229,6 +1230,10 @@ fun declared_outputs_among plan node rels =
          (fn dir => List.exists (fn output => output = rel) (declared_outputs_in plan (package node) dir))
          (output_dirs rel))
     rels
+
+fun is_generated_source plan node =
+  #origin (#node (source_of node)) = HolbuildSourceIndex.GeneratedSource orelse
+  not (null (declared_outputs_among plan node [relative_path node]))
 
 fun declaring_script_files plan node rels =
   HolbuildSourceIndex.sort_unique_strings (List.concat
