@@ -78,17 +78,6 @@ fun parse_override root (name, table) =
     | (NONE, SOME git) => OverrideGit {name = name, git = local_git_abs root git}
     | _ => die ("[overrides." ^ name ^ "] requires path or git")
 
-fun build_exclusions table =
-  case table_field table ["build"] of
-      NONE => ([], [])
-    | SOME build =>
-        let
-          val excludes = exclude_paths ".holconfig.toml build.exclude"
-                           (string_array_field build "exclude")
-          val globs = package_relative_paths ".holconfig.toml build.exclude_globs"
-                        (string_array_field build "exclude_globs")
-        in (excludes, globs) end
-
 fun positive_build_int table name =
   case table_field table ["build"] of
       NONE => NONE
@@ -116,8 +105,8 @@ fun parse root =
       let
         val table = HolbuildManifestUtil.read_table path
         val _ = validate table
-        val (excludes, globs) = build_exclusions table
         val build = table_field table ["build"]
+        val (excludes, globs) = build_exclusions ".holconfig.toml build.exclude" build
         val remote = table_field table ["remote_cache"]
       in
         make
