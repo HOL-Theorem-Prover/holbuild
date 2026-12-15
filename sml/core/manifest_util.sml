@@ -7,7 +7,6 @@ structure HolbuildManifestUtil : sig
   val checkout_reads: unit -> checkout_observations
   val concrete_package_relative_path: string -> string -> string
   val die: string -> 'a
-  val exclude_paths: string -> string list -> string list
   val fingerprint_manifest: string -> string option
   val forget_checkout_absence: string -> unit
   val glob_match: string -> string -> bool
@@ -30,6 +29,7 @@ structure HolbuildManifestUtil : sig
   val required_string_array_field: string -> TOML.table -> string -> string list
   val select_checkout_manifest_in: string -> string option
   val select_manifest_in: string -> string option
+  val split_deprecated_excludes: string -> string list -> string list * string list
   val string_array_field: TOML.table -> string -> string list
   val string_array_field_opt: TOML.table -> string -> string list option
   val string_at: TOML.table -> string list -> string option
@@ -43,6 +43,7 @@ struct
 
 exception Error of string
 fun die msg = raise Error msg
+fun warn msg = HolbuildBoundedOutput.text (TextIO.stdErr, "holbuild: warning: " ^ msg ^ "\n")
 
 structure Path = OS.Path
 structure FS = OS.FileSys
@@ -69,6 +70,14 @@ fun lookup table key = TOML.lookupInTable table key
 fun key_text key = String.concatWith "." key
 fun table_keys table = map (fn (name, _) => name) table
 fun member value values = List.exists (fn existing => existing = value) values
+
+val deprecated_exclude_warnings : string list ref = ref []
+fun warn_deprecated_exclude context path =
+  if member context (!deprecated_exclude_warnings) then ()
+  else
+    (deprecated_exclude_warnings := context :: !deprecated_exclude_warnings;
+     warn (context ^ " glob pattern \"" ^ path ^ "\" is deprecated; use " ^
+           context ^ "_globs instead"))
 
 fun require_known_fields context allowed table =
   case List.filter (fn name => not (member name allowed)) (table_keys table) of
@@ -291,6 +300,8 @@ fun concrete_package_relative_path field path =
     else path
   end
 
+fun glob_like path = CharVector.exists (fn c => c = #"*" orelse c = #"?") path
+
 fun glob_match pattern text =
   let
     val pn = size pattern
@@ -310,15 +321,19 @@ fun path_matches paths globs rel =
   List.exists (fn path => rel = path orelse String.isPrefix (path ^ "/") rel) paths orelse
   List.exists (fn pattern => glob_match pattern rel) globs
 
-fun exclude_paths field paths =
+fun split_deprecated_excludes context paths =
   let
-    fun exclude path =
-      if CharVector.exists (fn c => c = #"*" orelse c = #"?") path then
-        die (field ^ " rejects glob pattern " ^ HolbuildHash.quote path ^
-             "; use " ^ field ^ "_globs")
-      else concrete_package_relative_path field path
+    fun one (path, (excludes, globs)) =
+      if glob_like path then
+        let val path = package_relative_path context path
+        in
+          warn_deprecated_exclude context path;
+          (excludes, path :: globs)
+        end
+      else (concrete_package_relative_path context path :: excludes, globs)
+    val (excludes, globs) = List.foldl one ([], []) paths
   in
-    map exclude paths
+    (rev excludes, rev globs)
   end
 
 fun safe_materialized_dependency_name name =
