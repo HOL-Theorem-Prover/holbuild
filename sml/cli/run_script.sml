@@ -180,6 +180,7 @@ fun run_files check emit token input fetch_only held probe tc project planned re
     val outputs = #outputs (request : Client.run_request)
     val streams = #streams request
     val dir = Path.concat (Base.project_artifact_root project, ".holbuild/run-output")
+    val output_path = Client.run_output_dir dir name
     fun event kind fields = emit (Wire.object (Wire.field "type" (Wire.string kind) :: fields))
     val _ = event "run_need" [Wire.field "key" (Wire.string run_key)]
     fun finish (status, code) =
@@ -250,7 +251,6 @@ fun run_files check emit token input fetch_only held probe tc project planned re
       if List.exists (fn key => key = run_key) held then ("held", 0)
       else
         let
-          val entry = if streams then NONE else Client.run_entry (Cache.get_action cache) run_key outputs
           fun use_cache files =
             if fetch_only then List.all (Cache.verify_blob cache o #2) files
             else isSome (Client.with_run_outputs dir run (fn tmp =>
@@ -258,14 +258,20 @@ fun run_files check emit token input fetch_only held probe tc project planned re
                                              HolbuildCacheBackend.Hit) files
               then (check (); SOME ()) else NONE))
           fun perform () =
-            if Option.getOpt (Option.map (use_cache o #2) entry, false) then ("cached", 0)
-            else if fetch_only then ("missing", 0)
-            else if found = SOME true andalso not streams then
-              raise Inputs.action_failed (Inputs.InputMissing ["run " ^ run_key]) "run_ready reported a hit without readable cached outputs"
-            else valOf (Client.with_run_outputs dir run execute)
+            if streams then (Base.remove_tree output_path; valOf (Client.with_run_outputs dir run execute))
+            else
+              let val entry = Client.run_entry (Cache.get_action cache) run_key outputs
+              in
+                if Option.getOpt (Option.map (use_cache o #2) entry, false) then ("cached", 0)
+                else if fetch_only then ("missing", 0)
+                else if found = SOME true then
+                  raise Inputs.action_failed (Inputs.InputMissing ["run " ^ run_key])
+                    "run_ready reported a hit without readable cached outputs"
+                else valOf (Client.with_run_outputs dir run execute)
+              end
         in
           if fetch_only then perform ()
-          else HolbuildFileLock.with_exclusive_path_wait {path = Client.run_output_dir dir name ^ ".lock"}
+          else HolbuildFileLock.with_exclusive_path_wait_checked check {path = output_path ^ ".lock"}
                  (fn () => (check (); perform ()))
         end
     fun failure (message, code) =

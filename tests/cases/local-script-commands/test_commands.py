@@ -148,6 +148,7 @@ try:
     run(streams, "failed", 3, control=False, notice_fd=notice)
 finally:
     os.close(notice)
+assert not context.exists(), "a cancelled stream run left the previous result in place"
 for options in (["--fetch-only"], ["--held", str(held)]):
     run(streams + options, "rejected", 4)
 
