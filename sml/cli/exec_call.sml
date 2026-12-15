@@ -75,7 +75,7 @@ fun run maxheap args =
     case operands of
         [spec_digest, attempt] =>
           let
-            val cache = HolbuildCache.filesystem_cache (HolbuildCache.cache_root ())
+            val cache = HolbuildCache.default_backend ()
             fun discard () = HolbuildFSCacheBackend.discard_growth cache
           in
             (drive maxheap cache_cap spec_digest attempt before discard ())
