@@ -171,7 +171,9 @@ export HTTP_TEST_RING_URLS
 # connections it has accepted to tls-accepted.
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=127.0.0.1 \
   -addext subjectAltName=IP:127.0.0.1 -keyout "$tmpdir/key.pem" -out "$tmpdir/cert.pem" 2>/dev/null
-mkdir "$tmpdir/certs"
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=unrelated-ca \
+  -keyout "$tmpdir/unrelated-key.pem" -out "$tmpdir/unrelated-cert.pem" 2>/dev/null
+mkdir "$tmpdir/certs" "$tmpdir/empty-certs"
 cert_hash=$(openssl x509 -in "$tmpdir/cert.pem" -noout -subject_hash)
 ln -s ../cert.pem "$tmpdir/certs/$cert_hash.0"
 cat > "$tmpdir/tls-server.py" <<'PY'
@@ -521,13 +523,23 @@ val _ = unsetenv "CURL_CA_BUNDLE"
 val _ = unsetenv "SSL_CERT_DIR"
 val _ = unsetenv "SSL_CERT_FILE"
 val _ = if has_proc then
-          let val before_connect = tls_accepted ()
+          let
+            fun verify_fresh message =
+              let val before_connect = tls_accepted ()
+              in
+                assert message (tls_get () = HolbuildHttp.Response 200 andalso tls_accepted () = before_connect + 1);
+                wait_for_empty_pool ()
+              end
           in
             ignore (setenv ("SSL_CERT_DIR", dir ^ "/certs", 1));
-            assert "SSL_CERT_DIR alone trusts the server on a fresh handle"
-              (tls_get () = HolbuildHttp.Response 200 andalso tls_accepted () = before_connect + 1);
-            wait_for_empty_pool ();
-            ignore (unsetenv "SSL_CERT_DIR")
+            verify_fresh "SSL_CERT_DIR alone trusts the server on a fresh handle";
+            ignore (setenv ("SSL_CERT_FILE", dir ^ "/unrelated-cert.pem", 1));
+            verify_fresh "SSL_CERT_DIR can supply trust when SSL_CERT_FILE is also set";
+            ignore (setenv ("SSL_CERT_DIR", dir ^ "/empty-certs", 1));
+            ignore (setenv ("SSL_CERT_FILE", dir ^ "/cert.pem", 1));
+            verify_fresh "SSL_CERT_FILE can supply trust when SSL_CERT_DIR is also set";
+            ignore (unsetenv "SSL_CERT_DIR");
+            ignore (unsetenv "SSL_CERT_FILE")
           end
         else ()
 
