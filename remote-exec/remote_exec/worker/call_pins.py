@@ -91,7 +91,3 @@ class CallPins:
                     os.close(held.fd)
             self._families.clear()
             self._calls.clear()
-
-    def __bool__(self) -> bool:
-        with self._lock:
-            return bool(self._calls)

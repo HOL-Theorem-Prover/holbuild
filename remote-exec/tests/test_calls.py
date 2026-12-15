@@ -852,6 +852,15 @@ class LostFrameAnswer(WorkerCoordinator):
         return committed
 
 
+class UnreachableFrameRoute(WorkerCoordinator):
+    posts = 0
+
+    def call_frame(self, claim: CallClaim, seq: int, kind: FrameKind, content: bytes, timeout: float) -> bool:
+        self.posts += 1
+        assert seq == 0
+        raise http.client.RemoteDisconnected("frame endpoint unavailable")
+
+
 async def worker_claim(http: httpx.AsyncClient, server: Server, request: str) -> CallClaim:
     call_id = await start_call(http, request)
     response = await call_claim(http, worker="proof-worker")
@@ -860,6 +869,45 @@ async def worker_claim(http: httpx.AsyncClient, server: Server, request: str) ->
     assert str(claim.call_id) == call_id
     server.specs[claim.source_spec_sha256] = "holbuild-version=0.15.72\n"
     return claim
+
+
+async def test_worker_drains_when_frame_posts_outlast_the_call_limit(
+    http: httpx.AsyncClient,
+    replica: httpx.AsyncClient,
+    point: Point,
+    proof_call_driver: Releases,
+    server: Server,
+    tmp_path: Path,
+) -> None:
+    worker = UnreachableFrameRoute(str(replica.base_url), WORKER_TOKEN, drain=proof_call_driver.drain)
+    pins = CallPins(tmp_path, worker)
+    request = point.request("limit-with-frame-in-flight") + "wall=3\n"
+    claimed = await worker_claim(http, server, request)
+    running = asyncio.create_task(
+        asyncio.to_thread(
+            run_call,
+            worker,
+            argparse.Namespace(max_heap=1000, cooperate_dir=None),
+            proof_call_driver,
+            Protection(None, None),
+            claimed,
+            pins,
+            Phases(),
+            time.monotonic(),
+        )
+    )
+    try:
+        assert not await asyncio.wait_for(asyncio.shield(running), timeout=16)
+        assert worker.posts >= 2
+        assert (await follow(replica, str(claimed.call_id)))[0]["outcome"] == "failed"
+        assert sweep_can_lock(named_family_lease(tmp_path, request))
+    finally:
+        if not running.done():
+            proof_call_driver.drain.seconds = 0
+            proof_call_driver.drain.request()
+            await running
+        await asyncio.to_thread(pins.close)
+        worker.close()
 
 
 async def test_worker_retries_a_frame_and_keeps_the_family_through_the_next_call(

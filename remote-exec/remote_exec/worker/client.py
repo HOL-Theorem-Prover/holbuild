@@ -449,7 +449,7 @@ class Coordinator:
             _CallFrame(kind, b64encode(content).decode("ascii")),
             timeout,
         )
-        if reply.status in (404, 409, 410):
+        if 400 <= reply.status < 500 and reply.status != 429:
             return False
         if reply.status != 200:
             raise RuntimeError(f"call frame answered HTTP {reply.status}")

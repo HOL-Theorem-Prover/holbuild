@@ -140,6 +140,7 @@ class CallRequest(BaseModel):
     source: Digest
     deps: Digest
     text: str
+    wall_s: _Natural | None
 
     def validate_identity(self) -> None:
         if not self.identity.matches(self.source, self.deps):
@@ -153,7 +154,12 @@ class CallRequest(BaseModel):
         try:
             fields = _request_fields(lines)
             return cls(
-                invocation=fields.invocation, identity=fields.point(), source=fields.file, deps=fields.deps, text=text
+                invocation=fields.invocation,
+                identity=fields.point(),
+                source=fields.file,
+                deps=fields.deps,
+                text=text,
+                wall_s=fields.wall,
             )
         except ValueError as error:
             raise CallError("invalid_call_request", 422) from error

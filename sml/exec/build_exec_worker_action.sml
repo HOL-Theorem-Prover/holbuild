@@ -1589,8 +1589,11 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                        handle e => Base.warn ("could not retain checked states: " ^ General.exnMessage e))
               in
                 Checkpoints.lease_store_family store family;
-                (HolbuildRemoteCallState.publish remote tc
-                   {store = store, family = family, handles = handles, stop = check_cancelled}
+                ((HolbuildRemoteCallState.publish remote tc
+                    {store = store, family = family, handles = handles, stop = check_cancelled}
+                  handle Thread.Interrupt => raise Thread.Interrupt
+                       | e => (check_cancelled ();
+                               Base.warn ("could not publish saved proof points: " ^ General.exnMessage e)))
                  handle e => (Checkpoints.release_store_family store family; raise e));
                 pending_checked := (fn accepted =>
                   (finish accepted before Checkpoints.release_store_family store family)

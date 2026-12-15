@@ -503,6 +503,7 @@ class CallCoordinator:
             lease_s=self._settings.lease_seconds,
             off_host=off_host,
             max_heap_mb=anchor.max_heap_mb,
+            wall_s=request.wall_s,
         )
 
     def _worker_available(self, host: str, worker: str, kind: WorkerKind) -> bool:
