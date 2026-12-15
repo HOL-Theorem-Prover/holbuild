@@ -747,13 +747,13 @@ fun install_theory_stage check_cancelled cache_allowed policy {stage, logical, s
     val _ =
       if cache_allowed then
         Base.detail_time_phase "build.exec.publish_cache"
-          (fn () => TheoryCache.publish_theory_cache (TheoryCache.cache_warning_subject logical source_file)
+          (fn () => ignore (TheoryCache.publish_theory_cache (TheoryCache.cache_warning_subject logical source_file)
                                       input_key
                                       (ProofSetup.tactic_timeout policy)
                                       staged_sig {path = sml_path, text = sml_text}
                                       {path = staged_dat, parents = dat_parents}
                                       (if ProofSetup.trknl_enabled policy then SOME staged_trace else NONE)
-                                      staged_extra_outputs generated_metadata)
+                                      staged_extra_outputs generated_metadata))
       else ()
   in
     Base.remove_file (Storage.current_checkpoint_failure_log log_dir)
@@ -1010,7 +1010,7 @@ fun observing_script_failure observe run =
     (run () before script_failure := previous) handle e => (script_failure := previous; raise e)
   end
 
-fun run_theory_action_once check_cancelled observe_child observe_checked early_failure speculative_log cache_allowed policy tc root checkpoint_root base_context (point : failed_point_resume option) (action : Base.theory_action)
+fun run_theory_action_once check_cancelled token observe_child observe_checked early_failure speculative_log cache_allowed policy tc root checkpoint_root base_context (point : failed_point_resume option) (action : Base.theory_action)
       {original_source, script_source = source_text} boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations =
   let
     val _ = check_cancelled ()
@@ -1402,7 +1402,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked early_f
             val observation = ref TheoryCache.unstarted_child
             val _ = track_child observation
             fun run ready =
-              TheoryCache.run_hol_files_to_log_with_failure ready observation tc
+              TheoryCache.run_hol_files_to_log_with_failure token ready observation tc
               (TheoryCache.source_load_context (ProofSetup.checkpoint_target_enabled policy)
                  (if List.exists (fn file => file = preload) (#files run_spec) then "cold"
                   else if TheoryCache.hol_context_path (#context run_spec) = deps_loaded then "deps"
@@ -1524,12 +1524,12 @@ fun run_theory_action_once check_cancelled observe_child observe_checked early_f
       end
   end
 
-fun run_theory_action check_cancelled observe_child observe_checked early_failure speculative_log cache_allowed policy
+fun run_theory_action check_cancelled token observe_child observe_checked early_failure speculative_log cache_allowed policy
                       tc root checkpoint_root base_context (point : failed_point_resume option) action
                       sources boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations =
   let
     fun run point =
-      run_theory_action_once check_cancelled observe_child observe_checked early_failure speculative_log cache_allowed policy
+      run_theory_action_once check_cancelled token observe_child observe_checked early_failure speculative_log cache_allowed policy
         tc root checkpoint_root base_context point action
         sources boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations
     fun usable ({start, chain, timeouts, source_name_key, continuation_ok} : failed_point_resume) =
@@ -1831,14 +1831,14 @@ fun same_theory_parent_deps left right =
     List.all (fn node => contains node left) right
   end
 
-fun theory_parent_hash_matches dat_hash_cache parent_hashes dep =
+fun theory_parent_hash_matches_at dat_hash_cache parent_hashes path_of dep =
   let
     val parent_name = theory_name_from_logical (Base.logical_name dep)
   in
     (* Every selected exported theory parent must be represented by a valid hash.
        Treating a missing entry as a match lets truncated metadata or a
        malformed child .dat suppress a necessary rebuild. *)
-    case Storage.cached_file_hash dat_hash_cache (#data_path (Base.theory_outputs dep)) of
+    case Storage.cached_file_hash dat_hash_cache (path_of dep) of
         NONE => false
       | SOME parent_hash =>
           (case Binarymap.peek (parent_hashes, parent_name) of
@@ -1846,12 +1846,17 @@ fun theory_parent_hash_matches dat_hash_cache parent_hashes dep =
              | SOME recorded_hash => recorded_hash = parent_hash)
   end
 
-fun dat_parent_hashes_match dat_hash_cache plan node dat_path =
-  let
-    val parent_hashes = read_dat_parent_hashes dat_path
-  in List.all (theory_parent_hash_matches dat_hash_cache parent_hashes)
+fun theory_parent_hash_matches dat_hash_cache parent_hashes dep =
+  theory_parent_hash_matches_at dat_hash_cache parent_hashes (#data_path o Base.theory_outputs) dep
+
+fun dat_parent_hashes_match_at dat_hash_cache plan node dat_path path_of =
+  let val parent_hashes = read_dat_parent_hashes dat_path
+  in List.all (theory_parent_hash_matches_at dat_hash_cache parent_hashes path_of)
               (project_theory_parent_deps parent_hashes (project_theory_deps plan node))
   end
+
+fun dat_parent_hashes_match dat_hash_cache plan node dat_path =
+  dat_parent_hashes_match_at dat_hash_cache plan node dat_path (#data_path o Base.theory_outputs)
 
 fun metadata_parent_hashes_match dat_hash_cache plan node text =
   let

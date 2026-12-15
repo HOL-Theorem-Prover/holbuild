@@ -360,10 +360,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         | SOME name =>
             let
               val (deps_key, context) = Modules.tool_cache_deps_keys (#deps_key spec) cutoff
-              val key = Modules.tool_cache_key spec deps_key name
+              val key = HolbuildActionAuxKeys.tool_cache_key (Inputs.action_text_value spec "toolchain") deps_key name
               val dir = prepare_tool_cache_dir name
               val restored = phase "toolrestore" (fn () => Modules.restore_tool_cache remote (Checkpoints.share_store cache) key dir)
-              val context_key = Option.map (fn k => Modules.tool_cache_key spec k name) context
+              val context_key = Option.map (fn k => HolbuildActionAuxKeys.tool_cache_key (Inputs.action_text_value spec "toolchain") k name) context
             in
               tool_cache_restore := SOME {key = key, context_key = context_key, files = length (#files restored)};
               SOME (key, dir, restored)
@@ -857,7 +857,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                       val child = Actions.start_in_background
                         (fn () => HolbuildProcessGroup.with_cancellation_token
                           (fn token => Cache.run_hol_files_to_log_prepared
-                             {token = SOME token, on_lease = fn await => await_lease := await,
+                             {token = SOME token, wait = false, on_lease = fn await => await_lease := await,
                               child_time = child_time, tools = Option.map tool_path (#tool_cache spec),
                               scratch = map scratch_path (#scratch_inputs spec), ready = ready, missing_loads = true}
                              observation tc Cache.theory_child_oom_score stage stage prepare "holbuild-build.log"
@@ -1186,7 +1186,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     and publish_outline (action : Base.theory_action) policy stage =
       let
         val logical = #logical action
-        val key = Modules.outline_action_key (#input_key action)
+        val key = HolbuildActionAuxKeys.outline_action_key (#input_key action)
         fun file name = OS.Path.concat (outline_snapshot, name)
         val _ = Modules.snapshot_outline stage logical outline_snapshot
         val dat = file (logical ^ ".dat")
@@ -1199,9 +1199,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       in
         (* An entry left from an earlier outline would stay in its place. *)
         HolbuildCache.remove_action cache HolbuildCacheBackend.OutlinePublish key;
-        Cache.publish_theory_cache (Cache.cache_warning_subject logical (#source_file action)) key (ProofSetup.tactic_timeout policy)
+        ignore (Cache.publish_theory_cache (Cache.cache_warning_subject logical (#source_file action)) key (ProofSetup.tactic_timeout policy)
           (file (logical ^ ".sig")) {path = sml, text = sml_text}
-          {path = dat, parents = dat_parents} NONE [] metadata;
+          {path = dat, parents = dat_parents} NONE [] metadata);
         let val manifest = Inputs.local_entry_manifest key
         in
           ignore (Inputs.upload_entry_blobs remote (fn _ => false) manifest);
@@ -1598,7 +1598,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                if retains_checked then (Actions.captured_deps_heap := NONE; Actions.preloaded_deps_heap := false) else ())
             fun run_hol () =
               (finish_checked false;
-               LocalBuild.run_theory_action_checkpoints check_cancelled reset_checked observe_child
+               LocalBuild.run_theory_action_checkpoints check_cancelled NONE reset_checked observe_child
                 (if #probe_points spec then SOME observe_checked else NONE)
                 early_failure (if pipelined then SOME log_dir else NONE) true policy tc
                 root checkpoint_root base_context action
@@ -1804,7 +1804,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             (List.tabulate (length late, fn n => List.filter (fn parent => length (late_ancestors parent) = n) late))
         fun marker name = OS.Path.concat (dir, name)
         val {launch, observation} =
-          Scheduling.prepare_ahead_child tc root (#loads spec)
+          Scheduling.prepare_ahead_child NONE tc root (#loads spec)
             {stage = stage, dir = dir,
              share = not pipelined andalso share_heaps andalso ProofSetup.saves_progress (Inputs.spec_policy spec) andalso
                      Checkpoints.env_bool "HOLBUILD_SHARE_COMMON_DATA" true}
@@ -1961,7 +1961,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         (* An outline that can't be restored or doesn't match the parents
            in the root is ignored: the child waits for the entry. *)
         fun arrive_outline (dep as {key, ...}, _) =
-          let val outline = Modules.outline_action_key key
+          let val outline = HolbuildActionAuxKeys.outline_action_key key
           in
             (* A copy the host kept may be of an earlier outline. *)
             HolbuildCache.remove_action cache HolbuildCacheBackend.Outline outline;
@@ -1980,7 +1980,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                        then ()
                        else if cached (#key dep) then arrive parent
                        else if pipelined andalso not (List.exists (fn k => k = #key dep) (!ignored)) andalso
-                               cached (Modules.outline_action_key (#key dep))
+                               cached (HolbuildActionAuxKeys.outline_action_key (#key dep))
                        then arrive_outline parent
                        else ())
                     late;

@@ -101,13 +101,51 @@ val _ = finish "global-d" d;
 val _ = stopped "global-c";
 val _ = stopped "global-d";
 
-val timed = start (fn () => G.run_shell_inheriting_until NONE
+val timed = start (fn () => G.run_shell_inheriting_until NONE NONE
   (Time.+ (Time.now (), Time.fromSeconds 5)) (helper "deadline"));
 val _ = ready "deadline";
 val timed_result = finish "deadline" timed;
 val _ = assert "deadline was not reported" (#timed_out timed_result);
 val _ = assert "deadline returned success" (not (OS.Process.isSuccess (#status timed_result)));
 val _ = stopped "deadline";
+val _ =
+  G.with_cancellation_token (fn token =>
+    (G.cleanup_active_children ();
+     ((G.run_shell_inheriting_until (SOME token) NONE
+         (Time.+ (Time.now (), Time.fromSeconds 5)) (helper "cancelled-before-launch");
+       raise Fail "cancelled token launched a deadline-bound child")
+      handle Thread.Interrupt => ())));
+
+structure Memory = HolbuildMachineMemory;
+structure Toolchain = HolbuildToolchain;
+fun configure dir = Memory.configure {dir = dir, budget_mb = SOME 16, charge_mb = 16};
+fun expect_interrupt run =
+  (run (); raise Fail "cancelled request returned without an interrupt") handle Thread.Interrupt => ();
+val launch = ["sh", "-c", ": > cancelled-child-started"];
+val _ = configure (tmp ^ "/coordinator");
+val coordinator = start (fn () => G.with_cancellation_token (fn token =>
+   expect_interrupt (fn () =>
+     ignore (Toolchain.run_scored_in_dir_to_file_prepared {token = SOME token, wait = true}
+       (fn _ => ()) (fn () => ()) [] NONE tmp (fn () => launch) (tmp ^ "/coordinator-child.log")))));
+val _ = wait "child did not wait for the held coordinator lock"
+  (fn () => String.isSubstring "for machine-memory lock" (read (tmp ^ "/check.log")))
+  (Time.+ (Time.now (), Time.fromSeconds 45));
+val _ = G.kill_thread_children (#1 coordinator);
+val _ = finish "coordinator lock admission" coordinator;
+
+val _ = configure (tmp ^ "/budget");
+val _ = Memory.with_reservation NONE (fn _ =>
+  let
+    val waiter = start (fn () => G.with_cancellation_token (fn token =>
+      expect_interrupt (fn () => ignore
+        (Toolchain.run_in_dir_to_file_by (SOME token) tmp launch (tmp ^ "/budget-child.log") deadline))))
+    val _ = wait "deadline-bound child did not wait for memory"
+      (fn () => String.isSubstring "waiting for machine memory" (read (tmp ^ "/check.log"))) (deadline ())
+    val _ = G.kill_thread_children (#1 waiter)
+  in
+    finish "memory admission" waiter
+  end);
+val _ = assert "cancelled admission launched a child" (not (exists (tmp ^ "/cancelled-child-started")));
 val _ = assert "completed children remained registered" (null (G.active_child_group_snapshot ()));
 val _ = print "process-group cancellation tests passed\n";
 val _ = OS.Process.exit OS.Process.success;

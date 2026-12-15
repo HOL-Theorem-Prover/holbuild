@@ -19,7 +19,7 @@ fun clean args =
   in
     HolbuildBuildExecCheckpointStorage.with_project_lock project "clean" (fn () =>
       let
-        val _ = Project.reset_extra_output_roots HolbuildProject.standard_resolution project
+        val _ = Project.reset_extra_output_roots HolbuildProject.standard_resolution project (fn () => ())
         val {index, components} = Project.prepare_source_index "clean"
                                   HolbuildProject.standard_resolution project
         val args = HolbuildSourceIndex.resolve_path_targets index args
@@ -94,7 +94,7 @@ fun build_image tc cli_jobs command args =
           in
             {index = index, components = components, plan = plan}
           end
-        val _ = Project.reset_extra_output_roots (Project.resolution_for_toolchain tc) project
+        val _ = Project.reset_extra_output_roots (Project.resolution_for_toolchain tc) project (fn () => ())
         val toolchain_key = time "toolchain.key" (fn () => HolbuildToolchain.toolchain_key tc)
         val output_path = HolbuildProject.abs_under (#root project) output
         fun build_plan plan =

@@ -97,6 +97,7 @@ fun try_acquire_path_as ltype {path, obsolete_kind} =
   end
   handle OS.SysErr (msg, _) => raise Error ("could not acquire lock: " ^ path ^ ": " ^ msg)
 val try_acquire_path = try_acquire_path_as Posix.IO.F_WRLCK
+val try_acquire_shared_path = try_acquire_path_as Posix.IO.F_RDLCK
 (* fcntl locks belong to the process and are dropped when it closes any
    descriptor for the file, so callers must not acquire the same path twice. *)
 fun acquire_path_wait ltype path =
@@ -111,6 +112,21 @@ fun acquire_shared_path_wait {path} = acquire_path_wait Posix.IO.F_RDLCK path
 (* Blocks until no other process holds any lock on the path. *)
 fun acquire_exclusive_path_wait {path} = acquire_path_wait Posix.IO.F_WRLCK path
 fun release (FileLock {fd, ...}) = close_fd fd
+
+fun acquire_wait acquire check =
+  let
+    fun wait () =
+      (check ();
+       case acquire () of
+           SOME lock => lock
+         | NONE => (OS.Process.sleep (Time.fromMilliseconds 50); wait ()))
+  in wait () end
+
+fun with_lock_wait acquire check f =
+  let val lock = acquire_wait acquire check
+  in
+    (f lock before release lock) handle e => (release lock; raise e)
+  end
 (* Turns a held lock exclusive in place, without waiting: false while another
    process holds one on the path.  A failed attempt keeps the lock held. *)
 fun try_exclusive (FileLock {fd, ...}) = try_lock_fd fd

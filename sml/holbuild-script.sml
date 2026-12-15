@@ -85,6 +85,11 @@ use_hol("src/portableML/Redblackset.sml");
 use_hol("src/portableML/Redblackmap.sig");
 use_hol("src/portableML/Redblackmap.sml");
 
+use_hol("src/portableML/json/JSON.sml");
+use_hol("src/portableML/json/JSONSource.sml");
+use_hol("src/portableML/json/JSONParser.sig");
+use_hol("src/portableML/json/JSONParser.sml");
+
 use "sml/sha256.sml";
 use "sml/bounded_output.sml";
 
@@ -158,6 +163,7 @@ use "sml/exec/build_exec_local_build.sml";
 use "sml/exec/build_exec_scheduling.sml";
 use "sml/exec/build_exec_remote_client.sml";
 use "sml/exec/build_exec_worker_inputs.sml";
+use "sml/cache/action_aux_keys.sml";
 use "sml/exec/build_exec_worker_cache.sml";
 use "sml/exec/build_exec_worker_diagnostics.sml";
 use "sml/exec/build_exec_shared_checkpoints.sml";
@@ -183,7 +189,11 @@ use "sml/cli/exec_action.sml";
 use "sml/cli/execution_plan.sml";
 use "sml/cli/run_action.sml";
 use "sml/cli/project_context.sml";
+use "sml/cli/machine_output.sml";
+use "sml/cli/machine_plan.sml";
 use "sml/cli/build.sml";
+use "sml/cli/theory_control.sml";
+use "sml/cli/run_theory.sml";
 use "sml/cli/archive.sml";
 use "sml/cli/session.sml";
 use "sml/cli/check.sml";

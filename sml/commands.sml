@@ -60,20 +60,22 @@ fun dispatch identity_context toolchain jobs args =
             raise HolbuildBuildPlan.UnknownTarget
                     (target, if target = cmd then command_names @ candidates else candidates)
 
-fun dispatch_with_options identity_context call_record
+fun dispatch_with_options reject identity_context call_record
     {holdir, source_dir, cache_dir, remote_cache, jobs, maxheap, prefetch_concurrency, json, verbosity} args =
-  (HolbuildStatus.set_json_mode json;
-   HolbuildStatus.set_verbosity verbosity;
+  (HolbuildStatus.set_verbosity verbosity;
    HolbuildStatus.set_retain_debug_artifacts false;
    Option.app HolbuildProject.set_source_dir source_dir;
    Option.app HolbuildCacheConfig.set_cache_root cache_dir;
-   Option.app HolbuildRemoteCacheConfig.set_url remote_cache;
+   (Option.app HolbuildRemoteCacheConfig.set_url remote_cache
+    handle HolbuildRemoteCacheConfig.Error msg => reject msg);
    Option.app HolbuildRemoteCacheConfig.set_prefetch_concurrency prefetch_concurrency;
    if HolbuildHelp.handle_global args orelse HolbuildHelp.handle_command args then () else
    (HolbuildHolSharedCache.restore_only := List.exists (fn arg => arg = "--remote-only") args;
    case args of
        (* Workers use this to check trust before a release's first action. *)
        ["sandbox-check"] => ignore (HolbuildActionSandbox.trusted_repositories ())
+     | "plan" :: rest => Build.machine_plan_command json holdir maxheap jobs rest
+     | "run-theory" :: rest => HolbuildCliRunTheory.run holdir maxheap jobs rest
      | "gc" :: rest => (reject_json "gc"; HolbuildCliGc.run Project.load rest)
      | "cache" :: rest => (reject_json "cache"; HolbuildCliGc.cache rest)
      | "import" :: rest => (reject_json "import"; HolbuildCliArchive.import rest)
@@ -129,28 +131,39 @@ fun main raw_args =
      (* exec-action leaves through Posix.Process.exit, which skips this, so
         fleet workers, whose cache their cap sweep bounds, keep no journal. *)
      val _ = OS.Process.atExit HolbuildFSCacheBackend.flush_growth
-     val _ = HolbuildStatus.set_json_mode (List.exists (fn s => s = "--json") raw_args)
      val runtime_options = Options.runtime_options raw_args
      val _ =
        if HolbuildHelp.handle_global raw_args then
          (HolbuildCommandSummary.exit_code := 0; OS.Process.exit OS.Process.success)
        else ()
-     val ((cooperate_dir, machine_max_mem, child_charge), raw_args, cooperation_args) =
-       Options.parse_cooperation_options raw_args
-     val (options, args, global_args) = Options.parse_global_options raw_args
+     val invalid = ref NONE
+     fun remember_error msg = if isSome (!invalid) then () else invalid := SOME msg
+     val ((cooperate_dir, machine_max_mem, child_charge), remaining, cooperation_groups) =
+       Options.parse_cooperation_options remember_error raw_args
+     val (options, args, global_groups) = Options.parse_global_options remember_error remaining
+     val missing = Options.missing_machine_operand (cooperation_groups @ global_groups) args raw_args
+     val command = case missing of SOME (_, command) => command
+                                 | NONE => (case args of command :: _ => command | [] => "build")
+     val _ = HolbuildStatus.set_json_mode
+       (#json options andalso not (Options.machine_command command))
+     val reject = if command = "run-theory" then HolbuildCliRunTheory.reject else err
+     val _ = Option.app (fn (flag, name) => reject (flag ^ " requires a value before " ^ name)) missing
      val call_record =
        case args of
            "call" :: "--request" :: _ => override
          | _ => (if defer_record then destination := override else (); NONE)
+     val _ = Option.app reject (!invalid)
+     val cooperation_args = List.concat cooperation_groups
+     val global_args = List.concat (List.filter (fn group => group <> ["--json"]) global_groups)
      val identity_context =
        [Int.toString (length cooperation_args), Int.toString (length global_args)] @
        cooperation_args @ global_args
      val _ =
        if HolbuildOffline.enabled () then
          (if Option.isSome (#remote_cache options) then
-            raise Error "--offline conflicts with explicit --remote-cache" else ();
+            reject "--offline conflicts with explicit --remote-cache" else ();
           if List.exists (fn arg => arg = "--remote-exec") args then
-            raise Error "--offline conflicts with explicit --remote-exec" else ();
+            reject "--offline conflicts with explicit --remote-exec" else ();
           if HolbuildHelp.has_flag args then () else case args of
               "exec-action" :: _ => HolbuildOffline.require_online "execute a remote action"
             | "action-spec" :: rest =>
@@ -158,10 +171,12 @@ fun main raw_args =
                   HolbuildOffline.require_online "upload action specs" else ()
             | _ => ())
        else ()
-     val _ = Options.reject_runtime_options runtime_options args
+     val _ =
+       (Options.reject_runtime_options runtime_options args;
+        Options.configure_cooperation cooperate_dir machine_max_mem child_charge (#maxheap options))
+       handle Error msg => reject msg
    in
-     Options.configure_cooperation cooperate_dir machine_max_mem child_charge (#maxheap options);
-     dispatch_with_options identity_context call_record options args;
+     dispatch_with_options reject identity_context call_record options args;
      HolbuildCommandSummary.exit_code := 0
    end)
   handle Thread.Interrupt => (interrupted := true; HolbuildToolchain.cleanup_active_children (); err "interrupted")

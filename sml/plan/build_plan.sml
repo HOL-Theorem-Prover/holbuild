@@ -1189,6 +1189,45 @@ fun extra_input_decls plan node =
     manifest @ declared
   end
 
+fun generated_extra_input_consumer plan =
+  let
+    val selected = selected_nodes plan
+    fun outputs node =
+      if #kind (source_of node) = HolbuildSourceIndex.TheoryScript then
+        map (extra_output_path node) (#extra_outputs (dependencies plan node))
+      else []
+    val files = List.concat (map outputs selected)
+    fun add_path (path, paths) =
+      if Redblackset.member (paths, path) then paths
+      else
+        let
+          val paths = Redblackset.add (paths, path)
+          val parent = Path.dir path
+        in
+          if parent = path orelse Path.file path = ".holbuild" then paths else add_path (parent, paths)
+        end
+    val paths = List.foldl add_path (Redblackset.empty String.compare) files
+    fun matches base decl =
+      if path_has_glob decl then
+        let val prefix = if String.isSuffix "/" base then base else base ^ "/"
+            fun matches_file file =
+              String.isPrefix prefix file andalso
+              let val rel = String.extract (file, size prefix, NONE)
+              in not (List.exists (fn part => part = ".holbuild") (path_components rel)) andalso
+                 HolbuildSourceIndex.glob_match decl rel end
+        in List.exists matches_file files end
+      else Redblackset.member (paths, normalize_path (if Path.isAbsolute decl then decl else Path.concat (base, decl)))
+    fun generated node (label, base, decl) =
+      matches base decl orelse
+      (not (Path.isAbsolute decl) andalso
+       (case input_overlay plan node (input_dir node label) of
+          SOME dir => matches dir decl
+        | NONE => false))
+  in
+    if null files then NONE
+    else List.find (fn node => List.exists (generated node) (extra_input_decls plan node)) selected
+  end
+
 (* Watch the declaring scripts and nearest existing overlay ancestor for outputs not on disk yet. *)
 fun expand_input plan node (label, base, decl) : input_expansion =
   let val dir = input_dir node label

@@ -92,7 +92,7 @@ fun base_loaded_modules {check_cancelled, record_phase} (tc : HolbuildToolchain.
               val waiting = ref true
               fun end_wait () =
                 if !waiting then (waiting := false; record "baseadmit" requested) else ()
-              val modules = HolbuildMachineMemory.with_reservation
+              val modules = HolbuildMachineMemory.with_reservation NONE
                 (fn lease => (end_wait (); timed "baseprobe" (fn () => probe lease)))
                 handle e => (end_wait (); raise e)
             in

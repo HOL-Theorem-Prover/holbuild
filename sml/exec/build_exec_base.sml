@@ -145,6 +145,11 @@ fun status_identity node : HolbuildStatus.node_identity =
   {key = HolbuildBuildPlan.key node, label = logical_name node, source_path = source_file node}
 fun cache_enabled node = HolbuildProject.action_cache_enabled (source_policy node)
 fun always_reexecute node = HolbuildProject.action_always_reexecute (source_policy node)
+
+fun cache_only_restriction node =
+  if always_reexecute node then SOME "always_reexecute"
+  else if not (cache_enabled node) then SOME "cache = false"
+  else NONE
 fun impure node = HolbuildProject.action_impure (source_policy node)
 
 fun one_with_suffix suffix paths =
@@ -1064,6 +1069,8 @@ val script_start_file = "holbuild-script-start.sml"
 val generated_script_file = ".hol/holbuild-script.sml"
 val script_active_file = ".hol/holbuild-script-active"
 val script_finished_file = ".hol/holbuild-script-finished"
+val deps_loaded_marker = ".hol/holbuild-deps-loaded"
+val mark_deps_loaded = ref false
 
 fun write_theory_script_start time_declarations path source_file =
   (* QUse checks for parse errors after evaluating the translated declaration.
@@ -1075,6 +1082,9 @@ fun write_theory_script_start time_declarations path source_file =
   write_text path (String.concatWith "\n" (
     [phase_mark_line "holscriptstart",
      "val HolbuildQUseFailOnError = ref false;"] @
+    (if !mark_deps_loaded then
+       ["val _ = TextIO.closeOut (TextIO.openOut " ^ HolbuildToolchain.sml_string deps_loaded_marker ^ ");"]
+     else []) @
     (if time_declarations then ["val HolbuildAbortDeclaration = ref (fn () => ());"] else []) @
     [if_structure_has "QUse" ["failOnError"] "val HolbuildQUseFailOnError = QUse.failOnError;",
      "val _ = let",
@@ -1263,9 +1273,14 @@ fun member_string value values = List.exists (fn existing => existing = value) v
 local
   val claim_mutex = Mutex.mutex ()
 
-  fun with_claim_lock f =
+  fun with_claim_lock project check f =
     (Mutex.lock claim_mutex;
-     (f () handle e => (Mutex.unlock claim_mutex; raise e)) before Mutex.unlock claim_mutex)
+     (HolbuildFileLock.with_lock_wait
+        (fn () => HolbuildFileLock.try_acquire_path
+          {path = Path.concat (extra_output_registry_root project, "registry.lock"), obsolete_kind = NONE})
+        check (fn _ => (check (); f ()))
+      handle e => (Mutex.unlock claim_mutex; raise e))
+     before Mutex.unlock claim_mutex)
 
   fun owner_declares plan (owner as ExtraOutputOwner {logical, ...}) output =
     List.exists
@@ -1289,7 +1304,7 @@ local
     end
 in
 
-fun claim_extra_outputs project plan node outputs =
+fun claim_extra_outputs check project plan node outputs =
   let
     val owner = extra_output_owner node
     fun change output =
@@ -1329,14 +1344,14 @@ fun claim_extra_outputs project plan node outputs =
                 | NONE => false
           in
             if already_owned then scan rest
-            else with_claim_lock (fn () => update remaining)
+            else with_claim_lock project check (fn () => update remaining)
           end
   in
     scan outputs
   end
 
 fun release_extra_output project owner strict output =
-  with_claim_lock (fn () =>
+  with_claim_lock project (fn () => ()) (fn () =>
     let val claim_path = extra_output_claim_path project output
     in
       case read_extra_output_claim claim_path output of
@@ -1412,7 +1427,7 @@ fun drop_extra_output_records project packages =
    and drops its theories' ownership records, then records the identity of
    its source, last, so a reset cut short is redone.  The names of the
    packages whose roots it emptied. *)
-fun reset_extra_output_roots project graph =
+fun reset_extra_output_roots project graph require_exclusive =
   List.mapPartial
     (fn package =>
        case HolbuildProject.package_extra_output_root package of
@@ -1422,6 +1437,7 @@ fun reset_extra_output_roots project graph =
              else
                let val name = HolbuildProject.package_name package
                in
+                 require_exclusive ();
                  HolbuildRemoveTree.remove root;
                  if extra_output_registry_path_exists root then
                    raise Error ("could not empty the extra-output directory " ^ root)
