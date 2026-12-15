@@ -83,7 +83,8 @@ plan() {
 plan --context 'hol:*' --load boolLib > "$tmp/toolchain.json"
 plan --context hol:bool --stage hol:list --stage Unavailable > "$tmp/no-stage.json"
 plan --context hol:bool --stage Middle --load ParentFacts --load boolLib > "$tmp/staged.json"
-plan --context hol:bool --context MiddleTheory --load ParentFacts > "$tmp/contexts.json"
+plan --context hol:bool --context local-theory-commands:MiddleTheory \
+  --load local-theory-commands:ParentFacts > "$tmp/contexts.json"
 plan MiddleTheory ParentFacts > "$tmp/targets.json"
 plan --load ParentFacts > "$tmp/loaded.json"
 printf '\n(* A transitive input changed. *)\n' >> src/SharedLib.sml
@@ -168,7 +169,8 @@ reject_plan() {
   local diagnostic=$1
   shift
   if plan "$@" > "$tmp/rejected" 2> "$tmp/rejected.log"; then
-    fail "plan accepted $*"
+    echo "plan accepted $*" >&2
+    exit 1
   fi
   test ! -s "$tmp/rejected"
   require_grep "$diagnostic" "$tmp/rejected.log"
@@ -179,6 +181,10 @@ for selector in --context --load --stage; do
   reject_plan "requires a value" "$selector"
 done
 reject_plan "requires the single context hol:bool" --context 'hol:*' --stage Middle
+reject_plan "wrong:MiddleTheory is not a theory" --context wrong:MiddleTheory
+reject_plan "ParentFacts is not a theory" --context ParentFacts
+reject_plan "wrong:ParentFacts is not a loadable object" --load wrong:ParentFacts
+reject_plan "MiddleTheory is not a loadable object" --load MiddleTheory
 
 key=$(cat "$tmp/parent-key")
 "$HOLBUILD_BIN" run-theory --cache-dir "$tmp/cache" --holdir "$managed_holdir" --skip-checkpoints \

@@ -1305,7 +1305,7 @@ fun run_planning_targets ({contexts, loads, ...} : run_selection) =
 fun qualified_text {package, logical} =
   case package of SOME p => p ^ ":" ^ logical | NONE => logical
 
-fun optional_run_node plan want (name as {package = wanted_package, logical}) =
+fun optional_run_node command plan want {package = wanted_package, logical} =
   let
     fun matches node =
       Base.logical_name node = logical andalso want node andalso
@@ -1314,13 +1314,30 @@ fun optional_run_node plan want (name as {package = wanted_package, logical}) =
     case List.filter matches (HolbuildBuildPlan.selected_nodes plan) of
         [node] => SOME node
       | [] => NONE
-      | _ => raise Base.Error ("run-action: several packages have " ^ logical ^ "; name it as PACKAGE:" ^ logical)
+      | _ => raise Base.Error (command ^ ": several packages have " ^ logical ^ "; name it as PACKAGE:" ^ logical)
   end
 
-fun planned_node plan kind want name =
-  case optional_run_node plan want name of
+fun planned_node command plan kind want name =
+  case optional_run_node command plan want name of
       SOME node => node
-    | NONE => raise Base.Error ("run-action: " ^ qualified_text name ^ " is not a " ^ kind ^ " of the project")
+    | NONE => raise Base.Error (command ^ ": " ^ qualified_text name ^ " is not a " ^ kind ^ " of the project")
+
+fun context_node command plan = planned_node command plan "theory" is_theory_node
+
+fun load_node command plan allow_theories =
+  let
+    fun object_node node =
+      case #kind (HolbuildBuildPlan.source_of node) of
+          HolbuildSourceIndex.Sml => true
+        | HolbuildSourceIndex.TheoryScript => allow_theories
+        | HolbuildSourceIndex.Sig => false
+  in planned_node command plan "loadable object" object_node end
+
+fun validate_run_selection plan ({contexts, loads, ...} : run_selection) =
+  (List.app (fn ToolchainLoad _ => ()
+              | PlannedLoad name => ignore (load_node "plan" plan false name)) loads;
+   List.app (fn HolContext _ => ()
+              | ProjectContext name => ignore (context_node "plan" plan name)) contexts)
 
 (* PATH as an absolute path, named as given: symbolic links are kept, since
    a script opens its files by these names. *)
@@ -1412,15 +1429,10 @@ fun plan_runs tc project planned jobs {keep_specs}
     fun node_name node = Base.package node ^ ":" ^ Base.logical_name node
     fun bind node = node_name node ^ "@" ^ key_of node
     fun cone node = HolbuildBuildPlan.transitive_project_deps (#plan (the_plan ())) node @ [node]
-    fun object_node node =
-      case #kind (HolbuildBuildPlan.source_of node) of
-          HolbuildSourceIndex.Sml => true
-        | HolbuildSourceIndex.TheoryScript => Option.isSome check
-        | HolbuildSourceIndex.Sig => false
     val loads =
       map (fn ToolchainLoad name => (NONE, run_token "library" name)
             | PlannedLoad name =>
-                (SOME (planned_node (#plan (the_plan ())) "loadable object" object_node name), #logical name))
+                (SOME (load_node "run-action" (#plan (the_plan ())) (Option.isSome check) name), #logical name))
           loads
     (* Libraries of the hol package come with the toolchain, so the
        toolchain key fixes them, as it does sigobj's. *)
@@ -1435,7 +1447,7 @@ fun plan_runs tc project planned jobs {keep_specs}
       case check of
           NONE => []
         | SOME {targets, ...} =>
-            map (planned_node (#plan (the_plan ())) "theory" is_theory_node) targets
+            map (context_node "run-action" (#plan (the_plan ()))) targets
     val (startup, startup_nodes) =
       case check of
           NONE => ([], [])
@@ -1443,7 +1455,7 @@ fun plan_runs tc project planned jobs {keep_specs}
         | SOME {start = DepsStart {theory, load_target}, ...} =>
             let
               val plan = #plan (the_plan ())
-              val node = planned_node plan "theory" is_theory_node (qualified_name theory)
+              val node = context_node "run-action" plan (qualified_name theory)
               fun load_line (Base.LoadObject stem) = "start-load=object@" ^ stem
                 | load_line load = "start-load=hol@" ^ Base.load_name load
             in
@@ -1468,7 +1480,7 @@ fun plan_runs tc project planned jobs {keep_specs}
     fun stage_node (HolContext theory) = ("HOL:" ^ theory, SOME (ToolchainContext theory))
       | stage_node (ProjectContext name) =
           (qualified_text name, Option.map PlannedContext (Option.mapPartial
-            (fn {plan, ...} => optional_run_node plan is_theory_node name) planned))
+            (fn {plan, ...} => optional_run_node "run-action" plan is_theory_node name) planned))
     val stages = map stage_node stages
     val stage_theories = unique_nodes (List.concat (List.mapPartial
       (fn (_, SOME (PlannedContext node)) => SOME (List.filter is_theory_node (cone node)) | _ => NONE) stages))
@@ -1547,7 +1559,7 @@ fun plan_runs tc project planned jobs {keep_specs}
     val named =
       map (fn HolContext theory => ToolchainContext theory
             | ProjectContext wanted =>
-                PlannedContext (planned_node (#plan (the_plan ())) "theory" is_theory_node wanted))
+                PlannedContext (context_node "run-action" (#plan (the_plan ())) wanted))
           contexts
     val expanded =
       if closure then

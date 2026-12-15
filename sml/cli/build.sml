@@ -593,18 +593,18 @@ fun machine_plan_command json holdir maxheap jobs args =
         val theories = RunClient.toolchain_theories (#holdir tc)
         fun write project key planned =
           emit (HolbuildCliMachinePlan.render tc theories project key planned)
-        fun run project options plan key keys = write project key (SOME (options, plan, keys))
         fun empty project = write project (HolbuildToolchain.toolchain_key tc) NONE
-        val (run_targets, targets) =
+        val selection =
           if run_mode then
-            let
-              val selection = RunClient.run_selection "plan" (#holdir tc) (fn () => theories)
-                                {contexts = rev contexts, loads = rev loads, stages = rev stages}
-            in
-              (SOME {staged = RunClient.run_stage_targets selection, empty = empty},
-               RunClient.run_planning_targets selection)
-            end
-          else (NONE, targets)
+            SOME (RunClient.run_selection "plan" (#holdir tc) (fn () => theories)
+                    {contexts = rev contexts, loads = rev loads, stages = rev stages})
+          else NONE
+        val run_targets =
+          Option.map (fn selected => {staged = RunClient.run_stage_targets selected, empty = empty}) selection
+        val targets = case selection of SOME selected => RunClient.run_planning_targets selected | NONE => targets
+        fun run project options plan key keys =
+          (Option.app (RunClient.validate_run_selection plan) selection;
+           write project key (SOME (options, plan, keys)))
       in
         prebuild (UsePlan {checkpoint_targets = fn targets => targets, run_targets = run_targets, run = run})
           tc jobs (options, targets)
