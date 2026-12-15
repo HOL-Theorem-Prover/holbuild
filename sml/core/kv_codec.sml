@@ -1,4 +1,15 @@
-structure HolbuildKVCodec =
+structure HolbuildKVCodec : sig
+  val field: string * string -> string
+  val find: string -> string list -> string option
+  val join: string list -> string
+  val lines: string -> string list
+  val pair: string -> (string * string) option
+  val render: string list -> string
+  val split_field: string -> (string * string) option
+  val strip_prefix: string -> string -> string option
+  val value: string -> string -> string option
+  val values: string -> string list -> string list
+end =
 struct
 
 val join = String.concatWith "\n"

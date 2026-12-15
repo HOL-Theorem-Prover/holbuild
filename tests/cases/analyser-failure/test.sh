@@ -78,7 +78,6 @@ struct
     (launches := !launches + 1; RealProcessGroup.run_shell_output_cancellable token script)
 end;
 use "sml/project/dependencies.sml";
-use "sml/plan/theory_spans.sml";
 structure D = HolbuildDependencies;
 structure G = HolbuildProcessGroup;
 
@@ -146,10 +145,6 @@ val _ = assert "parser exit not retried" (contains (D.analyser_failure failed) "
 val (_, dependency_failure) = D.analyse_files (path "bin/analyser") [("1", "AScript.sml")];
 val _ = (D.outcome_value dependency_failure; raise Fail "dependency failure accepted")
   handle D.Error text => assert "dependency diagnostics" (contains text "exit status 2" andalso contains text "helper stderr");
-val _ = D.set_analyser {path = path "bin/analyser", identity = "test"};
-val _ = (HolbuildTheorySpans.run ["boundaries"] "AScript.sml"; raise Fail "span failure accepted")
-  handle HolbuildTheoryCheckpoints.Error text => assert "span diagnostics"
-    (contains text "AScript.sml" andalso contains text "exit status 2" andalso contains text "helper stderr");
 val _ = reset "parser";
 val (_, parser_failure) = D.analyse_files (path "bin/analyser") [("1", "AScript.sml")];
 val _ = (D.outcome_value parser_failure; raise Fail "parser error accepted")

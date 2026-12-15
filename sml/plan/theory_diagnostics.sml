@@ -1,15 +1,26 @@
-structure HolbuildTheoryDiagnostics =
+structure HolbuildTheoryDiagnostics : sig
+  val annotate_analyser_parse_error: string -> string -> string -> string
+  val child_failure_summary: string -> string -> HolbuildTheoryCheckpoints.boundary list ->
+    {source_name: string, statement_source_matches: unit -> bool} -> string -> string option
+  val column_number_at: string -> int -> int
+  val find_failed_declaration_start: string list -> int option
+  val has_child_parse_error: string -> string -> bool
+  val line_number_at: string -> int -> int
+  val open_termination_start: string list -> int option
+  val plan_position_summary: string -> string option
+  val statement_error_header: string
+  val statement_error_marker: string
+  val static_error_summary: string -> string -> string list -> string option
+  val summarize_failed_fragment_source: string -> string -> HolbuildTheoryCheckpoints.boundary list ->
+    HolbuildTheoryCheckpoints.termination list -> string -> string option
+  val summarize_goal_state_with_log_reference: bool -> string -> string option
+  val summarize_termination_goal_source: string -> string -> HolbuildTheoryCheckpoints.termination list -> string -> string option
+  val summarize_trace_steps: string -> string option
+  val worker_report: string -> bool
+end =
 struct
 
-val read_text = HolbuildFileUtil.read_text_by_line
-
-fun first_some f values =
-  case values of
-      [] => NONE
-    | x :: xs =>
-        case f x of
-            SOME y => SOME y
-          | NONE => first_some f xs
+val first_some = HolbuildStatus.first_some
 
 fun find_substring needle haystack =
   let
@@ -47,6 +58,10 @@ fun column_number_at text offset =
   end
 
 fun source_lines source_text = String.fields (fn c => c = #"\n") source_text
+
+(* Failure markers can occur after arbitrarily long child output. *)
+val read_log = HolbuildFileUtil.read_text_by_line
+fun log_lines path = source_lines (read_log path)
 
 fun nth_line lines n = List.nth(lines, n - 1) handle _ => ""
 
@@ -575,7 +590,7 @@ fun termination_source_summary source_path source_text (termination : HolbuildTh
   end
 
 fun summarize_termination_goal_source source_path source_text terminations path =
-  case last_termination_goal (source_lines (read_text path)) of
+  case last_termination_goal (log_lines path) of
       NONE => NONE
     | SOME (TerminationGoal {definition_start, lines, ...}) =>
         Option.map (fn termination => termination_source_summary source_path source_text termination lines)
@@ -794,19 +809,12 @@ fun plan_position_from_text text =
           if line = "" then NONE else SOME line
         end
 
-(* The whole log: whatever ran before the failure (metis chatter, say) can
-   push the goal state any distance from its start. *)
-fun read_goal_state path =
-  let
-    val text = read_text path
-  in
-    case top_goal_state_from_text text of
-        NONE => NONE
-      | SOME {top_goal, marker_truncated} =>
-          SOME {remaining_goals = remaining_goals_from_text text,
-                top_goal = top_goal,
-                marker_truncated = marker_truncated}
-  end
+fun goal_state_from_text text =
+  Option.map
+    (fn {top_goal, marker_truncated} =>
+      {remaining_goals = remaining_goals_from_text text, top_goal = top_goal,
+       marker_truncated = marker_truncated})
+    (top_goal_state_from_text text)
 
 fun find_failed_fragment_label lines =
   first_some
@@ -891,12 +899,12 @@ fun goal_state_summary log_available {remaining_goals, top_goal, marker_truncate
   end
 
 fun summarize_goal_state_with_log_reference log_available path =
-  Option.map (goal_state_summary log_available) (read_goal_state path)
+  Option.map (goal_state_summary log_available) (goal_state_from_text (read_log path))
   handle _ => NONE
 
 fun plan_position_summary path =
   Option.map (fn position => "plan position: " ^ position ^ "\n")
-             (plan_position_from_text (read_text path))
+             (plan_position_from_text (read_log path))
   handle _ => NONE
 
 fun child_failure_line line =
@@ -1020,7 +1028,7 @@ fun statement_error_source source_path source_text boundaries {source_name, stat
   end
 
 fun child_failure_summary source_path source_text boundaries statement_source path =
-  let val lines = String.fields (fn c => c = #"\n") (read_text path)
+  let val lines = log_lines path
   in
     case child_failure_excerpt lines of
         NONE => NONE
@@ -1065,7 +1073,7 @@ fun failed_termination_source_summary source_path source_text terminations label
 
 fun summarize_failed_fragment_source source_path source_text checkpoints terminations path =
   let
-    val lines = String.fields (fn c => c = #"\n") (read_text path)
+    val lines = log_lines path
     val label = find_failed_fragment_label lines
     val start = find_failed_declaration_start lines
     val failed_end = find_failed_fragment_end lines
@@ -1114,7 +1122,7 @@ fun failed_trace_theorem lines =
 
 fun summarize_trace_steps path =
   let
-    val lines = String.fields (fn c => c = #"\n") (read_text path)
+    val lines = log_lines path
     val trace_lines = List.filter proof_trace_line lines
     val focused =
       case failed_trace_theorem trace_lines of
