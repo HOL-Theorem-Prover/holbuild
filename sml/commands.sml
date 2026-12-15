@@ -15,12 +15,15 @@ val interrupted = ref false
 val interrupted_status = ref 1
 
 (* 75 is EX_TEMPFAIL, the exit status of a --remote-only build that stopped
-   where a local build would go on (HolbuildHolSharedCache.local_build_needed).
+   where a local build would go on (HolbuildHolSharedCache.local_build_needed);
+   plan --json, which never builds its toolchain, exits with 3, retryable.
    Poly/ML's OS.Process.status is the exit code, but opaque. *)
+val local_build_needed_status = ref 75
+
 fun err_with_debug_artifacts msg artifacts =
   let
     val code = if !interrupted then !interrupted_status
-               else if !HolbuildHolSharedCache.local_build_needed then 75 else 1
+               else if !HolbuildHolSharedCache.local_build_needed then !local_build_needed_status else 1
   in
     HolbuildCommandSummary.exit_code := code;
     if HolbuildStatus.json_mode () then HolbuildStatus.error_with_debug_artifacts msg artifacts
@@ -159,6 +162,7 @@ fun main raw_args =
        (#json options andalso not (Options.machine_command command))
      val reject = if command = "run-theory" then HolbuildCliRunTheory.reject else err
      val _ = if command = "run-theory" then interrupted_status := 3 else ()
+     val _ = if command = "plan" then local_build_needed_status := 3 else ()
      val _ = Option.app (fn (flag, name) => reject (flag ^ " requires a value before " ^ name)) missing
      val call_record =
        case args of

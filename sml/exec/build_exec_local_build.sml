@@ -663,6 +663,25 @@ fun take_restore_misses () =
   (Mutex.lock restore_misses_mutex;
    (!restore_misses before (restore_misses := []; Mutex.unlock restore_misses_mutex)))
 
+(* Why the theory .dat at PATH can't stand for NODE under PLAN's current
+   parents, with true when the parents differ rather than can't be read. *)
+fun parent_rejection dat_hash_cache plan node path =
+  (if TheoryActions.dat_parent_hashes_match dat_hash_cache plan node path then NONE
+   else SOME (true, "parent outputs differ"))
+  handle TheoryActions.DatParentHeaderError msg => SOME (false, msg)
+
+(* parent_rejection for the .dat of the cache entry TEXT for INPUT_KEY, when
+   the cache holds that blob. *)
+fun cached_parent_rejection dat_hash_cache plan node input_key text =
+  let
+    val root = TheoryCache.cache_root ()
+    val {dat_hash, ...} = TheoryCache.cache_manifest_blobs_from_lines input_key (TheoryCache.cache_manifest_lines text)
+  in
+    if HolbuildCache.verify_blob root dat_hash then parent_rejection dat_hash_cache plan node (HolbuildCache.blob_path root dat_hash)
+    else NONE
+  end
+  handle _ => NONE
+
 fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_options) tc project base_context plan keys toolchain_key node input_key =
   let
     val policy = TheoryActions.checkpoint_policy_for_node options project node
@@ -678,18 +697,8 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
     fun materialize_valid_cache () =
       let
         val root = TheoryCache.cache_root ()
-        fun parent_rejection path =
-          (if TheoryActions.dat_parent_hashes_match dat_hash_cache plan node path then NONE
-           else SOME (true, "parent outputs differ"))
-          handle TheoryActions.DatParentHeaderError msg => SOME (false, msg)
-        fun cached_parent_rejection text =
-          let
-            val {dat_hash, ...} = TheoryCache.cache_manifest_blobs_from_lines input_key (TheoryCache.cache_manifest_lines text)
-          in
-            if HolbuildCache.verify_blob root dat_hash then parent_rejection (HolbuildCache.blob_path root dat_hash)
-            else NONE
-          end
-          handle _ => NONE
+        val parent_rejection = parent_rejection dat_hash_cache plan node
+        val cached_parent_rejection = cached_parent_rejection dat_hash_cache plan node input_key
         (* A local manifest can be unreadable or differ from a replica. Revalidate
            the remote copy after dropping it, unless a concurrent build has already replaced it. *)
         val usable = TheoryCache.manifest_timeout_satisfies allow_timeout_discrepancy (ProofSetup.tactic_timeout policy)

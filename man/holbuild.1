@@ -137,12 +137,12 @@ the checkout when they are inside it, and absolute paths for external inputs.
 Diagnostics go to standard error, including errors in global options.
 The machine plan rejects selected theories that generate discoverable SML sources
 and actions whose extra inputs include outputs from selected theories.
+The plan uses the HOL toolchain that the cache selects for the project pin,
+the requested kernel and the Poly/ML in use, and holds its usage lease.
+It never builds that toolchain: a missing or incomplete one gives exit status 3.
 The optional
 .BI \-\-holdir " PATH"
-selects a HOL toolchain built in the toolchain cache of the cache directory.
-The command holds a usage lease while it uses that directory.
-The toolchain must be one that the cache would use itself: complete, clean,
-and built for the project pin and requested kernel.
+must name that toolchain's directory.
 Run options are
 .BR \-\-trknl ", " \-\-tactic\-timeout " \fISECONDS\fR|none, "
 .BR \-\-skip\-proof\-steps ", " \-\-check\-only ", " \-\-skip\-checkpoints ", "
@@ -163,9 +163,12 @@ cutoff metadata bound to that manifest. On a cache hit, the verdict has no
 probe handles and reports null for timings that require a HOL child.
 It requires
 .BI \-\-holdir " PATH"
-and holds that toolchain's usage lease as
+naming the toolchain that
 .B plan
-does.
+uses; a missing or incomplete toolchain gives exit status 3.
+The command runs offline, as with
+.BR \-\-offline :
+a dependency found only in a remote cache is missing, which gives exit status 3.
 SIGTERM or SIGINT stops the run and its HOL child with exit status 3.
 A run stopped before it publishes leaves no cache entry.
 The

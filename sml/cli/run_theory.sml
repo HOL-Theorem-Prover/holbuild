@@ -334,11 +334,13 @@ local
                   else
                     (case materialize node policy of
                          hit as Cache.CacheRestored {manifest_text, ...} =>
-                           if (Actions.dat_parent_hashes_match dat_cache plan node (#data_path (Base.theory_outputs node))
-                               handle Actions.DatParentHeaderError _ => false)
-                           then hit
-                           else drop manifest_text
-                       | Cache.CacheMiss => Cache.CacheMiss)
+                           if isSome (LocalBuild.parent_rejection dat_cache plan node (#data_path (Base.theory_outputs node)))
+                           then drop manifest_text
+                           else hit
+                       | Cache.CacheMiss =>
+                           if isSome (LocalBuild.cached_parent_rejection dat_cache plan node key existing)
+                           then drop existing
+                           else Cache.CacheMiss)
                     handle Cache.NonportableTheorySml _ => drop existing
           val (built_timeout, published) =
             case restored of
@@ -399,6 +401,8 @@ fun reject msg =
 
 fun run interrupted holdir maxheap jobs args =
   let
+    (* Dependencies come only from the checkout and the local cache. *)
+    val _ = HolbuildOffline.enable ()
     val (event_fd, args) =
       Options.split_value "--event-fd" "--event-fd requires N" (SOME o fd "--event-fd") NONE args
     val event_fd = case event_fd of SOME n => n | NONE => raise Options.Error "run-theory requires --event-fd"
@@ -415,7 +419,7 @@ fun run interrupted holdir maxheap jobs args =
          val start = Time.now ()
          val request = parse args
          val holdir = case holdir of SOME _ => holdir | NONE => raise Options.Error "run-theory requires --holdir"
-         val tc = HolbuildCliMachinePlan.toolchain holdir maxheap jobs (#flags request)
+         val tc = HolbuildCliMachinePlan.toolchain holdir maxheap (#flags request)
          val context = Cache.toolchain_base_context tc
          val parsed = HolbuildCliBuildOptions.split_flags (#flags request @ [#target request])
          val result = ref 3
@@ -430,6 +434,7 @@ fun run interrupted holdir maxheap jobs args =
        handle e as Wire.EventOutput _ => raise e
             | Options.Error msg => report emit "rejected" msg 4
             | Plan.UnknownTarget unknown => report emit "rejected" (Plan.unknown_target_message unknown) 4
+            | HolbuildHolSharedCache.Error msg => report emit "infra" msg 3
             | e => report emit "infra" (Schedule.build_error_message e) 3))
       handle Wire.EventOutput e =>
         (Status.message_stderr ("holbuild: event stream: " ^ General.exnMessage e ^ "\n"); 3))

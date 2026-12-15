@@ -60,23 +60,24 @@ fun project_hol_holdir acquire kernel_variant project =
       (HolbuildProject.resolved_hol_dependency_with resolution project)
   end
 
-fun effective_toolchain kernel_variant holdir maxheap jobs : HolbuildToolchain.t =
+fun toolchain_using acquire kernel_variant maxheap : HolbuildToolchain.t =
   let
-    val root = project_hol_holdir (HolbuildHolSharedCache.ensure_built_with_kernel jobs)
-                  kernel_variant (load_without_holdir holdir)
+    val root = project_hol_holdir acquire kernel_variant (load ())
     val _ = HolbuildManifestUtil.forget_checkout_absence (HolbuildHolSharedCache.hol_source_manifest_for_holdir root)
   in
     {holdir = root, maxheap = maxheap, kernel_variant = kernel_variant}
   end
 
+fun effective_toolchain kernel_variant holdir maxheap jobs =
+  (reject_holdir holdir;
+   toolchain_using (HolbuildHolSharedCache.ensure_built_with_kernel jobs) kernel_variant maxheap)
+
+fun command_kernel args =
+  if List.exists (fn arg => arg = "--trknl") args then HolbuildHolToolchainConfig.TracingKernel
+  else HolbuildHolToolchainConfig.StandardKernel
+
 fun toolchain_for_command holdir maxheap jobs args =
-  let
-    val kernel = if List.exists (fn arg => arg = "--trknl") args
-                 then HolbuildHolToolchainConfig.TracingKernel
-                 else HolbuildHolToolchainConfig.StandardKernel
-  in
-    effective_toolchain kernel holdir maxheap jobs
-  end
+  effective_toolchain (command_kernel args) holdir maxheap jobs
 
 fun call_toolchain holdir maxheap check_running : HolbuildToolchain.t =
   let

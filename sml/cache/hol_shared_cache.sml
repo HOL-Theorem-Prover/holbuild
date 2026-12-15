@@ -499,25 +499,6 @@ fun touch_last_used k =
   end
   handle OS.SysErr _ => ()
 
-(* HOLDIR, an explicit HOL directory, is accepted as the entry of this cache
-   that the normal lease would use, built for REQ's revision and kernel. *)
-fun lease_explicit_holdir holdir (req as {git = _, rev, kernel_variant}) =
-  let val k = Path.file (Path.dir holdir)
-  in
-    Path.file holdir = "hol" andalso HolbuildHash.valid_sha256 k andalso
-    Path.dir (Path.dir holdir) = FS.fullPath (toolchains_dir ()) andalso
-    (hold_usage_lease k;
-     validate_entry true req k andalso
-     let val fields = HolbuildKVCodec.lines (HolbuildFileUtil.read_text (manifest_for_key k))
-     in
-       HolbuildKVCodec.find "rev" fields = SOME rev andalso
-       HolbuildKVCodec.find "build_args" fields =
-         SOME (HolbuildHolToolchainConfig.build_args_text (toolchain_config kernel_variant))
-     end andalso
-     (touch_last_used k; true))
-  end
-  handle IO.Io _ => false | OS.SysErr _ => false
-
 fun analyser_source_dir () =
   case OS.Process.getEnv "HOLBUILD_ANALYSER_SRC" of
       SOME path => path

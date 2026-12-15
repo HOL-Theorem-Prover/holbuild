@@ -1189,6 +1189,9 @@ fun extra_input_decls plan node =
     manifest @ declared
   end
 
+(* Linux's limit on the links one lookup follows. *)
+val max_link_hops = 40
+
 (* Where PATH resolves through symbolic links, dangling ones included, once
    it exists; a cycle stays where it is.  Each link's target is resolved
    from its directory's physical path. *)
@@ -1207,7 +1210,7 @@ fun real_path path =
             end
   in
     (* What is left to normalize past the existing prefix holds no links. *)
-    normalize_path (resolve 32 path)
+    normalize_path (resolve max_link_hops path)
   end
 
 (* Each physical slot PATH passes through on its way to a file: the slot
@@ -1225,7 +1228,7 @@ fun link_slots path =
             else slot :: slots
           end
   in
-    real_path path :: walk 32 path []
+    real_path path :: walk max_link_hops path []
   end
 
 (* Walks each declaration as the input hash does, following symbolic links, so an

@@ -7,7 +7,7 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
 
 tmp=$(make_temp_dir)
-trap 'cleanup_temp_dir "$tmp" "$?"' EXIT
+trap 'cleanup_test_server "$tmp" "${server_pid:-}" "$?"' EXIT
 write_simple_project "$tmp/project" local-theory-commands
 link_hol_toolchain_cache "$tmp/cache"
 cd "$tmp/project"
@@ -133,6 +133,7 @@ assert initial["ParentTheory"]["extra_inputs"][0]["path"] == "data/message"
 assert {x["path"] for x in initial["ParentTheory"]["extra_inputs"]} == {"data/message", "data/table"}
 assert {x["path"] for x in initial["ChildTheory"]["extra_inputs"]} == {"data/table"}
 (temp / "parent-key").write_text(changed["ParentTheory"]["input_key"])
+(temp / "middle-key").write_text(changed["MiddleTheory"]["input_key"])
 PY
 
 for invalid in --scratch-input --tool-cache --max-heap; do
@@ -164,6 +165,33 @@ manifest = (action / "manifest").read_bytes()
 assert outputs["manifest_sha256"] == hashlib.sha256(manifest).hexdigest()
 assert outputs["cutoff"] == json.loads((action / "cutoff").read_bytes())
 PY
+
+# run-theory reads no remote cache: a parent only there is a missing input.
+start_remote_cache_server "$tmp/remote" "$tmp/server"
+mkdir -p "$tmp/remote/ac" "$tmp/remote/cas"
+python3 "$SCRIPT_DIR/../../fixtures/remote_cache_entry.py" "$tmp/cache" "$key" "$tmp/remote/cas" \
+  "$tmp/remote/ac/$(exec_action_cache_key "$key")"
+mkdir "$tmp/offline"
+cp holproject.toml "$tmp/offline/"
+cp -R src data "$tmp/offline/"
+link_hol_toolchain_cache "$tmp/offline-cache"
+rc=0
+(cd "$tmp/offline" && HOLBUILD_REMOTE_CACHE_URL=$remote_url "$HOLBUILD_BIN" run-theory --cache-dir "$tmp/offline-cache" \
+  --holdir "$managed_holdir" --skip-checkpoints --target MiddleTheory --input-key "$(cat "$tmp/middle-key")" \
+  --event-fd 1) > "$tmp/offline-events" || rc=$?
+[[ $rc == 3 ]] || { echo "run-theory with a parent only in the remote cache exited $rc" >&2; cat "$tmp/offline-events" >&2; exit 1; }
+require_grep "\"theory $key\"" "$tmp/offline-events"
+[[ ! -s "$request_log" ]] || { echo "run-theory contacted the remote cache:" >&2; cat "$request_log" >&2; exit 1; }
+
+# --holdir must name the toolchain the cache selects, which depends on the Poly/ML in use.
+mkdir "$tmp/poly"
+printf '#!/bin/sh\nexec "%s" "$@"\n' "$(command -v "${HOLBUILD_POLY:-poly}")" > "$tmp/poly/poly"
+chmod +x "$tmp/poly/poly"
+rc=0
+HOLBUILD_POLY=$tmp/poly/poly "$HOLBUILD_BIN" run-theory --cache-dir "$tmp/cache" --holdir "$managed_holdir" \
+  --skip-checkpoints --target ParentTheory --input-key "$key" --event-fd 1 > "$tmp/other-poly-events" || rc=$?
+[[ $rc == 4 ]] || { echo "run-theory accepted a --holdir another Poly/ML doesn't select (exit $rc)" >&2; cat "$tmp/other-poly-events" >&2; exit 1; }
+require_grep "holdir must match" "$tmp/other-poly-events"
 
 # Test both publishers from source in separate build roots.
 mkdir "$tmp/ordinary"

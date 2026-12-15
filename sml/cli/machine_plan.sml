@@ -1,6 +1,6 @@
 structure HolbuildCliMachinePlan : sig
   val build_flags : string list -> string list * string list
-  val toolchain : string option -> int option -> int option -> string list -> HolbuildToolchain.t
+  val toolchain : string option -> int option -> string list -> HolbuildToolchain.t
   val render : HolbuildToolchain.t -> HolbuildProject.t -> HolbuildBuildExecProofSetup.build_options ->
                HolbuildBuildPlan.t -> string -> (string, string) Binarymap.dict -> string
 end =
@@ -73,22 +73,22 @@ fun build_flags args =
     val (flags, rest) = Options.split_options parse [] args
   in (rev flags, rest) end
 
-fun toolchain holdir maxheap jobs flags =
-  case holdir of
-      NONE => HolbuildCliProjectContext.toolchain_for_command NONE maxheap jobs flags
-    | SOME path =>
-        let
-          val holdir = OS.FileSys.fullPath path
-            handle OS.SysErr _ => raise Options.Error ("cannot open --holdir " ^ HolbuildHash.quote path)
-          val kernel_variant = if List.exists (fn flag => flag = "--trknl") flags
-                               then HolbuildHolToolchainConfig.TracingKernel
-                               else HolbuildHolToolchainConfig.StandardKernel
-          val {git, rev} = hol_pin {kernel_variant = kernel_variant} (HolbuildCliProjectContext.load ())
-        in
-          if HolbuildHolSharedCache.lease_explicit_holdir holdir {git = git, rev = rev, kernel_variant = kernel_variant}
-          then {holdir = holdir, maxheap = maxheap, kernel_variant = kernel_variant}
-          else raise Options.Error "--holdir must match the project's HOL revision and requested kernel"
-        end
+(* The toolchain the cache selects for the project pin, kernel and Poly/ML, which
+   must be ready; HOLDIR, when given, must name it. *)
+fun toolchain holdir maxheap flags =
+  let
+    fun real path =
+      OS.FileSys.fullPath path
+      handle OS.SysErr _ => OS.Path.mkCanonical (OS.Path.mkAbsolute {path = path, relativeTo = OS.FileSys.getDir ()})
+    fun acquire req =
+      (Option.app (fn path =>
+         if real path = real (HolbuildHolSharedCache.holdir_for_key (HolbuildHolSharedCache.key req)) then ()
+         else raise Options.Error "--holdir must match the toolchain this cache selects for the project pin, kernel and Poly/ML")
+         holdir;
+       HolbuildHolSharedCache.require_ready_with_kernel req)
+  in
+    HolbuildCliProjectContext.toolchain_using acquire (HolbuildCliProjectContext.command_kernel flags) maxheap
+  end
 
 fun render tc project options plan exact_key keys =
   let
