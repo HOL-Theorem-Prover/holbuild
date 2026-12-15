@@ -1236,25 +1236,23 @@ fun materialize_theory_cache keep_checkpoints allow_timeout_discrepancy project 
     fun write_manifests metadata =
       (Base.record_materialized_extra_outputs project node extra_output_paths;
        write_local_theory_manifests plan node metadata)
+    val {proof_timeout, ...} = (install_cache_entry
+           {theory_blob = install_blob (HolbuildCache.restore_blob root),
+            sml_text = fn hash => fn dst => (copy_blob hash dst; Base.read_text dst),
+            object = fn path => Base.link_or_copy_file path (Base.hfs_remapped_path path),
+            refresh = fn () => HolbuildCache.touch_action root input_key}
+           input_key subject entry
+           {outputs = {sig_path = sig_path, sml_path = sml_path, data_path = data_path},
+            install_extra = install_extra,
+            write_manifests = write_manifests}
+      handle e as NonportableTheorySml _ => raise e
+           | e => (remove_failed_cache_outputs keep_checkpoints project node; raise e))
   in
-    CacheRestored
-      {proof_timeout =
-         #proof_timeout
-           (install_cache_entry
-              {theory_blob = install_blob (HolbuildCache.restore_blob root),
-               sml_text = fn hash => fn dst => (copy_blob hash dst; Base.read_text dst),
-               object = fn path => Base.link_or_copy_file path (Base.hfs_remapped_path path),
-               refresh = fn () => HolbuildCache.touch_action root input_key}
-              input_key subject entry
-              {outputs = {sig_path = sig_path, sml_path = sml_path, data_path = data_path},
-               install_extra = install_extra,
-               write_manifests = write_manifests}),
-       manifest_text = #manifest_text entry}
+    CacheRestored {proof_timeout = proof_timeout, manifest_text = #manifest_text entry}
   end
   handle Base.Error "cache entry not found" => CacheMiss
        | e as NonportableTheorySml _ => raise e
-       | e => (remove_failed_cache_outputs keep_checkpoints project node;
-               cache_trace ("cache miss: " ^ Base.logical_name node ^ " " ^
+       | e => (cache_trace ("cache miss: " ^ Base.logical_name node ^ " " ^
                             cache_key_role ^ "=" ^ input_key ^
                             " (" ^ General.exnMessage e ^ ")");
                Base.warn ("cache entry unusable for " ^ Base.logical_name node ^ ": " ^ General.exnMessage e);
