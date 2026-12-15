@@ -303,6 +303,10 @@ fails, or the size cap or free-space floor remains unmet.
 Entries with busy leases are skipped. The sweep waits for the worker action
 lock on this cache root and holds the shared cache GC lock while it runs.
 Eviction stops when both requested bounds are met.
+A symlinked
+.I checkpoints
+directory is left out of the size and the sweep, since it can belong to a
+worker holding another cache's action lock.
 Requires
 .BR \-\-cache\-only .
 .TP

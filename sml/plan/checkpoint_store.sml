@@ -15,21 +15,15 @@ val read_text = HolbuildFileUtil.read_text_by_line
 
 fun current_metadata path = SOME (read_text path) handle IO.Io _ => NONE
 
-fun remove_checkpoint_with remove_file path =
-  (remove_file (ok_path path ^ ".tmp");
-   remove_file (path ^ ".tmp");
-   remove_file (ok_path path ^ ".bak");
-   remove_file (path ^ ".bak");
-   remove_file (ok_path path);
-   remove_file (path ^ ".meta");
-   remove_file (path ^ ".prefix");
-   remove_file (path ^ ".steps");
-   (* A failed-prefix checkpoint's replacement, left by a process killed
-      while writing it. *)
-   app (fn suffix => (remove_file (path ^ ".new" ^ suffix);
-                      remove_file (path ^ ".new" ^ suffix ^ ".tmp")))
-       ["", ".ok", ".meta", ".prefix"];
-   remove_file path)
+(* A failed-prefix replacement may leave any of these after interruption. *)
+val replacement_suffixes =
+  List.concat (map (fn suffix => [".new" ^ suffix, ".new" ^ suffix ^ ".tmp"]) ["", ".ok", ".meta", ".prefix"])
+
+fun checkpoint_file_paths path =
+  map (fn suffix => path ^ suffix)
+      ([".ok.tmp", ".tmp", ".ok.bak", ".bak", ".ok", ".meta", ".prefix", ".steps"] @ replacement_suffixes @ [""])
+
+fun remove_checkpoint_with remove_file path = List.app remove_file (checkpoint_file_paths path)
 
 val remove_checkpoint = remove_checkpoint_with remove_file
 

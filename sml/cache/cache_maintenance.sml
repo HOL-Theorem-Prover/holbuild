@@ -32,12 +32,22 @@ in
 (* A family's eviction returns the bytes it freed, or NONE if it was kept. *)
 type cache_family = {mtime : Time.time, evict : unit -> Position.int option}
 
+(* An explicit sweep credits every file the removal takes; the worker keeps
+   the scan's estimate to spare a second tree walk. *)
 fun checkpoint_cache_families strict families =
   List.map
     (fn ({base, mtime, bytes} : Checkpoints.checkpoint_family) =>
         {mtime = mtime,
-         evict = fn () => (Checkpoints.remove_checkpoint_family_base_without_store_eviction strict base;
-                           if Checkpoints.checkpoint_family_root_exists base then NONE else SOME bytes)})
+         evict = fn () =>
+           let
+             val freed =
+               if strict then List.foldl (fn (path, total) => total + path_bytes true path) 0
+                                         (Checkpoints.checkpoint_family_artifact_roots base)
+               else bytes
+           in
+             Checkpoints.remove_checkpoint_family_base_without_store_eviction strict base;
+             if Checkpoints.checkpoint_family_root_exists base then NONE else SOME freed
+           end})
     families
 
 fun toolchain_cache_families strict =
@@ -208,7 +218,7 @@ fun checked_store_bytes cache =
 
 fun store_cache_families strict cache =
   List.map (fn dir => {mtime = Checkpoints.modified_time dir, evict = fn () => Checkpoints.evict_store_family strict dir})
-           (Checkpoints.evictable_store_families (Checkpoints.share_store cache))
+           (Checkpoints.evictable_store_families strict (Checkpoints.share_store cache))
 
 (* The store's families no build used within DAYS, except one a running
    process leases or a heap a tree still links: removing that frees nothing.
@@ -224,7 +234,7 @@ fun collect_checkpoint_store cache days =
         (fn (dir, n) =>
             if removable dir andalso Option.isSome (Checkpoints.try_evict_store_family_if (fn () => removable dir) dir)
             then n + 1 else n)
-        0 (Checkpoints.evictable_store_families (Checkpoints.share_store cache))
+        0 (Checkpoints.evictable_store_families false (Checkpoints.share_store cache))
   end
 
 fun gc_checkpoint_store days =
@@ -385,7 +395,7 @@ fun sum sizes = List.foldl (op +) (0 : Position.int) sizes
 
 fun cache_sweep strict label {cache, checkpoint_root} =
   let
-    fun private_bytes () = cache_root_bytes strict checkpoint_root
+    fun private_bytes () = getOpt (Option.map (cache_root_bytes strict) checkpoint_root, 0)
     val roots = cache_roots strict cache
     fun root_ids () = map (fn {id, ...} => id ()) roots
     val steps : (string * LargeInt.int) list ref = ref []
@@ -441,8 +451,11 @@ fun cache_sweep strict label {cache, checkpoint_root} =
                 timed "families" (fn () =>
                   by_age (kind "toolchain" (if toolchains_owned_by_cache strict then
                                               toolchain_trash_family strict :: toolchain_cache_families strict else []) @
-                          kind "checkpoint" (checkpoint_cache_families strict
-                            (Checkpoints.collect_checkpoint_families_for_sweep strict checkpoint_root)) @
+                          kind "checkpoint"
+                            (case checkpoint_root of
+                                 SOME root => checkpoint_cache_families strict
+                                   (Checkpoints.collect_checkpoint_families_for_sweep strict root)
+                               | NONE => []) @
                           kind "store" (store_cache_families strict cache) @
                           kind "module" (module_cache_families strict cache)))
             in
@@ -509,7 +522,7 @@ in
 fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes, min_free_bytes, refresh} =
   let
     val {roots, root_ids, private_bytes, measure, remeasure, evict, lock_path, locked, wait_for_lock} =
-      cache_sweep false "worker" {cache = cache, checkpoint_root = checkpoint_root}
+      cache_sweep false "worker" {cache = cache, checkpoint_root = SOME checkpoint_root}
     val target = limit_bytes - reserve_bytes
     (* Releases before the theory-modules root keep their four-root stamp in
        worker-cache-cap.state, so a host running both doesn't thrash either. *)
@@ -637,8 +650,13 @@ fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes
 fun sweep_cache {cache, limit_bytes, min_free_bytes} =
   with_action_root_lock cache (fn () =>
     let
+      val checkpoint_path = Path.concat (cache, "checkpoints")
+      (* A linked checkpoint tree can belong to a worker holding another action lock. *)
+      val checkpoint_root =
+        (if FileStat.isLink (Posix.FileSys.lstat checkpoint_path) then NONE else SOME (FS.fullPath checkpoint_path))
+        handle e as OS.SysErr _ => measurement_failed true checkpoint_path NONE e
       val {private_bytes, measure, remeasure, evict, wait_for_lock, ...} =
-        cache_sweep true "explicit" {cache = cache, checkpoint_root = Path.concat (cache, "checkpoints")}
+        cache_sweep true "explicit" {cache = cache, checkpoint_root = checkpoint_root}
       fun floor_short () =
         min_free_bytes > 0 andalso
         (case HolbuildCacheTransfer.disk_free cache of

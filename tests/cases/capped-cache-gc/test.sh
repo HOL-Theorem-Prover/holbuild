@@ -89,11 +89,15 @@ assert result.returncode != 0 and "File name too long" in result.stderr, result
 
 cap = [exe, "gc", "--cache-only", "--cache-limit-gb", "1"]
 
+def sparse_artifact(path: Path, size: int, mtime: int = 1) -> None:
+    path.parent.mkdir(exist_ok=True, parents=True)
+    with path.open("wb") as file:
+        file.truncate(size)
+    os.utime(path, (mtime, mtime))
+
 def oversized_action(root):
     action = root / "actions" / "younger"
-    action.mkdir(parents=True)
-    with (action / "data").open("wb") as data:
-        data.truncate(2 << 30)
+    sparse_artifact(action / "data", 2 << 30)
     os.utime(action, (600, 600))
     return action
 
@@ -127,16 +131,68 @@ def kill_sweep(process: subprocess.Popen[bytes]) -> None:
 
 def checkpoint_family(root: Path, name: str, size: int = 1) -> Path:
     family = root / "checkpoints" / (name + ".deps")
-    family.mkdir(parents=True)
-    with (family / "base.save").open("wb") as heap:
-        heap.truncate(size)
-        os.utime(heap.fileno(), (1, 1) if name == "old" else (2, 2))
+    sparse_artifact(family / "base.save", size, 1 if name == "old" else 2)
     return family
 
 oversized = checkpoint_family(within_cache, "old", 2 << 30)
 result = subprocess.run([*cap, "--cache-dir", str(within_cache)], capture_output=True, timeout=10)
 assert result.returncode == 0 and not oversized.exists() and within.is_dir(), result
 assert within_generation.read_bytes() == b"before\n"
+
+def capped_sweep(root: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([*cap, "--cache-dir", str(root)], capture_output=True, text=True, timeout=20)
+
+# The checkpoint root bounds discovery even beneath a marker-named ancestor.
+ancestor = cache.parent / "ancestor.deps"
+bounded_cache = ancestor / "cache"
+owned = bounded_cache / "checkpoints" / "old.save"
+sparse_artifact(owned, 2 << 30)
+sentinel = ancestor / "leave-in-place"
+sentinel.write_text("outside the cache")
+result = capped_sweep(bounded_cache)
+assert result.returncode == 0 and not owned.exists(), result
+assert sentinel.read_text() == "outside the cache"
+
+replacement_cache = cache.parent / "interrupted-replacement"
+original = replacement_cache / "checkpoints" / "old.save"
+replacement = original.with_suffix(".save.new")
+younger = original.with_name("young.save")
+sparse_artifact(original, 1)
+sparse_artifact(replacement, 1 << 30)
+sparse_artifact(younger, 1 << 27, 2)
+result = capped_sweep(replacement_cache)
+assert result.returncode == 0 and not original.exists() and not replacement.exists(), result
+assert younger.is_file()
+
+checked_cache = cache.parent / "checked-fence"
+checked = checked_cache / "checkpoint-store" / "checked-index.lease" / "checked-old"
+checked.mkdir(parents=True)
+generation_token = "012345678901234567890123"
+(checked / "current").write_text(f"holbuild-checked-index\nrun={generation_token}\n")
+os.utime(checked, (1, 1))
+action = checked_cache / "actions" / "younger"
+sparse_artifact(action / "data", 1 << 30)
+os.utime(action, (2, 2))
+result = capped_sweep(checked_cache)
+assert result.returncode == 0 and not checked.exists() and not action.exists(), result
+assert checked.with_suffix(".generation").read_text() == generation_token
+
+alias_cache = cache.parent / "linked-private-root"
+other_cache = cache.parent / "other-action"
+other_checkpoint = other_cache / "checkpoints" / "other.save"
+sparse_artifact(other_checkpoint, 2 << 30)
+local_action = oversized_action(alias_cache)
+(alias_cache / "checkpoints").symlink_to(other_checkpoint.parent, target_is_directory=True)
+other_checked = other_cache / "checkpoint-store" / "checked-index.lease" / "checked-other"
+sparse_artifact(other_checked / "payload", 2 << 30)
+local_store = alias_cache / "checkpoint-store"
+local_store.mkdir()
+(local_store / "checked-index.lease").symlink_to(other_checked.parent, target_is_directory=True)
+with (other_cache / "action.lock").open("a") as lock:
+    fcntl.lockf(lock, fcntl.LOCK_EX)
+    result = capped_sweep(alias_cache)
+assert result.returncode == 0 and not local_action.exists(), result
+assert other_checkpoint.is_file() and (other_checked / "payload").is_file()
 
 if sys.platform == "linux":
     action_cache = cache.parent / "active-action-cache"

@@ -3012,6 +3012,14 @@ cleanup and the action/blob scan, which can take minutes on a large cache. Like
 `--max-checkpoints-gb` applies only to project cleanup and is ignored with
 `--cache-only` or `--toolchains-only`.
 
+`gc --cache-only --cache-limit-gb N [--cache-min-free-gb M]` sweeps the cache
+to an N GB size cap, and optionally to M GB of free disk space, instead of
+applying the retention period. It evicts the oldest entries first, skips those
+with busy leases, and stops once both bounds hold. It fails if it cannot
+measure the cache, an eviction fails, or a bound stays unmet. A symlinked
+`checkpoints` directory is left out, since it can belong to a worker holding
+another cache's action lock.
+
 ### Running scripts on remote workers
 
 `run-action --remote-exec URL` runs a script in the context of each target on

@@ -215,8 +215,10 @@ fun evicted_checked_generation dir =
   let val path = dir ^ ".generation"
   in if path_exists path then SOME (Base.read_text path) else NONE end
 
+fun is_checked_index_family dir = String.isPrefix checked_index_prefix (Path.file dir)
+
 fun remove_store_family strict dir =
-  (if String.isPrefix checked_index_prefix (Path.file dir) then
+  (if is_checked_index_family dir then
      Option.app (fn generation =>
        if Option.getOpt (evicted_checked_generation dir, "") < generation
        then HolbuildFileUtil.write_text_atomic (dir ^ ".generation") generation else ()) (checked_generation dir)
@@ -239,10 +241,14 @@ fun evict_store_family_if strict eligible dir =
                 fun evict () =
                   if not (eligible ()) then NONE
                   else
-                    let val bytes = measure_tree strict Posix.FileSys.ST.size dir
+                    let
+                      val measure = measure_tree strict Posix.FileSys.ST.size
+                      val bytes = measure dir
+                      fun fence_bytes () = if strict andalso is_checked_index_family dir then measure (dir ^ ".generation") else 0
+                      val previous_fence = fence_bytes ()
                     in
                       remove_store_family strict dir;
-                      if path_exists dir then NONE else SOME bytes
+                      if path_exists dir then NONE else SOME (bytes + previous_fence - fence_bytes ())
                     end
               in
                 (evict () before HolbuildFileLock.release lock)
@@ -256,11 +262,22 @@ fun try_evict_store_family_if eligible dir =
   evict_store_family_if false eligible dir
   handle e => (Base.warn ("could not remove store family " ^ dir ^ ": " ^ General.exnMessage e); NONE)
 
-fun store_families store =
-  List.filter (fn path => not (Base.has_suffix ".lease" path) andalso
-                          (FS.isDir path handle OS.SysErr _ => false)) (HolbuildCache.children store)
+fun store_directory strict dir =
+  if strict then
+    (Posix.FileSys.ST.isDir (Posix.FileSys.lstat dir)
+     handle e as OS.SysErr _ => if File.missing_entry e then false else raise e)
+  else (FS.isDir dir handle OS.SysErr _ => false)
 
-fun evictable_store_families store = store_families store @ store_families (checked_index_store store)
+fun store_families strict store =
+  List.filter (fn path => not (Base.has_suffix ".lease" path) andalso store_directory strict path)
+              (HolbuildCache.children store)
+
+fun evictable_store_families strict store =
+  let val checked = checked_index_store store
+  in
+    store_families strict store @
+    (if strict andalso not (store_directory true checked) then [] else store_families strict checked)
+  end
 
 (* How many links a host deps heap family's heap has: the store's own, and
    one per tree that holds it.  0 for other families. *)
@@ -324,7 +341,7 @@ fun with_unlinked_store_eviction deps_paths remove =
   in
     if null shared_ids then ()
     else
-      (List.app evict_if_orphaned (store_families (share_store (HolbuildCache.cache_root ())))
+      (List.app evict_if_orphaned (store_families false (share_store (HolbuildCache.cache_root ())))
        handle e => Base.warn ("could not evict unlinked store heap: " ^ General.exnMessage e))
   end
 
@@ -376,13 +393,6 @@ fun with_project_lock project command f =
 fun project_state_dir (project : HolbuildProject.t) name =
   Path.concat(Path.concat(Base.project_artifact_root project, ".holbuild"), name)
 
-fun checkpoint_clean_artifact path =
-  Base.has_suffix ".save" path orelse Base.has_suffix ".save.ok" path orelse
-  Base.has_suffix ".save.tmp" path orelse Base.has_suffix ".save.ok.tmp" path orelse
-  Base.has_suffix ".save.bak" path orelse Base.has_suffix ".save.ok.bak" path orelse
-  Base.has_suffix ".meta" path orelse Base.has_suffix ".prefix" path orelse
-  Base.has_suffix ".steps" path
-
 fun remove_empty_dirs dir =
   if not (path_exists dir) orelse not (FS.isDir dir handle OS.SysErr _ => false) then ()
   else
@@ -390,16 +400,21 @@ fun remove_empty_dirs dir =
      (FS.rmDir dir handle OS.SysErr _ => ()))
 
 fun checkpoint_save_artifact_base path =
-  if Base.has_suffix ".save.ok.tmp" path then SOME (Base.drop_suffix ".ok.tmp" path)
-  else if Base.has_suffix ".save.ok.bak" path then SOME (Base.drop_suffix ".ok.bak" path)
-  else if Base.has_suffix ".save.ok" path then SOME (Base.drop_suffix ".ok" path)
-  else if Base.has_suffix ".save.tmp" path then SOME (Base.drop_suffix ".tmp" path)
-  else if Base.has_suffix ".save.bak" path then SOME (Base.drop_suffix ".bak" path)
-  else if Base.has_suffix ".meta" path then SOME (Base.drop_suffix ".meta" path)
-  else if Base.has_suffix ".prefix" path then SOME (Base.drop_suffix ".prefix" path)
-  else if Base.has_suffix ".steps" path then SOME (Base.drop_suffix ".steps" path)
-  else if Base.has_suffix ".save" path then SOME path
-  else NONE
+  case List.find (fn suffix => Base.has_suffix (".save" ^ suffix) path) HolbuildCheckpointStore.replacement_suffixes of
+      SOME suffix => SOME (Base.drop_suffix suffix path)
+    | NONE =>
+        if Base.has_suffix ".save.ok.tmp" path then SOME (Base.drop_suffix ".ok.tmp" path)
+        else if Base.has_suffix ".save.ok.bak" path then SOME (Base.drop_suffix ".ok.bak" path)
+        else if Base.has_suffix ".save.ok" path then SOME (Base.drop_suffix ".ok" path)
+        else if Base.has_suffix ".save.tmp" path then SOME (Base.drop_suffix ".tmp" path)
+        else if Base.has_suffix ".save.bak" path then SOME (Base.drop_suffix ".bak" path)
+        else if Base.has_suffix ".meta" path then SOME (Base.drop_suffix ".meta" path)
+        else if Base.has_suffix ".prefix" path then SOME (Base.drop_suffix ".prefix" path)
+        else if Base.has_suffix ".steps" path then SOME (Base.drop_suffix ".steps" path)
+        else if Base.has_suffix ".save" path then SOME path
+        else NONE
+
+fun checkpoint_clean_artifact path = Option.isSome (checkpoint_save_artifact_base path)
 
 fun checkpoint_marker_base path =
   let val name = Path.file path
@@ -413,26 +428,33 @@ fun checkpoint_marker_base path =
     else NONE
   end
 
-fun checkpoint_family_base path =
+fun checkpoint_family_base root path =
   let
     fun marker_base current =
-      case checkpoint_marker_base current of
-          SOME base => SOME base
-        | NONE =>
-            let val parent = Path.dir current
-            in if parent = current then NONE else marker_base parent end
+      if canonical_path current = root then NONE
+      else
+        case checkpoint_marker_base current of
+            SOME base => SOME base
+          | NONE =>
+              let val parent = Path.dir current
+              in if parent = current then NONE else marker_base parent end
   in
     case marker_base path of
         SOME base => SOME base
       | NONE => checkpoint_save_artifact_base path
   end
 
+fun checkpoint_family_dirs base = [base ^ ".theorems", base ^ ".decls", base ^ ".deps"]
+
+fun checkpoint_family_artifact_roots base =
+  checkpoint_family_dirs base @ HolbuildCheckpointStore.checkpoint_file_paths base
+
 fun remove_checkpoint_family_base_without_store_eviction strict base =
   let
     val remove_tree = if strict then HolbuildRemoveTree.remove_strict else Base.remove_tree
     val remove_file = if strict then HolbuildRemoveTree.strict Base.remove_file else Base.remove_file
   in
-    List.app remove_tree [base ^ ".theorems", base ^ ".decls", base ^ ".deps"];
+    List.app remove_tree (checkpoint_family_dirs base);
     HolbuildCheckpointStore.remove_checkpoint_with remove_file base
   end
 
@@ -466,54 +488,35 @@ fun add_checkpoint_family_artifact (base, mtime, size) families =
           {base = family_base, mtime = family_mtime, bytes = family_bytes} ::
           add_checkpoint_family_artifact (base, mtime, size) rest
 
-fun collect_checkpoint_families_from strict paths =
+fun collect_checkpoint_families_from strict dir paths =
   let
-    fun leaf path mtime size families =
-      if checkpoint_clean_artifact path then
-        case checkpoint_family_base path of
-            SOME base => add_checkpoint_family_artifact (base, mtime (), size ()) families
-          | NONE => families
-      else families
+    val root = canonical_path dir
     fun collect path families =
-      if strict then
-        (let val st = Posix.FileSys.lstat path
-         in
-           if Posix.FileSys.ST.isLink st then families
-           else if Posix.FileSys.ST.isDir st then descend path families
-           else leaf path (fn () => Posix.FileSys.ST.mtime st) (fn () => Posix.FileSys.ST.size st) families
-         end
-         handle e as OS.SysErr _ => if File.missing_entry e then families else raise e)
-      else if not (path_exists path) then families
-      else if FS.isDir path handle OS.SysErr _ => false then descend path families
-      else leaf path (fn () => FS.modTime path handle OS.SysErr _ => Time.zeroTime) (fn () => file_size path) families
-    and descend path families =
-      List.foldl (fn (child, acc) => collect child acc) families
-        (if strict then list_children path else children path)
+      (let val st = Posix.FileSys.lstat path
+       in
+         if Posix.FileSys.ST.isLink st then families
+         else if Posix.FileSys.ST.isDir st then
+           List.foldl (fn (child, acc) => collect child acc) families (list_children path)
+         else if checkpoint_clean_artifact path then
+           (case checkpoint_family_base root path of
+                SOME base => add_checkpoint_family_artifact
+                               (base, Posix.FileSys.ST.mtime st, Posix.FileSys.ST.size st) families
+              | NONE => families)
+         else families
+       end
+       handle e as OS.SysErr _ => if not strict orelse File.missing_entry e then families else raise e)
   in
     List.foldl (fn (path, families) => collect path families) [] paths
   end
 
-fun checkpoint_family_artifact_roots base =
-  [base,
-   base ^ ".ok",
-   base ^ ".tmp",
-   base ^ ".ok.tmp",
-   base ^ ".bak",
-   base ^ ".ok.bak",
-   base ^ ".meta",
-   base ^ ".prefix",
-   base ^ ".steps",
-   base ^ ".theorems",
-   base ^ ".decls",
-   base ^ ".deps"]
-
 fun collect_checkpoint_family base =
   List.find (fn ({base = family_base, ...} : checkpoint_family) => family_base = base)
-            (collect_checkpoint_families_from false (checkpoint_family_artifact_roots base))
+            (collect_checkpoint_families_from false (Path.dir base) (checkpoint_family_artifact_roots base))
 
 fun collect_checkpoint_families_for_sweep strict dir =
   (note_checkpoint_full_scan ();
-   collect_checkpoint_families_from strict [dir])
+   collect_checkpoint_families_from strict dir
+     (list_children dir handle e as OS.SysErr _ => if not strict orelse File.missing_entry e then [] else raise e))
 
 val collect_checkpoint_families = collect_checkpoint_families_for_sweep false
 
@@ -566,29 +569,33 @@ fun checkpoint_family_root_exists base =
    checkpoint artifact proves that the family is non-empty.  Loose save
    files also count towards retention budgets. *)
 fun checkpoint_tree_has_artifact path =
-  if not (path_exists path) then false
-  else if FS.isDir path handle OS.SysErr _ => false then
-    List.exists checkpoint_tree_has_artifact (children path)
-  else checkpoint_clean_artifact path
+  let val st = Posix.FileSys.lstat path
+  in
+    if Posix.FileSys.ST.isLink st then false
+    else if Posix.FileSys.ST.isDir st then List.exists checkpoint_tree_has_artifact (list_children path)
+    else checkpoint_clean_artifact path
+  end
+  handle OS.SysErr _ => false
 
 fun checkpoint_family_bases_on_disk root =
   let
-    fun add_base base bases = Binaryset.add (bases, base)
     fun walk path bases =
-      if not (path_exists path) then bases
-      else
-        case checkpoint_marker_base path of
-            SOME base =>
-              if checkpoint_tree_has_artifact path then add_base base bases else bases
-          | NONE =>
-              if FS.isDir path handle OS.SysErr _ => false then
-                List.foldl (fn (child, acc) => walk child acc) bases (children path)
-              else
-                (case checkpoint_save_artifact_base path of
-                     SOME base => add_base base bases
-                   | NONE => bases)
+      (let val st = Posix.FileSys.lstat path
+       in
+         if Posix.FileSys.ST.isLink st then bases
+         else if Posix.FileSys.ST.isDir st then
+           (case checkpoint_marker_base path of
+                SOME base => if checkpoint_tree_has_artifact path then Binaryset.add (bases, base) else bases
+              | NONE => List.foldl (fn (child, acc) => walk child acc) bases (list_children path))
+         else
+           (case checkpoint_save_artifact_base path of
+                SOME base => Binaryset.add (bases, base)
+              | NONE => bases)
+       end
+       handle OS.SysErr _ => bases)
   in
-    Binaryset.listItems (walk root (Binaryset.empty String.compare))
+    Binaryset.listItems (List.foldl (fn (child, bases) => walk child bases)
+      (Binaryset.empty String.compare) (children root))
   end
 
 fun merge_checkpoint_family_measurements index measurements =
