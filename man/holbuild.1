@@ -170,16 +170,60 @@ The command runs offline, as with
 .BR \-\-offline :
 a dependency found only in a remote cache is missing, which gives exit status 3.
 SIGTERM or SIGINT stops the run and its HOL child with exit status 3.
-A run stopped before it publishes leaves no cache entry.
-The
+A run stopped before it publishes leaves no final cache entry.
+.TP
+.BI \-\-control\-fd " M"
+Read JSON lines on a separate readable descriptor. Each line has a
+.B type
+field. A
+.B cancel
+line stops the run and gives exit status 3.
+The optional cache requests
 .B module_need
 and
 .B tool_cache_need
-events are informational; the run does not wait for an answer.
-The HOL child writes missing theory modules to the store as in an ordinary
-build, and the run reports each one it added in a
+wait for
+.B module_ready
+and
+.B tool_cache_ready
+respectively, with the same
+.B key
+and a
+.B found
+boolean. A miss uses the ordinary load or an empty tool cache.
+Without a control descriptor, the need events are informational.
+The run reports added theory modules with
 .B module_written
-event.
+and lists the tool directory's files with
+.BR tool_cache_written .
+.TP
+.BI \-\-late\-parent " THEORY"
+Repeat for each dependency whose final is still pending. Requires a
+control descriptor. Send
+.B parent_final
+with the dependency's
+.B input_key
+once its final record is in the local cache.
+Eligible runs can start loading early and accept a
+.B parent_outline
+line with that
+.B input_key
+and an
+.B outline_key
+when the outline is in the local cache.
+A run that loaded an outline checks it against the final export before
+publishing. A mismatch or a failed speculative build with late dependencies emits
+.B abandoned
+and gives exit status 3. The controller can retry without
+.B \-\-late\-parent
+once the final parent records are available.
+.PP
+.B deps_loaded
+reports when HOL has loaded the dependencies, or when the final result is
+restored from cache.
+.B outline_ready
+names an outline's cache key and manifest digest once the record is written.
+.PP
 In addition to the run options of
 .B plan ,
 this command accepts

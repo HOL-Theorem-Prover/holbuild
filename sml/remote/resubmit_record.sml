@@ -31,7 +31,6 @@ structure PR = HolbuildPlanRecord
 structure Base = HolbuildBuildExecBase
 structure File = HolbuildFileUtil
 structure RemoteClient = HolbuildBuildExecRemoteClient
-structure WorkerInputs = HolbuildBuildExecWorkerInputs
 structure TheoryActions = HolbuildBuildExecTheoryActions
 structure TheoryCache = HolbuildBuildExecTheoryCache
 structure BP = HolbuildBuildPlan
@@ -135,62 +134,28 @@ fun encode ({fingerprint, identity, checkout, toolchain = {hol, state, racy}, me
        [PR.line "E" [""]])
   end
 
-fun decode {marked} text : record =
+fun decode text : record =
   let
     val fingerprint = ref NONE val identity = ref NONE val toolchain = ref NONE val script = ref NONE
     val action = ref NONE val spec = ref NONE val scratch = ref NONE val name = ref NONE val metadata = ref NONE
     val plan_size = ref NONE
     val invocation = ref NONE val absent = ref NONE val identity_files = ref []
     val complete = ref false
-    val duplicate = ref false
     val members = ref [] val dirs = ref [] val files = ref [] val input_dirs = ref []
     val split = PR.split_items
-    val valid_digest = WorkerInputs.sha256_text
-    fun valid_fingerprint value =
-      case PR.fields_on #"-" value of
-          [head, tail] => valid_digest head andalso valid_digest tail
-        | _ => false
-    fun valid_stamp_id value =
-      value = "0" orelse
-      (value <> "" andalso size value <= 16 andalso String.sub (value, 0) <> #"0" andalso
-       CharVector.all (fn c => Char.isHexDigit c andalso not (Char.isLower c)) value)
-    fun parse_stamp text =
-      let val stamp = PR.parse_stamp text
-      in
-        if not marked orelse (valid_stamp_id (#dev stamp) andalso valid_stamp_id (#ino stamp))
-        then stamp else PR.bad "stamp identity"
-      end
-    fun valid_action_target [target, source] =
-          (case (PR.fields_on #" " target, PR.fields_on #" " source) of
-               (["target", name], ["source", package, path]) =>
-                 path <> "" andalso
-                 (case PR.fields_on #":" name of
-                      [target_package, logical] =>
-                        target_package <> "" andalso target_package = package andalso logical <> ""
-                    | _ => false)
-             | _ => false)
-      | valid_action_target _ = false
-    fun require condition field = if marked andalso not (condition ()) then PR.bad field else ()
-    fun set field value =
-      (if isSome (!field) then duplicate := true else (); field := SOME value)
-    fun watch_entries text =
-      let val entries = split text
-      in if List.all (fn entry => size entry > 1 andalso
-                       Char.contains "dDfFlo" (String.sub (entry, 0))) entries
-         then entries else PR.bad "watch entry" end
+    val parse_stamp = PR.parse_stamp
+    fun set field value = field := SOME value
     fun deps [loads, uses, extra_deps, extra_outputs, holdep_mentions] =
           {loads = split loads, uses = split uses, extra_deps = split extra_deps,
            extra_outputs = split extra_outputs, holdep_mentions = split holdep_mentions}
       | deps _ = PR.bad "dependency facts"
-    fun entry [""] = if marked then PR.bad "empty row" else ()
-      | entry ("" :: _) = PR.bad "missing row tag"
+    fun entry ("" :: _) = PR.bad "missing row tag"
       | entry [] = PR.bad "empty row"
       | entry (first :: rest) =
           if !complete then PR.bad "text after the end marker"
           else
             case (String.sub (first, 0), String.extract (first, 1, NONE) :: rest) of
-                (#"F", [value]) =>
-                  (require (fn () => valid_fingerprint value) "fingerprint"; set fingerprint value)
+                (#"F", [value]) => set fingerprint value
               | (#"I", [values]) => set identity (split values)
               | (#"T", [hol, state, racy]) =>
                   set toolchain {hol = parse_stamp hol, state = parse_stamp state, racy = PR.parse_bool racy}
@@ -199,55 +164,42 @@ fun decode {marked} text : record =
               | (#"n", [value, path]) => (set name value; metadata := SOME path)
               | (#"a", [head, tail]) => set action {head = split head, tail = split tail}
               | (#"p", [runtime, toolchain_line, deps_key, target, body, options, timing, spec_files]) =>
-                  let val target = split target
-                  in
-                    require (fn () => valid_digest runtime andalso valid_digest deps_key) "action digests";
-                    require (fn () => valid_action_target target) "action target";
-                    set spec {runtime = runtime, toolchain_line = toolchain_line, deps_key = deps_key,
-                              target = target, body = split body, options = split options,
-                              timing = split timing, files = split spec_files}
-                  end
+                  set spec {runtime = runtime, toolchain_line = toolchain_line, deps_key = deps_key,
+                            target = split target, body = split body, options = split options,
+                            timing = split timing, files = split spec_files}
               | (#"x", [values]) => set scratch (split values)
               | (#"z", [selected, universe]) =>
                   set plan_size {selected = PR.parse_int selected, universe = PR.parse_int universe}
               | (#"C", [cwd, executable, holdir, poly, argv, env_skip, env_names, env, poly_runtime]) =>
-                  (require (fn () => valid_digest argv andalso valid_digest env) "invocation digest";
-                   set invocation {cwd = cwd, executable = executable, holdir = holdir, poly = poly, argv = argv,
-                                   env_skip = split env_skip, env_names = split env_names, env = env,
-                                   poly_runtime = poly_runtime})
+                  set invocation {cwd = cwd, executable = executable, holdir = holdir, poly = poly, argv = argv,
+                                  env_skip = split env_skip, env_names = split env_names, env = env,
+                                  poly_runtime = poly_runtime}
               | (#"N", [paths, bindings]) =>
                   set absent (split paths, map (fn item =>
                     case PR.split_parts item of [path, real] => (path, real) | _ => PR.bad "checkout path")
                     (split bindings))
-              | (#"M", [path, kind]) =>
-                  (require (fn () => kind = "d" orelse kind = "f" orelse kind = "n") "member kind";
-                   members := (path, kind) :: !members)
+              | (#"M", [path, kind]) => members := (path, kind) :: !members
               | (#"D", [path, st, racy, entries]) =>
                   dirs := {path = path, stamp = parse_stamp st, racy = PR.parse_bool racy,
-                           entries = watch_entries entries} :: !dirs
+                           entries = split entries} :: !dirs
               | (tag, [path, st, racy, hash]) =>
                   if tag = #"f" orelse tag = #"u" then
                     let val into = if tag = #"f" then files else identity_files
-                    in
-                      require (fn () => valid_digest hash) "file digest";
-                      into := {path = path, stamp = parse_stamp st, racy = PR.parse_bool racy, hash = hash} :: !into
-                    end
+                    in into := {path = path, stamp = parse_stamp st, racy = PR.parse_bool racy, hash = hash} :: !into end
                   else PR.bad ("line " ^ str tag)
               | (#"d", [path, st, racy]) =>
                   input_dirs := {path = path, stamp = parse_stamp st, racy = PR.parse_bool racy} :: !input_dirs
-              | (#"b", [_, _]) => if marked then PR.bad "legacy row" else ()
+              | (#"b", [_, _]) => ()
               | (#"E", [""]) => complete := true
               | (tag, _) => PR.bad ("line " ^ str tag)
     fun rows [[""]] = ()
       | rows (row :: rest) = (entry row; rows rest)
-      | rows [] = if marked then PR.bad "missing final newline" else ()
+      | rows [] = PR.bad "missing final newline"
     val _ = case PR.lines_fields text of
                 [first] :: rest => if first = format then rows rest else PR.bad ("format " ^ first)
               | _ => PR.bad "format"
     fun get (SOME value) = value
       | get NONE = PR.bad "a line is missing"
-    val script = get (!script)
-    fun stamped path = List.exists (fn (file : PR.file) => #path file = path)
   in
     if not (!complete) then PR.bad "the record ends early"
     else
@@ -255,25 +207,11 @@ fun decode {marked} text : record =
        checkout = (case (!invocation, !absent) of
                        (NONE, NONE) => NONE
                      | (SOME invocation, SOME (absent, bindings)) =>
-                         let
-                           val inputs = rev (!identity_files)
-                         in
-                           if !duplicate orelse
-                              not (stamped (#executable invocation) inputs andalso stamped (#poly invocation) inputs) orelse
-                              (#poly_runtime invocation <> "" andalso
-                               not (OS.Path.isAbsolute (#poly_runtime invocation) andalso
-                                    poly_runtime_library (#poly_runtime invocation) andalso
-                                    #poly_runtime invocation <> #poly invocation andalso
-                                    stamped (#poly_runtime invocation) inputs andalso
-                                    List.exists (fn path => path = poly_preload) absent)) orelse
-                              (marked andalso not (stamped (#path script) (!files)))
-                           then PR.bad "checkout stamps"
-                           else SOME {invocation = invocation, absent = absent, bindings = bindings, files = inputs}
-                         end
+                         SOME {invocation = invocation, absent = absent, bindings = bindings, files = rev (!identity_files)}
                      | _ => PR.bad "checkout stamps"),
        toolchain = get (!toolchain),
        members = rev (!members), dirs = rev (!dirs), files = rev (!files), input_dirs = rev (!input_dirs),
-       script = script, name = get (!name), metadata = get (!metadata), action = get (!action), spec = get (!spec), scratch = get (!scratch),
+       script = get (!script), name = get (!name), metadata = get (!metadata), action = get (!action), spec = get (!spec), scratch = get (!scratch),
        plan_size = get (!plan_size)}
   end
 
@@ -681,7 +619,7 @@ fun legacy_record project (tc : HolbuildToolchain.t) argv plan_identity =
                       (PR.records_newest_first dir)) of
                 SOME text => text
               | NONE => decline "no re-submit record"
-    val record = decode {marked = false} text handle PR.Error msg => decline msg
+    val record = decode text handle PR.Error msg => decline msg
     val _ = if #fingerprint record = fingerprint then () else decline "the record names other inputs"
     val _ = mark "read"
     val {hol, state, racy} = #toolchain record
@@ -714,20 +652,17 @@ fun checkout_record project (tc : HolbuildToolchain.t) =
     val executable = HolbuildRuntimePaths.executable_path ()
     val poly = HolbuildHolSharedCache.poly_executable_path ()
     val argv = argv_stamp ()
-    fun load path =
-      let
-        val record = decode {marked = true} (File.read_regular_text path)
-      in
-        case record of
-            {checkout = SOME {invocation, ...}, ...} =>
+    fun match text =
+      case decode text of
+            record as {checkout = SOME {invocation, ...}, ...} =>
               if #argv invocation = argv andalso #cwd invocation = cwd andalso
                  #executable invocation = executable andalso #holdir invocation = #holdir tc andalso
                  #poly invocation = poly andalso
-                 #env invocation = environment_stamp (#env_skip invocation) (#env_names invocation) andalso
-                 OS.Path.file path = record_name (#fingerprint record) (#identity record)
+                 #env invocation = environment_stamp (#env_skip invocation) (#env_names invocation)
               then SOME record else NONE
           | _ => NONE
-      end
+    fun load path =
+      match (File.read_regular_text path)
       handle IO.Io _ => NONE | OS.SysErr _ => NONE | PR.Error _ => NONE
     fun find [] = decline "no matching re-submit record"
       | find (path :: rest) = case load path of SOME record => record | NONE => find rest

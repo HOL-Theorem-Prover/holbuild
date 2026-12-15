@@ -483,9 +483,11 @@ fun acquire open_file wait {dir, budget_mb, charge_mb} =
   let
     val charge = charge_mb * mib
     val cleanups = HolbuildProcessGroup.cleanup_count ()
+    val token = HolbuildProcessGroup.current_cancellation_token ()
     fun check_not_stopped () =
-      if HolbuildProcessGroup.cleanup_count () = cleanups then ()
-      else raise Error "build stopped while waiting for machine memory"
+      (Option.app HolbuildProcessGroup.require_uncancelled token;
+       if HolbuildProcessGroup.cleanup_count () = cleanups then ()
+       else raise Error "build stopped while waiting for machine memory")
     fun lock f =
       if wait then with_coordinator open_file dir check_not_stopped f
       else
@@ -535,7 +537,7 @@ fun acquire open_file wait {dir, budget_mb, charge_mb} =
              OS.Process.sleep (retry_delay ());
              loop true)
   in
-    loop false
+    loop false handle e => (HolbuildStatus.set_waiting_for_memory NONE; raise e)
   end
 
 (* How many children this process has had admitted, and the milliseconds

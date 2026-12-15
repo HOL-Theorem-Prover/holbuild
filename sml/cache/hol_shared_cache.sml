@@ -1042,6 +1042,15 @@ fun reconcile_with_published k =
 fun complete k ak =
   hol_source_manifest_built k andalso theory_toolchain_built k andalso analyser_built k ak
 
+fun hold_usage_lease_checking check =
+  let
+    fun acquire {path} =
+      (check ();
+       case HolbuildFileLock.try_acquire_path_as Posix.IO.F_RDLCK {path = path, obsolete_kind = NONE} of
+           SOME lease => lease
+         | NONE => (OS.Process.sleep (Time.fromMilliseconds 20); acquire {path = path}))
+  in hold_usage_lease_using acquire end
+
 fun require_call_runtime check_running req =
   let
     val poly = poly_command ()
@@ -1049,12 +1058,7 @@ fun require_call_runtime check_running req =
       HolbuildProcessGroup.run_shell_output_checking check_running (quote poly ^ " -v 2>&1")
     val version = checked_poly_version poly (OS.Process.isSuccess status) output
     val k = HolbuildHash.string_sha256 (key_material_using version req)
-    fun acquire {path} =
-      (check_running ();
-       case HolbuildFileLock.try_acquire_path_as Posix.IO.F_RDLCK {path = path, obsolete_kind = NONE} of
-           SOME lease => lease
-         | NONE => (OS.Process.sleep (Time.fromMilliseconds 20); acquire {path = path}))
-    val _ = hold_usage_lease_using acquire k
+    val _ = hold_usage_lease_checking check_running k
     val holdir = holdir_for_key k
   in
     if path_exists (ok_for_key k) andalso built holdir then (touch_last_used k; holdir)
@@ -1062,10 +1066,10 @@ fun require_call_runtime check_running req =
               "); seed this cache with holbuild buildhol")
   end
 
-fun require_ready_with_kernel req =
+fun require_ready_using lease req =
   let
     val k = key req
-    val _ = hold_usage_lease k
+    val _ = lease k
     val holdir = holdir_for_key k
     fun ready () =
       (path_exists (ok_for_key k) andalso built holdir andalso
@@ -1087,6 +1091,10 @@ fun require_ready_with_kernel req =
              "); " ^ repair ^ "seed this cache with holbuild buildhol" ^ kernel)
       end
   end
+
+fun require_ready_with_kernel req = require_ready_using hold_usage_lease req
+
+fun require_ready_checking check = require_ready_using (hold_usage_lease_checking check)
 
 fun ensure_built_with_kernel jobs req =
   let

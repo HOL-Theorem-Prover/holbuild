@@ -611,10 +611,12 @@ struct
   fun prefix_key (action : Base.theory_action) =
     ProofSetup.script_prefix_key (#inputs_key action) (ProofSetup.nondefault_source_name action)
 
-  fun matching_contexts store ({contexts, inputs, family, heap_key = saved_heap_key, ...} : record)
+  fun matches_request (prior : record) heap_key runtime =
+    #heap_key prior = SOME heap_key andalso #runtime (#spec_parts (#inputs prior)) = runtime
+
+  fun matching_contexts store (prior as {contexts, family, ...} : record)
                         {action, source, first_changed, deps_output_key, heap_key, declaration_ends, requested_timeouts} =
-    if not (null (#extra_outputs action)) orelse saved_heap_key <> SOME heap_key orelse
-       #runtime (#spec_parts inputs) <> ProofSetup.runtime_identity () then []
+    if not (null (#extra_outputs action)) orelse not (matches_request prior heap_key (ProofSetup.runtime_identity ())) then []
     else
     let
       val ends = Redblackset.addList (Redblackset.empty Int.compare, declaration_ends)
@@ -804,7 +806,7 @@ struct
       fun replace () =
         Option.getOpt (with_record slot (fn prior =>
           #input_key prior = #input_key spec andalso #deps_output_key prior = deps_output_key andalso
-          #heap_key prior = SOME heap_key andalso #runtime (#spec_parts (#inputs prior)) = #runtime spec andalso
+          matches_request prior heap_key (#runtime spec) andalso
           with_record_paths store prior (fn paths =>
             List.all CheckpointStorage.file_exists paths andalso
             (write_index path generation (inputs spec_text spec (dependency_facts (#inputs prior))) prior; true))), false)
@@ -817,6 +819,9 @@ struct
       val family = TheoryActions.probe_family (#deps_key action) source_hash
       val directory = Path.concat (store, family)
       val {declarations, context_parents, ...} = evidence
+      fun matches_prior runtime (prior : record) =
+        matches_request prior heap_key runtime andalso
+        #deps_key prior = #deps_key action andalso #deps_output_key prior = deps_output_key
       fun context ({start, boundary, prefix, state, files, modules} : TheoryActions.context_reference) =
         {start = start, boundary = boundary, prefix = prefix_key action prefix, reference = state,
          deps_key = #deps_key action, deps_output_key = deps_output_key, files = files, modules = modules, kind = Context timeouts,
@@ -836,9 +841,7 @@ struct
                       first_changed = size source, deps_output_key = deps_output_key, heap_key = heap_key,
                       declaration_ends = remaining_ends, requested_timeouts = timeouts}
                 val prior_points =
-                  if #heap_key prior = SOME heap_key andalso
-                     #runtime (#spec_parts (#inputs prior)) = ProofSetup.runtime_identity () andalso
-                     #deps_key prior = #deps_key action andalso #deps_output_key prior = deps_output_key
+                  if matches_prior (ProofSetup.runtime_identity ()) prior
                   then carry_failed_steps store previous (#points prior) action theorem_checkpoints timeouts points evidence
                   else []
                 val link = TheoryActions.link_store_blob store previous family
@@ -854,29 +857,25 @@ struct
           val prefix_rows =
             case previous of
                 SOME prior =>
-                  if #heap_key prior = SOME heap_key andalso
-                     #runtime (#spec_parts (#inputs prior)) = #runtime (#spec_parts inputs) andalso
-                     #deps_key prior = #deps_key action andalso #deps_output_key prior = deps_output_key
-                  then List.filter (fn (d : declaration) => #finished d andalso
-                         #boundary d <= resume_before andalso Redblackset.member (ends, #boundary d) andalso
-                         not (Redblackset.member (updated, #start d)))
-                         (#declarations prior)
+                  if matches_prior (#runtime (#spec_parts inputs)) prior then
+                    List.filter (fn (d : declaration) => #finished d andalso
+                      #boundary d <= resume_before andalso Redblackset.member (ends, #boundary d) andalso
+                      not (Redblackset.member (updated, #start d))) (#declarations prior)
                   else []
               | NONE => []
           val hashes = HolbuildHash.prefix_sha256s source (map #boundary prefix_rows @ map #boundary declarations)
           val prefix_hashes = List.take (hashes, length prefix_rows)
           val declaration_hashes = List.drop (hashes, length prefix_rows)
-          fun declaration {start, boundary, elapsed_us, finished, prefix} : declaration =
+          fun declaration start boundary elapsed_us finished prefix : declaration =
             {start = start, boundary = boundary, elapsed_us = elapsed_us, finished = finished,
              prefix = prefix, kept = Redblackset.member (kept, start)}
           val prefix_rows = List.mapPartial (fn (d, hash) =>
-            if #prefix d = prefix_key action hash then SOME (declaration
-              {start = #start d, boundary = #boundary d, elapsed_us = #elapsed_us d,
-               finished = #finished d, prefix = #prefix d}) else NONE)
+            if #prefix d = prefix_key action hash
+            then SOME (declaration (#start d) (#boundary d) (#elapsed_us d) (#finished d) (#prefix d))
+            else NONE)
             (ListPair.zipEq (prefix_rows, prefix_hashes))
-          val declaration_rows = ListPair.map (fn ({start, boundary, elapsed_us, finished}, hash) =>
-            declaration {start = start, boundary = boundary, elapsed_us = elapsed_us,
-                             finished = finished, prefix = prefix_key action hash})
+          val declaration_rows = ListPair.mapEq (fn ({start, boundary, elapsed_us, finished}, hash) =>
+            declaration start boundary elapsed_us finished (prefix_key action hash))
             (declarations, declaration_hashes)
         in
           write_index path generation inputs

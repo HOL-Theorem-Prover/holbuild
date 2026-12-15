@@ -1187,31 +1187,16 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
        them only the wait for its entry. *)
     and publish_outline (action : Base.theory_action) policy stage =
       let
-        val logical = #logical action
-        val key = Modules.outline_action_key (#input_key action)
-        fun file name = OS.Path.concat (outline_snapshot, name)
-        val _ = Modules.snapshot_outline stage logical outline_snapshot
-        val dat = file (logical ^ ".dat")
-        val dat_parents = Actions.read_dat_parents dat
-        val sml = file (logical ^ ".sml")
-        val sml_text = Base.read_text sml
-        val metadata =
-          Cache.read_generated_load_metadata {parents_report = file "holbuild-theory-parents.txt",
-                                        mldeps_report = file "holbuild-theory-mldeps.txt"}
+        val {key, manifest} =
+          case Modules.cache_outline (#input_key action) (#logical action) policy stage outline_snapshot of
+              SOME entry => entry
+            | NONE => raise Base.Error "the local cache refused its outline"
       in
-        (* An entry left from an earlier outline would stay in its place. *)
-        HolbuildCache.remove_action cache HolbuildCacheBackend.OutlinePublish key;
-        ignore (Cache.publish_theory_cache (Cache.cache_warning_subject logical (#source_file action)) key (ProofSetup.tactic_timeout policy)
-          (file (logical ^ ".sig")) {path = sml, text = sml_text}
-          {path = dat, parents = dat_parents} NONE [] metadata);
-        let val manifest = Inputs.local_entry_manifest key
-        in
-          ignore (Inputs.upload_entry_blobs remote (fn _ => false) manifest);
-          case HolbuildRemoteCache.replace_action_unconditionally remote {key = key, text = manifest} of
-              HolbuildCacheBackend.Published => ()
-            | HolbuildCacheBackend.AlreadyPresent => ()
-            | _ => raise Base.Error "the remote cache refused its entry"
-        end;
+        ignore (Inputs.upload_entry_blobs remote (fn _ => false) manifest);
+        (case HolbuildRemoteCache.replace_action_unconditionally remote {key = key, text = manifest} of
+             HolbuildCacheBackend.Published => ()
+           | HolbuildCacheBackend.AlreadyPresent => ()
+           | _ => raise Base.Error "the remote cache refused its entry");
         HolbuildStatus.message_stderr "holbuild: pipeline: published the outline\n";
         (* The worker tells the coordinator, which then lets the theory's
            children be claimed ahead beyond the batch's cap. *)
