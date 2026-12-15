@@ -52,6 +52,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         requests.append((self.path, self.headers.get("Authorization")))
+        if state["mode"] == "unavailable":
+            self.answer(200, b'{"type":"tail","cursor":0,"state":"failed","outcome":"unavailable"}\n')
+            return
+        if state["mode"] == "collected":
+            self.answer(200, b'{"type":"tail","cursor":1,"state":"done","collected":true}\n')
+            return
         state["follow"] += 1
         if state["follow"] == 1:
             # The stream stops after complete frame 1 and halfway through frame 2.
@@ -88,13 +94,17 @@ family = sha256(
     f"\truntime={digest}\tfamily=probe-{family}\tstate=saved\tpoint={digest}\tgen={digest}\n"
     f"file={digest}\ndeps={digest}\nentry=Solver.run\narguments={digest}\ninvocation=client-test\n"
 )
-config = WORK / "headers"
+config = WORK / "headers\r\x01"
 record = WORK / "record"
 build_record = ("--build-record", str(record))
 with server(Handler) as coordinator, server(OtherOrigin) as other:
     state["second"] = other
     config.write_text(f'header = "Authorization: {TOKEN}"\n')
-    record.write_text(json.dumps({"call_coordinator": coordinator, "call_curl_config": str(config)}))
+    record.write_text(json.dumps({
+        "actions": [{"call_coordinator": other, "call_curl_config": "/nonexistent"}],
+        "call_coordinator": coordinator,
+        "call_curl_config": str(config),
+    }))
 
     response = run(*build_record)
     assert response.returncode == 0, response.stderr.decode()
@@ -107,6 +117,30 @@ with server(Handler) as coordinator, server(OtherOrigin) as other:
     ]
     summary = json.loads((WORK / "results.command.json").read_bytes())
     assert summary["call_id"] == ID and summary["call_cursor"] == 1
+
+    for mode, expected in [
+        ("unavailable", b"unavailable the saved generation is absent"),
+        ("collected", b"did not return all result frames"),
+    ]:
+        requests.clear()
+        state["mode"] = mode
+        response = run(*build_record)
+        assert response.returncode != 0 and expected in response.stderr, response.stderr.decode()
+        assert requests == [("/v1/calls", TOKEN), (f"/v1/calls/{ID}/follow?cursor=0", TOKEN)]
+        result = (WORK / "results").read_bytes()
+        assert b"candidate" not in result and b"completed" not in result
+        summary = json.loads((WORK / "results.command.json").read_bytes())
+        assert summary["local_hol_starts"] == 0
+
+    requests.clear()
+    results = WORK / "results"
+    results.unlink()
+    results.hardlink_to(config)
+    response = run(*build_record)
+    assert response.returncode != 0 and b"separate files" in response.stderr
+    assert config.read_text() == f'header = "Authorization: {TOKEN}"\n'
+    assert not requests
+    results.unlink()
 
     requests.clear()
     response = run(*build_record, "--remote-exec", other)

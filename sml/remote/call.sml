@@ -1,6 +1,6 @@
 structure HolbuildRemoteCall : sig
   type remote
-  val configure : {url : string option, build_record : string option} -> remote option
+  val configure : (string -> unit) -> {url : string option, build_record : string option} -> remote option
   val run : remote -> string -> HolbuildCallRequest.t ->
     {path : string, check : unit -> unit} -> HolbuildCallWorker.ending
 end =
@@ -25,8 +25,73 @@ fun required field text =
       SOME value => value
     | NONE => raise Error ("missing " ^ field ^ " in the call protocol")
 
-fun configure {url = NONE, build_record = NONE} = NONE
-  | configure {url, build_record} =
+fun record_field text name =
+  let
+    val skip_space = Substring.dropl Char.isSpace
+    val key = "\"" ^ name ^ "\""
+    fun skip_string input =
+      case Substring.getc (Substring.dropl (fn c => c <> #"\"" andalso c <> #"\\") input) of
+          SOME (#"\"", rest) => rest
+        | SOME (_, rest) => skip_string (Substring.triml 1 rest)
+        | NONE => Substring.triml (Substring.size input) input
+    fun decode input acc =
+      let
+        fun invalid () = raise Error "invalid string in the build command record"
+        val (plain, rest) = Substring.splitl (fn c => c <> #"\"" andalso c <> #"\\") input
+        val acc = Substring.string plain :: acc
+        fun escape (c, following) =
+          case c of
+              #"n" => (#"\n", following)
+            | #"r" => (#"\r", following)
+            | #"t" => (#"\t", following)
+            | #"b" => (#"\b", following)
+            | #"f" => (#"\f", following)
+            | #"\"" => (c, following)
+            | #"\\" => (c, following)
+            | #"/" => (c, following)
+            | #"u" =>
+                if Substring.size following < 4 then invalid ()
+                else
+                  let val (code, tail) = Substring.splitAt (following, 4)
+                      val digits = Substring.string code
+                  in
+                    if Substring.isPrefix "00" code andalso CharVector.all Char.isHexDigit digits
+                    then (chr (valOf (StringCvt.scanString (Int.scan StringCvt.HEX) digits)), tail)
+                    else invalid ()
+                  end
+            | _ => invalid ()
+      in
+        case Substring.getc rest of
+            SOME (#"\"", _) => SOME (String.concat (rev acc))
+          | SOME (_, escaped) =>
+              (case Substring.getc escaped of
+                   SOME next => let val (c, following) = escape next in decode following (str c :: acc) end
+                 | NONE => invalid ())
+          | NONE => invalid ()
+      end
+    fun search depth input =
+      case Substring.getc input of
+          SOME (#"\"", rest) =>
+            let val following = skip_string rest in
+              if depth = 1 andalso Substring.isPrefix key input then
+                case Substring.getc (skip_space following) of
+                    SOME (#":", value) =>
+                      (case Substring.getc (skip_space value) of
+                           SOME (#"\"", value) => decode value []
+                         | _ => NONE)
+                  | _ => search depth following
+              else search depth following
+            end
+        | SOME (c, rest) =>
+            if c = #"{" orelse c = #"[" then search (depth + 1) rest
+            else if c = #"}" orelse c = #"]" then
+              if depth = 1 then NONE else search (depth - 1) rest
+            else search depth rest
+        | NONE => NONE
+  in search 0 (Substring.full text) end
+
+fun configure _ {url = NONE, build_record = NONE} = NONE
+  | configure check_config {url, build_record} =
       let
         val _ = HolbuildOffline.require_online "run a remote proof call"
         val (coordinator, config) =
@@ -35,15 +100,19 @@ fun configure {url = NONE, build_record = NONE} = NONE
             | SOME path =>
                 let
                   val record = HolbuildFileUtil.read_regular_text path
-                  val coordinator = coordinator_url (required "call_coordinator" record)
+                  val coordinator =
+                    case record_field record "call_coordinator" of
+                        SOME value => coordinator_url value
+                      | NONE => raise Error "missing call_coordinator in the build command record"
                   val _ = if Option.map coordinator_url url = SOME coordinator orelse not (isSome url) then ()
                           else raise Error "the call URL differs from the build command record"
-                in (coordinator, HTTP.json_string_field "call_curl_config" record) end
+                in (coordinator, record_field record "call_curl_config") end
         val headers =
           case config of
               NONE => []
             | SOME path =>
-                (case HTTP.headers_from_file path of
+                (check_config path;
+                 case HTTP.headers_from_file path of
                      SOME values => values
                    | NONE => raise Error "the coordinator curl config must be a regular file of header lines")
       in SOME {url = coordinator, headers = headers} end
@@ -139,7 +208,9 @@ fun run ({url, headers} : remote) body (request : HolbuildCallRequest.t) output 
                       else (write kind (base64 (required "content" line));
                             cursor := next; Record.call_cursor := SOME next)
                     end
-                | SOME "tail" => tail := SOME (ending line)
+                | SOME "tail" =>
+                    if HTTP.json_int_field "cursor" line = SOME (!cursor) then tail := SOME (ending line)
+                    else raise Error "the call coordinator did not return all result frames"
                 | NONE => ()
                 | _ => raise Error "invalid call follow record"
         fun follow delays =

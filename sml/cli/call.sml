@@ -60,25 +60,30 @@ fun run toolchain override args =
         | _ => raise Error "usage: holbuild call --request FILE --results FILE [--remote-exec URL] [--build-record FILE]"
     val destination = HolbuildCommandSummary.destination
     val record_path = Option.getOpt (override, results_path ^ ".command.json")
+    val config_path = ref NONE
+    fun aliases_config path = Option.getOpt (Option.map (fn file => aliases (file, path)) (!config_path), false)
     fun aliases_call_file path = aliases (request_path, path) orelse aliases (results_path, path) orelse
                                  Option.getOpt (Option.map (fn file => aliases (file, path)) (!build_record), false)
     fun check_destination () =
-      if aliases_call_file record_path
-      then raise Error "the call command record must be separate from the request and results"
+      if aliases_call_file record_path orelse aliases_config record_path
+      then raise Error "the call command record must be separate from the call inputs and results"
       else ()
     fun check_timing path =
-      if aliases_call_file path orelse aliases (record_path, path)
-      then raise Error "the call timing log must be separate from the request, results, and command record"
+      if aliases_call_file path orelse aliases (record_path, path) orelse aliases_config path
+      then raise Error "the call timing log must be separate from the call inputs, results, and command record"
       else
         (if Posix.FileSys.ST.isReg (Posix.FileSys.stat path) then ()
          else raise Error "the call timing log must be a regular file")
         handle e as OS.SysErr (_, SOME code) => if code = Posix.Error.noent then () else raise e
     fun check_outputs () =
       if aliases (request_path, results_path) orelse
-         Option.getOpt (Option.map (fn file => aliases (file, results_path)) (!build_record), false)
-      then raise Error "the call request and results must be separate files"
+         Option.getOpt (Option.map (fn file => aliases (file, results_path)) (!build_record), false) orelse
+         aliases_config results_path
+      then raise Error "the call inputs and results must be separate files"
       else (check_destination (); Option.app check_timing (HolbuildToolchain.timing_log_path ()))
     val _ = check_outputs ()
+    val remote = HolbuildRemoteCall.configure (fn path => (config_path := SOME path; check_outputs ()))
+      {url = !url, build_record = !build_record}
     val _ = HolbuildCommandSummary.command_kind := SOME "call"
     val (body, request) =
       (let val body = HolbuildFileUtil.read_regular_text request_path
@@ -97,7 +102,7 @@ fun run toolchain override args =
     fun execute () =
       let val output = {path = results_path, check = check_outputs}
       in
-        ((case HolbuildRemoteCall.configure {url = !url, build_record = !build_record} of
+        ((case remote of
               NONE => HolbuildCallWorker.run resolve_toolchain request output
             | SOME remote => HolbuildRemoteCall.run remote body request output)
          handle e => (flush_timing (); raise e))
