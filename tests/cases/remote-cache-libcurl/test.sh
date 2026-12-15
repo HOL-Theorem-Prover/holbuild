@@ -79,10 +79,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.wfile.write(chunk)
             except (BrokenPipeError, ConnectionResetError):
                 pass
-        elif self.path == "/gated":
+        elif self.path == "/gated" or self.path.startswith("/gated/"):
             deadline = time.monotonic() + 15
             release = test_dir / "gate-release"
-            (test_dir / "gate-event").write_text("arrived\n")
+            request = self.path.removeprefix("/gated").replace("/", "-")
+            (test_dir / f"gate-event{request}").write_text("arrived\n")
             while not release.exists():
                 if time.monotonic() >= deadline:
                     self.reply(504, b"GC did not release the transfer\n")
@@ -418,24 +419,6 @@ val opened = accepted () - accepted_before
 val _ = assert ("the burst opened " ^ Int.toString opened ^ " connections for 16 threads")
                (opened <= 16)
 
-val slots = List.tabulate (HolbuildHttp.max_requests, fn _ => HolbuildHttp.enter HolbuildHttp.WaitForSlot)
-val admission_expired = ref NONE : bool option ref
-val _ = Thread.fork (fn () =>
-  let val deadline = Time.+ (Time.now (), Time.fromMilliseconds 50)
-  in
-    admission_expired := SOME
-      ((HolbuildHttp.with_deadline (SOME deadline) (fn () =>
-          ignore (HolbuildHttp.put {url = url ^ "/store/deadline", src = dir ^ "/put-0-0",
-                                    headers = ["X-Test: yes"], timeout = 30})); false)
-       handle HolbuildHttp.Error message => String.isSubstring "deadline elapsed" message)
-  end, [])
-val _ = wait_for "a deadline-bounded PUT to return while all slots are held"
-          (fn () => isSome (!admission_expired)) (in_10s ())
-val _ = assert "an expired wait leaves the reserved slots unchanged"
-  ((HolbuildHttp.enter HolbuildHttp.NoWait; false) handle HolbuildHttp.PoolBusy => true)
-val _ = List.app HolbuildHttp.leave slots
-val _ = assert "pool admission reports the deadline" (valOf (!admission_expired))
-
 (* The pooled connections stay open for the next requests, and a child
    must not inherit them. *)
 fun socket_count request =
@@ -527,6 +510,40 @@ val _ = wait_for "the gated transfer" (fn () => isSome (!gated_result)) (in_10s 
 val reply = valOf (!gated_result)
 val _ = assert ("the transfer failed while waiting for GC: " ^ describe_result reply)
                (reply = HolbuildHttp.Response 200 andalso read_file (dir ^ "/gated.out") = "ok\n")
+
+val _ = OS.FileSys.remove (dir ^ "/gate-release")
+val slots = List.tabulate (64, fn i => (Int.toString i, ref NONE))
+fun start_blocked (id, result) =
+  ignore (Thread.fork (fn () =>
+    result := SOME (get {url = url ^ "/gated/" ^ id, dst = dir ^ "/slot-" ^ id, timeout = 30}
+                    handle e => HolbuildHttp.Failed (General.exnMessage e)), []))
+val _ = List.app start_blocked slots
+val _ = wait_for "all HTTP slots to hold requests"
+  (fn () => List.all (fn (id, _) => OS.FileSys.access (dir ^ "/gate-event-" ^ id, [])) slots)
+  (in_10s ())
+val admission_expired = ref NONE : bool option ref
+val _ = Thread.fork (fn () =>
+  let val deadline = Time.+ (Time.now (), Time.fromMilliseconds 50)
+  in
+    admission_expired := SOME
+      ((HolbuildHttp.with_deadline (SOME deadline) (fn () =>
+          ignore (HolbuildHttp.put {url = url ^ "/store/deadline", src = body,
+                                    headers = ["X-Test: yes"], timeout = 30})); false)
+       handle HolbuildHttp.Error message => String.isSubstring "deadline elapsed" message)
+  end, [])
+val _ = wait_for "a deadline-bounded PUT to return while all slots are held"
+          (fn () => isSome (!admission_expired)) (in_10s ())
+val _ = assert "pool admission reports the deadline" (valOf (!admission_expired))
+val _ = assert "a deadline leaves the other requests in their slots"
+  ((ignore (HolbuildHttp.stream HolbuildHttp.NoWait
+     {url = url ^ "/fast", headers = [], body = NONE, connect_timeout = 1,
+      max_time = SOME 1, on_data = fn _ => ()}); false)
+   handle HolbuildHttp.PoolBusy => true)
+val _ = write_file (dir ^ "/gate-release") ""
+val _ = wait_for "the HTTP slots to drain"
+  (fn () => List.all (fn (_, result) => isSome (!result)) slots) (in_10s ())
+val _ = assert "all held requests complete after release"
+  (List.all (fn (_, result) => !result = SOME (HolbuildHttp.Response 200)) slots)
 
 val tls_url = valOf (OS.Process.getEnv "HTTPS_TEST_URL")
 fun tls_accepted () = valOf (Int.fromString (read_file (dir ^ "/tls-accepted")))
