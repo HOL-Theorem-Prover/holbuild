@@ -23,7 +23,7 @@ val _ = HolbuildFileUtil.write_text (file "fixture.sig") "signature DemoTheory =
 val _ = HolbuildFileUtil.write_text (file "fixture.sml") sml;
 val _ = HolbuildFileUtil.write_text (file "fixture.dat") "deterministic fixture data\n";
 val _ = HolbuildCache.ensure_layout root;
-val _ = Cache.publish_cache_manifest root k1 "DemoTheory" (file "fixture.sig")
+val _ = Cache.publish_cache_manifest false root k1 "DemoTheory" (file "fixture.sig")
   {path = file "fixture.sml", text = sml}
   {path = file "fixture.dat", parents = [{thy = "Parent", hash = "0123456789012345678901234567890123456789"}]}
   NONE [] ["ParentTheory"] ["HelperLib"] (SOME 10.0);
