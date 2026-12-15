@@ -20,9 +20,9 @@ tmpdir=$(make_temp_dir)
 server_pids=()
 cleanup() {
   cleanup_pids TERM ${server_pids[@]+"${server_pids[@]}"}
-  cleanup_temp_dir "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 
 if [[ -n ${HOLBUILD_LAYOUT_REMOTE_URL:-} ]]; then
   remote_url=$HOLBUILD_LAYOUT_REMOTE_URL
@@ -85,6 +85,73 @@ worker() {
 host_a=${HOLBUILD_LAYOUT_SHARED:-$tmpdir/host-a}
 host_b=$tmpdir/host-b
 
+has_shared_toolchain_cache() {
+  [[ -n ${HOLBUILD_LAYOUT_SHARED:-} && ! -L "$HOLBUILD_LAYOUT_SHARED/hol-toolchains" ]]
+}
+
+# The second worker must wait for publication without trying to admit a probe.
+cold_base_state() {
+  local coop=$tmpdir/base-cooperate keep_pids=${#server_pids[@]} reader_spec
+  write_action_theorem "$project" B bool b_thm 'simp[]'
+  exec_action_client action-spec --upload BTheory > "$tmpdir/base-reader.batch"
+  reader_spec=$(action_field "$tmpdir/base-reader.batch" rec:BTheory 4)
+  [[ -n "$reader_spec" ]]
+  mkdir "$coop"
+  printf '%s\n' "$((1024 * 1024 * 1024))" > "$coop/lease-held"
+  mkfifo "$coop/release"
+  (
+    flock 9
+    touch "$coop/held"
+    read -r _ < "$coop/release"
+  ) 9< "$coop/lease-held" &
+  local holder=$!
+  server_pids+=("$holder")
+  wait_for_exec_action_marker "$coop/held" "$holder"
+
+  (
+    HOLBUILD_LAYOUT_SLOT=ordinary worker base-writer "$host_a" \
+      --cooperate-dir "$coop" --machine-max-mem 1024 --child-charge 1024
+    expect_exec_action base-writer 0 "status=built"
+  ) &
+  local writer=$!
+  server_pids+=("$writer")
+  wait_for_log_count 'waiting for machine memory' "$tmpdir/base-writer.log" 1 30 "$writer"
+
+  (
+    spec=$reader_spec
+    HOLBUILD_LAYOUT_SLOT=check-0 worker base-reader "$host_a"
+    expect_exec_action base-reader 0 "status=built"
+  ) &
+  local reader=$!
+  server_pids+=("$reader")
+  wait_for_log_count 'waiting for shared HOL base-state probe' "$tmpdir/base-reader.log" 1 30 "$reader"
+
+  printf 'release\n' > "$coop/release"
+  wait "$holder"
+  wait "$writer"
+  wait "$reader"
+  server_pids=("${server_pids[@]:0:keep_pids}")
+
+  PYTHONPATH="$HOLBUILD_ROOT/remote-exec" python3 - "$tmpdir" <<'PYTHON'
+import sys
+from pathlib import Path
+
+from remote_exec.formats import parse_result
+
+root = Path(sys.argv[1])
+writer, reader = [parse_result((root / f"base-{name}.result").read_text()).timings
+                  for name in ("writer", "reader")]
+assert 0 < writer["baseadmit"] <= writer["baseload"], writer
+assert writer["baseadmit"] + writer["baseprobe"] + writer["baselock"] <= writer["baseload"], writer
+assert 0 < reader["baselock"] <= reader["baseload"], reader
+assert "baseadmit" not in reader and "baseprobe" not in reader, reader
+assert writer["holstart"] - writer["started"] >= writer["baseload"], writer
+parts = ("holdriver holload holplan holreplay holresume holgap holsalvage holrewind "
+         "holleaves holtactics holprint holsave holtail holexit").split()
+assert abs(writer["hol"] - writer["holadmit"] - sum(writer.get(part, 0) for part in parts)) <= 20, writer
+PYTHON
+}
+
 # export_t VERSION [OPTION...]: T's spec in the cache as $spec, and A built
 # there.
 export_t() {
@@ -92,8 +159,12 @@ export_t() {
   exec_action_client action-spec --upload "${@:2}" TTheory > "$batch"
   spec=$(action_field "$batch" rec:ATheory 4)
   if [[ -n "$spec" ]]; then
-    worker "a-$1" "$host_a"
-    expect_exec_action "a-$1" 0 "status=built"
+    if [[ "$1" == v1 ]] && has_shared_toolchain_cache; then
+      cold_base_state
+    else
+      worker "a-$1" "$host_a"
+      expect_exec_action "a-$1" 0 "status=built"
+    fi
   fi
   spec=$(action_field "$batch" rec:TTheory 4)
   [[ -n "$spec" ]] || { cat "$batch" >&2; exit 1; }
@@ -191,6 +262,10 @@ write_t "FAIL_TAC \"first failure\""
 export_t v1
 worker v1 "$host_a"
 expect_exec_action v1 1 "status=failed" "failure=proof"
+if has_shared_toolchain_cache; then
+  [[ -n "$(exec_action_phase_ms v1 baseload)" && -z "$(exec_action_phase_ms v1 baseprobe)" &&
+     -z "$(exec_action_phase_ms v1 baselock)" ]]
+fi
 recorded v1 1
 rec=$(record "$host_a")
 [[ -n "$rec" ]] || { echo "v1 recorded no failed prefix" >&2; cat "$tmpdir/v1.log" >&2; exit 1; }

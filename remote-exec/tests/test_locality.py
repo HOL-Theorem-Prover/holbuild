@@ -651,6 +651,12 @@ def test_the_high_line_counts_high_work_and_burst_workers_only(coordinator: Coor
     assert coordinator._kept_hosts(1, "high") == {"host-8", "host-9"}
 
 
+@pytest.fixture
+def long_locality_hold(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(holds_module, "LOCALITY_HOLD_SECONDS", 30)
+
+
+@pytest.mark.usefixtures("long_locality_hold")
 async def test_a_holder_claiming_unwoken_during_a_hold_takes_its_build_before_better_ranked_waiters(
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator
 ) -> None:
@@ -1006,6 +1012,7 @@ async def test_a_hint_only_claim_whose_better_held_build_a_claim_ahead_goes_befo
     assert claimed is not None and (claimed.batch_id, claimed.theory) == (head, "pkg:g")
 
 
+@pytest.mark.usefixtures("long_locality_hold")
 @pytest.mark.parametrize("failing", ["_lock_unleased", "_lease"])
 async def test_a_hold_taken_by_a_claim_that_fails_to_lease_its_build_is_put_back(
     http: httpx.AsyncClient,
@@ -1050,6 +1057,7 @@ async def test_a_hold_ends_only_for_the_build_it_held(http: httpx.AsyncClient, c
     assert coordinator._hold_ended(ranking, key)
 
 
+@pytest.mark.usefixtures("long_locality_hold")
 async def test_a_holder_claiming_unwoken_finds_the_build_held_for_it_among_several_held(
     http: httpx.AsyncClient, coordinator: Coordinator
 ) -> None:
@@ -1072,6 +1080,7 @@ async def test_a_holder_claiming_unwoken_finds_the_build_held_for_it_among_sever
     assert claimed is not None and claimed["theory"] == "pkg:y"
 
 
+@pytest.mark.usefixtures("long_locality_hold")
 async def test_a_claim_swapping_past_a_held_build_wakes_a_holder_that_began_waiting_after_the_hold(
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator
 ) -> None:

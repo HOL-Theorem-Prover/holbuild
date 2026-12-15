@@ -8,10 +8,17 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
-cleanup() { rm -rf "$tmpdir"; }
-trap cleanup EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 use_case_cache "$tmpdir/cache"
-repo_root=$(cd "$SCRIPT_DIR/../../.." && pwd)
+
+expect_failure() {
+  local project=$1 log=$2
+  shift 2
+  if (cd "$project" && "$HOLBUILD_BIN" "$@") > "$log" 2>&1; then
+    echo "expected holbuild $* to fail in $project" >&2
+    exit 1
+  fi
+}
 
 project=$tmpdir/project
 write_simple_project "$project" replay
@@ -273,10 +280,7 @@ QED
 val _ = export_theory();
 SML
 plain_replay_failure_log=$tmpdir/plain-replay-failure.log
-if (cd "$plain_replay_project" && "$HOLBUILD_BIN" build ATheory) > "$plain_replay_failure_log" 2>&1; then
-  echo "expected replay seed proof to fail" >&2
-  exit 1
-fi
+expect_failure "$plain_replay_project" "$plain_replay_failure_log" build ATheory
 require_file "$(find "$plain_replay_project/.holbuild/checkpoints" -name '*a_thm_context.save' -print -quit)"
 python3 - <<PY
 from pathlib import Path
@@ -309,10 +313,7 @@ val _ = raise Fail "expected resume replay seed failure";
 val _ = export_theory();
 SML
 resume_seed_log=$tmpdir/resume-replay-seed.log
-if (cd "$resume_replay_project" && "$HOLBUILD_BIN" build ATheory) > "$resume_seed_log" 2>&1; then
-  echo "expected resume replay seed proof to fail" >&2
-  exit 1
-fi
+expect_failure "$resume_replay_project" "$resume_seed_log" build ATheory
 require_file "$(find "$resume_replay_project/.holbuild/checkpoints" -name '*partial_right__context.save' -print -quit)"
 python3 - <<PY
 from pathlib import Path
@@ -327,30 +328,30 @@ require_grep "ATheory built" "$resume_replay_log"
 
 failure_project=$tmpdir/failure-project
 write_simple_project "$failure_project" replay
-python3 - <<PY
+python3 - "$project/src/AScript.sml" "$failure_project/src/AScript.sml" <<'PY'
+import sys
 from pathlib import Path
-src = Path("$project/src/AScript.sml").read_text()
-long_goal = "p" * 5000
+src = Path(sys.argv[1]).read_text()
+long_goal = "p" * 70000
 b_thm = "Theorem b_thm:\n  T /" + chr(92) + " T\nProof\n  CONJ_TAC >- ACCEPT_TAC TRUTH >- ACCEPT_TAC TRUTH\nQED"
-src = src.replace(b_thm, f'''Theorem b_thm:
+src = src.replace(b_thm, fr'''val _ = print (CharVector.tabulate (70000, fn _ => #"x") ^ "\n");
+Theorem b_thm:
   {long_goal}
 Proof
   FAIL_TAC "expected failure"
 QED''')
-Path("$failure_project/src/AScript.sml").write_text(src)
+Path(sys.argv[2]).write_text(src)
 PY
 
 failure_log=$tmpdir/failure.log
-if (cd "$failure_project" && "$HOLBUILD_BIN" build ATheory) > "$failure_log" 2>&1; then
-  echo "expected failing proof to fail build" >&2
-  exit 1
-fi
+expect_failure "$failure_project" "$failure_log" build ATheory
 require_grep "expected failure" "$failure_log"
 require_grep "failed tactic top input goal:" "$failure_log"
 require_grep "plan position: 00 step FAIL_TAC" "$failure_log"
 require_grep "failed tactic input goals: 1" "$failure_log"
 require_grep "showing first 4096 bytes" "$failure_log"
 require_grep "full top goal is in the instrumented log referenced below" "$failure_log"
+require_grep "instrumented log warning: log is .*do not read the whole log.*only read targeted ranges" "$failure_log"
 require_grep "theorem: b_thm (line " "$failure_log"
 require_grep "proof: line " "$failure_log"
 require_grep "source: .*AScript.sml:" "$failure_log"
@@ -363,89 +364,6 @@ require_grep "holbuild plan position: 00 step FAIL_TAC" "$failure_child_log"
 require_grep "holbuild failed tactic input goal count: 1" "$failure_child_log"
 require_grep "holbuild failed tactic top input goal:" "$failure_child_log"
 require_grep "holbuild end failed tactic top input goal" "$failure_child_log"
-
-synthetic_large_goal_log=$tmpdir/synthetic-large-goal.log
-python3 - <<PY
-from pathlib import Path
-Path("$synthetic_large_goal_log").write_text(
-    "holbuild failed tactic input goal count: 1\n"
-    "holbuild failed tactic top input goal:\n" +
-    "p" * 70000 + "\n")
-PY
-synthetic_large_goal_check=$tmpdir/synthetic-large-goal-check.sml
-cat > "$synthetic_large_goal_check" <<SML
-OS.FileSys.chDir "$repo_root";
-use "sml/holbuild-script.sml";
-fun require_substring needle text =
-  if String.isSubstring needle text then ()
-  else (TextIO.output(TextIO.stdErr, "missing substring: " ^ needle ^ "\\n");
-        OS.Process.exit OS.Process.failure);
-val summary =
-  case HolbuildTheoryDiagnostics.summarize_goal_state_with_log_reference true "$synthetic_large_goal_log" of
-      SOME text => text
-    | NONE => (TextIO.output(TextIO.stdErr, "missing large-goal summary\\n");
-               OS.Process.exit OS.Process.failure);
-val _ = require_substring "failed tactic input goals: 1" summary;
-val _ = require_substring "showing first 4096 bytes" summary;
-val _ = require_substring "full top goal is in the instrumented log referenced below" summary;
-val log_reference =
-  HolbuildBuildExecTheoryCache.retained_log_reference
-    (SOME (HolbuildBuildExecTheoryCache.RetainedLog "$synthetic_large_goal_log"));
-val _ = require_substring "instrumented log warning: log is " log_reference;
-val _ = require_substring "do not read the whole log" log_reference;
-val _ = require_substring "only read targeted ranges if explicitly needed" log_reference;
-val _ = OS.Process.exit OS.Process.success;
-SML
-HOLBUILD_HOLDIR="$HOLDIR" HOLDIR="$HOLDIR" poly < "$synthetic_large_goal_check" > "$tmpdir/synthetic-large-goal-check.log" 2>&1
-
-printf 'holbuild end failed tactic top input goal\n' >> "$synthetic_large_goal_log"
-cat > "$synthetic_large_goal_check" <<SML
-OS.FileSys.chDir "$repo_root";
-use "sml/holbuild-script.sml";
-val state = valOf (HolbuildTheoryDiagnostics.read_goal_state "$synthetic_large_goal_log");
-val _ = if size (#top_goal state) = 70001 andalso not (#marker_truncated state) then ()
-        else raise Fail "large preview was cut by the log reader";
-val summary = HolbuildTheoryDiagnostics.goal_state_summary true state;
-val _ = if String.isSubstring "top goal truncated" summary then
-          raise Fail "complete large preview reported truncation" else ();
-val _ = OS.Process.exit OS.Process.success;
-SML
-for limit in 100000 0 unlimited; do
-  HOLBUILD_GOAL_STATE_LIMIT=$limit poly --error-exit < "$synthetic_large_goal_check" \
-    > "$tmpdir/synthetic-large-goal-$limit.log" 2>&1
-done
-
-# Whatever HOL printed before the failure (metis output, say) can put the
-# diagnostic past any fixed prefix of the log.
-chatter_log=$tmpdir/chatter-before-goal.log
-for i in $(seq 3000); do printf 'metis: r[+0+12]+0+0+0+0+1+2+3+4+5#\n'; done > "$chatter_log"
-cat >> "$chatter_log" <<'LOG'
-holbuild goal state at failed fragment: simp []
-holbuild plan position: 3 tactic simp []
-holbuild failed tactic input goal count: 2
-holbuild failed tactic top input goal:
-    late goal
-holbuild end failed tactic top input goal
-LOG
-cat > "$synthetic_large_goal_check" <<SML
-OS.FileSys.chDir "$repo_root";
-use "sml/holbuild-script.sml";
-val _ = if OS.FileSys.fileSize "$chatter_log" > 65536 + 4096 then ()
-        else raise Fail "the chatter is too short to test anything";
-val state = valOf (HolbuildTheoryDiagnostics.read_goal_state "$chatter_log");
-val _ = if #top_goal state = "    late goal\n" andalso #remaining_goals state = SOME 2 andalso
-           not (#marker_truncated state) then ()
-        else raise Fail "goal state after the chatter";
-val _ = if HolbuildTheoryDiagnostics.plan_position_summary "$chatter_log" =
-           SOME "plan position: 3 tactic simp []\n" then ()
-        else raise Fail "plan position after the chatter";
-val _ = OS.Process.exit OS.Process.success;
-SML
-HOLBUILD_HOLDIR="$HOLDIR" HOLDIR="$HOLDIR" poly --error-exit < "$synthetic_large_goal_check" \
-  > "$tmpdir/chatter-before-goal.log.check" 2>&1 || {
-  cat "$tmpdir/chatter-before-goal.log.check" >&2
-  exit 1
-}
 
 multi_goal_project=$tmpdir/multi-goal-project
 write_simple_project "$multi_goal_project" multi-goal
@@ -462,10 +380,7 @@ QED
 val _ = export_theory();
 SML
 multi_goal_log=$tmpdir/multi-goal.log
-if (cd "$multi_goal_project" && "$HOLBUILD_BIN" build ATheory) > "$multi_goal_log" 2>&1; then
-  echo "expected multi-goal proof to fail build" >&2
-  exit 1
-fi
+expect_failure "$multi_goal_project" "$multi_goal_log" build ATheory
 require_grep "failed tactic input goals: 2" "$multi_goal_log"
 require_grep "all failed tactic input goals are in the instrumented log" "$multi_goal_log"
 if grep -q "holbuild all failed tactic input goals:" "$multi_goal_log"; then
@@ -498,10 +413,7 @@ QED
 val _ = export_theory();
 SML
 branch_input_log=$tmpdir/branch-input.log
-if (cd "$branch_input_project" && "$HOLBUILD_BIN" build ATheory) > "$branch_input_log" 2>&1; then
-  echo "expected branch-suffix proof to fail build" >&2
-  exit 1
-fi
+expect_failure "$branch_input_project" "$branch_input_log" build ATheory
 require_grep "failed tactic input goals: 2" "$branch_input_log"
 if grep -q "failed tactic input goals: 3" "$branch_input_log"; then
   echo "branch suffix reported unrelated tail goal as failed tactic input" >&2
@@ -538,10 +450,7 @@ multi_goal_large_log=$tmpdir/multi-goal-large.log
 expect_large_multi_goal_failure() {
   local log=$1
   shift
-  if (cd "$multi_goal_large_project" && "$HOLBUILD_BIN" "$@" ATheory) > "$log" 2>&1; then
-    echo "expected large multi-goal proof to fail build" >&2
-    exit 1
-  fi
+  expect_failure "$multi_goal_large_project" "$log" "$@" ATheory
 }
 expect_large_multi_goal_failure "$multi_goal_large_log" build
 multi_goal_large_child_log="$multi_goal_large_project/.holbuild/logs/current/multi-goal-large/ATheory/instrumented-failure.log"
@@ -657,13 +566,20 @@ require_file "$a_thm_context"
 b_thm_failed_prefix=$(find "$failure_project/.holbuild/checkpoints" -name '*b_thm_failed_prefix.save' -print -quit)
 require_file "$b_thm_failed_prefix"
 failure_again_log=$tmpdir/failure-again.log
-if (cd "$failure_project" && "$HOLBUILD_BIN" build ATheory) > "$failure_again_log" 2>&1; then
-  echo "expected repeated failing proof to fail build" >&2
-  exit 1
-fi
+expect_failure "$failure_project" "$failure_again_log" build ATheory
 require_grep "from: failed-prefix checkpoint in b_thm" "$failure_again_log"
 require_grep "restoring proof-ir prefix with 0 successful leaf steps" "$failure_again_log"
 require_grep "failed tactic top input goal:" "$failure_again_log"
+full_goal_log=$tmpdir/full-goal.log
+HOLBUILD_GOAL_STATE_LIMIT=unlimited expect_failure "$failure_project" "$full_goal_log" build ATheory
+require_no_grep "top goal truncated" "$full_goal_log"
+python3 - "$full_goal_log" <<'PYTHON'
+import sys
+from pathlib import Path
+
+preview = Path(sys.argv[1]).read_text().split("failed tactic input goals: 1\n", 1)[1]
+assert "p" * 70000 in preview, "the complete top goal is missing from the preview"
+PYTHON
 require_grep "plan position: 00 step FAIL_TAC" "$failure_again_log"
 require_grep "failed tactic input goals: 1" "$failure_again_log"
 require_file "$a_thm_context"
@@ -714,10 +630,7 @@ QED
 val _ = export_theory();
 SML
 stale_first_log=$tmpdir/stale-prefix-first.log
-if (cd "$stale_prefix_project" && "$HOLBUILD_BIN" build ATheory) > "$stale_first_log" 2>&1; then
-  echo "expected first stale-prefix build to fail" >&2
-  exit 1
-fi
+expect_failure "$stale_prefix_project" "$stale_first_log" build ATheory
 require_file "$(find "$stale_prefix_project/.holbuild/checkpoints" -name '*first_failure_failed_prefix.save' -print -quit)"
 python3 - <<PY
 from pathlib import Path
@@ -725,19 +638,13 @@ path = Path("$stale_prefix_project/src/AScript.sml")
 path.write_text(path.read_text().replace('FAIL_TAC "first stale failure"', 'ACCEPT_TAC TRUTH'))
 PY
 stale_second_log=$tmpdir/stale-prefix-second.log
-if (cd "$stale_prefix_project" && "$HOLBUILD_BIN" build ATheory) > "$stale_second_log" 2>&1; then
-  echo "expected second stale-prefix build to fail" >&2
-  exit 1
-fi
+expect_failure "$stale_prefix_project" "$stale_second_log" build ATheory
 require_grep "from: failed-prefix checkpoint in first_failure" "$stale_second_log"
 require_grep "theorem: second_failure (line " "$stale_second_log"
 require_grep "failed tactic top input goal:" "$stale_second_log"
 require_file "$(find "$stale_prefix_project/.holbuild/checkpoints" -name '*second_failure_failed_prefix.save' -print -quit)"
 stale_third_log=$tmpdir/stale-prefix-third.log
-if (cd "$stale_prefix_project" && "$HOLBUILD_BIN" build ATheory) > "$stale_third_log" 2>&1; then
-  echo "expected third stale-prefix build to fail" >&2
-  exit 1
-fi
+expect_failure "$stale_prefix_project" "$stale_third_log" build ATheory
 require_grep "from: failed-prefix checkpoint in second_failure" "$stale_third_log"
 if grep -q "from: failed-prefix checkpoint in first_failure" "$stale_third_log"; then
   echo "stale earlier failed_prefix was selected over later failure" >&2
@@ -765,20 +672,14 @@ QED
 val _ = export_theory();
 SML
 slow_prefix_first_log=$tmpdir/slow-prefix-first.log
-if (cd "$slow_prefix_project" && "$HOLBUILD_BIN" build ATheory) > "$slow_prefix_first_log" 2>&1; then
-  echo "expected slow-prefix proof to fail build" >&2
-  exit 1
-fi
+expect_failure "$slow_prefix_project" "$slow_prefix_first_log" build ATheory
 first_slow_count=$(wc -c < "$slow_prefix_counter" | tr -d ' ')
 [[ "$first_slow_count" = "2" ]] || { echo "expected first run to execute slow prefix twice, got $first_slow_count" >&2; exit 1; }
 require_grep "slow_tac >> slow_tac >> FAIL_TAC" "$slow_prefix_first_log"
 require_grep "failed tactic top input goal:" "$slow_prefix_first_log"
 require_grep "failed tactic input goals: 1" "$slow_prefix_first_log"
 slow_prefix_again_log=$tmpdir/slow-prefix-again.log
-if (cd "$slow_prefix_project" && "$HOLBUILD_BIN" build ATheory) > "$slow_prefix_again_log" 2>&1; then
-  echo "expected repeated slow-prefix proof to fail build" >&2
-  exit 1
-fi
+expect_failure "$slow_prefix_project" "$slow_prefix_again_log" build ATheory
 second_slow_count=$(wc -c < "$slow_prefix_counter" | tr -d ' ')
 [[ "$second_slow_count" = "2" ]] || { echo "failed-prefix replay reran slow prefix; count $second_slow_count" >&2; exit 1; }
 require_grep "from: failed-prefix checkpoint in slow_prefix_failure" "$slow_prefix_again_log"
@@ -826,17 +727,11 @@ QED
 val _ = export_theory();
 SML
 failed_root_first_log=$tmpdir/failed-root-first.log
-if (cd "$failed_root_project" && "$HOLBUILD_BIN" build BTheory) > "$failed_root_first_log" 2>&1; then
-  echo "expected failed root project to fail build" >&2
-  exit 1
-fi
+expect_failure "$failed_root_project" "$failed_root_first_log" build BTheory
 first_dep_count=$(wc -c < "$failed_root_counter" | tr -d ' ')
 [[ "$first_dep_count" = "1" ]] || { echo "expected dependency to build once, got $first_dep_count" >&2; exit 1; }
 failed_root_again_log=$tmpdir/failed-root-again.log
-if (cd "$failed_root_project" && "$HOLBUILD_BIN" --verbose build BTheory) > "$failed_root_again_log" 2>&1; then
-  echo "expected repeated failed root project to fail build" >&2
-  exit 1
-fi
+expect_failure "$failed_root_project" "$failed_root_again_log" --verbose build BTheory
 second_dep_count=$(wc -c < "$failed_root_counter" | tr -d ' ')
 [[ "$second_dep_count" = "1" ]] || { echo "no-change rebuild reran completed dependency; count $second_dep_count" >&2; exit 1; }
 require_grep "ATheory is up to date" "$failed_root_again_log"
@@ -865,10 +760,7 @@ QED
 val _ = export_theory();
 SML
 changed_prefix_fail_log=$tmpdir/changed-prefix-fail.log
-if (cd "$changed_prefix_project" && "$HOLBUILD_BIN" build --force --no-cache --tactic-timeout 0 ATheory) > "$changed_prefix_fail_log" 2>&1; then
-  echo "expected changed-prefix seed proof to fail" >&2
-  exit 1
-fi
+expect_failure "$changed_prefix_project" "$changed_prefix_fail_log" build --force --no-cache --tactic-timeout 0 ATheory
 require_grep "intentional" "$changed_prefix_fail_log"
 require_file "$(find "$changed_prefix_project/.holbuild/checkpoints" -name '*changed_prefix_failed_prefix.save' -print -quit)"
 python3 - <<PY
@@ -916,17 +808,11 @@ QED
 val _ = export_theory();
 SML
 priority_first_log=$tmpdir/priority-first.log
-if (cd "$priority_project" && "$HOLBUILD_BIN" -j2 build --fail-fast BTheory CTheory) > "$priority_first_log" 2>&1; then
-  echo "expected priority project first build to fail" >&2
-  exit 1
-fi
+expect_failure "$priority_project" "$priority_first_log" -j2 build --fail-fast BTheory CTheory
 require_file "$(find "$priority_project/.holbuild/checkpoints" -name '*b_fail_failed_prefix.save' -print -quit)"
 : > "$priority_counter"
 priority_again_log=$tmpdir/priority-again.log
-if (cd "$priority_project" && "$HOLBUILD_BIN" -j2 build --fail-fast BTheory CTheory) > "$priority_again_log" 2>&1; then
-  echo "expected priority project repeated build to fail" >&2
-  exit 1
-fi
+expect_failure "$priority_project" "$priority_again_log" -j2 build --fail-fast BTheory CTheory
 priority_count=$(wc -c < "$priority_counter" | tr -d ' ')
 [[ "$priority_count" = "0" ]] || { echo "scheduler ran unrelated always-reexecute target before failed_prefix; count $priority_count" >&2; exit 1; }
 require_grep "from: failed-prefix checkpoint in b_fail" "$priority_again_log"
@@ -942,10 +828,7 @@ from pathlib import Path
 path = Path("$priority_project/src/CScript.sml")
 path.write_text(path.read_text().replace('val build_phase = "seed";', 'val build_phase = "keep-going";'))
 PYTHON
-if (cd "$priority_project" && "$HOLBUILD_BIN" -j2 build BTheory CTheory) > "$tmpdir/priority-keep-going.log" 2>&1; then
-  echo "expected retained priority failure with keep-going" >&2
-  exit 1
-fi
+expect_failure "$priority_project" "$tmpdir/priority-keep-going.log" -j2 build BTheory CTheory
 priority_count=$(wc -c < "$priority_counter" | tr -d ' ')
 [[ "$priority_count" = "1" ]] ||
   { echo "keep-going did not release unrelated work after the failed prefix; count $priority_count" >&2; exit 1; }
@@ -987,10 +870,7 @@ p.write_text(p.read_text().replace('ACCEPT_TAC TRUTH\nQED\nval _ = export_theory
 PY
 : > "$always_context_counter"
 always_context_again_log=$tmpdir/always-context-again.log
-if (cd "$always_context_project" && "$HOLBUILD_BIN" build --no-cache ATheory) > "$always_context_again_log" 2>&1; then
-  echo "expected always-context repeated build to fail" >&2
-  exit 1
-fi
+expect_failure "$always_context_project" "$always_context_again_log" build --no-cache ATheory
 require_grep "from: theorem-context checkpoint after first_thm" "$always_context_again_log"
 always_context_count=$(wc -c < "$always_context_counter" | tr -d ' ')
 [[ "$always_context_count" = "0" ]] || { echo "always_reexecute reran prefix before theorem-context replay; count $always_context_count" >&2; exit 1; }
@@ -1009,10 +889,7 @@ QED
 val _ = export_theory();
 SML
 branch_failure_log=$tmpdir/branch-failure.log
-if (cd "$branch_failure_project" && "$HOLBUILD_BIN" build --trace-steps ATheory) > "$branch_failure_log" 2>&1; then
-  echo "expected branch proof to fail build" >&2
-  exit 1
-fi
+expect_failure "$branch_failure_project" "$branch_failure_log" build --trace-steps ATheory
 require_grep "holbuild proof-ir trace:" "$branch_failure_log"
 require_grep "holbuild proof-ir after theorem=branch_failure.*status=failed.*elapsed_ms=" "$branch_failure_log"
 require_grep "fragment: FAIL_TAC" "$branch_failure_log"
@@ -1035,10 +912,7 @@ QED
 val _ = export_theory();
 SML
 grouped_failure_log=$tmpdir/grouped-failure.log
-if (cd "$grouped_failure_project" && "$HOLBUILD_BIN" build ATheory) > "$grouped_failure_log" 2>&1; then
-  echo "expected grouped proof to fail build" >&2
-  exit 1
-fi
+expect_failure "$grouped_failure_project" "$grouped_failure_log" build ATheory
 require_grep "fragment: strip_tac" "$grouped_failure_log"
 require_grep "source: .*AScript.sml:[0-9][0-9]*:18-27" "$grouped_failure_log"
 if grep -q "fragment: rpt gen_tac >> strip_tac" "$grouped_failure_log"; then
@@ -1073,10 +947,7 @@ QED
 val _ = export_theory();
 SML
 close_paren_failure_log=$tmpdir/close-paren-failure.log
-if (cd "$close_paren_failure_project" && "$HOLBUILD_BIN" build ATheory) > "$close_paren_failure_log" 2>&1; then
-  echo "expected close-paren branch proof to fail build" >&2
-  exit 1
-fi
+expect_failure "$close_paren_failure_project" "$close_paren_failure_log" build ATheory
 require_grep "fragment: branch close" "$close_paren_failure_log"
 require_grep "source: .*AScript.sml:7:6-9:4" "$close_paren_failure_log"
 python3 - <<PY
@@ -1088,61 +959,6 @@ if not any(line.startswith(">") and ("|   )" in line or "|     ALL_TAC" in line)
     raise SystemExit("close_paren source location did not point at failing branch close/body")
 PY
 
-cat > "$tmpdir/branch-close-layout-test.sml" <<'SML'
-val root =
-  case OS.Process.getEnv "HOLBUILD_ROOT" of
-      SOME path => path
-    | NONE => raise Fail "HOLBUILD_ROOT not set";
-val _ = OS.FileSys.chDir root;
-use "sml/holbuild-script.sml";
-
-fun require label condition = if condition then () else raise Fail label;
-fun note_with_limit source limit end_offset =
-  HolbuildTheoryDiagnostics.branch_close_note source limit "branch close" true 0 end_offset;
-fun note source end_offset = note_with_limit source (size source) end_offset;
-
-val then_note = note "ALL_TAC THEN" 7;
-val _ = require "THEN continuation was not recognized"
-  (String.isSubstring "the 'THEN ...' tactics after it are outside this branch" then_note);
-
-val then_foo_note = note "ALL_TAC THEN_FOO" 7;
-val _ = require "THEN_FOO was treated as THEN"
-  (String.isSubstring "branch body at 1:1-1:8" then_foo_note andalso
-   not (String.isSubstring "the 'THEN ...' tactics after it are outside this branch" then_foo_note));
-
-val nested_comment_note = note "ALL_TAC (* outer (* nested *) comment *) >>" 7;
-val _ = require "nested comment did not reveal continuation"
-  (String.isSubstring "the '>> ...' tactics after it are outside this branch" nested_comment_note);
-
-val unlisted_symbolic_note = note "ALL_TAC >>~" 7;
-val _ = require "unlisted symbolic operator was treated as >>"
-  (String.isSubstring "branch body at 1:1-1:8" unlisted_symbolic_note andalso
-   not (String.isSubstring "the '>> ...' tactics after it are outside this branch" unlisted_symbolic_note));
-
-val unicode_quote_note =
-  note (String.concat
-          ["ALL_TAC >>", String.implode [Char.chr 226, Char.chr 128, Char.chr 152],
-           "T", String.implode [Char.chr 226, Char.chr 128, Char.chr 153]]) 7;
-val _ = require "Unicode quotation blocked a symbolic continuation"
-  (String.isSubstring "the '>> ...' tactics after it are outside this branch" unicode_quote_note);
-
-val unicode_double_quote_note =
-  note (String.concat
-          ["ALL_TAC >>", String.implode [Char.chr 226, Char.chr 128, Char.chr 156],
-           "T", String.implode [Char.chr 226, Char.chr 128, Char.chr 157]]) 7;
-val _ = require "Unicode double quotation blocked a symbolic continuation"
-  (String.isSubstring "the '>> ...' tactics after it are outside this branch" unicode_double_quote_note);
-
-val bounded_note = note_with_limit "ALL_TAC >> ACCEPT_TAC TRUTH" 7 7;
-val _ = require "continuation scan crossed the tactic boundary"
-  (String.isSubstring "branch body at 1:1-1:8" bounded_note andalso
-   not (String.isSubstring "the '>> ...' tactics after it are outside this branch" bounded_note));
-SML
-if ! (cd "$repo_root" && "${HOLBUILD_POLY:-poly}" -q --error-exit --script "$tmpdir/branch-close-layout-test.sml") > "$tmpdir/branch-close-layout-test.log" 2>&1; then
-  cat "$tmpdir/branch-close-layout-test.log" >&2
-  exit 1
-fi
-
 run_branch_close_case() {
   local name=$1
   local expected_note=$2
@@ -1150,10 +966,7 @@ run_branch_close_case() {
   local case_log=$tmpdir/branch-close-$name.log
   write_simple_project "$case_project" replay
   cat > "$case_project/src/AScript.sml"
-  if (cd "$case_project" && "$HOLBUILD_BIN" build ATheory) > "$case_log" 2>&1; then
-    echo "expected branch-close case '$name' to fail build" >&2
-    exit 1
-  fi
+  expect_failure "$case_project" "$case_log" build ATheory
   require_grep "fragment: branch close" "$case_log"
   python3 - "$case_log" "$expected_note" <<'PY'
 from pathlib import Path
@@ -1243,10 +1056,7 @@ QED
 val _ = export_theory();
 SML
 leaf_label_log=$tmpdir/branch-close-leaf.log
-if (cd "$leaf_label_project" && "$HOLBUILD_BIN" build ATheory) > "$leaf_label_log" 2>&1; then
-  echo "expected ordinary branch-close label case to fail build" >&2
-  exit 1
-fi
+expect_failure "$leaf_label_project" "$leaf_label_log" build ATheory
 require_grep "fragment: branch close" "$leaf_label_log"
 python3 - "$leaf_label_log" <<'PY'
 from pathlib import Path
@@ -1272,10 +1082,7 @@ End
 val _ = export_theory();
 SML
 termination_branch_close_log=$tmpdir/branch-close-termination.log
-if (cd "$termination_branch_close_project" && "$HOLBUILD_BIN" build ATheory) > "$termination_branch_close_log" 2>&1; then
-  echo "expected termination branch-close case to fail build" >&2
-  exit 1
-fi
+expect_failure "$termination_branch_close_project" "$termination_branch_close_log" build ATheory
 require_grep "termination: test_def" "$termination_branch_close_log"
 require_grep "fragment: branch close" "$termination_branch_close_log"
 python3 - "$termination_branch_close_log" <<'PY'
@@ -1313,10 +1120,7 @@ QED
 val _ = export_theory();
 SML
 same_fragment_log=$tmpdir/same-fragment.log
-if (cd "$same_fragment_project" && "$HOLBUILD_BIN" build --skip-checkpoints ATheory) > "$same_fragment_log" 2>&1; then
-  echo "expected same-fragment proof to fail build" >&2
-  exit 1
-fi
+expect_failure "$same_fragment_project" "$same_fragment_log" build --skip-checkpoints ATheory
 require_grep "theorem: second_same_prefix" "$same_fragment_log"
 if grep -q "theorem: first_same_prefix" "$same_fragment_log"; then
   echo "failed fragment was attributed to earlier theorem with same prefix" >&2
@@ -1345,10 +1149,7 @@ QED
 val _ = export_theory();
 SML
 malformed_log=$tmpdir/malformed.log
-if (cd "$malformed_project" && "$HOLBUILD_BIN" build ATheory) > "$malformed_log" 2>&1; then
-  echo "expected malformed parser-recovery project to fail" >&2
-  exit 1
-fi
+expect_failure "$malformed_project" "$malformed_log" build ATheory
 require_grep "HOL source parser recovered while instrumenting theorem boundaries for ATheory; using recovered theorem boundaries" "$malformed_log"
 require_grep "HOL source parse error:" "$malformed_log"
 require_grep "expected 'QED'" "$malformed_log"
@@ -1415,10 +1216,7 @@ val _ = export_theory();
 SML
 
 timeout_log=$tmpdir/timeout.log
-if (cd "$timeout_project" && "$HOLBUILD_BIN" build --tactic-timeout 0.1 ATheory) > "$timeout_log" 2>&1; then
-  echo "expected looping tactic to time out" >&2
-  exit 1
-fi
+expect_failure "$timeout_project" "$timeout_log" build --tactic-timeout 0.1 ATheory
 require_grep "tactic timed out after 0.1s while building ATheory: loop_tac" "$timeout_log"
 require_grep "instrumented log:" "$timeout_log"
 if grep -q "plain-source fallback disabled" "$timeout_log"; then
@@ -1452,10 +1250,7 @@ val _ = export_theory();
 PY
 
 proof_steps_shorten_first_log=$tmpdir/proof-steps-shorten-first.log
-if (cd "$proof_steps_shorten_project" && "$HOLBUILD_BIN" build ATheory) > "$proof_steps_shorten_first_log" 2>&1; then
-  echo "expected proof-step shortened replay first build to fail" >&2
-  exit 1
-fi
+expect_failure "$proof_steps_shorten_project" "$proof_steps_shorten_first_log" build ATheory
 proof_steps_shorten_first_count=$(wc -c < "$proof_steps_shorten_counter" | tr -d ' ')
 [[ "$proof_steps_shorten_first_count" = "1" ]] || { echo "expected proof-step shortened replay first run to execute slow prefix once, got $proof_steps_shorten_first_count" >&2; exit 1; }
 require_grep "proof-step long suffix failure" "$proof_steps_shorten_first_log"
@@ -1477,10 +1272,7 @@ end = text.index('QED', start)
 path.write_text(text[:start] + 'slow_tac >> FAIL_TAC "proof-step short suffix failure"\n' + text[end:])
 PY
 proof_steps_shorten_edit_log=$tmpdir/proof-steps-shorten-edit.log
-if (cd "$proof_steps_shorten_project" && "$HOLBUILD_BIN" build ATheory) > "$proof_steps_shorten_edit_log" 2>&1; then
-  echo "expected proof-step shortened replay edited build to fail" >&2
-  exit 1
-fi
+expect_failure "$proof_steps_shorten_project" "$proof_steps_shorten_edit_log" build ATheory
 proof_steps_shorten_edit_count=$(wc -c < "$proof_steps_shorten_counter" | tr -d ' ')
 [[ "$proof_steps_shorten_edit_count" = "1" ]] || { echo "proof-step shortened replay reran unchanged slow prefix; count $proof_steps_shorten_edit_count" >&2; exit 1; }
 require_grep "from: failed-prefix checkpoint in shortened_proof_step_replay" "$proof_steps_shorten_edit_log"
@@ -1492,10 +1284,7 @@ fi
 
 # Failed-prefix checkpoints must also be ignored when collecting a full trace.
 trace_failed_prefix_log=$tmpdir/trace-failed-prefix.log
-if (cd "$proof_steps_shorten_project" && "$HOLBUILD_BIN" build --trace-steps ATheory) > "$trace_failed_prefix_log" 2>&1; then
-  echo "expected traced short suffix to fail" >&2
-  exit 1
-fi
+expect_failure "$proof_steps_shorten_project" "$trace_failed_prefix_log" build --trace-steps ATheory
 if grep -q 'from: failed-prefix checkpoint' "$trace_failed_prefix_log"; then
   echo "--trace-steps resumed inside a proof instead of tracing its prefix" >&2
   exit 1
@@ -1533,10 +1322,7 @@ val _ = export_theory();
 SML
 
 proof_steps_resume_first_log=$tmpdir/proof-steps-resume-first.log
-if (cd "$proof_steps_resume_project" && "$HOLBUILD_BIN" build ATheory) > "$proof_steps_resume_first_log" 2>&1; then
-  echo "expected first proof-step Resume proof to fail" >&2
-  exit 1
-fi
+expect_failure "$proof_steps_resume_project" "$proof_steps_resume_first_log" build ATheory
 proof_steps_resume_first_count=$(wc -c < "$proof_steps_resume_counter" | tr -d ' ')
 [[ "$proof_steps_resume_first_count" = "2" ]] || { echo "expected first proof-step Resume run to execute slow prefix twice, got $proof_steps_resume_first_count" >&2; exit 1; }
 require_grep "proof-step resume suffix failure" "$proof_steps_resume_first_log"

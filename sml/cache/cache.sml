@@ -26,6 +26,49 @@ fun remove_unheld_action_lock root key =
     (HolbuildFSCacheBackend.action_lock (filesystem_cache root) key)
 fun action_locks_dir root = HolbuildFSCacheBackend.action_locks_dir (filesystem_cache root)
 fun theory_modules_dir root = Path.concat(root, "theory-modules")
+fun module_store_lease_path store = Path.concat (store, "pin.lock")
+
+fun try_with_module_store_mutation store f =
+  case HolbuildFileLock.try_acquire_removable {path = module_store_lease_path store} of
+      NONE => NONE
+    | SOME lock =>
+        (SOME (f () before HolbuildFileLock.release lock))
+        handle e => (HolbuildFileLock.release lock; raise e)
+
+local
+  val claims = HolbuildSyncSet.create ()
+  val claim = HolbuildSyncSet.try_add claims
+  val unclaim = HolbuildSyncSet.remove claims
+in
+  (* fcntl locks are per process. Claim the path before opening it, since
+     even closing a probe descriptor would drop the writer's lock. *)
+  fun with_module_store_writer store {busy, held} =
+    let
+      val path = Path.concat (store, "writer.lock")
+      val key = Path.mkCanonical (Path.mkAbsolute {path = path, relativeTo = FS.getDir ()})
+    in
+      if not (claim key) then busy ()
+      else
+        case (HolbuildFileLock.try_acquire_path {path = path, obsolete_kind = NONE}
+              handle e => (unclaim key; raise e)) of
+            NONE => (unclaim key; busy ())
+          | SOME lock =>
+              let fun release () = (HolbuildFileLock.release lock; unclaim key)
+              in (held lock handle e => (release (); raise e)) before release () end
+    end
+end
+
+fun try_retire_module_store strict store =
+  let
+    fun retire () =
+      with_module_store_writer store
+        {busy = fn () => NONE,
+         held = fn _ =>
+           let val retired = store ^ ".evicted-" ^ HolbuildTempPath.suffix ()
+           in FS.rename {old = store, new = retired}; SOME retired end}
+  in Option.join (try_with_module_store_mutation store retire) end
+  handle e as HolbuildFileLock.Error _ => if strict then raise e else NONE
+
 fun analysis_dir root = Path.concat(root, "analysis")
 fun action_dir root key = HolbuildFSCacheBackend.action_dir (filesystem_cache root) key
 fun action_manifest root key = HolbuildFSCacheBackend.action_manifest (filesystem_cache root) key
@@ -56,27 +99,13 @@ fun restore_blob root request = HolbuildFSCacheBackend.restore_blob (filesystem_
 fun publish_blob root request = HolbuildFSCacheBackend.publish_blob (filesystem_cache root) request
 fun link_or_copy request = HolbuildFSCacheBackend.link_or_copy request
 
-fun children dir =
-  if not (File.path_exists dir) then []
-  else
-    let
-      val stream = FS.openDir dir
-      fun loop acc =
-        case FS.readDir stream of
-            NONE => rev acc
-          | SOME name =>
-            if name = "." orelse name = ".." then loop acc
-            else loop (Path.concat(dir, name) :: acc)
-      val result = loop [] handle e => (FS.closeDir stream; raise e)
-    in
-      FS.closeDir stream;
-      result
-    end
+fun children_of strict dir =
+  if not (File.entry_exists strict dir) then []
+  else map (fn name => Path.concat (dir, name)) (File.directory_names dir)
+
+val children = children_of false
 
 fun is_link path = FS.isLink path handle OS.SysErr _ => false
-
-fun missing_entry (OS.SysErr (_, SOME err)) = err = Posix.Error.noent
-  | missing_entry _ = false
 
 fun remove_error path msg = Error ("failed to remove cache path: " ^ path ^ ": " ^ msg)
 
@@ -109,7 +138,7 @@ fun is_dir_entry path = not (is_link path) andalso File.is_dir path
    caches. An entry that has already disappeared counts as removed. *)
 fun remove_file path =
   FS.remove path
-  handle e as OS.SysErr (msg, _) => if missing_entry e then () else raise remove_error path msg
+  handle e as OS.SysErr (msg, _) => if File.missing_entry e then () else raise remove_error path msg
 
 fun remove_tree path =
   (check_safe path;
@@ -266,7 +295,7 @@ fun action_modified action_dir =
 
 fun entry_exists path =
   ((ignore (Posix.FileSys.lstat path); true)
-   handle e => if missing_entry e then false else raise e)
+   handle e => if File.missing_entry e then false else raise e)
 
 fun collect_live_actions cutoff root candidates =
   let
@@ -283,7 +312,7 @@ fun collect_live_actions cutoff root candidates =
       in
         (with_manifest_mutation root HolbuildCacheBackend.Stale (fn () => FS.rename {old = action_dir, new = tombstone});
          defer_tree tombstone)
-        handle e => if missing_entry e andalso not (entry_exists action_dir) then () else raise e
+        handle e => if File.missing_entry e andalso not (entry_exists action_dir) then () else raise e
       end
     fun one (action_dir, (candidates, removed)) =
       case action_modified action_dir of
@@ -303,6 +332,23 @@ fun remove_stale_children stage cutoff dir =
     (fn (path, removed) =>
         if stale cutoff path then (defer_tree path; (removed + 1, true)) else (removed, false))
     0
+
+fun remove_stale_module_stores root cutoff =
+  let
+    fun vacate path =
+      (case try_retire_module_store false path of
+           SOME retired => (defer_tree retired; true)
+         | NONE => false)
+      handle e => if File.missing_entry e andalso not (entry_exists path) then true else raise e
+    fun remove path =
+      if is_dir_entry path then vacate path
+      else (remove_file path; true)
+  in
+    gc_stage "theory modules" (children (theory_modules_dir root))
+      (fn (path, count) =>
+        if stale cutoff path andalso remove path then (count + 1, true) else (count, false))
+      0
+  end
 
 fun is_regular_entry path =
   Posix.FileSys.ST.isReg (Posix.FileSys.lstat path) handle OS.SysErr _ => false
@@ -370,12 +416,12 @@ fun sweep_blobs cutoff candidates paths =
     0
 
 fun gc_toolchains cutoff =
-  (gc_toolchain_stage "toolchain-trash" (HolbuildHolSharedCache.toolchain_trash ())
-     (fn (path, ()) => (HolbuildHolSharedCache.remove_unlocked_tree path; ((), true)))
+  (gc_toolchain_stage "toolchain-trash" (HolbuildHolSharedCache.toolchain_trash false)
+     (fn (path, ()) => (HolbuildHolSharedCache.remove_unlocked_tree false path; ((), true)))
      ();
-   gc_toolchain_stage "toolchains" (HolbuildHolSharedCache.toolchain_keys ())
+   gc_toolchain_stage "toolchains" (HolbuildHolSharedCache.toolchain_keys false)
      (fn (k, {removed, busy}) =>
-         case HolbuildHolSharedCache.gc_entry cutoff k of
+         case HolbuildHolSharedCache.gc_entry false (SOME cutoff) k of
              HolbuildHolSharedCache.GcRemoved => ({removed = removed + 1, busy = busy}, true)
            | HolbuildHolSharedCache.GcBusy => ({removed = removed, busy = busy + 1}, false)
            | HolbuildHolSharedCache.GcKept => ({removed = removed, busy = busy}, false))
@@ -482,8 +528,8 @@ fun try_with_lock root f = Option.map (fn lock => with_gc_lock lock f) (try_acqu
 fun try_with_lock_value root f =
   Option.map (fn lock => with_gc_lock_value lock f) (try_acquire_lock root)
 
-fun with_action_publish_lock root key publish skip =
-  HolbuildFSCacheBackend.with_action_publish_lock (filesystem_cache root) key publish skip
+fun with_action_publish_lock strict root key publish skip =
+  HolbuildFSCacheBackend.with_action_publish_lock strict (filesystem_cache root) key publish skip
 
 fun with_action_publish_lock_wait root key publish =
   HolbuildFSCacheBackend.with_action_publish_lock_wait (filesystem_cache root) key publish
@@ -501,7 +547,7 @@ fun collect_root root days gc_lock : gc_counts =
     val cutoff = retention_cutoff days
     val _ = HolbuildFSCacheBackend.reset_growth (filesystem_cache root)
     val tmp = remove_stale_children "tmp" cutoff (tmp_dir root)
-    val modules = remove_stale_children "theory modules" cutoff (theory_modules_dir root)
+    val modules = remove_stale_module_stores root cutoff
     val analysis = remove_stale_children "analysis" cutoff (analysis_dir root)
     val locks = remove_obsolete_action_lock_dirs cutoff (locks_dir root) (gc_lock_path root)
                   (fn () => mark_flat_action_locks_drained gc_lock)

@@ -384,7 +384,7 @@ States remain after later checks. The store evicts a family at a time.
 A marked build replays every proof it runs, so it reports every point; a
 theory served whole from a cache runs no proof and reports none.
 
-Handles print after the states they name are stored, and the build's log ends
+Handles can print while their states are still saving. The build's log ends
 with a block of them (the line `holbuild probe-points:`, the handles, the line
 `holbuild probe-points-end`). With `--remote-exec` the workers store the states
 and upload that log, and the client prints the handles from the logs of the
@@ -565,6 +565,81 @@ Common global options:
   checks before batch export and concurrent reads when fetching published
   theory value modules, which have a separate maximum of 16. Only used with a
   remote cache.
+
+### Calls at a saved proof point
+
+`holbuild call --request FILE --results FILE` runs a compiled solver in a
+fresh HOL process on the state named by a handle from
+`build --probes-may-follow`. Run it in the project that printed the handle
+with its built HOL runtime in the local toolchain cache.
+The solver sees the saved goals and declaration statement. Each result
+appears in the results file as the solver emits it. The request and results
+paths must be regular files. The call creates the results file if needed.
+
+Start the request with `holbuild-call-request-v1`, followed by one field
+per line.
+
+- `handle=` takes the whole tab-separated `holbuild probe-point` line.
+- `file=` and `deps=` name the checked file's SHA-256 and the dependency
+  heap key. They must agree with the handle and its store family.
+- `entry=` names the solver function as `Structure.function`.
+- `arguments=` gives the SHA-256 of the byte string passed to the solver.
+- Each `module=SHA256 NAME` or `data=SHA256 NAME` names a blob in the local
+  cache at `blobs/SHA256`. Names are distinct single path components.
+  The worker copies them under `files/NAME` relative to the solver's working
+  directory and loads the modules in request order.
+- `cores=` is the solver's core budget, defaulting to 1. `limits=` is the
+  solver's own limit string, defaulting to empty. The entry can read them
+  with `HolbuildCall.cores ()` and `HolbuildCall.limits ()`.
+- Optional `wall=` gives a positive whole number of seconds, including waits
+  for the save and for memory. If absent, the solver's own limits apply.
+- `invocation=` gives an ID copied to the results file.
+
+The entry has type `HolbuildCall.input -> unit` from `sml/call_runtime.sml`.
+
+```sml
+type goal = {goal : Abbrev.goal, focused : bool}
+type result = {checked : bool, text : string}
+type input =
+  {goals : goal list, statement : Abbrev.goal, arguments : string,
+   emit : result -> unit}
+```
+
+`focused` marks the goals the saved step applies to. Compile the entry
+against the same HOL base as the saved point. When using
+`PolyML.SaveState.saveDependentModule`, include the base state's ID from
+`PolyML.SaveState.showHierarchyWithIds ()` as a dependency with an empty
+path. That lets the module share the loaded kernel's term types. Use
+`checked = true` only for a result the solver checked. `emit` returns after the
+call has written and synced the record to the results file.
+
+Each result frame consists of `TAG LENGTH`, a newline, and exactly `LENGTH`
+payload bytes. The first frame is `invocation`. Solver frames use
+`candidate` or `checked`. The last frame uses `status` with one of these
+payloads.
+
+- `completed` when the entry returned. This is the only zero exit status.
+- `cancelled` on SIGTERM, `interrupted` on SIGINT, or `limit` on wall expiry.
+- `unavailable WHY` when the named generation never saved a state or its
+  saved hierarchy or theory modules are missing, or the current HOL
+  executable cannot restore the hierarchy.
+- `failed WHY` when the runtime could not start, the solver raised, or HOL exited early.
+
+A call waits while the saver has marked the named generation as pending.
+It opens the exact saved hierarchy once the ready record appears. If the
+save ends without a ready record the call returns `unavailable`. A stop
+interrupts the solver and continues draining complete frames. After a
+two-second grace period it kills any remaining writers. The call writes
+the final status after draining and retains the checkpoint lease until
+its process group has finished. On macOS a helper that leaves the process
+group must keep its inherited file descriptors open until it exits.
+
+The command record uses `"kind":"call"` and includes the timings for finding
+the state, waiting for the save, pinning the hierarchy, memory admission,
+starting HOL, loading modules, entering the solver, and writing the first
+and last results. It defaults to `RESULTS.command.json`. Use separate paths
+for the request, results, command record, and any timing log. A second call
+using the same results file fails while the first holds it open.
 
 ### Offline builds
 
@@ -906,7 +981,9 @@ allow_empty = false
 - `exclude` removes concrete package-root-relative paths from discovery; a
   directory entry excludes its subtree, and a file entry excludes just that file.
 - `exclude_globs` removes package-root-relative glob matches from discovery.
-  Put patterns containing `*` or `?` in `exclude_globs`. The `exclude` field rejects them.
+  For backwards compatibility, glob patterns in `exclude` are accepted with a
+  deprecation warning and treated as `exclude_globs`; new manifests should use
+  the explicit field.
 - `roots` are the default entry points when `holbuild build` is run with no
   target. Entries may be logical names (`MainTheory`), package-root-relative
   source paths, or `@name` build group references. Logical-name and source-path
@@ -2184,13 +2261,13 @@ Here `lines` joins the records with newlines and ends with a newline.
 The output records are `theory-file <path> <digest>` for each dependency's
 `.dat` and then each dependency's `.sig`, `.sml`, `.ui` and `.uo`, followed
 by `library <path> <sha256>` and `lib <target> <stem> <suffix> <loads...>`
-records from the spec. A `.dat`
-uses the digest from its generated theory source, or its SHA-1 if that
-digest is unavailable. The other files use SHA-256. An edit that leaves
-these records unchanged keeps the same entry. If the worker cannot compute
-early cutoff, it uses the input-based `deps-key` from the spec. The digest
-includes paths under the action root, so workers use the same action-root
-path to share an entry.
+records from the spec. Theory paths are relative to the action root. A
+`.dat` uses the digest from its generated theory source, or its SHA-1 if
+that digest is unavailable. The other files use SHA-256, with the action
+root prefix stripped from lines in `.ui` and `.uo` files before hashing.
+An edit that leaves these records unchanged keeps the same entry. If the
+worker cannot compute early cutoff, it uses the input-based `deps-key`
+from the spec.
 
 The worker keeps the entry's files in its host store
 (`<cache root>/checkpoint-store`), so it fetches each from the remote cache
@@ -2570,6 +2647,9 @@ the latter is taken even when N others wait. The coordinator doesn't know
 whether such a theory can build pipelined; one that can't (a build target
 that saves theorem checkpoints, or one with extra outputs) waits for its
 parents' final outputs without counting against N.
+When a pipelined parent falls back to building with proofs in place, its
+worker withdraws the outline. The coordinator releases the speculative
+leases below it and returns that work to the ordinary speculative limit.
 
 `build --remote-exec URL` hands the theories the remote cache lacks, and
 that aren't already built here, to a remote-execution coordinator, which runs them on its workers with
@@ -2940,6 +3020,23 @@ cleanup and the action/blob scan, which can take minutes on a large cache. Like
 `--max-checkpoints-gb` applies only to project cleanup and is ignored with
 `--cache-only` or `--toolchains-only`.
 
+`gc --cache-only --cache-limit-gb N [--cache-min-free-gb M]` sweeps the cache
+to an N GiB size cap, and optionally to M GiB of free disk space, instead of
+applying the retention period, so it takes no `--retention-days`. The size
+counts the checkpoint store, HOL toolchains and retired ones awaiting removal,
+cache entries and blobs, theory modules, and an unlinked `checkpoints`
+directory. Git mirrors and checkouts, analysis results and temporary files
+don't count. It first evicts retired and unused toolchains,
+checkpoints, checkpoint stores and theory modules, oldest first. Only if a
+bound is still unmet does it evict local cache entries: blobs no entry names
+that are over five minutes old, then entries oldest first, keeping those a live
+build depends on for last, then younger unnamed blobs, which may still be
+arriving. It
+skips anything with a busy lease and stops once both bounds hold. It fails if it cannot
+measure the cache, an eviction fails, or a bound stays unmet. A symlinked
+`checkpoints` directory is left out, since it can belong to a worker holding
+another cache's action lock.
+
 ### Running scripts on remote workers
 
 `run-action --remote-exec URL` runs a script in the context of each target on
@@ -3088,7 +3185,6 @@ a cache GC, `project_builds` the theories built, restored or exported that
 trigger a project GC; the values shown are the defaults. The cache thresholds
 come from the configuration of the project the command runs in, or the
 defaults outside a project. Local `exclude` and `exclude_globs` apply only to the root package.
-Put local wildcard patterns in `exclude_globs`.
 Dependency discovery is controlled by each dependency's committed manifest.
 
 `[overrides.NAME]` maps a declared dependency to local workstation source. Use
@@ -3141,6 +3237,8 @@ sizes, and `exec-action-share-heaps` checks that restored states are linked
 from the checkpoint store. The large-cache checks run in `verified-module-record`
 and `gc`. The `deps-heap-modules` case also checks large-cache behavior when
 `HOLBUILD_TEST_REQUIRE_THEORY_MODULES=1`.
+The `exec-action-pipeline` case starts a remote-exec worker and needs Python
+3.12 or newer as `python3`.
 The `bounded-writes` case needs OpenSSL 3's `libcrypto` to exercise the
 in-memory copy path for its test blob.
 

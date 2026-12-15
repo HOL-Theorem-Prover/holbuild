@@ -1,9 +1,14 @@
-structure HolbuildVersion =
+structure HolbuildVersion : sig
+  exception Error of string
+  val all_digits: string -> bool
+  val require_at_least: string -> unit
+  val version: string
+end =
 struct
 
 exception Error of string
 
-val version = "0.15.71"
+val version = "0.15.74"
 
 type semver = {major : int, minor : int, patch : int}
 

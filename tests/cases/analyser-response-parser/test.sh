@@ -8,9 +8,20 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
-cleanup() { rm -rf "$tmpdir"; }
-trap cleanup EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 use_case_cache "$tmpdir/cache"
+
+cat > "$tmpdir/analyser" <<'SH'
+#!/usr/bin/env bash
+while [[ $# -gt 1 && $1 != --response ]]; do shift; done
+[[ $1 == --response ]] || exit 2
+if [[ ! -f "$ANALYSER_RESPONSE_TEST_TMP/span-response.txt" ]]; then
+  echo "missing span response" >&2
+  exit 2
+fi
+cp "$ANALYSER_RESPONSE_TEST_TMP/span-response.txt" "$2"
+SH
+chmod +x "$tmpdir/analyser"
 
 cat > "$tmpdir/analyser-response-parser-test.sml" <<'SML'
 val root =
@@ -23,7 +34,8 @@ val tmp =
     | NONE => raise Fail "ANALYSER_RESPONSE_TEST_TMP not set";
 
 val _ = OS.FileSys.chDir root;
-use "sml/holbuild-script.sml";
+use "tests/lib/analyser-prerequisites.sml";
+use "sml/project/dependencies.sml";
 
 structure D = HolbuildDependencies
 structure P = HolbuildAnalysisProtocol
@@ -35,27 +47,6 @@ fun parse_response path requested =
 fun fail message = (TextIO.output (TextIO.stdErr, message ^ "\n");
                     OS.Process.exit OS.Process.failure)
 fun assert message condition = if condition then () else fail message
-
-val empty_tactic_boundary =
-  ["boundary", "theorem", "marker", "marker", "29", "64", "64", "64", "64",
-   P.encode_proof_attrs [], "prefix", "false", ""]
-val _ = assert "recovered boundary retains its empty tactic field"
-  (P.split (P.join empty_tactic_boundary) = empty_tactic_boundary)
-val _ = assert "empty recovered tactic can be read"
-  (#tactic_text (HolbuildTheorySpans.parse_boundary
-    (P.split (P.join empty_tactic_boundary))) = "")
-
-fun reject_invalid_in_local parse fields =
-  (parse (P.split (P.join fields)); fail "invalid in_local was accepted")
-  handle HolbuildTheoryCheckpoints.Error msg =>
-    assert "invalid in_local error" (String.isSubstring "bad analyser in_local" msg)
-
-val _ = reject_invalid_in_local HolbuildTheorySpans.parse_boundary
-  ["boundary", "theorem", "marker", "marker", "29", "64", "64", "64", "64",
-   P.encode_proof_attrs [], "prefix", "truex", ""]
-val _ = reject_invalid_in_local HolbuildTheorySpans.parse_termination
-  ["termination", "marker", "marker", "1", "64", "64", "5", "20", "30",
-   "50", "marker n = n", "truex", "simp []", "marker_ind", ""]
 
 fun join (a, b) = OS.Path.concat(a, b)
 
@@ -178,13 +169,16 @@ val _ =
 val _ = print "analyser response parser unit tests passed\n"
 SML
 
-ANALYSER_RESPONSE_TEST_TMP="$tmpdir" "${HOLBUILD_POLY:-poly}" \
+ANALYSER_RESPONSE_TEST_TMP="$tmpdir" "${HOLBUILD_POLY:-poly}" -q --error-exit \
   < "$tmpdir/analyser-response-parser-test.sml" \
   > "$tmpdir/analyser-response-parser-test.log" 2>&1 || {
     cat "$tmpdir/analyser-response-parser-test.log" >&2
     exit 1
   }
 grep -q "analyser response parser unit tests passed" "$tmpdir/analyser-response-parser-test.log"
+
+(cd "$HOLBUILD_ROOT" && ANALYSER_RESPONSE_TEST_TMP="$tmpdir" \
+  "${HOLBUILD_POLY:-poly}" -q --error-exit --script "$SCRIPT_DIR/spans.sml")
 
 project=$tmpdir/project
 write_simple_project "$project" analyser-response-parser

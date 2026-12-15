@@ -231,15 +231,7 @@ CLAIM_CANDIDATES = sa.select(
 _LOCKED_ACTION_ROW = sa.text(f"""
 SELECT input_key, spec_sha256, theory, critical_depth, batch_id, class AS action_class, ready_at, last_claimed_at,
 (SELECT check_mark FROM batches WHERE id = actions.batch_id) AS check_mark,
-(SELECT checkout FROM batches WHERE id = actions.batch_id) AS checkout,
-CASE WHEN class = 'build' AND critical_depth > 0 AND last_claimed_at IS NULL THEN (
-    SELECT CAST(extract(epoch FROM now() - CASE
-        WHEN count(*) = 0 THEN (SELECT created_at FROM batches WHERE id = actions.batch_id)
-        WHEN count(p.finished_at) = count(*) THEN max(p.finished_at)
-    END) AS double precision)
-    FROM edges e JOIN actions p ON p.batch_id = e.batch_id AND p.input_key = e.parent_key
-    WHERE e.batch_id = actions.batch_id AND e.input_key = actions.input_key
-) END AS ready_s
+(SELECT checkout FROM batches WHERE id = actions.batch_id) AS checkout
 FROM actions
 WHERE batch_id = :batch_id AND state = 'ready' AND class = :class AND tier = :tier
 AND (class = 'run' OR (input_key, spec_sha256) NOT IN {LEASED_SPECS})
@@ -250,14 +242,34 @@ LIMIT 1 FOR UPDATE SKIP LOCKED
 _claim_action = _LOCKED_ACTION_ROW.columns(
     _candidate_key, _candidate_spec, sa.column("theory", r.string), r.action_depth, _candidate_batch,
     sa.column("action_class", r.string), _candidate_ready, r.action_last_claimed, _candidate_mark, r.batch_checkout,
-    sa.column("ready_s", sa.Float),
 ).subquery("locked_action")
+# Read only the winning action's parents. OFFSET 0 keeps the parent lookup keyed.
+_parent_result = sa.select(r.action_finished).where(
+    r.action_batch == r.edge_batch, r.action_key == r.edge_parent,
+).correlate(r.edges).offset(0).lateral()
+_parent_finished = r.alias_column(_parent_result, r.action_finished)
+_parent_count = sa.func.count()
+_claim_batch = r.alias_column(_claim_action, _candidate_batch)
+_claim_key = r.alias_column(_claim_action, _candidate_key)
+_batch_created = sa.select(r.batch_created).where(r.batch_id == _claim_batch).correlate(_claim_action).scalar_subquery()
+_ready_since = sa.select(sa.case(
+    (_parent_count == 0, _batch_created),
+    (sa.func.count(_parent_finished) == _parent_count, sa.func.max(_parent_finished)),
+)).select_from(r.edges.join(_parent_result, sa.true())).where(
+    r.edge_batch == _claim_batch, r.edge_child == _claim_key,
+).correlate(_claim_action).scalar_subquery()
+
+_claim_is_build = _claim_action.c.action_class == sa.literal_column("'build'")
 CLAIM_ACTION = sa.select(
     _claim_action,
+    sa.case((
+        _claim_is_build & (_claim_action.c.critical_depth > 0) & _claim_action.c.last_claimed_at.is_(None),
+        sa.extract("epoch", sa.func.now() - _ready_since).cast(sa.Double[float]()),
+    )).label("ready_s"),
     sa.case(
-        (_claim_action.c.action_class == sa.literal_column("'build'"), claimable_time(
-            r.alias_column(_claim_action, _candidate_ready), r.alias_column(_claim_action, _candidate_batch),
-            r.alias_column(_claim_action, _candidate_key), r.alias_column(_claim_action, _candidate_spec),
+        (_claim_is_build, claimable_time(
+            r.alias_column(_claim_action, _candidate_ready), _claim_batch,
+            _claim_key, r.alias_column(_claim_action, _candidate_spec),
         )),
         else_=_claim_action.c.ready_at,
     ).label("claimable_at"),
@@ -399,11 +411,8 @@ WITH RECURSIVE {outlines}walk(batch_id, root, input_key, distance, generation, o
 # ``remaining_deps``. An action's generation is its longest chain of running actions claimed ahead and without an
 # outline, down from one of generation 0: one that waits for no parent or published its outline. Candidates of the same
 # depth whose unfinished parents all published their outline come first, since they start at once. CLAIM_AHEAD_ACTION
-# checks the rule itself under the batch's lock. Every read is by key, whatever the planner guesses of a batch inserted
-# since its last statistics: the few actions waiting ahead are read once with their parents, which the generations are
-# matched against; each running parent's children are read from its edges; and each child's row is read alone. A join of
-# the children with actions was once planned per waiting action of every batch, rereading all the children for each:
-# seconds per read when a large batch arrived.
+# checks the rule itself under the batch's lock. Keep the waiting-state predicate outside the child lookup so a
+# fresh batch cannot cause a scan per child.
 AHEAD_CANDIDATES = sa.text(f"""
 WITH RECURSIVE outlined AS MATERIALIZED ({OUTLINED_LEASES}), capped AS MATERIALIZED (
     SELECT b.id, b.priority, (
@@ -431,26 +440,28 @@ WITH RECURSIVE outlined AS MATERIALIZED ({OUTLINED_LEASES}), capped AS MATERIALI
     FROM generations g JOIN waiting_ahead w ON w.batch_id = g.batch_id AND g.input_key = ANY(w.parents)
     WHERE CAST(:depth AS integer) IS NULL OR g.generation < :depth
 ), running AS MATERIALIZED (
-    SELECT batch_id, input_key FROM generations GROUP BY batch_id, input_key
+    SELECT batch_id, input_key, (batch_id, input_key) IN (SELECT batch_id, input_key FROM outlined) AS outlined
+    FROM generations GROUP BY batch_id, input_key
     HAVING CAST(:depth AS integer) IS NULL OR max(generation) < :depth
 ), children AS MATERIALIZED (
-    SELECT r.batch_id, count(*) AS running_parents,
-    count(*) FILTER (WHERE (r.batch_id, r.input_key) IN (SELECT batch_id, input_key FROM outlined)) AS outlined_parents, (
-        SELECT a FROM actions a WHERE a.batch_id = r.batch_id AND a.input_key = e.input_key
-    ) AS a
-    FROM running r CROSS JOIN LATERAL unnest(ARRAY(
+    SELECT r.batch_id, e.input_key, count(*) AS running_parents, bool_and(r.outlined) AS outlined
+    FROM running r CROSS JOIN LATERAL (
         SELECT e.input_key FROM edges e WHERE e.batch_id = r.batch_id AND e.parent_key = r.input_key
-    )) AS e(input_key)
+        OFFSET 0
+    ) AS e
     GROUP BY r.batch_id, e.input_key
 )
-SELECT (c.a).batch_id, (c.a).input_key, (c.a).tier, b.priority, (c.a).critical_depth, (c.a).descendant_count,
-    c.outlined_parents = c.running_parents AS outlined, (c.a).spec_sha256
+SELECT c.batch_id, c.input_key, a.tier, b.priority, a.critical_depth, a.descendant_count, c.outlined, a.spec_sha256
 FROM children c JOIN ahead_batches b ON b.id = c.batch_id
-WHERE (c.a).state = 'waiting' AND (c.a).class = 'build' AND (c.a).ahead <> 'abandoned'
-AND (c.a).remaining_deps = c.running_parents AND (b.under_cap OR c.outlined_parents = c.running_parents)
-AND ((c.a).input_key, (c.a).spec_sha256) NOT IN {LEASED_SPECS}
-ORDER BY b.priority DESC, (c.a).critical_depth DESC, (c.a).descendant_count DESC,
-    c.outlined_parents = c.running_parents DESC, (c.a).theory, (c.a).input_key
+CROSS JOIN LATERAL (
+    SELECT a.state, a.tier, a.critical_depth, a.descendant_count, a.spec_sha256, a.theory
+    FROM actions a WHERE a.batch_id = c.batch_id AND a.input_key = c.input_key
+    AND a.class = 'build' AND a.ahead <> 'abandoned' AND a.remaining_deps = c.running_parents
+    OFFSET 0
+) AS a
+WHERE a.state = 'waiting'
+AND (c.input_key, a.spec_sha256) NOT IN {LEASED_SPECS}
+ORDER BY b.priority DESC, a.critical_depth DESC, a.descendant_count DESC, c.outlined DESC, a.theory, c.input_key
 """)
 
 # Lock the best of a batch's candidates ``keys`` of ``tier`` that may still be claimed ahead, but not one whose key
@@ -540,45 +551,25 @@ RETURNING c.remaining_deps
 """)
 
 
-# Revoke the leases of the running actions claimed ahead of one of :keys, and of those claimed ahead of them, sending
-# them back to waiting without the attempt counting. Their parents went back to waiting, so they could only wait out
-# their limit, holding a worker and a slot of the cap; when a parent is re-queued, its outputs they may have taken are
-# gone too. They gave up nothing themselves, so they aren't abandoned: once their unfinished parents run again they
-# may be claimed ahead again, or the rest of a long chain would be built one link at a time after a single retry
-# above it. Each revoke costs the ancestor that went back to waiting an attempt or an interruption, or abandons it.
-# An action claimed ahead of :keys has one as a parent, or one any number of generations up across parents that were
-# claimed ahead too, running or since done (an action keeps ``ahead`` once done): not only ``ahead_depth`` of them,
-# since parents that finish before their own parents make their children generation 0, and the children's claims
-# ahead then reach further up. The walk keeps no distance, so it reaches each ancestor once whatever the number of
-# paths to it. The batch's few running actions claimed ahead are read first and each is tested by its edges, so the
-# statement reads no more than those whatever the planner guesses of a batch inserted since its last statistics; a
-# join here would be planned over all the batch's edges.
+# A retry or requeue revokes running ahead descendants without counting their attempts. A done ahead action
+# still connects the path. A root is eligible for revocation only when reached as a descendant of another root.
 REVOKE_AHEAD = sa.text("""
-WITH RECURSIVE ahead_running AS MATERIALIZED (
-    SELECT a.batch_id, a.input_key, ARRAY(
-        SELECT e.parent_key FROM edges e WHERE e.batch_id = a.batch_id AND e.input_key = a.input_key
-    ) AS parents
-    FROM actions a WHERE a.batch_id = :batch_id AND a.state = 'running' AND a.ahead = 'ahead'
-), revoked(input_key) AS (
-    SELECT c.input_key FROM ahead_running c WHERE EXISTS (
-        WITH RECURSIVE up(input_key) AS (
-            SELECT parent_key FROM unnest(c.parents) AS parent_key
-            UNION
-            SELECT e.parent_key FROM up u
-            CROSS JOIN LATERAL unnest(ARRAY(
-                SELECT e.parent_key FROM edges e WHERE e.batch_id = c.batch_id AND e.input_key = u.input_key
-            )) AS e(parent_key)
-            WHERE (
-                SELECT p.ahead FROM actions p WHERE p.batch_id = c.batch_id AND p.input_key = u.input_key
-            ) = 'ahead'
-        )
-        SELECT 1 FROM up WHERE input_key = ANY(CAST(:keys AS text[]))
-    )
+WITH RECURSIVE descendants(input_key, running) AS (
+    SELECT input_key, false FROM unnest(CAST(:keys AS text[])) AS k(input_key)
     UNION
-    SELECT c.input_key FROM revoked r CROSS JOIN ahead_running c WHERE r.input_key = ANY(c.parents)
+    SELECT child.input_key, a.state = 'running'
+    FROM descendants p CROSS JOIN LATERAL (
+        SELECT e.input_key FROM edges e
+        WHERE e.batch_id = :batch_id AND e.parent_key = p.input_key OFFSET 0
+    ) child
+    CROSS JOIN LATERAL (
+        SELECT a.state FROM actions a
+        WHERE a.batch_id = :batch_id AND a.input_key = child.input_key AND a.ahead = 'ahead' OFFSET 0
+    ) a
 ), unleased AS (
     UPDATE actions SET state = 'waiting', ahead = 'no', attempts = attempts - 1, ready_at = NULL
-    WHERE batch_id = :batch_id AND input_key = ANY(ARRAY(SELECT input_key FROM revoked)) RETURNING input_key, spec_sha256, class AS action_class
+    WHERE batch_id = :batch_id AND input_key = ANY(ARRAY(SELECT input_key FROM descendants WHERE running))
+    RETURNING input_key, spec_sha256, class AS action_class
 ), ended AS (
     DELETE FROM leases WHERE batch_id = :batch_id AND input_key = ANY(ARRAY(SELECT input_key FROM unleased))
     RETURNING input_key, attempt_token,

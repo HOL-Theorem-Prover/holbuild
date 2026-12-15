@@ -10,7 +10,7 @@ local
   structure Scheduling = HolbuildBuildExecScheduling
   structure Remote = HolbuildBuildExecRemoteClient
   structure Inputs = HolbuildBuildExecWorkerInputs
-  structure WorkerCache = HolbuildBuildExecWorkerCache
+  structure CacheMaintenance = HolbuildCacheMaintenance
   structure Diagnostics = HolbuildBuildExecWorkerDiagnostics
   structure Shared = HolbuildBuildExecSharedCheckpoints
   structure Run = HolbuildBuildExecWorkerRun
@@ -106,6 +106,11 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     val _ = HolbuildActionSandbox.enable (root, checkpoint_root)
     val _ = HolbuildActionSandbox.result_file :=
               Option.map (fn file => if OS.Path.isAbsolute file then file else OS.FileSys.getDir () ^ "/" ^ file) result_file
+    fun withdraw_outline () =
+      Option.app (fn file =>
+        if Checkpoints.file_exists (file ^ ".outline") then Base.write_text (file ^ ".outline-withdrawn") ""
+        else ()) (!HolbuildActionSandbox.result_file)
+      handle Base.Error msg => Base.warn ("could not mark the outline withdrawn: " ^ msg)
     val input_key = ref ""
     val target = ref ("", "")
     val peak = ref NONE
@@ -516,9 +521,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       let
         val file_bytes =
           Shared.Checked.with_slot cache checkout identity (fn slot =>
-            Option.getOpt (Shared.Checked.with_retained_paths slot WorkerCache.retained_bytes, 0))
+            Option.getOpt (Shared.Checked.with_retained_paths slot CacheMaintenance.retained_bytes, 0))
           handle e => (Base.warn ("could not measure the retained checked index: " ^ General.exnMessage e); 0)
-        val host_bytes = WorkerCache.checked_store_bytes cache
+        val host_bytes = CacheMaintenance.checked_store_bytes cache
       in
         phases := ("keptfilebytes", Position.toLarge file_bytes) ::
                   ("kepthostbytes", Position.toLarge host_bytes) ::
@@ -746,7 +751,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           pipeline andalso #pipeline spec andalso not forced andalso not (#probe_points spec) andalso null (#extra_outputs spec) andalso
           not (#check_only spec) andalso
           LocalBuild.has_context_tactics tc
-        val _ = base_loaded := Run.base_loaded_modules tc
+        val _ = phase "baseload" (fn () =>
+          base_loaded := Run.base_loaded_modules
+            {check_cancelled = check_cancelled, record_phase = fn entry => phases := entry :: !phases} tc)
       in
         if forced orelse null ahead_parents then run_plain spec tc forced pipelined else run_ahead spec tc pipelined
       end
@@ -760,7 +767,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         in
           if heap_exhaustion orelse kind = Inputs.ProofFailure orelse
              kind = Inputs.TacticTimeoutFailure orelse kind = Inputs.ScriptFailure then
-            (HolbuildStatus.message_stderr ("holbuild: pipeline: building plain: " ^ msg ^ "\n");
+            (withdraw_outline ();
+             HolbuildStatus.message_stderr ("holbuild: pipeline: building plain: " ^ msg ^ "\n");
              phases := ("fallback", 1) :: !phases;
              if heap_exhaustion then phases := ("fallbackmemory", 1) :: !phases else ();
              fallback := SOME msg;
@@ -789,7 +797,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val cone_record = if cone_records andalso light_hydrate then Option.map (Run.cone_record_path cache root tc) (#deps_bundle spec) else NONE
         val generation = Option.mapPartial (fn _ => Run.cone_generation cache) cone_record
         fun mark_cone_phase name = phases := (name, 1) :: !phases
-        fun mark_cone_bundle () = Option.app (WorkerCache.note_cone_bundle cache) (#deps_bundle spec)
+        fun mark_cone_bundle () = Option.app (CacheMaintenance.note_cone_bundle cache) (#deps_bundle spec)
         val known_cone =
           case (cone_record, generation) of
               (SOME path, SOME settled) =>
@@ -1112,7 +1120,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             | lines => lines
         val cone =
           Run.spec_cone_cutoff
-            {dep_hashes = Run.resident_hashes snapshots,
+            {dep_hashes = Run.resident_hashes root snapshots,
              skip_loaded = {base_loaded = !base_loaded, follow = true, known_manifest = known_manifest}}
             root spec
       in
@@ -1150,7 +1158,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                   val installed = Inputs.Resident.snapshot (!resident)
                   fun recompute () =
                     Option.map #deps_key (Run.spec_early_cutoff_with
-                      {dep_hashes = Run.resident_hashes [installed],
+                      {dep_hashes = Run.resident_hashes root [installed],
                        skip_loaded = {base_loaded = !base_loaded, follow = true,
                          known_manifest = Inputs.resident_manifests root (Inputs.theory_spec_deps spec) [installed]}}
                       root spec)
@@ -1182,11 +1190,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         fun file name = OS.Path.concat (outline_snapshot, name)
         val _ = Modules.snapshot_outline stage logical outline_snapshot
         val dat = file (logical ^ ".dat")
-        val _ = Actions.read_dat_parent_hashes dat
-        val published_sml = file "published.sml"
-        val _ = Base.copy_rewriting_path {src = file (logical ^ ".sml"), dst = published_sml,
-                                     replacements = Checkpoints.stage_dat_replacements stage logical
-                                                      (#data_path (Actions.action_outputs root action))}
+        val dat_parents = Actions.read_dat_parents dat
+        val sml = file (logical ^ ".sml")
+        val sml_text = Base.read_text sml
         val metadata =
           Cache.read_generated_load_metadata {parents_report = file "holbuild-theory-parents.txt",
                                         mldeps_report = file "holbuild-theory-mldeps.txt"}
@@ -1194,7 +1200,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         (* An entry left from an earlier outline would stay in its place. *)
         HolbuildCache.remove_action cache HolbuildCacheBackend.OutlinePublish key;
         Cache.publish_theory_cache (Cache.cache_warning_subject logical (#source_file action)) key (ProofSetup.tactic_timeout policy)
-          (file (logical ^ ".sig")) published_sml dat NONE [] metadata;
+          (file (logical ^ ".sig")) {path = sml, text = sml_text}
+          {path = dat, parents = dat_parents} NONE [] metadata;
         let val manifest = Inputs.local_entry_manifest key
         in
           ignore (Inputs.upload_entry_blobs remote (fn _ => false) manifest);
@@ -1935,8 +1942,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                else ())
           in
             record (base ^ ".dat") (Checkpoints.hol_dat_hash (staged ^ ".dat"));
-            List.app (fn suffix => record (base ^ suffix) (HolbuildHash.file_sha256 (staged ^ suffix)))
-              [".sig", ".sml", ".ui", ".uo"];
+            List.app (fn suffix => record (base ^ suffix) (Base.dependency_file_hash root (staged ^ suffix)))
+              Inputs.Resident.hashed_suffixes;
             List.app copy [".dat", ".sig", ".sml", ".tr.gz"]
           end
         fun arrive_from dir ({stem, key, ...} : {target : string, stem : string, key : string}) =
@@ -2143,7 +2150,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     fun sweep checkpoint_root refresh =
       let val {limit_bytes, reserve_bytes, min_free_bytes} = cache_cap
       in
-        WorkerCache.enforce_worker_cache_cap
+        HolbuildBuildExecWorkerCache.enforce_cache_cap
           {cache = cache, checkpoint_root = checkpoint_root, limit_bytes = limit_bytes,
            reserve_bytes = reserve_bytes, min_free_bytes = min_free_bytes, refresh = refresh}
       end
@@ -2261,7 +2268,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       in
         (failure, t0, writer)
       end
-    val (failure, t0, writer) = WorkerCache.with_action_root_lock cache run_locked
+    val (failure, t0, writer) = HolbuildCacheMaintenance.with_action_root_lock cache run_locked
     val _ = close_record_locks ()
     (* "busy" means an earlier action still holds the post-result lock.
        "cancelled" means the worker stopped this action. "unscheduled" means no

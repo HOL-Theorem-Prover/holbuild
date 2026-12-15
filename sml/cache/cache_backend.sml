@@ -108,7 +108,7 @@ sig
   (* The generation bumps this process made, by cause, in first-bump order. *)
   val manifest_bumps : unit -> (HolbuildCacheBackend.manifest_bump * int) list
   val touch_action : t -> string -> unit
-  val with_action_publish_lock : t -> string -> (unit -> 'a) -> (unit -> 'a) -> 'a
+  val with_action_publish_lock : bool -> t -> string -> (unit -> 'a) -> (unit -> 'a) -> 'a
   (* Waits for a concurrent publisher before running the callback. *)
   val with_action_publish_lock_wait : t -> string -> (unit -> 'a) -> 'a
   (* put_action, which skips the put (Skipped) unless FITS (), asked under

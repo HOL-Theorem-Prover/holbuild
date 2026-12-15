@@ -605,11 +605,11 @@ fun output_digest_parts toolchain_key plan node =
   let
     (* HOL's loader reads the remapped copies, which are separate files. *)
     fun with_remapped files =
-      files @ map (fn (role, path) => ("remapped " ^ role, Base.hfs_remapped_path path)) files
+      files @ map (fn (role, path, owner) => ("remapped " ^ role, Base.hfs_remapped_path path, owner)) files
+    fun owner path package_relative loads = SOME {path = path, package_relative = package_relative, loads = loads}
     val extras =
-      ListPair.zip (map (fn declaration => "extra " ^ declaration)
-                        (Base.source_extra_output_declarations plan node),
-                    Base.source_extra_output_paths plan node)
+      ListPair.map (fn (declaration, path) => ("extra " ^ declaration, path, NONE))
+        (Base.source_extra_output_declarations plan node, Base.source_extra_output_paths plan node)
   in
     case #kind (HolbuildBuildPlan.source_of node) of
         HolbuildSourceIndex.TheoryScript =>
@@ -618,55 +618,86 @@ fun output_digest_parts toolchain_key plan node =
             val trace_path = Base.drop_suffix ".dat" data_path ^ ".tr.gz"
           in
             ([], with_remapped
-                   ([("dat", data_path), ("sig", sig_path), ("sml", sml_path),
-                     ("ui", theory_ui), ("uo", theory_uo)] @
-                    (if Storage.file_exists trace_path then [("trace", trace_path)] else [])) @
+                   ([("dat", data_path, NONE), ("sig", sig_path, NONE), ("sml", sml_path, NONE),
+                     ("ui", theory_ui, owner sig_path NONE (fn () => [])),
+                     ("uo", theory_uo, owner sml_path NONE (fn () => []))] @
+                    (if Storage.file_exists trace_path then [("trace", trace_path, NONE)] else [])) @
                  extras)
           end
       | _ =>
-          (["self " ^ HolbuildBuildPlan.self_input_key plan
-                        (fn _ => policy_config_lines no_checkpoint_policy) toolchain_key node],
-           with_remapped (map (fn path => ("object", path)) (#objects (Base.source_artifacts node))) @
-           extras)
+          let
+            val source = Base.source_file node
+            val relative = HolbuildBuildPlan.relative_path node
+            fun loads from () =
+              map Base.load_name
+                (Base.ordered_loads plan from Base.load_stem (HolbuildBuildPlan.direct_project_deps plan from))
+            fun signature_path path = Path.base path ^ ".sig"
+            val sig_source = signature_path source
+            fun signature_loads () =
+              case List.find (fn candidate => Base.source_file candidate = sig_source)
+                     (HolbuildBuildPlan.lookup plan (Base.logical_name node)) of
+                  SOME signature_node => loads signature_node ()
+                | NONE => []
+            fun object path =
+              let
+                val source_owner =
+                  if Base.has_suffix ".ui" path then owner sig_source (SOME (signature_path relative)) signature_loads
+                  else owner source (SOME relative) (loads node)
+              in
+                ("object", path, source_owner)
+              end
+          in
+            (["self " ^ HolbuildBuildPlan.self_input_key plan
+                          (fn _ => policy_config_lines no_checkpoint_policy) toolchain_key node],
+             with_remapped (map object (#objects (Base.source_artifacts node))) @ extras)
+          end
   end
 
-(* The SHA-256 of each of PATHS, hashed in chunks run side by side: the
-   files are often out of the page cache, and a single process would wait for
-   each read in turn. *)
-fun files_sha256_in_parallel paths =
+(* Files are often out of the page cache, so parallel reads avoid waiting for each in turn. *)
+fun files_sha256_in_parallel root files =
   let
-    fun chunks [] = []
-      | chunks paths =
-          let val n = Int.min (256, length paths)
-          in List.take (paths, n) :: chunks (List.drop (paths, n)) end
-    val chunks = chunks paths
+    fun binary (_, _, owner) = not (Option.isSome owner)
+    fun hash_chunk files =
+      let
+        val hashes = HolbuildHash.files_sha256 (map #2 (List.filter binary files))
+        fun add ((_, path, SOME owner), (hashes, result)) =
+              (hashes, Base.load_manifest_hash root (SOME owner) (Base.read_text path) :: result)
+          | add (_, (hashes, result)) = (tl hashes, hd hashes :: result)
+      in
+        rev (#2 (List.foldl add (hashes, []) files))
+      end
+    fun chunks [] _ = []
+      | chunks files remaining =
+          let val n = Int.min (256, remaining)
+          in List.take (files, n) :: chunks (List.drop (files, n)) (remaining - n) end
+    val chunks = chunks files (length files)
     val hashes = Array.array (length chunks, [])
   in
-    parallel_all 8 (fn (i, chunk) => Array.update (hashes, i, HolbuildHash.files_sha256 chunk))
+    parallel_all 8 (fn (i, chunk) => Array.update (hashes, i, hash_chunk chunk))
       (ListPair.zip (List.tabulate (length chunks, fn i => i), chunks));
     List.concat (Array.foldr op:: [] hashes)
   end
 
-fun output_digests toolchain_key plan nodes =
+fun output_digests project toolchain_key plan nodes =
   let
     val parts =
       List.mapPartial
         (fn node =>
             let val (lines, files) = output_digest_parts toolchain_key plan node
             in
-              if List.all (fn (_, path) => Storage.file_exists path) files
+              if List.all (fn (_, path, _) => Storage.file_exists path) files
               then SOME (node, lines, files)
               else NONE
             end
             handle _ => NONE)
         nodes
     (* Use the .dat digest HOL records in its children. *)
-    fun is_dat (role, _) = role = "dat" orelse role = "remapped dat"
+    fun is_dat (role, _, _) = role = "dat" orelse role = "remapped dat"
     val hashes =
-      files_sha256_in_parallel
-        (List.concat (map (fn (_, _, files) => map #2 (List.filter (not o is_dat) files)) parts))
+      files_sha256_in_parallel (Base.project_artifact_root project)
+        (List.concat (map (fn (_, _, files) => List.filter (not o is_dat) files) parts))
     fun file_lines [] hashes = ([], hashes)
-      | file_lines ((file as (role, path)) :: files) hashes =
+      | file_lines ((file as (role, path, _)) :: files) hashes =
           let
             val (hash, hashes) =
               if is_dat file then (Storage.hol_dat_hash path, hashes)
@@ -690,8 +721,8 @@ fun output_digests toolchain_key plan nodes =
   end
   handle _ => []
 
-fun remember_output_digests toolchain_key plan nodes =
-  let val digests = output_digests toolchain_key plan nodes
+fun remember_output_digests project toolchain_key plan nodes =
+  let val digests = output_digests project toolchain_key plan nodes
   in
     List.app (fn (node, digest) => HolbuildBuildPlan.remember_output_digest plan node digest) digests;
     digests
@@ -721,16 +752,16 @@ fun deps_output_key_with fresh plan node =
   end
 
 (* build_one invalidates the digest after the outputs become final. *)
-fun deps_output_key toolchain_key plan node =
-  deps_output_key_with (remember_output_digests toolchain_key plan) plan node
+fun deps_output_key project toolchain_key plan node =
+  deps_output_key_with (remember_output_digests project toolchain_key plan) plan node
 
 (* deps_output_key while some dependencies may still build: their outputs can
    change under it, so it remembers nothing build_one would have to forget. *)
-fun probe_deps_output_key toolchain_key plan node =
-  deps_output_key_with (output_digests toolchain_key plan) plan node
+fun probe_deps_output_key project toolchain_key plan node =
+  deps_output_key_with (output_digests project toolchain_key plan) plan node
 
-fun dependency_context_key toolchain_key plan keys node =
-  case deps_output_key toolchain_key plan node of
+fun dependency_context_key project toolchain_key plan keys node =
+  case deps_output_key project toolchain_key plan node of
       NONE => dependency_input_context_key toolchain_key plan keys node
     | SOME outputs_key =>
         let

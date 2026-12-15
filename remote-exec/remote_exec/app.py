@@ -46,7 +46,6 @@ from remote_exec.coordinator import (
     PinRelease,
     ResultMismatch,
     Settings,
-    is_auth_failure,
 )
 from remote_exec.formats import MAX_PG_INT, Batch, FormatError, WorkerKind, parse_batch, parse_result
 
@@ -97,11 +96,10 @@ class ReportRequest(WorkerRequest):
     idle: bool = True
 
 
-def exit_on_auth_failure(error: BaseException) -> None:
-    """Exit when the database refused the coordinator's credentials, so its supervisor restarts it with the
-    current ones; the database URL is read only at start."""
-    if is_auth_failure(error):
-        logger.critical("the database refused the coordinator's credentials; exiting: %s", error)
+async def exit_on_auth_failure(coordinator: Coordinator, error: BaseException) -> None:
+    # The supervisor reloads database credentials only on restart.
+    if refusal := await coordinator.database_auth_failure(error):
+        logger.critical("the database refused the coordinator's credentials; exiting: %s", refusal)
         os._exit(1)
 
 
@@ -181,7 +179,7 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
                 try:
                     await coordinator.sweep()
                 except Exception as error:
-                    exit_on_auth_failure(error)
+                    await exit_on_auth_failure(coordinator, error)
                     logger.exception("sweep failed")
                 await asyncio.sleep(settings.sweep_seconds)
 
@@ -202,7 +200,7 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
                 try:
                     await coordinator.flush_spans()
                 except Exception as error:
-                    exit_on_auth_failure(error)
+                    await exit_on_auth_failure(coordinator, error)
                     logger.exception("fleet span flush failed")
                 await asyncio.sleep(5)
 
@@ -258,7 +256,7 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
     # A refused login reaches requests as asyncpg's own error when a new connection opens, so check every error.
     @app.exception_handler(Exception)
     async def unhandled(request: Request, error: Exception) -> JSONResponse:
-        exit_on_auth_failure(error)
+        await exit_on_auth_failure(coordinator, error)
         logger.exception("%s %s failed", request.method, request.url.path)
         return JSONResponse({"detail": "internal error"}, status_code=500)
 
@@ -399,7 +397,7 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
                     except DATABASE_UNAVAILABLE as error:
                         # Ending the stream would make its client follow the batch again from the start; the next
                         # read from the same `since` gets what this one missed.
-                        exit_on_auth_failure(error)
+                        await exit_on_auth_failure(coordinator, error)
                         logger.warning("reading the events of batch %s failed; retrying: %s", batch_id, error)
                         actions = []
                         continue
@@ -507,6 +505,10 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
     @app.post("/v1/work/{attempt_token}/outlined", status_code=204, dependencies=worker)
     async def outlined(attempt_token: UUID) -> None:
         await coordinator.outlined(attempt_token)
+
+    @app.post("/v1/work/{attempt_token}/outline-withdrawn", status_code=204, dependencies=worker)
+    async def outline_withdrawn(attempt_token: UUID) -> None:
+        await coordinator.withdraw_outline(attempt_token)
 
     @app.post("/v1/work/{attempt_token}/published", status_code=204, dependencies=worker)
     async def published(attempt_token: UUID, body: PublishedRequest) -> None:

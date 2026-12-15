@@ -8,7 +8,7 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
-trap 'rm -rf "$tmpdir"' EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 unset HOLBUILD_SOURCE_DIR
 export HOLBUILD_CACHE=$tmpdir/cache
 completions=$HOLBUILD_ROOT/completions
@@ -54,6 +54,7 @@ TOML
 for name in Alpha Alpine Beta; do echo "Theory $name" > "$project/src/${name}Script.sml"; done
 
 expect_lines "$(bash_complete "$project" "holbuild b" holbuild b)" build buildhol
+expect_lines "$(bash_complete "$project" "holbuild --version " holbuild --version "")" --json
 expect_lines "$(bash_complete "$project" "holbuild B" holbuild B)" BetaTheory
 touch "$project/src/Util[1].sml" "$project/Util1"
 expect_lines "$(bash_complete "$project" "holbuild build Util" holbuild build Util)" 'Util[1]'
@@ -101,6 +102,7 @@ zsh_complete() {
 if command -v zsh > /dev/null; then
   zsh -n "$completions/_holbuild"
   expect_lines "$(zsh_complete "$project" clean A)" AlphaTheory AlpineTheory
+  expect_lines "$(zsh_complete "$project" --version --j)" --json
   expect_lines "$(zsh_complete "$project" repl --from=Al)" --from=AlphaTheory --from=AlpineTheory
   expect_lines "$(zsh_complete "$tmpdir" --source-dir "\"$tmpdir/my project\"" clean A)" \
     AlphaTheory AlpineTheory
@@ -121,6 +123,7 @@ if command -v fish > /dev/null; then
   mkdir "$tmpdir/fish-bin" "$project/srcdir"
   ln -s "$HOLBUILD_BIN" "$tmpdir/fish-bin/holbuild"
   expect_lines "$(fish_complete "$project" "holbuild clean A")" AlphaTheory AlpineTheory
+  expect_lines "$(fish_complete "$project" "holbuild --version --j")" --json
   expect_lines "$(fish_complete "$tmpdir" "holbuild --source-dir \"$tmpdir/my project\" clean A")" \
     AlphaTheory AlpineTheory
   expect_lines "$(fish_complete "$project" "holbuild repl --from=Alp")" \

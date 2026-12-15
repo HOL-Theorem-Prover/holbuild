@@ -26,7 +26,7 @@ archive_temp_snapshot() (
   done | sort
 )
 
-trap 'cleanup_test_server "$tmpdir" "${server_pid:-}"' EXIT
+trap 'cleanup_test_server "$tmpdir" "${server_pid:-}" "$?"' EXIT
 
 physical_dir() (cd "$1" && pwd -P)
 
@@ -582,6 +582,11 @@ fun lose_blob () = ((OS.FileSys.remove blob_path handle OS.SysErr _ => ()); writ
 fun names_blob () = exists action andalso String.isSubstring ("blob=" ^ blob) (read action);
 fun check_again () = OS.FileSys.remove stamp;
 val holmake = entry_file "hol/bin/Holmake";
+
+(* Republishing an installed toolchain leaves derived worker metadata local. *)
+val sidecar = HolbuildHolSharedCache.base_loaded_for_holdir (entry_file "hol") blob;
+val _ = HolbuildFileUtil.ensure_parent sidecar;
+val _ = write sidecar "bool\n";
 
 val _ = sh ("chmod a-x " ^ holmake);
 val _ = lose_blob ();

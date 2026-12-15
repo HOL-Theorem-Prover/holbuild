@@ -16,7 +16,7 @@ fun show_global () = print
   \Usage:\n\
   \  holbuild [GLOBAL OPTIONS] [build] [TARGET ...]\n\
   \  holbuild [GLOBAL OPTIONS] COMMAND [ARGS]\n\
-  \  holbuild --version\n\n\
+  \  holbuild --version [--json]\n\n\
   \Primary command:\n\
   \  [build] [TARGET ...]        Build project targets\n\n\
   \Project interaction:\n\
@@ -26,6 +26,7 @@ fun show_global () = print
   \Inspection and advanced commands:\n\
   \  execution-plan T:[KIND:]NAME Inspect proof-step execution plan\n\
   \  check SELECTOR ...          Check for cheats, oracles, axioms and hypotheses\n\
+  \  call --request F --results F  Run a solver entry at a saved proof point\n\
   \  buildhol                    Build/reuse declared HOL and print its path\n\
   \  heap NAME                   Build a configured heap\n\
   \  executable NAME             Build a configured executable heap\n\
@@ -41,7 +42,7 @@ fun show_global () = print
   \  --cache-dir PATH\n\
   \  --offline                  No managed network access (or HOLBUILD_OFFLINE=1)\n\
   \  --remote-cache URL\n\
-  \  --json\n\
+  \  --json                      JSON events, or compatibility data with --version\n\
   \  --quiet, --verbose, --verbosity LEVEL\n\
   \  -j N, -jN, --jobs N\n\
   \  --max-heap MB\n\
@@ -75,7 +76,22 @@ fun show_global () = print
   \Use `holbuild COMMAND --help` for command-specific help.\n\
   \Full reference: man holbuild.\n"
 
-fun handle_global ["--version"] = (print ("holbuild " ^ HolbuildVersion.version ^ "\n"); true)
+fun show_version_json () =
+  let
+    open HolbuildStatus
+    val fields =
+      [json_string_field "release" HolbuildVersion.version,
+       json_int_field "api_version" 1,
+       json_string_field "runtime" (HolbuildBuildExecProofSetup.runtime_identity ()),
+       json_string_field "manifest" HolbuildTheoryCacheManifest.header,
+       json_int_field "cutoff" HolbuildBuildExecTheoryCache.cutoff_version,
+       json_string_field "theory_manifest" HolbuildBuildExecProofSetup.theory_manifest_version]
+  in
+    print (json_fields fields)
+  end
+
+fun handle_global ["--version", "--json"] = (show_version_json (); true)
+  | handle_global ["--version"] = (print ("holbuild " ^ HolbuildVersion.version ^ "\n"); true)
   | handle_global [arg] = is_flag arg andalso (show_global (); true)
   | handle_global _ = false
 
@@ -201,6 +217,19 @@ fun command_text "build" =
     \Inspect a theorem or explicit termination proof's proof-step plan.\n\
     \For a shared name, look for a top-level theorem, a top-level termination\n\
     \proof, a theorem in a local block, then a termination proof in a local block.\n\n\
+    \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
+  | command_text "call" =
+    "Usage:\n\
+    \  holbuild [GLOBAL OPTIONS] call --request FILE --results FILE\n\n\
+    \Run a compiled solver function in a fresh HOL process started on the state saved\n\
+    \at a proof point, and write each result it emits to the results file as it is\n\
+    \found. The request names the point by the handle a `build --probes-may-follow`\n\
+    \build printed for it, the compiled modules and data files by content hash\n\
+    \(blobs of the cache), the entry `Structure.function`, an arguments blob, the\n\
+    \solver's cores and limits, an optional wall limit and an invocation id. Exits\n\
+    \zero only when the solver returned; the last frame of the results file says how\n\
+    \the call ended. Run it in the project the handle was printed for. See\n\
+    \README.md, \"Calls at a saved proof point\".\n\n\
     \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
   | command_text "check" =
     "Usage:\n\
@@ -416,8 +445,13 @@ fun command_text "build" =
     \  --max-checkpoints-gb GB\n\
     \  --clean-only        project state only\n\
     \  --cache-only        global cache only; no project needed\n\
+    \  --cache-limit-gb GB     size cap with --cache-only\n\
+    \  --cache-min-free-gb GB  free disk floor with --cache-limit-gb\n\
     \  --toolchains-only   installed HOL toolchains only; no project needed\n\n\
-    \The --*-only options are mutually exclusive.\n\n\
+    \The --*-only options are mutually exclusive. A capped sweep fails if an\n\
+    \attempted eviction fails or a requested bound remains unmet. Entries\n\
+    \with busy leases are skipped. The sweep waits for the worker action lock\n\
+    \on this cache root, then holds the shared cache GC lock until it finishes.\n\n\
     \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
   | command_text "cache" =
     "`holbuild cache gc` is deprecated; use `holbuild gc --cache-only`.\n\

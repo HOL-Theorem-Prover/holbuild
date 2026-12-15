@@ -540,7 +540,7 @@ fun dependency_project_with resolution project dep =
 
 fun dependency_project project dep = dependency_project_with standard_resolution project dep
 
-fun resolved_hol_dependency_with (resolution as {kernel_variant} : resolution) project =
+fun resolved_hol_dependency_using dependency_project resolution project =
   case cached_graph_with resolution project of
       SOME {packages, hol, ...} =>
         (case List.find (fn package => package_identity package = hol) packages of
@@ -566,12 +566,19 @@ fun resolved_hol_dependency_with (resolution as {kernel_variant} : resolution) p
         | (dep as Dependency {name, ...}) :: rest =>
             if seen name names then search_deps names parent rest
             else
-              (case search_project (name :: names) (dependency_project_with resolution parent dep) of
+              (case search_project (name :: names) (dependency_project resolution parent dep) of
                    SOME hol => SOME hol
                  | NONE => search_deps (name :: names) parent rest)
   in
     search_project [] project
   end
+
+val resolved_hol_dependency_with = resolved_hol_dependency_using dependency_project_with
+
+fun local_hol_dependency check_running resolution project =
+  resolved_hol_dependency_using
+    (fn res => fn parent => fn dep =>
+      (check_running (); local_dependency_project_with res parent dep)) resolution project
 
 fun resolved_hol_dependency project = resolved_hol_dependency_with standard_resolution project
 

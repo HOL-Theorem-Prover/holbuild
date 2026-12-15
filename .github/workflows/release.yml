@@ -12,6 +12,7 @@ on:
       - man/**
       - completions/**
       - sml/holbuild-script.sml
+      - sml/cache/cache_maintenance.sml
       - sml/driver_main.c
       - sml/ahead_load_runtime.sml
       - sml/checkpoint_save_runtime.sml
@@ -20,6 +21,8 @@ on:
       - sml/fingerprint_runtime.sml
       - sml/proof_runtime.sml
       - sml/probe_points_runtime.sml
+      - sml/call_runtime.sml
+      - sml/call_entry_runtime.sml
       - sml/termination_checkpoint_runtime.sml
       - sml/tactic_compat_runtime.sml
       - sml/diagnostic_limits.sml

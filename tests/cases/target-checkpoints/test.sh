@@ -8,8 +8,7 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
-cleanup() { rm -rf "$tmpdir"; }
-trap cleanup EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 # This checks the checkpoint policy of a plain build; a pipelined theory saves
 # no deps_loaded checkpoint.
 export HOLBUILD_PIPELINE=off

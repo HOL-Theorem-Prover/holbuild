@@ -1,5 +1,16 @@
 #!/usr/bin/env bash
 
+exec_action_output_hash() {
+  local path=$1 root=$2
+  case "$path" in
+    *.ui|*.uo)
+      awk -v prefix="$root/" 'index($0, prefix) == 1 {print substr($0, length(prefix) + 1); next} {print}' "$path" |
+        sha256sum | cut -d' ' -f1
+      ;;
+    *) sha256sum < "$path" | cut -d' ' -f1 ;;
+  esac
+}
+
 exec_action_worker() {
   local name=$1 cache=$2 spec=$3
   shift 3

@@ -3,6 +3,8 @@ struct
 
 exception Error of string
 
+val header = "holbuild-cache-action-v4"
+
 fun parse_positive_finite_real_text text =
   case Real.scan Substring.getc (Substring.full text) of
       SOME (value, rest) =>
@@ -44,10 +46,11 @@ fun retired_theory_manifest input_key text =
     val retired =
       case lines of
           "holbuild-cache-action-v3" :: _ => true
-        | "holbuild-cache-action-v4" :: _ =>
-            not (Option.isSome (HolbuildKVCodec.find "proof-timeout" lines)) orelse
-            List.exists (String.isPrefix "blob sml-template ") lines
-        | _ => false
+        | header_line :: _ =>
+            header_line = header andalso
+            (not (Option.isSome (HolbuildKVCodec.find "proof-timeout" lines)) orelse
+            List.exists (String.isPrefix "blob sml-template ") lines)
+        | [] => false
   in
     retired andalso HolbuildKVCodec.find "kind" lines = SOME "theory" andalso
     HolbuildKVCodec.find "input_key" lines = SOME input_key
@@ -107,7 +110,7 @@ fun add_mldep dep deps =
 fun add_parent parent parents = add_mldep parent parents
 
 fun parse_cache_manifest_line input_key line (saw_header, saw_input, saw_kind, saw_metadata, blobs, parents, mldeps) =
-  if line = "holbuild-cache-action-v4" then
+  if line = header then
     if saw_header then raise Error "cache manifest duplicate header"
     else (true, saw_input, saw_kind, saw_metadata, blobs, parents, mldeps)
   else if line = "holbuild-cache-action-v2" then
@@ -169,14 +172,14 @@ fun is_run_manifest text = List.exists (fn line => line = "kind=run") (cache_man
 
 fun run_manifest_text {input_key, parent, outputs} =
   HolbuildKVCodec.render
-    (["holbuild-cache-action-v4", "input_key=" ^ input_key, "kind=run"] @
+    ([header, "input_key=" ^ input_key, "kind=run"] @
      (case parent of SOME key => ["parent " ^ key] | NONE => []) @
      map (fn (name, hash) => "blob output:" ^ name ^ " " ^ hash) outputs)
 
 fun run_manifest_outputs input_key text =
   let
     fun line (text, (saw_header, saw_input, saw_kind, parents, outputs)) =
-      if text = "holbuild-cache-action-v4" then
+      if text = header then
         if saw_header then raise Error "cache manifest duplicate header"
         else (true, saw_input, saw_kind, parents, outputs)
       else if text = "input_key=" ^ input_key then
@@ -236,13 +239,13 @@ fun cache_manifest_proof_timeout_text input_key text =
 fun cache_manifest_contract input_key text =
   let
     val lines = cache_manifest_lines text
-    val _ = cache_manifest_blobs_from_lines input_key lines
+    val {sml_hash, ...} = cache_manifest_blobs_from_lines input_key lines
     val proof_timeout = cache_manifest_proof_timeout lines
     val fields = String.fields (fn c => c = #"\n") text
     val non_timeout_fields =
       List.filter (fn line => not (String.isPrefix "proof-timeout=" line)) fields
   in
-    {proof_timeout = proof_timeout,
+    {proof_timeout = proof_timeout, sml_hash = sml_hash,
      non_timeout_text = String.concatWith "\n" non_timeout_fields}
   end
 

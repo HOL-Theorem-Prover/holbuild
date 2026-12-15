@@ -29,9 +29,9 @@ cleanup() {
   [[ -z "$replacement_builder" ]] || wait "$replacement_builder" 2>/dev/null || true
   [[ -z "$orphan_pgid" ]] || kill -KILL -- "-$orphan_pgid" 2>/dev/null || true
   [[ -z "$orphan_pid" ]] || kill -KILL "$orphan_pid" 2>/dev/null || true
-  cleanup_temp_dir "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 use_case_cache "$tmpdir/cache"
 
 fail() { echo "$*" >&2; exit 1; }

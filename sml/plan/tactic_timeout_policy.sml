@@ -1,4 +1,16 @@
-structure HolbuildTacticTimeoutPolicy =
+structure HolbuildTacticTimeoutPolicy : sig
+  datatype proof_scope = ProofAll | ProofRoot
+  type timeouts = (string, real option) Binarymap.dict
+  val combine_timeouts: timeouts -> timeouts -> timeouts
+  val entry_timeouts: HolbuildProject.t -> HolbuildSourceIndex.source list -> HolbuildBuildPlan.t -> timeouts
+  val explicit_entries: HolbuildProject.t -> HolbuildSourceIndex.source list -> (string * string) list
+  val includes_node: proof_scope -> HolbuildProject.t -> HolbuildBuildPlan.node -> bool
+  val no_timeouts: timeouts
+  val plan_timeouts: proof_scope -> HolbuildProject.t -> HolbuildBuildPlan.t -> real option -> timeouts
+  val replace_timeouts: timeouts -> (string * real option) list -> timeouts
+  val theory_timeouts: HolbuildProject.t -> HolbuildSourceIndex.source list -> HolbuildBuildPlan.t -> (string * real option) list
+  val timeout_of: timeouts -> string -> real option
+end =
 struct
 
 datatype proof_scope = ProofRoot | ProofAll

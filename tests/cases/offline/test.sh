@@ -9,9 +9,9 @@ source "$SCRIPT_DIR/../../lib.sh"
 tmpdir=$(make_temp_dir)
 cleanup() {
   rm -rf "$tmpdir/promisor" "$tmpdir/packed-objects"
-  cleanup_test_server "$tmpdir" "${server_pid:-}"
+  cleanup_test_server "$tmpdir" "${server_pid:-}" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 unset HOLBUILD_OFFLINE HOLBUILD_REMOTE_CACHE_URL HOLBUILD_REMOTE_CACHE_CURL_CONFIG
 use_case_cache "$tmpdir/cache"
 
@@ -248,7 +248,7 @@ val _ = HolbuildRemoteCacheConfig.set_url url;
 val _ = HolbuildRemoteCacheConfig.setup_client ();
 val _ = assert "configured remote not suppressed" (HolbuildRemoteCacheConfig.url () = NONE);
 val _ = denied "HTTP setup" (fn () => HolbuildHttp.setup {user = NONE});
-val _ = denied "libcurl GET" (fn () => ignore (HolbuildHttp.get {url=url, dst=tmp ^ "/get", timeout=1}));
+val _ = denied "libcurl GET" (fn () => ignore (HolbuildHttp.get_with_headers {url=url, dst=tmp ^ "/get", headers=[], timeout=1}));
 val _ = denied "libcurl HEAD" (fn () => ignore (HolbuildHttp.head {url=url, headers=[], timeout=1}));
 val _ = denied "libcurl PUT" (fn () => ignore (HolbuildHttp.put {url=url, src=tmp ^ "/version", headers=[], timeout=1}));
 val _ = HolbuildRemoteCacheConfig.libcurl_ready := SOME false;

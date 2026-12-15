@@ -1,6 +1,5 @@
 import argparse
 import contextlib
-import ctypes
 import errno
 import fcntl
 import hashlib
@@ -22,7 +21,9 @@ from remote_exec.formats import DISK_FLOOR, POST_RESULT_SECONDS, AheadParent, sa
 from remote_exec.memory_shadow import StartSample
 
 from . import lifecycle, telemetry
+from .admission_shadow import AdmissionShadow
 from .client import COORDINATOR_ERRORS, Claim, Coordinator
+from .directory_watch import IN_CREATE, IN_MOVED_TO, DirectoryWatch
 from .lifecycle import Drain, DrainStopped, stop_group
 from .protection import Protection
 from .releases import RELEASE, CacheUnavailable, MissingSpec, Releases, SpecHead, Unreleased, exec_action_env
@@ -104,6 +105,11 @@ class Lease:
         self.renewals_done.set()
         self.coordinator.drain.heartbeat_wake.set()
 
+    def withdraw_outline(self, outline_report: threading.Thread | None) -> None:
+        if outline_report is not None:
+            outline_report.join()
+        self.coordinator.withdraw_outline(self.token, self.renewals_done)
+
     def protected(self, phases: Phases) -> bool:
         with phases.timed("lease"):
             self.enabled.wait()
@@ -176,6 +182,7 @@ class Lease:
 
     def _lose(self) -> None:
         self.lost.set()
+        self.stop_renewing()
         self.coordinator.drain.wake.set()
 
 
@@ -394,36 +401,28 @@ class Reaper:
         print(f"{theory}: exit {process.returncode} after the result", file=sys.stderr, flush=True)
 
 
-IN_CREATE, IN_MOVED_TO = 0x100, 0x80
-
-
 class ResultWake:
     """Wake on result, outline or exit. The caller checks once after start for earlier events."""
 
     @classmethod
     def start(cls, directory: str, process: subprocess.Popen[Any], wake: threading.Event) -> "ResultWake | None":
         try:
-            libc = ctypes.CDLL(None, use_errno=True)
-            inotify = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+            inotify = DirectoryWatch(directory, IN_CREATE | IN_MOVED_TO)
         except (AttributeError, OSError):
-            return None
-        if inotify < 0:
             return None
         try:
-            if libc.inotify_add_watch(inotify, os.fsencode(directory), IN_CREATE | IN_MOVED_TO) < 0:
-                raise OSError(ctypes.get_errno(), "inotify_add_watch")
             pidfd = os.pidfd_open(process.pid)
         except (AttributeError, OSError):
-            os.close(inotify)
+            inotify.close()
             return None
         try:
             return cls(inotify, pidfd, wake)
         except (OSError, RuntimeError):
-            os.close(inotify)
+            inotify.close()
             os.close(pidfd)
             return None
 
-    def __init__(self, inotify: int, pidfd: int, wake: threading.Event) -> None:
+    def __init__(self, inotify: DirectoryWatch, pidfd: int, wake: threading.Event) -> None:
         self.inotify = inotify
         self.pidfd = pidfd
         self.wake = wake
@@ -443,24 +442,24 @@ class ResultWake:
 
     def _watch(self) -> None:
         poller = select.poll()
-        for fd in (self.inotify, self.pidfd, self.stop_read):
+        for fd in (self.inotify.fd, self.pidfd, self.stop_read):
             poller.register(fd, select.POLLIN)
         try:
             while True:
                 ready = {fd for fd, _ in poller.poll()}
                 if self.stop_read in ready:
                     return
-                if self.inotify in ready:
-                    with contextlib.suppress(BlockingIOError):
-                        while os.read(self.inotify, 4096):
-                            pass
+                if self.inotify.fd in ready:
+                    for _ in self.inotify.read():
+                        pass
                     self.wake.set()
                 if self.pidfd in ready:
                     self.wake.set()
                     return
         finally:
-            for fd in (self.inotify, self.pidfd, self.stop_read):
-                os.close(fd)
+            self.inotify.close()
+            os.close(self.pidfd)
+            os.close(self.stop_read)
 
 
 def effective_max_heap(args: argparse.Namespace, max_heap_mb: int | None) -> int:
@@ -586,12 +585,17 @@ def execute(
         return None
     if drain.stop.is_set():
         return failed_record(spec, "unavailable", DRAINING)
-    with tempfile.TemporaryDirectory() as scratch:
+    cooperate_dir = None if args.cooperate_dir is None else os.path.realpath(args.cooperate_dir)
+    admission = None if args.checks_only or cooperate_dir is None else AdmissionShadow(
+        cooperate_dir, telemetry.child_charge(args.max_heap), claim, args.name,
+    )
+    cleanup = contextlib.closing(admission) if admission is not None else contextlib.nullcontext()
+    with tempfile.TemporaryDirectory() as scratch, cleanup:
         try:
-            action = _start_action(args, releases, lease, claim, holbuild, head, scratch)
+            action = _start_action(args, releases, lease, claim, holbuild, head, scratch, cooperate_dir, admission)
         except _CheckMemoryRefused as refusal:
             return failed_record(spec, "memory_refused", str(refusal))
-        return _watch_action(action, scratch, drain, lease, claim, phases, report, reaper=reaper)
+        return _watch_action(action, scratch, drain, lease, claim, phases, report, reaper=reaper, admission=admission)
 
 
 class _CheckMemoryRefused(Exception):
@@ -609,7 +613,7 @@ class _StartedAction:
 
 def _start_action(
     args: argparse.Namespace, releases: Releases, lease: Lease, claim: Claim,
-    holbuild: str, head: SpecHead, scratch: str,
+    holbuild: str, head: SpecHead, scratch: str, cooperate_dir: str | None, admission: AdmissionShadow | None,
 ) -> _StartedAction:
     spec = claim.spec_sha256
     version = head.version
@@ -636,7 +640,6 @@ def _start_action(
         except OSError as error:
             print(f"exec-action fetches the inline files from the remote cache: {error}", file=sys.stderr)
             blob_files = []
-    cooperate_dir = None if args.cooperate_dir is None else os.path.realpath(args.cooperate_dir)
     max_heap_mb = claim.max_heap_mb
     heap_mb = effective_max_heap(args, max_heap_mb) or args.max_heap or DEFAULT_MAX_HEAP_MB
     stepped = time.monotonic()
@@ -660,7 +663,11 @@ def _start_action(
                 available = HostMemory.read(None).available
                 if available is not None:
                     lease.start_sample = StartSample(available, time.monotonic())
+            if admission is not None:
+                admission.before_spawn()
             yield None
+            if admission is not None:
+                admission.spawned(time.monotonic())
 
     process = LEGACY_MANIFESTS.spawn(
         version,
@@ -682,7 +689,7 @@ def _start_action(
 
 def _watch_action(
     action: _StartedAction, scratch: str, drain: Drain, lease: Lease, claim: Claim,
-    phases: Phases, report: Callable[[str], None], *, reaper: Reaper | None,
+    phases: Phases, report: Callable[[str], None], *, reaper: Reaper | None, admission: AdmissionShadow | None,
 ) -> str | None:
     process, memory, result = action.process, action.memory, action.result
     cooperate_dir, stepped = action.cooperate_dir, action.stepped
@@ -695,7 +702,9 @@ def _watch_action(
     # Posting may retry while the lease holds. The kill timer bounds the child separately.
     hard_stop: threading.Timer | None = None
     outline = result + ".outline"
-    told_outline = False
+    outline_withdrawn = result + ".outline-withdrawn"
+    outline_report: threading.Thread | None = None
+    withdrawal_started = False
     # Pending keeps the action lock and the coordinator's host hold until the upload ends.
     pending = told_published = False
 
@@ -706,15 +715,23 @@ def _watch_action(
             if pending and not told_published and (ok := read_published(result)) is not None:
                 told_published = True
                 _tell_published(lease, theory, seen, ok)
+            published_outline = claim.pipeline and reported is None and not withdrawal_started and (
+                outline_report is not None or os.path.exists(outline)
+            )
+            if published_outline and os.path.exists(outline_withdrawn):
+                withdrawal_started = True
+                threading.Thread(target=lease.withdraw_outline, args=(outline_report,), daemon=True).start()
             if process.poll() is not None or memory.detail is not None:
                 break
             if reported is None:
                 if lease.check():
                     lost = True
                     break
-                if not told_outline and os.path.exists(outline):
-                    told_outline = True
-                    threading.Thread(target=lease.coordinator.outlined, args=(lease.token,), daemon=True).start()
+                if published_outline and outline_report is None and not withdrawal_started:
+                    outline_report = threading.Thread(
+                        target=lease.coordinator.outlined, args=(lease.token,), daemon=True,
+                    )
+                    outline_report.start()
                 if (record := read_result(result)) is not None:
                     now = time.monotonic()
                     if cooperate_dir is None:
@@ -728,6 +745,8 @@ def _watch_action(
                         if memory.detail is not None:
                             break
                         reported = record
+                    if admission is not None:
+                        admission.stop_observing(process.pid, now)
                     pending = "publication=pending" in record.splitlines()
                     after_result = time.monotonic()
                     report(record)
@@ -754,7 +773,10 @@ def _watch_action(
             if reported is None and cooperate_dir is not None:
                 until_sample = telemetry.HOL_SAMPLE_SECONDS - (now - stepped)
                 if until_sample <= 0:
-                    spans.step(now - stepped, hol=telemetry.runs_hol(process.pid, cooperate_dir))
+                    hol = telemetry.runs_hol(process.pid, cooperate_dir)
+                    spans.step(now - stepped, hol=hol)
+                    if admission is not None:
+                        admission.observe(process.pid, now, hol=hol)
                     stepped = now
                     until_sample = telemetry.HOL_SAMPLE_SECONDS
             if reported is None and waker is not None:
@@ -765,6 +787,8 @@ def _watch_action(
                 wait = min(POLL_SECONDS, drain.remaining(), until_sample)
             drain.wake.wait(wait)
     finally:
+        if admission is not None and reported is None:
+            admission.stop_observing(process.pid, time.monotonic())
         if waker is not None:
             waker.close()
         if hard_stop is not None:
@@ -772,6 +796,12 @@ def _watch_action(
         if not handed:
             timed_out = seen > 0 and time.monotonic() - seen >= POST_RESULT_SECONDS
             _stop_action(process, memory, drain, timed_out=timed_out)
+        if admission is not None and admission.event_ms is not None:
+            shadow_record = reported
+            if shadow_record is None:
+                with contextlib.suppress(OSError, UnicodeError):
+                    shadow_record = read_result(result)
+            admission.finish(process.pid, shadow_record)
         if pending and not told_published:
             _tell_published(lease, theory, seen, read_published(result) or False)
         if reported is not None:

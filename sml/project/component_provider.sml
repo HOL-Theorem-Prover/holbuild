@@ -122,7 +122,7 @@ fun ensure_extra_input ({preparation, ...} : analysis_state)
         not (List.exists (fn part => part = ".holbuild")
           (String.tokens (fn c => c = #"/") (String.extract(path, size prefix, NONE))))
       end
-    val glob = CharVector.exists (fn c => c = #"*" orelse c = #"?") relative_path
+    val glob = HolbuildManifestUtil.glob_like relative_path
     fun matches output =
       let
         val path = OS.Path.mkCanonical (OS.Path.concat(#package_root source, output))

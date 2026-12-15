@@ -7,10 +7,10 @@ other_fs=
 server_pids=()
 cleanup() {
   cleanup_pids TERM ${server_pids[@]+"${server_pids[@]}"}
-  cleanup_temp_dir "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
   [[ -z $other_fs ]] || rm -rf "$other_fs"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 mkdir -p "$tmpdir/cache" "$tmpdir/root/src" "$tmpdir/root/.holbuild"
 start_remote_cache_server "$tmpdir/remote2" "$tmpdir/server2"
 server_pids+=("$server_pid")
@@ -19,7 +19,7 @@ start_remote_cache_server "$tmpdir/remote" "$tmpdir/server" "$tmpdir/control"
 server_pids+=("$server_pid")
 
 sha() { sha1sum "$1" | cut -d' ' -f1; }
-for hol in hol1 hol2 hol3 hol4 hol5 hol6 hol7 hol8 hol9 hol10 hol11; do
+for hol in hol1 hol2 hol3 hol4 hol5 hol6 hol7 hol8 hol9 hol10 hol11 hol12; do
   mkdir -p "$tmpdir/$hol/bin" "$tmpdir/$hol/sigobj" "$tmpdir/$hol/tools-poly/poly"
   : > "$tmpdir/$hol/bin/hol.state"
   : > "$tmpdir/$hol/sigobj/boolTheory.uo"
@@ -229,7 +229,8 @@ val _ = fill "hol2";
 val _ = check "a writer ran for an unsupported toolchain" (runs "hol2" = 1);
 
 (* The cache cap's sweep skips a store while its writer holds the lock. *)
-fun sweep () = List.app (fn {evict, ...} => ignore (evict ())) (HolbuildBuildExecWorkerCache.module_cache_families "$tmpdir/cache");
+fun sweep () =
+  List.app (fn {evict, ...} => ignore (evict ())) (HolbuildCacheMaintenance.module_cache_families false "$tmpdir/cache");
 val writer = lock_store "hol1";
 val _ = sweep ();
 val _ = check "the sweep evicted a store its writer was filling" (stored "hol1" b);
@@ -715,6 +716,65 @@ fun await_race_event missing event =
       else if Time.< (Time.now (), limit) then (OS.Process.sleep (Time.fromMilliseconds 10); wait ())
       else raise Fail (missing ^ event)
   in wait () end;'
+
+# Hold a pre-child fill just before it publishes, then enter the same store
+# on another build thread. A separate process checks that the lock survives.
+pause="$tmpdir/threaded-pause"
+mkdir "$pause"
+: > "$tmpdir/hol12/tools-poly/poly/theory_modules.ML"
+printf '%s\n' 'ab12-A-'"$a_sha"'.pmo' > "$tmpdir/writes"
+cat > "$tmpdir/check-writer-lock.py" <<'PY'
+import fcntl
+import sys
+
+path, expected = sys.argv[1:]
+with open(path, "r+") as lock:
+    try:
+        fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        actual = "locked"
+    else:
+        actual = "free"
+if actual != expected:
+    sys.exit(f"writer.lock was {actual}, expected {expected}")
+PY
+cat > "$tmpdir/threaded-writer.sml" <<SML
+$writer_prelude
+$race_prelude
+val _ = HolbuildRemoteCacheConfig.set_url "$remote_url";
+val _ = HolbuildRemoteCacheConfig.setup_client ();
+val remote = Cache.remote "$remote_url";
+val root = "$tmpdir/root";
+val tc = {holdir = "$tmpdir/hol12", maxheap = NONE, kernel_variant = HolbuildToolchain.StandardKernel};
+val wanted = {deps = [{target = "p:ATheory", stem = "src/ATheory", key = ""}], loads = []};
+val store = Base.module_store tc;
+fun kernel_lock expected =
+  OS.Process.isSuccess (HolbuildToolchain.run
+    ["python3", "$tmpdir/check-writer-lock.py", OS.Path.concat (store, "writer.lock"), expected]);
+fun release_writer () = Base.write_text "$pause/release" "";
+fun contend () =
+  let
+    val _ = await_race_event "writer did not reach " "$pause/reached"
+    (* An expired budget keeps an unguarded second writer from pausing too. *)
+    val {trace, ...} = Modules.fill_module_store remote root tc wanted (deadline 0)
+    val still_locked = kernel_lock "locked"
+  in
+    release_writer ();
+    check ("competing writer did not skip: " ^ trace) (String.isSuffix " modules_writer=none:locked" trace);
+    check "competing thread dropped the kernel writer lock" still_locked
+  end handle e => (release_writer (); raise e);
+val _ = ProofSetup.parallel_all 2 (fn f => f ())
+  [fn () => Modules.fill_module_store_before_child {root = root, tc = tc, wanted = wanted}, contend];
+val _ = check "the first writer lost its staged module" (exists (OS.Path.concat (store, "ab12-A-$a_sha.pmo")));
+val _ = check "the writer did not release its kernel lock" (kernel_lock "free");
+SML
+if ! HOLBUILD_TEST_WRITER_PAUSE="$pause" run_writer threaded-writer > "$tmpdir/threaded-writer.log" 2>&1; then
+  cat "$tmpdir/threaded-writer.log" >&2
+  exit 1
+fi
+if grep -E 'theory module(s not written| not published):.*ENOENT' "$tmpdir/threaded-writer.log" >&2; then
+  exit 1
+fi
 
 # Separate one-URL workers reach the same upstream. Each first sees a
 # miss, then both PUT. A third worker reads the first entry between the

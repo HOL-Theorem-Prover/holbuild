@@ -12,6 +12,31 @@ fun readable path = FS.access(path, [FS.A_READ]) handle OS.SysErr _ => false
 
 fun is_dir path = FS.isDir path handle OS.SysErr _ => false
 
+fun missing_entry (OS.SysErr (_, SOME err)) = err = Posix.Error.noent
+  | missing_entry _ = false
+
+(* As path_exists, but under STRICT only a missing entry reads as absent: any
+   other failure to inspect PATH raises. *)
+fun entry_exists strict path =
+  if not strict then path_exists path
+  else (ignore (Posix.FileSys.stat path); true)
+       handle e as OS.SysErr (msg, err) =>
+         if missing_entry e orelse err = SOME Posix.Error.notdir then false
+         else raise OS.SysErr ("could not inspect " ^ path ^ ": " ^ msg, err)
+
+fun directory_names dir =
+  let
+    val stream = FS.openDir dir
+    fun loop acc =
+      case FS.readDir stream of
+          NONE => rev acc
+        | SOME name => loop (if name = "." orelse name = ".." then acc else name :: acc)
+    val names = loop [] handle e => (FS.closeDir stream; raise e)
+  in
+    FS.closeDir stream;
+    names
+  end
+
 val has_prefix = String.isPrefix
 val has_suffix = String.isSuffix
 
@@ -110,6 +135,40 @@ fun open_regular path =
 
 fun read_regular_text path = read_text_and_close (#1 (open_regular path))
 
+fun checked_regular_sha256 check {source, copy_to} =
+  let
+    fun produce feed =
+      let
+        val _ = check ()
+        val (input, _) = open_regular_fd source
+        fun loop put =
+          let
+            val _ = check ()
+            val bytes = Posix.IO.readVec (input, 65536)
+            val _ = check ()
+          in
+            if Word8Vector.length bytes = 0 then ()
+            else (put bytes; feed (Byte.bytesToString bytes); loop put)
+          end
+        fun copy destination =
+          let
+            val output = BinIO.openOut destination
+          in
+            (loop (fn bytes => BinIO.output (output, bytes))
+             handle e => ((BinIO.closeOut output handle _ => ()); raise e))
+            before BinIO.closeOut output
+          end
+        fun digest () =
+          case copy_to of SOME destination => copy destination | NONE => loop (fn _ => ())
+      in
+        (digest () handle e => (Posix.IO.close input; raise e)) before Posix.IO.close input
+      end
+  in
+    case HolbuildHash.native_stream_sha256 produce of
+        SOME hash => hash
+      | NONE => sml_stream_sha256 produce
+  end
+
 fun hash_regular_checked path check =
   let
     val (fd, st) = open_regular_fd path
@@ -173,12 +232,13 @@ fun rename_replace {old, new} =
     (remove_file new;
      FS.rename {old = old, new = new} handle _ => raise e)
 
-fun write_text_atomic path text =
+fun write_text_atomic_using publish path text =
   let val tmp = HolbuildTempPath.near path ".tmp"
   in
-    (write_text tmp text; rename_replace {old = tmp, new = path})
+    (write_text tmp text; publish {old = tmp, new = path})
     handle e => (remove_file tmp; raise e)
   end
+val write_text_atomic = write_text_atomic_using rename_replace
 
 (* The largest file a fleet message carries inline. *)
 val inline_max_bytes = 65536

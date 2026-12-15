@@ -51,7 +51,8 @@ fun dispatch identity_context toolchain jobs args =
     | "action-spec" :: rest => (reject_json "action-spec"; Build.action_spec_command (toolchain ()) jobs rest)
     | "run-action" :: rest => (reject_json "run-action"; Build.run_action_command (toolchain ()) jobs rest)
     | cmd :: _ =>
-        if List.exists (fn name => name = cmd) command_names then raise Error ("unknown command: " ^ cmd)
+        if cmd <> "call" andalso List.exists (fn name => name = cmd) command_names then
+          raise Error ("unknown command: " ^ cmd)
         else
           (* A first word that is no target may be a mistyped command. *)
           Build.run ("build" :: identity_context) toolchain jobs args
@@ -59,7 +60,7 @@ fun dispatch identity_context toolchain jobs args =
             raise HolbuildBuildPlan.UnknownTarget
                     (target, if target = cmd then command_names @ candidates else candidates)
 
-fun dispatch_with_options identity_context
+fun dispatch_with_options identity_context call_record
     {holdir, source_dir, cache_dir, remote_cache, jobs, maxheap, prefetch_concurrency, json, verbosity} args =
   (HolbuildStatus.set_json_mode json;
    HolbuildStatus.set_verbosity verbosity;
@@ -76,6 +77,8 @@ fun dispatch_with_options identity_context
      | "cache" :: rest => (reject_json "cache"; HolbuildCliGc.cache rest)
      | "import" :: rest => (reject_json "import"; HolbuildCliArchive.import rest)
      | "buildhol" :: rest => Project.buildhol holdir jobs rest
+     | "call" :: (rest as "--request" :: _) =>
+         (reject_json "call"; HolbuildCliCall.run (Project.call_toolchain holdir maxheap) call_record rest)
      | "exec-action" :: rest =>
          (reject_json "exec-action"; Project.reject_holdir holdir;
           HolbuildCliExecAction.run Build.build_iteration_error_message maxheap jobs rest)
@@ -109,9 +112,17 @@ fun install_signal_handlers () =
     ()
   end
 
+fun may_select_call [] = false
+  | may_select_call ("call" :: rest) = List.exists (fn arg => arg = "--request") rest
+  | may_select_call (_ :: rest) = may_select_call rest
+
 fun main raw_args =
   (let
      val _ = HolbuildCommandSummary.initialize ()
+     val destination = HolbuildCommandSummary.destination
+     val override = !destination
+     val defer_record = Option.isSome override andalso may_select_call raw_args
+     val _ = if defer_record then destination := NONE else ()
      val _ = HolbuildOffline.initialize ()
      val _ = install_signal_handlers ()
      (* exec-action leaves through Posix.Process.exit, which skips this, so
@@ -126,6 +137,10 @@ fun main raw_args =
      val ((cooperate_dir, machine_max_mem, child_charge), raw_args, cooperation_args) =
        Options.parse_cooperation_options raw_args
      val (options, args, global_args) = Options.parse_global_options raw_args
+     val call_record =
+       case args of
+           "call" :: "--request" :: _ => override
+         | _ => (if defer_record then destination := override else (); NONE)
      val identity_context =
        [Int.toString (length cooperation_args), Int.toString (length global_args)] @
        cooperation_args @ global_args
@@ -145,7 +160,7 @@ fun main raw_args =
      val _ = Options.reject_runtime_options runtime_options args
    in
      Options.configure_cooperation cooperate_dir machine_max_mem child_charge (#maxheap options);
-     dispatch_with_options identity_context options args;
+     dispatch_with_options identity_context call_record options args;
      HolbuildCommandSummary.exit_code := 0
    end)
   handle Thread.Interrupt => (interrupted := true; HolbuildToolchain.cleanup_active_children (); err "interrupted")

@@ -3,7 +3,7 @@ set -euo pipefail
 source "$(dirname "$0")/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
-trap 'cleanup_temp_dir "$tmpdir"' EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 mkdir "$tmpdir/hol"
 
 cat > "$tmpdir/check.sml" <<'SML'

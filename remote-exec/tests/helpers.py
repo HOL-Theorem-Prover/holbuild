@@ -34,6 +34,13 @@ SqlScalar = str | bytes | int | float | UUID | datetime | timedelta | None
 SqlParameter = SqlScalar | Sequence[SqlScalar | tuple[SqlScalar, ...]]
 
 
+async def lease_tokens(connection: AsyncConnection, batch_id: UUID) -> dict[str, UUID]:
+    rows = await connection.execute(
+        select(records.lease_key, records.lease_token).where(records.lease_batch == batch_id)
+    )
+    return dict(rows.tuples().all())
+
+
 async def database_now(engine: AsyncEngine) -> datetime:
     async with engine.connect() as conn:
         result = await conn.execute(select(func.clock_timestamp(type_=DateTime(timezone=True))))
@@ -382,6 +389,13 @@ def make_host_report(
         id=host_id, cpu_idle_pct=cpu_idle_pct, mem_total=64 << 30, mem_available=mem_available,
         budget=52 << 30, reserved=reserved, leases=leases, memory_short=memory_short, rank=rank, disk_free=disk_free,
     )
+
+
+def configure_shadow_scaling(settings: Settings) -> None:
+    settings.max_burst_workers = 576
+    settings.scale_up_free_workers = 96
+    settings.scale_up_hold_s = 180
+    settings.scale_down_hold_s = 60
 
 
 def make_settings(

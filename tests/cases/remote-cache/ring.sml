@@ -477,4 +477,59 @@ val _ =
          HolbuildHash.file_sha256 dst = hash)
     end
   else ();
+val _ = RC.write_text src text;
+val _ = put primary "cas-put-status" "503";
+val _ = put backup "cas-put-status" "405";
+val _ = assert "a read-only member does not hide a writable member's temporary outage"
+  (unavailable (fn () => publish auth_cache digest));
+val _ = clear primary "cas-put-status";
+val _ = clear backup "cas-put-status";
+val _ = put primary "cas-put-status" "405";
+val _ = HolbuildFileUtil.remove_file (stored backup "cas" digest);
+val _ = assert "a read-only primary hands off publication to its backup"
+  (publish cache digest = CB.Published andalso HolbuildFileUtil.path_exists (stored backup "cas" digest));
+val _ = RC.write_text (stored primary "cas" digest) text;
+val _ = assert "read-only primary still serves GET and HEAD"
+  (fetch (RC.remote primary) digest = CB.Hit andalso RC.blob_confirmed (RC.remote primary) digest);
+
+val actions = RC.remote (four ^ "," ^ three);
+val _ = HolbuildRemoteCacheConfig.set_preferred_urls four;
+val _ = RC.remember_blob actions blob;
+val _ = seed four (theory_manifest "none");
+val _ = seed three (theory_manifest "2.5");
+val _ = put four "ac-put-status" "405";
+val _ = assert "a refused theory update preserves the backup's stronger entry"
+  ((case HolbuildBuildExecTheoryCache.put_remote_theory_action actions CB.PutIfAbsentOrSame
+          {key = theory_key, text = theory_manifest "10.0"} of
+        CB.Conflict detail => String.isSubstring "HTTP 405" detail
+      | _ => false) andalso manifest_at three = theory_manifest "2.5");
+val _ = HolbuildRemoteCacheConfig.set_preferred_urls "";
+val metadata = RC.metadata_text text [];
+val probe = RC.remote (authenticated three);
+val _ = assert "an AC write can succeed before any CAS write"
+  (RC.publish_action_metadata probe key metadata = CB.Published);
+val _ = put three "cas-put-status" "403";
+val _ = RC.fail_closed := false;
+val _ = RC.probe_write_access probe (Time.+ (Time.now (), Time.fromSeconds 10));
+val _ = assert "an AC success does not suppress the CAS write-access probe" (RC.read_only probe);
+val _ = HolbuildRemoteCacheConfig.set_preferred_urls four;
+val backup_action = stored three "ac" theory_ac;
+val backup_bytes = HolbuildFileUtil.read_text backup_action;
+fun traffic node = OS.FileSys.fileSize (node_dir node ^ "/state/requests.log");
+val before_put = (traffic four, traffic three);
+val unreachable = RC.remote "http://127.0.0.1:1";
+fun unanswered () =
+  assert "no answer from the unreachable cache" (corrupt "failed" (fetch unreachable digest));
+val _ = unanswered ();
+val _ = unanswered ();
+val _ = assert "a remembered action refusal sends no PUT and leaves the backup intact"
+  ((case RC.publish_action_metadata actions theory_key metadata of
+        CB.Conflict detail => String.isSubstring "HTTP 405" detail
+      | _ => false) andalso (traffic four, traffic three) = before_put andalso
+   HolbuildFileUtil.read_text backup_action = backup_bytes);
+val _ = unanswered ();
+val _ = assert "a remembered refusal does not clear unanswered requests" (RC.tripped ());
+val _ = clear primary "cas-put-status";
+val _ = clear four "ac-put-status";
+val _ = clear three "cas-put-status";
 val _ = print "cache ring passed\n";

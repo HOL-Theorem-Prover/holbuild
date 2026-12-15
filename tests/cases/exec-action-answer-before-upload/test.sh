@@ -31,9 +31,9 @@ cleanup() {
     done
   done
   cleanup_pids KILL ${action_pids[@]+"${action_pids[@]}"} ${server_pids[@]+"${server_pids[@]}"}
-  cleanup_temp_dir "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 # reaped PID: PID is waited for, so the cleanup no longer signals it.
 reaped() {
   local kept=() pid

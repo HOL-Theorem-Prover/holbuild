@@ -7,7 +7,7 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
-trap 'cleanup_test_server "$tmpdir" "${server_pid:-}"' EXIT
+trap 'cleanup_test_server "$tmpdir" "${server_pid:-}" "$?"' EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
@@ -48,7 +48,7 @@ Theorem broken:
   T
 Proof
   (ALL_TAC (* tactic timed out *)
-   >> (fn _ => ALL_TAC) #"("
+   >> (fn _ => ALL_TAC) "\^A("
    >> (fn _ => ALL_TAC) "escaped \" [ \
      \  {"
    >> (fn _ => ALL_TAC) `[ ^(fn x => ``{``) (* ( (* ] *) { *)`
@@ -163,35 +163,6 @@ if grep -q 'note: unclosed' "$log"; then
   exit 1
 fi
 
-cat > "$tmpdir/lexical-scan.sml" <<'SML'
-use "sml/holbuild-script.sml";
-(* Some HOL parsers can recover before seeing an explicit quote's delimiter. *)
-val header = "Theorem broken:\n  T\nProof\n";
-val proof = "  (ALL_TAC >> Q.SUBGOAL_THEN `(\nval )` ASSUME_TAC\n";
-val source = header ^ proof ^ "QED\n";
-val _ =
-  if HolbuildTheoryDiagnostics.unclosed_delimiter source (size header + size proof) (fn _ => true)
-     = SOME (#"(", size header + 2)
-  then () else raise Fail "column-zero keyword inside quotation hid the outer opener";
-val header = "Theory A[bare\n";
-fun check_header entry =
-  let val source = header ^ entry ^ "\nval next = [1];\n]\n"
-  in
-    if HolbuildTheoryDiagnostics.unclosed_delimiter source (size header) (fn _ => true)
-       = SOME (#"[", size "Theory A")
-    then () else raise Fail ("a later closer hid the header opener before " ^ entry)
-  end;
-val _ = List.app check_header ["Ancestors list", "Libs bossLib"];
-val control_literal = String.implode [#"\"", #"\\", #"^", #"\\", #"\""];
-val prefix = "Proof\n  (fn _ => ALL_TAC) " ^ control_literal ^ " >> ";
-val tactic = "(ALL_TAC\n";
-val _ =
-  if HolbuildTheoryDiagnostics.unclosed_delimiter (prefix ^ tactic ^ "QED\n")
-       (size prefix + size tactic) (fn _ => true) = SOME (#"(", size prefix)
-  then () else raise Fail "SML control escape hid the opener after the string";
-SML
-(cd "$HOLBUILD_ROOT" && poly -q --error-exit --script "$tmpdir/lexical-scan.sml")
-
 # A worker keeps the note in its log without mistaking the quoted source for
 # an out-of-store report from Poly/ML.
 cat > "$script" <<'SML'
@@ -229,3 +200,6 @@ curl -fsS "$remote_url/cas/$log_sha" > "$worker/child.log"
 require_grep 'parse error: expected closing parenthesis' "$worker/child.log"
 require_grep "note: unclosed '(' opened at .*AScript.sml:7:3$" "$worker/child.log"
 require_grep '^  |   (ALL_TAC (\* Run out of store \*)$' "$worker/child.log"
+
+(cd "$HOLBUILD_ROOT" && HOLBUILD_GOAL_STATE_LIMIT=4096 HOLBUILD_DIAGNOSTICS_LOG="$tmpdir/diagnostic.log" \
+  "${HOLBUILD_POLY:-poly}" -q --error-exit --script "$SCRIPT_DIR/diagnostics.sml")

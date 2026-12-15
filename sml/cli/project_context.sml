@@ -46,14 +46,18 @@ fun load_without_holdir holdir =
   let val project = load ()
   in reject_holdir holdir; project end
 
+fun acquire_project_hol acquire kernel_variant dependency =
+  case dependency of
+      SOME (HolbuildProject.Dependency {source = HolbuildProject.GitSource {git, rev}, ...}) =>
+        acquire {git = git, rev = rev, kernel_variant = kernel_variant}
+    | _ => raise Error "schema 2 project has no dependencies.hol"
+
 fun project_hol_holdir acquire kernel_variant project =
   let val resolution = {kernel_variant = kernel_variant}
   in
-    (ignore (HolbuildProjectGraph.resolve {project = project, resolution = resolution});
-     case HolbuildProject.resolved_hol_dependency_with resolution project of
-         SOME (HolbuildProject.Dependency {source = HolbuildProject.GitSource {git, rev}, ...}) =>
-           acquire {git = git, rev = rev, kernel_variant = kernel_variant}
-       | _ => raise Error "schema 2 project has no dependencies.hol")
+    ignore (HolbuildProjectGraph.resolve {project = project, resolution = resolution});
+    acquire_project_hol acquire kernel_variant
+      (HolbuildProject.resolved_hol_dependency_with resolution project)
   end
 
 fun acquire_toolchain remote_only jobs =
@@ -77,6 +81,21 @@ fun toolchain_for_command holdir maxheap jobs args =
   in
     effective_toolchain (acquire_toolchain remote_only jobs) kernel holdir maxheap
   end
+
+fun call_toolchain holdir maxheap check_running : HolbuildToolchain.t =
+  let
+    val _ = reject_holdir holdir
+    val _ = HolbuildManifestUtil.track_checkout_reads ()
+    val resolution = HolbuildProject.standard_resolution
+    val kernel_variant = #kernel_variant resolution
+    val dependency = HolbuildProject.local_hol_dependency check_running resolution (HolbuildProject.discover ())
+    val root = acquire_project_hol (HolbuildHolSharedCache.require_call_runtime check_running)
+                 kernel_variant dependency
+  in
+    {holdir = root, maxheap = maxheap, kernel_variant = kernel_variant}
+  end
+  handle HolbuildProject.Error msg => raise Error msg
+       | HolbuildHolSharedCache.Error msg => raise Error msg
 
 fun parse_kernel_variant command args =
   case args of

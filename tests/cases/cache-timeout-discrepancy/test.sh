@@ -8,7 +8,7 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
-trap 'cleanup_temp_dir "$tmpdir"' EXIT
+trap 'cleanup_test_server "$tmpdir" "${server_pid:-}" "$?"' EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
@@ -91,14 +91,35 @@ require_grep "cache hit: ATheory" "$default_off_stricter_log"
 require_grep "ATheory restored from cache" "$default_off_stricter_log"
 require_grep '^proof_timeout=45.0$' "$metadata"
 
+# Simulate an interrupted sidecar update. The forced republication keeps the
+# existing manifest and should repair the stale sidecar binding.
+manifest=$(find "$HOLBUILD_CACHE/actions" -name manifest -print -quit)
+cutoff=${manifest%/manifest}/cutoff
+cp "$manifest" "$tmpdir/kept-manifest"
+cp "$cutoff" "$tmpdir/current-cutoff"
+sed -E 's/"manifest_sha256":"[a-f0-9]{64}"/"manifest_sha256":"stale"/' "$tmpdir/current-cutoff" > "$cutoff"
+require_grep '"manifest_sha256":"stale"' "$cutoff"
+
 refresh_build_log=$tmpdir/refresh-build.log
 (cd "$project" && "$HOLBUILD_BIN" build --force \
   --tactic-timeout 30 ATheory) > "$refresh_build_log" 2>&1
 require_grep "ATheory built" "$refresh_build_log"
 require_grep '^proof_timeout=30.0$' "$metadata"
+cmp "$tmpdir/kept-manifest" "$manifest"
+cmp "$tmpdir/current-cutoff" "$cutoff"
 
 refresh_log=$tmpdir/refresh.log
 (cd "$project" && "$HOLBUILD_BIN" --verbose build --emit-output-hashes \
   --tactic-timeout 60 ATheory) > "$refresh_log" 2>&1
 require_grep "ATheory is up to date" "$refresh_log"
 require_grep '^proof_timeout=60.0$' "$metadata"
+
+# A failed sidecar write still lets the worker publish the v4 entry.
+mv "$cutoff" "$tmpdir/repaired-cutoff"
+mkdir "$cutoff"
+start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
+(cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" build --force \
+  --tactic-timeout 30 ATheory) > "$tmpdir/sidecar-failure.log" 2>&1
+require_grep "could not publish cutoff sidecar" "$tmpdir/sidecar-failure.log"
+key=$(sed -n 's/^input_key=//p' "$metadata")
+require_file "$tmpdir/remote/ac/$(exec_action_cache_key "$key")"

@@ -35,6 +35,7 @@ from helpers import (
     published,
     result,
     run_on,
+    set_attempt_wait,
     sql_listener,
     submit,
     submit_text,
@@ -43,6 +44,7 @@ from helpers import (
 from remote_exec.app import create_app
 from remote_exec.coordinator import Coordinator
 from remote_exec.coordinator import records as r
+from remote_exec.coordinator import sql
 from remote_exec.coordinator.export import (
     ActionEventRow,
     ActionRow,
@@ -125,6 +127,7 @@ async def test_summary_uses_persistent_saver_and_check_seeds_after_restart(
         claimant = restarted if restart != "never" else http
         leased = await claim_on(claimant, "away" if away else "saver")
         assert leased["checkout"] == CHECKOUT
+        await set_attempt_wait(coordinator.engine, leased["attempt_token"], timedelta(milliseconds=100))
         await complete_built(claimant, cache, leased["attempt_token"], "repeat")
         await saver.released()
         data = await summary(http, since)
@@ -218,6 +221,7 @@ async def test_peer_finished_check_supplies_later_coverage_and_export_seed(
     since = datetime.now(UTC)
     await submit_text(http, batch_text(["repeat"], theories={"repeat": "theory"}), checkout=CHECKOUT)
     leased = (await claim_on(http, "home"))["attempt_token"]
+    await set_attempt_wait(coordinator.engine, leased, timedelta(milliseconds=100))
     await complete_built(http, cache, leased, "repeat")
     peer_at = (await attempts(coordinator))[UUID(leased)].leased_at - gap
     async with coordinator.engine.begin() as conn:
@@ -797,6 +801,75 @@ async def test_export_rebuilds_queue_between_cache_outline_and_expiry_transition
             assert rebuild(rows, at) == live
 
 
+async def test_export_flags_a_withdrawn_outline_until_its_lease_ends(
+    http: httpx.AsyncClient,
+    coordinator: Coordinator,
+) -> None:
+    await coordinator.record_startup()
+    await submit(http, ["parent", "child"], [("child", "parent")], speculative_loading=1)
+    parent = UUID(await claim_named(http, "parent"))
+    work = f"/v1/work/{parent}"
+    assert (await http.post(f"{work}/outlined", headers=WORKER)).status_code == 204
+    before, outlined = await queue_at(coordinator)
+    assert outlined.outlined == {parent}
+
+    for _ in range(2):
+        assert (await http.post(f"{work}/outline-withdrawn", headers=WORKER)).status_code == 204
+    during, withdrawn = await queue_at(coordinator)
+    assert parent in withdrawn.leases and not withdrawn.outlined
+    await expire(coordinator, parent)
+    after, expired = await queue_at(coordinator)
+    await coordinator.flush_spans()
+
+    rows = await export(coordinator, before, after)
+    assert rebuild(rows, before) == outlined
+    gaps = [row for row in rows if isinstance(row, ObservationGapRow)]
+    epoch = next(row for row in rows if isinstance(row, ProcessEpochRow))
+    assert len(gaps) == 1
+    gap = gaps[0]
+    assert gap.attempt_token == parent and gap.reason == "outline_evicted"
+    assert gap.process_id == epoch.process_id and before <= gap.at <= during
+    with pytest.raises(AssertionError, match="uncertain outline"):
+        rebuild(rows, during)
+    assert rebuild(rows, after) == expired
+
+
+async def test_withdrawal_retries_a_failed_peer_lookup(
+    http: httpx.AsyncClient,
+    coordinator: Coordinator,
+) -> None:
+    await submit(http, ["parent", "child"], [("child", "parent")], speculative_loading=1)
+    coordinator.report_worker("check-host", "check-worker", ["standard"], kind="check", host_workers=16)
+    parent = f"/v1/work/{await claim_named(http, 'parent')}"
+    assert (await http.post(f"{parent}/outlined", headers=WORKER)).status_code == 204
+    ahead = await claim(http, ahead=True)
+    assert ahead is not None and ahead["theory"] == "pkg:child"
+    heartbeat = f"/v1/work/{ahead['attempt_token']}/heartbeat"
+    await submit(http, ["child"])
+    peer_reads = 0
+
+    def before_peers(
+        _conn: sa.Connection,
+        _cursor: DBAPICursor,
+        _statement: str,
+        _parameters: tuple[str, ...],
+        context: sa.engine.ExecutionContext | None,
+        _executemany: bool,
+    ) -> None:
+        nonlocal peer_reads
+        if context is not None and context.compiled is not None and context.compiled.statement is sql.REVOKED_PEERS:
+            peer_reads += 1
+            if peer_reads == 1:
+                raise sa.exc.TimeoutError("peer lookup unavailable")
+
+    with sql_listener(coordinator.engine.sync_engine, "before_cursor_execute", before_peers):
+        assert (await http.post(f"{parent}/outline-withdrawn", headers=WORKER)).status_code == 503
+        assert (await http.post(heartbeat, headers=WORKER)).status_code == 409
+        assert (await http.post(f"{parent}/outline-withdrawn", headers=WORKER)).status_code == 204
+        assert (await http.post(f"{parent}/outline-withdrawn", headers=WORKER)).status_code == 204
+    assert peer_reads == 2
+
+
 @pytest.mark.parametrize("finish", ("built", "proof", "fail_fast", "input-missing", "expired"))
 async def test_export_includes_the_batch_until_its_last_attempt_closes(
     http: httpx.AsyncClient,
@@ -1006,6 +1079,7 @@ async def test_failed_or_expired_attempts_do_not_hide_a_recheck(
     first = await claim_on(http, "away" if same_host else "home")
     assert (await complete(http, first["attempt_token"], result("repeat", "failed", "unavailable"))).is_success
     last = await claim_on(http, "home" if same_host else "away")
+    await set_attempt_wait(coordinator.engine, last["attempt_token"], timedelta(milliseconds=100))
     if expired:
         coordinator.settings.max_attempts = 1
         pending = (await summary(http, since)).json()
@@ -1145,6 +1219,7 @@ async def test_saver_before_eviction_is_kept_until_the_second_attempt_saves(
     await submit_text(http, batch_text(["repeat"], theories={"repeat": "parent"}), params={"priority": 2})
     checked = await claim_on(http, "home")
     assert checked["theory"] == "pkg:parent"
+    await set_attempt_wait(coordinator.engine, checked["attempt_token"], timedelta(milliseconds=100))
     await complete_built(http, cache, checked["attempt_token"], "repeat")
     assert (await summary(http, since)).json()["hits"] == 1
 

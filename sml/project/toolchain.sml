@@ -55,13 +55,14 @@ fun timing_line {kind, argv, output, status, start, finish} =
 
 fun timing_log_path () = OS.Process.getEnv "HOLBUILD_TIMING_LOG"
 
+val timing_writer = ref (fn (path, entry) =>
+  let val out = TextIO.openAppend path
+  in TextIO.output(out, entry); TextIO.closeOut out end)
+
 fun append_timing entry =
   case timing_log_path () of
       NONE => ()
-    | SOME path =>
-        let val out = TextIO.openAppend path
-        in TextIO.output(out, entry); TextIO.closeOut out end
-        handle _ => ()
+    | SOME path => (!timing_writer (path, entry) handle _ => ())
 
 fun timing_log_enabled () = Option.isSome (timing_log_path ())
 

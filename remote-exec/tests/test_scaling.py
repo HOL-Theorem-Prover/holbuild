@@ -44,6 +44,7 @@ from helpers import (
     claim,
     complete,
     complete_built,
+    configure_shadow_scaling,
     database_now,
     input_key,
     make_host_report,
@@ -266,13 +267,107 @@ async def test_shadow_counts_sustained_warm_memory_pressure_without_scaling(
             ready = 2 if second < 141 else 3
             assert [record.getMessage() for record in caplog.records if record.name == "uvicorn.scaling"] == [
                 f"would-target={candidate} target=0 candidate-demand={blocked} demand=0 "
-                f"blocked-warm={blocked} ready-standard={ready}"
+                f"blocked-warm={blocked} blocked-burst=0 ready-standard={ready}"
             ]
             status = await scaled.queue()
             assert status.counts.ready_standard == ready
             assert status.counts.running_standard == int(second < 141)
             assert status.desired_burst_workers == 0
     assert calls.read_text().split() == ["0"]
+
+
+async def test_shadow_scales_up_for_blocked_burst_workers_and_drops_after_ready_work_drains(
+    coordinator: Coordinator, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    scaled, calls = scaled_coordinator(coordinator, tmp_path, "")
+    configure_shadow_scaling(scaled.settings)
+    scaled.settings.warm_workers = 2
+    scaled.settings.lease_seconds = 600
+    caplog.set_level(logging.INFO, logger="uvicorn.scaling")
+    scale_cmd = scaled.settings.scale_cmd
+    scaled.settings.scale_cmd = None
+    now = START
+    scaled.clock = lambda: now
+    burst = make_host_report("burst")
+    short_burst = replace(burst, memory_short=True)
+    short_warm = make_host_report("warm", memory_short=True)
+    app = app_module.create_app(scaled, scaled.settings)
+    async with httpx.AsyncClient(transport=Settled(app, scaled), base_url="http://coordinator.test") as http:
+        await submit(http, ["running"])
+        async with scaled.engine.begin() as conn:
+            await conn.execute(records.actions.update().where(records.action_key == input_key("running")).values(
+                tier="high",
+            ))
+        assert await claim(http, "high", worker="busy", host=asdict(burst)) is not None
+        wave = await submit(http, [f"ready-{i}" for i in range(97)])
+        scaled.settings.scale_cmd = scale_cmd
+        extra = ""
+        for second in range(0, 471, 10):
+            now = START + timedelta(seconds=second)
+            scaled.report_worker(burst.id, "busy", ["high"], host_report=short_burst)
+            if second <= 30:
+                scaled.report_worker(burst.id, "old", ["high"], host_report=short_burst)
+            if second >= 30:
+                scaled.report_worker(burst.id, "new", ["high"], host_report=short_burst)
+            scaled.report_worker(short_warm.id, "warm", ["standard"], host_report=short_warm)
+            if second == 220:
+                scaled.settings.scale_cmd = None
+                extra = await submit(http, [f"extra-{i}" for i in range(479)])
+                scaled.settings.scale_cmd = scale_cmd
+            if second == 410:
+                for batch_id in (wave, extra):
+                    assert (await http.post(f"/v1/batches/{batch_id}/cancel", headers=CLIENT)).is_success
+            await scaled.scale()
+
+        status = (await http.get("/v1/queue", headers=CLIENT)).json()
+        assert status["running_high"] == 1 and status["ready_standard"] == 0
+        assert status["desired_burst_workers"] == 1
+
+    messages = [record.getMessage() for record in caplog.records if record.name == "uvicorn.scaling"]
+    for second, candidate, target, candidate_demand, demand, burst_blocked, ready in (
+        (20, 96, 96, 96, 96, 0, 97),
+        (30, 96, 96, 98, 96, 1, 97),
+        (40, 96, 96, 98, 96, 1, 97),
+        (60, 96, 96, 98, 96, 1, 97),
+        (200, 96, 96, 98, 96, 1, 97),
+        (210, 98, 96, 98, 96, 1, 97),
+        (220, 98, 96, 576, 575, 1, 576),
+        (400, 576, 575, 576, 575, 1, 576),
+        (410, 576, 575, 1, 1, 0, 0),
+        (460, 576, 575, 1, 1, 0, 0),
+        (470, 1, 1, 1, 1, 0, 0),
+    ):
+        assert messages[second // 10] == (
+            f"would-target={candidate} target={target} candidate-demand={candidate_demand} demand={demand} "
+            f"blocked-warm={int(second >= 30)} blocked-burst={burst_blocked} ready-standard={ready}"
+        )
+    assert calls.read_text().split() == ["96", "575", "1"]
+    async with scaled.engine.connect() as conn:
+        samples = await conn.execute(sql.BURST_DEMAND, {"now": now, "hold": 480})
+        assert [sample.workers for sample in samples] == [96] * 22 + [575] * 19 + [1] * 7
+
+
+@pytest.mark.parametrize("run_slots", [1, 2])
+async def test_shadow_counts_ready_runs_only_when_a_run_slot_is_available(
+    http: httpx.AsyncClient, coordinator: Coordinator, caplog: pytest.LogCaptureFixture, run_slots: int,
+) -> None:
+    coordinator.settings.run_slots = run_slots
+    configure_shadow_scaling(coordinator.settings)
+    now = START
+    coordinator.clock = lambda: now
+    await submit(http, ["running", "waiting"], **{"class": "run"})
+    assert await claim(http) is not None
+    short = make_host_report("burst", memory_short=True)
+    for second in range(0, 31, 10):
+        now = START + timedelta(seconds=second)
+        coordinator.report_worker(short.id, "idle", ["high"], host_report=short)
+
+    coordinator.settings.scale_cmd = "true"
+    caplog.set_level(logging.INFO, logger="uvicorn.scaling")
+    await coordinator.scale()
+    blocked = run_slots - 1
+    assert f"blocked-burst={blocked} ready-standard=1" in caplog.messages[-1]
+    assert f"candidate-demand={run_slots + blocked} demand={run_slots} " in caplog.messages[-1]
 
 
 async def test_sweep_runs_the_scale_command_when_the_held_target_changes_and_keeps_it_across_restarts(
@@ -487,15 +582,58 @@ async def test_request_meeting_a_refused_login_exits_the_process(
     assert (response.status_code, exits) == (500, [1])
 
 
-def test_auth_failure_exits_the_process(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "tls_error", [None, TimeoutError, asyncpg.TargetServerAttributeNotMatched, asyncpg.InvalidPasswordError]
+)
+async def test_plaintext_database_refusal_requires_tls_confirmation(
+    coordinator: Coordinator,
+    remote_exec_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    tls_error: type[Exception] | None,
+) -> None:
+    both_refused = asyncio.Event()
+    refusals = 0
+
+    async def refuse_plaintext() -> asyncpg.Connection:
+        nonlocal refusals
+        refusals += 1
+        if refusals == 2:
+            both_refused.set()
+        raise asyncpg.PostgresError.new({
+            "C": "28000",
+            "M": 'no pg_hba.conf entry for host "127.0.0.1", user "coordinator", database "test", no encryption',
+            "D": "No matching host-based authentication rule.",
+        })
+
+    connect = asyncpg.connect
+    tls_attempts: list[str] = []
+
+    async def confirm_tls(*, ssl: str, timeout: float, **_connection_options: str) -> asyncpg.Connection:
+        tls_attempts.append(ssl)
+        await both_refused.wait()
+        if tls_error is not None:
+            raise tls_error("TLS checkout failed")
+        return await connect(
+            remote_exec_engine.url.set(drivername="postgresql").render_as_string(hide_password=False)
+        )
+
     exits: list[int] = []
-    monkeypatch.setattr(app_module, "is_auth_failure", lambda error: isinstance(error, PermissionError))
     monkeypatch.setattr(app_module.os, "_exit", exits.append)
+    monkeypatch.setattr(asyncpg, "connect", confirm_tls)
+    refused = create_async_engine(remote_exec_engine.url, async_creator=refuse_plaintext)
+    app = app_module.create_app(Coordinator(refused, coordinator.cache, coordinator.settings), coordinator.settings)
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://coordinator.test") as client:
+            async with asyncio.timeout(5):
+                replies = await asyncio.gather(*(client.get("/v1/queue", headers=CLIENT) for _ in range(2)))
+    finally:
+        await refused.dispose()
 
-    app_module.exit_on_auth_failure(ValueError())
-    app_module.exit_on_auth_failure(PermissionError())
-
-    assert exits == [1]
+    assert [reply.status_code for reply in replies] == [500, 500]
+    assert [reply.json() for reply in replies] == [{"detail": "internal error"}] * 2
+    assert set(exits) == ({1} if tls_error is asyncpg.InvalidPasswordError else set())
+    assert tls_attempts == ["require"]
 
 
 def test_httpx_requests_are_not_logged(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1399,16 +1537,17 @@ async def test_an_expired_check_hold_is_reconsidered_after_a_failed_build_lock(
 ) -> None:
     await save_repeat(http, cache)
     coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
     repeat = await submit_as(http, "edit", "repeat", priority=2)
     blocked = await submit(http, ["blocked"], priority=1, probe="false")
-    now = await database_now(coordinator.engine)
-    coordinator.clock = lambda: now
+    after_hold = await database_now(coordinator.engine) + timedelta(seconds=1)
     expired = False
 
     def after_ready_lock(_conn: sa.Connection, statement: sa.Executable, *_args: None) -> None:
         nonlocal now, expired
         if statement is sql.CLAIM_ACTION and not expired:
-            now += timedelta(seconds=1)
+            now = after_hold
             expired = True
 
     async with coordinator.engine.begin() as conn:
@@ -1915,34 +2054,43 @@ async def test_first_check_ranking_keeps_full_hosts_only_inside_the_packing_line
 async def test_pending_upload_extends_a_check_hold_and_records_the_wait(
     http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, seconds: float,
 ) -> None:
-    since = datetime.now(UTC)
+    since = coordinator.clock()
     token = await save_repeat(http, cache, pending=True)
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
     coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
-    start = asyncio.get_running_loop().time()
-    await submit_as(http, "edit", "repeat")
-    away = asyncio.create_task(claim(
-        http, worker="away", host=asdict(make_host_report("away")), wait_s=10,
-    ))
+    batch_id = await submit_as(http, "edit", "repeat")
+    async with coordinator.engine.connect() as conn:
+        ready_at = await conn.scalar(sa.select(records.action_ready).where(records.action_batch == batch_id))
+    assert ready_at is not None
+    now = ready_at + timedelta(seconds=seconds)
+    away_host = asdict(make_host_report("away"))
+    away = asyncio.create_task(claim(http, worker="away", host=away_host, wait_s=10))
     try:
-        await asyncio.sleep(seconds)
+        await wait_until(lambda: away.done() or bool(coordinator.claim_waiters), timeout=5)
         assert not away.done()
-        if seconds < 0.5:
+        hold_seconds = 0.5
+        if seconds < hold_seconds:
             await published(http, token)
+            assert await claim(http, worker="away-probe", host=away_host) is None
             assert not away.done()
+            now = ready_at + timedelta(seconds=hold_seconds)
             lease = await away
-            assert asyncio.get_running_loop().time() - start >= 0.5
+            expected_miss = "target_not_waiting"
         else:
             lease = await claim(http, worker="check", host={"id": "home"}, kind="check", host_workers=16)
-            assert lease["last_host"]
+            assert lease is not None and lease["last_host"]
             await published(http, token)
-        assert lease["theory"] == "pkg:repeat"
+            expected_miss = "held"
+        assert lease is not None and lease["theory"] == "pkg:repeat"
         cache.keys.add(ac_key("edit"))
         assert (await complete(http, lease["attempt_token"], result("edit", "built"))).is_success
         status = await coordinator.queue()
         assert status.locality.pending_held == 1
         assert status.locality.pending_held_ms_total >= int(seconds * 1000)
+        await set_attempt_wait(coordinator.engine, lease["attempt_token"], now - ready_at)
         summary = await coordinator.check_summary(since, datetime.now(UTC))
-        assert summary.misses == ({"target_not_waiting": 1} if seconds < 0.5 else {"held": 1})
+        assert summary.misses == {expected_miss: 1}
     finally:
         away.cancel()
         await asyncio.gather(away, return_exceptions=True)
@@ -1982,6 +2130,8 @@ async def test_tail_saver_can_take_only_the_check_held_for_its_upload(
     home = asdict(make_host_report("home", rank=2))
     coordinator.settings.warm_workers = 0
     upload = await save_repeat(http, cache, pending=poll != "turnaround")
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
     coordinator.report_worker("home", "check", tiers, kind="check", host_workers=16)
     if poll in ("deferred", "parked", "lost_upload"):
         await submit_as(http, "seed-busy", "busy")
@@ -3200,11 +3350,12 @@ async def test_ready_count_tracks_check_grants_by_hold_not_worker_kind(
     await save_repeat(http, cache)
     home = asdict(make_host_report("home"))
     coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
     await submit_as(http, "edit", "repeat", priority=1)
     await submit(http, ["unrelated"], probe="false")
     if not held:
-        after_hold = coordinator.clock() + timedelta(seconds=1)
-        coordinator.clock = lambda: after_hold
+        now = await database_now(coordinator.engine) + timedelta(seconds=1)
     await coordinator.queue()
     assert coordinator.ready_builds == coordinator.claimable["standard"] == (1 if held else 2)
     if held:

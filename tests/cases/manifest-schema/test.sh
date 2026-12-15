@@ -8,8 +8,7 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
-cleanup() { rm -rf "$tmpdir"; }
-trap cleanup EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 use_case_cache "$tmpdir/cache"
 
 "$HOLBUILD_BIN" --version > "$tmpdir/version.log"
@@ -363,16 +362,16 @@ expect_context_failure absolute_member "build.members must be package-root-relat
 write_manifest absolute_exclude <<'TOML'
 
 [build]
-exclude = ["/tmp/generated"]
+exclude = ["/tmp/generated/*"]
 TOML
-expect_context_failure absolute_exclude "build.exclude must be package-root-relative: /tmp/generated"
+expect_context_failure absolute_exclude "build.exclude must be package-root-relative: /tmp/generated/\*"
 
 write_manifest parent_exclude <<'TOML'
 
 [build]
-exclude = ["../generated"]
+exclude = ["../generated/*"]
 TOML
-expect_context_failure parent_exclude "build.exclude must be package-root-relative: ../generated"
+expect_context_failure parent_exclude "build.exclude must be package-root-relative: ../generated/\*"
 
 write_manifest no_paths_includes <<'TOML'
 

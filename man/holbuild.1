@@ -16,6 +16,7 @@ holbuild \- project-aware build tool for HOL4
 .RI [ ARGS ]
 .br
 .B holbuild \-\-version
+.RB [ \-\-json ]
 .br
 .B holbuild \-\-help
 .br
@@ -140,6 +141,13 @@ a top-level termination proof, a theorem in a
 block, then a termination proof in a
 .B local
 block.
+.TP
+.B call \fB\-\-request\fR \fIFILE\fR \fB\-\-results\fR \fIFILE\fR
+Run a compiled solver at a saved probe point in a fresh HOL process.
+The request names the point, the solver's content-addressed files and arguments,
+and its limits. The results file receives framed records as the solver emits
+them and ends with the call status. See the README for the request, result and
+SML entry formats.
 .TP
 .B check \fITHEORY\fR[:\fITHEOREM\fR] ...
 Build each theory if needed, read its restored Theory.dat metadata without
@@ -295,6 +303,32 @@ Project state only.
 .TP
 .B \-\-cache\-only
 Global cache only; no project is needed.
+.TP
+.BI \-\-cache\-limit\-gb " GB"
+Sweep the cache to a size cap instead of applying the retention period;
+.B \-\-retention\-days
+is rejected.
+The size counts the checkpoint store, HOL toolchains and retired ones
+awaiting removal, cache entries and blobs, theory modules, and an unlinked
+.I checkpoints
+directory; Git mirrors and checkouts, analysis results and temporary files
+don't count.
+The command exits unsuccessfully if it cannot measure the cache, an eviction
+fails, or the size cap or free-space floor remains unmet.
+Entries with busy leases are skipped. The sweep waits for the worker action
+lock on this cache root and holds the shared cache GC lock while it runs.
+Eviction stops when both requested bounds are met.
+A symlinked
+.I checkpoints
+directory is left out of the size and the sweep, since it can belong to a
+worker holding another cache's action lock.
+Requires
+.BR \-\-cache\-only .
+.TP
+.BI \-\-cache\-min\-free\-gb " GB"
+Also sweep to maintain at least this much free disk space.
+Requires
+.BR \-\-cache\-limit\-gb .
 .TP
 .B \-\-toolchains\-only
 Installed HOL toolchains only; no project is needed.
@@ -776,7 +810,13 @@ Print help.
 With a command name, print that command's help.
 .TP
 .B \-\-version
-Print the version.
+Print the version. With
+.B \-\-json ,
+print one JSON line containing
+.BR release ", " api_version ", " runtime ", " manifest ", " cutoff ,
+and
+.B theory_manifest .
+These fields identify the release, runtime sources, and supported cache formats.
 .
 .SH BUILD OPTIONS
 Options of

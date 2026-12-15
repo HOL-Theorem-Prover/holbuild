@@ -11,7 +11,7 @@ if [[ $(uname -s) != Linux ]]; then
 fi
 
 tmpdir=$(make_temp_dir)
-trap 'cleanup_test_server "$tmpdir" "${server_pid:-}"' EXIT
+trap 'cleanup_test_server "$tmpdir" "${server_pid:-}" "$?"' EXIT
 cc -shared -fPIC -Wall -Wextra -Werror \
   "$SCRIPT_DIR/../../fixtures/export_input_race.c" -ldl -o "$tmpdir/race.so"
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"

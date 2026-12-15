@@ -12,9 +12,9 @@ holder=
 legacy_holder=
 cleanup() {
   cleanup_pids TERM "$holder" "$legacy_holder"
-  HOLBUILD_KEEP_TEST_LOGS=0 cleanup_temp_dir "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 
 hold_action_lock() {
   local pid_var=$1 lock=$2 ready=$3
@@ -38,9 +38,10 @@ run_gc_progress() {
     "$HOLBUILD_BIN" gc --cache-only
 }
 
+live=$(printf live | sha256sum | cut -d' ' -f1)
 cache=$tmpdir/cache
 mkdir -p "$cache/tmp/oldtmp" "$cache/blobs" "$cache/actions/live" "$cache/actions/old" "$cache/actions/nomani" "$cache/actions/fresh-nomani" "$cache/actions/old/nested/dir" "$cache/locks/action-stale.lock"
-: > "$cache/blobs/live"
+: > "$cache/blobs/$live"
 : > "$cache/blobs/dead"
 : > "$cache/blobs/.dead.123-0123456789abcdef-1.tmp"
 : > "$cache/locks/action-regular.lock"
@@ -48,11 +49,11 @@ mkdir -p "$cache/tmp/oldtmp" "$cache/blobs" "$cache/actions/live" "$cache/action
 : > "$cache/locks/gc-growth.journal"
 : > "$cache/locks/worker-cache-cap-v3.state"
 : > "$cache/actions/stray-file"
-printf 'holbuild-cache-action-v2\nblob sig live\n' > "$cache/actions/live/manifest"
+printf 'holbuild-cache-action-v2\nblob sig %s\n' "$live" > "$cache/actions/live/manifest"
 printf 'holbuild-cache-action-v2\nblob=old\n' > "$cache/actions/old/manifest"
 touch -d '10 days ago' \
   "$cache/tmp/oldtmp" \
-  "$cache/blobs/live" \
+  "$cache/blobs/$live" \
   "$cache/blobs/dead" \
   "$cache/blobs/.dead.123-0123456789abcdef-1.tmp" \
   "$cache/actions/old/manifest" \
@@ -75,10 +76,17 @@ ln -s "$tmpdir/outside" "$cache/action-locks/cd"
 ln -s "$tmpdir/outside/outside.lock" "$cache/action-locks/ab/ab-link.lock"
 hold_action_lock holder "$cache/action-locks/ab/ab-held.lock" "$tmpdir/held-ready"
 
+bad_pin="$cache/theory-modules/bad-pin"
+bad_writer="$cache/theory-modules/bad-writer"
+mkdir -p "$bad_pin/pin.lock" "$bad_writer/writer.lock"
+touch -d '10 days ago' "$bad_pin" "$bad_writer"
+
 run_gc_progress "$cache" > "$tmpdir/cache-gc.log" 2>&1
 
-require_file "$cache/blobs/live"
-[[ $(stat -c %Y "$cache/blobs/live") -gt $(date -d '1 day ago' +%s) ]] ||
+[[ -d "$bad_pin/pin.lock" && -d "$bad_writer/writer.lock" ]] ||
+  { echo "GC retired a store whose lock could not be opened" >&2; exit 1; }
+require_file "$cache/blobs/$live"
+[[ $(stat -c %Y "$cache/blobs/$live") -gt $(date -d '1 day ago' +%s) ]] ||
   { echo "live stale blob was not refreshed" >&2; exit 1; }
 [[ ! -e "$cache/blobs/dead" ]] || { echo "unreferenced blob survived" >&2; exit 1; }
 [[ ! -e "$cache/blobs/.dead.123-0123456789abcdef-1.tmp" ]] || { echo "stale transfer temp survived" >&2; exit 1; }
@@ -157,7 +165,7 @@ chmod u+w "$cache/locks"
 chmod a-r "$cache/actions/live/manifest"
 run_gc_progress "$cache" > "$tmpdir/fast-gc.log" 2>&1
 chmod u+r "$cache/actions/live/manifest"
-require_file "$cache/blobs/live"
+require_file "$cache/blobs/$live"
 if [[ $(stat -c %h "$cache/locks") -eq 2 ]]; then
   ! grep -q 'cache gc: locks:' "$tmpdir/fast-gc.log" ||
     { echo "GC scanned a directory containing only regular lock files" >&2; exit 1; }
@@ -166,16 +174,16 @@ fi
 # A fresh manifest GC cannot read stops GC before any blob it names is swept.
 unreadable_cache=$tmpdir/unreadable-cache
 mkdir -p "$unreadable_cache/actions/live" "$unreadable_cache/blobs" "$unreadable_cache/tmp"
-: > "$unreadable_cache/blobs/live"
-printf 'holbuild-cache-action-v2\nblob sig live\n' > "$unreadable_cache/actions/live/manifest"
-touch -d '10 days ago' "$unreadable_cache/blobs/live"
+: > "$unreadable_cache/blobs/$live"
+printf 'holbuild-cache-action-v2\nblob sig %s\n' "$live" > "$unreadable_cache/actions/live/manifest"
+touch -d '10 days ago' "$unreadable_cache/blobs/$live"
 chmod a-r "$unreadable_cache/actions/live/manifest"
 if [[ -r "$unreadable_cache/actions/live/manifest" ]]; then
   :  # running as a user that ignores file permissions
 elif env -u HOLDIR -u HOLBUILD_HOLDIR HOLBUILD_CACHE="$unreadable_cache" "$HOLBUILD_BIN" gc --cache-only > /dev/null 2>&1; then
   echo "GC succeeded despite an unreadable manifest" >&2; exit 1
 fi
-require_file "$unreadable_cache/blobs/live"
+require_file "$unreadable_cache/blobs/$live"
 
 # More stale actions than one removal batch holds are all removed.
 batch_cache=$tmpdir/batch-cache

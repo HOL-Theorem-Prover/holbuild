@@ -50,8 +50,13 @@ fun open_lock_file path = Posix.FileSys.createf(path, Posix.FileSys.O_RDWR, Posi
 fun close_fd fd = Posix.IO.close fd handle OS.SysErr _ => ()
 fun set_close_on_exec fd = (Posix.IO.setfd(fd, Posix.IO.FD.flags [Posix.IO.getfd fd, Posix.IO.FD.cloexec]) handle OS.SysErr _ => ())
 fun whole_file_lock ltype = Posix.IO.FLock.flock {ltype = ltype, whence = Posix.IO.SEEK_SET, start = 0, len = 0, pid = NONE}
-fun try_lock_type ltype fd = (ignore (Posix.IO.setlk(fd, whole_file_lock ltype)); true) handle OS.SysErr _ => false
-val try_lock_fd = try_lock_type Posix.IO.F_WRLCK
+fun try_lock_type ltype fd =
+  (ignore (Posix.IO.setlk (fd, whole_file_lock ltype)); true)
+  handle e as OS.SysErr (_, SOME err) =>
+    if err = Posix.Error.again orelse err = Posix.Error.acces then false
+    else if err = Posix.Error.intr then try_lock_type ltype fd
+    else raise e
+fun try_lock_fd fd = try_lock_type Posix.IO.F_WRLCK fd handle OS.SysErr _ => false
 fun wait_lock_fd ltype fd =
   ignore (Posix.IO.setlk(fd, whole_file_lock ltype))
   handle e as OS.SysErr (_, SOME err) =>
@@ -67,24 +72,29 @@ fun blocking_lock_owner fd =
 fun lock_holder_pid {path} =
   let val fd = open_lock_file path in blocking_lock_owner fd before close_fd fd end
   handle OS.SysErr _ => NONE
-(* Whether another process holds any lock on the path, by lock type rather
-   than pid, which reads 0 across PID namespaces. Fails closed. Closing the
-   probe drops this process's own locks on the file, so callers must hold none. *)
-fun is_locked {path} =
-  let val fd = Posix.FileSys.openf (path, Posix.FileSys.O_RDONLY, Posix.FileSys.O.flags [])
+(* Probe by lock type, since the pid can be 0 across PID namespaces.
+   Closing the probe drops this process's own locks on the file. *)
+fun probe_conflict ltype {path} =
+  let val fd = Posix.FileSys.openf (path, Posix.FileSys.O_RDONLY, Posix.FileSys.O.nonblock)
+      fun query () = Posix.IO.FLock.ltype (Posix.IO.getlk (fd, whole_file_lock ltype)) <> Posix.IO.F_UNLCK
   in
-    (Posix.IO.FLock.ltype (Posix.IO.getlk (fd, whole_file_lock Posix.IO.F_WRLCK)) <> Posix.IO.F_UNLCK
-     handle OS.SysErr _ => true) before close_fd fd
+    (query () before close_fd fd) handle e => (close_fd fd; raise e)
   end
-  handle OS.SysErr (_, SOME err) => err <> Posix.Error.noent
-       | OS.SysErr _ => true
+  handle e as OS.SysErr (_, SOME err) => if err = Posix.Error.noent then false else raise e
+val probe_locked = probe_conflict Posix.IO.F_WRLCK
+fun lock_conflicts ltype path = probe_conflict ltype path handle OS.SysErr _ => true
+val is_locked = lock_conflicts Posix.IO.F_WRLCK
+val is_write_locked = lock_conflicts Posix.IO.F_RDLCK
 fun try_acquire_path_as ltype {path, obsolete_kind} =
   let
     val _ = HolbuildFileUtil.ensure_parent path
     val _ = Option.app (fn kind => remove_obsolete_lock_dir kind path) obsolete_kind
     val fd = open_lock_file path
     val _ = set_close_on_exec fd
-  in if try_lock_type ltype fd then SOME (FileLock {fd = fd, path = path}) else (close_fd fd; NONE) end
+  in
+    (if try_lock_type ltype fd then SOME (FileLock {fd = fd, path = path}) else (close_fd fd; NONE))
+    handle e => (close_fd fd; raise e)
+  end
   handle OS.SysErr (msg, _) => raise Error ("could not acquire lock: " ^ path ^ ": " ^ msg)
 val try_acquire_path = try_acquire_path_as Posix.IO.F_WRLCK
 (* fcntl locks belong to the process and are dropped when it closes any
@@ -107,24 +117,48 @@ fun try_exclusive (FileLock {fd, ...}) = try_lock_fd fd
 (* Turns a held lock back to shared in place; it is never released between. *)
 fun make_shared (FileLock {fd, ...}) = wait_lock_fd Posix.IO.F_RDLCK fd
 (* Whether the locked file is still the one at the lock's path: a remover may
-   have unlinked it between this process opening it and locking it. *)
-fun at_path (FileLock {fd, path}) =
-  let val held = Posix.FileSys.fstat fd val named = Posix.FileSys.stat path
-  in Posix.FileSys.ST.dev held = Posix.FileSys.ST.dev named andalso Posix.FileSys.ST.ino held = Posix.FileSys.ST.ino named end
-  handle OS.SysErr _ => false
+   have unlinked it between this process opening it and locking it.  Any other
+   failure to inspect either file is an error, not a replaced lock. *)
+fun located (FileLock {fd, path}) =
+  let val held = Posix.FileSys.fstat fd
+      val named = SOME (Posix.FileSys.stat path)
+        handle e => if HolbuildFileUtil.missing_entry e then NONE else raise e
+  in
+    case named of
+        SOME named => Posix.FileSys.ST.dev held = Posix.FileSys.ST.dev named andalso
+                      Posix.FileSys.ST.ino held = Posix.FileSys.ST.ino named
+      | NONE => false
+  end
+  handle OS.SysErr (msg, _) => raise Error ("could not inspect lock: " ^ path ^ ": " ^ msg)
+fun at_path lock = located lock handle Error _ => false
+fun with_regular_exclusive {path, open_file} use =
+  let
+    val fd = open_file ()
+    fun run () =
+      if Posix.FileSys.ST.isReg (Posix.FileSys.fstat fd) then
+        (Posix.IO.setfd (fd, Posix.IO.FD.cloexec);
+         if try_lock_type Posix.IO.F_WRLCK fd andalso at_path (FileLock {fd = fd, path = path})
+         then SOME (use fd) else NONE)
+      else raise OS.SysErr ("not a regular file: " ^ path, NONE)
+  in (run () handle e => (close_fd fd; raise e)) before close_fd fd end
 fun path (FileLock {path, ...}) = path
 (* Lock files that remove_unheld may unlink. A remover unlinks only while it
    holds the lock, and these lockers retry when the inode they locked is no
    longer the one at the path, so no holder is split from a new opener. *)
 fun try_acquire_removable_as ltype {path} =
   case try_acquire_path_as ltype {path = path, obsolete_kind = NONE} of
-      SOME lock => if at_path lock then SOME lock else (release lock; try_acquire_removable_as ltype {path = path})
+      SOME lock =>
+        if (located lock handle e => (release lock; raise e)) then SOME lock
+        else (release lock; try_acquire_removable_as ltype {path = path})
     | NONE => NONE
 val try_acquire_removable = try_acquire_removable_as Posix.IO.F_WRLCK
 val try_acquire_shared_removable = try_acquire_removable_as Posix.IO.F_RDLCK
 fun acquire_removable_wait_as ltype {path} =
   let val lock = acquire_path_wait ltype path
-  in if at_path lock then lock else (release lock; acquire_removable_wait_as ltype {path = path}) end
+  in
+    if (located lock handle e => (release lock; raise e)) then lock
+    else (release lock; acquire_removable_wait_as ltype {path = path})
+  end
 val acquire_removable_wait = acquire_removable_wait_as Posix.IO.F_WRLCK
 val acquire_shared_removable_wait = acquire_removable_wait_as Posix.IO.F_RDLCK
 (* Unlinks a removable lock file unless a process holds its lock, and returns

@@ -12,7 +12,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 # on them. Uses the fake HOL toolchain from lib.sh.
 
 tmpdir=$(make_temp_dir)
-trap 'cleanup_temp_dir "$tmpdir"' EXIT
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 
 hol=$tmpdir/hol
 fakebin=$tmpdir/fakebin

@@ -16,7 +16,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import IO, Any
@@ -32,7 +32,8 @@ from remote_exec.cache import blob_key
 from remote_exec.coordinator import Coordinator as FleetCoordinator
 from remote_exec.coordinator.locality import theory_key
 from remote_exec.formats import DISK_FLOOR, AheadParent, InlineBlob, parse_result
-from remote_exec.worker import cli, client, lifecycle, runner
+from remote_exec.memory_shadow import StartSample
+from remote_exec.worker import admission_shadow, cli, client, lifecycle, runner
 from remote_exec.worker.cli import parse_args
 from remote_exec.worker.client import Claim, ClaimResult, Coordinator
 from remote_exec.worker.protection import Protection
@@ -117,8 +118,15 @@ else sleep 2; fi
 [ -z "$HOLBUILD_FAKE_CRASH" ] || [ "$HOLBUILD_FAKE_CRASH" != 1 ] || exit 70
 [ -z "$HOLBUILD_FAKE_CRASH" ] || kill -s "$HOLBUILD_FAKE_CRASH" $$
 while [ "$#" -gt 0 ]; do
-  # HOLBUILD_FAKE_OUTLINE: publish an outline a second before the result, as exec-action --pipeline does
-  if [ "$1" = --result ] && [ -n "$HOLBUILD_FAKE_OUTLINE" ]; then : > "$2.outline"; sleep 1; fi
+  if [ "$1" = --result ] && [ -n "$HOLBUILD_FAKE_OUTLINE" ]; then
+    : > "$2.outline"
+    while [ ! -e "$HOLBUILD_FAKE_OUTLINE_GATE" ]; do sleep 0.05; done
+    if [ "$HOLBUILD_FAKE_OUTLINE" = withdraw ]; then
+      : > "$2.outline-withdrawn"
+      : > "$HOLBUILD_FAKE_LOG.withdrew"
+    fi
+    while [ ! -e "$HOLBUILD_FAKE_OUTLINE_FINISH" ]; do sleep 0.05; done
+  fi
   # HOLBUILD_FAKE_RENAME_AFTER: write the result's temporary file that many seconds before renaming it
   if [ "$1" = --result ]; then
     printf '%s' "${{HOLBUILD_FAKE_RECORD:-{RECORD}}}" > "$2.tmp"
@@ -432,6 +440,180 @@ def test_eight_check_workers_start_only_four_actions_under_memory_pressure(
             action.result(timeout=10)
 
 
+@dataclass(frozen=True)
+class ShadowResult:
+    phase_ms: str | None
+    holadmit_ms: str
+    started_before: str
+    baseload_ms: str = "missing"
+    baselock_ms: str = "missing"
+    baseadmit_ms: str = "missing"
+
+
+HOL_AFTER_SHADOW = ShadowResult(
+    "holstart:1,holadmit:6,holend:1100,baseload:20,baselock:8,baseadmit:7",
+    "6", "false", baseload_ms="20", baselock_ms="8", baseadmit_ms="7",
+)
+
+
+@pytest.mark.parametrize(
+    ("mode", "short_from", "healthy_at", "busy_at", "admitted_at", "expected", "result"),
+    [
+        ("ordinary", 0, None, None, None, 60, HOL_AFTER_SHADOW),
+        pytest.param("ordinary", 0, None, None, 80, 60, HOL_AFTER_SHADOW, id="lease-arrives-with-result"),
+        ("ordinary", 10, None, None, None, 70, HOL_AFTER_SHADOW),
+        ("ordinary", 0, 45, None, None, None, HOL_AFTER_SHADOW),
+        ("ordinary", 0, None, 0, None, 61, HOL_AFTER_SHADOW),
+        ("ordinary", 0, None, 40, None, 62, HOL_AFTER_SHADOW),
+        ("ordinary", 10, None, None, 5, None, HOL_AFTER_SHADOW),
+        ("directory-replaced", 0, None, None, None, None, HOL_AFTER_SHADOW),
+        ("invalid-lease-pid", 0, None, None, None, 60, HOL_AFTER_SHADOW),
+        ("checks-only", 0, None, None, None, None, HOL_AFTER_SHADOW),
+        ("no-cooperate-dir", 0, None, None, None, None, HOL_AFTER_SHADOW),
+        pytest.param("ordinary", 0, None, None, None, 60,
+                     ShadowResult("holstart:1,holadmit:6,holend:900", "6", "true"), id="hol-ended-before-event"),
+        pytest.param("ordinary", 0, None, None, None, 60,
+                     ShadowResult("holstart:1,holadmit:6", "6", "unknown"), id="missing-holend"),
+        pytest.param("ordinary", 0, None, None, None, 60,
+                     ShadowResult("holstart:1,holend:900", "missing", "unknown"), id="missing-holadmit"),
+        pytest.param("ordinary", 0, None, None, None, 60,
+                     ShadowResult(None, "missing", "unknown"), id="missing-result"),
+        pytest.param("ordinary", 0, None, None, None, 60,
+                     ShadowResult("holadmit:" + "9" * 5000, "missing", "unknown"), id="invalid-phase-integer"),
+        pytest.param("ordinary", 0, None, None, None, 60,
+                     ShadowResult(f"holadmit:{'9' * 4300},holadmit:1,holend:900", "missing", "unknown"),
+                     id="invalid-summed-phase-integer"),
+    ],
+)
+def test_worker_shadows_only_continuous_shortage_before_the_first_admission(
+    tmp_path: Path, server: Server, host: Host, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], mode: str, short_from: int, healthy_at: int | None, busy_at: int | None,
+    admitted_at: int | None, expected: int | None, result: ShadowResult,
+) -> None:
+    stage_release(tmp_path, server, "0.15.70")
+    gate = tmp_path / "action-gate"
+    pid_file = logs[1].with_suffix(".pid")
+    monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("HOLBUILD_FAKE_LEASE", str(gate))
+    if result.phase_ms is None:
+        monkeypatch.setenv("HOLBUILD_FAKE_CRASH", "TERM")
+        record = failed_record(SPEC, "unavailable", "exec-action was stopped by SIGTERM without a result")
+    else:
+        record = RECORD + f"phase-ms={result.phase_ms}\n"
+        monkeypatch.setenv("HOLBUILD_FAKE_RECORD", record)
+    host.lease(3 * GIB)
+    if short_from == 0:
+        host.available(10 * GIB)
+
+    extra = ["--name", "shadow-worker"]
+    if mode != "no-cooperate-dir":
+        extra += ["--cooperate-dir", str(host.dir)]
+    if mode == "checks-only":
+        extra += ["--checks-only", "--host-workers", "16"]
+    worker = Coordinator(server.url, "w")
+    action = replace(claim(), batch_id="batch-1", lease_s=300)
+    wake = worker.drain.wake
+    wait = wake.wait
+    clock = 1000.0
+    tick = 0
+    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(admission_shadow, "time", SimpleNamespace(time_ns=lambda: 1_000_000_000))
+
+    if admitted_at == 80:
+        unlock_result = tmp_path / "reported"
+        monkeypatch.setenv("HOLBUILD_FAKE_HOLD", "0")
+        monkeypatch.setenv("HOLBUILD_FAKE_UNLOCK", str(unlock_result))
+        read_result = runner.read_result
+        complete = worker.complete
+
+        def result_after_gate(path: str) -> str | None:
+            if tick == 80:
+                wait_for_file(Path(path))
+            return read_result(path)
+
+        def complete_with_delay(
+            token: str, record: str, retry_s: float, *, start_sample: StartSample | None = None,
+        ) -> None:
+            nonlocal clock
+            clock += 5
+            complete(token, record, retry_s, start_sample=start_sample)
+            unlock_result.touch()
+
+        monkeypatch.setattr(runner, "read_result", result_after_gate)
+        monkeypatch.setattr(worker, "complete", complete_with_delay)
+
+    with (host.dir / "lock").open() as lock, contextlib.ExitStack() as cleanup:
+        def hold_lock() -> None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            unlock = threading.Timer(5, fcntl.flock, args=(lock.fileno(), fcntl.LOCK_UN))
+            unlock.start()
+            cleanup.callback(unlock.join)
+            cleanup.callback(unlock.cancel)
+
+        if busy_at == 0:
+            hold_lock()
+
+        def wait_tick(timeout: float | None = None) -> bool:
+            nonlocal tick, clock
+            if tick == 80:
+                return wait(timeout)
+            if tick == 0:
+                wait_for_file(logs[1].with_suffix(".env"))
+            tick += 1
+            clock += 0.25 if tick == 80 and admitted_at == 80 else 1
+            if tick == short_from or (healthy_at is not None and tick == healthy_at + 1):
+                host.available(10 * GIB)
+            if tick == healthy_at:
+                host.available(40 * GIB)
+            if tick == 30 and mode == "directory-replaced":
+                host.dir.rename(host.dir.with_suffix(".old"))
+                host.dir.mkdir()
+                (host.dir / "lock").touch()
+                host.lease(3 * GIB)
+            if tick == 30 and mode == "invalid-lease-pid":
+                (host.dir / "lease-FFFFFFFF-test-1").touch()
+            if tick == admitted_at or (expected is not None and admitted_at is None and tick == 75):
+                pid = int(pid_file.read_text())
+                lease_file = host.dir / f"lease-{pid:X}-test-1"
+                with lease_file.open("w") as file:
+                    fcntl.flock(file, fcntl.LOCK_EX)
+                    file.write(f"{3 * GIB}\n")
+                lease_file.unlink()
+            if tick == busy_at:
+                hold_lock()
+            if busy_at is not None and tick == busy_at + 1:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            if tick == 80:
+                for suffix in (".before", ".hol", ".after"):
+                    gate.with_suffix(suffix).touch()
+            return False
+
+        monkeypatch.setattr(wake, "wait", wait_tick)
+        retry = run_one(worker, worker_args(tmp_path, server, *extra), releases(tmp_path, server),
+                        Protection(None, None), action, Phases())
+
+    assert retry == (result.phase_ms is None)
+    assert server.completed == [record]
+    assert server.lease_posts == ["complete"]
+    messages = [line for line in capsys.readouterr().err.splitlines() if line.startswith("would-release")]
+    if expected is None:
+        assert messages == []
+    else:
+        event, end = messages
+        identity = f"batch=batch-1 theory='pkg:A' spec={SPEC} worker='shadow-worker' exec_pid={pid_file.read_text().strip()}"
+        assert event.startswith(f"would-release {identity} ")
+        assert f"seconds_since_spawn={expected}.000" in event
+        spawn = "unknown" if busy_at == 0 else str(short_from == 0).lower()
+        assert f"short_at_spawn={spawn}" in event
+        first_lease = 79.25 if admitted_at == 80 else 75
+        assert end == (
+            f"would-release-end {identity} holadmit_ms={result.holadmit_ms} "
+            f"baseload_ms={result.baseload_ms} baselock_ms={result.baselock_ms} baseadmit_ms={result.baseadmit_ms} "
+            f"seconds_to_first_lease={first_lease:.3f} "
+            f"lease_seen_before_would_release=false hol_started_before_would_release={result.started_before}"
+        )
+
+
 # What the worker reports of an action it stopped at its drain deadline.
 DRAINED = failed_record(SPEC, "unavailable", "the worker's drain deadline passed before exec-action finished")
 
@@ -502,17 +684,22 @@ def test_the_result_is_reported_before_exec_action_exits_and_a_lost_lease_then_s
     stage_release(tmp_path, server, "1.2.3")
     server.next_claim = claim()
     monkeypatch.setenv("HOLBUILD_FAKE_AFTER", "4")
+    log = tmp_path / "worker.log"
     with running_worker(tmp_path, server, "0", "--share-heaps") as process:
         deadline = time.monotonic() + 20
         while not server.completed and time.monotonic() < deadline:
             time.sleep(0.05)
-        assert server.completed == [RECORD], (tmp_path / "worker.log").read_text()
+        assert server.completed == [RECORD], log.read_text()
         assert not Path(f"{logs[1]}.after").exists()
         # The token is stale once completed; the worker no longer heartbeats, so this is never seen.
         server.lease_lost = True
-        wait_for_file(Path(f"{logs[1]}.after"))
+        exit_message = "exit 0 after the result"
+        deadline = time.monotonic() + 10
+        while exit_message not in (output := log.read_text()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert exit_message in output, output
         process.send_signal(signal.SIGTERM)
-        assert process.wait(timeout=10) == 0, (tmp_path / "worker.log").read_text()
+        assert process.wait(timeout=10) == 0, log.read_text()
     assert server.completed == [RECORD]
     assert not Path(f"{logs[1]}.termed").exists()
 
@@ -789,22 +976,99 @@ def test_an_exec_action_that_exits_before_its_result_is_seen_still_stops_the_one
         assert process.wait(timeout=10) == 0, (tmp_path / "worker.log").read_text()
 
 
-def test_an_outline_exec_action_published_is_reported_once_before_the_result(
+@pytest.fixture
+def outlining_worker(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
-) -> None:
+) -> tuple[Path, Path]:
     stage_release(tmp_path, server, "1.2.3")
-    server.next_claim = replace(claim(), pipeline=True)
-    monkeypatch.setenv("HOLBUILD_FAKE_OUTLINE", "1")
+    server.next_claim = replace(claim(), pipeline=True, lease_s=30)
+    withdraw, finish = tmp_path / "withdraw", tmp_path / "finish"
+    monkeypatch.setenv("HOLBUILD_FAKE_OUTLINE_GATE", str(withdraw))
+    monkeypatch.setenv("HOLBUILD_FAKE_OUTLINE_FINISH", str(finish))
+    monkeypatch.setenv("HOLBUILD_FAKE_OUTLINE", "withdraw")
+    return withdraw, finish
+
+
+@pytest.mark.parametrize("withdrawal_statuses", [(), (204,), (404,), (405,), (503, 503, 204)])
+def test_worker_delivers_outline_reports_while_the_lease_holds(
+    tmp_path: Path, server: Server, outlining_worker: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    withdrawal_statuses: tuple[int, ...],
+) -> None:
+    withdraw, finish = outlining_worker
+    outlined, accepted = threading.Event(), threading.Event()
+    if not withdrawal_statuses:
+        monkeypatch.setenv("HOLBUILD_FAKE_OUTLINE", "keep")
+    statuses = iter(withdrawal_statuses)
+
+    def respond(event: str) -> int:
+        if event == "outlined":
+            outlined.set()
+            return 204
+        status = next(statuses, 204)
+        if status != 503:
+            accepted.set()
+        return status
+
+    server.outline_response = respond
     with running_worker(tmp_path, server, "0") as process:
-        deadline = time.monotonic() + 20
+        assert outlined.wait(10), (tmp_path / "worker.log").read_text()
+        withdraw.touch()
+        if withdrawal_statuses:
+            assert accepted.wait(21), (tmp_path / "worker.log").read_text()
+        finish.touch()
+        deadline = time.monotonic() + 10
         while not server.completed and time.monotonic() < deadline:
             time.sleep(0.05)
         process.send_signal(signal.SIGTERM)
-        assert process.wait(timeout=20) == 0, (tmp_path / "worker.log").read_text()
+        assert process.wait(timeout=10) == 0, (tmp_path / "worker.log").read_text()
     assert server.completed == [RECORD]
-    assert "--pipeline" in logs[1].read_text().split()
     posts = [post for post in server.lease_posts if post != "heartbeat"]
-    assert posts == ["outlined", "complete"], (tmp_path / "worker.log").read_text()
+    assert posts == ["outlined", *["outline-withdrawn"] * len(withdrawal_statuses), "complete"], (
+        tmp_path / "worker.log"
+    ).read_text()
+
+
+@pytest.mark.parametrize("blocked_event", ["outlined", "outline-withdrawn"])
+def test_outline_report_cannot_delay_stopping_the_child(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], outlining_worker: tuple[Path, Path],
+    blocked_event: str,
+) -> None:
+    withdraw, _ = outlining_worker
+    server.next_claim = replace(claim(), pipeline=True)
+    outlined, blocked, release_response = (threading.Event() for _ in range(3))
+
+    def respond(event: str) -> int:
+        if event == "outlined":
+            outlined.set()
+        if event == blocked_event:
+            blocked.set()
+            release_response.wait(14)
+        return 204
+
+    server.outline_response = respond
+    with running_worker(tmp_path, server, "1") as process:
+        try:
+            assert outlined.wait(10), (tmp_path / "worker.log").read_text()
+            withdraw.touch()
+            assert blocked.wait(5), (tmp_path / "worker.log").read_text()
+            if blocked_event == "outlined":
+                marker = logs[1].with_suffix(".withdrew")
+                deadline = time.monotonic() + 5
+                while not marker.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                assert marker.exists()
+                server.claim_started.clear()
+                server.lease_lost = True
+                assert server.claim_started.wait(5), (tmp_path / "worker.log").read_text()
+                assert "outline-withdrawn" not in server.lease_posts
+            else:
+                process.send_signal(signal.SIGTERM)
+                assert process.wait(timeout=5) == 0, (tmp_path / "worker.log").read_text()
+                assert parse_result(server.completed[0]).failure == "unavailable"
+        finally:
+            release_response.set()
+
 
 
 def test_a_drain_after_the_result_completes_the_action_once(

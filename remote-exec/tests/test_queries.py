@@ -17,7 +17,7 @@ import hashlib
 import json
 import os
 import random
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -25,19 +25,25 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
+import httpx
 import pytest
 import pytest_asyncio
 import sqlalchemy as sa
-from conftest import upgrade
-from helpers import SqlParameter, ac_key, explain, input_key, spec
+from conftest import single_action_statistics, upgrade
+from helpers import (
+    FakeCache, SqlParameter, ac_key, batch_text, complete, explain, gate_dag, input_key, lease_tokens, result, spec,
+    sql_listener,
+)
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from remote_exec import coordinator as coordinator_module
+from remote_exec.coordinator import Coordinator
 from remote_exec.coordinator import call_queries as calls
 from remote_exec.coordinator import calls as call_service
 from remote_exec.coordinator import records as r
 from remote_exec.coordinator import sql
+from remote_exec.formats import parse_batch
 
 # The shape of a gate batch: its actions, the first ROOTS of which have no parents, and each later one up to FAN
 # parents among those before it (about 85,000 edges).
@@ -487,6 +493,8 @@ def count_params(fleet: Fleet, outlined: list[UUID], *, held: bool = False) -> d
     }
 
 
+AHEAD_CANDIDATE_ROW_BUDGET = 66_000
+
 STATEMENTS = [
     Statement(sql.REFRESH_KEYS, lambda f: {"batch_id": f.fresh, "keys": f.arrival.keys("waiting")[:50]}, 15_000),
     Statement(sql.REFRESH_CHILDREN, lambda f: {"batch_id": f.fresh, "keys": f.arrival.keys("running")[:1]}, 14_000),
@@ -523,8 +531,8 @@ STATEMENTS = [
         },
         4_300,
     ),
-    Statement(sql.AHEAD_CANDIDATES, lambda f: {"depth": 2, "outlined": f.outlined()}, 120_000),
-    Statement(sql.AHEAD_CANDIDATES, lambda f: {"depth": 2, "outlined": f.outlined_plain()}, 120_000),
+    Statement(sql.AHEAD_CANDIDATES, lambda f: {"depth": 2, "outlined": f.outlined()}, AHEAD_CANDIDATE_ROW_BUDGET),
+    Statement(sql.AHEAD_CANDIDATES, lambda f: {"depth": 2, "outlined": f.outlined_plain()}, AHEAD_CANDIDATE_ROW_BUDGET),
     # The claim materializes the batch's outline keys once and hashes them for both walk terms.
     Statement(
         sql.CLAIM_AHEAD_ACTION,
@@ -552,7 +560,7 @@ STATEMENTS = [
     Statement(sql.COUNT_WAITING_AHEAD, lambda f: {"batch_id": f.fresh, "outlined": f.outlined()}, 1_100),
     Statement(sql.COUNT_WAITING_AHEAD, lambda f: {"batch_id": f.fresh, "outlined": f.outlined_plain()}, 1_300),
     Statement(sql.REFRESH_AHEAD_CHILDREN, lambda f: {"batch_id": f.fresh, "key": f.parent_of_ahead()}, 1_100),
-    Statement(sql.REVOKE_AHEAD, lambda f: {"batch_id": f.fresh, "keys": [f.parent_of_ahead()]}, 12_000),
+    Statement(sql.REVOKE_AHEAD, lambda f: {"batch_id": f.fresh, "keys": [f.parent_of_ahead()]}, 480),
     Statement(
         sql.PEERS,
         lambda f: {"batch_id": f.fresh, "input_key": f.steady_arrival.keys("waiting")[0], "spec_sha256": "s"},
@@ -797,6 +805,9 @@ async def rows_handled(fleet: Fleet, statement: Statement, *, nested_loops: bool
     return round(result.plan.rows_handled())
 
 
+AHEAD_CANDIDATE_ORDER = (2353, 2545, 2592, 2688, 2880, 3360, 3553, 4752)
+
+
 async def test_with_only_its_plain_claims_outlined_the_fresh_batch_is_at_its_cap_with_children_to_claim(
     fleet: Fleet,
 ) -> None:
@@ -810,9 +821,8 @@ async def test_with_only_its_plain_claims_outlined_the_fresh_batch_is_at_its_cap
             sql.AHEAD_CANDIDATES, {"depth": 2, "outlined": fleet.outlined_plain()}
         )).all()
     assert waiting == 1
-    candidates = [row for row in rows if row.batch_id == fleet.fresh]
-    assert candidates and all(row.outlined for row in candidates)
-
+    assert [row.input_key for row in rows] == [key(index) for index in AHEAD_CANDIDATE_ORDER]
+    assert all(row.batch_id == fleet.fresh and row.outlined for row in rows)
 
 
 @pytest.mark.parametrize("nested_loops", [False, True], ids=["default", "nested-loops"])
@@ -833,8 +843,9 @@ async def test_below_its_cap_with_no_outlines_the_fresh_batch_s_candidates_handl
         result = await explain(connection, sql.AHEAD_CANDIDATES, parameters)
         await connection.rollback()
     assert 0 < waiting < 64
-    assert any(row.batch_id == fleet.fresh for row in rows)
-    assert 0 < round(result.plan.rows_handled()) <= 120_000
+    assert [row.input_key for row in rows] == [key(index) for index in AHEAD_CANDIDATE_ORDER]
+    assert all(row.batch_id == fleet.fresh and not row.outlined for row in rows)
+    assert 0 < round(result.plan.rows_handled()) <= AHEAD_CANDIDATE_ROW_BUDGET
 
 
 async def test_claim_ahead_collapses_different_length_paths_above_outlines() -> None:
@@ -876,6 +887,159 @@ async def test_claim_ahead_collapses_different_length_paths_above_outlines() -> 
                     await connection.execute(sa.text("SET LOCAL enable_mergejoin = off"))
                 plan = await explain(connection, sql.CLAIM_AHEAD_ACTION, params)
                 assert plan.plan.rows_handled() < 250_000
+
+
+async def test_revocation_traverses_only_ahead_descendants_of_each_root(remote_exec_engine: AsyncEngine) -> None:
+    # 0 -> {4, 5} -> 7 is a diamond through done actions. The path via 6 to 8 is blocked.
+    # 1 is another root, 2 is a leaf, and 3 is itself a descendant of 1.
+    parents = [[], [], [], [1], [0], [0], [0], [4, 5], [6], [1]]
+    states = ["waiting", "waiting", "running", "running", "done", "done", "done", "running", "running", "running"]
+    ahead = ["no", "abandoned", "ahead", "ahead", "ahead", "ahead", "no", "ahead", "ahead", "ahead"]
+    arrival = Arrival(states, ahead, [0] * len(parents))
+    batch_id = uuid4()
+    async with remote_exec_engine.begin() as connection:
+        await insert(connection, batch_id, parents, arrival, ahead_cap=64)
+        leases = await lease_tokens(connection, batch_id)
+        rows = (await connection.execute(
+            sql.REVOKE_AHEAD, {"batch_id": batch_id, "keys": [key(i) for i in (0, 1, 2, 3)]}
+        )).mappings().all()
+        revoked = {3, 7, 9}
+        assert sorted((row.input_key, row.attempt_token) for row in rows) == sorted(
+            (key(i), leases[key(i)]) for i in revoked
+        )
+        assert set(await connection.scalars(sa.select(r.lease_key).where(r.lease_batch == batch_id))) == {
+            key(2), key(8)
+        }
+        actions = (await connection.execute(
+            sa.select(r.action_key, r.action_state, r.action_ahead, r.action_attempts).where(r.action_batch == batch_id)
+        )).tuples().all()
+        assert sorted(actions) == sorted(
+            (key(i), "waiting", "no", 0) if i in revoked
+            else (key(i), state, ahead[i], int(state in ("done", "running")))
+            for i, state in enumerate(states)
+        )
+
+
+@pytest.mark.parametrize("nested_loops", [False, True], ids=["default", "nested-loops"])
+async def test_ready_claim_reads_only_the_winning_actions_parents(
+    coordinator: Coordinator, nested_loops: bool,
+) -> None:
+    dag = gate_dag()
+    async with single_action_statistics(coordinator):
+        active = await coordinator.submit(parse_batch(batch_text([f"lease-{i}" for i in range(512)])), "default")
+        batch = await coordinator.submit(parse_batch(batch_text(dag.actions, dag.edges)), "default")
+        async with coordinator.engine.begin() as conn:
+            running = (
+                sa.update(r.actions).where(r.action_batch == active).values(state="running")
+                .returning(r.action_key).cte("running")
+            )
+            await conn.execute(r.leases.insert().from_select(
+                [r.lease_token, r.lease_batch, r.lease_key, r.lease_worker, r.lease_expiry],
+                sa.select(sa.func.gen_random_uuid(), sa.literal(active), running.c.input_key,
+                          running.c.input_key, sa.func.now() + timedelta(minutes=5)),
+            ))
+            await conn.exec_driver_sql("ANALYZE edges")
+        ready = (
+            sa.select(r.action_key).where(r.action_batch == batch, r.action_state == "ready")
+            .order_by(r.action_depth.desc(), r.action_descendants.desc(), r.action_theory, r.action_key).limit(14)
+        )
+        async with coordinator.engine.begin() as blockers:
+            roots = list(await blockers.scalars(ready))
+            await blockers.execute(sa.select(r.action_key).where(
+                r.action_batch == batch, r.action_key.in_(roots[:-1]),
+            ).with_for_update())
+            async with coordinator.engine.begin() as conn:
+                await check_ready_claim_plan(conn, batch, "standard", roots[-1], nested_loops=nested_loops)
+        child = dag.edges[0][0]
+        parents = [input_key(parent) for action, parent in dag.edges if action == child]
+        async with coordinator.engine.begin() as conn:
+            await conn.execute(sa.update(r.actions).where(
+                r.action_batch == batch, r.action_key.in_(parents),
+            ).values(state="done", finished_at=sa.func.now() - timedelta(seconds=7)))
+            await conn.execute(sa.update(r.actions).where(
+                r.action_batch == batch, r.action_key == input_key(child),
+            ).values(state="ready", tier="high", remaining_deps=0, critical_depth=1, ready_at=sa.func.now()))
+            age = await check_ready_claim_plan(conn, batch, "high", input_key(child), nested_loops=nested_loops)
+            assert age == pytest.approx(7)
+
+
+async def check_ready_claim_plan(
+    conn: sa.ext.asyncio.AsyncConnection, batch: UUID, tier: str, expected: str, *, nested_loops: bool,
+) -> float:
+    if nested_loops:
+        await conn.execute(sa.select(sa.func.set_config("enable_hashjoin", "off", True)))
+        await conn.execute(sa.select(sa.func.set_config("enable_mergejoin", "off", True)))
+    params = {"batch_id": batch, "class": "build", "tier": tier, "taken": []}
+    plan = await explain(conn, sql.CLAIM_ACTION, params, buffers=True)
+    assert plan.plan.rows_handled() < 2_000, plan
+    assert plan.plan.hit_blocks + plan.plan.read_blocks < 6_000, plan
+    claimed = await sql.lock_ready_action(conn, batch, tier, "build", [])
+    assert claimed is not None and claimed.input_key == expected and claimed.ready_s is not None
+    return claimed.ready_s
+
+
+@pytest.fixture
+def revocation_planner(remote_exec_engine: AsyncEngine, nested_loops: bool) -> Iterator[None]:
+    if not nested_loops:
+        yield
+        return
+
+    def prefer_nested_loops(connection: sa.Connection) -> None:
+        connection.exec_driver_sql("SET LOCAL enable_hashjoin = off")
+        connection.exec_driver_sql("SET LOCAL enable_mergejoin = off")
+
+    with sql_listener(remote_exec_engine.sync_engine, "begin", prefer_nested_loops):
+        yield
+
+
+@pytest.mark.parametrize("nested_loops", [False, True], ids=["default", "nested-loops"])
+@pytest.mark.usefixtures("revocation_planner")
+async def test_completing_speculative_leaves_does_not_read_done_ahead_history(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+) -> None:
+    group_size, history, ahead_running, ordinary_running = 460, 9200, 136, 60
+    end = history + ahead_running + ordinary_running
+    parents = [list(range(i - min(i % group_size, 2), i)) for i in range(history)]
+    group_ends = range(group_size - 1, history, group_size)
+    parents += [[group_ends[i % len(group_ends)]] for i in range(ahead_running)]
+    parents += [[] for _ in range(ordinary_running)]
+    states = ["done"] * history + ["running"] * (ahead_running + ordinary_running)
+    arrival = Arrival(states, ["ahead"] * (history + ahead_running) + ["no"] * ordinary_running, [0] * end)
+    batch_id = uuid4()
+    async with coordinator.engine.begin() as connection:
+        await connection.exec_driver_sql("ANALYZE")
+        await insert(connection, batch_id, parents, arrival, ahead_cap=1)
+        await connection.execute(
+            sa.update(r.actions)
+            .where(r.action_batch == batch_id, r.action_key == sa.bindparam("key"))
+            .values({r.action_class: "build", r.action_spec: sa.bindparam("digest")}),
+            [{"key": key(i), "digest": spec(f"k{i}")} for i in range(history, end)],
+        )
+        leases = await lease_tokens(connection, batch_id)
+        params = {"batch_id": batch_id, "keys": [key(history)]}
+        plan = await explain(connection, sql.REVOKE_AHEAD, params, buffers=True)
+        assert plan.plan.rows_handled() < 32, plan
+        assert plan.plan.hit_blocks + plan.plan.read_blocks < 32, plan
+    cache.keys.update("ac" + key(i) for i in range(end))
+    async with asyncio.timeout(10):
+        replies = await asyncio.gather(*(
+            complete(
+                http, str(leases[key(i)]),
+                result(f"k{i}", "failed", "ahead-abandoned") if i < history + ahead_running
+                else result(f"k{i}", "built"),
+            )
+            for i in range(history, end)
+        ))
+    assert {reply.status_code for reply in replies} == {200}
+    async with coordinator.engine.connect() as connection:
+        abandoned = list(await connection.scalars(sa.select(r.action_key).where(
+            r.action_batch == batch_id, r.action_ahead == "abandoned", r.action_attempts == 0,
+        )))
+        assert sorted(abandoned) == sorted(key(i) for i in range(history, history + ahead_running))
+        done = await connection.scalar(sa.select(sa.func.count()).select_from(r.actions).where(
+            r.action_batch == batch_id, r.action_state == "done",
+        ))
+        assert done == history + ordinary_running
 
 
 def test_every_statement_has_a_budget() -> None:

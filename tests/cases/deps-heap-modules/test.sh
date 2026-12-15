@@ -29,9 +29,9 @@ cleanup() {
     wait "$worker_pid" 2>/dev/null || true
   fi
   cleanup_pids TERM ${server_pids[@]+"${server_pids[@]}"}
-  cleanup_temp_dir "$tmpdir"
+  cleanup_temp_dir "$tmpdir" "$1"
 }
-trap cleanup EXIT
+trap 'cleanup "$?"' EXIT
 
 cat > "$tmpdir/modules.sml" <<'SML'
 val _ =
@@ -496,6 +496,14 @@ printf "\\$(printf '%03o' $(((last + 1) % 256)))" |
   dd of="$modules" bs=1 seek=$(($(stat -c %s "$modules") - 1)) conv=notrunc 2>/dev/null
 touch -r "$tmpdir/A-trusted.pmo" "$modules"
 if cmp -s "$tmpdir/A-trusted.pmo" "$modules"; then echo "A's module wasn't rewritten" >&2; exit 1; fi
+pin="${modules%/*}/pin.lock"
+rm -f "$pin"
+mkdir "$pin"
+edit_b pin-unavailable
+exec_theory B pin-unavailable
+phase pin-unavailable-B 'rstmodn:0'
+require_no_grep '^phase-ms=.*rstmoddropn:' "$tmpdir/pin-unavailable-B.result"
+rmdir "$pin"
 edit_b rewritten
 exec_theory B rewritten
 phase rewritten-B 'rstmodhashn:[1-9][0-9]*'

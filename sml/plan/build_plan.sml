@@ -1,4 +1,107 @@
-structure HolbuildBuildPlan =
+structure HolbuildBuildPlan : sig
+  datatype dependency_reason =
+    DeclaredActionDependency
+  | DeclaredActionLoad
+  | DeclaredExtraInput
+  | ExtractedHoldepMention
+  | ExtractedLoad
+  | SignatureCompanionReason
+  datatype external_dependency_kind = ExternalInput | ExternalLibrary | ExternalTheory
+  type external_dependency = {from_node: string, kind: external_dependency_kind, name: string, reason: dependency_reason}
+  type input_expansion = {dirs: (string * HolbuildStatCache.ident option) list, files: (string * string) list}
+  type known_input_key =
+   {config_lines: string list, dep_keys: string list, extra_inputs_key: string option, input_key: string, toolchain_key: string}
+  type load_order = {dir: string, file: string, package: string, tier: int}
+  type node
+  type resolved_dependency_edge = {from_node: string, reason: dependency_reason, symbolic_name: string, to_node: string}
+  datatype symbolic_dependency = SymbolicDependency of {from_node: string, name: string, reason: dependency_reason}
+  type t
+  type unresolved_dependency = {from_node: string, name: string, reason: dependency_reason}
+  exception Error of string
+  exception UnknownTarget of string * string list
+  val action_parts_with:
+   t ->
+     (node -> string list) ->
+       string -> (string, string) Binarymap.dict -> node -> {parts: {head: string list, tail: string list}, text: string}
+  val action_text_of: {head: string list, tail: string list} -> string -> string
+  val analysis_packages: HolbuildComponentProvider.analysis_state -> HolbuildProject.package list
+  val analysis_state: t -> HolbuildComponentProvider.analysis_state
+  val build_key_index: node list -> (string * int) vector
+  val cached_dependency_context_key: t -> node -> string -> string option
+  val cached_output_digest: t -> node -> string option
+  val canonical_fields: string list -> string
+  val canonical_list: string -> string list -> string list
+  val changed_input: t -> string option
+  val default_source_name: string -> string -> string
+  val dependencies: t -> node -> HolbuildDependencies.t
+  val dependency_cache_path: HolbuildSourceIndex.source -> string
+  val dependency_reason_text: dependency_reason -> string
+  val describe: (node -> string list) -> string -> t -> unit
+  val direct_external_libs: t -> node -> string list
+  val direct_external_theories: t -> node -> string list
+  val direct_project_deps: t -> node -> node list
+  val expand_extra_dep: string -> string -> (string * string) list
+  val expand_input: t -> node -> string * string * string -> input_expansion
+  val external_dependencies: t -> node -> external_dependency list
+  val external_load_order: string -> load_order
+  val extra_input_decls: t -> node -> (string * string * string) list
+  val extra_inputs_key: t -> node -> string option
+  val extra_output_path: node -> string -> string
+  val forget_output_digest: t -> node -> unit
+  val forget_output_digests: t -> unit
+  val generated_source_owner_nodes: t -> node list
+  val generated_source_owners: t -> string list
+  val generated_sources: t -> node -> string list
+  val indexed_key_id: (string * 'a) vector -> string -> 'a
+  val input_expansions: t -> (string * string * string * input_expansion) list
+  val input_hashes: t -> (string * string) list
+  val input_key_for: (string, 'a) Binarymap.dict -> node -> 'a
+  val input_keys: (node -> string list) -> string -> t -> (string, string) Binarymap.dict
+  val key: node -> string
+  val known_input_key: t -> node -> known_input_key option
+  val list_dir: string -> string list
+  val load_order: t -> node -> load_order
+  val logical_name: node -> string
+  val lookup: t -> string -> node list
+  val node_named: t -> string -> node option
+  val package: node -> string
+  val plan_roots: HolbuildComponentProvider.project_components -> HolbuildComponentProvider.analysis_state ->
+   string -> HolbuildSourceIndex.source list -> ((string -> node list) -> node list -> node list) -> t
+  val plan_targets: HolbuildComponentProvider.project_components -> string -> HolbuildSourceIndex.source list -> string list -> t
+  val planned_input_expansion: t -> node -> string * string * string -> input_expansion
+  val relative_path: node -> string
+  val remember_dependency_context_key: t -> node -> string -> string -> unit
+  val remember_input_expansion: t -> string -> string -> string -> input_expansion -> unit
+  val remember_input_hash: t -> string -> string -> unit
+  val remember_input_key: t -> node -> known_input_key -> unit
+  val remember_output_digest: t -> node -> string -> unit
+  val resolved_dependency_edges: t -> node -> resolved_dependency_edge list
+  val restore:
+   {analysis: HolbuildComponentProvider.analysis_state,
+     edges:
+     {external: (string * external_dependency_kind * dependency_reason) list,
+       resolved: (int * string * dependency_reason) list, symbolic: (string * dependency_reason) list} list,
+     holdir: string, roots: int list, selected: int list, sources: HolbuildSourceIndex.source list} -> t
+  val reverse_dependency_edges: t -> node -> resolved_dependency_edge list
+  val root_nodes: t -> node list
+  val selected_closure: t -> node list -> node list
+  val selected_nodes: t -> node list
+  val self_input_key: t -> (node -> string list) -> string -> node -> string
+  val sort_by_load_order: ('a -> load_order) -> 'a list -> 'a list
+  val sort_pairs: ('a * 'a -> order) -> 'a list -> 'a list
+  val sort_strings: string list -> string list
+  val source_hash: t -> node -> string
+  val source_key: HolbuildSourceIndex.source -> string
+  val source_name: t -> node -> string
+  val source_of: node -> HolbuildSourceIndex.source
+  val symbolic_dependencies: t -> node -> symbolic_dependency list
+  val target_positions: HolbuildSourceIndex.source list -> string list -> int list
+  val transitive_project_deps: t -> node -> node list
+  val unique_strings: ''a list -> ''a list
+  val universe_nodes: t -> node list
+  val unknown_target_message: string * string list -> string
+  val unresolved_dependencies: t -> node -> unresolved_dependency list
+end =
 struct
 
 structure Path = OS.Path
@@ -963,8 +1066,7 @@ fun list_dir path =
     loop [] handle e => (FS.closeDir stream; raise e)
   end
 
-fun path_has_glob path =
-  List.exists (fn c => c = #"*" orelse c = #"?") (String.explode path)
+val path_has_glob = HolbuildManifestUtil.glob_like
 
 fun join root rel = if rel = "" then root else Path.concat(root, rel)
 

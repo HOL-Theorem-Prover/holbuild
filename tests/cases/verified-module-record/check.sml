@@ -44,7 +44,9 @@ fun read_id path =
 
 fun hash path = (hashes := !hashes + 1; HolbuildHash.file_sha256 path);
 
-val verify = HolbuildModuleVerification.inspect {store = store, read_id = read_id, read_sha256 = hash};
+val inspect = HolbuildModuleVerification.inspect_with_stamp
+  {store = store, read_id = read_id, read_sha256 = hash};
+fun verify name = Option.map #2 (inspect name);
 fun check name id =
   let val expected = HolbuildHash.file_sha256 (OS.Path.concat (store, name))
   in
@@ -110,9 +112,9 @@ val _ =
                                          else (a_digest, String.toString fake_id)
                       val _ = HolbuildFileUtil.write_text (path (".verified-modules-v2/" ^ name ^ ".stamp"))
                                 (HolbuildStatCache.ident_text ident ^ "\t" ^ digest ^ "\t" ^ id)
-                    in entries (HolbuildStatCache.entry_line (name, (ident, digest)) :: acc) end
+                    in entries ((name ^ "\t" ^ HolbuildStatCache.ident_text ident ^ "\t" ^ digest ^ "\n") :: acc) end
                   else entries acc
-          val legacy = HolbuildStatCache.version ^ "\n" ^ String.concat (entries [])
+          val legacy = "holbuild-stat-cache-v4\n" ^ String.concat (entries [])
           val _ = OS.FileSys.closeDir stream
         in HolbuildFileUtil.write_text (path ".verified-modules") legacy end
     | "seed" =>
