@@ -95,6 +95,10 @@ complete "$outside" plan-timeout plan --tactic-timeout ""
 expect plan-timeout none
 complete "$outside" run-theory-keys run-theory --input
 expect run-theory-keys --input-key
+complete "$outside" run-theory-control run-theory --control
+expect run-theory-control --control-fd
+complete "$outside" run-theory-late-parent run-theory --late
+expect run-theory-late-parent --late-parent
 
 complete "$outside" call-target-option call --dry
 expect call-target-option --dry-run

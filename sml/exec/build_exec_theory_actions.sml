@@ -799,7 +799,7 @@ fun prepare_theory_stage_with_verdict verdict_ready speculative check_only marke
     (* Extra inputs go in first, so holbuild's own files overwrite any
        input staged at the same path. *)
     List.app stage_input (#inputs action);
-    Base.write_child_policy_with {module_cache = not speculative orelse HolbuildActionSandbox.active ()} tc
+    Base.write_child_policy_with {module_cache = not speculative orelse !Base.speculative_module_cache orelse HolbuildActionSandbox.active ()} tc
       (Path.concat(stage, "holbuild-child-policy.sml"));
     Base.write_theory_script_start (Option.map (fn _ => theory_name_from_logical (#logical action)) verdict_ready)
       marked (Path.concat(stage, Base.script_start_file)) (#source_file action);
@@ -1876,14 +1876,14 @@ fun same_theory_parent_deps left right =
     List.all (fn node => contains node left) right
   end
 
-fun theory_parent_hash_matches dat_hash_cache parent_hashes dep =
+fun theory_parent_hash_matches_at dat_hash_cache parent_hashes path_of dep =
   let
     val parent_name = theory_name_from_logical (Base.logical_name dep)
   in
     (* Every selected exported theory parent must be represented by a valid hash.
        Treating a missing entry as a match lets truncated metadata or a
        malformed child .dat suppress a necessary rebuild. *)
-    case Storage.cached_file_hash dat_hash_cache (#data_path (Base.theory_outputs dep)) of
+    case Storage.cached_file_hash dat_hash_cache (path_of dep) of
         NONE => false
       | SOME parent_hash =>
           (case Binarymap.peek (parent_hashes, parent_name) of
@@ -1891,12 +1891,17 @@ fun theory_parent_hash_matches dat_hash_cache parent_hashes dep =
              | SOME recorded_hash => recorded_hash = parent_hash)
   end
 
-fun dat_parent_hashes_match dat_hash_cache plan node dat_path =
-  let
-    val parent_hashes = read_dat_parent_hashes dat_path
-  in List.all (theory_parent_hash_matches dat_hash_cache parent_hashes)
+fun theory_parent_hash_matches dat_hash_cache parent_hashes dep =
+  theory_parent_hash_matches_at dat_hash_cache parent_hashes (#data_path o Base.theory_outputs) dep
+
+fun dat_parent_hashes_match_at dat_hash_cache plan node dat_path path_of =
+  let val parent_hashes = read_dat_parent_hashes dat_path
+  in List.all (theory_parent_hash_matches_at dat_hash_cache parent_hashes path_of)
               (project_theory_parent_deps parent_hashes (project_theory_deps plan node))
   end
+
+fun dat_parent_hashes_match dat_hash_cache plan node dat_path =
+  dat_parent_hashes_match_at dat_hash_cache plan node dat_path (#data_path o Base.theory_outputs)
 
 fun metadata_parent_hashes_match dat_hash_cache plan node text =
   let

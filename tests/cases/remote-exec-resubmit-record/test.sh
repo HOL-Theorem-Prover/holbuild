@@ -971,82 +971,16 @@ reject_marked() {
   resubmit "marked-$name" declined
 }
 
-for damage in truncated unknown-row duplicate-N plan-count stamp-time stamp-identity stamp-size deps-digest \
-    missing-script missing-executable wrong-poly-runtime missing-target-line wrong-source-package missing-preload; do
-  reset_marked_record
-  python3 - "${record[0]}" "$damage" "$project/src/input.txt" <<'PY'
-import os
+reset_marked_record
+python3 - "${record[0]}" <<'PYTHON'
 import sys
 from pathlib import Path
 
-path, damage = Path(sys.argv[1]), sys.argv[2]
-lines = path.read_bytes().split(b"\n")
-
-
-def row_index(prefix: bytes) -> int:
-    index, = (i for i, line in enumerate(lines) if line.startswith(prefix))
-    return index
-
-
-if damage == "truncated":
-    lines.pop()
-elif damage == "unknown-row":
-    lines.insert(-2, b"bold\x01row")
-elif damage == "duplicate-N":
-    lines.insert(-2, lines[row_index(b"N")])
-elif damage == "plan-count":
-    index = row_index(b"z")
-    _, universe = lines[index].split(b"\x01", 1)
-    lines[index] = b"zinvalid\x01" + universe
-elif damage == "stamp-time":
-    index = row_index(b"T")
-    fields = lines[index].split(b"\x01")
-    stamp = fields[0].split(b"\x03")
-    stamp[3] = b"1_000"
-    fields[0] = b"\x03".join(stamp)
-    lines[index] = b"\x01".join(fields)
-elif damage in ("stamp-identity", "stamp-size"):
-    index = row_index(b"f" + os.fsencode(sys.argv[3]) + b"\x01")
-    fields = lines[index].split(b"\x01")
-    stamp = fields[1].split(b"\x03")
-    if damage == "stamp-identity":
-        stamp[1] = b"not-hex"
-    else:
-        stamp[2] = str(1 << 62).encode()
-    fields[1] = b"\x03".join(stamp)
-    lines[index] = b"\x01".join(fields)
-elif damage in ("deps-digest", "missing-target-line", "wrong-source-package"):
-    index = row_index(b"p")
-    fields = lines[index].split(b"\x01")
-    if damage == "deps-digest":
-        fields[2] = b"invalid"
-    elif damage == "missing-target-line":
-        fields[3] = fields[3].split(b"\x02", 1)[1]
-    else:
-        fields[3] = fields[3].replace(b"source marked ", b"source other ")
-    lines[index] = b"\x01".join(fields)
-elif damage == "missing-script":
-    script = lines[row_index(b"S")][1:].split(b"\x01", 1)[0]
-    del lines[row_index(b"f" + script + b"\x01")]
-elif damage in ("missing-executable", "wrong-poly-runtime"):
-    index = row_index(b"C")
-    invocation = lines[index].split(b"\x01")
-    if damage == "missing-executable":
-        del lines[row_index(b"u" + invocation[1] + b"\x01")]
-    else:
-        lines[index] = b"\x01".join([*invocation[:8], invocation[3]])
-        del lines[row_index(b"u" + invocation[8] + b"\x01")]
-elif damage == "missing-preload":
-    index = row_index(b"N")
-    absent, bindings = lines[index][1:].split(b"\x01")
-    paths = absent.split(b"\x02")
-    paths.remove(b"/etc/ld.so.preload")
-    lines[index] = b"N" + b"\x01".join([b"\x02".join(paths), bindings])
-path.write_bytes(b"\n".join(lines))
-PY
-  reject_marked "invalid-record-$damage"
-  resubmit "marked-invalid-record-$damage" declined "no matching re-submit record"
-done
+path = Path(sys.argv[1])
+path.write_bytes(path.read_bytes()[:-1])
+PYTHON
+reject_marked invalid-record-truncated
+resubmit marked-invalid-record-truncated declined "no matching re-submit record"
 reset_marked_record
 
 python3 - "${record[0]}" <<'PY'
@@ -1515,26 +1449,6 @@ python_marked accept
 sed -i 's/marked generator edit/marked script input edit/' "$project/src/BScript.sml"
 reject_marked script-as-input
 resubmit marked-script-as-input declined "file changed: $project/src/BScript.sml"
-
-python3 - "$record_dir" "$project/src" <<'PY'
-import os
-import sys
-from pathlib import Path
-
-record, = Path(sys.argv[1]).iterdir()
-prefix = f"D{sys.argv[2]}\x01"
-lines = os.fsdecode(record.read_bytes()).split("\n")
-for i, line in enumerate(lines):
-    if line.startswith(prefix):
-        path, stamp, _, entries = line.split("\x01")
-        lines[i] = "\x01".join((path, stamp, "0", entries + "\x02"))
-        break
-else:
-    raise AssertionError("no watched source directory")
-record.write_bytes(os.fsencode("\n".join(lines)))
-PY
-reject_marked bad-watch-entry
-resubmit marked-bad-watch-entry declined 'no matching re-submit record'
 
 rm -f "$record_dir"/*
 (

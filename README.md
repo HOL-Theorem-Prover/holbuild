@@ -478,10 +478,12 @@ holbuild gc
 ```
 
 `run-theory` uses the local cache and requires the input key from the current
-`plan --json`. It sends newline-delimited JSON to `--event-fd`. When a
-proof passes, `verdict` arrives before the HOL child exports the theory.
-Wait for `outputs` before using the resulting theory. A subsequent
-`failed` event means the run did not finish storing its outputs.
+`plan --json`. It sends newline-delimited JSON to `--event-fd`. In an
+ordinary run, a passing `verdict` arrives before HOL exports the theory.
+A pipelined run can stage an outline first. It sends the verdict after
+verifying the final parents and before installing the theory. Wait for
+`outputs` before using the theory. A subsequent `failed` event means the
+run did not finish storing its outputs.
 
 Use `--probes-may-follow` to retain proof points and checked states when
 the theory runs. On a later edit, pass the SHA-256 of the previously
@@ -492,6 +494,8 @@ the handle from `verdict.probe_points` to `--probe-point` together with
 `--probe-script FILE`. The script output streams to stderr. If the saved
 state's inputs no longer match the current run, the command exits with
 status 4 before executing the probe script.
+Edit and probe requests with late parents wait for those parents' final
+outputs before starting HOL.
 
 When a command, target, heap or executable, or an `execution-plan` theory or
 theorem isn't found, the error is followed by a line of up to three of the

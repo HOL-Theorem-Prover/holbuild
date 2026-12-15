@@ -984,6 +984,8 @@ fun artifact_layout_line tc stage =
    speculative child (pipelined builds) configures no theory module cache,
    so nothing it compiles is published there; a remote one only reads
    it (module_policy). *)
+val speculative_module_cache = ref false
+
 fun write_child_policy_with {module_cache = use_module_cache} tc path =
   let
     val store = module_store tc
