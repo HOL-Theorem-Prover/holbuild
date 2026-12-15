@@ -71,6 +71,30 @@ fun add_plan root entry =
      destination := SOME (OS.Path.concat (root, ".holbuild/commands/" ^
        LargeInt.toString (Time.toMicroseconds (!started)) ^ "-" ^ pid () ^ ".json")))
 
+local
+
+fun source_json {package, path, name, kind, hash, affected} = object
+  [J.json_string_field "package" package,
+   J.json_string_field "path" path,
+   J.json_string_field "name" name,
+   J.json_string_field "kind" kind,
+   J.json_string_field "sha256" hash,
+   (case affected of
+        NONE => "\"affected_theories_in_plan\":null"
+      | SOME count => J.json_int_field "affected_theories_in_plan" count)]
+
+fun plan_json {root, cold, selected, complete, universe, changed, newly_observed} = object
+  [J.json_string_field "project" root,
+   J.json_bool_field "cold_worktree" cold,
+   J.json_int_field "selected_sources" selected,
+   J.json_bool_field "source_hashes_complete" complete,
+   J.json_int_field "universe_sources" universe,
+   J.json_string_field "cone_scope" "requested_plan_including_self",
+   "\"changed_sources\":" ^ array changed,
+   "\"newly_observed_sources\":" ^ array newly_observed]
+
+in
+
 fun observe_plan project plan = best_effort (fn () =>
   let
     val root = HolbuildProject.artifact_root project
@@ -99,26 +123,22 @@ fun observe_plan project plan = best_effort (fn () =>
                 in visit (next @ rest, Binaryset.add (seen, key)) end
         val reached = visit ([BP.key node], Binaryset.empty String.compare)
       in length (List.filter (fn n => kind n = "theory" andalso Binaryset.member (reached, BP.key n)) selected) end
-    fun changed (node, hash) =
-      case Binarymap.peek (previous, BP.key node) of SOME old_hash => old_hash <> hash | NONE => false
-    fun unseen (node, _) = not (Option.isSome (Binarymap.peek (previous, BP.key node)))
-    fun source (node, hash) = object
-      [J.json_string_field "package" (BP.package node),
-       J.json_string_field "path" (BP.relative_path node),
-       J.json_string_field "name" (BP.logical_name node),
-       J.json_string_field "kind" (kind node),
-       J.json_string_field "sha256" hash,
-       (if unseen (node, hash) then "\"affected_theories_in_plan\":null"
-        else J.json_int_field "affected_theories_in_plan" (cone node))]
-    val entry = object
-      [J.json_string_field "project" root,
-       J.json_bool_field "cold_worktree" (not (Option.isSome old)),
-       J.json_int_field "selected_sources" (length selected),
-       J.json_bool_field "source_hashes_complete" (length current = length selected),
-       J.json_int_field "universe_sources" (length (BP.universe_nodes plan)),
-       J.json_string_field "cone_scope" "requested_plan_including_self",
-       "\"changed_sources\":" ^ array (map source (List.filter changed current)),
-       "\"newly_observed_sources\":" ^ array (map source (List.filter unseen current))]
+    fun classify (item as (node, hash), (changed, unseen)) =
+      case Binarymap.peek (previous, BP.key node) of
+          NONE => (changed, item :: unseen)
+        | SOME old_hash =>
+            if old_hash = hash then (changed, unseen) else (item :: changed, unseen)
+    val (changed, unseen) = List.foldr classify ([], []) current
+    fun source affected (node, hash) =
+      source_json {package = BP.package node, path = BP.relative_path node,
+                   name = BP.logical_name node, kind = kind node, hash = hash,
+                   affected = affected node}
+    val selected_count = length selected
+    val entry = plan_json
+      {root = root, cold = not (Option.isSome old), selected = selected_count,
+       complete = length current = selected_count, universe = length (BP.universe_nodes plan),
+       changed = map (source (SOME o cone)) changed,
+       newly_observed = map (source (fn _ => NONE)) unseen}
     val text = String.concat (map (fn (key, hash) => PR.line "" [PR.check_text key, hash]) (Binarymap.listItems updated))
     val _ = PR.write_record state text
   in
@@ -141,22 +161,13 @@ fun observe_resubmit_plan project {root_key, package, path, name, hash, selected
         NONE => false
       | SOME old_hash =>
           let
-            val source = object
-              [J.json_string_field "package" package,
-               J.json_string_field "path" path,
-               J.json_string_field "name" name,
-               J.json_string_field "kind" "theory",
-               J.json_string_field "sha256" hash,
-               J.json_int_field "affected_theories_in_plan" 1]
-            val entry = object
-              [J.json_string_field "project" root,
-               J.json_bool_field "cold_worktree" false,
-               J.json_int_field "selected_sources" selected,
-               J.json_bool_field "source_hashes_complete" true,
-               J.json_int_field "universe_sources" universe,
-               J.json_string_field "cone_scope" "requested_plan_including_self",
-               "\"changed_sources\":" ^ array (if old_hash = hash then [] else [source]),
-               "\"newly_observed_sources\":[]"]
+            val changed =
+              if old_hash = hash then []
+              else [source_json {package = package, path = path, name = name,
+                                 kind = "theory", hash = hash, affected = SOME 1}]
+            val entry = plan_json
+              {root = root, cold = false, selected = selected, complete = true,
+               universe = universe, changed = changed, newly_observed = []}
             (* A later line overrides an earlier one (read_sources), so a
                changed hash is one line more rather than the file rewritten. *)
             fun append () =
@@ -167,12 +178,14 @@ fun observe_resubmit_plan project {root_key, package, path, name, hash, selected
                 TextIO.closeOut out
               end
           in
-            if old_hash = hash then () else append ();
+            if null changed then () else append ();
             add_plan root entry;
             true
           end
   end
   handle IO.Io _ => false | OS.SysErr _ => false | PR.Unencodable _ => false)
+
+end
 
 (* Records theory LABEL's failure as soon as it is seen, so that a build
    stopped after it still records it.  DETAIL holds the record's fields; a
