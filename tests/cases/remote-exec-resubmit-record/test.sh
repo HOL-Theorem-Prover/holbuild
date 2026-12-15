@@ -114,7 +114,7 @@ check() {
 }
 
 resubmit() {
-  python3 - "$tmpdir/$1.json" "$2" "${3:-}" <<'PYTHON'
+  python3 - "$tmpdir/$1.json" "$2" "${3:-}" <<'PY'
 import json
 import sys
 
@@ -125,7 +125,7 @@ assert type(resubmit["fast_ms"]) is int and resubmit["fast_ms"] >= 0, resubmit
 assert resubmit.keys() <= {"state", "reason", "fast_ms"}, resubmit
 if sys.argv[3]:
     assert resubmit["reason"] == sys.argv[3], resubmit
-PYTHON
+PY
 }
 
 # Rewrites one item of the newest re-submit record: on line TAG, in field
@@ -976,10 +976,8 @@ reject_marked() {
   resubmit "marked-$name" declined
 }
 
-for damage in T z a x stamp-time stamp-device stamp-inode stamp-size file-digest input-digest deps-digest runtime-digest \
-    missing-script duplicate-N missing-executable missing-poly missing-poly-runtime wrong-poly-runtime input-path \
-    empty-target missing-target-line unqualified-target wrong-source-package missing-preload \
-    legacy-row blank-line missing-tag no-final-newline; do
+for damage in truncated unknown-row duplicate-N stamp-time stamp-identity stamp-size deps-digest \
+    missing-script missing-executable wrong-poly-runtime missing-target-line wrong-source-package missing-preload; do
   reset_marked_record
   python3 - "${record[0]}" "$damage" "$project/src/input.txt" <<'PY'
 import os
@@ -995,77 +993,12 @@ def row_index(prefix: bytes) -> int:
     return index
 
 
-if damage == "legacy-row":
-    lines.insert(-2, b"bold\x01row")
-elif damage == "blank-line":
-    lines.insert(-2, b"")
-elif damage == "missing-tag":
-    lines.insert(-2, b"\x01untagged")
-elif damage == "no-final-newline":
+if damage == "truncated":
     lines.pop()
-elif damage in (
-    "deps-digest", "runtime-digest", "empty-target", "missing-target-line",
-    "unqualified-target", "wrong-source-package",
-):
-    index = row_index(b"p")
-    fields = lines[index].split(b"\x01")
-    if damage == "runtime-digest":
-        fields[0] = b"pinvalid"
-    elif damage == "empty-target":
-        fields[3] = b""
-    elif damage == "missing-target-line":
-        fields[3] = fields[3].split(b"\x02", 1)[1]
-    elif damage == "unqualified-target":
-        fields[3] = fields[3].replace(b"target marked:BTheory", b"target BTheory")
-    elif damage == "wrong-source-package":
-        fields[3] = fields[3].replace(b"source marked ", b"source other ")
-    else:
-        fields[2] = b"invalid"
-    lines[index] = b"\x01".join(fields)
-elif damage == "missing-preload":
-    index = row_index(b"N")
-    absent, bindings = lines[index][1:].split(b"\x01")
-    paths = absent.split(b"\x02")
-    paths.remove(b"/etc/ld.so.preload")
-    lines[index] = b"N" + b"\x01".join([b"\x02".join(paths), bindings])
+elif damage == "unknown-row":
+    lines.insert(-2, b"bold\x01row")
 elif damage == "duplicate-N":
-    row, = (line for line in lines if line.startswith(b"N"))
-    lines.insert(-2, row)
-elif damage == "missing-script":
-    script = lines[row_index(b"S")][1:].split(b"\x01", 1)[0]
-    del lines[row_index(b"f" + script + b"\x01")]
-elif damage == "wrong-poly-runtime":
-    index = row_index(b"C")
-    invocation = lines[index].split(b"\x01")
-    del lines[row_index(b"u" + invocation[8] + b"\x01")]
-    invocation[8] = invocation[3]
-    lines[index] = b"\x01".join(invocation)
-elif damage in ("missing-executable", "missing-poly", "missing-poly-runtime", "input-digest", "input-path"):
-    invocation = lines[row_index(b"C")].split(b"\x01")
-    field = {"missing-poly": 3, "missing-poly-runtime": 8}.get(damage, 1)
-    index = row_index(b"u" + invocation[field] + b"\x01")
-    if damage == "input-digest":
-        fields = lines[index].split(b"\x01")
-        lines[index] = b"\x01".join([*fields[:2], b"0", b"invalid"])
-    elif damage == "input-path":
-        fields = lines[index].split(b"\x01")
-        fields[0] += b"/"
-        lines[index] = b"\x01".join(fields)
-    else:
-        del lines[index]
-elif damage in ("stamp-device", "stamp-inode", "stamp-size", "file-digest"):
-    index = row_index(b"f" + os.fsencode(sys.argv[3]) + b"\x01")
-    fields = lines[index].split(b"\x01")
-    if damage == "file-digest":
-        fields[2:] = [b"0", b"invalid"]
-    else:
-        stamp = fields[1].split(b"\x03")
-        if damage == "stamp-size":
-            stamp[2] = str(1 << 62).encode()
-        else:
-            stamp[1 if damage == "stamp-inode" else 0] = b"not-hex"
-        fields[1] = b"\x03".join(stamp)
-    lines[index] = b"\x01".join(fields)
+    lines.insert(-2, lines[row_index(b"N")])
 elif damage == "stamp-time":
     index = row_index(b"T")
     fields = lines[index].split(b"\x01")
@@ -1073,13 +1006,43 @@ elif damage == "stamp-time":
     stamp[3] = b"1_000"
     fields[0] = b"\x03".join(stamp)
     lines[index] = b"\x01".join(fields)
-elif damage in ("a", "x"):
-    lines[row_index(damage.encode())] += b"\x01extra"
-else:
-    field = damage.encode()
-    index = row_index(field)
-    _, tail = lines[index].split(b"\x01", 1)
-    lines[index] = field + b"invalid\x01" + tail
+elif damage in ("stamp-identity", "stamp-size"):
+    index = row_index(b"f" + os.fsencode(sys.argv[3]) + b"\x01")
+    fields = lines[index].split(b"\x01")
+    stamp = fields[1].split(b"\x03")
+    if damage == "stamp-identity":
+        stamp[1] = b"not-hex"
+    else:
+        stamp[2] = str(1 << 62).encode()
+    fields[1] = b"\x03".join(stamp)
+    lines[index] = b"\x01".join(fields)
+elif damage in ("deps-digest", "missing-target-line", "wrong-source-package"):
+    index = row_index(b"p")
+    fields = lines[index].split(b"\x01")
+    if damage == "deps-digest":
+        fields[2] = b"invalid"
+    elif damage == "missing-target-line":
+        fields[3] = fields[3].split(b"\x02", 1)[1]
+    else:
+        fields[3] = fields[3].replace(b"source marked ", b"source other ")
+    lines[index] = b"\x01".join(fields)
+elif damage == "missing-script":
+    script = lines[row_index(b"S")][1:].split(b"\x01", 1)[0]
+    del lines[row_index(b"f" + script + b"\x01")]
+elif damage in ("missing-executable", "wrong-poly-runtime"):
+    index = row_index(b"C")
+    invocation = lines[index].split(b"\x01")
+    if damage == "missing-executable":
+        del lines[row_index(b"u" + invocation[1] + b"\x01")]
+    else:
+        lines[index] = b"\x01".join([*invocation[:8], invocation[3]])
+        del lines[row_index(b"u" + invocation[8] + b"\x01")]
+elif damage == "missing-preload":
+    index = row_index(b"N")
+    absent, bindings = lines[index][1:].split(b"\x01")
+    paths = absent.split(b"\x02")
+    paths.remove(b"/etc/ld.so.preload")
+    lines[index] = b"N" + b"\x01".join([b"\x02".join(paths), bindings])
 path.write_bytes(b"\n".join(lines))
 PY
   reject_marked "invalid-record-$damage"

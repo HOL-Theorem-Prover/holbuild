@@ -7,24 +7,32 @@ structure BuildOptions = HolbuildCliBuildOptions
 structure Project = HolbuildCliProjectContext
 exception Error = Options.Error
 
-(* EX_TEMPFAIL, the exit status of a --remote-only build that stopped where
-   a local build would go on (HolbuildHolSharedCache.local_build_needed).
-   Poly/ML's OS.Process.status is the exit code, but opaque. *)
-val local_build_needed_status : OS.Process.status = RunCall.unsafeCast (75 : int)
-
 (* An interrupted build exits with status 1, whatever else stopped it, so
-   that nobody builds locally what its user stopped.  Set before anything
-   else the interrupt does, since build threads may still fail after it. *)
+   that nobody builds locally what its user stopped; an interrupted
+   run-theory exits with 3, retryable.  Set before anything else the
+   interrupt does, since build threads may still fail after it. *)
 val interrupted = ref false
+val interrupted_status = ref 1
+
+(* 75 is EX_TEMPFAIL, the exit status of a --remote-only build that stopped
+   where a local build would go on (HolbuildHolSharedCache.local_build_needed);
+   plan --json, which never builds its toolchain, exits with 3, retryable.
+   Poly/ML's OS.Process.status is the exit code, but opaque. *)
+val local_build_needed_status = ref 75
+
+(* run-theory rejects a malformed request with its own exit status. *)
+val run_theory = ref false
 
 fun err_with_debug_artifacts msg artifacts =
-  (HolbuildCommandSummary.exit_code :=
-     (if !HolbuildHolSharedCache.local_build_needed andalso not (!interrupted) then 75 else 1);
-   if HolbuildStatus.json_mode () then HolbuildStatus.error_with_debug_artifacts msg artifacts
-   else HolbuildStatus.message_stderr ("holbuild: " ^ msg ^ "\n");
-   OS.Process.exit (if !HolbuildHolSharedCache.local_build_needed andalso not (!interrupted)
-                    then local_build_needed_status
-                    else OS.Process.failure))
+  let
+    val code = if !interrupted then !interrupted_status
+               else if !HolbuildHolSharedCache.local_build_needed then !local_build_needed_status else 1
+  in
+    HolbuildCommandSummary.exit_code := code;
+    if HolbuildStatus.json_mode () then HolbuildStatus.error_with_debug_artifacts msg artifacts
+    else HolbuildStatus.message_stderr ("holbuild: " ^ msg ^ "\n");
+    OS.Process.exit (RunCall.unsafeCast code)
+  end
 
 fun err msg = err_with_debug_artifacts msg HolbuildStatus.no_debug_artifacts
 
@@ -60,9 +68,13 @@ fun dispatch identity_context toolchain jobs args =
             raise HolbuildBuildPlan.UnknownTarget
                     (target, if target = cmd then command_names @ candidates else candidates)
 
+fun machine_command ("plan" :: _) = true
+  | machine_command ("run-theory" :: _) = true
+  | machine_command _ = false
+
 fun dispatch_with_options identity_context call_record
     {holdir, source_dir, cache_dir, remote_cache, jobs, maxheap, prefetch_concurrency, json, verbosity} args =
-  (HolbuildStatus.set_json_mode json;
+  (HolbuildStatus.set_json_mode (json andalso not (machine_command args));
    HolbuildStatus.set_verbosity verbosity;
    HolbuildStatus.set_retain_debug_artifacts false;
    Option.app HolbuildProject.set_source_dir source_dir;
@@ -73,6 +85,8 @@ fun dispatch_with_options identity_context call_record
    (case args of
        (* Workers use this to check trust before a release's first action. *)
        ["sandbox-check"] => ignore (HolbuildActionSandbox.trusted_repositories ())
+     | "plan" :: rest => Build.machine_plan_command json holdir maxheap jobs rest
+     | "run-theory" :: rest => HolbuildCliRunTheory.run interrupted holdir maxheap jobs rest
      | "gc" :: rest => (reject_json "gc"; HolbuildCliGc.run Project.load rest)
      | "cache" :: rest => (reject_json "cache"; HolbuildCliGc.cache rest)
      | "import" :: rest => (reject_json "import"; HolbuildCliArchive.import rest)
@@ -137,6 +151,11 @@ fun main raw_args =
      val ((cooperate_dir, machine_max_mem, child_charge), raw_args, cooperation_args) =
        Options.parse_cooperation_options raw_args
      val (options, args, global_args) = Options.parse_global_options raw_args
+     val _ =
+       case args of
+           "run-theory" :: _ => (interrupted_status := 3; run_theory := true)
+         | "plan" :: _ => local_build_needed_status := 3
+         | _ => ()
      val call_record =
        case args of
            "call" :: "--request" :: _ => override
@@ -165,7 +184,7 @@ fun main raw_args =
    end)
   handle Thread.Interrupt => (interrupted := true; HolbuildToolchain.cleanup_active_children (); err "interrupted")
        | HolbuildOffline.Error msg => err msg
-       | Error msg => err msg
+       | Error msg => if !run_theory then HolbuildCliRunTheory.reject msg else err msg
        | HolbuildRemoteBuild.Error msg => err msg
        | HolbuildHelp.Error msg => err msg
        | HolbuildToolchain.Error msg => err msg

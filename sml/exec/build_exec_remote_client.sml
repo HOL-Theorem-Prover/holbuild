@@ -126,20 +126,21 @@ fun is_theory_node node = #kind (HolbuildBuildPlan.source_of node) = HolbuildSou
 fun escapes_root rel = Path.isAbsolute rel orelse rel = ".." orelse String.isPrefix "../" rel
 
 fun excluded_reason plan node =
-  if Base.always_reexecute node then SOME "it sets always_reexecute"
-  else if not (Base.cache_enabled node) then SOME "it sets cache = false"
-  else if escapes_root (HolbuildBuildPlan.relative_path node) then
-    SOME "its script lies outside its package root"
-  else
-    case List.find (fn {path, ...} => escapes_root path) (#inputs (TheoryActions.theory_inputs plan node)) of
-        SOME {path, ...} => SOME ("its extra input " ^ path ^ " lies outside its package root")
-      | NONE =>
-          (* A worker cannot load a theory or library by a client-side path. *)
-          case List.find (CharVector.exists (fn c => c = #"/"))
-                 (HolbuildBuildPlan.direct_external_theories plan node @
-                  HolbuildBuildPlan.direct_external_libs plan node) of
-              SOME name => SOME ("it loads " ^ name ^ " by path")
-            | NONE => NONE
+  case Base.cache_only_restriction node of
+      SOME policy => SOME ("it sets " ^ policy)
+    | NONE =>
+      if escapes_root (HolbuildBuildPlan.relative_path node) then
+        SOME "its script lies outside its package root"
+      else
+        case List.find (fn {path, ...} => escapes_root path) (#inputs (TheoryActions.theory_inputs plan node)) of
+            SOME {path, ...} => SOME ("its extra input " ^ path ^ " lies outside its package root")
+          | NONE =>
+              (* A worker cannot load a theory or library by a client-side path. *)
+              case List.find (CharVector.exists (fn c => c = #"/"))
+                     (HolbuildBuildPlan.direct_external_theories plan node @
+                      HolbuildBuildPlan.direct_external_libs plan node) of
+                  SOME name => SOME ("it loads " ^ name ^ " by path")
+                | NONE => NONE
 
 (* Passes over replicas whose timeout contract is too weak, as a restore does. *)
 fun remote_entry_satisfies remote (options : ProofSetup.build_options) project plan node input_key =

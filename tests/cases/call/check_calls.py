@@ -179,9 +179,9 @@ def wait_for(
     )
 
 
-def wait_for_file_case(process: subprocess.Popen[bytes]) -> int:
+def wait_for_exit(process: subprocess.Popen[bytes], *, timeout: int) -> int:
     try:
-        return process.wait(timeout=5)
+        return process.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         process.kill()
         process.wait(timeout=10)
@@ -193,8 +193,9 @@ def check(
     status: str,
     *expected: tuple[str, str],
     result_path: Path = results,
+    timeout: int = 30,
 ) -> None:
-    code = process.wait(timeout=30)
+    code = wait_for_exit(process, timeout=timeout)
     captured = frames(result_path=result_path)
     assert (code == 0) == (status == "completed"), (
         captured,
@@ -360,8 +361,7 @@ manifest.rename(original_manifest)
 try:
     os.mkfifo(manifest)
     with call(failed, "once", "wall=3") as child:
-        assert wait_for_file_case(child) != 0
-        check(child, "failed")
+        check(child, "failed", timeout=5)
         assert json.loads(record.read_text())["local_hol_starts"] == 0
 finally:
     manifest.unlink(missing_ok=True)
@@ -373,8 +373,7 @@ memory_options = ("--cooperate-dir", str(cooperation), "--child-charge", "256")
 budget = cooperation / "budget"
 os.mkfifo(budget)
 with call(failed, "once", "wall=3", driver_options=memory_options) as child:
-    assert wait_for_file_case(child) != 0
-    check(child, "failed")
+    check(child, "failed", timeout=5)
     assert json.loads(record.read_text())["local_hol_starts"] == 0
 budget.unlink()
 budget.write_text("1073741824\n")
@@ -445,8 +444,7 @@ with call(failed, "kill") as child:
     check(child, "failed", candidate)
 
 with call(failed, "fifo-log", "wall=3") as child:
-    assert wait_for_file_case(child) != 0
-    check(child, "failed", candidate)
+    check(child, "failed", candidate, timeout=5)
 
 family = generation(failed).parent
 lease = Path(f"{family}.lease")
@@ -518,8 +516,7 @@ entry_path.mkdir()
 os.mkfifo(entry_path / "last-used")
 (locked_cache / "blobs").symlink_to(cache / "blobs", target_is_directory=True)
 with call(failed, "once", "wall=3", cache_dir=locked_cache) as child:
-    assert wait_for_file_case(child) == 0
-    check(child, "completed", candidate)
+    check(child, "completed", candidate, timeout=5)
 
 lease.unlink()
 lease.mkdir()
@@ -590,7 +587,7 @@ ready = generation(failed)
 result_pipe = root / "results-pipe"
 os.mkfifo(result_pipe)
 with call(failed, "once", "wall=1", result_path=result_pipe) as child:
-    assert wait_for_file_case(child) != 0
+    assert wait_for_exit(child, timeout=5) != 0
     assert result_pipe.is_fifo()
     rejected = json.loads(Path(f"{result_pipe}.command.json").read_text())
     assert rejected["local_hol_starts"] == 0
@@ -603,7 +600,7 @@ with subprocess.Popen(
     stdout=subprocess.DEVNULL,
     stderr=subprocess.DEVNULL,
 ) as child:
-    assert wait_for_file_case(child) != 0
+    assert wait_for_exit(child, timeout=5) != 0
 
 point_state = ready.parent / next(
     row.removeprefix("state ")
@@ -616,8 +613,7 @@ for path in (ready, point_state):
     try:
         os.mkfifo(path)
         with call(failed, "once", "wall=1") as child:
-            assert wait_for_file_case(child) != 0
-            check(child, "unavailable")
+            check(child, "unavailable", timeout=5)
             assert json.loads(record.read_text())["local_hol_starts"] == 0
     finally:
         path.unlink(missing_ok=True)
