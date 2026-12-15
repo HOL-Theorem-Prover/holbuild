@@ -3,7 +3,7 @@ use "sml/holbuild-script.sml";
 
 structure Checked = HolbuildBuildExecSharedCheckpoints.Checked;
 structure Storage = HolbuildBuildExecCheckpointStorage;
-structure WorkerCache = HolbuildBuildExecWorkerCache;
+structure WorkerCache = HolbuildCacheMaintenance;
 structure Inputs = HolbuildBuildExecWorkerInputs;
 structure Base = HolbuildBuildExecBase;
 structure Actions = HolbuildBuildExecTheoryActions;
@@ -353,7 +353,7 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
             (Option.map #reference (Checked.select_context slot record
               {action = action, source = extended, first_changed = stop, deps_output_key = cone_key, heap_key = heap_key,
                declaration_ends = extended_ends, requested_timeouts = timeouts}) <> SOME (#reference last))
-          val index_dir = hd (Storage.store_families index_store)
+          val index_dir = hd (Storage.store_families false index_store)
           val mode = Posix.FileSys.ST.mode (Posix.FileSys.stat index_dir)
           val _ = Posix.FileSys.chmod (index_dir, Posix.FileSys.S.flags [Posix.FileSys.S.irusr, Posix.FileSys.S.ixusr])
           fun restore_mode () = Posix.FileSys.chmod (index_dir, mode)
@@ -394,7 +394,7 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
           val _ = assert "a changed exact heap key cannot carry a context"
             (Checked.with_record slot (null o #contexts) = SOME true)
           val _ = assert "replacement and eviction respect the prior family's lease"
-            (not (Option.isSome (Storage.evict_store_family dir)) andalso
+            (not (Option.isSome (Storage.evict_store_family false dir)) andalso
              Storage.file_exists (Path.concat (dir, reference)))
         in () end
     end)));
@@ -403,7 +403,7 @@ val _ =
   if failed then ()
   else
     let
-      val index_dir = hd (Storage.store_families index_store)
+      val index_dir = hd (Storage.store_families false index_store)
       val current = Path.concat (index_dir, "current")
       val newest = Base.read_text current
       val ordinary = Path.concat (store, "legacy-eviction-candidate")
@@ -411,7 +411,7 @@ val _ =
       val _ = List.app (fn path => OS.FileSys.setTime (path, SOME Time.zeroTime)) [ordinary, index_dir]
       (* Older collectors remove aged immediate family directories without a fence. *)
       val _ = List.app (fn path =>
-        if OS.FileSys.modTime path = Time.zeroTime then Base.remove_tree path else ()) (Storage.store_families store)
+        if OS.FileSys.modTime path = Time.zeroTime then Base.remove_tree path else ()) (Storage.store_families false store)
       val _ = assert "legacy eviction removes the ordinary family and preserves the checked index"
         (not (Storage.path_exists ordinary) andalso Base.read_text current = newest)
       fun stale_writer () = Checked.with_slot cache (SOME "kept") identity (fn slot =>
@@ -429,7 +429,7 @@ val _ =
         (Base.read_text current = newest)
       val _ = assert "the current collector evicts the aged index" (WorkerCache.collect_checkpoint_store cache 7 = 1)
       val fence_bytes = OS.FileSys.fileSize (index_dir ^ ".generation")
-      val family_bytes = WorkerCache.retained_bytes (List.filter Storage.is_probe_family (Storage.store_families store))
+      val family_bytes = WorkerCache.retained_bytes (List.filter Storage.is_probe_family (Storage.store_families false store))
       val _ = assert "the host counts the generation fence after index eviction"
         (fence_bytes = 24 andalso WorkerCache.checked_store_bytes cache >= family_bytes + fence_bytes)
     in

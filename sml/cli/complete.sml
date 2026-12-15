@@ -65,7 +65,8 @@ fun command name : command =
     | "import" => {flags = [], valued = [], operands = Nothing}
     | "gc" =>
         {flags = ["--clean-only", "--cache-only", "--toolchains-only"],
-         valued = [("--retention-days", Nothing), ("--max-checkpoints-gb", Nothing)], operands = Nothing}
+         valued = [("--retention-days", Nothing), ("--max-checkpoints-gb", Nothing),
+                   ("--cache-limit-gb", Nothing), ("--cache-min-free-gb", Nothing)], operands = Nothing}
     | "cache" => {flags = [], valued = [], operands = Nothing}
     | "exec-action" =>
         {flags = ["--share-heaps", "--share-deps-heap", "--sweep-only", "--last-host", "--answer-before-upload",

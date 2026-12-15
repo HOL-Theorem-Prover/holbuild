@@ -489,6 +489,8 @@ def count_params(fleet: Fleet, outlined: list[UUID], *, held: bool = False) -> d
     }
 
 
+AHEAD_CANDIDATE_ROW_BUDGET = 66_000
+
 STATEMENTS = [
     Statement(sql.REFRESH_KEYS, lambda f: {"batch_id": f.fresh, "keys": f.arrival.keys("waiting")[:50]}, 15_000),
     Statement(sql.REFRESH_CHILDREN, lambda f: {"batch_id": f.fresh, "keys": f.arrival.keys("running")[:1]}, 14_000),
@@ -525,8 +527,8 @@ STATEMENTS = [
         },
         4_300,
     ),
-    Statement(sql.AHEAD_CANDIDATES, lambda f: {"depth": 2, "outlined": f.outlined()}, 120_000),
-    Statement(sql.AHEAD_CANDIDATES, lambda f: {"depth": 2, "outlined": f.outlined_plain()}, 120_000),
+    Statement(sql.AHEAD_CANDIDATES, lambda f: {"depth": 2, "outlined": f.outlined()}, AHEAD_CANDIDATE_ROW_BUDGET),
+    Statement(sql.AHEAD_CANDIDATES, lambda f: {"depth": 2, "outlined": f.outlined_plain()}, AHEAD_CANDIDATE_ROW_BUDGET),
     # The claim materializes the batch's outline keys once and hashes them for both walk terms.
     Statement(
         sql.CLAIM_AHEAD_ACTION,
@@ -799,6 +801,9 @@ async def rows_handled(fleet: Fleet, statement: Statement, *, nested_loops: bool
     return round(result.plan.rows_handled())
 
 
+AHEAD_CANDIDATE_ORDER = (2353, 2545, 2592, 2688, 2880, 3360, 3553, 4752)
+
+
 async def test_with_only_its_plain_claims_outlined_the_fresh_batch_is_at_its_cap_with_children_to_claim(
     fleet: Fleet,
 ) -> None:
@@ -812,9 +817,8 @@ async def test_with_only_its_plain_claims_outlined_the_fresh_batch_is_at_its_cap
             sql.AHEAD_CANDIDATES, {"depth": 2, "outlined": fleet.outlined_plain()}
         )).all()
     assert waiting == 1
-    candidates = [row for row in rows if row.batch_id == fleet.fresh]
-    assert candidates and all(row.outlined for row in candidates)
-
+    assert [row.input_key for row in rows] == [key(index) for index in AHEAD_CANDIDATE_ORDER]
+    assert all(row.batch_id == fleet.fresh and row.outlined for row in rows)
 
 
 @pytest.mark.parametrize("nested_loops", [False, True], ids=["default", "nested-loops"])
@@ -835,8 +839,9 @@ async def test_below_its_cap_with_no_outlines_the_fresh_batch_s_candidates_handl
         result = await explain(connection, sql.AHEAD_CANDIDATES, parameters)
         await connection.rollback()
     assert 0 < waiting < 64
-    assert any(row.batch_id == fleet.fresh for row in rows)
-    assert 0 < round(result.plan.rows_handled()) <= 120_000
+    assert [row.input_key for row in rows] == [key(index) for index in AHEAD_CANDIDATE_ORDER]
+    assert all(row.batch_id == fleet.fresh and not row.outlined for row in rows)
+    assert 0 < round(result.plan.rows_handled()) <= AHEAD_CANDIDATE_ROW_BUDGET
 
 
 async def test_claim_ahead_collapses_different_length_paths_above_outlines() -> None:
