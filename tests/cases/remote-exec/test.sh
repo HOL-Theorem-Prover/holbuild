@@ -649,7 +649,8 @@ fields = dict(field.split("=", 1) for field in handle.split("\t")[1:])
 )
 PY
 )
-run call-record-headers 1 call --build-record "$record" --request "$tmpdir/marked.call" --results "$tmpdir/marked.results"
+(cd "$tmpdir" && run_logged call-record-headers 1 "$HOLBUILD_BIN" --remote-cache "$remote_url" \
+  call --build-record "$record" --request "$tmpdir/marked.call" --results "$tmpdir/marked.results")
 require_grep '^POST /v1/calls Bearer stub-token$' "$state/requests.log"
 # A worker whose log holds no block did not check for points.
 write_action_theorem "$project" B A b_thm "cheat (* unchecked *)"

@@ -123,9 +123,12 @@ fun endpoint base path =
 
 fun call_coordinator_url url =
   let
+    val scheme = String.map Char.toLower (Substring.string (Substring.takel (fn c => c <> #":") (Substring.full url)))
+    val prefix = scheme ^ "://"
     val rest =
-      if String.isPrefix "https://" url then String.extract (url, 8, NONE)
-      else if String.isPrefix "http://" url then String.extract (url, 7, NONE)
+      if (scheme = "https" orelse scheme = "http") andalso
+         String.isPrefix "://" (String.extract (url, size scheme, NONE))
+      then String.extract (url, size prefix, NONE)
       else ""
     val authority = Substring.takel (fn c => c <> #"/") (Substring.full rest)
     fun invalid c = Char.isSpace c orelse Char.isCntrl c orelse
@@ -133,7 +136,7 @@ fun call_coordinator_url url =
   in
     if Substring.isEmpty authority orelse Substring.isSubstring "@" authority orelse
        CharVector.exists invalid url
-    then NONE else SOME (endpoint url "")
+    then NONE else SOME (endpoint (prefix ^ rest) "")
   end
 
 (* The string value of a field in one JSON object, as the coordinator writes

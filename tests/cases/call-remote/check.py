@@ -3,6 +3,7 @@
 import base64
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -18,6 +19,8 @@ TOKEN = "Bearer fixture"
 
 requests = []
 state = {"mode": "ok", "follow": 0}
+following = threading.Event()
+cancelled = threading.Event()
 
 
 @contextmanager
@@ -42,8 +45,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         requests.append((self.path, self.headers.get("Authorization")))
-        self.rfile.read(int(self.headers["Content-Length"]))
-        if state["mode"] == "redirect":
+        self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        if self.path == f"/v1/calls/{ID}/cancel":
+            cancelled.set()
+            self.answer(200, b'{"type":"tail","cursor":1,"state":"cancelled"}')
+        elif state["mode"] == "redirect":
             self.answer(307, Location=state["second"] + self.path)
         else:
             self.answer(201, json.dumps({"call_id": ID}).encode())
@@ -57,12 +63,22 @@ class Handler(BaseHTTPRequestHandler):
             self.answer(200, b'{"type":"tail","cursor":1,"state":"done","collected":true}\n')
             return
         state["follow"] += 1
-        if state["follow"] == 1:
+        frame = json.dumps({
+            "type": "frame", "cursor": 1,
+            "frame": {"kind": "candidate", "content": base64.b64encode(PAYLOAD).decode()},
+        }).encode()
+        if state["mode"] == "interrupt":
+            if state["follow"] == 1:
+                self.answer(200, frame + b'\n')
+            else:
+                self.answer(200)
+                following.set()
+                cancelled.wait(15)
+        elif state["mode"] == "malformed" and state["follow"] == 1:
+            self.answer(200, frame + b'\n{"unreadable": true}\n' + frame.replace(b'"cursor": 1', b'"cursor": 2') + b'\n')
+        elif state["follow"] == 1:
             # The stream stops after complete frame 1 and halfway through frame 2.
-            self.answer(200, json.dumps({
-                "type": "frame", "cursor": 1,
-                "frame": {"kind": "candidate", "content": base64.b64encode(PAYLOAD).decode()},
-            }).encode() + b'\n{"type": "fr')
+            self.answer(200, frame + b'\n{"type": "fr')
         else:
             self.answer(200, b'{"type":"tail","cursor":1,"state":"done","outcome":"on_host"}\n')
 
@@ -73,12 +89,22 @@ class OtherOrigin(Handler):
         self.answer(404)
 
 
-def run(*args, curl_command=False):
-    env = {**os.environ, "HOLBUILD_TEST_RETRY_DELAYS": "0,0", "HOLBUILD_REMOTE_EXEC_CURL_CONFIG": "/nonexistent"}
+temp = WORK / "http-tmp"
+temp.mkdir()
+
+
+def call(*args, curl_command=False):
+    env = {**os.environ, "HOLBUILD_TEST_RETRY_DELAYS": "0,0", "HOLBUILD_REMOTE_EXEC_CURL_CONFIG": "/nonexistent",
+           "TMPDIR": str(temp)}
     if curl_command:
         env["HOLBUILD_TEST_LIBCURL_NO_ASYNCHDNS"] = "1"
+    return [BINARY, "call", *args, f"--request={WORK / 'request'}", "--results", str(WORK / "results")], env
+
+
+def run(*args, curl_command=False):
+    argv, env = call(*args, curl_command=curl_command)
     return subprocess.run(
-        [BINARY, "call", *args, f"--request={WORK / 'request'}", "--results", str(WORK / "results")],
+        argv,
         env=env,
         capture_output=True,
         check=False,
@@ -107,10 +133,12 @@ with server(Handler) as coordinator, server(OtherOrigin) as other:
         "call_curl_config": str(config),
     }))
 
-    for curl_command in (False, True):
+    for mode, curl_command in (("ok", False), ("ok", True), ("malformed", False)):
         requests.clear()
+        state["mode"] = mode
         state["follow"] = 0
-        response = run("--remote-exec", coordinator, *build_record, curl_command=curl_command)
+        response = run("--remote-exec", coordinator.replace("http://", "HTTP://", 1),
+                       *build_record, curl_command=curl_command)
         assert response.returncode == 0, response.stderr.decode()
         assert (WORK / "results").read_bytes() == (
             b"invocation 11\nclient-testcandidate 8\n" + PAYLOAD + b"status 9\ncompleted"
@@ -121,6 +149,42 @@ with server(Handler) as coordinator, server(OtherOrigin) as other:
         ]
         summary = json.loads((WORK / "results.command.json").read_bytes())
         assert summary["call_id"] == ID and summary["call_cursor"] == 1
+        assert not list(temp.iterdir())
+
+    state["mode"] = "interrupt"
+    for curl_command, sig, reason in (
+        (False, signal.SIGINT, b"interrupted"),
+        (True, signal.SIGTERM, b"cancelled"),
+    ):
+        requests.clear()
+        following.clear()
+        cancelled.clear()
+        state["follow"] = 0
+        argv, env = call(*build_record, curl_command=curl_command)
+        argv[0] = env.get("REAL_HOLBUILD_BIN", argv[0])
+        override = WORK / "interrupted-command.json"
+        override.unlink(missing_ok=True)
+        env["HOLBUILD_COMMAND_RECORD"] = str(override)
+        with subprocess.Popen(
+            ["sh", "-c", 'export HOLBUILD_COMMAND_RECORD_PID=$$; exec "$@"', "call", *argv],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+        ) as process:
+            try:
+                assert following.wait(10), requests
+                os.killpg(process.pid, sig)
+                _, err = process.communicate(timeout=10)
+                assert process.returncode == 1, err
+            finally:
+                cancelled.set()
+                if process.poll() is None:
+                    process.kill()
+        assert requests[-1] == (f"/v1/calls/{ID}/cancel", TOKEN)
+        summary = json.loads(override.read_bytes())
+        assert summary["call_id"] == ID and summary["call_cursor"] == 1
+        assert (WORK / "results").read_bytes() == (
+            b"invocation 11\nclient-testcandidate 8\n" + PAYLOAD + b"status %d\n" % len(reason) + reason
+        )
+        assert not list(temp.iterdir())
 
     for mode, expected in [
         ("unavailable", b"unavailable the saved generation is absent"),
@@ -134,6 +198,7 @@ with server(Handler) as coordinator, server(OtherOrigin) as other:
         result = (WORK / "results").read_bytes()
         status = expected if mode == "unavailable" else b"failed the call coordinator " + expected
         assert result == b"invocation 11\nclient-teststatus %d\n" % len(status) + status
+        assert not list(temp.iterdir())
         summary = json.loads((WORK / "results.command.json").read_bytes())
         assert summary["local_hol_starts"] == 0
 
