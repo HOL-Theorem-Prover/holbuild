@@ -225,7 +225,9 @@ for command, code in ((request, 4), (plan_request, 1)):
     assert result.returncode == code and not result.stdout and "--cooperate-dir" in result.stderr, result
 
 for command, code in ((request, 4), (plan_request, 1)):
+    # A consumed valued flag leaves its operand ahead of the command.
     for argv in ([bin_path, "--cache-dir", "--verbose", *command[1:]],
+                 [bin_path, "--cache-dir", "--holdir", str(temp / "hol"), *command[1:]],
                  [*command, "--cache-dir", "--verbose"]):
         result = subprocess.run(argv, capture_output=True, text=True, timeout=15)
         assert result.returncode == code and not result.stdout and "--cache-dir requires PATH" in result.stderr, result

@@ -1190,7 +1190,8 @@ fun extra_input_decls plan node =
   end
 
 (* Where PATH resolves through symbolic links, dangling ones included, once
-   it exists; a cycle stays where it is. *)
+   it exists; a cycle stays where it is.  Each link's target is resolved
+   from its directory's physical path. *)
 fun real_path path =
   let
     fun resolve 0 path = path
@@ -1201,11 +1202,12 @@ fun real_path path =
               if parent = path orelse parent = "" then path
               else if (FS.isLink path handle OS.SysErr _ => false) then
                 let val target = FS.readLink path
-                in resolve (depth - 1) (normalize_path (if Path.isAbsolute target then target else Path.concat (parent, target))) end
+                in resolve (depth - 1) (if Path.isAbsolute target then target else Path.concat (resolve depth parent, target)) end
               else Path.concat (resolve depth parent, Path.file path)
             end
   in
-    resolve 32 path
+    (* What is left to normalize past the existing prefix holds no links. *)
+    normalize_path (resolve 32 path)
   end
 
 (* Walks each declaration as the input hash does, following symbolic links, so an
@@ -1215,7 +1217,9 @@ fun generated_extra_input_consumer plan =
     val selected = selected_nodes plan
     fun outputs node =
       if #kind (source_of node) = HolbuildSourceIndex.TheoryScript then
-        map (real_path o extra_output_path node) (#extra_outputs (dependencies plan node))
+        map (fn decl => let val path = extra_output_path node decl
+                        in Path.concat (real_path (Path.dir path), Path.file path) end)
+          (#extra_outputs (dependencies plan node))
       else []
     val files = List.concat (map outputs selected)
     fun inside dir path =

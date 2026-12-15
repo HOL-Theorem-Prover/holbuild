@@ -141,9 +141,18 @@ fun main raw_args =
      val ((cooperate_dir, machine_max_mem, child_charge), remaining, cooperation_groups) =
        Options.parse_cooperation_options remember_error raw_args
      val (options, args, global_groups) = Options.parse_global_options remember_error remaining
-     val missing = Options.missing_machine_operand (cooperation_groups @ global_groups) args raw_args
+     val groups = cooperation_groups @ global_groups
+     val missing = Options.missing_machine_operand groups args raw_args
      val command = case missing of SOME (_, command) => command
                                  | NONE => (case args of command :: _ => command | [] => "build")
+     (* A flag-shaped path that consumed the next flag leaves that flag's operand
+        first: a machine command after it still decides how the request fails. *)
+     val command =
+       if List.exists (fn name => name = command) HolbuildNames.command_names then command
+       else
+         case List.find Options.machine_command args of
+             SOME machine => ((Options.check_machine_path_operands groups; command) handle Options.Error _ => machine)
+           | NONE => command
      val _ = HolbuildStatus.set_json_mode
        (#json options andalso not (Options.machine_command command))
      val reject = if command = "run-theory" then HolbuildCliRunTheory.reject else err
@@ -155,7 +164,7 @@ fun main raw_args =
      val _ = Option.app reject (!invalid)
      val _ =
        if Options.machine_command command then
-         (Options.check_machine_path_operands (cooperation_groups @ global_groups)
+         (Options.check_machine_path_operands groups
           handle Error msg => reject msg)
        else ()
      val cooperation_args = List.concat cooperation_groups
