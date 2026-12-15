@@ -153,6 +153,18 @@ result = capped_sweep(bounded_cache)
 assert result.returncode == 0 and not owned.exists(), result
 assert sentinel.read_text() == "outside the cache"
 
+# A marker name with no stem directly under the root names no family.
+stemless_cache = cache.parent / "stemless-marker"
+stemless = stemless_cache / "checkpoints" / ".deps" / "old.save"
+sparse_artifact(stemless, 2 << 30)
+siblings = [stemless_cache / "checkpoints.save", stemless_cache / "checkpoints.deps" / "kept"]
+for sibling in siblings:
+    sibling.parent.mkdir(parents=True, exist_ok=True)
+    sibling.write_text("outside the checkpoint root")
+result = capped_sweep(stemless_cache)
+assert result.returncode == 0 and not stemless.exists(), result
+assert all(sibling.read_text() == "outside the checkpoint root" for sibling in siblings)
+
 replacement_cache = cache.parent / "interrupted-replacement"
 original = replacement_cache / "checkpoints" / "old.save"
 replacement = original.with_suffix(".save.new")

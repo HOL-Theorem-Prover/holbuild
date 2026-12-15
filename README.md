@@ -3013,9 +3013,12 @@ cleanup and the action/blob scan, which can take minutes on a large cache. Like
 `--cache-only` or `--toolchains-only`.
 
 `gc --cache-only --cache-limit-gb N [--cache-min-free-gb M]` sweeps the cache
-to an N GB size cap, and optionally to M GB of free disk space, instead of
-applying the retention period. It evicts the oldest entries first, skips those
-with busy leases, and stops once both bounds hold. It fails if it cannot
+to an N GiB size cap, and optionally to M GiB of free disk space, instead of
+applying the retention period. It first evicts retired and unused toolchains,
+checkpoints, checkpoint stores and theory modules, oldest first. Only if a
+bound is still unmet does it evict local cache entries: blobs no entry names,
+then entries oldest first, keeping those a live build depends on for last. It
+skips anything with a busy lease and stops once both bounds hold. It fails if it cannot
 measure the cache, an eviction fails, or a bound stays unmet. A symlinked
 `checkpoints` directory is left out, since it can belong to a worker holding
 another cache's action lock.

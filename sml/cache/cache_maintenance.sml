@@ -116,10 +116,15 @@ fun local_cache_families_at strict cache action_scan_start scanned_at =
     val action_cutoff_ns = Time.toNanoseconds action_scan_start - 1000000000
     val blobs_dir = HolbuildCache.blobs_dir cache
     val remove = cache_remover strict
+    fun ident path =
+      SOME (Stat.ident_of_stat (Posix.FileSys.stat path))
+      handle e as OS.SysErr (_, err) =>
+        if not strict orelse File.missing_entry e orelse err = SOME Posix.Error.notdir then NONE
+        else raise Base.Error ("could not stat cache path " ^ path ^ ": " ^ General.exnMessage e)
     fun entry_stamp dir =
-      case Stat.stat_ident (HolbuildCache.manifest_path dir) of
+      case ident (HolbuildCache.manifest_path dir) of
           SOME stamp => SOME (true, stamp)
-        | NONE => Option.map (fn stamp => (false, stamp)) (Stat.stat_ident dir)
+        | NONE => Option.map (fn stamp => (false, stamp)) (ident dir)
     val entries =
       List.mapPartial
         (fn dir => Option.map (fn stamp => (dir, stamp, HolbuildCache.action_live_blobs dir)) (entry_stamp dir))
@@ -326,11 +331,11 @@ fun module_cache_families strict cache =
         (HolbuildCache.children (HolbuildCache.theory_modules_dir cache))
   end
 
-(* A toolchain retired but not yet removed when its remover stopped. *)
-fun toolchain_trash_family strict =
-  {mtime = Time.zeroTime,
-   evict = fn () =>
-     SOME (evict_paths strict (HolbuildHolSharedCache.remove_unlocked_tree strict) (HolbuildHolSharedCache.toolchain_trash strict))}
+(* Toolchains retired but not yet removed when their remover stopped. *)
+fun toolchain_trash_families strict =
+  map (fn path => {mtime = Time.zeroTime,
+                   evict = fn () => evict_path strict (HolbuildHolSharedCache.remove_unlocked_tree strict) path})
+      (HolbuildHolSharedCache.toolchain_trash strict)
 
 fun measurement_failed strict path fallback e =
   if not strict orelse File.missing_entry e then fallback
@@ -450,7 +455,7 @@ fun cache_sweep strict label {cache, checkpoint_root} =
               val families =
                 timed "families" (fn () =>
                   by_age (kind "toolchain" (if toolchains_owned_by_cache strict then
-                                              toolchain_trash_family strict :: toolchain_cache_families strict else []) @
+                                              toolchain_trash_families strict @ toolchain_cache_families strict else []) @
                           kind "checkpoint"
                             (case checkpoint_root of
                                  SOME root => checkpoint_cache_families strict

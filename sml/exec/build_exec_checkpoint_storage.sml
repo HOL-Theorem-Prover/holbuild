@@ -400,7 +400,8 @@ fun remove_empty_dirs dir =
      (FS.rmDir dir handle OS.SysErr _ => ()))
 
 fun checkpoint_save_artifact_base path =
-  case List.find (fn suffix => Base.has_suffix (".save" ^ suffix) path) HolbuildCheckpointStore.replacement_suffixes of
+  Option.mapPartial (fn base => if Path.file base = "" then NONE else SOME base)
+  (case List.find (fn suffix => Base.has_suffix (".save" ^ suffix) path) HolbuildCheckpointStore.replacement_suffixes of
       SOME suffix => SOME (Base.drop_suffix suffix path)
     | NONE =>
         if Base.has_suffix ".save.ok.tmp" path then SOME (Base.drop_suffix ".ok.tmp" path)
@@ -412,20 +413,16 @@ fun checkpoint_save_artifact_base path =
         else if Base.has_suffix ".prefix" path then SOME (Base.drop_suffix ".prefix" path)
         else if Base.has_suffix ".steps" path then SOME (Base.drop_suffix ".steps" path)
         else if Base.has_suffix ".save" path then SOME path
-        else NONE
+        else NONE)
 
 fun checkpoint_clean_artifact path = Option.isSome (checkpoint_save_artifact_base path)
 
 fun checkpoint_marker_base path =
   let val name = Path.file path
   in
-    if Base.has_suffix ".deps" name then
-      SOME (Path.concat(Path.dir path, Base.drop_suffix ".deps" name))
-    else if Base.has_suffix ".theorems" name then
-      SOME (Path.concat(Path.dir path, Base.drop_suffix ".theorems" name))
-    else if Base.has_suffix ".decls" name then
-      SOME (Path.concat(Path.dir path, Base.drop_suffix ".decls" name))
-    else NONE
+    case List.find (fn suffix => Base.has_suffix suffix name andalso name <> suffix) [".deps", ".theorems", ".decls"] of
+        SOME suffix => SOME (Path.concat(Path.dir path, Base.drop_suffix suffix name))
+      | NONE => NONE
   end
 
 fun checkpoint_family_base root path =
