@@ -1622,7 +1622,7 @@ async def test_check_worker_cannot_claim_other_work(
     ) is None
 
 
-async def test_a_recheck_first_seen_after_point_four_seconds_keeps_only_the_time_left(
+async def test_a_late_first_claim_uses_the_original_recheck_deadline(
     http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
 ) -> None:
     await save_repeat(http, cache)
@@ -1630,14 +1630,12 @@ async def test_a_recheck_first_seen_after_point_four_seconds_keeps_only_the_time
     batch = await submit_as(http, "edit", "repeat")
     async with coordinator.engine.connect() as conn:
         ready = await conn.scalar(sa.select(records.action_ready).where(records.action_batch == batch))
-    for milliseconds in (400, 490, 500):
-        now = ready + timedelta(milliseconds=milliseconds)
-        coordinator.clock = lambda: now
-        claim_result = await claim(http, worker="away", host=asdict(make_host_report("away")))
-        if milliseconds < 500:
-            assert claim_result is None
-        else:
-            assert claim_result["theory"] == "pkg:repeat"
+    away = asdict(make_host_report("away"))
+    coordinator.clock = lambda: ready + timedelta(milliseconds=490)
+    assert await claim(http, worker="away", host=away) is None
+    coordinator.clock = lambda: ready + timedelta(milliseconds=500)
+    claim_result = await claim(http, worker="away", host=away)
+    assert claim_result is not None and claim_result["theory"] == "pkg:repeat"
 
 
 @pytest.mark.parametrize("kind", ["ordinary", "check"])
