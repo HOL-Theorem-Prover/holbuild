@@ -774,6 +774,9 @@ fun install_theory_stage check_cancelled cache_allowed policy {stage, logical, s
     Base.remove_file (Storage.current_checkpoint_failure_log log_dir)
   end
 
+fun theory_name_from_logical logical =
+  if Base.has_suffix "Theory" logical then Base.drop_suffix "Theory" logical else logical
+
 (* Callers prepare the stage before choosing the final dependency context,
    so staged files here must not depend on parent outputs. *)
 fun prepare_theory_stage_with_verdict verdict_ready speculative check_only marked tc root (action : Base.theory_action) =
@@ -798,7 +801,8 @@ fun prepare_theory_stage_with_verdict verdict_ready speculative check_only marke
     List.app stage_input (#inputs action);
     Base.write_child_policy_with {module_cache = not speculative orelse HolbuildActionSandbox.active ()} tc
       (Path.concat(stage, "holbuild-child-policy.sml"));
-    Base.write_theory_script_start marked (Path.concat(stage, Base.script_start_file)) (#source_file action);
+    Base.write_theory_script_start (Option.map (fn _ => theory_name_from_logical (#logical action)) verdict_ready)
+      marked (Path.concat(stage, Base.script_start_file)) (#source_file action);
     Base.write_theory_exporter
       {sig_path = Storage.staged_theory_file stage (#logical action) ".sig",
        path = Path.concat(stage, "holbuild-export-theory.sml"),
@@ -1677,9 +1681,6 @@ fun output_hash_lines checkpoint_policy plan node =
     map (fn path => output_hash_line path (HolbuildHash.file_sha256 path))
         (Base.source_extra_output_paths plan node)
   end
-
-fun theory_name_from_logical logical =
-  if Base.has_suffix "Theory" logical then Base.drop_suffix "Theory" logical else logical
 
 (* The whole closure, since a theory parent can be reached through an ML
    library.  Callers keep only the deps the child's .dat records as parents,

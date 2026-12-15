@@ -160,7 +160,6 @@ local
       val policy = Actions.checkpoint_policy_for_node options project node
       val check_only = Proof.checks_only policy
       val marked = Proof.probe_points_enabled policy
-      val oom_before = Diagnostics.cgroup_oom_kills ()
       val forced = Actions.force_node options project node
       val theory_deps = List.filter theory (Plan.transitive_project_deps plan node)
       val dat_cache = Storage.new_file_hash_cache ()
@@ -271,6 +270,7 @@ local
       val _ = Cache.publish_builds_remotely := false
       val _ = Base.mark_deps_loaded := true
       val _ = Cache.scratch_input_paths := scratch
+      val _ = Cache.tool_cache_name := Option.map Path.file tool_cache
       val _ = Cache.tool_cache_dir := tool_cache
       fun publish generated_metadata =
         let
@@ -362,10 +362,14 @@ local
                 let
                   val _ = Base.write_text boot
                     ("val _ = PolyML.SaveState.loadHierarchy " ^ Toolchain.sml_list chain ^ ";\n" ^
+                     "val _ = if HolbuildProbePoints.matches_generation_inputs " ^
+                     Toolchain.sml_string (Actions.probe_inputs tc action) ^ " " ^
+                     Toolchain.sml_list (Actions.probe_plumbing ()) ^ " then () else Posix.Process.exit 0w4;\n" ^
                      "val _ = TextIO.closeOut (TextIO.openOut " ^ Toolchain.sml_string ready ^ ");\n" ^
                      "val _ = QUse.use " ^ Toolchain.sml_string script ^ ";\n" ^
                      "val _ = if QUse.hadError () then OS.Process.exit OS.Process.failure else ();\n")
-                  val argv = Toolchain.theory_run_argv tc @ ["--noconfig", "--holstate", base, boot]
+                  val argv = ["env", Base.statement_error_env ^ "=1"] @
+                    Toolchain.theory_run_argv tc @ ["--noconfig", "--holstate", base, boot]
                   val log = TextIO.openOut output
                   fun stream text =
                     (HolbuildBoundedOutput.text (log, text); HolbuildStatus.message_stderr text;
@@ -375,10 +379,13 @@ local
                 in
                   if OS.Process.isSuccess status andalso Storage.file_exists ready then
                     (send_verdict [] [] NONE NONE ""; 0)
+                  else if Posix.Process.fromStatus status = Posix.Process.W_EXITSTATUS 0w4 andalso
+                          not (Storage.file_exists ready)
+                  then raise Options.Error "the inputs or environment have changed since the probe point was saved"
                   else
                     let
                       val (failure, detail) =
-                        Diagnostics.classify_run_failure (SOME status) root output oom_before "probe script failed"
+                        Diagnostics.classify_run_failure (SOME status) root output [] "probe script failed"
                     in
                       if failure = Failure.ProofFailure andalso not (Storage.file_exists ready) then
                         unavailable "could not restore the saved probe point"
@@ -526,12 +533,12 @@ local
               in
                 if isSome started then
                   let val (failure, detail) =
-                        Diagnostics.classify_run_failure (Option.map #status outcome) root log oom_before detail
+                        Diagnostics.classify_run_failure (Option.map #status outcome) root log [] detail
                   in
                     if !verdict_sent andalso failure = Failure.ProofFailure then (Failure.PublishFailure, detail)
                     else (failure, detail)
                   end
-                else Diagnostics.classify_run_failure_with_logs (false, NONE) root [] oom_before detail
+                else Diagnostics.classify_run_failure_with_logs (false, NONE) root [] [] detail
               end
       fun report_failure (e as Wire.EventOutput _) = raise e
         | report_failure e =

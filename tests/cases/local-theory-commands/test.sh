@@ -328,8 +328,14 @@ def plan_theory(target, *extra):
     return next(node for node in json.loads(graph)["nodes"] if node["id"] == target)
 
 edit_script = Path("src/EditScript.sml")
+edit_input = Path("data/edit-input")
+edit_input.write_text("original")
 edit_script.write_text("""open HolKernel Parse boolLib bossLib ParentTheory;
+fun holbuild_extra_deps (_ : string list) = ();
+val _ = holbuild_extra_deps ["../data/edit-input"];
 val _ = new_theory "Edit";
+val edit_input = let val input = TextIO.openIn "../data/edit-input"
+                 in TextIO.inputAll input before TextIO.closeIn input end;
 Theorem initial: parent
 Proof
   ACCEPT_TAC parent_true
@@ -352,12 +358,22 @@ assert verdict["ok"] and verdict["proof_exec_us"] >= 0 and verdict["hol_start_ms
 probe = temp / "probe.sml"
 probe.write_text("""val SOME point = HolbuildProbePoints.saved_point ();
 val [_] = #goals point;
+val "original" = edit_input;
 val _ = print "loaded saved goals\\n";
 """)
 result = subprocess.run(args("EditTheory", edit["input_key"], marked, "--probe-point", point,
                              "--probe-script", str(probe)), capture_output=True, text=True, timeout=30)
 assert result.returncode == 0 and "loaded saved goals" in result.stderr, result
 assert [json.loads(line)["type"] for line in result.stdout.splitlines()] == ["verdict"], result
+edit_input.write_text("changed")
+changed_input = plan_theory("EditTheory", marked)
+assert changed_input["input_key"] != edit["input_key"]
+run("EditTheory", changed_input["input_key"], marked, "--probe-point", point, "--probe-script", str(probe), expected=4)
+edit_input.write_text("original")
+probe.write_text('val _ = raise Fail "probe script failed";\n')
+events = run("EditTheory", edit["input_key"], marked, "--probe-point", point, "--probe-script", str(probe), expected=1)
+assert [event["type"] for event in events] == ["verdict", "failed"], events
+assert not events[0]["ok"] and events[1]["kind"] == "proof", events
 run("EditTheory", edit["input_key"], "--edit-base-sha", "broken", expected=4)
 run("EditTheory", edit["input_key"], "--probe-point", point, expected=4)
 run("EditTheory", edit["input_key"], "--probe-point", "broken", "--probe-script", str(probe), expected=4)
@@ -388,6 +404,7 @@ Proof
 QED
 val _ = Theory.register_hook ("test export gate", fn TheoryDelta.ExportTheory "ExportGate" =>
   TextIO.closeIn (TextIO.openIn "{gate}") | _ => ());
+val _ = Theory.export_theory ();
 """)
     target = "ExportGateTheory"
     export = plan_theory(target, *flags)
@@ -400,6 +417,13 @@ val _ = Theory.register_hook ("test export gate", fn TheoryDelta.ExportTheory "E
 
     code, events, log = streamed(target, export["input_key"], react=release_export)
     assert code == 0 and [event["type"] for event in events] == ["deps_loaded", "verdict", "outputs"], (events, log)
+
+    export_script.write_text(export_script.read_text().replace(
+        f'TextIO.closeIn (TextIO.openIn "{gate}")', 'raise Fail "test export failed"'))
+    export = plan_theory(target, *flags)
+    events = run(target, export["input_key"], expected=3)
+    assert [event["type"] for event in events] == ["deps_loaded", "verdict", "failed"], events
+    assert events[1]["ok"] and "test export failed" in events[2]["detail"], events
 
     export_script.unlink()
 
@@ -553,19 +577,24 @@ assert failed[-2]["type"] == "verdict" and not failed[-2]["ok"], failed
 assert failed[-1]["kind"] == "proof", failed
 
 memory_events = temp / "memory.events"
-oom_cases = (("", 'raise Fail "Run out of store"', 2, "memory", "poly-out-of-store"),)
-for prelude, failure, expected, kind, cause in oom_cases:
+oom_cases = (('raise Fail "ordinary child failure"', 1, "proof", None),
+             ('raise Fail "Run out of store"', 2, "memory", "poly-out-of-store"))
+for failure, expected, kind, cause in oom_cases:
     memory_events.write_text("oom_kill 0\n")
-    script.write_text(original_script + prelude + f"\nval _ = {failure};\n")
+    script.write_text(original_script.replace("val _ = export_theory ();", f"""
+val _ = let val output = TextIO.openOut (valOf (OS.Process.getEnv "HOLBUILD_TEST_MEMORY_EVENTS"))
+        in TextIO.output (output, "oom_kill 1\\n"); TextIO.closeOut output end;
+val _ = {failure};
+"""))
     key = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "ParentTheory"]))["nodes"][-1]["input_key"]
     result = subprocess.run(args("ParentTheory", key, "--force=theory"),
                             env={**os.environ, "HOLBUILD_TEST_MEMORY_EVENTS": str(memory_events)},
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == expected, result
     events = [json.loads(line) for line in result.stdout.splitlines()]
+    assert memory_events.read_text() == "oom_kill 1\n"
     assert events[-1]["kind"] == kind and events[-1]["memory_cause"] == cause, events
-    if expected in (1, 2):
-        assert events[-2]["type"] == "verdict" and events[-2]["failure"] == kind, events
+    assert events[-2]["type"] == "verdict" and events[-2]["failure"] == kind, events
 
 # A child's key names its parent's key, not its outputs. After a nondeterministic
 # parent rebuild the cached child no longer matches; its rebuild must replace it.

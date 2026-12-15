@@ -489,7 +489,9 @@ checked script bytes to `--edit-base-sha`. If the matching state is
 unavailable or its dependencies changed, holbuild checks the edited
 script from its dependencies. To run a script at a saved point, pass
 the handle from `verdict.probe_points` to `--probe-point` together with
-`--probe-script FILE`. The script output streams to stderr.
+`--probe-script FILE`. The script output streams to stderr. If the saved
+state's inputs no longer match the current run, the command exits with
+status 4 before executing the probe script.
 
 When a command, target, heap or executable, or an `execution-plan` theory or
 theorem isn't found, the error is followed by a line of up to three of the
