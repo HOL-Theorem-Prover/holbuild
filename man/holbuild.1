@@ -226,6 +226,8 @@ selects the tracing kernel.
 .B \-\-remote\-only
 prints the path to a ready local toolchain or exits 75.
 Every command using this option requires a ready local toolchain.
+If only the current analyser is missing, holbuild compiles it against the
+installed HOL sources without loading a HOL heap.
 To prepare one, run
 .B holbuild buildhol
 with the same project and cache.

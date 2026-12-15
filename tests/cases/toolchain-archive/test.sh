@@ -6,6 +6,8 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+# shellcheck source=../../lib/remote_exec.sh
+source "$SCRIPT_DIR/../../lib/remote_exec.sh"
 
 tmpdir=$(make_temp_dir)
 regression_failures=()
@@ -115,10 +117,16 @@ mv "$heap" "$tmpdir/hidden-heap"
 expect_unready no-heap --remote-cache "$remote_url"
 require_no_file "$heap"
 mv "$tmpdir/hidden-heap" "$heap"
+mv "$entry/hol-source.manifest.toml" "$tmpdir/hidden-manifest"
+expect_unready no-manifest --remote-cache "$remote_url"
+require_no_file "$entry/hol-source.manifest.toml"
+mv "$tmpdir/hidden-manifest" "$entry/hol-source.manifest.toml"
+tar -cf "$tmpdir/holdir-before.tar" -C "$published_holdir" .
 mv "$entry/analysers" "$tmpdir/hidden-analysers"
-expect_unready no-analyser --remote-cache "$remote_url"
-require_no_file "$entry/analysers"
-mv "$tmpdir/hidden-analysers" "$entry/analysers"
+expect_remote_only no-analyser-buildhol 0 --remote-cache "$remote_url" buildhol --remote-only
+[[ $(< "$tmpdir/no-analyser-buildhol.out") == "$published_holdir" ]]
+tar -cf "$tmpdir/holdir-after.tar" -C "$published_holdir" .
+cmp "$tmpdir/holdir-before.tar" "$tmpdir/holdir-after.tar"
 mv "$entry" "$tmpdir/hidden-entry"
 expect_unready archive-only --remote-cache "$remote_url"
 expect_unready absent
@@ -126,6 +134,50 @@ require_no_file "$entry"
 mv "$tmpdir/hidden-entry" "$entry"
 [[ $(wc -l < "$request_log") == "$requests_before" ]]
 [[ $(wc -l < "$build_count") -eq 1 ]]
+
+(
+  unset HOLBUILD_POLY HOLBUILD_POLYC
+  worker_cache=$tmpdir/readiness-worker-cache
+  use_case_cache "$worker_cache"
+  project=$tmpdir/readiness
+  write_simple_project "$project" readiness
+  write_action_theorem "$project" Tiny bool tiny 'simp[]'
+  printf '%s\n' 'val _ = print "analyser ready\n";' > "$project/run.sml"
+  ready_holdir=$(cd "$project" && "$HOLBUILD_BIN" buildhol | tail -n 1)
+  ready_entry=$(dirname "$ready_holdir")
+  export HOLBUILD_CACHE=$tmpdir/readiness-client-cache
+  client_entry=$HOLBUILD_CACHE/hol-toolchains/$(basename "$ready_entry")
+  mkdir -p "$client_entry"
+  ln -s "$ready_holdir" "$client_entry/hol"
+  cp "$ready_entry"/{build.ok,theory-toolchain,hol-source.manifest.toml,hol-source.members} "$client_entry/"
+
+  start_remote_cache_server "$tmpdir/readiness-remote" "$tmpdir/readiness-cache-server" "$tmpdir/readiness-control"
+  trap 'cleanup_pids TERM "$server_pid" "${coordinator_pid:-}"' EXIT
+  state=$tmpdir/readiness-coordinator
+  mkdir -p "$state" "$tmpdir/readiness-worker"
+  cat > "$tmpdir/readiness-batch" <<SH
+#!/usr/bin/env bash
+set -eu
+source "$SCRIPT_DIR/../../lib/remote_exec.sh"
+cd "$tmpdir/readiness-worker"
+mapfile -t blobs < <(inline_blob_args "\$1")
+awk '\$1 == "action" { print \$2, \$4 }' "\$1" | while read -r key spec; do
+  HOLBUILD_CACHE="$worker_cache" "$HOLBUILD_BIN" --remote-cache "$remote_url" \\
+    exec-action "\$spec" --cache-limit-gb 1000 --result "$state/result-\$key" "\${blobs[@]}" >> "$tmpdir/readiness-worker.log" 2>&1
+done
+SH
+  chmod +x "$tmpdir/readiness-batch"
+  start_stub_coordinator "$state" "$tmpdir/readiness-batch"
+  remote_options=(--remote-exec "$coordinator" --remote-only)
+  expect_remote_only no-analyser-build 0 --remote-cache "$remote_url" build "${remote_options[@]}" TinyTheory
+  mv "$client_entry/analysers" "$tmpdir/analysers-after-build"
+  expect_remote_only no-analyser-check 0 --remote-cache "$remote_url" check "${remote_options[@]}" TinyTheory
+  require_grep 'TinyTheory: clean' "$tmpdir/no-analyser-check.out"
+  mv "$client_entry/analysers" "$tmpdir/analysers-after-check"
+  expect_remote_only no-analyser-run-action 0 --remote-cache "$remote_url" run-action "${remote_options[@]}" \
+    --script run.sml --outputs-dir out --streams hol:bool
+  require_grep '^exit 0$' "$project/out/HOL/boolTheory/STATUS"
+)
 
 rm "$(dirname "$published_holdir")/theory-toolchain"
 restore_log=$tmpdir/restore.log

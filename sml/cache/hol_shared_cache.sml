@@ -234,11 +234,12 @@ fun built holdir =
   executable (Path.concat(holdir, "bin/build")) andalso
   readable (Path.concat(holdir, "bin/hol.state"))
 
-fun dirty_status k holdir =
+fun checkout_status run holdir =
   trim
-    (command_output_using (confine (run_mutation_output k))
-       (checkout_git () ^ " -C " ^ quote holdir ^ " status --porcelain --ignored=no" ^
+    (command_output_using (confine run)
+       ("GIT_OPTIONAL_LOCKS=0 " ^ checkout_git () ^ " -C " ^ quote holdir ^ " status --porcelain --ignored=no" ^
         (if HolbuildActionSandbox.active () then " --ignore-submodules=all" else "")))
+fun dirty_status k = checkout_status (run_mutation_output k)
 fun clean k holdir = dirty_status k holdir = ""
 
 fun effective_build_args kernel_variant holdir =
@@ -528,28 +529,37 @@ fun polyc_command () = Option.getOpt(OS.Process.getEnv "HOLBUILD_POLYC", "polyc"
 fun build_analyser k =
   let
     val ak = analyser_key ()
-    val dir = analyser_dir_for_key k ak
-    val bindir = Path.concat(dir, "bin")
     val out = analyser_bin_for_key k ak
-    val hol = holdir_for_key k
-    val run_command = confine (run_mutation k)
-    val src = analyser_source_dir ()
-    val material = analyser_key_material ()
     fun compile () =
-      (run_in_dir run_command hol
-         ("HOLBUILD_HOLDIR=" ^ quote hol ^ " " ^
-          "HOLBUILD_ANALYSER_SRC=" ^ quote src ^ " " ^
-          quote (polyc_command ()) ^ " -o " ^ quote out ^ " " ^
-          quote (Path.concat(src, "holbuild-hol-analyser-script.sml")));
-       if executable out then () else die ("analyser build did not produce executable: " ^ out))
+      let
+        val hol = holdir_for_key k
+        val src = analyser_source_dir ()
+        val temp = HolbuildTempPath.near out ".tmp"
+      in
+        (HolbuildFileUtil.ensure_parent out;
+         run_in_dir (confine HolbuildProcessGroup.run_shell) hol
+           ("HOLBUILD_HOLDIR=" ^ quote hol ^ " " ^
+            "HOLBUILD_ANALYSER_SRC=" ^ quote src ^ " " ^
+            quote (polyc_command ()) ^ " -o " ^ quote temp ^ " " ^
+            quote (Path.concat(src, "holbuild-hol-analyser-script.sml")));
+         if executable temp then () else die ("analyser build did not produce executable: " ^ temp);
+         write_file (analyser_manifest_for_key k ak) (analyser_key_material () ^ "\nkey=" ^ ak ^ "\n");
+         HolbuildFileUtil.rename_replace {old = temp, new = out};
+         write_file (analyser_ok_for_key k ak) "ok\n")
+        handle e => (HolbuildFileUtil.remove_file temp; raise e)
+      end
   in
     if analyser_built k ak then out
     else
-      (ensure_dir bindir;
-       compile ();
-       write_file (analyser_manifest_for_key k ak) (material ^ "\nkey=" ^ ak ^ "\n");
-       write_file (analyser_ok_for_key k ak) "ok\n";
-       out)
+      let
+        val lock = HolbuildFileLock.acquire_exclusive_path_wait
+          {path = lock_dir k ^ ".analyser-" ^ ak}
+      in
+        ((if analyser_built k ak then () else compile ())
+         before HolbuildFileLock.release lock)
+        handle e => (HolbuildFileLock.release lock; raise e);
+        out
+      end
   end
 
 local
@@ -1013,8 +1023,8 @@ fun reconcile_with_published k =
             if done then (write_file (published_check_path k) "" handle IO.Io _ => ()) else ()
           end
 
-fun complete k ak =
-  hol_source_manifest_built k andalso theory_toolchain_built k andalso analyser_built k ak
+fun toolchain_metadata_built k =
+  hol_source_manifest_built k andalso theory_toolchain_built k
 
 fun require_ready_with_kernel req =
   let
@@ -1023,11 +1033,9 @@ fun require_ready_with_kernel req =
     val holdir = holdir_for_key k
     fun ready () =
       (path_exists (ok_for_key k) andalso built holdir andalso
-       path_exists (Path.concat (holdir, ".git")) andalso complete k (analyser_key ()))
+       path_exists (Path.concat (holdir, ".git")) andalso toolchain_metadata_built k)
       handle Error _ => false | IO.Io _ => false | OS.SysErr _ => false
-  in
-    if ready () then (touch_last_used k; holdir)
-    else
+    fun unready () =
       let
         val repair = if path_exists (ok_for_key k) andalso not (built holdir)
                      then "replace the incomplete entry at " ^ entry_dir_for_key k ^ " and "
@@ -1040,6 +1048,14 @@ fun require_ready_with_kernel req =
         die ("HOL toolchain is not ready (HOL rev " ^ #rev req ^ ", toolchain key " ^ k ^
              "); " ^ repair ^ "seed this cache with holbuild buildhol" ^ kernel)
       end
+    val _ = if not (ready ()) then unready ()
+            else if analyser_built k (analyser_key ()) then ()
+            else if checkout_status HolbuildProcessGroup.run_shell_output holdir = ""
+            then ignore (build_analyser k)
+            else unready ()
+  in
+    touch_last_used k;
+    holdir
   end
 
 fun ensure_built_with_kernel jobs req =
@@ -1050,7 +1066,8 @@ fun ensure_built_with_kernel jobs req =
     val _ = hold_usage_lease k
     val _ = reconcile_with_published k
     val holdir =
-      if validate_entry req k andalso complete k ak then holdir_for_key k
+      if validate_entry req k andalso toolchain_metadata_built k andalso analyser_built k ak
+      then holdir_for_key k
       else
         let val lock = acquire_lock k
         in

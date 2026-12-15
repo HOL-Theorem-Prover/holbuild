@@ -285,6 +285,8 @@ holbuild buildhol
 ```
 
 Commands using `--remote-only` require a ready toolchain in the local cache.
+If only the current analyser is missing, holbuild compiles it against the
+installed HOL sources without loading a HOL heap.
 If the entry is absent, available only as an archive, or incomplete, the
 command exits 75 without restoring the toolchain or testing its saved heap.
 Run `holbuild buildhol` with the same cache and project to prepare it.
