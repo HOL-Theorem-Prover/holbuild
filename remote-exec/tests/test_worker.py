@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import io
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -2961,6 +2962,43 @@ def test_blob_key_is_the_clients() -> None:
 def test_bootstrap_spec_reads_one_written_compressed_under_ac(tmp_path: Path, server: Server) -> None:
     server.zstd_specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=0.15.0\n"
     assert Releases(str(tmp_path), "unused", server.url, None).read_spec(SPEC).version == "0.15.0"
+
+
+def test_call_reads_large_compressed_spec_after_a_preparation_poll(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spec = "holbuild-version=0.15.0\n" + hashlib.shake_256(b"spec").hexdigest(256 * 1024) + "\n"
+    server.zstd_specs[SPEC] = spec
+    decoder = shutil.which("zstd")
+    gate = tmp_path / "gate"
+    os.mkfifo(gate)
+    ready = tmp_path / "ready"
+    wrapper = tmp_path / "zstd"
+    wrapper.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\nfrom pathlib import Path\n"
+        "if sys.argv[1:] == ['-dcq']:\n"
+        f"    Path({str(ready)!r}).touch()\n"
+        f"    with open({str(gate)!r}, 'rb') as gate:\n"
+        "        gate.read(1)\n"
+        f"os.execv({decoder!r}, [{decoder!r}, *sys.argv[1:]])\n"
+    )
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    deadline = time.monotonic() + 5
+    polls = 0
+
+    def check_preparing() -> None:
+        nonlocal polls
+        assert time.monotonic() < deadline, "compressed spec did not finish decoding"
+        if ready.exists():
+            polls += 1
+            if polls == 2:
+                gate.write_bytes(b"x")
+
+    release = Releases(str(tmp_path), "unused", server.url, None, check_preparing=check_preparing)
+    assert release.read_spec(SPEC).text == spec.encode()
+    assert polls >= 2
 
 
 def test_bootstrap_spec_under_ac_that_does_not_decompress_is_corrupt(

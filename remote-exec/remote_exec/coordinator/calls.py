@@ -457,12 +457,12 @@ class CallCoordinator:
         if not self._worker_available(host, worker, kind):
             return None
         now = self._clock()
-        if report.memory_short or self._hosts.memory_short(host, self._clock):
+        if report.memory_short or (kind == "ordinary" and self._hosts.memory_short(host, self._clock)):
             if host == call.control.target:
                 call.control.refused = True
                 await self._save(conn, call)
             return None
-        if not await self._offered(conn, call, host, kind, now):
+        if not await self._offered(conn, call, report, kind, now):
             return None
         body = _bytes.validate_python(await conn.scalar(q.READ_REQUEST, vars(_RequestKey(call_id, call.request_sha))))
         request = CallRequest.parse(body.decode())
@@ -471,9 +471,11 @@ class CallCoordinator:
         except CallError:
             await self._end(conn, call, "failed", "stale_handle")
             return None
-        if not await self._fits_packing(conn, reading, kind) or await disconnected():
-            return None
-        if not self._worker_available(host, worker, kind):
+        if (
+            not await self._fits_packing(conn, reading, kind)
+            or await disconnected()
+            or not self._worker_available(host, worker, kind)
+        ):
             return None
 
         lease = HostLease(
@@ -534,7 +536,15 @@ class CallCoordinator:
         ready = _count.validate_python(await conn.scalar(q.COUNT_OPEN, dict(hold_cutoff=self._clock() - _hold)))
         return self._ordinary_allowed(reading, max(1, ready))
 
-    async def _offered(self, conn: AsyncConnection, call: _Call, host: str, kind: WorkerKind, now: datetime) -> bool:
+    async def _offered(
+        self,
+        conn: AsyncConnection,
+        call: _Call,
+        report: HostReport,
+        kind: WorkerKind,
+        now: datetime,
+    ) -> bool:
+        host = report.id
         target = call.control.target
         if target is None or call.control.refused:
             return kind == "ordinary"
@@ -547,6 +557,7 @@ class CallCoordinator:
                 frozenset,
                 now,
                 asyncio.get_running_loop().time(),
+                memory_report=report if kind == "check" and host == target else None,
             )
             if not call.control.released and route.released is not None:
                 call.control.released = True

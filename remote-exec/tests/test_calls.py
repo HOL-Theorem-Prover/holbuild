@@ -53,6 +53,9 @@ from remote_exec.worker.telemetry import HostTelemetry, Phases
 from worker_server import Server
 
 
+CALL_DRIVER_VERSION = "0.15.74"
+
+
 @dataclass(frozen=True)
 class Point:
     batch: str
@@ -646,9 +649,16 @@ async def test_full_ordinary_room_keeps_the_saver_check_slot(
     await take_call(http, call_id, kind="check")
 
 
+@pytest.mark.parametrize("legacy", [False, True])
 async def test_check_worker_claims_a_call_with_its_memory_sample(
-    replica: httpx.AsyncClient, point: Point, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    replica: httpx.AsyncClient,
+    point: Point,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    legacy: bool,
 ) -> None:
+    ordinary = make_host_report("saver", mem_available=4 << 30, memory_short=True)
+    await claim(replica, worker="ordinary-saver", host=asdict(ordinary))
     meminfo = tmp_path / "meminfo"
     meminfo.write_text("MemTotal: 67108864 kB\nMemAvailable: 67108864 kB\n")
     monkeypatch.setenv("HOLBUILD_TEST_MEMINFO", str(meminfo))
@@ -657,11 +667,18 @@ async def test_check_worker_claims_a_call_with_its_memory_sample(
     worker = WorkerCoordinator(str(replica.base_url), WORKER_TOKEN, host, host_workers=32, kind="check")
     try:
         call_id = await start_call(replica, point.request("check-worker-memory"))
-        result = await asyncio.to_thread(worker.claim, ["standard"], "check-worker", 0, Phases())
-        granted = result.call
-        assert granted is not None
-        assert str(granted.call_id) == call_id
-        assert result.action is None
+        if legacy:
+            await take_call(replica, call_id, kind="check")
+        else:
+            result = await asyncio.to_thread(worker.claim, ["standard"], "check-worker", 0, Phases())
+            granted = result.call
+            assert granted is not None
+            assert str(granted.call_id) == call_id
+            assert result.action is None
+        queue = (await replica.get("/v1/queue", headers=CLIENT)).json()
+        report = next(report for report in queue["hosts"] if report["id"] == ordinary.id)
+        assert report["memory_short"] == ordinary.memory_short
+        assert report["mem_available"] == ordinary.mem_available
     finally:
         worker.close()
 
@@ -845,7 +862,7 @@ async def test_a_revoked_source_result_preserves_the_identity_of_its_saved_point
 def proof_call_driver(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: Server) -> Releases:
     monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path))
     (tmp_path / "checkpoint-store").mkdir()
-    executable = tmp_path / "baked/v0.15.73/bin/holbuild"
+    executable = tmp_path / f"baked/v{CALL_DRIVER_VERSION}/bin/holbuild"
     executable.parent.mkdir(parents=True)
     executable.write_text("""#!/usr/bin/env python3
 import fcntl
@@ -932,7 +949,7 @@ async def worker_claim(
     server: Server,
     request: str,
     *,
-    version: str = "0.15.73",
+    version: str = CALL_DRIVER_VERSION,
 ) -> CallClaim:
     call_id = await start_call(http, request)
     response = await call_claim(http, worker="proof-worker")
@@ -953,7 +970,7 @@ async def test_worker_reports_source_unavailable(
     tmp_path: Path,
     source_missing: bool,
 ) -> None:
-    claim = await worker_claim(http, server, point.request("old-release"), version="0.15.72")
+    claim = await worker_claim(http, server, point.request("old-release"), version="0.15.73")
     if source_missing:
         del server.specs[claim.source_spec_sha256]
     worker = WorkerCoordinator(str(replica.base_url), WORKER_TOKEN, drain=proof_call_driver.drain)
@@ -1042,7 +1059,7 @@ async def test_worker_stops_during_release_preparation(
     spec_gate = threading.Event() if stop == "wall" else None
     server.hold_body = spec_gate
     try:
-        with (root / "v0.15.73.lock").open("a") as lock:
+        with (root / f"v{CALL_DRIVER_VERSION}.lock").open("a") as lock:
             if spec_gate is None:
                 fcntl.flock(lock, fcntl.LOCK_EX)
             running = asyncio.create_task(
@@ -1065,7 +1082,7 @@ async def test_worker_stops_during_release_preparation(
         [tail] = await follow(http, str(claim.call_id))
         assert tail["outcome"] == outcome
         assert server.spec_reads >= 1
-        assert not (root / "v0.15.73").exists()
+        assert not (root / f"v{CALL_DRIVER_VERSION}").exists()
     finally:
         if spec_gate is not None:
             spec_gate.set()

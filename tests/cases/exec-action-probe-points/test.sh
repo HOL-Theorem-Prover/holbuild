@@ -127,8 +127,14 @@ use "$HOLBUILD_ROOT/sml/call_runtime.sml";
 structure FleetTest =
 struct
   fun run ({goals, arguments, emit, ...} : HolbuildCall.input) =
-    case arguments of
-        "find" => emit {checked = false, text = "ACCEPT_TAC TRUTH"}
+    let
+      val input = TextIO.openIn "files/input.save"
+      val text = TextIO.inputAll input before TextIO.closeIn input
+      val _ = if text = "call input" then () else raise Fail "wrong call input"
+      fun found () = emit {checked = false, text = "ACCEPT_TAC TRUTH"}
+    in case arguments of
+        "find" => found ()
+      | "wait" => (found (); OS.Process.sleep (Time.fromSeconds 30))
       | "ACCEPT_TAC TRUTH" =>
           if null goals then raise Fail "no goals were restored"
           else
@@ -136,6 +142,7 @@ struct
                ignore (Tactical.TAC_PROOF (goal, Tactic.ACCEPT_TAC boolTheory.TRUTH))) goals;
              emit {checked = true, text = arguments})
       | other => raise Fail ("unexpected arguments " ^ other)
+    end
 end;
 val (base_id, _) = hd (PolyML.SaveState.showHierarchyWithIds ());
 PolyML.SaveState.saveDependentModule

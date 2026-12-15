@@ -971,7 +971,7 @@ class Coordinator:
         call_host = host if accept_calls else None
         host_id = None if host is None else host.id
         host_rank = 0 if host is None else host.rank
-        available = None if host is None else host.mem_available
+        available = host.mem_available if host is not None and kind == "ordinary" else None
         while not await disconnected():
             call_ready = None
             wait = wait_s
@@ -3764,7 +3764,7 @@ class Coordinator:
         host_report: HostReport | None = None,
     ) -> None:
         """An idle worker has released its previous action root or stopped the driver."""
-        if host_report is not None:
+        if host_report is not None and kind == "ordinary":
             self._apply_host_report(host_report)
         if idle:
             self.hosts.worker_idle(host_id, worker)

@@ -46,8 +46,8 @@ fun drive maxheap (limit, floor) spec_digest attempt =
         fun send tag text = Channel.send_frame channel tag text
         fun admit {scratch, module_stores} =
           (Option.app (fn limit_bytes =>
-             HolbuildBuildExecWorkerCache.enforce_cache_cap_excluding_modules module_stores
-               {cache = HolbuildCache.cache_root (), checkpoint_root = scratch,
+             HolbuildBuildExecWorkerCache.enforce_call_cache_cap module_stores
+               {cache = HolbuildCache.cache_root (), private_root = scratch,
                 limit_bytes = limit_bytes, reserve_bytes = limit_bytes div 10,
                 min_free_bytes = floor, refresh = false}) limit;
            send "admit" "")
@@ -73,7 +73,14 @@ fun run maxheap args =
     val (cache_cap, operands) = split_options parse (NONE, 0) args
   in
     case operands of
-        [spec_digest, attempt] => drive maxheap cache_cap spec_digest attempt
+        [spec_digest, attempt] =>
+          let
+            val cache = HolbuildCache.filesystem_cache (HolbuildCache.cache_root ())
+            fun discard () = HolbuildFSCacheBackend.discard_growth cache
+          in
+            (drive maxheap cache_cap spec_digest attempt before discard ())
+            handle e => (discard (); raise e)
+          end
       | _ => raise Error ("usage: holbuild exec-call SOURCE-SPEC-SHA256 SOURCE-ATTEMPT" ^
                            " [--cache-limit-gb N] [--cache-min-free-gb N]")
   end

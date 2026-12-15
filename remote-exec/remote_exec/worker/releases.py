@@ -116,7 +116,6 @@ class Releases:
         command: list[str],
         *,
         timeout: float | None = None,
-        input_: bytes | None = None,
         env: dict[str, str] | None = None,
         stdin: int | None = None,
         stdout: int | None = None,
@@ -125,19 +124,19 @@ class Releases:
         if check is None:
             with self.drain.interruptible():
                 return subprocess.run(
-                    command, timeout=timeout, input=input_, env=env, stdin=stdin,
+                    command, timeout=timeout, env=env, stdin=stdin,
                     stdout=subprocess.PIPE if stdout is None else stdout,
                     stderr=subprocess.PIPE if stdout is None else None, check=False,
                 )
         check()
         process = subprocess.Popen(
-            command, stdin=stdin if input_ is None else subprocess.PIPE,
+            command, stdin=stdin,
             stdout=subprocess.PIPE if stdout is None else stdout,
             stderr=subprocess.PIPE if stdout is None else None, env=env, start_new_session=True,
         )
         try:
             with self.drain.interruptible():
-                out, err = self._communicate(process, check, input_, timeout)
+                out, err = self._communicate(process, check, timeout)
             return subprocess.CompletedProcess(command, process.wait(), out or b"", err or b"")
         finally:
             if process.poll() is None:
@@ -146,7 +145,7 @@ class Releases:
     @staticmethod
     def _communicate(
         process: subprocess.Popen[bytes], check: Callable[[], None],
-        input_: bytes | None, timeout: float | None = None,
+        timeout: float | None = None,
     ) -> tuple[bytes | None, bytes | None]:
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
@@ -155,9 +154,9 @@ class Releases:
             if timeout is not None and wait <= 0:
                 raise subprocess.TimeoutExpired(process.args, timeout)
             try:
-                return process.communicate(input_, timeout=wait)
+                return process.communicate(timeout=wait)
             except subprocess.TimeoutExpired:
-                input_ = None
+                continue
 
     def _check_sandbox(self, executable: str, version: str) -> None:
         key = (executable, version)
@@ -192,7 +191,10 @@ class Releases:
             if compressed is None:
                 raise MissingSpec(f"spec {spec_sha256} is missing from the remote cache: HTTP 404")
             # zstd checks the frame's checksum; exec-action checks the spec's digest.
-            decoded = self._run(["zstd", "-dcq"], input_=compressed)
+            with tempfile.TemporaryFile() as source:
+                source.write(compressed)
+                source.seek(0)
+                decoded = self._run(["zstd", "-dcq"], stdin=source.fileno())
             if decoded.returncode != 0:
                 raise RuntimeError(f"spec {spec_sha256} in the remote cache is corrupt: {decoded.stderr.decode().strip()}")
             spec = decoded.stdout
