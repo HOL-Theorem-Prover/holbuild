@@ -2,6 +2,7 @@ structure HolbuildManifestUtil : sig
   datatype checkout_observations = ConflictingRead of string | ReadFacts of (string, string option) Binarymap.dict | Untracked
   exception Error of string
   val bool_at: TOML.table -> string list -> bool option
+  val build_exclusions: string -> TOML.table option -> string list * string list
   val canonical_package_relative_path: string -> string -> string
   val checkout_read: string -> string option -> unit
   val checkout_reads: unit -> checkout_observations
@@ -30,7 +31,6 @@ structure HolbuildManifestUtil : sig
   val required_string_array_field: string -> TOML.table -> string -> string list
   val select_checkout_manifest_in: string -> string option
   val select_manifest_in: string -> string option
-  val build_exclusions: string -> TOML.table option -> string list * string list
   val string_array_field: TOML.table -> string -> string list
   val string_array_field_opt: TOML.table -> string -> string list option
   val string_at: TOML.table -> string list -> string option
