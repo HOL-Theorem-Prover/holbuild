@@ -27,7 +27,7 @@ __all__ = ["run_call"]
 _POLL_MS = 100
 _DRAIN_GRACE = 8.0
 _FRAME_TIMEOUT = 4.0
-_FIRST_CALL_DRIVER_RELEASE = (0, 15, 74)
+_FIRST_CALL_DRIVER_RELEASE = (0, 15, 75)
 
 
 class _PreparationStopped(Exception):

@@ -1066,8 +1066,7 @@ fun list_dir path =
     loop [] handle e => (FS.closeDir stream; raise e)
   end
 
-fun path_has_glob path =
-  List.exists (fn c => c = #"*" orelse c = #"?") (String.explode path)
+val path_has_glob = HolbuildManifestUtil.glob_like
 
 fun join root rel = if rel = "" then root else Path.concat(root, rel)
 
