@@ -378,7 +378,7 @@ States remain after later checks. The store evicts a family at a time.
 A marked build replays every proof it runs, so it reports every point; a
 theory served whole from a cache runs no proof and reports none.
 
-Handles print after the states they name are stored, and the build's log ends
+Handles can print while their states are still saving. The build's log ends
 with a block of them (the line `holbuild probe-points:`, the handles, the line
 `holbuild probe-points-end`). With `--remote-exec` the workers store the states
 and upload that log, and the client prints the handles from the logs of the
@@ -559,6 +559,81 @@ Common global options:
   checks before batch export and concurrent reads when fetching published
   theory value modules, which have a separate maximum of 16. Only used with a
   remote cache.
+
+### Calls at a saved proof point
+
+`holbuild call --request FILE --results FILE` runs a compiled solver in a
+fresh HOL process on the state named by a handle from
+`build --probes-may-follow`. Run it in the project that printed the handle
+with its built HOL runtime in the local toolchain cache.
+The solver sees the saved goals and declaration statement. Each result
+appears in the results file as the solver emits it. The request and results
+paths must be regular files. The call creates the results file if needed.
+
+Start the request with `holbuild-call-request-v1`, followed by one field
+per line.
+
+- `handle=` takes the whole tab-separated `holbuild probe-point` line.
+- `file=` and `deps=` name the checked file's SHA-256 and the dependency
+  heap key. They must agree with the handle and its store family.
+- `entry=` names the solver function as `Structure.function`.
+- `arguments=` gives the SHA-256 of the byte string passed to the solver.
+- Each `module=SHA256 NAME` or `data=SHA256 NAME` names a blob in the local
+  cache at `blobs/SHA256`. Names are distinct single path components.
+  The worker copies them under `files/NAME` relative to the solver's working
+  directory and loads the modules in request order.
+- `cores=` is the solver's core budget, defaulting to 1. `limits=` is the
+  solver's own limit string, defaulting to empty. The entry can read them
+  with `HolbuildCall.cores ()` and `HolbuildCall.limits ()`.
+- Optional `wall=` gives a positive whole number of seconds, including waits
+  for the save and for memory. If absent, the solver's own limits apply.
+- `invocation=` gives an ID copied to the results file.
+
+The entry has type `HolbuildCall.input -> unit` from `sml/call_runtime.sml`.
+
+```sml
+type goal = {goal : Abbrev.goal, focused : bool}
+type result = {checked : bool, text : string}
+type input =
+  {goals : goal list, statement : Abbrev.goal, arguments : string,
+   emit : result -> unit}
+```
+
+`focused` marks the goals the saved step applies to. Compile the entry
+against the same HOL base as the saved point. When using
+`PolyML.SaveState.saveDependentModule`, include the base state's ID from
+`PolyML.SaveState.showHierarchyWithIds ()` as a dependency with an empty
+path. That lets the module share the loaded kernel's term types. Use
+`checked = true` only for a result the solver checked. `emit` returns after the
+call has written and synced the record to the results file.
+
+Each result frame consists of `TAG LENGTH`, a newline, and exactly `LENGTH`
+payload bytes. The first frame is `invocation`. Solver frames use
+`candidate` or `checked`. The last frame uses `status` with one of these
+payloads.
+
+- `completed` when the entry returned. This is the only zero exit status.
+- `cancelled` on SIGTERM, `interrupted` on SIGINT, or `limit` on wall expiry.
+- `unavailable WHY` when the named generation never saved a state or its
+  saved hierarchy or theory modules are missing, or the current HOL
+  executable cannot restore the hierarchy.
+- `failed WHY` when the runtime could not start, the solver raised, or HOL exited early.
+
+A call waits while the saver has marked the named generation as pending.
+It opens the exact saved hierarchy once the ready record appears. If the
+save ends without a ready record the call returns `unavailable`. A stop
+interrupts the solver and continues draining complete frames. After a
+two-second grace period it kills any remaining writers. The call writes
+the final status after draining and retains the checkpoint lease until
+its process group has finished. On macOS a helper that leaves the process
+group must keep its inherited file descriptors open until it exits.
+
+The command record uses `"kind":"call"` and includes the timings for finding
+the state, waiting for the save, pinning the hierarchy, memory admission,
+starting HOL, loading modules, entering the solver, and writing the first
+and last results. It defaults to `RESULTS.command.json`. Use separate paths
+for the request, results, command record, and any timing log. A second call
+using the same results file fails while the first holds it open.
 
 ### Offline builds
 

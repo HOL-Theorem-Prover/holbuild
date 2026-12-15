@@ -1012,6 +1012,7 @@ async def test_a_hint_only_claim_whose_better_held_build_a_claim_ahead_goes_befo
     assert claimed is not None and (claimed.batch_id, claimed.theory) == (head, "pkg:g")
 
 
+@pytest.mark.usefixtures("long_locality_hold")
 @pytest.mark.parametrize("failing", ["_lock_unleased", "_lease"])
 async def test_a_hold_taken_by_a_claim_that_fails_to_lease_its_build_is_put_back(
     http: httpx.AsyncClient,

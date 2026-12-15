@@ -582,15 +582,58 @@ async def test_request_meeting_a_refused_login_exits_the_process(
     assert (response.status_code, exits) == (500, [1])
 
 
-def test_auth_failure_exits_the_process(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "tls_error", [None, TimeoutError, asyncpg.TargetServerAttributeNotMatched, asyncpg.InvalidPasswordError]
+)
+async def test_plaintext_database_refusal_requires_tls_confirmation(
+    coordinator: Coordinator,
+    remote_exec_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    tls_error: type[Exception] | None,
+) -> None:
+    both_refused = asyncio.Event()
+    refusals = 0
+
+    async def refuse_plaintext() -> asyncpg.Connection:
+        nonlocal refusals
+        refusals += 1
+        if refusals == 2:
+            both_refused.set()
+        raise asyncpg.PostgresError.new({
+            "C": "28000",
+            "M": 'no pg_hba.conf entry for host "127.0.0.1", user "coordinator", database "test", no encryption',
+            "D": "No matching host-based authentication rule.",
+        })
+
+    connect = asyncpg.connect
+    tls_attempts: list[str] = []
+
+    async def confirm_tls(*, ssl: str, timeout: float, **_connection_options: str) -> asyncpg.Connection:
+        tls_attempts.append(ssl)
+        await both_refused.wait()
+        if tls_error is not None:
+            raise tls_error("TLS checkout failed")
+        return await connect(
+            remote_exec_engine.url.set(drivername="postgresql").render_as_string(hide_password=False)
+        )
+
     exits: list[int] = []
-    monkeypatch.setattr(app_module, "is_auth_failure", lambda error: isinstance(error, PermissionError))
     monkeypatch.setattr(app_module.os, "_exit", exits.append)
+    monkeypatch.setattr(asyncpg, "connect", confirm_tls)
+    refused = create_async_engine(remote_exec_engine.url, async_creator=refuse_plaintext)
+    app = app_module.create_app(Coordinator(refused, coordinator.cache, coordinator.settings), coordinator.settings)
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://coordinator.test") as client:
+            async with asyncio.timeout(5):
+                replies = await asyncio.gather(*(client.get("/v1/queue", headers=CLIENT) for _ in range(2)))
+    finally:
+        await refused.dispose()
 
-    app_module.exit_on_auth_failure(ValueError())
-    app_module.exit_on_auth_failure(PermissionError())
-
-    assert exits == [1]
+    assert [reply.status_code for reply in replies] == [500, 500]
+    assert [reply.json() for reply in replies] == [{"detail": "internal error"}] * 2
+    assert set(exits) == ({1} if tls_error is asyncpg.InvalidPasswordError else set())
+    assert tls_attempts == ["require"]
 
 
 def test_httpx_requests_are_not_logged(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1494,16 +1537,17 @@ async def test_an_expired_check_hold_is_reconsidered_after_a_failed_build_lock(
 ) -> None:
     await save_repeat(http, cache)
     coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
     repeat = await submit_as(http, "edit", "repeat", priority=2)
     blocked = await submit(http, ["blocked"], priority=1, probe="false")
-    now = await database_now(coordinator.engine)
-    coordinator.clock = lambda: now
+    after_hold = await database_now(coordinator.engine) + timedelta(seconds=1)
     expired = False
 
     def after_ready_lock(_conn: sa.Connection, statement: sa.Executable, *_args: None) -> None:
         nonlocal now, expired
         if statement is sql.CLAIM_ACTION and not expired:
-            now += timedelta(seconds=1)
+            now = after_hold
             expired = True
 
     async with coordinator.engine.begin() as conn:
@@ -2077,6 +2121,8 @@ async def test_tail_saver_can_take_only_the_check_held_for_its_upload(
     home = asdict(make_host_report("home", rank=2))
     coordinator.settings.warm_workers = 0
     upload = await save_repeat(http, cache, pending=poll != "turnaround")
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
     coordinator.report_worker("home", "check", tiers, kind="check", host_workers=16)
     if poll in ("deferred", "parked", "lost_upload"):
         await submit_as(http, "seed-busy", "busy")
@@ -3295,11 +3341,12 @@ async def test_ready_count_tracks_check_grants_by_hold_not_worker_kind(
     await save_repeat(http, cache)
     home = asdict(make_host_report("home"))
     coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
     await submit_as(http, "edit", "repeat", priority=1)
     await submit(http, ["unrelated"], probe="false")
     if not held:
-        after_hold = coordinator.clock() + timedelta(seconds=1)
-        coordinator.clock = lambda: after_hold
+        now = await database_now(coordinator.engine) + timedelta(seconds=1)
     await coordinator.queue()
     assert coordinator.ready_builds == coordinator.claimable["standard"] == (1 if held else 2)
     if held:

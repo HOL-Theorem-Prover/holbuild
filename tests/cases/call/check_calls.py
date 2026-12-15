@@ -1,0 +1,678 @@
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from time import monotonic, sleep
+
+binary = os.environ.get("REAL_HOLBUILD_BIN", sys.argv[1])
+root = Path(sys.argv[2])
+project = root / "project"
+cache = root / "cache"
+request = root / "request"
+results = root / "results"
+record = root / "results.command.json"
+module_heaps = os.environ.get("HOLBUILD_TEST_REQUIRE_MODULE_HEAPS") == "1"
+linux = sys.platform == "linux"
+
+
+def marked_build(target: str, log: Path) -> subprocess.Popen[bytes]:
+    with log.open("wb") as stream:
+        return subprocess.Popen(
+            [sys.argv[1], "build", "--probes-may-follow", target],
+            cwd=project,
+            stdout=stream,
+            stderr=stream,
+        )
+
+
+def handles(log: str, kind: str) -> list[str]:
+    return [
+        line
+        for line in (root / log).read_text().splitlines()
+        if line.startswith("holbuild probe-point\t") and f"\tkind={kind}\t" in line
+    ]
+
+
+def fields(point: str) -> dict[str, str]:
+    return dict(field.split("=", 1) for field in point.split("\t")[1:])
+
+
+def generation(point: str) -> Path:
+    tags = fields(point)
+    return (
+        cache
+        / "checkpoint-store"
+        / tags["family"]
+        / f"{tags['point']}.{tags['gen']}.gen"
+    )
+
+
+def require_held_lease(lease: Path) -> None:
+    with lease.open("a+") as lock:
+        try:
+            fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            assert exc.errno in (errno.EACCES, errno.EAGAIN), exc
+        else:
+            raise AssertionError("call lost its lease before the child exited")
+
+
+def put_blob(data: bytes) -> str:
+    key = hashlib.sha256(data).hexdigest()
+    path = cache / "blobs" / key
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(data)
+    return key
+
+
+def frames(
+    *, partial: bool = False, result_path: Path = results
+) -> list[tuple[str, str]]:
+    seen: list[tuple[str, str]] = []
+    if not result_path.exists():
+        return seen
+    with result_path.open("rb") as stream:
+        while line := stream.readline():
+            if not line.endswith(b"\n") and partial:
+                break
+            tag, length = line.split()
+            size = int(length)
+            payload = stream.read(size)
+            if len(payload) != size and partial:
+                break
+            assert len(payload) == size, (tag, length, payload)
+            seen.append((tag.decode(), payload.decode()))
+    return seen
+
+
+@contextmanager
+def call(
+    point: str,
+    mode: str,
+    *options: str,
+    cache_dir: Path = cache,
+    cwd: Path = project,
+    command_prefix: tuple[str, ...] = (),
+    driver_options: tuple[str, ...] = (),
+    tmpdir: str | None = None,
+    invocation: str = "test",
+    result_path: Path = results,
+) -> Iterator[subprocess.Popen[bytes]]:
+    tags = fields(point)
+    request.write_text(
+        "\n".join(
+            (
+                "holbuild-call-request-v1",
+                f"handle={point}",
+                f"file={tags['file']}",
+                f"deps={tags['deps']}",
+                "entry=CallTest.entry",
+                f"arguments={put_blob(mode.encode())}",
+                f"module={module} CallTest.pmo",
+                f"invocation={invocation}",
+                *options,
+                "",
+            )
+        )
+    )
+    results.unlink(missing_ok=True)
+    record.unlink(missing_ok=True)
+    argv = [
+        binary,
+        *driver_options,
+        "call",
+        "--request",
+        str(request),
+        "--results",
+        str(result_path),
+    ]
+    env = os.environ | {"HOLBUILD_CACHE": str(cache_dir)}
+    if tmpdir is not None:
+        env["TMPDIR"] = tmpdir
+    with (root / "call.log").open("wb") as log:
+        process = subprocess.Popen(
+            [*command_prefix, *argv],
+            cwd=cwd,
+            stdout=log,
+            stderr=log,
+            env=env,
+        )
+        try:
+            yield process
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=10)
+
+
+def trace_command(output: Path, *options: str) -> tuple[str, ...]:
+    base = ("strace", "--kill-on-exit", "-f", "-qq", "-s4096", "-o", str(output))
+    return base + options
+
+
+def wait_until(
+    ready: Callable[[], bool], process: subprocess.Popen[bytes], log: Path
+) -> None:
+    until = monotonic() + 30
+    while not ready():
+        assert process.poll() is None and monotonic() < until, log.read_text()
+        sleep(0.01)
+
+
+def wait_for(
+    tag: str, process: subprocess.Popen[bytes], *, result_path: Path = results
+) -> None:
+    wait_until(
+        lambda: any(
+            name == tag for name, _ in frames(partial=True, result_path=result_path)
+        ),
+        process,
+        root / "call.log",
+    )
+
+
+def wait_for_file_case(process: subprocess.Popen[bytes]) -> int:
+    try:
+        return process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=10)
+        raise
+
+
+def check(
+    process: subprocess.Popen[bytes],
+    status: str,
+    *expected: tuple[str, str],
+    result_path: Path = results,
+) -> None:
+    code = process.wait(timeout=30)
+    captured = frames(result_path=result_path)
+    assert (code == 0) == (status == "completed"), (
+        captured,
+        (root / "call.log").read_text(),
+    )
+    assert captured[:-1] == [("invocation", "test"), *expected], captured
+    tag, reason = captured[-1]
+    assert tag == "status" and reason.split()[0] == status, captured
+
+
+builds = [("FailTheory", "fail.log", False), ("HoleTheory", "hole.log", True)]
+if module_heaps:
+    builds.insert(0, ("WarmTheory", "warm.log", True))
+for target, name, passes in builds:
+    log = root / name
+    assert (marked_build(target, log).wait(timeout=60) == 0) == passes, log.read_text()
+
+module = put_blob((root / "CallTest.pmo").read_bytes())
+[failed] = handles("fail.log", "failed")
+[hole] = handles("hole.log", "hole")
+candidate = ("candidate", "T ∧ T | T*,T*")
+
+
+def check_saved_points(*, tmpdir: str | None = None) -> None:
+    for point, expected in ((failed, candidate), (hole, ("candidate", "T ∧ T | T*"))):
+        with call(point, "once", tmpdir=tmpdir) as child:
+            check(child, "completed", expected)
+
+
+(project / "relative-temp").mkdir()
+check_saved_points(tmpdir="relative-temp")
+for point, invocation, options, message in (
+    (failed, "test", ("wall=5", "wall=1"), "duplicate"),
+    (failed, "test", ("invocation=duplicate",), "duplicate"),
+    (failed, "test", ("wall 1",), "KEY=VALUE"),
+    (failed, "test", ("wall =1",), "unknown call field"),
+    (failed + "\tgen=" + "0" * 64, "test", (), "duplicate probe-point field"),
+    (failed, "", (), "invocation"),
+):
+    with call(point, "once", *options, invocation=invocation) as child:
+        assert child.wait(timeout=30) != 0
+        assert not results.exists()
+        assert message in (root / "call.log").read_text()
+shutil.rmtree(project / ".holbuild" / "checkpoints")
+check_saved_points()
+
+with call(failed, "two") as child:
+    check(child, "completed", candidate, ("checked", "second"))
+report = json.loads(record.read_text())
+assert report["kind"] == "call" and report["local_hol_starts"] == 1, report
+assert {phase["name"] for phase in report["client_phases"]} >= {
+    f"call-{phase}"
+    for phase in (
+        "find-state",
+        "wait-save",
+        "admit",
+        "start-hol",
+        "load-modules",
+        "enter",
+        "first-result",
+        "last-result",
+    )
+}, report
+print(json.dumps(report))
+
+guarded_results = root / "guarded-results"
+with call(failed, "once", result_path=guarded_results) as child:
+    assert child.wait(timeout=30) == 0
+saved_results = guarded_results.read_bytes()
+result_parent = root / "result-parent-alias"
+result_parent.symlink_to(root, target_is_directory=True)
+supervisor = (
+    "/bin/sh",
+    "-c",
+    'export HOLBUILD_COMMAND_RECORD="$1" HOLBUILD_COMMAND_RECORD_PID=$$; shift; exec "$@"',
+    "sh",
+    str(result_parent / guarded_results.name),
+)
+timing_override = (
+    "/usr/bin/env",
+    f"HOLBUILD_TIMING_LOG={result_parent / guarded_results.name}",
+)
+for prefix in (supervisor, timing_override):
+    with call(
+        failed, "once", command_prefix=prefix, result_path=guarded_results
+    ) as child:
+        rejected = child.wait(timeout=30)
+    captured = guarded_results.read_bytes()
+    assert captured == saved_results, captured
+    assert rejected != 0
+
+call_options = ["--request", str(request), "--results", str(results)]
+for args in (
+    ["call", "--request", str(request)],
+    ["--json", "call", *call_options],
+    ["call", "--jobs=0", *call_options],
+    ["--child-charge=0", "call", *call_options],
+):
+    rejected = subprocess.run(
+        [*supervisor, binary, *args],
+        cwd=project,
+        capture_output=True,
+        timeout=5,
+        check=False,
+    )
+    assert rejected.returncode != 0, rejected
+    assert guarded_results.read_bytes() == saved_results
+
+saved_request = request.read_bytes()
+with call(failed, "once", result_path=result_parent / request.name) as child:
+    rejected = child.wait(timeout=30)
+assert request.read_bytes() == saved_request
+assert rejected != 0
+
+parallel_request = root / "parallel-request"
+parallel_request.write_bytes(saved_request)
+with call(failed, "hang") as child:
+    wait_for("candidate", child)
+    prior = results.read_bytes()
+    rejected = subprocess.run(
+        [
+            binary,
+            "call",
+            "--request",
+            str(parallel_request),
+            "--results",
+            str(result_parent / results.name),
+        ],
+        cwd=project,
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert rejected.returncode != 0, rejected
+    assert results.read_bytes() == prior
+    assert not record.exists()
+    child.terminate()
+    check(child, "cancelled", candidate)
+
+separate_results = root / "separate-results"
+overlapped_record = Path(f"{separate_results}.command.json")
+with call(failed, "hang", result_path=overlapped_record) as child:
+    wait_for("candidate", child, result_path=overlapped_record)
+    prior = overlapped_record.read_bytes()
+    with call(failed, "once", result_path=separate_results) as concurrent:
+        check(concurrent, "completed", candidate, result_path=separate_results)
+    assert overlapped_record.read_bytes() == prior
+    timed_results = root / "timed-results"
+    with call(
+        failed,
+        "once",
+        command_prefix=("/usr/bin/env", f"HOLBUILD_TIMING_LOG={overlapped_record}"),
+        result_path=timed_results,
+    ) as concurrent:
+        check(concurrent, "completed", candidate, result_path=timed_results)
+    assert overlapped_record.read_bytes() == prior
+    child.terminate()
+    check(child, "cancelled", candidate, result_path=overlapped_record)
+
+manifest = project / "holproject.toml"
+original_manifest = manifest.with_suffix(".saved")
+manifest.rename(original_manifest)
+try:
+    os.mkfifo(manifest)
+    with call(failed, "once", "wall=3") as child:
+        assert wait_for_file_case(child) != 0
+        check(child, "failed")
+        assert json.loads(record.read_text())["local_hol_starts"] == 0
+finally:
+    manifest.unlink(missing_ok=True)
+    original_manifest.rename(manifest)
+
+cooperation = root / "cooperation"
+cooperation.mkdir()
+memory_options = ("--cooperate-dir", str(cooperation), "--child-charge", "256")
+budget = cooperation / "budget"
+os.mkfifo(budget)
+with call(failed, "once", "wall=3", driver_options=memory_options) as child:
+    assert wait_for_file_case(child) != 0
+    check(child, "failed")
+    assert json.loads(record.read_text())["local_hol_starts"] == 0
+budget.unlink()
+budget.write_text("1073741824\n")
+
+if linux:
+    preload = ("/usr/bin/env", f"LD_PRELOAD={root / 'call-io-faults.so'}")
+    with call(
+        failed,
+        "once",
+        "wall=5",
+        command_prefix=(*preload, "HOLBUILD_TEST_CALL_ADMIT=1"),
+        driver_options=memory_options,
+    ) as child:
+        check(child, "limit")
+        assert json.loads(record.read_text())["local_hol_starts"] == 0
+    assert "delaying call memory admission" in (root / "call.log").read_text()
+
+    with call(
+        failed, "two", command_prefix=(*preload, "HOLBUILD_TEST_CALL_SHORT_WRITE=1")
+    ) as child:
+        check(child, "failed", candidate)
+    phases = json.loads(record.read_text())["client_phases"]
+    assert {phase["name"] for phase in phases} >= {
+        "call-first-result",
+        "call-last-result",
+    }
+
+for sig, mode, status in (
+    (signal.SIGTERM, "hang", "cancelled"),
+    (signal.SIGINT, "hang", "interrupted"),
+    (signal.SIGTERM, "stubborn", "cancelled"),
+):
+    with call(failed, mode) as child:
+        wait_for("candidate", child)
+        child.send_signal(sig)
+        check(child, status, candidate)
+
+with call(failed, "hang", "wall=8") as child:
+    check(child, "limit", candidate)
+
+if linux:
+    assert shutil.which("strace"), "strace is required for the call shutdown test"
+    shutdown_trace = root / "shutdown.trace"
+    command = trace_command(
+        shutdown_trace,
+        "-e",
+        "trace=shutdown",
+        "-e",
+        "inject=shutdown:retval=0:signal=SIGSTOP",
+    )
+    with call(failed, "once", "wall=8", command_prefix=command) as child:
+        try:
+            check(child, "limit", candidate)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=10)
+    assert any(
+        "SHUT_WR" in line and "(INJECTED)" in line
+        for line in shutdown_trace.read_text().splitlines()
+    )
+
+    with call(failed, "once", "wall=5", command_prefix=preload) as child:
+        check(child, "limit", candidate)
+    assert "delaying call result EOF" in (root / "call.log").read_text()
+
+with call(failed, "kill") as child:
+    check(child, "failed", candidate)
+
+with call(failed, "fifo-log", "wall=3") as child:
+    assert wait_for_file_case(child) != 0
+    check(child, "failed", candidate)
+
+family = generation(failed).parent
+lease = Path(f"{family}.lease")
+with call(
+    failed,
+    "hang",
+    command_prefix=("/usr/bin/env", f"HOLBUILD_TIMING_LOG={lease}"),
+) as child:
+    wait_for("candidate", child)
+    require_held_lease(lease)
+    child.terminate()
+    check(child, "cancelled", candidate)
+
+with call(failed, "detached-helper") as child:
+    try:
+        solver_pid = root / "detached-solver-pid"
+        wait_until(
+            lambda: solver_pid.exists() and bool(solver_pid.read_text()),
+            child,
+            root / "call.log",
+        )
+        helper = int((root / "helper-pid").read_text(), 16)
+        os.kill(int(solver_pid.read_text(), 16), signal.SIGKILL)
+        if sys.platform == "darwin":
+            wait_for("status", child)
+            os.kill(helper, 0)
+            assert child.poll() is None
+            require_held_lease(lease)
+        else:
+            check(child, "failed", candidate)
+            assert not Path(f"/proc/{helper}").exists()
+    finally:
+        (root / "helper-release").touch()
+    if sys.platform == "darwin":
+        check(child, "failed", candidate)
+
+with lease.open("a+") as lock:
+    fcntl.lockf(lock, fcntl.LOCK_EX)
+    with call(failed, "once", "wall=1") as child:
+        check(child, "limit")
+        timing = json.loads(record.read_text())
+        assert timing["local_hol_starts"] == 0
+        [pin] = [
+            phase for phase in timing["client_phases"] if phase["name"] == "call-pin"
+        ]
+        assert pin["ended_at_ms"] > pin["started_at_ms"], pin
+
+holdir = Path(
+    subprocess.check_output(
+        [binary, "buildhol", "--remote-only"], cwd=project, text=True
+    ).strip()
+)
+locked_cache = root / "locked-toolchain-cache"
+locks = locked_cache / "hol-toolchains" / ".locks"
+locks.mkdir(parents=True)
+for name in ("checkpoint-store", "theory-modules"):
+    (locked_cache / name).symlink_to(cache / name, target_is_directory=True)
+usage = locks / f"hol-toolchain-{holdir.parent.name}.lock.usage"
+with usage.open("w") as lock:
+    fcntl.lockf(lock, fcntl.LOCK_EX)
+    with call(failed, "once", "wall=1", cache_dir=locked_cache) as child:
+        check(child, "limit")
+        assert json.loads(record.read_text())["local_hol_starts"] == 0
+
+entry_path = locked_cache / "hol-toolchains" / holdir.parent.name
+entry_path.mkdir()
+(entry_path / "hol").symlink_to(holdir, target_is_directory=True)
+(entry_path / "build.ok").touch()
+os.mkfifo(entry_path / "last-used")
+(locked_cache / "blobs").symlink_to(cache / "blobs", target_is_directory=True)
+with call(failed, "once", "wall=3", cache_dir=locked_cache) as child:
+    assert wait_for_file_case(child) == 0
+    check(child, "completed", candidate)
+
+lease.unlink()
+lease.mkdir()
+try:
+    with call(failed, "once") as child:
+        check(child, "failed")
+        assert "could not acquire lock" in frames()[-1][1]
+finally:
+    lease.rmdir()
+
+if shutil.which("ss"):
+    with call(failed, "partial") as child:
+        solver_pid = root / "solver-pid"
+        wait_until(
+            lambda: solver_pid.exists() and bool(solver_pid.read_text()),
+            child,
+            root / "call.log",
+        )
+        child.send_signal(signal.SIGSTOP)
+        try:
+            assert os.WIFSTOPPED(os.waitpid(child.pid, os.WUNTRACED)[1])
+            (root / "send-frame").touch()
+            wait_until((root / "sending").exists, child, root / "call.log")
+            # The parent cannot drain a frame larger than the socket's send buffer.
+            solver = int(solver_pid.read_text(), 16)
+
+            def frame_queued() -> bool:
+                sockets = subprocess.check_output(["ss", "-xnpH"], text=True)
+                return any(
+                    f"pid={solver}," in line and int(line.split()[3]) > 0
+                    for line in sockets.splitlines()
+                )
+
+            wait_until(frame_queued, child, root / "call.log")
+            os.kill(solver, signal.SIGKILL)
+        finally:
+            child.send_signal(signal.SIGCONT)
+        check(child, "failed", candidate)
+else:
+    print("call: skipping the partial-frame case because ss is unavailable")
+
+data = put_blob(b"unchanged")
+with call(failed, "write", f"data={data} data") as child:
+    check(child, "completed", candidate)
+assert (cache / "blobs" / data).read_bytes() == b"unchanged"
+
+case_probe = root / "case-probe"
+case_probe.touch()
+case_alias = case_probe.with_name("CASE-PROBE").exists()
+case_probe.unlink()
+staging_trace = root / "staging.trace"
+command = trace_command(staging_trace, "-e", "trace=open,openat") if linux else ()
+with call(failed, "once", f"data={data} calltest.pmo", command_prefix=command) as child:
+    if case_alias:
+        check(child, "failed")
+        assert json.loads(record.read_text())["local_hol_starts"] == 0
+    else:
+        check(child, "completed", candidate)
+if linux:
+    opens = staging_trace.read_text().splitlines()
+    for name in ("CallTest.pmo", "calltest.pmo"):
+        assert any(
+            f'/files/{name}"' in line and "O_CREAT" in line and "O_EXCL" in line
+            for line in opens
+        ), name
+
+ready = generation(failed)
+result_pipe = root / "results-pipe"
+os.mkfifo(result_pipe)
+with call(failed, "once", "wall=1", result_path=result_pipe) as child:
+    assert wait_for_file_case(child) != 0
+    assert result_pipe.is_fifo()
+    rejected = json.loads(Path(f"{result_pipe}.command.json").read_text())
+    assert rejected["local_hol_starts"] == 0
+
+request_pipe = root / "request-pipe"
+os.mkfifo(request_pipe)
+with subprocess.Popen(
+    [binary, "call", "--request", str(request_pipe), "--results", str(results)],
+    cwd=project,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+) as child:
+    assert wait_for_file_case(child) != 0
+
+point_state = ready.parent / next(
+    row.removeprefix("state ")
+    for row in ready.read_text().splitlines()
+    if row.startswith("state ")
+)
+for path in (ready, point_state):
+    saved = path.with_suffix(".saved")
+    path.rename(saved)
+    try:
+        os.mkfifo(path)
+        with call(failed, "once", "wall=1") as child:
+            assert wait_for_file_case(child) != 0
+            check(child, "unavailable")
+            assert json.loads(record.read_text())["local_hol_starts"] == 0
+    finally:
+        path.unlink(missing_ok=True)
+        saved.rename(path)
+
+ready.unlink()
+cold_cache = root / "cold-cache"
+cold_cache.mkdir()
+(cold_cache / "checkpoint-store").symlink_to(
+    cache / "checkpoint-store", target_is_directory=True
+)
+with call(failed, "once", cache_dir=cold_cache, cwd=root) as child:
+    check(child, "unavailable")
+    assert json.loads(record.read_text())["local_hol_starts"] == 0
+
+# Delay the real build at publication after its handle is visible.
+save_log = root / "save.log"
+with Path(f"{ready}.lock").open("a+") as lock:
+    fcntl.lockf(lock, fcntl.LOCK_EX)
+    saver = marked_build("FailTheory", save_log)
+    try:
+        wait_until(lambda: bool(handles("save.log", "failed")), saver, save_log)
+        [saving] = handles("save.log", "failed")
+        assert generation(saving) == ready, saving
+        with call(saving, "once") as child:
+            wait_for("invocation", child)
+            until = monotonic() + 0.15
+            while monotonic() < until:
+                assert child.poll() is None and frames(partial=True) == [
+                    ("invocation", "test")
+                ]
+                sleep(0.01)
+            fcntl.lockf(lock, fcntl.LOCK_UN)
+            check(child, "completed", candidate)
+    finally:
+        fcntl.lockf(lock, fcntl.LOCK_UN)
+        assert saver.wait(timeout=30) != 0, save_log.read_text()
+phases = json.loads(record.read_text())["client_phases"]
+[waiting] = [phase for phase in phases if phase["name"] == "call-wait-save"]
+assert waiting["ended_at_ms"] > waiting["started_at_ms"], waiting
+
+if module_heaps:
+    [theory_module] = (cache / "theory-modules").glob("*/*-Parent-*.pmo")
+    assert any(
+        row.startswith("module ") and row.endswith(" " + theory_module.name)
+        for row in ready.read_text().splitlines()
+    ), ready.read_text()
+    cache_alias = root / "cache-alias"
+    cache_alias.symlink_to(cache, target_is_directory=True)
+    with (theory_module.parent / "pin.lock").open("a+") as lock:
+        fcntl.lockf(lock, fcntl.LOCK_EX)
+        with call(failed, "once", "wall=1", cache_dir=cache_alias) as child:
+            check(child, "limit")
+            assert json.loads(record.read_text())["local_hol_starts"] == 0
+    theory_module.unlink()
+    with call(failed, "once", cwd=root) as child:
+        check(child, "unavailable")
+        assert json.loads(record.read_text())["local_hol_starts"] == 0

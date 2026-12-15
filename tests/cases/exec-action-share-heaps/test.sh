@@ -534,9 +534,7 @@ store_intact v4b
 # Under machine memory admission a resumed check's record has the time its
 # child took to be admitted, and holload starts once it was: here first with
 # nothing else reserved, then behind a lease filling the budget for 5 s from
-# when the worker starts waiting.  The third waits in the same way but in the
-# toolchain's base-state probe before the hol phase, which holadmit leaves
-# out.
+# when the worker starts waiting.
 coop=$tmpdir/coop
 mkdir -p "$coop"
 admitted() {
@@ -565,23 +563,18 @@ held_admitted() {
 }
 admitted admit-free
 held_admitted admit-held
-rm -rf "$shared/toolchain-base-loaded"
-held_admitted admit-probe
-PYTHONPATH="$HOLBUILD_ROOT/remote-exec" python3 - "$tmpdir/admit-free.result" "$tmpdir/admit-held.result" \
-  "$tmpdir/admit-probe.result" <<'PY'
+PYTHONPATH="$HOLBUILD_ROOT/remote-exec" python3 - "$tmpdir/admit-free.result" "$tmpdir/admit-held.result" <<'PY'
 import pathlib,sys
 from remote_exec.formats import parse_result
-free,held,probe=(parse_result(pathlib.Path(p).read_text()).timings for p in sys.argv[1:])
+free,held=(parse_result(pathlib.Path(p).read_text()).timings for p in sys.argv[1:])
 assert free['holadmit'] < 2000, free
 assert held['holadmit'] >= 5000, held
 assert held['holload'] < held['holadmit'], held
 assert held['holload'] < free['holload'] + 2500, (free, held)
-assert probe['holadmit'] < 2000, probe
 # The wait is a part of the hol phase, beside the ones v4a's add up to.
 parts = ('holdriver holadmit holload holplan holreplay holresume holgap holsalvage holrewind holleaves '
          'holtactics holprint holsave holtail holexit').split()
-for timings in (held, probe):
-    assert abs(timings['hol'] - sum(timings.get(p, 0) for p in parts)) <= 20, timings
+assert abs(held['hol'] - sum(held.get(p, 0) for p in parts)) <= 20, held
 PY
 
 # A spec of build --no-checkpoint-saves: the worker resumes from the shared

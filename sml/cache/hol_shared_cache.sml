@@ -105,6 +105,9 @@ fun resolve_poly_executable poly =
 
 val poly_executable_path = memo_by (ref NONE) poly_command resolve_poly_executable
 
+fun checked_poly_version poly success output =
+  if success then trim output else die ("command failed: " ^ quote poly ^ " -v\n" ^ output)
+
 local
 val track_poly = ref false
 val version_probe = memo_by (ref NONE) poly_command (fn poly =>
@@ -119,9 +122,8 @@ val version_probe = memo_by (ref NONE) poly_command (fn poly =>
       then SOME (path, stamp) else NONE) observed
       handle Error _ => NONE | OS.SysErr _ => NONE
   in
-    if HolbuildSpawn.succeeded run then
-      {version = trim (#output run), selection = selection}
-    else die ("command failed: " ^ quote poly ^ " -v\n" ^ #output run)
+    {version = checked_poly_version poly (HolbuildSpawn.succeeded run) (#output run),
+     selection = selection}
   end)
 in
 fun track_poly_selection () = track_poly := true
@@ -164,13 +166,14 @@ fun poly_version_parts version =
      executable share a toolchain.
    It is part of the remote archive identity, so nothing here may split on
    differences that leave a restored toolchain working. *)
-fun key_material {git = _, rev, kernel_variant} =
+fun key_material_using version {git = _, rev, kernel_variant} =
   String.concatWith "\n"
     ([format_version, "rev=" ^ rev,
-      "poly_rts=" ^ #rts (poly_version_parts (poly_version ())),
+      "poly_rts=" ^ #rts (poly_version_parts version),
       "poly_path=" ^ poly_executable_path ()] @
      HolbuildHolToolchainConfig.key_material_fields (toolchain_config kernel_variant))
 
+fun key_material req = key_material_using (poly_version ()) req
 fun key req = HolbuildHash.string_sha256 (key_material req)
 fun lexical_absolute path =
   Path.mkCanonical
@@ -227,6 +230,9 @@ datatype toolchain_lock = ToolchainLock of HolbuildFileLock.t
 fun holdir_for_with_kernel req = holdir_for_key (key req)
 fun hol_source_manifest_for_holdir holdir = Path.concat(Path.dir holdir, "hol-source.manifest.toml")
 fun theory_toolchain_for_holdir holdir = Path.concat(Path.dir holdir, "theory-toolchain")
+(* Older toolchain archive writers also exclude the analysers directory. *)
+fun base_loaded_for_holdir holdir exact_key =
+  Path.concat (Path.concat (analysers_dir_for_key (Path.file (Path.dir holdir)), ".base-loaded"), exact_key)
 
 fun built holdir =
   executable (Path.concat(holdir, "bin/hol")) andalso
@@ -468,18 +474,30 @@ val held_usage_leases = ref ([] : (string * HolbuildFileLock.t) list)
 
 fun holds_usage_lease k = List.exists (fn (held, _) => held = k) (!held_usage_leases)
 
-fun hold_usage_lease k =
+fun hold_usage_lease_using acquire k =
   if holds_usage_lease k then ()
   else
     let
-      val lease = HolbuildFileLock.acquire_shared_path_wait {path = usage_lease_path k}
+      val lease = acquire {path = usage_lease_path k}
                   handle HolbuildFileLock.Error msg =>
                     die ("could not acquire HOL toolchain usage lease: " ^ msg)
     in
       held_usage_leases := (k, lease) :: !held_usage_leases
     end
 
-fun touch_last_used k = write_file (last_used_for_key k) "" handle IO.Io _ => ()
+val hold_usage_lease = hold_usage_lease_using HolbuildFileLock.acquire_shared_path_wait
+
+fun touch_last_used k =
+  let
+    open Posix.FileSys
+    val path = last_used_for_key k
+    val mode = S.flags [S.irusr, S.iwusr, S.irgrp, S.iwgrp, S.iroth, S.iwoth]
+  in
+    utime (path, NONE)
+    handle OS.SysErr (_, SOME code) =>
+      if code = Posix.Error.noent then Posix.IO.close (createf (path, O_WRONLY, O.excl, mode)) else ()
+  end
+  handle OS.SysErr _ => ()
 
 fun analyser_source_dir () =
   case OS.Process.getEnv "HOLBUILD_ANALYSER_SRC" of
@@ -1023,6 +1041,26 @@ fun reconcile_with_published k =
 
 fun complete k ak =
   hol_source_manifest_built k andalso theory_toolchain_built k andalso analyser_built k ak
+
+fun require_call_runtime check_running req =
+  let
+    val poly = poly_command ()
+    val {status, output} =
+      HolbuildProcessGroup.run_shell_output_checking check_running (quote poly ^ " -v 2>&1")
+    val version = checked_poly_version poly (OS.Process.isSuccess status) output
+    val k = HolbuildHash.string_sha256 (key_material_using version req)
+    fun acquire {path} =
+      (check_running ();
+       case HolbuildFileLock.try_acquire_path_as Posix.IO.F_RDLCK {path = path, obsolete_kind = NONE} of
+           SOME lease => lease
+         | NONE => (OS.Process.sleep (Time.fromMilliseconds 20); acquire {path = path}))
+    val _ = hold_usage_lease_using acquire k
+    val holdir = holdir_for_key k
+  in
+    if path_exists (ok_for_key k) andalso built holdir then (touch_last_used k; holdir)
+    else die ("HOL runtime is not ready (HOL rev " ^ #rev req ^ ", toolchain key " ^ k ^
+              "); seed this cache with holbuild buildhol")
+  end
 
 fun require_ready_with_kernel req =
   let
