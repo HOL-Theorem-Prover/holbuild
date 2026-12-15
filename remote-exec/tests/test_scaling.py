@@ -193,7 +193,7 @@ def scaled_coordinator(coordinator: Coordinator, tmp_path: Path, script: str) ->
     return scaled, calls
 
 
-async def test_shadow_counts_sustained_warm_memory_pressure_without_scaling(
+async def test_scaling_excludes_warm_workers_blocked_by_sustained_memory_pressure(
     coordinator: Coordinator, cache: FakeCache, tmp_path: Path, caplog: pytest.LogCaptureFixture,
 ) -> None:
     scaled, calls = scaled_coordinator(coordinator, tmp_path, "")
@@ -226,7 +226,7 @@ async def test_shadow_counts_sustained_warm_memory_pressure_without_scaling(
         token = leased["attempt_token"]
         await submit(http, ["ready-0", "ready-1"])
         scaled.settings.scale_cmd = scale_cmd
-        for second, host, candidate, blocked in (
+        for second, host, target, blocked in (
             (0, short, 0, 0),
             (10, short, 0, 0),
             (20, short, 0, 0),
@@ -265,15 +265,41 @@ async def test_shadow_counts_sustained_warm_memory_pressure_without_scaling(
             else:
                 await scaled.scale()
             ready = 2 if second < 141 else 3
-            assert [record.getMessage() for record in caplog.records if record.name == "uvicorn.scaling"] == [
-                f"would-target={candidate} target=0 candidate-demand={blocked} demand=0 "
-                f"blocked-warm={blocked} blocked-burst=0 ready-standard={ready}"
-            ]
             status = await scaled.queue()
             assert status.counts.ready_standard == ready
             assert status.counts.running_standard == int(second < 141)
-            assert status.desired_burst_workers == 0
-    assert calls.read_text().split() == ["0"]
+            assert status.desired_burst_workers == target
+            assert [record.getMessage() for record in caplog.records if record.name == "uvicorn.scaling"] == [
+                f"would-target={target} target={target} candidate-demand={blocked} demand={blocked} "
+                f"blocked-warm={blocked} blocked-burst=0 ready-standard={ready}"
+            ]
+    assert calls.read_text().split() == ["0", "2", "3", "0"]
+
+
+async def test_burst_worker_claims_one_ready_build_when_warm_workers_cannot_claim(
+    http: httpx.AsyncClient, coordinator: Coordinator,
+) -> None:
+    coordinator.settings.warm_workers = 3
+    coordinator.settings.max_burst_workers = 60
+    coordinator.settings.scale_down_hold_s = 60
+    now = START
+    coordinator.clock = lambda: now
+    warm = make_host_report("warm")
+    short = replace(warm, mem_available=1_450_000_000, leases=1, memory_short=True)
+    await submit(http, ["running"])
+    assert await claim(http, worker="warm-0", host=asdict(warm)) is not None
+    await submit(http, ["ready"])
+    for second in range(0, 31, 10):
+        now = START + timedelta(seconds=second)
+        for worker in ("warm-1", "warm-2"):
+            body = app_module.ReportRequest(worker=worker, tier="standard", host=short)
+            assert (await http.post("/v1/work/report", json=body.model_dump(), headers=WORKER)).status_code == 204
+
+    queue = (await http.get("/v1/queue", headers=CLIENT)).json()
+    assert queue["ready_standard"] == 1
+    assert queue["desired_burst_workers"] == 1
+    burst = await claim(http, "high", also_claim=["standard"], host=asdict(make_host_report("burst", rank=1)))
+    assert burst is not None and burst["theory"] == "pkg:ready"
 
 
 async def test_shadow_scales_up_for_blocked_burst_workers_and_drops_after_ready_work_drains(
@@ -312,7 +338,7 @@ async def test_shadow_scales_up_for_blocked_burst_workers_and_drops_after_ready_
             scaled.report_worker(short_warm.id, "warm", ["standard"], host_report=short_warm)
             if second == 220:
                 scaled.settings.scale_cmd = None
-                extra = await submit(http, [f"extra-{i}" for i in range(479)])
+                extra = await submit(http, [f"extra-{i}" for i in range(478)])
                 scaled.settings.scale_cmd = scale_cmd
             if second == 410:
                 for batch_id in (wave, extra):
@@ -326,13 +352,13 @@ async def test_shadow_scales_up_for_blocked_burst_workers_and_drops_after_ready_
     messages = [record.getMessage() for record in caplog.records if record.name == "uvicorn.scaling"]
     for second, candidate, target, candidate_demand, demand, burst_blocked, ready in (
         (20, 96, 96, 96, 96, 0, 97),
-        (30, 96, 96, 98, 96, 1, 97),
-        (40, 96, 96, 98, 96, 1, 97),
-        (60, 96, 96, 98, 96, 1, 97),
-        (200, 96, 96, 98, 96, 1, 97),
-        (210, 98, 96, 98, 96, 1, 97),
-        (220, 98, 96, 576, 575, 1, 576),
-        (400, 576, 575, 576, 575, 1, 576),
+        (30, 96, 96, 98, 97, 1, 97),
+        (40, 96, 96, 98, 97, 1, 97),
+        (60, 96, 96, 98, 97, 1, 97),
+        (200, 96, 96, 98, 97, 1, 97),
+        (210, 98, 97, 98, 97, 1, 97),
+        (220, 98, 97, 576, 575, 1, 575),
+        (400, 576, 575, 576, 575, 1, 575),
         (410, 576, 575, 1, 1, 0, 0),
         (460, 576, 575, 1, 1, 0, 0),
         (470, 1, 1, 1, 1, 0, 0),
@@ -341,10 +367,10 @@ async def test_shadow_scales_up_for_blocked_burst_workers_and_drops_after_ready_
             f"would-target={candidate} target={target} candidate-demand={candidate_demand} demand={demand} "
             f"blocked-warm={int(second >= 30)} blocked-burst={burst_blocked} ready-standard={ready}"
         )
-    assert calls.read_text().split() == ["96", "575", "1"]
+    assert calls.read_text().split() == ["96", "97", "575", "1"]
     async with scaled.engine.connect() as conn:
         samples = await conn.execute(sql.BURST_DEMAND, {"now": now, "hold": 480})
-        assert [sample.workers for sample in samples] == [96] * 22 + [575] * 19 + [1] * 7
+        assert [sample.workers for sample in samples] == [96] * 3 + [97] * 19 + [575] * 19 + [1] * 7
 
 
 @pytest.mark.parametrize("run_slots", [1, 2])
