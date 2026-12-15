@@ -1210,6 +1210,24 @@ fun real_path path =
     normalize_path (resolve 32 path)
   end
 
+(* Each physical slot PATH passes through on its way to a file: the slot
+   itself and every link it follows, each with its directory resolved, then
+   where the chain ends. *)
+fun link_slots path =
+  let
+    fun walk 0 _ slots = slots
+      | walk depth path slots =
+          let val slot = Path.concat (real_path (Path.dir path), Path.file path)
+          in
+            if (FS.isLink slot handle OS.SysErr _ => false) then
+              let val target = FS.readLink slot
+              in walk (depth - 1) (if Path.isAbsolute target then target else Path.concat (Path.dir slot, target)) (slot :: slots) end
+            else slot :: slots
+          end
+  in
+    real_path path :: walk 32 path []
+  end
+
 (* Walks each declaration as the input hash does, following symbolic links, so an
    alias of a selected theory's extra output is found as the output itself. *)
 fun generated_extra_input_consumer plan =
@@ -1234,8 +1252,7 @@ fun generated_extra_input_consumer plan =
         val top = if glob then "" else decl
         val {files = found, dirs} = walked_files_under root top
         fun rel abs = case inside root abs of SOME inner => join top inner | NONE => top
-        (* A path names what it resolves to and, where its last component is a
-           link an output would replace, that output's own path. *)
+        (* A path names every slot an output could replace on its way to a file. *)
         fun reaches (abs, rel) =
           let fun output dir file =
                 case inside dir file of
@@ -1244,8 +1261,7 @@ fun generated_extra_input_consumer plan =
                       (not glob orelse HolbuildSourceIndex.glob_match decl (join rel inner))
                   | NONE => false
           in
-            List.exists (fn dir => List.exists (output dir) files)
-              [real_path abs, Path.concat (real_path (Path.dir abs), Path.file abs)]
+            List.exists (fn dir => List.exists (output dir) files) (link_slots abs)
           end
       in
         List.exists (fn (rel, abs) => reaches (abs, rel)) found orelse

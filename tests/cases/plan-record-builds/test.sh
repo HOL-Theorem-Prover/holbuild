@@ -277,9 +277,19 @@ SML
   echo outside > "$p/outside.txt"
   rm "$p/src/results/message.txt"
   ln -s ../../outside.txt "$p/src/results/message.txt"
-  for name in File AliasFile; do
+  # So does a link that passes through the output's place.
+  ln -s results/message.txt "$p/src/input.txt"
+  cat > "$p/src/ChainScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib ATheory;
+fun holbuild_extra_deps (_ : string list) = ();
+val () = holbuild_extra_deps ["input.txt"];
+val _ = new_theory "Chain";
+val _ = export_theory ();
+SML
+  for name in File AliasFile Chain; do
     reject_machine_plan "$p" "machine plan cannot key theory-generated extra inputs for ${name}Theory" "${name}Theory"
   done
+  rm "$p/src/ChainScript.sml" "$p/src/input.txt"
   rm "$p/src/results/message.txt"
   echo stale > "$p/src/results/message.txt"
   (cd "$p" && "$HOLBUILD_BIN" plan --json ATheory) > "$tmpdir/text-owner-plan.json"
@@ -328,7 +338,11 @@ SML
   fi
   expect_build "from record" "$p" "$tmpdir/generator4.log"
   (cd "$p" && "$HOLBUILD_BIN" plan --json BTheory) > "$tmpdir/manifest-generator-plan.json"
-  require_grep '"id":"BTheory"' "$tmpdir/manifest-generator-plan.json"
+  python3 - "$tmpdir/manifest-generator-plan.json" "$(sed -n 's/^input_key=//p' "$tmpdir/generator2.key")" <<'PY'
+import json, sys
+nodes = {node["id"]: node for node in json.load(open(sys.argv[1]))["nodes"]}
+assert nodes["BTheory"]["input_key"] == sys.argv[2], (nodes["BTheory"]["input_key"], sys.argv[2])
+PY
   if ! cmp -s "$tmpdir/generator2.key" "$p/.holbuild/dep/record_builds/src/BScript.sml.key"; then
     echo "a restored plan gave a generated input another key" >&2
     exit 1

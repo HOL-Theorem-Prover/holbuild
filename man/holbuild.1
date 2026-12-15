@@ -168,6 +168,7 @@ whose usage lease wait observes cancellation.
 When given one or more
 .BI \-\-late\-parent " THEORY"
 options, the command waits for those dependencies on the control descriptor.
+Each must be a dependency the theory loads, directly or through what it loads.
 Libraries that depend on a late parent load it through the same private
 run directory as the theory.
 Late parents are refused under

@@ -1504,8 +1504,8 @@ fun run_theory_action_once check_cancelled token observe_child observe_checked e
                 if not (Storage.file_exists staged) then
                   raise Base.Error ("theory " ^ logical ^
                                " did not produce declared extra output: " ^ declaration)
-                else if OS.FileSys.isDir staged then
-                  raise Base.Error ("declared extra output is not a file: " ^ declaration)
+                else if not (Posix.FileSys.ST.isReg (Posix.FileSys.stat staged) handle OS.SysErr _ => false) then
+                  raise Base.Error ("declared extra output is not a regular file: " ^ declaration)
                 else ())
             staged_extra_outputs
         val generated_metadata =

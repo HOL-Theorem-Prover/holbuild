@@ -149,9 +149,11 @@ fun render tc project options plan exact_key keys =
           if null libraries then self
           else HolbuildHash.string_sha256 (HolbuildKVCodec.render
                  (self :: map #2 libraries))
-        val {inputs, ...} = Actions.theory_inputs plan node
-        fun extra {path = _, from} =
-          file source_root from (Plan.input_hash plan from)
+        (* Local libraries' extra inputs are in the key through their self keys. *)
+        val inputs =
+          Plan.unique_strings (List.concat (map (fn n => map #from (#inputs (Actions.theory_inputs plan n)))
+                                                (node :: map #1 libraries)))
+        fun extra from = file source_root from (Plan.input_hash plan from)
       in
         Schema.object
           [JSON.json_string_field "id" (Plan.logical_name node),

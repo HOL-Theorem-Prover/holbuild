@@ -181,9 +181,21 @@ local
       val forced = Actions.force_node options project node
       val deps = Plan.transitive_project_deps plan node
       val theory_deps = List.filter theory deps
+      (* HOL loads a late parent's stand-in only when the theory loads the parent,
+         directly or through what it loads; an ordering dependency is never loaded. *)
+      fun preloaded () =
+        let
+          fun visit (dep, seen) =
+            if Binaryset.member (seen, Plan.key dep) then seen
+            else List.foldl visit (Binaryset.add (seen, Plan.key dep)) (Base.project_preload_deps plan dep)
+        in
+          List.foldl visit (Binaryset.empty String.compare) (Base.project_preload_deps plan node)
+        end
       fun late_node name =
         case List.filter (fn dep => Base.logical_name dep = name) theory_deps of
-            [dep] => (require_cacheable dep; dep)
+            [dep] =>
+              if Binaryset.member (preloaded (), Plan.key dep) then (require_cacheable dep; dep)
+              else raise Options.Error ("--late-parent names a dependency " ^ target ^ " does not load: " ^ name)
           | _ => raise Options.Error ("--late-parent does not name a dependency of " ^ target ^ ": " ^ name)
       val named_late = map late_node late
       fun named_late_node node = List.exists (fn dep => Plan.key dep = Plan.key node) named_late

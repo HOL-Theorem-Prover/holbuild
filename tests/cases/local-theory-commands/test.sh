@@ -20,6 +20,8 @@ include_globs = ["src/MiddleScript.sml"]
 TOML
 
 cat > src/SharedLib.sml <<'SML'
+fun holbuild_extra_deps (_ : string list) = ();
+val _ = holbuild_extra_deps ["../data/table"];
 structure SharedLib = struct fun identity x = x end
 SML
 cat > src/LocalLib.sml <<'SML'
@@ -27,6 +29,7 @@ structure LocalLib = struct val identity = SharedLib.identity end
 SML
 mkdir -p data
 printf '%s\n' fixture > data/message
+printf '%s\n' library > data/table
 cat > src/ParentScript.sml <<'SML'
 fun holbuild_extra_deps (_ : string list) = ();
 val _ = holbuild_extra_deps ["../data/message"];
@@ -127,6 +130,7 @@ assert {x["path"] for x in initial["ParentTheory"]["sources"]} == {
     "src/ParentScript.sml", "src/LocalLib.sml", "src/SharedLib.sml"}
 assert "listRangeTheory" not in initial
 assert initial["ParentTheory"]["extra_inputs"][0]["path"] == "data/message"
+assert {x["path"] for x in initial["ParentTheory"]["extra_inputs"]} == {"data/message", "data/table"}
 (temp / "parent-key").write_text(changed["ParentTheory"]["input_key"])
 PY
 
@@ -639,6 +643,16 @@ for override in ("cache = false", "always_reexecute = true"):
     outline_key = hashlib.sha256(f"holbuild-outline-v1\n{key}\n".encode()).hexdigest()
     assert not (cache / "actions" / outline_key / "manifest").exists()
     assert (parent_action / "manifest").read_bytes() == manifest
+config.write_text(original_config)
+# A late parent the theory only orders after is never loaded, so it can't stand in.
+config.write_text(original_config + '\n[actions.OrderedTheory]\ndeps = ["ParentTheory"]\n')
+ordered_script = Path("src/OrderedScript.sml")
+ordered_script.write_text('open HolKernel Parse boolLib bossLib;\nval _ = new_theory "Ordered";\nval _ = export_theory ();\n')
+ordered = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "OrderedTheory"]))["nodes"][-1]
+unloaded = run("OrderedTheory", ordered["input_key"], "--holdir", holdir, "--control-fd", "0", "--late-parent", "ParentTheory",
+               expected=4)
+assert unloaded[-1]["kind"] == "rejected" and "does not load" in unloaded[-1]["detail"], unloaded
+ordered_script.unlink()
 config.write_text(original_config)
 (parent_action / "cutoff").unlink()
 assert run("ParentTheory", parent)[-1]["type"] == "outputs"
