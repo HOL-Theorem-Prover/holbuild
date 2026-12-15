@@ -231,7 +231,8 @@ fun command_text "build" =
     \descriptor (1 for stdout).\n\
     \Takes the run options of plan and also --max-heap MB, --force=theory,\n\
     \  --checkpoint-target, --allow-cache-timeout-discrepancy, --tool-cache-dir PATH,\n\
-    \  --scratch-input FILE (repeatable).\n\
+    \  --scratch-input FILE (repeatable), --edit-base-sha SHA256.\n\
+    \Use --probe-point HANDLE --probe-script FILE to run a script at a saved point.\n\
     \" ^ theory_run_options ^
     "See man holbuild for details.\n"
   | command_text "execution-plan" =
