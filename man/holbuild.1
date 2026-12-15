@@ -1138,7 +1138,27 @@ in JSON mode, where failure evidence is otherwise bounded).
 Record output hashes for diagnostics.
 .TP
 .B \-\-warn\-unreachable
-Report discoverable theory scripts that are outside the root dependency closure.
+Report unused theory scripts in rooted packages on untargeted builds.
+.TP
+.B \-\-deny\-unreachable
+Fail an untargeted build if the root package declares build roots and has
+theory scripts unreachable from them. Prints the unreachable scripts.
+Dry runs check their plan. Explicit targets and rootless packages are unaffected.
+.TP
+.B \-\-library\-warnings
+After a successful build, compile the selected consumer SML libraries in a
+fresh local HOL session with Poly/ML warnings for unreferenced bindings and
+discarded non-unit expressions.
+The pass excludes theory scripts, generated sources and HOL sources.
+Warnings are informational. A compile or load error fails the pass.
+The pass writes no build artifacts or cache entries and changes no cache keys.
+Excludes
+.BR \-\-dry\-run ,
+.BR \-\-watch ,
+.BR \-\-detach ,
+.BR \-\-attach ,
+and
+.BR \-\-check\-only .
 .TP
 .B \-\-trknl
 Use the tracing-kernel toolchain.

@@ -9,42 +9,34 @@ exception Error = Options.Error
 
 val time = HolbuildToolchain.time_phase
 
-fun rooted_package_names resolution project =
+fun unreachable_scripts rooted_packages index plan =
   let
-    fun has_rooted_targets package =
-      not (null (HolbuildProject.package_roots package)) orelse
-      not (null (HolbuildProject.package_root_groups package))
-  in
-    map HolbuildProject.package_name
-      (List.filter has_rooted_targets (Project.resolved_packages resolution project))
-  end
-
-fun warn_unreachable_root_scripts resolution project index plan =
-  let
-    val rooted_packages = rooted_package_names resolution project
-    val built_keys = map (HolbuildBuildPlan.source_key o HolbuildBuildPlan.source_of)
-                          (HolbuildBuildPlan.selected_nodes plan)
+    val built_keys = Redblackset.addList (Redblackset.empty String.compare,
+      map (BP.source_key o BP.source_of) (BP.selected_nodes plan))
     fun is_unreachable (source : HolbuildSourceIndex.source) =
       #kind source = HolbuildSourceIndex.TheoryScript andalso
       List.exists (fn package => package = #package source) rooted_packages andalso
-      (let val key = HolbuildBuildPlan.source_key source
-       in not (List.exists (fn built => built = key) built_keys) end)
-    val unreachable = List.filter is_unreachable index
-    fun describe source = #package source ^ ":" ^ #relative_path source ^ " (" ^ #logical_name source ^ ")"
-    val limit = 20
-    val count = length unreachable
+      not (Redblackset.member (built_keys, BP.source_key source))
   in
-    case unreachable of
-        [] => ()
-      | _ =>
-        (HolbuildBuildExecBase.warn (Int.toString count ^
-               " discoverable theory script(s) are not reachable from build.roots");
-         List.app (fn source => HolbuildBuildExecBase.warn ("  unreachable: " ^ describe source))
-                  (List.take (unreachable, Int.min (limit, count)));
-         if count > limit then
-           HolbuildBuildExecBase.warn ("  ... " ^ Int.toString (count - limit) ^ " more")
-         else ())
+    List.filter is_unreachable index
   end
+
+fun report_unreachable deny (unreachable : HolbuildSourceIndex.source list) =
+  if null unreachable then ()
+  else
+    let
+      fun describe source = #package source ^ ":" ^ #relative_path source ^ " (" ^ #logical_name source ^ ")"
+      val limit = 20
+      val count = length unreachable
+      val shown = if deny then unreachable else List.take (unreachable, Int.min (limit, count))
+      val warn = HolbuildBuildExecBase.warn
+    in
+      warn (Int.toString count ^ " discoverable theory script(s) are not reachable from build.roots");
+      List.app (fn source => warn ("  unreachable: " ^ describe source)) shown;
+      if deny then raise Error "--deny-unreachable: build has unreachable theory scripts"
+      else if count > limit then warn ("  ... " ^ Int.toString (count - limit) ^ " more")
+      else ()
+    end
 
 (* What a planned build does: build its targets, or export their uncached
    theories for remote execution. *)
@@ -90,7 +82,7 @@ fun run_once mode tc cli_jobs prepared
       no_checkpoint_saves, checkpoint_seconds, fail_fast, all_checkpoints,
       proof_steps, proof_scope, tactic_timeout, tactic_timeout_set,
       heavy_tactic_timeout, trace_steps, repl_on_failure, retain_debug_artifacts,
-      warn_unreachable, emit_output_hashes, allow_cache_timeout_discrepancy,
+      reachability, library_warnings, emit_output_hashes, allow_cache_timeout_discrepancy,
       promote_preload, check_only, probes_may_follow}, targets) =
   let
     val project =
@@ -255,9 +247,25 @@ fun run_once mode tc cli_jobs prepared
       in
         (planned, options, keys)
       end
-    fun with_unreachable_warning (planned as ({index, plan, ...} : HolbuildRemoteBuild.planned, _, _)) =
-      (if warn_unreachable andalso null targets then warn_unreachable_root_scripts resolution project index plan else ();
+    fun check_reachability deny packages ({index, plan, ...} : HolbuildRemoteBuild.planned) =
+      let
+        val rooted_packages = map HolbuildProject.package_name
+          (List.filter HolbuildSourceIndex.package_has_default_targets packages)
+      in
+        if null rooted_packages then ()
+        else report_unreachable deny (unreachable_scripts rooted_packages index plan)
+      end
+    fun with_unreachable_warning (planned as (prepared, _, _)) =
+      (if reachability = BuildOptions.WarnUnreachable andalso null targets then
+         check_reachability false (Project.resolved_packages resolution project) prepared
+       else ();
        planned)
+    fun deny_unreachable (prepared, _, _) =
+      if reachability = BuildOptions.DenyUnreachable andalso null targets then
+        check_reachability true [HolbuildProject.project_package project] prepared
+      else ()
+    fun after_success plan =
+      if library_warnings then HolbuildCliLibraryWarnings.run tc project plan else ()
     fun stale_source_owner ({plan, toolchain_key, ...} : HolbuildRemoteBuild.planned, options, keys) =
       let
         val owners = HolbuildBuildPlan.generated_source_owner_nodes plan
@@ -438,14 +446,19 @@ fun run_once mode tc cli_jobs prepared
           case components of
               SOME components => Project.build_generated_source_owners build_owner components (#holdir tc) index plan
             | NONE => false
+        val actual =
+          if rebuilt then with_unreachable_warning
+            (if use_prepared then with_options (prepare_plan (Project.prepare_source_index "build" resolution project))
+             else plan_with_record defer_write true)
+          else initial
       in
-        (if rebuilt then with_unreachable_warning
-           (if use_prepared then with_options (prepare_plan (Project.prepare_source_index "build" resolution project))
-            else plan_with_record defer_write true)
-         else initial, rebuilt)
+        deny_unreachable actual;
+        (actual, rebuilt)
       end
     fun describe_dry_run () =
-      let val ({plan, toolchain_key, ...}, build_options, _) = plan_build_with false
+      let
+        val planned as ({plan, toolchain_key, ...}, build_options, _) = plan_build_with false
+        val _ = deny_unreachable planned
       in
         time "dry_run.describe"
           (fn () => HolbuildBuildPlan.describe (HolbuildBuildExecTheoryActions.build_config_lines_for_node build_options project)
@@ -475,12 +488,13 @@ fun run_once mode tc cli_jobs prepared
       in
         let fun run () = execute (actual_options, actual, actual_key)
         in
-          if not probes_may_follow then run ()
+          (if not probes_may_follow then run ()
           else
             let val write =
               HolbuildResubmit.prepare_checkout project tc (CommandLine.arguments ()) targets (!last_plan_record) (!last_checkout)
                 actual_options actual (actual_keys ()) actual_key
-            in HolbuildResubmit.on_local_failure actual write run; write () end
+            in HolbuildResubmit.on_local_failure actual write run; write () end;
+           after_success actual)
         end
       end
     fun export_action_specs upload () =
@@ -526,7 +540,7 @@ fun run_once mode tc cli_jobs prepared
                  last_plan_record = last_plan_record, last_checkout = last_checkout,
                  plan_build_with = plan_build_with,
                  plan_after_source_owners = plan_after_source_owners, build_theory_locally = build_theory_locally,
-                 write_pending_plan = write_pending_plan, execute_build = execute_build} remote))
+                 write_pending_plan = write_pending_plan, execute_build = execute_build, after_success = after_success} remote))
   end
 
 fun prebuild mode tc cli_jobs parsed = run_once mode tc cli_jobs NONE parsed
@@ -672,8 +686,13 @@ fun run identity_prefix toolchain cli_jobs args =
     val resubmit_args = identity_prefix @ args
     val args = BuildOptions.split_action_operands args
     val ({url, remote_only, detach, attach}, args) = BuildOptions.split_remote_exec_flags args
-    val parsed as ({dry_run, watch, repl_on_failure, trace_steps, check_only, no_checkpoint_saves, probes_may_follow, ...}, _) =
-      BuildOptions.split_flags args
+    val parsed as ({dry_run, watch, repl_on_failure, trace_steps, check_only, no_checkpoint_saves,
+                    probes_may_follow, library_warnings, ...}, _) =
+      BuildOptions.split_build_flags args
+    val _ =
+      if library_warnings andalso (dry_run orelse watch orelse detach orelse Option.isSome attach orelse check_only)
+      then raise Error "--library-warnings requires a completed build; remove --dry-run, --watch, --detach, --attach or --check-only"
+      else ()
     val _ = if probes_may_follow then
               (HolbuildResubmit.track_executable (); HolbuildHolSharedCache.track_poly_selection ();
                HolbuildManifestUtil.track_checkout_reads ()) else ()
