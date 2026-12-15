@@ -229,7 +229,7 @@ fun command_text "build" =
     \    --event-fd N [--control-fd N] [--late-parent THEORY]... [RUN OPTIONS]\n\
     \Run one planned theory against the local cache. Events use the named\n\
     \descriptor (1 for stdout). Control messages use the optional input\n\
-    \descriptor. Late parents require a control descriptor.\n\
+    \descriptor and require --holdir. Late parents require a control descriptor.\n\
     \Takes the run options of plan and also --max-heap MB, --force=theory,\n\
     \  --checkpoint-target, --allow-cache-timeout-discrepancy, --tool-cache-dir PATH,\n\
     \  --scratch-input FILE (repeatable).\n\

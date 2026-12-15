@@ -239,6 +239,10 @@ for option in ("--event-fd", "--control-fd"):
     else:
         failure = json.loads(result.stdout)
         assert failure["type"] == "failed" and failure["detail"] == "invalid --control-fd", failure
+result = subprocess.run(args("ParentTheory", parent, "--control-fd", "0"), stdin=subprocess.DEVNULL,
+                        capture_output=True, text=True, timeout=15)
+assert result.returncode == 4, result
+assert json.loads(result.stdout)["detail"] == "--control-fd requires --holdir", result
 
 cache_alias = Path("run-theory")
 cache_alias.symlink_to(cache, target_is_directory=True)
@@ -274,7 +278,7 @@ signal.signal(signal.SIGALRM, timed_out)
 def controlled(target, key, *extra, react, env=None):
     with (temp / "controlled.stderr").open("w+") as diagnostics:
         process = subprocess.Popen(
-            args(target, key, "--control-fd", "0", *extra), stdin=subprocess.PIPE,
+            args(target, key, "--holdir", holdir, "--control-fd", "0", *extra), stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=diagnostics, text=True, env=env)
         events = []
         try:
@@ -299,10 +303,11 @@ def controlled(target, key, *extra, react, env=None):
 
 if sys.platform == "linux":
     watcher_script = Path("src/WatcherScript.sml")
-    watcher_script.write_text("""open HolKernel Parse boolLib bossLib ParentTheory;
+    watcher_header = """open HolKernel Parse boolLib bossLib ParentTheory;
 val dir = valOf (OS.Process.getEnv "HOLBUILD_TOOL_CACHE_DIR");
 val _ = new_theory "Watcher";
-Theorem watcher_true: parent
+"""
+    blocked_proof = watcher_header + """Theorem watcher_true: parent
 Proof
   (fn goal => let
       val () = TextIO.closeOut (TextIO.openOut (OS.Path.concat (dir, "proving")))
@@ -310,20 +315,30 @@ Proof
     in ACCEPT_TAC parent_true goal end)
 QED
 val _ = export_theory ();
-""")
-    watcher = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "WatcherTheory"]))["nodes"][-1]
-    assert watcher["pipeline"], watcher
-    cases = (("plain", ("--force=theory",), "deps_loaded"),
-             ("pipelined", (), "deps_loaded"),
-             ("late", ("--late-parent", "ParentTheory"), "outline_ready"),
-             ("cancel", ("--late-parent", "ParentTheory"), None))
-    for mode, options, broken_event in cases:
+"""
+    # Blocks before the outline exists, so only the deps-loaded marker can send the event.
+    blocked_outline = watcher_header + """val () = TextIO.closeIn (TextIO.openIn (OS.Path.concat (dir, "release")));
+Theorem watcher_true: parent
+Proof
+  ACCEPT_TAC parent_true
+QED
+val _ = export_theory ();
+"""
+    cases = (("plain", blocked_proof, ("--force=theory",), "deps_loaded"),
+             ("pipelined", blocked_proof, (), "deps_loaded"),
+             ("pipelined-outline", blocked_outline, (), "deps_loaded"),
+             ("late", blocked_proof, ("--late-parent", "ParentTheory"), "outline_ready"),
+             ("cancel", blocked_proof, ("--late-parent", "ParentTheory"), None))
+    for mode, script, options, broken_event in cases:
+        watcher_script.write_text(script)
+        watcher = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "WatcherTheory"]))["nodes"][-1]
+        assert watcher["pipeline"], watcher
         tools = temp / f"{mode}-watcher"
         tools.mkdir()
         os.mkfifo(tools / "release")
         trace = tools / "writes.trace"
         command = ["strace", "-f", "-qq", "-y", "-Z", "-e", "trace=write", "-e", "signal=none",
-                   "-o", str(trace), *args("WatcherTheory", watcher["input_key"], "--control-fd", "0",
+                   "-o", str(trace), *args("WatcherTheory", watcher["input_key"], "--holdir", holdir, "--control-fd", "0",
                                           "--tool-cache-dir", str(tools), *options)]
         with (tools / "stderr").open("w+") as diagnostics:
             with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=diagnostics,
@@ -765,4 +780,32 @@ for prelude, failure, expected, kind, cause in oom_cases:
     assert events[-1]["kind"] == kind and events[-1]["memory_cause"] == cause, events
     if expected in (1, 2):
         assert events[-2]["type"] == "verdict" and events[-2]["failure"] == kind, events
+
+# A child's key names its parent's key, not its outputs. After a nondeterministic
+# parent rebuild the cached child no longer matches; its rebuild must replace it.
+script.write_text(original_script)
+Path("src/NondetScript.sml").write_text("""open HolKernel Parse boolLib bossLib;
+val _ = new_theory "Nondet";
+val _ = new_constant ("c" ^ LargeInt.toString (Time.toMicroseconds (Time.now ())), bool);
+val _ = export_theory ();
+""")
+Path("src/NondetChildScript.sml").write_text("""open HolKernel Parse boolLib bossLib NondetTheory;
+val _ = new_theory "NondetChild";
+Theorem nondet_child_true: T
+Proof
+  ACCEPT_TAC TRUTH
+QED
+val _ = export_theory ();
+""")
+nondet = {n["id"]: n["input_key"] for n in
+          json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "NondetChildTheory"]))["nodes"]}
+assert run("NondetTheory", nondet["NondetTheory"])[-1]["type"] == "outputs"
+assert run("NondetChildTheory", nondet["NondetChildTheory"])[-1]["type"] == "outputs"
+child_manifest = cache / "actions" / nondet["NondetChildTheory"] / "manifest"
+stale_child = child_manifest.read_bytes()
+rebuilt = subprocess.run([*base, "build", "--force", "NondetTheory"], capture_output=True, text=True, timeout=120)
+assert rebuilt.returncode == 0, rebuilt
+replaced = run("NondetChildTheory", nondet["NondetChildTheory"])
+assert replaced[-1]["type"] == "outputs", replaced
+assert child_manifest.read_bytes() != stale_child
 PY

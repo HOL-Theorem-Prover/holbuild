@@ -523,8 +523,11 @@ local
           val _ = List.app (fn dep =>
             if not (theory dep) andalso isSome (Redblackmap.peek (library_views, Base.load_stem dep))
             then LocalBuild.build_outline project plan view library_dir dep else ()) deps
-          val ahead = if null late then NONE else SOME
-            (Schedule.load_ahead_locally {check = check, token = token, tc = tc, root = root, plan = plan, base_context = context,
+          fun watch_marker _ stage _ run =
+            let val marker = Path.concat (stage, Base.deps_loaded_marker)
+            in Base.remove_file marker; with_marker marker (fn () => loaded heap_key) (fn _ => run ()) end
+          val ahead = SOME (if null late then watch_marker else
+            Schedule.load_ahead_locally {check = check, token = token, tc = tc, root = root, plan = plan, base_context = context,
               view = view, dir = ahead_dir, late = late_nodes, stand_in = stem_at ahead_dir, arrived = arrive,
               waiting = fn () => loaded heap_key, observe_child = observe})
           val _ = if null late then () else Base.ensure_dir ahead_dir
@@ -581,9 +584,11 @@ local
             then Cache.CacheMiss
             else
               case materialize node policy of
-                  hit as Cache.CacheRestored _ =>
+                  hit as Cache.CacheRestored {manifest_text, ...} =>
                     if Actions.dat_parent_hashes_match dat_cache plan node (#data_path (Base.theory_outputs node))
-                    then hit else Cache.CacheMiss
+                    then hit
+                    else (ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Rejected key manifest_text);
+                          Cache.CacheMiss)
                 | Cache.CacheMiss => Cache.CacheMiss
           val (built_timeout, published) =
             case restored of
@@ -670,6 +675,10 @@ fun run holdir maxheap jobs args =
          val _ =
            if #control_fd request = SOME event_fd orelse #control_fd request = SOME 1 then
              raise Options.Error "--control-fd must be distinct from --event-fd and stdout"
+           else ()
+         (* Only an explicit toolchain lease polls the control channel. *)
+         val _ =
+           if isSome (#control_fd request) andalso not (isSome holdir) then raise Options.Error "--control-fd requires --holdir"
            else ()
          val control = Control.start (#control_fd request)
            handle OS.SysErr _ => raise Options.Error "--control-fd is not open for reading"
