@@ -46,9 +46,8 @@ fun drive maxheap (limit, floor) spec_digest attempt =
         fun send tag text = Channel.send_frame channel tag text
         fun admit {scratch, module_stores} =
           (Option.app (fn limit_bytes =>
-             HolbuildBuildExecWorkerCache.enforce_worker_cache_cap
+             HolbuildBuildExecWorkerCache.enforce_cache_cap_excluding_modules module_stores
                {cache = HolbuildCache.cache_root (), checkpoint_root = scratch,
-                pinned_module_stores = module_stores,
                 limit_bytes = limit_bytes, reserve_bytes = limit_bytes div 10,
                 min_free_bytes = floor, refresh = false}) limit;
            send "admit" "")

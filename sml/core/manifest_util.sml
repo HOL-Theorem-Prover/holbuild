@@ -1,4 +1,44 @@
-structure HolbuildManifestUtil =
+structure HolbuildManifestUtil : sig
+  datatype checkout_observations = ConflictingRead of string | ReadFacts of (string, string option) Binarymap.dict | Untracked
+  exception Error of string
+  val bool_at: TOML.table -> string list -> bool option
+  val canonical_package_relative_path: string -> string -> string
+  val checkout_read: string -> string option -> unit
+  val checkout_reads: unit -> checkout_observations
+  val concrete_package_relative_path: string -> string -> string
+  val die: string -> 'a
+  val exclude_paths: string -> string list -> string list
+  val fingerprint_manifest: string -> string option
+  val forget_checkout_absence: string -> unit
+  val glob_match: string -> string -> bool
+  val int_at: TOML.table -> string list -> IntInf.int option
+  val lookup: TOML.table -> TOML.key -> TOMLvalue_dtype.value option
+  val manifest_filenames: string list
+  val manifest_filenames_text: string
+  val member: ''a -> ''a list -> bool
+  val named_table_entries: TOML.table -> string list -> (string * TOMLvalue_dtype.table) list
+  val package_relative_path: string -> string -> string
+  val package_relative_paths: string -> string list -> string list
+  val path_env_names: string Binaryset.set ref
+  val path_matches: string list -> string list -> string -> bool
+  val path_string_field: string -> TOML.table -> string -> string option
+  val positive_int_field: string -> IntInf.int -> int
+  val read_observed_table: string -> TOML.table
+  val read_table: string -> TOML.table
+  val require_known_fields: string -> string list -> (string * 'a) list -> unit
+  val require_safe_materialized_dependency_name: string -> string -> unit
+  val required_string_array_field: string -> TOML.table -> string -> string list
+  val select_checkout_manifest_in: string -> string option
+  val select_manifest_in: string -> string option
+  val string_array_field: TOML.table -> string -> string list
+  val string_array_field_opt: TOML.table -> string -> string list option
+  val string_at: TOML.table -> string list -> string option
+  val string_field: TOML.table -> string -> string option
+  val table_field: TOML.table -> string list -> TOMLvalue_dtype.table option
+  val tactic_timeout_at: string -> TOML.table -> TOML.key -> real option option
+  val tactic_timeout_value: string -> TOMLvalue_dtype.value -> real option
+  val track_checkout_reads: unit -> unit
+end =
 struct
 
 exception Error of string

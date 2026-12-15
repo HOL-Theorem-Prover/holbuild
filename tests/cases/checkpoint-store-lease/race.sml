@@ -22,14 +22,14 @@ val _ =
      mark "unlinked";
      step ();
      require (not (Storage.try_lease_store_family store "heap")) "shared acquisition ignored an exclusive lease";
-     require (not (isSome (Storage.evict_store_family family))) "evicted an exclusively leased family";
+     require (not (isSome (Storage.evict_store_family false family))) "evicted an exclusively leased family";
      mark "exclusive-checked";
      step ();
      require (Storage.try_lease_store_family store "heap") "shared acquisition refused a compatible lease";
      Storage.release_store_family store "heap";
-     require (not (isSome (Storage.evict_store_family family))) "evicted a family while the waiter held its lease";
+     require (not (isSome (Storage.evict_store_family false family))) "evicted a family while the waiter held its lease";
      require (not (HolbuildFileLock.remove_unheld {path = lease})) "unlinked a lease held by the waiter";
      mark "shared-checked";
      step ();
-     require (Storage.evict_store_family family = SOME 4) "could not evict after the waiter released";
+     require (Storage.evict_store_family false family = SOME 4) "could not evict after the waiter released";
      require (HolbuildFileLock.remove_unheld {path = lease}) "could not unlink the dead lease");

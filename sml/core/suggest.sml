@@ -1,6 +1,8 @@
 (* Nearest-name suggestions for a name that did not resolve, ranked from
    the candidate names the caller already has. *)
-structure HolbuildSuggest =
+structure HolbuildSuggest : sig
+  val did_you_mean : string -> string list -> string
+end =
 struct
 
 val max_suggestions = 3

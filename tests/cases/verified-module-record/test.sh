@@ -16,7 +16,7 @@ mkdir "$store"
 printf 'POLYMODU\004\000\000\000\150\000\000\000%020d\000\t\n\\abc\377A' 0 > "$store/A"
 printf 'unrecognized header' > "$store/B"
 run() {
-  VERIFY_STORE=${2:-$store} VERIFY_MODE=$1 "${HOLBUILD_POLY:-poly}" --script "$SCRIPT_DIR/check.sml"
+  VERIFY_STORE=${2:-$store} VERIFY_MODE=$1 "${HOLBUILD_POLY:-poly}" -q --error-exit --script "$SCRIPT_DIR/check.sml"
 }
 
 if [[ $(uname -s) == Linux ]]; then
@@ -80,7 +80,7 @@ if [[ $(uname -s) == Linux ]]; then
     log=$tmpdir/strace-$size.log
     VERIFY_STORE=$scaled VERIFY_MODE=hit \
       strace -f -qq -s 0 -y -e trace=%file,getdents64,read,pread64,write,pwrite64 -o "$log" \
-      "${HOLBUILD_POLY:-poly}" --script "$SCRIPT_DIR/check.sml"
+      "${HOLBUILD_POLY:-poly}" -q --error-exit --script "$SCRIPT_DIR/check.sml"
     calls=$(awk -v store="$scaled" '
       $2 ~ /^(openat2?|[[:alnum:]_]*stat[[:alnum:]_]*)\(/ { calls++ }
       ($2 ~ /^getdents64\(/ && index($0, "<" store ">")) ||

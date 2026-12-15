@@ -1,0 +1,43 @@
+use "tests/lib/cache-primitives.sml";
+
+val () = List.app (fn path => use ("vendor/hol/" ^ path))
+  ["tools-poly/poly/Binarymap.sig",
+   "tools-poly/poly/Binarymap.sml",
+   "tools-poly/poly/Binaryset.sig",
+   "tools-poly/poly/Binaryset.sml",
+   "tools/Holmake/toml/TOMLvalue_dtype.sml",
+   "tools/Holmake/toml/TOMLvalue.sig",
+   "tools/Holmake/toml/TOMLvalue.sml",
+   "tools/Holmake/toml/TOMLerror.sml",
+   "tools/Holmake/toml/parseTOMLUtil.sml",
+   "tools/Holmake/toml/parseTOMLFunctor.sml",
+   "tools/Holmake/toml/parseTOML.sml",
+   "tools/Holmake/toml/TOML.sig",
+   "tools/Holmake/toml/TOML.sml",
+   "tools/Holmake/util/terminal_primitives.sig",
+   "tools/Holmake/util/poly-terminal-prims.ML",
+   "src/portableML/poly/SHA1_ML.sig",
+   "src/portableML/poly/w64-SHA1.ML",
+   "src/portableML/Redblackset.sig",
+   "src/portableML/Redblackset.sml",
+   "src/portableML/Redblackmap.sig",
+   "src/portableML/Redblackmap.sml"];
+
+val () = List.app use
+  ["sml/core/process_group.sml",
+   "sml/core/remove_tree.sml",
+   "sml/core/file_util.sml",
+   "sml/core/kv_codec.sml",
+   "sml/cache/cache_config.sml",
+   "sml/core/offline.sml",
+   "sml/core/http.sml",
+   "sml/core/zstd.sml",
+   "sml/cache/remote_cache_config.sml",
+   "sml/cache/cache_discovery.sml",
+   "sml/core/file_lock.sml",
+   "sml/cache/cache_backend.sml",
+   "sml/analyser/analysis_protocol.sml",
+   "sml/cache/theory_cache_manifest.sml",
+   "sml/cache/fs_cache_backend.sml",
+   "sml/cache/cache_transfer.sml",
+   "sml/core/status.sml"];

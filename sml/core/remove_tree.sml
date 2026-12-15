@@ -1,4 +1,12 @@
-structure HolbuildRemoveTree =
+structure HolbuildRemoveTree : sig
+  exception Error of string
+  val lstat: string -> Posix.FileSys.ST.stat option
+  val remove: string -> unit
+  val remove_strict: string -> unit
+  val remove_untrusted: string -> unit
+  val remove_untrusted_strict: string -> unit
+  val strict: (string -> unit) -> string -> unit
+end =
 struct
 
 structure Path = OS.Path
@@ -38,9 +46,14 @@ fun remove_with restore path =
 
 val remove = remove_with false
 
+(* Only a missing path counts as removed; one that cannot be inspected is an error. *)
 fun strict remove path =
   (remove path;
-   if Option.isSome (lstat path) then raise Error ("failed to remove path: " ^ path) else ())
+   ignore (Posix.FileSys.lstat path);
+   raise Error ("failed to remove path: " ^ path))
+  handle OS.SysErr (msg, err) =>
+    if err = SOME Posix.Error.noent orelse err = SOME Posix.Error.notdir then ()
+    else raise Error ("could not inspect removed path: " ^ path ^ ": " ^ msg)
 
 (* Like remove, but raises if anything is left at path. *)
 val remove_strict = strict remove
