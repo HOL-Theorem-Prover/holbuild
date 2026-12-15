@@ -5,6 +5,7 @@ structure HolbuildRemoveTree : sig
   val remove_strict: string -> unit
   val remove_untrusted: string -> unit
   val remove_untrusted_strict: string -> unit
+  val strict: (string -> unit) -> string -> unit
 end =
 struct
 
