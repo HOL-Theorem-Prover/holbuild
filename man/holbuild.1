@@ -170,6 +170,9 @@ When given one or more
 options, the command waits for those dependencies on the control descriptor.
 Libraries that depend on a late parent load it through the same private
 run directory as the theory.
+Late parents are refused under
+.B \-\-cooperate\-dir
+memory admission, where the waiting child would hold a lease its parent may need.
 In addition to the run options of
 .B plan ,
 this command accepts
