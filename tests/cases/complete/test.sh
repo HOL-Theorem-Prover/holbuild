@@ -66,7 +66,7 @@ outside=$tmpdir/outside
 mkdir "$outside"
 complete "$outside" none ""
 expect none action-spec build buildhol cache call check clean context exec-action executable \
-  execution-plan export gc heap import plan repl run run-action run-theory
+  execution-plan export gc heap import plan repl run run-action run-script run-theory
 complete "$outside" prefix b
 expect prefix build buildhol
 complete "$outside" global --v
