@@ -685,10 +685,10 @@ fun toolchain_theory_script holdir theory =
   end
   handle OS.SysErr _ => ""
 
-fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : run_spec) log {set_stream_log, record_usage} =
+fun execute_run hol_phase check_cancelled hydrate root tc (spec : run_spec) log
+    {output_dir, chain, token, record_usage, on_streams, on_outputs} =
   let
     val src = Base.in_root root ".holbuild/run-src"
-    val output_dir = Base.in_root root ".holbuild/run-output"
     val scratch = Base.in_root root ".holbuild/run-scratch"
     val script = Path.concat (src, run_script_name)
     val (cwd, script_arg) =
@@ -701,10 +701,10 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
       map (fn {path, sha256, ...} => {hash = sha256, dst = Base.in_root root path}) (#context_scripts spec @ #inputs spec)
     val {libraries, deps, libs, orders} = #deps spec
     val deps = {libraries = libraries, libs = libs, orders = orders,
-                deps = deps @ (case #context_theory spec of SOME theory => [theory] | NONE => [])}
+                deps = deps @ (case (#context_theory spec, chain) of (SOME theory, []) => [theory] | _ => [])}
     val resident = Resident.empty ()
     val _ = check_cancelled ()
-    val _ = WorkerInputs.hydrate_spec_deps remote root resident [] files deps (fn () => fn _ => false) WorkerInputs.Full
+    val _ = hydrate root resident files deps
     val _ = check_cancelled ()
     val theory_deps = run_deps spec
     fun theory_stem target = Base.in_root root (#stem (theory_for theory_deps target))
@@ -758,9 +758,13 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
         | loads => SOME {log = replay_log,
                          loads = map (fn Base.LoadObject stem => Base.in_root root stem | load => Base.load_name load)
                                      loads}
+    val prelude_lines =
+      if null chain then (if checkpoint then Base.child_policy_reset_lines else [])
+      else ("val _ = PolyML.SaveState.loadHierarchy " ^ HolbuildToolchain.sml_list chain ^ ";") ::
+           Base.child_policy_reset_lines
     val _ =
       HolbuildToolchain.write_run_prelude prelude
-        {prelude_lines = if checkpoint then Base.child_policy_reset_lines else [],
+        {prelude_lines = prelude_lines,
          load_dirs = HolbuildToolchain.load_path_dirs_under (Base.in_root root ".holbuild"),
          ancestor_replay = ancestor_replay, from_loads = from_loads, loads = map load (#run_loads spec)}
     (* The first context script is the project context's source. *)
@@ -787,10 +791,10 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
     val _ = check_cancelled ()
     val outcome =
       hol_phase (fn () =>
-        if streams orelse isSome (#startup spec) then
+        if streams orelse isSome (#startup spec) orelse isSome token then
           Option.map (fn {status, cpu_ms, peak_mb} =>
                          (record_usage {cpu_ms = cpu_ms, peak_mb = peak_mb}; status))
-            (HolbuildToolchain.run_tracked_in_dir cwd env argv
+            (HolbuildToolchain.run_tracked_in_dir_checked token cwd env argv
               {stdout = if streams then stdout else log, stderr = if streams then SOME log else NONE,
                status_file = Base.in_root root ".holbuild/run-status",
                timeout = Option.map (Time.fromSeconds o LargeInt.fromInt) (#timeout spec)})
@@ -810,28 +814,8 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
           end)
       handle HolbuildToolchain.Error msg => raise WorkerInputs.action_failed WorkerInputs.InternalFailure msg
     val _ = check_cancelled ()
-    fun publish (name, path) =
-      let
-        val hash = HolbuildHash.file_sha256 path
-        val _ = check_cancelled ()
-      in
-        case HolbuildRemoteCache.publish_blob remote {hash = hash, src = path} of
-            HolbuildCacheBackend.Published => (name, hash)
-          | HolbuildCacheBackend.AlreadyPresent => (name, hash)
-          | _ => raise WorkerInputs.action_failed WorkerInputs.PublishFailure ("could not publish " ^ name)
-      end
     fun publish_streams status =
-      if not (#streams spec) then ()
-      else publish_phase (fn () =>
-        let
-          val (_, out) = publish ("stdout", stdout)
-          val (_, err) = publish ("stderr", log)
-          val manifest = Base.in_root root ".holbuild/run-streams"
-          val paths = Option.map (fn _ => {root = root, holdir = #holdir tc}) (#startup spec)
-          val _ = Base.write_text manifest
-            (RemoteClient.stream_manifest (#run_key spec) {status = status, paths = paths} out err)
-          val (_, hash) = publish ("streams manifest", manifest)
-        in set_stream_log (hash, Position.toString (FS.fileSize manifest)) end)
+      if streams then on_streams status {stdout = stdout, stderr = log} else ()
     fun script_failed status =
         let
           val signal = case status of Posix.Process.W_SIGNALED s => SOME s | _ => NONE
@@ -874,10 +858,36 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
         else raise WorkerInputs.ActionFailed (WorkerInputs.ScriptFailure, "the script did not write its declared output " ^ name)
       end
   in
-    if #streams spec then ()
-    else publish_phase (fn () =>
+    if streams then () else on_outputs (map output (Storage.sort_strings (#outputs spec)))
+  end
+
+fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : run_spec) log {set_stream_log, record_usage} =
+  let
+    fun hydrate root resident files deps =
+      ignore (WorkerInputs.hydrate_spec_deps remote root resident [] files deps (fn () => fn _ => false) WorkerInputs.Full)
+    fun publish (name, path) =
       let
-        val outputs = map (publish o output) (Storage.sort_strings (#outputs spec))
+        val hash = HolbuildHash.file_sha256 path
+        val _ = check_cancelled ()
+      in
+        case HolbuildRemoteCache.publish_blob remote {hash = hash, src = path} of
+            HolbuildCacheBackend.Published => (name, hash)
+          | HolbuildCacheBackend.AlreadyPresent => (name, hash)
+          | _ => raise WorkerInputs.action_failed WorkerInputs.PublishFailure ("could not publish " ^ name)
+      end
+    fun on_streams status {stdout, stderr} = publish_phase (fn () =>
+      let
+        val (_, out) = publish ("stdout", stdout)
+        val (_, err) = publish ("stderr", stderr)
+        val manifest = Base.in_root root ".holbuild/run-streams"
+        val paths = Option.map (fn _ => {root = root, holdir = #holdir tc}) (#startup spec)
+        val _ = Base.write_text manifest
+          (RemoteClient.stream_manifest (#run_key spec) {status = status, paths = paths} out err)
+        val (_, hash) = publish ("streams manifest", manifest)
+      in set_stream_log (hash, Position.toString (FS.fileSize manifest)) end)
+    fun on_outputs paths = publish_phase (fn () =>
+      let
+        val outputs = map publish paths
         val manifest =
           HolbuildTheoryCacheManifest.run_manifest_text
             {input_key = #run_key spec, parent = Option.map #key (#context_theory spec),
@@ -895,6 +905,10 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
               else raise WorkerInputs.ActionFailed
                 (WorkerInputs.PublishFailure, "the remote cache holds different outputs for the run")
       end)
+  in
+    execute_run hol_phase check_cancelled hydrate root tc spec log
+      {output_dir = Base.in_root root ".holbuild/run-output", chain = [], token = NONE,
+       record_usage = record_usage, on_streams = on_streams, on_outputs = on_outputs}
   end
 
 end

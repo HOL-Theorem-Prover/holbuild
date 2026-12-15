@@ -24,12 +24,6 @@ local
   type request = {target : string, key : string, tool_cache : string option, scratch : string list,
                   checkpoint_target : bool, flags : string list}
 
-  fun fd name text =
-    case (Int.fromString text handle Overflow => NONE) of
-        SOME n => if HolbuildVersion.all_digits text andalso n <= 2147483647 then n
-                  else raise Options.Error ("invalid " ^ name)
-      | NONE => raise Options.Error ("invalid " ^ name)
-
   fun required name value =
     case value of SOME text => text | NONE => raise Options.Error ("run-theory requires " ^ name)
 
@@ -404,12 +398,9 @@ fun run interrupted holdir maxheap jobs args =
     (* Dependencies come only from the checkout and the local cache. *)
     val _ = HolbuildOffline.enable ()
     val (event_fd, args) =
-      Options.split_value "--event-fd" "--event-fd requires N" (SOME o fd "--event-fd") NONE args
+      Options.split_value "--event-fd" "--event-fd requires N" (SOME o Wire.parse_fd "--event-fd") NONE args
     val event_fd = required "--event-fd" event_fd
-    val _ =
-      ((if event_fd = 2 orelse #2 (Posix.IO.getfl (Posix.FileSys.wordToFD (SysWord.fromInt event_fd))) = Posix.FileSys.O_RDONLY
-        then raise Options.Error "--event-fd must be writable and distinct from stderr" else ())
-       handle OS.SysErr _ => raise Options.Error "--event-fd is not open")
+    val _ = Wire.event_fd event_fd
     fun report emit classification detail code =
       (failed emit classification detail [] NONE; code)
     val code = (Wire.with_events event_fd (fn emit =>

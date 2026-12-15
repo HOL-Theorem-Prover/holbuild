@@ -21,7 +21,7 @@ val interrupted_status = ref 1
 val local_build_needed_status = ref 75
 
 (* run-theory rejects a malformed request with its own exit status. *)
-val run_theory = ref false
+val machine_run = ref false
 
 fun err_with_debug_artifacts msg artifacts =
   let
@@ -47,7 +47,7 @@ fun dispatch identity_context toolchain jobs args =
   case args of
       [] => Build.run ("build" :: identity_context) toolchain jobs []
     | "execution-plan" :: rest => (reject_json "execution-plan"; HolbuildCliExecutionPlan.run Project.load (toolchain ()) rest)
-    | "check" :: rest => (reject_json "check"; HolbuildCliCheck.run (toolchain ()) jobs rest)
+    | "check" :: rest => HolbuildCliCheck.run (toolchain ()) jobs rest
     | "build" :: rest => Build.run ("build" :: identity_context) toolchain jobs rest
     | "clean" :: rest => (ignore (toolchain ()); reject_json "clean"; HolbuildCliArtifact.clean rest)
     | "heap" :: rest => (reject_json "heap"; HolbuildCliArtifact.build_image (toolchain ()) jobs "heap" rest)
@@ -70,6 +70,7 @@ fun dispatch identity_context toolchain jobs args =
 
 fun machine_command ("plan" :: _) = true
   | machine_command ("run-theory" :: _) = true
+  | machine_command ("run-script" :: _) = true
   | machine_command _ = false
 
 fun dispatch_with_options identity_context call_record
@@ -88,6 +89,7 @@ fun dispatch_with_options identity_context call_record
        ["sandbox-check"] => ignore (HolbuildActionSandbox.trusted_repositories ())
      | "plan" :: rest => Build.machine_plan_command json holdir maxheap jobs rest
      | "run-theory" :: rest => HolbuildCliRunTheory.run interrupted holdir maxheap jobs rest
+     | "run-script" :: rest => HolbuildCliRunScript.run interrupted holdir maxheap jobs cache_dir rest
      | "gc" :: rest => (reject_json "gc"; HolbuildCliGc.run Project.load rest)
      | "cache" :: rest => (reject_json "cache"; HolbuildCliGc.cache rest)
      | "import" :: rest => (reject_json "import"; HolbuildCliArchive.import rest)
@@ -154,7 +156,8 @@ fun main raw_args =
      val (options, args, global_args) = Options.parse_global_options raw_args
      val _ =
        case args of
-           "run-theory" :: _ => (interrupted_status := 3; run_theory := true)
+           "run-theory" :: _ => (interrupted_status := 3; machine_run := true)
+         | "run-script" :: _ => (interrupted_status := 3; machine_run := true)
          | "plan" :: _ => local_build_needed_status := 3
          | _ => ()
      val call_record =
@@ -185,7 +188,7 @@ fun main raw_args =
    end)
   handle Thread.Interrupt => (interrupted := true; HolbuildToolchain.cleanup_active_children (); err "interrupted")
        | HolbuildOffline.Error msg => err msg
-       | Error msg => if !run_theory then HolbuildCliRunTheory.reject msg else err msg
+       | Error msg => if !machine_run then HolbuildCliRunTheory.reject msg else err msg
        | HolbuildRemoteBuild.Error msg => err msg
        | HolbuildHelp.Error msg => err msg
        | HolbuildToolchain.Error msg => err msg

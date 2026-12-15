@@ -53,6 +53,12 @@ fun command name : command =
         {flags = ["--checkpoint-target", "--force=theory", "--allow-cache-timeout-discrepancy"] @ theory_run_flags,
          valued = theory_run_valued @ [("--target", Theories), ("--input-key", Nothing),
                    ("--event-fd", Nothing), ("--tool-cache-dir", Nothing), ("--scratch-input", Nothing)], operands = Nothing}
+    | "run-script" =>
+        {flags = ["--streams", "--fetch-only"],
+         valued = [("--context", Theories), ("--stage", Theories)] @
+                  map (fn option => (option, Nothing))
+                    ["--script", "--support", "--load", "--output", "--timeout", "--held",
+                     "--probe-point", "--event-fd", "--control-fd"], operands = Nothing}
     | "action-spec" =>
         {flags = ["--upload", "--remote-only"] @ build_cache_flags, valued = build_cache_valued, operands = Targets}
     | "context" => {flags = ["--trknl"], valued = [], operands = Nothing}
