@@ -8,7 +8,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Generator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 
@@ -18,7 +18,7 @@ from .call_pins import CallPins
 from .client import COMPLETE_RETRY_DELAYS, COORDINATOR_ERRORS, Coordinator
 from .lifecycle import DrainStopped, stop_group
 from .protection import Protection
-from .releases import Releases, exec_action_env
+from .releases import RELEASE, Releases, Unreleased, exec_action_env
 from .runner import ANON_HEADROOM_MIB, DEFAULT_MAX_HEAP_MB, Lease, effective_max_heap
 from .telemetry import ActionMemory, CheckMemory, Phases
 
@@ -27,6 +27,12 @@ __all__ = ["run_call"]
 _POLL_SECONDS = 0.1
 _DRAIN_GRACE = 8.0
 _FRAME_TIMEOUT = 4.0
+_FIRST_CALL_DRIVER_RELEASE = (0, 15, 73)
+
+
+class _PreparationStopped(Exception):
+    def __init__(self, outcome: FinishOutcome) -> None:
+        self.outcome: FinishOutcome = outcome
 
 
 @dataclass(frozen=True)
@@ -80,7 +86,7 @@ class _Attempt:
         self.claim = claim
         self.pins = pins
         self.cancelled = False
-        self.deadline: float | None = None
+        self.deadline = None if claim.wall_s is None else time.monotonic() + claim.wall_s
         self.stopping_at: float | None = None
         self.family: str | None = None
         self.seq = 0
@@ -91,6 +97,14 @@ class _Attempt:
             return False
         self.cancelled |= response
         return True
+
+    def check_preparing(self, lease: Lease) -> None:
+        if self.cancelled:
+            raise _PreparationStopped("cancelled")
+        if lease.check() or self.coordinator.drain.stop.is_set():
+            raise _PreparationStopped("memory_refused")
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            raise _PreparationStopped("failed")
 
     def tick(self, process: subprocess.Popen[bytes], lease: Lease) -> bool:
         now = time.monotonic()
@@ -135,7 +149,10 @@ class _Attempt:
                 return False
             if self.family is None:
                 raise ValueError("proof call driver did not name the saved state family")
-            self.pins.pin(self.claim.call_id, self.family)
+            try:
+                self.pins.pin(self.claim.call_id, self.family)
+            except OSError as error:
+                print(f"call {self.claim.call_id} could not retain its saved point: {error}", file=sys.stderr)
             self.seq += 1
             return True
         return False
@@ -215,13 +232,20 @@ def _drive(
     attempt: _Attempt,
     phases: Phases,
 ) -> FinishOutcome:
+    def check_preparing() -> None:
+        attempt.check_preparing(lease)
+
+    releases = replace(releases, check_preparing=check_preparing)
+    check_preparing()
     with phases.timed("release"):
         head = releases.read_spec(attempt.claim.source_spec_sha256)
+        check_preparing()
+        if RELEASE.fullmatch(head.version) and tuple(map(int, head.version.split("."))) < _FIRST_CALL_DRIVER_RELEASE:
+            return "unavailable"
         holbuild = releases.holbuild(head.version)
     if not lease.protected(phases):
         return "memory_refused"
-    if lease.check() or attempt.cancelled or releases.drain.stop.is_set():
-        return "cancelled" if attempt.cancelled else "memory_refused"
+    check_preparing()
     with tempfile.TemporaryDirectory(prefix="holbuild-call-") as scratch, socket.socket(socket.AF_UNIX) as listener:
         root = Path(scratch)
         (root / "request").write_text(attempt.claim.request)
@@ -272,8 +296,6 @@ def _driver(
     heap: int,
     attempt: _Attempt,
 ) -> Generator[subprocess.Popen[bytes]]:
-    if attempt.claim.wall_s is not None:
-        attempt.deadline = time.monotonic() + attempt.claim.wall_s
     process = subprocess.Popen(command, cwd=root, env=env, start_new_session=True, stdin=subprocess.DEVNULL)
     try:
         memory = ActionMemory(process, heap + ANON_HEADROOM_MIB, "proof call")
@@ -309,11 +331,16 @@ def run_call(
     with Lease(
         coordinator, str(claim.attempt_token), claim.lease_s, protection, claimed=started, renew=attempt.heartbeat
     ).held(phases) as lease:
+        outcome: FinishOutcome
         try:
             outcome = _drive(args, releases, lease, attempt, phases)
         except DrainStopped:
             outcome = "memory_refused"
-        except (OSError, RuntimeError, ValueError) as error:
+        except _PreparationStopped as stopped:
+            outcome = stopped.outcome
+        except Unreleased:
+            outcome = "unavailable"
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             print(f"proof call {claim.call_id} failed: {error}", file=sys.stderr)
             outcome = "failed"
         if attempt.cancelled:

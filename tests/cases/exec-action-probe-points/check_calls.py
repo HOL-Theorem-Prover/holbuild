@@ -1,0 +1,156 @@
+import argparse
+import os
+import subprocess
+import sys
+import time
+from contextlib import closing
+from dataclasses import dataclass
+from hashlib import sha256
+from pathlib import Path
+from uuid import UUID, uuid4
+
+from remote_exec.call_work import CallClaim, FinishOutcome, FrameKind
+from remote_exec.worker.call_pins import CallPins
+from remote_exec.worker.calls import run_call
+from remote_exec.worker.client import Coordinator
+from remote_exec.worker.protection import Protection
+from remote_exec.worker.releases import Releases
+from remote_exec.worker.telemetry import Phases
+
+
+@dataclass(frozen=True)
+class Point:
+    spec: str
+    handle: str
+
+    def field(self, name: str) -> str:
+        prefix = name + "="
+        return next(field.removeprefix(prefix) for field in self.handle.split("\t")[1:] if field.startswith(prefix))
+
+    @property
+    def reference(self) -> str:
+        return f"{self.field('point')}.{self.field('gen')}"
+
+    def generation(self, cache: Path) -> Path:
+        return cache / "checkpoint-store" / self.field("family") / (self.reference + ".gen")
+
+    def published(self, remote: Path) -> Path:
+        key = f"holbuild-shared-probe-generation-v1\n{self.field('lease')}\n{self.field('family')}\n{self.reference}\n"
+        digest = sha256(key.encode()).hexdigest()
+        wire_key = sha256(f"holbuild-remote-ac-v1\n{digest}\n".encode()).hexdigest()
+        return remote / "ac" / wire_key
+
+
+@dataclass
+class Sweep:
+    binary: str
+    generation: Path
+
+    def run(self) -> None:
+        subprocess.run(
+            [self.binary, "exec-action", "--sweep-only", "--cache-limit-gb", "1", "--cache-reserve-gb", "0",
+             "--cache-min-free-gb", "0"],
+            check=True,
+            timeout=20,
+        )
+
+
+class CallCoordinator(Coordinator):
+    def __init__(self, url: str) -> None:
+        super().__init__(url, "")
+        self.sweep: Sweep | None = None
+        self.frames: list[tuple[FrameKind, bytes]] = []
+        self.outcome: FinishOutcome | None = None
+
+    def call_frame(self, claim: CallClaim, seq: int, kind: FrameKind, content: bytes, timeout: float) -> bool:
+        assert seq == len(self.frames)
+        if self.sweep is not None:
+            self.sweep.run()
+            assert self.sweep.generation.is_file(), "sweep removed the first call's pinned generation"
+        self.frames.append((kind, content))
+        return True
+
+    def heartbeat_call(self, claim: CallClaim, *, draining: bool = False) -> bool | None:
+        return False
+
+    def finish_call(self, claim: CallClaim, outcome: FinishOutcome, timeout: float) -> None:
+        self.outcome = outcome
+
+    def call_pins_to_release(self, call_ids: list[UUID]) -> list[UUID]:
+        return []
+
+
+def put_blob(remote: Path, body: bytes) -> str:
+    digest = sha256(body).hexdigest()
+    (remote / "cas" / digest).write_bytes(body)
+    return digest
+
+
+def main(binary: str, url: str, root: Path, point: Point, unrelated: Point) -> None:
+    cache = Path(os.environ["HOLBUILD_CACHE"])
+    remote = root / "remote"
+    source = (remote / "cas" / point.spec).read_text()
+    version = next(line.removeprefix("holbuild-version=") for line in source.splitlines()
+                   if line.startswith("holbuild-version="))
+    baked = root / "baked"
+    executable = baked / f"v{version}" / "bin" / "holbuild"
+    executable.parent.mkdir(parents=True)
+    executable.symlink_to(Path(binary).resolve())
+    module = put_blob(remote, (root / "FleetTest.pmo").read_bytes())
+    worker = CallCoordinator(url)
+    releases = Releases(str(root / "releases"), "", url, None, baked_root=str(baked), drain=worker.drain)
+
+    def call(pins: CallPins, saved: Point, invocation: str, arguments: str) -> None:
+        argument_sha = put_blob(remote, arguments.encode())
+        request = (
+            f"holbuild-call-request-v1\nhandle={saved.handle}\nfile={saved.field('file')}\ndeps={saved.field('deps')}\n"
+            f"entry=FleetTest.run\nmodule={module} FleetTest.pmo\narguments={argument_sha}\ninvocation={invocation}\n"
+        )
+        claim = CallClaim(uuid4(), uuid4(), UUID(saved.field("lease")), saved.spec, request, 60, True)
+        worker.frames.clear()
+        worker.outcome = None
+        assert not run_call(
+            worker, argparse.Namespace(max_heap=1000, cooperate_dir=None), releases,
+            Protection(None, None), claim, pins, Phases(), time.monotonic(),
+        )
+
+    generation = point.generation(cache)
+    assert generation.parent != unrelated.generation(cache).parent
+    assert not generation.exists()
+    published = point.published(remote)
+    assert published.is_file()
+    tactic = b"ACCEPT_TAC TRUTH"
+    sweep = Sweep(binary, generation)
+    with closing(CallPins(cache, worker)) as pins:
+        call(pins, point, "find", "find")
+        assert worker.outcome == "done" and worker.frames == [("candidate", tactic)]
+        assert generation.is_file()
+        # Subsequent calls must use this worker's saved copy.
+        published.unlink()
+        with (generation.parent / "sweep-pressure").open("wb") as pressure:
+            pressure.truncate(2 * 1024**3)
+        worker.sweep = sweep
+        call(pins, unrelated, "unrelated", "find")
+        assert worker.outcome == "done" and worker.frames == [("candidate", tactic)]
+        worker.sweep = None
+        call(pins, point, "verify", tactic.decode())
+        assert worker.outcome == "done" and worker.frames == [("checked", tactic)]
+
+    # The same sweep can evict this family once the worker's lease is released.
+    sweep.run()
+    assert not generation.exists()
+    timing = root / "missing-call.timing"
+    os.environ["HOLBUILD_TIMING_LOG"] = str(timing)
+    with (root / "server" / "requests.log").open() as requests, closing(CallPins(cache, worker)) as pins:
+        requests.seek(0, os.SEEK_END)
+        call(pins, point, "missing", "find")
+        assert f"GET /ac/{published.name}" in requests.read().splitlines()
+    assert worker.outcome == "unavailable" and not worker.frames and not generation.exists()
+    phases = timing.read_text()
+    assert "name=call-pin\tstatus=fail" in phases and "name=call-admit\t" not in phases
+    worker.close()
+
+
+if __name__ == "__main__":
+    binary, url, root, spec, handle, other_spec, other_handle = sys.argv[1:]
+    main(binary, url, Path(root), Point(spec, handle), Point(other_spec, other_handle))
