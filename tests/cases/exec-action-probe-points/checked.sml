@@ -3,7 +3,7 @@ use "sml/holbuild-script.sml";
 
 structure Checked = HolbuildBuildExecSharedCheckpoints.Checked;
 structure Storage = HolbuildBuildExecCheckpointStorage;
-structure WorkerCache = HolbuildBuildExecWorkerCache;
+structure WorkerCache = HolbuildCacheMaintenance;
 structure Inputs = HolbuildBuildExecWorkerInputs;
 structure Base = HolbuildBuildExecBase;
 structure Actions = HolbuildBuildExecTheoryActions;
@@ -394,7 +394,7 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
           val _ = assert "a changed exact heap key cannot carry a context"
             (Checked.with_record slot (null o #contexts) = SOME true)
           val _ = assert "replacement and eviction respect the prior family's lease"
-            (not (Option.isSome (Storage.evict_store_family dir)) andalso
+            (not (Option.isSome (Storage.evict_store_family false dir)) andalso
              Storage.file_exists (Path.concat (dir, reference)))
         in () end
     end)));
