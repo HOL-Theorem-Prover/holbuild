@@ -89,6 +89,7 @@ fun with_machine_plan project prepare run =
     val path = project_lock_path project
     val (lock, plan) = Lock.with_exclusive_path_wait {path = path ^ ".plan"} (fn () =>
       let
+        val _ = Lock.remove_obsolete_lock_dir "project" path
         val lock = Lock.acquire_shared_path_wait {path = path}
         fun require_exclusive () =
           if Lock.try_exclusive lock then ()
