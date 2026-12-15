@@ -291,12 +291,12 @@ fun action_checkpoints tc policy checkpoint_root action source_text =
   action_checkpoints_with NONE tc policy checkpoint_root action source_text
 
 (* Failed-prefix checkpoints can have descendants created by a successful resume. *)
-fun run_theory_action_checkpoints check_cancelled token retrying observe_child observe_checked early_failure speculative_log cache_allowed policy
+fun run_theory_action_checkpoints check_cancelled retrying observe_child observe_checked early_failure speculative_log cache_allowed policy
                                  tc root checkpoint_root base_context (action : Base.theory_action) sources
       {boundaries, theorem_checkpoints, declaration_checkpoints, termination_diagnostics, declarations, deps = _} =
   let
     fun run_attempt failure policy =
-      TheoryActions.run_theory_action check_cancelled token observe_child observe_checked failure speculative_log cache_allowed policy
+      TheoryActions.run_theory_action check_cancelled observe_child observe_checked failure speculative_log cache_allowed policy
         tc root checkpoint_root base_context NONE action sources
         boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations
     fun run retries_left =
@@ -316,7 +316,7 @@ fun build_theory_action cache_allowed policy tc root checkpoint_root base_contex
     val source_text = Base.read_text (#source_file action)
     val checkpoints = action_checkpoints tc policy checkpoint_root action source_text
     val generated_metadata =
-      run_theory_action_checkpoints (fn () => ()) NONE (fn () => ()) (fn _ => ()) NONE NONE NONE cache_allowed policy tc root checkpoint_root base_context action
+      run_theory_action_checkpoints (fn () => ()) (fn () => ()) (fn _ => ()) NONE NONE NONE cache_allowed policy tc root checkpoint_root base_context action
         {original_source = source_text, script_source = source_text} checkpoints
   in
     if ProofSetup.checkpoint_saves_enabled policy then ProofSetup.remove_failed_prefix_checkpoints (#theorem_checkpoints checkpoints) else ();
@@ -485,14 +485,14 @@ val fill_modules_before_child =
                 wanted : {deps : {target : string, stem : string, key : string} list,
                           loads : Base.theory_load list}}) => ())
 
-fun finish_theory check project plan node (action : Base.theory_action) policy generated_metadata =
+fun finish_theory project plan node (action : Base.theory_action) policy generated_metadata =
   let
     val root = Base.project_artifact_root project
     val stage = TheoryActions.action_stage root action
     val extra_output_paths = Base.source_extra_output_paths plan node
   in
     if ProofSetup.checks_only policy then Base.remove_tree (Checkpoints.stage_root_at root (#input_key action)) else
-    (Base.claim_extra_outputs check project plan node extra_output_paths;
+    (Base.claim_extra_outputs project plan node extra_output_paths;
     List.app
       (fn declaration =>
           let
@@ -506,7 +506,7 @@ fun finish_theory check project plan node (action : Base.theory_action) policy g
             if matches then () else Base.copy_binary staged destination
           end)
       (#extra_outputs action);
-    Base.record_materialized_extra_outputs check project node extra_output_paths;
+    Base.record_materialized_extra_outputs project node extra_output_paths;
     TheoryCache.write_local_theory_manifests plan node generated_metadata;
     Base.remove_tree (Checkpoints.stage_root_at root (#input_key action)))
   end
@@ -550,7 +550,7 @@ fun build_theory dat_hash_cache cache_allowed policy tc project base_context pla
     val generated_metadata = run_action () handle e => (publish_heap (); raise e)
     val _ = publish_heap ()
   in
-    finish_theory (fn () => ()) project plan node action policy generated_metadata
+    finish_theory project plan node action policy generated_metadata
   end
 
 (* Deferred settlement leaves aliases for the next export to publish in parallel. *)
@@ -671,7 +671,7 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
     val cache_allowed = #use_cache options andalso Base.cache_enabled node
     val cache_restore_allowed = cache_allowed andalso not forced
     val allow_timeout_discrepancy = #allow_cache_timeout_discrepancy options
-    val _ = if ProofSetup.checks_only policy then () else Base.claim_extra_outputs (fn () => ()) project plan node (Base.source_extra_output_paths plan node)
+    val _ = if ProofSetup.checks_only policy then () else Base.claim_extra_outputs project plan node (Base.source_extra_output_paths plan node)
     fun invalidate_node_dat_hash () =
       Checkpoints.invalidate_cached_file_hash dat_hash_cache (#data_path (Base.theory_outputs node))
     val parents_differ = ref false
@@ -730,7 +730,7 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
                      | NONE => TheoryCache.CacheMiss
                  end)
           in
-            (case TheoryCache.materialize_theory_cache (fn () => ()) (#no_checkpoint_saves options) allow_timeout_discrepancy
+            (case TheoryCache.materialize_theory_cache (#no_checkpoint_saves options) allow_timeout_discrepancy
                     project plan input_key (ProofSetup.tactic_timeout policy) (ProofSetup.trknl_enabled policy) node of
                  (* A replica may have a stronger timeout contract; keep the usable local entry while checking. *)
                  TheoryCache.CacheMiss =>
@@ -901,7 +901,7 @@ fun build_one is_settled is_failed speculated dat_hash_cache status options tc p
   if is_failed node then raise Base.Error (HolbuildBuildPlan.logical_name node ^ " failed on a remote worker")
   else if is_settled node then
     ((case #kind (HolbuildBuildPlan.source_of node) of
-          HolbuildSourceIndex.TheoryScript => Base.claim_extra_outputs (fn () => ()) project plan node (Base.source_extra_output_paths plan node)
+          HolbuildSourceIndex.TheoryScript => Base.claim_extra_outputs project plan node (Base.source_extra_output_paths plan node)
         | _ => ());
      report_up_to_date_node status project keys node;
      HolbuildStatus.UpToDate)

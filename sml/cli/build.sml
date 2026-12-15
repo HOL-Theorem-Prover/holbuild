@@ -52,7 +52,7 @@ datatype build_mode =
     BuildTargets
   | ExportActionSpecs of {upload : bool}
   | RunAction of HolbuildCliRunAction.mode
-  | UsePlan of {check : unit -> unit, checkpoint_targets : string list -> string list,
+  | UsePlan of {checkpoint_targets : string list -> string list,
                 run : HolbuildProject.t -> HolbuildBuildExecProofSetup.build_options -> BP.t -> string ->
                       (string, string) Binarymap.dict -> unit}
   | RemoteExec of HolbuildRemoteBuild.request
@@ -498,8 +498,8 @@ fun run_once mode tc cli_jobs prepared
         in SOME {options = options, plan = plan, toolchain_key = toolchain_key} end
   in
     case mode of
-        UsePlan {check, run, ...} =>
-          HolbuildProjectLock.with_machine_plan project check
+        UsePlan {run, ...} =>
+          HolbuildProjectLock.with_machine_plan project
             (fn require_exclusive =>
               let
                 val _ = reset_extra_output_roots require_exclusive
@@ -542,10 +542,10 @@ fun machine_plan_command json holdir maxheap jobs args =
     val parsed = BuildOptions.split_flags (flags @ targets)
   in
     HolbuildMachineOutput.with_events 1 (fn emit =>
-      let val tc = HolbuildCliMachinePlan.toolchain (fn () => ()) holdir NONE jobs flags
+      let val tc = HolbuildCliMachinePlan.toolchain holdir NONE jobs flags
           fun write project options plan key keys =
             emit (HolbuildCliMachinePlan.render tc project options plan key keys)
-      in prebuild (UsePlan {check = fn () => (), checkpoint_targets = fn targets => targets, run = write}) tc jobs parsed end)
+      in prebuild (UsePlan {checkpoint_targets = fn targets => targets, run = write}) tc jobs parsed end)
   end
 
 fun action_spec_command tc cli_jobs args =

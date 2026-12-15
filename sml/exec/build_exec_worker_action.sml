@@ -857,7 +857,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                       val child = Actions.start_in_background
                         (fn () => HolbuildProcessGroup.with_cancellation_token
                           (fn token => Cache.run_hol_files_to_log_prepared
-                             {token = SOME token, wait = false, on_lease = fn await => await_lease := await,
+                             {token = SOME token, on_lease = fn await => await_lease := await,
                               child_time = child_time, tools = Option.map tool_path (#tool_cache spec),
                               scratch = map scratch_path (#scratch_inputs spec), ready = ready, missing_loads = true}
                              observation tc Cache.theory_child_oom_score stage stage prepare "holbuild-build.log"
@@ -1598,7 +1598,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                if retains_checked then (Actions.captured_deps_heap := NONE; Actions.preloaded_deps_heap := false) else ())
             fun run_hol () =
               (finish_checked false;
-               LocalBuild.run_theory_action_checkpoints check_cancelled NONE reset_checked observe_child
+               LocalBuild.run_theory_action_checkpoints check_cancelled reset_checked observe_child
                 (if #probe_points spec then SOME observe_checked else NONE)
                 early_failure (if pipelined then SOME log_dir else NONE) true policy tc
                 root checkpoint_root base_context action

@@ -7,24 +7,26 @@ structure BuildOptions = HolbuildCliBuildOptions
 structure Project = HolbuildCliProjectContext
 exception Error = Options.Error
 
-(* EX_TEMPFAIL, the exit status of a --remote-only build that stopped where
-   a local build would go on (HolbuildHolSharedCache.local_build_needed).
-   Poly/ML's OS.Process.status is the exit code, but opaque. *)
-val local_build_needed_status : OS.Process.status = RunCall.unsafeCast (75 : int)
-
 (* An interrupted build exits with status 1, whatever else stopped it, so
-   that nobody builds locally what its user stopped.  Set before anything
-   else the interrupt does, since build threads may still fail after it. *)
+   that nobody builds locally what its user stopped; an interrupted
+   run-theory exits with 3, retryable.  Set before anything else the
+   interrupt does, since build threads may still fail after it. *)
 val interrupted = ref false
+val interrupted_status = ref 1
 
+(* 75 is EX_TEMPFAIL, the exit status of a --remote-only build that stopped
+   where a local build would go on (HolbuildHolSharedCache.local_build_needed).
+   Poly/ML's OS.Process.status is the exit code, but opaque. *)
 fun err_with_debug_artifacts msg artifacts =
-  (HolbuildCommandSummary.exit_code :=
-     (if !HolbuildHolSharedCache.local_build_needed andalso not (!interrupted) then 75 else 1);
-   if HolbuildStatus.json_mode () then HolbuildStatus.error_with_debug_artifacts msg artifacts
-   else HolbuildStatus.message_stderr ("holbuild: " ^ msg ^ "\n");
-   OS.Process.exit (if !HolbuildHolSharedCache.local_build_needed andalso not (!interrupted)
-                    then local_build_needed_status
-                    else OS.Process.failure))
+  let
+    val code = if !interrupted then !interrupted_status
+               else if !HolbuildHolSharedCache.local_build_needed then 75 else 1
+  in
+    HolbuildCommandSummary.exit_code := code;
+    if HolbuildStatus.json_mode () then HolbuildStatus.error_with_debug_artifacts msg artifacts
+    else HolbuildStatus.message_stderr ("holbuild: " ^ msg ^ "\n");
+    OS.Process.exit (RunCall.unsafeCast code)
+  end
 
 fun err msg = err_with_debug_artifacts msg HolbuildStatus.no_debug_artifacts
 
@@ -75,7 +77,7 @@ fun dispatch_with_options reject identity_context call_record
        (* Workers use this to check trust before a release's first action. *)
        ["sandbox-check"] => ignore (HolbuildActionSandbox.trusted_repositories ())
      | "plan" :: rest => Build.machine_plan_command json holdir maxheap jobs rest
-     | "run-theory" :: rest => HolbuildCliRunTheory.run holdir maxheap jobs rest
+     | "run-theory" :: rest => HolbuildCliRunTheory.run interrupted holdir maxheap jobs rest
      | "gc" :: rest => (reject_json "gc"; HolbuildCliGc.run Project.load rest)
      | "cache" :: rest => (reject_json "cache"; HolbuildCliGc.cache rest)
      | "import" :: rest => (reject_json "import"; HolbuildCliArchive.import rest)
@@ -142,7 +144,7 @@ fun main raw_args =
        Options.parse_cooperation_options remember_error raw_args
      val (options, args, global_groups) = Options.parse_global_options remember_error remaining
      val groups = cooperation_groups @ global_groups
-     val missing = Options.missing_machine_operand groups args raw_args
+     val missing = Options.missing_machine_operand groups args [raw_args, remaining]
      val command = case missing of SOME (_, command) => command
                                  | NONE => (case args of command :: _ => command | [] => "build")
      (* A flag-shaped path that consumed the next flag leaves that flag's operand
@@ -156,6 +158,7 @@ fun main raw_args =
      val _ = HolbuildStatus.set_json_mode
        (#json options andalso not (Options.machine_command command))
      val reject = if command = "run-theory" then HolbuildCliRunTheory.reject else err
+     val _ = if command = "run-theory" then interrupted_status := 3 else ()
      val _ = Option.app (fn (flag, name) => reject (flag ^ " requires a value before " ^ name)) missing
      val call_record =
        case args of

@@ -847,8 +847,7 @@ fun module_loader_line release =
      "then release (OS.Path.base file) else ()); loader use file)) end;")
 
 (* The child policy's theory-module lines.  A remote action only reads the
-   host's modules: the worker writes them (fill_module_store), as run-theory
-   does to report each one it adds.  quietbind
+   host's modules: the worker writes them (fill_module_store).  quietbind
    runs only the first declaration of its code, so each policy is one
    declaration; the loader's runs once the configuration has loaded HOL's
    module helper. *)
@@ -981,8 +980,6 @@ fun artifact_layout_line tc stage =
       else "(SOME {srcroot = " ^ HolbuildToolchain.sml_string stage ^
            ", objroot = " ^ HolbuildToolchain.sml_string (Path.concat(stage, ".hol")) ^ "})") ^ ";")
 
-val children_read_modules = ref false
-
 (* The policy file PATH of a child run in the stage holding it.  A
    speculative child (pipelined builds) configures no theory module cache,
    so nothing it compiles is published there; a remote one only reads
@@ -991,7 +988,7 @@ fun write_child_policy_with {module_cache = use_module_cache} tc path =
   let
     val store = module_store tc
     val module_cache =
-      module_policy {remote = HolbuildActionSandbox.active () orelse !children_read_modules, store = store,
+      module_policy {remote = HolbuildActionSandbox.active (), store = store,
                      base_state = HolbuildToolchain.base_state tc}
   in
     (* The cache sweeps evict the stores used least recently, and reading
@@ -1279,12 +1276,10 @@ fun member_string value values = List.exists (fn existing => existing = value) v
 local
   val claim_mutex = Mutex.mutex ()
 
-  fun with_claim_lock project check f =
+  fun with_claim_lock project f =
     (Mutex.lock claim_mutex;
-     (HolbuildFileLock.with_lock_wait
-        (fn () => HolbuildFileLock.try_acquire_path
-          {path = Path.concat (extra_output_registry_root project, "registry.lock"), obsolete_kind = NONE})
-        check (fn _ => (check (); f ()))
+     (HolbuildFileLock.with_exclusive_path_wait
+        {path = Path.concat (extra_output_registry_root project, "registry.lock")} f
       handle e => (Mutex.unlock claim_mutex; raise e))
      before Mutex.unlock claim_mutex)
 
@@ -1310,7 +1305,7 @@ local
     end
 in
 
-fun claim_extra_outputs check project plan node outputs =
+fun claim_extra_outputs project plan node outputs =
   let
     val owner = extra_output_owner node
     fun change output =
@@ -1350,14 +1345,14 @@ fun claim_extra_outputs check project plan node outputs =
                 | NONE => false
           in
             if already_owned then scan rest
-            else with_claim_lock project check (fn () => update remaining)
+            else with_claim_lock project (fn () => update remaining)
           end
   in
     scan outputs
   end
 
-fun release_extra_output check project owner strict output =
-  with_claim_lock project check (fn () =>
+fun release_extra_output project owner strict output =
+  with_claim_lock project (fn () =>
     let val claim_path = extra_output_claim_path project output
     in
       case read_extra_output_claim claim_path output of
@@ -1373,12 +1368,12 @@ fun release_extra_output check project owner strict output =
 
 end
 
-fun record_materialized_extra_outputs check project node outputs =
+fun record_materialized_extra_outputs project node outputs =
   let
     val owner = extra_output_owner node
     val previous = recorded_extra_outputs project node
     val obsolete = List.filter (fn output => not (member_string output outputs)) previous
-    val _ = List.app (release_extra_output check project owner true) obsolete
+    val _ = List.app (release_extra_output project owner true) obsolete
     val action_path = extra_output_action_path project node
   in
     if null outputs then remove_file action_path
@@ -1462,8 +1457,8 @@ fun clean_registered_extra_outputs project plan node =
     val recorded = recorded_extra_outputs project node
     val current = source_extra_output_paths plan node
     val unrecorded = List.filter (fn output => not (member_string output recorded)) current
-    val _ = List.app (release_extra_output (fn () => ()) project owner true) recorded
-    val _ = List.app (release_extra_output (fn () => ()) project owner false) unrecorded
+    val _ = List.app (release_extra_output project owner true) recorded
+    val _ = List.app (release_extra_output project owner false) unrecorded
   in
     remove_file (extra_output_action_path project node)
   end

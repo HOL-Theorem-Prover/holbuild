@@ -139,9 +139,10 @@ The machine plan rejects selected theories that generate discoverable SML source
 and actions whose extra inputs include outputs from selected theories.
 The optional
 .BI \-\-holdir " PATH"
-selects a HOL toolchain built in a holbuild toolchain cache.
+selects a HOL toolchain built in the toolchain cache of the cache directory.
 The command holds a usage lease while it uses that directory.
-Its revision and kernel must match the project pin and requested kernel.
+The toolchain must be one that the cache would use itself: complete, clean,
+and built for the project pin and requested kernel.
 Run options are
 .BR \-\-trknl ", " \-\-tactic\-timeout " \fISECONDS\fR|none, "
 .BR \-\-skip\-proof\-steps ", " \-\-check\-only ", " \-\-skip\-checkpoints ", "
@@ -165,16 +166,15 @@ It requires
 and holds that toolchain's usage lease as
 .B plan
 does.
-SIGTERM or SIGINT cancels the run: it stops the HOL child, emits an
-.B abandoned
-event, publishes nothing, and exits with status 3.
+SIGTERM or SIGINT stops the run and its HOL child with exit status 3.
+A run stopped before it publishes leaves no cache entry.
 The
 .B module_need
 and
 .B tool_cache_need
 events are informational; the run does not wait for an answer.
-Its HOL child only reads the theory module store: the run writes the
-missing modules after the child and reports each in a
+The HOL child writes missing theory modules to the store as in an ordinary
+build, and the run reports each one it added in a
 .B module_written
 event.
 In addition to the run options of
@@ -190,7 +190,7 @@ Repeat
 .BI \-\-scratch\-input " FILE"
 to supply additional scratch files.
 Exit status is 0 for success, 1 for a final failure, 2 for HOL heap exhaustion,
-3 for a retryable failure or an abandoned run, and 4 for a rejected request.
+3 for a retryable failure or an interrupted run, and 4 for a rejected request.
 A child killed without a diagnostic gives exit status 3. A shared cgroup's
 OOM counter cannot identify the child that was killed.
 .TP

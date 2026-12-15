@@ -479,15 +479,13 @@ fun cgroup_shortfall dir charge starting =
                    ", below the charge")
     | _ => NONE
 
-fun acquire open_file {wait, token} {dir, budget_mb, charge_mb} =
+fun acquire open_file wait {dir, budget_mb, charge_mb} =
   let
     val charge = charge_mb * mib
     val cleanups = HolbuildProcessGroup.cleanup_count ()
-    fun check_token () = Option.app HolbuildProcessGroup.require_uncancelled token
     fun check_not_stopped () =
-      (check_token ();
-       if HolbuildProcessGroup.cleanup_count () = cleanups then ()
-       else raise Error "build stopped while waiting for machine memory")
+      if HolbuildProcessGroup.cleanup_count () = cleanups then ()
+      else raise Error "build stopped while waiting for machine memory"
     fun lock f =
       if wait then with_coordinator open_file dir check_not_stopped f
       else
@@ -522,19 +520,20 @@ fun acquire open_file {wait, token} {dir, budget_mb, charge_mb} =
             end
         end)
     fun loop waiting =
-      (check_token ();
-       case try () of
-           Admitted lease => ((check_not_stopped () handle e => (release lease; raise e)); SOME lease)
-         | Wait why =>
-             if not wait then NONE
-             else
-               (check_not_stopped ();
-                if waiting then retry ()
-                else
-                  (HolbuildStatus.set_waiting_for_memory (SOME ("needs " ^ mib_text charge ^ ", " ^ why));
-                   (retry () before HolbuildStatus.set_waiting_for_memory NONE)
-                   handle e => (HolbuildStatus.set_waiting_for_memory NONE; raise e))))
-    and retry () = (OS.Process.sleep (retry_delay ()); loop true)
+      case try () of
+          Admitted lease =>
+            ((check_not_stopped () handle e => (release lease; raise e));
+             if waiting then HolbuildStatus.set_waiting_for_memory NONE else ();
+             SOME lease)
+        | Wait why =>
+            if not wait then NONE
+            else
+            (check_not_stopped ();
+             (if waiting then ()
+              else HolbuildStatus.set_waiting_for_memory
+                     (SOME ("needs " ^ mib_text charge ^ ", " ^ why)));
+             OS.Process.sleep (retry_delay ());
+             loop true)
   in
     loop false
   end
@@ -547,13 +546,13 @@ val admission_ms = ref (0 : LargeInt.int)
 (* Runs launch with a reserved lease descriptor that the child must inherit,
    or with NONE when cooperation is off. *)
 local
-fun reserve_with open_file options on_lease launch =
+fun reserve_with open_file wait on_lease launch =
   case !settings of
       NONE => SOME (launch NONE)
     | SOME s =>
         let val start = Time.now ()
         in
-          case acquire open_file options s of
+          case acquire open_file wait s of
               NONE => NONE
             | SOME lease =>
                 (admissions := !admissions + 1;
@@ -568,9 +567,9 @@ fun reserve_with open_file options on_lease launch =
                  handle e => (release lease; raise e))
         end
 in
-fun reserve options on_lease launch = reserve_with (open_existing false) options on_lease launch
-fun try_reserve_regular launch = reserve_with (open_existing true) {wait = false, token = NONE} (fn _ => ()) launch
-fun with_reservation token launch = valOf (reserve {wait = true, token = token} (fn _ => ()) launch)
+fun reserve wait on_lease launch = reserve_with (open_existing false) wait on_lease launch
+fun try_reserve_regular launch = reserve_with (open_existing true) false (fn _ => ()) launch
+fun with_reservation launch = valOf (reserve true (fn _ => ()) launch)
 end
 
 end

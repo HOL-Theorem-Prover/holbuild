@@ -507,7 +507,13 @@ counts, and treat up-to-date/cache/source outcomes uniformly as completed DAG
 nodes. Separate holbuild processes must not concurrently mutate the same project
 `.holbuild/`; build and heap commands take a coarse project write lock with an
 owner file for diagnostics. If the lock owner is on the same host and its recorded
-process no longer exists, holbuild removes the stale lock and retries. The default
+process no longer exists, holbuild removes the stale lock and retries. The machine
+commands (`plan --json` and `run-theory`) instead hold that lock shared, so several
+can run against one checkout while no build does. They plan one at a time under a
+planner lock, run each theory under its own lock and claim extra outputs under the
+registry lock. Changing project files while planning, as a manifest generator or an
+extra-output reset does, takes the project lock exclusively and fails while another
+machine command holds it. The default
 job count may come from local config or CPU detection because HOL/PolyML heaps can
 be memory-heavy and path-sensitive artifact installs need conservative discipline.
 Heap targets use `-j` for their declared object build phase, then export the heap

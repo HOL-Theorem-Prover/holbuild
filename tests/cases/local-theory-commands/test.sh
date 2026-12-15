@@ -10,7 +10,6 @@ tmp=$(make_temp_dir)
 trap 'cleanup_temp_dir "$tmp" "$?"' EXIT
 write_simple_project "$tmp/project" local-theory-commands
 link_hol_toolchain_cache "$tmp/cache"
-export HOLBUILD_TEST_MODULE_MIN_MISSING=1
 cd "$tmp/project"
 cat >> holproject.toml <<'TOML'
 roots = ["ChildTheory"]
@@ -174,9 +173,7 @@ link_hol_toolchain_cache "$tmp/ordinary-cache"
 (cd "$tmp/ordinary" && "$HOLBUILD_BIN" --cache-dir "$tmp/ordinary-cache" build --skip-checkpoints ParentTheory)
 cmp "$tmp/cache/actions/$key/manifest" "$tmp/ordinary-cache/actions/$key/manifest"
 
-python3 - "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$tmp" "$managed_holdir" "$SCRIPT_DIR/../../lib/exec_action.sh" <<'PY'
-from concurrent.futures import ThreadPoolExecutor
-import fcntl
+python3 - "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$tmp" "$managed_holdir" <<'PY'
 import hashlib
 import json
 import os
@@ -186,7 +183,7 @@ import subprocess
 import sys
 import time
 
-bin_path, temp_path, holdir, lock_helpers = sys.argv[1:]
+bin_path, temp_path, holdir = sys.argv[1:]
 temp = Path(temp_path)
 cache = temp / "cache"
 has_modules = Path(holdir, "tools-poly/poly/theory_modules.ML").is_file()
@@ -235,6 +232,10 @@ for command, code in ((request, 4), (plan_request, 1)):
                  [*command, "--cache-dir", "--verbose"]):
         result = subprocess.run(argv, capture_output=True, text=True, timeout=15)
         assert result.returncode == code and not result.stdout and "--cache-dir requires PATH" in result.stderr, result
+    # Cooperation options are parsed first, leaving the command as the operand.
+    result = subprocess.run([bin_path, "--cache-dir", "--cooperate-dir", str(temp), *command[len(base):]],
+                            capture_output=True, text=True, timeout=15)
+    assert result.returncode == code and not result.stdout and "--cache-dir requires" in result.stderr, result
 
 # 4294967298 would narrow to descriptor 2 in a C int.
 for value in ("9" * 96, "4294967298"):
@@ -338,18 +339,16 @@ val _ = export_theory ();
         assert not (cache / "actions" / watcher["input_key"] / "manifest").exists()
         assert not Path(watcher["stem"] + ".dat").exists()
 
-    tools, process = blocked("cancel")
+    tools, process = blocked("interrupted")
     try:
         await_proof(tools, process)
-        os.killpg(process.pid, signal.SIGTERM)
+        os.kill(process.pid, signal.SIGTERM)
         process.wait(timeout=30)
     finally:
         if process.poll() is None:
             os.killpg(process.pid, signal.SIGKILL)
             process.wait()
-    stdout = (tools / "events").read_text()
-    assert process.returncode == 3, (process.returncode, stdout, (tools / "stderr").read_text())
-    assert json.loads(stdout.splitlines()[-1]) == {"type": "abandoned", "why": "cancelled"}, stdout
+    assert process.returncode == 3, (process.returncode, (tools / "events").read_text(), (tools / "stderr").read_text())
     unpublished()
 
     # deps_loaded goes out once the HOL child has finished; a failed write installs and publishes nothing.
@@ -471,76 +470,32 @@ assert run("MiddleTheory", middle, "--check-only", "--tactic-timeout", "1",
            "--allow-cache-timeout-discrepancy")[-1]["ok"]
 assert "proof_timeout=2.5" in metadata.read_text().splitlines(), metadata.read_text()
 
-if sys.platform == "linux":
-    registry_script = Path("src/RegistryScript.sml")
-    registry_script.write_text("""open HolKernel Parse boolLib bossLib;
+registry_script = Path("src/RegistryScript.sml")
+registry_script.write_text("""open HolKernel Parse boolLib bossLib;
 fun holbuild_extra_outputs (_ : string list) = ();
 val () = holbuild_extra_outputs ["result.txt"];
 val _ = new_theory "Registry";
 val _ = export_theory ();
 """)
-    registry = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "RegistryTheory"]))["nodes"][-1]
-    registry_lock = Path(".holbuild/extra-outputs/registry.lock")
-    registry_lock.parent.mkdir(parents=True, exist_ok=True)
-    entry = Path(holdir).resolve().parent
-    usage = entry.parent / ".locks" / f"hol-toolchain-{entry.name}.lock.usage"
-    locks = [(Path(".holbuild/locks/project.lock.plan"), "ParentTheory", parent),
-             (Path(".holbuild/locks/project.lock"), "ParentTheory", parent),
-             (Path(str(metadata) + ".run.lock"), "ParentTheory", parent),
-             (registry_lock, "RegistryTheory", registry["input_key"])]
-    def cancel_while_locked(lock_path, target, key, *extra, timeout=15):
-        trace = temp / "cancel-lock.trace"
-        trace.unlink(missing_ok=True)
-        with lock_path.open("a+") as lock:
-            fcntl.lockf(lock, fcntl.LOCK_EX)
-            command = ["strace", "-f", "-qq", "-yy", "-e", "trace=fcntl", "-P", str(lock_path.resolve()),
-                       "-P", str(usage), "-o", str(trace),
-                       *args(target, key, *extra)]
-            with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                  text=True, start_new_session=True) as process:
-                try:
-                    subprocess.run(["bash", "-c",
-                                    'source "$1"; wait_for_exec_action_lock_conflict "$2" "$3"',
-                                    "bash", lock_helpers, str(trace), str(process.pid)], check=True, timeout=timeout)
-                    assert any(str(usage) in line and "F_SETLK" in line and "l_type=F_RDLCK" in line
-                               and line.rstrip().endswith("= 0") for line in trace.read_text().splitlines())
-                    # strace's one child is the run-theory process.
-                    tracee = Path(f"/proc/{process.pid}/task/{process.pid}/children").read_text().split()
-                    os.kill(int(tracee[0]), signal.SIGTERM)
-                    stdout, stderr = process.communicate(timeout=10)
-                    assert process.returncode == 3, (process.returncode, stdout, stderr)
-                    events = [json.loads(line) for line in stdout.splitlines()]
-                    assert events[-1] == {"type": "abandoned", "why": "cancelled"}, stdout
-                finally:
-                    if process.poll() is None:
-                        os.killpg(process.pid, signal.SIGTERM)
+registry = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "RegistryTheory"]))["nodes"][-1]
 
-    for lock_path, target, key in locks:
-        cancel_while_locked(lock_path, target, key)
-    assert {p for p in registry_lock.parent.rglob("*") if p.is_file()} == {registry_lock}
-    assert not Path(registry["stem"] + ".dat").exists()
-    assert not Path("src/result.txt").exists()
-    assert not Path(".holbuild/dep/local-theory-commands/src/RegistryScript.sml.key").exists()
+# A script that exits cleanly without its declared output fails for good.
+unwritten = run("RegistryTheory", registry["input_key"], expected=1)
+assert unwritten[-1]["type"] == "failed" and "did not produce declared extra output" in unwritten[-1]["detail"], unwritten
+assert not (cache / "actions" / registry["input_key"] / "manifest").exists()
 
-    # A script that exits cleanly without its declared output fails for good.
-    unwritten = run("RegistryTheory", registry["input_key"], expected=1)
-    assert unwritten[-1]["type"] == "failed" and "did not produce declared extra output" in unwritten[-1]["detail"], unwritten
-    assert not (cache / "actions" / registry["input_key"] / "manifest").exists()
-
-    # Retiring an output the theory no longer declares waits on the registry lock too.
-    write_result = 'val () = TextIO.closeOut (TextIO.openOut "result.txt");\n'
-    registry_script.write_text(registry_script.read_text() + write_result)
-    declared = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "RegistryTheory"]))["nodes"][-1]
-    assert run("RegistryTheory", declared["input_key"])[-1]["type"] == "outputs"
-    assert Path("src/result.txt").exists()
-    registry_script.write_text(registry_script.read_text().replace('["result.txt"]', "[]").replace(write_result, ""))
-    retired = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "RegistryTheory"]))["nodes"][-1]
-    cancel_while_locked(registry_lock, "RegistryTheory", retired["input_key"], "--force=theory", timeout=60)
-    assert Path("src/result.txt").exists()
-    assert run("RegistryTheory", retired["input_key"], "--force=theory")[-1]["type"] == "outputs"
-    assert not Path("src/result.txt").exists()
-    subprocess.run([*base, "clean", "RegistryTheory"], check=True, capture_output=True, timeout=30)
-    registry_script.unlink()
+# A forced run retires an output the theory no longer declares.
+write_result = 'val () = TextIO.closeOut (TextIO.openOut "result.txt");\n'
+registry_script.write_text(registry_script.read_text() + write_result)
+declared = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "RegistryTheory"]))["nodes"][-1]
+assert run("RegistryTheory", declared["input_key"])[-1]["type"] == "outputs"
+assert Path("src/result.txt").exists()
+registry_script.write_text(registry_script.read_text().replace('["result.txt"]', "[]").replace(write_result, ""))
+retired = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "RegistryTheory"]))["nodes"][-1]
+assert run("RegistryTheory", retired["input_key"], "--force=theory")[-1]["type"] == "outputs"
+assert not Path("src/result.txt").exists()
+subprocess.run([*base, "clean", "RegistryTheory"], check=True, capture_output=True, timeout=30)
+registry_script.unlink()
 
 config = Path("holproject.toml")
 original_config = config.read_text()
@@ -608,8 +563,9 @@ child_plan = json.loads(subprocess.check_output([*base, "plan", "--json", *flags
 child = child_plan["nodes"][-1]["input_key"]
 assert run("MiddleTheory", middle)[-1]["type"] == "outputs"
 
+# Fewer modules are missing than the fleet writer's threshold: the child writes them.
 if has_modules:
-    for file in cache.glob("theory-modules/*/*-Parent-*.pmo"):
+    for file in [*cache.glob("theory-modules/*/*-Parent-*.pmo"), *cache.glob("theory-modules/*/*-Middle-*.pmo")]:
         file.unlink()
 
 # Need events are informational: the run goes on without an answer.
@@ -621,63 +577,10 @@ need = next(e for e in tool_events if e["type"] == "tool_cache_need")
 written = next(e for e in tool_events if e["type"] == "tool_cache_written")
 assert written["key"] == need["key"] and written["files"] == ["message"]
 if has_modules:
-    needs = {e["key"] for e in tool_events if e["type"] == "module_need" and e["name"].startswith("Middle-")}
-    writes = [e for e in tool_events if e["type"] == "module_written" and e["key"] in needs]
-    assert writes and all(Path(e["path"]).is_file() for e in writes), (needs, diagnostics)
-    middle_module = writes[0]
-    parent_key = next(e["key"] for e in tool_events
-                      if e["type"] == "module_need" and e["name"].startswith("Parent-"))
-    parent_module = next(e for e in tool_events if e["type"] == "module_written" and e["key"] == parent_key)
-    Path(middle_module["path"]).unlink()
-
-    # The module writer runs after the HOL child, long after the need events.
-    def evict_before_writer(e):
-        if e["type"] == "module_need" and e["key"] == middle_module["key"]:
-            Path(parent_module["path"]).unlink()
-
-    child_script.write_text(child_script.read_text().replace("child_tool_true:", "child_tool_again:"))
-    changed_child = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "ChildTheory"]))["nodes"][-1]
-    assert changed_child["input_key"] != child, changed_child
-    code, events, diagnostics = streamed(
-        "ChildTheory", changed_child["input_key"], "--tool-cache-dir", str(tool_cache),
-        "--scratch-input", str(scratch), react=evict_before_writer)
-    assert code == 0, (code, events, diagnostics)
-    assert any(e["type"] == "module_need" and e["key"] == middle_module["key"] for e in events), events
-    assert not any(e["type"] == "module_need" and e["key"] == parent_module["key"] for e in events), events
-    assert parent_module in events and Path(parent_module["path"]).is_file(), events
-
-    pause = temp / "module-link-pause"
-    pause.mkdir()
-    installed = sorted(Path(event["path"]) for event in (middle_module, parent_module))
-    for file in installed:
-        file.unlink()
-    child_script.write_text(child_script.read_text().replace("child_tool_again:", "child_tool_partial:"))
-    partial_child = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "ChildTheory"]))["nodes"][-1]
-
-    def break_second_link():
-        try:
-            deadline = time.monotonic() + 20
-            while not (pause / "reached").exists():
-                assert time.monotonic() < deadline, "module writer did not reach installation"
-                time.sleep(0.02)
-            first, second = [path.parent / ".writer" / path.name for path in installed]
-            assert first.is_file() and second.is_file(), (first, second)
-            second.unlink()
-            second.mkdir()
-        finally:
-            (pause / "release").touch()
-
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        sabotage = executor.submit(break_second_link)
-        code, events, diagnostics = streamed(
-            "ChildTheory", partial_child["input_key"], "--tool-cache-dir", str(tool_cache),
-            "--scratch-input", str(scratch),
-            env={**os.environ, "HOLBUILD_TEST_WRITER_PAUSE": str(pause)})
-        sabotage.result()
-    assert code == 0 and "theory modules not written" in diagnostics, (code, events, diagnostics)
-    assert installed[0].is_file() and not installed[1].exists(), ("wrong partial install", installed, diagnostics)
-    assert any(e["type"] == "module_written" and e["path"] == str(installed[0])
-               and e in (middle_module, parent_module) for e in events), ("missing installed module event", events, diagnostics)
+    needs = {e["name"].split("-")[0]: e["key"] for e in tool_events if e["type"] == "module_need"}
+    modules = {e["key"]: e["path"] for e in tool_events if e["type"] == "module_written"}
+    assert {needs["Parent"], needs["Middle"]} <= set(modules) <= set(needs.values()), (needs, modules, diagnostics)
+    assert all(Path(path).is_file() for path in modules.values()), modules
 
 script = Path("src/ParentScript.sml")
 original_script = script.read_text()

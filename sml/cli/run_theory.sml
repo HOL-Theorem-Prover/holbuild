@@ -1,6 +1,6 @@
 structure HolbuildCliRunTheory : sig
   val reject : string -> 'a
-  val run : string option -> int option -> int option -> string list -> unit
+  val run : bool ref -> string option -> int option -> int option -> string list -> unit
 end =
 struct
 local
@@ -23,8 +23,6 @@ local
 
   type request = {target : string, key : string, tool_cache : string option, scratch : string list,
                   checkpoint_target : bool, flags : string list}
-
-  exception Cancelled
 
   fun fd name text =
     case (Int.fromString text handle Overflow => NONE) of
@@ -112,7 +110,7 @@ local
          List.foldl sum NONE (getOpt (Base.proof_execution_rows text, [])))
       end
 
-  fun execute emit check token (request : request) tc start context options project plan exact_key keys =
+  fun execute emit interrupted (request : request) tc start context options project plan exact_key keys =
     let
       val {target, key, tool_cache, scratch, ...} = request
       val root = Base.project_artifact_root project
@@ -136,10 +134,7 @@ local
       val forced = Actions.force_node options project node
       val theory_deps = List.filter theory (Plan.transitive_project_deps plan node)
       val dat_cache = Storage.new_file_hash_cache ()
-      fun lock_theory n f =
-        HolbuildFileLock.with_lock_wait (fn () =>
-          HolbuildFileLock.try_acquire_path {path = Cache.metadata_path project n ^ ".run.lock", obsolete_kind = NONE})
-          check (fn _ => f ())
+      fun lock_theory n = HolbuildFileLock.with_exclusive_path_wait {path = Cache.metadata_path project n ^ ".run.lock"}
       val checkpoint_root = Storage.default_checkpoint_root root
       val log_dir = Storage.current_log_dir root (Base.package node) target
       val log = Storage.current_build_log log_dir
@@ -156,7 +151,7 @@ local
         else missing (input_key n) ("parent outputs changed for " ^ Base.logical_name n)
       val allow_timeout_discrepancy = #allow_cache_timeout_discrepancy options
       fun materialize n policy =
-        Cache.materialize_theory_cache check true allow_timeout_discrepancy project plan (input_key n)
+        Cache.materialize_theory_cache true allow_timeout_discrepancy project plan (input_key n)
           (Proof.tactic_timeout policy) (Proof.trknl_enabled policy) n
       fun restore dep =
         lock_theory dep (fn () =>
@@ -179,11 +174,10 @@ local
         List.app (fn dep =>
           if Plan.key node = Plan.key dep then ()
           else
-            (check ();
-             case #kind (Plan.source_of dep) of
-                 HolbuildSourceIndex.TheoryScript => restore dep
-               | HolbuildSourceIndex.Sig => lock_theory dep (fn () => Actions.build_sml_like plan dep ".ui")
-               | HolbuildSourceIndex.Sml => lock_theory dep (fn () => Actions.build_sml_like plan dep ".uo")))
+            case #kind (Plan.source_of dep) of
+                HolbuildSourceIndex.TheoryScript => restore dep
+              | HolbuildSourceIndex.Sig => lock_theory dep (fn () => Actions.build_sml_like plan dep ".ui")
+              | HolbuildSourceIndex.Sml => lock_theory dep (fn () => Actions.build_sml_like plan dep ".uo"))
           (Plan.selected_nodes plan)
       fun observed_phases () =
         let val {started, outcome} = !(!observation)
@@ -240,7 +234,6 @@ local
         end
       val _ = Cache.publish_builds_remotely := false
       val _ = Base.mark_deps_loaded := true
-      val _ = Base.children_read_modules := true
       val _ = Cache.scratch_input_paths := scratch
       val _ = Cache.tool_cache_dir := tool_cache
       fun publish stage generated_metadata =
@@ -249,7 +242,6 @@ local
           val {sig_path, sml_path, data_path, ...} = Base.theory_outputs node
           val dat_parents = Actions.read_dat_parents data_path
           val _ = verify_parents node data_path
-          val _ = check ()
           val extras = map (fn name => (name, Base.staged_extra_output_path stage name))
                            (Base.source_extra_output_declarations plan node)
           val published =
@@ -265,14 +257,15 @@ local
         end
       fun aux action_deps loads =
         let
-          fun module_need (name, key) =
-            send "module_need" [Status.json_string_field "key" key, Status.json_string_field "name" name]
-          fun module_written (key, path) =
-            send "module_written" [Status.json_string_field "key" key, Status.json_string_field "path" path]
           fun dep n = {target = Base.package n ^ ":" ^ Base.logical_name n, stem = Base.load_stem n, key = input_key n}
-          val modules = if check_only then fn () => ()
-                        else Modules.local_module_store token root tc {deps = map dep action_deps, loads = loads}
-                               {need = module_need, written = module_written}
+          val missing = if check_only then []
+                        else Modules.missing_module_keys root tc {deps = map dep action_deps, loads = loads}
+          val _ = List.app (fn (name, key) =>
+                    send "module_need" [Status.json_string_field "key" key, Status.json_string_field "name" name]) missing
+          fun modules () =
+            List.app (fn (key, path) =>
+              send "module_written" [Status.json_string_field "key" key, Status.json_string_field "path" path])
+              (Modules.stored_module_keys tc missing)
           fun tool_dir dir =
             let
               val deps_key = Proof.dependency_input_context_key toolchain_key plan keys node
@@ -287,7 +280,7 @@ local
                      (Modules.tool_cache_listing dir))))]
             end
           val tools = Option.map tool_dir tool_cache
-        in fn () => (check (); Option.app (fn publish => publish ()) tools; check (); modules ()) end
+        in fn () => (Option.app (fn publish => publish ()) tools; modules ()) end
       fun plain () =
         let
           val heap_key = Proof.dependency_context_key project toolchain_key plan keys node
@@ -311,26 +304,23 @@ local
                    | NONE => e)
             | script_failure e = e
           (* The checks after the child exits send deps_loaded before its outputs install. *)
-          fun ran () = (check (); if Storage.file_exists marker then loaded heap_key else ())
+          fun ran () = if Storage.file_exists marker then loaded heap_key else ()
           val metadata =
-            LocalBuild.run_theory_action_checkpoints ran token (fn () => ()) observe NONE NONE NONE false policy
+            LocalBuild.run_theory_action_checkpoints ran (fn () => ()) observe NONE NONE NONE false policy
               tc root checkpoint_root context action {original_source = source, script_source = source} checkpoints
             handle e => (ran (); raise script_failure e)
           val _ = if Proof.checkpoint_saves_enabled policy
                   then Proof.remove_failed_prefix_checkpoints (#theorem_checkpoints checkpoints) else ()
-          val _ = check ()
           val published = if check_only then NONE else SOME (publish stage metadata)
-          val _ = LocalBuild.finish_theory check project plan node action policy metadata
+          val _ = LocalBuild.finish_theory project plan node action policy metadata
         in
           finish_aux (); published
         end
       fun success () =
         let
           val _ = restore_deps ()
-          val _ = check ()
           val _ = if check_only then ()
-                  else Base.claim_extra_outputs check project plan node (Base.source_extra_output_paths plan node)
-          val _ = check ()
+                  else Base.claim_extra_outputs project plan node (Base.source_extra_output_paths plan node)
           val _ = if check_only then () else Base.remove_file (Cache.metadata_path project node)
           (* An entry that names a fixed .dat path or whose parents differ or cannot be
              read fails every retry; drop it and rebuild, as the local build does. *)
@@ -361,7 +351,6 @@ local
             let val hol_export = getOpt (Option.map #2 (List.find (fn (name, _) => name = "holexport") phases), 0)
             in output_fields manifest (Option.map (fn ms => LargeInt.min (4294967295, ms + hol_export)) export_ms) end
           val outputs = Option.map fields published
-          val _ = check ()
           val _ =
             if check_only then ()
             else Actions.write_metadata false policy built_timeout project plan keys key toolchain_key node
@@ -384,21 +373,20 @@ local
               end
       fun report_failure (e as Wire.EventOutput _) = raise e
         | report_failure e =
-        case (check (); e) handle stopped => stopped of
-            Cancelled => (send "abandoned" [Status.json_string_field "why" "cancelled"]; 3)
-          | _ =>
-              let val (failure, detail) = classify e
-                  val code = Failure.failure_exit_code failure
-                  val missing = case failure of Failure.InputMissing keys => keys | _ => []
-              in
-                if code = 1 orelse code = 2 then send_verdict (observed_phases ()) (SOME failure) detail else ();
-                send "failed"
-                  [Status.json_string_field "kind" (kind failure),
-                   Status.json_string_field "detail" detail,
-                   Wire.field "missing" (Wire.array (map Wire.string missing)),
-                   Wire.field "memory_cause" (Wire.nullable Wire.string (!Diagnostics.memory_cause))];
-                code
-              end
+        if !interrupted then 3
+        else
+          let val (failure, detail) = classify e
+              val code = Failure.failure_exit_code failure
+              val missing = case failure of Failure.InputMissing keys => keys | _ => []
+          in
+            if code = 1 orelse code = 2 then send_verdict (observed_phases ()) (SOME failure) detail else ();
+            send "failed"
+              [Status.json_string_field "kind" (kind failure),
+               Status.json_string_field "detail" detail,
+               Wire.field "missing" (Wire.array (map Wire.string missing)),
+               Wire.field "memory_cause" (Wire.nullable Wire.string (!Diagnostics.memory_cause))];
+            code
+          end
     in
       lock_theory node (fn () => success () handle e => report_failure e)
     end
@@ -409,7 +397,7 @@ fun reject msg =
    HolbuildCommandSummary.exit_code := 4;
    OS.Process.exit (RunCall.unsafeCast (4 : int)))
 
-fun run holdir maxheap jobs args =
+fun run interrupted holdir maxheap jobs args =
   let
     val (event_fd, args) =
       Options.split_value "--event-fd" "--event-fd requires N" (SOME o fd "--event-fd") NONE args
@@ -422,38 +410,27 @@ fun run holdir maxheap jobs args =
       (event emit "failed" [Status.json_string_field "kind" classification, Status.json_string_field "detail" detail,
                             Wire.field "missing" "[]", Wire.field "memory_cause" "null"];
        code)
-    val cancelled = ref false
-    fun check () = if !cancelled then raise Cancelled else ()
-    (* SIGTERM or SIGINT cancels the run: running children are stopped and
-       no new one starts. *)
-    fun cancel _ = (cancelled := true; HolbuildToolchain.cleanup_active_children ())
     val code = (Wire.with_events event_fd (fn emit =>
-      HolbuildProcessGroup.with_cancellation_token (fn token =>
       (let
-         val _ = Signal.signal (Posix.Signal.term, Signal.SIG_HANDLE cancel)
-         val _ = Signal.signal (Posix.Signal.int, Signal.SIG_HANDLE cancel)
          val start = Time.now ()
          val request = parse args
          val holdir = case holdir of SOME _ => holdir | NONE => raise Options.Error "run-theory requires --holdir"
-         val tc = HolbuildCliMachinePlan.toolchain check holdir maxheap jobs (#flags request)
+         val tc = HolbuildCliMachinePlan.toolchain holdir maxheap jobs (#flags request)
          val context = Cache.toolchain_base_context tc
          val parsed = HolbuildCliBuildOptions.split_flags (#flags request @ [#target request])
          val result = ref 3
          fun execute_plan project options plan key keys =
-           result := execute emit check (SOME token) request tc start context options project plan key keys
+           result := execute emit interrupted request tc start context options project plan key keys
        in
          HolbuildCliBuild.prebuild
-           (HolbuildCliBuild.UsePlan {check = check, run = execute_plan,
+           (HolbuildCliBuild.UsePlan {run = execute_plan,
              checkpoint_targets = fn targets => if #checkpoint_target request then targets else []}) tc jobs parsed;
          !result
        end
        handle e as Wire.EventOutput _ => raise e
-            | e =>
-                case (check (); e) handle stopped => stopped of
-                    Cancelled => (event emit "abandoned" [Status.json_string_field "why" "cancelled"]; 3)
-                  | Options.Error msg => report emit "rejected" msg 4
-                  | Plan.UnknownTarget unknown => report emit "rejected" (Plan.unknown_target_message unknown) 4
-                  | e => report emit "infra" (Schedule.build_error_message e) 3)))
+            | Options.Error msg => report emit "rejected" msg 4
+            | Plan.UnknownTarget unknown => report emit "rejected" (Plan.unknown_target_message unknown) 4
+            | e => report emit "infra" (Schedule.build_error_message e) 3))
       handle Wire.EventOutput e =>
         (Status.message_stderr ("holbuild: event stream: " ^ General.exnMessage e ^ "\n"); 3))
   in

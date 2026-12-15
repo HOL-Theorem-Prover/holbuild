@@ -161,8 +161,10 @@ fun check_machine_path_operands groups =
   in List.app check groups end
 
 (* A separate option operand can look like the command. An explicit command
-   later on disambiguates it, as does writing the operand with "=". *)
-fun missing_machine_operand groups remaining args =
+   later on disambiguates it, as does writing the operand with "=".  Each of
+   INPUTS starts with the options before the command: the raw arguments, and
+   those left after the cooperation options, which are parsed first. *)
+fun missing_machine_operand groups remaining inputs =
   let
     fun candidate [_, command] = machine_command command
       | candidate _ = false
@@ -175,7 +177,8 @@ fun missing_machine_operand groups remaining args =
     val explicit = case remaining of command :: _ => List.exists (fn name => name = command) HolbuildNames.command_names
                                    | [] => false
   in
-    if explicit orelse not (List.exists candidate groups) then NONE else leading args
+    if explicit orelse not (List.exists candidate groups) then NONE
+    else Option.join (List.find isSome (map leading inputs))
   end
 
 fun configure_cooperation dir budget_mb charge_mb maxheap =

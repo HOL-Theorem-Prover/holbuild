@@ -1010,7 +1010,7 @@ fun observing_script_failure observe run =
     (run () before script_failure := previous) handle e => (script_failure := previous; raise e)
   end
 
-fun run_theory_action_once check_cancelled token observe_child observe_checked early_failure speculative_log cache_allowed policy tc root checkpoint_root base_context (point : failed_point_resume option) (action : Base.theory_action)
+fun run_theory_action_once check_cancelled observe_child observe_checked early_failure speculative_log cache_allowed policy tc root checkpoint_root base_context (point : failed_point_resume option) (action : Base.theory_action)
       {original_source, script_source = source_text} boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations =
   let
     val _ = check_cancelled ()
@@ -1402,7 +1402,7 @@ fun run_theory_action_once check_cancelled token observe_child observe_checked e
             val observation = ref TheoryCache.unstarted_child
             val _ = track_child observation
             fun run ready =
-              TheoryCache.run_hol_files_to_log_with_failure token ready observation tc
+              TheoryCache.run_hol_files_to_log_with_failure ready observation tc
               (TheoryCache.source_load_context (ProofSetup.checkpoint_target_enabled policy)
                  (if List.exists (fn file => file = preload) (#files run_spec) then "cold"
                   else if TheoryCache.hol_context_path (#context run_spec) = deps_loaded then "deps"
@@ -1524,12 +1524,12 @@ fun run_theory_action_once check_cancelled token observe_child observe_checked e
       end
   end
 
-fun run_theory_action check_cancelled token observe_child observe_checked early_failure speculative_log cache_allowed policy
+fun run_theory_action check_cancelled observe_child observe_checked early_failure speculative_log cache_allowed policy
                       tc root checkpoint_root base_context (point : failed_point_resume option) action
                       sources boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations =
   let
     fun run point =
-      run_theory_action_once check_cancelled token observe_child observe_checked early_failure speculative_log cache_allowed policy
+      run_theory_action_once check_cancelled observe_child observe_checked early_failure speculative_log cache_allowed policy
         tc root checkpoint_root base_context point action
         sources boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations
     fun usable ({start, chain, timeouts, source_name_key, continuation_ok} : failed_point_resume) =

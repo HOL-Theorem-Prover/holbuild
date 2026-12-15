@@ -84,14 +84,12 @@ fun with_held_lock lock f =
 
 fun with_lock project command f = with_held_lock (acquire project command) f
 
-fun with_machine_plan project check prepare run =
+fun with_machine_plan project prepare run =
   let
     val path = project_lock_path project
-    fun shared () = Lock.try_acquire_shared_path {path = path, obsolete_kind = SOME "project"}
-    fun planner () = Lock.try_acquire_path {path = path ^ ".plan", obsolete_kind = NONE}
-    val (lock, plan) = Lock.with_lock_wait planner check (fn _ =>
+    val (lock, plan) = Lock.with_exclusive_path_wait {path = path ^ ".plan"} (fn () =>
       let
-        val lock = Lock.acquire_wait shared check
+        val lock = Lock.acquire_shared_path_wait {path = path}
         fun require_exclusive () =
           if Lock.try_exclusive lock then ()
           else raise Error "cannot change project files while another machine command holds the project lock"

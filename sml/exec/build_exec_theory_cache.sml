@@ -192,7 +192,7 @@ fun admission_since (count_before, ms_before) =
 
 exception PreloadUnavailable
 
-fun run_hol_files_to_log_prepared {token, wait, on_lease, child_time, tools, scratch, ready, missing_loads}
+fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, ready, missing_loads}
                                      (observation : child_observation ref)
                                      tc oom_score stage workdir prepare log_name current_log error_message =
   let
@@ -235,7 +235,7 @@ fun run_hol_files_to_log_prepared {token, wait, on_lease, child_time, tools, scr
         ["--holstate", hol_context_path context] @ map (hol_run_file_arg workdir) files
       end
     val status =
-      (case HolbuildToolchain.run_scored_in_dir_to_file_prepared {token = token, wait = wait} on_lease
+      (case HolbuildToolchain.run_scored_in_dir_to_file_prepared token on_lease
               HolbuildHolSharedCache.note_hol_start [Base.statement_error_env ^ "=1"] (SOME oom_score) workdir argv log of
            SOME status => status
          | NONE => raise PreloadUnavailable)
@@ -257,14 +257,14 @@ fun run_hol_files_to_log_prepared {token, wait, on_lease, child_time, tools, scr
         ([error_message] @ exit_detail status log @ [child_log_detail detail_log]))
   end
 
-fun run_hol_files_to_log_with_failure token ready observation tc load_context oom_score stage workdir context files log_name current_log error_message =
+fun run_hol_files_to_log_with_failure ready observation tc load_context oom_score stage workdir context files log_name current_log error_message =
   run_hol_files_to_log_prepared
-    {token = token, wait = true, on_lease = fn _ => (), child_time = fn (started, ended) => ended - started,
+    {token = NONE, on_lease = fn _ => (), child_time = fn (started, ended) => ended - started,
      tools = !tool_cache_dir, scratch = !scratch_input_paths, ready = ready,
      missing_loads = !Base.report_missing_loads}
     observation tc oom_score stage workdir (fn () => (load_context, context, files)) log_name current_log error_message
 
-val run_hol_files_to_log = run_hol_files_to_log_with_failure NONE NONE
+val run_hol_files_to_log = run_hol_files_to_log_with_failure NONE
 
 fun toolchain_base_context tc = HolState (HolbuildToolchain.base_state tc)
 
@@ -1212,7 +1212,7 @@ fun install_cache_entry {theory_blob, sml_text, object, refresh} input_key subje
     {proof_timeout = proof_timeout, sml_text = text}
   end
 
-fun materialize_theory_cache check keep_checkpoints allow_timeout_discrepancy project plan input_key requested_timeout require_trace node =
+fun materialize_theory_cache keep_checkpoints allow_timeout_discrepancy project plan input_key requested_timeout require_trace node =
   let
     val root = cache_root ()
     val subject = Base.logical_name node
@@ -1224,8 +1224,7 @@ fun materialize_theory_cache check keep_checkpoints allow_timeout_discrepancy pr
     val {sig_path, sml_path, data_path, ...} = Base.theory_outputs node
     val copy_blob = install_blob (HolbuildCache.fetch_blob root)
     val extra_output_paths = Base.source_extra_output_paths plan node
-    val _ = Base.claim_extra_outputs check project plan node extra_output_paths
-    val _ = check ()
+    val _ = Base.claim_extra_outputs project plan node extra_output_paths
     fun install_extra (declaration, hash) =
       let val destination = HolbuildBuildPlan.extra_output_path node declaration
       in
@@ -1235,25 +1234,26 @@ fun materialize_theory_cache check keep_checkpoints allow_timeout_discrepancy pr
         else raise Base.Error ("cache blob missing or corrupt: " ^ hash)
       end
     fun write_manifests metadata =
-      (Base.record_materialized_extra_outputs check project node extra_output_paths;
+      (Base.record_materialized_extra_outputs project node extra_output_paths;
        write_local_theory_manifests plan node metadata)
-    val {proof_timeout, ...} = (install_cache_entry
-           {theory_blob = install_blob (HolbuildCache.restore_blob root),
-            sml_text = fn hash => fn dst => (copy_blob hash dst; Base.read_text dst),
-            object = fn path => Base.link_or_copy_file path (Base.hfs_remapped_path path),
-            refresh = fn () => HolbuildCache.touch_action root input_key}
-           input_key subject entry
-           {outputs = {sig_path = sig_path, sml_path = sml_path, data_path = data_path},
-            install_extra = install_extra,
-            write_manifests = write_manifests}
-      handle e as NonportableTheorySml _ => raise e
-           | e => (remove_failed_cache_outputs keep_checkpoints project node; raise e))
   in
-    CacheRestored {proof_timeout = proof_timeout, manifest_text = #manifest_text entry}
+    CacheRestored
+      {proof_timeout =
+         #proof_timeout
+           (install_cache_entry
+              {theory_blob = install_blob (HolbuildCache.restore_blob root),
+               sml_text = fn hash => fn dst => (copy_blob hash dst; Base.read_text dst),
+               object = fn path => Base.link_or_copy_file path (Base.hfs_remapped_path path),
+               refresh = fn () => HolbuildCache.touch_action root input_key}
+              input_key subject entry
+              {outputs = {sig_path = sig_path, sml_path = sml_path, data_path = data_path},
+               install_extra = install_extra,
+               write_manifests = write_manifests}),
+       manifest_text = #manifest_text entry}
   end
   handle Base.Error "cache entry not found" => CacheMiss
        | e as NonportableTheorySml _ => raise e
-       | e => (check ();
+       | e => (remove_failed_cache_outputs keep_checkpoints project node;
                cache_trace ("cache miss: " ^ Base.logical_name node ^ " " ^
                             cache_key_role ^ "=" ^ input_key ^
                             " (" ^ General.exnMessage e ^ ")");
