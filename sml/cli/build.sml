@@ -5,6 +5,7 @@ structure Options = HolbuildCliOptions
 structure BuildOptions = HolbuildCliBuildOptions
 structure Project = HolbuildCliProjectContext
 structure BP = HolbuildBuildPlan
+structure RunClient = HolbuildBuildExecRemoteClient
 exception Error = Options.Error
 
 val time = HolbuildToolchain.time_phase
@@ -53,6 +54,8 @@ datatype build_mode =
   | ExportActionSpecs of {upload : bool}
   | RunAction of HolbuildCliRunAction.mode
   | UsePlan of {checkpoint_targets : string list -> string list,
+                run_targets : {staged : (HolbuildSourceIndex.t -> string list) option,
+                               empty : HolbuildProject.t -> unit} option,
                 run : HolbuildProject.t -> HolbuildBuildExecProofSetup.build_options -> BP.t -> string ->
                       (string, string) Binarymap.dict -> unit}
   | RemoteExec of HolbuildRemoteBuild.request
@@ -198,7 +201,7 @@ fun run_once mode tc cli_jobs prepared
         | _ => Project.prepare_source_index "build" resolution project
     fun entry_plan index make_plan =
       if proof_steps then explicit_entry_plan project index make_plan else NONE
-    fun prepare_plan {index, components} =
+    fun prepare_plan targets {index, components} =
       let
         val {targets, plan} = Project.prepare_targets resolution components (#holdir tc) project index targets
         val entry_plan = entry_plan index (plan_entries tc components index)
@@ -340,7 +343,7 @@ fun run_once mode tc cli_jobs prepared
           let
             val _ = say ("full (" ^ reason ^ ")")
             val members = HolbuildPlanRecord.member_kinds graph
-            fun prepare () = with_options (prepare_plan (Project.prepare_source_index "build" resolution project))
+            fun prepare () = with_options (prepare_plan targets (Project.prepare_source_index "build" resolution project))
             val initial = prepare ()
             val (planned as ({index, targets, plan, toolchain_key, ...}, _, keys), members, plan_runs) =
               if probes_may_follow andalso generator_ran () then
@@ -425,7 +428,7 @@ fun run_once mode tc cli_jobs prepared
     val prepared_or_watch = Option.isSome prepared orelse watch
     val use_prepared = prepared_or_watch andalso not probes_may_follow
     fun plan_build_with defer_write =
-      with_unreachable_warning (if use_prepared then with_options (prepare_plan (prepared_sources ()))
+      with_unreachable_warning (if use_prepared then with_options (prepare_plan targets (prepared_sources ()))
                                 else plan_with_record defer_write false)
     fun plan_after_source_owners defer_write build_owners
           (initial as ({index, entry_plan, plan, components, toolchain_key, ...} : HolbuildRemoteBuild.planned,
@@ -440,7 +443,7 @@ fun run_once mode tc cli_jobs prepared
             | NONE => false
       in
         (if rebuilt then with_unreachable_warning
-           (if use_prepared then with_options (prepare_plan (Project.prepare_source_index "build" resolution project))
+           (if use_prepared then with_options (prepare_plan targets (Project.prepare_source_index "build" resolution project))
             else plan_with_record defer_write true)
          else initial, rebuilt)
       end
@@ -498,14 +501,30 @@ fun run_once mode tc cli_jobs prepared
         in SOME {options = options, plan = plan, toolchain_key = toolchain_key} end
   in
     case mode of
-        UsePlan {run, ...} =>
-          HolbuildProjectLock.with_machine_plan project
-            (fn () =>
-              let
-                val _ = reset_extra_output_roots ()
-                val (planned, options, keys) = plan_build_with false
-              in (planned, options, keys ()) end)
-            (fn ({plan, toolchain_key, ...}, options, keys) => run project options plan toolchain_key keys)
+        UsePlan {run_targets, run, ...} =>
+          let
+            fun finish (({plan, toolchain_key, ...} : HolbuildRemoteBuild.planned), options, keys) =
+              let val keys = keys ()
+              in fn () => run project options plan toolchain_key keys end
+            fun plan_targets () =
+              (reset_extra_output_roots (); finish (plan_build_with false))
+            fun prepare () =
+              case run_targets of
+                  NONE => plan_targets ()
+                | SOME {staged = NONE, empty} =>
+                    if null targets then fn () => empty project else plan_targets ()
+                | SOME {staged = SOME select, empty} =>
+                    let
+                      val _ = reset_extra_output_roots ()
+                      val sources = prepared_sources ()
+                      val selected = BP.unique_strings (targets @ select (#index sources))
+                    in
+                      if null selected then fn () => empty project
+                      else finish (with_options (prepare_plan selected sources))
+                    end
+          in
+            HolbuildProjectLock.with_machine_plan project prepare (fn complete => complete ())
+          end
       | ExportActionSpecs {upload} =>
           with_build_lock "action-spec" (export_action_specs upload)
       | RunAction (HolbuildCliRunAction.Export request) =>
@@ -535,16 +554,47 @@ fun machine_plan_command json holdir maxheap jobs args =
   let
     val _ = if json then () else raise Error "plan requires --json"
     val _ = if isSome maxheap then raise Error "plan does not accept --max-heap" else ()
+    fun parse (contexts, loads, stages) (flag, _, _) =
+      let fun read f = Options.read_operand (flag ^ " requires a value") f
+      in
+        case flag of
+            "--context" => read (fn value => (value :: contexts, loads, stages))
+          | "--load" => read (fn value => (contexts, value :: loads, stages))
+          | "--stage" => read (fn value => (contexts, loads, value :: stages))
+          | _ => Options.Keep (contexts, loads, stages)
+      end
+    val ((contexts, loads, stages), args) = Options.split_options parse ([], [], []) args
     val (flags, targets) = HolbuildCliMachinePlan.build_flags args
     val _ = List.app (fn target => if String.isPrefix "-" target then
                raise Error ("unknown plan option: " ^ target) else ()) targets
-    val parsed = BuildOptions.split_flags (flags @ targets)
+    val run_mode = not (null contexts andalso null loads andalso null stages)
+    val _ = if run_mode andalso not (null targets) then
+              raise Error "plan cannot combine positional targets with --context, --load or --stage"
+            else ()
+    val (options, _) = BuildOptions.split_flags flags
   in
     HolbuildMachineOutput.with_events 1 (fn emit =>
-      let val tc = HolbuildCliMachinePlan.toolchain holdir NONE flags
-          fun write project options plan key keys =
-            emit (HolbuildCliMachinePlan.render tc project options plan key keys)
-      in prebuild (UsePlan {checkpoint_targets = fn targets => targets, run = write}) tc jobs parsed end)
+      let
+        val tc = HolbuildCliMachinePlan.toolchain holdir NONE flags
+        val theories = RunClient.toolchain_theories (#holdir tc)
+        fun write project key planned =
+          emit (HolbuildCliMachinePlan.render tc theories project key planned)
+        fun run project options plan key keys = write project key (SOME (options, plan, keys))
+        fun empty project = write project (HolbuildToolchain.toolchain_key tc) NONE
+        val (run_targets, targets) =
+          if run_mode then
+            let
+              val selection = RunClient.run_selection "plan" (#holdir tc) (fn () => theories)
+                                {contexts = rev contexts, loads = rev loads, stages = rev stages}
+            in
+              (SOME {staged = RunClient.run_stage_targets selection, empty = empty},
+               RunClient.run_planning_targets selection)
+            end
+          else (NONE, targets)
+      in
+        prebuild (UsePlan {checkpoint_targets = fn targets => targets, run_targets = run_targets, run = run})
+          tc jobs (options, targets)
+      end)
   end
 
 fun action_spec_command tc cli_jobs args =
@@ -568,16 +618,17 @@ fun run_action_command tc cli_jobs args =
       case mode of HolbuildCliRunAction.Export request => request
                  | HolbuildCliRunAction.Remote {request, ...} => request
   in
-    if null (#stages request) then prebuild (RunAction mode) tc cli_jobs (flags, targets)
-    else
-      let
-        val project = Project.load ()
-        val {index, components} = Project.prepare_source_index "run-action" (Project.resolution_for_toolchain tc) project
-        val targets = BP.unique_strings (targets @ HolbuildBuildExecRemoteClient.run_stage_targets request index)
-      in
-        run_once (RunAction mode) tc cli_jobs (SOME {project = project, index = index, components = components})
-          (flags, targets)
-      end
+    case RunClient.run_stage_targets (#selection request) of
+        NONE => prebuild (RunAction mode) tc cli_jobs (flags, targets)
+      | SOME select =>
+          let
+            val project = Project.load ()
+            val {index, components} = Project.prepare_source_index "run-action" (Project.resolution_for_toolchain tc) project
+            val targets = BP.unique_strings (targets @ select index)
+          in
+            run_once (RunAction mode) tc cli_jobs (SOME {project = project, index = index, components = components})
+              (flags, targets)
+          end
   end
 
 fun build_iteration_error_message exn =

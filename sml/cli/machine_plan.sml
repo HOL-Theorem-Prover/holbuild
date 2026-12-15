@@ -1,8 +1,9 @@
 structure HolbuildCliMachinePlan : sig
   val build_flags : string list -> string list * string list
   val toolchain : string option -> int option -> string list -> HolbuildToolchain.t
-  val render : HolbuildToolchain.t -> HolbuildProject.t -> HolbuildBuildExecProofSetup.build_options ->
-               HolbuildBuildPlan.t -> string -> (string, string) Binarymap.dict -> string
+  val render : HolbuildToolchain.t -> string list -> HolbuildProject.t -> string ->
+               (HolbuildBuildExecProofSetup.build_options * HolbuildBuildPlan.t *
+                (string, string) Binarymap.dict) option -> string
 end =
 struct
 local
@@ -89,13 +90,11 @@ fun toolchain holdir maxheap flags =
     HolbuildCliProjectContext.toolchain_using acquire (HolbuildCliProjectContext.command_kernel flags) maxheap
   end
 
-fun render tc project options plan exact_key keys =
+local
+fun render_nodes tc project options plan theory_key keys =
   let
     val root = Base.project_artifact_root project
     val source_root = #root project
-    val resolution = HolbuildCliProjectContext.resolution_for_toolchain tc
-    val {git, rev} = hol_pin resolution project
-    val theory_key = HolbuildRemoteBuild.action_toolchain_key tc exact_key
     val config = Actions.build_config_lines_for_node options project
     val pipeline = LocalBuild.pipeline_enabled options andalso LocalBuild.has_context_tactics tc
     val all = Plan.selected_nodes plan
@@ -163,6 +162,17 @@ fun render tc project options plan exact_key keys =
     val _ =
       if length ids = length (Base.unique_strings ids) then ()
       else raise Options.Error "plan cannot represent theories with duplicate names"
+  in map node_json theories end
+in
+
+fun render tc theories project exact_key planned =
+  let
+    val resolution = HolbuildCliProjectContext.resolution_for_toolchain tc
+    val {git, rev} = hol_pin resolution project
+    val theory_key = HolbuildRemoteBuild.action_toolchain_key tc exact_key
+    val nodes =
+      case planned of NONE => []
+                    | SOME (options, plan, keys) => render_nodes tc project options plan theory_key keys
   in
     Schema.object
       [JSON.json_int_field "api_version" 1,
@@ -173,9 +183,11 @@ fun render tc project options plan exact_key keys =
           JSON.json_string_field "kernel" (TC.kernel_variant_name (#kernel_variant tc)),
           JSON.json_string_field "theory_key" theory_key,
           JSON.json_string_field "exact_key" exact_key,
-          JSON.json_string_field "base_state" (TC.file_hash (TC.base_state tc))],
-       Schema.field "nodes" (Schema.array (map node_json theories))]
+          JSON.json_string_field "base_state" (TC.file_hash (TC.base_state tc)),
+          Schema.field "theories" (Schema.array (map Schema.string theories))],
+       Schema.field "nodes" (Schema.array nodes)]
   end
 
+end
 end
 end

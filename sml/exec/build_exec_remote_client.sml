@@ -1171,19 +1171,23 @@ datatype check_start = BaseStart | DepsStart of {theory : string, load_target : 
 type fingerprint_check =
   {targets : {package : string option, logical : string} list, start : check_start}
 
+type run_selection = {contexts : run_context list, loads : run_load list, stages : run_context list}
+
 type run_request =
-  {contexts : run_context list, script : string, supports : string list,
-   loads : run_load list, outputs : string list, timeout : int option, closure : bool, streams : bool,
-   stages : run_context list, check : fingerprint_check option}
+  {selection : run_selection, script : string, supports : string list,
+   outputs : string list, timeout : int option, closure : bool, streams : bool,
+   check : fingerprint_check option}
 
 datatype resolved_context = ToolchainContext of string | PlannedContext of HolbuildBuildPlan.node
 
 type run = {name : string, context : string, run_key : string}
 
-fun run_token what text =
+fun token command what text =
   if text <> "" andalso not (CharVector.exists (fn c => Char.isSpace c orelse Char.isCntrl c) text)
   then text
-  else raise Base.Error ("run-action: " ^ what ^ " " ^ HolbuildHash.quote text ^ " is empty or contains whitespace")
+  else raise Base.Error (command ^ ": " ^ what ^ " " ^ HolbuildHash.quote text ^ " is empty or contains whitespace")
+
+val run_token = token "run-action"
 
 fun theory_logical_name name = size name > size "Theory" andalso Base.has_suffix "Theory" name
 
@@ -1202,14 +1206,20 @@ fun toolchain_theories holdir =
     Storage.sort_strings (loop [] before FS.closeDir dir)
   end
 
-fun qualified_name text =
-  case String.fields (fn c => c = #":") text of
-      [logical] => {package = NONE, logical = run_token "name" logical}
-    | [package, logical] =>
-        if package <> "" andalso logical <> "" then
-          {package = SOME (run_token "package" package), logical = run_token "name" logical}
-        else raise Base.Error ("run-action: expected NAME or PACKAGE:NAME, got " ^ HolbuildHash.quote text)
-    | _ => raise Base.Error ("run-action: expected NAME or PACKAGE:NAME, got " ^ HolbuildHash.quote text)
+fun qualified_name_for command text =
+  let
+    fun invalid () = raise Base.Error (command ^ ": expected NAME or PACKAGE:NAME, got " ^ HolbuildHash.quote text)
+  in
+    case String.fields (fn c => c = #":") text of
+        [logical] => {package = NONE, logical = token command "name" logical}
+      | [package, logical] =>
+          if package <> "" andalso logical <> "" then
+            {package = SOME (token command "package" package), logical = token command "name" logical}
+          else invalid ()
+      | _ => invalid ()
+  end
+
+val qualified_name = qualified_name_for "run-action"
 
 fun output_name text =
   if text = "KEY" orelse text = "CONTEXT" orelse text = "LOG" then
@@ -1220,10 +1230,11 @@ fun output_name text =
   else raise Base.Error ("run-action: output name " ^ HolbuildHash.quote text ^
                     " must be letters, digits, '.', '_' and '-', not starting with '.'")
 
-fun run_request holdir {targets, script, supports, loads, outputs, timeout, closure, streams, stages} : run_request =
+fun run_selection command holdir theories {contexts, loads, stages} : run_selection =
   let
+    val qualified_name = qualified_name_for command
     fun context target =
-      if target = "hol:*" then map HolContext (toolchain_theories holdir)
+      if target = "hol:*" then map HolContext (theories ())
       else
         case qualified_name target of
             name as {package = SOME "hol", logical} =>
@@ -1244,37 +1255,49 @@ fun run_request holdir {targets, script, supports, loads, outputs, timeout, clos
           name as {package = NONE, logical} =>
             if sigobj_has holdir logical then ToolchainLoad logical else PlannedLoad name
         | name => PlannedLoad name
-    val outputs = map output_name outputs
-    val contexts = List.concat (map context targets)
+    val contexts = List.concat (map context contexts)
   in
     if not (null stages) andalso contexts <> [HolContext "boolTheory"] then
-      raise Base.Error "run-action: --stage requires the single context hol:bool"
-    else if null targets then raise Base.Error "run-action: name at least one TARGET"
+      raise Base.Error (command ^ ": --stage requires the single context hol:bool")
+    else
+      {contexts = contexts, loads = map load loads, stages = map stage stages}
+  end
+
+fun run_request holdir {targets, script, supports, loads, outputs, timeout, closure, streams, stages} : run_request =
+  let
+    val outputs = map output_name outputs
+    val selection = run_selection "run-action" holdir (fn () => toolchain_theories holdir)
+                      {contexts = targets, loads = loads, stages = stages}
+  in
+    if null targets then raise Base.Error "run-action: name at least one TARGET"
     else if streams andalso not (null outputs) then raise Base.Error "run-action: --streams declares no outputs"
     else if not streams andalso null outputs then raise Base.Error "run-action: declare at least one --output"
     else if length (Base.unique_strings outputs) <> length outputs then raise Base.Error "run-action: an --output is declared twice"
     else
-      {contexts = contexts, script = script, supports = supports,
-       loads = map load loads, outputs = Storage.sort_strings outputs, timeout = timeout,
-       closure = closure, streams = streams, stages = map stage stages, check = NONE}
+      {selection = selection, script = script, supports = supports, outputs = Storage.sort_strings outputs,
+       timeout = timeout, closure = closure, streams = streams, check = NONE}
   end
 
 fun fingerprint_request {script, supports, loads, targets, start, streams} : run_request =
-  {contexts = [HolContext "boolTheory"], script = script, supports = supports,
-   loads = map (PlannedLoad o qualified_name) loads,
-   outputs = if streams then [] else ["fingerprints", "report"],
-   timeout = NONE, closure = false, streams = streams, stages = [],
+  {selection = {contexts = [HolContext "boolTheory"], loads = map (PlannedLoad o qualified_name) loads, stages = []},
+   script = script, supports = supports, outputs = if streams then [] else ["fingerprints", "report"],
+   timeout = NONE, closure = false, streams = streams,
    check = SOME {targets = map qualified_name targets, start = start}}
 
-fun run_stage_targets ({stages, ...} : run_request) (index : HolbuildSourceIndex.t) =
-  List.mapPartial (fn HolContext _ => NONE
-    | ProjectContext {package, logical} =>
+fun run_stage_targets ({stages, ...} : run_selection) =
+  let
+    val projects = List.mapPartial (fn HolContext _ => NONE | ProjectContext name => SOME name) stages
+    fun select (index : HolbuildSourceIndex.t) =
+      List.mapPartial (fn {package, logical} =>
         if List.exists (fn source => HolbuildNames.is_theory_source source andalso
              #logical_name source = logical andalso
              (case package of NONE => true | SOME name => #package source = name)) index
-        then SOME logical else NONE) stages
+        then SOME logical else NONE) projects
+  in
+    if null projects then NONE else SOME select
+  end
 
-fun run_planning_targets ({contexts, loads, ...} : run_request) =
+fun run_planning_targets ({contexts, loads, ...} : run_selection) =
   Base.unique_strings
     (List.mapPartial (fn ProjectContext {logical, ...} => SOME logical | HolContext _ => NONE) contexts @
      List.mapPartial (fn PlannedLoad {logical, ...} => SOME logical | ToolchainLoad _ => NONE) loads)
@@ -1358,7 +1381,7 @@ fun run_already_done remote run_key outputs =
    refused, and EXPORT returns it among the refused.  PLANNED is the plan of
    the request's run_planning_targets, NONE when it has none. *)
 fun plan_runs tc project planned jobs {keep_specs}
-              ({contexts, script, supports, loads, outputs, timeout, closure, streams, stages, check} : run_request) =
+              ({selection = {contexts, loads, stages}, script, supports, outputs, timeout, closure, streams, check} : run_request) =
   let
     val remote =
       case HolbuildRemoteCacheConfig.url () of

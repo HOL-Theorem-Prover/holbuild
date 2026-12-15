@@ -48,7 +48,10 @@ fun command name : command =
                  build_cache_flags,
          valued = build_cache_valued @ remote_valued @ [("--priority", Nothing), ("--batch-deadline", Nothing), ("--attach", Nothing)],
          operands = Targets}
-    | "plan" => {flags = theory_run_flags, valued = theory_run_valued, operands = Targets}
+    | "plan" =>
+        {flags = theory_run_flags,
+         valued = theory_run_valued @ [("--context", Theories), ("--load", Targets), ("--stage", Theories)],
+         operands = Targets}
     | "run-theory" =>
         {flags = ["--checkpoint-target", "--force=theory", "--allow-cache-timeout-discrepancy"] @ theory_run_flags,
          valued = theory_run_valued @ [("--target", Theories), ("--input-key", Nothing),
