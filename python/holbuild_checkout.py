@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import re
 import shutil
 import stat
 from collections.abc import Generator, Mapping, Sequence
@@ -24,11 +23,6 @@ __all__ = [
 ]
 
 _FORMAT = "holbuild-resubmit-record-v3"
-_DIGEST = re.compile(r"[0-9a-f]{64}")
-_FINGERPRINT = re.compile(r"[0-9a-f]{64}-[0-9a-f]{64}")
-_RECORD_INT = re.compile(r"[0-9]{1,9}")
-_STAMP_ID = re.compile(r"(?:0|[1-9A-F][0-9A-F]{0,15})")
-_STAMP_TIME = re.compile(r"~?[0-9]+")
 
 
 class _Decline(ValueError):
@@ -41,22 +35,6 @@ def _digest(items: Sequence[str]) -> str:
 
 def _items(text: str) -> list[str]:
     return text.split("\x02") if text else []
-
-
-def _valid_action_target(text: str) -> bool:
-    match tuple(line.split(" ") for line in _items(text)):
-        case (["target", name], ["source", package, path]):
-            target_package, separator, logical = name.partition(":")
-            return bool(
-                separator
-                and target_package
-                and target_package == package
-                and logical
-                and ":" not in logical
-                and path
-            )
-        case _:
-            return False
 
 
 @dataclass(frozen=True)
@@ -147,19 +125,10 @@ class _Stamp:
     @classmethod
     def parse(cls, text: str) -> _Stamp:
         dev, ino, size, mtime, ctime = text.split("\x03")
-        if not (_STAMP_ID.fullmatch(dev) and _STAMP_ID.fullmatch(ino)):
-            raise _Decline("stamp identity")
-        if not (size.isascii() and size.isdecimal()):
-            raise _Decline("stamp size")
-        byte_count = int(size)
-        if byte_count >= 1 << 62:  # Poly/ML's signed 63-bit Int.
-            raise _Decline("stamp size")
-        if not (_STAMP_TIME.fullmatch(mtime) and _STAMP_TIME.fullmatch(ctime)):
-            raise _Decline("stamp time")
         return cls(
             int(dev, 16),
             int(ino, 16),
-            byte_count,
+            int(size),
             int(mtime.replace("~", "-")),
             int(ctime.replace("~", "-")),
         )
@@ -191,12 +160,6 @@ def _open_regular(
         yield stream
 
 
-def _racy(value: str) -> bool:
-    if value not in ("0", "1"):
-        raise _Decline(value)
-    return value == "1"
-
-
 @dataclass(frozen=True)
 class _Invocation:
     cwd: Path
@@ -207,15 +170,6 @@ class _Invocation:
     env_names: tuple[str, ...]
     env: str
     poly_runtime: str
-
-    def runtime_row_valid(self, input_paths: set[str]) -> bool:
-        runtime = Path(self.poly_runtime)
-        return not self.poly_runtime or (
-            runtime.is_absolute()
-            and runtime.name.startswith("libpolyml.so.")
-            and runtime != self.poly
-            and self.poly_runtime in input_paths
-        )
 
     def matches(
         self,
@@ -309,13 +263,6 @@ class _Watch:
     racy: bool
     entries: tuple[str, ...]
 
-    @classmethod
-    def parse(cls, path: str, stamp: str, racy: str, entries: str) -> _Watch:
-        names = tuple(_items(entries))
-        if any(len(name) < 2 or name[0] not in "dDfFlo" for name in names):
-            raise _Decline("watch entry")
-        return cls(Path(path), _Stamp.parse(stamp), _racy(racy), names)
-
     def matches(self, kept: set[Path]) -> bool:
         stamp = _Stamp.read(self.path)
         if not self.path.is_dir():
@@ -402,33 +349,35 @@ class _Record:
         watches: list[_Watch] = []
         files: list[_File] = []
         inputs: list[_File] = []
-        file_paths: set[str] = set()
-        input_paths: set[str] = set()
         input_dirs: list[_Directory] = []
         for line in lines[:-2]:
             match line[:1], line[1:].split("\x01"):
-                case "M", [member, kind] if kind in ("d", "f", "n"):
+                case "M", [member, kind]:
                     members.append(_Member(Path(member), kind))
                 case "D", [directory, stamp, racy, entries]:
-                    watches.append(_Watch.parse(directory, stamp, racy, entries))
-                case (kind, [file, stamp, racy, digest]) if kind in (
-                    "f",
-                    "u",
-                ) and _DIGEST.fullmatch(digest):
-                    (file_paths if kind == "f" else input_paths).add(file)
+                    watches.append(
+                        _Watch(
+                            Path(directory),
+                            _Stamp.parse(stamp),
+                            racy == "1",
+                            tuple(_items(entries)),
+                        )
+                    )
+                case ("f" | "u") as kind, [file, stamp, racy, digest]:
                     (files if kind == "f" else inputs).append(
-                        _File(Path(file), _Stamp.parse(stamp), _racy(racy), digest)
+                        _File(Path(file), _Stamp.parse(stamp), racy == "1", digest)
                     )
                 case "d", [directory, stamp, racy]:
                     input_dirs.append(
-                        _Directory(Path(directory), _Stamp.parse(stamp), _racy(racy))
+                        _Directory(Path(directory), _Stamp.parse(stamp), racy == "1")
                     )
-                case tag, fields if tag in "FITSnapxzCN" and tag and tag not in single:
+                case ("F" | "S" | "n" | "p" | "C" | "N") as tag, fields:
                     single[tag] = fields
+                case "I" | "T" | "a" | "x" | "z" | "b", _:
+                    pass
                 case _:
                     raise _Decline("record entry")
         (fingerprint,) = single["F"]
-        (identity,) = single["I"]
         (cwd, executable, _, poly, argv, env_skip, env_names, env, poly_runtime) = (
             single["C"]
         )
@@ -444,35 +393,9 @@ class _Record:
         )
         (absent, bindings) = single["N"]
         absent_paths = _items(absent)
-        (script, _, _, _, _, _, _) = single["S"]
-        (theory, _) = single["n"]
-        (_, _) = single["a"]
-        (_,) = single["x"]
-        (runtime, _, deps_key, target, _, _, _, _) = single["p"]
-        (hol_stamp, state_stamp, toolchain_racy) = single["T"]
-        (selected, universe) = single["z"]
-        _ = _Stamp.parse(hol_stamp)
-        _ = _Stamp.parse(state_stamp)
-        _ = _racy(toolchain_racy)
-        if not (_RECORD_INT.fullmatch(selected) and _RECORD_INT.fullmatch(universe)):
-            raise _Decline("plan size")
-        identity_hash = hashlib.sha256(
-            os.fsencode("\n".join(_items(identity)))
-        ).hexdigest()
-        if (
-            not _FINGERPRINT.fullmatch(fingerprint)
-            or path.name != f"{fingerprint}-{identity_hash}"
-            or not all(
-                _DIGEST.fullmatch(value) for value in (argv, env, runtime, deps_key)
-            )
-            or not _valid_action_target(target)
-            or single.keys() != set("FITSnapxzCN")
-            or script not in file_paths
-            or not {executable, poly} <= input_paths
-            or not invocation.runtime_row_valid(input_paths)
-            or (poly_runtime and "/etc/ld.so.preload" not in absent_paths)
-        ):
-            raise _Decline("record identity")
+        script, *_ = single["S"]
+        theory, *_ = single["n"]
+        _, _, deps_key, *_ = single["p"]
         return cls(
             CheckoutRecord(path, fingerprint, theory, Path(script), deps_key),
             invocation,
