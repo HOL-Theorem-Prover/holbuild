@@ -59,8 +59,8 @@ TOML
 (cd "$project" && "$HOLBUILD_BIN" context) > "$tmpdir/local-glob.log" 2> "$tmpdir/local-glob.err"
 require_grep "exclude_globs: \*/selftest.sml, src/local/\*" "$tmpdir/local-glob.log"
 local_warning='.holconfig.toml build.exclude glob pattern "src/local/\*" is deprecated; use .holconfig.toml build.exclude_globs instead'
-require_grep "$local_warning" "$tmpdir/local-glob.err"
 if [[ $(grep -c "$local_warning" "$tmpdir/local-glob.err") -ne 1 ]]; then
+  require_grep "$local_warning" "$tmpdir/local-glob.err"
   echo "expected one local build.exclude deprecation warning" >&2
   exit 1
 fi

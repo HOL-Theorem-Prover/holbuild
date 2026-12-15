@@ -9,6 +9,7 @@ structure HolbuildManifestUtil : sig
   val die: string -> 'a
   val fingerprint_manifest: string -> string option
   val forget_checkout_absence: string -> unit
+  val glob_like: string -> bool
   val glob_match: string -> string -> bool
   val int_at: TOML.table -> string list -> IntInf.int option
   val lookup: TOML.table -> TOML.key -> TOMLvalue_dtype.value option
@@ -29,7 +30,7 @@ structure HolbuildManifestUtil : sig
   val required_string_array_field: string -> TOML.table -> string -> string list
   val select_checkout_manifest_in: string -> string option
   val select_manifest_in: string -> string option
-  val split_deprecated_excludes: string -> string list -> string list * string list
+  val build_exclusions: string -> TOML.table option -> string list * string list
   val string_array_field: TOML.table -> string -> string list
   val string_array_field_opt: TOML.table -> string -> string list option
   val string_at: TOML.table -> string list -> string option
@@ -321,20 +322,24 @@ fun path_matches paths globs rel =
   List.exists (fn path => rel = path orelse String.isPrefix (path ^ "/") rel) paths orelse
   List.exists (fn pattern => glob_match pattern rel) globs
 
-fun split_deprecated_excludes context paths =
-  let
-    fun one (path, (excludes, globs)) =
-      if glob_like path then
-        let val path = package_relative_path context path
-        in
-          warn_deprecated_exclude context path;
-          (excludes, path :: globs)
-        end
-      else (concrete_package_relative_path context path :: excludes, globs)
-    val (excludes, globs) = List.foldl one ([], []) paths
-  in
-    (rev excludes, rev globs)
-  end
+fun build_exclusions context NONE = ([], [])
+  | build_exclusions context (SOME build) =
+      let
+        fun one (path, (excludes, globs)) =
+          if glob_like path then
+            let val path = package_relative_path context path
+            in
+              warn_deprecated_exclude context path;
+              (excludes, path :: globs)
+            end
+          else (concrete_package_relative_path context path :: excludes, globs)
+        val (excludes, deprecated_globs) =
+          List.foldl one ([], []) (string_array_field build "exclude")
+        val globs = package_relative_paths (context ^ "_globs")
+                      (string_array_field build "exclude_globs")
+      in
+        (rev excludes, List.revAppend (deprecated_globs, globs))
+      end
 
 fun safe_materialized_dependency_name name =
   size name > 0 andalso name <> "." andalso name <> ".." andalso
