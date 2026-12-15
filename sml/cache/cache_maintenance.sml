@@ -329,7 +329,8 @@ fun auto_project_gc project threshold =
    A store whose writer is filling it is skipped; a file is no store. *)
 fun module_cache_families strict cache pinned =
   let
-    fun store_name path = Path.mkAbsolute {path = path, relativeTo = FS.getDir ()}
+    fun store_name path =
+      FS.fullPath path handle e as OS.SysErr _ => if File.missing_entry e then path else raise e
     val pinned = map store_name pinned
     (* Even closing a probe descriptor drops this process's fcntl lease. *)
     fun evictable path = not (List.exists (fn path' => path' = store_name path) pinned)

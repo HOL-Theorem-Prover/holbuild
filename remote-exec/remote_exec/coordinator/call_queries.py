@@ -36,7 +36,7 @@ __all__ = [
     "PUT_REQUEST",
     "READ_CALL",
     "READ_REQUEST",
-    "READY",
+    "READY_CHANNEL",
     "REQUEUE",
     "RESULT_COUNT",
     "SET_CONTROL",
@@ -49,7 +49,7 @@ ACTION = r.CALL_ACTION
 ACTIVE = r.CALL_BATCH_MARK
 COLLECTED = "call-collected"
 CHANNEL = "holbuild_call_results"
-READY = "ready"
+READY_CHANNEL = "holbuild_call_ready"
 PAGE_SIZE = 16
 TIER = "standard"
 
@@ -261,7 +261,7 @@ PINS = (
     )
 )
 NOTIFY = sa.select(sa.func.pg_notify(sa.literal(CHANNEL), sa.cast(_id, r.string)))
-NOTIFY_READY = sa.select(sa.func.pg_notify(sa.literal(CHANNEL), sa.literal(READY)))
+NOTIFY_READY = sa.select(sa.func.pg_notify(sa.literal(READY_CHANNEL), sa.literal("")))
 LISTENER_READY = sa.select(sa.func.set_config("application_name", "holbuild-call-listener", False))
 METRICS = (
     sa.select(

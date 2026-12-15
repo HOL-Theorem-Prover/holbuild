@@ -229,14 +229,18 @@ val _ = fill "hol2";
 val _ = check "a writer ran for an unsupported toolchain" (runs "hol2" = 1);
 
 (* The cache cap's sweep skips a store while its writer holds the lock. *)
-fun sweep () =
-  List.app (fn {evict, ...} => ignore (evict ())) (HolbuildCacheMaintenance.module_cache_families false "$tmpdir/cache" []);
+fun sweep cache pinned =
+  List.app (fn {evict, ...} => ignore (evict ())) (HolbuildCacheMaintenance.module_cache_families false cache pinned);
 val writer = lock_store "hol1";
-val _ = sweep ();
+val _ = sweep "$tmpdir/cache" [];
 val _ = check "the sweep evicted a store its writer was filling" (stored "hol1" b);
 val _ = check "the sweep kept an idle store" (not (exists (store "hol2")));
 val _ = unlock writer;
-val _ = sweep ();
+val _ = Posix.FileSys.symlink {old = "$tmpdir/cache", new = "$tmpdir/cache-alias"};
+val _ = HolbuildCache.with_module_store_pin (OS.FileSys.fullPath (store "hol1")) (fn () => ()) (fn () =>
+  (sweep "$tmpdir/cache-alias" [OS.FileSys.fullPath (store "hol1")];
+   check "a sweep through a cache alias evicted its own pinned store" (stored "hol1" b)));
+val _ = sweep "$tmpdir/cache" [];
 val _ = check "the sweep kept an idle store once its writer finished" (not (exists (store "hol1")));
 val _ = check "the sweep left an evicted store behind"
           (null (HolbuildCache.children (Base.module_stores ())));
