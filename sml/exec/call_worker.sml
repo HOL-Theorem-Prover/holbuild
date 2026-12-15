@@ -434,8 +434,12 @@ fun execute toolchain (request : Request.t) (fleet : fleet option) deliver can_w
     val started = Time.now ()
     val deadline = Option.map (fn wall => Time.+ (started, wall)) (#wall request)
     val signalled = ref NONE
-    val term = Signal.signal (Posix.Signal.term, Signal.SIG_HANDLE (fn _ => signalled := SOME Cancelled))
-    val int = Signal.signal (Posix.Signal.int, Signal.SIG_HANDLE (fn _ => signalled := SOME Interrupted))
+    fun signal ending _ =
+      (signalled := SOME ending;
+       HolbuildRemoteCache.refresh_replicas := false;
+       HolbuildRemoteCache.retry_one_node := false)
+    val term = Signal.signal (Posix.Signal.term, Signal.SIG_HANDLE (signal Cancelled))
+    val int = Signal.signal (Posix.Signal.int, Signal.SIG_HANDLE (signal Interrupted))
     val pipe = Signal.signal (Posix.Signal.pipe, Signal.SIG_IGN)
     fun restore_signals () =
       (ignore (Signal.signal (Posix.Signal.term, term));
@@ -463,7 +467,9 @@ fun execute toolchain (request : Request.t) (fleet : fleet option) deliver can_w
     fun report_error Thread.Interrupt = raise Thread.Interrupt
       | report_error e =
           if !reported orelse not (can_write ()) then raise e
-          else let val ending = classify e in report ending; ending end
+          else
+            let val ending = case !signalled of SOME ending => ending | NONE => classify e
+            in report ending; ending end
     fun run () =
       let
         val _ = deliver "invocation" (#invocation request)

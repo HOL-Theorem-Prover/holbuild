@@ -907,7 +907,15 @@ with path.open("a+") as lock, socket.socket(socket.AF_UNIX) as bridge:
         assert bridge.recv(1) == b"A"
 
     emit("family", family.encode())
+    if "invocation=lost-lease\\n" in request:
+        def stopped(*_):
+            emit("status", b"cancelled")
+            sys.exit(0)
+
+        signal.signal(signal.SIGTERM, stopped)
     emit("candidate", b"worker proof")
+    if "invocation=lost-lease\\n" in request:
+        signal.pause()
     if "invocation=killed\\n" in request:
         os.kill(os.getppid(), signal.SIGKILL)
     else:
@@ -961,6 +969,11 @@ class UnreachableFrameRoute(WorkerCoordinator):
         self.posts += 1
         assert seq == 0
         raise http.client.RemoteDisconnected("frame endpoint unavailable")
+
+
+class UnreachableHeartbeatRoute(WorkerCoordinator):
+    def heartbeat_call(self, claim: CallClaim, *, draining: bool = False) -> bool | None:
+        raise http.client.RemoteDisconnected("heartbeat endpoint unavailable")
 
 
 async def worker_claim(
@@ -1146,6 +1159,43 @@ async def test_worker_drains_when_frame_posts_outlast_the_call_limit(
             proof_call_driver.drain.seconds = 0
             proof_call_driver.drain.request()
             await running
+        await asyncio.to_thread(pins.close)
+        worker.close()
+
+
+async def test_worker_leaves_a_locally_expired_call_available_for_another_attempt(
+    http: httpx.AsyncClient,
+    replica: httpx.AsyncClient,
+    point: Point,
+    proof_call_driver: Releases,
+    server: Server,
+    tmp_path: Path,
+) -> None:
+    request = point.request("lost-lease")
+    claim = replace(await worker_claim(http, server, request), lease_s=3)
+    worker = UnreachableHeartbeatRoute(str(replica.base_url), WORKER_TOKEN, drain=proof_call_driver.drain)
+    pins = CallPins(tmp_path, worker)
+    try:
+        await asyncio.to_thread(
+            run_call,
+            worker,
+            argparse.Namespace(max_heap=1000, cooperate_dir=None, cache_limit_gb=32, cache_min_free_gb=0),
+            proof_call_driver,
+            Protection(None, None),
+            claim,
+            pins,
+            Phases(),
+            time.monotonic(),
+        )
+        call_id, token = str(claim.call_id), str(claim.attempt_token)
+        assert (await call_claim(http, worker="proof-worker")).status_code == 204
+        retry = await take_call(http, call_id)
+        assert retry != token
+        assert (await finish(http, call_id, retry)).status_code == 200
+        frame, tail = await follow(http, call_id)
+        assert frame["type"] == "frame"
+        assert tail["state"] == "done"
+    finally:
         await asyncio.to_thread(pins.close)
         worker.close()
 
