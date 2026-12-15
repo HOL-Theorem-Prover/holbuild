@@ -2,6 +2,9 @@ structure HolbuildCallWorker : sig
   datatype ending = Completed | Cancelled | Interrupted | Limit | Unavailable of string | Failed of string
   exception ResultsBusy
   val ending_text : ending -> string
+  val with_saved_point : (unit -> ending option) -> HolbuildCallRequest.point ->
+    ({chain : string list, parents : (string * string) list, source_name_key : string} -> 'a) -> 'a
+  exception Ended of ending
   val run : ((unit -> unit) -> HolbuildToolchain.t) -> HolbuildCallRequest.t ->
     {path : string, check : unit -> unit} -> ending
 end =
@@ -90,14 +93,15 @@ fun full_path unavailable path =
 
 fun state_chain store family reference =
   let
-    val {states, modules, ...} =
+    val {states, modules, parents, source_name_key, ...} =
       Actions.probe_generation store family reference
       handle IO.Io _ => raise Ended (Unavailable "the saved generation is absent")
     val chain = map (Actions.store_path store family) (rev states)
     fun unavailable () = raise Ended (Unavailable "the saved state's hierarchy is incomplete")
     fun regular path = Posix.FileSys.ST.isReg (Posix.FileSys.stat path) handle OS.SysErr _ => false
   in
-    if List.all regular chain then (map (full_path unavailable) chain, modules)
+    if not (null chain) andalso List.all regular chain
+    then {chain = map (full_path unavailable) chain, modules = modules, parents = parents, source_name_key = source_name_key}
     else unavailable ()
   end
 
@@ -141,6 +145,18 @@ fun with_saved_modules stop chain modules launch =
                SOME lock => finally (fn () => pin rest) (fn () => HolbuildFileLock.release lock)
              | NONE => (OS.Process.sleep poll; pin (store :: rest)))
   in pin stores end
+
+fun with_saved_point stop ({family, reference, saved, ...} : Request.point) use =
+  let val store = Storage.share_store (HolbuildCache.cache_root ())
+      val gen = Actions.probe_generation_path store family reference
+      val _ = if saved then () else raise Ended (Unavailable "the point did not save a state")
+      val _ = if Storage.file_exists gen then () else wait_for_save stop gen
+  in
+    with_family stop store family (fn () =>
+      let val {chain, modules, parents, source_name_key} = state_chain store family reference
+      in with_saved_modules stop chain modules (fn () =>
+        use {chain = chain, parents = parents, source_name_key = source_name_key}) end)
+  end
 
 fun materialize stop dir chain (request : Request.t) =
   let
@@ -445,9 +461,6 @@ fun run toolchain (request : Request.t) {path, check} =
           SOME ending => SOME ending
         | NONE =>
             Option.mapPartial (fn t => if Time.>= (Time.now (), t) then SOME Limit else NONE) deadline
-    val {family, reference, saved} = #point request
-    val store = Storage.share_store (HolbuildCache.cache_root ())
-    val gen = Actions.probe_generation_path store family reference
     fun call (results as {offset, ...} : result_file) =
       let
         val _ = write results "invocation" (#invocation request)
@@ -466,6 +479,9 @@ fun run toolchain (request : Request.t) {path, check} =
               else let val ending = classify e in report ending; ending end
         fun execute () =
           let
+            val {family, reference, saved, ...} = #point request
+            val store = Storage.share_store (HolbuildCache.cache_root ())
+            val gen = Actions.probe_generation_path store family reference
             val ready = HolbuildToolchain.time_phase "call-find-state" (fn () =>
               if saved then Storage.file_exists gen
               else raise Ended (Unavailable "the point did not save a state"))
@@ -477,7 +493,7 @@ fun run toolchain (request : Request.t) {path, check} =
                HolbuildToolchain.append_timing (HolbuildToolchain.phase_line
                  {name = "call-pin", status = status, start = pin_start, finish = Time.now ()}))
             fun run_pinned () =
-              let val (chain, modules) = state_chain store family reference
+              let val {chain, modules, ...} = state_chain store family reference
               in
                 with_saved_modules stop chain modules (fn () =>
                   (pinned "ok";

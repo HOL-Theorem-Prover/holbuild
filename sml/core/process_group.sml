@@ -209,20 +209,22 @@ fun parent_watch_script parent_pid mutation_lease script =
       "trap 'holbuild_status=$?; kill \"$holbuild_parent_watch\" 2>/dev/null; exit $holbuild_status' EXIT",
       script])
 
-fun copy_child_stdout process =
+fun consume_child_output process output =
   let
     val input = Unix.textInstreamOf process
+    fun loop () =
+      let val text = TextIO.input input
+      in if text = "" then () else (output text; loop ()) end
+  in loop () end
+
+fun copy_child_stdout process =
+  let
     fun output text =
       (Mutex.lock child_output_mutex;
        (HolbuildBoundedOutput.text (TextIO.stdOut, text); TextIO.flushOut TextIO.stdOut)
        before Mutex.unlock child_output_mutex)
       handle e => (Mutex.unlock child_output_mutex; raise e)
-    fun loop () =
-      let val text = TextIO.inputN(input, 8192)
-      in if text = "" then () else (output text; loop ()) end
-  in
-    loop ()
-  end
+  in consume_child_output process output end
 
 fun launch_shell parent_pid mutation_lease script : child_process =
   let

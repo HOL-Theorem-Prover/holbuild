@@ -1115,11 +1115,20 @@ fun write_theory_script_start time_declarations path source_file =
    PIPELINED: whether the child defers its proofs (deferred_source), so it
    publishes its outline after the export and then proves them.  CHECK_ONLY:
    the child exports nothing, and only reports its peak memory. *)
-fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipelined, check_only} =
+fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipelined, check_only, verdict_ready} =
   let
     val peak_rss = peak_rss_report_line (Path.concat(Path.dir path, peak_rss_report_name))
     val lines =
-      phase_mark_line "holscriptend" ::
+      [phase_mark_line "holscriptend"] @
+      (case verdict_ready of
+           NONE => []
+         | SOME path =>
+             [if_structure_has "HolbuildProbePoints" ["finish_declarations"] "val _ = HolbuildProbePoints.finish_declarations ();",
+              if_structure_has "HolbuildProofRuntime" ["print_hol_phases"]
+                "val _ = (HolbuildProofRuntime.print_hol_phases true; TextIO.flushOut TextIO.stdErr);",
+              "val _ = let val ready = " ^ HolbuildToolchain.sml_string path ^
+              " in TextIO.closeOut (TextIO.openOut ready); " ^
+              "while OS.FileSys.access (ready, []) do OS.Process.sleep (Time.fromMilliseconds 1) end;"]) @
       (if check_only then [peak_rss] else
       generated_metadata_report_lines {parents_report = parents_report,
                                        mldeps_report = mldeps_report} @

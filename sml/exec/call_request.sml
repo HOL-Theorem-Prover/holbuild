@@ -1,13 +1,14 @@
 structure HolbuildCallRequest : sig
   exception Error of string
 
-  type point = {family : string, reference : string, saved : bool}
+  type point = {family : string, reference : string, saved : bool, file : string, deps : string, runtime : string}
   type blob = {sha : string, name : string}
   type t =
     {point : point, entry : string, arguments : string, modules : blob list,
      data : blob list, cores : int, limits : string, wall : Time.time option,
      invocation : string}
 
+  val parse_point : string -> point
   val parse : string -> t
 end =
 struct
@@ -16,7 +17,7 @@ exception Error of string
 
 structure KV = HolbuildKVCodec
 
-type point = {family : string, reference : string, saved : bool}
+type point = {family : string, reference : string, saved : bool, file : string, deps : string, runtime : string}
 type blob = {sha : string, name : string}
 type t =
   {point : point, entry : string, arguments : string, modules : blob list,
@@ -48,24 +49,26 @@ fun hash value =
   if HolbuildHash.valid_sha256 value then value
   else raise Error ("expected a SHA-256 digest, got: " ^ value)
 
-fun parse_point line file deps =
+fun parse_point line =
   let
     val fields =
       case String.fields (fn c => c = #"\t") line of
           "holbuild probe-point" :: fields => parse_fields "probe-point" (fn _ => false) fields
         | _ => raise Error "expected a holbuild probe-point handle"
     val field = required fields
-    val family = HolbuildBuildExecTheoryActions.probe_family_for_runtime (hash (field "runtime")) deps file
-    val _ =
-      if field "file" = file andalso field "deps" = deps andalso field "family" = family then ()
-      else raise Error "the checked file or dependency identity does not match the saved point"
+    val file = hash (field "file")
+    val deps = hash (field "deps")
+    val runtime = hash (field "runtime")
+    val family = HolbuildBuildExecTheoryActions.probe_family_for_runtime runtime deps file
+    val _ = if field "family" = family then () else raise Error "invalid probe-point family"
     val saved =
       case field "state" of
           "saved" => true
         | "none" => false
         | value => raise Error ("invalid probe-point state: " ^ value)
   in
-    {family = family, reference = hash (field "point") ^ "." ^ hash (field "gen"), saved = saved}
+    {family = family, reference = hash (field "point") ^ "." ^ hash (field "gen"), saved = saved,
+     file = file, deps = deps, runtime = runtime}
   end
 
 fun blob text =
@@ -112,10 +115,14 @@ fun parse text =
           val _ =
             if length names = length (HolbuildBuildExecBase.unique_strings names)
             then () else raise Error "call files must have distinct names"
+          val point = parse_point (field "handle")
+          val _ =
+            if #file point = hash (field "file") andalso #deps point = hash (field "deps") then ()
+            else raise Error "the checked file or dependency identity does not match the saved point"
           val invocation = field "invocation"
           val _ = if invocation = "" then raise Error "call invocation must be nonempty" else ()
         in
-          {point = parse_point (field "handle") (hash (field "file")) (hash (field "deps")),
+          {point = point,
            entry = entry (field "entry"), arguments = hash (field "arguments"),
            modules = modules, data = data,
            cores = natural "cores" (Option.getOpt (optional fields "cores", "1")),

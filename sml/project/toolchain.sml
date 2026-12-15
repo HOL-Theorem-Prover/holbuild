@@ -153,14 +153,22 @@ fun run argv =
 
 (* As run, under a machine memory reservation (--cooperate-dir), for the HOL
    session of check and run. *)
-fun run_reserved argv =
+fun run_reserved_using argv launch =
   HolbuildMachineMemory.with_reservation
-    (fn lease =>
-        timed_system "run" argv NONE
-          (fn () =>
-             HolbuildProcessGroup.run_shell_inheriting_checked NONE lease
-               HolbuildHolSharedCache.note_hol_start (command argv)))
+    (fn lease => timed_system "run" argv NONE (fn () => launch lease (command argv)))
   handle HolbuildMachineMemory.Error msg => raise Error msg
+
+fun run_reserved argv =
+  run_reserved_using argv
+    (fn lease => HolbuildProcessGroup.run_shell_inheriting_checked NONE lease HolbuildHolSharedCache.note_hol_start)
+
+fun run_reserved_combined argv output =
+  run_reserved_using argv (fn lease => fn command =>
+    HolbuildProcessGroup.run_shell_process_checked NONE NONE lease (command ^ " 2>&1")
+      (fn (process, reap) =>
+        (HolbuildHolSharedCache.note_hol_start ();
+         HolbuildProcessGroup.consume_child_output process output;
+         reap ())))
 
 fun run_interactive argv =
   timed_system "run_interactive" argv NONE (fn () =>
