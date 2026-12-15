@@ -407,7 +407,7 @@ fun sweep_local_heap_store () =
           else remaining
         end
     val remaining =
-      List.foldl step [] (Checkpoints.evictable_store_families (Checkpoints.share_store (HolbuildCache.cache_root ())))
+      List.foldl step [] (Checkpoints.evictable_store_families false (Checkpoints.share_store (HolbuildCache.cache_root ())))
     val total =
       List.foldl (fn ({bytes, ...}, sum) => sum + bytes) (0 : Position.int) remaining
   in
@@ -563,7 +563,7 @@ fun alias_cache_entry old_key new_key =
             else false
         | _ => false
   in
-    if HolbuildCache.with_action_publish_lock root new_key alias (fn () => false) andalso !publish_aliases
+    if HolbuildCache.with_action_publish_lock false root new_key alias (fn () => false) andalso !publish_aliases
     then TheoryCache.publish_remote_cache_key_if_usable root new_key
     else ()
   end

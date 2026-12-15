@@ -157,10 +157,13 @@ fun take_token s =
     String.substring(s, 0, loop 0)
   end
 
-fun blob_ref line =
+fun blob_token line =
   case String.tokens Char.isSpace line of
       ["blob", _, hash] => SOME hash
     | _ => Option.map take_token (HolbuildKVCodec.value "blob" line)
+
+(* Only a SHA-256 name is a blob: any other token would name a path outside blobs/. *)
+fun blob_ref line = Option.mapPartial (Option.filter HolbuildHash.valid_sha256) (blob_token line)
 
 fun app_manifest_blobs f text =
   List.app (Option.app f o blob_ref) (HolbuildKVCodec.lines text)
@@ -347,7 +350,8 @@ fun write_action_repair cache repair {key, text} =
       handle e => raise Error ("could not write " ^ path ^ ": " ^ General.exnMessage e)
     fun close_output () = TextIO.closeOut output handle _ => ()
     fun refresh hash =
-      if refresh_mtime (blob_path cache hash) then ()
+      if not (HolbuildHash.valid_sha256 hash) then raise Error ("invalid cache blob name: " ^ hash)
+      else if refresh_mtime (blob_path cache hash) then ()
       else
         case repair hash of
             NONE => raise Error ("cache blob missing: " ^ hash)
@@ -359,7 +363,7 @@ fun write_action_repair cache repair {key, text} =
     (HolbuildBoundedOutput.text (output, text);
      TextIO.closeOut output;
      with_shared_action_commit cache (fn () =>
-       (app_manifest_blobs refresh text; install_manifest cache {old = tmp, new = path})))
+       (List.app (Option.app refresh o blob_token) (HolbuildKVCodec.lines text); install_manifest cache {old = tmp, new = path})))
     handle e => (close_output (); remove_file tmp; raise e)
   end before add_growth cache manifest_growth_bytes
 
@@ -559,14 +563,6 @@ fun action_lock cache key =
   Path.concat(Path.concat(action_locks_dir cache, String.substring(key, 0, Int.min(2, size key))),
               key ^ ".lock")
 
-datatype action_lock_handle = ActionLockHandle of HolbuildFileLock.t
-
-fun try_acquire_action_lock cache key =
-  Option.map ActionLockHandle (HolbuildFileLock.try_acquire_removable {path = action_lock cache key})
-  handle HolbuildFileLock.Error _ => NONE
-
-fun release_action_lock (ActionLockHandle lock) = HolbuildFileLock.release lock
-
 (* fcntl locks serialize processes, not threads in one process. *)
 val action_mutexes = ref (Redblackmap.mkDict String.compare)
 val action_mutexes_lock = Mutex.mutex ()
@@ -614,12 +610,13 @@ fun remove_unheld_action_lock path =
     removed
   end
 
-fun with_action_publish_lock cache key publish skip =
+fun with_action_publish_lock strict cache key publish skip =
   with_action_mutex cache key (fn () =>
-    case try_acquire_action_lock cache key of
+    case HolbuildFileLock.try_acquire_removable {path = action_lock cache key}
+         handle e as HolbuildFileLock.Error _ => if strict then raise e else NONE of
         SOME lock =>
-          ((publish () before release_action_lock lock)
-           handle e => (release_action_lock lock; raise e))
+          ((publish () before HolbuildFileLock.release lock)
+           handle e => (HolbuildFileLock.release lock; raise e))
       | NONE => skip ())
 
 fun with_action_publish_lock_wait cache key publish =

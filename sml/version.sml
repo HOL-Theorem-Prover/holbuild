@@ -1,4 +1,9 @@
-structure HolbuildVersion =
+structure HolbuildVersion : sig
+  exception Error of string
+  val all_digits: string -> bool
+  val require_at_least: string -> unit
+  val version: string
+end =
 struct
 
 exception Error of string

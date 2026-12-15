@@ -158,6 +158,7 @@ use "sml/exec/build_exec_local_build.sml";
 use "sml/exec/build_exec_scheduling.sml";
 use "sml/exec/build_exec_remote_client.sml";
 use "sml/exec/build_exec_worker_inputs.sml";
+use "sml/cache/cache_maintenance.sml";
 use "sml/exec/build_exec_worker_cache.sml";
 use "sml/exec/build_exec_worker_diagnostics.sml";
 use "sml/exec/build_exec_shared_checkpoints.sml";

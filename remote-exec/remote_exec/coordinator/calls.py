@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from typing import Literal
+from typing import Literal, cast
 from uuid import UUID, uuid4, uuid5
 
 import asyncpg
@@ -217,6 +217,7 @@ class _Notifications:
     def __init__(self, engine: AsyncEngine) -> None:
         self._dsn = engine.url.set(drivername="postgresql").render_as_string(hide_password=False)
         self._followers: dict[UUID, set[asyncio.Event]] = {}
+        self._ready: asyncio.Future[None] | None = None
 
     @contextmanager
     def follow(self, call_id: UUID) -> Generator[asyncio.Event]:
@@ -230,7 +231,22 @@ class _Notifications:
             if not watchers:
                 del self._followers[call_id]
 
-    def _received(self, call_id: UUID) -> None:
+    def ready(self) -> asyncio.Future[None]:
+        if self._ready is None:
+            self._ready = asyncio.get_running_loop().create_future()
+        return self._ready
+
+    def _wake_ready(self) -> None:
+        if self._ready is not None:
+            self._ready.set_result(None)
+            self._ready = None
+
+    def _received(self, payload: str) -> None:
+        if payload == q.READY:
+            self._wake_ready()
+            asyncio.get_running_loop().call_later(LOCALITY_HOLD_SECONDS, self._wake_ready)
+            return
+        call_id = _uuid.validate_python(payload)
         for event in self._followers.get(call_id, ()):
             event.set()
 
@@ -251,10 +267,9 @@ class _Notifications:
         )
         try:
             conn.add_termination_listener(lambda _: closed.set())
-            await conn.add_listener(
-                q.CHANNEL, lambda _c, _pid, _ch, payload: self._received(_uuid.validate_python(payload))
-            )
+            await conn.add_listener(q.CHANNEL, lambda _c, _pid, _ch, payload: self._received(cast(str, payload)))
             await conn.execute(str(q.LISTENER_READY.compile(compile_kwargs={"literal_binds": True})))
+            self._wake_ready()
             for watchers in self._followers.values():
                 for event in watchers:
                     event.set()
@@ -296,6 +311,9 @@ class CallCoordinator:
     async def listen(self) -> None:
         await self._notifications.listen()
 
+    def ready(self) -> asyncio.Future[None]:
+        return self._notifications.ready()
+
     async def submit(self, text: str) -> CallId:
         try:
             return await self._submit(CallRequest.parse(text))
@@ -336,6 +354,7 @@ class CallCoordinator:
             # A waiting carrier supplies the lease foreign key. It has no release edge or ordinary claim.
             control = _Control(target=anchor.host).model_dump_json()
             await conn.execute(q.CREATE_CARRIER, vars(_CarrierWrite(call_id, digest, control)))
+            await conn.execute(q.NOTIFY_READY)
         return CallId(call_id=call_id)
 
     @staticmethod
@@ -606,6 +625,7 @@ class CallCoordinator:
             call.control.pending = True
             call.control.refused |= not call.control.off_host
             await self._save(conn, call)
+            await conn.execute(q.NOTIFY_READY)
         elif finish.outcome == "done":
             if finish.replayed:
                 outcome: Outcome | None = "replayed"
@@ -694,6 +714,7 @@ class CallCoordinator:
             else:
                 call.control.pending = True
                 await self._save(conn, call, reset_hold=reason != "give_back")
+                await conn.execute(q.NOTIFY_READY)
         await r.close_attempts(conn, [token], r.AttemptEnd(reason, charged, call.state, expired=expiry), release=False)
 
     async def cancel(self, call_id: UUID) -> CallTail:

@@ -784,8 +784,8 @@ struct
     let
       val dir = Path.dir path
       fun stale () =
-        Option.getOpt (CheckpointStorage.evicted_checked_generation dir, "") >= generation orelse
-        Option.getOpt (CheckpointStorage.checked_generation dir, "") >= generation
+        Option.getOpt (CheckpointStorage.evicted_checked_generation false dir, "") >= generation orelse
+        Option.getOpt (CheckpointStorage.checked_generation false dir, "") >= generation
     in
       if stale () then NONE
       else

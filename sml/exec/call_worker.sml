@@ -2,7 +2,8 @@ structure HolbuildCallWorker : sig
   datatype ending = Completed | Cancelled | Interrupted | Limit | MemoryRefused | Unavailable of string | Failed of string
   type fleet =
     {remote : HolbuildRemoteCache.t, attempt : string, lost : unit -> bool,
-     admit : unit -> bool, emit : string -> string -> unit}
+     admit : {scratch : string, module_stores : string list} -> bool,
+     emit : string -> string -> unit}
   val ending_text : ending -> string
   val run : ((unit -> unit) -> HolbuildToolchain.t) -> HolbuildCallRequest.t ->
     {path : string, check : unit -> unit} -> ending
@@ -24,7 +25,8 @@ exception Ended of ending
 
 type fleet =
   {remote : HolbuildRemoteCache.t, attempt : string, lost : unit -> bool,
-   admit : unit -> bool, emit : string -> string -> unit}
+   admit : {scratch : string, module_stores : string list} -> bool,
+   emit : string -> string -> unit}
 
 fun ending_text Completed = "completed"
   | ending_text Cancelled = "cancelled"
@@ -119,7 +121,7 @@ fun with_saved_modules stop restore chain modules launch =
     fun verify () = Redblackset.equal (recorded, module_set (map module_reference loaded))
     fun ready () =
       let val valid = verify () handle Ended (Unavailable _) => false
-      in check (); if valid then SOME (launch ()) else NONE end
+      in check (); if valid then SOME (launch stores) else NONE end
     fun pin [] = ready ()
       | pin (store :: rest) =
           HolbuildCache.with_module_store_pin store check (fn () => pin rest)
@@ -422,7 +424,7 @@ fun start tc request stop remote before_admit deliver report report_error chain 
               end)
           in HolbuildActionSandbox.launch argv launch_child #status end
       in
-        finally (fn () => (before_admit (); #ending (admit stop launch)))
+        finally (fn () => (before_admit dir; #ending (admit stop launch)))
           (fn () => Channel.close channel)
       end
   in finally run (fn () => HolbuildRemoveTree.remove_untrusted scratch) end
@@ -477,11 +479,12 @@ fun execute toolchain (request : Request.t) (fleet : fleet option) deliver can_w
           (pin_recorded := true;
            HolbuildToolchain.append_timing (HolbuildToolchain.phase_line
              {name = "call-pin", status = status, start = pin_start, finish = Time.now ()}))
-        fun before_admit () =
+        fun before_admit module_stores dir =
           case fleet of
               NONE => ()
             | SOME transport =>
-                if #admit transport () then () else raise Ended MemoryRefused
+                if #admit transport {scratch = dir, module_stores = module_stores}
+                then () else raise Ended MemoryRefused
         fun run_pinned () =
           let
             val _ =
@@ -497,9 +500,9 @@ fun execute toolchain (request : Request.t) (fleet : fleet option) deliver can_w
               if HolbuildRemoteCallState.restore_modules (#remote transport) check loaded modules then ()
               else raise Ended (Unavailable "the saved state's theory modules are missing or changed")
           in
-            with_saved_modules stop (Option.map restore_modules fleet) chain modules (fn () =>
+            with_saved_modules stop (Option.map restore_modules fleet) chain modules (fn stores =>
               (pinned "ok"; check ();
-               start (toolchain check) request stop (Option.map #remote fleet) before_admit
+               start (toolchain check) request stop (Option.map #remote fleet) (before_admit stores)
                  deliver report report_error chain))
           end
       in

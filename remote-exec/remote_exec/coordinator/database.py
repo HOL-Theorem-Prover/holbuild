@@ -168,6 +168,8 @@ def create_database_engine(settings: Settings, statement_timeout_s: int) -> Asyn
             "timeout": _CONNECT_TIMEOUT_S,
             "command_timeout": statement_timeout_s + _COMMAND_TIMEOUT_MARGIN_S,
             "server_settings": {
+                # Estimated plan cost can trigger compilation on short, shared claim reads.
+                "jit": "off",
                 "statement_timeout": server_timeout,
                 "idle_in_transaction_session_timeout": server_timeout,
             },

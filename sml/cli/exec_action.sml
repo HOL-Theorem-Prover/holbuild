@@ -4,11 +4,6 @@ struct
 fun run error_message maxheap jobs args =
   let
     open HolbuildCliOptions
-    fun read_gb name set =
-      ReadValue (name ^ " requires N", fn text =>
-        let val n = Option.getOpt (Int.fromString text, ~1)
-        in if n >= 0 then set (HolbuildBuildExecCheckpointStorage.gb_to_bytes n)
-           else raise Error (name ^ " must be a non-negative integer") end)
     val sweep_only = ref false
     val pipeline = ref false
     val last_host = ref false

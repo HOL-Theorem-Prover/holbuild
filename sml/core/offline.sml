@@ -1,4 +1,12 @@
-structure HolbuildOffline =
+structure HolbuildOffline : sig
+  exception Error of string
+  val enable: unit -> unit
+  val enabled: unit -> bool
+  val git_command: unit -> string
+  val git_run: string list -> HolbuildSpawn.result
+  val initialize: unit -> unit
+  val require_online: string -> unit
+end =
 struct
 
 exception Error of string

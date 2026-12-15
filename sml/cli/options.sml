@@ -67,6 +67,12 @@ fun positive_int label text =
   let val n = Option.getOpt (Int.fromString text, 0)
   in if n >= 1 then n else raise Error (label ^ " must be a positive integer") end
 
+fun read_gb name set =
+  ReadValue (name ^ " requires N", fn text =>
+    let val n = Option.getOpt (Int.fromString text, ~1)
+    in if n >= 0 then set (HolbuildBuildExecCheckpointStorage.gb_to_bytes n)
+       else raise Error (name ^ " must be a non-negative integer") end)
+
 fun verbosity_value "quiet" = HolbuildStatus.Quiet
   | verbosity_value "normal" = HolbuildStatus.Normal
   | verbosity_value "verbose" = HolbuildStatus.Verbose

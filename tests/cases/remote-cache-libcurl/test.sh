@@ -79,10 +79,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.wfile.write(chunk)
             except (BrokenPipeError, ConnectionResetError):
                 pass
-        elif self.path == "/gated":
+        elif self.path == "/gated" or self.path.startswith("/gated/"):
             deadline = time.monotonic() + 15
             release = test_dir / "gate-release"
-            (test_dir / "gate-event").write_text("arrived\n")
+            request = self.path.removeprefix("/gated").replace("/", "-")
+            (test_dir / f"gate-event{request}").write_text("arrived\n")
             while not release.exists():
                 if time.monotonic() >= deadline:
                     self.reply(504, b"GC did not release the transfer\n")
@@ -170,6 +171,11 @@ export HTTP_TEST_RING_URLS
 # connections it has accepted to tls-accepted.
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=127.0.0.1 \
   -addext subjectAltName=IP:127.0.0.1 -keyout "$tmpdir/key.pem" -out "$tmpdir/cert.pem" 2>/dev/null
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=unrelated-ca \
+  -keyout "$tmpdir/unrelated-key.pem" -out "$tmpdir/unrelated-cert.pem" 2>/dev/null
+mkdir "$tmpdir/certs" "$tmpdir/empty-certs"
+cert_hash=$(openssl x509 -in "$tmpdir/cert.pem" -noout -subject_hash)
+ln -s ../cert.pem "$tmpdir/certs/$cert_hash.0"
 cat > "$tmpdir/tls-server.py" <<'PY'
 import http.server
 import pathlib
@@ -219,44 +225,18 @@ HTTPS_TEST_URL="https://127.0.0.1:$port"
 export HTTPS_TEST_URL
 
 cat > "$tmpdir/http-test.sml" <<'SML'
-val root =
-  case OS.Process.getEnv "HOLBUILD_ROOT" of
-      SOME path => path
-    | NONE => raise Fail "HOLBUILD_ROOT not set";
-
-val _ = OS.FileSys.chDir root;
-use "sml/holbuild-script.sml";
+open Thread;
+use "sml/spawn.sml";
+use "sml/core/offline.sml";
+use "sml/core/http.sml";
 
 fun fail message = (TextIO.output (TextIO.stdErr, message ^ "\n");
                     OS.Process.exit OS.Process.failure)
 fun assert message condition = if condition then () else fail message
 
-fun user text = HolbuildRemoteCacheConfig.parse_curl_config_user text
-val _ = assert "unquoted user" (user "user = name:secret\n" = SOME "name:secret")
-val _ = assert "user with colon separator" (user "user: name:secret" = SOME "name:secret")
-val _ = assert "user with space separator" (user "  user name:secret  \n" = SOME "name:secret")
-val _ = assert "user with a run of separators" (user "user : = \"name:secret\"" = SOME "name:secret")
-val _ = assert "--user" (user "--user name:secret" = SOME "name:secret")
-val _ = assert "a dashed option followed by = is refused, as curl reads it into the value"
-               ((ignore (user "--user = name:secret"); false)
-                handle HolbuildRemoteCacheConfig.Error _ => true)
-val _ = assert "quoted user with escapes"
-               (user "user = \"na me:se\\\"cr\\\\et\"\n" = SOME "na me:se\"cr\\et")
-val _ = assert "comments and blank lines"
-               (user "# credentials\n\n# user = other:one\nuser = name:secret\n" = SOME "name:secret")
-val _ = assert "no user" (user "# nothing here\n" = NONE)
-val _ = assert "an unsupported option is reported by name"
-               ((ignore (user "user = name:secret\nproxy = http://proxy\n"); false)
-                handle HolbuildRemoteCacheConfig.Error message => String.isSubstring "proxy" message)
-
 val url = valOf (OS.Process.getEnv "HTTP_TEST_URL")
 val dir = valOf (OS.Process.getEnv "HTTP_TEST_DIR")
-val _ = HolbuildRemoteCacheConfig.set_url url
-(* Until the client is set up, requests go through the curl command. *)
-val _ = assert "the curl command takes a HEAD answered with Content-Length -1"
-               (HolbuildRemoteCache.head_status (url ^ "/negative-length") = HolbuildHttp.Response 200)
-val _ = HolbuildRemoteCacheConfig.setup_client ()
-val _ = assert "libcurl is set up with the configured user" (HolbuildRemoteCacheConfig.uses_libcurl ())
+val () = HolbuildHttp.setup {user = SOME "name:secret"}
 
 fun read_file path =
   let val input = TextIO.openIn path
@@ -268,22 +248,12 @@ fun wait_for what condition deadline =
   else (OS.Process.sleep (Time.fromMilliseconds 10); wait_for what condition deadline)
 fun in_10s () = Time.+ (Time.now (), Time.fromSeconds 10)
 
-(* A GET of a blob an action entry lists as large waits longer for a node
-   that refills it from the shared store; others keep the usual budget. *)
-local
-  val cache = HolbuildRemoteCache.remote url
-  fun listed sha256 size = HolbuildRemoteCache.remember_blob cache {sha256 = sha256, size = size}
-  fun budget sha256 = HolbuildRemoteCache.blob_stall_timeout cache sha256
-  val _ = listed "large" "67108864"
-  val _ = listed "small" "67108863"
-in
-  val _ = assert "a large listed blob gets the long stall budget" (budget "large" = 120)
-  val _ = assert "a smaller listed blob keeps the usual stall budget" (budget "small" = 30)
-  val _ = assert "an unlisted blob keeps the usual stall budget" (budget "unlisted" = 30)
-end
-
-val fast = HolbuildHttp.get {url = url ^ "/fast", dst = dir ^ "/fast.out", timeout = 30}
+fun get {url, dst, timeout} =
+  HolbuildHttp.get_with_headers {url = url, dst = dst, timeout = timeout, headers = []}
+val fast = get {url = url ^ "/fast", dst = dir ^ "/fast.out", timeout = 30}
 val _ = assert "GET sends the credentials and returns the HTTP status" (fast = HolbuildHttp.Response 200)
+val () = if OS.Process.getEnv "HOLBUILD_TEST_HTTP_EXIT_CHECK" = SOME "1"
+         then OS.Process.exit OS.Process.success else ();
 val _ = assert "GET writes the response body" (read_file (dir ^ "/fast.out") = "ok\n")
 
 (* One thread, so the PUT and the GET reuse the kept-alive handle. *)
@@ -291,11 +261,11 @@ val body = dir ^ "/body"
 val _ = let val output = TextIO.openOut body in TextIO.output (output, "uploaded\n"); TextIO.closeOut output end
 val put = HolbuildHttp.put {url = url ^ "/store/single", src = body, headers = ["X-Test: yes"], timeout = 30}
 val _ = assert "PUT sends the body and headers" (put = HolbuildHttp.Response 201)
-val stored = HolbuildHttp.get {url = url ^ "/store/single", dst = dir ^ "/stored.out", timeout = 30}
+val stored = get {url = url ^ "/store/single", dst = dir ^ "/stored.out", timeout = 30}
 val _ = assert "a GET after a PUT on the same handle" (stored = HolbuildHttp.Response 200)
 val _ = assert "the GET returns the uploaded body" (read_file (dir ^ "/stored.out") = "uploaded\n")
 
-val refused = HolbuildHttp.get {url = "http://127.0.0.1:1/", dst = dir ^ "/refused.out", timeout = 30}
+val refused = get {url = "http://127.0.0.1:1/", dst = dir ^ "/refused.out", timeout = 30}
 val _ = assert "a refused connection is a transport failure with libcurl's message"
                (case refused of
                     HolbuildHttp.Failed message => String.isSubstring "127.0.0.1 port 1" message
@@ -304,35 +274,28 @@ val _ = assert "a refused connection is a transport failure with libcurl's messa
 (* An error status is a response, not a transport failure; the remote cache
    reads a 404 as a miss whatever body it wrote. *)
 val _ = assert "a 404 is a response"
-               (HolbuildHttp.get {url = url ^ "/missing", dst = dir ^ "/missing.out", timeout = 30}
+               (get {url = url ^ "/missing", dst = dir ^ "/missing.out", timeout = 30}
                 = HolbuildHttp.Response 404)
 val _ = assert "a 500 is a response"
-               (HolbuildHttp.get {url = url ^ "/error", dst = dir ^ "/error.out", timeout = 30}
+               (get {url = url ^ "/error", dst = dir ^ "/error.out", timeout = 30}
                 = HolbuildHttp.Response 500)
-val _ = assert "the remote cache reads a 404 as a miss"
-               (HolbuildRemoteCache.curl_get {url = url ^ "/missing", dst = dir ^ "/missing.out"}
-                = HolbuildCacheBackend.Miss)
-val _ = assert "the remote cache reads a 500 as corrupt"
-               (case HolbuildRemoteCache.curl_get {url = url ^ "/error", dst = dir ^ "/error.out"} of
-                    HolbuildCacheBackend.Corrupt message => String.isSubstring "HTTP 500" message
-                  | _ => false)
 
 (* A timeout fails the transfer when it fires, and the handle still works. *)
 val start = Time.now ()
-val timed_out = HolbuildHttp.get {url = url ^ "/slow", dst = dir ^ "/timeout.out", timeout = 1}
+val timed_out = get {url = url ^ "/slow", dst = dir ^ "/timeout.out", timeout = 1}
 val elapsed = Time.- (Time.now (), start)
 val _ = assert "a timeout is a transport failure"
                (case timed_out of HolbuildHttp.Failed _ => true | _ => false)
 val _ = assert ("the 1 s timeout took " ^ Time.toString elapsed ^ " s")
                (Time.< (elapsed, Time.fromMilliseconds 2000))
 val _ = assert "the handle works after a timeout"
-               (HolbuildHttp.get {url = url ^ "/fast", dst = dir ^ "/after-timeout.out", timeout = 30}
+               (get {url = url ^ "/fast", dst = dir ^ "/after-timeout.out", timeout = 30}
                 = HolbuildHttp.Response 200)
 
 (* The timeout bounds a stall, not the transfer: a body that keeps arriving
    for longer than it completes. *)
 val _ = assert "a transfer that keeps moving outlasts the timeout"
-               (HolbuildHttp.get {url = url ^ "/trickle", dst = dir ^ "/trickle.out", timeout = 2}
+               (get {url = url ^ "/trickle", dst = dir ^ "/trickle.out", timeout = 2}
                 = HolbuildHttp.Response 200)
 
 (* Concurrent requests share the pool without mixing up transfers: each of
@@ -356,7 +319,7 @@ fun client thread =
         val _ = write_file src ("body " ^ name ^ "\n")
         val put = HolbuildHttp.put {url = url ^ "/store/" ^ name, src = src,
                                     headers = ["X-Test: yes"], timeout = 30}
-        val get = HolbuildHttp.get {url = url ^ "/store/" ^ name, dst = dst, timeout = 30}
+        val get = get {url = url ^ "/store/" ^ name, dst = dst, timeout = 30}
       in
         if put = HolbuildHttp.Response 201 andalso get = HolbuildHttp.Response 200
            andalso read_file dst = "body " ^ name ^ "\n"
@@ -376,7 +339,7 @@ fun burst () =
    assert ("concurrent requests failed: " ^ String.concatWith ", " (!failures)) (null (!failures)))
 fun accepted_at server =
   (assert "GET /connections"
-          (HolbuildHttp.get {url = server ^ "/connections", dst = dir ^ "/connections.out", timeout = 30}
+          (get {url = server ^ "/connections", dst = dir ^ "/connections.out", timeout = 30}
            = HolbuildHttp.Response 200);
    valOf (Int.fromString (read_file (dir ^ "/connections.out"))))
 fun accepted () = accepted_at url
@@ -385,7 +348,7 @@ val accepted_before = accepted ()
 val _ = assert "a HEAD answered with Content-Length -1 returns its status"
                (HolbuildHttp.head {url = url ^ "/negative-length", headers = [], timeout = 30} = HolbuildHttp.Response 200)
 val _ = assert "a GET after it on the same handle reads its body by its length"
-               (HolbuildHttp.get {url = url ^ "/fast", dst = dir ^ "/after-head.out", timeout = 30}
+               (get {url = url ^ "/fast", dst = dir ^ "/after-head.out", timeout = 30}
                 = HolbuildHttp.Response 200
                 andalso read_file (dir ^ "/after-head.out") = "ok\n")
 val _ = assert "the HEAD and the GET kept the connection" (accepted () = accepted_before)
@@ -400,7 +363,7 @@ val _ =
   List.app (fn _ =>
     List.app (fn server =>
       assert "a GET to a ring server"
-             (HolbuildHttp.get {url = server ^ "/fast", dst = dir ^ "/ring.out", timeout = 30}
+             (get {url = server ^ "/fast", dst = dir ^ "/ring.out", timeout = 30}
               = HolbuildHttp.Response 200))
       ring)
     [1, 2, 3]
@@ -413,24 +376,6 @@ val _ = burst ()
 val opened = accepted () - accepted_before
 val _ = assert ("the burst opened " ^ Int.toString opened ^ " connections for 16 threads")
                (opened <= 16)
-
-val slots = List.tabulate (HolbuildHttp.max_requests, fn _ => HolbuildHttp.enter HolbuildHttp.WaitForSlot)
-val admission_expired = ref NONE : bool option ref
-val _ = Thread.fork (fn () =>
-  let val deadline = Time.+ (Time.now (), Time.fromMilliseconds 50)
-  in
-    admission_expired := SOME
-      ((HolbuildHttp.with_deadline (SOME deadline) (fn () =>
-          ignore (HolbuildHttp.put {url = url ^ "/store/deadline", src = dir ^ "/put-0-0",
-                                    headers = ["X-Test: yes"], timeout = 30})); false)
-       handle HolbuildHttp.Error message => String.isSubstring "deadline elapsed" message)
-  end, [])
-val _ = wait_for "a deadline-bounded PUT to return while all slots are held"
-          (fn () => isSome (!admission_expired)) (in_10s ())
-val _ = assert "an expired wait leaves the reserved slots unchanged"
-  ((HolbuildHttp.enter HolbuildHttp.NoWait; false) handle HolbuildHttp.PoolBusy => true)
-val _ = List.app HolbuildHttp.leave slots
-val _ = assert "pool admission reports the deadline" (valOf (!admission_expired))
 
 (* The pooled connections stay open for the next requests, and a child
    must not inherit them. *)
@@ -513,7 +458,7 @@ val _ =
 val gated_result = ref NONE : HolbuildHttp.result option ref
 val _ = Thread.fork (fn () =>
           gated_result := SOME
-            (HolbuildHttp.get {url = url ^ "/gated", dst = dir ^ "/gated.out", timeout = 30}
+            (get {url = url ^ "/gated", dst = dir ^ "/gated.out", timeout = 30}
              handle e => HolbuildHttp.Failed (General.exnMessage e)), [])
 val _ = wait_for "the gated request" (fn () => OS.FileSys.access (dir ^ "/gate-event", [])) (in_10s ())
 val _ = PolyML.fullGC ()
@@ -524,115 +469,146 @@ val reply = valOf (!gated_result)
 val _ = assert ("the transfer failed while waiting for GC: " ^ describe_result reply)
                (reply = HolbuildHttp.Response 200 andalso read_file (dir ^ "/gated.out") = "ok\n")
 
-(* CA settings come from the environment variables the curl command reads,
-   with its precedence. *)
-local
-  val libc = Foreign.getSymbol (Foreign.loadExecutable ())
-  val setenv =
-    Foreign.buildCall3 (libc "setenv", (Foreign.cString, Foreign.cString, Foreign.cInt), Foreign.cInt)
-  val unsetenv = Foreign.buildCall1 (libc "unsetenv", Foreign.cString, Foreign.cInt)
-in
-  fun ca_options_with settings =
-    (List.app (fn (name, SOME value) => ignore (setenv (name, value, 1))
-                | (name, NONE) => ignore (unsetenv name))
-              settings;
-     map (fn (name, _, value) => (name, value)) (HolbuildHttp.ca_options ()))
-end
-val _ = assert "CURL_CA_BUNDLE wins over SSL_CERT_DIR and SSL_CERT_FILE"
-               (ca_options_with [("CURL_CA_BUNDLE", SOME "/bundle"), ("SSL_CERT_DIR", SOME "/dir"),
-                                 ("SSL_CERT_FILE", SOME "/file")]
-                = [("CAINFO", "/bundle")])
-val _ = assert "SSL_CERT_DIR and SSL_CERT_FILE"
-               (ca_options_with [("CURL_CA_BUNDLE", NONE)] = [("CAPATH", "/dir"), ("CAINFO", "/file")])
-val _ = assert "SSL_CERT_FILE alone" (ca_options_with [("SSL_CERT_DIR", NONE)] = [("CAINFO", "/file")])
-val _ = assert "no CA settings" (ca_options_with [("SSL_CERT_FILE", NONE)] = [])
+val _ = OS.FileSys.remove (dir ^ "/gate-release")
+val slots = List.tabulate (64, fn i => (Int.toString i, ref NONE))
+fun start_blocked (id, result) =
+  ignore (Thread.fork (fn () =>
+    result := SOME (get {url = url ^ "/gated/" ^ id, dst = dir ^ "/slot-" ^ id, timeout = 30}
+                    handle e => HolbuildHttp.Failed (General.exnMessage e)), []))
+val _ = List.app start_blocked slots
+val _ = wait_for "all HTTP slots to hold requests"
+  (fn () => List.all (fn (id, _) => OS.FileSys.access (dir ^ "/gate-event-" ^ id, [])) slots)
+  (in_10s ())
+val admission_expired = ref NONE : bool option ref
+val _ = Thread.fork (fn () =>
+  let val deadline = Time.+ (Time.now (), Time.fromMilliseconds 50)
+  in
+    admission_expired := SOME
+      ((HolbuildHttp.with_deadline (SOME deadline) (fn () =>
+          ignore (HolbuildHttp.put {url = url ^ "/store/deadline", src = body,
+                                    headers = ["X-Test: yes"], timeout = 30})); false)
+       handle HolbuildHttp.Error message => String.isSubstring "deadline elapsed" message)
+  end, [])
+val _ = wait_for "a deadline-bounded PUT to return while all slots are held"
+          (fn () => isSome (!admission_expired)) (in_10s ())
+val _ = assert "pool admission reports the deadline" (valOf (!admission_expired))
+val _ = assert "a deadline leaves the other requests in their slots"
+  ((ignore (HolbuildHttp.stream HolbuildHttp.NoWait
+     {url = url ^ "/fast", headers = [], body = NONE, connect_timeout = 1,
+      max_time = SOME 1, on_data = fn _ => ()}); false)
+   handle HolbuildHttp.PoolBusy => true)
+val _ = write_file (dir ^ "/gate-release") ""
+val _ = wait_for "the HTTP slots to drain"
+  (fn () => List.all (fn (_, result) => isSome (!result)) slots) (in_10s ())
+val _ = assert "all held requests complete after release"
+  (List.all (fn (_, result) => !result = SOME (HolbuildHttp.Response 200)) slots)
 
-(* A handle made while the default CA directory is cleared clears it before
-   applying the environment's settings; one made after the fallback doesn't. *)
-fun connection_ca_options no_ca_directory =
-  map (fn (name, _, value) => (name, value)) (HolbuildHttp.connection_ca_options no_ca_directory)
-val _ = assert "the default CA directory is cleared"
-               (connection_ca_options true = [("CAPATH", NONE)])
-val _ = assert "the default CA directory is kept" (connection_ca_options false = [])
-val _ = ca_options_with [("SSL_CERT_DIR", SOME "/dir")]
-val _ = assert "a CA directory the environment names is set after the default is cleared"
-               (connection_ca_options true = [("CAPATH", NONE), ("CAPATH", SOME "/dir")])
-val _ = assert "a CA directory the environment names is set"
-               (connection_ca_options false = [("CAPATH", SOME "/dir")])
-val _ = ca_options_with [("SSL_CERT_DIR", NONE)]
-
-(* HTTPS to a server whose self-signed certificate only CURL_CA_BUNDLE names.
-   With a libcurl that caches the parsed CA bundle, new handles start without
-   libcurl's default CA directory; the bundle alone verifies the server. *)
 val tls_url = valOf (OS.Process.getEnv "HTTPS_TEST_URL")
-fun tls_accepted () =
-  if OS.FileSys.access (dir ^ "/tls-accepted", []) then valOf (Int.fromString (read_file (dir ^ "/tls-accepted")))
-  else 0
-fun tls_get () = HolbuildHttp.get {url = tls_url ^ "/", dst = dir ^ "/tls.out", timeout = 30}
-(* A handle takes the CA settings when it is made, so let the pool close the
-   ones the requests above left. *)
+fun tls_accepted () = valOf (Int.fromString (read_file (dir ^ "/tls-accepted")))
+fun tls_get () = get {url = tls_url ^ "/", dst = dir ^ "/tls.out", timeout = 30}
 fun wait_for_empty_pool () =
   if has_proc then wait_for "the pooled connections to be closed" (fn () => sockets () = 0) (in_10s ())
   else OS.Process.sleep (Time.fromSeconds 5)
-val clearing = !HolbuildHttp.clear_ca_directory
+val libc = Foreign.getSymbol (Foreign.loadExecutable ())
+val setenv =
+  Foreign.buildCall3 (libc "setenv", (Foreign.cString, Foreign.cString, Foreign.cInt), Foreign.cInt)
+val unsetenv = Foreign.buildCall1 (libc "unsetenv", Foreign.cString, Foreign.cInt)
 val _ = wait_for_empty_pool ()
-val _ = ca_options_with [("CURL_CA_BUNDLE", SOME (dir ^ "/cert.pem"))]
-val _ = assert "HTTPS verifies the server against the CA bundle" (tls_get () = HolbuildHttp.Response 200)
-val _ = assert "a verified server keeps the CA directory cleared" (!HolbuildHttp.clear_ca_directory = clearing)
-
-(* After the fallback, a pooled handle made without the default CA directory
-   is closed rather than reused. *)
-val accepted_before = tls_accepted ()
-val _ = HolbuildHttp.clear_ca_directory := false
-val _ = assert "a request after the fallback succeeds" (tls_get () = HolbuildHttp.Response 200)
-val _ = assert "it doesn't reuse a handle made without the default CA directory"
-               (tls_accepted () = accepted_before + (if clearing then 1 else 0))
-val _ = HolbuildHttp.clear_ca_directory := clearing
-
-(* Once the pool has closed that handle, a certificate the default CAs don't
-   verify fails, after one retry on a handle with libcurl's default CA
-   directory when the first had none, and later handles keep that default. *)
+val _ = setenv ("HOLBUILD_TEST_HTTP_IDLE_MS", "0", 1)
+val _ = setenv ("SSL_CERT_DIR", dir ^ "/missing-ca-dir", 1)
+val _ = setenv ("SSL_CERT_FILE", dir ^ "/missing-ca-file", 1)
+val _ = setenv ("CURL_CA_BUNDLE", dir ^ "/cert.pem", 1)
+val _ = assert "CURL_CA_BUNDLE takes precedence for a trusted server" (tls_get () = HolbuildHttp.Response 200)
 val _ = wait_for_empty_pool ()
-val _ = ca_options_with [("CURL_CA_BUNDLE", NONE)]
-val accepted_before = tls_accepted ()
-val _ = assert "an unverified certificate is a transport failure"
-               (case tls_get () of HolbuildHttp.Failed _ => true | _ => false)
-val _ = assert "the request was retried once if the CA directory was cleared"
-               (tls_accepted () = accepted_before + (if clearing then 2 else 1))
-val _ = assert "the CA directory is no longer cleared" (not (!HolbuildHttp.clear_ca_directory))
-val accepted_before = tls_accepted ()
-val _ = assert "a later request fails without a retry"
-               (case tls_get () of HolbuildHttp.Failed _ => true | _ => false)
-val _ = assert "a later request connects once" (tls_accepted () = accepted_before + 1)
+val _ = unsetenv "CURL_CA_BUNDLE"
+val _ = unsetenv "SSL_CERT_DIR"
+val _ = unsetenv "SSL_CERT_FILE"
+val _ = if has_proc then
+          let
+            fun verify_fresh message =
+              let val before_connect = tls_accepted ()
+              in
+                assert message (tls_get () = HolbuildHttp.Response 200 andalso tls_accepted () = before_connect + 1);
+                wait_for_empty_pool ()
+              end
+          in
+            ignore (setenv ("SSL_CERT_DIR", dir ^ "/certs", 1));
+            verify_fresh "SSL_CERT_DIR alone trusts the server on a fresh handle";
+            ignore (setenv ("SSL_CERT_FILE", dir ^ "/unrelated-cert.pem", 1));
+            verify_fresh "SSL_CERT_DIR can supply trust when SSL_CERT_FILE is also set";
+            ignore (setenv ("SSL_CERT_DIR", dir ^ "/empty-certs", 1));
+            ignore (setenv ("SSL_CERT_FILE", dir ^ "/cert.pem", 1));
+            verify_fresh "SSL_CERT_FILE can supply trust when SSL_CERT_DIR is also set";
+            ignore (unsetenv "SSL_CERT_DIR");
+            ignore (unsetenv "SSL_CERT_FILE")
+          end
+        else ()
 
-(* A request leaves its connection open and the pump waiting for the idle
-   timeout.  Exiting asks every thread to stop, as Thread.kill does, and waits
-   for them: a pump waiting on its condition variable stops at once, but a
-   sleeping one only once its sleep ends.  Timing the kill rather than the
-   whole exit leaves out Poly/ML freeing its heap, which takes hundreds of
-   milliseconds on a busy machine. *)
-val _ = wait_for_empty_pool ()
-val _ = assert "a request leaves the pump running"
-               (HolbuildHttp.get {url = url ^ "/fast", dst = dir ^ "/fast.out", timeout = 30} = HolbuildHttp.Response 200)
-val pump = valOf (!HolbuildHttp.pump_thread)
-val deadline = Time.+ (Time.now (), Time.fromMilliseconds 500)
-val _ = Thread.kill pump
-val _ = wait_for "the pump to stop" (fn () => not (Thread.isActive pump)) deadline
+val curl_name = Option.getOpt (OS.Process.getEnv "HOLBUILD_TEST_LIBCURL",
+  if List.exists (fn pair => pair = ("sysname", "Darwin")) (Posix.ProcEnv.uname ())
+  then "/usr/lib/libcurl.4.dylib" else "libcurl.so.4")
+val version_info = Foreign.buildCall1
+  (Foreign.getSymbol (Foreign.loadLibrary curl_name) "curl_version_info", Foreign.cInt, Foreign.cPointer)
+val clears_ca_directory = Foreign.Memory.get32 (version_info 0, 0w4) >= 0wx075700
 
-val _ = print "http tests passed\n"
+(* Keep a connection made before the fallback alive across the untrusted requests. *)
+val _ = setenv ("HOLBUILD_TEST_HTTP_IDLE_MS", "60000", 1)
+val _ = setenv ("SSL_CERT_FILE", dir ^ "/cert.pem", 1)
+val _ = assert "SSL_CERT_FILE trusts the server when CURL_CA_BUNDLE is absent"
+  (tls_get () = HolbuildHttp.Response 200)
+val trusted_accepted = tls_accepted ()
+val _ = assert "the verified connection is reusable before the fallback"
+  (tls_get () = HolbuildHttp.Response 200 andalso tls_accepted () = trusted_accepted)
+val _ = unsetenv "SSL_CERT_FILE"
+
+fun expect_untrusted () =
+  assert "an untrusted certificate fails verification"
+    (case tls_get () of HolbuildHttp.Failed _ => true | _ => false)
+val _ = expect_untrusted ()
+val accepted_after = tls_accepted ()
+val _ = assert "the first untrusted request retries when the default CA directory was cleared"
+  (accepted_after - trusted_accepted = (if clears_ca_directory then 2 else 1))
+val _ = expect_untrusted ()
+val _ = assert "a later untrusted request connects once" (tls_accepted () = accepted_after + 1)
+val _ = if has_proc then assert "the verified connection is still pooled" (sockets () = 1) else ()
+val _ = setenv ("SSL_CERT_FILE", dir ^ "/cert.pem", 1)
+val _ = assert "a verified request after the fallback succeeds"
+  (tls_get () = HolbuildHttp.Response 200)
+val _ = assert "a changed CA-directory policy requires a new connection"
+  (tls_accepted () = accepted_after + (if clears_ca_directory then 2 else 1))
+
+val () = if has_proc then
+  let
+    val before_connect = tls_accepted ()
+    val _ = unsetenv "SSL_CERT_FILE"
+    val _ = setenv ("CURL_CA_BUNDLE", dir ^ "/unrelated-cert.pem", 1)
+    val _ = setenv ("SSL_CERT_DIR", dir ^ "/certs", 1)
+  in
+    assert "CURL_CA_BUNDLE excludes trust from SSL_CERT_DIR on a fresh connection"
+      (case tls_get () of
+           HolbuildHttp.Failed message =>
+             String.isSubstring "certificate" message andalso tls_accepted () = before_connect + 1
+         | _ => false)
+  end else ()
+
 SML
 
 printf 'user = "name:secret"\n' > "$tmpdir/user.curl"
-# --error-exit makes an uncaught exception fail the script; without it, the
-# REPL reports the exception and carries on with the next declaration.
-HOLBUILD_TEST_HTTP_IDLE_MS=3000 HOLBUILD_REMOTE_CACHE_CURL_CONFIG=$tmpdir/user.curl "${HOLBUILD_POLY:-poly}" --error-exit < "$tmpdir/http-test.sml" > "$tmpdir/http-test.log" 2>&1 || {
-  cat "$tmpdir/http-test.log" >&2
-  exit 1
+run_unit() {
+  local script=$1 log=$2
+  shift 2
+  (cd "$HOLBUILD_ROOT" && "$@" "${HOLBUILD_POLY:-poly}" -q --error-exit --script "$script") > "$log" 2>&1 || {
+    cat "$log" >&2
+    return 1
+  }
 }
-grep -q "http tests passed" "$tmpdir/http-test.log" || {
-  cat "$tmpdir/http-test.log" >&2
-  exit 1
-}
+run_unit "$SCRIPT_DIR/curl-config.sml" "$tmpdir/curl-config.log"
+run_unit "$SCRIPT_DIR/cache-client.sml" "$tmpdir/cache-client.log" \
+  env HOLBUILD_REMOTE_CACHE_CURL_CONFIG="$tmpdir/user.curl"
+run_unit "$tmpdir/http-test.sml" "$tmpdir/http-test.log" env HOLBUILD_TEST_HTTP_IDLE_MS=3000
+# An idle connection must let the client process exit promptly.
+run_unit "$tmpdir/http-test.sml" "$tmpdir/http-exit.log" \
+  timeout 60 env HOLBUILD_TEST_HTTP_IDLE_MS=120000 HOLBUILD_TEST_HTTP_EXIT_CHECK=1
 kill "$server_pid" "${ring_server_pids[@]}"
 wait "$server_pid" "${ring_server_pids[@]}" 2>/dev/null || true
 server_pid=

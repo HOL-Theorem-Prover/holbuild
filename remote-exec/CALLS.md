@@ -90,12 +90,15 @@ deadline. A granted attempt follows its lease and the request's wall limit.
 Use the call-work endpoints for a call lease. The ordinary heartbeat and
 completion endpoints refuse it, and ordinary build hints have no effect.
 
+- Capable workers set `accept_calls: true` on `POST /v1/work/claim` to wait
+  for either a build or a proof call and receive at most one lease.
 - `POST /v1/call-work/claim` takes a worker report in the same shape as the
   build claim. Check host memory before asking and report a refusal with
   `host.memory_short: true`. The reply is HTTP 204 when no call can be
   granted. A grant supplies `call_id`, `attempt_token`, `lease_s`,
   `source_attempt`, `source_spec_sha256`, the original `request` and
-  `off_host`.
+  `off_host`. Optional `max_heap_mb` and `wall_s` set the heap cap in MiB
+  and the time limit in seconds.
 - `POST /v1/call-work/{call_id}/{attempt_token}/heartbeat` takes the usual
   heartbeat body. A live lease returns `lease_s` and `stop`. A true
   `stop` requests a drain. A revoked lease returns HTTP 409.
@@ -110,7 +113,8 @@ completion endpoints refuse it, and ordinary build hints have no effect.
   replay. Send finish after draining the child. The newest attempt may set the
   call's status while it holds a lease. A finish without that lease returns
   the current tail. `unavailable` reports that the named generation cannot be
-  opened. `memory_refused` returns the call for another worker.
+  opened or its source spec has expired. `memory_refused` returns the call for
+  another worker.
 - `POST /v1/call-work/pins` takes `{"call_ids":[...]}` and returns
   `{"release":[...]}` for the collected or expired calls in the list.
 

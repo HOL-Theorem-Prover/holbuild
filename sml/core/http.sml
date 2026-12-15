@@ -1,4 +1,28 @@
-structure HolbuildHttp =
+structure HolbuildHttp : sig
+  datatype admission = NoWait | WaitForSlot
+  datatype encoding = Identity | OtherEncoding | Zstd
+  datatype result = Failed of string | Response of int
+  exception Error of string
+  exception PoolBusy
+  val connect_timeout_seconds: int
+  val deadline: unit -> Time.time option
+  val deadline_elapsed: unit -> bool
+  val get_with_headers: {dst: string, headers: string list, timeout: int, url: string} -> result
+  val get_zstd: {dst: string, timeout: int, url: string} -> result * encoding
+  val head: {headers: string list, timeout: int, url: string} -> result
+  val head_refresh_mark: {headers: string list, timeout: int, url: string} -> result * bool
+  val max_transfer_seconds: int
+  val put: {headers: string list, src: string, timeout: int, url: string} -> result
+  val refresh_mark_line: string -> bool
+  val setup: {user: string option} -> unit
+  val stream: admission ->
+    {body: string option, connect_timeout: int, headers: string list,
+     max_time: int option, on_data: string -> unit, url: string} ->
+    {failure: string option, status: int}
+  val transfer_timeout_ms: unit -> int
+  val uninterruptible: (unit -> 'a) -> 'a
+  val with_deadline: Time.time option -> (unit -> 'a) -> 'a
+end =
 struct
 
 
@@ -565,8 +589,6 @@ fun get_with_headers {url, dst, headers, timeout} =
         run {output = output, set_options = fn easy =>
           (check "HTTPGET" (setopt_long (easy, CURLOPT_HTTPGET, 1));
            check "HTTPHEADER" (setopt_ptr (easy, CURLOPT_HTTPHEADER, header_list)))}))}
-
-fun get {url, dst, timeout} = get_with_headers {url = url, dst = dst, headers = [], timeout = timeout}
 
 datatype encoding = Identity | Zstd | OtherEncoding
 

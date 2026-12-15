@@ -1284,7 +1284,7 @@ local
       val root = normalize_path (build_metadata_root project)
     in
       if String.isPrefix (root ^ "/") path then
-        (FS.remove path handle e => if HolbuildCache.missing_entry e then () else raise e)
+        (FS.remove path handle e => if HolbuildFileUtil.missing_entry e then () else raise e)
       else raise Error ("extra-output owner has an invalid metadata path: " ^ path)
     end
 in

@@ -7,7 +7,7 @@ structure Channel = HolbuildCallChannel
 structure Inputs = HolbuildBuildExecWorkerInputs
 exception Error = HolbuildCliOptions.Error
 
-fun run maxheap [spec_digest, attempt] =
+fun drive maxheap (limit, floor) spec_digest attempt =
   let
     val cwd = OS.FileSys.getDir ()
     val _ = HolbuildActionSandbox.enable (cwd, cwd)
@@ -44,6 +44,13 @@ fun run maxheap [spec_digest, attempt] =
     fun connect channel =
       let
         fun send tag text = Channel.send_frame channel tag text
+        fun admit {scratch, module_stores} =
+          (Option.app (fn limit_bytes =>
+             HolbuildBuildExecWorkerCache.enforce_cache_cap_excluding_modules module_stores
+               {cache = HolbuildCache.cache_root (), checkpoint_root = scratch,
+                limit_bytes = limit_bytes, reserve_bytes = limit_bytes div 10,
+                min_free_bytes = floor, refresh = false}) limit;
+           send "admit" "")
         fun deliver "invocation" _ = ()
           | deliver tag text =
               if send tag text then () else raise Error "the call worker stopped accepting frames"
@@ -51,9 +58,24 @@ fun run maxheap [spec_digest, attempt] =
       in
         ignore (HolbuildCallWorker.run_fleet toolchain request
           {remote = remote, attempt = attempt, lost = fn () => Channel.disconnected channel,
-           admit = fn () => send "admit" "", emit = deliver})
+           admit = admit, emit = deliver})
       end
   in Channel.with_sender "bridge" connect end
-  | run _ _ = raise Error "usage: holbuild exec-call SOURCE-SPEC-SHA256 SOURCE-ATTEMPT"
+
+fun run maxheap args =
+  let
+    open HolbuildCliOptions
+    fun parse (state as (limit, floor)) (name, _, _) =
+      case name of
+          "--cache-limit-gb" => read_gb name (fn n => (SOME n, floor))
+        | "--cache-min-free-gb" => read_gb name (fn n => (limit, n))
+        | _ => Keep state
+    val (cache_cap, operands) = split_options parse (NONE, 0) args
+  in
+    case operands of
+        [spec_digest, attempt] => drive maxheap cache_cap spec_digest attempt
+      | _ => raise Error ("usage: holbuild exec-call SOURCE-SPEC-SHA256 SOURCE-ATTEMPT" ^
+                           " [--cache-limit-gb N] [--cache-min-free-gb N]")
+  end
 
 end
