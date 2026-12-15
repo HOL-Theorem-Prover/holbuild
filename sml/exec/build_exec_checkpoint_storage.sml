@@ -235,15 +235,19 @@ fun evict_store_family_if strict eligible dir =
              handle e as HolbuildFileLock.Error _ => if strict then raise e else NONE of
             NONE => NONE
           | SOME lock =>
-              if not (eligible () handle e => (HolbuildFileLock.release lock; raise e)) then
-                (HolbuildFileLock.release lock; NONE)
-              else
-                let val bytes = tree_bytes dir
-                in
-                  (remove_store_family strict dir handle e => (HolbuildFileLock.release lock; raise e));
-                  HolbuildFileLock.release lock;
-                  if path_exists dir then NONE else SOME bytes
-                end)
+              let
+                fun evict () =
+                  if not (eligible ()) then NONE
+                  else
+                    let val bytes = measure_tree strict Posix.FileSys.ST.size dir
+                    in
+                      remove_store_family strict dir;
+                      if path_exists dir then NONE else SOME bytes
+                    end
+              in
+                (evict () before HolbuildFileLock.release lock)
+                handle e => (HolbuildFileLock.release lock; raise e)
+              end)
   end
 
 fun evict_store_family strict dir = evict_store_family_if strict (fn () => true) dir
@@ -462,19 +466,29 @@ fun add_checkpoint_family_artifact (base, mtime, size) families =
           {base = family_base, mtime = family_mtime, bytes = family_bytes} ::
           add_checkpoint_family_artifact (base, mtime, size) rest
 
-fun collect_checkpoint_families_from paths =
+fun collect_checkpoint_families_from strict paths =
   let
-    fun collect path families =
-      if not (path_exists path) then families
-      else if FS.isDir path handle OS.SysErr _ => false then
-        List.foldl (fn (child, acc) => collect child acc) families (children path)
-      else if checkpoint_clean_artifact path then
+    fun leaf path mtime size families =
+      if checkpoint_clean_artifact path then
         case checkpoint_family_base path of
-            SOME base => add_checkpoint_family_artifact
-                           (base, FS.modTime path handle OS.SysErr _ => Time.zeroTime, file_size path)
-                           families
+            SOME base => add_checkpoint_family_artifact (base, mtime (), size ()) families
           | NONE => families
       else families
+    fun collect path families =
+      if strict then
+        (let val st = Posix.FileSys.lstat path
+         in
+           if Posix.FileSys.ST.isLink st then families
+           else if Posix.FileSys.ST.isDir st then descend path families
+           else leaf path (fn () => Posix.FileSys.ST.mtime st) (fn () => Posix.FileSys.ST.size st) families
+         end
+         handle e as OS.SysErr _ => if File.missing_entry e then families else raise e)
+      else if not (path_exists path) then families
+      else if FS.isDir path handle OS.SysErr _ => false then descend path families
+      else leaf path (fn () => FS.modTime path handle OS.SysErr _ => Time.zeroTime) (fn () => file_size path) families
+    and descend path families =
+      List.foldl (fn (child, acc) => collect child acc) families
+        (if strict then list_children path else children path)
   in
     List.foldl (fn (path, families) => collect path families) [] paths
   end
@@ -495,11 +509,13 @@ fun checkpoint_family_artifact_roots base =
 
 fun collect_checkpoint_family base =
   List.find (fn ({base = family_base, ...} : checkpoint_family) => family_base = base)
-            (collect_checkpoint_families_from (checkpoint_family_artifact_roots base))
+            (collect_checkpoint_families_from false (checkpoint_family_artifact_roots base))
 
-fun collect_checkpoint_families dir =
+fun collect_checkpoint_families_for_sweep strict dir =
   (note_checkpoint_full_scan ();
-   if not (path_exists dir) then [] else collect_checkpoint_families_from [dir])
+   collect_checkpoint_families_from strict [dir])
+
+val collect_checkpoint_families = collect_checkpoint_families_for_sweep false
 
 fun total_checkpoint_bytes families =
   List.foldl (fn ({bytes, ...} : checkpoint_family, total) => total + bytes) (0 : Position.int) families

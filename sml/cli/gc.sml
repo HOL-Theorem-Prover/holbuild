@@ -70,13 +70,8 @@ fun run load_project args =
   in
     case (scope, limit, floor) of
         (SOME (CacheOnly, _), SOME limit_bytes, _) =>
-          let val cache = Cache.cache_root ()
-          in
-            Maintenance.enforce_worker_cache_cap true
-              {cache = cache, checkpoint_root = OS.Path.concat (cache, "checkpoints"),
-               limit_bytes = limit_bytes, reserve_bytes = 0,
-               min_free_bytes = Option.getOpt (floor, 0), refresh = false}
-          end
+          Maintenance.sweep_cache
+            {cache = Cache.cache_root (), limit_bytes = limit_bytes, min_free_bytes = Option.getOpt (floor, 0)}
       | (NONE, NONE, NONE) => (project_gc (); cache_gc ())
       | (SOME (ProjectOnly, _), NONE, NONE) => project_gc ()
       | (SOME (CacheOnly, _), NONE, NONE) => cache_gc ()

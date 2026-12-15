@@ -9,7 +9,9 @@ tmp=$(make_temp_dir)
 trap 'cleanup_temp_dir "$tmp" "$?"' EXIT
 export HOLBUILD_CACHE="$tmp/cache"
 
-python3 - "$HOLBUILD_BIN" "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$HOLBUILD_CACHE" "$SCRIPT_DIR/../../lib/exec_action.sh" <<'PYTHON'
+python3 - "$HOLBUILD_BIN" "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$HOLBUILD_CACHE" "$SCRIPT_DIR" <<'PYTHON'
+from collections.abc import Callable
+import errno
 import fcntl
 import os
 from pathlib import Path
@@ -19,7 +21,8 @@ import subprocess
 import sys
 import time
 
-exe, direct_exe, cache_path, lock_helpers = sys.argv[1:]
+exe, direct_exe, cache_path, script_dir = sys.argv[1:]
+lock_helpers = str(Path(script_dir, "../../lib/exec_action.sh").resolve())
 keys = ["1" * 64, "2" * 64]
 cache = Path(cache_path)
 locks = cache / "action-locks"
@@ -31,13 +34,30 @@ for conflicting in ("--clean-only", "--toolchains-only"):
 assert subprocess.run([exe, "gc", "--cache-only", "--cache-limit-gb", "-1"],
                       capture_output=True).returncode != 0
 
+for options, detail in (
+        (("--cache-limit-gb", "1"), "--cache-limit-gb and --cache-min-free-gb require --cache-only"),
+        (("--cache-only", "--cache-min-free-gb", "1"), "--cache-min-free-gb requires --cache-limit-gb")):
+    result = subprocess.run([exe, "gc", *options], capture_output=True, text=True, timeout=10)
+    assert result.returncode != 0 and detail in result.stderr, result
+assert not cache.exists()
+
+stamp_text = "existing worker stamp\n"
+
+def worker_stamp(root: Path) -> Path:
+    stamp = root / "locks" / "worker-cache-cap-v3.state"
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    stamp.write_text(stamp_text)
+    return stamp
+
 floor_cache = cache.parent / "floor-cache"
+floor_stamp = worker_stamp(floor_cache)
 disk = os.statvfs(floor_cache.parent)
 floor_gb = disk.f_blocks * disk.f_frsize // (1 << 30) + 1
 result = subprocess.run([exe, "--cache-dir", str(floor_cache), "gc", "--cache-only",
                          "--cache-limit-gb", "1", "--cache-min-free-gb", str(floor_gb)],
                         capture_output=True, text=True, timeout=10)
 assert result.returncode != 0 and "GB free-space floor" in result.stderr, result
+assert floor_stamp.read_text() == stamp_text
 
 bad_root = cache.parent / "unmeasurable-cache"
 bad_root.mkdir()
@@ -77,7 +97,79 @@ def oversized_action(root):
     os.utime(action, (600, 600))
     return action
 
+within_cache = cache.parent / "within-cap"
+within = within_cache / "actions" / ("a" * 64)
+within.mkdir(parents=True)
+with (within / "data").open("wb") as data:
+    data.truncate(1 << 27)
+(within / "manifest").write_text("holbuild-cache-action-v2\n")
+os.utime(within / "manifest", (1, 1))
+within_generation = within_cache / "action-locks" / "manifests.generation"
+within_generation.parent.mkdir()
+within_generation.write_text("before\n")
+result = subprocess.run([*cap, "--cache-dir", str(within_cache)], capture_output=True, timeout=10)
+assert result.returncode == 0 and within.is_dir() and within_generation.read_bytes() == b"before\n", result
+
+def wait_until(process: subprocess.Popen[bytes], condition: Callable[[], bool], detail: str) -> None:
+    deadline = time.monotonic() + 20
+    while not condition():
+        assert process.poll() is None and time.monotonic() < deadline, (detail, process.returncode)
+        time.sleep(0.02)
+
+def wait_for_conflict(process: subprocess.Popen[bytes], trace: Path) -> None:
+    subprocess.run(["bash", "-c", 'source "$1"; wait_for_exec_action_lock_conflict "$2" "$3" F_WRLCK',
+                    "bash", lock_helpers, str(trace), str(process.pid)], check=True, timeout=10)
+
+def kill_sweep(process: subprocess.Popen[bytes]) -> None:
+    if process.poll() is None:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+
+def checkpoint_family(root: Path, name: str, size: int = 1) -> Path:
+    family = root / "checkpoints" / (name + ".deps")
+    family.mkdir(parents=True)
+    with (family / "base.save").open("wb") as heap:
+        heap.truncate(size)
+        os.utime(heap.fileno(), (1, 1) if name == "old" else (2, 2))
+    return family
+
+oversized = checkpoint_family(within_cache, "old", 2 << 30)
+result = subprocess.run([*cap, "--cache-dir", str(within_cache)], capture_output=True, timeout=10)
+assert result.returncode == 0 and not oversized.exists() and within.is_dir(), result
+assert within_generation.read_bytes() == b"before\n"
+
 if sys.platform == "linux":
+    action_cache = cache.parent / "active-action-cache"
+    checkpoint = checkpoint_family(action_cache, "old", 2 << 30)
+    lock_path = action_cache / "action.lock"
+    trace = action_cache / "action-lock.trace"
+    with lock_path.open("a") as action_lockfile:
+        fcntl.lockf(action_lockfile, fcntl.LOCK_EX)
+        traced_cap = ["strace", "-f", "-qq", "-e", "trace=fcntl", "-P", str(lock_path), "-o", str(trace),
+                      *cap, "--cache-dir", str(action_cache)]
+        sweep = subprocess.Popen(traced_cap, start_new_session=True)
+        try:
+            wait_for_conflict(sweep, trace)
+            assert (checkpoint / "base.save").is_file()
+            fcntl.lockf(action_lockfile, fcntl.LOCK_UN)
+            assert sweep.wait(timeout=20) == 0 and not checkpoint.exists()
+        finally:
+            kill_sweep(sweep)
+
+    preload = cache.parent / "statvfs.so"
+    subprocess.run(["cc", "-shared", "-fPIC", "-o", str(preload), str(Path(script_dir) / "statvfs.c"), "-ldl"],
+                   check=True)
+    floor = cache.parent / "controlled-floor"
+    old = checkpoint_family(floor, "old")
+    younger = checkpoint_family(floor, "young")
+    stamp = worker_stamp(floor)
+    env = os.environ | {"LD_PRELOAD": str(preload), "HOLBUILD_TEST_STATVFS_ROOT": str(floor),
+                        "HOLBUILD_TEST_STATVFS_OLD": str(old)}
+    result = subprocess.run([*cap, "--cache-dir", str(floor), "--cache-min-free-gb", "1"],
+                            capture_output=True, text=True, env=env, timeout=10)
+    assert result.returncode == 0 and not old.exists() and younger.is_dir(), result
+    assert stamp.read_text() == stamp_text
+
     fault_cache = cache.parent / "eviction-lock-error"
     younger = oversized_action(fault_cache)
     retained = younger.with_name("retained")
@@ -181,11 +273,13 @@ def action_lock(key):
     shard.mkdir(exist_ok=True)
     return (shard / (key + ".lock")).open("a+")
 
+busy_stamp = worker_stamp(cache)
 with action_lock(keys[0]) as first_lock, action_lock(keys[1]) as second_lock:
     fcntl.lockf(first_lock, fcntl.LOCK_EX)
     fcntl.lockf(second_lock, fcntl.LOCK_EX)
     result = subprocess.run(command, capture_output=True, text=True, timeout=10)
     assert result.returncode != 0 and "over the" in result.stderr, result
+    assert busy_stamp.read_text() == stamp_text
     assert all(path.is_file() for path in manifests)
     younger = oversized_action(cache)
     result = subprocess.run(cap, capture_output=True, text=True, timeout=10)
@@ -195,25 +289,43 @@ before = generation.read_bytes()
 with (locks / "manifests.lock").open("a+") as lock:
     fcntl.lockf(lock, fcntl.LOCK_EX)
     trace = cache / "sweep.trace"
+    env = os.environ
     if sys.platform == "linux":
         command = ["strace", "-f", "-qq", "-e", "trace=fcntl", "-P", lock.name, "-o", str(trace), *command]
+        gate = cache.parent / "after-generation-bump"
+        os.mkfifo(gate)
+        env = os.environ | {"HOLBUILD_TEST_MANIFEST_BUMPED_GATE": str(gate)}
     else:
         fcntl.lockf(lock, fcntl.LOCK_UN)
-    sweep = subprocess.Popen(command, start_new_session=True)
+    sweep = subprocess.Popen(command, start_new_session=True, env=env)
     try:
         if sys.platform == "linux":
-            subprocess.run(["bash", "-c",
-                            'source "$1"; wait_for_exec_action_lock_conflict "$2" "$3" F_WRLCK',
-                            "bash", lock_helpers,
-                            str(trace), str(sweep.pid)], check=True, timeout=10)
+            wait_for_conflict(sweep, trace)
             assert all(path.is_file() for path in manifests)
             assert (generation.read_bytes() if generation.exists() else None) == before
             fcntl.lockf(lock, fcntl.LOCK_UN)
-        assert sweep.wait(timeout=10) == 0
+            wait_until(sweep, lambda: generation.exists() and generation.read_bytes() != before, "manifest generation bump")
+            assert all(path.is_file() for path in manifests), "manifest removed before the generation bump"
+
+            def release_gate() -> bool:
+                try:
+                    writer = os.open(gate, os.O_WRONLY | os.O_NONBLOCK)
+                except OSError as error:
+                    if error.errno == errno.ENXIO:
+                        return False
+                    raise
+                try:
+                    gate.unlink()
+                    gate.touch()
+                finally:
+                    os.close(writer)
+                return True
+
+            wait_until(sweep, release_gate, "manifest generation gate")
+        assert sweep.wait(timeout=20) == 0
     finally:
-        if sweep.poll() is None:
-            os.killpg(sweep.pid, signal.SIGKILL)
-            sweep.wait()
+        kill_sweep(sweep)
+
 assert not any(path.exists() for path in manifests)
 assert generation.read_bytes() != before
 PYTHON

@@ -2268,7 +2268,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       in
         (failure, t0, writer)
       end
-    val (failure, t0, writer) = HolbuildBuildExecWorkerCache.with_action_root_lock cache run_locked
+    val (failure, t0, writer) = HolbuildCacheMaintenance.with_action_root_lock cache run_locked
     val _ = close_record_locks ()
     (* "busy" means an earlier action still holds the post-result lock.
        "cancelled" means the worker stopped this action. "unscheduled" means no

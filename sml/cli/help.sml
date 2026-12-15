@@ -450,7 +450,8 @@ fun command_text "build" =
     \  --toolchains-only   installed HOL toolchains only; no project needed\n\n\
     \The --*-only options are mutually exclusive. A capped sweep fails if an\n\
     \attempted eviction fails or a requested bound remains unmet. Entries\n\
-    \with busy leases are skipped.\n\n\
+    \with busy leases are skipped. The sweep waits for the worker action lock\n\n\
+    \on this cache root, then holds the shared cache GC lock until it finishes.\n\n\
     \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
   | command_text "cache" =
     "`holbuild cache gc` is deprecated; use `holbuild gc --cache-only`.\n\

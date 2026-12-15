@@ -12,15 +12,17 @@ local
 
   fun cache_remover strict = if strict then HolbuildRemoveTree.remove_strict else HolbuildRemoveTree.remove
 
-  fun evict_path remove path =
-    let val bytes = Checkpoints.tree_bytes path
+  fun path_bytes strict = Checkpoints.measure_tree strict FileStat.size
+
+  fun evict_path strict remove path =
+    let val bytes = path_bytes strict path
     in
       remove path;
       if File.path_exists path then NONE else SOME bytes
     end
 
-  fun evict_paths remove =
-    List.foldl (fn (path, freed) => freed + getOpt (evict_path remove path, 0)) 0
+  fun evict_paths strict remove =
+    List.foldl (fn (path, freed) => freed + getOpt (evict_path strict remove path, 0)) 0
 in
 (* The worker cache cap covers everything a worker keeps between
    actions (its checkpoint tree, the toolchains with their analysers, and the
@@ -46,7 +48,7 @@ fun toolchain_cache_families strict =
     fun family k =
       {mtime = Option.getOpt (HolbuildHolSharedCache.last_use_time k, Time.zeroTime),
        evict = fn () =>
-         let val bytes = Checkpoints.tree_bytes (HolbuildHolSharedCache.entry_dir_for_key k)
+         let val bytes = path_bytes strict (HolbuildHolSharedCache.entry_dir_for_key k)
          in
            if HolbuildHolSharedCache.gc_entry strict cutoff k = HolbuildHolSharedCache.GcRemoved then SOME bytes
            else NONE
@@ -121,7 +123,7 @@ fun local_cache_families_at strict cache action_scan_start scanned_at =
       if HolbuildCache.stale scanned_at path then remove path else ()
     fun evict_blobs [] = 0
       | evict_blobs paths =
-          getOpt (HolbuildCache.try_evict_action_blobs cache (fn () => evict_paths remove_blob paths), 0)
+          getOpt (HolbuildCache.try_evict_action_blobs cache (fn () => evict_paths strict remove_blob paths), 0)
     fun release blob =
       case Redblackmap.peek (!users, blob) of
           SOME 1 => (users := #1 (Redblackmap.remove (!users, blob)); [Path.concat(blobs_dir, blob)])
@@ -135,7 +137,7 @@ fun local_cache_families_at strict cache action_scan_start scanned_at =
           else
             Option.map
               (fn freed => freed + evict_blobs (List.concat (map release (Redblackset.listItems blobs))))
-              (HolbuildCache.with_manifest_mutation cache HolbuildCacheBackend.Evict (fn () => evict_path remove dir))
+              (HolbuildCache.with_manifest_mutation cache HolbuildCacheBackend.Evict (fn () => evict_path strict remove dir))
         fun evict () =
           (* An in-place refresh in the same timestamp tick may keep its stamp. *)
           if mtime_ns >= action_cutoff_ns then NONE
@@ -150,7 +152,7 @@ fun local_cache_families_at strict cache action_scan_start scanned_at =
        Prefer all other families until its five-minute grace has elapsed. *)
     fun orphan_family path =
       {mtime = Checkpoints.modified_time path,
-       evict = fn () => getOpt (HolbuildCache.try_evict_action_blobs cache (fn () => evict_path remove_blob path), NONE)}
+       evict = fn () => getOpt (HolbuildCache.try_evict_action_blobs cache (fn () => evict_path strict remove_blob path), NONE)}
     val orphans =
       List.filter (fn path => not (Option.isSome (Redblackmap.peek (!users, Path.file path))))
                   (HolbuildCache.children blobs_dir)
@@ -301,9 +303,9 @@ fun auto_project_gc project threshold =
 (* Factory modules have no on-disk module parents.  Once loaded their code
    is resident, so concurrent eviction only makes a later load use source.
    A store whose writer is filling it is skipped; a file is no store. *)
-fun module_cache_families cache =
+fun module_cache_families strict cache =
   let
-    val remove = evict_path HolbuildRemoveTree.remove_strict
+    val remove = evict_path strict HolbuildRemoveTree.remove_strict
     fun evict path =
       if FileStat.isDir (Posix.FileSys.lstat path) then
         Option.mapPartial remove (HolbuildCache.try_retire_module_store true path)
@@ -318,7 +320,7 @@ fun module_cache_families cache =
 fun toolchain_trash_family strict =
   {mtime = Time.zeroTime,
    evict = fn () =>
-     SOME (evict_paths (HolbuildHolSharedCache.remove_unlocked_tree strict) (HolbuildHolSharedCache.toolchain_trash strict))}
+     SOME (evict_paths strict (HolbuildHolSharedCache.remove_unlocked_tree strict) (HolbuildHolSharedCache.toolchain_trash strict))}
 
 fun measurement_failed strict path fallback e =
   if not strict orelse File.missing_entry e then fallback
@@ -345,7 +347,7 @@ fun cache_root_id path =
         SysWord.toString (Posix.FileSys.devToWord dev) ^ ":" ^
         SysWord.toString (Posix.FileSys.inoToWord ino)
 
-fun worker_cache_roots strict cache =
+fun cache_roots strict cache =
   let
     fun tree name path = {name = name, id = fn () => cache_root_id path, measure = fn () => cache_root_bytes strict path}
     fun toolchain_id () =
@@ -369,16 +371,145 @@ fun worker_cache_roots strict cache =
      tree "modules" (HolbuildCache.theory_modules_dir cache)]
   end
 
+fun with_action_root_lock cache f =
+  let
+    val _ = File.ensure_dir cache
+    val lock = HolbuildFileLock.acquire_exclusive_path_wait {path = Path.concat (cache, "action.lock")}
+  in
+    (f () before HolbuildFileLock.release lock)
+    handle e => (HolbuildFileLock.release lock; raise e)
+  end
+
+local
+fun sum sizes = List.foldl (op +) (0 : Position.int) sizes
+
+fun cache_sweep strict label {cache, checkpoint_root} =
+  let
+    fun private_bytes () = cache_root_bytes strict checkpoint_root
+    val roots = cache_roots strict cache
+    fun root_ids () = map (fn {id, ...} => id ()) roots
+    val steps : (string * LargeInt.int) list ref = ref []
+    fun timed name f =
+      let
+        val start = Time.now ()
+        val result = f ()
+      in
+        steps := !steps @ [(name, Time.toMilliseconds (Time.-(Time.now (), start)))];
+        result
+      end
+    val evicted_any = ref false
+    fun evict_family ({evict, ...} : cache_family) =
+      (case evict () of
+           NONE => NONE
+         | freed => (evicted_any := true; freed))
+      handle e => if strict then raise e
+                  else (Base.warn ("worker cache eviction failed: " ^ General.exnMessage e); NONE)
+    val evicted : (string * int * Position.int) list ref = ref []
+    fun note kind freed =
+      evicted :=
+        (case List.partition (fn (k, _, _) => k = kind) (!evicted) of
+             ([], rest) => (kind, 1, freed) :: rest
+           | ((_, families, bytes) :: _, rest) => (kind, families + 1, bytes + freed) :: rest)
+    fun kind name : cache_family list -> cache_family list =
+      map (fn {mtime, evict} =>
+        {mtime = mtime,
+         evict = fn () =>
+           case evict () of
+               NONE => NONE
+             | result as SOME bytes =>
+                 (if bytes > 0 then note name bytes else ();
+                  result)})
+    (* The last walk's sizes and action and blob entry counts, for the sweep line. *)
+    val resident : (Position.int list * int * int) option ref = ref NONE
+    fun entries dir = length (HolbuildCache.children dir) handle OS.SysErr _ => 0
+    fun measure_shared () =
+      let
+        val measured = Time.toNanoseconds (Time.now ())
+        val ids = root_ids ()
+        val sizes = map (fn {measure, ...} => measure ()) roots
+      in
+        resident := SOME (sizes, entries (HolbuildCache.actions_dir cache), entries (HolbuildCache.blobs_dir cache));
+        {measured = measured, ids = ids, sizes = sizes}
+      end
+    fun evict needs_eviction needs_prune total =
+      let
+        val routine =
+          if not (needs_eviction total) then total
+          else
+            let
+              val families =
+                timed "families" (fn () =>
+                  by_age (kind "toolchain" (if toolchains_owned_by_cache strict then
+                                              toolchain_trash_family strict :: toolchain_cache_families strict else []) @
+                          kind "checkpoint" (checkpoint_cache_families strict
+                            (Checkpoints.collect_checkpoint_families_for_sweep strict checkpoint_root)) @
+                          kind "store" (store_cache_families strict cache) @
+                          kind "module" (module_cache_families strict cache)))
+            in
+              timed "evict" (fn () => Checkpoints.evict_to_budget needs_eviction evict_family total families)
+            end
+        fun needs_local bytes = needs_eviction bytes orelse needs_prune (routine - bytes)
+      in
+        if not (needs_local routine) then routine
+        else
+          let
+            val {entries, old_orphans, young_orphans} =
+              timed "local_families" (fn () => local_cache_families_for_cap strict cache (Time.now ()))
+          in
+            timed "local_evict" (fn () =>
+              let
+                val after_prune = Checkpoints.evict_to_budget needs_local evict_family routine
+                  (kind "orphan" old_orphans @ kind "local" entries)
+              in
+                Checkpoints.evict_to_budget needs_eviction evict_family after_prune (kind "orphan" young_orphans)
+              end)
+          end
+      end
+    fun remeasure shared = if !evicted_any then timed "rewalk" measure_shared else shared
+    (* gc.lock is also shared by explicit cache gc. The action-root
+       lock lives outside locks/ and can be container-private. *)
+    val lock_path = HolbuildCache.gc_lock_path cache
+    fun locked lock scan =
+      (((scan () before HolbuildFileLock.release lock)
+        handle e => (HolbuildFileLock.release lock; raise e));
+       if null (!steps) then ()
+       else HolbuildStatus.message_stderr
+              (("holbuild: " ^ label ^ " cache sweep (ms): ") ^
+               String.concatWith " " (map (fn (name, ms) => name ^ "=" ^ LargeInt.toString ms) (!steps)) ^
+               (if null (!evicted) then ""
+                else "; evicted (families/apparent bytes): " ^
+                     String.concatWith " " (map (fn (kind, families, bytes) =>
+                                                   kind ^ "=" ^ Int.toString families ^ "/" ^ Position.toString bytes)
+                                                (rev (!evicted)))) ^
+               (case !resident of
+                    NONE => ""
+                  | SOME (sizes, actions, blobs) =>
+                      "; resident (apparent bytes): " ^
+                      String.concatWith " " (ListPair.map (fn ({name, ...}, bytes) => name ^ "=" ^ Position.toString bytes)
+                                                          (roots, sizes)) ^
+                      " action_entries=" ^ Int.toString actions ^ " blob_entries=" ^ Int.toString blobs) ^
+               "\n"))
+    fun wait_for_lock scan =
+      let
+        val _ = HolbuildFileLock.remove_obsolete_lock_dir "cache gc" lock_path
+        val lock = timed "wait" (fn () => HolbuildFileLock.acquire_exclusive_path_wait {path = lock_path})
+      in
+        locked lock scan
+      end
+  in
+    {roots = roots, root_ids = root_ids, private_bytes = private_bytes,
+     measure = fn () => timed "walk" measure_shared, remeasure = remeasure, evict = evict,
+     lock_path = lock_path, locked = locked, wait_for_lock = wait_for_lock}
+  end
+in
 (* Reuse a recent scan while the cache fits its limit. Background refresh
    starts at half the stamp's lifetime and skips a held lock. A stamp that
    handled the disk floor prevents repeat scans for space held outside the
    evictable cache. *)
-fun enforce_worker_cache_cap strict {cache, checkpoint_root, limit_bytes, reserve_bytes, min_free_bytes, refresh} =
+fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes, min_free_bytes, refresh} =
   let
-    fun private_bytes () = cache_root_bytes strict checkpoint_root
-    val roots = worker_cache_roots strict cache
-    fun root_ids () = map (fn {id, ...} => id ()) roots
-    fun sum sizes = List.foldl (op +) (0 : Position.int) sizes
+    val {roots, root_ids, private_bytes, measure, remeasure, evict, lock_path, locked, wait_for_lock} =
+      cache_sweep false "worker" {cache = cache, checkpoint_root = checkpoint_root}
     val target = limit_bytes - reserve_bytes
     (* Releases before the theory-modules root keep their four-root stamp in
        worker-cache-cap.state, so a host running both doesn't thrash either. *)
@@ -390,9 +521,9 @@ fun enforce_worker_cache_cap strict {cache, checkpoint_root, limit_bytes, reserv
       if min_free_bytes <= 0 then 0
       else
         case HolbuildCacheTransfer.disk_free cache of
-            NONE => if strict then raise Base.Error "could not determine free space for the cache sweep" else 0
+            NONE => 0
           | SOME {bytes = free, inodes} =>
-              if free >= min_free_bytes andalso (strict orelse (case inodes of SOME n => n >= 65536 | NONE => true)) then 0
+              if free >= min_free_bytes andalso (case inodes of SOME n => n >= 65536 | NONE => true) then 0
               else
                 let val buffer = Checkpoints.gb_to_bytes 8
                 in LargeInt.max (buffer, min_free_bytes + buffer - free) end
@@ -432,50 +563,6 @@ fun enforce_worker_cache_cap strict {cache, checkpoint_root, limit_bytes, reserv
          | _ => false)
       handle IO.Io _ => false
            | OS.SysErr _ => false
-    val steps : (string * LargeInt.int) list ref = ref []
-    fun timed name f =
-      let
-        val start = Time.now ()
-        val result = f ()
-      in
-        steps := !steps @ [(name, Time.toMilliseconds (Time.-(Time.now (), start)))];
-        result
-      end
-    val evicted_any = ref false
-    fun unmet_cap detail = if strict then raise Base.Error detail else Base.warn detail
-    fun evict_family ({evict, ...} : cache_family) =
-      (case evict () of
-           NONE => NONE
-         | freed => (evicted_any := true; freed))
-      handle e => if strict then raise e
-                  else (Base.warn ("worker cache eviction failed: " ^ General.exnMessage e); NONE)
-    val evicted : (string * int * Position.int) list ref = ref []
-    fun note kind freed =
-      evicted :=
-        (case List.partition (fn (k, _, _) => k = kind) (!evicted) of
-             ([], rest) => (kind, 1, freed) :: rest
-           | ((_, families, bytes) :: _, rest) => (kind, families + 1, bytes + freed) :: rest)
-    fun kind name : cache_family list -> cache_family list =
-      map (fn {mtime, evict} =>
-        {mtime = mtime,
-         evict = fn () =>
-           case evict () of
-               NONE => NONE
-             | result as SOME bytes =>
-                 (if bytes > 0 then note name bytes else ();
-                  result)})
-    (* The last walk's sizes and action and blob entry counts, for the sweep line. *)
-    val resident : (Position.int list * int * int) option ref = ref NONE
-    fun entries dir = length (HolbuildCache.children dir) handle OS.SysErr _ => 0
-    fun measure_shared () =
-      let
-        val measured = Time.toNanoseconds (Time.now ())
-        val ids = root_ids ()
-        val sizes = map (fn {measure, ...} => measure ()) roots
-      in
-        resident := SOME (sizes, entries (HolbuildCache.actions_dir cache), entries (HolbuildCache.blobs_dir cache));
-        {measured = measured, ids = ids, sizes = sizes}
-      end
     fun publish floor_handled {measured, ids, sizes} =
       if ids <> root_ids () then File.remove_file state_path
       else Base.write_text state_path
@@ -489,7 +576,7 @@ fun enforce_worker_cache_cap strict {cache, checkpoint_root, limit_bytes, reserv
         if reuse andalso recent_scan_fits (fn () => private_size) then ()
         else
           let
-            val shared = timed "walk" measure_shared
+            val shared = measure ()
             val total = sum (#sizes shared) + private_size
             val deficit = floor_deficit ()
             val goal = LargeInt.min (target, total - deficit)
@@ -504,100 +591,33 @@ fun enforce_worker_cache_cap strict {cache, checkpoint_root, limit_bytes, reserv
             if total <= goal andalso not prune then publish false shared
             else
               let
-                (* Eviction can outlast the stamp's life. The fresh walk
-                   only overestimates while it runs, so siblings within the
-                   limit reuse it instead of waiting on gc.lock. Stamped
-                   when the walk ends, so eviction gets the stamp's whole
-                   life. *)
                 fun restamp () =
                   {measured = Time.toNanoseconds (Time.now ()), ids = #ids shared, sizes = #sizes shared}
+                (* The walk overestimates during eviction, so siblings that
+                   fit the limit can reuse it while we hold gc.lock. *)
                 val _ = publish (deficit > 0) (restamp ())
-                (* Hard links and sparse files can leave the disk below the
-                   free-space floor even after the byte estimate reaches the goal. *)
+                (* Hard links and sparse files may free less disk than their
+                   apparent size. *)
                 fun needs_eviction bytes =
                   bytes > goal orelse (deficit > 0 andalso floor_deficit () > 0)
-                val routine =
-                  if total <= goal then total
-                  else
-                    let
-                      val families =
-                        timed "families" (fn () =>
-                          by_age (kind "toolchain" (if toolchains_owned_by_cache strict then
-                                                      toolchain_trash_family strict :: toolchain_cache_families strict else []) @
-                                  kind "checkpoint" (checkpoint_cache_families strict (Checkpoints.collect_checkpoint_families checkpoint_root)) @
-                                  kind "store" (store_cache_families strict cache) @ kind "module" (module_cache_families cache)))
-                    in
-                      timed "evict" (fn () => Checkpoints.evict_to_budget needs_eviction evict_family total families)
-                    end
-                fun needs_local bytes =
-                  needs_eviction bytes orelse (prune andalso local_bytes - (routine - bytes) > limit_bytes div 40)
-                val after =
-                  if not (needs_local routine) then routine
-                  else
-                    let
-                      val {entries, old_orphans, young_orphans} =
-                        timed "local_families" (fn () => local_cache_families_for_cap strict cache (Time.now ()))
-                    in
-                      timed "local_evict" (fn () =>
-                        let
-                          val after_prune = Checkpoints.evict_to_budget needs_local evict_family routine
-                            (kind "orphan" old_orphans @ kind "local" entries)
-                        in
-                          Checkpoints.evict_to_budget needs_eviction evict_family after_prune (kind "orphan" young_orphans)
-                        end)
-                    end
-                fun current () = if !evicted_any then timed "rewalk" measure_shared else restamp ()
-                fun over_cap bytes =
-                  unmet_cap ("cache holds " ^ Checkpoints.gb_decimal_text bytes ^ " GB of entries in use, over the " ^
-                    Checkpoints.gb_decimal_text target ^ " GB left under the cap after its reserve")
-                fun under_floor bytes =
-                  unmet_cap ("the disk stays under the " ^ Checkpoints.gb_decimal_text min_free_bytes ^
-                    " GB free-space floor with the worker cache down to " ^ Checkpoints.gb_decimal_text bytes ^
-                    " GB of entries in use")
+                fun needs_prune freed = prune andalso local_bytes - freed > limit_bytes div 40
+                val after = evict needs_eviction needs_prune total
               in
-                (* Measure again rather than publish an estimate derived from
-                   the mixed private and shared freed total, so a waiter on
-                   gc.lock reuses the result rather than repeating the scan.
-                   Until then siblings keep reusing the pre-eviction walk. *)
-                if strict then
-                  let
-                    val measured = current ()
-                    val bytes = sum (#sizes measured) + private_bytes ()
-                    val unmet = floor_deficit () > 0
-                  in
-                    if bytes > target then (File.remove_file state_path; over_cap bytes)
-                    else (publish unmet measured; if unmet then under_floor bytes else ())
-                  end
-                else if after <= target then
+                if after <= target then
                   let val unmet = needs_eviction after
-                  in publish unmet (current ()); if unmet then under_floor after else () end
-                else (File.remove_file state_path; over_cap after)
+                  in
+                    publish unmet (remeasure (restamp ()));
+                    if unmet then Base.warn ("the disk stays under the " ^ Checkpoints.gb_decimal_text min_free_bytes ^
+                      " GB free-space floor with the worker cache down to " ^ Checkpoints.gb_decimal_text after ^
+                      " GB of entries in use") else ()
+                  end
+                else
+                  (File.remove_file state_path;
+                   Base.warn ("cache holds " ^ Checkpoints.gb_decimal_text after ^ " GB of entries in use, over the " ^
+                     Checkpoints.gb_decimal_text target ^ " GB left under the cap after its reserve"))
               end
           end
       end
-    (* gc.lock is also shared by explicit cache gc. The action-root
-       lock lives outside locks/ and can be container-private. *)
-    val lock_path = HolbuildCache.gc_lock_path cache
-    fun locked lock reuse =
-      (((scan reuse before HolbuildFileLock.release lock)
-        handle e => (HolbuildFileLock.release lock; raise e));
-       if null (!steps) then ()
-       else HolbuildStatus.message_stderr
-              ("holbuild: worker cache sweep (ms): " ^
-               String.concatWith " " (map (fn (name, ms) => name ^ "=" ^ LargeInt.toString ms) (!steps)) ^
-               (if null (!evicted) then ""
-                else "; evicted (families/apparent bytes): " ^
-                     String.concatWith " " (map (fn (kind, families, bytes) =>
-                                                   kind ^ "=" ^ Int.toString families ^ "/" ^ Position.toString bytes)
-                                                (rev (!evicted)))) ^
-               (case !resident of
-                    NONE => ""
-                  | SOME (sizes, actions, blobs) =>
-                      "; resident (apparent bytes): " ^
-                      String.concatWith " " (ListPair.map (fn ({name, ...}, bytes) => name ^ "=" ^ Position.toString bytes)
-                                                          (roots, sizes)) ^
-                      " action_entries=" ^ Int.toString actions ^ " blob_entries=" ^ Int.toString blobs) ^
-               "\n"))
   in
     if refresh then
       let
@@ -607,18 +627,48 @@ fun enforce_worker_cache_cap strict {cache, checkpoint_root, limit_bytes, reserv
         (* Only caps that reuse a stamp gain from refreshing it. *)
         if fresh orelse reserve_bytes <= 0 then ()
         else
-          Option.app (fn lock => locked lock false)
+          Option.app (fn lock => locked lock (fn () => scan false))
             (HolbuildFileLock.try_acquire_path {path = lock_path, obsolete_kind = SOME "cache gc"})
       end
     else if recent_scan_fits private_bytes then ()
-    else
-      let
-        val _ = HolbuildFileLock.remove_obsolete_lock_dir "cache gc" lock_path
-        val lock = timed "wait" (fn () => HolbuildFileLock.acquire_exclusive_path_wait {path = lock_path})
-      in
-        locked lock true
-      end
+    else wait_for_lock (fn () => scan true)
   end
+
+fun sweep_cache {cache, limit_bytes, min_free_bytes} =
+  with_action_root_lock cache (fn () =>
+    let
+      val {private_bytes, measure, remeasure, evict, wait_for_lock, ...} =
+        cache_sweep true "explicit" {cache = cache, checkpoint_root = Path.concat (cache, "checkpoints")}
+      fun floor_short () =
+        min_free_bytes > 0 andalso
+        (case HolbuildCacheTransfer.disk_free cache of
+             SOME {bytes, ...} => bytes < min_free_bytes
+           | NONE => raise Base.Error "could not determine free space for the cache sweep")
+      fun needs_eviction bytes = bytes > limit_bytes orelse floor_short ()
+      fun scan () =
+        let
+          val shared = measure ()
+          val total = sum (#sizes shared) + private_bytes ()
+        in
+          if not (needs_eviction total) then ()
+          else
+            let
+              val _ = evict needs_eviction (fn _ => false) total
+              val after = sum (#sizes (remeasure shared)) + private_bytes ()
+            in
+              if after > limit_bytes then
+                raise Base.Error ("cache holds " ^ Checkpoints.gb_decimal_text after ^
+                  " GB of entries, over the " ^ Checkpoints.gb_decimal_text limit_bytes ^ " GB cap")
+              else if floor_short () then
+                raise Base.Error ("the disk stays under the " ^ Checkpoints.gb_decimal_text min_free_bytes ^
+                  " GB free-space floor with the cache down to " ^ Checkpoints.gb_decimal_text after ^ " GB")
+              else ()
+            end
+        end
+    in
+      wait_for_lock scan
+    end)
+end
 
 end
 end
