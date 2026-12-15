@@ -24,18 +24,6 @@ fun parse_check_selector selector =
       | _ => raise invalid
   end
 
-(* Source-index IDs distinguish the implicit HOL package from project dependencies. *)
-fun hol_package_id tc project =
-  let
-    val graph = HolbuildProjectGraph.resolve {project = project, resolution = Project.resolution_for_toolchain tc}
-    val hol = HolbuildProjectGraph.hol graph
-  in
-    case List.find (fn package => HolbuildProjectGraph.package_id package = hol)
-                   (HolbuildProjectGraph.packages graph) of
-        SOME package => HolbuildSourceIndex.source_graph_package_id package
-      | NONE => raise Error "dependency graph has no hol package"
-  end
-
 fun project_theory_names hol index =
   let
     fun project_theory source =
@@ -515,7 +503,7 @@ fun read_check_data path theory : check_data =
 
 fun check_stored_data tc selections {project, index, components, logical_names} =
   let
-    val hol = hol_package_id tc project
+    val hol = Project.hol_package_id tc project
     val bypass_findings = kernel_bypass_findings tc hol components index logical_names
     val sources = List.filter HolbuildNames.is_theory_source index
     val project_theories = Redblackset.addList
@@ -580,7 +568,7 @@ fun check_selectors tc cli_jobs build_mode {with_fingerprints} selectors =
     val theories = map #theory selections
     fun make_script {project, index, components, logical_names} sources load report fingerprints =
       let
-        val hol = hol_package_id tc project
+        val hol = Project.hol_package_id tc project
         val project_theories = project_theory_names hol index
         val bypass_findings = kernel_bypass_findings tc hol components index logical_names
         fun block (source : HolbuildSourceIndex.source, {theory = _, theorem}) =
