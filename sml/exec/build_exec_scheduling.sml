@@ -1744,15 +1744,14 @@ val printed_probe_handles = ref (Redblackset.empty String.compare)
 val held_probe_blocks : string list list ref = ref []
 val probe_mutex = Mutex.mutex ()
 fun hold_probe_log required path =
-  let val block = Base.probe_handle_block (Base.read_text path)
-  in
-    if required andalso not (Option.isSome block)
-    then raise Base.Error ("the build log of a marked action has no probe-points block: " ^ path)
-    else ();
-    Mutex.lock probe_mutex;
-    held_probe_blocks := getOpt (block, []) :: !held_probe_blocks;
-    Mutex.unlock probe_mutex
-  end
+  case Base.probe_handle_block (Base.read_text path) of
+      SOME block =>
+        (Mutex.lock probe_mutex;
+         held_probe_blocks := block :: !held_probe_blocks;
+         Mutex.unlock probe_mutex)
+    | NONE =>
+        if required then raise Base.Error ("the build log of a marked action has no probe-points block: " ^ path)
+        else ()
 fun print_probe_logs () =
   let
     val blocks = rev (!held_probe_blocks) before held_probe_blocks := []
@@ -1783,15 +1782,18 @@ fun download_remote_log log log_sha256 =
               | _ => (Base.remove_file log; NONE))
    handle e => (Base.remove_file log; raise e))
 
-fun fetch_remote_log log log_sha256 =
-  Option.map (fn path => ((if !Base.show_probe_handles then hold_probe_log false path else ()); path))
+fun fetch_log required log log_sha256 =
+  Option.map (fn path => (if required orelse !Base.show_probe_handles then hold_probe_log required path else (); path))
     (download_remote_log log log_sha256)
 
-fun fetch_remote_build_log project node log_sha256 =
-  fetch_remote_log
+fun fetch_build_log required project node log_sha256 =
+  fetch_log required
     (Checkpoints.current_build_log
       (Checkpoints.current_log_dir (Base.project_artifact_root project) (Base.package node) (Base.logical_name node)))
     log_sha256
+
+val fetch_remote_log = fetch_log false
+val fetch_remote_build_log = fetch_build_log false
 
 (* Name an unassigned batch log by its validated hash, leaving theory logs alone. *)
 fun fetch_remote_batch_log project log_sha256 =
@@ -1829,8 +1831,8 @@ fun restore_finished_build_logs (options : ProofSetup.build_options) tc project 
       (Redblackmap.mkDict String.compare) theories
     (* A marked target that passed has its handles in this log only. *)
     fun require node sha =
-      case fetch_remote_build_log project node sha of
-          SOME path => hold_probe_log true path
+      case fetch_build_log true project node sha of
+          SOME _ => ()
         | NONE => raise Base.Error ("could not fetch the remote build log for " ^ Base.package node ^ ":" ^ Base.logical_name node)
     fun restore (key, SOME sha) =
           (case Redblackmap.peek (nodes, key) of
@@ -1865,7 +1867,7 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
         val reported = Redblackmap.peek (log_table, key)
         val reported_sha = Option.join reported
         val log =
-          Option.mapPartial (fetch_remote_build_log project node) reported_sha
+          Option.mapPartial (fetch_build_log (marked node) project node) reported_sha
           handle e as HolbuildRemoteCache.Unavailable _ => if required then raise e else NONE
         val reason =
           (if Option.isSome reported then "could not fetch the remote build log for "
@@ -1877,7 +1879,6 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
               else (if Option.isSome reported_sha then Base.warn reason else (); NONE)
           | SOME path =>
               let
-                val _ = if marked node then hold_probe_log true path else ()
                 val ran = required andalso
                   (case reported_sha of
                        SOME sha => List.exists (fn run => run = (key, sha)) runs
