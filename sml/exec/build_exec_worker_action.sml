@@ -2154,7 +2154,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       let val {limit_bytes, reserve_bytes, min_free_bytes} = cache_cap
       in
         HolbuildBuildExecWorkerCache.enforce_cache_cap
-          {cache = cache, checkpoint_root = checkpoint_root, limit_bytes = limit_bytes,
+          {cache = cache, private_root = checkpoint_root, limit_bytes = limit_bytes,
            reserve_bytes = reserve_bytes, min_free_bytes = min_free_bytes, refresh = refresh}
       end
     fun publish_deferred () =

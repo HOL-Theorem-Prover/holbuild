@@ -27,7 +27,7 @@ __all__ = ["run_call"]
 _POLL_MS = 100
 _DRAIN_GRACE = 8.0
 _FRAME_TIMEOUT = 4.0
-_FIRST_CALL_DRIVER_RELEASE = (0, 15, 73)
+_FIRST_CALL_DRIVER_RELEASE = (0, 15, 74)
 
 
 class _PreparationStopped(Exception):
@@ -90,6 +90,7 @@ class _Attempt:
         self.cancelled = False
         self.deadline = None if claim.wall_s is None else time.monotonic() + claim.wall_s
         self.stopping_at: float | None = None
+        self.wall_expired = False
         self.family: str | None = None
         self.pin_failed = False
         self.seq = 0
@@ -116,6 +117,7 @@ class _Attempt:
             reached_limit or self.cancelled or lease.check() or self.coordinator.drain.remaining() == 0
         ):
             self.stopping_at = now
+            self.wall_expired = reached_limit
             with contextlib.suppress(ProcessLookupError):
                 process.terminate()
         return self.stopping_at is None or now < self.stopping_at + _DRAIN_GRACE
@@ -361,6 +363,8 @@ def run_call(
             outcome = "failed"
         if attempt.cancelled:
             outcome = "cancelled"
+        elif attempt.wall_expired:
+            outcome = "failed"
         elif coordinator.drain.stop.is_set() and outcome != "done":
             outcome = "memory_refused"
         elif outcome == "done" and attempt.pin_failed:

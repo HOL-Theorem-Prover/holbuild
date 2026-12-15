@@ -82,6 +82,8 @@ Uncollected results expire with their ordinary batch under
 `REMOTE_EXEC_RETENTION_HOURS`. The default is 168 hours.
 The periodic sweep fails a pending call once it reaches the global batch
 deadline. A granted attempt follows its lease and the request's wall limit.
+Exceeding the wall limit ends the call as failed. An explicit cancellation
+ends it as cancelled. Both drain results already emitted by the child.
 
 ## Worker operations
 
@@ -111,15 +113,20 @@ completion endpoints refuse it, and ordinary build hints have no effect.
   replay. Send finish after draining the child. The newest attempt may set the
   call's status while it holds a lease. A finish without that lease returns
   the current tail. `unavailable` reports that the named generation cannot be
-  opened or its source spec has expired. `memory_refused` returns the call for
-  another worker.
+  opened, its source spec has expired, or the source build used a release
+  without a call driver. `memory_refused` returns the call for another worker.
 - `POST /v1/call-work/pins` takes `{"call_ids":[...]}` and returns
   `{"release":[...]}` for the collected or expired calls in the list.
 
 The host that ran the source attempt has first access through repeat-check
 routing. A refusal, lack of room for the repeat, or expiry of the placement hold
 opens the call to ordinary workers elsewhere. A call counts against the same
-host room as a check.
+host room as a check. A check worker's memory sample applies to its own call
+claim. Ordinary worker observations continue to drive build admission and packing.
+
+Before starting HOL, the worker applies its cache size and free space limits
+while holding the saved generation. The sweep counts the call's scratch bytes
+toward the size limit and leaves all request inputs in place.
 
 `GET /v1/calls/metrics` reports retained outcomes and frame rows.
 `off_host` counts terminal calls whose last grant was away from the state host,

@@ -411,9 +411,9 @@ fun with_action_root_lock cache f =
 local
 fun sum sizes = List.foldl (op +) (0 : Position.int) sizes
 
-fun cache_sweep strict label {cache, checkpoint_root, pinned_module_stores} =
+fun cache_sweep strict label {cache, private_root, checkpoint_root, pinned_module_stores} =
   let
-    fun private_bytes () = getOpt (Option.map (cache_root_bytes strict) checkpoint_root, 0)
+    fun private_bytes () = getOpt (Option.map (cache_root_bytes strict) private_root, 0)
     val roots = cache_roots strict cache
     fun root_ids () = map (fn {id, ...} => id ()) roots
     val steps : (string * LargeInt.int) list ref = ref []
@@ -540,12 +540,14 @@ in
    starts at half the stamp's lifetime and skips a held lock. A stamp that
    handled the disk floor prevents repeat scans for space held outside the
    evictable cache. *)
-fun enforce_worker_cache_cap pinned_module_stores
-    {cache, checkpoint_root, limit_bytes, reserve_bytes, min_free_bytes, refresh} =
+fun enforce_worker_cache_cap pinned_module_stores evict_checkpoints
+    {cache, private_root, limit_bytes, reserve_bytes, min_free_bytes, refresh} =
   let
     val {roots, root_ids, private_bytes, measure, remeasure, evict, lock_path, locked, wait_for_lock} =
       cache_sweep false "worker"
-        {cache = cache, checkpoint_root = SOME checkpoint_root, pinned_module_stores = pinned_module_stores}
+        {cache = cache, private_root = SOME private_root,
+         checkpoint_root = if evict_checkpoints then SOME private_root else NONE,
+         pinned_module_stores = pinned_module_stores}
     val target = limit_bytes - reserve_bytes
     (* Releases before the theory-modules root keep their four-root stamp in
        worker-cache-cap.state, so a host running both doesn't thrash either. *)
@@ -682,7 +684,8 @@ fun sweep_cache {cache, limit_bytes, min_free_bytes} =
         (if FileStat.isLink (Posix.FileSys.lstat checkpoint_path) then NONE else SOME (FS.fullPath checkpoint_path))
         handle e as OS.SysErr _ => measurement_failed true checkpoint_path NONE e
       val {private_bytes, measure, remeasure, evict, wait_for_lock, ...} =
-        cache_sweep true "explicit" {cache = cache, checkpoint_root = checkpoint_root, pinned_module_stores = []}
+        cache_sweep true "explicit"
+          {cache = cache, private_root = checkpoint_root, checkpoint_root = checkpoint_root, pinned_module_stores = []}
       fun floor_short () =
         min_free_bytes > 0 andalso
         (case HolbuildCacheTransfer.disk_free cache of

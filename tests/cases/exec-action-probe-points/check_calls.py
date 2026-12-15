@@ -45,6 +45,7 @@ class Point:
 class Sweep:
     binary: str
     generation: Path
+    active: Path
     evictable: Path
 
     def run(self) -> None:
@@ -69,6 +70,7 @@ class CallCoordinator(Coordinator):
             assert not self.sweep.evictable.exists(), "call admitted HOL before enforcing its cache cap"
             self.sweep.run()
             assert self.sweep.generation.is_file(), "sweep removed the first call's pinned generation"
+            assert self.sweep.active.is_file(), "sweep removed the active call's pinned generation"
         self.frames.append((kind, content))
         return True
 
@@ -99,17 +101,19 @@ def main(binary: str, url: str, root: Path, point: Point, unrelated: Point) -> N
     executable.parent.mkdir(parents=True)
     executable.symlink_to(Path(binary).resolve())
     module = put_blob(remote, (root / "FleetTest.pmo").read_bytes())
+    data = put_blob(remote, b"call input")
     worker = CallCoordinator(url)
     releases = Releases(str(root / "releases"), "", url, None, baked_root=str(baked), drain=worker.drain)
     worker_args = argparse.Namespace(max_heap=1000, cooperate_dir=None, cache_limit_gb=0, cache_min_free_gb=0)
 
-    def call(pins: CallPins, saved: Point, invocation: str, arguments: str) -> None:
+    def call(pins: CallPins, saved: Point, arguments: str, *, wall_s: int | None = None) -> None:
         argument_sha = put_blob(remote, arguments.encode())
         request = (
             f"holbuild-call-request-v1\nhandle={saved.handle}\nfile={saved.field('file')}\ndeps={saved.field('deps')}\n"
-            f"entry=FleetTest.run\nmodule={module} FleetTest.pmo\narguments={argument_sha}\ninvocation={invocation}\n"
+            f"entry=FleetTest.run\nmodule={module} FleetTest.pmo\ndata={data} input.save\n"
+            f"arguments={argument_sha}\ninvocation={uuid4()}\n"
         )
-        claim = CallClaim(uuid4(), uuid4(), UUID(saved.field("lease")), saved.spec, request, 60, True)
+        claim = CallClaim(uuid4(), uuid4(), UUID(saved.field("lease")), saved.spec, request, 60, True, wall_s=wall_s)
         worker.frames.clear()
         worker.outcome = None
         assert not run_call(
@@ -124,9 +128,9 @@ def main(binary: str, url: str, root: Path, point: Point, unrelated: Point) -> N
     assert published.is_file()
     tactic = b"ACCEPT_TAC TRUTH"
     evictable = cache / "actions" / "unused-call-cache-entry"
-    sweep = Sweep(binary, generation, evictable)
+    sweep = Sweep(binary, generation, unrelated.generation(cache), evictable)
     with closing(CallPins(cache, worker)) as pins:
-        call(pins, point, "find", "find")
+        call(pins, point, "find")
         assert worker.outcome == "done" and worker.frames == [("candidate", tactic)]
         assert generation.is_file()
         # Subsequent calls must use this worker's saved copy.
@@ -140,11 +144,14 @@ def main(binary: str, url: str, root: Path, point: Point, unrelated: Point) -> N
         with (evictable / "sweep-pressure").open("wb") as pressure:
             pressure.truncate(2 * 1024**3)
         worker.sweep = sweep
-        call(pins, unrelated, "unrelated", "find")
+        call(pins, unrelated, "find")
         assert worker.outcome == "done" and worker.frames == [("candidate", tactic)]
         worker.sweep = None
-        call(pins, point, "verify", tactic.decode())
+        call(pins, point, tactic.decode())
         assert worker.outcome == "done" and worker.frames == [("checked", tactic)]
+        call(pins, point, "wait", wall_s=5)
+        assert worker.frames == [("candidate", tactic)]
+        assert worker.outcome == "failed", worker.outcome
 
     # The same sweep can evict this family once the worker's lease is released.
     sweep.run()
@@ -153,7 +160,7 @@ def main(binary: str, url: str, root: Path, point: Point, unrelated: Point) -> N
     os.environ["HOLBUILD_TIMING_LOG"] = str(timing)
     with (root / "server" / "requests.log").open() as requests, closing(CallPins(cache, worker)) as pins:
         requests.seek(0, os.SEEK_END)
-        call(pins, point, "missing", "find")
+        call(pins, point, "find")
         assert f"GET /ac/{published.name}" in requests.read().splitlines()
     assert worker.outcome == "unavailable" and not worker.frames and not generation.exists()
     phases = timing.read_text()
