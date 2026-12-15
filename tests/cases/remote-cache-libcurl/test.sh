@@ -174,20 +174,6 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=127.0.0.1 \
 mkdir "$tmpdir/certs"
 cert_hash=$(openssl x509 -in "$tmpdir/cert.pem" -noout -subject_hash)
 ln -s ../cert.pem "$tmpdir/certs/$cert_hash.0"
-HOLBUILD_TEST_CURL_VERSION=$(python3 - <<'PY'
-import ctypes
-import os
-import re
-import sys
-
-default = "/usr/lib/libcurl.4.dylib" if sys.platform == "darwin" else "libcurl.so.4"
-version = ctypes.CDLL(os.environ.get("HOLBUILD_TEST_LIBCURL", default)).curl_version
-version.restype = ctypes.c_char_p
-major, minor, patch = map(int, re.match(rb"libcurl/(\d+)\.(\d+)\.(\d+)", version()).groups())
-print((major * 256 + minor) * 256 + patch)
-PY
-)
-export HOLBUILD_TEST_CURL_VERSION
 cat > "$tmpdir/tls-server.py" <<'PY'
 import http.server
 import pathlib
@@ -237,44 +223,18 @@ HTTPS_TEST_URL="https://127.0.0.1:$port"
 export HTTPS_TEST_URL
 
 cat > "$tmpdir/http-test.sml" <<'SML'
-val root =
-  case OS.Process.getEnv "HOLBUILD_ROOT" of
-      SOME path => path
-    | NONE => raise Fail "HOLBUILD_ROOT not set";
-
-val _ = OS.FileSys.chDir root;
-use "sml/holbuild-script.sml";
+open Thread;
+use "sml/spawn.sml";
+use "sml/core/offline.sml";
+use "sml/core/http.sml";
 
 fun fail message = (TextIO.output (TextIO.stdErr, message ^ "\n");
                     OS.Process.exit OS.Process.failure)
 fun assert message condition = if condition then () else fail message
 
-fun user text = HolbuildRemoteCacheConfig.parse_curl_config_user text
-val _ = assert "unquoted user" (user "user = name:secret\n" = SOME "name:secret")
-val _ = assert "user with colon separator" (user "user: name:secret" = SOME "name:secret")
-val _ = assert "user with space separator" (user "  user name:secret  \n" = SOME "name:secret")
-val _ = assert "user with a run of separators" (user "user : = \"name:secret\"" = SOME "name:secret")
-val _ = assert "--user" (user "--user name:secret" = SOME "name:secret")
-val _ = assert "a dashed option followed by = is refused, as curl reads it into the value"
-               ((ignore (user "--user = name:secret"); false)
-                handle HolbuildRemoteCacheConfig.Error _ => true)
-val _ = assert "quoted user with escapes"
-               (user "user = \"na me:se\\\"cr\\\\et\"\n" = SOME "na me:se\"cr\\et")
-val _ = assert "comments and blank lines"
-               (user "# credentials\n\n# user = other:one\nuser = name:secret\n" = SOME "name:secret")
-val _ = assert "no user" (user "# nothing here\n" = NONE)
-val _ = assert "an unsupported option is reported by name"
-               ((ignore (user "user = name:secret\nproxy = http://proxy\n"); false)
-                handle HolbuildRemoteCacheConfig.Error message => String.isSubstring "proxy" message)
-
 val url = valOf (OS.Process.getEnv "HTTP_TEST_URL")
 val dir = valOf (OS.Process.getEnv "HTTP_TEST_DIR")
-val _ = HolbuildRemoteCacheConfig.set_url url
-(* Until the client is set up, requests go through the curl command. *)
-val _ = assert "the curl command takes a HEAD answered with Content-Length -1"
-               (HolbuildRemoteCache.head_status (url ^ "/negative-length") = HolbuildHttp.Response 200)
-val _ = HolbuildRemoteCacheConfig.setup_client ()
-val _ = assert "libcurl is set up with the configured user" (HolbuildRemoteCacheConfig.uses_libcurl ())
+val () = HolbuildHttp.setup {user = SOME "name:secret"}
 
 fun read_file path =
   let val input = TextIO.openIn path
@@ -285,20 +245,6 @@ fun wait_for what condition deadline =
   else if Time.> (Time.now (), deadline) then fail ("timed out waiting for " ^ what)
   else (OS.Process.sleep (Time.fromMilliseconds 10); wait_for what condition deadline)
 fun in_10s () = Time.+ (Time.now (), Time.fromSeconds 10)
-
-(* A GET of a blob an action entry lists as large waits longer for a node
-   that refills it from the shared store; others keep the usual budget. *)
-local
-  val cache = HolbuildRemoteCache.remote url
-  fun listed sha256 size = HolbuildRemoteCache.remember_blob cache {sha256 = sha256, size = size}
-  fun budget sha256 = HolbuildRemoteCache.blob_stall_timeout cache sha256
-  val _ = listed "large" "67108864"
-  val _ = listed "small" "67108863"
-in
-  val _ = assert "a large listed blob gets the long stall budget" (budget "large" = 120)
-  val _ = assert "a smaller listed blob keeps the usual stall budget" (budget "small" = 30)
-  val _ = assert "an unlisted blob keeps the usual stall budget" (budget "unlisted" = 30)
-end
 
 fun get {url, dst, timeout} =
   HolbuildHttp.get_with_headers {url = url, dst = dst, timeout = timeout, headers = []}
@@ -331,13 +277,6 @@ val _ = assert "a 404 is a response"
 val _ = assert "a 500 is a response"
                (get {url = url ^ "/error", dst = dir ^ "/error.out", timeout = 30}
                 = HolbuildHttp.Response 500)
-val _ = assert "the remote cache reads a 404 as a miss"
-               (HolbuildRemoteCache.curl_get {url = url ^ "/missing", dst = dir ^ "/missing.out"}
-                = HolbuildCacheBackend.Miss)
-val _ = assert "the remote cache reads a 500 as corrupt"
-               (case HolbuildRemoteCache.curl_get {url = url ^ "/error", dst = dir ^ "/error.out"} of
-                    HolbuildCacheBackend.Corrupt message => String.isSubstring "HTTP 500" message
-                  | _ => false)
 
 (* A timeout fails the transfer when it fires, and the handle still works. *)
 val start = Time.now ()
@@ -581,48 +520,56 @@ val _ = wait_for_empty_pool ()
 val _ = unsetenv "CURL_CA_BUNDLE"
 val _ = unsetenv "SSL_CERT_DIR"
 val _ = unsetenv "SSL_CERT_FILE"
+val _ = if has_proc then
+          let val before_connect = tls_accepted ()
+          in
+            ignore (setenv ("SSL_CERT_DIR", dir ^ "/certs", 1));
+            assert "SSL_CERT_DIR alone trusts the server on a fresh handle"
+              (tls_get () = HolbuildHttp.Response 200 andalso tls_accepted () = before_connect + 1);
+            wait_for_empty_pool ();
+            ignore (unsetenv "SSL_CERT_DIR")
+          end
+        else ()
+
+val curl_name = Option.getOpt (OS.Process.getEnv "HOLBUILD_TEST_LIBCURL",
+  if List.exists (fn pair => pair = ("sysname", "Darwin")) (Posix.ProcEnv.uname ())
+  then "/usr/lib/libcurl.4.dylib" else "libcurl.so.4")
+val version_info = Foreign.buildCall1
+  (Foreign.getSymbol (Foreign.loadLibrary curl_name) "curl_version_info", Foreign.cInt, Foreign.cPointer)
+val curl_version = Word32.toInt (Foreign.Memory.get32 (version_info 0, 0w4))
+
 fun expect_untrusted () =
   assert "an untrusted certificate fails verification"
     (case tls_get () of HolbuildHttp.Failed _ => true | _ => false)
 val accepted_before = tls_accepted ()
 val _ = expect_untrusted ()
 val accepted_after = tls_accepted ()
-val curl_version = valOf (Int.fromString (valOf (OS.Process.getEnv "HOLBUILD_TEST_CURL_VERSION")))
 val _ = assert "the first untrusted request retries when the default CA directory was cleared"
   (accepted_after - accepted_before = (if curl_version >= 0x075700 then 2 else 1))
 val _ = expect_untrusted ()
 val _ = assert "a later untrusted request connects once" (tls_accepted () = accepted_after + 1)
-val _ = if has_proc then
-          (ignore (setenv ("SSL_CERT_DIR", dir ^ "/certs", 1));
-           assert "SSL_CERT_DIR alone trusts the server" (tls_get () = HolbuildHttp.Response 200);
-           wait_for_empty_pool ();
-           ignore (unsetenv "SSL_CERT_DIR"))
-        else ()
 val _ = setenv ("SSL_CERT_FILE", dir ^ "/cert.pem", 1)
 val _ = assert "SSL_CERT_FILE trusts the server when CURL_CA_BUNDLE is absent"
   (tls_get () = HolbuildHttp.Response 200)
 
-val _ = print "http tests passed\n"
 SML
 
 printf 'user = "name:secret"\n' > "$tmpdir/user.curl"
-# --error-exit makes an uncaught exception fail the script; without it, the
-# REPL reports the exception and carries on with the next declaration.
-HOLBUILD_TEST_HTTP_IDLE_MS=3000 HOLBUILD_REMOTE_CACHE_CURL_CONFIG=$tmpdir/user.curl "${HOLBUILD_POLY:-poly}" --error-exit < "$tmpdir/http-test.sml" > "$tmpdir/http-test.log" 2>&1 || {
-  cat "$tmpdir/http-test.log" >&2
-  exit 1
-}
-grep -q "http tests passed" "$tmpdir/http-test.log" || {
-  cat "$tmpdir/http-test.log" >&2
-  exit 1
-}
-# Leaving an idle connection must allow the client process to exit promptly.
-HOLBUILD_TEST_HTTP_IDLE_MS=120000 HOLBUILD_TEST_HTTP_EXIT_CHECK=1 \
-  HOLBUILD_REMOTE_CACHE_CURL_CONFIG=$tmpdir/user.curl timeout 60 \
-  "${HOLBUILD_POLY:-poly}" -q --error-exit --script "$tmpdir/http-test.sml" > "$tmpdir/http-exit.log" 2>&1 || {
-    cat "$tmpdir/http-exit.log" >&2
-    exit 1
+run_unit() {
+  local script=$1 log=$2
+  shift 2
+  (cd "$HOLBUILD_ROOT" && "$@" "${HOLBUILD_POLY:-poly}" -q --error-exit --script "$script") > "$log" 2>&1 || {
+    cat "$log" >&2
+    return 1
   }
+}
+run_unit "$SCRIPT_DIR/curl-config.sml" "$tmpdir/curl-config.log"
+run_unit "$SCRIPT_DIR/cache-client.sml" "$tmpdir/cache-client.log" \
+  env HOLBUILD_REMOTE_CACHE_CURL_CONFIG="$tmpdir/user.curl"
+run_unit "$tmpdir/http-test.sml" "$tmpdir/http-test.log" env HOLBUILD_TEST_HTTP_IDLE_MS=3000
+# An idle connection must let the client process exit promptly.
+run_unit "$tmpdir/http-test.sml" "$tmpdir/http-exit.log" \
+  timeout 60 env HOLBUILD_TEST_HTTP_IDLE_MS=120000 HOLBUILD_TEST_HTTP_EXIT_CHECK=1
 kill "$server_pid" "${ring_server_pids[@]}"
 wait "$server_pid" "${ring_server_pids[@]}" 2>/dev/null || true
 server_pid=

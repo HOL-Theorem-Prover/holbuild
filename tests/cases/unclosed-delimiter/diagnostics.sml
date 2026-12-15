@@ -1,88 +1,5 @@
-open Thread;
-
-structure HolbuildRuntimePaths =
-struct
-  fun runtime_root () = OS.FileSys.getDir ()
-  fun executable_path () = CommandLine.name ()
-end;
-
-val () = List.app (fn path => use ("vendor/hol/" ^ path))
-  ["tools-poly/poly/Binarymap.sig",
-   "tools-poly/poly/Binarymap.sml",
-   "tools-poly/poly/Binaryset.sig",
-   "tools-poly/poly/Binaryset.sml",
-   "tools/Holmake/toml/TOMLvalue_dtype.sml",
-   "tools/Holmake/toml/TOMLvalue.sig",
-   "tools/Holmake/toml/TOMLvalue.sml",
-   "tools/Holmake/toml/TOMLerror.sml",
-   "tools/Holmake/toml/parseTOMLUtil.sml",
-   "tools/Holmake/toml/parseTOMLFunctor.sml",
-   "tools/Holmake/toml/parseTOML.sml",
-   "tools/Holmake/toml/TOML.sig",
-   "tools/Holmake/toml/TOML.sml",
-   "tools/Holmake/util/terminal_primitives.sig",
-   "tools/Holmake/util/poly-terminal-prims.ML",
-   "src/portableML/poly/SHA1_ML.sig",
-   "src/portableML/poly/w64-SHA1.ML",
-   "src/portableML/Redblackset.sig",
-   "src/portableML/Redblackset.sml",
-   "src/portableML/Redblackmap.sig",
-   "src/portableML/Redblackmap.sml"];
-
-val () = List.app use
-  ["sml/sha256.sml",
-   "sml/bounded_output.sml",
-   "sml/spawn.sml",
-   "sml/temp_path.sml",
-   "sml/hash.sml",
-   "sml/core/process_group.sml",
-   "sml/core/remove_tree.sml",
-   "sml/core/file_util.sml",
-   "sml/core/kv_codec.sml",
-   "sml/core/stat_cache.sml",
-   "sml/version.sml",
-   "sml/diagnostic_limits.sml",
-   "sml/core/suggest.sml",
-   "sml/cache/hol_toolchain_config.sml",
-   "sml/cache/builtin_manifests.sml",
-   "sml/cache/hol_source_manifest.sml",
-   "sml/cache/cache_config.sml",
-   "sml/core/offline.sml",
-   "sml/core/http.sml",
-   "sml/core/zstd.sml",
-   "sml/cache/remote_cache_config.sml",
-   "sml/cache/cache_discovery.sml",
-   "sml/core/file_lock.sml",
-   "sml/cache/git_cache.sml",
-   "sml/cache/cache_backend.sml",
-   "sml/analyser/analysis_protocol.sml",
-   "sml/cache/theory_cache_manifest.sml",
-   "sml/cache/fs_cache_backend.sml",
-   "sml/cache/cache_transfer.sml",
-   "sml/core/status.sml",
-   "sml/core/machine_memory.sml",
-   "sml/cache/remote_cache.sml",
-   "sml/core/tar_archive.sml",
-   "sml/cache/toolchain_archive.sml",
-   "sml/cache/action_sandbox.sml",
-   "sml/cache/hol_shared_cache.sml",
-   "sml/core/manifest_util.sml",
-   "sml/project/package_definition.sml",
-   "sml/project/package_provenance.sml",
-   "sml/project/local_config.sml",
-   "sml/project/project.sml",
-   "sml/project/project_graph.sml",
-   "sml/project/toolchain.sml",
-   "sml/project/generators.sml",
-   "sml/project/package_prepare.sml",
-   "sml/project/dependencies.sml",
-   "sml/project/source_index.sml",
-   "sml/project/names.sml",
-   "sml/project/package_component.sml",
-   "sml/project/component_provider.sml",
-   "sml/plan/build_plan.sml",
-   "sml/plan/theory_checkpoints.sml",
-   "sml/plan/theory_diagnostics.sml"];
+use "tests/lib/diagnostic-prerequisites.sml";
+use "sml/plan/theory_diagnostics.sml";
 
 structure Diagnostics = HolbuildTheoryDiagnostics;
 
@@ -136,3 +53,15 @@ val () = List.app (fn tail => check_branch tail branch_end) ["THEN_FOO", ">>~"];
 val () = List.app (fn tail => check_branch tail continuation)
   [">>\226\128\152T\226\128\153", ">>\226\128\156T\226\128\157"];
 val () = expect branch_end (branch_note 7 "ALL_TAC >> ACCEPT_TAC TRUTH");
+
+fun incomplete_goal goal =
+  (HolbuildFileUtil.write_text log
+     ("holbuild failed tactic input goal count: 1\n" ^
+      "holbuild failed tactic top input goal:\n" ^ goal);
+   case Diagnostics.summarize_goal_state_with_log_reference true log of
+       SOME text => text
+     | NONE => raise Fail "no diagnostic for an interrupted goal print");
+
+val () = expect "top goal truncated; showing first " (incomplete_goal "T");
+val () = expect "showing first 4096 bytes; full top goal is in the instrumented log"
+  (incomplete_goal (CharVector.tabulate (70000, fn _ => #"p")));

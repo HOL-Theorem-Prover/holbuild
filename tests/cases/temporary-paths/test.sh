@@ -26,13 +26,13 @@ val () = if String.isPrefix "shared/.file." near andalso String.isSuffix ".tmp" 
             andalso near <> HolbuildTempPath.near "shared/file" ".tmp"
             andalso not (OS.FileSys.access (near, [])) then ()
          else raise Fail "near must choose a unique sibling name without creating it";
+val names = List.tabulate (1000, fn _ => HolbuildTempPath.near "shared/file" ".tmp");
+val () = if Redblackset.numItems (Redblackset.addList (Redblackset.empty String.compare, names)) = 1000
+         then () else raise Fail "temporary sibling names collided";
 val [_, first_token, first_counter] = String.fields (fn c => c = #"-") (HolbuildTempPath.suffix ());
 val [pid, token, n] = String.fields (fn c => c = #"-") (HolbuildTempPath.suffix ());
 val () = if first_token = token andalso first_counter <> n then ()
          else raise Fail "temporary suffixes must share a process token and use unique counters";
-val names = List.tabulate (1000, fn _ => HolbuildTempPath.near "shared/file" ".tmp");
-val () = if Redblackset.numItems (Redblackset.addList (Redblackset.empty String.compare, names)) = 1000
-         then () else raise Fail "temporary sibling names collided";
 val planted = OS.Path.concat (valOf (OS.Process.getEnv "TMPDIR"),
                 "holbuild-" ^ pid ^ "-" ^ token ^ "-" ^ Int.toString (valOf (Int.fromString n) + 1));
 val () = Posix.FileSys.symlink {old = "/", new = planted};

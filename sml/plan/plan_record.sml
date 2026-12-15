@@ -42,10 +42,8 @@ in
 structure HolbuildPlanRecord : sig
   type stamp = stamp
   type dir = dir
-  type expansion = expansion
   type file = file
   type node_entry = node_entry
-  type source_entry = source_entry
   type stamped_dir = stamped_dir
   type t = t
   datatype check =

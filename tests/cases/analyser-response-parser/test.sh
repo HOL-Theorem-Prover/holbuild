@@ -15,6 +15,10 @@ cat > "$tmpdir/analyser" <<'SH'
 #!/usr/bin/env bash
 while [[ $# -gt 1 && $1 != --response ]]; do shift; done
 [[ $1 == --response ]] || exit 2
+if [[ ! -f "$ANALYSER_RESPONSE_TEST_TMP/span-response.txt" ]]; then
+  echo "missing span response" >&2
+  exit 2
+fi
 cp "$ANALYSER_RESPONSE_TEST_TMP/span-response.txt" "$2"
 SH
 chmod +x "$tmpdir/analyser"
@@ -30,7 +34,8 @@ val tmp =
     | NONE => raise Fail "ANALYSER_RESPONSE_TEST_TMP not set";
 
 val _ = OS.FileSys.chDir root;
-use "sml/holbuild-script.sml";
+use "tests/lib/analyser-prerequisites.sml";
+use "sml/project/dependencies.sml";
 
 structure D = HolbuildDependencies
 structure P = HolbuildAnalysisProtocol
@@ -51,28 +56,6 @@ fun write_text path text =
 
 fun response_text lines = String.concatWith "\n" lines ^ "\n"
 val response_header = [P.join ["version", P.protocol_version], P.join ["ok"]]
-
-val _ = D.set_analyser {path = join (tmp, "analyser"), identity = "test"}
-fun span_response fields =
-  write_text (join (tmp, "span-response.txt"))
-    (response_text (response_header @
-       map P.join [["begin-file", "1"], fields, ["end-file", "1"], ["end"]]))
-fun boundaries () = HolbuildTheorySpans.scan "AScript.sml" ""
-fun terminations () = HolbuildTheorySpans.scan_terminations_strict "AScript.sml" ""
-val boundary_fields =
-  ["boundary", "theorem", "marker", "marker", "29", "64", "64", "64", "64",
-   P.encode_proof_attrs [], "prefix"]
-val _ = span_response (boundary_fields @ ["false", ""])
-val _ = assert "empty recovered tactic can be read" (#tactic_text (hd (boundaries ())) = "")
-fun reject_invalid_in_local scan fields =
-  (span_response fields;
-   ignore (scan ()); fail "invalid in_local was accepted")
-  handle HolbuildTheoryCheckpoints.Error msg =>
-    assert "invalid in_local error" (String.isSubstring "bad analyser in_local" msg)
-val _ = reject_invalid_in_local boundaries (boundary_fields @ ["truex", ""])
-val _ = reject_invalid_in_local terminations
-  ["termination", "marker", "marker", "1", "64", "64", "5", "20", "30",
-   "50", "marker n = n", "truex", "simp []", "marker_ind", ""]
 
 val response_path = join(tmp, "response.txt")
 val _ =
@@ -193,6 +176,9 @@ ANALYSER_RESPONSE_TEST_TMP="$tmpdir" "${HOLBUILD_POLY:-poly}" -q --error-exit \
     exit 1
   }
 grep -q "analyser response parser unit tests passed" "$tmpdir/analyser-response-parser-test.log"
+
+(cd "$HOLBUILD_ROOT" && ANALYSER_RESPONSE_TEST_TMP="$tmpdir" \
+  "${HOLBUILD_POLY:-poly}" -q --error-exit --script "$SCRIPT_DIR/spans.sml")
 
 project=$tmpdir/project
 write_simple_project "$project" analyser-response-parser

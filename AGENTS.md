@@ -1,9 +1,11 @@
 # Working on holbuild
 
-Keep dependencies in `sml/holbuild-script.sml` ordered from shared
-primitives, core and protocol through cache, project, plan, execution and
-resubmission, then the CLI and commands. Each layer may use earlier layers
-through their public interfaces.
+Group modules in `sml/holbuild-script.sml` into contiguous layers in this order.
+
+Primitives/core/protocol → cache → project → plan → execution/resubmission → CLI/commands
+
+Use the public interfaces of modules in the same or earlier layers.
+Complete the grouping as the module migration proceeds.
 
 Declare a narrow inline signature on each local SML structure. Expose only
 what production callers need. Keep mutable state inside its owning structure
