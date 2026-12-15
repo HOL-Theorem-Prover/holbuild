@@ -12,7 +12,7 @@ trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-mkdir -p "$project/src/a" "$project/src/b"
+mkdir -p "$project/src/a" "$project/src/b" "$project/deprecated/src/a"
 write_simple_project "$project" exclude
 cat >> "$project/holproject.toml" <<'TOML'
 exclude = ["src/generated"]
@@ -52,21 +52,82 @@ if grep -Eq "selftest|Generated|MachineOnly|Test \(sml" "$tmpdir/dry.log"; then
   exit 1
 fi
 
-expect_glob_error() {
-  local field=$1
-  if (cd "$project" && "$HOLBUILD_BIN" context) > "$tmpdir/glob.log" 2>&1; then
-    echo "$field accepted a wildcard" >&2
-    exit 1
-  fi
-  require_grep "$field rejects glob pattern .*use $field"'_globs' "$tmpdir/glob.log"
-}
+cat > "$project/.holconfig.toml" <<'TOML'
+[build]
+exclude = ["src/local/*"]
+TOML
+(cd "$project" && "$HOLBUILD_BIN" context) > "$tmpdir/local-glob.log" 2> "$tmpdir/local-glob.err"
+require_grep "exclude_globs: \*/selftest.sml, src/local/\*" "$tmpdir/local-glob.log"
+local_warning='.holconfig.toml build.exclude glob pattern "src/local/\*" is deprecated; use .holconfig.toml build.exclude_globs instead'
+if [[ $(grep -c "$local_warning" "$tmpdir/local-glob.err") -ne 1 ]]; then
+  require_grep "$local_warning" "$tmpdir/local-glob.err"
+  echo "expected one local build.exclude deprecation warning" >&2
+  exit 1
+fi
+(cd "$project" && "$HOLBUILD_BIN" build --dry-run) > "$tmpdir/local-glob-dry.log" 2>&1
+require_grep "Keep (sml, package exclude)" "$tmpdir/local-glob-dry.log"
+if grep -q "selftest\|Generated\|MachineOnly" "$tmpdir/local-glob-dry.log"; then
+  echo "source excluded by local build.exclude glob appeared in dry-run plan" >&2
+  exit 1
+fi
 
-cp "$project/holproject.toml" "$tmpdir/project.toml"
-for glob in 'src/local/*' 'src/?/Test.sml'; do
-  sed "s|src/generated|$glob|" "$tmpdir/project.toml" > "$project/holproject.toml"
-  expect_glob_error 'build.exclude'
-  cp "$tmpdir/project.toml" "$project/holproject.toml"
-  printf '[build]\nexclude = ["%s"]\n' "$glob" > "$project/.holconfig.toml"
-  expect_glob_error '\.holconfig\.toml build.exclude'
-  rm "$project/.holconfig.toml"
-done
+write_simple_project "$project/deprecated" deprecated-exclude
+cat >> "$project/deprecated/holproject.toml" <<'TOML'
+exclude = ["src/Skipped.sml", "*/selftest.sml", "src/a/*.sig"]
+TOML
+cat > "$project/deprecated/src/a/selftest.sml" <<'SML'
+val old = 1;
+SML
+cat > "$project/deprecated/src/a/Ignored.sig" <<'SML'
+signature Ignored = sig end;
+SML
+cat > "$project/deprecated/src/Keep.sml" <<'SML'
+val keep = 1;
+SML
+cat > "$project/deprecated/src/Skipped.sml" <<'SML'
+val skipped = 1;
+SML
+(cd "$project/deprecated" && "$HOLBUILD_BIN" context) > "$tmpdir/deprecated-context.log" 2> "$tmpdir/deprecated-context.err"
+require_grep "exclude: src/Skipped.sml" "$tmpdir/deprecated-context.log"
+require_grep "exclude_globs: \*/selftest.sml, src/a/\*.sig" "$tmpdir/deprecated-context.log"
+manifest_warning='build.exclude glob pattern "\*/selftest.sml" is deprecated; use build.exclude_globs instead'
+require_grep "$manifest_warning" "$tmpdir/deprecated-context.err"
+if [[ $(grep -c "build.exclude glob pattern" "$tmpdir/deprecated-context.err") -ne 1 ]]; then
+  echo "expected one manifest build.exclude deprecation warning" >&2
+  exit 1
+fi
+(cd "$project/deprecated" && "$HOLBUILD_BIN" build --dry-run) > "$tmpdir/deprecated-dry.log" 2> "$tmpdir/deprecated-dry.err"
+require_grep "Keep (sml, package deprecated-exclude)" "$tmpdir/deprecated-dry.log"
+if grep -q "selftest\|Ignored\|Skipped" "$tmpdir/deprecated-dry.log"; then
+  echo "source excluded by manifest build.exclude appeared in dry-run plan" >&2
+  exit 1
+fi
+
+vendored=$tmpdir/vendored
+write_simple_project "$vendored" vendored-toolkit
+cat >> "$vendored/holproject.toml" <<'TOML'
+exclude = ["*Theory.sml", "src/OldDraf?.sml"]
+TOML
+printf 'val kept = 1;\n' > "$vendored/src/Kept.sml"
+printf 'val draft = 1;\n' > "$vendored/src/OldDraft.sml"
+consumer=$tmpdir/consumer
+write_simple_project "$consumer" consumer
+cat >> "$consumer/holproject.toml" <<'TOML'
+
+[dependencies.vendored-toolkit]
+git = "https://example.invalid/vendored-toolkit.git"
+rev = "1111111111111111111111111111111111111111"
+TOML
+printf '[overrides.vendored-toolkit]\npath = "%s"\n' "$vendored" > "$consumer/.holconfig.toml"
+(cd "$consumer" && "$HOLBUILD_BIN" build --dry-run Kept) > "$tmpdir/vendored-dry.log" 2> "$tmpdir/vendored-dry.err"
+require_grep "Kept (sml, package vendored-toolkit)" "$tmpdir/vendored-dry.log"
+vendored_warning='build.exclude glob pattern "\*Theory.sml" is deprecated; use build.exclude_globs instead'
+if [[ $(grep -c "$vendored_warning" "$tmpdir/vendored-dry.err") -ne 1 ]]; then
+  echo "expected one dependency build.exclude deprecation warning" >&2
+  exit 1
+fi
+if (cd "$consumer" && "$HOLBUILD_BIN" build --dry-run OldDraft) > "$tmpdir/vendored-draft.log" 2>&1; then
+  echo "source excluded by dependency build.exclude glob was planned" >&2
+  exit 1
+fi
+require_grep "unknown build target: OldDraft" "$tmpdir/vendored-draft.log"
