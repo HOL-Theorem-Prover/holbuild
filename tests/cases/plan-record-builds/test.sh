@@ -7,6 +7,8 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
 
+fail() { echo "$*" >&2; exit 1; }
+
 # Builds that plan from the plan record behave as builds that plan in full:
 # they rebuild what the cache lacks, honour --force, warn about unreachable
 # roots and apply tactic timeouts. Builds run in check mode.
