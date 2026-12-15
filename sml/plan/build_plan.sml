@@ -1234,15 +1234,19 @@ fun generated_extra_input_consumer plan =
         val top = if glob then "" else decl
         val {files = found, dirs} = walked_files_under root top
         fun rel abs = case inside root abs of SOME inner => join top inner | NONE => top
+        (* A path names what it resolves to and, where its last component is a
+           link an output would replace, that output's own path. *)
         fun reaches (abs, rel) =
-          let val dir = real_path abs
-              fun output file =
+          let fun output dir file =
                 case inside dir file of
                     SOME inner =>
                       not (List.exists (fn part => part = ".holbuild") (path_components inner)) andalso
                       (not glob orelse HolbuildSourceIndex.glob_match decl (join rel inner))
                   | NONE => false
-          in List.exists output files end
+          in
+            List.exists (fn dir => List.exists (output dir) files)
+              [real_path abs, Path.concat (real_path (Path.dir abs), Path.file abs)]
+          end
       in
         List.exists (fn (rel, abs) => reaches (abs, rel)) found orelse
         List.exists (fn (abs, _) => reaches (abs, rel abs)) dirs

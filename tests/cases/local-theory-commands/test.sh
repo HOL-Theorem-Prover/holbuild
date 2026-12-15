@@ -331,6 +331,7 @@ val _ = export_theory ();
     cases = (("plain", blocked_proof, ("--force=theory",), "deps_loaded"),
              ("pipelined", blocked_proof, (), "deps_loaded"),
              ("pipelined-outline", blocked_outline, (), "deps_loaded"),
+             ("pipelined-outline-write", blocked_proof, (), "outline_ready"),
              ("late", blocked_proof, ("--late-parent", "ParentTheory"), "outline_ready"),
              ("cancel", blocked_proof, ("--late-parent", "ParentTheory"), None))
     for mode, script, options, broken_event in cases:
@@ -360,6 +361,9 @@ val _ = export_theory ();
                             if broken_event == "deps_loaded":
                                 process.stdout.close()
                             response = message("tool_cache_ready", key=event["key"], found=False)
+                        elif event["type"] == "deps_loaded" and mode == "pipelined-outline-write":
+                            process.stdout.close()
+                            continue
                         elif event["type"] == "deps_loaded" and mode in ("late", "cancel"):
                             if broken_event == "outline_ready":
                                 process.stdout.close()
@@ -583,6 +587,11 @@ val _ = export_theory ();
     assert not Path(registry["stem"] + ".dat").exists()
     assert not Path("src/result.txt").exists()
     assert not Path(".holbuild/dep/local-theory-commands/src/RegistryScript.sml.key").exists()
+
+    # A script that exits cleanly without its declared output fails for good.
+    unwritten = run("RegistryTheory", registry["input_key"], expected=1)
+    assert unwritten[-1]["type"] == "failed" and "did not produce declared extra output" in unwritten[-1]["detail"], unwritten
+    assert not (cache / "actions" / registry["input_key"] / "manifest").exists()
 
     # Retiring an output the theory no longer declares waits on the registry lock too.
     # A forced run takes the plain path, which records the theory's outputs.
@@ -835,4 +844,16 @@ assert rebuilt.returncode == 0, rebuilt
 replaced = run("NondetChildTheory", nondet["NondetChildTheory"])
 assert replaced[-1]["type"] == "outputs", replaced
 assert child_manifest.read_bytes() != stale_child
+
+# An entry whose Theory.sml names a fixed .dat path fails every restore, so it is dropped and rebuilt.
+current_child = child_manifest.read_bytes()
+child_sml = next(line.split()[2].decode() for line in current_child.splitlines() if line.startswith(b"blob sml "))
+fixed_sml = (cache / "blobs" / child_sml).read_bytes() + b'\nval _ = "/fixed/NondetChildTheory.dat";\n'
+fixed_hash = hashlib.sha256(fixed_sml).hexdigest()
+(cache / "blobs" / fixed_hash).write_bytes(fixed_sml)
+nonportable = current_child.replace(b"blob sml " + child_sml.encode(), b"blob sml " + fixed_hash.encode())
+child_manifest.write_bytes(nonportable)
+rebuilt_child = run("NondetChildTheory", nondet["NondetChildTheory"])
+assert rebuilt_child[-1]["type"] == "outputs", rebuilt_child
+assert child_manifest.read_bytes() not in (nonportable, b"")
 PY

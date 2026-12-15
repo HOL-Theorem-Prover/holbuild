@@ -273,6 +273,15 @@ SML
     reject_machine_plan "$p" "machine plan cannot key theory-generated extra inputs for ${name}Theory" "${name}Theory"
   done
   require_grep "^stale$" "$p/src/results/message.txt"
+  # A stale link in the output's place names the output, not the file it points at.
+  echo outside > "$p/outside.txt"
+  rm "$p/src/results/message.txt"
+  ln -s ../../outside.txt "$p/src/results/message.txt"
+  for name in File AliasFile; do
+    reject_machine_plan "$p" "machine plan cannot key theory-generated extra inputs for ${name}Theory" "${name}Theory"
+  done
+  rm "$p/src/results/message.txt"
+  echo stale > "$p/src/results/message.txt"
   (cd "$p" && "$HOLBUILD_BIN" plan --json ATheory) > "$tmpdir/text-owner-plan.json"
   require_grep '"id":"ATheory"' "$tmpdir/text-owner-plan.json"
   build "$p" "$tmpdir/generated-text-build.log" FileTheory DirectoryTheory GlobTheory > /dev/null

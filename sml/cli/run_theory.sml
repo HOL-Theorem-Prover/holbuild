@@ -237,12 +237,14 @@ local
           else
             let val dep_policy = Actions.checkpoint_policy_for_node options project dep
             in
-              case materialize dep dep_policy of
-                 Cache.CacheMiss => missing (input_key dep) ("missing cached dependency " ^ Base.logical_name dep)
-               | Cache.CacheRestored {proof_timeout, ...} =>
-                   (verify_parents dep (#data_path (Base.theory_outputs dep));
-                    Actions.write_metadata false dep_policy proof_timeout
-                      project plan keys (input_key dep) toolchain_key dep)
+              (case materialize dep dep_policy of
+                  Cache.CacheMiss => missing (input_key dep) ("missing cached dependency " ^ Base.logical_name dep)
+                | Cache.CacheRestored {proof_timeout, ...} =>
+                    (verify_parents dep (#data_path (Base.theory_outputs dep));
+                     Actions.write_metadata false dep_policy proof_timeout
+                       project plan keys (input_key dep) toolchain_key dep))
+              handle Cache.NonportableTheorySml msg => missing (input_key dep) msg
+                   | Actions.DatParentHeaderError msg => missing (input_key dep) msg
             end)
       fun restore_deps () =
         List.app (fn dep =>
@@ -507,11 +509,26 @@ local
           val source = Base.read_text (#source_file action)
           val finish_aux = aux theory_deps (#loads action)
           val checkpoints = LocalBuild.action_checkpoints tc policy checkpoint_root action source
+          fun written name =
+            Posix.FileSys.ST.isReg (Posix.FileSys.stat (Base.staged_extra_output_path stage name))
+            handle OS.SysErr _ => false
+          (* A script that exits cleanly without a declared output fails the same way on every retry. *)
+          fun script_failure (e as Base.Error msg) =
+                (case #outcome (!(!observation)) of
+                     SOME {status, ...} =>
+                       if OS.Process.isSuccess status andalso
+                          not (List.all written (Base.source_extra_output_declarations plan node))
+                       then Failure.ActionFailed (Failure.ScriptFailure, msg) else e
+                   | NONE => e)
+            | script_failure e = e
           val metadata =
             with_marker marker (fn () => loaded heap_key) (fn marker_check =>
               LocalBuild.run_theory_action_checkpoints (fn () => (marker_check (); check ()))
                 token (fn () => ()) observe NONE NONE NONE false policy
                 tc root checkpoint_root context action {original_source = source, script_source = source} checkpoints)
+            handle e => raise script_failure e
+          val _ = if Proof.checkpoint_saves_enabled policy
+                  then Proof.remove_failed_prefix_checkpoints (#theorem_checkpoints checkpoints) else ()
           val _ = check ()
           val published = if check_only then NONE else SOME (publish stage metadata)
           val _ = LocalBuild.finish_theory check project plan node action policy metadata
@@ -581,17 +598,24 @@ local
                     LocalBuild.pipelinable_machine_theory policy plan node
             then (speculative () handle Base.Error _ => (check (); plain ()) | Base.ErrorWithDebugArtifacts _ => (check (); plain ()))
             else plain ()
+          (* An entry that names a fixed .dat path or whose parents differ or cannot be
+             read fails every retry; drop it and rebuild, as the local build does. *)
+          fun drop text =
+            (ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Rejected key text); Cache.CacheMiss)
           val restored =
-            if not (null late) orelse forced orelse check_only orelse not (isSome (HolbuildCache.get_action cache key))
-            then Cache.CacheMiss
-            else
-              case materialize node policy of
-                  hit as Cache.CacheRestored {manifest_text, ...} =>
-                    if Actions.dat_parent_hashes_match dat_cache plan node (#data_path (Base.theory_outputs node))
-                    then hit
-                    else (ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Rejected key manifest_text);
-                          Cache.CacheMiss)
-                | Cache.CacheMiss => Cache.CacheMiss
+            case HolbuildCache.get_action cache key of
+                NONE => Cache.CacheMiss
+              | SOME existing =>
+                  if not (null late) orelse forced orelse check_only then Cache.CacheMiss
+                  else
+                    (case materialize node policy of
+                         hit as Cache.CacheRestored {manifest_text, ...} =>
+                           if (Actions.dat_parent_hashes_match dat_cache plan node (#data_path (Base.theory_outputs node))
+                               handle Actions.DatParentHeaderError _ => false)
+                           then hit
+                           else drop manifest_text
+                       | Cache.CacheMiss => Cache.CacheMiss)
+                    handle Cache.NonportableTheorySml _ => drop existing
           val (built_timeout, published) =
             case restored of
                 Cache.CacheMiss => (Proof.tactic_timeout policy, build ())
