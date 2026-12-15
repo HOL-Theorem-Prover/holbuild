@@ -93,8 +93,13 @@ fun with_saved_modules stop restore chain modules launch =
     val root = Base.module_stores ()
     fun store (_, path) =
       let val dir = Path.dir path
-      in if Path.dir dir = root andalso Actions.heap_module_name (Path.file path)
-         then dir else unavailable () end
+      in
+        if not (Actions.heap_module_name (Path.file path)) then unavailable ()
+        else if isSome restore andalso Path.dir dir = root then dir
+        else
+          let val resolved = Path.dir (full_path unavailable path)
+          in if Path.dir resolved = full_path unavailable root then resolved else unavailable () end
+      end
     val stores = Redblackset.listItems (Redblackset.addList (Redblackset.empty String.compare, map store loaded))
     fun module_set references =
       Redblackset.addList (Redblackset.empty String.compare,
@@ -113,7 +118,7 @@ fun with_saved_modules stop restore chain modules launch =
       handle IO.Io _ => unavailable () | OS.SysErr _ => unavailable ()
     fun verify () = Redblackset.equal (recorded, module_set (map module_reference loaded))
     fun pin [] =
-          let val _ = restore loaded
+          let val _ = Option.app (fn fetch => fetch loaded) restore
               val valid = verify ()
           in check (); if valid then launch () else unavailable () end
       | pin (store :: rest) =
@@ -482,12 +487,11 @@ fun execute toolchain (request : Request.t) (fleet : fleet option) deliver can_w
                          else raise Ended (Unavailable "the saved generation is absent")
                      | NONE => raise Ended (Unavailable "the saved generation is absent")
             val (chain, modules) = state_chain store family reference
-            fun restore_modules loaded =
-              Option.app (fn transport =>
-                if HolbuildRemoteCallState.restore_modules (#remote transport) loaded modules then ()
-                else raise Ended (Unavailable "the saved state's theory modules are missing or changed")) fleet
+            fun restore_modules (transport : fleet) loaded =
+              if HolbuildRemoteCallState.restore_modules (#remote transport) loaded modules then ()
+              else raise Ended (Unavailable "the saved state's theory modules are missing or changed")
           in
-            with_saved_modules stop restore_modules chain modules (fn () =>
+            with_saved_modules stop (Option.map restore_modules fleet) chain modules (fn () =>
               (pinned "ok"; check ();
                start (toolchain check) request stop (Option.map #remote fleet) before_admit
                  deliver report report_error chain))
