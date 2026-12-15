@@ -971,7 +971,7 @@ reject_marked() {
   resubmit "marked-$name" declined
 }
 
-for damage in truncated unknown-row duplicate-N stamp-time stamp-identity stamp-size deps-digest \
+for damage in truncated unknown-row duplicate-N plan-count stamp-time stamp-identity stamp-size deps-digest \
     missing-script missing-executable wrong-poly-runtime missing-target-line wrong-source-package missing-preload; do
   reset_marked_record
   python3 - "${record[0]}" "$damage" "$project/src/input.txt" <<'PY'
@@ -994,6 +994,10 @@ elif damage == "unknown-row":
     lines.insert(-2, b"bold\x01row")
 elif damage == "duplicate-N":
     lines.insert(-2, lines[row_index(b"N")])
+elif damage == "plan-count":
+    index = row_index(b"z")
+    _, universe = lines[index].split(b"\x01", 1)
+    lines[index] = b"zinvalid\x01" + universe
 elif damage == "stamp-time":
     index = row_index(b"T")
     fields = lines[index].split(b"\x01")
