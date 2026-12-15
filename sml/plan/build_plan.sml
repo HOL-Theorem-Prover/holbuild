@@ -1263,8 +1263,17 @@ fun generated_extra_input_consumer plan =
                       not (List.exists (fn part => part = ".holbuild") (path_components inner)) andalso
                       (not glob orelse HolbuildSourceIndex.glob_match decl (join rel inner))
                   | NONE => false
+            (* An output in an ancestor's slot replaces the whole path. *)
+            fun below path =
+              let val parent = Path.dir path
+              in
+                parent <> path andalso parent <> "" andalso
+                (List.exists (fn file => file = Path.concat (real_path (Path.dir parent), Path.file parent)) files orelse
+                 below parent)
+              end
+            val slots = link_slots abs
           in
-            List.exists (fn dir => List.exists (output dir) files) (link_slots abs)
+            List.exists (fn dir => List.exists (output dir) files) slots orelse List.exists below (abs :: slots)
           end
       in
         List.exists (fn (rel, abs) => reaches (abs, rel)) found orelse

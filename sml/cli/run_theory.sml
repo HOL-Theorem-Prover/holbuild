@@ -283,7 +283,7 @@ local
                 [Status.json_string_field "key" tool_key,
                  Wire.field "files" (Wire.array (map Wire.string
                    (List.filter (fn name => HolbuildCache.is_regular_entry (Path.concat (dir, name)))
-                     (Modules.tool_cache_listing dir))))]
+                     (inventory "listed" (fn () => Modules.tool_cache_listing dir)))))]
             end
           val tools = Option.map tool_dir tool_cache
         in fn () => (Option.app (fn publish => publish ()) tools; modules ()) end

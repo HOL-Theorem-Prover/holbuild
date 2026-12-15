@@ -291,6 +291,22 @@ SML
   done
   rm "$p/src/ChainScript.sml" "$p/src/input.txt"
   rm "$p/src/results/message.txt"
+  # An input below the output's place goes when the output replaces it.
+  mkdir "$p/src/results/message.txt"
+  echo stale > "$p/src/results/message.txt/data.txt"
+  for name in Below AliasBelow; do
+    decl=results; [[ "$name" = AliasBelow ]] && decl=alias
+    cat > "$p/src/${name}Script.sml" <<SML
+open HolKernel Parse boolLib bossLib ATheory;
+fun holbuild_extra_deps (_ : string list) = ();
+val () = holbuild_extra_deps ["$decl/message.txt/data.txt"];
+val _ = new_theory "$name";
+val _ = export_theory ();
+SML
+    reject_machine_plan "$p" "machine plan cannot key theory-generated extra inputs for ${name}Theory" "${name}Theory"
+    rm "$p/src/${name}Script.sml"
+  done
+  rm -r "$p/src/results/message.txt"
   echo stale > "$p/src/results/message.txt"
   (cd "$p" && "$HOLBUILD_BIN" plan --json ATheory) > "$tmpdir/text-owner-plan.json"
   require_grep '"id":"ATheory"' "$tmpdir/text-owner-plan.json"
