@@ -437,7 +437,8 @@ fun cache_sweep strict label {cache, checkpoint_root} =
                   result)})
     (* The last walk's sizes and action and blob entry counts, for the sweep line. *)
     val resident : (Position.int list * int * int) option ref = ref NONE
-    fun entries dir = length (HolbuildCache.children dir) handle OS.SysErr _ => 0
+    fun entries dir =
+      if File.path_exists dir then (length (File.directory_names dir) handle OS.SysErr _ => 0) else 0
     fun measure_shared () =
       let
         val measured = Time.toNanoseconds (Time.now ())
@@ -553,32 +554,35 @@ fun enforce_worker_cache_cap {cache, checkpoint_root, limit_bytes, reserve_bytes
              | _ => NONE)
       | parse_sizes _ = NONE
     val stamp_life = 60000000000 : LargeInt.int
+    fun read_stamp () =
+      case String.tokens Char.isSpace (Base.read_text state_path) of
+          header :: measured :: fields =>
+            if header = state_header then
+              Option.map (fn time => (time, fields)) (LargeInt.fromString measured)
+            else NONE
+        | _ => NONE
     fun stamp_age () =
-      (case String.tokens Char.isSpace (Base.read_text state_path) of
-           header :: measured :: _ =>
-             if header <> state_header then NONE else
-             Option.map (fn measured => Time.toNanoseconds (Time.now ()) - measured) (LargeInt.fromString measured)
-         | _ => NONE)
+      Option.map (fn (measured, _) => Time.toNanoseconds (Time.now ()) - measured) (read_stamp ())
       handle IO.Io _ => NONE
            | OS.SysErr _ => NONE
     fun recent_scan_fits private_bytes =
       reserve_bytes > 0 andalso
-      (case String.tokens Char.isSpace (Base.read_text state_path) of
-           header :: measured :: floor_state :: entries =>
-             (case (header = state_header, LargeInt.fromString measured, parse_sizes entries) of
-                  (true, SOME measured, SOME entries) =>
+      (case read_stamp () of
+           SOME (measured, floor_state :: entries) =>
+             (case parse_sizes entries of
+                  SOME sizes =>
                     let val age = Time.toNanoseconds (Time.now ()) - measured
                     in
-                      age >= 0 andalso age < stamp_life andalso length entries = length roots andalso
+                      age >= 0 andalso age < stamp_life andalso length sizes = length roots andalso
                       sum (ListPair.map
                              (* A private root can differ while its siblings
                                 are shared. Keep their hits without stamp churn. *)
-                             (fn (({id = identify, measure, ...}), (id, bytes)) =>
+                             (fn ({id = identify, measure, ...}, (id, bytes)) =>
                                  if identify () = id then bytes else measure ())
-                             (roots, entries)) + private_bytes () <= limit_bytes andalso
+                             (roots, sizes)) + private_bytes () <= limit_bytes andalso
                       (floor_state = "floor-handled" orelse (floor_state = "floor-ok" andalso floor_deficit () = 0))
                     end
-                | _ => false)
+                | NONE => false)
          | _ => false)
       handle IO.Io _ => false
            | OS.SysErr _ => false

@@ -109,8 +109,7 @@ fun remove_deps_checkpoint_descendants base deps_key =
 val path_exists = File.path_exists
 
 fun list_children dir = map (fn name => Path.concat (dir, name)) (File.directory_names dir)
-fun children dir =
-  if path_exists dir then list_children dir else []
+val children = HolbuildCache.children
 
 fun file_size path = FS.fileSize path handle OS.SysErr _ => 0
 
@@ -266,7 +265,7 @@ fun store_directory strict dir =
   if strict then
     (Posix.FileSys.ST.isDir (Posix.FileSys.lstat dir)
      handle e as OS.SysErr _ => if File.missing_entry e then false else raise e)
-  else (FS.isDir dir handle OS.SysErr _ => false)
+  else File.is_dir dir
 
 fun store_families strict store =
   List.filter (fn path => not (Base.has_suffix ".lease" path) andalso store_directory strict path)
@@ -402,29 +401,30 @@ fun remove_empty_dirs dir =
 (* A base names a file in its directory, never the directory or its parent. *)
 fun family_name name = name <> "" andalso name <> "." andalso name <> ".."
 
+val checkpoint_save_suffixes = HolbuildCheckpointStore.checkpoint_file_paths ""
+
 fun checkpoint_save_artifact_base path =
-  Option.mapPartial (fn base => if family_name (Path.file base) then SOME base else NONE)
-  (case List.find (fn suffix => Base.has_suffix (".save" ^ suffix) path) HolbuildCheckpointStore.replacement_suffixes of
-      SOME suffix => SOME (Base.drop_suffix suffix path)
-    | NONE =>
-        if Base.has_suffix ".save.ok.tmp" path then SOME (Base.drop_suffix ".ok.tmp" path)
-        else if Base.has_suffix ".save.ok.bak" path then SOME (Base.drop_suffix ".ok.bak" path)
-        else if Base.has_suffix ".save.ok" path then SOME (Base.drop_suffix ".ok" path)
-        else if Base.has_suffix ".save.tmp" path then SOME (Base.drop_suffix ".tmp" path)
-        else if Base.has_suffix ".save.bak" path then SOME (Base.drop_suffix ".bak" path)
-        else if Base.has_suffix ".meta" path then SOME (Base.drop_suffix ".meta" path)
-        else if Base.has_suffix ".prefix" path then SOME (Base.drop_suffix ".prefix" path)
-        else if Base.has_suffix ".steps" path then SOME (Base.drop_suffix ".steps" path)
-        else if Base.has_suffix ".save" path then SOME path
-        else NONE)
+  let
+    val suffix =
+      case List.find (fn suffix => Base.has_suffix (".save" ^ suffix) path) checkpoint_save_suffixes of
+          SOME suffix => SOME suffix
+        | NONE => List.find (fn suffix => Base.has_suffix suffix path) [".meta", ".prefix", ".steps"]
+    fun base_for suffix =
+      let val base = Base.drop_suffix suffix path
+      in if family_name (Path.file base) then SOME base else NONE end
+  in
+    Option.mapPartial base_for suffix
+  end
 
 fun checkpoint_clean_artifact path = Option.isSome (checkpoint_save_artifact_base path)
+
+val checkpoint_family_dir_suffixes = [".theorems", ".decls", ".deps"]
 
 fun checkpoint_marker_base path =
   let val name = Path.file path
   in
     case List.find (fn suffix => Base.has_suffix suffix name andalso family_name (Base.drop_suffix suffix name))
-                   [".deps", ".theorems", ".decls"] of
+                   checkpoint_family_dir_suffixes of
         SOME suffix => SOME (Path.concat(Path.dir path, Base.drop_suffix suffix name))
       | NONE => NONE
   end
@@ -445,7 +445,7 @@ fun checkpoint_family_base root path =
       | NONE => checkpoint_save_artifact_base path
   end
 
-fun checkpoint_family_dirs base = [base ^ ".theorems", base ^ ".decls", base ^ ".deps"]
+fun checkpoint_family_dirs base = map (fn suffix => base ^ suffix) checkpoint_family_dir_suffixes
 
 fun checkpoint_family_artifact_roots base =
   checkpoint_family_dirs base @ HolbuildCheckpointStore.checkpoint_file_paths base
@@ -478,20 +478,22 @@ fun note_checkpoint_full_scan () =
         end
         handle _ => ()
 
-fun add_checkpoint_family_artifact (base, mtime, size) families =
-  case families of
-      [] => [{base = base, mtime = mtime, bytes = size}]
-    | ({base = family_base, mtime = family_mtime, bytes = family_bytes} : checkpoint_family) :: rest =>
-        if family_base = base then
-          {base = family_base, mtime = if Time.<(family_mtime, mtime) then mtime else family_mtime,
-           bytes = family_bytes + size} :: rest
-        else
-          {base = family_base, mtime = family_mtime, bytes = family_bytes} ::
-          add_checkpoint_family_artifact (base, mtime, size) rest
-
 fun collect_checkpoint_families_from strict dir paths =
   let
     val root = canonical_path dir
+    fun add_artifact base st (families, order) =
+      let
+        val mtime = Posix.FileSys.ST.mtime st
+        val bytes = Posix.FileSys.ST.size st
+        val (family, order) =
+          case Redblackmap.peek (families, base) of
+              NONE => ({base = base, mtime = mtime, bytes = bytes}, base :: order)
+            | SOME (previous : checkpoint_family) =>
+                ({base = base, mtime = if Time.<(#mtime previous, mtime) then mtime else #mtime previous,
+                  bytes = #bytes previous + bytes}, order)
+      in
+        (Redblackmap.insert (families, base, family), order)
+      end
     fun collect path families =
       (let val st = Posix.FileSys.lstat path
        in
@@ -500,14 +502,15 @@ fun collect_checkpoint_families_from strict dir paths =
            List.foldl (fn (child, acc) => collect child acc) families (list_children path)
          else if checkpoint_clean_artifact path then
            (case checkpoint_family_base root path of
-                SOME base => add_checkpoint_family_artifact
-                               (base, Posix.FileSys.ST.mtime st, Posix.FileSys.ST.size st) families
+                SOME base => add_artifact base st families
               | NONE => families)
          else families
        end
        handle e as OS.SysErr _ => if not strict orelse File.missing_entry e then families else raise e)
+    val (families, order) = List.foldl (fn (path, acc) => collect path acc)
+      (Redblackmap.mkDict String.compare, []) paths
   in
-    List.foldl (fn (path, families) => collect path families) [] paths
+    List.foldl (fn (base, acc) => Redblackmap.find (families, base) :: acc) [] order
   end
 
 fun collect_checkpoint_family base =
