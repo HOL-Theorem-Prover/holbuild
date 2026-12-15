@@ -161,7 +161,8 @@ local
           else
             let val dep_policy = Actions.checkpoint_policy_for_node options project dep
             in
-              (case materialize dep dep_policy of
+              (Base.remove_file (Cache.metadata_path project dep);
+               case materialize dep dep_policy of
                   Cache.CacheMiss => missing (input_key dep) ("missing cached dependency " ^ Base.logical_name dep)
                 | Cache.CacheRestored {proof_timeout, ...} =>
                     (verify_parents dep (#data_path (Base.theory_outputs dep));
@@ -258,14 +259,19 @@ local
       fun aux action_deps loads =
         let
           fun dep n = {target = Base.package n ^ ":" ^ Base.logical_name n, stem = Base.load_stem n, key = input_key n}
+          (* The module store only speeds up later loads: a failure there loses no output. *)
+          fun inventory what f =
+            f () handle Thread.Interrupt => raise Thread.Interrupt
+                      | e => (Base.warn ("theory modules not " ^ what ^ ": " ^ General.exnMessage e); [])
           val missing = if check_only then []
-                        else Modules.missing_module_keys root tc {deps = map dep action_deps, loads = loads}
+                        else inventory "checked" (fn () =>
+                          Modules.missing_module_keys root tc {deps = map dep action_deps, loads = loads})
           val _ = List.app (fn (name, key) =>
                     send "module_need" [Status.json_string_field "key" key, Status.json_string_field "name" name]) missing
           fun modules () =
             List.app (fn (key, path) =>
               send "module_written" [Status.json_string_field "key" key, Status.json_string_field "path" path])
-              (Modules.stored_module_keys tc missing)
+              (inventory "listed" (fn () => Modules.stored_module_keys tc missing))
           fun tool_dir dir =
             let
               val deps_key = Proof.dependency_input_context_key toolchain_key plan keys node
@@ -326,21 +332,22 @@ local
              read fails every retry; drop it and rebuild, as the local build does. *)
           fun drop text =
             (ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Rejected key text); Cache.CacheMiss)
+          fun miss text =
+            if isSome (LocalBuild.cached_parent_rejection dat_cache plan node key text) then drop text
+            else Cache.CacheMiss
           val restored =
             case HolbuildCache.get_action cache key of
                 NONE => Cache.CacheMiss
               | SOME existing =>
-                  if forced orelse check_only then Cache.CacheMiss
+                  if check_only then Cache.CacheMiss
+                  else if forced then miss existing
                   else
                     (case materialize node policy of
                          hit as Cache.CacheRestored {manifest_text, ...} =>
                            if isSome (LocalBuild.parent_rejection dat_cache plan node (#data_path (Base.theory_outputs node)))
                            then drop manifest_text
                            else hit
-                       | Cache.CacheMiss =>
-                           if isSome (LocalBuild.cached_parent_rejection dat_cache plan node key existing)
-                           then drop existing
-                           else Cache.CacheMiss)
+                       | Cache.CacheMiss => miss existing)
                     handle Cache.NonportableTheorySml _ => drop existing
           val (built_timeout, published) =
             case restored of

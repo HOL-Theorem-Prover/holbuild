@@ -686,4 +686,13 @@ child_manifest.write_bytes(nonportable)
 rebuilt_child = run("NondetChildTheory", nondet["NondetChildTheory"])
 assert rebuilt_child[-1]["type"] == "outputs", rebuilt_child
 assert child_manifest.read_bytes() not in (nonportable, b"")
+
+# A forced run drops a resident built against since-rebuilt parents before it publishes.
+stale_child = child_manifest.read_bytes()
+rebuilt = subprocess.run([*base, "build", "--force", "NondetTheory"], capture_output=True, text=True, timeout=120)
+assert rebuilt.returncode == 0, rebuilt
+forced = run("NondetChildTheory", nondet["NondetChildTheory"], "--force=theory")
+assert forced[-1]["type"] == "outputs", forced
+assert forced[-1]["manifest_sha256"] == hashlib.sha256(child_manifest.read_bytes()).hexdigest()
+assert forced[-1]["manifest_sha256"] != hashlib.sha256(stale_child).hexdigest()
 PY
