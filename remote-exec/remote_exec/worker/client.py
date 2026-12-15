@@ -249,7 +249,11 @@ class _Idle:
 
 def _stale(sock: socket.socket) -> bool:
     """Whether the coordinator closed the connection or sent something unasked."""
-    return (isinstance(sock, ssl.SSLSocket) and sock.pending() > 0) or bool(select.select([sock], [], [], 0)[0])
+    if isinstance(sock, ssl.SSLSocket) and sock.pending() > 0:
+        return True
+    poller = select.poll()
+    poller.register(sock, select.POLLIN)
+    return bool(poller.poll(0))
 
 
 class _Connections:

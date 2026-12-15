@@ -1055,6 +1055,8 @@ fun require_call_runtime check_running req =
            SOME lease => lease
          | NONE => (OS.Process.sleep (Time.fromMilliseconds 20); acquire {path = path}))
     val _ = hold_usage_lease_using acquire k
+    val _ = reconcile_with_published k
+    val _ = check_running ()
     val holdir = holdir_for_key k
   in
     if path_exists (ok_for_key k) andalso built holdir then (touch_last_used k; holdir)

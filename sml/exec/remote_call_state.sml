@@ -134,24 +134,32 @@ fun restore_modules remote stop loaded modules =
     fun install_file store path id digest =
       let
         val tmp = Actions.store_temp path
-        fun replace deadline =
+        fun replace () =
           (stop ();
-           if matches id path digest then Base.remove_file tmp
+           if matches id path digest then ()
            else case LocalCache.try_with_module_store_mutation store
                        (fn () => OS.FileSys.rename {old = tmp, new = path}) of
                     SOME () => ()
-                  | NONE =>
-                      if Time.>= (Time.now (), deadline) then raise Missing
-                      else (OS.Process.sleep (Time.fromMilliseconds 10); replace deadline))
+                  | NONE => (OS.Process.sleep (Time.fromMilliseconds 50); replace ()))
       in
         ((fetch remote digest tmp;
           stop ();
           if Actions.module_file_id tmp <> SOME id then raise Missing
-          else if Modules.install_module store {src = tmp, name = OS.Path.file path} then
-            Base.remove_file tmp
-          else replace (Time.+ (Time.now (), Time.fromMilliseconds 100)))
-         handle e => (Base.remove_file tmp; raise e))
+          else if Modules.install_module store {src = tmp, name = OS.Path.file path} then ()
+          else replace ())
+         before Base.remove_file tmp)
+        handle e => (Base.remove_file tmp; raise e)
       end
+    fun restore_file store path id digest =
+      (stop ();
+       if LocalCache.with_module_store_writer store
+            {busy = fn () => false,
+             held = fn lock =>
+               if HolbuildFileLock.at_path lock then
+                 (if matches id path digest then () else install_file store path id digest; true)
+               else false}
+       then ()
+       else (OS.Process.sleep (Time.fromMilliseconds 50); restore_file store path id digest))
     fun install (id, path) =
       case List.find (fn row => #id row = Actions.module_id_hex id andalso
                                 #file row = OS.Path.file path) modules of
@@ -164,7 +172,7 @@ fun restore_modules remote stop loaded modules =
                 val dir = OS.FileSys.fullPath (OS.Path.dir path)
                 val _ = if OS.Path.dir dir = OS.FileSys.fullPath (Base.module_stores ()) then ()
                         else raise Missing
-              in install_file dir path id digest end
+              in restore_file dir path id digest end
   in (List.app install loaded; true) handle Missing => false end
 
 end

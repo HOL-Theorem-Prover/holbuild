@@ -24,7 +24,7 @@ from .telemetry import ActionMemory, CheckMemory, Phases
 
 __all__ = ["run_call"]
 
-_POLL_SECONDS = 0.1
+_POLL_MS = 100
 _DRAIN_GRACE = 8.0
 _FRAME_TIMEOUT = 4.0
 _FIRST_CALL_DRIVER_RELEASE = (0, 15, 73)
@@ -46,10 +46,12 @@ class _Bridge:
         self._socket = socket_
         self._tick = tick
         self._buffer = bytearray()
+        self._poller = select.poll()
+        self._poller.register(socket_, select.POLLIN)
 
     def _read(self) -> bool:
         while self._tick():
-            if select.select([self._socket], [], [], _POLL_SECONDS)[0]:
+            if self._poller.poll(_POLL_MS):
                 data = self._socket.recv(65536)
                 if not data:
                     return False
@@ -124,7 +126,7 @@ class _Attempt:
     def _wait_for_frame_retry(self, delay: float, tick: Callable[[], bool]) -> None:
         until = time.monotonic() + delay
         while tick() and time.monotonic() < until:
-            time.sleep(_POLL_SECONDS)
+            time.sleep(_POLL_MS / 1000)
 
     def append(
         self,
@@ -279,8 +281,10 @@ def _run_bridge(
     def tick() -> bool:
         return attempt.tick(process, lease)
 
+    poller = select.poll()
+    poller.register(listener, select.POLLIN)
     while tick():
-        if select.select([listener], [], [], _POLL_SECONDS)[0]:
+        if poller.poll(_POLL_MS):
             with listener.accept()[0] as conn:
                 return _serve(_Bridge(conn, tick), attempt, tick, cooperate_dir, process)
         if process.poll() is not None:
