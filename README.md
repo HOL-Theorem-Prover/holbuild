@@ -3016,8 +3016,10 @@ cleanup and the action/blob scan, which can take minutes on a large cache. Like
 to an N GiB size cap, and optionally to M GiB of free disk space, instead of
 applying the retention period. It first evicts retired and unused toolchains,
 checkpoints, checkpoint stores and theory modules, oldest first. Only if a
-bound is still unmet does it evict local cache entries: blobs no entry names,
-then entries oldest first, keeping those a live build depends on for last. It
+bound is still unmet does it evict local cache entries: blobs no entry names
+that are over five minutes old, then entries oldest first, keeping those a live
+build depends on for last, then younger unnamed blobs, which may still be
+arriving. It
 skips anything with a busy lease and stops once both bounds hold. It fails if it cannot
 measure the cache, an eviction fails, or a bound stays unmet. A symlinked
 `checkpoints` directory is left out, since it can belong to a worker holding

@@ -672,7 +672,8 @@ fun sweep_cache {cache, limit_bytes, min_free_bytes} =
         (case HolbuildCacheTransfer.disk_free cache of
              SOME {bytes, ...} => bytes < min_free_bytes
            | NONE => raise Base.Error "could not determine free space for the cache sweep")
-      fun needs_eviction bytes = bytes > limit_bytes orelse floor_short ()
+      (* The floor is probed first, so a failed probe is reported even over the cap. *)
+      fun needs_eviction bytes = floor_short () orelse bytes > limit_bytes
       fun scan () =
         let
           val shared = measure ()

@@ -186,6 +186,14 @@ oversized_action(linked_trash_cache)
 result = capped_sweep(linked_trash_cache)
 assert result.returncode == 0 and (foreign_trash / "retired" / "payload").read_text() == outside, result
 
+# Each retired toolchain is its own family: the sweep stops once one is enough.
+two_trash_cache = cache.parent / "two-trash"
+retired = [two_trash_cache / "hol-toolchains" / ".trash" / name for name in ("first", "second")]
+for entry in retired:
+    sparse_artifact(entry / "payload", 3 << 28)
+result = capped_sweep(two_trash_cache)
+assert result.returncode == 0 and sum(entry.exists() for entry in retired) == 1, result
+
 # An explicit sweep needs no age to take an unleased toolchain.
 future_cache = cache.parent / "future-toolchain"
 future_toolchain = future_cache / "hol-toolchains" / ("b" * 64)
@@ -287,6 +295,32 @@ if sys.platform == "linux":
     assert any("F_SETLK" in call and "ENOLCK" in call for call in lock_calls), lock_calls
     assert result.returncode != 0 and str(lock_path) in result.stderr, result
     assert retained.is_dir() and younger.is_dir()
+
+    # A lease whose name cannot be inspected is an eviction error, not a replaced lock.
+    trace = fault_cache / "eviction-stat.trace"
+    fault = ["strace", "-f", "-qq", "-e", "trace=%stat", "-e", "inject=%stat:error=EIO",
+             "-P", str(lock_path), "-o", str(trace)]
+    try:
+        result = subprocess.run([*fault, *cap, "--cache-dir", str(fault_cache)],
+                                capture_output=True, text=True, timeout=20)
+    except subprocess.TimeoutExpired as expired:
+        raise AssertionError("sweep kept retrying an uninspectable lease") from expired
+    assert any("EIO" in call for call in trace.read_text().splitlines()), trace.read_text()
+    assert result.returncode != 0 and "could not inspect lock: " + str(lock_path) in result.stderr, result
+    assert retained.is_dir() and younger.is_dir()
+
+    # The floor is probed even while the cap is unmet, so its failure is the one reported.
+    probe_cache = cache.parent / "floor-probe-error"
+    held = oversized_action(probe_cache)
+    held_lock = probe_cache / "action-locks" / "yo" / "younger.lock"
+    held_lock.parent.mkdir(parents=True)
+    with held_lock.open("a") as lock:
+        fcntl.lockf(lock, fcntl.LOCK_EX)
+        result = subprocess.run(["strace", "-f", "-qq", "-e", "trace=statfs", "-e", "inject=statfs:error=EIO",
+                                 "-P", str(probe_cache), "-o", "/dev/null", *cap, "--cache-min-free-gb", "1",
+                                 "--cache-dir", str(probe_cache)], capture_output=True, text=True, timeout=20)
+    assert result.returncode != 0 and "could not determine free space" in result.stderr, result
+    assert held.is_dir()
 
     strace = shutil.which("strace")
     perl_path = cache.parent / "perl-path"
