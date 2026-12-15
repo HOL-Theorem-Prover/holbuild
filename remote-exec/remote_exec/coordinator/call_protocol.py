@@ -7,11 +7,11 @@ from uuid import UUID
 
 from pydantic import Base64Encoder, BaseModel, EncodedBytes, Field, model_validator
 
+from remote_exec.call_work import FinishOutcome, FrameKind
 from remote_exec.formats import MAX_PG_INT, SHA256
 
 __all__ = [
     "BatchState",
-    "CallClaim",
     "CallError",
     "CallFinish",
     "CallFrame",
@@ -23,7 +23,6 @@ __all__ = [
     "Cursor",
     "CursorAck",
     "FollowFrame",
-    "FinishOutcome",
     "Outcome",
     "PinQuery",
     "PinRelease",
@@ -164,16 +163,6 @@ class CallId(BaseModel):
     call_id: UUID
 
 
-class CallClaim(CallId):
-    attempt_token: UUID
-    source_attempt: UUID
-    source_spec_sha256: Digest
-    request: str
-    lease_s: int
-    off_host: bool
-    max_heap_mb: int | None = None
-
-
 class CallHeartbeat(BaseModel):
     lease_s: int
     stop: bool
@@ -186,7 +175,7 @@ class _FrameEncoding(Base64Encoder):
 
 
 class CallFrame(BaseModel):
-    kind: Literal["candidate", "checked"]
+    kind: FrameKind
     content: Annotated[bytes, EncodedBytes(encoder=_FrameEncoding)]
 
 
@@ -211,9 +200,6 @@ class CallTail(CursorAck):
 
 class Collected(CursorAck):
     collected: bool
-
-
-type FinishOutcome = Literal["done", "failed", "cancelled", "stale_handle", "unavailable", "memory_refused"]
 
 
 class CallFinish(BaseModel):

@@ -12,12 +12,14 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from base64 import b64encode
 from dataclasses import dataclass
 from email.message import Message
 from typing import IO, cast, override
 from uuid import UUID
 
-from remote_exec.call_protocol import CallClaim, CallFinish, CallFrame, CallHeartbeat, CursorAck, PinQuery, PinRelease
+from remote_exec.call_work import CallClaim, FinishOutcome, FrameKind
+from remote_exec.call_work import JsonValue as _JSON
 from remote_exec.formats import AheadParent, FormatError, InlineBlob, WorkerKind
 from remote_exec.membership import REFRESH_SECONDS, Membership
 from remote_exec.memory_shadow import StartSample
@@ -35,9 +37,6 @@ COMPLETE_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0)
 # Under the coordinator's 5 s keep-alive, so a kept connection is rarely closed under a request.
 IDLE_S = 4.0
 MAX_IDLE = 4
-
-
-type _JSON = dict[str, _JSON] | list[_JSON] | str | int | float | bool | None
 
 
 def _optional[T](fields: dict[str, _JSON], name: str, kind: type[T]) -> T | None:
@@ -170,6 +169,22 @@ class _ProxyHTTPHandler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler)
     @override
     def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
         return self.do_open(_HTTPSConnection, req)
+
+
+@dataclass(frozen=True)
+class _CallFrame:
+    kind: FrameKind
+    content: str
+
+
+@dataclass(frozen=True)
+class _CallFinish:
+    outcome: FinishOutcome
+
+
+@dataclass(frozen=True)
+class _PinQuery:
+    call_ids: list[str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -352,7 +367,12 @@ class Coordinator:
             return None
         return self.host.report() or _Host(self.host.id, self.host.rank)
 
-    def _post_json(self, path: str, body: _WorkerReport | _HostReport | _Published, timeout: float) -> _Reply:
+    def _post_json(
+        self,
+        path: str,
+        body: _WorkerReport | _HostReport | _Published | _CallFrame | _CallFinish | _PinQuery,
+        timeout: float,
+    ) -> _Reply:
         return self._post(path, json.dumps(body, default=vars).encode(), "application/json", timeout)
 
     def claim(self, tiers: list[str], worker: str, wait_s: float, phases: Phases) -> ClaimResult:
@@ -405,9 +425,9 @@ class Coordinator:
             return None
         if reply.status != 200:
             raise RuntimeError(f"call claim answered HTTP {reply.status}")
-        return CallClaim.model_validate(reply.body)
+        return CallClaim.from_wire(reply.body)
 
-    def heartbeat_call(self, claim: CallClaim, *, draining: bool) -> CallHeartbeat | None:
+    def heartbeat_call(self, claim: CallClaim, *, draining: bool) -> bool | None:
         reply = self._post_json(
             f"/v1/call-work/{claim.call_id}/{claim.attempt_token}/heartbeat",
             _Heartbeat(self._host_report(), draining),
@@ -417,42 +437,51 @@ class Coordinator:
             return None
         if reply.status != 200:
             raise RuntimeError(f"call heartbeat answered HTTP {reply.status}")
-        return CallHeartbeat.model_validate(reply.body)
+        match reply.body:
+            case {"stop": bool(stop)}:
+                return stop
+            case _:
+                raise FormatError("invalid call heartbeat response")
 
-    def call_frame(self, claim: CallClaim, seq: int, frame: CallFrame, timeout: float) -> bool:
-        reply = self._post(
+    def call_frame(self, claim: CallClaim, seq: int, kind: FrameKind, content: bytes, timeout: float) -> bool:
+        reply = self._post_json(
             f"/v1/call-work/{claim.call_id}/{claim.attempt_token}/frames/{seq}",
-            frame.model_dump_json().encode(),
-            "application/json",
+            _CallFrame(kind, b64encode(content).decode("ascii")),
             timeout,
         )
         if reply.status in (404, 409, 410):
             return False
         if reply.status != 200:
             raise RuntimeError(f"call frame answered HTTP {reply.status}")
-        CursorAck.model_validate(reply.body)
-        return True
+        match reply.body:
+            case {"cursor": int(cursor)} if type(cursor) is int and cursor > 0:
+                return True
+            case _:
+                raise FormatError("invalid call frame acknowledgement")
 
-    def finish_call(self, claim: CallClaim, finish: CallFinish, timeout: float) -> None:
-        reply = self._post(
+    def finish_call(self, claim: CallClaim, outcome: FinishOutcome, timeout: float) -> None:
+        reply = self._post_json(
             f"/v1/call-work/{claim.call_id}/{claim.attempt_token}/finish",
-            finish.model_dump_json().encode(),
-            "application/json",
+            _CallFinish(outcome),
             timeout,
         )
         if reply.status not in (200, 404):
             raise RuntimeError(f"call finish answered HTTP {reply.status}")
 
     def call_pins_to_release(self, call_ids: list[UUID]) -> list[UUID]:
-        reply = self._post(
-            "/v1/call-work/pins",
-            PinQuery(call_ids=call_ids).model_dump_json().encode(),
-            "application/json",
-            2,
-        )
+        reply = self._post_json("/v1/call-work/pins", _PinQuery([str(call_id) for call_id in call_ids]), 2)
         if reply.status != 200:
             raise RuntimeError(f"call pin query answered HTTP {reply.status}")
-        return PinRelease.model_validate(reply.body).release
+        match reply.body:
+            case {"release": list(released)}:
+                result: list[UUID] = []
+                for call_id in released:
+                    if type(call_id) is not str:
+                        raise FormatError("invalid call ID in pin query response")
+                    result.append(UUID(call_id))
+                return result
+            case _:
+                raise FormatError("invalid call pin query response")
 
     def report(self, tiers: list[str], worker: str, *, idle: bool = True) -> None:
         draining = self.drain.stop.is_set()
