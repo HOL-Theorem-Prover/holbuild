@@ -231,9 +231,10 @@ fun command_text "build" =
   | command_text "run-theory" =
     "Usage:\n\
     \  holbuild [GLOBAL OPTIONS] --holdir PATH run-theory --target THEORY\n\
-    \    --input-key SHA256 --event-fd N [RUN OPTIONS]\n\
+    \    --input-key SHA256 --event-fd N [--control-fd M] [RUN OPTIONS]\n\
     \Run one planned theory against the local cache. Events use the named\n\
-    \descriptor (1 for stdout).\n\
+    \descriptor (1 for stdout). The control descriptor receives JSON lines.\n\
+    \Repeat --late-parent THEORY to wait for dependencies on that descriptor.\n\
     \Takes the run options of plan and also --max-heap MB, --force=theory,\n\
     \  --checkpoint-target, --allow-cache-timeout-discrepancy, --tool-cache-dir PATH,\n\
     \  --scratch-input FILE (repeatable).\n\

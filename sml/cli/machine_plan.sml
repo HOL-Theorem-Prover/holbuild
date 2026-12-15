@@ -1,6 +1,6 @@
 structure HolbuildCliMachinePlan : sig
   val build_flags : string list -> string list * string list
-  val toolchain : string option -> int option -> string list -> HolbuildToolchain.t
+  val toolchain : (unit -> unit) option -> string option -> int option -> string list -> HolbuildToolchain.t
   val render : HolbuildToolchain.t -> string list -> HolbuildProject.t -> string ->
                (HolbuildBuildExecProofSetup.build_options * HolbuildBuildPlan.t *
                 (string, string) Binarymap.dict) option -> string
@@ -75,7 +75,7 @@ fun build_flags args =
 
 (* The toolchain the cache selects for the project pin, kernel and Poly/ML, which
    must be ready; HOLDIR, when given, must name it. *)
-fun toolchain holdir maxheap flags =
+fun toolchain check holdir maxheap flags =
   let
     fun real path =
       OS.FileSys.fullPath path
@@ -85,7 +85,9 @@ fun toolchain holdir maxheap flags =
          if real path = real (HolbuildHolSharedCache.holdir_for_with_kernel req) then ()
          else raise Options.Error "--holdir must match the toolchain this cache selects for the project pin, kernel and Poly/ML")
          holdir;
-       HolbuildHolSharedCache.require_ready_with_kernel req)
+       case check of
+           NONE => HolbuildHolSharedCache.require_ready_with_kernel req
+         | SOME check => HolbuildHolSharedCache.require_ready_checking check req)
   in
     HolbuildCliProjectContext.toolchain_using acquire (HolbuildCliProjectContext.command_kernel flags) maxheap
   end

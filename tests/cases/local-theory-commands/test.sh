@@ -228,9 +228,11 @@ link_hol_toolchain_cache "$tmp/ordinary-cache"
 cmp "$tmp/cache/actions/$key/manifest" "$tmp/ordinary-cache/actions/$key/manifest"
 
 python3 - "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$tmp" "$managed_holdir" <<'PY'
+import fcntl
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 import signal
 import subprocess
@@ -280,16 +282,28 @@ def timed_out(_signum, _frame):
 
 signal.signal(signal.SIGALRM, timed_out)
 
-def streamed(target, key, *extra, react=lambda event: None, env=None):
+def streamed(target, key, *extra, react=None, early=(), prefix=(), on_start=None, env=None):
     with (temp / "streamed.stderr").open("w+") as diagnostics:
-        process = subprocess.Popen(args(target, key, *extra), stdout=subprocess.PIPE, stderr=diagnostics,
-                                   text=True, env=env)
+        controlled = react is not None or bool(early) or on_start is not None
+        command = [*prefix, *args(target, key, *extra)]
+        if controlled:
+            command.extend(("--control-fd", "0"))
+        process = subprocess.Popen(command, stdin=subprocess.PIPE if controlled else None,
+                                   stdout=subprocess.PIPE, stderr=diagnostics, text=True, env=env)
+        def send(type, **fields):
+            process.stdin.write(json.dumps({"type": type, **fields}) + "\n")
+            process.stdin.flush()
         events = []
         try:
             signal.alarm(90)
+            for type, fields in early:
+                send(type, **fields)
+            if on_start is not None:
+                on_start(process, send)
             for line in process.stdout:
                 events.append(json.loads(line))
-                react(events[-1])
+                if react is not None:
+                    react(events[-1], send)
             code = process.wait(timeout=5)
         finally:
             signal.alarm(0)
@@ -297,6 +311,8 @@ def streamed(target, key, *extra, react=lambda event: None, env=None):
                 process.terminate()
                 process.wait(timeout=10)
             process.stdout.close()
+            if process.stdin is not None:
+                process.stdin.close()
         diagnostics.seek(0)
         return code, events, diagnostics.read()
 
@@ -355,6 +371,57 @@ val _ = export_theory ();
             process.wait()
     assert process.returncode == 3, (process.returncode, (tools / "events").read_text(), (tools / "stderr").read_text())
     unpublished()
+
+    controlled_tools = temp / "controlled-live"
+    controlled_tools.mkdir()
+    os.mkfifo(controlled_tools / "release")
+
+    def cancel_proof(event, send):
+        if event["type"] == "tool_cache_need":
+            send("tool_cache_ready", key=event["key"], found=False)
+        if event["type"] == "module_need":
+            send("module_ready", key=event["key"], found=False)
+        if event["type"] == "deps_loaded":
+            send("cancel")
+
+    code, events, diagnostics = streamed("WatcherTheory", watcher["input_key"],
+        "--tool-cache-dir", str(controlled_tools), react=cancel_proof,
+        env={**os.environ, "HOLBUILD_PIPELINE": "off"})
+    assert code == 3 and events[-1] == {"type": "abandoned", "why": "cancelled"}, (events, diagnostics)
+    unpublished()
+
+    if shutil.which("strace"):
+        trace = temp / "wait.trace"
+
+        def cancel_wait(process, send):
+            while not trace.exists() or not any(
+                "= -1 EAGAIN" in line and str(lock_path) in line
+                for line in trace.read_text().splitlines()
+            ):
+                assert process.poll() is None, process.returncode
+                time.sleep(0.02)
+            send("cancel")
+
+        private_cache = temp / "locked-toolchain"
+        toolchains = private_cache / "hol-toolchains"
+        (toolchains / ".locks").mkdir(parents=True)
+        entry = Path(holdir).parent
+        (toolchains / entry.name).symlink_to(entry, target_is_directory=True)
+        usage = toolchains / ".locks" / f"hol-toolchain-{entry.name}.lock.usage"
+        cooperation = temp / "cooperation"
+        cooperation.mkdir()
+        for lock_path, lock, syscall, options in (
+            (usage, fcntl.lockf, "fcntl", ("--cache-dir", str(private_cache))),
+            (cooperation / "lock", fcntl.flock, "flock",
+             ("--cooperate-dir", str(cooperation), "--machine-max-mem", "1024", "--child-charge", "256")),
+        ):
+            trace.unlink(missing_ok=True)
+            with lock_path.open("w") as held:
+                lock(held, fcntl.LOCK_EX)
+                code, events, diagnostics = streamed("ParentTheory", parent, "--force=theory", *options,
+                    prefix=("strace", "-f", "-y", "-e", f"trace={syscall}", "-o", str(trace)),
+                    on_start=cancel_wait)
+            assert code == 3 and events == [{"type": "abandoned", "why": "cancelled"}], (events, diagnostics)
 
     watcher_script.unlink()
 
@@ -458,6 +525,106 @@ with (temp / "alternate-events").open("w+") as wire:
     wire.seek(0)
     assert json.loads(wire.readlines()[-1])["type"] == "outputs"
 
+assert run("MiddleTheory", middle, "--late-parent", "ParentTheory", expected=4)[-1]["kind"] == "rejected"
+assert run("ParentTheory", parent, "--control-fd", "1", expected=4)[-1]["kind"] == "rejected"
+
+def event_types(events):
+    return [event["type"] for event in events]
+
+def miss(event, send):
+    if event["type"] == "module_need":
+        send("module_ready", key=event["key"], found=False)
+
+final_parent = ("parent_final", {"input_key": parent})
+if plan["ParentTheory"]["pipeline"] and plan["MiddleTheory"]["pipeline"]:
+    outline_key = hashlib.sha256(f"holbuild-outline-v1\n{parent}\n".encode()).hexdigest()
+    outline_path = cache / "actions" / outline_key / "manifest"
+    parent_manifest = parent_action / "manifest"
+
+    # A failed outline write leaves no ready event or partial record.
+    outline_path.parent.write_text("block outline publication")
+    parent_manifest.unlink()
+    code, events, details = streamed("ParentTheory", parent, react=miss)
+    assert code == 0 and event_types(events)[-1] == "outputs", (events, details)
+    assert "outline_ready" not in event_types(events) and not outline_path.exists(), events
+    assert outline_path.parent.read_text() == "block outline publication"
+    outline_path.parent.unlink()
+
+    parent_manifest.unlink()
+    code, events, details = streamed("ParentTheory", parent, react=miss)
+    assert code == 0, (events, details)
+    outline = next(event for event in events if event["type"] == "outline_ready")
+    assert outline == {"type": "outline_ready", "outline_key": outline_key,
+                       "manifest_sha256": hashlib.sha256(outline_path.read_bytes()).hexdigest()}, outline
+    assert event_types(events).index("deps_loaded") < event_types(events).index("outline_ready")
+    early_outline = ("parent_outline", {"input_key": parent, "outline_key": outline_key})
+
+    def finish_parent(event, send):
+        miss(event, send)
+        if event["type"] == "deps_loaded":
+            send(final_parent[0], **final_parent[1])
+
+    def cancel_finish(event, send):
+        miss(event, send)
+        if event["type"] == "outline_ready":
+            send("cancel")
+
+    code, events, details = streamed("MiddleTheory", middle, "--late-parent", "ParentTheory",
+                                    early=(early_outline,), react=cancel_finish)
+    assert code == 3 and events[-1] == {"type": "abandoned", "why": "cancelled"}, (events, details)
+    assert not (cache / "actions" / middle / "manifest").exists(), events
+
+    parent_manifest.write_bytes(conflict)
+    code, events, details = streamed("MiddleTheory", middle, "--late-parent", "ParentTheory",
+                                    early=(early_outline,), react=finish_parent)
+    assert code == 3 and event_types(events)[-1] == "abandoned", (events, details)
+    assert "signature differs" in events[-1]["why"], (events, details)
+    assert not (cache / "actions" / middle / "manifest").exists(), events
+
+    parent_manifest.write_bytes(manifest)
+    code, events, details = streamed("MiddleTheory", middle, "--late-parent", "ParentTheory",
+                                    early=(early_outline,), react=finish_parent)
+    assert code == 0 and event_types(events).count("deps_loaded") == 1, (events, details)
+    assert event_types(events)[-1] == "outputs", events
+
+    code, events, details = streamed("MiddleTheory", middle, "--late-parent", "ParentTheory",
+                                    early=(final_parent,), react=miss)
+    assert code == 0 and event_types(events).count("deps_loaded") == 1, (events, details)
+    assert event_types(events)[-1] == "outputs", events
+
+ordered_script = Path("src/OrderedScript.sml")
+ordered_script.write_text("""open HolKernel Parse boolLib bossLib;
+val _ = new_theory "Ordered";
+Theorem ordered: T
+Proof
+  simp[]
+QED
+val _ = export_theory ();
+""")
+config.write_text(original_config + '\n[actions.OrderedTheory]\ndeps = ["ParentTheory"]\n')
+ordered = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "OrderedTheory"]))["nodes"][-1]
+code, events, details = streamed("OrderedTheory", ordered["input_key"], "--late-parent", "ParentTheory",
+                                early=(final_parent,), react=miss)
+assert code == 0 and event_types(events)[-1] == "outputs", (events, details)
+assert "Parent" not in {entry["name"] for entry in events[-1]["cutoff"]["dat_parents"]}
+if ordered["pipeline"]:
+    ordered_script.write_text(ordered_script.read_text().replace("val _ = export_theory ();", """Theorem writes_rewrites: T
+Proof
+  (fn g => (BasicProvers.export_rewrites ["ordered"]; ALL_TAC g)) >> ACCEPT_TAC TRUTH
+QED
+val _ = export_theory ();
+"""))
+    changed = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "OrderedTheory"]))["nodes"][-1]
+    ordered_key = changed["input_key"]
+    code, events, details = streamed("OrderedTheory", ordered_key, "--late-parent", "ParentTheory",
+                                    early=(final_parent,), react=miss)
+    assert code == 3 and "outline_ready" in event_types(events), (events, details)
+    assert event_types(events)[-1] == "abandoned" and "verdict" not in event_types(events), events
+    assert not (cache / "actions" / ordered_key / "manifest").exists()
+    assert run("OrderedTheory", ordered_key)[-1]["type"] == "outputs"
+config.write_text(original_config)
+ordered_script.unlink()
+
 tool_cache = temp / "tools"
 scratch = temp / "scratch"
 scratch.write_text("cache tool input")
@@ -497,6 +664,32 @@ if has_modules:
     modules = {e["key"]: e["path"] for e in tool_events if e["type"] == "module_written"}
     assert {needs["Parent"], needs["Middle"]} <= set(modules) <= set(needs.values()), (needs, modules, diagnostics)
     assert all(Path(path).is_file() for path in modules.values()), modules
+
+def serve_aux(event, send):
+    if event["type"] == "tool_cache_need":
+        (tool_cache / "seed").write_text("restored before HOL starts")
+        send("tool_cache_ready", key=event["key"], found=True)
+    if event["type"] == "module_need":
+        source = recovered_module if event["key"] == recovered_key else None
+        if source is not None:
+            source.rename(Path(modules[recovered_key]))
+        send("module_ready", key=event["key"], found=source is not None)
+
+recovered_key = None
+if has_modules:
+    recovered_key = needs["Parent"]
+    recovered_module = temp / "module.pmo"
+    Path(modules[recovered_key]).rename(recovered_module)
+    Path(modules[needs["Middle"]]).unlink()
+code, tool_events, diagnostics = streamed(
+    "ChildTheory", child, "--force=theory", "--tool-cache-dir", str(tool_cache),
+    "--scratch-input", str(scratch), react=serve_aux)
+assert code == 0, (tool_events, diagnostics)
+written = next(event for event in tool_events if event["type"] == "tool_cache_written")
+assert written["key"] == need["key"] and sorted(written["files"]) == ["message", "seed"], written
+if has_modules:
+    assert not recovered_module.exists(), tool_events
+    assert {e["key"] for e in tool_events if e["type"] == "module_written"} == {needs["Middle"]}, tool_events
 
 script = Path("src/ParentScript.sml")
 original_script = script.read_text()
@@ -557,4 +750,13 @@ forced = run("NondetChildTheory", nondet["NondetChildTheory"], "--force=theory")
 assert forced[-1]["type"] == "outputs", forced
 assert forced[-1]["manifest_sha256"] == hashlib.sha256(child_manifest.read_bytes()).hexdigest()
 assert forced[-1]["manifest_sha256"] != hashlib.sha256(stale_child).hexdigest()
+
+stale_child = child_manifest.read_bytes()
+rebuilt = subprocess.run([*base, "build", "--force", "NondetTheory"], capture_output=True, text=True, timeout=120)
+assert rebuilt.returncode == 0, rebuilt
+code, events, details = streamed("NondetChildTheory", nondet["NondetChildTheory"], "--late-parent", "NondetTheory",
+                                early=(("parent_final", {"input_key": nondet["NondetTheory"]}),), react=miss)
+assert code == 0 and events[-1]["type"] == "outputs", (events, details)
+assert events[-1]["manifest_sha256"] == hashlib.sha256(child_manifest.read_bytes()).hexdigest()
+assert child_manifest.read_bytes() != stale_child
 PY

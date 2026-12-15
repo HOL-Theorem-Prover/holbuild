@@ -36,13 +36,21 @@ fun require_uncancelled_locked NONE = ()
 fun require_uncancelled token =
   with_active_child_lock (fn () => require_uncancelled_locked (SOME token))
 
+val cancellation_tag : bool ref option Universal.tag = Universal.tag ()
+
+fun current_cancellation_token () = Option.join (Thread.getLocal cancellation_tag)
+
 fun with_cancellation_token f =
   let
     val token = ref false
     val _ = with_active_child_lock
       (fn () => cancellation_tokens := (Thread.self (), token) :: !cancellation_tokens)
-    fun remove () = with_active_child_lock
-      (fn () => cancellation_tokens := List.filter (fn (_, t) => t <> token) (!cancellation_tokens))
+    val previous = current_cancellation_token ()
+    val _ = Thread.setLocal (cancellation_tag, SOME token)
+    fun remove () =
+      (Thread.setLocal (cancellation_tag, previous);
+       with_active_child_lock
+         (fn () => cancellation_tokens := List.filter (fn (_, t) => t <> token) (!cancellation_tokens)))
   in
     (f token before remove ()) handle e => (remove (); raise e)
   end
@@ -51,7 +59,8 @@ fun register_child_group_checked token launch =
   with_active_child_lock
     (fn () =>
         let
-          val _ = require_uncancelled_locked token
+          val _ = require_uncancelled_locked
+            (case token of NONE => current_cancellation_token () | SOME _ => token)
           (* Unix.execute briefly owns pipe ends that must not leak through
              another concurrent fork/exec.  Serialize only this short launch
              window, then release the registry lock while the child runs. *)
