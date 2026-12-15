@@ -46,7 +46,7 @@ from remote_exec.worker.calls import run_call
 from remote_exec.worker.client import Coordinator as WorkerCoordinator
 from remote_exec.worker.protection import Protection
 from remote_exec.worker.releases import Releases
-from remote_exec.worker.telemetry import Phases
+from remote_exec.worker.telemetry import HostTelemetry, Phases
 from worker_server import Server
 
 
@@ -643,6 +643,24 @@ async def test_full_ordinary_room_keeps_the_saver_check_slot(
     await take_call(http, call_id, kind="check")
 
 
+async def test_check_worker_claims_a_call_with_its_memory_sample(
+    replica: httpx.AsyncClient, point: Point, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal: 67108864 kB\nMemAvailable: 67108864 kB\n")
+    monkeypatch.setenv("HOLBUILD_TEST_MEMINFO", str(meminfo))
+    host = HostTelemetry(None, 1, checks_only=True)
+    host.id = "saver"
+    worker = WorkerCoordinator(str(replica.base_url), WORKER_TOKEN, host, host_workers=32, kind="check")
+    try:
+        call_id = await start_call(replica, point.request("check-worker-memory"))
+        granted = await asyncio.to_thread(worker.claim_call, ["standard"], "check-worker")
+        assert granted is not None
+        assert str(granted.call_id) == call_id
+    finally:
+        worker.close()
+
+
 async def test_batch_deadline_ends_only_pending_calls(http, point, coordinator: Coordinator) -> None:
     active = await start_call(http, point.request("active-call"))
     await take_call(http, active)
@@ -798,6 +816,8 @@ from pathlib import Path
 if sys.argv[1:] == ["sandbox-check"]:
     sys.exit(0)
 request = Path("request").read_text()
+if "invocation=draining\\n" in request:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
 family = request.split("\\tfamily=", 1)[1].split("\\t", 1)[0]
 path = Path(os.environ["HOLBUILD_CACHE"]) / "checkpoint-store" / (family + ".lease")
 with path.open("a+") as lock, socket.socket(socket.AF_UNIX) as bridge:
@@ -842,12 +862,16 @@ def sweep_can_lock(path: Path) -> bool:
 
 class LostFrameAnswer(WorkerCoordinator):
     posts = 0
+    during_drain = False
 
     def call_frame(self, claim: CallClaim, seq: int, kind: FrameKind, content: bytes, timeout: float) -> bool:
         committed = super().call_frame(claim, seq, kind, content, timeout)
         self.posts += 1
-        if self.posts == 1:
+        if self.posts <= (2 if self.during_drain else 1):
             assert committed
+            if self.during_drain:
+                self.drain.seconds = 0
+                self.drain.request()
             raise http.client.RemoteDisconnected("answer lost after commit")
         return committed
 
@@ -906,6 +930,39 @@ async def test_worker_drains_when_frame_posts_outlast_the_call_limit(
             proof_call_driver.drain.seconds = 0
             proof_call_driver.drain.request()
             await running
+        await asyncio.to_thread(pins.close)
+        worker.close()
+
+
+async def test_worker_retries_a_lost_frame_answer_during_drain(
+    http: httpx.AsyncClient,
+    replica: httpx.AsyncClient,
+    point: Point,
+    proof_call_driver: Releases,
+    server: Server,
+    tmp_path: Path,
+) -> None:
+    worker = LostFrameAnswer(str(replica.base_url), WORKER_TOKEN, drain=proof_call_driver.drain)
+    worker.during_drain = True
+    pins = CallPins(tmp_path, worker)
+    try:
+        request = point.request("draining")
+        claim = await worker_claim(http, server, request)
+        await asyncio.to_thread(
+            run_call,
+            worker,
+            argparse.Namespace(max_heap=1000, cooperate_dir=None),
+            proof_call_driver,
+            Protection(None, None),
+            claim,
+            pins,
+            Phases(),
+            time.monotonic(),
+        )
+        assert worker.posts == 3
+        assert [row["type"] for row in await follow(replica, str(claim.call_id))] == ["frame", "tail"]
+        assert not sweep_can_lock(named_family_lease(tmp_path, request))
+    finally:
         await asyncio.to_thread(pins.close)
         worker.close()
 

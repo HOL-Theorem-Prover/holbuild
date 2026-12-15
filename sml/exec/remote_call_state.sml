@@ -74,8 +74,12 @@ fun publish remote tc {store, family, handles, stop} =
               | _ => raise Base.Error "could not publish a saved proof point generation"
           end
       end
+    fun publish_point attempt line =
+      point attempt line
+      handle Thread.Interrupt => raise Thread.Interrupt
+           | e => (stop (); Base.warn ("could not publish saved proof points: " ^ General.exnMessage e))
   in
-    Option.app (fn attempt => List.app (point attempt) handles)
+    Option.app (fn attempt => List.app (publish_point attempt) handles)
       (OS.Process.getEnv "HOLBUILD_PROBE_LEASE")
   end
 
@@ -122,24 +126,29 @@ fun restore remote {store, family, reference, attempt, stop} =
 
 fun restore_modules remote stop loaded modules =
   let
-    fun install_file store path id digest =
-      let
-        val tmp = Actions.store_temp path
-        fun replace () =
-          (stop ();
-           case LocalCache.try_with_module_store_mutation store
-                  (fn () => OS.FileSys.rename {old = tmp, new = path}) of
-               SOME () => ()
-             | NONE => (OS.Process.sleep (Time.fromMilliseconds 50); replace ()))
-      in
-        ((fetch remote digest tmp;
-          if Actions.module_file_id tmp = SOME id then replace () else raise Missing)
-         handle e => (Base.remove_file tmp; raise e))
-      end
     fun matches id path digest =
       Actions.module_file_id path = SOME id andalso
       HolbuildFileUtil.checked_regular_sha256 stop {source = path, copy_to = NONE} = digest
       handle IO.Io _ => false | OS.SysErr _ => false
+    fun install_file store path id digest =
+      let
+        val tmp = Actions.store_temp path
+        fun replace deadline =
+          (stop ();
+           if matches id path digest then Base.remove_file tmp
+           else case LocalCache.try_with_module_store_mutation store
+                       (fn () => OS.FileSys.rename {old = tmp, new = path}) of
+                    SOME () => ()
+                  | NONE =>
+                      if Time.>= (Time.now (), deadline) then raise Missing
+                      else (OS.Process.sleep (Time.fromMilliseconds 10); replace deadline))
+      in
+        ((fetch remote digest tmp;
+          if Actions.module_file_id tmp = SOME id
+          then replace (Time.+ (Time.now (), Time.fromMilliseconds 100))
+          else raise Missing)
+         handle e => (Base.remove_file tmp; raise e))
+      end
     fun install (id, path) =
       case List.find (fn row => #id row = Actions.module_id_hex id andalso
                                 #file row = OS.Path.file path) modules of

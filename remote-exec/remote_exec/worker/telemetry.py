@@ -281,8 +281,8 @@ class HostTelemetry:
         self.lock = threading.Lock()
         self.cpu: tuple[float, int, int] | None = None  # when, idle and total of the CPU sample measured from
 
-    def report(self) -> HostReport | None:
-        if self.checks_only:
+    def report(self, *, for_call: bool = False) -> HostReport | None:
+        if self.checks_only and not for_call:
             return None
         # A heartbeat must renew its lease even while a child holds the admission lock.
         try:

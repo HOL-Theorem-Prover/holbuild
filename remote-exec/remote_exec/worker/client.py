@@ -361,11 +361,11 @@ class Coordinator:
         if self._connections is not None:
             self._connections.close()
 
-    def _host_report(self) -> HostReport | _Host | None:
+    def _host_report(self, *, for_call: bool = False) -> HostReport | _Host | None:
         # The coordinator can still quarantine and pack by id and rank without a sample.
         if self.host is None:
             return None
-        return self.host.report() or _Host(self.host.id, self.host.rank)
+        return self.host.report(for_call=for_call) or _Host(self.host.id, self.host.rank)
 
     def _post_json(
         self,
@@ -418,7 +418,7 @@ class Coordinator:
             worker=worker,
             kind=self.kind,
             host_workers=self.host_workers,
-            host=self._host_report(),
+            host=self._host_report(for_call=True),
         )
         reply = self._post_json("/v1/call-work/claim", body, REQUEST_TIMEOUT_S)
         if reply.status in (204, 404, 405):

@@ -122,6 +122,50 @@ expect_exec_action failed 1 "status=failed" "failure=proof"
 log_of failed > "$tmpdir/marked-failure.log"
 [[ $(grep -c $'^holbuild proof-execution\t' "$tmpdir/marked-failure.log") == 87 ]]
 
+mkdir "$tmpdir/missing-call"
+cp "$tmpdir/remote/cas/$spec_b" "$tmpdir/missing-call/spec"
+(
+  cd "$tmpdir/missing-call"
+  python3 - "$HOLBUILD_BIN" "$remote_url" "$spec_b" "$(block_of failed)" <<'PY'
+import os
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+binary, cache, spec, handle = sys.argv[1:]
+fields = dict(field.split("=", 1) for field in handle.split("\t")[1:])
+Path("request").write_text(
+    f"holbuild-call-request-v1\nhandle={handle}\nfile={fields['file']}\n"
+    f"deps={fields['deps']}\nentry=Solver.run\narguments={'a' * 64}\n"
+    "invocation=missing-generation\nwall=5\n"
+)
+with socket.socket(socket.AF_UNIX) as listener:
+    listener.bind("bridge")
+    listener.listen(1)
+    listener.settimeout(10)
+    with subprocess.Popen(
+        [binary, "--remote-cache", cache, "exec-call", spec, fields["attempt"]],
+        env={**os.environ, "HOLBUILD_CACHE": str(Path("cache").resolve())},
+    ) as worker:
+        try:
+            with listener.accept()[0] as peer, peer.makefile("rb") as stream:
+                peer.settimeout(10)
+                for tag, content in [
+                    (b"family", fields["family"].encode()),
+                    (b"status", b"unavailable the saved generation is absent"),
+                ]:
+                    assert stream.readline().split() == [tag, str(len(content)).encode()]
+                    assert stream.read(len(content)) == content
+                    peer.sendall(b"A")
+                assert stream.read() == b""
+            assert worker.wait(timeout=10) == 0
+        finally:
+            if worker.poll() is None:
+                worker.kill()
+PY
+)
+
 # The same bytes at a different source path need a new point generation.
 mkdir "$project/moved"
 mv "$project/src/BScript.sml" "$project/moved/"
