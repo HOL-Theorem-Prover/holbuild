@@ -172,6 +172,17 @@ fun command_text "build" =
     \  --retain-debug-artifacts\n\
     \  --emit-output-hashes\n\
     \  --warn-unreachable\n\
+    \      Report unused theory scripts in rooted packages on untargeted builds.\n\
+    \  --deny-unreachable\n\
+    \      Fail untargeted builds if the root package declares build roots and\n\
+    \      any of its theory scripts are unreachable. Dry runs check their plan.\n\
+    \  --library-warnings\n\
+    \      After a successful build, compile its selected consumer SML libraries\n\
+    \      in a fresh local HOL session, with warnings for unreferenced bindings\n\
+    \      and discarded non-unit expressions. Excludes theory scripts, generated\n\
+    \      sources and HOL sources. Warnings are informational and the pass writes\n\
+    \      no build artifacts or cache entries. A compile or load error fails it.\n\
+    \      Excludes --dry-run, --watch, --detach, --attach and --check-only.\n\
     \  --trknl\n\
     \  --tool-cache NAME\n\
     \      Give theory children HOLBUILD_TOOL_CACHE_DIR, a directory a tool keeps\n\

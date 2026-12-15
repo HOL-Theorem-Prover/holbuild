@@ -278,6 +278,7 @@ require_grep "ATheory" "$claim"
 generated=$tmpdir/generated-source
 write_simple_project "$generated" generated-source
 cat >> "$generated/holproject.toml" <<TOML
+roots = ["src/UseLib.sml"]
 
 [actions.UseLib]
 deps = ["GenTheory"]
@@ -293,7 +294,16 @@ Theory Gen
 fun holbuild_extra_outputs (_ : string list) = ();
 val () = holbuild_extra_outputs ["GenML.sml"];
 val () = let val out = TextIO.openOut "GenML.sml"
-         in TextIO.output (out, "structure GenML = struct val x = 42 end\n"); TextIO.closeOut out end;
+         in TextIO.output (out, "structure GenML = struct val x = 42 val late = LateTheory.late_thm end\n"); TextIO.closeOut out end;
+SML
+cat > "$generated/src/LateScript.sml" <<'SML'
+Theory Late
+
+Theorem late_thm:
+  T
+Proof
+  simp[]
+QED
 SML
 cat > "$generated/src/UseLib.sml" <<SML
 structure UseLib = struct val y = GenML.x + 1 end
@@ -301,7 +311,7 @@ SML
 cat > "$generated/src/useit.sml" <<SML
 fun main () = print ("useit " ^ Int.toString UseLib.y ^ "\n")
 SML
-(cd "$generated" && "$HOLBUILD_BIN" build UseLib) > "$tmpdir/generated-build.log" 2>&1
+(cd "$generated" && "$HOLBUILD_BIN" build --deny-unreachable) > "$tmpdir/generated-build.log" 2>&1
 require_file "$generated/.holbuild/obj/src/GenML.uo"
 (cd "$generated" && "$HOLBUILD_BIN" clean GenTheory) > "$tmpdir/generated-clean.log" 2>&1
 require_no_file "$generated/src/GenML.sml"
