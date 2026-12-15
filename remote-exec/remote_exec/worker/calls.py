@@ -361,6 +361,10 @@ def run_call(
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             print(f"proof call {claim.call_id} failed: {error}", file=sys.stderr)
             outcome = "failed"
+        if lease.check():
+            # The coordinator requeues unheld or expired leases. A driver drained
+            # after lease loss can report "cancelled" without a caller cancellation.
+            return True
         if attempt.cancelled:
             outcome = "cancelled"
         elif attempt.wall_expired:

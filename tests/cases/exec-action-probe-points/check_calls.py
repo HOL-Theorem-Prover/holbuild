@@ -3,10 +3,12 @@ import os
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from unittest.mock import patch
 from uuid import UUID, uuid4
 
 from remote_exec.call_work import CallClaim, FinishOutcome, FrameKind
@@ -63,6 +65,7 @@ class CallCoordinator(Coordinator):
         self.sweep: Sweep | None = None
         self.frames: list[tuple[FrameKind, bytes]] = []
         self.outcome: FinishOutcome | None = None
+        self.should_cancel: Callable[[], bool] = lambda: False
 
     def call_frame(self, claim: CallClaim, seq: int, kind: FrameKind, content: bytes, timeout: float) -> bool:
         assert seq == len(self.frames)
@@ -75,7 +78,7 @@ class CallCoordinator(Coordinator):
         return True
 
     def heartbeat_call(self, claim: CallClaim, *, draining: bool = False) -> bool | None:
-        return False
+        return self.should_cancel()
 
     def finish_call(self, claim: CallClaim, outcome: FinishOutcome, timeout: float) -> None:
         self.outcome = outcome
@@ -106,14 +109,17 @@ def main(binary: str, url: str, root: Path, point: Point, unrelated: Point) -> N
     releases = Releases(str(root / "releases"), "", url, None, baked_root=str(baked), drain=worker.drain)
     worker_args = argparse.Namespace(max_heap=1000, cooperate_dir=None, cache_limit_gb=0, cache_min_free_gb=0)
 
-    def call(pins: CallPins, saved: Point, arguments: str, *, wall_s: int | None = None) -> None:
+    def call(
+        pins: CallPins, saved: Point, arguments: str, *, wall_s: int | None = None, lease_s: int = 60,
+        input_sha: str = data,
+    ) -> None:
         argument_sha = put_blob(remote, arguments.encode())
         request = (
             f"holbuild-call-request-v1\nhandle={saved.handle}\nfile={saved.field('file')}\ndeps={saved.field('deps')}\n"
-            f"entry=FleetTest.run\nmodule={module} FleetTest.pmo\ndata={data} input.save\n"
+            f"entry=FleetTest.run\nmodule={module} FleetTest.pmo\ndata={input_sha} input.save\n"
             f"arguments={argument_sha}\ninvocation={uuid4()}\n"
         )
-        claim = CallClaim(uuid4(), uuid4(), UUID(saved.field("lease")), saved.spec, request, 60, True, wall_s=wall_s)
+        claim = CallClaim(uuid4(), uuid4(), UUID(saved.field("lease")), saved.spec, request, lease_s, True, wall_s=wall_s)
         worker.frames.clear()
         worker.outcome = None
         assert not run_call(
@@ -152,6 +158,22 @@ def main(binary: str, url: str, root: Path, point: Point, unrelated: Point) -> N
         call(pins, point, "wait", wall_s=5)
         assert worker.frames == [("candidate", tactic)]
         assert worker.outcome == "failed", worker.outcome
+
+        failing_input = put_blob(remote, b"input for the cancelled call")
+        retry_marker = root / "cache-control" / ("cas-get-status-" + failing_input)
+        retry_marker.write_text("503")
+        requests = root / "server" / "requests.log"
+        worker.should_cancel = lambda: "GET /cas/" + failing_input in requests.read_text().splitlines()
+        scratch = root / "cancel-tmp"
+        scratch.mkdir()
+        try:
+            with patch.dict(os.environ, TMPDIR=str(scratch)):
+                call(pins, point, "find", lease_s=3, input_sha=failing_input)
+            assert worker.outcome == "cancelled" and not worker.frames
+            assert not list(scratch.glob("holbuild-*/call-*")), "cancel left behind the call staging directory"
+        finally:
+            worker.should_cancel = lambda: False
+            retry_marker.unlink()
 
     # The same sweep can evict this family once the worker's lease is released.
     sweep.run()
