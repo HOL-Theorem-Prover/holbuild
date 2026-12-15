@@ -35,11 +35,11 @@ fun run maxheap [spec_digest, attempt] =
         val _ = HolbuildActionSandbox.require_trusted_repository {git = git, rev = rev}
         val kernel_variant = HolbuildHolToolchainConfig.StandardKernel
         val dependency = {git = git, rev = rev, kernel_variant = kernel_variant}
+        val _ = HolbuildHolSharedCache.adopt_published_archive := true
         val holdir =
           HolbuildHolSharedCache.require_call_runtime check dependency
           handle HolbuildHolSharedCache.Error _ =>
-            (check (); HolbuildHolSharedCache.adopt_published_archive := true;
-             HolbuildHolSharedCache.ensure_built_with_kernel (SOME 1) dependency)
+            (check (); HolbuildHolSharedCache.ensure_built_with_kernel (SOME 1) dependency)
       in {holdir = holdir, maxheap = maxheap, kernel_variant = kernel_variant} end
     fun connect channel =
       let

@@ -1190,6 +1190,9 @@ from remote_exec.worker.releases import Releases
 from remote_exec.worker.telemetry import Phases
 
 url, cache, baked, release_root, data = sys.argv[1:]
+# Retained family leases can push both worker sockets past select's fd limit.
+while os.open(os.devnull, os.O_RDONLY) < 1024:
+    pass
 worker = Coordinator(url, os.environ["REMOTE_EXEC_WORKER_TOKEN"])
 root = Path(os.environ["HOLBUILD_CACHE"])
 release = Releases(release_root, "", cache, None, baked_root=baked, drain=worker.drain)

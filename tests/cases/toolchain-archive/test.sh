@@ -606,7 +606,9 @@ val _ = write release "";
 val _ = wait_until "late action release" (fn () => not (exists held));
 val _ = sh ("rm -f " ^ staged_gate ^ " && touch " ^ staged_gate);
 
-val _ = reconcile ();
+val _ = HolbuildHolSharedCache.reconciled_keys := [];
+val _ = HolbuildHolSharedCache.require_call_runtime (fn () => ())
+  {git = env "HOL_GIT", rev = env "HOL_REV", kernel_variant = HolbuildHolToolchainConfig.StandardKernel};
 val _ = assert "kept a toolchain the remote no longer holds" (not (exists marker));
 val _ = assert "did not install the remote's archive" (exists (entry_file "republished"));
 val _ = assert "did not record the remote's archive" (recorded () = env "REPUBLISHED_BLOB" ^ "\n");
@@ -635,7 +637,7 @@ SML
 reconcile_log=$tmpdir/reconcile.log
 touch "$tmpdir/staged-gate"
 RECONCILE_ENTRY=$reconcile_entry RECONCILE_URL=$remote_url RECONCILE_TMP=$tmpdir \
-  ORIGINAL_BLOB=$original_blob REPUBLISHED_BLOB=$republished_blob \
+  ORIGINAL_BLOB=$original_blob REPUBLISHED_BLOB=$republished_blob HOL_GIT=$hol HOL_REV=$hol_rev \
   CORRUPT_COMMAND="python3 $tmpdir/mutate_archive.py $original_archive $tmpdir/reconcile-corrupt.tar ${action_files[0]} $remote_root/cas corrupt-heap" \
   HOLBUILD_TEST_TOOLCHAIN_STAGED="$tmpdir/staged-event" HOLBUILD_TEST_TOOLCHAIN_STAGED_GATE="$tmpdir/staged-gate" \
   "$real_poly" -q --error-exit --script "$tmpdir/reconcile.sml" > "$reconcile_log" 2>&1 ||
