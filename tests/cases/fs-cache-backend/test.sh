@@ -108,9 +108,12 @@ val refreshed = reused = HolbuildCacheBackend.AlreadyPresent andalso
                 Time.> (OS.FileSys.modTime blob, old);
 val probe_key = "missing-blob";
 val _ = HolbuildFSCacheBackend.write_action cache {key = probe_key, text = "resident\n"};
-val refused =
-  ((HolbuildFSCacheBackend.write_action cache {key = probe_key, text = "blob sig missing\n"}; false)
-   handle HolbuildFSCacheBackend.Error _ => true);
+fun refuses text =
+  ((HolbuildFSCacheBackend.write_action cache {key = probe_key, text = text}; false)
+   handle HolbuildFSCacheBackend.Error _ =>
+     HolbuildFSCacheBackend.get_action cache probe_key = SOME "resident\n");
+val refused = refuses ("blob sig " ^ HolbuildHash.string_sha256 "absent blob" ^ "\n");
+val refused_escape = refuses "blob sig ../actions\n";
 val _ = assert "filesystem publication did not refresh a reused blob" refreshed;
 val _ = assert "publishing did not retain and protect the legacy resident"
   (inode blob = published_inode andalso mode blob = 0wx124);
@@ -121,7 +124,8 @@ val _ = assert "consuming did not retain the valid resident"
    HolbuildCacheBackend.AlreadyPresent andalso inode blob = published_inode andalso
    not (OS.FileSys.access (staged, [])));
 val _ = assert "action referencing a missing blob replaced the resident manifest"
-  (refused andalso HolbuildFSCacheBackend.get_action cache probe_key = SOME "resident\n");
+  refused;
+val _ = assert "action naming a blob outside blobs/ replaced the resident manifest" refused_escape;
 
 (* Only replacing or dropping a manifest changes the host's generation. *)
 val generation = HolbuildFSCacheBackend.manifest_generation;

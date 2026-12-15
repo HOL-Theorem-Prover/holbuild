@@ -157,12 +157,13 @@ fun take_token s =
     String.substring(s, 0, loop 0)
   end
 
+fun blob_token line =
+  case String.tokens Char.isSpace line of
+      ["blob", _, hash] => SOME hash
+    | _ => Option.map take_token (HolbuildKVCodec.value "blob" line)
+
 (* Only a SHA-256 name is a blob: any other token would name a path outside blobs/. *)
-fun blob_ref line =
-  Option.mapPartial (Option.filter HolbuildHash.valid_sha256)
-    (case String.tokens Char.isSpace line of
-         ["blob", _, hash] => SOME hash
-       | _ => Option.map take_token (HolbuildKVCodec.value "blob" line))
+fun blob_ref line = Option.mapPartial (Option.filter HolbuildHash.valid_sha256) (blob_token line)
 
 fun app_manifest_blobs f text =
   List.app (Option.app f o blob_ref) (HolbuildKVCodec.lines text)
@@ -349,7 +350,8 @@ fun write_action_repair cache repair {key, text} =
       handle e => raise Error ("could not write " ^ path ^ ": " ^ General.exnMessage e)
     fun close_output () = TextIO.closeOut output handle _ => ()
     fun refresh hash =
-      if refresh_mtime (blob_path cache hash) then ()
+      if not (HolbuildHash.valid_sha256 hash) then raise Error ("invalid cache blob name: " ^ hash)
+      else if refresh_mtime (blob_path cache hash) then ()
       else
         case repair hash of
             NONE => raise Error ("cache blob missing: " ^ hash)
@@ -361,7 +363,7 @@ fun write_action_repair cache repair {key, text} =
     (HolbuildBoundedOutput.text (output, text);
      TextIO.closeOut output;
      with_shared_action_commit cache (fn () =>
-       (app_manifest_blobs refresh text; install_manifest cache {old = tmp, new = path})))
+       (List.app (Option.app refresh o blob_token) (HolbuildKVCodec.lines text); install_manifest cache {old = tmp, new = path})))
     handle e => (close_output (); remove_file tmp; raise e)
   end before add_growth cache manifest_growth_bytes
 
