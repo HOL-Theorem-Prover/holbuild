@@ -360,10 +360,12 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         | SOME name =>
             let
               val (deps_key, context) = Modules.tool_cache_deps_keys (#deps_key spec) cutoff
-              val key = HolbuildActionAuxKeys.tool_cache_key (Inputs.action_text_value spec "toolchain") deps_key name
+              val toolchain = Inputs.action_text_value spec "toolchain"
+              fun cache_key deps = HolbuildActionAuxKeys.tool_cache_key toolchain deps name
+              val key = cache_key deps_key
               val dir = prepare_tool_cache_dir name
               val restored = phase "toolrestore" (fn () => Modules.restore_tool_cache remote (Checkpoints.share_store cache) key dir)
-              val context_key = Option.map (fn k => HolbuildActionAuxKeys.tool_cache_key (Inputs.action_text_value spec "toolchain") k name) context
+              val context_key = Option.map cache_key context
             in
               tool_cache_restore := SOME {key = key, context_key = context_key, files = length (#files restored)};
               SOME (key, dir, restored)

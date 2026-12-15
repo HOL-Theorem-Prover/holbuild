@@ -60,7 +60,6 @@ local
         else ()
       val key = required "--input-key" (!key)
       val _ = if HolbuildHash.valid_sha256 key then () else raise Options.Error "invalid --input-key"
-      fun absolute path = Path.mkAbsolute {path = path, relativeTo = OS.FileSys.getDir ()}
       fun scratch_path path =
         let val path = OS.FileSys.fullPath path
         in
@@ -69,12 +68,19 @@ local
         end
       val scratch = map scratch_path (rev (!scratch))
     in
-      {target = required "--target" (!target), key = key, tool_cache = Option.map absolute (!tool_cache), scratch = scratch,
+      {target = required "--target" (!target), key = key,
+       tool_cache = Option.map HolbuildProject.absolute_from_cwd (!tool_cache), scratch = scratch,
        checkpoint_target = !checkpoint_target orelse List.exists (fn flag => flag = "--probes-may-follow") flags,
        flags = flags}
     end
 
   fun event emit kind fields = emit (Wire.object (Status.json_string_field "type" kind :: fields))
+  fun failed emit classification detail missing memory_cause =
+    event emit "failed"
+      [Status.json_string_field "kind" classification,
+       Status.json_string_field "detail" detail,
+       Wire.field "missing" (Wire.array (map Wire.string missing)),
+       Wire.field "memory_cause" (Wire.nullable Wire.string memory_cause)]
   fun millis start = Time.toMilliseconds (Time.- (Time.now (), start))
   fun missing key detail = raise Failure.ActionFailed (Failure.InputMissing ["theory " ^ key], detail)
   fun publication detail = raise Failure.ActionFailed (Failure.PublishFailure, detail)
@@ -305,7 +311,7 @@ local
                 (case #outcome (!(!observation)) of
                      SOME {status, ...} =>
                        if OS.Process.isSuccess status andalso
-                          not (List.all written (Base.source_extra_output_declarations plan node))
+                          not (List.all written (#extra_outputs action))
                        then Failure.ActionFailed (Failure.ScriptFailure, msg) else e
                    | NONE => e)
             | script_failure e = e
@@ -336,11 +342,10 @@ local
             if isSome (LocalBuild.cached_parent_rejection dat_cache plan node key text) then drop text
             else Cache.CacheMiss
           val restored =
-            case HolbuildCache.get_action cache key of
+            case if check_only then NONE else HolbuildCache.get_action cache key of
                 NONE => Cache.CacheMiss
               | SOME existing =>
-                  if check_only then Cache.CacheMiss
-                  else if forced then miss existing
+                  if forced then miss existing
                   else
                     (case materialize node policy of
                          hit as Cache.CacheRestored {manifest_text, ...} =>
@@ -389,11 +394,7 @@ local
               val missing = case failure of Failure.InputMissing keys => keys | _ => []
           in
             if code = 1 orelse code = 2 then send_verdict (observed_phases ()) (SOME failure) detail else ();
-            send "failed"
-              [Status.json_string_field "kind" (kind failure),
-               Status.json_string_field "detail" detail,
-               Wire.field "missing" (Wire.array (map Wire.string missing)),
-               Wire.field "memory_cause" (Wire.nullable Wire.string (!Diagnostics.memory_cause))];
+            failed emit (kind failure) detail missing (!Diagnostics.memory_cause);
             code
           end
     in
@@ -412,20 +413,18 @@ fun run interrupted holdir maxheap jobs args =
     val _ = HolbuildOffline.enable ()
     val (event_fd, args) =
       Options.split_value "--event-fd" "--event-fd requires N" (SOME o fd "--event-fd") NONE args
-    val event_fd = case event_fd of SOME n => n | NONE => raise Options.Error "run-theory requires --event-fd"
+    val event_fd = required "--event-fd" event_fd
     val _ =
       ((if event_fd = 2 orelse #2 (Posix.IO.getfl (Posix.FileSys.wordToFD (SysWord.fromInt event_fd))) = Posix.FileSys.O_RDONLY
         then raise Options.Error "--event-fd must be writable and distinct from stderr" else ())
        handle OS.SysErr _ => raise Options.Error "--event-fd is not open")
     fun report emit classification detail code =
-      (event emit "failed" [Status.json_string_field "kind" classification, Status.json_string_field "detail" detail,
-                            Wire.field "missing" "[]", Wire.field "memory_cause" "null"];
-       code)
+      (failed emit classification detail [] NONE; code)
     val code = (Wire.with_events event_fd (fn emit =>
       (let
          val start = Time.now ()
          val request = parse args
-         val holdir = case holdir of SOME _ => holdir | NONE => raise Options.Error "run-theory requires --holdir"
+         val holdir = SOME (required "--holdir" holdir)
          val tc = HolbuildCliMachinePlan.toolchain holdir maxheap (#flags request)
          val context = Cache.toolchain_base_context tc
          val parsed = HolbuildCliBuildOptions.split_flags (#flags request @ [#target request])

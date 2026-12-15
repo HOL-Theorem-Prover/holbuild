@@ -37,8 +37,7 @@ val build_cache_valued =
    ("--checkpoint-seconds", Nothing),
    ("--tool-cache", Nothing), ("--scratch-input", Nothing)]
 
-val theory_run_flags =
-  ["--trknl", "--skip-proof-steps", "--check-only", "--skip-checkpoints", "--no-checkpoint-saves", "--probes-may-follow"]
+val theory_run_flags = HolbuildCliOptions.theory_run_flags
 val theory_run_valued = [("--holdir", Nothing), ("--tactic-timeout", Words ["none"])]
 
 fun command name : command =

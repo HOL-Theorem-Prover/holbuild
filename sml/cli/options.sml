@@ -139,9 +139,11 @@ fun parse_cooperation_options reject args =
             ReadValue ("--child-charge requires MB", fn n => (dir, mem, SOME (positive_int "--child-charge" n)))
         | _ => Keep (dir, mem, charge)
   in
-    let val (options, rest, taken) = scan_options reject parse (NONE, NONE, NONE) args
-    in (options, rest, taken) end
+    scan_options reject parse (NONE, NONE, NONE) args
   end
+
+val theory_run_flags =
+  ["--trknl", "--skip-proof-steps", "--check-only", "--skip-checkpoints", "--no-checkpoint-saves", "--probes-may-follow"]
 
 fun machine_command command = command = "plan" orelse command = "run-theory"
 
@@ -178,7 +180,7 @@ fun missing_machine_operand groups remaining inputs =
                                    | [] => false
   in
     if explicit orelse not (List.exists candidate groups) then NONE
-    else Option.join (List.find isSome (map leading inputs))
+    else HolbuildStatus.first_some leading inputs
   end
 
 fun configure_cooperation dir budget_mb charge_mb maxheap =

@@ -17,8 +17,7 @@ local
   structure Cache = HolbuildBuildExecTheoryCache
   structure TC = HolbuildToolchain
 
-  val switches = ["--trknl", "--skip-proof-steps", "--check-only",
-                  "--skip-checkpoints", "--no-checkpoint-saves", "--probes-may-follow"]
+  val switches = Options.theory_run_flags
 
   fun escapes path = List.exists (fn arc => arc = "..") (#arcs (OS.Path.fromString path))
 
@@ -82,7 +81,7 @@ fun toolchain holdir maxheap flags =
       handle OS.SysErr _ => OS.Path.mkCanonical (OS.Path.mkAbsolute {path = path, relativeTo = OS.FileSys.getDir ()})
     fun acquire req =
       (Option.app (fn path =>
-         if real path = real (HolbuildHolSharedCache.holdir_for_key (HolbuildHolSharedCache.key req)) then ()
+         if real path = real (HolbuildHolSharedCache.holdir_for_with_kernel req) then ()
          else raise Options.Error "--holdir must match the toolchain this cache selects for the project pin, kernel and Poly/ML")
          holdir;
        HolbuildHolSharedCache.require_ready_with_kernel req)
@@ -162,7 +161,7 @@ fun render tc project options plan exact_key keys =
       end
     val ids = map Plan.logical_name theories
     val _ =
-      if length ids = Binaryset.numItems (Binaryset.addList (Binaryset.empty String.compare, ids)) then ()
+      if length ids = length (Base.unique_strings ids) then ()
       else raise Options.Error "plan cannot represent theories with duplicate names"
   in
     Schema.object

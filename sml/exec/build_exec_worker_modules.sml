@@ -455,11 +455,12 @@ fun module_remote_keys _ _ [] = []
       let
         val toolchain = Base.exact_toolchain_key tc
         val shas = HolbuildHash.files_sha256 (map (Base.in_root root o #2) missing)
+        val store = Base.module_store_id (#holdir tc)
       in
         ListPair.mapEq
           (fn ((wanted, _), sha) =>
-              (wanted, HolbuildActionAuxKeys.module_remote_key {toolchain = toolchain, store = Base.module_store_id (#holdir tc),
-                                          wanted = wanted, dat_sha256 = sha}))
+              (wanted, HolbuildActionAuxKeys.module_remote_key {toolchain = toolchain, store = store,
+                                                              wanted = wanted, dat_sha256 = sha}))
           (missing, shas)
       end
 
@@ -1131,12 +1132,16 @@ fun missing_module_keys root tc wanted =
 (* The store's files for modules of MISSING (missing_module_keys), each as
    its key and path. *)
 fun stored_module_keys tc missing =
-  List.mapPartial
-    (fn path =>
-       Option.mapPartial
-         (fn part => Option.map (fn (_, key) => (key, path)) (List.find (fn (name, _) => name = part) missing))
-         (theory_part (OS.Path.file path)))
-    (HolbuildCache.children (Base.module_store tc))
+  let
+    val keys = List.foldr (fn ((name, key), acc) => Binarymap.insert (acc, name, key))
+                          (Binarymap.mkDict String.compare) missing
+    fun stored path =
+      Option.mapPartial
+        (fn part => Option.map (fn key => (key, path)) (Binarymap.peek (keys, part)))
+        (theory_part (OS.Path.file path))
+  in
+    List.mapPartial stored (HolbuildCache.children (Base.module_store tc))
+  end
 
 fun fill_module_store_before_child {root, tc, wanted} =
   case HolbuildRemoteCacheConfig.url () of

@@ -1,4 +1,9 @@
-structure HolbuildActionAuxKeys =
+structure HolbuildActionAuxKeys : sig
+  val module_remote_header : string
+  val module_remote_key : {toolchain : string, store : string, wanted : string, dat_sha256 : string} -> string
+  val tool_cache_header : string
+  val tool_cache_key : string -> string -> string -> string
+end =
 struct
 
 structure KV = HolbuildKVCodec

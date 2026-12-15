@@ -1353,7 +1353,7 @@ fun generated_extra_input_consumer plan =
       if path = dir then SOME ""
       else
         let val prefix = if String.isSuffix "/" dir then dir else dir ^ "/"
-        in if String.isPrefix prefix path then SOME (String.extract (path, size prefix, NONE)) else NONE end
+        in HolbuildKVCodec.strip_prefix prefix path end
     fun matches base decl =
       let
         val glob = path_has_glob decl
