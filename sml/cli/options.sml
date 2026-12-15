@@ -56,9 +56,6 @@ fun read_operand missing read =
   ReadValue (missing, fn value =>
     if String.isPrefix "-" value then raise Error missing else read value)
 
-fun read_path_operand joined missing read =
-  if isSome joined then ReadValue (missing, read) else read_operand missing read
-
 fun set_flag flag = (flag := true; Consume ())
 
 fun split_switches switches args =
@@ -98,7 +95,7 @@ fun parse_global_options reject args =
     val prefetch_concurrency = ref NONE
     val json = ref false
     val verbosity = ref HolbuildStatus.Normal
-    fun read_path missing target value = read_path_operand value missing (fn text => target := SOME text)
+    fun read_path name operand target = ReadValue (name ^ " requires " ^ operand, fn text => target := SOME text)
     fun read_int missing target label =
       ReadValue (missing, fn text => target := SOME (positive_int label text))
     fun parse () (name, value, arg) =
@@ -109,10 +106,10 @@ fun parse_global_options reject args =
         | ("--verbose", NONE) => (verbosity := HolbuildStatus.Verbose; Consume ())
         | ("--verbosity", _) =>
             ReadValue ("--verbosity requires LEVEL", fn level => verbosity := verbosity_value level)
-        | ("--holdir", _) => read_path "--holdir requires PATH" holdir value
-        | ("--source-dir", _) => read_path "--source-dir requires PATH" source_dir value
-        | ("--cache-dir", _) => read_path "--cache-dir requires PATH" cache_dir value
-        | ("--remote-cache", _) => read_path "--remote-cache requires URL" remote_cache value
+        | ("--holdir", _) => read_path name "PATH" holdir
+        | ("--source-dir", _) => read_path name "PATH" source_dir
+        | ("--cache-dir", _) => read_path name "PATH" cache_dir
+        | ("--remote-cache", _) => read_path name "URL" remote_cache
         | ("--jobs", _) => read_int "--jobs requires N" jobs name
         | ("-j", NONE) => read_int "-j requires N" jobs name
         | ("--max-heap", _) => read_int "--max-heap requires MB" maxheap name
@@ -131,10 +128,10 @@ fun parse_global_options reject args =
 
 fun parse_cooperation_options reject args =
   let
-    fun parse (dir, mem, charge) (name, value, _) =
+    fun parse (dir, mem, charge) (name, _, _) =
       case name of
           "--cooperate-dir" =>
-            read_path_operand value "--cooperate-dir requires DIR" (fn path =>
+            ReadValue ("--cooperate-dir requires DIR", fn path =>
               if path = "" then raise Error "--cooperate-dir requires DIR" else (SOME path, mem, charge))
         | "--machine-max-mem" =>
             ReadValue ("--machine-max-mem requires MB", fn n => (dir, SOME (positive_int "--machine-max-mem" n), charge))
@@ -147,6 +144,21 @@ fun parse_cooperation_options reject args =
   end
 
 fun machine_command command = command = "plan" orelse command = "run-theory"
+
+fun check_machine_path_operands groups =
+  let
+    fun operand "--holdir" = SOME "PATH"
+      | operand "--source-dir" = SOME "PATH"
+      | operand "--cache-dir" = SOME "PATH"
+      | operand "--cooperate-dir" = SOME "DIR"
+      | operand "--remote-cache" = SOME "URL"
+      | operand _ = NONE
+    fun check [flag, value] =
+          if String.isPrefix "-" value then
+            Option.app (fn name => raise Error (flag ^ " requires " ^ name)) (operand flag)
+          else ()
+      | check _ = ()
+  in List.app check groups end
 
 (* A separate option operand can look like the command. An explicit command
    later on disambiguates it, as does writing the operand with "=". *)

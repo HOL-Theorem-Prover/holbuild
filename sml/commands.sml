@@ -153,6 +153,11 @@ fun main raw_args =
            "call" :: "--request" :: _ => override
          | _ => (if defer_record then destination := override else (); NONE)
      val _ = Option.app reject (!invalid)
+     val _ =
+       if Options.machine_command command then
+         (Options.check_machine_path_operands (cooperation_groups @ global_groups)
+          handle Error msg => reject msg)
+       else ()
      val cooperation_args = List.concat cooperation_groups
      val global_args = List.concat (List.filter (fn group => group <> ["--json"]) global_groups)
      val identity_context =
