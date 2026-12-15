@@ -971,8 +971,8 @@ reject_marked() {
   resubmit "marked-$name" declined
 }
 
-for damage in truncated unknown-row duplicate-N stamp-time stamp-size deps-digest missing-script \
-    missing-executable wrong-poly-runtime missing-target-line missing-preload; do
+for damage in truncated unknown-row duplicate-N stamp-time stamp-identity stamp-size deps-digest \
+    missing-script missing-executable wrong-poly-runtime missing-target-line wrong-source-package missing-preload; do
   reset_marked_record
   python3 - "${record[0]}" "$damage" "$project/src/input.txt" <<'PY'
 import os
@@ -1001,20 +1001,25 @@ elif damage == "stamp-time":
     stamp[3] = b"1_000"
     fields[0] = b"\x03".join(stamp)
     lines[index] = b"\x01".join(fields)
-elif damage == "stamp-size":
+elif damage in ("stamp-identity", "stamp-size"):
     index = row_index(b"f" + os.fsencode(sys.argv[3]) + b"\x01")
     fields = lines[index].split(b"\x01")
     stamp = fields[1].split(b"\x03")
-    stamp[2] = str(1 << 62).encode()
+    if damage == "stamp-identity":
+        stamp[1] = b"not-hex"
+    else:
+        stamp[2] = str(1 << 62).encode()
     fields[1] = b"\x03".join(stamp)
     lines[index] = b"\x01".join(fields)
-elif damage in ("deps-digest", "missing-target-line"):
+elif damage in ("deps-digest", "missing-target-line", "wrong-source-package"):
     index = row_index(b"p")
     fields = lines[index].split(b"\x01")
     if damage == "deps-digest":
         fields[2] = b"invalid"
-    else:
+    elif damage == "missing-target-line":
         fields[3] = fields[3].split(b"\x02", 1)[1]
+    else:
+        fields[3] = fields[3].replace(b"source marked ", b"source other ")
     lines[index] = b"\x01".join(fields)
 elif damage == "missing-script":
     script = lines[row_index(b"S")][1:].split(b"\x01", 1)[0]

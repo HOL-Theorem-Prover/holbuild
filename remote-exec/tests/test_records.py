@@ -159,7 +159,7 @@ async def test_summary_counts_a_save_without_a_host_as_a_miss(http: httpx.AsyncC
 
     since = datetime.now(UTC)
     await submit_text(http, batch_text(["repeat"], theories={"repeat": "theory"}), checkout=CHECKOUT)
-    token = (await claim_on(http, "other"))["attempt_token"]
+    token = (await claim(http))["attempt_token"]
     await complete_built(http, cache, token, "repeat")
 
     data = await summary(http, since)

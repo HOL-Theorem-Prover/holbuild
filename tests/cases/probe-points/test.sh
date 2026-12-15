@@ -546,8 +546,8 @@ import sys
 
 with open(sys.argv[1]) as stream:
     for event in map(json.loads, stream):
-        if event["event"] == "message" and event["message"].startswith("holbuild probe-point\t"):
-            print(event["message"], end="")
+        if event["event"] == "message":
+            print(event["message"])
 PYTHON
 [[ $(handles "$tmpdir/m.handles" | wc -l) == 2 ]]
 for name in first_hole second_hole; do
