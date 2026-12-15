@@ -1,22 +1,4 @@
-structure HolbuildHash : sig
-  val all_files_sha256: string list -> string list option
-  val external_hash: string -> (string -> bool) -> string -> string option
-  val external_hash_limit: int
-  val file_prefix_parts_sha256: string -> int -> int -> string * string
-  val file_sha256: string -> string
-  val files_sha1: (string -> string) -> string list -> string list
-  val files_sha256: string list -> string list
-  val first_token: string -> string option
-  val large_file: string -> bool
-  val native_stream_sha256: ((string -> unit) -> unit) -> string option
-  val prefix_sha256s: string -> int list -> string list
-  val quote: string -> string
-  val read_all: string -> string
-  val string_sha256: string -> string
-  val uses_libcrypto: unit -> bool
-  val valid_hex: int -> string -> bool
-  val valid_sha256: string -> bool
-end =
+structure HolbuildHash =
 struct
 
 fun quote s =
@@ -41,6 +23,8 @@ fun first_token text =
       token :: _ => SOME token
     | [] => NONE
 
+fun remove_quietly path = OS.FileSys.remove path handle OS.SysErr _ => ()
+
 fun external_hash command_name valid path =
   let
     val run = HolbuildSpawn.run {program = command_name, args = [path],
@@ -54,6 +38,8 @@ fun external_hash command_name valid path =
   handle _ => NONE
 
 fun external_sha256 path = external_hash "sha256sum" valid_sha256 path
+
+val small_file_limit = 196608
 
 (* Starting sha256sum costs ~0.8ms and HolbuildSha256 hashes ~60 MB/s, so
    hashing in SML is faster for files below ~50 KiB. *)
@@ -348,6 +334,29 @@ fun file_prefix_parts_sha256 path split stop =
           (case slices path [split, rest] of [pre, head] => (pre, head) | _ => raise Native)
           handle Native => from_text ()
   end
+
+fun string_sha256_large text =
+  if size text < small_file_limit orelse uses_libcrypto () then string_sha256 text
+  else
+    let
+      val path = HolbuildTempPath.temporary "hash-input"
+      val result =
+        (let
+           val output = BinIO.openOut path
+           val _ = (HolbuildBoundedOutput.binary (output, Byte.stringToBytes text);
+                    BinIO.closeOut output)
+                   handle e => (BinIO.closeOut output; raise e)
+         in
+           external_sha256 path
+         end)
+        handle e => (remove_quietly path; raise e)
+      val _ = remove_quietly path
+    in
+      case result of
+          SOME digest => digest
+        | NONE => string_sha256 text
+    end
+    handle _ => string_sha256 text
 
 fun fallback_file_sha256 path =
   if large_file path then

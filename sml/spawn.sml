@@ -1,12 +1,4 @@
-structure HolbuildSpawn : sig
-  type result = {output: string, status: Posix.Process.exit_status}
-  datatype stderr = Discard | Inherit | Merge
-  val run: {args: string list, program: string, stderr: stderr} -> result
-  val run_lines: {args: string list, program: string, stderr: stderr} -> (string -> 'a) -> Posix.Process.exit_status
-  val run_with_blocked_signals: int list -> {args: string list, program: string, stderr: stderr} -> result
-  val succeeded: result -> bool
-  val with_launch_lock: (unit -> 'a) -> 'a
-end =
+structure HolbuildSpawn =
 struct
 
 (* Poly/ML's own ways to run a child are slow to wait for.  OS.Process.system

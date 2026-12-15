@@ -33,9 +33,6 @@ val tmp =
 
 val _ = OS.FileSys.chDir root;
 use "sml/holbuild-script.sml";
-fun read_binary path =
-  let val input = BinIO.openIn path
-  in Byte.bytesToString (BinIO.inputAll input) before BinIO.closeIn input end;
 
 fun fail message = (TextIO.output (TextIO.stdErr, message ^ "\n");
                     OS.Process.exit OS.Process.failure)
@@ -49,7 +46,7 @@ fun command_hash tool path =
     val status = OS.Process.system command
     val text = if OS.Process.isSuccess status then HolbuildHash.read_all out
                else fail (tool ^ " failed for " ^ path)
-    val _ = OS.FileSys.remove out
+    val _ = HolbuildHash.remove_quietly out
   in
     case HolbuildHash.first_token text of
         SOME hash => String.map Char.toLower hash
@@ -67,11 +64,12 @@ fun check_size size =
     val path = join(tmp, "blob-" ^ Int.toString size ^ ".bin")
     val sha1 = command_hash "sha1sum" path
     val sha256 = command_hash "sha256sum" path
-    val text = read_binary path
+    val text = HolbuildHash.read_binary_all path
   in
     assert ("HOL .dat sha1 mismatch at " ^ Int.toString size) (HolbuildBuildExecCheckpointStorage.hol_dat_hash path = sha1);
     assert ("sha256 mismatch at " ^ Int.toString size) (HolbuildHash.file_sha256 path = sha256);
-    assert ("string sha256 mismatch at " ^ Int.toString size) (HolbuildHash.string_sha256 text = sha256)
+    assert ("string sha256 mismatch at " ^ Int.toString size) (HolbuildHash.string_sha256 text = sha256);
+    assert ("large string sha256 mismatch at " ^ Int.toString size) (HolbuildHash.string_sha256_large text = sha256)
   end
 
 val sizes = [0, 1, 17, 55, 56, 63, 64, 119, 120, 4096, 5120, 65535, 65536, 196607, 196608, 307200, 1048576, 1048577, 3145731]
@@ -81,7 +79,7 @@ val _ = List.app check_size sizes
    whole: ascending (padding boundaries, chunk boundaries, repeats) and
    out of order. *)
 val prefix_path = join(tmp, "blob-3145731.bin")
-val prefix_text = read_binary prefix_path
+val prefix_text = HolbuildHash.read_binary_all prefix_path
 fun prefix_hash position = HolbuildHash.string_sha256 (String.substring (prefix_text, 0, position))
 fun check_prefixes positions =
   assert ("prefix sha256 mismatch at " ^ String.concatWith "," (map Int.toString positions))
@@ -147,9 +145,6 @@ val tmp =
 
 val _ = OS.FileSys.chDir root;
 use "sml/holbuild-script.sml";
-fun read_binary path =
-  let val input = BinIO.openIn path
-  in Byte.bytesToString (BinIO.inputAll input) before BinIO.closeIn input end;
 
 fun fail message = (TextIO.output (TextIO.stdErr, message ^ "\n");
                     OS.Process.exit OS.Process.failure)
@@ -162,7 +157,7 @@ val sentinel = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 val small_hash = HolbuildHash.file_sha256 small
 val large_hash = HolbuildHash.file_sha256 large
 val batch_hashes = HolbuildHash.files_sha256 [small, large]
-val large_text_hash = HolbuildHash.string_sha256 (read_binary large)
+val large_text_hash = HolbuildHash.string_sha256_large (HolbuildHash.read_binary_all large)
 
 val _ = assert "5 KB SHA256 unexpectedly used external path" (small_hash <> sentinel)
 val _ =

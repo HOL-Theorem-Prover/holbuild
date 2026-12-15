@@ -44,14 +44,17 @@ val () = Stat.flush instance;
 val () = expect "round trip through the cache file" [(file, entry)];
 
 val valid = HolbuildFileUtil.read_text cache;
+val header_end = #1 (valOf (CharVector.findi (fn (_, c) => c = #"\n") valid));
 val () = HolbuildFileUtil.write_text cache ("holbuild-stat-cache-v1" ^
-  String.extract (valid, #1 (valOf (CharVector.findi (fn (_, c) => c = #"\n") valid)), NONE));
+  String.extract (valid, header_end, NONE));
 val () = expect "incompatible cache version" [];
 val () = HolbuildFileUtil.write_text cache (valid ^ "not\ta\tvalid\tentry\n");
 val () = expect "corrupt cache" [];
+val () = HolbuildFileUtil.write_text cache valid;
 val () = OS.FileSys.remove file;
 val () = Stat.flush instance;
-val () = expect "deleted entries are pruned" [];
+val () = if HolbuildFileUtil.read_text cache = String.substring (valid, 0, header_end + 1)
+         then () else raise Fail "the flushed cache still has a deleted entry";
 SML
 )
 

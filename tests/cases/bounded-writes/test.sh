@@ -78,6 +78,10 @@ val _ =
 
 val _ = HolbuildZstd.decode_file {src = path "blob.zst", dst = path "out/zstd/decoded", threads = 2}
 
+val _ = List.app (fn name =>
+          if HolbuildHash.read_binary_all (path name) = HolbuildHash.read_binary_all (path "blob") then ()
+          else fail (name ^ " differs from the blob"))
+        ["out/blob/fetched", "out/zstd/decoded"]
 val _ = print "bounded writes wrote\n"
 SML
 
@@ -91,8 +95,6 @@ if grep -q "^SKIP" "$tmpdir/check.log"; then
   exit 0
 fi
 require_grep "bounded writes wrote" "$tmpdir/check.log"
-cmp "$tmpdir/blob" "$tmpdir/out/blob/fetched"
-cmp "$tmpdir/blob" "$tmpdir/out/zstd/decoded"
 
 python3 - "$tmpdir/out" "$tmpdir/strace.log" <<'PY'
 import re

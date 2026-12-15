@@ -171,6 +171,23 @@ export HTTP_TEST_RING_URLS
 # connections it has accepted to tls-accepted.
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=127.0.0.1 \
   -addext subjectAltName=IP:127.0.0.1 -keyout "$tmpdir/key.pem" -out "$tmpdir/cert.pem" 2>/dev/null
+mkdir "$tmpdir/certs"
+cert_hash=$(openssl x509 -in "$tmpdir/cert.pem" -noout -subject_hash)
+ln -s ../cert.pem "$tmpdir/certs/$cert_hash.0"
+HOLBUILD_TEST_CURL_VERSION=$(python3 - <<'PY'
+import ctypes
+import os
+import re
+import sys
+
+default = "/usr/lib/libcurl.4.dylib" if sys.platform == "darwin" else "libcurl.so.4"
+version = ctypes.CDLL(os.environ.get("HOLBUILD_TEST_LIBCURL", default)).curl_version
+version.restype = ctypes.c_char_p
+major, minor, patch = map(int, re.match(rb"libcurl/(\d+)\.(\d+)\.(\d+)", version()).groups())
+print((major * 256 + minor) * 256 + patch)
+PY
+)
+export HOLBUILD_TEST_CURL_VERSION
 cat > "$tmpdir/tls-server.py" <<'PY'
 import http.server
 import pathlib
@@ -570,10 +587,17 @@ fun expect_untrusted () =
 val accepted_before = tls_accepted ()
 val _ = expect_untrusted ()
 val accepted_after = tls_accepted ()
-val _ = assert "the first untrusted request makes at most one retry"
-  (accepted_after = accepted_before + 1 orelse accepted_after = accepted_before + 2)
+val curl_version = valOf (Int.fromString (valOf (OS.Process.getEnv "HOLBUILD_TEST_CURL_VERSION")))
+val _ = assert "the first untrusted request retries when the default CA directory was cleared"
+  (accepted_after - accepted_before = (if curl_version >= 0x075700 then 2 else 1))
 val _ = expect_untrusted ()
 val _ = assert "a later untrusted request connects once" (tls_accepted () = accepted_after + 1)
+val _ = if has_proc then
+          (ignore (setenv ("SSL_CERT_DIR", dir ^ "/certs", 1));
+           assert "SSL_CERT_DIR alone trusts the server" (tls_get () = HolbuildHttp.Response 200);
+           wait_for_empty_pool ();
+           ignore (unsetenv "SSL_CERT_DIR"))
+        else ()
 val _ = setenv ("SSL_CERT_FILE", dir ^ "/cert.pem", 1)
 val _ = assert "SSL_CERT_FILE trusts the server when CURL_CA_BUNDLE is absent"
   (tls_get () = HolbuildHttp.Response 200)

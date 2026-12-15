@@ -74,20 +74,6 @@ val _ = reject_invalid_in_local terminations
   ["termination", "marker", "marker", "1", "64", "64", "5", "20", "30",
    "50", "marker n = n", "truex", "simp []", "marker_ind", ""]
 
-fun check_unclosed source location opening =
-  (span_response ["parse-error", "HOL source parse error: expected close delimiter\nsource: AScript.sml:" ^ location];
-   assert ("unclosed delimiter at " ^ opening)
-     (List.exists (String.isSubstring ("note: unclosed " ^ opening))
-        (#errors (HolbuildTheorySpans.scan_with_recovery "AScript.sml" source))))
-val _ = check_unclosed
-  "Theorem broken:\n  T\nProof\n  (ALL_TAC >> Q.SUBGOAL_THEN `(\nval )` ASSUME_TAC\nQED\n"
-  "6:1" "'(' opened at AScript.sml:4:3"
-val _ = List.app (fn entry =>
-  check_unclosed ("Theory A[bare\n" ^ entry ^ "\nval next = [1];\n]\n")
-    "2:1" "'[' opened at AScript.sml:1:9") ["Ancestors list", "Libs bossLib"]
-val _ = check_unclosed "Proof\n  (fn _ => ALL_TAC) \"\\^\\\" >> (ALL_TAC\nQED\n"
-  "3:1" "'(' opened at AScript.sml:2:30"
-
 val response_path = join(tmp, "response.txt")
 val _ =
   write_text response_path

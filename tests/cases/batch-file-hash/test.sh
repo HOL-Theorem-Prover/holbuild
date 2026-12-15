@@ -36,9 +36,6 @@ val dir =
 
 val _ = OS.FileSys.chDir root;
 use "sml/holbuild-script.sml";
-fun read_binary path =
-  let val input = BinIO.openIn path
-  in Byte.bytesToString (BinIO.inputAll input) before BinIO.closeIn input end;
 
 fun fail message = (TextIO.output (TextIO.stdErr, message ^ "\n");
                     OS.Process.exit OS.Process.failure)
@@ -53,13 +50,13 @@ fun list_files () =
   in loop [] end
 
 val paths = list_files ()
-val _ = if HolbuildHash.files_sha256 [] = [] then ()
+val _ = if HolbuildHash.external_files_sha256 [] = SOME [] then ()
         else fail "empty external batch did not return empty digests"
 val batched = HolbuildHash.files_sha256 paths
 val expected =
   case OS.Process.getEnv "BATCH_FILE_HASH_EXPECT" of
       SOME digest => map (fn _ => digest) paths
-    | NONE => map (fn path => HolbuildSha256.string_hex (read_binary path)) paths
+    | NONE => map (fn path => HolbuildSha256.string_hex (HolbuildHash.read_binary_all path)) paths
 val _ = if length paths < 300 then fail "expected at least 300 files" else ()
 val _ =
   if not (HolbuildHash.uses_libcrypto ()) then ()

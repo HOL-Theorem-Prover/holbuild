@@ -7,13 +7,19 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
 tmpdir=$(make_temp_dir)
-trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
+cleanup() {
+  cleanup_pids TERM "${server_pid:-}"
+  cleanup_temp_dir "$tmpdir" "$1"
+}
+trap 'cleanup "$?"' EXIT
 mkdir -p "$tmpdir/shared"
 (
 cd "$HOLBUILD_ROOT"
 TMPDIR="$tmpdir/shared" "${HOLBUILD_POLY:-poly}" -q --error-exit <<'SML'
 open Thread;
 use "sml/temp_path.sml";
+use "vendor/hol/src/portableML/Redblackset.sig";
+use "vendor/hol/src/portableML/Redblackset.sml";
 
 val near = HolbuildTempPath.near "shared/file" ".tmp";
 val () = if String.isPrefix "shared/.file." near andalso String.isSuffix ".tmp" near
@@ -24,6 +30,9 @@ val [_, first_token, first_counter] = String.fields (fn c => c = #"-") (Holbuild
 val [pid, token, n] = String.fields (fn c => c = #"-") (HolbuildTempPath.suffix ());
 val () = if first_token = token andalso first_counter <> n then ()
          else raise Fail "temporary suffixes must share a process token and use unique counters";
+val names = List.tabulate (1000, fn _ => HolbuildTempPath.near "shared/file" ".tmp");
+val () = if Redblackset.numItems (Redblackset.addList (Redblackset.empty String.compare, names)) = 1000
+         then () else raise Fail "temporary sibling names collided";
 val planted = OS.Path.concat (valOf (OS.Process.getEnv "TMPDIR"),
                 "holbuild-" ^ pid ^ "-" ^ token ^ "-" ^ Int.toString (valOf (Int.fromString n) + 1));
 val () = Posix.FileSys.symlink {old = "/", new = planted};
@@ -79,3 +88,20 @@ second_token=$("$tmpdir/token" | cut -d- -f2)
   echo "exported executable reused its process token" >&2
   exit 1
 }
+
+if [[ $(uname -s) == Linux ]]; then
+  project=$tmpdir/project
+  write_simple_project "$project" temporary-paths
+  write_action_theorem "$project" A bool a_thm 'simp[]'
+  start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
+  use_case_cache "$tmpdir/cache"
+  (
+    cd "$project"
+    TMPDIR="$tmpdir/shared" strace -f -qq -s 512 -e trace=open,openat,creat -o "$tmpdir/open.log" \
+      "$HOLBUILD_BIN" --remote-cache "$remote_url" export --build -o "$tmpdir/a.hbx" ATheory
+  ) > "$tmpdir/export-build.log" 2>&1 || { cat "$tmpdir/export-build.log" >&2; exit 1; }
+  require_grep "ATheory built" "$tmpdir/export-build.log"
+  require_grep '^PUT /ac/' "$request_log"
+  require_file "$tmpdir/a.hbx"
+  require_no_grep '/MLTEMP' "$tmpdir/open.log"
+fi

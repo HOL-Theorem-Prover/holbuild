@@ -1,9 +1,4 @@
-structure HolbuildTempPath : sig
-  val near: string -> string -> string
-  val new_token: unit -> string
-  val suffix: unit -> string
-  val temporary: string -> string
-end =
+structure HolbuildTempPath =
 struct
 
 val counter = ref 0
