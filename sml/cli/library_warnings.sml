@@ -44,7 +44,9 @@ fun run tc project plan =
         not (String.isPrefix hol_root (OS.Path.mkCanonical (#source_path source))) andalso
         not (Plan.is_generated_source plan node)
       end
-    val libraries = map Plan.source_of (List.filter library (Plan.selected_nodes plan))
+    val libraries =
+      map Plan.source_of
+        (Plan.sort_by_load_order (Plan.load_order plan) (List.filter library (Plan.selected_nodes plan)))
     val index = map Plan.source_of (Plan.universe_nodes plan)
     fun compile stems =
       let
@@ -52,15 +54,20 @@ fun run tc project plan =
         val paths = map (OS.Path.mkCanonical o #source_path) libraries
         val dir = HolbuildTempPath.temporary "library-warnings"
         val script = OS.Path.concat (dir, "warnings.sml")
+        val log = OS.Path.concat (dir, "warnings.log")
         val argv = Toolchain.hol_subcommand_argv tc "run" @ ["--holstate", Toolchain.base_state tc, script]
         fun cleanup () = HolbuildBuildExecBase.remove_tree dir
         fun execute () =
-          (HolbuildFileUtil.ensure_dir dir;
-           HolbuildFileUtil.write_text script (compile_script dirs paths stems);
-           if Toolchain.success (Toolchain.run_reserved
-                ["sh", "-c", "cd " ^ Toolchain.quote dir ^ " && exec " ^ Toolchain.command argv ^ " >&2"])
-           then ()
-           else raise HolbuildCliOptions.Error "--library-warnings: could not compile the selected libraries")
+          let
+            val _ = HolbuildFileUtil.ensure_dir dir
+            val _ = HolbuildFileUtil.write_text script (compile_script dirs paths stems)
+            val status = Toolchain.run_hol_in_dir_to_file dir argv log
+            val output = HolbuildFileUtil.read_text log
+            val _ = if output = "" then () else HolbuildStatus.message_stderr output
+          in
+            if Toolchain.success status then ()
+            else raise HolbuildCliOptions.Error "--library-warnings: could not compile the selected libraries"
+          end
       in
         (execute () before cleanup ()) handle e => (cleanup (); raise e)
       end

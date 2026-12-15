@@ -29,10 +29,21 @@ in val value = (Int.toString 0; 1)
 end
 end
 SML
+mkdir -p "$project/src/a" "$project/src/z"
+cat > "$project/src/a/ZLib.sml" <<'SML'
+structure ZLib = struct
+val value = (print "loaded ZLib\n"; 1)
+end
+SML
+cat > "$project/src/z/ALib.sml" <<'SML'
+structure ALib = struct
+val value = (print "loaded ALib\n"; 2)
+end
+SML
 cat > "$project/src/WarnLib.sml" <<'SML'
 structure WarnLib = struct
 local val libraryUnused = 0
-in val value = (Int.toString 0; GeneratedLib.value)
+in val value = (Int.toString 0; ALib.value + ZLib.value + GeneratedLib.value)
 end
 val reset = quotient.reset_cache
 end
@@ -77,9 +88,31 @@ done
 snapshot > "$tmpdir/after"
 diff -u "$tmpdir/before" "$tmpdir/after"
 
+(cd "$project" && "$HOLBUILD_BIN" build --library-warnings WarnLib) > "$tmpdir/order.log" 2>&1
+diff -u <(printf '%s\n' 'loaded ZLib' 'loaded ALib') \
+        <(grep -E '^loaded [AZ]Lib$' "$tmpdir/order.log")
+
+(cd "$project" && "$HOLBUILD_BIN" --json build --library-warnings WarnLib) \
+  > "$tmpdir/warnings.json" 2> "$tmpdir/warnings.stderr"
+
 printf '\nval broken : int = "text";\n' >> "$project/src/WarnLib.sml"
-if (cd "$project" && "$HOLBUILD_BIN" build --library-warnings WarnLib) > "$tmpdir/broken.log" 2>&1; then
+if (cd "$project" && "$HOLBUILD_BIN" --json build --library-warnings WarnLib) \
+     > "$tmpdir/broken.json" 2> "$tmpdir/broken.stderr"; then
   echo "warning pass unexpectedly succeeded on a compile error" >&2
   exit 1
 fi
-require_grep 'WarnLib.sml:.*error:' "$tmpdir/broken.log"
+python3 - "$tmpdir" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+tmpdir = Path(sys.argv[1])
+for run, expected in (("warnings", "Value identifier (libraryUnused) has not been referenced"),
+                      ("broken", "error:")):
+    stderr = (tmpdir / f"{run}.stderr").read_text()
+    assert not stderr, stderr
+    events = [json.loads(line) for line in (tmpdir / f"{run}.json").read_text().splitlines()]
+    messages = [event["message"] for event in events
+                if event["event"] == "message" and event["stream"] == "stderr"]
+    assert any("WarnLib.sml:" in message and expected in message for message in messages), events
+PY
