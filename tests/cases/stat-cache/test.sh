@@ -51,8 +51,9 @@ val () = expect "incompatible cache version" [];
 val () = HolbuildFileUtil.write_text cache (valid ^ "not\ta\tvalid\tentry\n");
 val () = expect "corrupt cache" [];
 val () = HolbuildFileUtil.write_text cache valid;
+val reloaded = load ();
 val () = OS.FileSys.remove file;
-val () = Stat.flush instance;
+val () = Stat.flush reloaded;
 val () = if HolbuildFileUtil.read_text cache = String.substring (valid, 0, header_end + 1)
          then () else raise Fail "the flushed cache still has a deleted entry";
 SML

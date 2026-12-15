@@ -201,5 +201,5 @@ require_grep 'parse error: expected closing parenthesis' "$worker/child.log"
 require_grep "note: unclosed '(' opened at .*AScript.sml:7:3$" "$worker/child.log"
 require_grep '^  |   (ALL_TAC (\* Run out of store \*)$' "$worker/child.log"
 
-(cd "$HOLBUILD_ROOT" && HOLBUILD_DIAGNOSTICS_LOG="$tmpdir/diagnostic.log" \
+(cd "$HOLBUILD_ROOT" && HOLBUILD_GOAL_STATE_LIMIT=4096 HOLBUILD_DIAGNOSTICS_LOG="$tmpdir/diagnostic.log" \
   "${HOLBUILD_POLY:-poly}" -q --error-exit --script "$SCRIPT_DIR/diagnostics.sml")

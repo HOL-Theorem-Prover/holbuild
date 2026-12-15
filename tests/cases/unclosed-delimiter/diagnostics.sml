@@ -54,14 +54,24 @@ val () = List.app (fn tail => check_branch tail continuation)
   [">>\226\128\152T\226\128\153", ">>\226\128\156T\226\128\157"];
 val () = expect branch_end (branch_note 7 "ALL_TAC >> ACCEPT_TAC TRUTH");
 
-fun incomplete_goal goal =
+fun goal_summary body =
   (HolbuildFileUtil.write_text log
      ("holbuild failed tactic input goal count: 1\n" ^
-      "holbuild failed tactic top input goal:\n" ^ goal);
+      "holbuild failed tactic top input goal:\n" ^ body);
    case Diagnostics.summarize_goal_state_with_log_reference true log of
        SOME text => text
-     | NONE => raise Fail "no diagnostic for an interrupted goal print");
+     | NONE => raise Fail "no diagnostic for a failed tactic goal");
 
-val () = expect "top goal truncated; showing first " (incomplete_goal "T");
+val large_goal = CharVector.tabulate (70000, fn _ => #"p") ^ "\n";
+val () = expect "top goal truncated; showing first " (goal_summary "T");
 val () = expect "showing first 4096 bytes; full top goal is in the instrumented log"
-  (incomplete_goal (CharVector.tabulate (70000, fn _ => #"p")));
+  (goal_summary large_goal);
+
+val setenv = Foreign.buildCall3
+  (Foreign.getSymbol (Foreign.loadExecutable ()) "setenv",
+   (Foreign.cString, Foreign.cString, Foreign.cInt), Foreign.cInt);
+val 0 = setenv ("HOLBUILD_GOAL_STATE_LIMIT", "unlimited", 1);
+val () =
+  if goal_summary (large_goal ^ "holbuild end failed tactic top input goal\ntrailing log text\n") =
+     "failed tactic top input goal:\nfailed tactic input goals: 1\n" ^ large_goal
+  then () else raise Fail "the complete goal summary must stop at the closing marker";

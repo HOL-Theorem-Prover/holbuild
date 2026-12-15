@@ -576,6 +576,20 @@ val _ = assert "a verified request after the fallback succeeds"
 val _ = assert "a changed CA-directory policy requires a new connection"
   (tls_accepted () = accepted_after + (if clears_ca_directory then 2 else 1))
 
+val () = if has_proc then
+  let
+    val before_connect = tls_accepted ()
+    val _ = unsetenv "SSL_CERT_FILE"
+    val _ = setenv ("CURL_CA_BUNDLE", dir ^ "/unrelated-cert.pem", 1)
+    val _ = setenv ("SSL_CERT_DIR", dir ^ "/certs", 1)
+  in
+    assert "CURL_CA_BUNDLE excludes trust from SSL_CERT_DIR on a fresh connection"
+      (case tls_get () of
+           HolbuildHttp.Failed message =>
+             String.isSubstring "certificate" message andalso tls_accepted () = before_connect + 1
+         | _ => false)
+  end else ()
+
 SML
 
 printf 'user = "name:secret"\n' > "$tmpdir/user.curl"
