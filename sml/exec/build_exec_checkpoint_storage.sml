@@ -399,8 +399,11 @@ fun remove_empty_dirs dir =
     (List.app remove_empty_dirs (children dir);
      (FS.rmDir dir handle OS.SysErr _ => ()))
 
+(* A base names a file in its directory, never the directory or its parent. *)
+fun family_name name = name <> "" andalso name <> "." andalso name <> ".."
+
 fun checkpoint_save_artifact_base path =
-  Option.mapPartial (fn base => if Path.file base = "" then NONE else SOME base)
+  Option.mapPartial (fn base => if family_name (Path.file base) then SOME base else NONE)
   (case List.find (fn suffix => Base.has_suffix (".save" ^ suffix) path) HolbuildCheckpointStore.replacement_suffixes of
       SOME suffix => SOME (Base.drop_suffix suffix path)
     | NONE =>
@@ -420,7 +423,8 @@ fun checkpoint_clean_artifact path = Option.isSome (checkpoint_save_artifact_bas
 fun checkpoint_marker_base path =
   let val name = Path.file path
   in
-    case List.find (fn suffix => Base.has_suffix suffix name andalso name <> suffix) [".deps", ".theorems", ".decls"] of
+    case List.find (fn suffix => Base.has_suffix suffix name andalso family_name (Base.drop_suffix suffix name))
+                   [".deps", ".theorems", ".decls"] of
         SOME suffix => SOME (Path.concat(Path.dir path, Base.drop_suffix suffix name))
       | NONE => NONE
   end

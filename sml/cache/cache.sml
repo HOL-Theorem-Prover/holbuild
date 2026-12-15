@@ -419,7 +419,7 @@ fun gc_toolchains cutoff =
      ();
    gc_toolchain_stage "toolchains" (HolbuildHolSharedCache.toolchain_keys false)
      (fn (k, {removed, busy}) =>
-         case HolbuildHolSharedCache.gc_entry false cutoff k of
+         case HolbuildHolSharedCache.gc_entry false (SOME cutoff) k of
              HolbuildHolSharedCache.GcRemoved => ({removed = removed + 1, busy = busy}, true)
            | HolbuildHolSharedCache.GcBusy => ({removed = removed, busy = busy + 1}, false)
            | HolbuildHolSharedCache.GcKept => ({removed = removed, busy = busy}, false))

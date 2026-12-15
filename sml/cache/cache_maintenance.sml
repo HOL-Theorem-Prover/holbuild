@@ -52,9 +52,10 @@ fun checkpoint_cache_families strict families =
 
 fun toolchain_cache_families strict =
   let
-    (* Any cutoff after now makes every entry stale, so gc_entry removes it
-       unless a process holds its usage lease. *)
-    val cutoff = Time.+(Time.now (), Time.fromSeconds 86400)
+    (* gc_entry removes a stale entry unless a process holds its usage lease.
+       An explicit sweep takes every entry as stale; the worker's cutoff a day
+       after now does for any recorded use. *)
+    val cutoff = if strict then NONE else SOME (Time.+(Time.now (), Time.fromSeconds 86400))
     fun family k =
       {mtime = Option.getOpt (HolbuildHolSharedCache.last_use_time k, Time.zeroTime),
        evict = fn () =>

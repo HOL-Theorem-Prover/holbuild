@@ -1143,29 +1143,38 @@ fun entry_stale cutoff k =
       SOME time => Time.<(time, cutoff)
     | NONE => false
 
+(* A linked trash belongs to its target's owner, not this cache. *)
+fun trash_linked strict =
+  Posix.FileSys.ST.isLink (Posix.FileSys.lstat (trash_dir ()))
+  handle e as OS.SysErr (msg, _) =>
+    if not strict orelse HolbuildFileUtil.missing_entry e then false
+    else die ("could not inspect toolchain trash " ^ trash_dir () ^ ": " ^ msg)
+
 (* Renames the entry out of hol-toolchains under a non-blocking mutation lease,
    so an interrupted GC never leaves a half-deleted entry in place and a
    surviving child of a crashed builder keeps the entry busy. *)
 fun retire_entry strict k =
-  let
-    val trash = Path.concat(trash_dir (), k ^ "." ^ HolbuildFileLock.current_pid_text ())
-    val _ = ensure_dir (trash_dir ())
-    val remove = remove_unlocked_tree strict
-    val _ = if path_exists trash then remove trash else ()
-    val script =
-      String.concatWith "\n"
-        ["exec 9>" ^ quote (mutation_lease_path k),
-         HolbuildProcessGroup.try_lease_lock (),
-         "status=$?",
-         "case $status in 0) ;; 1) exit 0 ;; *) exit \"$status\" ;; esac",
-         "mv " ^ quote (entry_dir_for_key k) ^ " " ^ quote trash]
-    val status = OS.Process.system ("/bin/sh -c " ^ quote script)
-  in
-    if not (OS.Process.isSuccess status) then
-      die ("could not remove HOL toolchain cache entry: " ^ entry_dir_for_key k)
-    else if path_exists trash then (remove trash; true)
-    else false
-  end
+  if trash_linked strict then false
+  else
+    let
+      val trash = Path.concat(trash_dir (), k ^ "." ^ HolbuildFileLock.current_pid_text ())
+      val _ = ensure_dir (trash_dir ())
+      val remove = remove_unlocked_tree strict
+      val _ = if path_exists trash then remove trash else ()
+      val script =
+        String.concatWith "\n"
+          ["exec 9>" ^ quote (mutation_lease_path k),
+           HolbuildProcessGroup.try_lease_lock (),
+           "status=$?",
+           "case $status in 0) ;; 1) exit 0 ;; *) exit \"$status\" ;; esac",
+           "mv " ^ quote (entry_dir_for_key k) ^ " " ^ quote trash]
+      val status = OS.Process.system ("/bin/sh -c " ^ quote script)
+    in
+      if not (OS.Process.isSuccess status) then
+        die ("could not remove HOL toolchain cache entry: " ^ entry_dir_for_key k)
+      else if path_exists trash then (remove trash; true)
+      else false
+    end
 
 datatype gc_outcome = GcKept | GcRemoved | GcBusy
 
@@ -1177,30 +1186,36 @@ fun with_try_lock path f =
         (f () before HolbuildFileLock.release lock)
         handle e => (HolbuildFileLock.release lock; raise e)
 
+(* With no cutoff, every entry no process leases is stale. *)
 fun gc_entry strict cutoff k =
-  (* fcntl locks never conflict within one process, so an entry this process
-     uses must be skipped explicitly. *)
-  if holds_usage_lease k orelse not (entry_stale cutoff k) then GcKept
-  else
-    case try_acquire_lock_path (lock_dir k) of
-        NONE => GcBusy
-      | SOME lock =>
-          let
-            val build_lock = ToolchainLock lock
-            fun sweep () =
-              (HolbuildFileUtil.write_text (lock_owner_path (lock_dir k)) (lock_owner_for "gc HOL toolchain");
-               with_try_lock (usage_lease_path k)
-                 (fn () =>
-                     if not (entry_stale cutoff k) then GcKept
-                     else if retire_entry strict k then GcRemoved
-                     else GcBusy))
-          in
-            (sweep () before release_lock build_lock)
-            handle e => (release_lock build_lock; raise e)
-          end
+  let
+    fun stale () = case cutoff of SOME time => entry_stale time k | NONE => true
+  in
+    (* fcntl locks never conflict within one process, so an entry this process
+       uses must be skipped explicitly. *)
+    if holds_usage_lease k orelse not (stale ()) then GcKept
+    else
+      case try_acquire_lock_path (lock_dir k) of
+          NONE => GcBusy
+        | SOME lock =>
+            let
+              val build_lock = ToolchainLock lock
+              fun sweep () =
+                (HolbuildFileUtil.write_text (lock_owner_path (lock_dir k)) (lock_owner_for "gc HOL toolchain");
+                 with_try_lock (usage_lease_path k)
+                   (fn () =>
+                       if not (stale ()) then GcKept
+                       else if retire_entry strict k then GcRemoved
+                       else GcBusy))
+            in
+              (sweep () before release_lock build_lock)
+              handle e => (release_lock build_lock; raise e)
+            end
+  end
 
 fun toolchain_trash strict =
-  List.map (fn name => Path.concat(trash_dir (), name)) (child_names strict (trash_dir ()))
+  if trash_linked strict then []
+  else List.map (fn name => Path.concat(trash_dir (), name)) (child_names strict (trash_dir ()))
 
 fun toolchain_keys strict = List.filter is_toolchain_key (child_names strict (toolchains_dir ()))
 

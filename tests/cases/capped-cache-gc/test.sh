@@ -153,17 +153,48 @@ result = capped_sweep(bounded_cache)
 assert result.returncode == 0 and not owned.exists(), result
 assert sentinel.read_text() == "outside the cache"
 
-# A marker name with no stem directly under the root names no family.
-stemless_cache = cache.parent / "stemless-marker"
-stemless = stemless_cache / "checkpoints" / ".deps" / "old.save"
-sparse_artifact(stemless, 2 << 30)
-siblings = [stemless_cache / "checkpoints.save", stemless_cache / "checkpoints.deps" / "kept"]
-for sibling in siblings:
-    sibling.parent.mkdir(parents=True, exist_ok=True)
-    sibling.write_text("outside the checkpoint root")
-result = capped_sweep(stemless_cache)
-assert result.returncode == 0 and not stemless.exists(), result
-assert all(sibling.read_text() == "outside the checkpoint root" for sibling in siblings)
+# A marker or loose artifact whose stem is empty, "." or ".." names no family.
+outside = "outside the checkpoint root"
+for marker in (".deps", "..deps", "...deps", "..meta", "...meta"):
+    stemless_cache = cache.parent / ("stemless" + marker)
+    checkpoints = stemless_cache / "checkpoints"
+    if marker.endswith(".deps"):
+        old = checkpoints / marker / "old.save"
+    else:
+        old = checkpoints / "old.save"
+        sparse_artifact(checkpoints / marker, 1)
+    sparse_artifact(old, 2 << 30)
+    young = checkpoints / "young.save"
+    sparse_artifact(young, 1, 2)
+    siblings = [stemless_cache / "checkpoints.save", stemless_cache / "checkpoints.deps" / "kept"]
+    for sibling in siblings:
+        sibling.parent.mkdir(parents=True, exist_ok=True)
+        sibling.write_text(outside)
+    result = capped_sweep(stemless_cache)
+    assert result.returncode == 0 and not old.exists() and young.is_file(), (marker, result)
+    assert all(sibling.read_text() == outside for sibling in siblings), marker
+    assert marker.endswith(".deps") or (checkpoints / marker).is_file(), marker
+
+# A linked toolchain trash belongs to another cache.
+linked_trash_cache = cache.parent / "linked-trash"
+foreign_trash = cache.parent / "foreign-trash"
+(foreign_trash / "retired").mkdir(parents=True)
+(foreign_trash / "retired" / "payload").write_text(outside)
+(linked_trash_cache / "hol-toolchains").mkdir(parents=True)
+(linked_trash_cache / "hol-toolchains" / ".trash").symlink_to(foreign_trash, target_is_directory=True)
+oversized_action(linked_trash_cache)
+result = capped_sweep(linked_trash_cache)
+assert result.returncode == 0 and (foreign_trash / "retired" / "payload").read_text() == outside, result
+
+# An explicit sweep needs no age to take an unleased toolchain.
+future_cache = cache.parent / "future-toolchain"
+future_toolchain = future_cache / "hol-toolchains" / ("b" * 64)
+sparse_artifact(future_toolchain / "payload", 2 << 30)
+last_used = future_toolchain / "last-used"
+last_used.write_text("")
+os.utime(last_used, (time.time() + 3 * 86400,) * 2)
+result = capped_sweep(future_cache)
+assert result.returncode == 0 and not future_toolchain.exists(), result
 
 replacement_cache = cache.parent / "interrupted-replacement"
 original = replacement_cache / "checkpoints" / "old.save"
