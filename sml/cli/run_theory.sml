@@ -318,6 +318,11 @@ local
       val _ = Base.speculative_module_cache := null late_nodes
       val _ = Cache.scratch_input_paths := scratch
       val _ = Cache.tool_cache_dir := tool_cache
+      fun drop_cached text =
+        ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Rejected key text)
+      fun drop_rejected text =
+        if isSome (LocalBuild.cached_parent_rejection dat_cache plan node key text) then drop_cached text
+        else ()
       fun publish stage generated_metadata =
         let
           val _ = check ()
@@ -325,6 +330,7 @@ local
           val {sig_path, sml_path, data_path, ...} = Base.theory_outputs node
           val dat_parents = Actions.read_dat_parents data_path
           val _ = verify_parents node data_path
+          val _ = if null late then () else Option.app drop_rejected (HolbuildCache.get_action cache key)
           val extras = map (fn name => (name, Base.staged_extra_output_path stage name))
                            (Base.source_extra_output_declarations plan node)
           val published =
@@ -573,30 +579,27 @@ local
           val _ = if check_only then () else Base.remove_file (Cache.metadata_path project node)
           (* An entry that names a fixed .dat path or whose parents differ or cannot be
              read fails every retry; drop it and rebuild, as the local build does. *)
-          fun drop text =
-            (ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Rejected key text); Cache.CacheMiss)
-          fun miss text =
-            if isSome (LocalBuild.cached_parent_rejection dat_cache plan node key text) then drop text
-            else Cache.CacheMiss
           val restored =
             case if check_only orelse not (null late) then NONE else HolbuildCache.get_action cache key of
                 NONE => Cache.CacheMiss
               | SOME existing =>
-                  if forced then miss existing
+                  if forced then (drop_rejected existing; Cache.CacheMiss)
                   else
                     (case materialize node policy of
                          hit as Cache.CacheRestored {manifest_text, ...} =>
                            if isSome (LocalBuild.parent_rejection dat_cache plan node (#data_path (Base.theory_outputs node)))
-                           then drop manifest_text
+                           then (drop_cached manifest_text; Cache.CacheMiss)
                            else hit
-                       | Cache.CacheMiss => miss existing)
-                    handle Cache.NonportableTheorySml _ => drop existing
+                       | Cache.CacheMiss => (drop_rejected existing; Cache.CacheMiss))
+                    handle Cache.NonportableTheorySml _ => (drop_cached existing; Cache.CacheMiss)
           fun build () =
             if pipelined then
               let
                 fun fallback e =
-                  if List.exists is_late theory_deps then raise e
-                  else (check (); plain ())
+                  (check ();
+                   if List.exists is_late theory_deps then
+                     raise LocalBuild.AheadAbandoned ("speculative run failed: " ^ Schedule.build_error_message e)
+                   else plain ())
               in speculative () handle e as Base.Error _ => fallback e
                                      | e as Base.ErrorWithDebugArtifacts _ => fallback e end
             else plain ()

@@ -212,9 +212,11 @@ and an
 .B outline_key
 when the outline is in the local cache.
 A run that loaded an outline checks it against the final export before
-publishing. A mismatch emits
+publishing. A mismatch or a failed speculative build with late dependencies emits
 .B abandoned
-and gives exit status 3.
+and gives exit status 3. The controller can retry without
+.B \-\-late\-parent
+once the final parent records are available.
 .PP
 .B deps_loaded
 reports when HOL has loaded the dependencies, or when the final result is

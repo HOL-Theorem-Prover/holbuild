@@ -571,6 +571,21 @@ code, events, details = streamed("OrderedTheory", ordered["input_key"], "--late-
                                 early=(final_parent,), react=miss)
 assert code == 0 and event_types(events)[-1] == "outputs", (events, details)
 assert "Parent" not in {entry["name"] for entry in events[-1]["cutoff"]["dat_parents"]}
+if ordered["pipeline"]:
+    ordered_script.write_text(ordered_script.read_text().replace("val _ = export_theory ();", """Theorem writes_rewrites: T
+Proof
+  (fn g => (BasicProvers.export_rewrites ["ordered"]; ALL_TAC g)) >> ACCEPT_TAC TRUTH
+QED
+val _ = export_theory ();
+"""))
+    changed = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "OrderedTheory"]))["nodes"][-1]
+    ordered_key = changed["input_key"]
+    code, events, details = streamed("OrderedTheory", ordered_key, "--late-parent", "ParentTheory",
+                                    early=(final_parent,), react=miss)
+    assert code == 3 and "outline_ready" in event_types(events), (events, details)
+    assert event_types(events)[-1] == "abandoned" and "verdict" not in event_types(events), events
+    assert not (cache / "actions" / ordered_key / "manifest").exists()
+    assert run("OrderedTheory", ordered_key)[-1]["type"] == "outputs"
 config.write_text(original_config)
 ordered_script.unlink()
 
@@ -699,4 +714,13 @@ forced = run("NondetChildTheory", nondet["NondetChildTheory"], "--force=theory")
 assert forced[-1]["type"] == "outputs", forced
 assert forced[-1]["manifest_sha256"] == hashlib.sha256(child_manifest.read_bytes()).hexdigest()
 assert forced[-1]["manifest_sha256"] != hashlib.sha256(stale_child).hexdigest()
+
+stale_child = child_manifest.read_bytes()
+rebuilt = subprocess.run([*base, "build", "--force", "NondetTheory"], capture_output=True, text=True, timeout=120)
+assert rebuilt.returncode == 0, rebuilt
+code, events, details = streamed("NondetChildTheory", nondet["NondetChildTheory"], "--late-parent", "NondetTheory",
+                                early=(("parent_final", {"input_key": nondet["NondetTheory"]}),), react=miss)
+assert code == 0 and events[-1]["type"] == "outputs", (events, details)
+assert events[-1]["manifest_sha256"] == hashlib.sha256(child_manifest.read_bytes()).hexdigest()
+assert child_manifest.read_bytes() != stale_child
 PY
