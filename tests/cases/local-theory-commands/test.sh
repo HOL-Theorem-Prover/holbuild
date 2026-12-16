@@ -221,8 +221,8 @@ def args(target, key, *extra):
     return [*base, "run-theory", *run_flags, "--holdir", holdir, "--target", target,
             "--input-key", key, "--event-fd", "1", *extra]
 
-def run(target, key, *extra, expected=0):
-    result = subprocess.run(args(target, key, *extra), capture_output=True, text=True, timeout=30)
+def run(target, key, *extra, expected=0, env=None):
+    result = subprocess.run(args(target, key, *extra), capture_output=True, text=True, timeout=30, env=env)
     assert result.returncode == expected, (result.returncode, result.stdout, result.stderr)
     return [json.loads(line) for line in result.stdout.splitlines()]
 
@@ -403,6 +403,7 @@ val _ = holbuild_extra_deps ["../data/edit-input"];
 val _ = new_theory "Edit";
 val edit_input = let val input = TextIO.openIn "../data/edit-input"
                  in TextIO.inputAll input before TextIO.closeIn input end;
+val edit_aux = map OS.Process.getEnv ["HOLBUILD_TOOL_CACHE_DIR", "HOLBUILD_SCRATCH_INPUT"];
 Theorem initial: parent
 Proof
   ACCEPT_TAC parent_true
@@ -432,6 +433,39 @@ result = subprocess.run(args("EditTheory", edit["input_key"], marked, "--probe-p
                              "--probe-script", str(probe)), capture_output=True, text=True, timeout=30)
 assert result.returncode == 0 and "loaded saved goals" in result.stderr, result
 assert [json.loads(line)["type"] for line in result.stdout.splitlines()] == ["verdict"], result
+
+aux_dir = temp / "probe-tools"
+aux_dir.mkdir()
+aux_file = aux_dir / "message"
+aux_file.write_text("tool cache")
+scratch_file = temp / "probe-scratch"
+scratch_file.write_text("scratch input")
+aux_flags = ("--tool-cache-dir", str(aux_dir), "--scratch-input", str(scratch_file))
+ambient_aux = dict(os.environ, HOLBUILD_TOOL_CACHE_DIR=str(temp / "unused-tools"),
+                   HOLBUILD_SCRATCH_INPUT=str(temp / "unused-scratch"))
+with_aux = run("EditTheory", edit["input_key"], marked, "--force=theory", *aux_flags, env=ambient_aux)
+aux_point, = [handle for event in with_aux if event["type"] == "verdict"
+             for handle in event["probe_points"] if "\tstate=saved" in handle]
+aux_probe = ("--probe-point", aux_point, "--probe-script", str(probe))
+probe.write_text(f"""val paths = map OS.Process.getEnv ["HOLBUILD_TOOL_CACHE_DIR", "HOLBUILD_SCRATCH_INPUT"];
+val [SOME "{aux_dir}", SOME "{scratch_file}"] = paths;
+val true = paths = edit_aux;
+""")
+assert run("EditTheory", edit["input_key"], marked, *aux_flags, *aux_probe, env=ambient_aux)[-1]["ok"]
+for path in (aux_file, scratch_file):
+    old_content = path.read_text()
+    path.write_text("changed")
+    run("EditTheory", edit["input_key"], marked, *aux_flags, *aux_probe, expected=4, env=ambient_aux)
+    path.write_text(old_content)
+
+without_aux = run("EditTheory", edit["input_key"], marked, "--force=theory", env=ambient_aux)
+plain_point, = [handle for event in without_aux if event["type"] == "verdict"
+                for handle in event["probe_points"] if "\tstate=saved" in handle]
+probe.write_text("""val [NONE, NONE] = edit_aux;
+val [NONE, NONE] = map OS.Process.getEnv ["HOLBUILD_TOOL_CACHE_DIR", "HOLBUILD_SCRATCH_INPUT"];
+""")
+assert run("EditTheory", edit["input_key"], marked, "--probe-point", plain_point,
+           "--probe-script", str(probe), env=ambient_aux)[-1]["ok"]
 edit_input.write_text("changed")
 changed_input = plan_theory("EditTheory", marked)
 assert changed_input["input_key"] != edit["input_key"]
@@ -461,38 +495,67 @@ edit_script.unlink()
 
 if sys.platform == "linux":
     gate = temp / "export-gate"
+    saved_gate = temp / "saved-export-gate"
     os.mkfifo(gate)
+    export_lib = Path("src/ExportGateLib.sml")
+    export_lib.write_text(f"""structure ExportGateLib = struct
+fun wait path = if OS.FileSys.access (path, [])
+                then TextIO.closeIn (TextIO.openIn path) else ();
+val _ = Theory.register_hook ("preloaded export gate", fn TheoryDelta.ExportTheory "ExportGate" =>
+  wait "{gate}" | _ => ());
+end
+""")
     export_script = Path("src/ExportGateScript.sml")
     export_script.write_text(f"""open HolKernel Parse boolLib bossLib;
 val _ = new_theory "ExportGate";
+val _ = Theory.register_hook ("saved export gate", fn TheoryDelta.ExportTheory "ExportGate" =>
+  ExportGateLib.wait "{saved_gate}" | _ => ());
 Theorem verified: T
 Proof
   simp[]
 QED
-val _ = Theory.register_hook ("test export gate", fn TheoryDelta.ExportTheory "ExportGate" =>
-  TextIO.closeIn (TextIO.openIn "{gate}") | _ => ());
+Theorem revised: T
+Proof
+  simp[]
+QED
 val _ = Theory.export_theory ();
 """)
     target = "ExportGateTheory"
-    export = plan_theory(target, *flags)
-    action_dir = cache / "actions" / export["input_key"]
+    export = plan_theory(target, marked)
+    export_sha = hashlib.sha256(export_script.read_bytes()).hexdigest()
+    active_gate = gate
+
     def release_export(event, _send):
         if event["type"] == "verdict":
-            assert event["ok"] and not action_dir.exists(), event
-            assert not Path(export["stem"] + ".dat").exists()
-            gate.open("w").close()
+            assert event["ok"] and not (cache / "actions" / export["input_key"]).exists(), event
+            if active_gate == gate:
+                assert not Path(export["stem"] + ".dat").exists()
+            active_gate.open("w").close()
 
-    code, events, log = streamed(target, export["input_key"], "--force=theory", react=release_export)
+    code, events, log = streamed(target, export["input_key"], marked, react=release_export)
     assert code == 0 and [event["type"] for event in events] == ["deps_loaded", "verdict", "outputs"], (events, log)
 
+    gate.unlink()
+    os.mkfifo(saved_gate)
+    active_gate = saved_gate
     export_script.write_text(export_script.read_text().replace(
-        f'TextIO.closeIn (TextIO.openIn "{gate}")', 'raise Fail "test export failed"'))
+        "Theorem revised: T\nProof\n  simp[]", "Theorem revised: T\nProof\n  ACCEPT_TAC TRUTH"))
+    export = plan_theory(target, marked)
+    code, events, log = streamed(target, export["input_key"], marked, "--edit-base-sha", export_sha,
+                                 react=release_export)
+    assert code == 0 and [event["type"] for event in events] == ["deps_loaded", "verdict", "outputs"], (events, log)
+    assert events[1]["resume_kind"] == "context", events
+
+    saved_gate.unlink()
+    export_lib.write_text(export_lib.read_text().replace(
+        f'wait "{gate}"', 'raise Fail "test export failed"'))
     export = plan_theory(target, *flags)
     events = run(target, export["input_key"], expected=3)
     assert [event["type"] for event in events] == ["deps_loaded", "verdict", "failed"], events
     assert events[1]["ok"] and "test export failed" in events[2]["detail"], events
 
     export_script.unlink()
+    export_lib.unlink()
 
 sig_hash = next(line.split()[2].decode() for line in manifest.splitlines() if line.startswith(b"blob sig "))
 changed_sig = (cache / "blobs" / sig_hash).read_bytes() + b"\n(* different final signature *)\n"

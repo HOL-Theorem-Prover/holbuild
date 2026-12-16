@@ -418,7 +418,7 @@ fun tree_digest dir =
    as this is the same. *)
 fun probe_inputs tc (action : Base.theory_action) =
   String.concatWith ","
-    (Base.exact_toolchain_key tc :: FS.fullPath (#holdir tc) ::
+    ("holbuild-probe-inputs-v1" :: Base.exact_toolchain_key tc :: FS.fullPath (#holdir tc) ::
      Option.getOpt (#inputs_key action, "") ::
      Option.getOpt (!TheoryCache.tool_cache_name, "") ::
      String.concatWith ";" (case !TheoryCache.tool_cache_dir of SOME dir => tree_digest dir | NONE => []) ::
@@ -429,7 +429,7 @@ val probe_lease_env = "HOLBUILD_PROBE_LEASE"
 (* HOME is the host's own only where the action runs in a private home. *)
 fun probe_plumbing () =
   ["TMPDIR=", "TMP=", "TEMP=", "PWD=", "OLDPWD=", "_=", "HOLBUILD_ACTION_ROOT=",
-   "HOLBUILD_TOOL_CACHE_DIR=", "HOLBUILD_SCRATCH_INPUT=", "HOLBUILD_EARLY_FAILURE=",
+   TheoryCache.tool_cache_env ^ "=", TheoryCache.scratch_input_env ^ "=", "HOLBUILD_EARLY_FAILURE=",
    "HOLBUILD_SOURCE_LOAD_CONTEXT=", Base.report_missing_loads_env ^ "=", probe_lease_env ^ "="] @
   (if HolbuildActionSandbox.active () then ["HOME="] else []) @
   HolbuildPlanRecord.execution_env_prefixes

@@ -168,6 +168,19 @@ val scratch_input_files : string list ref = ref []
 val scratch_input_bindings : (string * string) list ref = ref []
 val scratch_input_paths : string list ref = ref []
 
+val tool_cache_env = "HOLBUILD_TOOL_CACHE_DIR"
+val scratch_input_env = "HOLBUILD_SCRATCH_INPUT"
+
+fun theory_input_env {tools, scratch} =
+  let
+    fun unset name = if isSome (OS.Process.getEnv name) then ["-u", name] else []
+  in
+    (if isSome tools then [] else unset tool_cache_env) @
+    (if null scratch then unset scratch_input_env else []) @
+    (case tools of SOME dir => [tool_cache_env ^ "=" ^ dir] | NONE => []) @
+    (if null scratch then [] else [scratch_input_env ^ "=" ^ String.concatWith ":" scratch])
+  end
+
 fun source_load_context policy_target start =
   (if policy_target then "target-" else "nontarget-") ^ start
 
@@ -220,10 +233,7 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
           else ["-u", failure_env]
         val tool_env =
           clear_failure @
-          (case tools of SOME dir => ["HOLBUILD_TOOL_CACHE_DIR=" ^ dir] | NONE => []) @
-          (case scratch of
-               [] => []
-             | paths => ["HOLBUILD_SCRATCH_INPUT=" ^ String.concatWith ":" paths]) @
+          theory_input_env {tools = tools, scratch = scratch} @
           (if Base.timing_source_loads ()
            then ["HOLBUILD_TIMING_SOURCE_LOADS=1", "HOLBUILD_SOURCE_LOAD_CONTEXT=" ^ load_context]
            else []) @

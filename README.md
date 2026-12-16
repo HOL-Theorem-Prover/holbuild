@@ -494,6 +494,8 @@ the handle from `verdict.probe_points` to `--probe-point` together with
 `--probe-script FILE`. The script output streams to stderr. If the saved
 state's inputs no longer match the current run, the command exits with
 status 4 before executing the probe script.
+Pass the same tool cache and scratch inputs with `--tool-cache-dir`
+and `--scratch-input` when probing a run that used them.
 Edit and probe requests with late parents wait for those parents' final
 outputs before starting HOL.
 

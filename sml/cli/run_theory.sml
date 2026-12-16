@@ -466,7 +466,8 @@ local
                      "val _ = TextIO.closeOut (TextIO.openOut " ^ Toolchain.sml_string ready ^ ");\n" ^
                      "val _ = QUse.use " ^ Toolchain.sml_string script ^ ";\n" ^
                      "val _ = if QUse.hadError () then OS.Process.exit OS.Process.failure else ();\n")
-                  val argv = ["env", Base.statement_error_env ^ "=1"] @
+                  val argv = ["env"] @ Cache.theory_input_env {tools = tool_cache, scratch = scratch} @
+                    [Base.statement_error_env ^ "=1"] @
                     Toolchain.theory_run_argv tc @ ["--noconfig", "--holstate", base, boot]
                   val log = TextIO.openOut output
                   fun stream text =

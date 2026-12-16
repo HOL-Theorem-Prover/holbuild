@@ -1095,10 +1095,17 @@ fun write_theory_script_start verdict_target time_declarations path source_file 
     (case verdict_target of
          NONE => []
        | SOME name =>
-           ["val _ = ignore (Listener.remove_listener Theory.delta_hook \"holbuild verdict\");",
-            "val _ = Theory.register_hook (\"holbuild verdict\", fn TheoryDelta.ExportTheory name => " ^
+           (* HOL calls listeners oldest first. Move the other hooks back in
+              their original order after registering the verdict hook. *)
+           ["val _ = let",
+            "  val hooks = Theory.delta_hook",
+            "  val _ = Listener.remove_listener hooks \"holbuild verdict\"",
+            "  val earlier = List.rev (Listener.listeners hooks)",
+            "  val _ = Theory.register_hook (\"holbuild verdict\", fn TheoryDelta.ExportTheory name => " ^
             "if name = " ^ HolbuildToolchain.sml_string name ^
-            " then (" ^ verdict_if_pending ^ ") else () | _ => ());"]) @
+            " then (" ^ verdict_if_pending ^ ") else () | _ => ())",
+            "in List.app (fn entry as (key, _) =>",
+            "  (ignore (Listener.remove_listener hooks key); Theory.register_hook entry)) earlier end;"]) @
     (if !mark_deps_loaded then
        ["val _ = TextIO.closeOut (TextIO.openOut " ^ HolbuildToolchain.sml_string deps_loaded_marker ^ ");"]
      else []) @
