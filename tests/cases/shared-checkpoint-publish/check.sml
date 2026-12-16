@@ -48,7 +48,7 @@ val _ = assert "heap upload" (RC.publish_hashed_blob cache {hash = heap, src = d
 val heap_manifest = SharedCheckpoints.shared_manifest "holbuild-shared-heap-v1" NONE [("heap", heap, "")];
 val _ = ignore (RC.publish_action cache {key = "heap", text = heap_manifest});
 fun restored missing : SharedCheckpoints.shared_restore =
-  {heap = SOME heap, files = [], stale = [], missing = missing, poisoned = NONE, entry = SOME heap_manifest, prefix = NONE};
+  {heap = SOME heap, files = [], stale = [], missing = missing, poisoned = NONE, entry = SOME heap_manifest, prefix = NONE, staged = false};
 (* Reproduce has_blob=true for a blob a previous restore found missing. *)
 val _ = if failing then RC.remember_blob cache {sha256 = bad, size = Position.toString (OS.FileSys.fileSize (path 12 ^ ".ok"))} else ();
 fun checkpoint name =

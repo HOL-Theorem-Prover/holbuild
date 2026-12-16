@@ -46,5 +46,5 @@ val _ = HolbuildBuildExecTheoryActions.captured_deps_heap := SOME (HolbuildHash.
 val _ = Base.ensure_dir (tree ^ "/modules");
 val _ = HolbuildBuildExecTheoryActions.captured_heap_modules := SOME {dir = tree ^ "/modules", modules = []};
 val verdict = SharedCheckpoints.publish_shared_checkpoints acquire_record (RC.remote url) ctx
-  {heap = NONE, files = [], stale = [], missing = [], poisoned = NONE, entry = NONE, prefix = NONE} NONE false SharedCheckpoints.PublishNow;
+  {heap = NONE, files = [], stale = [], missing = [], poisoned = NONE, entry = NONE, prefix = NONE, staged = false} NONE false SharedCheckpoints.PublishNow;
 val _ = SharedCheckpoints.shared_heap_line "publish" (#theory ctx) (#heap_key ctx) verdict;
