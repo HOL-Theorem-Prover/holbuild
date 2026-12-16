@@ -6,8 +6,12 @@
    tactic_start in the script. plan_json turns it into the worker's tree
    (tactic/list leaves and select blocks); flatten lists the executable
    leaves for hashing. Cache entries are keyed by (file, theorem) and hold
-   the prefix hash of the script up to each leaf's start, so an edit after
-   the theorem keeps every step cached and an edit above it clears them. *)
+   the prefix hash of the script up to each leaf's stop (including the
+   step's tactic text), so an edit after the theorem keeps every step cached,
+   an in-place tactic edit invalidates that step, and an edit above clears
+   them. Each entry also stores the prefix hash up to its last leaf's stop
+   (or the theorem's tactic start when it has no leaves), which is what
+   status_of checks so an edit below a theorem keeps its status. *)
 
 structure HolbuildMcpFileStates =
 struct
@@ -145,17 +149,112 @@ fun flatten {tactic_start, steps} =
             let val (j, entries) =
                   go_list (i + 1) (path @ [HolbuildProofIr.PathSelect]) 0 body
             in (j + 1, entries) end
-        | _ => (i + 1, [])
+        | HolbuildProofIr.StepEach {body, ...} =>
+            let val (j, entries) =
+                  go_list (i + 1) (path @ [HolbuildProofIr.PathEach 0]) 0 body
+            in (j + 1, entries) end
+        | HolbuildProofIr.StepCases {cases, ...} =>
+            let
+              fun loop _ j entries [] = (j, entries)
+                | loop n j entries (body :: rest) =
+                    let val (k, body_entries) =
+                          go_list (j + 1) (path @ [HolbuildProofIr.PathCase n]) 0 body
+                    in loop (n + 1) k (entries @ body_entries) rest end
+              val (j, entries) = loop 1 (i + 1) [] cases
+            in (j + 1, entries) end
+        | HolbuildProofIr.StepChoice {alternatives, ...} =>
+            let
+              fun loop _ j entries [] = (j, entries)
+                | loop n j entries (body :: rest) =
+                    let val (k, body_entries) =
+                          go_list (j + 1) (path @ [HolbuildProofIr.PathAlternative n]) 0 body
+                    in loop (n + 1) k (entries @ body_entries) rest end
+              val (j, entries) = loop 1 (i + 1) [] alternatives
+            in (j + 1, entries) end
+        | HolbuildProofIr.StepRepeat {body, ...} =>
+            let val (j, entries) =
+                  go_list (i + 1) (path @ [HolbuildProofIr.PathRepeat 0]) 0 body
+            in (j + 1, entries) end
+        | HolbuildProofIr.StepTry {body, ...} =>
+            let val (j, entries) =
+                  go_list (i + 1) (path @ [HolbuildProofIr.PathTry]) 0 body
+            in (j + 1, entries) end
   in
     #2 (go_list 0 [] 0 steps)
   end
 
-(* Prefix hashes of the script text at each leaf's start offset. *)
+(* Pointer to the worker state before one leaf's tactic, attached to the
+   script text it was positioned in. *)
+type state_ref =
+  {worker_state : string, theorem : string, step_index : int, text_hash : string}
+
+(* Position a line and optional 1-based column in a script at the state
+   before the nearest leaf of theorem's plan. The record carries everything
+   the supervisor knows about the session and file: the script text, the
+   theorem name, its tactic_start, the flattened plan leaves, the worker's
+   state_ids in leaf order, the line and column, and the file's text hash. *)
+fun position_state
+  {text, theorem, tactic_start, leaves, state_ids, line, col, text_hash} =
+  let
+    val _ = tactic_start
+    fun line_bounds l =
+      if l < 1 then NONE
+      else
+        let
+          val n = size text
+          fun find i current start =
+            if i >= n then
+              if current = l then SOME (start, i - start) else NONE
+            else if String.sub (text, i) = #"\n" then
+              if current = l then SOME (start, i - start)
+              else find (i + 1) (current + 1) (i + 1)
+            else find (i + 1) current start
+        in find 0 1 0 end
+    fun line_position (line_start, line_len) col_opt =
+      let
+        fun clamp offset = Int.max (0, Int.min (line_len, offset))
+        fun skip i = if i < line_len andalso Char.isSpace (String.sub (text, line_start + i))
+                     then skip (i + 1) else i
+        val offset = case col_opt of
+                         SOME c => clamp (c - 1)
+                       | NONE => skip 0
+      in line_start + offset end
+    fun pick_leaf pos =
+      let
+        fun distance (l : leaf) =
+          if pos < #start l then #start l - pos
+          else if pos > #stop l then pos - #stop l
+          else 0
+        fun loop i best best_distance [] = best
+          | loop i best best_distance (l :: rest) =
+              let val d = distance l in
+                if best = NONE orelse d < best_distance
+                then loop (i + 1) (SOME (i, l)) d rest
+                else loop (i + 1) best best_distance rest
+              end
+      in loop 0 NONE 0 leaves end
+    fun nth_opt xs i =
+      if i < 0 orelse i >= length xs then NONE else SOME (List.nth (xs, i))
+  in
+    case line_bounds line of
+        NONE => NONE
+      | SOME bounds =>
+          (case pick_leaf (line_position bounds col) of
+               NONE => NONE
+             | SOME (flat_pos, l) =>
+                 (case nth_opt state_ids flat_pos of
+                      NONE => NONE
+                    | SOME state_id =>
+                        SOME {worker_state = state_id, theorem = theorem,
+                              step_index = #index l, text_hash = text_hash}))
+  end
+
+(* Prefix hashes of the script text at each leaf's stop offset. *)
 fun leaf_hashes (text, (leaves : leaf list)) =
-  if List.exists (fn (l : leaf) => #start l < 0 orelse #start l > size text) leaves then []
+  if List.exists (fn (l : leaf) => #stop l < 0 orelse #stop l > size text) leaves then []
   else
     let
-      val positions = map #start leaves
+      val positions = map #stop leaves
       val hashes = HolbuildHash.prefix_sha256s text positions
     in
       ListPair.zip (map #path leaves, hashes)
@@ -164,6 +263,7 @@ fun leaf_hashes (text, (leaves : leaf list)) =
 type cache_entry =
   {file : string, theorem : string, file_hash : string, text_hash : string,
    status : string, leaf_hashes : (string * string) list,
+   region_end : int, region_hash : string,
    fields : (string * JSON.value) list}
 
 val cache : cache_entry list ref = ref []
@@ -194,15 +294,21 @@ fun lookup {file, theorem, text, leaves} =
            answer = if whole then SOME (#fields entry) else NONE}
         end
 
-fun store {file, theorem, file_hash, text_hash, text, leaves, fields} =
+fun store {file, theorem, file_hash, text_hash, tactic_start, text, leaves, fields} =
   let
     val status =
       case List.find (fn (key, _) => key = "status") fields of
           SOME (_, JSON.STRING s) => s
         | _ => "not_checked"
+    val region_end =
+      List.foldl (fn (l, best) => Int.max (#stop l, best)) tactic_start leaves
+    val region_hash =
+      if region_end < 0 orelse region_end > size text then ""
+      else (hd (HolbuildHash.prefix_sha256s text [region_end])) handle _ => ""
     val entry : cache_entry =
       {file = file, theorem = theorem, file_hash = file_hash, text_hash = text_hash,
-       status = status, leaf_hashes = leaf_hashes (text, leaves), fields = fields}
+       status = status, leaf_hashes = leaf_hashes (text, leaves),
+       region_end = region_end, region_hash = region_hash, fields = fields}
     val kept = List.filter (fn e => not (#file e = file andalso #theorem e = theorem)) (!cache)
     val entries = entry :: kept
   in
@@ -210,9 +316,20 @@ fun store {file, theorem, file_hash, text_hash, text, leaves, fields} =
               then List.take (entries, cache_limit) else entries)
   end
 
-fun status_of {file, theorem, file_hash} =
+fun status_of {file, theorem, text} =
   case find_entry (file, theorem) of
-      SOME entry => if #file_hash entry = file_hash then SOME (#status entry) else NONE
+      SOME entry =>
+        let
+          val end_pos = #region_end entry
+          val stored = #region_hash entry
+          fun current_hash () =
+            if stored = "" orelse end_pos < 0 orelse end_pos > size text then NONE
+            else (SOME (hd (HolbuildHash.prefix_sha256s text [end_pos]))) handle _ => NONE
+        in
+          case current_hash () of
+              SOME h => if h = stored then SOME (#status entry) else NONE
+            | NONE => NONE
+        end
     | NONE => NONE
 
 end

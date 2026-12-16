@@ -16,8 +16,6 @@ structure Json = HolbuildMcpJson
    plan_hook; commands.sml installs the hook, which is why this module needs
    no compile-time reference to HolbuildCliExecutionPlan. The hook is lazy:
    nothing is loaded unless plan_for is called. *)
-type plan_step = {index : int, path : string, text : string, start : int, stop : int}
-
 (* theorem and statement as written in the script; tactic_start is the file
    offset of the theorem's tactic text, which every IR step span is relative
    to; steps are the raw analyser IR nodes. *)
@@ -28,82 +26,6 @@ val plan_hook : ({file : string, theorem : string} -> plan option) ref =
   ref (fn _ => NONE)
 
 fun plan_for args = (!plan_hook) args
-
-(* Flatten the raw IR to its executable leaf tactics in application order.
-   Paths follow proof_runtime's path_text convention: components joined by
-   "/", with PathStep n 0-based within its containing block, PathCase and
-   PathAlternative 1-based and PathEach/PathRepeat iteration 0 for the static
-   body. Each step's index is the 0-based display line index the execution
-   plan prints with format_index (structure lines such as each/cases/end are
-   counted). start and stop are absolute file offsets (tactic_start plus the
-   IR span, which is relative to the theorem's tactic_text). *)
-fun flatten_plan ({tactic_start, steps, ...} : plan) =
-  let
-    fun component_text component =
-      case component of
-          HolbuildProofIr.PathStep n => "step:" ^ Int.toString n
-        | HolbuildProofIr.PathEach n => "each:" ^ Int.toString n
-        | HolbuildProofIr.PathSelect => "select"
-        | HolbuildProofIr.PathCase n => "case:" ^ Int.toString n
-        | HolbuildProofIr.PathAlternative n => "alternative:" ^ Int.toString n
-        | HolbuildProofIr.PathTry => "try"
-        | HolbuildProofIr.PathRepeat n => "repeat:" ^ Int.toString n
-    fun path_text path = String.concatWith "/" (map component_text path)
-    fun leaf i path program start_pos end_pos =
-      {index = i, path = path_text path, text = program,
-       start = tactic_start + start_pos, stop = tactic_start + end_pos}
-    fun go_list i path k steps =
-      case steps of
-          [] => (i, [])
-        | step :: rest =>
-            let
-              val item_path = path @ [HolbuildProofIr.PathStep k]
-              val (i', entries) = go_one i item_path step
-              val (i'', rest_entries) = go_list i' path (k + 1) rest
-            in (i'', entries @ rest_entries) end
-    and go_one i path step =
-      case step of
-          HolbuildProofIr.StepTactic {start_pos, end_pos, program, ...} =>
-            (i + 1, [leaf i path program start_pos end_pos])
-        | HolbuildProofIr.StepList {start_pos, end_pos, program, ...} =>
-            (i + 1, [leaf i path program start_pos end_pos])
-        | HolbuildProofIr.StepEach {body, ...} =>
-            let val (j, entries) =
-                  go_list (i + 1) (path @ [HolbuildProofIr.PathEach 0]) 0 body
-            in (j + 1, entries) end
-        | HolbuildProofIr.StepSelect {body, ...} =>
-            let val (j, entries) =
-                  go_list (i + 1) (path @ [HolbuildProofIr.PathSelect]) 0 body
-            in (j + 1, entries) end
-        | HolbuildProofIr.StepCases {cases, ...} =>
-            let
-              fun loop _ j entries [] = (j, entries)
-                | loop n j entries (body :: rest) =
-                    let val (k, body_entries) =
-                          go_list (j + 1) (path @ [HolbuildProofIr.PathCase n]) 0 body
-                    in loop (n + 1) k (entries @ body_entries) rest end
-              val (j, entries) = loop 1 (i + 1) [] cases
-            in (j + 1, entries) end
-        | HolbuildProofIr.StepChoice {alternatives, ...} =>
-            let
-              fun loop _ j entries [] = (j, entries)
-                | loop n j entries (body :: rest) =
-                    let val (k, body_entries) =
-                          go_list (j + 1) (path @ [HolbuildProofIr.PathAlternative n]) 0 body
-                    in loop (n + 1) k (entries @ body_entries) rest end
-              val (j, entries) = loop 1 (i + 1) [] alternatives
-            in (j + 1, entries) end
-        | HolbuildProofIr.StepRepeat {body, ...} =>
-            let val (j, entries) =
-                  go_list (i + 1) (path @ [HolbuildProofIr.PathRepeat 0]) 0 body
-            in (j + 1, entries) end
-        | HolbuildProofIr.StepTry {body, ...} =>
-            let val (j, entries) =
-                  go_list (i + 1) (path @ [HolbuildProofIr.PathTry]) 0 body
-            in (j + 1, entries) end
-  in
-    #2 (go_list 0 [] 0 steps)
-  end
 
 val protocol_version = "2025-06-18"
 val server_version = "1"
@@ -208,10 +130,15 @@ fun script_theory text path =
 
 type session =
   {id : string, script : string, theory : string, opens : string list,
+   open_text : string,
    child : Process.child, channel : Process.channel, stamp : string ref,
    states : (string list) ref}
 
 val sessions : session list ref = ref []
+(* File tool sessions, keyed by canonical script path. User sessions made
+   by hol_open_session stay separate so their stamp/scope behaviour is
+   untouched by the file tools. *)
+val file_sessions : (string * string) list ref = ref []
 val next_session = ref 0
 
 (* The effective configuration, set by serve before the protocol loop runs. *)
@@ -401,6 +328,7 @@ fun open_session args =
                     let
                       val id = "ses" ^ Int.toString (!next_session)
                       val session = ({id = id, script = path, theory = theory, opens = opens,
+                                      open_text = text,
                                       child = child, channel = channel, stamp = ref (stamp_of path),
                                       states = ref []} : session)
                     in
@@ -648,19 +576,23 @@ fun sync_tool args =
                      ("stamp", JSON.STRING now)]))
                 end)
 
+fun stop_session ({id, child, channel, ...} : session) =
+  let
+    val _ = Process.close_channel channel
+    val _ = Process.stop (child, 2000)
+    val _ = sessions := List.filter (fn ({id = key, ...} : session) => key <> id) (!sessions)
+    val _ = file_sessions := List.filter (fn (_, sid) => sid <> id) (!file_sessions)
+  in () end
+
 fun release_tool args =
   case string_arg args "session" of
       NONE => error_result "a session is needed"
     | SOME id =>
         (case find_session id of
              NONE => error_result ("no session " ^ id)
-           | SOME ({child, channel, ...} : session) =>
-               let
-                 val _ = Process.close_channel channel
-                 val _ = Process.stop (child, 2000)
-                 val _ = sessions := List.filter (fn ({id = key, ...} : session) => key <> id) (!sessions)
-               in
-                 text_result (Json.encode (JSON.OBJECT [("session", JSON.STRING id),
+           | SOME s =>
+               let val _ = stop_session s
+               in text_result (Json.encode (JSON.OBJECT [("session", JSON.STRING id),
                                                         ("released", JSON.BOOL true)]))
                end)
 
@@ -679,23 +611,37 @@ fun result_error_text result =
            | _ => "the worker session could not be started")
     | _ => "the worker session could not be started"
 
-fun file_session path : session option * string =
+fun prefix_same (current, opened, n) =
+  n >= 0 andalso size current >= n andalso size opened >= n andalso
+  String.substring (opened, 0, n) = String.substring (current, 0, n)
+
+fun file_session_for {path, text, tactic_start} : session option * string =
   let
     val canonical = canonical_path path
-    val existing =
-      List.find (fn (s : session) => canonical_path (#script s) = canonical) (!sessions)
+    fun open_fresh () =
+      let val result = open_session (JSON.OBJECT [("script", JSON.STRING canonical)])
+      in
+        case Json.find "isError" [result] of
+            SOME (JSON.BOOL true) => (NONE, result_error_text result)
+          | _ =>
+              (case List.find (fn (s : session) => canonical_path (#script s) = canonical) (!sessions) of
+                   NONE => (NONE, "the worker session was lost")
+                 | SOME s =>
+                     let val _ = file_sessions :=
+                           (canonical, #id s) ::
+                           List.filter (fn (p, _) => p <> canonical) (!file_sessions)
+                     in (SOME s, "") end)
+      end
+    val registered =
+      case List.find (fn (p, _) => p = canonical) (!file_sessions) of
+          SOME (_, sid) => find_session sid
+        | NONE => NONE
   in
-    case existing of
-        SOME s => (SOME s, "")
-      | NONE =>
-          let val result = open_session (JSON.OBJECT [("script", JSON.STRING canonical)])
-          in
-            case Json.find "isError" [result] of
-                SOME (JSON.BOOL true) => (NONE, result_error_text result)
-              | _ => (case !sessions of
-                          s :: _ => (SOME s, "")
-                        | [] => (NONE, "the worker session was lost"))
-          end
+    case registered of
+        SOME s =>
+          if prefix_same (text, #open_text s, tactic_start) then (SOME s, "")
+          else (stop_session s; open_fresh ())
+      | NONE => open_fresh ()
   end
 
 fun object_fields (JSON.OBJECT fields) =
@@ -741,7 +687,8 @@ fun file_check_tool args =
                       case #answer looked of
                           SOME fields => answer_result fields (#cached_steps looked)
                         | NONE =>
-                            let val (session_opt, message) = file_session path in
+                            let val (session_opt, message) =
+                                  file_session_for {path = path, text = text, tactic_start = tactic_start} in
                               case session_opt of
                                   NONE => error_result message
                                 | SOME {channel, ...} =>
@@ -760,8 +707,8 @@ fun file_check_tool args =
                                           val fields = object_fields (#value answer)
                                           val _ = HolbuildMcpFileStates.store
                                             {file = path, theorem = name, file_hash = hash,
-                                             text_hash = hash, text = text, leaves = leaves,
-                                             fields = fields}
+                                             text_hash = hash, tactic_start = tactic_start,
+                                             text = text, leaves = leaves, fields = fields}
                                         in answer_result fields (#cached_steps looked) end
                                       else error_result (#kind answer ^ ": " ^ #message answer)
                                     end
@@ -787,7 +734,7 @@ fun file_status_tool args =
                 kind = "Theorem" orelse kind = "Triviality"
               fun theorem_json ({name, ...} : HolbuildMcpScript.declaration) =
                 let val status = case HolbuildMcpFileStates.status_of
-                                           {file = path, theorem = name, file_hash = hash} of
+                                           {file = path, theorem = name, text = text} of
                                      SOME s => s
                                    | NONE => "not_checked"
                 in JSON.OBJECT [("name", JSON.STRING name),
@@ -887,12 +834,13 @@ fun ensure_proof path text hash theorem =
             val leaves = HolbuildMcpFileStates.flatten {tactic_start = tactic_start, steps = steps}
             val looked = HolbuildMcpFileStates.lookup {file = path, theorem = name, text = text, leaves = leaves}
             fun done fields =
-              (SOME {name = name, fields = fields, leaves = leaves}, "")
+              (SOME {name = name, tactic_start = tactic_start, fields = fields, leaves = leaves}, "")
           in
             case #answer looked of
                 SOME fields => done fields
               | NONE =>
-                  let val (session_opt, message) = file_session path in
+                  let val (session_opt, message) =
+                        file_session_for {path = path, text = text, tactic_start = tactic_start} in
                     case session_opt of
                         NONE => (NONE, message)
                       | SOME {channel, ...} =>
@@ -911,8 +859,8 @@ fun ensure_proof path text hash theorem =
                                 val fields = object_fields (#value answer)
                                 val _ = HolbuildMcpFileStates.store
                                   {file = path, theorem = name, file_hash = hash,
-                                   text_hash = hash, text = text, leaves = leaves,
-                                   fields = fields}
+                                   text_hash = hash, tactic_start = tactic_start,
+                                   text = text, leaves = leaves, fields = fields}
                               in done fields end
                             else (NONE, #kind answer ^ ": " ^ #message answer)
                           end
@@ -942,6 +890,7 @@ fun find_step_for_line path text hash line col =
                                   NONE => (NONE, "no worker state before step " ^ #path leaf)
                                 | SOME state_id =>
                                     (SOME {state = state_id, theorem = theorem,
+                                           tactic_start = #tactic_start proof,
                                            leaf = leaf, line = line}, "")
                 end
         end
@@ -974,8 +923,9 @@ fun state_at_tool args =
             in
               case found of
                   NONE => error_result message
-                | SOME {state = state_id, theorem, leaf, ...} =>
-                    let val (session_opt, session_message) = file_session path in
+                | SOME {state = state_id, theorem, tactic_start, leaf, ...} =>
+                    let val (session_opt, session_message) =
+                          file_session_for {path = path, text = text, tactic_start = tactic_start} in
                       case session_opt of
                           NONE => error_result session_message
                         | SOME {channel, ...} =>
@@ -1077,8 +1027,9 @@ fun try_tool args =
                    in
                      case found of
                          NONE => error_result message
-                       | SOME {state = state_id, theorem, leaf, ...} =>
-                           let val (session_opt, session_message) = file_session path in
+                       | SOME {state = state_id, theorem, tactic_start, leaf, ...} =>
+                           let val (session_opt, session_message) =
+                                 file_session_for {path = path, text = text, tactic_start = tactic_start} in
                              case session_opt of
                                  NONE => error_result session_message
                                | SOME {channel, ...} =>
