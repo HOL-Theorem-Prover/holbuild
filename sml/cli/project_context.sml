@@ -229,28 +229,30 @@ fun with_load_stems index names body =
     else body (map #implementation stems)
   end
 
-fun prepare_source_index_observing observe phase_prefix resolution project =
+fun prepare_source_index_with {observe_dirs, record_generator_runs} phase_prefix resolution project =
   let
     val graph = time (phase_prefix ^ ".graph.resolve")
                   (fn () => HolbuildProjectGraph.resolve
                     {project = project, resolution = resolution})
-    val scans = time (phase_prefix ^ ".policies.prevalidate")
-                  (fn () => HolbuildSourceIndex.prevalidate_graph observe graph)
+    val {scans, dirs = prevalidated_dirs} = time (phase_prefix ^ ".policies.prevalidate")
+                  (fn () => HolbuildSourceIndex.prevalidate_graph {observe_dirs = observe_dirs} graph)
     val preparation = time (phase_prefix ^ ".generators.prepare")
-                        (fn () => HolbuildPackagePrepare.prepare graph)
-    val discovery = time (phase_prefix ^ ".inventory.construct")
-                      (fn () => HolbuildSourceIndex.discover_prepared_with_inventories observe scans preparation)
+                        (fn () => HolbuildPackagePrepare.prepare record_generator_runs graph)
+    val {discovery, dirs} = time (phase_prefix ^ ".inventory.construct")
+                      (fn () => HolbuildSourceIndex.discover_prepared_with_inventories
+                        {observe_dirs = observe_dirs} scans preparation)
     val components = time (phase_prefix ^ ".components.load")
                        (fn () => HolbuildComponentProvider.load
                          HolbuildComponentProvider.LiveProvider
                          {preparation = preparation, discovery = discovery})
   in
-    {index = HolbuildComponentProvider.sources components,
-     components = components}
+    {sources = {index = HolbuildComponentProvider.sources components, components = components},
+     dirs = prevalidated_dirs @ dirs}
   end
 
 fun prepare_source_index phase_prefix resolution project =
-  prepare_source_index_observing (fn _ => ()) phase_prefix resolution project
+  #sources (prepare_source_index_with
+    {observe_dirs = false, record_generator_runs = ignore} phase_prefix resolution project)
 
 (* A reset invalidates any source index prepared before taking the lock. *)
 fun reset_extra_output_roots resolution project =

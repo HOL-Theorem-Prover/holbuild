@@ -8,7 +8,7 @@ structure HolbuildPackagePrepare : sig
   val ensure_output: t -> string -> string -> unit
   val ensure_outputs: t -> string -> (string -> bool) -> unit
   val graph: t -> HolbuildProjectGraph.t
-  val prepare: HolbuildProjectGraph.t -> t
+  val prepare: (int -> unit) -> HolbuildProjectGraph.t -> t
   val requires_live_preparation: t -> bool
 end =
 struct
@@ -18,6 +18,7 @@ exception ErrorWithDebugArtifacts of string * HolbuildStatus.debug_artifacts
 
 type t =
   {graph : HolbuildProjectGraph.t,
+   record_generator_runs : int -> unit,
    prepared_packages : string list,
    generator_packages : string list,
    expected_outputs : (string * string) list,
@@ -43,13 +44,14 @@ fun prepare_package (package, (prepared, generator_packages, outputs)) =
      rev package_outputs @ outputs)
   end
 
-fun prepare graph : t =
+fun prepare record_generator_runs graph : t =
   let
     val (prepared, generator_packages, outputs) =
       List.foldl prepare_package ([], [], [])
         (HolbuildProjectGraph.packages graph)
   in
     {graph = graph,
+     record_generator_runs = record_generator_runs,
      prepared_packages = rev prepared,
      generator_packages = rev generator_packages,
      expected_outputs = rev outputs,
@@ -68,7 +70,7 @@ fun package_named graph name =
     (HolbuildProjectGraph.packages graph)
 
 (* Run generators owning any output selected by the caller. *)
-fun ensure_outputs ({graph, ...} : t) package_name matches =
+fun ensure_outputs ({graph, record_generator_runs, ...} : t) package_name matches =
   case package_named graph package_name of
       NONE => ()
     | SOME package =>
@@ -78,12 +80,14 @@ fun ensure_outputs ({graph, ...} : t) package_name matches =
               (fn generator => List.exists matches
                 (HolbuildProject.generator_outputs generator))
               (HolbuildProject.package_generators package)
+          val runs =
+            HolbuildGenerators.run_selected package
+              (map HolbuildProject.generator_name selected)
+            handle HolbuildGenerators.Error msg => raise Error msg
+                 | HolbuildGenerators.ErrorWithDebugArtifacts (msg, artifacts) =>
+                     raise ErrorWithDebugArtifacts (msg, artifacts)
         in
-          HolbuildGenerators.run_selected package
-            (map HolbuildProject.generator_name selected)
-          handle HolbuildGenerators.Error msg => raise Error msg
-               | HolbuildGenerators.ErrorWithDebugArtifacts (msg, artifacts) =>
-                   raise ErrorWithDebugArtifacts (msg, artifacts)
+          if runs > 0 then record_generator_runs runs else ()
         end
 
 fun ensure_output preparation package_name relative_path =
