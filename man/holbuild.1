@@ -181,11 +181,12 @@ Invalid options give exit status 4.
 The output event names the manifest for the installed theory and includes
 cutoff metadata bound to that manifest. On a cache hit, the verdict has no
 probe handles and reports null for timings that require a HOL child.
-It requires
+The command uses the same cached HOL toolchain as
+.BR plan .
+A missing or incomplete toolchain gives exit status 3.
+The optional
 .BI \-\-holdir " PATH"
-naming the toolchain that
-.B plan
-uses; a missing or incomplete toolchain gives exit status 3.
+must name that toolchain's directory.
 The command runs offline, as with
 .BR \-\-offline :
 a dependency found only in a remote cache is missing, which gives exit status 3.

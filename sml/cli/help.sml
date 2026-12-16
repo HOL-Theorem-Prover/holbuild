@@ -242,10 +242,12 @@ fun command_text "build" =
     "See man holbuild for details.\n"
   | command_text "run-theory" =
     "Usage:\n\
-    \  holbuild [GLOBAL OPTIONS] --holdir PATH run-theory --target THEORY\n\
+    \  holbuild [GLOBAL OPTIONS] run-theory --target THEORY\n\
     \    --input-key SHA256 --event-fd N [--control-fd M] [RUN OPTIONS]\n\
     \Run one planned theory against the local cache. Events use the named\n\
     \descriptor (1 for stdout). The control descriptor receives JSON lines.\n\
+    \The matching HOL toolchain must be ready in the cache. If supplied,\n\
+    \--holdir PATH must name that toolchain.\n\
     \Repeat --late-parent THEORY to wait for dependencies on that descriptor.\n\
     \Takes the run options of plan and also --max-heap MB, --force=theory,\n\
     \  --checkpoint-target, --allow-cache-timeout-discrepancy, --tool-cache-dir PATH,\n\

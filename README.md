@@ -459,7 +459,7 @@ holbuild context
 holbuild context --trknl
 holbuild execution-plan MyTheory:my_theorem
 holbuild plan --json MyTheory
-holbuild --holdir PATH run-theory --target MyTheory --input-key SHA256 --event-fd 1
+holbuild run-theory --target MyTheory --input-key SHA256 --event-fd 1
 holbuild check MyTheory OtherTheory:my_theorem
 holbuild check --fingerprint MyTheory OtherTheory
 holbuild check --with-fingerprints MyTheory:my_theorem
@@ -478,7 +478,9 @@ holbuild gc
 ```
 
 `run-theory` uses the local cache and requires the input key from the current
-`plan --json`. It sends newline-delimited JSON to `--event-fd`. In an
+`plan --json`. The matching HOL toolchain must already be ready in the cache.
+If supplied, `--holdir` must point to that toolchain.
+It sends newline-delimited JSON to `--event-fd`. In an
 ordinary run, a passing `verdict` arrives before HOL exports the theory.
 A pipelined run can stage an outline first. It sends the verdict after
 verifying the final parents and before installing the theory. Wait for
