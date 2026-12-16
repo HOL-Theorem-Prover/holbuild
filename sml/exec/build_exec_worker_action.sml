@@ -1495,10 +1495,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               if !cancelled orelse ProofSetup.checks_only policy orelse isSome (!early_result) then ()
               else publish_tools (!HolbuildActionSandbox.child_completed)
             val _ = Actions.set_attached_child (Option.map #join ahead)
-            fun early_report lock_path record_path {ready, log, resume, detail, timed_out, admission_ms, admission} =
+            fun early_report lock_path record_path {ready, log, resume, detail, timed_out, admission} =
               let
                 val ready_at = Time.now ()
-                val child_start = Option.map (fn began => began + admission_ms) (#started (observed_child ()))
+                val child_start = #started (observed_child ())
                 val failure as (kind, msg) =
                   Diagnostics.classify_run_failure_with_status (true, NONE) stage log oom_before detail
                 (* Classify this as if the already failed proof had just

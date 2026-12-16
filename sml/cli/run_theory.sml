@@ -306,14 +306,14 @@ local
               | HolbuildSourceIndex.Sml => lock_theory dep (fn () => Actions.build_sml_like plan dep ".uo"))
           deps
       fun observed_phases early path =
-        let val {started, outcome} = !(!observation)
+        let val {started, outcome, ...} = !(!observation)
         in
           if isSome started then Diagnostics.merge_phases (Diagnostics.hol_log_phases early path started (Option.map #ended outcome))
           else []
         end
       fun send_verdict phases handles proof_us failed detail =
         let
-          val {started, ...} = !(!observation)
+          val {started, launched_at, ...} = !(!observation)
           fun resume [] = NONE
             | resume (("resdepsn", _) :: _) = SOME "deps"
             | resume (("resfpn", _) :: _) = SOME "failed_prefix"
@@ -337,7 +337,7 @@ local
              Wire.field "probe_points" (Wire.array (map Wire.string handles)),
              Wire.field "proof_exec_us" (Wire.nullable LargeInt.toString proof_us),
              Wire.field "hol_start_ms" (Wire.nullable LargeInt.toString (phase "holload")),
-             Wire.field "hol_started_at_ms" (Wire.nullable LargeInt.toString started),
+             Wire.field "hol_started_at_ms" (Wire.nullable LargeInt.toString launched_at),
              Wire.field "replay_ms" (Wire.nullable LargeInt.toString (phase "holreplay")),
              Wire.field "required_steps_ms" (Wire.nullable LargeInt.toString required_ms),
              Wire.field "resume_kind" (Wire.nullable Wire.string resumed),
@@ -889,7 +889,7 @@ local
           | Control.Rejected msg => (Failure.SpecRejected, msg)
           | _ =>
               let
-                val {started, outcome} = !(!observation)
+                val {started, outcome, ...} = !(!observation)
                 val detail = Schedule.build_error_message e
               in
                 if isSome started then
