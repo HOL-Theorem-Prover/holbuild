@@ -459,7 +459,8 @@ fun spec_policy (spec : action_spec) =
                     trknl = false,
                     promote_preload = #promote_preload spec,
                     check_only = #check_only spec,
-                    probe_points = #probe_points spec}
+                    probe_points = #probe_points spec,
+                    cheat_failures = false}
   end
 
 fun spec_action_here (spec : action_spec) source_file : Base.theory_action =

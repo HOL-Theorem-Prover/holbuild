@@ -22,12 +22,13 @@ fun log_dir () =
     dir
   end
 
-fun start {project, targets, mode, limits} =
+fun start {project, targets, mode, limits, cheat_failures} =
   let
     val id = "job" ^ Int.toString (!next_job)
     val _ = next_job := !next_job + 1
     val log = OS.Path.concat (log_dir (), id ^ ".log")
-    val command = [CommandLine.name (), if mode = "check" then "check" else "build", "-j2"] @ targets
+    val command = [CommandLine.name (), if mode = "check" then "check" else "build", "-j2"] @
+                  (if cheat_failures then ["--cheat-failures"] else []) @ targets
     val child = Process.launch {command = command, session = id, requests = false,
                                 cwd = SOME project, env = [], quiet = false, log = SOME log}
     val outcome = ref NONE

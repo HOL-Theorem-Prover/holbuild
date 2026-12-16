@@ -88,7 +88,7 @@ fun run_once mode tc cli_jobs prepared
       proof_steps, proof_scope, tactic_timeout, tactic_timeout_set,
       heavy_tactic_timeout, trace_steps, repl_on_failure, retain_debug_artifacts,
       warn_unreachable, emit_output_hashes, allow_cache_timeout_discrepancy,
-      promote_preload, check_only, probes_may_follow}, targets) =
+      promote_preload, check_only, probes_may_follow, cheat_failures}, targets) =
   let
     val project =
       case prepared of
@@ -138,6 +138,8 @@ fun run_once mode tc cli_jobs prepared
         raise Error "--probes-may-follow requires proof steps; remove --skip-proof-steps"
       else if probes_may_follow andalso no_checkpoint_saves then
         raise Error "--probes-may-follow saves the states it reports; remove --no-checkpoint-saves"
+      else if cheat_failures andalso check_only then
+        raise Error "--cheat-failures is not supported with --check-only"
       else if check_only andalso emit_output_hashes then
         raise Error "--check-only writes no outputs to hash; remove --emit-output-hashes"
       else if check_only andalso trknl then
@@ -160,6 +162,7 @@ fun run_once mode tc cli_jobs prepared
        fail_fast = fail_fast,
        all_checkpoints = all_checkpoints,
        probes_may_follow = probes_may_follow,
+       cheat_failures = cheat_failures,
        skip_checkpoints = skip_checkpoints,
        no_checkpoint_saves = no_checkpoint_saves,
        checkpoint_seconds = checkpoint_seconds,
@@ -594,7 +597,7 @@ fun run identity_prefix tc cli_jobs args =
     val resubmit_args = identity_prefix @ args
     val args = BuildOptions.split_action_operands args
     val ({url, remote_only, detach, attach}, args) = BuildOptions.split_remote_exec_flags args
-    val parsed as ({dry_run, watch, repl_on_failure, trace_steps, check_only, no_checkpoint_saves, probes_may_follow, ...}, _) =
+    val parsed as ({dry_run, watch, repl_on_failure, trace_steps, check_only, no_checkpoint_saves, probes_may_follow, cheat_failures, ...}, _) =
       BuildOptions.split_flags args
     (* Automatic GC evicts and reindexes checkpoints, which a build under
        --no-checkpoint-saves leaves as they were. *)
@@ -616,6 +619,8 @@ fun run identity_prefix tc cli_jobs args =
         raise Error "--speculative-loading needs --remote-exec URL"
       else if not (Option.isSome url) andalso (remote_only orelse detach orelse Option.isSome attach) then
         raise Error "--remote-only, --detach and --attach need --remote-exec URL"
+      else if cheat_failures andalso (Option.isSome url orelse detach orelse Option.isSome attach) then
+        raise Error "--cheat-failures is not supported with --remote-exec, --detach or --attach"
       else if Option.isSome url andalso
               (watch orelse dry_run orelse repl_on_failure) then
         raise Error "--remote-exec does not support --watch, --dry-run or --repl-on-failure"

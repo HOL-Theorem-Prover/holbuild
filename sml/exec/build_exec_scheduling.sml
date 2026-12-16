@@ -1653,7 +1653,7 @@ fun build options tc project plan toolchain_key jobs =
 fun remote_restore_options restore_only ({use_cache, verify_cache, force_targets, checkpoint_targets, skip_checkpoints, no_checkpoint_saves, checkpoint_seconds, proof_steps,
                            proof_scope, node_tactic_timeouts, heavy_tactic_timeout, repl_on_failure,
                            emit_output_hashes, allow_cache_timeout_discrepancy, trknl, fail_fast, all_checkpoints, promote_preload,
-                           check_only_targets, probes_may_follow, ...} : ProofSetup.build_options)
+                           check_only_targets, probes_may_follow, cheat_failures, ...} : ProofSetup.build_options)
     : ProofSetup.build_options =
   {use_cache = use_cache, verify_cache = verify_cache, force = ProofSetup.ForceNone, force_targets = force_targets,
    checkpoint_targets = checkpoint_targets, check_only_targets = check_only_targets, skip_checkpoints = skip_checkpoints,
@@ -1665,7 +1665,7 @@ fun remote_restore_options restore_only ({use_cache, verify_cache, force_targets
    allow_cache_timeout_discrepancy = allow_cache_timeout_discrepancy, trknl = trknl,
    restore_only = restore_only, fail_fast = if restore_only then false else fail_fast,
    all_checkpoints = all_checkpoints, promote_preload = promote_preload,
-   probes_may_follow = probes_may_follow}
+   probes_may_follow = probes_may_follow, cheat_failures = cheat_failures}
 
 (* Settle only after all dependencies have their final outputs; publish reused entries at the next export. *)
 fun settle_deferred (settled : settled option) (options : ProofSetup.build_options) tc project plan keys toolchain_key deferred =

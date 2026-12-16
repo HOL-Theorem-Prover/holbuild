@@ -681,9 +681,11 @@ fun build_tool args =
     val targets = strings_arg args "targets"
     val mode = case string_arg args "mode" of SOME m => m | NONE => "build"
     val wait = case Json.find "wait" [args] of SOME (JSON.BOOL b) => b | _ => false
+    val cheat_failures = case Json.find "cheat_failures" [args] of SOME (JSON.BOOL b) => b | _ => false
     val project = case targets of [] => directory | _ => directory
     val limits = worker_limits ()
-    val job = HolbuildMcpJobs.start {project = project, targets = targets, mode = mode, limits = limits}
+    val job = HolbuildMcpJobs.start {project = project, targets = targets, mode = mode, limits = limits,
+                                      cheat_failures = cheat_failures}
   in
     if wait then
       case HolbuildMcpJobs.wait (job, #wall_ms limits) of
@@ -1439,7 +1441,8 @@ val tools =
    tool "hol_build" "Start a holbuild build (or check) as an owned job." 
      (JSON.OBJECT [("targets", JSON.OBJECT [("type", JSON.STRING "array")]),
                    ("mode", property "string" "build or check"),
-                   ("wait", property "boolean" "wait for the verdict")]) [],
+                   ("wait", property "boolean" "wait for the verdict"),
+                   ("cheat_failures", property "boolean" "store failing proofs under an oracle and carry on; the build exits non-zero and never publishes such a theory")]) [],
    tool "hol_wait" "Wait for a build job's verdict: proved, failed, timeout, out_of_memory." 
      (JSON.OBJECT [("job_id", property "string" "job")]) ["job_id"],
    tool "hol_sync" "Whether the script changed since the session last read or wrote it, and accept it as it is now: a later hol_write_proof writes into this version. The loaded definitions stay those of the session's start; open a new session after changing a definition."

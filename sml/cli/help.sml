@@ -145,6 +145,11 @@ fun command_text "build" =
     \      cheat) and save a state at those that are a step of the proof, in the\n\
     \      host's checkpoint store. Replays every proof it runs, to report every\n\
     \      point. No cache key depends on it.\n\
+    \  --cheat-failures\n\
+    \      Build a theory even when a proof fails: store the failing theorem\n\
+    \      under oracle holbuild_cheat_failure and carry on. The build still\n\
+    \      exits non-zero, and a theory with cheated failures is never\n\
+    \      published or share-cached; a plain build rebuilds it.\n\
     \  --retain-debug-artifacts\n\
     \  --emit-output-hashes\n\
     \  --warn-unreachable\n\

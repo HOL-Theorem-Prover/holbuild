@@ -1642,7 +1642,7 @@ fun reject_unmarked_target options node =
 (* An impure action never replays checkpoints: its script may compute
    different values on each run (a timestamp, a version string), and
    resuming past that code would restore the values of an earlier run. *)
-fun checkpoint_policy_for_node (options as {skip_checkpoints, no_checkpoint_saves, checkpoint_seconds, proof_steps, proof_scope, node_tactic_timeouts, heavy_tactic_timeout, trace_steps, repl_on_failure, trknl, promote_preload, ...} : ProofSetup.build_options) project node =
+fun checkpoint_policy_for_node (options as {skip_checkpoints, no_checkpoint_saves, checkpoint_seconds, proof_steps, proof_scope, node_tactic_timeouts, heavy_tactic_timeout, trace_steps, repl_on_failure, trknl, promote_preload, cheat_failures, ...} : ProofSetup.build_options) project node =
   if HolbuildTacticTimeoutPolicy.includes_node proof_scope project node then
     let val timeout = effective_tactic_timeout proof_steps
                         (HolbuildTacticTimeoutPolicy.timeout_of node_tactic_timeouts (HolbuildBuildPlan.key node))
@@ -1660,7 +1660,8 @@ fun checkpoint_policy_for_node (options as {skip_checkpoints, no_checkpoint_save
                       trknl = trknl,
                       promote_preload = promote_preload,
                       check_only = check_only_node options node,
-                      probe_points = probe_points_node options node}
+                      probe_points = probe_points_node options node,
+                      cheat_failures = cheat_failures}
     end
   else
     ProofSetup.CheckpointPolicy {checkpoint = false,
@@ -1676,7 +1677,8 @@ fun checkpoint_policy_for_node (options as {skip_checkpoints, no_checkpoint_save
                       trknl = trknl,
                       promote_preload = promote_preload,
                       check_only = check_only_node options node,
-                      probe_points = (reject_unmarked_target options node; false)}
+                      probe_points = (reject_unmarked_target options node; false),
+                      cheat_failures = cheat_failures}
 
 fun node_cache_usable (options : ProofSetup.build_options) project node =
   TheoryCache.manifest_timeout_satisfies (#allow_cache_timeout_discrepancy options)

@@ -1650,13 +1650,14 @@ fun speculative_action root plan keys toolchain_key view key node : Base.theory_
 
 (* A pipelined attempt keeps promote_preload: under check, a theory built
    ahead or outlined first loads the same ancestors as its plain build. *)
-fun speculative_policy (ProofSetup.CheckpointPolicy {proof_steps, tactic_timeout, heavy_tactic_timeout, promote_preload, checkpoint_saves, ...}) =
+fun speculative_policy (ProofSetup.CheckpointPolicy {proof_steps, tactic_timeout, heavy_tactic_timeout, promote_preload, checkpoint_saves, cheat_failures, ...}) =
   ProofSetup.CheckpointPolicy {checkpoint = false, theorem_checkpoints = false, checkpoint_saves = checkpoint_saves, checkpoint_target = false,
                     checkpoint_seconds = ProofSetup.default_checkpoint_seconds, proof_steps = proof_steps,
                     tactic_timeout = tactic_timeout,
                     heavy_tactic_timeout = heavy_tactic_timeout,
                     trace_steps = false, repl_on_failure = false, trknl = false,
-                    promote_preload = promote_preload, check_only = false, probe_points = false}
+                    promote_preload = promote_preload, check_only = false, probe_points = false,
+                    cheat_failures = cheat_failures}
 
 (* An exec-action's checkpoint tree starts empty and is emptied after it,
    so a checkpoint nothing shares would only cost the child time: under
@@ -1665,14 +1666,15 @@ fun speculative_policy (ProofSetup.CheckpointPolicy {proof_steps, tactic_timeout
 fun unshared_checkpoints_policy save_heap
       (ProofSetup.CheckpointPolicy {checkpoint, checkpoint_saves, checkpoint_target, checkpoint_seconds,
          proof_steps, tactic_timeout, heavy_tactic_timeout, trace_steps, repl_on_failure,
-         trknl, promote_preload, check_only, probe_points, ...}) =
+         trknl, promote_preload, check_only, probe_points, cheat_failures, ...}) =
   ProofSetup.CheckpointPolicy {checkpoint = checkpoint andalso save_heap, theorem_checkpoints = false,
                     checkpoint_saves = checkpoint_saves, checkpoint_target = checkpoint_target,
                     checkpoint_seconds = checkpoint_seconds, proof_steps = proof_steps,
                     tactic_timeout = tactic_timeout,
                     heavy_tactic_timeout = heavy_tactic_timeout,
                     trace_steps = trace_steps, repl_on_failure = repl_on_failure, trknl = trknl,
-                    promote_preload = promote_preload, check_only = check_only, probe_points = probe_points}
+                    promote_preload = promote_preload, check_only = check_only, probe_points = probe_points,
+                    cheat_failures = cheat_failures}
 
 fun signature_companion plan node =
   List.find

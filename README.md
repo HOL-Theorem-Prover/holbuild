@@ -344,6 +344,13 @@ the check saves. It excludes `--emit-output-hashes`,
 `--trknl` and `--repl-on-failure`, and with `--remote-exec`, `--detach` and
 `--attach`: a check takes its verdicts from the batch it submits and follows.
 
+`build --cheat-failures` builds a theory even when a proof fails: the failing
+theorem is stored under the oracle `holbuild_cheat_failure` and the theory
+carries on. The build still exits non-zero, and a theory with cheated failures
+is never published to a shared or remote cache; a plain build rebuilds it. It
+is not supported with `--remote-exec`, `--detach`, `--attach` or `--check-only`,
+and is in no cache key.
+
 `build --probes-may-follow` marks the build's targets as ones whose proofs are
 probed afterwards, for a caller that checks an edited file and then runs
 tactics at its failing steps and holes. Each failing step and each hole, an
@@ -1423,6 +1430,11 @@ holbuild build --skip-checkpoints MyTheory
   replay so their trace covers every proof step.
 - `--repl-on-failure` starts a HOL REPL from the newest useful checkpoint after a
   theory failure. It serialises the build and is not supported with `--json`.
+- `--cheat-failures` builds a theory past a failing proof: the failing theorem
+  is stored under oracle `holbuild_cheat_failure`, the build still exits
+  non-zero, and a cheated theory is never published or share-cached; a plain
+  build rebuilds it. It is in no cache key and excludes `--remote-exec`,
+  `--detach`, `--attach` and `--check-only`.
 - `HOLBUILD_FAILED_GOALS_LIMIT` sets the byte limit for the all-input-goals
   section of `instrumented-failure.log`; `HOLBUILD_GOAL_STATE_LIMIT` separately
   sets the top-goal preview limit in text and JSON diagnostics. Both default to

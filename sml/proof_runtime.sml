@@ -9,6 +9,7 @@ struct
 type config = {checkpoint_enabled : bool,
                context_checkpoints : bool,
                share_failed_prefix : bool,
+               cheat_failures : bool,
                checkpoint_seconds : real,
                tactic_timeout : real option,
                heavy_tactic_timeout : real option,
@@ -21,6 +22,7 @@ type config = {checkpoint_enabled : bool,
 val checkpoint_enabled_ref = ref false
 val context_checkpoints_ref = ref false
 val share_failed_prefix_ref = ref false
+val cheat_failures_ref = ref false
 val tactic_timeout_ref = ref (NONE : real option)
 val heavy_tactic_timeout_ref = ref (NONE : real option)
 val tactic_timeout_marker_ref = ref (NONE : string option)
@@ -3100,7 +3102,7 @@ fun proof_ir_prover ctxt (g, tac) =
              drop_all();
              raise e)
 
-fun install ({checkpoint_enabled, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, plan_theorem, trace_all, plan_only_marker} : config) =
+fun install ({checkpoint_enabled, context_checkpoints, share_failed_prefix, cheat_failures, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, plan_theorem, trace_all, plan_only_marker} : config) =
   (General.ignore (Listener.remove_listener Theory.delta_hook "HolbuildProofRuntime.theory_epoch");
    Theory.register_hook ("HolbuildProofRuntime.theory_epoch",
                          fn _ => theory_epoch_ref := Int.+ (!theory_epoch_ref, 1));
@@ -3120,6 +3122,7 @@ fun install ({checkpoint_enabled, context_checkpoints, share_failed_prefix, chec
    checkpoint_enabled_ref := checkpoint_enabled;
    context_checkpoints_ref := context_checkpoints;
    share_failed_prefix_ref := share_failed_prefix;
+   cheat_failures_ref := cheat_failures;
    tactic_timeout_ref := tactic_timeout;
    heavy_tactic_timeout_ref := heavy_tactic_timeout;
    tactic_timeout_marker_ref := timeout_marker;
