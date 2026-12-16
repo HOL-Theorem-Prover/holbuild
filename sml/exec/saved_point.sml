@@ -3,7 +3,9 @@ structure HolbuildSavedPoint : sig
   val ready : HolbuildCallRequest.point -> bool
   val wait : (unit -> unit) -> HolbuildCallRequest.point -> unit
   type state = {chain : string list, parents : (string * string) list, source_name_key : string}
-  val with_state : (unit -> unit) -> HolbuildCallRequest.point -> (state -> 'a) -> 'a
+  val with_state : (unit -> unit) -> string option -> HolbuildCallRequest.point -> (state -> 'a) -> 'a
+  val with_modules : (unit -> unit) -> string option -> string list ->
+    HolbuildBuildExecTheoryActions.module_reference list -> (unit -> 'a) -> 'a
 end =
 struct
 
@@ -52,7 +54,7 @@ fun read_state store family reference =
     else unavailable ()
   end
 
-fun with_saved_modules check chain modules launch =
+fun with_modules check expected_store chain modules launch =
   let
     fun unavailable () =
       (check (); raise Unavailable "the saved state's theory modules are missing or changed")
@@ -67,7 +69,13 @@ fun with_saved_modules check chain modules launch =
           val root = full_path unavailable (Base.module_stores ())
           fun store (_, path) =
             let val dir = Path.dir (full_path unavailable path)
-            in if Path.dir dir = root andalso dir <> root then dir else unavailable () end
+            in
+              if Path.dir dir = root andalso dir <> root andalso
+                 (case expected_store of
+                      NONE => true
+                    | SOME expected => dir = expected andalso Actions.store_module_file dir path)
+              then dir else unavailable ()
+            end
         in Redblackset.listItems (Redblackset.addList (Redblackset.empty String.compare, map store loaded)) end
     fun module_set references =
       Redblackset.addList (Redblackset.empty String.compare,
@@ -92,7 +100,7 @@ fun with_saved_modules check chain modules launch =
              | NONE => (OS.Process.sleep poll; pin (store :: rest)))
   in pin stores end
 
-fun store () = Storage.share_store (HolbuildCache.cache_root ())
+fun store () = Storage.share_store (Base.checkpoint_cache_root ())
 
 fun generation ({family, reference, saved, ...} : HolbuildCallRequest.point) =
   if saved then Actions.probe_generation_path (store ()) family reference
@@ -101,13 +109,13 @@ fun generation ({family, reference, saved, ...} : HolbuildCallRequest.point) =
 val ready = Storage.file_exists o generation
 fun wait check point = wait_for_save check (generation point)
 
-fun with_state check ({family, reference, ...} : HolbuildCallRequest.point) launch =
+fun with_state check expected_store ({family, reference, ...} : HolbuildCallRequest.point) launch =
   let
     val cache = store ()
   in
     with_family check cache family (fn () =>
       let val (state, modules) = read_state cache family reference
-      in with_saved_modules check (#chain state) modules (fn () => launch state) end)
+      in with_modules check expected_store (#chain state) modules (fn () => launch state) end)
   end
 
 end

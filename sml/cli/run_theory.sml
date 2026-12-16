@@ -23,13 +23,14 @@ local
   structure Checked = HolbuildBuildExecSharedCheckpoints.Checked
   structure Shared = HolbuildBuildExecSharedCheckpoints
   structure SavedPoint = HolbuildSavedPoint
+  structure Session = HolbuildSessionCheckpoints
   structure Toolchain = HolbuildToolchain
   structure Path = OS.Path
 
   datatype operation = Build of string option | Probe of HolbuildCallRequest.point * string
 
   type request = {target : string, key : string, control_fd : int option, late : string list,
-                  tool_cache : string option, scratch : string list,
+                  tool_cache : string option, scratch : string list, session_checkpoints : string option,
                   checkpoint_target : bool, flags : string list, operation : operation}
 
   fun required name value =
@@ -44,6 +45,7 @@ local
       val tool_cache = ref NONE
       val scratch = ref []
       val checkpoint_target = ref false
+      val session_checkpoints = ref NONE
       val edit_base = ref NONE
       val probe_point = ref NONE
       val probe_script = ref NONE
@@ -57,6 +59,7 @@ local
           | ("--late-parent", _) => path name (fn text => (late := text :: !late; flags))
           | ("--tool-cache-dir", _) => path name (fn text => (tool_cache := SOME text; flags))
           | ("--scratch-input", _) => path name (fn text => (scratch := text :: !scratch; flags))
+          | ("--session-checkpoints", _) => path name (fn text => (session_checkpoints := SOME text; flags))
           | ("--edit-base-sha", _) => path name (fn text => (edit_base := SOME text; flags))
           | ("--probe-point", _) => path name (fn text => (probe_point := SOME text; flags))
           | ("--probe-script", _) => path name (fn text => (probe_script := SOME text; flags))
@@ -102,6 +105,7 @@ local
     in
       {target = required "--target" (!target), key = key, control_fd = !control_fd, late = rev (!late),
        tool_cache = Option.map HolbuildProject.absolute_from_cwd (!tool_cache), scratch = scratch,
+       session_checkpoints = Option.map HolbuildProject.absolute_from_cwd (!session_checkpoints),
        checkpoint_target = !checkpoint_target orelse List.exists (fn flag => flag = "--probes-may-follow") flags,
        flags = flags, operation = operation}
     end
@@ -178,6 +182,9 @@ local
       fun check () = Control.check control
       val root = Base.project_artifact_root project
       val cache = HolbuildCache.cache_root ()
+      val checkpoint_cache = Base.checkpoint_cache_root ()
+      val session = isSome (Base.session_checkpoints ())
+      val session_modules = if session then SOME (Base.module_store tc) else NONE
       val toolchain_key = HolbuildRemoteBuild.action_toolchain_key tc exact_key
       fun theory node = #kind (Plan.source_of node) = HolbuildSourceIndex.TheoryScript
       val node =
@@ -231,6 +238,17 @@ local
       val dat_cache = Storage.new_file_hash_cache ()
       fun lock_theory n = HolbuildFileLock.with_exclusive_path_wait {path = Cache.metadata_path project n ^ ".run.lock"}
       val checkpoint_root = Storage.default_checkpoint_root root
+      fun with_checkpoint_root run =
+        if not session then run checkpoint_root
+        else
+          let
+            val _ = Base.ensure_dir checkpoint_root
+            val temporary = HolbuildTempPath.near (Path.concat (checkpoint_root, "session")) ""
+            val _ = OS.FileSys.mkDir temporary
+          in (run temporary before Base.remove_tree temporary) handle e => (Base.remove_tree temporary; raise e) end
+      val restore_metrics = ref []
+      fun metric name value = restore_metrics := (name, value) :: !restore_metrics
+      fun count name value = metric name (LargeInt.fromInt value)
       val log_dir = Storage.current_log_dir root (Base.package node) target
       val log = Storage.current_build_log log_dir
       val observation = ref (ref Cache.unstarted_child)
@@ -306,6 +324,11 @@ local
             case operation of Probe _ => SOME "probe"
             | Build _ => Option.mapPartial (fn _ => resume (!Actions.resume_steps)) started
           val required_ms = case proof_us of SOME us => SOME (us div 1000) | NONE => phase "holtactics"
+          val resumes = if isSome started then !Actions.resume_steps else []
+          val timings = Diagnostics.merge_phases
+            (phases @ resumes @ !restore_metrics @
+             List.mapPartial (fn (name, value) => if value > 0 then SOME (name, LargeInt.fromInt value) else NONE)
+               [("rstdropn", !Actions.dropped_checkpoints), ("rstmodrejn", !Actions.rejected_heap_modules)])
         in
           send "verdict"
             [Status.json_bool_field "ok" (not (isSome failed)),
@@ -316,7 +339,9 @@ local
              Wire.field "hol_start_ms" (Wire.nullable LargeInt.toString (phase "holload")),
              Wire.field "replay_ms" (Wire.nullable LargeInt.toString (phase "holreplay")),
              Wire.field "required_steps_ms" (Wire.nullable LargeInt.toString required_ms),
-             Wire.field "resume_kind" (Wire.nullable Wire.string resumed)];
+             Wire.field "resume_kind" (Wire.nullable Wire.string resumed),
+             Wire.field "timings" (Wire.object
+               (map (fn (name, value) => Wire.field name (LargeInt.toString value)) timings))];
           verdict_sent := true
         end
       fun recorded_verdict failure detail =
@@ -375,6 +400,11 @@ local
               SOME manifest => manifest
             | NONE => publication "cache publication did not retain this theory's outputs"
         end
+      val expected_modules = ref NONE
+      fun restored_heap heap modules =
+        (metric "rstdepskb" (Shared.file_kb heap);
+         Option.app (fn expected => count "depsmissn" (length (Modules.unstored_modules modules expected)))
+           (!expected_modules))
       fun aux module_cache action_deps loads =
         let
           fun dep n = {target = Base.package n ^ ":" ^ Base.logical_name n, stem = Base.load_stem n, key = input_key n}
@@ -382,9 +412,16 @@ local
           fun inventory what f =
             f () handle Thread.Interrupt => raise Thread.Interrupt
                       | e => (Base.warn ("theory modules not " ^ what ^ ": " ^ General.exnMessage e); [])
-          val missing = if check_only orelse not module_cache then []
-                        else inventory "checked" (fn () =>
-                          Modules.missing_module_keys root tc {deps = map dep action_deps, loads = loads})
+          val missing =
+            if check_only orelse not module_cache then []
+            else inventory "checked" (fn () =>
+              let val {missing, expected} =
+                Modules.module_key_inventory root tc {deps = map dep action_deps, loads = loads}
+              in
+                expected_modules := expected;
+                count "modstoremissn" (length missing);
+                missing
+              end)
           val _ = List.app (fn (name, key) =>
                     send "module_need" [Status.json_string_field "key" key, Status.json_string_field "name" name]) missing
           fun await select = if Control.present control then Control.await control select else false
@@ -415,14 +452,20 @@ local
         in fn () => (check (); Option.app (fn publish => publish ()) tools; modules unresolved) end
       fun parents_match recorded =
         let
-          fun matches dep =
-            let val name = Actions.theory_name_from_logical (Base.logical_name dep)
-                val path = #data_path (Base.theory_outputs dep)
+          fun matches (parent, hash) =
+            let
+              fun named dep = Actions.theory_name_from_logical (Base.logical_name dep) = parent
+              fun matches_hash path = Storage.cached_file_hash dat_cache path = SOME hash
             in
-              List.all (fn (parent, hash) =>
-                parent <> name orelse Storage.cached_file_hash dat_cache path = SOME hash) recorded
+              case List.filter named theory_deps of
+                  [] =>
+                    let val path = Path.concat (#holdir tc, "sigobj/" ^ parent ^ "Theory.dat")
+                    in not session orelse
+                       (Path.file parent = parent andalso Storage.file_exists path andalso matches_hash path)
+                    end
+                | deps => List.all (matches_hash o #data_path o Base.theory_outputs) deps
             end
-        in List.all matches theory_deps end
+        in List.all matches recorded end
       fun run_probe (point : HolbuildCallRequest.point) script =
         let
           val heap_key = Proof.dependency_context_key project toolchain_key plan keys node
@@ -430,7 +473,8 @@ local
           fun unavailable msg = raise Failure.ActionFailed (Failure.ToolchainFailure, msg)
           fun check_probe () = (check (); if !interrupted then raise Control.Cancelled else ())
           val _ =
-            if #runtime point <> Proof.runtime_identity () orelse #deps point <> heap_key orelse
+            if (session andalso not (isSome (Proof.deps_output_key project toolchain_key plan node))) orelse
+               #runtime point <> Proof.runtime_identity () orelse #deps point <> heap_key orelse
                #file point <> HolbuildHash.file_sha256 (#source_file action)
             then raise Options.Error "the source, dependencies or runtime have changed since the probe point was saved"
             else ()
@@ -456,8 +500,9 @@ local
                   val _ = Base.write_text boot
                     ("val _ = PolyML.SaveState.loadHierarchy " ^ Toolchain.sml_list chain ^ ";\n" ^
                      "val _ = if HolbuildProbePoints.matches_generation_inputs " ^
-                     Toolchain.sml_string (Actions.probe_inputs tc action) ^ " " ^
+                     Toolchain.sml_string (Actions.probe_run_inputs tc action) ^ " " ^
                      Toolchain.sml_list (Actions.probe_plumbing ()) ^ " then () else Posix.Process.exit 0w4;\n" ^
+                     "val _ = Meta.loadPath := List.filter (fn dir => not (String.isSubstring \"/.holbuild/stage/\" (dir ^ \"/\"))) (!Meta.loadPath);\n" ^
                      "val _ = TextIO.closeOut (TextIO.openOut " ^ Toolchain.sml_string ready ^ ");\n" ^
                      "val _ = QUse.use " ^ Toolchain.sml_string script ^ ";\n" ^
                      "val _ = if QUse.hadError () then OS.Process.exit OS.Process.failure else ();\n")
@@ -490,10 +535,10 @@ local
               (launch () handle e => (cleanup (); raise e)) before cleanup ()
             end
         in
-          (SavedPoint.wait check_probe point; SavedPoint.with_state check_probe point run)
+          (SavedPoint.wait check_probe point; SavedPoint.with_state check_probe session_modules point run)
           handle SavedPoint.Unavailable msg => unavailable msg
         end
-      fun plain edit_base =
+      fun plain edit_base checkpoint_root =
         let
           val heap_key = Proof.dependency_context_key project toolchain_key plan keys node
           val action = Actions.theory_action root plan keys toolchain_key heap_key node
@@ -506,33 +551,50 @@ local
           val declaration_ends = map #2 (#spans (#declarations checkpoints))
           val deps_output_key =
             if marked orelse isSome edit_base then Proof.deps_output_key project toolchain_key plan node else NONE
-          val checked_key = Option.map (fn _ => HolbuildHash.string_sha256
-            (Shared.shared_heap_key tc root action ^ "\n" ^ Actions.probe_inputs tc action)) deps_output_key
-          val checkout = SOME ("run-theory:" ^ root)
+          val checked_key = Option.map (fn _ =>
+            let
+              val heap =
+                if session then
+                  let val {os, arch, libc} = HolbuildHolSharedCache.platform_identity ()
+                  in LocalBuild.local_heap_key tc
+                       (HolbuildKVCodec.render ["holbuild-session-heap-v1", heap_key, os, arch, libc]) action
+                  end
+                else Shared.shared_heap_key tc root action
+            in HolbuildHash.string_sha256 (heap ^ "\n" ^ Actions.probe_inputs tc action) end) deps_output_key
+          val checkout = if session then NONE else SOME ("run-theory:" ^ root)
           val identity = {package = #package action, relative_path = #relative_path action}
+          val preload = Option.map (Session.preload tc checkpoint_cache checkpoint_root action)
+            (if session andalso Proof.checkpoint_enabled policy then checked_key else NONE)
+          val placed = ref NONE
+          fun retain_preload () =
+            Option.mapPartial (fn preload => Session.retain preload (!placed)) preload
+            handle IO.Io _ => NONE | OS.SysErr _ => NONE
+                 | HolbuildFileLock.Error msg => (Base.warn msg; NONE)
           fun record {publishable, context_paths, resumed_chain, declaration_path, handles, resume_before,
                       source_hash, saves_before_contexts = _} =
             if not publishable then ()
             else Option.app (fn deps_key =>
               let
-                val store = Storage.share_store cache
+                val store = Storage.share_store checkpoint_cache
                 val family = Actions.probe_family (#deps_key action) source_hash
                 val evidence = Checked.read_evidence declaration_path
                 val points = Checked.read_points store family
                   {action = action, deps_output_key = deps_key, handles = handles}
               in
                 if parents_match (Checked.recorded_parents evidence points)
-                then Checked.with_slot cache checkout identity (fn slot =>
+                then Checked.with_slot checkpoint_cache checkout identity (fn slot =>
                   Checked.write slot
                     {generation = Actions.run_stamp start, attempt = "", inputs = NONE, action = action,
                      source = source, source_hash = source_hash, context_paths = context_paths,
                      resumed_chain = resumed_chain, resume_before = resume_before, declaration_ends = declaration_ends,
                      theorem_checkpoints = #theorem_checkpoints checkpoints, evidence = evidence, points = points,
                      deps_output_key = deps_key, heap_key = valOf checked_key, timeouts = Proof.proof_timeouts policy,
-                     preload_family = NONE})
+                     preload_family = retain_preload ()})
                 else ()
               end
-              handle IO.Io _ => () | OS.SysErr _ => () | Base.Error msg => Base.warn ("could not retain checked states: " ^ msg))
+              handle IO.Io _ => () | OS.SysErr _ => ()
+                   | Base.Error msg => Base.warn ("could not retain checked states: " ^ msg)
+                   | HolbuildFileLock.Error msg => Base.warn ("could not retain checked states: " ^ msg))
               deps_output_key
           val observer = if marked then SOME record else NONE
           val export_start = ref NONE
@@ -550,24 +612,52 @@ local
             (check (); loaded heap_key; send_verdict (observed_phases true log) handles (proof_time (String.tokens (fn c => c = #"\n") executions)) NONE "";
              export_start := SOME (Time.now ()))
           fun execute resume =
-            with_marker marker (fn () => loaded heap_key) (fn marker_check =>
-              LocalBuild.run_theory_action_checkpoints (fn () => (marker_check (); check ()))
-                (fn () => ()) observe observer (SOME proved) NONE NONE false policy
-                tc root checkpoint_root context resume action {original_source = source, script_source = source} checkpoints)
+            let
+              fun run () = with_marker marker (fn () => loaded heap_key) (fn marker_check =>
+                LocalBuild.run_theory_action_checkpoints (fn () => (marker_check (); check ()))
+                  (fn () => ()) observe observer (SOME proved) NONE NONE false policy
+                  tc root checkpoint_root context resume action {original_source = source, script_source = source} checkpoints)
+            in
+              case (preload, resume) of
+                  (SOME preload, SOME Actions.ReplayEdit) =>
+                    Session.with_restored_preload check preload context checkpoint_root action
+                      {restored = fn {heap, modules} =>
+                         (placed := Storage.file_id heap; restored_heap heap modules),
+                       rejected = fn () => count "rstmodrejn" 1} run
+                | _ => run ()
+            end
+          fun resume_edit NONE = execute (SOME Actions.ReplayEdit)
+            | resume_edit (SOME ({resume, modules, deps_heap} : Checked.edit_state)) =
+                let
+                  fun run () =
+                    (Option.app (fn file => restored_heap file (map #file modules)) deps_heap;
+                     execute (SOME resume))
+                in
+                  if session then
+                    SavedPoint.with_modules check session_modules (Actions.resume_chain resume) modules run
+                    handle SavedPoint.Unavailable _ =>
+                      (count "rstmodrejn" 1; execute (SOME Actions.ReplayEdit))
+                  else run ()
+                end
+          val _ = Actions.capture_deps_heap := (marked andalso isSome preload)
+          fun release_capture () =
+            if !Actions.capture_deps_heap then
+              (Actions.capture_deps_heap := false; Actions.drop_heap_snapshot ())
+            else ()
           val metadata =
-            (case (edit_base, deps_output_key) of
+            ((case (edit_base, deps_output_key) of
                  (SOME base, SOME deps_key) =>
                    if Proof.checkpoint_enabled policy andalso Actions.checkpoint_source_reusable policy action then
-                     Checked.with_slot cache checkout identity (fn slot =>
+                     Checked.with_slot checkpoint_cache checkout identity (fn slot =>
                        Checked.with_edit_resume slot base
                          {action = action, source = source, deps_output_key = deps_key, heap_key = valOf checked_key,
                           declaration_ends = declaration_ends, requested_timeouts = Proof.proof_timeouts policy,
                           theorem_checkpoints = #theorem_checkpoints checkpoints, parents_match = parents_match}
-                         (fn resume => execute (SOME (getOpt (resume, Actions.ReplayEdit)))))
+                         resume_edit)
                    else execute (SOME Actions.ReplayEdit)
                | (SOME _, NONE) => execute (SOME Actions.ReplayEdit)
-               | (NONE, _) => execute NONE)
-            handle e => raise script_failure e
+               | (NONE, _) => execute NONE) before release_capture ())
+            handle e => (release_capture (); raise script_failure e)
           val _ = if Proof.checkpoint_saves_enabled policy
                   then Proof.remove_failed_prefix_checkpoints (#theorem_checkpoints checkpoints) else ()
           val _ = finish_aux ()
@@ -764,10 +854,10 @@ local
                    if !verdict_sent then raise e
                    else if List.exists is_late theory_deps then
                      raise LocalBuild.AheadAbandoned ("speculative run failed: " ^ Schedule.build_error_message e)
-                   else plain edit_base)
+                   else with_checkpoint_root (plain edit_base))
               in speculative () handle e as Base.Error _ => fallback e
                                      | e as Base.ErrorWithDebugArtifacts _ => fallback e end
-            else plain edit_base
+            else with_checkpoint_root (plain edit_base)
           val (built_timeout, published) =
             case restored of
                 Cache.CacheMiss => (Proof.tactic_timeout policy, build ())
@@ -863,12 +953,22 @@ fun run interrupted holdir maxheap jobs args =
                  val start = Time.now ()
                  val _ = check ()
                  val check_control = if Control.present control then SOME check else NONE
-                 val tc = HolbuildCliMachinePlan.toolchain check_control holdir maxheap (#flags request)
+                 val tc as {holdir, maxheap, kernel_variant} =
+                   HolbuildCliMachinePlan.toolchain check_control holdir maxheap (#flags request)
+                 val tc =
+                   if isSome (#session_checkpoints request)
+                   then {holdir = OS.FileSys.fullPath holdir, maxheap = maxheap, kernel_variant = kernel_variant}
+                   else tc
                  val context = Cache.toolchain_base_context tc
                  val parsed = HolbuildCliBuildOptions.split_flags (#flags request @ [#target request])
                  val result = ref 3
                  fun execute_plan project options plan key keys =
-                   result := execute_theory emit interrupted control request tc start context options project plan key keys
+                   let fun run () = execute_theory emit interrupted control request tc start context options project plan key keys
+                   in
+                     result := (case #session_checkpoints request of
+                                    SOME path => Base.with_session_checkpoints path run
+                                  | NONE => run ())
+                   end
                in
                  HolbuildCliBuild.prebuild
                    (HolbuildCliBuild.UsePlan {run = execute_plan, run_targets = NONE,

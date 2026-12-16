@@ -401,7 +401,7 @@ fun run toolchain (request : Request.t) {path, check} =
                HolbuildToolchain.append_timing (HolbuildToolchain.phase_line
                  {name = "call-pin", status = status, start = pin_start, finish = Time.now ()}))
           in
-            HolbuildSavedPoint.with_state check point (fn {chain, ...} =>
+            HolbuildSavedPoint.with_state check NONE point (fn {chain, ...} =>
               (pinned "ok"; check (); start (toolchain check) request stop results report report_error chain))
             handle e => (if !pin_recorded then () else pinned "fail"; raise e)
           end

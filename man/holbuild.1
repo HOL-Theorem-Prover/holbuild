@@ -260,6 +260,14 @@ to supply additional scratch files.
 tries to resume from the checked state for the previous source digest.
 If the state is missing or its toolchain, dependency context or parent
 outputs have changed, the runner replays the source.
+.BI \-\-session\-checkpoints " DIR"
+keeps checked states, saved proof points and their theory modules in DIR.
+Use the same trusted directory when capturing states with
+.B \-\-probes\-may\-follow
+and when resuming an edit or running a probe. The project root and cache
+directory can differ across runs that use the same installed toolchain.
+The package, relative source path, dependency outputs and project object
+paths relative to the project root must match the saved state.
 .BI \-\-probe\-point " HANDLE"
 and
 .BI \-\-probe\-script " FILE"
@@ -268,6 +276,12 @@ stream its output to standard error. A mismatched generation is rejected
 before the script runs.
 Edit and probe requests wait for the final outputs of any late parents
 before starting HOL.
+The
+.B verdict
+event includes a
+.B timings
+object containing available phase durations in milliseconds and integer
+resume and cache counters.
 Exit status is 0 for success, 1 for a final failure, 2 for HOL heap exhaustion,
 3 for a retryable failure or an interrupted run, and 4 for a rejected request.
 A child killed without a diagnostic gives exit status 3.

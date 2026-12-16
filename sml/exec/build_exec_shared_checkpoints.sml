@@ -434,12 +434,14 @@ sig
   val select_context : slot -> record ->
     {action : Base.theory_action, source : string, first_changed : int, deps_output_key : string,
      heap_key : string, declaration_ends : int list, requested_timeouts : ProofSetup.proof_timeouts} -> state option
+  type edit_state =
+    {resume : TheoryActions.edit_resume, modules : TheoryActions.module_reference list, deps_heap : string option}
   val with_edit_resume : slot -> string ->
     {action : Base.theory_action, source : string, deps_output_key : string, heap_key : string,
      declaration_ends : int list, requested_timeouts : ProofSetup.proof_timeouts,
      theorem_checkpoints : HolbuildTheoryCheckpoints.checkpoint list,
      parents_match : (string * string) list -> bool} ->
-    (TheoryActions.edit_resume option -> 'a) -> 'a
+    (edit_state option -> 'a) -> 'a
   val accept_cached : slot -> {generation : string, deps_output_key : string, heap_key : string} ->
                       string -> WorkerInputs.action_spec -> bool
   val write : slot -> {generation : string, attempt : string, inputs : inputs option, action : Base.theory_action, source : string, source_hash : string,
@@ -789,6 +791,9 @@ struct
         end
     in List.mapPartial point handles end
 
+  type edit_state =
+    {resume : TheoryActions.edit_resume, modules : TheoryActions.module_reference list, deps_heap : string option}
+
   fun with_edit_resume (slot as {store, ...} : slot) base
         {action, source, deps_output_key, heap_key, declaration_ends, requested_timeouts, theorem_checkpoints,
          parents_match} run =
@@ -805,27 +810,33 @@ struct
               fun deepest (state : state, best : state option) =
                 if #boundary state > getOpt (Option.map #boundary best, 0) andalso parents_match (#parents state)
                 then SOME state else best
-              fun resume ({boundary, files, ...} : state) =
-                TheoryActions.CheckedContext {boundary = boundary, chain =
-                  List.mapPartial (fn (name, sha) => if String.isSuffix ".ok" name then NONE else SOME (path sha)) files}
+              fun resume ({boundary, files, modules, ...} : state) : edit_state =
+                let
+                  val chain = List.mapPartial
+                    (fn (name, sha) => if String.isSuffix ".ok" name then NONE else SOME (path sha)) files
+                  val deps_heap = Option.map (path o #2)
+                    (List.find (fn (name, _) => Path.file name = "deps_loaded.save") files)
+                in {resume = TheoryActions.CheckedContext {boundary = boundary, chain = chain},
+                    modules = modules, deps_heap = deps_heap}
+                end
             in Option.map resume (List.foldl deepest NONE candidates) end
           fun failed_resume ({start, reference, kind, parents, ...} : state, best) =
             case kind of
                 FailedStep _ =>
                   if start < #1 best orelse not (parents_match parents) then best
                   else
-                    (let val {continuation_ok, timeouts, source_name_key, states, ...} =
+                    (let val {continuation_ok, timeouts, source_name_key, states, modules, parents} =
                            TheoryActions.probe_generation store family reference
                          val chain = map path states
                     in
                       case continuation_ok of
                           SOME ok =>
                             if not (null chain) andalso List.all CheckpointStorage.file_exists chain andalso
-                               TheoryActions.failed_point_matches action theorem_checkpoints requested_timeouts
+                               parents_match parents andalso TheoryActions.failed_point_matches action theorem_checkpoints requested_timeouts
                                  {start = start, timeouts = timeouts, source_name_key = source_name_key, continuation_ok = ok}
-                            then (start, SOME (TheoryActions.CheckedFailedPoint
+                            then (start, SOME {resume = TheoryActions.CheckedFailedPoint
                               {start = start, chain = chain, timeouts = timeouts, source_name_key = source_name_key,
-                               continuation_ok = ok}))
+                               continuation_ok = ok}, modules = modules, deps_heap = NONE})
                             else best
                         | NONE => best
                     end handle IO.Io _ => best | OS.SysErr _ => best | Base.Error _ => best)
@@ -836,7 +847,8 @@ struct
                #runtime prior <> ProofSetup.runtime_identity () then NONE
             else
               let val context = context_resume ()
-                  val boundary = case context of SOME (TheoryActions.CheckedContext {boundary, ...}) => boundary | _ => 0
+                  val boundary = case Option.map #resume context of
+                      SOME (TheoryActions.CheckedContext {boundary, ...}) => boundary | _ => 0
               in #2 (List.foldl failed_resume (boundary, context) (#points prior)) end
         in run (select ()) end
       val record =

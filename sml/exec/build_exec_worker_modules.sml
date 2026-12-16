@@ -1122,14 +1122,15 @@ fun prepare_module_writer remote tc cone =
 (* Writing modules costs more than loading them saves on this run. The remote cache spreads that cost across later runs. *)
 (* The modules a child loading WANTED may use that the store lacks, each
    with its key. *)
-fun missing_module_keys root tc wanted =
+fun module_key_inventory root tc wanted =
   if Shared.module_writer_supported tc then
-    module_remote_keys root tc
-      (missing_modules (map OS.Path.file (HolbuildCache.children (Base.module_store tc)))
-         (#expected (expected_modules (fn _ => NONE) root tc wanted)))
-  else []
+    let
+      val {expected, base_theories, ...} = expected_modules (fn _ => NONE) root tc wanted
+      val missing = missing_modules (map OS.Path.file (HolbuildCache.children (Base.module_store tc))) expected
+    in {missing = module_remote_keys root tc missing, expected = Option.map (fn _ => map #1 expected) base_theories} end
+  else {missing = [], expected = NONE}
 
-(* The store's files for modules of MISSING (missing_module_keys), each as
+(* The store's files for modules of MISSING (module_key_inventory), each as
    its key and path. *)
 fun stored_module_keys tc missing =
   let

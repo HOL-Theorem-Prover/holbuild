@@ -69,6 +69,8 @@ expect_lines "$(bash_complete "$project" "holbuild repl --from=" holbuild repl -
 expect_lines "$(bash_complete "$project" "holbuild run-script --context Al" holbuild run-script --context Al)" \
   AlphaTheory AlpineTheory
 expect_lines "$(bash_complete "$project" "holbuild run-script --control" holbuild run-script --control)" --control-fd
+expect_lines "$(bash_complete "$project" "holbuild run-theory --session-check" holbuild run-theory --session-check)" \
+  --session-checkpoints
 # Quoted and escaped words reach holbuild as the shell would pass them.
 spaced=$tmpdir/my\ project
 cp -R "$project" "$tmpdir/my project"

@@ -342,20 +342,14 @@ fun local_heap_context dat_hash_cache toolchain_key plan keys node =
   end
 
 fun local_heap_key tc heap_context (action : Base.theory_action) =
-  let
-    fun load_line (Base.LoadTheory name) = "theory " ^ name
-      | load_line (Base.LoadLibrary name) = "library " ^ name
-      | load_line (Base.LoadObject stem) = "object " ^ stem
-  in
-    HolbuildHash.string_sha256
-      (HolbuildKVCodec.render
-         ["holbuild-local-heap-v1",
-          "deps=" ^ HolbuildHash.string_sha256 heap_context,
-          "loads=" ^ HolbuildHash.string_sha256 (HolbuildKVCodec.render (map load_line (#loads action))),
-          "toolchain-exact=" ^ HolbuildToolchain.toolchain_key tc,
-          "holdir=" ^ OS.FileSys.fullPath (#holdir tc),
-          "runtime=" ^ ProofSetup.heap_runtime_identity ()])
-  end
+  HolbuildHash.string_sha256
+    (HolbuildKVCodec.render
+       ["holbuild-local-heap-v1",
+        "deps=" ^ HolbuildHash.string_sha256 heap_context,
+        "loads=" ^ HolbuildHash.string_sha256 (HolbuildKVCodec.render (map Base.theory_load_key_line (#loads action))),
+        "toolchain-exact=" ^ Base.exact_toolchain_key tc,
+        "holdir=" ^ OS.FileSys.fullPath (#holdir tc),
+        "runtime=" ^ ProofSetup.heap_runtime_identity ()])
 
 fun host_heap_location store heap =
   {store = store, heap = heap, stored = TheoryActions.store_path store heap "deps_loaded.save"}
@@ -418,7 +412,7 @@ fun sweep_local_heap_store () =
   end
   handle e => Base.warn ("could not sweep the host deps heap store: " ^ General.exnMessage e)
 
-fun restore_local_heap (location as {stored, ...}) base_context checkpoint_root (action : Base.theory_action) =
+fun restore_local_heap module_rejected (location as {stored, ...}) base_context checkpoint_root (action : Base.theory_action) =
   let
     val base = TheoryActions.action_checkpoint_base checkpoint_root action
     val deps_key = #deps_key action
@@ -436,6 +430,7 @@ fun restore_local_heap (location as {stored, ...}) base_context checkpoint_root 
         | module :: _ =>
             (Base.warn ("the host store's deps heap needs a missing or changed theory module: " ^ module);
              module_missing := true;
+             module_rejected ();
              false)
     fun place_leased {store, heap, stored} =
       ((* Checkpoints on an earlier deps_loaded aren't children of this one. *)
@@ -527,7 +522,7 @@ fun build_theory dat_hash_cache cache_allowed policy tc project base_context pla
          handle e => (Base.warn ("could not find the host store's deps heap: " ^ General.exnMessage e); NONE))
       else NONE
     val placed =
-      Option.mapPartial (fn location => restore_local_heap location base_context checkpoint_root action) heap_location
+      Option.mapPartial (fn location => restore_local_heap (fn () => ()) location base_context checkpoint_root action) heap_location
     (* A fresh preload loads theory modules directly instead of importing their .dat files. *)
     fun fill () =
       !fill_modules_before_child

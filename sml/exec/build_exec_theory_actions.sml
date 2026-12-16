@@ -424,6 +424,16 @@ fun probe_inputs tc (action : Base.theory_action) =
      String.concatWith ";" (case !TheoryCache.tool_cache_dir of SOME dir => tree_digest dir | NONE => []) ::
      map HolbuildHash.file_sha256 (!TheoryCache.scratch_input_paths))
 
+fun probe_run_inputs tc (action : Base.theory_action) =
+  let val inputs = probe_inputs tc action
+  in
+    if isSome (Base.session_checkpoints ()) then
+      inputs ^ "," ^ HolbuildHash.string_sha256 (HolbuildKVCodec.render
+        (["holbuild-session-probe-v1", #package action, #relative_path action,
+          #deps_key action, Base.module_store tc] @ map Base.theory_load_key_line (#loads action)))
+    else inputs
+  end
+
 val probe_lease_env = "HOLBUILD_PROBE_LEASE"
 
 (* HOME is the host's own only where the action runs in a private home. *)
@@ -1076,12 +1086,16 @@ fun run_theory_action_once check_cancelled observe_child observe_checked on_verd
     val _ = Base.remove_file timeout_marker
     val _ = if ProofSetup.probe_points_enabled policy then (Base.remove_file script_active; Base.remove_file script_finished) else ()
     val probe_config = Path.concat(stage, Base.probe_config_file)
-    val probe_store = Storage.share_store (HolbuildCache.cache_root ())
+    val probe_store = Storage.share_store (Base.checkpoint_cache_root ())
     val probe_points_dir = checkpoint_base ^ ".points"
     val probe_failure = Path.concat (probe_points_dir, Base.probe_failed_file)
     val source_hash = HolbuildHash.string_sha256 original_source
     val family = probe_family deps_key source_hash
     val probe_attempt = if ProofSetup.probe_points_enabled policy then Base.probe_attempt_id () else ""
+    val probe_inputs = if probe_attempt <> "" orelse
+                          (isSome (Base.session_checkpoints ()) andalso isSome resume)
+                       then probe_run_inputs tc action else ""
+    val plumbing = if probe_inputs = "" then [] else probe_plumbing ()
     val _ = Base.proof_source := NONE
     fun tactic_span decl first last = String.concatWith ":" (map Int.toString [decl, first, last])
     fun state_depth path depth =
@@ -1096,8 +1110,8 @@ fun run_theory_action_once check_cancelled observe_child observe_checked on_verd
                        "generations_dir=" ^ Path.concat (probe_store, family),
                        "family=" ^ family,
                        "file=" ^ source_hash, "deps=" ^ deps_key, "source_name_key=" ^ point_source_name_key action,
-                       "runtime=" ^ ProofSetup.runtime_identity (), "inputs=" ^ probe_inputs tc action,
-                       "plumbing=" ^ String.concatWith "," (probe_plumbing ()),
+                       "runtime=" ^ ProofSetup.runtime_identity (), "inputs=" ^ probe_inputs,
+                       "plumbing=" ^ String.concatWith "," plumbing,
                        "action=" ^ input_key,
                        "proof_timeout=" ^ TheoryCache.timeout_text (ProofSetup.tactic_timeout policy),
                        "heavy_tactic_timeout=" ^ TheoryCache.timeout_text (ProofSetup.heavy_tactic_timeout policy),
@@ -1119,7 +1133,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked on_verd
     fun clear_termination_repl () = Option.app Base.remove_checkpoint termination_repl
     val _ = clear_termination_repl ()
     val _ = List.app (Base.ensure_parent o #2) staged_extra_outputs
-    val capture = !capture_deps_heap andalso ProofSetup.checkpoint_enabled policy andalso ProofSetup.saves_progress policy
+    val capture = !capture_deps_heap andalso ProofSetup.saves_progress policy
     val run_spec = write_theory_script capture (if speculative andalso ProofSetup.proof_steps_enabled policy then SOME (ProofSetup.has_suspension_pruning tc) else NONE) policy root checkpoint_root base_context action source_text
                                     theorem_checkpoints declaration_checkpoints termination_diagnostics declarations script_start preload timeout_marker resume
     val resumed_chain = getOpt (Option.map resume_chain resume, [])
@@ -1134,7 +1148,12 @@ fun run_theory_action_once check_cancelled observe_child observe_checked on_verd
               val _ = Base.write_text restore
                 ("val _ = (PolyML.SaveState.loadHierarchy " ^ HolbuildToolchain.sml_list (rev resumed_chain) ^
                  " handle e as Fail _ => raise Fail (" ^ prefix ^ " ^ General.exnMessage e)" ^
-                 " | e as OS.SysErr _ => raise Fail (" ^ prefix ^ " ^ General.exnMessage e));\n")
+                 " | e as OS.SysErr _ => raise Fail (" ^ prefix ^ " ^ General.exnMessage e));\n" ^
+                 (if isSome (Base.session_checkpoints ()) then
+                    "val _ = if HolbuildProbePoints.matches_generation_inputs " ^
+                    HolbuildToolchain.sml_string probe_inputs ^ " " ^ HolbuildToolchain.sml_list plumbing ^
+                    " then () else raise Fail (" ^ prefix ^ " ^ \"inputs or environment changed\");\n"
+                  else ""))
             in [restore] end
     val fresh_preload = #files run_spec = [preload, script_start]
     val preloaded =
@@ -1507,7 +1526,10 @@ fun run_theory_action_once check_cancelled observe_child observe_checked on_verd
             raise Base.RetryInvalidCheckpoint
           end
         else if invalid_resume then
-          (Base.warn "retrying without the checked state after a failed resume";
+          (dropped_checkpoints := !dropped_checkpoints + 1;
+           (if String.isSubstring "Required module missing or changed" msg
+            then rejected_heap_modules := !rejected_heap_modules + 1 else ());
+           Base.warn "retrying without the checked state after a failed resume";
            raise Base.RetryInvalidCheckpoint)
         else if isSome invalid_prefix then
           (Option.app discard_failed_prefix_after_resume_failure invalid_prefix;
