@@ -161,6 +161,16 @@ mv "$tmpdir/hidden-entry" "$entry"
   mv "$tmpdir/hidden-action" "${action_files[0]}"
   expect_toolchain_command restore-present 0 1 --remote-cache "$remote_url" buildhol --restore-only
   [[ $(< "$tmpdir/restore-present.out") == "$published_holdir" ]]
+  mv "$entry/theory-toolchain" "$tmpdir/hidden-theory-toolchain"
+  mv "${action_files[0]}" "$tmpdir/hidden-action"
+  expect_toolchain_command restore-keep-heap 75 0 --remote-cache "$remote_url" buildhol --restore-only
+  require_file "$entry/build.ok"
+  require_file "$heap"
+  mv "$tmpdir/hidden-action" "${action_files[0]}"
+  mv "$tmpdir/hidden-theory-toolchain" "$entry/theory-toolchain"
+
+  rm "$entry/hol-source.manifest.toml"
+  expect_toolchain_command restore-missing-manifest 0 1 --remote-cache "$remote_url" buildhol --restore-only
   expect_remote_only restore-now-ready 0 --remote-cache "$remote_url" buildhol --remote-only
   [[ $(wc -l < "$build_count") -eq 1 ]]
   [[ $(grep -c '^PUT ' "$request_log") -eq "$published_put_count" ]]
@@ -816,6 +826,16 @@ python3 "$tmpdir/mutate_archive.py" \
 cp "${action_files[0]}" "$tmpdir/rejected-action"
 rm -rf "$cache/hol-toolchains"
 builds_before_replace=$(wc -l < "$build_count")
+mkdir -p "$(dirname "$entry")"
+mv "$tmpdir/restored-entry" "$entry"
+rm "$entry/theory-toolchain"
+expect_toolchain_command restore-rollback 75 0 --remote-cache "$remote_url" buildhol --restore-only
+require_grep 'restored HOL toolchain failed final validation' "$tmpdir/restore-rollback.err"
+require_file "$entry/build.ok"
+require_file "$heap"
+require_no_file "$entry/theory-toolchain"
+[[ $(wc -l < "$build_count") -eq "$builds_before_replace" ]]
+rm -rf "$entry"
 replace_log=$tmpdir/replace-rejected.log
 (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" buildhol) > "$replace_log" 2>&1
 require_grep 'failed final validation' "$replace_log"

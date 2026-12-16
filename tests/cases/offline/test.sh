@@ -259,8 +259,7 @@ val _ = assert "curl CLI"
 val _ = denied "submit" (fn () => ignore (HolbuildRemoteExec.submit false url NONE "batch"));
 val _ = denied "follow" (fn () => ignore (HolbuildRemoteExec.follow url "batch" (fn _ => ())));
 val _ = denied "cancel" (fn () => ignore (HolbuildRemoteExec.cancel url "batch"));
-val _ = denied "restore"
-  (fn () => ignore (HolbuildHolSharedCache.restore_entry {fallback = true} "missing"));
+val _ = denied "restore" (fn () => ignore (HolbuildHolSharedCache.restore_entry "missing"));
 val missing = ((ignore (HolbuildGitCache.verify_commit (tmp ^ "/promisor") revision); false)
                handle HolbuildGitCache.Error _ => true);
 val _ = assert "missing commit unexpectedly fetched" missing;
