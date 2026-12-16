@@ -11,6 +11,7 @@ val holbuild_worker_sml_dir =
     | NONE => raise Fail "HOLMCP_SML_DIR is not set"
 
 val _ = use (holbuild_worker_sml_dir ^ "/mcp_json.sml")
+val _ = use (holbuild_worker_sml_dir ^ "/mcp/output_limit.sml")
 val _ = use (holbuild_worker_sml_dir ^ "/mcp_worker/retrieval.sml")
 val _ = use (holbuild_worker_sml_dir ^ "/mcp_worker/worker.sml")
 val _ = HolbuildWorker.main ()

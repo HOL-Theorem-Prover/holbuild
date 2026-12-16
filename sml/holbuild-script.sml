@@ -181,6 +181,7 @@ use "sml/remote/build_follow.sml";
 use "sml/remote/build_recovery.sml";
 use "sml/remote/build.sml";
 use "sml/mcp_json.sml";
+use "sml/mcp/output_limit.sml";
 use "sml/mcp_process.sml";
 use "sml/mcp_script.sml";
 use "sml/mcp_jobs.sml";

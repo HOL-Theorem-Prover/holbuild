@@ -703,6 +703,78 @@ fun run_proof id request =
                        steps [] []
           end
 
+(* --- try_tactics -------------------------------------------------------- *)
+
+(* Each tactic is tried from a copy of the same parent state's goals, under
+   its own limit; the parent state stays untouched and usable. *)
+type tactic_try = {tactic : string, result : string, goals : Tactic.goal list,
+                   error : string, ms : int}
+
+fun tactic_try_json {tactic, result, goals, error, ms} =
+  JSON.OBJECT [str "tactic" tactic, str "result" result,
+               ("goals", goals_json goals), str "error" error, num "ms" ms]
+
+fun try_tactics id request =
+  let
+    val state_id = text_field request "state" ""
+    val tactics = strings_field request "tactics"
+    val limit = tactic_limit request
+    val _ = ignore (load_proof_runtime ())
+  in
+    case find_state state_id of
+        NONE => refusal id "unknown_state" ("no state " ^ state_id)
+      | SOME (_, {goals, ...}) =>
+          let
+            fun run_one text =
+              let
+                val t0 = Time.now ()
+                val error_ref : (string * string) option ref = ref NONE
+                val outcome =
+                  case compile_tactic_thunk text of
+                      NONE =>
+                        (error_ref := SOME ("failed", "the tactic did not compile: " ^ text);
+                         NONE)
+                    | SOME make =>
+                        ((SOME (within limit (fn () =>
+                                   let val tactic = make ()
+                                   in apply_to_goals (tactic, goals) end)))
+                         handle Interrupt => raise Interrupt
+                              | TacticTimeout ms =>
+                                  (error_ref := SOME ("timeout",
+                                                      "timeout: the tactic did not finish in " ^
+                                                      Int.toString ms ^ " ms");
+                                   NONE)
+                              | e =>
+                                  (error_ref := SOME
+                                     ("failed",
+                                      let val m = General.exnMessage e
+                                      in if m = "" then General.exnName e
+                                         else m ^ " [" ^ text ^ "]" end);
+                                   NONE))
+                val t1 = Time.now ()
+                val ms = Real.round (Time.toReal (Time.- (t1, t0)) * 1000.0)
+              in
+                case outcome of
+                    SOME (subgoals, _) =>
+                      if null subgoals then
+                        {tactic = text, result = "closed", goals = [], error = "", ms = ms}
+                      else
+                        {tactic = text, result = "progress", goals = subgoals, error = "", ms = ms}
+                  | NONE =>
+                      {tactic = text,
+                       result = (case !error_ref of SOME (kind, _) => kind | NONE => "failed"),
+                       goals = goals,
+                       error = (case !error_ref of
+                                    SOME (_, m) => m
+                                  | NONE => "the tactic failed: " ^ text),
+                       ms = ms}
+              end
+            val results = List.map run_one tactics
+          in
+            reply id [("results", JSON.ARRAY (List.map tactic_try_json results))]
+          end
+  end
+
 fun dispatch request =
   let
     val id = text_field request "id" ""
@@ -719,6 +791,7 @@ fun dispatch request =
         | "goals" => goals_of id request
         | "verify" => verify id request
         | "run_proof" => run_proof id request
+        | "try_tactics" => try_tactics id request
         | "search" => search id request
         | "definition" => definition id request
         | "related" => related id request
