@@ -22,7 +22,7 @@ jobs:
     timeout-minutes: 25
     services:
       postgres:
-        image: postgres:17
+        image: public.ecr.aws/docker/library/postgres:17
         env:
           POSTGRES_PASSWORD: postgres
         ports: ['5432:5432']
@@ -56,7 +56,7 @@ jobs:
     timeout-minutes: 60
     services:
       postgres:
-        image: postgres:17
+        image: public.ecr.aws/docker/library/postgres:17
         env:
           POSTGRES_PASSWORD: postgres
         ports: ['5432:5432']
@@ -64,7 +64,10 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Build the image
-        run: docker build -t holbuild-remote-exec remote-exec
+        run: >-
+          docker build
+          --build-arg PYTHON_IMAGE=public.ecr.aws/docker/library/python:3.14-slim-trixie
+          -t holbuild-remote-exec remote-exec
       - name: Start the coordinator from the image
         run: |
           docker run --rm --network host -e REMOTE_EXEC_DATABASE_URL="$DATABASE_URL" holbuild-remote-exec migrate
@@ -107,7 +110,9 @@ jobs:
       - name: Bake the latest release into the image and find it the way a worker does
         run: |
           version=$(git ls-remote --tags --refs origin 'v*' | sed 's|.*refs/tags/v||' | sort -V | tail -n 1)
-          docker build --build-arg HOLBUILD_VERSION="$version" -t holbuild-remote-exec-baked remote-exec
+          docker build \
+            --build-arg PYTHON_IMAGE=public.ecr.aws/docker/library/python:3.14-slim-trixie \
+            --build-arg HOLBUILD_VERSION="$version" -t holbuild-remote-exec-baked remote-exec
           docker run --rm holbuild-remote-exec-baked python3 -c '
           import sys
           from remote_exec.worker import Releases
