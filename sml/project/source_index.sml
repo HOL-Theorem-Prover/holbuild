@@ -531,8 +531,8 @@ fun validate_action_policies package_name policies sources =
       let val logical = HolbuildProject.action_policy_logical policy
       in
         if has_logical logical then ()
-        else raise Error ("action policy references unknown target " ^
-                          package_name ^ ":" ^ logical)
+        else raise HolbuildProject.Error ("action policy references unknown target " ^
+                                          package_name ^ ":" ^ logical)
       end
   in
     List.app validate policies
@@ -541,7 +541,7 @@ fun validate_action_policies package_name policies sources =
 fun scan_member observe name package_id source_root artifact_root policies generated_paths excludes exclude_globs (member, acc) =
   if is_dir member then scan_dir observe name package_id source_root artifact_root policies generated_paths excludes exclude_globs member acc
   else if is_readable member then scan_file name package_id source_root artifact_root policies generated_paths excludes exclude_globs member acc
-  else raise Error ("member does not exist: " ^ member)
+  else raise HolbuildProject.Error ("member does not exist: " ^ member)
 
 fun source_graph_package_id package =
   let val definition = HolbuildProject.package_definition_of package
@@ -969,9 +969,10 @@ fun root_group_entries_for_package sources package =
                    (HolbuildProject.package_root_groups package))
 
 fun declared_root_entries sources package =
-  List.concat (map (root_entries_for_package_root sources package)
-                   (HolbuildProject.package_roots package)) @
-  root_group_entries_for_package sources package
+  (List.concat (map (root_entries_for_package_root sources package)
+                    (HolbuildProject.package_roots package)) @
+   root_group_entries_for_package sources package)
+  handle Error msg => raise HolbuildProject.Error msg
 
 fun default_package_targets sources package =
   roots_for_package sources package @ root_groups_for_package sources package

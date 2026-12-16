@@ -10,7 +10,7 @@ datatype 'a flag_action =
 
 (* Keep the original argument for pass-through and diagnostics. Each scan
    decides which spellings it accepts and runs its handlers in argument order. *)
-fun split_options_with_taken parse initial args =
+fun split_options_with_taken_report report parse initial args =
   let
     fun loop state kept taken [] = (state, rev kept, rev taken)
       | loop state kept taken (arg :: rest) =
@@ -26,18 +26,24 @@ fun split_options_with_taken parse initial args =
                 end
               else (arg, NONE)
           in
-            case parse state (name, value, arg) of
+            case parse state (name, value, arg)
+                   handle Error msg => (report msg; Consume state) of
                 Keep next => loop next (arg :: kept) taken rest
               | Consume next => loop next kept ([arg] :: taken) rest
               | ReadValue (missing, read) =>
-                  (case (value, rest) of
-                       (SOME text, _) => loop (read text) kept ([arg] :: taken) rest
-                     | (NONE, text :: tail) => loop (read text) kept ([arg, text] :: taken) tail
-                     | (NONE, []) => raise Error missing)
+                  let fun read_value text = read text handle Error msg => (report msg; state)
+                  in
+                    case (value, rest) of
+                        (SOME text, _) => loop (read_value text) kept ([arg] :: taken) rest
+                      | (NONE, text :: tail) => loop (read_value text) kept ([arg, text] :: taken) tail
+                      | (NONE, []) => (report missing; loop state kept ([arg] :: taken) [])
+                  end
           end
   in
     loop initial [] [] args
   end
+
+fun split_options_with_taken parse = split_options_with_taken_report (fn msg => raise Error msg) parse
 
 fun split_options parse initial args =
   let val (state, kept, _) = split_options_with_taken parse initial args
@@ -78,7 +84,7 @@ fun verbosity_value "quiet" = HolbuildStatus.Quiet
   | verbosity_value "verbose" = HolbuildStatus.Verbose
   | verbosity_value _ = raise Error "--verbosity must be one of: quiet, normal, verbose"
 
-fun parse_global_options args =
+fun parse_global_options_report report args =
   let
     val holdir = ref NONE
     val source_dir = ref NONE
@@ -112,7 +118,7 @@ fun parse_global_options args =
             if String.isPrefix "-j" arg andalso size arg > 2 then
               (jobs := SOME (positive_int "-j" (String.extract (arg, 2, NONE))); Consume ())
             else Keep ()
-    val ((), rest, taken) = split_options_with_taken parse () args
+    val ((), rest, taken) = split_options_with_taken_report report parse () args
   in
     ({holdir = !holdir, source_dir = !source_dir, cache_dir = !cache_dir,
       remote_cache = !remote_cache, jobs = !jobs, maxheap = !maxheap,
@@ -120,7 +126,9 @@ fun parse_global_options args =
      rest, List.concat (List.filter (fn group => group <> ["--json"]) taken))
   end
 
-fun parse_cooperation_options args =
+fun parse_global_options args = parse_global_options_report (fn msg => raise Error msg) args
+
+fun parse_cooperation_options_report report args =
   let
     fun parse (dir, mem, charge) (name, _, _) =
       case name of
@@ -133,9 +141,11 @@ fun parse_cooperation_options args =
             ReadValue ("--child-charge requires MB", fn n => (dir, mem, SOME (positive_int "--child-charge" n)))
         | _ => Keep (dir, mem, charge)
   in
-    let val (options, rest, taken) = split_options_with_taken parse (NONE, NONE, NONE) args
+    let val (options, rest, taken) = split_options_with_taken_report report parse (NONE, NONE, NONE) args
     in (options, rest, List.concat taken) end
   end
+
+fun parse_cooperation_options args = parse_cooperation_options_report (fn msg => raise Error msg) args
 
 val theory_run_flags =
   ["--trknl", "--skip-proof-steps", "--check-only", "--skip-checkpoints", "--no-checkpoint-saves", "--probes-may-follow"]

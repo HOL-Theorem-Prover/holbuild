@@ -539,7 +539,7 @@ fun topo_sort roots key_index dependencies =
       let val id = indexed_key_id key_index (key node)
       in
         if Array.sub(visited, id) then order
-        else if Array.sub(active, id) then raise Error (cycle_message path node)
+        else if Array.sub(active, id) then raise HolbuildProject.Error (cycle_message path node)
         else
           let
             val _ = Array.update(active, id, true)
@@ -863,8 +863,8 @@ fun reject_graph_unresolved (graph : resolved_dependency_graph) selected =
       case graph_values (#unresolved graph) node of
           [] => ()
         | {name, reason = DeclaredActionDependency, ...} :: _ =>
-            raise Error ("unresolved action dependency " ^ name ^ " in " ^
-                         package node ^ ":" ^ relative_path node)
+            raise HolbuildProject.Error ("unresolved action dependency " ^ name ^ " in " ^
+                                        package node ^ ":" ^ relative_path node)
         | {name, reason = ExtractedHoldepMention, ...} :: _ =>
             raise Error ("unknown theory " ^ name ^ " in " ^
                          package node ^ ":" ^ relative_path node ^

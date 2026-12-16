@@ -135,6 +135,8 @@ node array. Each node's \fBtarget\fR boolean marks a requested or default
 target after expansion. The plan gives source and input paths relative to
 the checkout when they are inside it, and absolute paths for external inputs.
 Diagnostics go to standard error.
+An invalid request, such as an unknown target or malformed project file,
+gives exit status 4.
 The toolchain object includes a sorted
 .B theories
 array of theory names from the toolchain's
@@ -155,6 +157,7 @@ for toolchain contexts. Staging requires the single context
 These selectors cannot be combined with positional targets.
 The node array covers only the selected project dependencies and is empty
 when no project targets are needed.
+An explicit library target must be a dependency of a planned theory.
 The machine plan rejects selected theories that generate discoverable SML sources
 and actions whose extra inputs include outputs from selected theories.
 The plan uses the HOL toolchain that the cache selects for the project pin,
@@ -283,6 +286,9 @@ event includes a
 .B timings
 object containing available phase durations in milliseconds and integer
 resume and cache counters.
+When a HOL child starts, the verdict also includes its Unix timestamp in
+milliseconds as
+.BR hol_started_at_ms .
 Exit status is 0 for success, 1 for a final failure, 2 for HOL heap exhaustion,
 3 for a retryable failure or an interrupted run, and 4 for a rejected request.
 A child killed without a diagnostic gives exit status 3.

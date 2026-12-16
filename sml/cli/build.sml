@@ -197,7 +197,10 @@ fun run_once mode tc cli_jobs prepared
       if proof_steps then explicit_entry_plan project index make_plan else NONE
     fun prepare_plan targets {index, components} =
       let
-        val {targets, plan} = Project.prepare_targets resolution components (#holdir tc) project index targets
+        val {targets, plan} =
+          Project.prepare_targets resolution components (#holdir tc) project index targets
+          handle error as HolbuildSourceIndex.Error msg =>
+            (case mode of UsePlan _ => raise Error msg | _ => raise error)
         val entry_plan = entry_plan index (plan_entries tc components index)
         val toolchain_key = time "toolchain.key" (fn () => HolbuildToolchain.toolchain_key tc)
       in
@@ -609,13 +612,35 @@ fun machine_plan_command json holdir maxheap jobs args =
         val selection =
           if run_mode then
             SOME (RunClient.run_selection "plan" (#holdir tc) (fn () => theories)
-                    {contexts = rev contexts, loads = rev loads, stages = rev stages})
+                    {contexts = rev contexts, loads = rev loads, stages = rev stages}
+                  handle HolbuildBuildExecBase.Error msg => raise Error msg)
           else NONE
         val run_targets =
           Option.map (fn selected => {staged = RunClient.run_stage_targets selected, empty = empty}) selection
+        fun validate_library_targets plan =
+          let val is_theory = HolbuildNames.is_theory_source o BP.source_of
+          in
+            case if run_mode orelse null targets then []
+                 else List.filter (not o is_theory) (BP.root_nodes plan) of
+                [] => ()
+              | libraries =>
+                  let
+                    val theories = List.filter is_theory (BP.selected_nodes plan)
+                    val loaded = Binaryset.addList (Binaryset.empty String.compare,
+                                   map BP.key (BP.selected_closure plan theories))
+                    val unsupported = List.filter (fn node => not (Binaryset.member (loaded, BP.key node)))
+                                        libraries
+                  in
+                    if null unsupported then ()
+                    else raise Error ("plan only schedules theories. No planned theory loads: " ^
+                                      String.concatWith ", " (map BP.logical_name unsupported))
+                  end
+          end
         val targets = case selection of SOME selected => RunClient.run_planning_targets selected | NONE => targets
         fun run project options plan key keys =
-          (Option.app (RunClient.validate_run_selection plan) selection;
+          (validate_library_targets plan;
+           (Option.app (RunClient.validate_run_selection plan) selection
+            handle HolbuildBuildExecBase.Error msg => raise Error msg);
            write project key (SOME (options, plan, keys)))
       in
         prebuild (UsePlan {checkpoint_targets = fn targets => targets, run_targets = run_targets, run = run})

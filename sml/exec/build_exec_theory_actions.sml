@@ -1419,7 +1419,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked on_verd
                           let val (count, ms) = TheoryCache.admission_since before_run
                           in
                             valOf report {ready = ready, log = build_log, resume = resume, detail = detail,
-                                    timed_out = Storage.file_exists timeout_marker, admission_ms = ms,
+                                    timed_out = Storage.file_exists timeout_marker,
                                     admission = (admitted_before + count, admitted_ms_before + ms)}
                           end
                       | _ => ()

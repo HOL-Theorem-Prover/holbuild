@@ -20,8 +20,8 @@ val interrupted_status = ref 1
    Poly/ML's OS.Process.status is the exit code, but opaque. *)
 val local_build_needed_status = ref 75
 
-(* run-theory rejects a malformed request with its own exit status. *)
 val machine_run = ref false
+val planning = ref false
 
 fun err_with_debug_artifacts msg artifacts =
   let
@@ -35,6 +35,9 @@ fun err_with_debug_artifacts msg artifacts =
   end
 
 fun err msg = err_with_debug_artifacts msg HolbuildStatus.no_debug_artifacts
+
+fun plan_error msg =
+  if !planning then HolbuildCliRunTheory.reject msg else err msg
 
 val command_names = HolbuildNames.command_names
 
@@ -80,7 +83,8 @@ fun dispatch_with_options identity_context call_record
    HolbuildStatus.set_retain_debug_artifacts false;
    Option.app HolbuildProject.set_source_dir source_dir;
    Option.app HolbuildCacheConfig.set_cache_root cache_dir;
-   Option.app HolbuildRemoteCacheConfig.set_url remote_cache;
+   Option.app (fn url => HolbuildRemoteCacheConfig.set_url url
+                         handle HolbuildRemoteCacheConfig.Error msg => plan_error msg) remote_cache;
    Option.app HolbuildRemoteCacheConfig.set_prefetch_concurrency prefetch_concurrency;
    if HolbuildHelp.handle_global args orelse HolbuildHelp.handle_command args then () else
    (if (case args of "call" :: rest => HolbuildCliCall.selects rest | _ => false) then
@@ -152,9 +156,14 @@ fun main raw_args =
        if HolbuildHelp.handle_global raw_args then
          (HolbuildCommandSummary.exit_code := 0; OS.Process.exit OS.Process.success)
        else ()
+     (* Select the command before reporting an invalid global option. *)
+     val option_error = ref NONE
+     fun report msg = if isSome (!option_error) then () else option_error := SOME msg
      val ((cooperate_dir, machine_max_mem, child_charge), raw_args, cooperation_args) =
-       Options.parse_cooperation_options raw_args
-     val (options, args, global_args) = Options.parse_global_options raw_args
+       Options.parse_cooperation_options_report report raw_args
+     val (options, args, global_args) = Options.parse_global_options_report report raw_args
+     val _ = case args of "plan" :: _ => planning := true | _ => ()
+     val _ = Option.app (fn msg => raise Error msg) (!option_error)
      val _ =
        case args of
            "run-theory" :: _ => (interrupted_status := 3; machine_run := true)
@@ -189,12 +198,15 @@ fun main raw_args =
    end)
   handle Thread.Interrupt => (interrupted := true; HolbuildToolchain.cleanup_active_children (); err "interrupted")
        | HolbuildOffline.Error msg => err msg
-       | Error msg => if !machine_run then HolbuildCliRunTheory.reject msg else err msg
+       | Error msg => if !machine_run then HolbuildCliRunTheory.reject msg else plan_error msg
        | HolbuildRemoteBuild.Error msg => err msg
        | HolbuildHelp.Error msg => err msg
        | HolbuildToolchain.Error msg => err msg
-       | HolbuildProject.Error msg => err msg
-       | HolbuildProjectGraph.Error msg => err msg
+       | HolbuildProject.Error msg => plan_error msg
+       | e as TOMLerror.ParseError problem =>
+           if !planning then plan_error ("invalid TOML: " ^ TOMLerror.toString problem)
+           else err (General.exnMessage e)
+       | HolbuildProjectGraph.Error msg => plan_error msg
        | HolbuildGenerators.Error msg => err msg
        | HolbuildGenerators.ErrorWithDebugArtifacts (msg, artifacts) => err_with_debug_artifacts msg artifacts
        | HolbuildPackagePrepare.Error msg => err msg
@@ -206,7 +218,7 @@ fun main raw_args =
        | HolbuildDependencies.Error msg => err msg
        | HolbuildBuildPlan.Error msg => err msg
        | HolbuildPlanRecord.Error msg => err msg
-       | HolbuildBuildPlan.UnknownTarget unknown => err (HolbuildBuildPlan.unknown_target_message unknown)
+       | HolbuildBuildPlan.UnknownTarget unknown => plan_error (HolbuildBuildPlan.unknown_target_message unknown)
        | HolbuildBuildExecBase.Error msg => err msg
        | HolbuildBuildExecBase.ErrorWithDebugArtifacts (msg, artifacts) => err_with_debug_artifacts msg artifacts
        | HolbuildHolSharedCache.Error msg => err msg

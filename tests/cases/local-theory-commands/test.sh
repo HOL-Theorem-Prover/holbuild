@@ -12,7 +12,7 @@ write_simple_project "$tmp/project" local-theory-commands
 link_hol_toolchain_cache "$tmp/cache"
 cd "$tmp/project"
 cat >> holproject.toml <<'TOML'
-roots = ["ChildTheory"]
+roots = ["ChildTheory", "UnusedLib"]
 
 [build.groups.requested]
 include_globs = ["src/MiddleScript.sml"]
@@ -25,6 +25,9 @@ structure SharedLib = struct fun identity x = x end
 SML
 cat > src/LocalLib.sml <<'SML'
 structure LocalLib = struct val identity = SharedLib.identity end
+SML
+cat > src/UnusedLib.sml <<'SML'
+structure UnusedLib = struct val unused = () end
 SML
 mkdir -p data
 printf '%s\n' fixture > data/message
@@ -86,6 +89,7 @@ plan --context hol:bool --stage Middle --load ParentFacts --load boolLib > "$tmp
 plan --context hol:bool --context local-theory-commands:MiddleTheory \
   --load local-theory-commands:ParentFacts > "$tmp/contexts.json"
 plan MiddleTheory ParentFacts > "$tmp/targets.json"
+plan ChildTheory ParentFacts > "$tmp/transitive-targets.json"
 plan --load ParentFacts > "$tmp/loaded.json"
 printf '\n(* A transitive input changed. *)\n' >> src/SharedLib.sml
 "$HOLBUILD_BIN" plan --json --cache-dir "$tmp/cache" --skip-checkpoints > "$tmp/changed.json"
@@ -134,6 +138,7 @@ assert json.loads((temp / "toolchain.json").read_text())["toolchain"] == \
        json.loads((temp / "plan.json").read_text())["toolchain"]
 ordinary_cone = plan("targets.json")[1]
 assert [node["id"] for node in ordinary_cone] == ["ParentTheory", "MiddleTheory"]
+assert plan("transitive-targets.json")[1] == order
 assert plan("staged.json")[1] == plan("contexts.json")[1] == ordinary_cone
 assert [node["id"] for node in plan("loaded.json")[1]] == ["ParentTheory"]
 timeout, _ = plan("timeout.json")
@@ -157,24 +162,85 @@ assert {x["path"] for x in initial["ChildTheory"]["extra_inputs"]} == {"data/tab
 (temp / "middle-key").write_text(changed["MiddleTheory"]["input_key"])
 PY
 
-for invalid in --scratch-input --tool-cache --max-heap; do
-  if "$HOLBUILD_BIN" plan --json "$invalid" 100 ParentTheory > "$tmp/rejected"; then
-    echo "plan accepted $invalid" >&2
-    exit 1
-  fi
-  test ! -s "$tmp/rejected"
-done
-
-reject_plan() {
+reject_command() {
   local diagnostic=$1
   shift
-  if plan "$@" > "$tmp/rejected" 2> "$tmp/rejected.log"; then
-    echo "plan accepted $*" >&2
+  local code=0
+  "$@" > "$tmp/rejected" 2> "$tmp/rejected.log" || code=$?
+  if [[ $code != 4 ]]; then
+    echo "$* exited $code, expected 4" >&2
+    cat "$tmp/rejected.log" >&2
     exit 1
   fi
   test ! -s "$tmp/rejected"
   require_grep "$diagnostic" "$tmp/rejected.log"
 }
+
+reject_plan() {
+  local diagnostic=$1
+  shift
+  reject_command "$diagnostic" plan "$@"
+}
+
+reject_plan 'unknown build target: MissingTheory' MissingTheory
+reject_plan 'build target path is not a known source' src/MissingScript.sml
+reject_plan 'unknown group' @missing
+reject_plan 'No planned theory loads: ParentFacts' ParentFacts
+reject_plan 'No planned theory loads: UnusedLib' ChildTheory UnusedLib
+for invalid in --scratch-input --tool-cache --max-heap; do
+  reject_plan "plan .* $invalid" "$invalid" 100 ParentTheory
+done
+reject_plan 'positive integer' --max-heap invalid ParentTheory
+reject_command 'positive integer' "$HOLBUILD_BIN" --json -j0 plan ParentTheory
+reject_command 'positive integer' "$HOLBUILD_BIN" --child-charge=0 plan --json ParentTheory
+reject_command 'remote cache URL must not be empty' "$HOLBUILD_BIN" --remote-cache= plan --json ParentTheory
+cp holproject.toml "$tmp/valid-project.toml"
+printf '\n[broken\n' >> holproject.toml
+reject_plan 'invalid TOML' ParentTheory
+cp "$tmp/valid-project.toml" holproject.toml
+cat >> holproject.toml <<'TOML'
+
+[actions.MissingTheory]
+impure = true
+TOML
+reject_plan 'action policy references unknown target .*:MissingTheory' ParentTheory
+cp "$tmp/valid-project.toml" holproject.toml
+cat >> holproject.toml <<'TOML'
+
+[actions.ParentTheory]
+deps = ["Missing"]
+TOML
+reject_plan 'unresolved action dependency Missing' ParentTheory
+cp "$tmp/valid-project.toml" holproject.toml
+cat >> holproject.toml <<'TOML'
+
+[actions.ParentTheory]
+deps = ["ChildTheory"]
+
+[actions.ChildTheory]
+deps = ["ParentTheory"]
+TOML
+reject_plan 'dependency cycle: ParentTheory -> ChildTheory -> ParentTheory' ParentTheory
+run_code=0
+"$HOLBUILD_BIN" --cache-dir "$tmp/cache" run --from ParentTheory src/ChildScript.sml \
+  > "$tmp/run-from.log" 2>&1 || run_code=$?
+test "$run_code" = 1
+require_grep '^holbuild: --from ParentTheory: dependency cycle:' "$tmp/run-from.log"
+sed 's/^members = .*/members = ["src", "missing-member"]/' "$tmp/valid-project.toml" > holproject.toml
+reject_plan 'member does not exist: .*missing-member' ParentTheory
+sed 's/^roots = .*/roots = ["src\/MissingScript.sml"]/' "$tmp/valid-project.toml" > holproject.toml
+reject_plan 'unknown build root: .*:src/MissingScript.sml' ParentTheory
+cp "$tmp/valid-project.toml" holproject.toml
+cat >> holproject.toml <<'TOML'
+
+[[generate]]
+name = "broken"
+deps = ["missing"]
+command = ["true"]
+outputs = ["src/Generated.sml"]
+TOML
+reject_plan 'generator broken depends on unknown generator missing' ParentTheory
+mv "$tmp/valid-project.toml" holproject.toml
 
 for selector in --context --load --stage; do
   reject_plan "cannot combine positional targets" ParentTheory "$selector" Middle
