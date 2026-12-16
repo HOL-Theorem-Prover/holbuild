@@ -197,7 +197,10 @@ fun run_once mode tc cli_jobs prepared
       if proof_steps then explicit_entry_plan project index make_plan else NONE
     fun prepare_plan targets {index, components} =
       let
-        val {targets, plan} = Project.prepare_targets resolution components (#holdir tc) project index targets
+        val {targets, plan} =
+          Project.prepare_targets resolution components (#holdir tc) project index targets
+          handle error as HolbuildSourceIndex.Error msg =>
+            (case mode of UsePlan _ => raise Error msg | _ => raise error)
         val entry_plan = entry_plan index (plan_entries tc components index)
         val toolchain_key = time "toolchain.key" (fn () => HolbuildToolchain.toolchain_key tc)
       in

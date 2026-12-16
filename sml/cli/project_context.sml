@@ -148,12 +148,11 @@ fun project_has_default_targets resolution project =
     (resolved_packages resolution project)
 
 fun default_build_targets resolution project index targets =
-  (if null targets then HolbuildSourceIndex.default_targets_with resolution index project
-   else
-     (reject_object_targets targets;
-      HolbuildSourceIndex.expand_group_tokens index (HolbuildProject.project_package project)
-        (HolbuildSourceIndex.resolve_path_targets index targets)))
-  handle HolbuildSourceIndex.Error msg => raise Error msg
+  if null targets then HolbuildSourceIndex.default_targets_with resolution index project
+  else
+    (reject_object_targets targets;
+     HolbuildSourceIndex.expand_group_tokens index (HolbuildProject.project_package project)
+       (HolbuildSourceIndex.resolve_path_targets index targets))
 
 fun build_target_plan resolution components holdir project index requested_targets targets =
   if null requested_targets andalso null targets andalso not (project_has_default_targets resolution project) then

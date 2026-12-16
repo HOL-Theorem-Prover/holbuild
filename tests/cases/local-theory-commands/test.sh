@@ -193,9 +193,27 @@ done
 reject_plan 'positive integer' --max-heap invalid ParentTheory
 reject_command 'positive integer' "$HOLBUILD_BIN" --json -j0 plan ParentTheory
 reject_command 'positive integer' "$HOLBUILD_BIN" --child-charge=0 plan --json ParentTheory
+reject_command 'remote cache URL must not be empty' "$HOLBUILD_BIN" --remote-cache= plan --json ParentTheory
 cp holproject.toml "$tmp/valid-project.toml"
 printf '\n[broken\n' >> holproject.toml
 reject_plan 'invalid TOML' ParentTheory
+cp "$tmp/valid-project.toml" holproject.toml
+cat >> holproject.toml <<'TOML'
+
+[actions.MissingTheory]
+impure = true
+TOML
+reject_plan 'action policy references unknown target .*:MissingTheory' ParentTheory
+cp "$tmp/valid-project.toml" holproject.toml
+cat >> holproject.toml <<'TOML'
+
+[[generate]]
+name = "broken"
+deps = ["missing"]
+command = ["true"]
+outputs = ["src/Generated.sml"]
+TOML
+reject_plan 'generator broken depends on unknown generator missing' ParentTheory
 mv "$tmp/valid-project.toml" holproject.toml
 
 for selector in --context --load --stage; do

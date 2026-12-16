@@ -531,8 +531,8 @@ fun validate_action_policies package_name policies sources =
       let val logical = HolbuildProject.action_policy_logical policy
       in
         if has_logical logical then ()
-        else raise Error ("action policy references unknown target " ^
-                          package_name ^ ":" ^ logical)
+        else raise HolbuildProject.Error ("action policy references unknown target " ^
+                                          package_name ^ ":" ^ logical)
       end
   in
     List.app validate policies

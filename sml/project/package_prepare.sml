@@ -29,7 +29,7 @@ fun prepare_package (package, (prepared, generator_packages, outputs)) =
     val generators = HolbuildProject.package_generators package
     val _ =
       HolbuildGenerators.validate_package package
-      handle HolbuildGenerators.Error msg => raise Error msg
+      handle HolbuildGenerators.Error msg => raise HolbuildProject.Error msg
            | HolbuildGenerators.ErrorWithDebugArtifacts (msg, artifacts) =>
                raise ErrorWithDebugArtifacts (msg, artifacts)
     val package_outputs =

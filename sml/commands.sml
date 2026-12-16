@@ -83,7 +83,8 @@ fun dispatch_with_options identity_context call_record
    HolbuildStatus.set_retain_debug_artifacts false;
    Option.app HolbuildProject.set_source_dir source_dir;
    Option.app HolbuildCacheConfig.set_cache_root cache_dir;
-   Option.app HolbuildRemoteCacheConfig.set_url remote_cache;
+   Option.app (fn url => HolbuildRemoteCacheConfig.set_url url
+                         handle HolbuildRemoteCacheConfig.Error msg => plan_error msg) remote_cache;
    Option.app HolbuildRemoteCacheConfig.set_prefetch_concurrency prefetch_concurrency;
    if HolbuildHelp.handle_global args orelse HolbuildHelp.handle_command args then () else
    (case args of
