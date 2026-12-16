@@ -414,6 +414,7 @@ class HostTracker:
 
     def saver_unavailable(
         self, host: str, tier: str, now: datetime, *, include_pending: bool = False, failure_probe: bool = False,
+        memory_report: HostReport | None = None,
     ) -> SaverUnavailable | None:
         if not self.observed_up(host, now, kind="check", include_pending=include_pending, failure_probe=failure_probe):
             return "target_down"
@@ -429,7 +430,7 @@ class HostTracker:
         }
         if not live:
             return "target_down"
-        if not self.has_memory_reading(host, now):
+        if not self.has_memory_reading(host, now, report=memory_report):
             return "target_short"
         limit = self._room_limit(host, "check")
         if limit is not None and active.total() >= limit:
@@ -514,16 +515,13 @@ class HostTracker:
             )
         )
 
-    def has_memory_reading(self, host: str, now: datetime) -> bool:
-        entry = self.reports.get(host)
-        if entry is None:
-            return False
-        report = entry.report
-        return (
-            (now - entry.at).total_seconds() < HOST_REPORT_SECONDS
-            and report.mem_available is not None
-            and report.mem_available >= MEMORY_FLOOR
-        )
+    def has_memory_reading(self, host: str, now: datetime, *, report: HostReport | None = None) -> bool:
+        if report is None:
+            entry = self.reports.get(host)
+            if entry is None or (now - entry.at).total_seconds() >= HOST_REPORT_SECONDS:
+                return False
+            report = entry.report
+        return report.mem_available is not None and report.mem_available >= MEMORY_FLOOR
 
     def quarantine(
         self, host_id: str, clock: Callable[[], datetime], *, kind: WorkerKind = "ordinary",

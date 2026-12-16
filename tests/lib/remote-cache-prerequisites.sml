@@ -36,6 +36,7 @@ val () = List.app use
    "sml/cache/cache_discovery.sml",
    "sml/core/file_lock.sml",
    "sml/cache/cache_backend.sml",
+   "sml/cache/manifest_journal.sml",
    "sml/analyser/analysis_protocol.sml",
    "sml/cache/theory_cache_manifest.sml",
    "sml/cache/fs_cache_backend.sml",

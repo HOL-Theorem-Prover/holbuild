@@ -1,4 +1,17 @@
-structure HolbuildProjectGraph =
+structure HolbuildProjectGraph : sig
+  exception Error of string
+
+  type package_id = string
+  type t = HolbuildProject.project_graph_data
+
+  val edges: t -> HolbuildProject.project_graph_edge list
+  val hol: t -> string
+  val packages: t -> HolbuildProject.package list
+  val package_id: HolbuildProject.package -> package_id
+  val resolve:
+     {project: HolbuildProject.t, resolution: HolbuildProject.resolution}
+       -> t
+end =
 struct
 
 exception Error of string

@@ -30,11 +30,11 @@ from sqlalchemy.exc import TimeoutError as DatabaseTimeoutError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from remote_exec.cache import cache_nodes, node_identity, ranked_nodes
+from remote_exec.call_work import CallClaim
 from remote_exec.formats import PHASE_FIELDS, AheadParent, Batch, Result, WorkerKind
 
 from . import records, sql
 from .call_protocol import (
-    CallClaim,
     CallError,
     CallFinish,
     CallFrame,
@@ -534,6 +534,7 @@ class _ClaimPolling:
     deadline: float
     ahead: bool
     wake: asyncio.Future[Wake | None] | None
+    call_ready: asyncio.Future[None] | None = None
     first_ahead_poll: bool = True
 
     def remaining(self) -> float:
@@ -606,6 +607,13 @@ class _PackingRead:
 class _QueueRead:
     counts: QueueCounts
     ready_calls: int
+
+
+@dataclass(frozen=True, slots=True)
+class _BurstDemandSample:
+    workers: int
+    blocked_warm: int
+    blocked_burst: int
 
 
 @dataclass(eq=False)
@@ -696,7 +704,6 @@ class Coordinator:
         self.missing_inputs: dict[UUID, dict[str, list[str]]] = {}
         # Live burst slots sampled over the demand replay window, oldest first.
         self.live_slots: deque[tuple[datetime, int]] = deque()
-        self.shadow_demands: dict[tuple[datetime, int], int] = {}
         self.locality_index = LocalityIndex()
         self.holds = Holds()
         self.calls = CallCoordinator(
@@ -951,6 +958,51 @@ class Coordinator:
         self._batch_changed(batch_id)
         return "cancelled" if call is None else call.state
 
+    async def claim_work(
+        self,
+        tiers: list[str],
+        worker: str,
+        wait_s: float,
+        disconnected: Callable[[], Awaitable[bool]],
+        *,
+        host: HostReport | None,
+        arrived: datetime,
+        ahead: bool,
+        kind: WorkerKind,
+        accept_calls: bool,
+    ) -> Claim | CallClaim | None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + wait_s
+        call_host = host if accept_calls else None
+        host_id = None if host is None else host.id
+        host_rank = 0 if host is None else host.rank
+        available = host.mem_available if host is not None and kind == "ordinary" else None
+        while not await disconnected():
+            call_ready = None
+            wait = wait_s
+            if call_host is not None:
+                call_ready = self.calls.ready()
+                call = await self.calls.claim(call_host, tiers, worker, kind, disconnected)
+                if call is not None:
+                    return call
+                wait = min(CLAIM_RECHECK_SECONDS, max(0, deadline - loop.time()))
+            action = await self.claim(
+                tiers,
+                worker,
+                wait,
+                disconnected,
+                host_id=host_id,
+                host_rank=host_rank,
+                ahead=ahead,
+                arrived=arrived,
+                kind=kind,
+                claim_mem_available=available,
+                call_ready=call_ready,
+            )
+            if action is not None or call_ready is None or loop.time() >= deadline:
+                return action
+        return None
+
     async def claim(
         self,
         tiers: list[str],
@@ -964,6 +1016,7 @@ class Coordinator:
         arrived: datetime | None = None,
         claim_mem_available: int | None = None,
         kind: WorkerKind = "ordinary",
+        call_ready: asyncio.Future[None] | None = None,
     ) -> Claim | None:
         """Lease work or poll until the deadline, including work another replica released."""
         loop = asyncio.get_running_loop()
@@ -976,6 +1029,7 @@ class Coordinator:
             loop.time() + wait_s,
             ahead and kind == "ordinary",
             loop.create_future(),
+            call_ready=call_ready,
         )
         claiming = (host_id or "", worker)
         self.claiming[claiming] += 1
@@ -1019,8 +1073,12 @@ class Coordinator:
         remaining = polling.remaining()
         if remaining <= 0:
             return _ClaimResult()
-        await asyncio.sleep(min(remaining, CLAIM_RECHECK_SECONDS))
-        return _ClaimResult() if await self._disconnected(ctx) else None
+        wait = min(remaining, CLAIM_RECHECK_SECONDS)
+        if polling.call_ready is None:
+            await asyncio.sleep(wait)
+        else:
+            await asyncio.wait((polling.call_ready,), timeout=wait)
+        return await self._claim_wait_finished(polling)
 
     async def _poll_available(self, polling: _ClaimPolling) -> _ClaimResult | None:
         ctx = polling.ctx
@@ -1047,7 +1105,12 @@ class Coordinator:
         if attempt.claim is not None or remaining <= 0:
             return _ClaimResult(await self._answer_claim(attempt.claim, ctx.disconnected, polling.tracking))
         await self._wait_for_claim(polling, rank, seen, remaining, attempt)
-        return _ClaimResult() if await self._disconnected(ctx) else None
+        return await self._claim_wait_finished(polling)
+
+    async def _claim_wait_finished(self, polling: _ClaimPolling) -> _ClaimResult | None:
+        if (polling.call_ready is not None and polling.call_ready.done()) or await self._disconnected(polling.ctx):
+            return _ClaimResult()
+        return None
 
     async def _poll_claim_attempt(
         self, polling: _ClaimPolling, read: AheadRead | None, rank: ClaimRank, wake: Wake | None
@@ -1112,7 +1175,10 @@ class Coordinator:
                 wait = min(remaining, CLAIM_RECHECK_SECONDS)
                 if attempt.held_until is not None:
                     wait = min(wait, max(0.0, attempt.held_until - polling.loop.time()))
-                await asyncio.wait_for(asyncio.shield(woken), wait)
+                if polling.call_ready is None:
+                    await asyncio.wait_for(asyncio.shield(woken), wait)
+                else:
+                    await asyncio.wait((woken, polling.call_ready), timeout=wait, return_when=asyncio.FIRST_COMPLETED)
         finally:
             with contextlib.suppress(ValueError):
                 self.claim_waiters.remove(waiter)
@@ -3704,7 +3770,7 @@ class Coordinator:
         host_report: HostReport | None = None,
     ) -> None:
         """An idle worker has released its previous action root or stopped the driver."""
-        if host_report is not None:
+        if host_report is not None and kind == "ordinary":
             self._apply_host_report(host_report)
         if idle:
             self.hosts.worker_idle(host_id, worker)
@@ -3725,6 +3791,20 @@ class Coordinator:
                 self.ahead_workers.discard((host_id, worker))
         self._refresh_check_wakes()
         self._wake_freed_room(host_id)
+
+    def _sample_burst_demand(self, read: _QueueRead, now: datetime) -> _BurstDemandSample:
+        warm, burst = self.hosts.quarantined_workers(lambda: now)
+        blocked = self.hosts.memory_blocked_workers(now, self.claiming.keys())
+        counts = read.counts
+        claimable = (
+            counts.claimable_standard
+            or counts.claimable_high
+            or read.ready_calls
+            or (counts.ready_run and counts.running_run < self.settings.run_slots)
+        )
+        blocked_burst = blocked.burst if claimable else 0
+        workers = self._burst_demand(counts, warm + blocked.warm, burst + blocked_burst)
+        return _BurstDemandSample(workers, blocked.warm, blocked_burst)
 
     def _burst_demand(self, counts: QueueCounts, unavailable_warm: int, unavailable_burst: int) -> int:
         """Exclude unavailable capacity while keeping the burst slots for running ahead work."""
@@ -4942,12 +5022,10 @@ class Coordinator:
         """Unfinished actions, the burst target including current demand, recent hosts, and the last scale run."""
         async with self.engine.connect() as conn:
             samples = await self._burst_samples(conn, self.clock())
-            counts = (await self._read_counts(conn, sql.COUNT_UNFINISHED)).counts
+            read = await self._read_counts(conn, sql.COUNT_UNFINISHED)
         now = self.clock()
         self._forget_silent_hosts(now)
-        warm, burst = self.hosts.quarantined_workers(lambda: now)
-        blocked = self.hosts.memory_blocked_workers(now, self.claiming.keys())
-        samples.append((now, self._burst_demand(counts, warm + blocked.warm, burst)))
+        samples.append((now, self._sample_burst_demand(read, now).workers))
         desired = self._held_burst_target(samples, now)
         hosts = [
             HostStatus(
@@ -4960,7 +5038,7 @@ class Coordinator:
             for host_id, observation in self.hosts.reports.items()
         ]
         return QueueStatus(
-            counts,
+            read.counts,
             desired,
             sorted(hosts, key=lambda h: h.report.id),
             self._phase_totals(now),
@@ -5119,10 +5197,7 @@ class Coordinator:
                 now = self.clock()
                 await self._report_ready_starvation(conn, counts, now)
             self._forget_silent_hosts(now)
-            warm, burst = self.hosts.quarantined_workers(lambda: now)
-            blocked = self.hosts.memory_blocked_workers(now, self.claiming.keys())
-            warm += blocked.warm
-            demand = self._burst_demand(counts, warm, burst)
+            demand = self._sample_burst_demand(read, now)
             async with self.engine.begin() as conn:
                 await conn.execute(
                     sa.text(
@@ -5132,30 +5207,19 @@ class Coordinator:
                 )
                 await conn.execute(
                     sa.text("INSERT INTO burst_demand (at, workers) VALUES (:now, :workers)"),
-                    {"now": now, "workers": demand},
+                    {"now": now, "workers": demand.workers},
                 )
                 samples = await self._burst_samples(conn, now)
             desired = self._held_burst_target(samples, now)
             scale_cmd = self.settings.scale_cmd
             if scale_cmd is None:
                 return
-            claimable = (
-                counts.claimable_standard
-                or counts.claimable_high
-                or read.ready_calls
-                or (counts.ready_run and counts.running_run < self.settings.run_slots)
-            )
-            blocked_burst = blocked.burst if claimable else 0
-            shadow_demand = self._burst_demand(counts, warm, burst + blocked_burst) if blocked_burst else demand
-            shadow = self._shadow_burst_target(samples, now, demand, shadow_demand)
             scaling_logger.info(
-                "would-target=%d target=%d candidate-demand=%d demand=%d blocked-warm=%d blocked-burst=%d ready-standard=%d",
-                desired if shadow is None else shadow,
+                "target=%d demand=%d blocked-warm=%d blocked-burst=%d ready-standard=%d",
                 desired,
-                shadow_demand,
-                demand,
-                blocked.warm,
-                blocked_burst,
+                demand.workers,
+                demand.blocked_warm,
+                demand.blocked_burst,
                 counts.ready_standard,
             )
             last = self.scaler
@@ -5204,26 +5268,6 @@ class Coordinator:
         since = now - timedelta(seconds=self._burst_demand_history_s)
         while self.live_slots[0][0] < since:
             self.live_slots.popleft()
-        return self._replay_burst_target(samples, now)
-
-    def _shadow_burst_target(
-        self,
-        samples: list[tuple[datetime, int]],
-        now: datetime,
-        demand: int,
-        shadow_demand: int,
-    ) -> int | None:
-        # Use the durable live sample for any time this process did not observe.
-        since = now - timedelta(seconds=self._burst_demand_history_s)
-        self.shadow_demands = {sample: value for sample, value in self.shadow_demands.items() if sample[0] >= since}
-        if shadow_demand != demand:
-            self.shadow_demands[now, demand] = shadow_demand
-        if not self.shadow_demands:
-            return None
-        shadow = ((at, self.shadow_demands.get((at, workers), workers)) for at, workers in samples)
-        return self._replay_burst_target(shadow, now)
-
-    def _replay_burst_target(self, samples: Iterable[tuple[datetime, int]], now: datetime) -> int:
         return held_target(
             samples,
             now,

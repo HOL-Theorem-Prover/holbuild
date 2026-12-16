@@ -6,6 +6,8 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+# shellcheck source=../../lib/remote_exec.sh
+source "$SCRIPT_DIR/../../lib/remote_exec.sh"
 
 tmpdir=$(make_temp_dir)
 regression_failures=()
@@ -74,42 +76,108 @@ cp "${action_files[0]}" "$original_action"
 cp "${cas_files[0]}" "$original_archive"
 published_put_count=$(grep -c '^PUT ' "$request_log")
 
-restore_only() {
+expect_remote_only() {
   local name=$1 expected=$2
   shift 2
   local status=0
   (
     cd "$project" || exit
     export HOLBUILD_COMMAND_RECORD="$tmpdir/$name.json" HOLBUILD_COMMAND_RECORD_PID="$BASHPID"
-    exec "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$@" buildhol --remote-only
+    exec "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$@"
   ) > "$tmpdir/$name.out" 2> "$tmpdir/$name.err" || status=$?
-  [[ $status == "$expected" ]] || { cat "$tmpdir/$name.err" >&2; return 1; }
+  if [[ $status != "$expected" ]]; then
+    printf '%s: expected exit %s, got %s\n' "$name" "$expected" "$status" >&2
+    cat "$tmpdir/$name.err" >&2
+    return 1
+  fi
   require_grep '"local_hol_starts":[[:space:]]*0,' "$tmpdir/$name.json"
   if [[ $expected == 75 ]]; then
     require_grep 'seed this cache with holbuild buildhol' "$tmpdir/$name.err"
   fi
 }
 
+printf 'val _ = new_theory "Tiny";\nval _ = export_theory ();\n' > "$project/TinyScript.sml"
+expect_unready() {
+  local state=$1
+  shift
+  local coordinator=(--remote-exec "$remote_url" --remote-only)
+  expect_remote_only "$state-buildhol" 75 "$@" buildhol --remote-only
+  expect_remote_only "$state-build" 75 "$@" build "${coordinator[@]}" TinyTheory
+  expect_remote_only "$state-check" 75 "$@" check "${coordinator[@]}" TinyTheory
+  expect_remote_only "$state-run-action" 75 "$@" run-action "${coordinator[@]}" \
+    --script TinyScript.sml --outputs-dir out --streams hol:bool
+}
+
 requests_before=$(wc -l < "$request_log")
-restore_only ready 0 --remote-cache "$remote_url"
+expect_remote_only ready 0 --remote-cache "$remote_url" buildhol --remote-only
 [[ $(< "$tmpdir/ready.out") == "$published_holdir" ]]
 entry=$(dirname "$published_holdir")
 heap=$published_holdir/bin/hol.state
 mv "$heap" "$tmpdir/hidden-heap"
-restore_only no-heap 75 --remote-cache "$remote_url"
+expect_unready no-heap --remote-cache "$remote_url"
 require_no_file "$heap"
 mv "$tmpdir/hidden-heap" "$heap"
+mv "$entry/hol-source.manifest.toml" "$tmpdir/hidden-manifest"
+expect_unready no-manifest --remote-cache "$remote_url"
+require_no_file "$entry/hol-source.manifest.toml"
+mv "$tmpdir/hidden-manifest" "$entry/hol-source.manifest.toml"
+tar -cf "$tmpdir/holdir-before.tar" -C "$published_holdir" .
 mv "$entry/analysers" "$tmpdir/hidden-analysers"
-restore_only no-analyser 75 --remote-cache "$remote_url"
-require_no_file "$entry/analysers"
-mv "$tmpdir/hidden-analysers" "$entry/analysers"
+expect_remote_only no-analyser-buildhol 0 --remote-cache "$remote_url" buildhol --remote-only
+[[ $(< "$tmpdir/no-analyser-buildhol.out") == "$published_holdir" ]]
+tar -cf "$tmpdir/holdir-after.tar" -C "$published_holdir" .
+cmp "$tmpdir/holdir-before.tar" "$tmpdir/holdir-after.tar"
 mv "$entry" "$tmpdir/hidden-entry"
-restore_only archive-only 75 --remote-cache "$remote_url"
-restore_only absent 75
+expect_unready archive-only --remote-cache "$remote_url"
+expect_unready absent
 require_no_file "$entry"
 mv "$tmpdir/hidden-entry" "$entry"
 [[ $(wc -l < "$request_log") == "$requests_before" ]]
 [[ $(wc -l < "$build_count") -eq 1 ]]
+
+(
+  unset HOLBUILD_POLY HOLBUILD_POLYC
+  worker_cache=$tmpdir/readiness-worker-cache
+  use_case_cache "$worker_cache"
+  project=$tmpdir/readiness
+  write_simple_project "$project" readiness
+  write_action_theorem "$project" Tiny bool tiny 'simp[]'
+  printf '%s\n' 'val _ = print "analyser ready\n";' > "$project/run.sml"
+  ready_holdir=$(cd "$project" && "$HOLBUILD_BIN" buildhol | tail -n 1)
+  ready_entry=$(dirname "$ready_holdir")
+  export HOLBUILD_CACHE=$tmpdir/readiness-client-cache
+  client_entry=$HOLBUILD_CACHE/hol-toolchains/$(basename "$ready_entry")
+  mkdir -p "$client_entry"
+  ln -s "$ready_holdir" "$client_entry/hol"
+  cp "$ready_entry"/{build.ok,theory-toolchain,hol-source.manifest.toml,hol-source.members} "$client_entry/"
+
+  start_remote_cache_server "$tmpdir/readiness-remote" "$tmpdir/readiness-cache-server" "$tmpdir/readiness-control"
+  trap 'cleanup_pids TERM "$server_pid" "${coordinator_pid:-}"' EXIT
+  state=$tmpdir/readiness-coordinator
+  mkdir -p "$state" "$tmpdir/readiness-worker"
+  cat > "$tmpdir/readiness-batch" <<SH
+#!/usr/bin/env bash
+set -eu
+source "$SCRIPT_DIR/../../lib/remote_exec.sh"
+cd "$tmpdir/readiness-worker"
+mapfile -t blobs < <(inline_blob_args "\$1")
+awk '\$1 == "action" { print \$2, \$4 }' "\$1" | while read -r key spec; do
+  HOLBUILD_CACHE="$worker_cache" "$HOLBUILD_BIN" --remote-cache "$remote_url" \\
+    exec-action "\$spec" --cache-limit-gb 1000 --result "$state/result-\$key" "\${blobs[@]}" >> "$tmpdir/readiness-worker.log" 2>&1
+done
+SH
+  chmod +x "$tmpdir/readiness-batch"
+  start_stub_coordinator "$state" "$tmpdir/readiness-batch"
+  remote_options=(--remote-exec "$coordinator" --remote-only)
+  expect_remote_only no-analyser-build 0 --remote-cache "$remote_url" build "${remote_options[@]}" TinyTheory
+  mv "$client_entry/analysers" "$tmpdir/analysers-after-build"
+  expect_remote_only no-analyser-check 0 --remote-cache "$remote_url" check "${remote_options[@]}" TinyTheory
+  require_grep 'TinyTheory: clean' "$tmpdir/no-analyser-check.out"
+  mv "$client_entry/analysers" "$tmpdir/analysers-after-check"
+  expect_remote_only no-analyser-run-action 0 --remote-cache "$remote_url" run-action "${remote_options[@]}" \
+    --script run.sml --outputs-dir out --streams hol:bool
+  require_grep '^exit 0$' "$project/out/HOL/boolTheory/STATUS"
+)
 
 rm "$(dirname "$published_holdir")/theory-toolchain"
 restore_log=$tmpdir/restore.log
@@ -606,7 +674,9 @@ val _ = write release "";
 val _ = wait_until "late action release" (fn () => not (exists held));
 val _ = sh ("rm -f " ^ staged_gate ^ " && touch " ^ staged_gate);
 
-val _ = reconcile ();
+val _ = HolbuildHolSharedCache.reconciled_keys := [];
+val _ = HolbuildHolSharedCache.require_call_runtime (fn () => ())
+  {git = env "HOL_GIT", rev = env "HOL_REV", kernel_variant = HolbuildHolToolchainConfig.StandardKernel};
 val _ = assert "kept a toolchain the remote no longer holds" (not (exists marker));
 val _ = assert "did not install the remote's archive" (exists (entry_file "republished"));
 val _ = assert "did not record the remote's archive" (recorded () = env "REPUBLISHED_BLOB" ^ "\n");
@@ -635,7 +705,7 @@ SML
 reconcile_log=$tmpdir/reconcile.log
 touch "$tmpdir/staged-gate"
 RECONCILE_ENTRY=$reconcile_entry RECONCILE_URL=$remote_url RECONCILE_TMP=$tmpdir \
-  ORIGINAL_BLOB=$original_blob REPUBLISHED_BLOB=$republished_blob \
+  ORIGINAL_BLOB=$original_blob REPUBLISHED_BLOB=$republished_blob HOL_GIT=$hol HOL_REV=$hol_rev \
   CORRUPT_COMMAND="python3 $tmpdir/mutate_archive.py $original_archive $tmpdir/reconcile-corrupt.tar ${action_files[0]} $remote_root/cas corrupt-heap" \
   HOLBUILD_TEST_TOOLCHAIN_STAGED="$tmpdir/staged-event" HOLBUILD_TEST_TOOLCHAIN_STAGED_GATE="$tmpdir/staged-gate" \
   "$real_poly" -q --error-exit --script "$tmpdir/reconcile.sml" > "$reconcile_log" 2>&1 ||

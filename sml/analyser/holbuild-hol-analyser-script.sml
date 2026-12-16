@@ -111,6 +111,7 @@ val _ =
     use_src "proof_step_plan_adapter_legacy.sml";
 
 use_src "analysis_protocol.sml";
+use_root "sml/sml_dependency_scan.sml";
 use_src "dependency_extract.sml";
 use_src "theory_span_extract.sml";
 use_src "proof_ir_extract.sml";

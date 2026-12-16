@@ -14,6 +14,8 @@ exec_action_output_hash() {
 exec_action_worker() {
   local name=$1 cache=$2 spec=$3
   shift 3
+  # The sourcing test case sets remote_url and tmpdir.
+  # shellcheck disable=SC2154
   HOLBUILD_CACHE=$cache "$HOLBUILD_BIN" --remote-cache "$remote_url" exec-action "$spec" \
     --cache-limit-gb 1000 --result "$tmpdir/$name.result" "$@" > "$tmpdir/$name.log" 2>&1
 }

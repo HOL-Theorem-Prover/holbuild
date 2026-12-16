@@ -493,7 +493,7 @@ val _ = wait_for "a deadline-bounded PUT to return while all slots are held"
           (fn () => isSome (!admission_expired)) (in_10s ())
 val _ = assert "pool admission reports the deadline" (valOf (!admission_expired))
 val _ = assert "a deadline leaves the other requests in their slots"
-  ((ignore (HolbuildHttp.stream HolbuildHttp.NoWait
+  ((ignore (HolbuildHttp.stream NONE HolbuildHttp.NoWait
      {url = url ^ "/fast", headers = [], body = NONE, connect_timeout = 1,
       max_time = SOME 1, on_data = fn _ => ()}); false)
    handle HolbuildHttp.PoolBusy => true)

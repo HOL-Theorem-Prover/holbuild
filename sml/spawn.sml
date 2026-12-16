@@ -207,6 +207,44 @@ fun run_lines request on_line =
           end
   end
 
+fun run_chunks_checking request check on_data =
+  let
+    val (fd, pid) = launch [Posix.Signal.int, Posix.Signal.term] request
+  in
+    case pid of
+        NONE => (Posix.IO.close fd; Posix.Process.W_EXITSTATUS 0w127)
+      | SOME pid =>
+          let
+            val reaped = ref false
+            fun chunk () =
+              let val bytes = Posix.IO.readVec (fd, 65536)
+              in
+                Word8Vector.length bytes <> 0 andalso
+                  (on_data (Byte.bytesToString bytes); true)
+              end
+            fun drain () = if chunk () then drain () else ()
+            fun consume () =
+              let
+                val poll = OS.IO.pollIn (valOf (OS.IO.pollDesc (Posix.FileSys.fdToIOD fd)))
+                fun loop () =
+                  (check ();
+                   if null (OS.IO.poll ([poll], SOME (Time.fromMilliseconds 100))) then
+                     (* Poly/ML can leave a hangup out of the readable poll results. *)
+                     (case Posix.Process.waitpid_nh (Posix.Process.W_CHILD pid, []) of
+                          SOME (_, status) => (reaped := true; drain (); status)
+                        | NONE => loop ())
+                   else if chunk () then loop ()
+                   else reap pid)
+              in loop () end
+            fun stop () =
+              if !reaped then ()
+              else (Posix.Process.kill (Posix.Process.K_PROC pid, Posix.Signal.kill) handle OS.SysErr _ => ();
+                    ignore (reap pid))
+          in
+            (consume () handle e => (Posix.IO.close fd; stop (); raise e)) before Posix.IO.close fd
+          end
+  end
+
 fun succeeded ({status, ...} : result) = status = Posix.Process.W_EXITED
 
 end

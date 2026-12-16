@@ -306,14 +306,14 @@ local
               | HolbuildSourceIndex.Sml => lock_theory dep (fn () => Actions.build_sml_like plan dep ".uo"))
           deps
       fun observed_phases early path =
-        let val {started, outcome} = !(!observation)
+        let val {started, outcome, ...} = !(!observation)
         in
           if isSome started then Diagnostics.merge_phases (Diagnostics.hol_log_phases early path started (Option.map #ended outcome))
           else []
         end
       fun send_verdict phases handles proof_us failed detail =
         let
-          val {started, ...} = !(!observation)
+          val {started, launched_at, ...} = !(!observation)
           fun resume [] = NONE
             | resume (("resdepsn", _) :: _) = SOME "deps"
             | resume (("resfpn", _) :: _) = SOME "failed_prefix"
@@ -337,6 +337,7 @@ local
              Wire.field "probe_points" (Wire.array (map Wire.string handles)),
              Wire.field "proof_exec_us" (Wire.nullable LargeInt.toString proof_us),
              Wire.field "hol_start_ms" (Wire.nullable LargeInt.toString (phase "holload")),
+             Wire.field "hol_started_at_ms" (Wire.nullable LargeInt.toString launched_at),
              Wire.field "replay_ms" (Wire.nullable LargeInt.toString (phase "holreplay")),
              Wire.field "required_steps_ms" (Wire.nullable LargeInt.toString required_ms),
              Wire.field "resume_kind" (Wire.nullable Wire.string resumed),
@@ -888,7 +889,7 @@ local
           | Control.Rejected msg => (Failure.SpecRejected, msg)
           | _ =>
               let
-                val {started, outcome} = !(!observation)
+                val {started, outcome, ...} = !(!observation)
                 val detail = Schedule.build_error_message e
               in
                 if isSome started then
@@ -927,7 +928,8 @@ local
 in
 
 fun reject msg =
-  (Status.message_stderr ("holbuild: " ^ msg ^ "\n");
+  (Status.set_json_mode false;
+   Status.message_stderr ("holbuild: " ^ msg ^ "\n");
    HolbuildCommandSummary.exit_code := 4;
    OS.Process.exit (RunCall.unsafeCast (4 : int)))
 
@@ -961,15 +963,17 @@ fun run interrupted holdir maxheap jobs args =
                  val check_control = if Control.present control then SOME check else NONE
                  val tc as {holdir, maxheap, kernel_variant} =
                    HolbuildCliMachinePlan.toolchain check_control holdir maxheap (#flags request)
-                 val tc =
+                 (* Planning uses the same path as HOL package discovery. Session
+                    heaps and modules use the installation path across run roots. *)
+                 val runtime_tc =
                    if isSome (#session_checkpoints request)
                    then {holdir = OS.FileSys.fullPath holdir, maxheap = maxheap, kernel_variant = kernel_variant}
                    else tc
-                 val context = Cache.toolchain_base_context tc
+                 val context = Cache.toolchain_base_context runtime_tc
                  val parsed = HolbuildCliBuildOptions.split_flags (#flags request @ [#target request])
                  val result = ref 3
                  fun execute_plan project options plan key keys =
-                   let fun run () = execute_theory emit interrupted control request tc start context options project plan key keys
+                   let fun run () = execute_theory emit interrupted control request runtime_tc start context options project plan key keys
                    in
                      result := (case #session_checkpoints request of
                                     SOME path => Base.with_session_checkpoints path run

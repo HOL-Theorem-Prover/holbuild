@@ -321,7 +321,7 @@ fun generate {holdir, manifest_path, members_path, run_command} =
                    String.concat (map policy loads)
   in
     File.write_text members_path member_text;
-    File.write_text manifest_path manifest
+    File.write_text_atomic manifest_path manifest
   end
 
 end

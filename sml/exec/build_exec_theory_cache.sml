@@ -93,13 +93,15 @@ fun hol_run_file_arg stage file =
 
 type child_observation =
   {started : LargeInt.int option,
+   launched_at : LargeInt.int option,
    outcome : {status : OS.Process.status, ended : LargeInt.int} option}
 
-val unstarted_child : child_observation = {started = NONE, outcome = NONE}
+val unstarted_child : child_observation = {started = NONE, launched_at = NONE, outcome = NONE}
 
 fun delay_child_start (observation : child_observation ref) ms =
-  let val {started, outcome} = !observation
-  in observation := {started = Option.map (fn start => start + ms) started, outcome = outcome} end
+  let val {started, launched_at, outcome} = !observation
+  in observation := {started = Option.map (fn start => start + ms) started,
+                     launched_at = launched_at, outcome = outcome} end
 
 (* Elapsed child time for holdriver. A joined load-ahead child began before
    the HOL phase, so the aggregate becomes NONE. *)
@@ -218,16 +220,23 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
     val _ = Base.ensure_parent log
     val _ = create_current_log_link log current_log
     val started = Time.toMilliseconds (Time.now ())
-    val _ = observation := {started = SOME started, outcome = NONE}
+    val _ = observation := {started = SOME started, launched_at = NONE, outcome = NONE}
     (* The child is the only one this process admits meanwhile: a load
        ahead's driver starts none while its child runs. *)
     val before_run = admission_totals ()
     val launch_context = ref ""
-    fun note_launch () = (HolbuildHolSharedCache.note_hol_start (); !on_child_launch (!launch_context))
-    fun start_at_admission () =
+    (* Load-phase accounting includes launch preparation. *)
+    fun on_start () =
+      let val (_, wait) = admission_since before_run
+      in
+        observation := {started = SOME (started + wait), launched_at = SOME (Time.toMilliseconds (Time.now ())),
+                        outcome = NONE};
+        HolbuildHolSharedCache.note_hol_start ();
+        !on_child_launch (!launch_context)
+      end
+    fun record_admission () =
       let val (count, ms) = admission_since before_run
       in
-        delay_child_start observation ms;
         hol_children_admitted := !hol_children_admitted + count;
         hol_children_admission_ms := !hol_children_admission_ms + ms
       end
@@ -254,17 +263,19 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
       end
     val status =
       (case HolbuildToolchain.run_scored_in_dir_to_file_prepared token on_lease
-              note_launch [Base.statement_error_env ^ "=1"] (SOME oom_score) workdir argv log of
+              on_start [Base.statement_error_env ^ "=1"] (SOME oom_score) workdir argv log of
            SOME status => status
          | NONE => raise PreloadUnavailable)
-      before start_at_admission ()
+      before record_admission ()
       handle HolbuildToolchain.Error msg =>
-        (start_at_admission ();
+        (record_admission ();
          if HolbuildActionSandbox.active () andalso not (!HolbuildActionSandbox.child_completed) then
            raise HolbuildActionSandbox.Error msg
          else raise Base.Error msg)
     val ended = Time.toMilliseconds (Time.now ())
-    val _ = observation := {started = #started (!observation), outcome = SOME {status = status, ended = ended}}
+    val {started = load_start, launched_at, ...} = !observation
+    val _ = observation := {started = load_start, launched_at = launched_at,
+                           outcome = SOME {status = status, ended = ended}}
     val _ = hol_children_ms := Option.map (fn ms => ms + child_time (started, ended)) (!hol_children_ms)
     val detail_log = finalize_current_log log current_log
   in

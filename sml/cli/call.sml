@@ -1,4 +1,5 @@
 structure HolbuildCliCall : sig
+  val selects : string list -> bool
   val run : ((unit -> unit) -> HolbuildToolchain.t) -> string option -> string list -> unit
 end =
 struct
@@ -34,52 +35,81 @@ fun append_timing path entries =
   end
   handle OS.SysErr _ => ()
 
+val selects = List.exists (fn arg => arg = "--request" orelse String.isPrefix "--request=" arg)
+
 fun run toolchain override args =
   let
+    val url = ref NONE
+    val build_record = ref NONE
+    val request_file = ref NONE
+    val results_file = ref NONE
+    fun read name target = HolbuildCliOptions.read_operand (name ^ " requires a value")
+      (fn text => if isSome (!target) then raise Error ("duplicate " ^ name) else target := SOME text)
+    fun option () (name, _, _) =
+      case name of
+          "--request" => read name request_file
+        | "--results" => read name results_file
+        | "--remote-exec" => read name url
+        | "--build-record" => read name build_record
+        | _ => HolbuildCliOptions.Keep ()
+    val (_, rest) = HolbuildCliOptions.split_options option () args
     val (request_path, results_path) =
-      case args of
-          ["--request", request, "--results", results] => (request, results)
-        | _ => raise Error "usage: holbuild call --request FILE --results FILE"
+      case (!request_file, !results_file, rest) of
+          (SOME request, SOME results, []) => (request, results)
+        | _ => raise Error "usage: holbuild call --request FILE --results FILE [--remote-exec URL] [--build-record FILE]"
     val destination = HolbuildCommandSummary.destination
     val record_path = Option.getOpt (override, results_path ^ ".command.json")
-    fun aliases_call_file path = aliases (request_path, path) orelse aliases (results_path, path)
+    val config_path = ref NONE
+    fun aliases_config path = Option.getOpt (Option.map (fn file => aliases (file, path)) (!config_path), false)
+    fun aliases_call_file path = aliases (request_path, path) orelse aliases (results_path, path) orelse
+                                 Option.getOpt (Option.map (fn file => aliases (file, path)) (!build_record), false)
     fun check_destination () =
-      if aliases_call_file record_path
-      then raise Error "the call command record must be separate from the request and results"
+      if aliases_call_file record_path orelse aliases_config record_path
+      then raise Error "the call command record must be separate from the call inputs and results"
       else ()
     fun check_timing path =
-      if aliases_call_file path orelse aliases (record_path, path)
-      then raise Error "the call timing log must be separate from the request, results, and command record"
+      if aliases_call_file path orelse aliases (record_path, path) orelse aliases_config path
+      then raise Error "the call timing log must be separate from the call inputs, results, and command record"
       else
         (if Posix.FileSys.ST.isReg (Posix.FileSys.stat path) then ()
          else raise Error "the call timing log must be a regular file")
         handle e as OS.SysErr (_, SOME code) => if code = Posix.Error.noent then () else raise e
     fun check_outputs () =
-      if aliases (request_path, results_path)
-      then raise Error "the call request and results must be separate files"
+      if aliases (request_path, results_path) orelse
+         Option.getOpt (Option.map (fn file => aliases (file, results_path)) (!build_record), false) orelse
+         aliases_config results_path
+      then raise Error "the call inputs and results must be separate files"
       else (check_destination (); Option.app check_timing (HolbuildToolchain.timing_log_path ()))
     val _ = check_outputs ()
+    val remote = HolbuildRemoteCall.configure (fn path => (config_path := SOME path; check_outputs ()))
+      {url = !url, build_record = !build_record}
     val _ = HolbuildCommandSummary.command_kind := SOME "call"
-    val request =
-      (HolbuildCallRequest.parse (HolbuildFileUtil.read_regular_text request_path)
+    val (body, request) =
+      (let val body = HolbuildFileUtil.read_regular_text request_path
+       in (body, HolbuildCallRequest.parse body) end
        handle HolbuildCallRequest.Error msg => raise Error msg)
       handle e => (destination := override; raise e)
     fun resolve_toolchain check_running =
       toolchain check_running handle Error msg => raise HolbuildBuildExecBase.Error msg
     fun finish_record () = (check_destination (); destination := SOME record_path)
     val timing_entries = ref ([] : string list)
-    val _ = HolbuildToolchain.timing_writer := (fn (_, entry) => timing_entries := entry :: !timing_entries)
+    val _ = HolbuildToolchain.set_timing_writer (fn (_, entry) => timing_entries := entry :: !timing_entries)
     fun flush_timing () =
       case rev (!timing_entries) of
           [] => ()
         | entries => Option.app (fn path => append_timing path entries) (HolbuildToolchain.timing_log_path ())
     fun execute () =
-      ((HolbuildCallWorker.run resolve_toolchain request {path = results_path, check = check_outputs}
-        handle e => (flush_timing (); raise e))
-       before flush_timing ())
+      let val output = {path = results_path, check = check_outputs}
+      in
+        ((case remote of
+              NONE => HolbuildCallWorker.run resolve_toolchain request output
+            | SOME remote => HolbuildRemoteCall.run remote body request output)
+         handle e => (flush_timing (); raise e))
+        before flush_timing ()
+      end
     val ending =
       (execute ()
-       handle HolbuildCallWorker.ResultsBusy => raise Error ("call results are already in use: " ^ results_path)
+       handle HolbuildCallResults.ResultsBusy => raise Error ("call results are already in use: " ^ results_path)
             | e => (finish_record (); raise e))
       before finish_record ()
   in

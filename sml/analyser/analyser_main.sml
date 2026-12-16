@@ -1,4 +1,6 @@
-structure HolbuildAnalyserMain =
+structure HolbuildAnalyserMain : sig
+  val main: string list -> OS.Process.status
+end =
 struct
 
 structure P = HolbuildAnalysisProtocol

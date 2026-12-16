@@ -1,4 +1,9 @@
-structure HolbuildTacticLeafProgram =
+structure HolbuildTacticLeafProgram : sig
+  val bind:
+    (string -> int * int -> string) ->
+    (string -> (int * int) * (int * int) TacticParse.tac_expr -> string) ->
+    string -> ProofStepPlan.leaf_kind -> (int * int) TacticParse.tac_expr -> string
+end =
 struct
 
 fun bind source_text mapped_program =

@@ -1,4 +1,93 @@
-structure HolbuildSourceIndex =
+structure HolbuildSourceIndex : sig
+  exception Error of string
+  exception ErrorWithDebugArtifacts of
+     string * HolbuildStatus.debug_artifacts
+
+  datatype kind = TheoryScript | Sml | Sig
+  datatype source_origin = DeclaredSource | GeneratedSource
+  type artifacts =
+    { generated : string list,
+      objects : string list,
+      theory_data : string list }
+  type source_node =
+    { package_id : string,
+      relative_path : string,
+      logical_name : string,
+      kind : kind,
+      origin : source_origin,
+      policy : HolbuildProject.action_policy }
+  type source =
+    { node : source_node,
+      package : string,
+      package_root : string,
+      kind : kind,
+      logical_name : string,
+      source_path : string,
+      relative_path : string,
+      artifacts : artifacts,
+      policy : HolbuildProject.action_policy }
+  type package_inventory
+  type t = source list
+  type discovery
+  type observed_dir = string * string * HolbuildStatCache.ident option * string list
+
+  val declared_root_entries:
+     source list -> HolbuildProject.package -> (string * string) list
+  val default_targets_with:
+     HolbuildProject.resolution ->
+       source list -> HolbuildProject.t -> string list
+  val describe_source: source -> unit
+  val dirname: string -> string
+  val discover_package : (string * t) list -> HolbuildProject.package -> t
+  val discover_prepared_with_inventories :
+    {observe_dirs: bool} -> (string * t) list -> HolbuildPackagePrepare.t ->
+      {discovery: discovery, dirs: observed_dir list}
+  val drop_suffix: string -> string -> string
+  val entry_name: string -> string
+  val execution_policy_render:
+     HolbuildPackageDefinition.action_policy -> string
+  val existing_object_dirs: t -> string list
+  val expand_group_tokens:
+     source list -> HolbuildProject.package -> string list -> string list
+  val extra_output_decl_problem: string -> string option
+  val extra_output_declarations: string -> string list
+  val extra_output_root_current: HolbuildProject.package -> string -> bool
+  val extra_output_root_identity: HolbuildProject.package -> string
+  val extra_output_root_marker: string -> string
+  val glob_match: string -> string -> bool
+  val inventories_of: discovery -> package_inventory list
+  val inventory_nodes: package_inventory -> source_node list
+  val inventory_package_name: package_inventory -> string
+  val is_dir: string -> bool
+  val is_link: string -> bool
+  val is_path_target: CharVector.vector -> bool
+  val is_readable: string -> bool
+  val join: string -> string -> string
+  val kind_string: kind -> string
+  val normalize_path: string -> string
+  val observed_entries: string -> string list
+  val origin_tag: source_origin -> string
+  val package_has_default_targets: HolbuildProject.package -> bool
+  val path_target_candidates: string -> string list
+  val policy_render: HolbuildPackageDefinition.action_policy -> string
+  val prevalidate_graph : {observe_dirs: bool} -> HolbuildProjectGraph.t ->
+    {scans: (string * t) list, dirs: observed_dir list}
+  val relative_path: string -> string -> string
+  val resolve_path_targets:
+     source list -> CharVector.vector list -> string list
+  val restore_source :
+    HolbuildProject.package -> string ->
+    {kind : kind, logical_name : string, relative_path : string, source_path : string} -> source
+  val restored_discovery:
+     HolbuildProject.package list -> source list -> discovery
+  val root_package_targets: source list -> HolbuildProject.t -> string list
+  val script_extra_outputs: source -> string list
+  val skip_dir: string -> bool
+  val sort_unique_strings: string list -> string list
+  val source_graph_package_id: HolbuildProject.package -> string
+  val sources_of: discovery -> t
+  val unreadable_entry: string -> bool
+end =
 struct
 
 structure Path = OS.Path
@@ -298,10 +387,17 @@ fun entry_name entry = String.extract (entry, 1, NONE)
    whether discovery would find the same sources.  Subdirectories discovery
    skips because they hold a manifest are listed too: removing the manifest
    would make discovery walk them. *)
-val observed_dirs : (string * string * HolbuildStatCache.ident option * string list) list ref = ref []
+type observed_dir = string * string * HolbuildStatCache.ident option * string list
 
-fun observe_dir package path stamp entries =
-  observed_dirs := (package, path, stamp, entries) :: !observed_dirs
+fun with_observed_dirs observe_dirs scan =
+  if observe_dirs then
+    let
+      val dirs = ref ([] : observed_dir list)
+      val result = scan (fn dir => dirs := dir :: !dirs)
+    in
+      (result, rev (!dirs))
+    end
+  else (scan ignore, [])
 
 fun extra_output_decl_problem path =
   let
@@ -339,17 +435,17 @@ fun declaration_entries path =
 
 fun observed_entries path = if is_dir path then classified_entries path else declaration_entries path
 
-fun observe_declarations package path =
+fun observe_declarations observe package path =
   let val stamp = HolbuildStatCache.stat_ident path
-  in observe_dir package path stamp (declaration_entries path) end
+  in observe (package, path, stamp, declaration_entries path) end
   handle Error _ => ()
 
-fun observe_boundary_dir package path =
+fun observe_boundary_dir observe package path =
   let val stamp = HolbuildStatCache.stat_ident path
-  in observe_dir package path stamp (classified_entries path) end
+  in observe (package, path, stamp, classified_entries path) end
   handle Error _ => ()
 
-fun scan_dir package package_id source_root artifact_root policies generated_paths excludes exclude_globs path acc =
+fun scan_dir observe package package_id source_root artifact_root policies generated_paths excludes exclude_globs path acc =
   let
     fun scan at_root path acc =
       let
@@ -367,11 +463,11 @@ fun scan_dir package package_id source_root artifact_root policies generated_pat
           end
       in
         if not at_root andalso List.exists manifest entries
-        then (observe_dir package path stamp (sort_unique_strings entries); acc)
+        then (observe (package, path, stamp, sort_unique_strings entries); acc)
         else if not at_root andalso excluded excludes exclude_globs (relative_path source_root path) then acc
         else
           let val result = List.foldl scan_entry acc entries
-          in observe_dir package path stamp (sort_unique_strings entries); result end
+          in observe (package, path, stamp, sort_unique_strings entries); result end
       end
   in
     scan true path acc
@@ -447,17 +543,17 @@ fun validate_action_policies package_name policies sources =
       let val logical = HolbuildProject.action_policy_logical policy
       in
         if has_logical logical then ()
-        else raise Error ("action policy references unknown target " ^
-                          package_name ^ ":" ^ logical)
+        else raise HolbuildProject.Error ("action policy references unknown target " ^
+                                          package_name ^ ":" ^ logical)
       end
   in
     List.app validate policies
   end
 
-fun scan_member name package_id source_root artifact_root policies generated_paths excludes exclude_globs (member, acc) =
-  if is_dir member then scan_dir name package_id source_root artifact_root policies generated_paths excludes exclude_globs member acc
+fun scan_member observe name package_id source_root artifact_root policies generated_paths excludes exclude_globs (member, acc) =
+  if is_dir member then scan_dir observe name package_id source_root artifact_root policies generated_paths excludes exclude_globs member acc
   else if is_readable member then scan_file name package_id source_root artifact_root policies generated_paths excludes exclude_globs member acc
-  else raise Error ("member does not exist: " ^ member)
+  else raise HolbuildProject.Error ("member does not exist: " ^ member)
 
 fun source_graph_package_id package =
   let val definition = HolbuildProject.package_definition_of package
@@ -503,7 +599,7 @@ fun extra_output_root_current package root =
   (SOME (HolbuildFileUtil.read_text (extra_output_root_marker root))
    handle IO.Io _ => NONE) = SOME (extra_output_root_identity package)
 
-fun package_source_scan package =
+fun package_source_scan observe package =
   let
     val name = HolbuildProject.package_name package
     val package_id = source_graph_package_id package
@@ -518,7 +614,7 @@ fun package_source_scan package =
       map (fn member => HolbuildProject.abs_under source_root member)
         (HolbuildProject.package_members package)
     fun scan_from root =
-      scan_member name package_id root artifact_root policies generated_paths excludes exclude_globs
+      scan_member observe name package_id root artifact_root policies generated_paths excludes exclude_globs
     fun declared_output (output, sources) =
       let
         val path = HolbuildProject.abs_under source_root output
@@ -537,10 +633,10 @@ fun package_source_scan package =
      generated_paths = generated_paths, members = members, scan_from = scan_from, add_generated = add_generated}
   end
 
-fun prevalidate_package package =
+fun prevalidate_package observe package =
   let
     val {name, source_root, policies, generators, members, scan_from, add_generated, ...} =
-      package_source_scan package
+      package_source_scan observe package
     val scan_tree_member = scan_from source_root
     fun scan_existing (member, sources) =
       if is_dir member orelse is_readable member then scan_tree_member (member, sources)
@@ -561,9 +657,13 @@ fun prevalidate_package package =
     else NONE
   end
 
-fun prevalidate_graph graph =
-  (observed_dirs := [];
-   List.mapPartial prevalidate_package (HolbuildProjectGraph.packages graph))
+fun prevalidate_graph {observe_dirs} graph =
+  let
+    val (scans, dirs) = with_observed_dirs observe_dirs (fn observe =>
+      List.mapPartial (prevalidate_package observe) (HolbuildProjectGraph.packages graph))
+  in
+    {scans = scans, dirs = dirs}
+  end
 
 fun with_package_root package_root
       ({node, package, kind, logical_name, source_path, relative_path, artifacts, policy, ...} : source) : source =
@@ -608,10 +708,10 @@ fun declared_extra_outputs (scripts : source list) rels =
     List.concat (map script_extra_outputs (List.filter relevant scripts))
   end
 
-fun discover_package scans package =
+fun discover_package_observing observe scans package =
   let
     val {name, source_root, policies, generated_paths, members, scan_from, add_generated, ...} =
-      package_source_scan package
+      package_source_scan observe package
     val scan_tree_member = scan_from source_root
     fun generated_under member =
       List.exists
@@ -650,7 +750,7 @@ fun discover_package scans package =
               and observe_existing_ancestor path =
                 let val parent = Path.dir path
                 in
-                  if is_dir parent then observe_boundary_dir name parent
+                  if is_dir parent then observe_boundary_dir observe name parent
                   else if parent = root orelse parent = path orelse parent = "" then ()
                   else observe_existing_ancestor parent
                 end
@@ -693,7 +793,7 @@ fun discover_package scans package =
                   (* A plan record must notice a change to what they declare,
                      the tree's theories included: admission starts from
                      them, even where an admitted copy replaces one. *)
-                  List.app (observe_declarations name) (sort_unique_strings
+                  List.app (observe_declarations observe name) (sort_unique_strings
                     (map (fn (script : source) => #source_path script)
                        (List.filter relevant (tree_sources @ scripts))));
                   map (with_package_root source_root) admitted
@@ -707,6 +807,8 @@ fun discover_package scans package =
     sources
   end
 
+fun discover_package scans package = discover_package_observing (fn _ => ()) scans package
+
 fun package_inventory package sources : package_inventory =
   {package_name = HolbuildProject.package_name package,
    nodes = map (fn (source : source) => #node source) sources}
@@ -719,18 +821,19 @@ fun restored_discovery packages sources : discovery =
          packages,
    sources = sources}
 
-fun discover_package_inventory scans package =
-  let val sources = sort_sources (discover_package scans package)
+fun discover_package_inventory observe scans package =
+  let val sources = sort_sources (discover_package_observing observe scans package)
   in (package_inventory package sources, sources) end
 
-fun discover_prepared_with_inventories scans preparation : discovery =
+fun discover_prepared_with_inventories {observe_dirs} scans preparation =
   let
     val graph = HolbuildPackagePrepare.graph preparation
-    val pairs = map (discover_package_inventory scans) (HolbuildProjectGraph.packages graph)
+    val (pairs, dirs) = with_observed_dirs observe_dirs (fn observe =>
+      map (discover_package_inventory observe scans) (HolbuildProjectGraph.packages graph))
     val inventories = map #1 pairs
     val sources = by_logical (sort_sources (List.concat (map #2 pairs)))
   in
-    {inventories = inventories, sources = sources}
+    {discovery = {inventories = inventories, sources = sources} : discovery, dirs = dirs}
   end
 
 fun inventory_nodes (inventory : package_inventory) = #nodes inventory
@@ -884,9 +987,10 @@ fun root_group_entries_for_package sources package =
                    (HolbuildProject.package_root_groups package))
 
 fun declared_root_entries sources package =
-  List.concat (map (root_entries_for_package_root sources package)
-                   (HolbuildProject.package_roots package)) @
-  root_group_entries_for_package sources package
+  (List.concat (map (root_entries_for_package_root sources package)
+                    (HolbuildProject.package_roots package)) @
+   root_group_entries_for_package sources package)
+  handle Error msg => raise HolbuildProject.Error msg
 
 fun default_package_targets sources package =
   roots_for_package sources package @ root_groups_for_package sources package

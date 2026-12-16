@@ -1,4 +1,19 @@
-structure HolbuildGenerators =
+structure HolbuildGenerators : sig
+  exception Error of string
+  exception ErrorWithDebugArtifacts of
+     string * HolbuildStatus.debug_artifacts
+
+  val run_selected: HolbuildProject.package -> string list -> int
+  val settled_files:
+     {marked: bool} ->
+       (string -> HolbuildStatCache.ident -> string option) ->
+         HolbuildProject.package ->
+           {settled:
+             {files: (string * (HolbuildStatCache.ident * string)) list,
+               metadata: string * (HolbuildStatCache.ident * string)} list,
+             unsettled_outputs: string list}
+  val validate_package: HolbuildProject.package -> unit
+end =
 struct
 
 structure Path = OS.Path
@@ -168,22 +183,19 @@ fun verify_outputs package generator =
     List.app verify (HolbuildProject.generator_outputs generator)
   end
 
-(* How many generator commands this process has run: a planner that sees it
-   move knows a generator may have rewritten a file it had already read. *)
-val runs = ref 0
-
 fun run_one package dep_results generator =
   let
     val key = input_key package dep_results generator
+    val ran = not (metadata_up_to_date package generator key)
     val _ =
-      if metadata_up_to_date package generator key then ()
-      else (runs := !runs + 1;
-            run_command package generator;
-            verify_outputs package generator;
-            write_text (metadata_path package generator) (metadata_text package generator key))
+      if ran then
+        (run_command package generator;
+         verify_outputs package generator;
+         write_text (metadata_path package generator) (metadata_text package generator key))
+      else ()
     val result = hash_text (File.read_text_by_line (metadata_path package generator))
   in
-    (HolbuildProject.generator_name generator, result)
+    ((HolbuildProject.generator_name generator, result), ran)
   end
 
 fun duplicate_name names =
@@ -330,18 +342,20 @@ fun selected_generator_names generators requested =
 fun run_selected package requested =
   let val generators = HolbuildProject.package_generators package
   in
-    if null requested then ()
+    if null requested then 0
     else
       let
         val selected = selected_generator_names generators requested
         val ordered = topo_sort generators
         fun wanted generator =
           List.exists (fn name => name = HolbuildProject.generator_name generator) selected
-        fun run (generator, dep_results) =
-          if wanted generator then run_one package dep_results generator :: dep_results
-          else dep_results
+        fun run (generator, state as (dep_results, count)) =
+          if wanted generator then
+            let val (result, ran) = run_one package dep_results generator
+            in (result :: dep_results, if ran then count + 1 else count) end
+          else state
       in
-        ignore (List.foldl run [] ordered)
+        #2 (List.foldl run ([], 0) ordered)
       end
   end
 

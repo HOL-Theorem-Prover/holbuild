@@ -96,7 +96,8 @@ structure HolbuildPlanRecord : sig
   val record_dir: HolbuildProject.t -> string
   val records_newest_first: string -> string list
   val restore:
-   {dir: string, fingerprint: string, graph: HolbuildProjectGraph.t, start_ns: IntInf.int,
+   {dir: string, fingerprint: string, graph: HolbuildProjectGraph.t, record_generator_runs: int -> unit,
+    start_ns: IntInf.int,
     targets_of: (HolbuildSourceIndex.source list -> string list) option,
     tc: HolbuildToolchain.t} -> check
   val split_items: string -> string list
@@ -124,7 +125,7 @@ structure SC = HolbuildStatCache
 
 exception Error of string
 
-val format = "holbuild-plan-record-v6"
+val format = "holbuild-plan-record-v7"
 val kept_records = 4
 
 datatype mode = Off | On | Check
@@ -917,7 +918,7 @@ fun fall reason = raise Fall reason
 fun configure_analyser ({holdir, ...} : HolbuildToolchain.t) =
   HolbuildDependencies.configure_analyser_for_holdir holdir
 
-fun restore_record {graph, tc : HolbuildToolchain.t, fingerprint, start_ns} text targets_of =
+fun restore_record {graph, tc : HolbuildToolchain.t, fingerprint, start_ns, record_generator_runs} text targets_of =
   let
     val record = decode text handle Error msg => fall msg
     val _ =
@@ -1049,7 +1050,7 @@ fun restore_record {graph, tc : HolbuildToolchain.t, fingerprint, start_ns} text
           | ((entry, _), NONE, _) => fall ("cannot analyse " ^ #source_path (source_at (#source entry))))
         (Binarymap.mkDict Int.compare) (moved, facts)
     fun deps_of (entry : node_entry) = getOpt (Binarymap.peek(moved_deps, #source entry), #deps entry)
-    val preparation = HolbuildPackagePrepare.prepare graph
+    val preparation = HolbuildPackagePrepare.prepare record_generator_runs graph
     val analysis =
       HolbuildComponentProvider.restored_analysis_state preparation
         (ListPair.map (fn (entry : node_entry, hash) => (source_at (#source entry), hash, deps_of entry))
@@ -1170,9 +1171,10 @@ fun other_records dir fingerprint =
     List.filter (fn path => String.isPrefix prefix path andalso path <> exact) (records_newest_first dir)
   end
 
-fun restore {dir, graph, tc, fingerprint, start_ns, targets_of} =
+fun restore {dir, graph, tc, fingerprint, start_ns, targets_of, record_generator_runs} =
   let
-    val inputs = {graph = graph, tc = tc, fingerprint = fingerprint, start_ns = start_ns}
+    val inputs = {graph = graph, tc = tc, fingerprint = fingerprint, start_ns = start_ns,
+                  record_generator_runs = record_generator_runs}
     val missing = Fallback "no plan record for these inputs"
     fun slice [] = missing
       | slice (path :: rest) =

@@ -12,7 +12,7 @@ write_simple_project "$tmp/project" local-theory-commands
 link_hol_toolchain_cache "$tmp/cache"
 cd "$tmp/project"
 cat >> holproject.toml <<'TOML'
-roots = ["ChildTheory"]
+roots = ["ChildTheory", "UnusedLib"]
 
 [build.groups.requested]
 include_globs = ["src/MiddleScript.sml"]
@@ -25,6 +25,9 @@ structure SharedLib = struct fun identity x = x end
 SML
 cat > src/LocalLib.sml <<'SML'
 structure LocalLib = struct val identity = SharedLib.identity end
+SML
+cat > src/UnusedLib.sml <<'SML'
+structure UnusedLib = struct val unused = () end
 SML
 mkdir -p data
 printf '%s\n' fixture > data/message
@@ -86,6 +89,7 @@ plan --context hol:bool --stage Middle --load ParentFacts --load boolLib > "$tmp
 plan --context hol:bool --context local-theory-commands:MiddleTheory \
   --load local-theory-commands:ParentFacts > "$tmp/contexts.json"
 plan MiddleTheory ParentFacts > "$tmp/targets.json"
+plan ChildTheory ParentFacts > "$tmp/transitive-targets.json"
 plan --load ParentFacts > "$tmp/loaded.json"
 printf '\n(* A transitive input changed. *)\n' >> src/SharedLib.sml
 "$HOLBUILD_BIN" plan --json --cache-dir "$tmp/cache" --skip-checkpoints > "$tmp/changed.json"
@@ -134,6 +138,7 @@ assert json.loads((temp / "toolchain.json").read_text())["toolchain"] == \
        json.loads((temp / "plan.json").read_text())["toolchain"]
 ordinary_cone = plan("targets.json")[1]
 assert [node["id"] for node in ordinary_cone] == ["ParentTheory", "MiddleTheory"]
+assert plan("transitive-targets.json")[1] == order
 assert plan("staged.json")[1] == plan("contexts.json")[1] == ordinary_cone
 assert [node["id"] for node in plan("loaded.json")[1]] == ["ParentTheory"]
 timeout, _ = plan("timeout.json")
@@ -157,24 +162,85 @@ assert {x["path"] for x in initial["ChildTheory"]["extra_inputs"]} == {"data/tab
 (temp / "middle-key").write_text(changed["MiddleTheory"]["input_key"])
 PY
 
-for invalid in --scratch-input --tool-cache --max-heap; do
-  if "$HOLBUILD_BIN" plan --json "$invalid" 100 ParentTheory > "$tmp/rejected"; then
-    echo "plan accepted $invalid" >&2
-    exit 1
-  fi
-  test ! -s "$tmp/rejected"
-done
-
-reject_plan() {
+reject_command() {
   local diagnostic=$1
   shift
-  if plan "$@" > "$tmp/rejected" 2> "$tmp/rejected.log"; then
-    echo "plan accepted $*" >&2
+  local code=0
+  "$@" > "$tmp/rejected" 2> "$tmp/rejected.log" || code=$?
+  if [[ $code != 4 ]]; then
+    echo "$* exited $code, expected 4" >&2
+    cat "$tmp/rejected.log" >&2
     exit 1
   fi
   test ! -s "$tmp/rejected"
   require_grep "$diagnostic" "$tmp/rejected.log"
 }
+
+reject_plan() {
+  local diagnostic=$1
+  shift
+  reject_command "$diagnostic" plan "$@"
+}
+
+reject_plan 'unknown build target: MissingTheory' MissingTheory
+reject_plan 'build target path is not a known source' src/MissingScript.sml
+reject_plan 'unknown group' @missing
+reject_plan 'No planned theory loads: ParentFacts' ParentFacts
+reject_plan 'No planned theory loads: UnusedLib' ChildTheory UnusedLib
+for invalid in --scratch-input --tool-cache --max-heap; do
+  reject_plan "plan .* $invalid" "$invalid" 100 ParentTheory
+done
+reject_plan 'positive integer' --max-heap invalid ParentTheory
+reject_command 'positive integer' "$HOLBUILD_BIN" --json -j0 plan ParentTheory
+reject_command 'positive integer' "$HOLBUILD_BIN" --child-charge=0 plan --json ParentTheory
+reject_command 'remote cache URL must not be empty' "$HOLBUILD_BIN" --remote-cache= plan --json ParentTheory
+cp holproject.toml "$tmp/valid-project.toml"
+printf '\n[broken\n' >> holproject.toml
+reject_plan 'invalid TOML' ParentTheory
+cp "$tmp/valid-project.toml" holproject.toml
+cat >> holproject.toml <<'TOML'
+
+[actions.MissingTheory]
+impure = true
+TOML
+reject_plan 'action policy references unknown target .*:MissingTheory' ParentTheory
+cp "$tmp/valid-project.toml" holproject.toml
+cat >> holproject.toml <<'TOML'
+
+[actions.ParentTheory]
+deps = ["Missing"]
+TOML
+reject_plan 'unresolved action dependency Missing' ParentTheory
+cp "$tmp/valid-project.toml" holproject.toml
+cat >> holproject.toml <<'TOML'
+
+[actions.ParentTheory]
+deps = ["ChildTheory"]
+
+[actions.ChildTheory]
+deps = ["ParentTheory"]
+TOML
+reject_plan 'dependency cycle: ParentTheory -> ChildTheory -> ParentTheory' ParentTheory
+run_code=0
+"$HOLBUILD_BIN" --cache-dir "$tmp/cache" run --from ParentTheory src/ChildScript.sml \
+  > "$tmp/run-from.log" 2>&1 || run_code=$?
+test "$run_code" = 1
+require_grep '^holbuild: --from ParentTheory: dependency cycle:' "$tmp/run-from.log"
+sed 's/^members = .*/members = ["src", "missing-member"]/' "$tmp/valid-project.toml" > holproject.toml
+reject_plan 'member does not exist: .*missing-member' ParentTheory
+sed 's/^roots = .*/roots = ["src\/MissingScript.sml"]/' "$tmp/valid-project.toml" > holproject.toml
+reject_plan 'unknown build root: .*:src/MissingScript.sml' ParentTheory
+cp "$tmp/valid-project.toml" holproject.toml
+cat >> holproject.toml <<'TOML'
+
+[[generate]]
+name = "broken"
+deps = ["missing"]
+command = ["true"]
+outputs = ["src/Generated.sml"]
+TOML
+reject_plan 'generator broken depends on unknown generator missing' ParentTheory
+mv "$tmp/valid-project.toml" holproject.toml
 
 for selector in --context --load --stage; do
   reject_plan "cannot combine positional targets" ParentTheory "$selector" Middle
@@ -546,8 +612,10 @@ edit_script.unlink()
 # Give both attempts one private view of the installed HOL theory data.
 installed = Path(holdir).resolve()
 session_toolchains = temp / "session-toolchains"
-session_hol = session_toolchains / installed.parent.name / "hol"
+session_hol = temp / "session-install" / installed.parent.name / "hol"
 session_hol.mkdir(parents=True)
+session_toolchains.mkdir()
+(session_toolchains / installed.parent.name).symlink_to(session_hol.parent, target_is_directory=True)
 for entry in installed.parent.iterdir():
     if entry.name not in ("hol", "last-used"):
         (session_hol.parent / entry.name).symlink_to(entry)
@@ -577,13 +645,17 @@ def session_command(root, attempt_cache, *args):
     return subprocess.run([bin_path, "--cache-dir", str(attempt_cache), *args],
                           cwd=root, capture_output=True, text=True, timeout=90)
 
-def session_run(root, attempt_cache, *extra, expected=0, selected_holdir=str(session_hol)):
-    target = "SessionTheory"
-    planned = session_command(root, attempt_cache, "plan", "--json", marked, target)
+def session_plan(root, attempt_cache, *extra):
+    planned = session_command(root, attempt_cache, "plan", "--json", marked, "SessionTheory", *extra)
     assert planned.returncode == 0, planned
-    target_key = json.loads(planned.stdout)["nodes"][-1]["input_key"]
+    keys = {node["id"]: node["input_key"] for node in json.loads(planned.stdout)["nodes"]}
+    assert "integerTheory" in keys, keys
+    return keys["SessionTheory"]
+
+def session_run(root, attempt_cache, *extra, expected=0, selected_holdir=str(session_hol)):
+    target_key = session_plan(root, attempt_cache)
     result = session_command(root, attempt_cache, "run-theory", "--holdir", selected_holdir,
-                             "--target", target, "--input-key", target_key,
+                             "--target", "SessionTheory", "--input-key", target_key,
                              "--event-fd", "1", marked, "--session-checkpoints", str(session), *extra)
     events = [json.loads(line) for line in result.stdout.splitlines()]
     assert result.returncode == expected, (result.returncode, events, result.stderr)
@@ -594,7 +666,7 @@ def session_run(root, attempt_cache, *extra, expected=0, selected_holdir=str(ses
     assert verdict["ok"] and all(type(value) is int for value in verdict["timings"].values()), events
     return verdict
 
-session_source = """open HolKernel Parse boolLib bossLib ParentTheory listRangeTheory;
+session_source = """open HolKernel Parse boolLib bossLib ParentTheory listRangeTheory integerTheory;
 val _ = LocalLib.identity ();
 val _ = new_theory "Session";
 Theorem first: parent
@@ -613,7 +685,7 @@ for root, attempt_cache in zip(session_roots, session_caches, strict=True):
     shutil.copy("holproject.toml", root)
     shutil.copytree("src", root / "src")
     shutil.copytree("data", root / "data")
-    parent_built = session_command(root, attempt_cache, "build", "ParentTheory")
+    parent_built = session_command(root, attempt_cache, "build", "ParentTheory", "integerTheory")
     assert parent_built.returncode == 0, parent_built
     (attempt_cache / "hol-toolchains").unlink()
     (attempt_cache / "hol-toolchains").symlink_to(session_toolchains, target_is_directory=True)
@@ -624,6 +696,12 @@ first_cache, second_cache = session_caches
 first_script = first_root / "src/SessionScript.sml"
 second_script = second_root / "src/SessionScript.sml"
 passing = session_source.replace(">- cheat", ">- simp[]")
+second_holdir = second_cache / "hol-toolchains" / installed.parent.name / "hol"
+target_key = session_plan(first_root, first_cache, "--holdir", str(session_hol))
+assert session_plan(second_root, second_cache, "--holdir", str(second_holdir)) == target_key
+ordinary = session_command(second_root, second_cache, "run-theory", "--holdir", str(second_holdir),
+                           "--target", "SessionTheory", "--input-key", target_key, "--event-fd", "1", marked)
+assert ordinary.returncode == 0, ordinary
 if has_modules:
     first_script.write_text(passing)
     session_run(first_root, first_cache)  # Populate the session's module store.
@@ -640,7 +718,7 @@ val [_] = #goals point;
 val _ = LocalLib.identity (DB.fetch "Session" "first");
 """)
 probe_flags = ("--probe-point", saved_point, "--probe-script", str(probe))
-assert session_run(second_root, second_cache, *probe_flags)["resume_kind"] == "probe"
+assert session_run(second_root, second_cache, *probe_flags, selected_holdir=str(second_holdir))["resume_kind"] == "probe"
 
 point_fields = dict(field.split("=", 1) for field in saved_point.split("\t")[1:])
 family = session / "checkpoint-store" / point_fields["family"]

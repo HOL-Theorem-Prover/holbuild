@@ -1,5 +1,4 @@
 import fcntl
-import functools
 import os
 import re
 import shutil
@@ -10,7 +9,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
 from remote_exec.cache import blob_key, cache_nodes, preferred_identities, ranked_nodes
@@ -32,6 +31,8 @@ EXEC_ACTION_ENV = (
     "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR", *SOLVER_ENV
 )
 PROXY_ENV = ("http_proxy", "https_proxy", "all_proxy", "no_proxy")  # in either case
+_PREPARE_POLL_SECONDS = 0.1
+_CHECKED_SANDBOX: set[tuple[str, str]] = set()
 ONE_NODE_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0, 15.0, 15.0, 15.0, 15.0, 15.0)
 
 
@@ -71,17 +72,6 @@ def exec_action_env(*, version: str, discovery_config: str | None = None) -> dic
     return env
 
 
-@functools.cache
-def check_sandbox(executable: str, version: str) -> None:
-    subprocess.run(
-        [executable, "sandbox-check"],
-        check=True,
-        stdin=subprocess.DEVNULL,
-        timeout=30,
-        env=exec_action_env(version=version),
-    )
-
-
 @dataclass(frozen=True)
 class SpecHead:
     version: str
@@ -104,6 +94,92 @@ class Releases:
     drain: Drain = field(default_factory=Drain, kw_only=True, compare=False)
     min_release: tuple[int, int, int] = field(default=MIN_SANDBOX_RELEASE, kw_only=True)
 
+    check_preparing: Callable[[], None] | None = field(default=None, kw_only=True, compare=False, repr=False)
+
+    def _wait(self, delay: float) -> None:
+        check = self.check_preparing
+        if check is None:
+            if self.drain.stop.wait(delay):
+                raise DrainStopped
+            return
+        until = time.monotonic() + delay
+        while True:
+            check()
+            left = until - time.monotonic()
+            if left <= 0:
+                return
+            if self.drain.stop.wait(min(left, _PREPARE_POLL_SECONDS)):
+                raise DrainStopped
+
+    def _run(
+        self,
+        command: list[str],
+        *,
+        timeout: float | None = None,
+        env: dict[str, str] | None = None,
+        stdin: int | None = None,
+        stdout: int | None = None,
+    ) -> subprocess.CompletedProcess[bytes]:
+        check = self.check_preparing
+        if check is None:
+            with self.drain.interruptible():
+                return subprocess.run(
+                    command, timeout=timeout, env=env, stdin=stdin,
+                    stdout=subprocess.PIPE if stdout is None else stdout,
+                    stderr=subprocess.PIPE if stdout is None else None, check=False,
+                )
+        check()
+        process = subprocess.Popen(
+            command, stdin=stdin,
+            stdout=subprocess.PIPE if stdout is None else stdout,
+            stderr=subprocess.PIPE if stdout is None else None, env=env, start_new_session=True,
+        )
+        try:
+            with self.drain.interruptible():
+                out, err = self._communicate(process, check, timeout)
+            return subprocess.CompletedProcess(command, process.wait(), out or b"", err or b"")
+        finally:
+            if process.poll() is None:
+                stop_group(process)
+
+    @staticmethod
+    def _communicate(
+        process: subprocess.Popen[bytes], check: Callable[[], None],
+        timeout: float | None = None,
+    ) -> tuple[bytes | None, bytes | None]:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            check()
+            wait = _PREPARE_POLL_SECONDS if deadline is None else min(_PREPARE_POLL_SECONDS, deadline - time.monotonic())
+            if timeout is not None and wait <= 0:
+                raise subprocess.TimeoutExpired(process.args, timeout)
+            try:
+                return process.communicate(timeout=wait)
+            except subprocess.TimeoutExpired:
+                continue
+
+    def _check_sandbox(self, executable: str, version: str) -> None:
+        key = (executable, version)
+        if key not in _CHECKED_SANDBOX:
+            self._run(
+                [executable, "sandbox-check"], stdin=subprocess.DEVNULL, stdout=1,
+                timeout=30, env=exec_action_env(version=version),
+            ).check_returncode()
+            _CHECKED_SANDBOX.add(key)
+
+    def _lock(self, fd: int) -> None:
+        if self.check_preparing is None:
+            with self.drain.interruptible():
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            return
+        while True:
+            self.check_preparing()
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                self._wait(_PREPARE_POLL_SECONDS)
+
     def read_spec(self, spec_sha256: str, inline: Sequence[InlineBlob] = ()) -> SpecHead:
         """Take the spec from the claim's verified inline files, else from the remote cache."""
         spec = next((bytes.fromhex(blob.hex) for blob in inline if blob.sha256 == spec_sha256), None)
@@ -115,7 +191,10 @@ class Releases:
             if compressed is None:
                 raise MissingSpec(f"spec {spec_sha256} is missing from the remote cache: HTTP 404")
             # zstd checks the frame's checksum; exec-action checks the spec's digest.
-            decoded = subprocess.run(["zstd", "-dcq"], input=compressed, check=False, capture_output=True)
+            with tempfile.TemporaryFile() as source:
+                source.write(compressed)
+                source.seek(0)
+                decoded = self._run(["zstd", "-dcq"], stdin=source.fileno())
             if decoded.returncode != 0:
                 raise RuntimeError(f"spec {spec_sha256} in the remote cache is corrupt: {decoded.stderr.decode().strip()}")
             spec = decoded.stdout
@@ -143,8 +222,7 @@ class Releases:
                 if delay is None or time.monotonic() + delay > deadline:
                     raise
                 print(f"{error}; retrying in {delay:g} s", file=sys.stderr, flush=True)
-                if self.drain.stop.wait(delay):
-                    raise DrainStopped from error
+                self._wait(delay)
 
     def _fetch_spec_once(self, nodes: list[str], spec_sha256: str, path: str, digest: str) -> bytes | None:
         # -g: no URL globbing, whose errors print the URL with any credentials in it.
@@ -162,10 +240,7 @@ class Releases:
         for node in ranked_nodes(nodes, digest, preferred):
             # Not check=True: its error would print credentials in the command line.
             try:
-                with self.drain.interruptible():
-                    fetched = subprocess.run(
-                        [*command, f"{node}/{path}"], check=False, capture_output=True, timeout=120
-                    )
+                fetched = self._run([*command, f"{node}/{path}"], timeout=120)
             except subprocess.TimeoutExpired:
                 unavailable = f"fetching spec {spec_sha256} from the remote cache timed out"
                 continue
@@ -193,20 +268,19 @@ class Releases:
             raise Unreleased(f"holbuild {version} is older than this worker's minimum release {floor}")
         baked = os.path.join(self.baked_root, f"v{version}", "bin", "holbuild")
         if os.path.isfile(baked) and os.access(baked, os.X_OK):
-            check_sandbox(baked, version)
+            self._check_sandbox(baked, version)
             return baked
         directory = os.path.join(self.root, f"v{version}")
         executable = os.path.join(directory, "bin", "holbuild")
         if os.path.exists(os.path.join(directory, COMPLETE)):
-            check_sandbox(executable, version)
+            self._check_sandbox(executable, version)
             return executable
         os.makedirs(self.root, exist_ok=True)
         with open(os.path.join(self.root, f"v{version}.lock"), "a") as lock:
-            with self.drain.interruptible():
-                fcntl.flock(lock, fcntl.LOCK_EX)
+            self._lock(lock.fileno())
             if not os.path.exists(os.path.join(directory, COMPLETE)):
                 self._build(version, directory)
-        check_sandbox(executable, version)
+        self._check_sandbox(executable, version)
         return executable
 
     def newest(self, minimum: tuple[int, int, int]) -> tuple[str, str] | None:
@@ -228,6 +302,32 @@ class Releases:
                     found.setdefault(tuple(map(int, version.split("."))), (version, executable))
         return found[max(found)] if found else None
 
+    def _download(self, version: str, url: str, archive: str) -> None:
+        if self.check_preparing is not None:
+            # Curl gives a proof call a process it can stop during a stalled transfer.
+            downloaded = self._run(["curl", "-qfsSLg", "-o", archive, "-w", "%{http_code}", url], timeout=300)
+            if downloaded.returncode == 37 or (downloaded.returncode == 22 and downloaded.stdout == b"404"):
+                raise Unreleased(f"holbuild {version} has no release at {url}")
+            if downloaded.returncode != 0:
+                reason = downloaded.stderr.decode(errors="replace").strip()
+                raise RuntimeError(f"could not download holbuild {version}: {reason}")
+            return
+        try:
+            with (
+                self.drain.interruptible(),
+                urllib.request.urlopen(url, timeout=300) as response,
+                open(archive, "wb") as file,
+            ):
+                shutil.copyfileobj(response, file)
+        except urllib.error.HTTPError as error:
+            if error.code == 404:
+                raise Unreleased(f"holbuild {version} has no release at {url}") from error
+            raise
+        except urllib.error.URLError as error:
+            if isinstance(error.reason, FileNotFoundError):
+                raise Unreleased(f"holbuild {version} has no release at {url}") from error
+            raise
+
     def _build(self, version: str, directory: str) -> None:
         # holbuild finds its runtime sources where it was compiled, so it's built in the directory it runs from.
         shutil.rmtree(directory, ignore_errors=True)
@@ -235,31 +335,32 @@ class Releases:
         print(f"building holbuild {version} from {url}", file=sys.stderr, flush=True)
         with tempfile.TemporaryDirectory(dir=self.root) as scratch:
             archive = os.path.join(scratch, "source.tar.gz")
-            try:
-                with (
-                    self.drain.interruptible(),
-                    urllib.request.urlopen(url, timeout=300) as response,
-                    open(archive, "wb") as file,
-                ):
-                    shutil.copyfileobj(response, file)
-            except urllib.error.HTTPError as error:
-                if error.code == 404:
-                    raise Unreleased(f"holbuild {version} has no release at {url}") from error
-                raise
-            except urllib.error.URLError as error:
-                if isinstance(error.reason, FileNotFoundError):
-                    raise Unreleased(f"holbuild {version} has no release at {url}") from error
-                raise
+            self._download(version, url, archive)
+            check = self.check_preparing
+
+            def member_filter(member: tarfile.TarInfo, dest: str) -> tarfile.TarInfo | None:
+                if check is not None:
+                    check()
+                return tarfile.data_filter(member, dest)
+
             with self.drain.interruptible(), tarfile.open(archive) as tar:
-                tar.extractall(scratch, filter="data")
+                tar.extractall(scratch, filter="data" if check is None else member_filter)
+
             (top,) = [entry for entry in os.listdir(scratch) if entry != "source.tar.gz"]
             os.rename(os.path.join(scratch, top), directory)
         if self.drain.stop.is_set():
             raise DrainStopped
+        check = self.check_preparing
+        if check is not None:
+            check()
         process = subprocess.Popen(["make", "bin/holbuild"], cwd=directory, stdout=2, start_new_session=True)
         try:
             with self.drain.interruptible():
-                if process.wait() != 0:
+                if check is None:
+                    process.wait()
+                else:
+                    self._communicate(process, check)
+                if process.returncode:
                     raise subprocess.CalledProcessError(process.returncode, process.args)
         finally:
             stop_group(process)

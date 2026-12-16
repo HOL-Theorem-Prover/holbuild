@@ -1,4 +1,23 @@
-structure HolbuildAnalyserTheorySpanExtract =
+structure HolbuildAnalyserTheorySpanExtract : sig
+  exception Error of string
+
+  type boundary =
+    {kind : string, name : string, safe_name : string, in_local : bool, theorem_start : int,
+     theorem_stop : int, boundary : int, tactic_start : int, tactic_end : int,
+     tactic_text : string, proof_attrs : (string * string list) list, prefix_hash : string}
+  type termination =
+    {name : string, safe_name : string, in_local : bool, definition_start : int,
+     induction : string, scope : string list, definition_stop : int, boundary : int,
+     quote_start : int, quote_end : int, quote_text : string,
+     tactic_start : int, tactic_end : int, tactic_text : string}
+  datatype boundary_mode = KeepErrored | Strict | Recovering
+
+  val scan_spans:
+    string -> string -> {boundaries : boundary_mode option, terminations : bool, declarations : bool} ->
+    {boundaries : boundary list, errors : string list, terminations : termination list,
+     declarations : (int * int) list, line_pragmas : {offset : int, line : int, col : int option} list,
+     termination_error : string option}
+end =
 struct
 
 exception Error of string
@@ -238,8 +257,5 @@ fun scan_spans source_path source {boundaries = mode, terminations = want_termin
      terminations = terminations, declarations = rev (!declarations), line_pragmas = line_pragmas,
      termination_error = termination_error}
   end
-
-fun scan source_path source_text =
-  #boundaries (scan_spans source_path source_text {boundaries = SOME KeepErrored, terminations = false, declarations = false})
 
 end

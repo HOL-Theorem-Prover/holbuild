@@ -28,6 +28,7 @@ __all__ = [
     "MARK_COLLECTED",
     "METRICS",
     "NOTIFY",
+    "NOTIFY_READY",
     "ORPHANED_LEASES",
     "OVERDUE_PENDING",
     "PAGE",
@@ -35,6 +36,7 @@ __all__ = [
     "PUT_REQUEST",
     "READ_CALL",
     "READ_REQUEST",
+    "READY_CHANNEL",
     "REQUEUE",
     "RESULT_COUNT",
     "SET_CONTROL",
@@ -47,6 +49,7 @@ ACTION = r.CALL_ACTION
 ACTIVE = r.CALL_BATCH_MARK
 COLLECTED = "call-collected"
 CHANNEL = "holbuild_call_results"
+READY_CHANNEL = "holbuild_call_ready"
 PAGE_SIZE = 16
 TIER = "standard"
 
@@ -134,8 +137,12 @@ WORK_COUNTS = (
 # Keep provenance by lease even when another attempt replaces the displayed log.
 _source = sa.cast(sa.bindparam("source", type_=r.string), JSONB())
 FIND_ANCHOR = (
-    sa.select(r.attempt_host.label("host"), r.attempt_spec.label("spec"))
-    .select_from(r.attempts.join(r.actions, (r.action_batch == r.attempt_batch) & (r.action_key == r.attempt_key)))
+    sa.select(r.attempt_host.label("host"), r.attempt_spec.label("spec"), r.batches.c.max_heap_mb)
+    .select_from(
+        r.attempts.join(r.actions, (r.action_batch == r.attempt_batch) & (r.action_key == r.attempt_key)).join(
+            r.batches, r.batch_id == r.attempt_batch
+        )
+    )
     .where(
         r.attempt_token == _token,
         r.attempt_key == sa.bindparam("action", type_=r.string),
@@ -254,6 +261,7 @@ PINS = (
     )
 )
 NOTIFY = sa.select(sa.func.pg_notify(sa.literal(CHANNEL), sa.cast(_id, r.string)))
+NOTIFY_READY = sa.select(sa.func.pg_notify(sa.literal(READY_CHANNEL), sa.literal("")))
 LISTENER_READY = sa.select(sa.func.set_config("application_name", "holbuild-call-listener", False))
 METRICS = (
     sa.select(

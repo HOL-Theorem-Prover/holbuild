@@ -257,7 +257,11 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
             (SOME (Option.getOpt (probe, not (skip_checkpoints orelse detach orelse later_wave)))) batch
           handle e => (HolbuildToolchain.append_timing (submit_line "fail"); raise e)
       in
-        (response, submit_line (case response of HolbuildRemoteExec.Refused _ => "refused" | _ => "ok"))
+        (case response of
+             HolbuildRemoteExec.Ok _ =>
+               if !HolbuildBuildExecBase.show_probe_handles then HolbuildCommandSummary.record_call_fleet url else ()
+           | _ => ();
+         (response, submit_line (case response of HolbuildRemoteExec.Refused _ => "refused" | _ => "ok")))
       end
     (* The coordinator connection opens while the fast path uploads. *)
     val warming =

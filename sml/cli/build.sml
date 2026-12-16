@@ -198,7 +198,10 @@ fun run_once mode tc cli_jobs prepared
       if proof_steps then explicit_entry_plan project index make_plan else NONE
     fun prepare_plan targets {index, components} =
       let
-        val {targets, plan} = Project.prepare_targets resolution components (#holdir tc) project index targets
+        val {targets, plan} =
+          Project.prepare_targets resolution components (#holdir tc) project index targets
+          handle error as HolbuildSourceIndex.Error msg =>
+            (case mode of UsePlan _ => raise Error msg | _ => raise error)
         val entry_plan = entry_plan index (plan_entries tc components index)
         val toolchain_key = time "toolchain.key" (fn () => HolbuildToolchain.toolchain_key tc)
       in
@@ -298,8 +301,9 @@ fun run_once mode tc cli_jobs prepared
         val start_ns = Time.toNanoseconds (Time.now ())
         (* A generator that runs while planning can rewrite a file planning
            already read, so such a plan is neither restored nor recorded. *)
-        val generator_runs = !HolbuildGenerators.runs
-        fun generator_ran () = !HolbuildGenerators.runs <> generator_runs
+        val generator_runs = ref 0
+        fun record_generator_runs runs = generator_runs := !generator_runs + runs
+        fun generator_ran () = !generator_runs > 0
         val record_mode = HolbuildPlanRecord.mode ()
         val _ = last_plan_record := NONE
         val graph = time "build.graph.resolve"
@@ -319,6 +323,7 @@ fun run_once mode tc cli_jobs prepared
               else time "plan.record" (fn () =>
                      HolbuildPlanRecord.restore
                        {dir = record_dir, graph = graph, tc = tc, fingerprint = fingerprint, start_ns = start_ns,
+                        record_generator_runs = record_generator_runs,
                         targets_of = if null targets then NONE
                                      else SOME (fn index =>
                                                   let val expanded = Project.default_build_targets resolution project index targets
@@ -342,7 +347,7 @@ fun run_once mode tc cli_jobs prepared
             case HolbuildManifestUtil.checkout_reads () of
                 HolbuildManifestUtil.ConflictingRead path => say ("plan record not written: read different versions of " ^ path)
               | _ =>
-                  if runs <> !HolbuildGenerators.runs then say "plan record not written: a generator ran"
+                  if runs <> !generator_runs then say "plan record not written: a generator ran"
                   else
                     (last_plan_record := built;
                      if record_mode = HolbuildPlanRecord.Off then ()
@@ -354,15 +359,22 @@ fun run_once mode tc cli_jobs prepared
           let
             val _ = say ("full (" ^ reason ^ ")")
             val members = HolbuildPlanRecord.member_kinds graph
-            fun prepare () = with_options (prepare_plan targets (Project.prepare_source_index "build" resolution project))
+            fun prepare () =
+              let
+                val {sources, dirs} = Project.prepare_source_index_with
+                  {observe_dirs = record, record_generator_runs = record_generator_runs} "build" resolution project
+                val planned = with_options (prepare_plan targets sources)
+              in
+                (planned, dirs)
+              end
             val initial = prepare ()
-            val (planned as ({index, targets, plan, toolchain_key, ...}, _, keys), members, plan_runs) =
+            val ((planned as ({index, targets, plan, toolchain_key, ...}, _, keys), dirs), members, plan_runs) =
               if probes_may_follow andalso generator_ran () then
                 let
-                  val runs = !HolbuildGenerators.runs
+                  val runs = !generator_runs
                   val members = HolbuildPlanRecord.member_kinds graph
                 in (prepare (), members, runs) end
-              else (initial, members, generator_runs)
+              else (initial, members, 0)
             fun record_plan () =
               case stale_source_owner planned of
                   SOME owner =>
@@ -370,7 +382,7 @@ fun run_once mode tc cli_jobs prepared
                          " writes SML sources and is not up to date")
               | NONE =>
                   write plan_runs (context {members = members,
-                                  dirs = HolbuildPlanRecord.watched_dirs graph (rev (!HolbuildSourceIndex.observed_dirs)),
+                                  dirs = HolbuildPlanRecord.watched_dirs graph dirs,
                                   stamps = Binarymap.mkDict String.compare, index = index,
                                   targets = targets, toolchain_key = toolchain_key})
                     NONE plan (keys ())
@@ -404,7 +416,7 @@ fun run_once mode tc cli_jobs prepared
                          (if sliced then ", sliced from other targets' plan)" else ")"))
             val _ =
               if changed orelse changed_keys > 0 orelse sliced then
-                write generator_runs (context {members = #members record,
+                write 0 (context {members = #members record,
                                 dirs = map (fn {path, entries, ...} =>
                                               (path, Binarymap.peek(stamps, path), entries)) (#dirs record),
                                 stamps = stamps, index = index, targets = targets,
@@ -602,13 +614,35 @@ fun machine_plan_command json holdir maxheap jobs args =
         val selection =
           if run_mode then
             SOME (RunClient.run_selection "plan" (#holdir tc) (fn () => theories)
-                    {contexts = rev contexts, loads = rev loads, stages = rev stages})
+                    {contexts = rev contexts, loads = rev loads, stages = rev stages}
+                  handle HolbuildBuildExecBase.Error msg => raise Error msg)
           else NONE
         val run_targets =
           Option.map (fn selected => {staged = RunClient.run_stage_targets selected, empty = empty}) selection
+        fun validate_library_targets plan =
+          let val is_theory = HolbuildNames.is_theory_source o BP.source_of
+          in
+            case if run_mode orelse null targets then []
+                 else List.filter (not o is_theory) (BP.root_nodes plan) of
+                [] => ()
+              | libraries =>
+                  let
+                    val theories = List.filter is_theory (BP.selected_nodes plan)
+                    val loaded = Binaryset.addList (Binaryset.empty String.compare,
+                                   map BP.key (BP.selected_closure plan theories))
+                    val unsupported = List.filter (fn node => not (Binaryset.member (loaded, BP.key node)))
+                                        libraries
+                  in
+                    if null unsupported then ()
+                    else raise Error ("plan only schedules theories. No planned theory loads: " ^
+                                      String.concatWith ", " (map BP.logical_name unsupported))
+                  end
+          end
         val targets = case selection of SOME selected => RunClient.run_planning_targets selected | NONE => targets
         fun run project options plan key keys =
-          (Option.app (RunClient.validate_run_selection plan) selection;
+          (validate_library_targets plan;
+           (Option.app (RunClient.validate_run_selection plan) selection
+            handle HolbuildBuildExecBase.Error msg => raise Error msg);
            write project key (SOME (options, plan, keys)))
       in
         prebuild (UsePlan {checkpoint_targets = fn targets => targets, run_targets = run_targets, run = run})
@@ -704,7 +738,9 @@ fun build_watch tc cli_jobs (parsed as ({probes_may_follow, ...}, _)) =
       (HolbuildBuildExecTheoryCache.forget_checked_verdicts ();
        if probes_may_follow then
          (HolbuildManifestUtil.track_checkout_reads ();
-          run_once BuildTargets (Project.effective_toolchain (#kernel_variant tc) NONE (#maxheap tc) cli_jobs)
+          run_once BuildTargets
+            (Project.effective_toolchain (HolbuildHolSharedCache.ensure_built_with_kernel cli_jobs)
+               (#kernel_variant tc) NONE (#maxheap tc))
             cli_jobs NONE parsed; ())
        else (run_once BuildTargets tc cli_jobs prepared parsed; ()))
       handle exn =>

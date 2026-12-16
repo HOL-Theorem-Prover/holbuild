@@ -785,13 +785,37 @@ write_t 25
 export_t saving
 printf 'MemTotal: 67108864 kB\nMemAvailable: 67108864 kB\n' > "$tmpdir/meminfo"
 mkdir "$tmpdir/saving-publish.pause"
+mkdir "$tmpdir/coop"
+printf '%s\n' $((2048 * 1024 * 1024)) > "$tmpdir/coop/lease-held"
+(
+  flock 9
+  touch "$tmpdir/admission-held"
+  for _ in $(seq 1 600); do
+    grep -qs 'waiting for machine memory' "$tmpdir/saving.log" && break
+    sleep 0.1
+  done
+  sleep 5
+) 9< "$tmpdir/coop/lease-held" &
+admission_pid=$!
+action_pids+=("$admission_pid")
+for _ in $(seq 1 100); do [[ -e "$tmpdir/admission-held" ]] && break; sleep 0.1; done
+require_file "$tmpdir/admission-held"
 HOLBUILD_COOPERATE_DIR=$tmpdir/coop HOLBUILD_TEST_MEMINFO=$tmpdir/meminfo HOLBUILD_TEST_CGROUP= \
   HOLBUILD_TEST_PUBLISH_LOCK_PAUSE=$tmpdir/saving-publish.pause \
-  pause_env=HOLBUILD_TEST_FAILED_PREFIX_SAVE_PAUSE start saving a1 --last-host --inline-log
+  pause_env=HOLBUILD_TEST_FAILED_PREFIX_SAVE_PAUSE start saving a1 --last-host --inline-log \
+    --machine-max-mem 2048 --child-charge 2048
+wait "$admission_pid"
+reaped "$admission_pid"
 [[ -e "$tmpdir/saving.pause/reached" ]] || { cat "$tmpdir/saving.log" >&2; exit 1; }
 pending saving
 failed saving 25
-require_grep '^phase-ms=.*holadmit:[0-9][0-9]*' "$tmpdir/saving.result"
+require_grep 'waiting for machine memory' "$tmpdir/saving.log"
+admission_ms=$(exec_action_phase_ms saving holadmit)
+if (( admission_ms < 5000 )); then
+  echo "Expected at least 5000 ms of memory admission, got $admission_ms" >&2
+  exit 1
+fi
+require_grep '^phase-ms=.*holload:[0-9][0-9]*' "$tmpdir/saving.result"
 require_grep '^phase-ms=.*rstdepskb:[1-9][0-9]*' "$tmpdir/saving.result"
 require_no_grep '^phase-ms=\(.*,\)\{0,1\}share:' "$tmpdir/saving.result"
 saving_log=$(result_log_hash "$tmpdir/saving.result")

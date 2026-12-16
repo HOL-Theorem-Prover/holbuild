@@ -1,17 +1,25 @@
 """Call delivery and lease recovery through the coordinator protocol."""
 
+import argparse
 import asyncio
+import fcntl
+import http.client
 import json
 import os
 import socket
+import subprocess
 import sys
+import threading
+import time
 from collections.abc import AsyncIterator
 from contextlib import aclosing, asynccontextmanager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from pathlib import Path
 from uuid import UUID, uuid4
 
+import asyncpg
 import httpx
 import pytest
 import pytest_asyncio
@@ -22,71 +30,37 @@ from helpers import (
     CLIENT_TOKEN,
     WORKER,
     WORKER_TOKEN,
+    Point,
     blocked_by,
     claim,
     complete,
-    complete_built,
-    input_key,
     make_host_report,
     notify_backend,
     result,
+    save_point,
     spec,
+    start_call,
     submit,
+    wait_until,
 )
 
+from remote_exec.call_work import CallClaim, FrameKind
 from remote_exec.coordinator import Coordinator, records
+from remote_exec.worker.call_pins import CallPins
+from remote_exec.worker.calls import run_call
+from remote_exec.worker.client import Coordinator as WorkerCoordinator
+from remote_exec.worker.protection import Protection
+from remote_exec.worker.releases import Releases
+from remote_exec.worker.telemetry import HostTelemetry, Phases
+from worker_server import Server
 
 
-@dataclass(frozen=True)
-class Point:
-    batch: str
-    attempt: str
-    name: str = "point"
-    file: str = "a" * 64
-    deps: str = "b" * 64
-
-    def request(self, invocation: str, *, file: str | None = None, deps: str | None = None) -> str:
-        runtime = "e" * 64
-        key = f"holbuild-probe-points-v1\ndeps={self.deps}\nfile={self.file}\nruntime={runtime}\n"
-        family = "probe-" + sha256(key.encode()).hexdigest()
-        return (
-            "holbuild-call-request-v1\n"
-            f"handle=holbuild probe-point\tfile={self.file}\tdeps={self.deps}\taction={input_key(self.name)}"
-            f"\tattempt=4EE47A86620A764F\tlease={self.attempt}\tstate=saved\tfamily={family}"
-            f"\truntime={runtime}\tpoint={self.file}\tgen={self.deps}\n"
-            f"file={self.file if file is None else file}\ndeps={self.deps if deps is None else deps}\n"
-            f"entry=Solver.enter\narguments={spec('arguments')}\ninvocation={invocation}\n"
-        )
+CALL_DRIVER_VERSION = "0.15.76"
 
 
 @pytest_asyncio.fixture
 async def point(http, cache) -> Point:
     return await save_point(http, cache, "point")
-
-
-async def save_point(http, cache, name: str, host: str | None = "saver") -> Point:
-    batch = await submit(http, [name])
-    report = asdict(make_host_report(host)) if host is not None else None
-    lease = await claim(http, worker="source-worker", host=report)
-    assert lease is not None
-    point = Point(batch, lease["attempt_token"], name)
-    await complete_built(
-        http,
-        cache,
-        point.attempt,
-        name,
-        log=spec("log"),
-        proof_attempt="4EE47A86620A764F",
-        proof_source=f"{point.file} {point.deps}",
-    )
-    if report is not None:
-        response = await http.post(
-            "/v1/work/report",
-            json={"tier": "standard", "worker": "source-worker", "host": report, "idle": True},
-            headers=WORKER,
-        )
-        assert response.status_code == 204
-    return point
 
 
 @pytest_asyncio.fixture
@@ -130,12 +104,6 @@ async def replica(coordinator: Coordinator) -> AsyncIterator[httpx.AsyncClient]:
                 process.terminate()
             async with asyncio.timeout(5):
                 await process.communicate()
-
-
-async def start_call(http: httpx.AsyncClient, request: str) -> str:
-    response = await http.post("/v1/calls", content=request, headers=CLIENT)
-    assert response.status_code == 201, response.text
-    return response.json()["call_id"]
 
 
 async def call_claim(
@@ -244,6 +212,24 @@ async def test_remote_follower_gets_results_during_a_call_and_after_listener_rec
         assert (await finish(http, call_id, attempt)).json()["state"] == "done"
         async with asyncio.timeout(2):
             assert json.loads(await anext(lines))["state"] == "done"
+
+
+async def test_result_channel_carries_only_call_ids_to_older_listeners(
+    http: httpx.AsyncClient,
+    point: Point,
+    coordinator: Coordinator,
+) -> None:
+    dsn = coordinator.engine.url.set(drivername="postgresql").render_as_string(hide_password=False)
+    conn = await asyncpg.connect(dsn)
+    received: asyncio.Queue[str] = asyncio.Queue()
+    try:
+        await conn.add_listener("holbuild_call_results", lambda _c, _pid, _ch, payload: received.put_nowait(payload))
+        call_id = await start_call(http, point.request("legacy-result-listener"))
+        attempt = await take_call(http, call_id)
+        assert (await send_frame(http, call_id, attempt, 0)).json() == {"cursor": 1}
+        assert await asyncio.wait_for(received.get(), timeout=2) == call_id
+    finally:
+        await conn.close()
 
 
 async def test_quiet_follow_uses_the_keepalive_interval(
@@ -630,6 +616,77 @@ async def test_full_ordinary_room_keeps_the_saver_check_slot(
     await take_call(http, call_id, kind="check")
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_check_worker_claims_a_call_with_its_memory_sample(
+    replica: httpx.AsyncClient,
+    point: Point,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    legacy: bool,
+) -> None:
+    ordinary = make_host_report("saver", mem_available=4 << 30, memory_short=True)
+    await claim(replica, worker="ordinary-saver", host=asdict(ordinary))
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal: 67108864 kB\nMemAvailable: 67108864 kB\n")
+    monkeypatch.setenv("HOLBUILD_TEST_MEMINFO", str(meminfo))
+    host = HostTelemetry(None, 1, checks_only=True)
+    host.id = "saver"
+    worker = WorkerCoordinator(str(replica.base_url), WORKER_TOKEN, host, host_workers=32, kind="check")
+    try:
+        call_id = await start_call(replica, point.request("check-worker-memory"))
+        if legacy:
+            await take_call(replica, call_id, kind="check")
+        else:
+            result = await asyncio.to_thread(worker.claim, ["standard"], "check-worker", 0, Phases())
+            granted = result.call
+            assert granted is not None
+            assert str(granted.call_id) == call_id
+            assert result.action is None
+        queue = (await replica.get("/v1/queue", headers=CLIENT)).json()
+        report = next(report for report in queue["hosts"] if report["id"] == ordinary.id)
+        assert report["memory_short"] == ordinary.memory_short
+        assert report["mem_available"] == ordinary.mem_available
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("host", ["saver", "elsewhere"])
+async def test_idle_claim_wakes_for_a_call_submitted_to_another_replica(
+    http: httpx.AsyncClient,
+    replica: httpx.AsyncClient,
+    point: Point,
+    coordinator: Coordinator,
+    host: str,
+) -> None:
+    async with asyncio.TaskGroup() as tasks:
+        listener = tasks.create_task(coordinator.calls.listen())
+        try:
+            other_listener = await notify_backend(coordinator)
+            await notify_backend(coordinator, previous=other_listener)
+            pending = tasks.create_task(
+                http.post(
+                    "/v1/work/claim",
+                    json={
+                        "tier": "standard",
+                        "worker": "idle-worker",
+                        "wait_s": 20,
+                        "host": asdict(make_host_report(host, memory_short=False)),
+                        "accept_calls": True,
+                    },
+                    headers=WORKER,
+                )
+            )
+            await wait_until(lambda: bool(coordinator.claim_waiters), timeout=3)
+            call_id = await start_call(replica, point.request("idle-claim"))
+            response = await asyncio.wait_for(pending, timeout=3)
+            assert response.status_code == 200, response.text
+            claimed = CallClaim.from_wire(response.json())
+            assert str(claimed.call_id) == call_id
+            assert claimed.off_host == (host != "saver")
+        finally:
+            listener.cancel()
+
+
 async def test_batch_deadline_ends_only_pending_calls(http, point, coordinator: Coordinator) -> None:
     active = await start_call(http, point.request("active-call"))
     await take_call(http, active)
@@ -766,3 +823,482 @@ async def test_a_revoked_source_result_preserves_the_identity_of_its_saved_point
     assert (await complete(http, point.attempt, record)).status_code == 200
     call_id = await start_call(http, point.request("late-source"))
     await take_call(http, call_id)
+
+
+@pytest.fixture
+def proof_call_driver(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: Server) -> Releases:
+    monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path))
+    (tmp_path / "checkpoint-store").mkdir()
+    executable = tmp_path / f"baked/v{CALL_DRIVER_VERSION}/bin/holbuild"
+    executable.parent.mkdir(parents=True)
+    executable.write_text("""#!/usr/bin/env python3
+import fcntl
+import os
+import signal
+import socket
+import sys
+from pathlib import Path
+
+if sys.argv[1:] == ["sandbox-check"]:
+    sys.exit(0)
+request = Path("request").read_text()
+if "invocation=draining\\n" in request:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+family = request.split("\\tfamily=", 1)[1].split("\\t", 1)[0]
+path = Path(os.environ["HOLBUILD_CACHE"]) / "checkpoint-store" / (family + ".lease")
+with path.open("a+") as lock, socket.socket(socket.AF_UNIX) as bridge:
+    fcntl.lockf(lock, fcntl.LOCK_SH)
+    bridge.connect("bridge")
+
+    def emit(tag, body):
+        bridge.sendall(f"{tag} {len(body)}\\n".encode() + body)
+        assert bridge.recv(1) == b"A"
+
+    emit("family", family.encode())
+    if "invocation=lost-lease\\n" in request:
+        def stopped(*_):
+            emit("status", b"cancelled")
+            sys.exit(0)
+
+        signal.signal(signal.SIGTERM, stopped)
+    emit("candidate", b"worker proof")
+    if "invocation=lost-lease\\n" in request:
+        signal.pause()
+    if "invocation=killed\\n" in request:
+        os.kill(os.getppid(), signal.SIGKILL)
+    else:
+        emit("status", b"completed")
+""")
+    executable.chmod(0o755)
+    return Releases(str(tmp_path / "releases"), "", server.url, None, baked_root=str(tmp_path / "baked"))
+
+
+def named_family_lease(cache: Path, request: str) -> Path:
+    family = request.split("\tfamily=", 1)[1].split("\t", 1)[0]
+    return cache / "checkpoint-store" / f"{family}.lease"
+
+
+def sweep_can_lock(path: Path) -> bool:
+    return (
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import fcntl,sys; fcntl.lockf(open(sys.argv[1], 'a'), fcntl.LOCK_EX | fcntl.LOCK_NB)",
+                str(path),
+            ],
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+
+
+class LostFrameAnswer(WorkerCoordinator):
+    posts = 0
+    during_drain = False
+
+    def call_frame(self, claim: CallClaim, seq: int, kind: FrameKind, content: bytes, timeout: float) -> bool:
+        committed = super().call_frame(claim, seq, kind, content, timeout)
+        self.posts += 1
+        if self.posts <= (2 if self.during_drain else 1):
+            assert committed
+            if self.during_drain:
+                self.drain.seconds = 0
+                self.drain.request()
+            raise http.client.RemoteDisconnected("answer lost after commit")
+        return committed
+
+
+class UnreachableFrameRoute(WorkerCoordinator):
+    posts = 0
+
+    def call_frame(self, claim: CallClaim, seq: int, kind: FrameKind, content: bytes, timeout: float) -> bool:
+        self.posts += 1
+        assert seq == 0
+        raise http.client.RemoteDisconnected("frame endpoint unavailable")
+
+
+class UnreachableHeartbeatRoute(WorkerCoordinator):
+    def heartbeat_call(self, claim: CallClaim, *, draining: bool = False) -> bool | None:
+        raise http.client.RemoteDisconnected("heartbeat endpoint unavailable")
+
+
+async def worker_claim(
+    http: httpx.AsyncClient,
+    server: Server,
+    request: str,
+    *,
+    version: str = CALL_DRIVER_VERSION,
+) -> CallClaim:
+    call_id = await start_call(http, request)
+    response = await call_claim(http, worker="proof-worker")
+    assert response.status_code == 200, response.text
+    claim = CallClaim.from_wire(response.json())
+    assert str(claim.call_id) == call_id
+    server.specs[claim.source_spec_sha256] = f"holbuild-version={version}\n"
+    return claim
+
+
+@pytest.mark.parametrize("source_missing", [False, True], ids=["old-release", "missing-spec"])
+async def test_worker_reports_source_unavailable(
+    http: httpx.AsyncClient,
+    replica: httpx.AsyncClient,
+    point: Point,
+    proof_call_driver: Releases,
+    server: Server,
+    tmp_path: Path,
+    source_missing: bool,
+) -> None:
+    claim = await worker_claim(http, server, point.request("old-release"), version="0.15.75")
+    if source_missing:
+        del server.specs[claim.source_spec_sha256]
+    worker = WorkerCoordinator(str(replica.base_url), WORKER_TOKEN, drain=proof_call_driver.drain)
+    pins = CallPins(tmp_path, worker)
+    try:
+        await asyncio.to_thread(
+            run_call,
+            worker,
+            argparse.Namespace(max_heap=1000, cooperate_dir=None, cache_limit_gb=32, cache_min_free_gb=0),
+            proof_call_driver,
+            Protection(None, None),
+            claim,
+            pins,
+            Phases(),
+            time.monotonic(),
+        )
+        [tail] = await follow(http, str(claim.call_id))
+        assert tail["outcome"] == "unavailable"
+        assert not Path(proof_call_driver.root).exists()
+    finally:
+        await asyncio.to_thread(pins.close)
+        worker.close()
+
+
+async def test_worker_acks_committed_frame_even_if_taking_the_pin_fails(
+    http: httpx.AsyncClient,
+    replica: httpx.AsyncClient,
+    point: Point,
+    proof_call_driver: Releases,
+    server: Server,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request = point.request("lost-pin")
+    claim = await worker_claim(http, server, request)
+    worker = WorkerCoordinator(str(replica.base_url), WORKER_TOKEN, drain=proof_call_driver.drain)
+    pins = CallPins(tmp_path, worker)
+    last_pin = threading.Event()
+
+    def lose_pin(call_id: UUID, family: str) -> None:
+        last_pin.set()
+        named_family_lease(tmp_path, request).unlink()
+        raise FileNotFoundError("lease was removed")
+
+    monkeypatch.setattr(pins, "pin", lose_pin)
+    try:
+        await asyncio.to_thread(
+            run_call,
+            worker,
+            argparse.Namespace(max_heap=1000, cooperate_dir=None, cache_limit_gb=32, cache_min_free_gb=0),
+            proof_call_driver,
+            Protection(None, None),
+            claim,
+            pins,
+            Phases(),
+            time.monotonic(),
+        )
+        assert last_pin.is_set()
+        frame, tail = await follow(http, str(claim.call_id))
+        assert frame["type"] == "frame"
+        assert tail["state"] == tail["outcome"] == "failed"
+    finally:
+        await asyncio.to_thread(pins.close)
+        worker.close()
+
+
+@pytest.mark.parametrize(("stop", "outcome"), [("wall", "failed"), ("cancel", "cancelled")])
+async def test_worker_stops_during_release_preparation(
+    http: httpx.AsyncClient,
+    replica: httpx.AsyncClient,
+    point: Point,
+    proof_call_driver: Releases,
+    server: Server,
+    tmp_path: Path,
+    stop: str,
+    outcome: str,
+) -> None:
+    claimed = await worker_claim(http, server, point.request("cold-release"))
+    claim = replace(claimed, wall_s=1 if stop == "wall" else None, lease_s=3)
+    releases = replace(proof_call_driver, baked_root=str(tmp_path / "no-baked"))
+    worker = WorkerCoordinator(str(replica.base_url), WORKER_TOKEN, drain=releases.drain)
+    pins = CallPins(tmp_path, worker)
+    root = Path(releases.root)
+    root.mkdir()
+    running = None
+    spec_gate = threading.Event() if stop == "wall" else None
+    server.hold_body = spec_gate
+    try:
+        with (root / f"v{CALL_DRIVER_VERSION}.lock").open("a") as lock:
+            if spec_gate is None:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            running = asyncio.create_task(
+                asyncio.to_thread(
+                    run_call,
+                    worker,
+                    argparse.Namespace(max_heap=1000, cooperate_dir=None, cache_limit_gb=32, cache_min_free_gb=0),
+                    releases,
+                    Protection(None, None),
+                    claim,
+                    pins,
+                    Phases(),
+                    time.monotonic(),
+                )
+            )
+            if stop == "cancel":
+                response = await http.post(f"/v1/calls/{claim.call_id}/cancel", headers=CLIENT)
+                assert response.status_code == 200
+            assert not await asyncio.wait_for(asyncio.shield(running), 5)
+        [tail] = await follow(http, str(claim.call_id))
+        assert tail["outcome"] == outcome
+        assert server.spec_reads >= 1
+        assert not (root / f"v{CALL_DRIVER_VERSION}").exists()
+    finally:
+        if spec_gate is not None:
+            spec_gate.set()
+        if running is not None and not running.done():
+            await running
+        await asyncio.to_thread(pins.close)
+        worker.close()
+
+
+async def test_worker_drains_when_frame_posts_outlast_the_call_limit(
+    http: httpx.AsyncClient,
+    replica: httpx.AsyncClient,
+    point: Point,
+    proof_call_driver: Releases,
+    server: Server,
+    tmp_path: Path,
+) -> None:
+    worker = UnreachableFrameRoute(str(replica.base_url), WORKER_TOKEN, drain=proof_call_driver.drain)
+    pins = CallPins(tmp_path, worker)
+    request = point.request("limit-with-frame-in-flight") + "wall=3\n"
+    claimed = await worker_claim(http, server, request)
+    running = asyncio.create_task(
+        asyncio.to_thread(
+            run_call,
+            worker,
+            argparse.Namespace(max_heap=1000, cooperate_dir=None, cache_limit_gb=32, cache_min_free_gb=0),
+            proof_call_driver,
+            Protection(None, None),
+            claimed,
+            pins,
+            Phases(),
+            time.monotonic(),
+        )
+    )
+    try:
+        assert not await asyncio.wait_for(asyncio.shield(running), timeout=16)
+        assert worker.posts >= 2
+        assert (await follow(replica, str(claimed.call_id)))[0]["outcome"] == "failed"
+        assert sweep_can_lock(named_family_lease(tmp_path, request))
+    finally:
+        if not running.done():
+            proof_call_driver.drain.seconds = 0
+            proof_call_driver.drain.request()
+            await running
+        await asyncio.to_thread(pins.close)
+        worker.close()
+
+
+async def test_worker_leaves_a_locally_expired_call_available_for_another_attempt(
+    http: httpx.AsyncClient,
+    replica: httpx.AsyncClient,
+    point: Point,
+    proof_call_driver: Releases,
+    server: Server,
+    tmp_path: Path,
+) -> None:
+    request = point.request("lost-lease")
+    claim = replace(await worker_claim(http, server, request), lease_s=3)
+    worker = UnreachableHeartbeatRoute(str(replica.base_url), WORKER_TOKEN, drain=proof_call_driver.drain)
+    pins = CallPins(tmp_path, worker)
+    try:
+        await asyncio.to_thread(
+            run_call,
+            worker,
+            argparse.Namespace(max_heap=1000, cooperate_dir=None, cache_limit_gb=32, cache_min_free_gb=0),
+            proof_call_driver,
+            Protection(None, None),
+            claim,
+            pins,
+            Phases(),
+            time.monotonic(),
+        )
+        call_id, token = str(claim.call_id), str(claim.attempt_token)
+        assert (await call_claim(http, worker="proof-worker")).status_code == 204
+        retry = await take_call(http, call_id)
+        assert retry != token
+        assert (await finish(http, call_id, retry)).status_code == 200
+        frame, tail = await follow(http, call_id)
+        assert frame["type"] == "frame"
+        assert tail["state"] == "done"
+    finally:
+        await asyncio.to_thread(pins.close)
+        worker.close()
+
+
+async def test_worker_retries_a_lost_frame_answer_during_drain(
+    http: httpx.AsyncClient,
+    replica: httpx.AsyncClient,
+    point: Point,
+    proof_call_driver: Releases,
+    server: Server,
+    tmp_path: Path,
+) -> None:
+    worker = LostFrameAnswer(str(replica.base_url), WORKER_TOKEN, drain=proof_call_driver.drain)
+    worker.during_drain = True
+    pins = CallPins(tmp_path, worker)
+    try:
+        request = point.request("draining")
+        claim = await worker_claim(http, server, request)
+        await asyncio.to_thread(
+            run_call,
+            worker,
+            argparse.Namespace(max_heap=1000, cooperate_dir=None, cache_limit_gb=32, cache_min_free_gb=0),
+            proof_call_driver,
+            Protection(None, None),
+            claim,
+            pins,
+            Phases(),
+            time.monotonic(),
+        )
+        assert worker.posts == 3
+        assert [row["type"] for row in await follow(replica, str(claim.call_id))] == ["frame", "tail"]
+        assert not sweep_can_lock(named_family_lease(tmp_path, request))
+    finally:
+        await asyncio.to_thread(pins.close)
+        worker.close()
+
+
+async def test_worker_retries_a_frame_and_releases_pins_after_collection_and_expiry(
+    http: httpx.AsyncClient,
+    replica: httpx.AsyncClient,
+    point: Point,
+    coordinator: Coordinator,
+    proof_call_driver: Releases,
+    server: Server,
+    tmp_path: Path,
+) -> None:
+    worker = LostFrameAnswer(str(replica.base_url), WORKER_TOKEN, drain=proof_call_driver.drain)
+    pins = CallPins(tmp_path, worker)
+    try:
+
+        async def run(request: str) -> str:
+            claimed = await worker_claim(http, server, request)
+            assert not await asyncio.to_thread(
+                run_call,
+                worker,
+                argparse.Namespace(max_heap=1000, cooperate_dir=None, cache_limit_gb=32, cache_min_free_gb=0),
+                proof_call_driver,
+                Protection(None, None),
+                claimed,
+                pins,
+                Phases(),
+                time.monotonic(),
+            )
+            return str(claimed.call_id)
+
+        request = point.request("find")
+        first = await run(request)
+        assert worker.posts == 2
+        rows = await follow(replica, first)
+        assert [row["type"] for row in rows] == ["frame", "tail"]
+        assert rows[0]["frame"]["content"] == "d29ya2VyIHByb29m"
+        assert rows[1]["state"] == "done"
+        path = named_family_lease(tmp_path, request)
+        assert not sweep_can_lock(path)
+        second = await run(point.request("verify"))
+        assert (await follow(replica, second))[-1]["state"] == "done"
+        assert (await collect(replica, first, 1)).json()["collected"]
+        await asyncio.to_thread(pins.sweep)
+        assert not sweep_can_lock(path)
+        async with coordinator.engine.begin() as conn:
+            await conn.execute(
+                sa.update(records.batches)
+                .where(records.batches.c.id == UUID(second))
+                .values(
+                    created_at=datetime.now(UTC) - timedelta(days=8),
+                )
+            )
+        await coordinator.delete_expired()
+        await asyncio.to_thread(pins.sweep)
+        assert sweep_can_lock(path)
+    finally:
+        await asyncio.to_thread(pins.close)
+        worker.close()
+
+
+async def test_worker_killed_after_emit_leaves_the_frame_deliverable(
+    http: httpx.AsyncClient,
+    replica: httpx.AsyncClient,
+    point: Point,
+    coordinator: Coordinator,
+    proof_call_driver: Releases,
+    server: Server,
+    tmp_path: Path,
+) -> None:
+    claim = await worker_claim(http, server, point.request("killed"))
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        """
+import argparse
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from remote_exec.call_work import CallClaim
+from remote_exec.worker.call_pins import CallPins
+from remote_exec.worker.calls import run_call
+from remote_exec.worker.client import Coordinator
+from remote_exec.worker.protection import Protection
+from remote_exec.worker.releases import Releases
+from remote_exec.worker.telemetry import Phases
+
+url, cache, baked, release_root, data = sys.argv[1:]
+# Retained family leases can push both worker sockets past select's fd limit.
+while os.open(os.devnull, os.O_RDONLY) < 1024:
+    pass
+worker = Coordinator(url, os.environ["REMOTE_EXEC_WORKER_TOKEN"])
+root = Path(os.environ["HOLBUILD_CACHE"])
+release = Releases(release_root, "", cache, None, baked_root=baked, drain=worker.drain)
+run_call(worker, argparse.Namespace(max_heap=1000, cooperate_dir=None, cache_limit_gb=32, cache_min_free_gb=0), release,
+         Protection(None, None), CallClaim.from_wire(json.loads(data)), CallPins(root, worker),
+         Phases(), time.monotonic())
+""",
+        str(replica.base_url),
+        proof_call_driver.remote_cache,
+        proof_call_driver.baked_root,
+        proof_call_driver.root,
+        json.dumps(asdict(claim), default=str),
+        env={**os.environ, "REMOTE_EXEC_WORKER_TOKEN": WORKER_TOKEN},
+    )
+    try:
+        assert await asyncio.wait_for(process.wait(), 10) == -9
+        call_id = str(claim.call_id)
+        async with replica.stream("GET", f"/v1/calls/{call_id}/follow", headers=CLIENT) as stream:
+            assert stream.status_code == 200
+            async with asyncio.timeout(2):
+                async for line in stream.aiter_lines():
+                    if line:
+                        assert json.loads(line)["frame"]["content"] == "d29ya2VyIHByb29m"
+                        break
+                else:
+                    pytest.fail("worker's acknowledged frame was lost")
+        assert sweep_can_lock(named_family_lease(tmp_path, claim.request))
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()

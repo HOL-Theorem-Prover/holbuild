@@ -284,9 +284,15 @@ To build that HOL toolchain ahead of time, for example in CI, run:
 holbuild buildhol
 ```
 
-On a fleet client, `holbuild buildhol --remote-only` prints the path to a ready
-toolchain in the local cache. An absent or incomplete entry gives exit 75.
-Run `holbuild buildhol` in the same cache to prepare it.
+Commands using `--remote-only` require a ready toolchain in the local cache.
+If only the current analyser is missing, holbuild compiles it against the
+installed HOL sources without loading a HOL heap.
+If the entry is absent, available only as an archive, or incomplete, the
+command exits 75 without restoring the toolchain or testing its saved heap.
+Run `holbuild buildhol` with the same cache and project to prepare it.
+If the diagnostic identifies an entry with a missing heap, remove that entry
+before seeding.
+`holbuild buildhol --remote-only` prints the ready toolchain's path.
 An unusable Poly/ML installation or a cache lease error is a configuration
 error and exits 1.
 
@@ -477,6 +483,10 @@ holbuild clean MyTheory
 holbuild gc
 ```
 
+`plan --json` writes diagnostics to stderr. An invalid request exits with
+status 4. A missing or incomplete HOL toolchain exits with status 3.
+An explicit SML or signature target must be a dependency of a planned theory.
+
 `run-theory` uses the local cache and requires the input key from the current
 `plan --json`. The matching HOL toolchain must already be ready in the cache.
 If supplied, `--holdir` must point to that toolchain.
@@ -486,6 +496,9 @@ A pipelined run can stage an outline first. It sends the verdict after
 verifying the final parents and before installing the theory. Wait for
 `outputs` before using the theory. A subsequent `failed` event means the
 run did not finish storing its outputs.
+The verdict's `hol_start_ms` measures the HOL load phase. Its
+`hol_started_at_ms` gives the HOL child's start time in Unix milliseconds
+when a child ran.
 
 Use `--probes-may-follow` to retain proof points and checked states when
 the theory runs. On a later edit, pass the SHA-256 of the previously
@@ -596,6 +609,23 @@ The solver sees the saved goals and declaration statement. Each result
 appears in the results file as the solver emits it. The request and results
 paths must be regular files. The call creates the results file if needed.
 
+For a fleet point, add `--remote-exec URL` or `--build-record FILE`.
+A marked build that submits fleet work writes `call_coordinator` and, if
+configured, the absolute `call_curl_config` path in its command record.
+`--build-record` uses those fields. If you also give a URL, it must match the
+record. With just a URL, the client uses `HOLBUILD_REMOTE_EXEC_CURL_CONFIG`.
+The file must be regular and contain only curl `header` options with literal
+values. The call sends these headers only to its coordinator and follows no
+redirects. The fleet fetches call inputs from the remote cache.
+
+The fleet acknowledges each solver frame after the coordinator commits it.
+The client writes those frames to the results file in cursor order and can
+resume following after a dropped stream. Its command record includes
+`call_id` and `call_cursor`. Use those fields with the
+[fleet call protocol](remote-exec/CALLS.md) to collect results after accepting
+or dropping every candidate. Until collection or expiry, a running worker may
+keep its saved-state pin after it starts another job.
+
 Start the request with `holbuild-call-request-v1`, followed by one field
 per line.
 
@@ -605,7 +635,8 @@ per line.
 - `entry=` names the solver function as `Structure.function`.
 - `arguments=` gives the SHA-256 of the byte string passed to the solver.
 - Each `module=SHA256 NAME` or `data=SHA256 NAME` names a blob in the local
-  cache at `blobs/SHA256`. Names are distinct single path components.
+  cache at `blobs/SHA256` for a local call or in the remote cache for a
+  fleet call. Names are distinct single path components.
   The worker copies them under `files/NAME` relative to the solver's working
   directory and loads the modules in request order.
 - `cores=` is the solver's core budget, defaulting to 1. `limits=` is the
@@ -630,8 +661,8 @@ against the same HOL base as the saved point. When using
 `PolyML.SaveState.saveDependentModule`, include the base state's ID from
 `PolyML.SaveState.showHierarchyWithIds ()` as a dependency with an empty
 path. That lets the module share the loaded kernel's term types. Use
-`checked = true` only for a result the solver checked. `emit` returns after the
-call has written and synced the record to the results file.
+`checked = true` only for a result the solver checked. `emit` returns after the local call syncs the record to the results file
+or the fleet coordinator commits it.
 
 Each result frame consists of `TAG LENGTH`, a newline, and exactly `LENGTH`
 payload bytes. The first frame is `invocation`. Solver frames use
@@ -654,7 +685,7 @@ the final status after draining and retains the checkpoint lease until
 its process group has finished. On macOS a helper that leaves the process
 group must keep its inherited file descriptors open until it exits.
 
-The command record uses `"kind":"call"` and includes the timings for finding
+The local command record uses `"kind":"call"` and includes the timings for finding
 the state, waiting for the save, pinning the hierarchy, memory admission,
 starting HOL, loading modules, entering the solver, and writing the first
 and last results. It defaults to `RESULTS.command.json`. Use separate paths
@@ -2870,14 +2901,14 @@ running and prints how to reattach, so a caller that stops a build at a time
 limit finds what the workers finished in the remote cache next time. With
 `--remote-only` it cancels a batch the coordinator won't stream, or an
 interrupted build's, the same way but then fails instead of building locally,
-and it never builds HOL or a theory
-locally: a HOL toolchain or a theory that doesn't restore from a cache is an
-error, unless the theory can be resubmitted, as above. Such a `--remote-only` build exits with status 75 (`EX_TEMPFAIL`),
+and never builds a theory locally. It requires a ready local HOL toolchain.
+A theory that cannot be restored from a cache is an error unless it can be
+resubmitted, as above. Such a `--remote-only` build exits with status 75 (`EX_TEMPFAIL`),
 whenever it stops where a build without `--remote-only` would go on locally,
 so that a caller can tell this from an error and build locally itself. An
 error on the command line or in the project, a batch someone cancelled, or an
-interrupt exits with status 1, though a HOL toolchain that doesn't restore is
-found first, before the command line is checked. With nothing to build remotely it says so and goes straight to the
+interrupt exits with status 1. An unready toolchain can be detected before all
+command arguments have been checked. With nothing to build remotely it says so and goes straight to the
 local build, which under `--remote-only` only restores. A build that includes a theory writing SML sources (see
 `holbuild_extra_outputs`) builds locally too, since those theories have to
 run before the rest of the build can be planned; with `--remote-only` it
@@ -3246,6 +3277,13 @@ Useful caches:
 
 ## Running holbuild's own tests
 
+With Bash and [uv](https://docs.astral.sh/uv/) installed, run
+`.githooks/pre-commit --check-shell` to run the same shell checks as CI.
+Run `git config core.hooksPath .githooks` to enable the repository hooks
+for commits in your clone. The shell hooks check staged scripts and
+pre-commit installs the pinned ShellCheck on first use. The explicit
+legacy list in `.pre-commit-shell.yaml` applies only to ShellCheck.
+
 Repository tests resolve the schema 2 HOL toolchain cache automatically:
 
 ```sh
@@ -3257,8 +3295,8 @@ sizes, and `exec-action-share-heaps` checks that restored states are linked
 from the checkpoint store. The large-cache checks run in `verified-module-record`
 and `gc`. The `deps-heap-modules` case also checks large-cache behavior when
 `HOLBUILD_TEST_REQUIRE_THEORY_MODULES=1`.
-The `exec-action-pipeline` case starts a remote-exec worker and needs Python
-3.12 or newer as `python3`.
+The `exec-action-pipeline` and `exec-action-probe-points` cases run a
+remote-exec worker and need Python 3.12 or newer as `python3`.
 The `bounded-writes` case needs OpenSSL 3's `libcrypto` to exercise the
 in-memory copy path for its test blob.
 
@@ -3329,8 +3367,8 @@ It plans the project with `action-spec` under both binaries and lists the
 theories the published release can restore from the
 remote cache but the candidate can't. Pass the consumer's own build flags
 and targets (`--skip-proof-steps`, say), since they select the cache entries.
-Pass `--remote-only` to prevent a local HOL toolchain build: an uncached
-toolchain then exits 75. The inventory exits 1 only for lost restorable
+Pass `--remote-only` to require a ready local HOL toolchain. The inventory
+exits 1 only for lost restorable
 theories; command errors exit at least 2, preserving exit 75.
 If it lists any theory, the release is breaking: record that with a
 `Breaking-change:` trailer on a commit of the release before tagging (the

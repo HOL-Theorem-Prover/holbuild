@@ -165,6 +165,14 @@ fi
 deps_saved false true
 needs_a "$(deps_heap)"
 
+# Republish a generation that still names a module after local eviction.
+start_remote_cache_server "$tmpdir/probe-remote" "$tmpdir/probe-server"
+server_pids+=("$server_pid")
+probe_holdir=$(cd "$project" && "$HOLBUILD_BIN" --cache-dir ../cache buildhol | tail -n 1)
+(cd "$HOLBUILD_ROOT" && PROBE_HEAP="$(deps_heap)" PROBE_HOLDIR="$probe_holdir" PROBE_REMOTE="$remote_url" \
+  PROBE_TMP="$tmpdir" HOLBUILD_PROBE_LEASE=2a5918a1-5be9-48f2-aa0b-9716363e789e \
+  "${HOLBUILD_POLY:-poly}" --script "$SCRIPT_DIR/republish.sml")
+
 # Resume from b_first's context on a heap whose module is gone.
 find "$module_cache" -name '*-A-*.pmo' -delete
 edit_b two

@@ -7,7 +7,8 @@ struct
 end;
 
 val () = List.app use
-  ["sml/core/stat_cache.sml",
+  ["sml/sml_dependency_scan.sml",
+   "sml/core/stat_cache.sml",
    "sml/cache/hol_toolchain_config.sml",
    "sml/cache/builtin_manifests.sml",
    "sml/cache/hol_source_manifest.sml",

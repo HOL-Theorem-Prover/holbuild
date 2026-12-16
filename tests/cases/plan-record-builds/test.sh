@@ -100,6 +100,9 @@ cache_miss_and_force() {
   expect_build "from record" "$p" "$tmpdir/force2.log" --force
   require_no_grep "BTheory is up to date" "$tmpdir/force2.log"
   require_no_grep "BTheory restored from cache" "$tmpdir/force2.log"
+  sed 's/new_theory "A"/new_theory "New"/' "$p/src/AScript.sml" > "$p/src/NewScript.sml"
+  expect_build "full (" "$p" "$tmpdir/new-path.log" src/NewScript.sml
+  require_file "$p/.holbuild/obj/src/NewTheory.dat"
 }
 
 # A build plans from the record a dry run of the same targets wrote, which

@@ -1,4 +1,97 @@
-structure HolbuildProject =
+structure HolbuildProject : sig
+  exception Error of string
+
+  datatype heap_kind = datatype HolbuildPackageDefinition.heap_kind
+  datatype heap = datatype HolbuildPackageDefinition.heap
+  type theory_tactic_timeout = HolbuildPackageDefinition.theory_tactic_timeout
+  datatype extra_input = datatype HolbuildPackageDefinition.extra_input
+  datatype action_policy = datatype HolbuildPackageDefinition.action_policy
+  type generator
+  type group
+  datatype dependency_source = datatype HolbuildPackageDefinition.dependency_source
+  type dependency_role
+  datatype dependency = datatype HolbuildPackageDefinition.dependency
+  type local_config
+  type package
+  type project_graph_edge =
+    {declaring_package : string, dependency_name : string,
+     dependency_package : string}
+  type project_graph_data =
+    {root : string, hol : string, packages : package list,
+     edges : project_graph_edge list}
+  type t
+  type resolution = {kernel_variant : HolbuildHolToolchainConfig.kernel_variant}
+
+  val abs_run_heap: t -> string option
+  val abs_under: string -> string -> string
+  val absolute_from_cwd: string -> string
+  val action_always_reexecute: action_policy -> bool
+  val action_cache_enabled: action_policy -> bool
+  val action_deps: action_policy -> string list
+  val action_extra_inputs: action_policy -> extra_input list
+  val action_impure: action_policy -> bool
+  val action_loads: action_policy -> string list
+  val action_policy_for: action_policy list -> string -> action_policy
+  val action_policy_logical: action_policy -> string
+  val artifact_root: t -> string
+  val cached_graph_with: resolution -> t -> project_graph_data option
+  val checkpoint_limit_gb: t -> int option
+  val dependency_local_path: t -> dependency -> string option
+  val dependency_package_with : resolution -> string -> t -> dependency -> package * t
+  val describe_with: resolution -> t -> unit
+  val discover: unit -> t
+  val extra_input_path: extra_input -> string
+  val find_manifest_from: string -> string option
+  val generator_command: generator -> string list
+  val generator_deps: generator -> string list
+  val generator_inputs: generator -> string list
+  val generator_name: generator -> string
+  val generator_outputs: generator -> string list
+  val group_allow_empty: group -> bool
+  val group_exclude_globs: group -> string list
+  val group_excludes: group -> string list
+  val group_include_globs: group -> string list
+  val group_includes: group -> string list
+  val group_name: group -> string
+  val hol_toolchain_dependency: dependency -> bool
+  val local_dependency_package: string -> t -> dependency -> package * t
+  val local_config: t -> local_config
+  val local_hol_dependency:
+     (unit -> 'a) -> resolution -> t -> dependency option
+  val package_action_policies: package -> action_policy list
+  val package_artifact_root: package -> string
+  val package_content_identity: package -> string
+  val package_definition: t -> HolbuildPackageDefinition.t
+  val package_definition_of: package -> HolbuildPackageDefinition.t
+  val package_exclude_globs: package -> string list
+  val package_excludes: package -> string list
+  val package_extra_output_root: package -> string option
+  val package_generators: package -> generator list
+  val package_groups: package -> group list
+  val package_identity: package -> string
+  val package_install_dependencies_first: package -> bool
+  val package_manifest: package -> string
+  val package_members: package -> string list
+  val package_name: package -> string
+  val package_provenance: package -> HolbuildPackageProvenance.t
+  val package_root: package -> string
+  val package_root_groups: package -> string list
+  val package_roots: package -> string list
+  val project_package: t -> package
+  val remote_cache_curl_config: t -> string option
+  val remote_cache_url: t -> string option
+  val resolved_hol_dependency: t -> dependency option
+  val resolved_hol_dependency_with: resolution -> t -> dependency option
+  val root_package_name: t -> string
+  val root_tactic_timeout_for: t -> string -> real option option
+  val same_dependency_source:
+     dependency_role -> dependency_source * dependency_source -> bool
+  val set_source_dir: string -> unit
+  val source_dir: unit -> string
+  val standard_resolution : resolution
+  val store_graph_with: resolution -> t -> project_graph_data -> unit
+  val theory_tactic_timeouts: t -> theory_tactic_timeout list
+end =
 struct
 
 structure Path = OS.Path

@@ -226,8 +226,9 @@ fun print_execution_plan project selector =
     val graph = HolbuildProjectGraph.resolve
                   {project = project,
                    resolution = HolbuildProject.standard_resolution}
-    val preparation = HolbuildPackagePrepare.prepare graph
-    val discovery = HolbuildSourceIndex.discover_prepared_with_inventories [] preparation
+    val preparation = HolbuildPackagePrepare.prepare ignore graph
+    val {discovery, ...} =
+      HolbuildSourceIndex.discover_prepared_with_inventories {observe_dirs = false} [] preparation
     val components = HolbuildComponentProvider.load HolbuildComponentProvider.LiveProvider
                        {preparation = preparation, discovery = discovery}
     val index = HolbuildComponentProvider.sources components

@@ -14,6 +14,8 @@ SML
 expect_failure() {
   local name=$1 pattern=$2
   shift 2
+  # The sourcing test case sets tmpdir.
+  # shellcheck disable=SC2154
   if "$@" > "$tmpdir/$name.log" 2>&1; then
     echo "$name: command succeeded but should have failed" >&2
     exit 1
