@@ -139,6 +139,21 @@ fun strings_field value name =
       SOME (JSON.ARRAY items) => List.mapPartial as_string items
     | _ => []
 
+fun step_items_field request =
+  case lookup "steps" request of
+      SOME (JSON.ARRAY items) => SOME items
+    | _ => (case lookup "plan" request of
+                SOME (JSON.ARRAY items) => SOME items
+              | _ => NONE)
+
+type proof_step = {index : int, path : string, text : string}
+
+fun parse_steps i [] = []
+  | parse_steps i (item :: rest) =
+      {index = int_field item "index" i,
+       path = text_field item "path" "",
+       text = text_field item "text" ""} :: parse_steps (i + 1) rest
+
 (* --- the operations this worker has so far ----------------------------- *)
 
 fun hello id request =
@@ -471,6 +486,223 @@ fun applicable id request =
                                    limit = int_field request "limit" HolbuildRetrieval.default_limit})
   end
 
+(* --- proof runtime, loaded once for run_proof --------------------------- *)
+
+(* NONE: not tried yet; SOME "": loaded; SOME message: the load failed.
+   The proof runtime loads once, on the first run_proof, and the proof context
+   is installed, so the worker holds what a build child holds; the steps are
+   then applied one by one through the worker's own goal states so each one
+   can be kept as a state id. *)
+val proof_runtime_state : string option ref = ref NONE
+
+fun ml_string s =
+  "\"" ^ String.translate (fn #"\\" => "\\\\" | #"\"" => "\\\"" | c => String.str c) s ^ "\""
+
+fun load_proof_runtime () =
+  case !proof_runtime_state of
+      SOME "" => true
+    | SOME _ => false
+    | NONE =>
+        let
+          val sml_dir = case OS.Process.getEnv "HOLMCP_SML_DIR" of
+                            SOME p => p
+                          | NONE => "sml"
+          val files = ["diagnostic_limits.sml", "sha256.sml", "proof_ir_types.sml",
+                       "checkpoint_save_runtime.sml", "probe_points_runtime.sml",
+                       "tactic_compat_runtime.sml", "proof_runtime.sml"]
+          fun load_one rel =
+            let val path = sml_dir ^ "/" ^ rel
+                val via_runtime = "val _ = HolbuildRuntime.use " ^ ml_string path ^ ";"
+                val via_use = "val _ = use " ^ ml_string path ^ ";"
+            in
+              if compile_text via_runtime then true else compile_text via_use
+            end
+          fun first_failure [] = NONE
+            | first_failure (rel :: rest) =
+                if load_one rel then first_failure rest else SOME rel
+          val _ = ignore (compile_text "open HolKernel Parse boolLib bossLib;")
+          val failed = first_failure files
+          val context_ok =
+            failed = NONE andalso
+            compile_text
+              "val _ = HolbuildProofRuntime.proof_context_ref := SOME (Context.snapshot ());"
+          val message =
+            case failed of
+                SOME rel => "could not load proof runtime file: " ^ rel
+              | NONE => if context_ok then "" else "could not install the proof context"
+          val _ = proof_runtime_state := SOME message
+        in
+          message = ""
+        end
+        handle Interrupt => raise Interrupt
+             | e => (proof_runtime_state := SOME ("proof runtime load failed: " ^ General.exnMessage e);
+                     false)
+
+(* --- run_proof ---------------------------------------------------------- *)
+
+(* A step's tactic is compiled to a thunk so that its construction, which can
+   raise or hang (an unknown rule, a rewrite with work to do), is inside the
+   step's time limit, as it is in a build. *)
+val tactic_thunk_ref : (unit -> Tactic.tactic) option ref = ref NONE
+
+fun compile_tactic_thunk text =
+  (tactic_thunk_ref := NONE;
+   if compile_text ("HolbuildWorker.tactic_thunk_ref := SOME (fn () => (" ^ text ^ "));")
+   then !tactic_thunk_ref
+   else NONE)
+
+(* Whether a step's program is just one `cheat`, possibly parenthesised and
+   surrounded by comments: the hole recogniser of probe_points_runtime. *)
+fun is_cheat_text text =
+  let
+    val n = size text
+    val sub = String.sub
+    fun is_space c = Char.isSpace c
+    fun skip_comment i depth =
+      if i >= n then n
+      else if i + 1 < n andalso sub (text, i) = #"(" andalso sub (text, i + 1) = #"*" then
+        skip_comment (i + 2) (depth + 1)
+      else if i + 1 < n andalso sub (text, i) = #"*" andalso sub (text, i + 1) = #")" then
+        if depth <= 1 then i + 2 else skip_comment (i + 2) (depth - 1)
+      else skip_comment (i + 1) depth
+    fun skip i =
+      if i >= n then i
+      else if i + 1 < n andalso sub (text, i) = #"(" andalso sub (text, i + 1) = #"*" then
+        skip (skip_comment (i + 2) 1)
+      else if is_space (sub (text, i)) orelse sub (text, i) = #"(" orelse sub (text, i) = #")" then
+        skip (i + 1)
+      else i
+    val word = "cheat"
+    val m = size word
+    val i = skip 0
+    val same_word =
+      i + m <= n andalso String.substring (text, i, m) = word andalso
+      (i + m = n orelse
+       let val c = sub (text, i + m) in
+         not (Char.isAlphaNum c) andalso c <> #"_" andalso c <> #"'"
+       end)
+  in
+    same_word andalso skip (i + m) >= n
+  end
+
+type proof_step_report = {index : int, ms : int, goals_after : int}
+
+type proof_failure = {index : int, path : string, error : string, goals : Tactic.goal list}
+
+fun report_json {index, ms, goals_after} =
+  JSON.OBJECT [num "index" index, num "ms" ms, num "goals_after" goals_after]
+
+fun failure_json {index, path, error, goals} =
+  JSON.OBJECT [num "index" index, str "path" path, str "error" error,
+               ("goals", goals_json goals)]
+
+fun cheat_json (path, goals) =
+  JSON.OBJECT [str "path" path, ("goals", goals_json goals)]
+
+fun run_proof id request =
+  case step_items_field request of
+      NONE => refusal id "bad_request" "run_proof needs a steps list"
+    | SOME items =>
+        if not (load_proof_runtime ()) then
+          refusal id "proof_runtime_load_failed"
+            (case !proof_runtime_state of
+                 SOME m => m
+               | NONE => "the proof runtime did not load")
+        else
+          let
+            val statement_text = text_field request "statement" ""
+            val steps = parse_steps 0 items
+            val limit = tactic_limit request
+            val (statement_opt, parse_error) =
+              ((SOME (Parse.Term [QUOTE statement_text]), "")
+               handle e => (NONE, General.exnMessage e))
+            fun finish status reports failure cheats state_ids =
+              reply id [str "status" status,
+                        ("per_step", JSON.ARRAY (List.map report_json reports)),
+                        ("failed", case failure of
+                                        NONE => JSON.NULL
+                                      | SOME f => failure_json f),
+                        ("cheats", JSON.ARRAY (List.map cheat_json cheats)),
+                        ("state_ids", JSON.ARRAY (List.map JSON.STRING state_ids))]
+            fun last_step_message steps goals =
+              let val n = List.length goals
+                  val (index, path) =
+                    case rev steps of
+                        (st : proof_step) :: _ => (#index st, #path st)
+                      | [] => (~1, "")
+              in {index = index, path = path,
+                  error = "the proof did not close: " ^ Int.toString n ^ " goal(s) left open",
+                  goals = goals} end
+            fun failed_at (st : proof_step) ms goals error =
+              let val report = {index = #index st, ms = ms, goals_after = List.length goals}
+                  val failure = {index = #index st, path = #path st, error = error, goals = goals}
+              in (report, failure) end
+            fun loop statement reports goals validation todo state_ids cheats =
+              case todo of
+                  [] =>
+                    if null goals then
+                      finish "proved" reports NONE cheats state_ids
+                    else
+                      finish "failed" reports (SOME (last_step_message steps goals)) cheats state_ids
+                | (st : proof_step) :: rest =>
+                    let
+                      val (state_id, _) = new_state (statement, goals, validation)
+                      val state_ids' = state_ids @ [state_id]
+                      val {index, path, text} = st
+                    in
+                      if is_cheat_text text then
+                        finish "has_cheat"
+                          (reports @ [{index = index, ms = 0, goals_after = 0}])
+                          NONE (cheats @ [(path, goals)]) state_ids'
+                      else
+                        case compile_tactic_thunk text of
+                            NONE =>
+                              let val error = "the tactic did not compile: " ^ text
+                                  val (report, failure) = failed_at st 0 goals error
+                              in finish "failed" (reports @ [report]) (SOME failure) cheats state_ids' end
+                          | SOME make =>
+                              let
+                                val failure_ref : string option ref = ref NONE
+                                val t0 = Time.now ()
+                                val outcome =
+                                  (SOME (within limit (fn () =>
+                                           let val tactic = make ()
+                                           in apply_to_goals (tactic, goals) end)))
+                                  handle Interrupt => raise Interrupt
+                                       | TacticTimeout ms =>
+                                           (failure_ref := SOME ("timeout: the step did not finish in " ^
+                                                                 Int.toString ms ^ " ms"); NONE)
+                                       | e =>
+                                           (failure_ref := SOME
+                                              (let val m = General.exnMessage e
+                                               in if m = "" then General.exnName e else m ^ " [" ^ text ^ "]" end);
+                                            NONE)
+                                val t1 = Time.now ()
+                                val ms = Real.round (Time.toReal (Time.- (t1, t0)) * 1000.0)
+                              in
+                                case outcome of
+                                    NONE =>
+                                      let val error = case !failure_ref of
+                                                          SOME m => m
+                                                        | NONE => "the step failed: " ^ text
+                                          val (report, failure) = failed_at st ms goals error
+                                      in finish "failed" (reports @ [report]) (SOME failure) cheats state_ids' end
+                                  | SOME (subgoals, validate) =>
+                                      let val next_validation = fn ths => validation (validate ths)
+                                          val report = {index = index, ms = ms, goals_after = List.length subgoals}
+                                      in loop statement (reports @ [report]) subgoals next_validation rest state_ids' cheats end
+                              end
+                    end
+          in
+            case statement_opt of
+                NONE => refusal id "parse_failed"
+                          ("the statement did not parse: " ^ parse_error)
+              | SOME statement =>
+                  loop statement [] [([], statement)]
+                       (fn [th] => th | _ => raise Fail "a theorem starts with one goal")
+                       steps [] []
+          end
+
 fun dispatch request =
   let
     val id = text_field request "id" ""
@@ -486,6 +718,7 @@ fun dispatch request =
         | "release" => release id request
         | "goals" => goals_of id request
         | "verify" => verify id request
+        | "run_proof" => run_proof id request
         | "search" => search id request
         | "definition" => definition id request
         | "related" => related id request
