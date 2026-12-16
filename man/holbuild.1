@@ -260,6 +260,64 @@ Exit status is 0 for success, 1 for a final failure, 2 for HOL heap exhaustion,
 3 for a retryable failure or an interrupted run, and 4 for a rejected request.
 A child killed without a diagnostic gives exit status 3.
 .TP
+.B run\-script \-\-context \fITHEORY\fR \-\-script \fIFILE\fR \-\-cache\-dir \fIDIR\fR \-\-event\-fd \fIN\fR [\fIOPTIONS\fR]
+Run one HOL script offline in a theory context using ready artifacts in the local cache.
+Repeat
+.BR \-\-support ,
+.BR \-\-load ,
+and
+.B \-\-stage
+to add files, libraries and staged theories.
+Declare result names with
+.B \-\-output
+or capture
+.B STDOUT, STDERR
+and
+.B STATUS
+with
+.BR \-\-streams .
+An optional
+.BI \-\-timeout " SECONDS"
+starts when HOL is admitted.
+Pass a saved handle to
+.B \-\-probe\-point
+to start from its proof state.
+Results are written to
+.IR .holbuild/run\-output/PACKAGE/THEORY .
+.PP
+The event descriptor receives a JSON line with type
+.B run_need
+and the run's
+.IR key .
+When
+.BI \-\-control\-fd " M"
+is supplied, send a JSON line with type
+.BR run_ready ,
+the same
+.I key
+and a boolean
+.IR found .
+A message with type
+.B cancel
+stops the run.
+The terminal event is
+.B run_status
+with
+.IR name ,
+.I run_key
+and
+.I status
+(done, cached, held, missing or failed).
+.B \-\-held
+takes a file of keys to skip.
+.B \-\-fetch\-only
+reports cache presence.
+.B \-\-streams
+always executes and accepts neither of those two options.
+Exit status is 0 for a completed request, 1 for a final script failure,
+2 for memory exhaustion, 3 for a retryable failure or cancellation, and
+4 for a rejected request.
+.TP
 .B execution\-plan \fITHEORY\fR:[\fIKIND\fR:]\fINAME\fR
 Print the proof-step execution plan for a theorem or an explicit termination proof.
 Use
@@ -350,6 +408,13 @@ or
 Check the selectors and also print the fingerprint lines of their theories,
 in the same HOL session.
 The exit status is the check's.
+.TP
+.B \-\-json
+Write newline-delimited JSON events. Audit report lines and fingerprint rows
+are message events. A completed check ends with a
+.B check_finished
+event with a boolean
+.IR ok .
 .RE
 .TP
 .B buildhol \fR[\fB\-\-trknl\fR] [\fB\-\-remote\-only\fR]

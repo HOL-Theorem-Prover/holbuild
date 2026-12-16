@@ -302,7 +302,7 @@ fun run_shell script = run_shell_inheriting NONE script
    killed: the shell first, whose parent watch then kills the rest of the
    group.  The shell stays unreaped until its output ends, so its pid can't
    be reused while the watcher may still signal it. *)
-fun run_shell_inheriting_until inherit deadline script =
+fun run_shell_inheriting_until_checked token inherit deadline script =
   let
     val mutex = Mutex.mutex ()
     val finished = ref false
@@ -328,10 +328,12 @@ fun run_shell_inheriting_until inherit deadline script =
         finish ();
         reap ()
       end
-    val status = run_shell_process NONE inherit script consume
+    val status = run_shell_process_checked token NONE inherit script consume
   in
     {status = status, timed_out = locked (fn () => !timed_out)}
   end
+
+val run_shell_inheriting_until = run_shell_inheriting_until_checked NONE
 
 fun run_shell_output script = run_shell_process NONE NONE script reap_with_output
 

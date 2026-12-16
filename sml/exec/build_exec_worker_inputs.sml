@@ -513,30 +513,31 @@ fun action_failed failure msg = ActionFailed (classify_failure failure msg)
    names is evicted on its own when least recently used
    (local_cache_families).  The spec names each blob, so its read is
    required (HolbuildRemoteCache.required). *)
-fun fetch_spec_blob remote {hash, dst} =
+fun fetch_spec_blob_from remote {hash, dst} =
   let
     val cache = Cache.cache_root ()
-    fun fetch_remote () =
+    fun missing () = raise ActionFailed (InputMissing ["blob " ^ hash], "blob " ^ hash ^ " is not in the cache")
+    fun fetch_remote remote =
       case HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.fetch_unlisted_blob remote {hash = hash, dst = dst}) of
           HolbuildCacheBackend.Hit =>
             (case HolbuildCache.publish_blob cache {hash = hash, src = dst} of
                  HolbuildCacheBackend.Conflict msg => Base.warn ("could not keep blob " ^ hash ^ ": " ^ msg)
                | _ => ())
-        | HolbuildCacheBackend.Miss => raise ActionFailed (InputMissing ["blob " ^ hash], "blob " ^ hash ^ " is not in the cache")
+        | HolbuildCacheBackend.Miss => missing ()
         | HolbuildCacheBackend.Corrupt msg => raise action_failed InternalFailure ("cannot fetch blob " ^ hash ^ ": " ^ msg)
   in
     Base.ensure_parent dst;
     case HolbuildCache.fetch_blob cache {hash = hash, dst = dst} of
         HolbuildCacheBackend.Hit => HolbuildCache.touch (HolbuildCache.blob_path cache hash)
-      | _ => fetch_remote ()
+      | _ => (case remote of SOME cache => fetch_remote cache | NONE => missing ())
   end
 
 (* The text of blob HASH, as fetch_spec_blob would leave it at DST: read
    once from the local cache when it holds it intact, without writing DST. *)
-fun fetch_spec_text remote {hash, dst} =
+fun fetch_spec_text_from remote {hash, dst} =
   let
     val blob = HolbuildCache.blob_path (Cache.cache_root ()) hash
-    fun fetched () = (fetch_spec_blob remote {hash = hash, dst = dst}; Base.read_text dst)
+    fun fetched () = (fetch_spec_blob_from remote {hash = hash, dst = dst}; Base.read_text dst)
   in
     case SOME (Base.read_text blob) handle IO.Io _ => NONE of
         SOME text =>
@@ -544,6 +545,9 @@ fun fetch_spec_text remote {hash, dst} =
           else fetched ()
       | NONE => fetched ()
   end
+
+fun fetch_spec_blob remote = fetch_spec_blob_from (SOME remote)
+fun fetch_spec_text remote = fetch_spec_text_from (SOME remote)
 
 (* Restores a theory the action depends on, or the action's own entry, into
    the directory FILES, writing its load manifests with the spec's stems in
@@ -569,13 +573,13 @@ fun with_portable_entry cache key restore =
            handle Cache.NonportableTheorySml msg => raise missing msg
   end
 
-fun restore_spec_theory_using preferred remote {files, named} resolver
+fun restore_spec_theory_from preferred remote {files, named} resolver
                               {key, subject, stem, extra_outputs, requested_timeout} =
   let
     val cache = Cache.cache_root ()
     fun restore revalidate check =
       let
-        val hint = if revalidate then NONE else Option.map (fn text => (remote, text)) preferred
+        val hint = if revalidate then NONE else Option.mapPartial (fn cache => Option.map (fn text => (cache, text)) preferred) remote
         val entry =
           Cache.checked_cache_entry_with hint false
             {root = cache, input_key = key, subject = subject,
@@ -593,8 +597,8 @@ fun restore_spec_theory_using preferred remote {files, named} resolver
         val {sml_text, ...} =
           check manifest_text (fn () =>
             Cache.install_cache_entry
-            {theory_blob = fn hash => fn dst => fetch_spec_blob remote {hash = hash, dst = dst},
-             sml_text = fn hash => fn dst => fetch_spec_text remote {hash = hash, dst = dst},
+            {theory_blob = fn hash => fn dst => fetch_spec_blob_from remote {hash = hash, dst = dst},
+             sml_text = fn hash => fn dst => fetch_spec_text_from remote {hash = hash, dst = dst},
              object = Base.place_root_object,
              (* The fetches refreshed every blob the entry names. *)
              refresh = fn () => HolbuildCache.touch (HolbuildCache.action_manifest cache key)}
@@ -606,7 +610,7 @@ fun restore_spec_theory_using preferred remote {files, named} resolver
                if escapes decl then raise Base.Error ("cache entry " ^ key ^ " has an extra output outside the action root: " ^ decl)
                else
                  let val path = String.concatWith "/" [".holbuild/action-extra", key, decl]
-                 in fetch_spec_blob remote {hash = hash, dst = Base.in_root files (Base.normalize_path path)} end,
+                 in fetch_spec_blob_from remote {hash = hash, dst = Base.in_root files (Base.normalize_path path)} end,
              write_manifests = write_manifests}
             handle e as ActionFailed (InputMissing _, _) =>
               (ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.BlobMissing key manifest_text);
@@ -619,6 +623,8 @@ fun restore_spec_theory_using preferred remote {files, named} resolver
   in
     with_portable_entry cache key restore
   end
+
+fun restore_spec_theory_using preferred remote = restore_spec_theory_from preferred (SOME remote)
 
 val restore_spec_theory_in = restore_spec_theory_using NONE
 
@@ -819,7 +825,7 @@ fun remove_resident root (entry as (_, kind)) =
    cutoff and the parent checks; or, when one's .dat hash isn't known
    without its .dat, all are installed and NONE returned, as it is without
    LIGHT. *)
-fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) direct mode =
+fun hydrate_spec_deps_from fetch_blob remote root resident scratch files (spec : spec_deps) direct mode =
   let
     val light = case mode of Light => true | LightKnown _ => true | _ => false
     val cache = Cache.cache_root ()
@@ -841,7 +847,7 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
     fun objects path = [path, Base.hfs_remapped_path path]
     fun fetch_file (file as {hash, dst}) =
       if Resident.find resident dst = SOME (Resident.File hash) andalso present [dst] then Resident.want resident dst
-      else (fetch_spec_blob remote file; Resident.put resident dst (Resident.File hash))
+      else (fetch_blob file; Resident.put resident dst (Resident.File hash))
     fun lib_load load = if CharVector.exists (fn c => c = #"/") load then Base.in_root root load else load
     fun write_lib {stem, suffix, loads, ...} =
       let
@@ -921,7 +927,7 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
         val path = Base.in_root root stem
         val _ = Base.ensure_parent path
         val {manifest_text = source_text, metadata = metadata as {parents, mldeps}, sig_hash, sml_hash, sml_text} =
-          restore_spec_theory_using (hint key) remote {files = root, named = root} resolver
+          restore_spec_theory_from (hint key) remote {files = root, named = root} resolver
             {key = key, subject = target, stem = stem, extra_outputs = NONE, requested_timeout = NONE}
         val hashes =
           [sig_hash, sml_hash, manifest_hash [stem ^ ".sig"], manifest_hash (uo_lines stem metadata)]
@@ -1037,8 +1043,8 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
                checked_cache_entry would copy them. *)
             fun read_remote () =
               case HolbuildRemoteCache.required
-                     (fn () => HolbuildRemoteCache.get_action_using
-                         (not o Manifest.retired_theory_manifest key) remote key) of
+                     (fn () => Option.mapPartial (fn cache => HolbuildRemoteCache.get_action_using
+                         (not o Manifest.retired_theory_manifest key) cache key) remote) of
                   SOME text => (remember key text; text)
                 | NONE => raise Base.Error ("cache entry " ^ key ^ " not found")
             val source_text =
@@ -1061,7 +1067,7 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
             (* A local manifest whose blob is gone is dropped, as the full
                restore drops it, so a retry finds the remote's entry. *)
             val sml_text =
-              fetch_spec_text remote {hash = sml_hash, dst = fetched} before Base.remove_file fetched
+              fetch_spec_text_from remote {hash = sml_hash, dst = fetched} before Base.remove_file fetched
               handle e as ActionFailed (InputMissing _, _) =>
                 (ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.BlobMissing key source_text); raise e)
             val _ = check source_text (fn () => Cache.require_portable_theory_sml (path ^ ".sml") sml_text)
@@ -1092,8 +1098,11 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
           in (SOME {records = walk, hints = fn () => !hints}, !hints) end
       end
     fun refresh revalidate wanted =
-      hydrate_step "hydstale" (fn () => drop_stale_dep_copies revalidate remote spec wanted) andalso
-      (restore_deps (fn _ => NONE); true)
+      case remote of
+          NONE => false
+        | SOME cache =>
+            hydrate_step "hydstale" (fn () => drop_stale_dep_copies revalidate cache spec wanted) andalso
+            (restore_deps (fn _ => NONE); true)
     (* A light hydrate leaves what earlier actions installed in place: the
        resumed HOL reads none of it, and install_light prunes. *)
     fun prune () =
@@ -1207,6 +1216,11 @@ fun hydrate_spec_deps remote root resident scratch files (spec : spec_deps) dire
     light_records
     end
   end
+
+fun hydrate_spec_deps remote = hydrate_spec_deps_from (fetch_spec_blob remote) (SOME remote)
+
+fun hydrate_local_run fetch_blob root resident files spec =
+  ignore (hydrate_spec_deps_from fetch_blob NONE root resident [] files spec (fn () => fn _ => false) Full)
 
 (* The stems of the project objects the build loads: the ones its preload
    names and, through the libraries among them (a library with a signature

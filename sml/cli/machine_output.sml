@@ -1,5 +1,7 @@
 structure HolbuildMachineOutput : sig
   exception EventOutput of exn
+  val parse_fd : string -> string -> int
+  val event_fd : int -> unit
   val with_events : int -> ((string -> unit) -> 'a) -> 'a
   val object : string list -> string
   val array : string list -> string
@@ -10,6 +12,17 @@ end =
 struct
 
 exception EventOutput of exn
+
+fun parse_fd name text =
+  case (Int.fromString text handle Overflow => NONE) of
+      SOME n => if HolbuildVersion.all_digits text andalso n <= 2147483647 then n
+                else raise HolbuildCliOptions.Error ("invalid " ^ name)
+    | NONE => raise HolbuildCliOptions.Error ("invalid " ^ name)
+
+fun event_fd fd =
+  ((if fd = 2 orelse #2 (Posix.IO.getfl (Posix.FileSys.wordToFD (SysWord.fromInt fd))) = Posix.FileSys.O_RDONLY
+    then raise HolbuildCliOptions.Error "--event-fd must be writable and distinct from stderr" else ())
+   handle OS.SysErr _ => raise HolbuildCliOptions.Error "--event-fd is not open")
 
 fun with_events fd run =
   let

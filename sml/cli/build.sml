@@ -45,6 +45,8 @@ datatype build_mode =
     BuildTargets
   | ExportActionSpecs of {upload : bool}
   | RunAction of HolbuildCliRunAction.mode
+  | UseRunPlan of (HolbuildProject.t ->
+       {options : HolbuildBuildExecProofSetup.build_options, plan : BP.t, toolchain_key : string} option -> unit)
   | UsePlan of {checkpoint_targets : string list -> string list,
                 run_targets : {staged : (HolbuildSourceIndex.t -> string list) option,
                                empty : HolbuildProject.t -> unit} option,
@@ -541,6 +543,8 @@ fun run_once mode tc cli_jobs prepared
           end
       | ExportActionSpecs {upload} =>
           with_build_lock "action-spec" (export_action_specs upload)
+      | UseRunPlan run =>
+          HolbuildProjectLock.with_machine_plan project planned_runs (run project)
       | RunAction (HolbuildCliRunAction.Export request) =>
           with_build_lock "run-action" (HolbuildCliRunAction.export tc project jobs planned_runs request)
       | RunAction (HolbuildCliRunAction.Remote request) =>
@@ -625,24 +629,26 @@ fun action_spec_command tc cli_jobs args =
     prebuild (ExportActionSpecs {upload = !upload}) tc cli_jobs parsed
   end
 
+fun run_with_stages mode tc cli_jobs (request : RunClient.run_request) (flags, targets) =
+  case RunClient.run_stage_targets (#selection request) of
+      NONE => prebuild mode tc cli_jobs (flags, targets)
+    | SOME select =>
+        let
+          val project = Project.load ()
+          val {index, components} = Project.prepare_source_index "run-action" (Project.resolution_for_toolchain tc) project
+          val targets = BP.unique_strings (targets @ select index)
+        in
+          run_once mode tc cli_jobs (SOME {project = project, index = index, components = components}) (flags, targets)
+        end
+
 fun run_action_command tc cli_jobs args =
   let
-    val (mode, (flags, targets)) = HolbuildCliRunAction.parse tc args
+    val (mode, parsed) = HolbuildCliRunAction.parse tc args
     val request =
       case mode of HolbuildCliRunAction.Export request => request
                  | HolbuildCliRunAction.Remote {request, ...} => request
   in
-    case RunClient.run_stage_targets (#selection request) of
-        NONE => prebuild (RunAction mode) tc cli_jobs (flags, targets)
-      | SOME select =>
-          let
-            val project = Project.load ()
-            val {index, components} = Project.prepare_source_index "run-action" (Project.resolution_for_toolchain tc) project
-            val targets = BP.unique_strings (targets @ select index)
-          in
-            run_once (RunAction mode) tc cli_jobs (SOME {project = project, index = index, components = components})
-              (flags, targets)
-          end
+    run_with_stages (RunAction mode) tc cli_jobs request parsed
   end
 
 fun build_iteration_error_message exn =
