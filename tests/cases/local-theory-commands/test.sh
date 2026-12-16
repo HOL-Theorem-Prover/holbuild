@@ -157,24 +157,29 @@ assert {x["path"] for x in initial["ChildTheory"]["extra_inputs"]} == {"data/tab
 (temp / "middle-key").write_text(changed["MiddleTheory"]["input_key"])
 PY
 
-for invalid in --scratch-input --tool-cache --max-heap; do
-  if "$HOLBUILD_BIN" plan --json "$invalid" 100 ParentTheory > "$tmp/rejected"; then
-    echo "plan accepted $invalid" >&2
-    exit 1
-  fi
-  test ! -s "$tmp/rejected"
-done
-
 reject_plan() {
   local diagnostic=$1
   shift
-  if plan "$@" > "$tmp/rejected" 2> "$tmp/rejected.log"; then
-    echo "plan accepted $*" >&2
+  local code=0
+  plan "$@" > "$tmp/rejected" 2> "$tmp/rejected.log" || code=$?
+  if [[ $code != 4 ]]; then
+    echo "plan $* exited $code, expected 4" >&2
+    cat "$tmp/rejected.log" >&2
     exit 1
   fi
   test ! -s "$tmp/rejected"
   require_grep "$diagnostic" "$tmp/rejected.log"
 }
+
+reject_plan 'unknown build target: MissingTheory' MissingTheory
+for invalid in --scratch-input --tool-cache --max-heap; do
+  reject_plan "plan .* $invalid" "$invalid" 100 ParentTheory
+done
+reject_plan 'positive integer' --max-heap invalid ParentTheory
+cp holproject.toml "$tmp/valid-project.toml"
+printf '\n[broken\n' >> holproject.toml
+reject_plan 'invalid TOML' ParentTheory
+mv "$tmp/valid-project.toml" holproject.toml
 
 for selector in --context --load --stage; do
   reject_plan "cannot combine positional targets" ParentTheory "$selector" Middle

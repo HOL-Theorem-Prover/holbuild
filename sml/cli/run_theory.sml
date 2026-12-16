@@ -337,6 +337,7 @@ local
              Wire.field "probe_points" (Wire.array (map Wire.string handles)),
              Wire.field "proof_exec_us" (Wire.nullable LargeInt.toString proof_us),
              Wire.field "hol_start_ms" (Wire.nullable LargeInt.toString (phase "holload")),
+             Wire.field "hol_started_at_ms" (Wire.nullable LargeInt.toString started),
              Wire.field "replay_ms" (Wire.nullable LargeInt.toString (phase "holreplay")),
              Wire.field "required_steps_ms" (Wire.nullable LargeInt.toString required_ms),
              Wire.field "resume_kind" (Wire.nullable Wire.string resumed),
@@ -927,7 +928,8 @@ local
 in
 
 fun reject msg =
-  (Status.message_stderr ("holbuild: " ^ msg ^ "\n");
+  (Status.set_json_mode false;
+   Status.message_stderr ("holbuild: " ^ msg ^ "\n");
    HolbuildCommandSummary.exit_code := 4;
    OS.Process.exit (RunCall.unsafeCast (4 : int)))
 

@@ -20,8 +20,8 @@ val interrupted_status = ref 1
    Poly/ML's OS.Process.status is the exit code, but opaque. *)
 val local_build_needed_status = ref 75
 
-(* run-theory rejects a malformed request with its own exit status. *)
 val machine_run = ref false
+val planning = ref false
 
 fun err_with_debug_artifacts msg artifacts =
   let
@@ -35,6 +35,9 @@ fun err_with_debug_artifacts msg artifacts =
   end
 
 fun err msg = err_with_debug_artifacts msg HolbuildStatus.no_debug_artifacts
+
+fun plan_error msg =
+  if !planning then HolbuildCliRunTheory.reject msg else err msg
 
 val command_names = HolbuildNames.command_names
 
@@ -134,6 +137,7 @@ fun may_select_call [] = false
 
 fun main raw_args =
   (let
+     val _ = case raw_args of "plan" :: _ => planning := true | _ => ()
      val _ = HolbuildCommandSummary.initialize ()
      val destination = HolbuildCommandSummary.destination
      val override = !destination
@@ -157,7 +161,7 @@ fun main raw_args =
        case args of
            "run-theory" :: _ => (interrupted_status := 3; machine_run := true)
          | "run-script" :: _ => (interrupted_status := 3; machine_run := true)
-         | "plan" :: _ => local_build_needed_status := 3
+         | "plan" :: _ => (planning := true; local_build_needed_status := 3)
          | _ => ()
      val call_record =
        case args of
@@ -187,11 +191,14 @@ fun main raw_args =
    end)
   handle Thread.Interrupt => (interrupted := true; HolbuildToolchain.cleanup_active_children (); err "interrupted")
        | HolbuildOffline.Error msg => err msg
-       | Error msg => if !machine_run then HolbuildCliRunTheory.reject msg else err msg
+       | Error msg => if !machine_run then HolbuildCliRunTheory.reject msg else plan_error msg
        | HolbuildRemoteBuild.Error msg => err msg
        | HolbuildHelp.Error msg => err msg
        | HolbuildToolchain.Error msg => err msg
-       | HolbuildProject.Error msg => err msg
+       | HolbuildProject.Error msg => plan_error msg
+       | e as TOMLerror.ParseError problem =>
+           if !planning then plan_error ("invalid TOML: " ^ TOMLerror.toString problem)
+           else err (General.exnMessage e)
        | HolbuildProjectGraph.Error msg => err msg
        | HolbuildGenerators.Error msg => err msg
        | HolbuildGenerators.ErrorWithDebugArtifacts (msg, artifacts) => err_with_debug_artifacts msg artifacts
@@ -204,7 +211,7 @@ fun main raw_args =
        | HolbuildDependencies.Error msg => err msg
        | HolbuildBuildPlan.Error msg => err msg
        | HolbuildPlanRecord.Error msg => err msg
-       | HolbuildBuildPlan.UnknownTarget unknown => err (HolbuildBuildPlan.unknown_target_message unknown)
+       | HolbuildBuildPlan.UnknownTarget unknown => plan_error (HolbuildBuildPlan.unknown_target_message unknown)
        | HolbuildBuildExecBase.Error msg => err msg
        | HolbuildBuildExecBase.ErrorWithDebugArtifacts (msg, artifacts) => err_with_debug_artifacts msg artifacts
        | HolbuildHolSharedCache.Error msg => err msg
