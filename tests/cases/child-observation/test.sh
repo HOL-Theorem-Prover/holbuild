@@ -31,9 +31,10 @@ fun run observation prepare name =
     dir dir prepare (name ^ ".log") NONE name;
 fun outcome (observation : Cache.child_observation ref) =
   case !observation of
-      {started = SOME started, outcome = SOME {ended, status}} =>
-        if started <= ended then (ended, Posix.Process.fromStatus status)
-        else raise Fail "child ended before it started"
+      {started = SOME started, launched_at = SOME launched, outcome = SOME {ended, status}} =>
+        if started <= launched andalso launched <= ended then
+          (ended, Posix.Process.fromStatus status)
+        else raise Fail "child preparation, launch and end times are out of order"
     | _ => raise Fail "missing child observation";
 fun outer_input () =
   let
