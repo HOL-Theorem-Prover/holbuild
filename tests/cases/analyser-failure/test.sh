@@ -176,15 +176,16 @@ fun cancelled_run cancel =
     val _ = reset "wait"
     val _ = if exists "ready" then OS.FileSys.remove (path "ready") else ()
     val done = ref NONE
+    fun run_worker () =
+      (ignore (run ()); "returned") handle Thread.Interrupt => (no_tokens (); "cancelled")
     val worker = Thread.fork (fn () =>
-      ((run (); done := SOME "returned") handle Thread.Interrupt => done := SOME "cancelled"
-        | e => done := SOME (General.exnMessage e)), [])
+      (done := SOME (run_worker ()) handle e => done := SOME (General.exnMessage e)), [])
     val _ = await "helper ready" (fn () => exists "ready")
     val _ = cancel worker
     val _ = await "caller cancellation" (fn () => isSome (!done))
     val _ = assert "caller cancellation propagated" (!done = SOME "cancelled")
     val _ = count 1
-  in no_tokens (); cleaned () end;
+  in cleaned () end;
 val _ = cancelled_run G.kill_thread_children;
 val _ = cancelled_run (fn _ => G.cleanup_active_children ());
 
