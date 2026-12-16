@@ -785,18 +785,31 @@ code, events, details = streamed("OrderedTheory", ordered["input_key"], "--late-
 assert code == 0 and event_types(events)[-1] == "outputs", (events, details)
 assert "Parent" not in {entry["name"] for entry in events[-1]["cutoff"]["dat_parents"]}
 if ordered["pipeline"]:
-    ordered_script.write_text(ordered_script.read_text().replace("val _ = export_theory ();", """Theorem writes_rewrites: T
+    outline_seen = temp / "ordered-outline-seen"
+    ordered_script.write_text(ordered_script.read_text().replace("val _ = export_theory ();", f"""Theorem writes_rewrites: T
 Proof
-  (fn g => (BasicProvers.export_rewrites ["ordered"]; ALL_TAC g)) >> ACCEPT_TAC TRUTH
+  (fn g => let
+      fun await_outline () =
+        if OS.FileSys.access ("{outline_seen}", []) then ()
+        else (OS.Process.sleep (Time.fromMilliseconds 10); await_outline ())
+      val () = await_outline ()
+    in BasicProvers.export_rewrites ["ordered"]; ALL_TAC g end) >> ACCEPT_TAC TRUTH
 QED
 val _ = export_theory ();
 """))
+
+    def release_rewrites(event, send):
+        miss(event, send)
+        if event["type"] == "outline_ready":
+            outline_seen.touch()
+
     changed = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "OrderedTheory"]))["nodes"][-1]
     ordered_key = changed["input_key"]
     code, events, details = streamed("OrderedTheory", ordered_key, "--late-parent", "ParentTheory",
-                                    early=(final_parent,), react=miss)
+                                    early=(final_parent,), react=release_rewrites)
     assert code == 3 and "outline_ready" in event_types(events), (events, details)
     assert event_types(events)[-1] == "abandoned" and "verdict" not in event_types(events), events
+    assert "simp.deltas" in events[-1]["why"], events
     assert not (cache / "actions" / ordered_key / "manifest").exists()
     assert run("OrderedTheory", ordered_key)[-1]["type"] == "outputs"
 config.write_text(original_config)
