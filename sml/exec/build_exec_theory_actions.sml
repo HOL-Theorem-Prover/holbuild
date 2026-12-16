@@ -520,6 +520,7 @@ fun install_theory_stage check_cancelled cache_allowed policy {stage, logical, s
                                                               staged_extra_outputs, generated_metadata, log_dir} =
   let
     val {sig_path, sml_path, data_path} = outputs
+    val cheated_failures = #cheated_failures generated_metadata
     val staged_sig = Storage.staged_theory_file stage logical ".sig"
     val staged_sml = Storage.staged_theory_file stage logical ".sml"
     val staged_dat = Storage.staged_theory_file stage logical ".dat"
@@ -543,14 +544,20 @@ fun install_theory_stage check_cancelled cache_allowed policy {stage, logical, s
     val _ = Base.link_or_copy_file sml_path (Base.hfs_remapped_path sml_path)
     val _ = check_cancelled ()
     val _ =
-      if cache_allowed then
+      if not (null cheated_failures) then
+        (List.app (fn line => HolbuildStatus.message_stderr (line ^ "\n")) cheated_failures;
+         TheoryCache.note_cheated_failure logical cheated_failures)
+      else ()
+    val _ =
+      if cache_allowed andalso null cheated_failures then
         Base.detail_time_phase "build.exec.publish_cache"
           (fn () => TheoryCache.publish_theory_cache (TheoryCache.cache_warning_subject logical source_file)
                                       input_key
                                       (ProofSetup.tactic_timeout policy)
                                       staged_sig sml_path staged_dat
                                       (if ProofSetup.trknl_enabled policy then SOME staged_trace else NONE)
-                                      staged_extra_outputs generated_metadata)
+                                      staged_extra_outputs
+                                      {parents = #parents generated_metadata, mldeps = #mldeps generated_metadata})
       else ()
   in
     Base.remove_file (Storage.current_checkpoint_failure_log log_dir)
@@ -793,6 +800,31 @@ fun start_in_background f =
   in
     {wait = wait, stop = stop, done = fn () => isSome (locked (fn () => !outcome))}
   end
+
+fun strip_cr text =
+  if String.isSuffix "\r" text then String.substring (text, 0, size text - 1) else text
+
+fun cheated_failure_lines path =
+  if not (Storage.file_exists path) then []
+  else
+    let
+      val input = TextIO.openIn path
+      fun loop acc =
+        case TextIO.inputLine input of
+            NONE => rev acc
+          | SOME raw =>
+              let
+                val line0 = if String.isSuffix "\n" raw then String.substring (raw, 0, size raw - 1) else raw
+                val line = strip_cr line0
+              in
+                if String.isPrefix "holbuild cheated-failure " line then loop (line :: acc)
+                else loop acc
+              end
+      val found = loop [] handle e => (TextIO.closeIn input; raise e)
+    in
+      TextIO.closeIn input;
+      found
+    end
 
 (* The caller owns the stage and its declared extra outputs after success.
    A speculative run (an outline or a proof on outlined parents) logs to
@@ -1169,7 +1201,8 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
       else ()
   in
     if ProofSetup.checks_only policy then
-      (Base.remove_file (Storage.current_checkpoint_failure_log log_dir); {parents = [], mldeps = []})
+      (Base.remove_file (Storage.current_checkpoint_failure_log log_dir);
+       {parents = [], mldeps = [], cheated_failures = []})
     else
       let
         val _ =
@@ -1182,9 +1215,22 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
                   raise Base.Error ("declared extra output is not a file: " ^ declaration)
                 else ())
             staged_extra_outputs
-        val generated_metadata =
+        val loaded_metadata =
           TheoryCache.read_generated_load_metadata {parents_report = parents_report,
                                         mldeps_report = mldeps_report}
+        val cheated_failures =
+          if ProofSetup.cheat_failures_enabled policy then cheated_failure_lines build_log else []
+        val _ =
+          if null cheated_failures then ()
+          else
+            let val base = action_checkpoint_base checkpoint_root action
+            in
+              Storage.remove_checkpoint_family base;
+              Base.remove_tree (base ^ ".points") handle _ => ()
+            end
+        val generated_metadata =
+          {parents = #parents loaded_metadata, mldeps = #mldeps loaded_metadata,
+           cheated_failures = cheated_failures}
         val _ =
           if speculative then ()
           else
@@ -1386,7 +1432,9 @@ fun metadata_core_lines checkpoint_policy proof_timeout plan keys input_key tool
     action_policy_lines plan node
   end
 
-fun metadata_serves text = KV.find "proofs" (KV.lines text) <> SOME "cached"
+fun metadata_serves text =
+  let val lines = KV.lines text
+  in KV.find "proofs" lines <> SOME "cached" andalso KV.find "cheat_failures" lines <> SOME "true" end
 
 fun metadata_input_key_matches input_key text =
   case KV.find "input_key" (KV.lines text) of
@@ -1415,9 +1463,11 @@ fun output_exists_for_node node path =
       HolbuildSourceIndex.TheoryScript => Storage.file_exists path andalso FS.fileSize path > 0
     | _ => Storage.file_exists path
 
-fun write_metadata emit_output_hashes checkpoint_policy proof_timeout project plan keys input_key toolchain_key node =
+fun write_metadata emit_output_hashes checkpoint_policy proof_timeout project plan keys input_key toolchain_key node
+                   cheated_failures =
   Base.write_manifest (TheoryCache.metadata_path project node)
     (metadata_core_lines checkpoint_policy proof_timeout plan keys input_key toolchain_key node @
+     (if cheated_failures then ["cheat_failures=true"] else []) @
      (if emit_output_hashes then output_hash_lines checkpoint_policy plan node else []))
 
 fun metadata_has_parent_hashes lines =
@@ -1574,7 +1624,7 @@ fun up_to_date dat_hash_cache emit_output_hashes allow_timeout_discrepancy check
                  write_metadata emit_output_hashes checkpoint_policy
                    (if allow_timeout_discrepancy then metadata_proof_timeout text
                     else ProofSetup.tactic_timeout checkpoint_policy)
-                   project plan keys input_key toolchain_key node
+                   project plan keys input_key toolchain_key node false
                else ();
                true)
           | NONE => false)

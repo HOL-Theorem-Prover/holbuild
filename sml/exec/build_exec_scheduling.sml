@@ -1625,15 +1625,31 @@ fun build_checked (settled : settled option) failed (options : ProofSetup.build_
           (build_nodes (); stop_prefetch ())
           handle e => (stop_prefetch (); raise e)
         end
+      fun cheated_failure_error () =
+        case TheoryCache.take_cheated_failures () of
+            [] => ()
+          | cheated =>
+              let
+                fun describe (logical, lines) =
+                  logical ^ " (" ^ Int.toString (length lines) ^ " cheated proof " ^
+                  (if length lines = 1 then "failure" else "failures") ^ ")"
+              in
+                raise Base.Error ("build completed with cheated proof failures: " ^
+                                  String.concatWith ", " (map describe cheated))
+              end
     in
-      (run (); HolbuildStatus.finish status;
+      (TheoryCache.clear_cheated_failures ();
+       run ();
+       cheated_failure_error ();
+       HolbuildStatus.finish status;
        trace_cpu_pressure_delta cpu_pressure_start;
        Option.app
          (fn state =>
              (LocalBuild.finalize_checkpoint_budget_state_excluding state (!(#refreshed state)) [];
               LocalBuild.clear_checkpoint_index_dirty state))
          budget_state)
-      handle e => (HolbuildStatus.finish status;
+      handle e => (TheoryCache.clear_cheated_failures ();
+                   HolbuildStatus.finish status;
                    trace_cpu_pressure_delta cpu_pressure_start;
                    Option.app
                      (fn state =>

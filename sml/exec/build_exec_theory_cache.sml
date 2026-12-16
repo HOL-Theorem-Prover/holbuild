@@ -754,6 +754,25 @@ val note_checked_verdict = HolbuildSyncSet.add checked_verdict_keys
 val checked_verdict = HolbuildSyncSet.member checked_verdict_keys
 fun forget_checked_verdicts () = HolbuildSyncSet.clear checked_verdict_keys
 
+(* The theories this build accepted with --cheat-failures: the lines their
+   children printed, reported at the end so the build exits non-zero after
+   carrying on.  Cleared at the start of each build. *)
+val cheated_failures_mutex = Mutex.mutex ()
+val cheated_failures_ref = ref ([] : (string * string list) list)
+fun with_cheated_failures f =
+  (Mutex.lock cheated_failures_mutex;
+   f () before Mutex.unlock cheated_failures_mutex)
+  handle e => (Mutex.unlock cheated_failures_mutex; raise e)
+fun clear_cheated_failures () =
+  with_cheated_failures (fn () => cheated_failures_ref := [])
+fun note_cheated_failure logical lines =
+  with_cheated_failures (fn () =>
+    cheated_failures_ref := (logical, lines) :: !cheated_failures_ref)
+fun take_cheated_failures () =
+  with_cheated_failures (fn () =>
+    let val found = rev (!cheated_failures_ref)
+    in cheated_failures_ref := []; found end)
+
 (* The keys of the theories build workers are restoring or building.  A
    prefetch asks before it puts an entry into the local cache, under the
    action publication lock, the lock a restore drops an entry not fitting
