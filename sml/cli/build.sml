@@ -138,6 +138,8 @@ fun run_once mode tc cli_jobs prepared
         raise Error "--probes-may-follow requires proof steps; remove --skip-proof-steps"
       else if probes_may_follow andalso no_checkpoint_saves then
         raise Error "--probes-may-follow saves the states it reports; remove --no-checkpoint-saves"
+      else if cheat_failures andalso not proof_steps then
+        raise Error "--cheat-failures requires proof steps; remove --skip-proof-steps"
       else if cheat_failures andalso check_only then
         raise Error "--cheat-failures is not supported with --check-only"
       else if check_only andalso emit_output_hashes then
@@ -480,11 +482,13 @@ fun action_spec_command tc cli_jobs args =
   let
     val upload = ref false
     val args = Options.split_switches [("--upload", upload), ("--remote-only", ref false)] args
-    val parsed as ({dry_run, watch, repl_on_failure, ...}, _) =
+    val parsed as ({dry_run, watch, repl_on_failure, cheat_failures, ...}, _) =
       BuildOptions.split_flags (BuildOptions.split_action_operands args)
     val _ =
       if dry_run orelse watch orelse repl_on_failure then
         raise Error "action-spec does not run builds: remove --dry-run, --watch and --repl-on-failure"
+      else if cheat_failures then
+        raise Error "action-spec does not support --cheat-failures"
       else ()
   in
     prebuild (ExportActionSpecs {upload = !upload}) tc cli_jobs parsed

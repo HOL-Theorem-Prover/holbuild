@@ -406,6 +406,12 @@ fun error_with_captured_output message output =
 
 fun cache_root () = HolbuildCache.cache_root ()
 
+fun invalidate_local_theory_cache input_key =
+  let val root = cache_root () in
+    HolbuildCache.with_action_publish_lock_wait root input_key (fn () =>
+      HolbuildCache.remove_action root HolbuildCacheBackend.Rerun input_key)
+  end
+
 fun timeout_text NONE = "none"
   | timeout_text (SOME seconds) = Real.toString seconds
 

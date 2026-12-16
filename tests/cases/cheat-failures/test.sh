@@ -51,6 +51,12 @@ Proof
   FAIL_TAC "boom"
 QED
 
+Theorem AFTER_FAILING:
+  T
+Proof
+  simp[]
+QED
+
 val _ = export_theory();
 SML
 
@@ -83,6 +89,11 @@ if [[ "$cheated_status" == 0 ]]; then
 fi
 
 require_file "$project/.holbuild/obj/src/CTheory.dat"
+require_file "$project/.holbuild/obj/src/BTheory.dat"
+if ! grep -a -q 'holbuild_cheat_failure' "$project/.holbuild/obj/src/BTheory.dat"; then
+  echo "BTheory.dat lacks the holbuild_cheat_failure oracle tag" >&2
+  exit 1
+fi
 
 cheat_count=$(grep -c '^holbuild cheated-failure ' "$tmpdir/cheated.log" || true)
 if [[ "$cheat_count" != 1 ]]; then

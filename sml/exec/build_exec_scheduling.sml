@@ -1632,7 +1632,8 @@ fun build_checked (settled : settled option) failed (options : ProofSetup.build_
               let
                 fun describe (logical, lines) =
                   logical ^ " (" ^ Int.toString (length lines) ^ " cheated proof " ^
-                  (if length lines = 1 then "failure" else "failures") ^ ")"
+                  (if length lines = 1 then "failure" else "failures") ^ "): " ^
+                  String.concatWith "; " lines
               in
                 raise Base.Error ("build completed with cheated proof failures: " ^
                                   String.concatWith ", " (map describe cheated))

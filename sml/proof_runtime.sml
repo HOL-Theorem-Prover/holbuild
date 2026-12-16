@@ -35,6 +35,7 @@ val trace_active_ref = ref false
 val trace_current_theorem_ref = ref ""
 val theory_epoch_ref = ref 0
 val theorem_epoch_ref = ref 0
+val theorem_cheated_ref = ref false
 val theorem_info_ref = ref NONE : (string * string * string * string * string * string * string * (string * string list) list * int * int) option ref
 val context_info_ref = ref NONE : (string * string * int) option ref
 val termination_completion_ref =
@@ -900,24 +901,30 @@ fun begin_theorem (kind, name, start, tactic_text, context_path, context_ok,
   let val depth = length (PolyML.SaveState.showHierarchy())
   in
     theorem_epoch_ref := !theory_epoch_ref;
+    theorem_cheated_ref := false;
     theorem_info_ref := SOME (kind, name, tactic_text, context_path, context_ok,
                               failed_prefix_path, failed_prefix_ok, proof_attrs, depth, start);
     context_info_ref := (if context_path = "" then NONE else SOME (context_path, context_ok, depth))
   end
 
 fun finish_theorem_declaration () =
-  (theorem_info_ref := NONE;
-   active_plan_ref := NONE;
-   case !context_info_ref of
-       NONE => ()
-     | SOME (context_path, context_ok, depth) =>
-         (context_info_ref := NONE;
-          if not (!checkpoint_enabled_ref andalso !context_checkpoints_ref) then ()
-          else
-            timed_hol_phase "holsave" (fn () =>
-              HolbuildCheckpointSaveRuntime.save_context_checkpoint
-                {label = "theorem_context", default_share = false, path = context_path,
-                 ok_text = context_ok, depth = depth})))
+  let
+    val cheated = !theorem_cheated_ref
+    val _ = theorem_cheated_ref := false
+  in
+   (theorem_info_ref := NONE;
+    active_plan_ref := NONE;
+    case !context_info_ref of
+        NONE => ()
+      | SOME (context_path, context_ok, depth) =>
+          (context_info_ref := NONE;
+           if cheated orelse not (!checkpoint_enabled_ref andalso !context_checkpoints_ref) then ()
+           else
+             timed_hol_phase "holsave" (fn () =>
+               HolbuildCheckpointSaveRuntime.save_context_checkpoint
+                 {label = "theorem_context", default_share = false, path = context_path,
+                  ok_text = context_ok, depth = depth})))
+  end
 
 (* Parse.pp_term rebuilds the printer's token splitter from the whole grammar
    for every term (about 17 ms each with vyper-hol's grammar), so a goal with
@@ -3087,7 +3094,13 @@ fun cheat_failure_message e =
   end
 
 fun cheated_failure_theorem name g e =
-  (proving_with_proof_ir_ref := false;
+  ((case !theorem_info_ref of
+        SOME (_, _, _, _, _, failed_prefix_path, _, _, _, _) =>
+          if failed_prefix_path <> "" then discard_failed_prefix failed_prefix_path else ()
+      | NONE => ());
+   theorem_cheated_ref := true;
+   failed_leaf_ref := NONE;
+   proving_with_proof_ir_ref := false;
    theorem_info_ref := NONE;
    context_info_ref := NONE;
    plan_runner_ref := NONE;
@@ -3121,7 +3134,9 @@ fun prove_outer_theorem ctxt (g, tac) (_, name, tactic_text, _, _, _, _, _, _, _
            if atomic then atomic_prove name g tac
            else proof_ir_prove name g tac tactic_text))
        handle e =>
-         if !cheat_failures_ref then cheated_failure_theorem name g e
+         if !cheat_failures_ref andalso
+            (case e of Interrupt => false | TacticInterrupted _ => false | _ => true)
+         then cheated_failure_theorem name g e
          else raise e)
     val _ = theorem_info_ref := NONE
   in

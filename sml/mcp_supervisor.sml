@@ -687,7 +687,9 @@ fun build_tool args =
     val job = HolbuildMcpJobs.start {project = project, targets = targets, mode = mode, limits = limits,
                                       cheat_failures = cheat_failures}
   in
-    if wait then
+    if cheat_failures andalso mode <> "build" then
+      error_result "cheat_failures is only supported by hol_build mode \"build\""
+    else if wait then
       case HolbuildMcpJobs.wait (job, #wall_ms limits) of
           NONE => error_result "the job is still running after its wall-clock budget"
         | SOME _ => text_result (Json.encode (JSON.OBJECT (HolbuildMcpJobs.describe job)))

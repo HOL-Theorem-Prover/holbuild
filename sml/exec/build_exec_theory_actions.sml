@@ -546,7 +546,8 @@ fun install_theory_stage check_cancelled cache_allowed policy {stage, logical, s
     val _ =
       if not (null cheated_failures) then
         (List.app (fn line => HolbuildStatus.message_stderr (line ^ "\n")) cheated_failures;
-         TheoryCache.note_cheated_failure logical cheated_failures)
+         TheoryCache.note_cheated_failure logical cheated_failures;
+         TheoryCache.invalidate_local_theory_cache input_key)
       else ()
     val _ =
       if cache_allowed andalso null cheated_failures then
@@ -804,6 +805,48 @@ fun start_in_background f =
 fun strip_cr text =
   if String.isSuffix "\r" text then String.substring (text, 0, size text - 1) else text
 
+(* Keep in sync with HolbuildProofRuntime.cheated_failure_theorem and
+   tests/cases/cheat-failures/test.sh.  Parse the whole structure so a
+   malformed line cannot mark a theory cheated and format drift cannot match. *)
+fun valid_cheated_failure_line line =
+  let
+    val prefix = "holbuild cheated-failure theory="
+    val theorem_marker = " theorem="
+    val error_marker = " error="
+    fun find_marker text marker =
+      let
+        val n = size text
+        val m = size marker
+        fun loop i =
+          if i + m > n then NONE
+          else if String.substring (text, i, m) = marker then SOME i
+          else loop (i + 1)
+      in
+        if m = 0 then SOME 0 else loop 0
+      end
+  in
+    if not (String.isPrefix prefix line) then false
+    else
+      let val rest = String.extract (line, size prefix, NONE) in
+        case find_marker rest theorem_marker of
+            NONE => false
+          | SOME i =>
+              let val theory = String.substring (rest, 0, i) in
+                if theory = "" then false
+                else
+                  let val rest2 = String.extract (rest, i + size theorem_marker, NONE) in
+                    case find_marker rest2 error_marker of
+                        NONE => false
+                      | SOME j =>
+                          let val theorem = String.substring (rest2, 0, j) in
+                            if theorem = "" then false
+                            else String.extract (rest2, j + size error_marker, NONE) <> ""
+                          end
+                  end
+              end
+      end
+  end
+
 fun cheated_failure_lines path =
   if not (Storage.file_exists path) then []
   else
@@ -817,7 +860,7 @@ fun cheated_failure_lines path =
                 val line0 = if String.isSuffix "\n" raw then String.substring (raw, 0, size raw - 1) else raw
                 val line = strip_cr line0
               in
-                if String.isPrefix "holbuild cheated-failure " line then loop (line :: acc)
+                if valid_cheated_failure_line line then loop (line :: acc)
                 else loop acc
               end
       val found = loop [] handle e => (TextIO.closeIn input; raise e)
@@ -1183,6 +1226,19 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
                before clear_termination_repl ())
               handle e => (clear_termination_repl (); raise e)
             val _ = if HolbuildStatus.json_mode () then Base.remove_tree stage_root else ()
+            val _ =
+              if ProofSetup.cheat_failures_enabled policy then
+                let val lines = cheated_failure_lines build_log in
+                  if null lines then ()
+                  else
+                    let val base = action_checkpoint_base checkpoint_root action in
+                      (Storage.remove_checkpoint_family base;
+                       (Base.remove_tree (base ^ ".points") handle _ => ());
+                       List.app (fn line => HolbuildStatus.message_stderr (line ^ "\n")) lines;
+                       TheoryCache.note_cheated_failure logical lines)
+                    end
+                end
+              else ()
           in
             raise failure_error
           end)
@@ -1719,7 +1775,7 @@ fun checkpoint_policy_for_node (options as {skip_checkpoints, no_checkpoint_save
                       checkpoint_saves = not no_checkpoint_saves,
                       checkpoint_target = checkpoint_target_node options node,
                       checkpoint_seconds = ProofSetup.default_checkpoint_seconds,
-                      proof_steps = false,
+                      proof_steps = proof_steps orelse cheat_failures,
                       tactic_timeout = NONE,
                       heavy_tactic_timeout = NONE,
                       trace_steps = false,

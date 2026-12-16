@@ -16,7 +16,7 @@ local
   fun split_build_flags args =
     let
       val parsed as ({dry_run, watch, trace_steps, repl_on_failure, use_cache, check_only,
-                     tactic_timeout_set, heavy_tactic_timeout, proof_scope, ...}, _) =
+                     tactic_timeout_set, heavy_tactic_timeout, proof_scope, cheat_failures, ...}, _) =
         HolbuildCliBuildOptions.split_flags args
     in
       if dry_run orelse watch orelse trace_steps orelse repl_on_failure orelse check_only then
@@ -26,6 +26,8 @@ local
       else if tactic_timeout_set orelse Option.isSome heavy_tactic_timeout orelse
               proof_scope = HolbuildTacticTimeoutPolicy.ProofAll then
         raise Error "run-action does not check proof steps: remove --tactic-timeout, --heavy-tactic-timeout and --proof-scope=all"
+      else if cheat_failures then
+        raise Error "run-action does not support --cheat-failures"
       else parsed
     end
 
