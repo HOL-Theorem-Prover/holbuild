@@ -716,6 +716,14 @@ fun run_proof_plan id request plan_items =
                                | SOME f => failure_json f),
                   ("cheats", JSON.ARRAY (List.map cheat_json (!cheats))),
                   ("state_ids", JSON.ARRAY (List.map JSON.STRING (!state_ids)))]
+      (* The base validation of a context that starts from one goal. Every
+         step composed onto it consumes however many subgoal theorems the
+         step leaves (0, 1 or many) and produces the one theorem for that
+         goal, so this base is reached with exactly one theorem. *)
+      fun goal_validation [th] = th
+        | goal_validation thms =
+            raise Fail ("a one-goal plan step produced " ^
+                        Int.toString (List.length thms) ^ " theorems")
       fun exec_leaf is_list focused ({front, tail, validation} : plan_context) (st : proof_step) =
         let
           val full = front @ tail
@@ -856,9 +864,7 @@ fun run_proof_plan id request plan_items =
       and run_body_on goal body =
         let
           val inner : plan_context =
-            {front = [goal], tail = [],
-             validation = fn [th] => th
-                          | _ => raise Fail "an each/cases body closed one goal to one theorem"}
+            {front = [goal], tail = [], validation = goal_validation}
           val out = exec_nodes true inner body
         in {front = #front out, validate = #validation out} end
       and combine_per_goal focused ctx results =
@@ -950,11 +956,26 @@ fun run_proof_plan id request plan_items =
         end
       and exec_repeat focused ctx index path body =
         let
-          val max_iterations = 100
+          (* Match proof_runtime's structural repeat: keep running the body
+             while it succeeds, even when the goal count is unchanged (a
+             repeat can make progress inside a goal), and stop after the
+             first failed iteration, restoring the state before it. *)
+          val max_iterations =
+            case OS.Process.getEnv "HOLBUILD_PROOF_IR_REPEAT_LIMIT" of
+                NONE => 10000
+              | SOME value =>
+                  (case (if size value > 0 andalso List.all Char.isDigit (String.explode value)
+                         then Int.fromString value else NONE) of
+                       SOME n => if n > 0 then n
+                                 else raise Fail
+                                   "HOLBUILD_PROOF_IR_REPEAT_LIMIT must be a positive integer"
+                     | NONE => raise Fail
+                         "HOLBUILD_PROOF_IR_REPEAT_LIMIT must be a positive integer")
           fun loop iter cur =
             if iter >= max_iterations then
               raise PlanFailed {index = index, path = path,
-                                error = "repeat exceeded " ^ Int.toString max_iterations ^
+                                error = "proof-ir repeat exceeded " ^
+                                        Int.toString max_iterations ^
                                         " successful iterations; possible nonterminating rpt",
                                 goals = current_goals focused cur}
             else
@@ -975,11 +996,7 @@ fun run_proof_plan id request plan_items =
                        cheats := saved_cheats; last_leaf := saved_leaf;
                        if String.isPrefix "timeout:" (#error f) then raise PlanFailed f
                        else cur)
-                  | NONE =>
-                      let val next = valOf (!result_ref)
-                      in if List.length (current_goals focused next) = List.length (current_goals focused cur)
-                         then next
-                         else loop (iter + 1) next end
+                  | NONE => loop (iter + 1) (valOf (!result_ref))
               end
         in loop 0 ctx end
     in
@@ -989,7 +1006,7 @@ fun run_proof_plan id request plan_items =
         | SOME statement =>
             let
               val initial : plan_context =
-                {front = [([], statement)], tail = [], validation = fn [th] => th}
+                {front = [([], statement)], tail = [], validation = goal_validation}
             in
               ((let val final = exec_nodes false initial nodes in
                   (* A closed plan is proved only after applying the full
