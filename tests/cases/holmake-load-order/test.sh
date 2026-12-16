@@ -202,14 +202,16 @@ for node in nodes.values():
 for node, field, path in (
     ("depTheory", "sources", dep / "a/depScript.sml"),
     ("depTheory", "extra_inputs", dep / "a/message.txt"),
-    ("countcharsTheory", "sources", None),
 ):
     entry = nodes[node][field][0]
     actual = Path(entry["path"])
-    assert actual.is_absolute() and actual.is_file(), entry
-    if path is not None:
-        assert actual == path.resolve(), entry
+    assert actual == path.resolve(), entry
     assert entry["sha256"] == hashlib.sha256(actual.read_bytes()).hexdigest(), entry
+for theory in ("countcharsTheory", "sortingTheory"):
+    assert nodes[theory]["sources"] == [], nodes[theory]["sources"]
+assert {file["path"] for file in nodes["useTheory"]["sources"]} == {
+    "src/top/useScript.sml", "src/b/aLib.sml",
+}
 PYTEST
 (cd "$project" && HOLBUILD_CACHE=$tmpdir/local HOLBUILD_PIPELINE=off "$HOLBUILD_BIN" build useTheory) > "$tmpdir/local.log" 2>&1 ||
   { cat "$tmpdir/local.log" >&2; exit 1; }
