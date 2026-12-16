@@ -40,7 +40,8 @@ structure HolbuildSourceIndex : sig
   val dirname: string -> string
   val discover_package : (string * t) list -> HolbuildProject.package -> t
   val discover_prepared_with_inventories :
-    (observed_dir -> unit) -> (string * t) list -> HolbuildPackagePrepare.t -> discovery
+    {observe_dirs: bool} -> (string * t) list -> HolbuildPackagePrepare.t ->
+      {discovery: discovery, dirs: observed_dir list}
   val drop_suffix: string -> string -> string
   val entry_name: string -> string
   val execution_policy_render:
@@ -69,7 +70,8 @@ structure HolbuildSourceIndex : sig
   val package_has_default_targets: HolbuildProject.package -> bool
   val path_target_candidates: string -> string list
   val policy_render: HolbuildPackageDefinition.action_policy -> string
-  val prevalidate_graph : (observed_dir -> unit) -> HolbuildProjectGraph.t -> (string * t) list
+  val prevalidate_graph : {observe_dirs: bool} -> HolbuildProjectGraph.t ->
+    {scans: (string * t) list, dirs: observed_dir list}
   val relative_path: string -> string -> string
   val resolve_path_targets:
      source list -> CharVector.vector list -> string list
@@ -387,6 +389,16 @@ fun entry_name entry = String.extract (entry, 1, NONE)
    would make discovery walk them. *)
 type observed_dir = string * string * HolbuildStatCache.ident option * string list
 
+fun with_observed_dirs observe_dirs scan =
+  if observe_dirs then
+    let
+      val dirs = ref ([] : observed_dir list)
+      val result = scan (fn dir => dirs := dir :: !dirs)
+    in
+      (result, rev (!dirs))
+    end
+  else (scan ignore, [])
+
 fun extra_output_decl_problem path =
   let
     val components = String.tokens (fn c => c = #"/" orelse c = #"\\") path
@@ -645,8 +657,13 @@ fun prevalidate_package observe package =
     else NONE
   end
 
-fun prevalidate_graph observe graph =
-  List.mapPartial (prevalidate_package observe) (HolbuildProjectGraph.packages graph)
+fun prevalidate_graph {observe_dirs} graph =
+  let
+    val (scans, dirs) = with_observed_dirs observe_dirs (fn observe =>
+      List.mapPartial (prevalidate_package observe) (HolbuildProjectGraph.packages graph))
+  in
+    {scans = scans, dirs = dirs}
+  end
 
 fun with_package_root package_root
       ({node, package, kind, logical_name, source_path, relative_path, artifacts, policy, ...} : source) : source =
@@ -808,14 +825,15 @@ fun discover_package_inventory observe scans package =
   let val sources = sort_sources (discover_package_observing observe scans package)
   in (package_inventory package sources, sources) end
 
-fun discover_prepared_with_inventories observe scans preparation : discovery =
+fun discover_prepared_with_inventories {observe_dirs} scans preparation =
   let
     val graph = HolbuildPackagePrepare.graph preparation
-    val pairs = map (discover_package_inventory observe scans) (HolbuildProjectGraph.packages graph)
+    val (pairs, dirs) = with_observed_dirs observe_dirs (fn observe =>
+      map (discover_package_inventory observe scans) (HolbuildProjectGraph.packages graph))
     val inventories = map #1 pairs
     val sources = by_logical (sort_sources (List.concat (map #2 pairs)))
   in
-    {inventories = inventories, sources = sources}
+    {discovery = {inventories = inventories, sources = sources} : discovery, dirs = dirs}
   end
 
 fun inventory_nodes (inventory : package_inventory) = #nodes inventory
