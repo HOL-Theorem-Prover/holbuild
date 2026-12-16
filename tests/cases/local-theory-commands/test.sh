@@ -546,8 +546,10 @@ edit_script.unlink()
 # Give both attempts one private view of the installed HOL theory data.
 installed = Path(holdir).resolve()
 session_toolchains = temp / "session-toolchains"
-session_hol = session_toolchains / installed.parent.name / "hol"
+session_hol = temp / "session-install" / installed.parent.name / "hol"
 session_hol.mkdir(parents=True)
+session_toolchains.mkdir()
+(session_toolchains / installed.parent.name).symlink_to(session_hol.parent, target_is_directory=True)
 for entry in installed.parent.iterdir():
     if entry.name not in ("hol", "last-used"):
         (session_hol.parent / entry.name).symlink_to(entry)
@@ -577,13 +579,17 @@ def session_command(root, attempt_cache, *args):
     return subprocess.run([bin_path, "--cache-dir", str(attempt_cache), *args],
                           cwd=root, capture_output=True, text=True, timeout=90)
 
-def session_run(root, attempt_cache, *extra, expected=0, selected_holdir=str(session_hol)):
-    target = "SessionTheory"
-    planned = session_command(root, attempt_cache, "plan", "--json", marked, target)
+def session_plan(root, attempt_cache, *extra):
+    planned = session_command(root, attempt_cache, "plan", "--json", marked, "SessionTheory", *extra)
     assert planned.returncode == 0, planned
-    target_key = json.loads(planned.stdout)["nodes"][-1]["input_key"]
+    keys = {node["id"]: node["input_key"] for node in json.loads(planned.stdout)["nodes"]}
+    assert "integerTheory" in keys, keys
+    return keys["SessionTheory"]
+
+def session_run(root, attempt_cache, *extra, expected=0, selected_holdir=str(session_hol)):
+    target_key = session_plan(root, attempt_cache)
     result = session_command(root, attempt_cache, "run-theory", "--holdir", selected_holdir,
-                             "--target", target, "--input-key", target_key,
+                             "--target", "SessionTheory", "--input-key", target_key,
                              "--event-fd", "1", marked, "--session-checkpoints", str(session), *extra)
     events = [json.loads(line) for line in result.stdout.splitlines()]
     assert result.returncode == expected, (result.returncode, events, result.stderr)
@@ -594,7 +600,7 @@ def session_run(root, attempt_cache, *extra, expected=0, selected_holdir=str(ses
     assert verdict["ok"] and all(type(value) is int for value in verdict["timings"].values()), events
     return verdict
 
-session_source = """open HolKernel Parse boolLib bossLib ParentTheory listRangeTheory;
+session_source = """open HolKernel Parse boolLib bossLib ParentTheory listRangeTheory integerTheory;
 val _ = LocalLib.identity ();
 val _ = new_theory "Session";
 Theorem first: parent
@@ -613,7 +619,7 @@ for root, attempt_cache in zip(session_roots, session_caches, strict=True):
     shutil.copy("holproject.toml", root)
     shutil.copytree("src", root / "src")
     shutil.copytree("data", root / "data")
-    parent_built = session_command(root, attempt_cache, "build", "ParentTheory")
+    parent_built = session_command(root, attempt_cache, "build", "ParentTheory", "integerTheory")
     assert parent_built.returncode == 0, parent_built
     (attempt_cache / "hol-toolchains").unlink()
     (attempt_cache / "hol-toolchains").symlink_to(session_toolchains, target_is_directory=True)
@@ -624,6 +630,12 @@ first_cache, second_cache = session_caches
 first_script = first_root / "src/SessionScript.sml"
 second_script = second_root / "src/SessionScript.sml"
 passing = session_source.replace(">- cheat", ">- simp[]")
+second_holdir = second_cache / "hol-toolchains" / installed.parent.name / "hol"
+target_key = session_plan(first_root, first_cache, "--holdir", str(session_hol))
+assert session_plan(second_root, second_cache, "--holdir", str(second_holdir)) == target_key
+ordinary = session_command(second_root, second_cache, "run-theory", "--holdir", str(second_holdir),
+                           "--target", "SessionTheory", "--input-key", target_key, "--event-fd", "1", marked)
+assert ordinary.returncode == 0, ordinary
 if has_modules:
     first_script.write_text(passing)
     session_run(first_root, first_cache)  # Populate the session's module store.
@@ -640,7 +652,7 @@ val [_] = #goals point;
 val _ = LocalLib.identity (DB.fetch "Session" "first");
 """)
 probe_flags = ("--probe-point", saved_point, "--probe-script", str(probe))
-assert session_run(second_root, second_cache, *probe_flags)["resume_kind"] == "probe"
+assert session_run(second_root, second_cache, *probe_flags, selected_holdir=str(second_holdir))["resume_kind"] == "probe"
 
 point_fields = dict(field.split("=", 1) for field in saved_point.split("\t")[1:])
 family = session / "checkpoint-store" / point_fields["family"]

@@ -961,15 +961,17 @@ fun run interrupted holdir maxheap jobs args =
                  val check_control = if Control.present control then SOME check else NONE
                  val tc as {holdir, maxheap, kernel_variant} =
                    HolbuildCliMachinePlan.toolchain check_control holdir maxheap (#flags request)
-                 val tc =
+                 (* Planning uses the same path as HOL package discovery. Session
+                    heaps and modules use the installation path across run roots. *)
+                 val runtime_tc =
                    if isSome (#session_checkpoints request)
                    then {holdir = OS.FileSys.fullPath holdir, maxheap = maxheap, kernel_variant = kernel_variant}
                    else tc
-                 val context = Cache.toolchain_base_context tc
+                 val context = Cache.toolchain_base_context runtime_tc
                  val parsed = HolbuildCliBuildOptions.split_flags (#flags request @ [#target request])
                  val result = ref 3
                  fun execute_plan project options plan key keys =
-                   let fun run () = execute_theory emit interrupted control request tc start context options project plan key keys
+                   let fun run () = execute_theory emit interrupted control request runtime_tc start context options project plan key keys
                    in
                      result := (case #session_checkpoints request of
                                     SOME path => Base.with_session_checkpoints path run
