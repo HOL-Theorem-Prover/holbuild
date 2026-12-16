@@ -137,7 +137,6 @@ fun may_select_call [] = false
 
 fun main raw_args =
   (let
-     val _ = case raw_args of "plan" :: _ => planning := true | _ => ()
      val _ = HolbuildCommandSummary.initialize ()
      val destination = HolbuildCommandSummary.destination
      val override = !destination
@@ -154,14 +153,19 @@ fun main raw_args =
        if HolbuildHelp.handle_global raw_args then
          (HolbuildCommandSummary.exit_code := 0; OS.Process.exit OS.Process.success)
        else ()
+     (* Select the command before reporting an invalid global option. *)
+     val option_error = ref NONE
+     fun report msg = if isSome (!option_error) then () else option_error := SOME msg
      val ((cooperate_dir, machine_max_mem, child_charge), raw_args, cooperation_args) =
-       Options.parse_cooperation_options raw_args
-     val (options, args, global_args) = Options.parse_global_options raw_args
+       Options.parse_cooperation_options_report report raw_args
+     val (options, args, global_args) = Options.parse_global_options_report report raw_args
+     val _ = case args of "plan" :: _ => planning := true | _ => ()
+     val _ = Option.app (fn msg => raise Error msg) (!option_error)
      val _ =
        case args of
            "run-theory" :: _ => (interrupted_status := 3; machine_run := true)
          | "run-script" :: _ => (interrupted_status := 3; machine_run := true)
-         | "plan" :: _ => (planning := true; local_build_needed_status := 3)
+         | "plan" :: _ => local_build_needed_status := 3
          | _ => ()
      val call_record =
        case args of
@@ -199,7 +203,7 @@ fun main raw_args =
        | e as TOMLerror.ParseError problem =>
            if !planning then plan_error ("invalid TOML: " ^ TOMLerror.toString problem)
            else err (General.exnMessage e)
-       | HolbuildProjectGraph.Error msg => err msg
+       | HolbuildProjectGraph.Error msg => plan_error msg
        | HolbuildGenerators.Error msg => err msg
        | HolbuildGenerators.ErrorWithDebugArtifacts (msg, artifacts) => err_with_debug_artifacts msg artifacts
        | HolbuildPackagePrepare.Error msg => err msg

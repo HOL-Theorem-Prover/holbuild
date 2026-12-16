@@ -485,6 +485,7 @@ holbuild gc
 
 `plan --json` writes diagnostics to stderr. An invalid request exits with
 status 4. A missing or incomplete HOL toolchain exits with status 3.
+An explicit SML or signature target must be a dependency of a planned theory.
 
 `run-theory` uses the local cache and requires the input key from the current
 `plan --json`. The matching HOL toolchain must already be ready in the cache.

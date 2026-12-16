@@ -614,9 +614,29 @@ fun machine_plan_command json holdir maxheap jobs args =
           else NONE
         val run_targets =
           Option.map (fn selected => {staged = RunClient.run_stage_targets selected, empty = empty}) selection
+        fun validate_library_targets plan =
+          let val is_theory = HolbuildNames.is_theory_source o BP.source_of
+          in
+            case if run_mode orelse null targets then []
+                 else List.filter (not o is_theory) (BP.root_nodes plan) of
+                [] => ()
+              | libraries =>
+                  let
+                    val theories = List.filter is_theory (BP.selected_nodes plan)
+                    val loaded = Binaryset.addList (Binaryset.empty String.compare,
+                                   map BP.key (BP.selected_closure plan theories))
+                    val unsupported = List.filter (fn node => not (Binaryset.member (loaded, BP.key node)))
+                                        libraries
+                  in
+                    if null unsupported then ()
+                    else raise Error ("plan only schedules theories. No planned theory loads: " ^
+                                      String.concatWith ", " (map BP.logical_name unsupported))
+                  end
+          end
         val targets = case selection of SOME selected => RunClient.run_planning_targets selected | NONE => targets
         fun run project options plan key keys =
-          ((Option.app (RunClient.validate_run_selection plan) selection
+          (validate_library_targets plan;
+           (Option.app (RunClient.validate_run_selection plan) selection
             handle HolbuildBuildExecBase.Error msg => raise Error msg);
            write project key (SOME (options, plan, keys)))
       in
