@@ -29,13 +29,14 @@ datatype t =
       checkpoint_limit_gb : int option,
       remote_cache_url : string option,
       remote_cache_curl_config : string option,
-      gc : gc_config }
+      gc : gc_config,
+      mcp : TOML.value option }
 
 fun make fields = LocalConfig fields
 val empty = make {overrides = [], build_excludes = [], build_exclude_globs = [],
                   build_jobs = NONE, build_tactic_timeout = NONE,
                   checkpoint_limit_gb = NONE, remote_cache_url = NONE,
-                  remote_cache_curl_config = NONE, gc = default_gc}
+                  remote_cache_curl_config = NONE, gc = default_gc, mcp = NONE}
 
 fun override_abs root path =
   let val raw = if Path.isAbsolute path then path else Path.concat(root, path)
@@ -61,7 +62,7 @@ fun validate_override_table (name, table) =
      | (NONE, NONE) => die ("overrides." ^ name ^ " requires path or git"))
 
 fun validate table =
-  (require_known_fields ".holconfig.toml" ["overrides", "build", "remote_cache", "gc"] table;
+  (require_known_fields ".holconfig.toml" ["overrides", "build", "remote_cache", "gc", "mcp"] table;
    Option.app (require_known_fields ".holconfig.toml build"
      ["exclude", "exclude_globs", "jobs", "tactic_timeout", "checkpoint_limit_gb"])
      (table_field table ["build"]);
@@ -129,14 +130,15 @@ fun parse root =
            checkpoint_limit_gb = positive_build_int table "checkpoint_limit_gb",
            remote_cache_url = (case remote of NONE => NONE | SOME value => string_at value ["url"]),
            remote_cache_curl_config = (case remote of NONE => NONE | SOME value => string_at value ["curl_config"]),
-           gc = gc_config table}
+           gc = gc_config table,
+           mcp = lookup table ["mcp"]}
       end
   end
 
 fun for_dependency
       (LocalConfig {overrides, build_jobs, build_tactic_timeout,
                     checkpoint_limit_gb, remote_cache_url,
-                    remote_cache_curl_config, gc, ...}) =
+                    remote_cache_curl_config, gc, mcp, ...}) =
   LocalConfig
     {overrides = overrides,
      build_excludes = [],
@@ -146,7 +148,8 @@ fun for_dependency
      checkpoint_limit_gb = checkpoint_limit_gb,
      remote_cache_url = remote_cache_url,
      remote_cache_curl_config = remote_cache_curl_config,
-     gc = gc}
+     gc = gc,
+     mcp = mcp}
 
 fun overrides (LocalConfig {overrides, ...}) = overrides
 fun build_excludes (LocalConfig {build_excludes, ...}) = build_excludes
@@ -157,5 +160,6 @@ fun checkpoint_limit_gb (LocalConfig {checkpoint_limit_gb, ...}) = checkpoint_li
 fun remote_cache_url (LocalConfig {remote_cache_url, ...}) = remote_cache_url
 fun remote_cache_curl_config (LocalConfig {remote_cache_curl_config, ...}) = remote_cache_curl_config
 fun gc (LocalConfig {gc, ...}) = gc
+fun mcp (LocalConfig {mcp, ...}) = mcp
 
 end

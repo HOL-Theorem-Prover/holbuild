@@ -15,6 +15,7 @@ val usage =
   \  holbuild mcp status\n\
   \  holbuild mcp kill [--id N | --session S | --stale | --all]\n\
   \  holbuild mcp outline FILE   (the declarations of a script, one line each)\n\
+  \  holbuild mcp config [--set KEY=VALUE ...]   (the effective MCP configuration, one key=value per line)\n\
   \  holbuild mcp replace FILE NAME   (the script with NAME's proof body replaced by standard input)\n\
   \  holbuild mcp serve   (the MCP server: JSON-RPC on standard input and output)\n\
   \  holbuild mcp rpc [--wall-ms N] [--cpu-ms N] [--rss-mb N] [--session S] -- COMMAND [ARG ...]\n\
@@ -253,6 +254,87 @@ fun kill args =
     OS.Process.success
   end
 
+fun bool_text b = if b then "true" else "false"
+
+fun split_flag spec =
+  let
+    val n = size spec
+    fun find i =
+      if i >= n then NONE
+      else if String.sub (spec, i) = #"=" then SOME i
+      else find (i + 1)
+  in
+    case find 0 of
+        NONE => NONE
+      | SOME i =>
+          let
+            val key = String.substring (spec, 0, i)
+            val value = String.extract (spec, i + 1, NONE)
+          in
+            if key = "" then NONE else SOME (key, value)
+          end
+  end
+
+(* The effective configuration from defaults, the manifest, .holconfig.toml
+   and --set flags, one key=value per line. *)
+fun config_command args =
+  (let
+     fun flags_of acc rest =
+       case rest of
+           [] => rev acc
+         | "--set" :: spec :: tail =>
+             (case split_flag spec of
+                  SOME kv => flags_of (kv :: acc) tail
+                | NONE => raise Process.Error ("--set expects KEY=VALUE, not: " ^ spec))
+         | ["--set"] => raise Process.Error "--set needs KEY=VALUE"
+         | other :: _ => raise Process.Error ("unknown option: " ^ other)
+     val flags = flags_of [] args
+     val manifest = manifest_above (OS.FileSys.getDir ())
+     val local_path =
+       case manifest of
+           NONE => NONE
+         | SOME path =>
+             let val candidate = OS.Path.concat (OS.Path.dir path, ".holconfig.toml")
+             in if HolbuildFileUtil.readable candidate then SOME candidate else NONE end
+     val c : HolbuildMcpConfig.config =
+       HolbuildMcpConfig.effective {manifest = manifest, local_config = local_path, flags = flags}
+     val bg : HolbuildMcpConfig.background = #background c
+     val sl : HolbuildMcpConfig.slow = #slow c
+     val provers_text =
+       String.concatWith "," (map (fn (name, path) => name ^ "=" ^ path) (#provers bg))
+     val lines =
+       ["enabled=" ^ bool_text (#enabled c),
+        "tools=" ^ String.concatWith "," (#tools c),
+        "start_from=" ^ String.concatWith "," (#start_from c),
+        "prefix_cheat_failed=" ^ bool_text (#prefix_cheat_failed c),
+        "max_output_chars=" ^ int_text (#max_output_chars c),
+        "max_workers=" ^ int_text (#max_workers c),
+        "max_total_mb=" ^ int_text (#max_total_mb c),
+        "max_heap_mb=" ^ int_text (#max_heap_mb c),
+        "max_rss_mb=" ^ int_text (#max_rss_mb c),
+        "max_wall_ms=" ^ int_text (#max_wall_ms c),
+        "max_cpu_ms=" ^ int_text (#max_cpu_ms c),
+        "idle_minutes=" ^ int_text (#idle_minutes c),
+        "cgroup_root=" ^ Option.getOpt (#cgroup_root c, "-"),
+        "background.enabled=" ^ bool_text (#enabled bg),
+        "background.when=" ^ #when_ bg,
+        "background.closers=" ^ String.concatWith "," (#closers bg),
+        "background.project_closers=" ^ String.concatWith "," (#project_closers bg),
+        "background.applicable_top=" ^ int_text (#applicable_top bg),
+        "background.holyhammer=" ^ bool_text (#holyhammer bg),
+        "background.provers=" ^ provers_text,
+        "background.attempt_ms=" ^ int_text (#attempt_ms bg),
+        "background.gap_ms=" ^ int_text (#gap_ms bg),
+        "background.total_ms=" ^ int_text (#total_ms bg),
+        "background.max_workers=" ^ int_text (#max_workers bg),
+        "slow.min_ms=" ^ int_text (#min_ms sl),
+        "slow.optimise=" ^ bool_text (#optimise sl)]
+   in
+     List.app (fn line => say (line ^ "\n")) lines;
+     OS.Process.success
+   end)
+  handle HolbuildManifestUtil.Error message => (complain message; OS.Process.failure)
+
 (* Prints a JSON text as the worker protocol writes it. The check of the
    JSON library in isolation; no worker is involved. *)
 fun probe_json text =
@@ -273,6 +355,7 @@ fun dispatch args : OS.Process.status =
   let val _ = watch_signals () in
    case args of
        "run" :: rest => run_command (parse_run rest)
+     | "config" :: rest => config_command rest
      | "probe" :: rest => probe rest
      | "outline" :: [path] => outline_command path
      | "replace" :: [path, name] => replace_command (path, name)

@@ -1,32 +1,73 @@
 structure HolbuildMcpConfig =
 struct
 
-(* The optional [mcp] table of the manifest: the ceilings of the MCP server's
-   workers (holbuild mcp). They configure a tool, not a build: the table is
-   not required, and it takes no part in any fingerprint (see
-   HolbuildPlanRecord.fingerprint and text_without_mcp below). A request may
-   ask for less than these ceilings, never for more. *)
+(* The optional [mcp] table of the manifest and of .holconfig.toml: the
+   configuration of the MCP server (holbuild mcp). It configures a tool, not a
+   build: the table is not required, and it takes no part in any fingerprint
+   (see HolbuildPlanRecord.fingerprint and text_without_mcp below). A request
+   may ask for less than the worker ceilings, never for more. *)
 
-type config = {max_workers : int, max_total_mb : int, max_heap_mb : int, max_rss_mb : int,
-               max_wall_ms : int, max_cpu_ms : int, idle_minutes : int,
-               cgroup_root : string option}
+type background =
+  {enabled : bool, when_ : string, closers : string list,
+   project_closers : string list, applicable_top : int, holyhammer : bool,
+   provers : (string * string) list, attempt_ms : int, gap_ms : int,
+   total_ms : int, max_workers : int}
+type slow = {min_ms : int, optimise : bool}
+
+type config =
+  {max_workers : int, max_total_mb : int, max_heap_mb : int, max_rss_mb : int,
+   max_wall_ms : int, max_cpu_ms : int, idle_minutes : int,
+   cgroup_root : string option,
+   enabled : bool, tools : string list, start_from : string list,
+   prefix_cheat_failed : bool, max_output_chars : int,
+   background : background, slow : slow,
+   (* where each leaf key that was set came from: default when absent *)
+   sources : (string * string) list}
 
 val keys = ["max_workers", "max_total_mb", "max_heap_mb", "max_rss_mb", "max_wall_ms",
-            "max_cpu_ms", "idle_minutes", "cgroup_root"]
+            "max_cpu_ms", "idle_minutes", "cgroup_root",
+            "enabled", "tools", "start_from", "prefix_cheat_failed",
+            "max_output_chars", "background", "slow"]
+val background_keys = ["enabled", "when", "closers", "project_closers",
+                       "applicable_top", "holyhammer", "provers",
+                       "attempt_ms", "gap_ms", "total_ms", "max_workers"]
+val slow_keys = ["min_ms", "optimise"]
+
+val tool_group_names = ["file", "session", "search", "build", "background", "slow"]
+val start_from_names = ["checkpoint", "prefix", "theory"]
+val when_names = ["open", "build", "request"]
+
+val default_background : background =
+  {enabled = false, when_ = "request",
+   closers = ["simp[]", "fs[]", "gvs[]", "rw[]", "metis_tac[]", "DECIDE_TAC", "decide_tac"],
+   project_closers = [], applicable_top = 8, holyhammer = false, provers = [],
+   attempt_ms = 5000, gap_ms = 30000, total_ms = 600000, max_workers = 1}
+
+val default_slow : slow = {min_ms = 1000, optimise = false}
 
 (* max_total_mb = 0: computed from the machine's memory, one quarter of it and
    at least 4096. *)
-val defaults : config = {max_workers = 2, max_total_mb = 0, max_heap_mb = 4096,
-                         max_rss_mb = 5120, max_wall_ms = 300000, max_cpu_ms = 300000,
-                         idle_minutes = 10, cgroup_root = NONE}
+val defaults : config =
+  {max_workers = 2, max_total_mb = 0, max_heap_mb = 4096, max_rss_mb = 5120,
+   max_wall_ms = 300000, max_cpu_ms = 300000, idle_minutes = 10,
+   cgroup_root = NONE,
+   enabled = true, tools = ["file", "search", "build", "background", "slow"],
+   start_from = ["checkpoint", "prefix", "theory"], prefix_cheat_failed = true,
+   max_output_chars = 6000, background = default_background, slow = default_slow,
+   sources = []}
 
-fun error msg = raise HolbuildManifestUtil.Error ("[mcp]: " ^ msg)
+fun fail file msg = raise HolbuildManifestUtil.Error (file ^ " [mcp]: " ^ msg)
+
+fun unknown file context name =
+  raise HolbuildManifestUtil.Error (file ^ ": unknown field in [" ^ context ^ "]: " ^ name)
+
+fun member value values = List.exists (fn existing => existing = value) values
 
 (* A whole number of at least MINIMUM; a value that does not fit an int is
    refused as one below it would be. *)
-fun whole key value minimum =
+fun whole file key minimum value =
   let val least = Int.toString minimum
-      fun bad () = error (key ^ " must be a whole number of at least " ^ least)
+      fun bad () = fail file (key ^ " must be a whole number of at least " ^ least)
       val limit = IntInf.fromInt (valOf Int.maxInt)
   in case value of
          TOML.INTEGER n =>
@@ -34,39 +75,372 @@ fun whole key value minimum =
        | _ => bad ()
   end
 
-fun directory key value =
+fun boolean file key value =
+  case value of
+      TOML.BOOL b => b
+    | _ => fail file (key ^ " must be true or false")
+
+fun string file key value =
+  case value of
+      TOML.STRING s => s
+    | _ => fail file (key ^ " must be a string")
+
+fun string_list file key value =
+  case value of
+      TOML.ARRAY items =>
+        let fun item (TOML.STRING s) = SOME s
+              | item _ = NONE
+            val parsed = List.mapPartial item items
+        in
+          if length parsed = length items then parsed
+          else fail file (key ^ " must be a string array")
+        end
+    | _ => fail file (key ^ " must be a string array")
+
+fun one_of file key allowed value =
+  let val s = string file key value
+  in
+    if member s allowed then s
+    else fail file (key ^ " must be one of " ^ String.concatWith ", " allowed ^ ": " ^ s)
+  end
+
+fun entries_allowed file key allowed value =
+  let val xs = string_list file key value
+      fun check x =
+        if member x allowed then ()
+        else fail file (key ^ " has unknown entry: " ^ x)
+      val _ = List.app check xs
+  in xs end
+
+fun directory file key value =
   case value of
       TOML.STRING path =>
         if OS.FileSys.access (path, []) andalso OS.FileSys.isDir path then SOME path
-        else error (key ^ " must be a path to an existing directory")
-    | _ => error (key ^ " must be a path to an existing directory")
+        else fail file (key ^ " must be a path to an existing directory")
+    | _ => fail file (key ^ " must be a path to an existing directory")
 
-fun field key f default table =
-  case HolbuildManifestUtil.lookup table [key] of
-      NONE => default
-    | SOME value => f value
+fun provers file key value =
+  case value of
+      TOML.TABLE entries =>
+        map (fn (name, v) =>
+              if name = "" then fail file (key ^ " has an empty prover name")
+              else case v of
+                       TOML.STRING path => (name, path)
+                     | _ => fail file (key ^ " prover " ^ name ^ " must be a string path"))
+            entries
+    | _ => fail file (key ^ " must be a table of prover names to paths")
 
-fun config_of_table table =
+fun merge_background file base_bg table =
+  case TOML.lookupInTable table ["background"] of
+      NONE => (base_bg, [])
+    | SOME (TOML.TABLE bt) =>
+        let
+          val _ = List.app (fn name =>
+                    if member name background_keys then ()
+                    else unknown file "mcp.background" name) (map #1 bt)
+          fun get k = TOML.lookupInTable bt [k]
+          fun bool_field name default =
+            case get name of
+                NONE => default
+              | SOME v => boolean file ("background." ^ name) v
+          fun int_field name minimum default =
+            case get name of
+                NONE => default
+              | SOME v => whole file ("background." ^ name) minimum v
+          val enabled = bool_field "enabled" (#enabled base_bg)
+          val when_ =
+            case get "when" of
+                NONE => #when_ base_bg
+              | SOME v => one_of file "background.when" when_names v
+          val closers =
+            case get "closers" of
+                NONE => #closers base_bg
+              | SOME v => string_list file "background.closers" v
+          val project_closers =
+            case get "project_closers" of
+                NONE => #project_closers base_bg
+              | SOME v => string_list file "background.project_closers" v
+          val applicable_top = int_field "applicable_top" 0 (#applicable_top base_bg)
+          val holyhammer = bool_field "holyhammer" (#holyhammer base_bg)
+          val provers' =
+            case get "provers" of
+                NONE => #provers base_bg
+              | SOME v => provers file "background.provers" v
+          val attempt_ms = int_field "attempt_ms" 1 (#attempt_ms base_bg)
+          val gap_ms = int_field "gap_ms" 1 (#gap_ms base_bg)
+          val total_ms = int_field "total_ms" 1 (#total_ms base_bg)
+          val max_workers = int_field "max_workers" 1 (#max_workers base_bg)
+          val sources =
+            List.mapPartial (fn name =>
+              case get name of
+                  NONE => NONE
+                | SOME _ => SOME ("background." ^ name, file)) background_keys
+        in
+          ({enabled = enabled, when_ = when_, closers = closers,
+            project_closers = project_closers, applicable_top = applicable_top,
+            holyhammer = holyhammer, provers = provers', attempt_ms = attempt_ms,
+            gap_ms = gap_ms, total_ms = total_ms, max_workers = max_workers},
+           sources)
+        end
+    | SOME _ => fail file "background must be a table"
+
+fun merge_slow file base_slow table =
+  case TOML.lookupInTable table ["slow"] of
+      NONE => (base_slow, [])
+    | SOME (TOML.TABLE st) =>
+        let
+          val _ = List.app (fn name =>
+                    if member name slow_keys then ()
+                    else unknown file "mcp.slow" name) (map #1 st)
+          fun get k = TOML.lookupInTable st [k]
+          val min_ms =
+            case get "min_ms" of
+                NONE => #min_ms base_slow
+              | SOME v => whole file "slow.min_ms" 0 v
+          val optimise =
+            case get "optimise" of
+                NONE => #optimise base_slow
+              | SOME v => boolean file "slow.optimise" v
+          val sources =
+            List.mapPartial (fn name =>
+              case get name of
+                  NONE => NONE
+                | SOME _ => SOME ("slow." ^ name, file)) slow_keys
+        in ({min_ms = min_ms, optimise = optimise}, sources) end
+    | SOME _ => fail file "slow must be a table"
+
+fun merge_table base table file =
   let
-    val _ = HolbuildManifestUtil.require_known_fields "[mcp]" keys table
-    val d = defaults
+    val _ = List.app (fn name =>
+              if member name keys then ()
+              else unknown file "mcp" name) (map #1 table)
+    fun get k = TOML.lookupInTable table [k]
+    fun int_field name minimum default =
+      case get name of
+          NONE => default
+        | SOME v => whole file name minimum v
+    fun bool_field name default =
+      case get name of
+          NONE => default
+        | SOME v => boolean file name v
+    val max_workers = int_field "max_workers" 1 (#max_workers base)
+    val max_total_mb = int_field "max_total_mb" 0 (#max_total_mb base)
+    val max_heap_mb = int_field "max_heap_mb" 256 (#max_heap_mb base)
+    val max_rss_mb = int_field "max_rss_mb" 256 (#max_rss_mb base)
+    val max_wall_ms = int_field "max_wall_ms" 1 (#max_wall_ms base)
+    val max_cpu_ms = int_field "max_cpu_ms" 1 (#max_cpu_ms base)
+    val idle_minutes = int_field "idle_minutes" 1 (#idle_minutes base)
+    val cgroup_root =
+      case get "cgroup_root" of
+          NONE => #cgroup_root base
+        | SOME v => directory file "cgroup_root" v
+    val enabled = bool_field "enabled" (#enabled base)
+    val tools =
+      case get "tools" of
+          NONE => #tools base
+        | SOME v => entries_allowed file "tools" tool_group_names v
+    val start_from =
+      case get "start_from" of
+          NONE => #start_from base
+        | SOME v => entries_allowed file "start_from" start_from_names v
+    val prefix_cheat_failed = bool_field "prefix_cheat_failed" (#prefix_cheat_failed base)
+    val max_output_chars = int_field "max_output_chars" 1 (#max_output_chars base)
+    val (background, background_sources) =
+      merge_background file (#background base) table
+    val (slow, slow_sources) = merge_slow file (#slow base) table
+    val top_names =
+      ["max_workers", "max_total_mb", "max_heap_mb", "max_rss_mb", "max_wall_ms",
+       "max_cpu_ms", "idle_minutes", "cgroup_root", "enabled", "tools", "start_from",
+       "prefix_cheat_failed", "max_output_chars"]
+    val top_sources =
+      List.mapPartial (fn name =>
+        case get name of
+            NONE => NONE
+          | SOME _ => SOME (name, file)) top_names
+    val new_sources = top_sources @ background_sources @ slow_sources
+    val source_keys = map #1 new_sources
+    val sources =
+      new_sources @ List.filter (fn (k, _) => not (member k source_keys)) (#sources base)
   in
-    {max_workers = field "max_workers" (fn v => whole "max_workers" v 1) (#max_workers d) table,
-     max_total_mb = field "max_total_mb" (fn v => whole "max_total_mb" v 0) (#max_total_mb d) table,
-     max_heap_mb = field "max_heap_mb" (fn v => whole "max_heap_mb" v 256) (#max_heap_mb d) table,
-     max_rss_mb = field "max_rss_mb" (fn v => whole "max_rss_mb" v 256) (#max_rss_mb d) table,
-     max_wall_ms = field "max_wall_ms" (fn v => whole "max_wall_ms" v 1) (#max_wall_ms d) table,
-     max_cpu_ms = field "max_cpu_ms" (fn v => whole "max_cpu_ms" v 1) (#max_cpu_ms d) table,
-     idle_minutes = field "idle_minutes" (fn v => whole "idle_minutes" v 1) (#idle_minutes d) table,
-     cgroup_root = field "cgroup_root" (fn v => directory "cgroup_root" v) (#cgroup_root d) table}
+    {max_workers = max_workers, max_total_mb = max_total_mb,
+     max_heap_mb = max_heap_mb, max_rss_mb = max_rss_mb,
+     max_wall_ms = max_wall_ms, max_cpu_ms = max_cpu_ms,
+     idle_minutes = idle_minutes, cgroup_root = cgroup_root,
+     enabled = enabled, tools = tools, start_from = start_from,
+     prefix_cheat_failed = prefix_cheat_failed,
+     max_output_chars = max_output_chars, background = background, slow = slow,
+     sources = sources}
   end
 
-fun config_of_manifest manifest =
-  case HolbuildManifestUtil.table_field manifest ["mcp"] of
-      NONE => defaults
-    | SOME table => config_of_table table
+(* Overlay a [mcp] table from FILE on BASE. A key absent keeps BASE's value and
+   source; a key present takes the table's value and records FILE as its
+   source. *)
+fun merge base value file =
+  case value of
+      TOML.TABLE table => merge_table base table file
+    | _ => fail file "must be a table"
 
-fun config_of_manifest_text text = config_of_manifest (TOML.fromString text)
+fun split_comma s =
+  if s = "" then [] else String.fields (fn c => c = #",") s
+
+fun parse_int_string s =
+  let
+    val n = size s
+    val (negative, start) =
+      if n > 0 andalso String.sub (s, 0) = #"-" then (true, 1)
+      else if n > 0 andalso String.sub (s, 0) = #"+" then (false, 1)
+      else (false, 0)
+    val digits = String.extract (s, start, NONE)
+  in
+    if size digits > 0 andalso List.all Char.isDigit (String.explode digits) then
+      IntInf.fromString ((if negative then "~" else "") ^ digits)
+    else NONE
+  end
+
+fun split_first_eq s =
+  let
+    val n = size s
+    fun find i =
+      if i >= n then NONE
+      else if String.sub (s, i) = #"=" then SOME i
+      else find (i + 1)
+  in
+    case find 0 of
+        NONE => NONE
+      | SOME i => SOME (String.substring (s, 0, i), String.extract (s, i + 1, NONE))
+  end
+
+fun parse_bool_flag key s =
+  case s of
+      "true" => TOML.BOOL true
+    | "false" => TOML.BOOL false
+    | _ => fail "--set" (key ^ " must be true or false")
+
+fun parse_int_flag key minimum s =
+  case parse_int_string s of
+      SOME n => TOML.INTEGER n
+    | NONE =>
+        fail "--set" (key ^ " must be a whole number of at least " ^ Int.toString minimum)
+
+fun parse_provers_flag key s =
+  let
+    fun pair item =
+      case split_first_eq item of
+          SOME (name, path) =>
+            if name = "" orelse path = "" then
+              fail "--set" (key ^ " must be comma-separated name=path pairs")
+            else (name, TOML.STRING path)
+        | NONE => fail "--set" (key ^ " must be comma-separated name=path pairs")
+  in
+    TOML.TABLE (map pair (split_comma s))
+  end
+
+datatype flag_kind =
+    FlagBool
+  | FlagInt of int
+  | FlagString
+  | FlagList
+  | FlagProvers
+
+fun flag_kind key =
+  case key of
+      "enabled" => SOME FlagBool
+    | "tools" => SOME FlagList
+    | "start_from" => SOME FlagList
+    | "prefix_cheat_failed" => SOME FlagBool
+    | "max_output_chars" => SOME (FlagInt 1)
+    | "max_workers" => SOME (FlagInt 1)
+    | "max_total_mb" => SOME (FlagInt 0)
+    | "max_heap_mb" => SOME (FlagInt 256)
+    | "max_rss_mb" => SOME (FlagInt 256)
+    | "max_wall_ms" => SOME (FlagInt 1)
+    | "max_cpu_ms" => SOME (FlagInt 1)
+    | "idle_minutes" => SOME (FlagInt 1)
+    | "cgroup_root" => SOME FlagString
+    | "background.enabled" => SOME FlagBool
+    | "background.when" => SOME FlagString
+    | "background.closers" => SOME FlagList
+    | "background.project_closers" => SOME FlagList
+    | "background.applicable_top" => SOME (FlagInt 0)
+    | "background.holyhammer" => SOME FlagBool
+    | "background.provers" => SOME FlagProvers
+    | "background.attempt_ms" => SOME (FlagInt 1)
+    | "background.gap_ms" => SOME (FlagInt 1)
+    | "background.total_ms" => SOME (FlagInt 1)
+    | "background.max_workers" => SOME (FlagInt 1)
+    | "slow.min_ms" => SOME (FlagInt 0)
+    | "slow.optimise" => SOME FlagBool
+    | _ => NONE
+
+fun flag_value key raw kind =
+  case kind of
+      FlagBool => parse_bool_flag key raw
+    | FlagInt minimum => parse_int_flag key minimum raw
+    | FlagString => TOML.STRING raw
+    | FlagList => TOML.ARRAY (map TOML.STRING (split_comma raw))
+    | FlagProvers => parse_provers_flag key raw
+
+fun nest_table [] value = value
+  | nest_table [name] value = TOML.TABLE [(name, value)]
+  | nest_table (name :: rest) value = TOML.TABLE [(name, nest_table rest value)]
+
+fun apply_flag c key raw =
+  case flag_kind key of
+      NONE => raise HolbuildManifestUtil.Error ("--set: unknown field in [mcp]: " ^ key)
+    | SOME kind =>
+        let val value = flag_value key raw kind
+            val segments = String.tokens (fn c => c = #".") key
+        in merge c (nest_table segments value) "--set" end
+
+(* The effective configuration: defaults, manifest, .holconfig.toml, flags, in
+   that order; later sources override earlier ones. Paths are as given; the
+   file's base name is the source of its keys and appears in its errors. *)
+fun effective ({manifest, local_config, flags} :
+      {manifest : string option, local_config : string option,
+       flags : (string * string) list}) : config =
+  let
+    fun merge_file c path =
+      let
+        val name = OS.Path.file path
+        val root = TOML.fromString (HolbuildFileUtil.read_text path)
+      in
+        case TOML.lookupInTable root ["mcp"] of
+            NONE => c
+          | SOME value => merge c value name
+      end
+    val c1 =
+      case manifest of
+          NONE => defaults
+        | SOME path => merge_file defaults path
+    val c2 =
+      case local_config of
+          NONE => c1
+        | SOME path => merge_file c1 path
+  in
+    List.foldl (fn ((key, raw), c) => apply_flag c key raw) c2 flags
+  end
+
+fun source_of ({sources, ...} : config) key =
+  case List.find (fn (k, _) => k = key) sources of
+      SOME (_, source) => source
+    | NONE => "default"
+
+fun tool_groups ({tools, ...} : config) = tools
+
+fun config_of_manifest_text_named name text =
+  let val root = TOML.fromString text
+  in
+    case TOML.lookupInTable root ["mcp"] of
+        NONE => defaults
+      | SOME value => merge defaults value name
+  end
+
+fun config_of_manifest_text text = config_of_manifest_text_named "holproject.toml" text
+
+fun config_of_manifest manifest =
+  case TOML.lookupInTable manifest ["mcp"] of
+      NONE => defaults
+    | SOME value => merge defaults value "holproject.toml"
 
 (* The manifest text without its [mcp] tables. The plan fingerprint hashes
    this text (HolbuildPlanRecord.fingerprint): the limits of a tool are not
@@ -99,7 +473,7 @@ fun text_without_mcp text =
 
 (* One line of key=value fields; holbuild context prints it after the ids. *)
 fun limits_text ({max_workers, max_total_mb, max_heap_mb, max_rss_mb, max_wall_ms, max_cpu_ms,
-                  idle_minutes, cgroup_root} : config) =
+                  idle_minutes, cgroup_root, ...} : config) =
   String.concatWith " "
     ["max_workers=" ^ Int.toString max_workers,
      "max_total_mb=" ^ (if max_total_mb = 0 then "auto" else Int.toString max_total_mb),
