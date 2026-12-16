@@ -33,9 +33,10 @@ write_simple_project "$project" pipe
 # the tactic timeout. a_imp uses no theorem from disk, so its export lacks
 # the outline stub's DISK_THM oracle.
 pause='(fn g => (OS.Process.sleep (Time.fromSeconds 2); ALL_TAC g))'
+write_action_theorem "$project" U bool u_thm 'ACCEPT_TAC TRUTH'
 cat > "$project/src/AScript.sml" <<SML
 Theory A
-Ancestors bool
+Ancestors U
 
 Theorem a_thm:
   T /\ T
@@ -49,7 +50,7 @@ Proof
   DISCH_TAC >> FIRST_ASSUM ACCEPT_TAC
 QED
 SML
-write_action_theorem "$project" B A b_thm 'ACCEPT_TAC (CONJUNCT1 a_thm)'
+write_action_theorem "$project" B 'A U' b_thm 'ACCEPT_TAC (CONJUNCT1 a_thm)'
 # O's proof makes an oracle, which nothing in scope shows, so its outline
 # lacks it and P's gate fails.
 cat > "$project/src/OScript.sml" <<SML
@@ -144,7 +145,7 @@ outline_ac_of() { exec_action_cache_key "$(printf 'holbuild-outline-v1\n%s\n' "$
 
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server" "$tmpdir/control"
 exec_action_client action-spec --upload ZTheory > "$tmpdir/batch.txt"
-for theory in A B E O P Q R S Z; do
+for theory in A B E O P Q R S U Z; do
   declare "spec_$theory=$(action_field "$tmpdir/batch.txt" "pipe:${theory}Theory" 4)"
   declare "key_$theory=$(action_field "$tmpdir/batch.txt" "pipe:${theory}Theory" 2)"
 done
@@ -156,7 +157,9 @@ for spec in "$spec_E" "$spec_Z"; do
 done
 
 # B starts on A's outline while A proves, and commits once A's final entry
-# passes the gate.
+# passes the gate. Its preload of A already loads U.
+run_exec_action_in_worker_dir u "$spec_U"
+expect u 0 "status=built"
 worker_start b "$spec_B" --ahead-parent "$key_A:$spec_A" --pipeline
 await_marker b waiting-ATheory
 worker_start a "$spec_A" --pipeline
@@ -350,7 +353,7 @@ first_remote=$tmpdir/remote
 kill "$server_pid"; wait "$server_pid" 2>/dev/null || true
 start_remote_cache_server "$tmpdir/remote2" "$tmpdir/server2"
 exec_action_client action-spec --upload ZTheory > /dev/null
-for theory in A B O R; do
+for theory in U A O R; do
   name=plain-$(tr '[:upper:]' '[:lower:]' <<<"$theory")2
   spec_var=spec_$theory
   run_exec_action_in_worker_dir "$name" "${!spec_var}"
@@ -358,6 +361,14 @@ for theory in A B O R; do
   require_no_grep 'published the outline' "$tmpdir/$name.log"
   [[ ! -e "$tmpdir/$name.result.outline" ]] || { echo "$name marked an outline" >&2; exit 1; }
 done
+# Compare using the same absolute preload paths as the outlined run.
+mv "$tmpdir/worker-b" "$tmpdir/outlined-b-cache"
+link_hol_toolchain_cache "$tmpdir/worker-b"
+run_exec_action_worker plain-b2 "$tmpdir/worker-b" "$spec_B" "$tmpdir/cwd-b"
+expect plain-b2 0 "status=built"
+require_no_grep 'published the outline' "$tmpdir/plain-b2.log"
+require_no_file "$tmpdir/plain-b2.result.outline"
+expect_equal_exec_action_phases b plain-b2 heapdepsout heapskipn heaploads heapdepskey
 exec_action_client action-spec --skip-proof-steps --upload XTheory > /dev/null
 run_exec_action_in_worker_dir plain-m "$spec_M" --max-heap 256
 expect plain-m 0 status=built "input-key=$key_M"
@@ -371,6 +382,8 @@ done
 kill "$server_pid"; wait "$server_pid" 2>/dev/null || true
 start_remote_cache_server "$tmpdir/remote3" "$tmpdir/server3" "$tmpdir/control3"
 exec_action_client action-spec --upload ZTheory > /dev/null
+run_exec_action_in_worker_dir refused-parent "$spec_U"
+expect refused-parent 0 "status=built"
 echo 403 > "$tmpdir/control3/ac-put-status"
 run_exec_action_in_worker_dir refused "$spec_A" --pipeline
 require_grep 'not publishing the outline: .*the remote cache refused its entry' "$tmpdir/refused.log"
