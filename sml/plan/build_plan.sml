@@ -539,7 +539,7 @@ fun topo_sort roots key_index dependencies =
       let val id = indexed_key_id key_index (key node)
       in
         if Array.sub(visited, id) then order
-        else if Array.sub(active, id) then raise Error (cycle_message path node)
+        else if Array.sub(active, id) then raise HolbuildProject.Error (cycle_message path node)
         else
           let
             val _ = Array.update(active, id, true)

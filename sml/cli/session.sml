@@ -66,6 +66,7 @@ fun resolve_from_theory tc {index, components} theory =
     val plan = HolbuildToolchain.time_phase "run.from.plan"
                  (fn () => HolbuildBuildPlan.plan_targets components (#holdir tc) index [target])
                  handle HolbuildBuildPlan.Error msg => raise Error ("--from " ^ theory ^ ": " ^ msg)
+                      | HolbuildProject.Error msg => raise Error ("--from " ^ theory ^ ": " ^ msg)
                       | HolbuildBuildPlan.UnknownTarget unknown =>
                           raise Error ("--from " ^ theory ^ ": " ^ HolbuildBuildPlan.unknown_target_message unknown)
     val node = from_theory_node plan target

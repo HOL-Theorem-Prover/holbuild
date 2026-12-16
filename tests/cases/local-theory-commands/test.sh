@@ -211,6 +211,21 @@ cat >> holproject.toml <<'TOML'
 deps = ["Missing"]
 TOML
 reject_plan 'unresolved action dependency Missing' ParentTheory
+cp "$tmp/valid-project.toml" holproject.toml
+cat >> holproject.toml <<'TOML'
+
+[actions.ParentTheory]
+deps = ["ChildTheory"]
+
+[actions.ChildTheory]
+deps = ["ParentTheory"]
+TOML
+reject_plan 'dependency cycle: ParentTheory -> ChildTheory -> ParentTheory' ParentTheory
+run_code=0
+"$HOLBUILD_BIN" --cache-dir "$tmp/cache" run --from ParentTheory src/ChildScript.sml \
+  > "$tmp/run-from.log" 2>&1 || run_code=$?
+test "$run_code" = 1
+require_grep '^holbuild: --from ParentTheory: dependency cycle:' "$tmp/run-from.log"
 sed 's/^members = .*/members = ["src", "missing-member"]/' "$tmp/valid-project.toml" > holproject.toml
 reject_plan 'member does not exist: .*missing-member' ParentTheory
 sed 's/^roots = .*/roots = ["src\/MissingScript.sml"]/' "$tmp/valid-project.toml" > holproject.toml
