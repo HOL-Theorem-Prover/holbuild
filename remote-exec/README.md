@@ -368,11 +368,13 @@ workers do when they aren't running HOL:
   worker's cache). It then refreshes the cache-cap measurement and writes
   theory modules in the background while the worker claims its next action;
   releases before 0.14.94 keep the lock, and the worker waits, until they
-  exit. The worker kills it 120 s after the result, and stops it when it
-  drains, when it is short of disk, and once it has reported the next
-  action's result. One runs in the background at a time: the next
-  `exec-action` waits for `post-result.lock`, which the previous one holds
-  until it exits, before its own sweep and writer.
+  exit. The background process keeps its 120 s deadline from the result
+  and its memory cap. The worker also stops it on drain or disk shortfall.
+  `post-result.lock` allows one sweep and writer at a time per worker.
+  If the next action releases the action root while the previous background
+  process is still running, the worker drops the next action's remaining
+  post-result work and reaps it in the background. The new result is already
+  reported, and the worker can claim again as soon as the action root is free.
 
 ## Action isolation
 

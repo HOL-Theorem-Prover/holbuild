@@ -357,37 +357,59 @@ class LegacyManifests:
 LEGACY_MANIFESTS = LegacyManifests()
 
 
+@dataclass
+class _PostResult:
+    process: subprocess.Popen[bytes]
+    thread: threading.Thread
+    stop: threading.Event
+
+
 class Reaper:
     """Own the sweep, module writer and sampler once exec-action releases its action root."""
 
     def __init__(self, drain: Drain, lock: str) -> None:
         self.drain = drain
         self.lock = lock
-        self.running: tuple[threading.Thread, threading.Event] | None = None
+        self.running: _PostResult | None = None
+        self._finishing: list[threading.Thread] = []
 
-    def hand(self, process: subprocess.Popen[Any], deadline: float, theory: str, memory: ActionMemory) -> None:
-        self.stop()
+    def hand(self, process: subprocess.Popen[bytes], deadline: float, theory: str, memory: ActionMemory) -> None:
+        self._finishing = [thread for thread in self._finishing if thread.is_alive()]
+        if self.running is not None:
+            if self.running.process.poll() is None:
+                # The action root is free. Keep the admitted tail and prevent a waiter on post-result.lock.
+                lifecycle.kill_group(process)
+                print(f"{theory}: skipping post-result work while the previous action is still running",
+                      file=sys.stderr, flush=True)
+                thread = threading.Thread(target=self._finish_killed, args=(process, memory), daemon=True)
+                thread.start()
+                self._finishing.append(thread)
+                return
+            self.running.stop.set()
+            self._finishing.append(self.running.thread)
         stop = threading.Event()
         thread = threading.Thread(target=self._reap, args=(process, deadline, theory, stop, memory), daemon=True)
         thread.start()
-        self.running = thread, stop
-
-    def stop_soon(self) -> None:
-        if self.running is not None:
-            self.running[1].set()
+        self.running = _PostResult(process, thread, stop)
 
     def busy(self) -> bool:
-        return self.running is not None and self.running[0].is_alive()
+        return self.running is not None and self.running.thread.is_alive()
 
     def stop(self) -> None:
-        if self.running is None:
-            return
-        thread, stop = self.running
-        stop.set()
-        thread.join()
-        self.running = None
+        if self.running is not None:
+            self.running.stop.set()
+            self.running.thread.join()
+            self.running = None
+        for thread in self._finishing:
+            thread.join()
+        self._finishing.clear()
 
-    def _reap(self, process: subprocess.Popen[Any], deadline: float, theory: str, stop: threading.Event,
+    @staticmethod
+    def _finish_killed(process: subprocess.Popen[bytes], memory: ActionMemory) -> None:
+        memory.stop()
+        process.wait()
+
+    def _reap(self, process: subprocess.Popen[bytes], deadline: float, theory: str, stop: threading.Event,
               memory: ActionMemory) -> None:
         # Enforce the deadline even while stop_group waits for exit.
         hard_stop = _kill_timer(process, max(0.0, deadline - time.monotonic()))
@@ -755,9 +777,6 @@ def _watch_action(
                     after_result = time.monotonic()
                     report(record)
                     stepped = after_result = time.monotonic()
-                    if reaper is not None:
-                        # This action's sweep and writer wait for the previous one's exit.
-                        reaper.stop_soon()
                     continue
             else:
                 root_released = reaper is not None and released(reaper.lock)
@@ -819,8 +838,6 @@ def _watch_action(
         assert reaper is not None
         reaper.hand(process, seen + POST_RESULT_SECONDS, theory, memory)
         return reported
-    if reaper is not None:
-        reaper.stop_soon()
     if reported is not None:
         print(f"{theory}: exit {process.returncode} after the result", file=sys.stderr, flush=True)
         return reported

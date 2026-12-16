@@ -700,15 +700,20 @@ def test_the_result_is_reported_before_exec_action_exits_and_a_lost_lease_then_s
     assert not Path(f"{logs[1]}.termed").exists()
 
 
-def test_the_worker_claims_again_once_exec_action_lets_go_of_the_action_root_and_stops_its_rest_at_the_next_result(
+@pytest.mark.parametrize("follow_on", ["waiting_for_post_result_lock", "exits"])
+def test_the_worker_claims_again_without_stopping_the_previous_post_result_work(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+    follow_on: str,
 ) -> None:
     stage_release(tmp_path, server, "1.2.3")
     server.next_claim = claim()
     monkeypatch.setenv("HOLBUILD_FAKE_LOCK", "1")
     monkeypatch.setenv("HOLBUILD_FAKE_HOLD", "2")
     monkeypatch.setenv("HOLBUILD_FAKE_AFTER", "60")
+    if follow_on == "exits":
+        monkeypatch.setenv("HOLBUILD_FAKE_ONCE", "1")
     pid, termed = Path(f"{logs[1]}.pid"), Path(f"{logs[1]}.termed")
+    post = Path(f"{logs[1]}.post")
 
     def until(done: Callable[[], bool]) -> None:
         deadline = time.monotonic() + 20
@@ -716,28 +721,29 @@ def test_the_worker_claims_again_once_exec_action_lets_go_of_the_action_root_and
             time.sleep(0.05)
 
     with running_worker(tmp_path, server, "0") as process:
-        until(lambda: len(server.claims) >= 2)
+        until(lambda: len(server.claims) >= 2 and post.exists())
         assert server.completed == [RECORD], (tmp_path / "worker.log").read_text()
         assert len(server.claims) >= 2, (tmp_path / "worker.log").read_text()
         # Not at the result: only once exec-action let go of the lock.
         assert Path(f"{logs[1]}.released").exists()
         first = pid.read_text().strip()
         assert Path(f"/proc/{first}").exists()
-        server.next_claim = claim()
-        post = Path(f"{logs[1]}.post")
-        until(lambda: post.exists() and len(post.read_text().split()) == 2)
-        assert server.completed == [RECORD, RECORD], (tmp_path / "worker.log").read_text()
-        second = pid.read_text().strip()
-        # The second's work after its result waited for the first, which its result stopped
-        assert post.read_text().split() == [first, second], (tmp_path / "worker.log").read_text()
-        assert termed.read_text().split() == [first], (tmp_path / "worker.log").read_text()
-        assert second != first and Path(f"/proc/{second}").exists()
-        assert not Path(f"{logs[1]}.after").exists()
         claims = len(server.claims)
-        until(lambda: len(server.claims) > claims)
+        server.next_claim = claim()
+        until(lambda: len(server.completed) == 2 and len(server.claims) > claims)
+        assert server.completed == [RECORD, RECORD], (tmp_path / "worker.log").read_text()
+        assert len(server.claims) > claims, (tmp_path / "worker.log").read_text()
+        second = pid.read_text().strip()
+        assert second != first
+        until(lambda: not Path(f"/proc/{second}").exists())
+        assert not Path(f"/proc/{second}").exists()
+        assert post.read_text().split() == [first], (tmp_path / "worker.log").read_text()
+        assert not termed.exists()
+        assert Path(f"/proc/{first}").exists()
         process.send_signal(signal.SIGTERM)
         assert process.wait(timeout=10) == 0, (tmp_path / "worker.log").read_text()
-    assert termed.read_text().split() == [first, second]
+    assert termed.read_text().split() == [first]
+    assert not Path(f"/proc/{first}").exists()
 
 
 PENDING_RECORD = f"holbuild-action-result-v1\nspec={SPEC}\ninput-key={'6' * 64}\nstatus=failed\nfailure=proof\n" \
@@ -947,29 +953,6 @@ def test_the_worker_setting_and_older_releases_keep_the_upload_before_the_result
 ) -> None:
     command = exec_action_command(worker_args(tmp_path, server, *extra), "holbuild", version, SPEC, "result", None, [])
     assert ("--answer-before-upload" in command) == answers_first
-
-
-def test_an_exec_action_that_exits_before_its_result_is_seen_still_stops_the_one_running_after_its_result(
-    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    stage_release(tmp_path, server, "1.2.3")
-    server.next_claim = claim()
-    monkeypatch.setenv("HOLBUILD_FAKE_ONCE", "1")
-    monkeypatch.setenv("HOLBUILD_FAKE_LOCK", "1")
-    monkeypatch.setenv("HOLBUILD_FAKE_AFTER", "60")
-    termed = Path(f"{logs[1]}.termed")
-    with running_worker(tmp_path, server, "0") as process:
-        deadline = time.monotonic() + 20
-        while len(server.claims) < 2 and time.monotonic() < deadline:
-            time.sleep(0.05)
-        first = Path(f"{logs[1]}.pid").read_text().strip()
-        server.next_claim = claim()
-        while not (termed.exists() and len(server.completed) == 2) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert server.completed == [RECORD, RECORD], (tmp_path / "worker.log").read_text()
-        assert termed.read_text().split() == [first], (tmp_path / "worker.log").read_text()
-        process.send_signal(signal.SIGTERM)
-        assert process.wait(timeout=10) == 0, (tmp_path / "worker.log").read_text()
 
 
 @pytest.fixture
