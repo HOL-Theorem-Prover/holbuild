@@ -291,6 +291,18 @@ def test_result_records_carry_whether_the_action_saved_checkpoints() -> None:
         parse_result(result("a", "built", checkpoint_target="yes"))
 
 
+def test_result_records_carry_an_optional_deps_heap_and_heap_key() -> None:
+    parsed = parse_result(result("a", "built", deps_heap="staged", heap_key=D1))
+    assert (parsed.deps_heap, parsed.heap_key) == ("staged", D1)
+    bare = parse_result(result("a", "built"))
+    assert (bare.deps_heap, bare.heap_key) == (None, None)
+    assert parse_result(result("a", "built", deps_heap="unknown")).deps_heap == "unknown"
+    with pytest.raises(FormatError, match="deps-heap"):
+        parse_result(result("a", "built", deps_heap="warm"))
+    with pytest.raises(FormatError, match="heap-key"):
+        parse_result(result("a", "built", heap_key="nope"))
+
+
 async def test_claims_count_what_their_host_held_of_the_theory(
     http: httpx.AsyncClient, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:

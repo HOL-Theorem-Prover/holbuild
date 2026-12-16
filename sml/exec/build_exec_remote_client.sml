@@ -842,7 +842,7 @@ fun checkout_action (plan_record : HolbuildPlanRecord.t) options tc project plan
     {node = node, action_parts = parts, spec_parts = spec_parts}
   end
 fun export_action_specs (options : ProofSetup.build_options) tc project plan keys toolchain_key jobs
-      {upload, keep_specs, local_resumable, forced, skip, defer, publish, ledger, named_targets} =
+      {upload, keep_specs, local_resumable, forced, submit, skip, defer, publish, ledger, named_targets} =
   let
     val root = Base.project_artifact_root project
     val {hash = hash_file, recorded} = export_file_hash (scratch_input_seed root)
@@ -891,12 +891,15 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
       TheoryActions.force_node options project node orelse
       ProofSetup.trace_steps (TheoryActions.checkpoint_policy_for_node options project node) orelse
       List.exists (fn key => key = #input_key action) forced
+    (* SUBMIT's theories go to the batch, unforced, even when cached. *)
+    fun must_run (node, action) =
+      is_forced (node, action) orelse List.exists (fn key => key = #input_key action) submit
     (* A check-only theory's verdict comes from its outputs, a pass this
        build has, or a worker: its parents may not be installed here yet,
        so a cache entry can't be checked against them (check_only_verdict). *)
     fun check_only (node, _) = TheoryActions.check_only_node options node
     fun local_blobs (node, action) =
-      if not local_resumable orelse is_forced (node, action) then NONE
+      if not local_resumable orelse must_run (node, action) then NONE
       else if check_only (node, action) andalso TheoryCache.checked_verdict (#input_key action) then SOME []
       else if
         (case Storage.current_metadata (TheoryCache.metadata_path project node) of
@@ -947,7 +950,7 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
     fun remote_check actions =
       Base.detail_time_phase "action_spec.export.remote_check" (fn () =>
         failing "checking remote cache" "theories" (fn remote => fn (node, action) =>
-                    not (is_forced (node, action)) andalso not (check_only (node, action)) andalso
+                    not (must_run (node, action)) andalso not (check_only (node, action)) andalso
                     remote_entry_satisfies remote options project plan node (#input_key action))
                 actions)
     (* Early cutoff aliases the entry of the theory's last build, so one
@@ -966,7 +969,7 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
         | NONE => false
     (* Settling runs without force, so a forced theory must not wait for it. *)
     val candidates =
-      if defer andalso not (List.exists is_forced actions) then List.filter cutoff_candidate unskipped
+      if defer andalso not (List.exists must_run actions) then List.filter cutoff_candidate unskipped
       else []
     (* The theories that may be deferred are checked last: one that depends
        on a theory the remote cache lacks waits for that theory's batch

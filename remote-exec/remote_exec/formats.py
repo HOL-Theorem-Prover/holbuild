@@ -37,6 +37,7 @@ INLINE_MAX_BLOBS = 4
 _INLINE_HEX = re.compile(rf"(?:[0-9a-f]{{2}}){{0,{INLINE_MAX_BYTES}}}")
 THEORY = re.compile(r"[^\s:]+:\S+")
 PHASE = re.compile(r"[a-z]+")
+DEPS_HEAP = re.compile(r"remote|staged|local|cold|unknown")
 MEMORY_CAUSE = re.compile(r"[a-z][a-z-]{0,31}")
 DETAIL_MAX = 500
 MAX_HOST_RANK = 1000
@@ -175,6 +176,9 @@ class Result:
     log_inline: bytes | None = None
     proof_attempt: str | None = None
     proof_source: ProofSource | None = None
+    # What the action's last HOL run started from, and the shared dependency heap's key, which holbuild adds.
+    deps_heap: str | None = None
+    heap_key: str | None = None
 
 
 def sanitize_detail(text: str) -> str:
@@ -414,4 +418,6 @@ def parse_result(text: str) -> Result:
         log_inline=_log_inline(fields["log-inline"], failure, log_sha256) if "log-inline" in fields else None,
         proof_attempt=proof_attempt,
         proof_source=_proof_source(fields, proof_attempt),
+        deps_heap=_optional_pattern(fields, "deps-heap", DEPS_HEAP),
+        heap_key=_optional_pattern(fields, "heap-key", SHA256),
     )

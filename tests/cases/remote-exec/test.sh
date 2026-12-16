@@ -263,6 +263,8 @@ assert all(a['action']['timings']['finished'] >= a['action']['timings']['started
 assert sum(a['action']['timings']['rebuilt'] for a in results)==2
 assert record['fleet_history_complete'] is False
 assert all(set(a['action'])=={'input_key','state','attempts'} for a in record['fleet_actions'] if a['observation']=='attempt')
+assert all(a['deps_heap']=='unknown' for a in record['fleet_actions'] if a['observation']=='attempt')
+assert all(a['deps_heap']=='cold' for a in results)
 assert record['local_outcomes']['built']==0
 assert record['local_outcomes']['restored_remote']==2
 PY
@@ -355,6 +357,7 @@ write_theories six
 touch "$state/fail"
 run failed-only 75 build --remote-exec "$coordinator" --remote-only BTheory
 require_grep "remote rx:ATheory: failed (proof)" "$tmpdir/failed-only.log"
+require_grep "holbuild: remote rx:ATheory: dependency heap unknown" "$tmpdir/failed-only.log"
 require_grep "remote execution: batch b7 failed: an action failed; remote workers finished 0 of 2 theories" "$tmpdir/failed-only.log"
 run failed 1 build --remote-exec "$coordinator" BTheory
 require_grep "could not fetch the failed theory's build log; building ATheory locally" "$tmpdir/failed.log"
@@ -1281,6 +1284,11 @@ log_sha=$(result_log_hash "$state/result-$b_key")
 require_grep "remote rxp:BTheory: cancelled (deadline: still running after 12 h)" "$tmpdir/deadline-only.log"
 require_grep "remote rxp:BTheory: failed (deadline), log /cas/$log_sha" "$tmpdir/deadline-only.log"
 require_grep "batch $batch failed: deadline: still running after 12 h" "$tmpdir/deadline-only.log"
+# The cancel's event names no heap; the stopped run's later result does.
+deps_heap=$(sed -n 's/^deps-heap=//p' "$state/result-$b_key")
+[[ -n "$deps_heap" && "$deps_heap" != unknown ]] || { cat "$state/result-$b_key" >&2; exit 1; }
+require_grep "remote rxp:BTheory: dependency heap unknown" "$tmpdir/deadline-only.log"
+require_grep "remote rxp:BTheory: dependency heap $deps_heap" "$tmpdir/deadline-only.log"
 [[ $(sha256sum < "$project/.holbuild/logs/current/rxp/BTheory/build.log" | cut -d' ' -f1) == "$log_sha" ]] ||
   { echo "the deadline-stopped theory's worker log was not restored" >&2; exit 1; }
 
@@ -3446,3 +3454,57 @@ for mark in automatic skip-checkpoints probe no-probe; do
   require_submit_probes "$state/requests.log" "$requests_before" "$expected"
   require_grep 'remote workers finished 1 of 1 theories' "$tmpdir/probe-$mark.log"
 done
+
+# --wait-for-heaps exits 0 only once each target theory's shared heap, which
+# its fleet result names, is restorable from the remote cache. A cached
+# target goes to the fleet too, so that its result names the heap.
+project=$tmpdir/heaps
+write_simple_project "$project" rxh
+write_heap_theories() {
+  write_action_theorem "$project" A bool a_thm 'simp[]'
+  write_action_theorem "$project" B A b_thm "$1"
+}
+b_result() {
+  local batch
+  batch=$(ls -t "$state"/b*.batch | head -n 1)
+  printf '%s\n' "$state/result-$(awk '$1 == "action" && $5 == "rxh:BTheory" { print $2 }' "$batch")"
+}
+write_heap_theories 'ACCEPT_TAC a_thm (* unshared *)'
+run heaps-local 1 build --remote-exec "$coordinator" --wait-for-heaps BTheory
+require_grep 'holbuild: --wait-for-heaps needs --remote-only' "$tmpdir/heaps-local.log"
+for flag in --detach "--attach b1"; do
+  # shellcheck disable=SC2086
+  run "heaps-${flag%% *}" 1 build --remote-exec "$coordinator" --remote-only --wait-for-heaps $flag BTheory
+  require_grep "wait-for-heaps confirms the heaps of the batch it submits: remove --detach or --attach" \
+    "$tmpdir/heaps-${flag%% *}.log"
+done
+run heaps-unshared 1 build --remote-exec "$coordinator" --remote-only --wait-for-heaps BTheory
+require_grep 'holbuild: BTheory: dependency heap not in the remote cache: no fleet run reported its key' \
+  "$tmpdir/heaps-unshared.log"
+touch "$state/share-heaps"
+run heaps-unpublished 1 build --remote-exec "$coordinator" --remote-only --wait-for-heaps BTheory
+require_grep '^status=cached$' "$(b_result)"
+require_grep 'holbuild: BTheory: dependency heap not in the remote cache: no heap entry (miss)' \
+  "$tmpdir/heaps-unpublished.log"
+write_heap_theories 'ACCEPT_TAC a_thm (* shared *)'
+run heaps-built 0 build --remote-exec "$coordinator" --remote-only --wait-for-heaps BTheory
+require_grep '^status=built$' "$(b_result)"
+heap_key=$(sed -n 's/^heap-key=//p' "$(b_result)")
+heap_entry=$remote_root/ac/$(exec_action_cache_key "$heap_key")
+require_grep '^holbuild-shared-heap-v1$' "$heap_entry"
+run heaps-cached 0 build --remote-exec "$coordinator" --remote-only \
+  --wait-for-heaps BTheory
+require_grep '^status=cached$' "$(b_result)"
+require_grep "^heap-key=$heap_key$" "$(b_result)"
+heap_blob=$(sed -n 's/^blob=\([0-9a-f]*\) heap$/\1/p' "$heap_entry")
+mv "$remote_root/cas/$heap_blob" "$tmpdir/heap-blob"
+run heaps-lost 1 build --remote-exec "$coordinator" --remote-only --wait-for-heaps BTheory
+require_grep "holbuild: BTheory: dependency heap not in the remote cache: blob $heap_blob is missing" \
+  "$tmpdir/heaps-lost.log"
+mv "$tmpdir/heap-blob" "$remote_root/cas/$heap_blob"
+# A failed theory's worker restored its dependencies from the shared heap.
+write_heap_theories 'NO_TAC (* broken *)'
+run heaps-failed 1 build --remote-exec "$coordinator" --remote-only BTheory
+require_grep '^deps-heap=remote$' "$(b_result)"
+require_grep 'holbuild: remote rxh:BTheory: dependency heap remote' "$tmpdir/heaps-failed.log"
+rm "$state/share-heaps"

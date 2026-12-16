@@ -186,6 +186,11 @@ fun theory_input_env {tools, scratch} =
 fun source_load_context policy_target start =
   (if policy_target then "target-" else "nontarget-") ^ start
 
+fun loads_deps_itself load_context = String.isSuffix "-cold" load_context
+
+(* Called with each HOL child's load context as its process starts. *)
+val on_child_launch = ref (fn (_ : string) => ())
+
 fun plain_file_name name =
   name <> "" andalso name <> "." andalso name <> ".." andalso
   CharVector.all (fn c => Char.isAlphaNum c orelse c = #"." orelse c = #"_" orelse c = #"-") name
@@ -219,13 +224,15 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
     (* The child is the only one this process admits meanwhile: a load
        ahead's driver starts none while its child runs. *)
     val before_run = admission_totals ()
+    val launch_context = ref ""
     (* Load-phase accounting includes launch preparation. *)
     fun on_start () =
       let val (_, wait) = admission_since before_run
       in
         observation := {started = SOME (started + wait), launched_at = SOME (Time.toMilliseconds (Time.now ())),
                         outcome = NONE};
-        HolbuildHolSharedCache.note_hol_start ()
+        HolbuildHolSharedCache.note_hol_start ();
+        !on_child_launch (!launch_context)
       end
     fun record_admission () =
       let val (count, ms) = admission_since before_run
@@ -236,6 +243,7 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
     fun argv () =
       let
         val (load_context, context, files) = prepare ()
+        val _ = launch_context := load_context
         val failure_env = "HOLBUILD_EARLY_FAILURE"
         val clear_failure =
           if isSome ready orelse not (isSome (OS.Process.getEnv failure_env)) then []

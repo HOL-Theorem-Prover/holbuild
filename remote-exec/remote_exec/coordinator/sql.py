@@ -71,7 +71,8 @@ RELEASABLE_BATCH = sa.text(RELEASABLE.format(batch=" AND a.batch_id = :batch_id"
 # The actions of a batch written by transactions numbered :since or later; see Coordinator.changes.
 ACTION_COLUMNS = """input_key, theory, state, tier, attempts, interruptions, last_failure, log_sha256, failure_detail,
        last_claimed_at, finished_at, worker, CAST(timings AS text) AS timings, encode(display_log, 'hex') AS log_inline,
-       display_timings ->> 'proof_attempt' AS proof_attempt"""
+       display_timings ->> 'proof_attempt' AS proof_attempt,
+       display_timings ->> 'deps_heap' AS deps_heap, display_timings ->> 'heap_key' AS heap_key"""
 CHANGED_ACTIONS = sa.text(f"""
 SELECT {ACTION_COLUMNS}
 FROM actions
@@ -663,9 +664,10 @@ MAKE_READY = (
 # Coordinator._finish_peers.
 FINISH_PEERS = sa.text("""
 UPDATE actions SET state = 'done', log_sha256 = u.log, last_failure = NULL, failure_detail = NULL, display_log = NULL,
-    display_timings = CASE WHEN u.proof_attempt IS NULL THEN display_timings - 'proof_attempt'
-        ELSE coalesce(display_timings, '{}'::jsonb) || jsonb_build_object('proof_attempt', u.proof_attempt) END
-FROM unnest(CAST(:keys AS text[]), CAST(:logs AS text[]), CAST(:proof_attempts AS text[])) AS u(input_key, log, proof_attempt)
+    display_timings = (coalesce(display_timings, '{}'::jsonb) - 'proof_attempt' - 'deps_heap' - 'heap_key')
+        || jsonb_strip_nulls(jsonb_build_object('proof_attempt', u.proof_attempt, 'heap_key', u.heap_key))
+FROM unnest(CAST(:keys AS text[]), CAST(:logs AS text[]), CAST(:proof_attempts AS text[]), CAST(:heap_keys AS text[]))
+    AS u(input_key, log, proof_attempt, heap_key)
 WHERE actions.batch_id = :batch_id AND actions.input_key = u.input_key AND actions.state IN ('waiting', 'ready')
 RETURNING actions.input_key
 """)
@@ -674,14 +676,21 @@ COMPLETE_ACTION = sa.text("""
 UPDATE actions SET
     log_sha256 = CASE WHEN CAST(:failed AS boolean) THEN COALESCE(:log, log_sha256) ELSE :log END,
     last_failure = :failure, failure_detail = :detail,
-    timings = CAST(CAST(:timings AS text) AS jsonb), finished_at = now(), display_log = :log_inline
+    timings = CAST(CAST(:timings AS text) AS jsonb), finished_at = now(), display_log = :log_inline,
+    display_timings = (coalesce(display_timings, '{}'::jsonb) - 'deps_heap' - 'heap_key') || jsonb_strip_nulls(
+        jsonb_build_object('deps_heap', CAST(:deps_heap AS text), 'heap_key', CAST(:heap_key AS text)))
 WHERE batch_id = :batch_id AND input_key = :input_key
 """)
 
 KEEP_REVOKED_LOG = sa.text("""
 UPDATE actions SET log_sha256 = COALESCE(:log, log_sha256),
     display_log = CASE WHEN :log IS NULL THEN display_log END,
-    display_timings = CASE WHEN :log IS NULL THEN display_timings ELSE display_timings - 'proof_attempt' END
+    timings = CASE WHEN state = 'cancelled' THEN CAST(CAST(:timings AS text) AS jsonb) ELSE timings END,
+    display_timings = CASE WHEN state = 'cancelled' THEN
+        (coalesce(CASE WHEN :log IS NULL THEN display_timings ELSE display_timings - 'proof_attempt' END, '{}'::jsonb)
+            - 'deps_heap' - 'heap_key')
+        || jsonb_strip_nulls(jsonb_build_object('deps_heap', CAST(:deps_heap AS text), 'heap_key', CAST(:heap_key AS text)))
+        WHEN :log IS NULL THEN display_timings ELSE display_timings - 'proof_attempt' END
 WHERE batch_id = :batch_id AND input_key = :input_key AND spec_sha256 = :spec
 """)
 

@@ -193,7 +193,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               | NONE => false
     fun validate_preloaded restored =
       case !saved_preload of
-          NONE => ()
+          NONE => false
         | SOME {states, deps, run, ...} =>
             let
               val required =
@@ -204,8 +204,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                          (case required of NONE => false
                            | SOME needed => List.all (fn state => List.exists (fn got => got = state) restored) needed)
             in
-              if keep then (discard_unselected states restored; Actions.set_preloaded_child (SOME run))
-              else discard_preloaded restored
+              if keep then (discard_unselected states restored; Actions.set_preloaded_child (SOME run); true)
+              else (discard_preloaded restored; false)
             end
     fun stop_early_scan () =
       case !early_scan of
@@ -346,6 +346,16 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     val heap_key_inputs =
       ref (NONE : {deps_key : string, deps_output : string option, preload : string, skipped : int,
                    rest : string} option)
+    (* The result's heap-key=, the shared heap key of the action's
+       dependency context, and its deps-heap=, decided as each HOL child
+       launches: cold when it loads its dependencies itself, else where a
+       restore or the host's verified preload placed its saved state. *)
+    val result_heap_key = ref (NONE : string option)
+    val deps_heap_start = ref (NONE : string option)
+    val launched_deps_heap = ref (NONE : string option)
+    val _ = Cache.on_child_launch := (fn context =>
+      launched_deps_heap :=
+        SOME (if Cache.loads_deps_itself context then "cold" else Option.getOpt (!deps_heap_start, "unknown")))
     fun note_heap_key_inputs tc (spec : Inputs.action_spec) (cutoff : Run.early_cutoff option) (action : Base.theory_action) =
       let val {preload, rest} = Shared.shared_heap_key_parts tc root action
       in
@@ -641,7 +651,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
              peak = !peak, log = log, log_inline = inline_log_hex failure log log_path, log_error = !log_error,
              fallback = !fallback, pending = pending,
              proof = Option.mapPartial (fn _ => !Base.proof_source) log,
-             proof_attempt = attempt_id}
+             proof_attempt = attempt_id, heap_key = !result_heap_key,
+             deps_heap = !launched_deps_heap}
       in
         (case failure of
              SOME (_, msg) => HolbuildStatus.message_stderr ("holbuild: exec-action failed: " ^ msg ^ "\n")
@@ -880,6 +891,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                         let val (chosen, start) = predict (#source_file action)
                         in
                           choice := SOME chosen;
+                          (* It launches from this host's saved state, before the restore that keeps it. *)
+                          deps_heap_start := SOME "local";
                           (Cache.source_load_context (ProofSetup.checkpoint_target_enabled (Inputs.spec_policy spec)) start, Cache.HolState chosen, files)
                         end
                       fun child_time (started, ended) =
@@ -1072,6 +1085,11 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                   (SOME identity, SOME cone) => if !cancelled then () else retain identity cone
                 | _ => ())
              handle e => Base.warn ("could not retain cached checked states: " ^ General.exnMessage e));
+            if share_heaps andalso ProofSetup.checkpoint_enabled (Inputs.spec_policy spec) then
+              result_heap_key :=
+                SOME (Shared.shared_heap_key tc root (Inputs.spec_theory_action root spec (Run.cutoff_context spec cutoff)))
+                handle e => Base.warn ("could not compute the shared heap key: " ^ General.exnMessage e)
+            else ();
             "cached"
           end
       in
@@ -1335,6 +1353,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               else
                 SOME (Shared.shared_context deps_heap_only checkout cache checkpoint_root tc root policy action checkpoints)
                 handle e => (Base.warn ("not sharing heaps: " ^ General.exnMessage e); NONE)
+            val _ = result_heap_key := Option.map #heap_key shared
             val marked = ProofSetup.probe_points_enabled policy
             val marked_check_only = ProofSetup.checks_only policy andalso marked
             val retains_checked = marked andalso isSome cutoff andalso not (isSome ahead)
@@ -1385,7 +1404,11 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                         | NONE => restored
                     end
                 | _ => Shared.nothing_restored
-            val _ = validate_preloaded (#files restored)
+            val _ = deps_heap_start :=
+              (if validate_preloaded (#files restored) orelse Option.isSome placed then SOME "local"
+               else if #staged restored then SOME "staged"
+               else if not (null (#files restored)) then SOME "remote"
+               else NONE)
             fun deps_link () = SOME (Posix.FileSys.readlink deps_loaded) handle OS.SysErr _ => NONE
             val restored_deps =
               if retains_checked andalso ProofSetup.deps_checkpoint_exists deps_loaded (#deps_key action)

@@ -617,7 +617,7 @@ STATEMENTS = [
     Statement("SELECT ahead_cap, max_heap_mb FROM batches", lambda f: {"id": f.fresh}, 100),
     Statement(
         sql.FINISH_PEERS,
-        lambda f: {"logs": ["log"], "proof_attempts": [None], "batch_id": f.steady, "keys": f.steady_arrival.keys("ready")[:1]},
+        lambda f: {"logs": ["log"], "proof_attempts": [None], "heap_keys": [None], "batch_id": f.steady, "keys": f.steady_arrival.keys("ready")[:1]},
         11_000,
     ),
     Statement(sql.RENEW_LEASE,
@@ -630,7 +630,7 @@ STATEMENTS = [
     Statement("DELETE FROM leases WHERE attempt_token = :token RETURNING input_key", lambda f: {"token": f.token}, 100),
     Statement(
         sql.KEEP_REVOKED_LOG,
-        lambda f: {**lease(f), "log": "b" * 64, "spec": "s"},
+        lambda f: {**lease(f), "log": "b" * 64, "spec": "s", "timings": None, "deps_heap": None, "heap_key": None},
         10_000,
     ),
     Statement(
@@ -642,7 +642,7 @@ STATEMENTS = [
     Statement(
         sql.COMPLETE_ACTION,
         lambda f: {**lease(f), "failed": False, "log": "log", "failure": None, "detail": None, "timings": json.dumps({"total": 1.0}),
-                   "log_inline": None},
+                   "log_inline": None, "deps_heap": "remote", "heap_key": "d" * 64},
         10_000,
     ),
     Statement("UPDATE actions SET tier = 'high'", lease, 10_000),

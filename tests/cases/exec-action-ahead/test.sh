@@ -191,6 +191,8 @@ require_grep "ahead-parent names $key_A twice" "$tmpdir/twice.log"
 run_exec_action_in_worker_dir never "$spec_B" --ahead-parent "$key_A:$spec_A" --ahead-wait-seconds 3
 expect never 3 "status=failed" "failure=ahead-abandoned"
 require_grep 'did not arrive in time' "$tmpdir/never.log"
+# Its child had launched, loading its dependencies itself.
+require_grep '^deps-heap=cold$' "$tmpdir/never.result"
 
 # A late parent's source, which only loading ahead fetches, missing from the
 # cache gives the run up rather than reporting a missing input.

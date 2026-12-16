@@ -1041,6 +1041,7 @@ forget_local
 worker u-advance "$shared_url" "$shared" "$spec_u" --share-heaps
 expect_exec_action u-advance 1 "status=failed" "failure=proof"
 resumed u-advance "failed-prefix checkpoint in u2" "standalone failed_prefix checkpoint"
+require_grep '^deps-heap=remote$' "$tmpdir/u-advance.result"
 [[ "$(grep -cx "$standalone_key" "$tmpdir/control/no-cache-gets")" -ge 1 ]] || {
   echo "u-advance did not revalidate the standalone failed-prefix manifest" >&2; exit 1; }
 

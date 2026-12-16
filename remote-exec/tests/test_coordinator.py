@@ -1140,7 +1140,7 @@ async def test_the_copies_of_a_build_are_done_by_a_release_and_no_claim_takes_on
     monkeypatch.setattr(coordinator, "request_release", lambda batch_id=None: None)
 
     run_id = "0123456789ABCDEF"
-    await complete_built(http, cache, token, "a", proof_attempt=run_id)
+    await complete_built(http, cache, token, "a", proof_attempt=run_id, deps_heap="remote", heap_key="d" * 64)
     assert [await states(http, copy) for copy in copies] == [{"a": "ready", "c": "waiting"}] * 3
     assert await claim(http) is None
     await coordinator.release()
@@ -1148,6 +1148,7 @@ async def test_the_copies_of_a_build_are_done_by_a_release_and_no_claim_takes_on
     for copy in copies:
         a = next(action for action in (await batch(http, copy))["actions"] if action["theory"] == "pkg:a")
         assert (a["log_sha256"], a["proof_attempt"]) == ("a" * 64, run_id)
+        assert (a["heap_key"], a["deps_heap"]) == ("d" * 64, None)
     assert coordinator.peers_done == {}
 
 
@@ -3860,6 +3861,50 @@ async def test_a_worker_stopped_by_a_cancel_reports_the_log_of_the_action(http: 
     assert (action["state"], action["log_sha256"]) == ("cancelled", "b" * 64)
     assert (action["finished_at"], action["worker"]) == (None, "w1")
     assert (await batch(http, batch_id))["state"] == "cancelled"
+
+
+async def test_a_result_sets_the_deps_heap_and_heap_key_and_a_new_lease_clears_them(http: httpx.AsyncClient) -> None:
+    batch_id = await submit(http, ["a"])
+    first = await claim_named(http, "a")
+    record = result("a", "failed", "publish", deps_heap="remote", heap_key="d" * 64)
+    assert (await complete(http, first, record)).status_code == 200
+    action = (await batch(http, batch_id))["actions"][0]
+    assert (action["deps_heap"], action["heap_key"]) == ("remote", "d" * 64)
+
+    second = await claim_named(http, "a")
+    action = (await batch(http, batch_id))["actions"][0]
+    assert (action["state"], action["deps_heap"], action["heap_key"]) == ("running", None, None)
+    assert (await complete(http, second, result("a", "failed", "publish"))).status_code == 200
+    action = (await batch(http, batch_id))["actions"][0]
+    assert (action["deps_heap"], action["heap_key"]) == (None, None)
+
+    third = await claim_named(http, "a")
+    assert (await complete(http, third, result("a", "failed", "proof", deps_heap="cold"))).status_code == 200
+    async with http.stream("GET", f"/v1/batches/{batch_id}/events", headers=CLIENT) as response:
+        events = [json.loads(line) async for line in response.aiter_lines() if line]
+    assert [(e["deps_heap"], e["heap_key"]) for e in events if e["type"] == "action"] == [("cold", None)]
+
+
+async def test_a_revoked_result_keeps_its_timings_and_deps_heap_only_for_a_cancelled_action(
+    http: httpx.AsyncClient, remote_exec_engine: Any
+) -> None:
+    batch_id = await submit(http, ["a", "b"])
+    tokens = {name: await claim_named(http, name) for name in ("a", "b")}
+    await http.post(f"/v1/batches/{batch_id}/cancel", headers=CLIENT)
+    async with remote_exec_engine.begin() as connection:
+        await connection.execute(
+            sa.text("UPDATE actions SET state = 'failed' WHERE batch_id = :id AND input_key = :key"),
+            {"id": UUID(batch_id), "key": input_key("b")},
+        )
+    for name in ("a", "b"):
+        record = result(name, "failed", "unavailable", deps_heap="local", heap_key="d" * 64)
+        assert (await complete(http, tokens[name], record)).status_code == 200
+
+    actions = {a["theory"]: a for a in (await batch(http, batch_id))["actions"]}
+    assert [(a["state"], a["deps_heap"], a["heap_key"], a["timings"]) for a in (actions["pkg:a"], actions["pkg:b"])] == [
+        ("cancelled", "local", "d" * 64, {"wall": 10}),
+        ("failed", None, None, None),
+    ]
 
 
 async def test_a_report_for_another_action_on_a_revoked_lease_is_refused_and_keeps_the_lease(

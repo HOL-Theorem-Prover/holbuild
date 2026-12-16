@@ -197,7 +197,7 @@ fun command_text "build" =
     \      checkpoints are cached as if it were absent, so they must not depend on it.\n\
     \      Given more than once, HOLBUILD_SCRATCH_INPUT holds the paths in order,\n\
     \      separated by \":\".\n\
-    \  --remote-exec URL [--remote-only] [--priority N] [--speculative-loading[=N]]\n\
+    \  --remote-exec URL [--remote-only [--wait-for-heaps]] [--priority N] [--speculative-loading[=N]]\n\
     \      [--batch-deadline SECONDS] [--probe | --no-probe] [--detach | --attach BATCH-ID]\n\n\
     \With --remote-exec, theories the remote cache lacks and that aren't\n\
     \built here for their current inputs (except with --detach) are built\n\
@@ -209,6 +209,11 @@ fun command_text "build" =
     \--no-probe clears the mark. By default, holbuild marks the first wave\n\
     \of a followed build with checkpoints enabled. A replacement batch\n\
     \submitted by --attach defaults to --no-probe.\n\
+    \--wait-for-heaps exits 0 only once each target theory's shared\n\
+    \dependency heap is restorable from the remote cache: its entry and every\n\
+    \blob it names fetch, waiting up to 60 s for one still uploading. Cached\n\
+    \targets go to the fleet too, unforced, to name their heap. It refuses\n\
+    \--detach and --attach.\n\
     \--batch-deadline sends a positive number of whole seconds from the\n\
     \new batch's submission. Overrides HOLBUILD_BATCH_DEADLINE_SECONDS.\n\
     \Detached builds ignore the variable and reject this option.\n\

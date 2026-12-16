@@ -43,7 +43,7 @@ val theory_run_valued = [("--holdir", Nothing), ("--tactic-timeout", Words ["non
 fun command name : command =
   case name of
       "build" =>
-        {flags = ["--watch", "--dry-run", "--repl-on-failure", "--remote-only", "--detach",
+        {flags = ["--watch", "--dry-run", "--repl-on-failure", "--remote-only", "--wait-for-heaps", "--detach",
                   "--speculative-loading", "--probe", "--no-probe",
                   "--deny-unreachable", "--library-warnings"] @
                  build_cache_flags,
