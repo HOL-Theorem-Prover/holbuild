@@ -4,7 +4,7 @@ import asyncio
 import hashlib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
@@ -391,7 +391,60 @@ def make_host_report(
     )
 
 
-def configure_shadow_scaling(settings: Settings) -> None:
+@dataclass(frozen=True, slots=True)
+class Point:
+    batch: str
+    attempt: str
+    name: str = "point"
+    file: str = "a" * 64
+    deps: str = "b" * 64
+
+    def request(self, invocation: str, *, file: str | None = None, deps: str | None = None) -> str:
+        runtime = "e" * 64
+        key = f"holbuild-probe-points-v1\ndeps={self.deps}\nfile={self.file}\nruntime={runtime}\n"
+        family = "probe-" + hashlib.sha256(key.encode()).hexdigest()
+        return (
+            "holbuild-call-request-v1\n"
+            f"handle=holbuild probe-point\tfile={self.file}\tdeps={self.deps}\taction={input_key(self.name)}"
+            f"\tattempt=4EE47A86620A764F\tlease={self.attempt}\tstate=saved\tfamily={family}"
+            f"\truntime={runtime}\tpoint={self.file}\tgen={self.deps}\n"
+            f"file={self.file if file is None else file}\ndeps={self.deps if deps is None else deps}\n"
+            f"entry=Solver.enter\narguments={spec('arguments')}\ninvocation={invocation}\n"
+        )
+
+
+async def save_point(http: httpx.AsyncClient, cache: FakeCache, name: str, *, host: str | None = "saver") -> Point:
+    batch = await submit(http, [name])
+    report = asdict(make_host_report(host)) if host is not None else None
+    lease = await claim(http, worker="source-worker", host=report)
+    assert lease is not None
+    point = Point(batch, lease["attempt_token"], name)
+    await complete_built(
+        http,
+        cache,
+        point.attempt,
+        name,
+        log=spec("log"),
+        proof_attempt="4EE47A86620A764F",
+        proof_source=f"{point.file} {point.deps}",
+    )
+    if report is not None:
+        response = await http.post(
+            "/v1/work/report",
+            json={"tier": "standard", "worker": "source-worker", "host": report, "idle": True},
+            headers=WORKER,
+        )
+        assert response.status_code == 204
+    return point
+
+
+async def start_call(http: httpx.AsyncClient, request: str) -> str:
+    response = await http.post("/v1/calls", content=request, headers=CLIENT)
+    assert response.status_code == 201, response.text
+    return response.json()["call_id"]
+
+
+def configure_burst_scaling(settings: Settings) -> None:
     settings.max_burst_workers = 576
     settings.scale_up_free_workers = 96
     settings.scale_up_hold_s = 180

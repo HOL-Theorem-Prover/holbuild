@@ -60,6 +60,10 @@ fun project_hol_holdir acquire kernel_variant project =
       (HolbuildProject.resolved_hol_dependency_with resolution project)
   end
 
+fun acquire_toolchain remote_only jobs =
+  if remote_only then HolbuildHolSharedCache.require_ready_with_kernel
+  else HolbuildHolSharedCache.ensure_built_with_kernel jobs
+
 fun toolchain_using acquire kernel_variant maxheap : HolbuildToolchain.t =
   let
     val root = project_hol_holdir acquire kernel_variant (load ())
@@ -68,16 +72,20 @@ fun toolchain_using acquire kernel_variant maxheap : HolbuildToolchain.t =
     {holdir = root, maxheap = maxheap, kernel_variant = kernel_variant}
   end
 
-fun effective_toolchain kernel_variant holdir maxheap jobs =
+fun effective_toolchain acquire kernel_variant holdir maxheap =
   (reject_holdir holdir;
-   toolchain_using (HolbuildHolSharedCache.ensure_built_with_kernel jobs) kernel_variant maxheap)
+   toolchain_using acquire kernel_variant maxheap)
 
 fun command_kernel args =
   if List.exists (fn arg => arg = "--trknl") args then HolbuildHolToolchainConfig.TracingKernel
   else HolbuildHolToolchainConfig.StandardKernel
 
 fun toolchain_for_command holdir maxheap jobs args =
-  effective_toolchain (command_kernel args) holdir maxheap jobs
+  let
+    val remote_only = List.exists (fn arg => arg = "--remote-only") args
+  in
+    effective_toolchain (acquire_toolchain remote_only jobs) (command_kernel args) holdir maxheap
+  end
 
 fun call_toolchain holdir maxheap check_running : HolbuildToolchain.t =
   let
@@ -119,9 +127,10 @@ fun buildhol holdir jobs args =
     val remote_only = ref false
     val flags = HolbuildCliOptions.split_switches [("--remote-only", remote_only)] args
     val kernel = parse_kernel_variant "buildhol" flags
-    val acquire = if !remote_only then HolbuildHolSharedCache.require_ready_with_kernel
-                  else HolbuildHolSharedCache.ensure_built_with_kernel jobs
-  in print (project_hol_holdir acquire kernel (load_without_holdir holdir) ^ "\n") end
+  in
+    print (project_hol_holdir (acquire_toolchain (!remote_only) jobs) kernel
+             (load_without_holdir holdir) ^ "\n")
+  end
 
 fun reject_object_target target =
   if List.exists (fn suffix => String.isSuffix suffix target) [".uo", ".ui", ".dat", ".art"] then
@@ -220,17 +229,17 @@ fun with_load_stems index names body =
     else body (map #implementation stems)
   end
 
-fun prepare_source_index phase_prefix resolution project =
+fun prepare_source_index_observing observe phase_prefix resolution project =
   let
     val graph = time (phase_prefix ^ ".graph.resolve")
                   (fn () => HolbuildProjectGraph.resolve
                     {project = project, resolution = resolution})
     val scans = time (phase_prefix ^ ".policies.prevalidate")
-                  (fn () => HolbuildSourceIndex.prevalidate_graph graph)
+                  (fn () => HolbuildSourceIndex.prevalidate_graph observe graph)
     val preparation = time (phase_prefix ^ ".generators.prepare")
                         (fn () => HolbuildPackagePrepare.prepare graph)
     val discovery = time (phase_prefix ^ ".inventory.construct")
-                      (fn () => HolbuildSourceIndex.discover_prepared_with_inventories scans preparation)
+                      (fn () => HolbuildSourceIndex.discover_prepared_with_inventories observe scans preparation)
     val components = time (phase_prefix ^ ".components.load")
                        (fn () => HolbuildComponentProvider.load
                          HolbuildComponentProvider.LiveProvider
@@ -239,6 +248,9 @@ fun prepare_source_index phase_prefix resolution project =
     {index = HolbuildComponentProvider.sources components,
      components = components}
   end
+
+fun prepare_source_index phase_prefix resolution project =
+  prepare_source_index_observing (fn _ => ()) phase_prefix resolution project
 
 (* A reset invalidates any source index prepared before taking the lock. *)
 fun reset_extra_output_roots resolution project =

@@ -1051,6 +1051,120 @@ published cold-upload-fails failed
 require_grep 'shared-heap publish .* result=failed checkpoints=0$' "$tmpdir/cold-upload-fails.log"
 require_no_file "$marker"
 
+# A passing check that saved a new deps heap claims its upload before it
+# answers: a sibling claimed on its result waits for the heap rather than
+# building it, on the plain path and from a load ahead.  The claim is
+# released after a publish, after one that finds the heap published
+# meanwhile, and after one that fails, which ends the sibling's wait.
+claims() { grep -lx 'holbuild-shared-heap-claim-v1' "$tmpdir"/remote/ac/* | sort || true; }
+claim_gets() { grep -c "^GET /ac/${claim##*/}" "$tmpdir/server/requests.log" || true; }
+# cold_pass NAME THEORY N: NAME, a passing check of T whose ancestor THEORY
+# is new, held after its result with its claim taken; $spec becomes that
+# of U, a sibling of T with the same dependencies.
+cold_pass() {
+  local before heap_key
+  sed "s/^Theory A\$/Theory $2/" "$project/src/AScript.sml" > "$project/src/$2Script.sml"
+  ancestor=$2
+  write_t "$3"
+  sed -i "s/FAIL_TAC \"$3 failure\"/simp[]/" "$project/src/TScript.sml"
+  export_t "$1"
+  before=$(claims)
+  pause_env=HOLBUILD_TEST_DEFERRED_PAUSE start "$1" b1
+  grep -qx "status=built" "$tmpdir/$1.result" || { echo "$1 held its publish with no result" >&2; exit 1; }
+  claim=$(comm -13 <(echo "$before") <(claims))
+  [[ -n "$claim" && $(wc -l <<< "$claim") == 1 ]] || { echo "$1 answered with new claims '$claim'" >&2; exit 1; }
+  if grep -qx 'time=0' "$claim"; then echo "$1 answered with its claim released" >&2; exit 1; fi
+  heap_key=$(sed -n 's/^holbuild shared-heap lookup .* heap=\([^ ]*\) result=miss$/\1/p' "$tmpdir/$1.log")
+  [[ -n "$heap_key" ]] || { echo "$1 looked up no heap" >&2; cat "$tmpdir/$1.log" >&2; exit 1; }
+  heap_entry=$tmpdir/remote/ac/$(exec_action_cache_key "$heap_key")
+  sed 's/^Theory T$/Theory U/' "$project/src/TScript.sml" > "$project/src/UScript.sml"
+  theory=U export_t "$1-sibling"
+}
+# follow NAME PUBLISHER READS [OPTION...]: NAME, a check of $spec on host c
+# while PUBLISHER is held after its result.  Once NAME has read the claim
+# READS times and is held reading the heap's entry, PUBLISHER finishes,
+# then NAME goes on.  With $parent_entry set, the ancestor's entry is away
+# until NAME loads ahead of it.
+follow() {
+  local name=$1 publisher=$2 reads=$3 before pid
+  shift 3
+  before=$(claim_gets)
+  mount_slot c1
+  HOLBUILD_CACHE=$root "$real_bin" --remote-cache "$url" exec-action "$spec" --share-heaps --cache-limit-gb 1000 \
+    --result "$tmpdir/$name.result" "$@" > "$tmpdir/$name.log" 2>&1 &
+  pid=$!
+  action_pids+=("$pid")
+  if [[ -n ${parent_entry:-} ]]; then
+    wait_for_exec_action_marker "$root/action/.holbuild/ahead/waiting-${ancestor}Theory" "$pid" ||
+      { echo "$name did not load ahead" >&2; cat "$tmpdir/$name.log" >&2; exit 1; }
+    mv "$tmpdir/parent-entry" "$parent_entry"
+  fi
+  until [[ $(claim_gets) -ge $((before + reads)) ]]; do
+    kill -0 "$pid" 2>/dev/null || { echo "$name ended before reading the claim" >&2; cat "$tmpdir/$name.log" >&2; exit 1; }
+    sleep 0.01
+  done
+  rm -f "$control/action-get-count" "$control/action-get-release"
+  echo "${heap_entry##*/}" > "$control/action-get-key"
+  touch "$control/action-get-enable"
+  until [[ -s "$control/action-get-count" ]]; do
+    kill -0 "$pid" 2>/dev/null || { echo "$name ended without waiting" >&2; cat "$tmpdir/$name.log" >&2; exit 1; }
+    sleep 0.01
+  done
+  rm "$control/action-get-enable"
+  unmount_slot c1
+  finish "$publisher"
+  rm -f "$control/cas-put-status"
+  mount_slot c1
+  touch "$control/action-get-release"
+  set +e
+  wait "$pid"
+  worker_status=$?
+  set -e
+  reaped "$pid"
+  unmount_slot c1
+  rm "$control/action-get-key" "$control/action-get-count" "$control/action-get-release"
+}
+cold_pass cold-pass E 29
+follow cold-sibling cold-pass 1
+expect_exec_action cold-pass 0 "status=built"
+require_grep 'shared-heap publish .* result=published ' "$tmpdir/cold-pass.log"
+require_grep '^time=0$' "$claim"
+expect_exec_action cold-sibling 0 "status=built"
+require_grep 'shared-heap lookup .* result=wait-hit$' "$tmpdir/cold-sibling.log"
+require_grep 'shared-heap publish .* result=restored ' "$tmpdir/cold-sibling.log"
+
+cold_pass cold-pass-present F 30
+cp "$(grep -lx 'holbuild-shared-heap-v1' "$tmpdir"/remote/ac/* | head -n 1)" "$heap_entry"
+finish cold-pass-present
+expect_exec_action cold-pass-present 0 "status=built"
+require_grep 'shared-heap publish .* result=present ' "$tmpdir/cold-pass-present.log"
+require_grep '^time=0$' "$claim"
+
+# Its failed upload gives up at once, within the sibling's wait.
+HOLBUILD_TEST_CACHE_RETRY_DELAYS=0 cold_pass cold-pass-fails G 31
+printf '500\n' > "$control/cas-put-status"
+follow failed-sibling cold-pass-fails 1
+expect_exec_action cold-pass-fails 0 "status=built"
+require_grep 'shared-heap publish .* result=failed ' "$tmpdir/cold-pass-fails.log"
+require_grep '^time=0$' "$claim"
+expect_exec_action failed-sibling 0 "status=built"
+require_grep 'shared-heap lookup .* result=wait-miss$' "$tmpdir/failed-sibling.log"
+
+cold_pass cold-pass-ahead H 32
+parent_key=$(action_field "$tmpdir/batch-cold-pass-ahead.txt" abu:HTheory 2)
+parent_spec=$(action_field "$tmpdir/batch-cold-pass-ahead.txt" abu:HTheory 4)
+parent_entry=$tmpdir/remote/ac/$(exec_action_cache_key "$parent_key")
+mv "$parent_entry" "$tmpdir/parent-entry"
+follow ahead-sibling cold-pass-ahead 2 --ahead-parent "$parent_key:$parent_spec"
+parent_entry=
+expect_exec_action cold-pass-ahead 0 "status=built"
+expect_exec_action ahead-sibling 0 "status=built"
+require_grep 'shared-heap lookup .* result=claimed$' "$tmpdir/ahead-sibling.log"
+require_grep 'loading ahead found a build to reuse' "$tmpdir/ahead-sibling.log"
+require_grep 'shared-heap lookup .* result=wait-hit$' "$tmpdir/ahead-sibling.log"
+require_grep 'shared-heap publish .* result=restored ' "$tmpdir/ahead-sibling.log"
+ancestor=D
+
 # The marked worker's early result carries timings and handles while the
 # saved checkpoints are still waiting to upload.
 write_marked_t() {

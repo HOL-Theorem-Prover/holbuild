@@ -1,4 +1,13 @@
-structure HolbuildAnalysisProtocol =
+structure HolbuildAnalysisProtocol : sig
+  val analyser_format_version: string
+  val decode_proof_attrs: string -> (string * string list) list
+  val encode_proof_attrs: (string * string list) list -> string
+  val escape: string -> string
+  val join: string list -> string
+  val protocol_version: string
+  val split: string -> string list
+  val unescape: string -> string
+end =
 struct
 
 val protocol_version = "1"

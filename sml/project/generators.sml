@@ -1,4 +1,20 @@
-structure HolbuildGenerators =
+structure HolbuildGenerators : sig
+  exception Error of string
+  exception ErrorWithDebugArtifacts of
+     string * HolbuildStatus.debug_artifacts
+
+  val run_count: unit -> int
+  val run_selected: HolbuildProject.package -> string list -> unit
+  val settled_files:
+     {marked: bool} ->
+       (string -> HolbuildStatCache.ident -> string option) ->
+         HolbuildProject.package ->
+           {settled:
+             {files: (string * (HolbuildStatCache.ident * string)) list,
+               metadata: string * (HolbuildStatCache.ident * string)} list,
+             unsettled_outputs: string list}
+  val validate_package: HolbuildProject.package -> unit
+end =
 struct
 
 structure Path = OS.Path
@@ -171,6 +187,7 @@ fun verify_outputs package generator =
 (* How many generator commands this process has run: a planner that sees it
    move knows a generator may have rewritten a file it had already read. *)
 val runs = ref 0
+fun run_count () = !runs
 
 fun run_one package dep_results generator =
   let

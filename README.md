@@ -284,9 +284,15 @@ To build that HOL toolchain ahead of time, for example in CI, run:
 holbuild buildhol
 ```
 
-On a fleet client, `holbuild buildhol --remote-only` prints the path to a ready
-toolchain in the local cache. An absent or incomplete entry gives exit 75.
-Run `holbuild buildhol` in the same cache to prepare it.
+Commands using `--remote-only` require a ready toolchain in the local cache.
+If only the current analyser is missing, holbuild compiles it against the
+installed HOL sources without loading a HOL heap.
+If the entry is absent, available only as an archive, or incomplete, the
+command exits 75 without restoring the toolchain or testing its saved heap.
+Run `holbuild buildhol` with the same cache and project to prepare it.
+If the diagnostic identifies an entry with a missing heap, remove that entry
+before seeding.
+`holbuild buildhol --remote-only` prints the ready toolchain's path.
 An unusable Poly/ML installation or a cache lease error is a configuration
 error and exits 1.
 
@@ -459,7 +465,7 @@ holbuild context
 holbuild context --trknl
 holbuild execution-plan MyTheory:my_theorem
 holbuild plan --json MyTheory
-holbuild --holdir PATH run-theory --target MyTheory --input-key SHA256 --event-fd 1
+holbuild run-theory --target MyTheory --input-key SHA256 --event-fd 1
 holbuild check MyTheory OtherTheory:my_theorem
 holbuild check --fingerprint MyTheory OtherTheory
 holbuild check --with-fingerprints MyTheory:my_theorem
@@ -478,7 +484,9 @@ holbuild gc
 ```
 
 `run-theory` uses the local cache and requires the input key from the current
-`plan --json`. It sends newline-delimited JSON to `--event-fd`. In an
+`plan --json`. The matching HOL toolchain must already be ready in the cache.
+If supplied, `--holdir` must point to that toolchain.
+It sends newline-delimited JSON to `--event-fd`. In an
 ordinary run, a passing `verdict` arrives before HOL exports the theory.
 A pipelined run can stage an outline first. It sends the verdict after
 verifying the final parents and before installing the theory. Wait for
@@ -2868,14 +2876,14 @@ running and prints how to reattach, so a caller that stops a build at a time
 limit finds what the workers finished in the remote cache next time. With
 `--remote-only` it cancels a batch the coordinator won't stream, or an
 interrupted build's, the same way but then fails instead of building locally,
-and it never builds HOL or a theory
-locally: a HOL toolchain or a theory that doesn't restore from a cache is an
-error, unless the theory can be resubmitted, as above. Such a `--remote-only` build exits with status 75 (`EX_TEMPFAIL`),
+and never builds a theory locally. It requires a ready local HOL toolchain.
+A theory that cannot be restored from a cache is an error unless it can be
+resubmitted, as above. Such a `--remote-only` build exits with status 75 (`EX_TEMPFAIL`),
 whenever it stops where a build without `--remote-only` would go on locally,
 so that a caller can tell this from an error and build locally itself. An
 error on the command line or in the project, a batch someone cancelled, or an
-interrupt exits with status 1, though a HOL toolchain that doesn't restore is
-found first, before the command line is checked. With nothing to build remotely it says so and goes straight to the
+interrupt exits with status 1. An unready toolchain can be detected before all
+command arguments have been checked. With nothing to build remotely it says so and goes straight to the
 local build, which under `--remote-only` only restores. A build that includes a theory writing SML sources (see
 `holbuild_extra_outputs`) builds locally too, since those theories have to
 run before the rest of the build can be planned; with `--remote-only` it
@@ -3334,8 +3342,8 @@ It plans the project with `action-spec` under both binaries and lists the
 theories the published release can restore from the
 remote cache but the candidate can't. Pass the consumer's own build flags
 and targets (`--skip-proof-steps`, say), since they select the cache entries.
-Pass `--remote-only` to prevent a local HOL toolchain build: an uncached
-toolchain then exits 75. The inventory exits 1 only for lost restorable
+Pass `--remote-only` to require a ready local HOL toolchain. The inventory
+exits 1 only for lost restorable
 theories; command errors exit at least 2, preserving exit 75.
 If it lists any theory, the release is breaking: record that with a
 `Breaking-change:` trailer on a commit of the release before tagging (the

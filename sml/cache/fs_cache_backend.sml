@@ -284,6 +284,7 @@ fun manifest_bumps () = !bump_counts
 (* Beside commit.lock: a full flat locks directory must not stop publication. *)
 fun manifest_lock_path cache = Path.concat(action_locks_dir cache, "manifests.lock")
 fun manifest_generation_path cache = Path.concat(action_locks_dir cache, "manifests.generation")
+fun manifest_journal_path cache = Path.concat(action_locks_dir cache, "manifests.journal-v1")
 (* Held shared by a fleet worker while an older release that doesn't bump the generation runs. *)
 fun legacy_manifest_lock_path cache = Path.concat(action_locks_dir cache, "legacy-manifests.lock")
 
@@ -291,10 +292,14 @@ fun manifest_generation cache = SOME (read_text (manifest_generation_path cache)
 
 (* With no space for a new token, dropping the old one leaves readers unsettled. *)
 fun bump_generation cache =
-  let val path = manifest_generation_path cache
+  let
+    val path = manifest_generation_path cache
+    val generation = HolbuildTempPath.suffix ()
   in
-    HolbuildFileUtil.write_text_atomic path (HolbuildTempPath.suffix ())
-    handle e => (FS.remove path handle OS.SysErr (_, SOME err) => if err = Posix.Error.noent then () else raise e)
+    (HolbuildFileUtil.write_text_atomic path generation; SOME generation)
+    handle e =>
+      ((FS.remove path handle OS.SysErr (_, SOME err) => if err = Posix.Error.noent then () else raise e);
+       NONE)
   end
 
 fun test_gate variable =
@@ -314,20 +319,32 @@ fun with_manifest_lock cache f =
     handle e => (release (); raise e)
   end
 
-fun mutate_manifests cache cause f =
+fun mutate_manifests cache {cause, entry, bump} f =
   let
+    val current = manifest_generation cache
     fun increment [] = [(cause, 1)]
       | increment ((entry as (counted, n)) :: rest) =
           if counted = cause then (counted, n + 1) :: rest
           else entry :: increment rest
+    val next =
+      if bump then
+        let val generation = bump_generation cache
+        in
+          bump_counts := increment (!bump_counts);
+          test_gate "HOLBUILD_TEST_MANIFEST_BUMPED_GATE";
+          generation
+        end
+      else current
+    fun warn e =
+      HolbuildBoundedOutput.text (TextIO.stdErr,
+        "holbuild: warning: manifest journal append failed: " ^ General.exnMessage e ^ "\n")
   in
-    bump_generation cache;
-    bump_counts := increment (!bump_counts);
-    test_gate "HOLBUILD_TEST_MANIFEST_BUMPED_GATE";
-    f () before test_gate "HOLBUILD_TEST_MANIFEST_MUTATED_GATE"
+    (HolbuildManifestJournal.append (manifest_journal_path cache) {current = current, next = next, cause = cause, entry = entry}
+     handle e as IO.Io _ => warn e | e as OS.SysErr _ => warn e);
+    f () before (if bump then test_gate "HOLBUILD_TEST_MANIFEST_MUTATED_GATE" else ())
   end
 
-fun with_manifest_mutation cache cause f = with_manifest_lock cache (fn () => mutate_manifests cache cause f)
+fun with_manifest_mutation cache mutation f = with_manifest_lock cache (fn () => mutate_manifests cache mutation f)
 
 fun manifests_settled cache =
   Mutex.trylock manifest_mutex andalso
@@ -335,9 +352,11 @@ fun manifests_settled cache =
                      [manifest_lock_path cache, legacy_manifest_lock_path cache])
    before Mutex.unlock manifest_mutex)
 
-fun install_manifest cache {old, new} =
+fun install_manifest cache key {old, new} =
   (Posix.FileSys.link {old = old, new = new}; remove_file old)
-  handle OS.SysErr _ => with_manifest_mutation cache HolbuildCacheBackend.Replace (fn () => rename_replace {old = old, new = new})
+  handle OS.SysErr _ =>
+    with_manifest_mutation cache {cause = HolbuildCacheBackend.Replace, entry = HolbuildCacheBackend.Key key, bump = true}
+      (fn () => rename_replace {old = old, new = new})
 
 (* A worker inventory must start before the blob refresh or after the manifest
    rename, so it sees either a recent blob or the manifest's reference. *)
@@ -363,7 +382,7 @@ fun write_action_repair cache repair {key, text} =
     (HolbuildBoundedOutput.text (output, text);
      TextIO.closeOut output;
      with_shared_action_commit cache (fn () =>
-       (List.app (Option.app refresh o blob_token) (HolbuildKVCodec.lines text); install_manifest cache {old = tmp, new = path})))
+       (List.app (Option.app refresh o blob_token) (HolbuildKVCodec.lines text); install_manifest cache key {old = tmp, new = path})))
     handle e => (close_output (); remove_file tmp; raise e)
   end before add_growth cache manifest_growth_bytes
 
@@ -381,7 +400,8 @@ fun remove_action cache cause key =
   in
     if entry_present path then
       with_manifest_lock cache (fn () =>
-        if entry_present path then mutate_manifests cache cause (fn () => remove_file path)
+        if entry_present path then
+          mutate_manifests cache {cause = cause, entry = HolbuildCacheBackend.Key key, bump = true} (fn () => remove_file path)
         else ())
     else ()
   end

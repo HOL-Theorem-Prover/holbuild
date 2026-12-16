@@ -181,11 +181,12 @@ Invalid options give exit status 4.
 The output event names the manifest for the installed theory and includes
 cutoff metadata bound to that manifest. On a cache hit, the verdict has no
 probe handles and reports null for timings that require a HOL child.
-It requires
+The command uses the same cached HOL toolchain as
+.BR plan .
+A missing or incomplete toolchain gives exit status 3.
+The optional
 .BI \-\-holdir " PATH"
-naming the toolchain that
-.B plan
-uses; a missing or incomplete toolchain gives exit status 3.
+must name that toolchain's directory.
 The command runs offline, as with
 .BR \-\-offline :
 a dependency found only in a remote cache is missing, which gives exit status 3.
@@ -456,6 +457,14 @@ when the toolchain is built here.
 selects the tracing kernel.
 .B \-\-remote\-only
 prints the path to a ready local toolchain or exits 75.
+Every command using this option requires a ready local toolchain.
+If only the current analyser is missing, holbuild compiles it against the
+installed HOL sources without loading a HOL heap.
+To prepare one, run
+.B holbuild buildhol
+with the same project and cache.
+If the diagnostic identifies an entry with a missing heap, remove that entry
+before seeding.
 .TP
 .BI heap " NAME " [ \-\-remote\-exec " URL " [ \-\-remote\-only ]]
 Build a heap the manifest configures.
@@ -1557,9 +1566,9 @@ Built HOL toolchains and analysers.
 .
 .SH EXIT STATUS
 0 on success, 1 on failure, including interruption.
-75 when a
-.B \-\-remote\-only
-build or
+75 when the local toolchain is unready under
+.BR \-\-remote\-only ,
+or when a remote-only build or
 .B run\-action
 stopped where a local build would go on.
 .

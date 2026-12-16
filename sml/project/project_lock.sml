@@ -1,4 +1,12 @@
-structure HolbuildProjectLock =
+structure HolbuildProjectLock : sig
+  exception Error of string
+
+  val try_with_lock:
+     HolbuildProject.t -> string -> (unit -> 'a) -> 'a option
+  val with_lock: HolbuildProject.t -> string -> (unit -> 'a) -> 'a
+  val with_machine_plan:
+     HolbuildProject.t -> (unit -> 'a) -> ('a -> 'b) -> 'b
+end =
 struct
 
 structure Path = OS.Path

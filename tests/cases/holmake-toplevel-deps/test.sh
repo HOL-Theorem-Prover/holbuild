@@ -101,7 +101,7 @@ val _ = HolbuildHolSourceManifest.generate
    members_path = "$tmpdir/members",
    run_command = fn _ => {status = OS.Process.success, output = graph}};
 SML
-poly --script "$tmpdir/generate.sml" > "$tmpdir/generate.log" 2>&1
+"${HOLBUILD_POLY:-poly}" -q --error-exit --script "$tmpdir/generate.sml" > "$tmpdir/generate.log" 2>&1
 if grep -qx 'src/simp/src' "$tmpdir/members" || grep -q '"src/simp/src"' "$project/holproject.toml"; then
   echo 'included preloaded upto-hol directory in hol-source.manifest members' >&2
   exit 1

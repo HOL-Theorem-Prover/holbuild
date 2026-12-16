@@ -608,6 +608,13 @@ class _QueueRead:
     ready_calls: int
 
 
+@dataclass(frozen=True, slots=True)
+class _BurstDemandSample:
+    workers: int
+    blocked_warm: int
+    blocked_burst: int
+
+
 @dataclass(eq=False)
 class _CheckWakeRead:
     retired: set[tuple[UUID, str]] = field(default_factory=set)
@@ -696,7 +703,6 @@ class Coordinator:
         self.missing_inputs: dict[UUID, dict[str, list[str]]] = {}
         # Live burst slots sampled over the demand replay window, oldest first.
         self.live_slots: deque[tuple[datetime, int]] = deque()
-        self.shadow_demands: dict[tuple[datetime, int], int] = {}
         self.locality_index = LocalityIndex()
         self.holds = Holds()
         self.calls = CallCoordinator(
@@ -3725,6 +3731,20 @@ class Coordinator:
         self._refresh_check_wakes()
         self._wake_freed_room(host_id)
 
+    def _sample_burst_demand(self, read: _QueueRead, now: datetime) -> _BurstDemandSample:
+        warm, burst = self.hosts.quarantined_workers(lambda: now)
+        blocked = self.hosts.memory_blocked_workers(now, self.claiming.keys())
+        counts = read.counts
+        claimable = (
+            counts.claimable_standard
+            or counts.claimable_high
+            or read.ready_calls
+            or (counts.ready_run and counts.running_run < self.settings.run_slots)
+        )
+        blocked_burst = blocked.burst if claimable else 0
+        workers = self._burst_demand(counts, warm + blocked.warm, burst + blocked_burst)
+        return _BurstDemandSample(workers, blocked.warm, blocked_burst)
+
     def _burst_demand(self, counts: QueueCounts, unavailable_warm: int, unavailable_burst: int) -> int:
         """Exclude unavailable capacity while keeping the burst slots for running ahead work."""
         demand = burst_demand(
@@ -4936,12 +4956,10 @@ class Coordinator:
         """Unfinished actions, the burst target including current demand, recent hosts, and the last scale run."""
         async with self.engine.connect() as conn:
             samples = await self._burst_samples(conn, self.clock())
-            counts = (await self._read_counts(conn, sql.COUNT_UNFINISHED)).counts
+            read = await self._read_counts(conn, sql.COUNT_UNFINISHED)
         now = self.clock()
         self._forget_silent_hosts(now)
-        warm, burst = self.hosts.quarantined_workers(lambda: now)
-        blocked = self.hosts.memory_blocked_workers(now, self.claiming.keys())
-        samples.append((now, self._burst_demand(counts, warm + blocked.warm, burst)))
+        samples.append((now, self._sample_burst_demand(read, now).workers))
         desired = self._held_burst_target(samples, now)
         hosts = [
             HostStatus(
@@ -4954,7 +4972,7 @@ class Coordinator:
             for host_id, observation in self.hosts.reports.items()
         ]
         return QueueStatus(
-            counts,
+            read.counts,
             desired,
             sorted(hosts, key=lambda h: h.report.id),
             self._phase_totals(now),
@@ -5113,10 +5131,7 @@ class Coordinator:
                 now = self.clock()
                 await self._report_ready_starvation(conn, counts, now)
             self._forget_silent_hosts(now)
-            warm, burst = self.hosts.quarantined_workers(lambda: now)
-            blocked = self.hosts.memory_blocked_workers(now, self.claiming.keys())
-            warm += blocked.warm
-            demand = self._burst_demand(counts, warm, burst)
+            demand = self._sample_burst_demand(read, now)
             async with self.engine.begin() as conn:
                 await conn.execute(
                     sa.text(
@@ -5126,30 +5141,19 @@ class Coordinator:
                 )
                 await conn.execute(
                     sa.text("INSERT INTO burst_demand (at, workers) VALUES (:now, :workers)"),
-                    {"now": now, "workers": demand},
+                    {"now": now, "workers": demand.workers},
                 )
                 samples = await self._burst_samples(conn, now)
             desired = self._held_burst_target(samples, now)
             scale_cmd = self.settings.scale_cmd
             if scale_cmd is None:
                 return
-            claimable = (
-                counts.claimable_standard
-                or counts.claimable_high
-                or read.ready_calls
-                or (counts.ready_run and counts.running_run < self.settings.run_slots)
-            )
-            blocked_burst = blocked.burst if claimable else 0
-            shadow_demand = self._burst_demand(counts, warm, burst + blocked_burst) if blocked_burst else demand
-            shadow = self._shadow_burst_target(samples, now, demand, shadow_demand)
             scaling_logger.info(
-                "would-target=%d target=%d candidate-demand=%d demand=%d blocked-warm=%d blocked-burst=%d ready-standard=%d",
-                desired if shadow is None else shadow,
+                "target=%d demand=%d blocked-warm=%d blocked-burst=%d ready-standard=%d",
                 desired,
-                shadow_demand,
-                demand,
-                blocked.warm,
-                blocked_burst,
+                demand.workers,
+                demand.blocked_warm,
+                demand.blocked_burst,
                 counts.ready_standard,
             )
             last = self.scaler
@@ -5198,26 +5202,6 @@ class Coordinator:
         since = now - timedelta(seconds=self._burst_demand_history_s)
         while self.live_slots[0][0] < since:
             self.live_slots.popleft()
-        return self._replay_burst_target(samples, now)
-
-    def _shadow_burst_target(
-        self,
-        samples: list[tuple[datetime, int]],
-        now: datetime,
-        demand: int,
-        shadow_demand: int,
-    ) -> int | None:
-        # Use the durable live sample for any time this process did not observe.
-        since = now - timedelta(seconds=self._burst_demand_history_s)
-        self.shadow_demands = {sample: value for sample, value in self.shadow_demands.items() if sample[0] >= since}
-        if shadow_demand != demand:
-            self.shadow_demands[now, demand] = shadow_demand
-        if not self.shadow_demands:
-            return None
-        shadow = ((at, self.shadow_demands.get((at, workers), workers)) for at, workers in samples)
-        return self._replay_burst_target(shadow, now)
-
-    def _replay_burst_target(self, samples: Iterable[tuple[datetime, int]], now: datetime) -> int:
         return held_target(
             samples,
             now,

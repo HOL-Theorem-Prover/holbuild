@@ -1,5 +1,13 @@
 (* Uniform view of the constructors whose annotations changed in HOL. *)
-structure HolbuildTacticParseAdapter =
+structure HolbuildTacticParseAdapter : sig
+  datatype 'a view =
+      ByNode of 'a * 'a TacticParse.tac_expr
+    | SufficesByNode of 'a * 'a TacticParse.tac_expr
+    | Then1Node of 'a TacticParse.tac_expr
+    | Other of 'a TacticParse.tac_expr
+
+  val view: 'a TacticParse.tac_expr -> 'a view
+end =
 struct
   datatype 'a view =
       ByNode of 'a * 'a TacticParse.tac_expr

@@ -60,6 +60,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
        shared checkpoints, and anything left over, run after the result:
        DEFERRED. *)
     val deferred = ref (fn () => ())
+    val claim_heap = ref (fn () => ())
     val stage_failed = ref (fn (_ : string) => NONE : Diagnostics.pending_publication option)
     val drop_staged_heap = ref (fn () => ())
     val early_result = ref (NONE : (Inputs.action_failure * string) option)
@@ -273,6 +274,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       (empty_writable true; List.app Base.ensure_dir (checkpoint_root :: writable_dirs))
     fun discard_build () =
       (deferred := (fn () => ());
+       claim_heap := (fn () => ());
        stage_failed := (fn _ => NONE);
        tools_first := (fn () => ());
        write_modules := NONE;
@@ -459,6 +461,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       end
     val run_log = ref NONE
     val run_stream_log = ref NONE
+    val cone_diagnostics = ref ([] : string list)
     fun build_log () =
       case !run_log of
           SOME path => path
@@ -491,8 +494,6 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
          end)
       handle HolbuildRemoteCache.Unavailable msg => (log_unavailable := SOME msg; log_failed msg)
            | e => log_failed (General.exnMessage e)
-    fun upload_log () =
-      if !HolbuildActionSandbox.child_completed then upload_log_from false (build_log ()) else NONE
     fun log_failure_kind () =
       if Option.isSome (!log_unavailable) then Inputs.UnavailableFailure else Inputs.PublishFailure
     (* A marked action's log ends with its block of handles. *)
@@ -507,6 +508,26 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         handle e => (TextIO.closeOut out; raise e)
       end
       handle e => Base.warn ("could not write the action diagnostic: " ^ General.exnMessage e)
+    fun append_cone_diagnostics path = List.app (append_to_log path) (rev (!cone_diagnostics))
+    fun upload_cached_cone_diagnostics () =
+      (case rev (!cone_diagnostics) of
+           [] => NONE
+         | lines =>
+             let val path = Base.temp_near (OS.Path.concat (cache, "action-log"))
+             in
+               (HolbuildFileUtil.write_text path (String.concatWith "\n" lines ^ "\n");
+                upload_log_from false path) before Base.remove_file path
+               handle e => (Base.remove_file path; raise e)
+             end)
+      handle e => log_failed (General.exnMessage e)
+    fun upload_log () =
+      if !HolbuildActionSandbox.child_completed then
+        let val path = build_log ()
+        in
+          append_cone_diagnostics path;
+          upload_log_from false path
+        end
+      else NONE
     fun dependency_file (spec : Inputs.action_spec) name =
       let val base = OS.Path.base (OS.Path.file name)
       in List.exists (fn {stem, ...} => OS.Path.file stem = base) (#deps spec) end
@@ -800,16 +821,29 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val generation = Option.mapPartial (fn _ => Run.cone_generation cache) cone_record
         fun mark_cone_phase name = phases := (name, 1) :: !phases
         fun mark_cone_bundle () = Option.app (CacheMaintenance.note_cone_bundle cache) (#deps_bundle spec)
+        fun note_cone path event fields =
+          Option.app (fn bundle =>
+            let
+              val note = "holbuild: cone journal\t" ^
+                String.concatWith "\t" (event :: OS.Path.file path :: bundle ::
+                  IntInf.toString (Time.toNanoseconds (Time.now ())) :: fields)
+            in cone_diagnostics := note :: !cone_diagnostics end)
+            (#deps_bundle spec)
         val known_cone =
           case (cone_record, generation) of
               (SOME path, SOME settled) =>
                 (case Run.read_cone_record cache path settled of
                      Run.ConeRecorded cone => (mark_cone_bundle (); mark_cone_phase "conehit"; SOME cone)
-                   | Run.ConeStale => (mark_cone_phase "conestale"; NONE)
+                   | Run.ConeStale recorded =>
+                       (mark_cone_phase "conestale";
+                        note_cone path "stale" [String.toString recorded, String.toString settled];
+                        NONE)
                    | Run.ConeUnsettled => (mark_cone_phase "coneskip"; NONE)
-                   | Run.ConeAbsent => NONE)
+                   | Run.ConeAbsent => (mark_cone_phase "coneabsent"; NONE))
             | (SOME _, NONE) => (mark_cone_phase "coneskip"; NONE)
-            | _ => NONE
+            | _ =>
+                (if cone_records andalso light_hydrate then mark_cone_phase "conenopath" else ();
+                 NONE)
         (* The saved state starts loading once the source is in place: on a
            recorded cone, before the light hydrate's dependency walk. *)
         fun start_preload () =
@@ -925,18 +959,20 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                         (* Only from the host's own manifests, which the
                            generation covers. *)
                         val _ =
-                          case (cone_record, generation, cone, light) of
-                              (SOME path, SOME settled, SOME cone, SOME {hints, ...}) =>
-                                (* An empty base list is the probe's fallback, not the toolchain's. *)
-                                if not disk_manifest andalso Binarymap.numItems (hints ()) = 0 andalso
-                                   not (null (!base_loaded))
-                                then
-                                  (Actions.test_pause "HOLBUILD_TEST_CONE_WRITE_PAUSE";
-                                   if Run.write_cone_record cache path settled cone
-                                   then (mark_cone_bundle (); mark_cone_phase "conewrite")
-                                   else mark_cone_phase "coneskip")
-                                else ()
-                            | _ => ()
+                          Run.when_cone_record_writable
+                            {enabled = cone_records, path = cone_record, generation = generation, cone = cone,
+                             light = light, disk_manifest = disk_manifest, base_loaded = not (null (!base_loaded)),
+                             mark = mark_cone_phase}
+                            (fn path => fn settled => fn cone =>
+                              let
+                                val _ = Actions.test_pause "HOLBUILD_TEST_CONE_WRITE_PAUSE"
+                                val started = Time.toNanoseconds (Time.now ())
+                              in
+                                if Run.write_cone_record cache path settled cone
+                                then (mark_cone_bundle (); mark_cone_phase "conewrite";
+                                      note_cone path "write" [IntInf.toString started, String.toString settled])
+                                else mark_cone_phase "coneskip"
+                              end)
                       in
                         (cutoff, if disk_manifest then NONE
                                  else Option.map (fn {deps_key, ...} => (deps_key, snapshots)) cutoff)
@@ -1274,6 +1310,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         fun build_failure e =
           if not outlined then raise e else
             (deferred := (fn () => ());
+             claim_heap := (fn () => ());
              stage_failed := (fn _ => NONE);
              tools_first := (fn () => ());
              raise Inputs.ActionFailed (Inputs.AheadAbandoned, "built on an outline: " ^
@@ -1405,6 +1442,11 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                   | NONE => ())
                before Actions.drop_heap_snapshot ())
               handle e => (Actions.drop_heap_snapshot (); raise e)
+            fun claim_heap_upload () =
+              if !HolbuildActionSandbox.child_completed andalso ProofSetup.checkpoint_saves_enabled policy andalso
+                 ProofSetup.checkpoint_target_enabled policy andalso not marked_check_only
+              then Option.app (fn ctx => Shared.claim_heap_upload remote ctx restored) shared
+              else ()
             fun stage_shared attempt =
               if not (!HolbuildActionSandbox.child_completed andalso ProofSetup.checkpoint_saves_enabled policy) then NONE
               else
@@ -1470,6 +1512,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                     val capped = Checkpoints.file_size log > Position.fromInt Diagnostics.log_upload_limit
                     val _ = if capped then Diagnostics.write_truncated_log log snapshot else Base.copy_binary log snapshot
                     val _ = append_to_log snapshot ("holbuild: exec-action failed: " ^ msg)
+                    val _ = append_cone_diagnostics snapshot
                   in
                     if not (Checkpoints.file_exists ready) then () else
                       let
@@ -1615,6 +1658,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             finish_deps_heap_phases ();
             tools_first := (fn () => if !cancelled orelse ProofSetup.checks_only policy then ()
                                     else publish_tools (!HolbuildActionSandbox.child_completed));
+            claim_heap := claim_heap_upload;
             deferred :=
               (fn () =>
                  (if ProofSetup.checkpoint_target_enabled policy then publish_shared false Shared.PublishNow
@@ -1884,6 +1928,24 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           if Checkpoints.file_exists (marker "finishing") orelse child_done () then ()
           else (check_cancelled (); Scheduling.ahead_pause (); await_preload ())
         val arrived = ref ([] : string list)
+        val staged_manifests = ref (Binarymap.mkDict String.compare)
+        fun staged_cutoff () =
+          let
+            val resident_manifest = Inputs.resident_manifests root (Inputs.theory_spec_deps spec)
+                                      [Inputs.Resident.snapshot (!resident)]
+            fun known_manifest path =
+              case Binarymap.peek (!staged_manifests, path) of
+                  SOME staged =>
+                    SOME (LocalBuild.lines_of
+                            (Base.read_text (if Checkpoints.file_exists staged then staged
+                                             else Base.hfs_remapped_path staged)))
+                | NONE => resident_manifest path
+          in
+            Run.spec_early_cutoff_with
+              {dep_hashes = Run.dep_hashes_with hash_of hash_of,
+               skip_loaded = {base_loaded = !base_loaded, follow = true, known_manifest = known_manifest}}
+              root spec
+          end
         (* Restores the entry KEY of a late parent, its own or its outline's,
            in DIR: true if it records the parents the root has. *)
         fun restore_late dir ({target, stem, ...} : {target : string, stem : string, key : string}) key =
@@ -1931,6 +1993,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             record (base ^ ".dat") (Checkpoints.hol_dat_hash (staged ^ ".dat"));
             List.app (fn suffix => record (base ^ suffix) (Base.dependency_file_hash root (staged ^ suffix)))
               Inputs.Resident.hashed_suffixes;
+            (* The root can still hold the child's stand-ins. *)
+            List.app (fn suffix => staged_manifests := Binarymap.insert (!staged_manifests, base ^ suffix, staged ^ suffix))
+              [".ui", ".uo"];
             List.app copy [".dat", ".sig", ".sml", ".tr.gz"]
           end
         fun arrive_from dir ({stem, key, ...} : {target : string, stem : string, key : string}) =
@@ -2019,21 +2084,14 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                late
              handle e => (phases := ("finalswait", !finals_waited) :: !phases; raise e);
              phases := ("finalswait", !finals_waited) :: ("outlined", LargeInt.fromInt (length (!outlined))) :: !phases;
-             Run.spec_early_cutoff_with
-               {dep_hashes = Run.dep_hashes_with hash_of hash_of,
-                skip_loaded = {base_loaded = !base_loaded, follow = false, known_manifest = fn _ => NONE}}
-               root spec)
+             staged_cutoff ())
         fun continue_ahead () =
           let
             val cutoff =
               (wait_until (fn () => Checkpoints.file_exists (marker "base-loaded")) (Time.fromMilliseconds 50);
                Scheduling.publish_ahead_stand_ins marker stand_in late;
                wait_until poll Modules.ahead_poll_interval;
-               (* The late parents' manifests in the root are stand-ins. *)
-               Run.spec_early_cutoff_with
-                 {dep_hashes = Run.dep_hashes_with hash_of hash_of,
-                  skip_loaded = {base_loaded = !base_loaded, follow = false, known_manifest = fn _ => NONE}}
-                 root spec)
+               staged_cutoff ())
             val built_action =
               Inputs.spec_theory_action root spec (Run.cutoff_context spec cutoff)
             val _ = note_heap_key_inputs tc spec cutoff built_action
@@ -2054,18 +2112,19 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                                       (HolbuildRemoteCache.get_action remote pair_key))
                  | NONE => false)
             val heap_label = #package built_action ^ ":" ^ #logical built_action
-            val heap_hit =
-              not built andalso probes_shared andalso
-              (Option.isSome (Shared.read_heap_entry remote shared_key)
-               handle e as HolbuildRemoteCache.Unavailable _ =>
-                 (Shared.shared_heap_line "lookup" heap_label shared_key "unavailable"; raise e))
             (* Probed only when no build was found to reuse.  The line is
                the heap's: a failed prefix published without one is a miss.
+               A claimed heap is on its way: the plain build waits for it.
                On a hit the plain build that follows reports its own lookup. *)
-            val _ =
-              if probes_shared andalso not built then
-                Shared.shared_heap_line "lookup" heap_label shared_key (if heap_hit then "hit" else "miss")
-              else ()
+            val heap_lookup =
+              if built orelse not probes_shared then NONE
+              else SOME (if Option.isSome (Shared.read_heap_entry remote shared_key) then "hit"
+                         else if Shared.shared_heap_claimed remote shared_key then "claimed"
+                         else "miss")
+              handle e as HolbuildRemoteCache.Unavailable _ =>
+                (Shared.shared_heap_line "lookup" heap_label shared_key "unavailable"; raise e)
+            val _ = Option.app (Shared.shared_heap_line "lookup" heap_label shared_key) heap_lookup
+            val heap_hit = heap_lookup = SOME "hit" orelse heap_lookup = SOME "claimed"
             val hit =
               built orelse heap_hit orelse
               (probes_shared andalso not deps_heap_only andalso
@@ -2169,7 +2228,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           else if !uploaded_before_publication then !published_log
           else case !run_stream_log of
                    SOME result => SOME result
-                 | NONE => phase "log" upload_log
+                 | NONE => if status = "cached" andalso not (!HolbuildActionSandbox.child_completed)
+                           then phase "log" upload_cached_cone_diagnostics
+                           else phase "log" upload_log
         (* The share pause holds after log upload and before staging.
            Upload the log before checkpoints can trip the cache breaker.
            Interrupted actions report before sharing because the worker
@@ -2211,6 +2272,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val _ = Option.app record_checked_bytes (!marked_checkout)
         val _ = if Option.isSome failure orelse !cancelled then () else publish_tools_now ()
         val _ =
+          if reported orelse Option.isSome failure orelse !cancelled then ()
+          else !claim_heap () handle e => Base.warn ("could not claim the shared deps-loaded heap's upload: " ^ General.exnMessage e)
+        val _ =
           if Option.isSome (!early_result) then ()
           else (report_result {status = status, failure = failure, log = log, pending = pending,
                                early = false, log_path = build_log (), child_start = #started (observed_child ()),
@@ -2227,6 +2291,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         (* Tests pause pending uploads separately from other deferred work. *)
         val _ = Actions.test_pause (if Option.isSome pending then "HOLBUILD_TEST_PUBLISH_PAUSE" else "HOLBUILD_TEST_DEFERRED_PAUSE")
         val _ = publish_deferred ()
+        val _ = Shared.release_heap_claim remote
         val _ = !drop_staged_heap ()
         val _ =
           case (pending, result_file) of
@@ -2250,7 +2315,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val _ = phase "cap" (fn () => sweep checkpoint_root false)
         val (status, normal_failure) = attempt ()
         val (failure, pending) =
-          report_outcome status normal_failure handle e => (finish_checked false; raise e)
+          report_outcome status normal_failure
+          handle e => (finish_checked false; Shared.release_heap_claim remote; raise e)
         val (t0, writer) = finish_publication pending
       in
         (failure, t0, writer)

@@ -1,7 +1,16 @@
 (* The names a user can give holbuild: commands, build targets, groups,
    theories and heaps.  Error suggestions and shell completion both take
    their candidates from here. *)
-structure HolbuildNames =
+structure HolbuildNames : sig
+  val command_names: string list
+  val group_tokens: HolbuildProject.package -> string list
+  val heap_kind_name: HolbuildPackageDefinition.heap_kind -> string
+  val heap_names:
+     string -> HolbuildPackageDefinition.heap list -> string list
+  val is_theory_source: HolbuildSourceIndex.source -> bool
+  val target_names: HolbuildSourceIndex.source list -> string list
+  val theory_names: HolbuildSourceIndex.source list -> string list
+end =
 struct
 
 val command_names =

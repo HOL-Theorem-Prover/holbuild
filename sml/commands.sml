@@ -83,8 +83,7 @@ fun dispatch_with_options identity_context call_record
    Option.app HolbuildRemoteCacheConfig.set_url remote_cache;
    Option.app HolbuildRemoteCacheConfig.set_prefetch_concurrency prefetch_concurrency;
    if HolbuildHelp.handle_global args orelse HolbuildHelp.handle_command args then () else
-   (HolbuildHolSharedCache.restore_only := List.exists (fn arg => arg = "--remote-only") args;
-   case args of
+   (case args of
        (* Workers use this to check trust before a release's first action. *)
        ["sandbox-check"] => ignore (HolbuildActionSandbox.trusted_repositories ())
      | "plan" :: rest => Build.machine_plan_command json holdir maxheap jobs rest

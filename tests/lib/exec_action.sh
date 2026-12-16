@@ -117,3 +117,17 @@ exec_action_phase_ms() {
   phases=$(exec_action_phases "$1") && [[ -n "$phases" ]] || return 1
   sed -n "s/^$2:\([0-9]*\)\$/\1/p" <<< "$phases"
 }
+
+expect_equal_exec_action_phases() {
+  local left=$1 right=$2 phase actual expected
+  shift 2
+  for phase in "$@"; do
+    actual=$(exec_action_phase_ms "$left" "$phase") || actual=
+    expected=$(exec_action_phase_ms "$right" "$phase") || expected=
+    if [[ -z "$actual" || "$actual" != "$expected" ]]; then
+      echo "$phase differs: $left=${actual:-missing}, $right=${expected:-missing}" >&2
+      cat "$tmpdir/$left.result" "$tmpdir/$right.result" >&2
+      exit 1
+    fi
+  done
+}
