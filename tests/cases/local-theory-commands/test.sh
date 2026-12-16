@@ -207,6 +207,17 @@ reject_plan 'action policy references unknown target .*:MissingTheory' ParentThe
 cp "$tmp/valid-project.toml" holproject.toml
 cat >> holproject.toml <<'TOML'
 
+[actions.ParentTheory]
+deps = ["Missing"]
+TOML
+reject_plan 'unresolved action dependency Missing' ParentTheory
+sed 's/^members = .*/members = ["src", "missing-member"]/' "$tmp/valid-project.toml" > holproject.toml
+reject_plan 'member does not exist: .*missing-member' ParentTheory
+sed 's/^roots = .*/roots = ["src\/MissingScript.sml"]/' "$tmp/valid-project.toml" > holproject.toml
+reject_plan 'unknown build root: .*:src/MissingScript.sml' ParentTheory
+cp "$tmp/valid-project.toml" holproject.toml
+cat >> holproject.toml <<'TOML'
+
 [[generate]]
 name = "broken"
 deps = ["missing"]

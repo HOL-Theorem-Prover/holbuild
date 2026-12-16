@@ -863,8 +863,8 @@ fun reject_graph_unresolved (graph : resolved_dependency_graph) selected =
       case graph_values (#unresolved graph) node of
           [] => ()
         | {name, reason = DeclaredActionDependency, ...} :: _ =>
-            raise Error ("unresolved action dependency " ^ name ^ " in " ^
-                         package node ^ ":" ^ relative_path node)
+            raise HolbuildProject.Error ("unresolved action dependency " ^ name ^ " in " ^
+                                        package node ^ ":" ^ relative_path node)
         | {name, reason = ExtractedHoldepMention, ...} :: _ =>
             raise Error ("unknown theory " ^ name ^ " in " ^
                          package node ^ ":" ^ relative_path node ^

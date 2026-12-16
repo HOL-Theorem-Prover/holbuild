@@ -213,14 +213,16 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
     val _ = Base.ensure_parent log
     val _ = create_current_log_link log current_log
     val started = Time.toMilliseconds (Time.now ())
-    val _ = observation := {started = SOME started, outcome = NONE}
+    val _ = observation := unstarted_child
+    fun on_start () =
+      (observation := {started = SOME (Time.toMilliseconds (Time.now ())), outcome = NONE};
+       HolbuildHolSharedCache.note_hol_start ())
     (* The child is the only one this process admits meanwhile: a load
        ahead's driver starts none while its child runs. *)
     val before_run = admission_totals ()
-    fun start_at_admission () =
+    fun record_admission () =
       let val (count, ms) = admission_since before_run
       in
-        delay_child_start observation ms;
         hol_children_admitted := !hol_children_admitted + count;
         hol_children_admission_ms := !hol_children_admission_ms + ms
       end
@@ -246,12 +248,12 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
       end
     val status =
       (case HolbuildToolchain.run_scored_in_dir_to_file_prepared token on_lease
-              HolbuildHolSharedCache.note_hol_start [Base.statement_error_env ^ "=1"] (SOME oom_score) workdir argv log of
+              on_start [Base.statement_error_env ^ "=1"] (SOME oom_score) workdir argv log of
            SOME status => status
          | NONE => raise PreloadUnavailable)
-      before start_at_admission ()
+      before record_admission ()
       handle HolbuildToolchain.Error msg =>
-        (start_at_admission ();
+        (record_admission ();
          if HolbuildActionSandbox.active () andalso not (!HolbuildActionSandbox.child_completed) then
            raise HolbuildActionSandbox.Error msg
          else raise Base.Error msg)
