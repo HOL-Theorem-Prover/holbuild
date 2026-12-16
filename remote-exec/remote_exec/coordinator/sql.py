@@ -581,6 +581,8 @@ SELECT unleased.*, ended.attempt_token, ended.expired_at FROM unleased LEFT JOIN
 # by key (edges_parent), and the actions are matched by key: a join with edges was planned, for a batch
 # inserted since the last statistics, as a scan of all of its edges per descendant, tens of seconds under the
 # batch's lock.
+# The skip root may be reporting its own failed attempt. Only refund running ahead descendants.
+# The batch lock serializes ahead grants with the pre-update state read in RETURNING.
 SKIP_DESCENDANTS = sa.text("""
 WITH RECURSIVE blocked(input_key) AS (
     SELECT CAST(:key AS text)
@@ -589,9 +591,13 @@ WITH RECURSIVE blocked(input_key) AS (
         SELECT e.input_key FROM edges e WHERE e.batch_id = :id AND e.parent_key = p.input_key
     )) AS e(input_key)
 )
-UPDATE actions SET state = 'cancelled', last_failure = :reason, failure_detail = NULL
+UPDATE actions SET state = 'cancelled', last_failure = :reason, failure_detail = NULL,
+    attempts = attempts - CASE WHEN input_key <> :key AND state = 'running' AND ahead = 'ahead' THEN 1 ELSE 0 END
 WHERE batch_id = :id AND input_key = ANY(ARRAY(SELECT input_key FROM blocked))
-AND state IN ('waiting', 'ready', 'running') RETURNING input_key
+AND state IN ('waiting', 'ready', 'running')
+RETURNING input_key, CASE WHEN input_key <> :key AND ahead = 'ahead' THEN (
+    SELECT old.state FROM actions old WHERE old.batch_id = actions.batch_id AND old.input_key = actions.input_key
+) = 'running' ELSE false END AS refunded
 """)
 
 

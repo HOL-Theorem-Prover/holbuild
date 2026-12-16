@@ -56,6 +56,11 @@ fun generation inputs plumbing =
             (inputs :: Listsort.sort String.compare (List.filter read (Posix.ProcEnv.environ ())))))
   end
 
+fun matches_generation_inputs inputs plumbing =
+  case !config_ref of
+      SOME config => #generation config = generation inputs plumbing
+    | NONE => false
+
 fun load stage_dir =
   let
     val path = Option.map (fn dir => OS.Path.concat (dir, config_file)) stage_dir

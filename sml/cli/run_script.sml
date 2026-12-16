@@ -240,7 +240,8 @@ fun run_files check emit token input fetch_only held probe tc project planned re
         fun start () =
           ((case probe of
                 NONE => launch []
-              | SOME point => (HolbuildSavedPoint.wait check point; HolbuildSavedPoint.with_chain check point launch));
+              | SOME point => (HolbuildSavedPoint.wait check point;
+                               HolbuildSavedPoint.with_state check point (fn {chain, ...} => launch chain)));
            SOME ("done", 0))
           handle e as Inputs.ActionFailed (failure, _) =>
             if !wrote_streams then SOME ("failed", Inputs.failure_exit_code failure) else raise e
