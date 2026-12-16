@@ -461,4 +461,88 @@ then
   exit 1
 fi
 
+# --- a session restart clears cached state_ids of earlier theorems
+# An edit before a later theorem restarts the file session; hol_state_at on
+# the earlier theorem must rerun it on the fresh worker instead of sending
+# the old worker's state id (which is unknown or another theorem's state).
+restart_script=$project/src/Restart.sml
+cat > "$restart_script" <<'SML'
+open HolKernel Parse boolLib bossLib
+open arithmeticTheory
+val _ = new_theory "A";
+
+Theorem ADD_ZERO:
+  !n. n + 0 = n
+Proof
+  Induct >> simp[]
+QED
+
+(* before later *)
+Theorem LATER:
+  T
+Proof
+  simp[]
+QED
+
+val _ = export_theory();
+SML
+restart_add_line=$(awk '/^Theorem ADD_ZERO:/{t=NR} t && /Induct >> simp\[\]/{print NR; exit}' "$restart_script")
+test -n "$restart_add_line" || { echo "could not find ADD_ZERO line in restart script" >&2; cat -n "$restart_script" >&2; exit 1; }
+restart_answers=$tmpdir/restart.jsonl
+(
+  cd "$project" || exit 1
+  request '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
+  request '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+  request '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hol_check","arguments":{"file":"src/Restart.sml","theorem":"ADD_ZERO"}}}'
+  for _ in $(seq 1 600); do grep -qF '"id":2,' "$restart_answers" 2>/dev/null && break; sleep 0.1; done
+  sed -i 's/(\* before later \*)/(* changed before later *)/' "$restart_script"
+  request '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hol_check","arguments":{"file":"src/Restart.sml","theorem":"LATER"}}}'
+  for _ in $(seq 1 600); do grep -qF '"id":3,' "$restart_answers" 2>/dev/null && break; sleep 0.1; done
+  request "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"hol_state_at\",\"arguments\":{\"file\":\"src/Restart.sml\",\"line\":$restart_add_line}}}"
+  for _ in $(seq 1 600); do grep -qF '"id":4,' "$restart_answers" 2>/dev/null && break; sleep 0.1; done
+) | ( cd "$project" && exec "$HOLBUILD_BIN" mcp serve --set tools=file,search,build,session ) > "$restart_answers" 2> "$tmpdir/restart.err"
+
+if ! python3 - "$restart_answers" <<'PYRESTART'
+import json, sys
+
+answers = {}
+for raw in open(sys.argv[1]):
+    obj = json.loads(raw)
+    if "id" in obj:
+        answers[str(obj["id"])] = obj
+
+def result_json(rid):
+    res = answers[rid]["result"]
+    assert not res.get("isError"), res
+    return json.loads(res["content"][0]["text"])
+
+def concls(value):
+    out = []
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if k == "concl" and isinstance(v, str):
+                out.append(v)
+            else:
+                out.extend(concls(v))
+    elif isinstance(value, list):
+        for v in value:
+            out.extend(concls(v))
+    return out
+
+a = result_json("2")
+assert a["status"] == "proved", a
+b = result_json("3")
+assert b["status"] == "proved", b
+a = result_json("4")
+assert a.get("theorem", a.get("theorem_name")) == "ADD_ZERO", a
+cs = concls(a)
+assert any("n + 0 = n" in c for c in cs), cs
+PYRESTART
+then
+  echo "restart cache assertion failed" >&2
+  echo "--- server stderr:" >&2; tail -n 20 "$tmpdir/restart.err" >&2
+  echo "--- answers:" >&2; cat "$restart_answers" >&2
+  exit 1
+fi
+
 echo "mcp-file-tools: ok"

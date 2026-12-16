@@ -576,12 +576,21 @@ fun sync_tool args =
                      ("stamp", JSON.STRING now)]))
                 end)
 
-fun stop_session ({id, child, channel, ...} : session) =
+fun canonical_path path =
+  let val absolute = if OS.Path.isAbsolute path then path
+                     else OS.Path.concat (OS.FileSys.getDir (), path)
+  in (OS.FileSys.realPath absolute) handle _ => absolute end
+
+fun stop_session ({id, script, child, channel, ...} : session) =
   let
+    val is_file_session = List.exists (fn (_, sid) => sid = id) (!file_sessions)
     val _ = Process.close_channel channel
     val _ = Process.stop (child, 2000)
     val _ = sessions := List.filter (fn ({id = key, ...} : session) => key <> id) (!sessions)
     val _ = file_sessions := List.filter (fn (_, sid) => sid <> id) (!file_sessions)
+    val _ = if is_file_session
+            then HolbuildMcpFileStates.clear_file (canonical_path script)
+            else ()
   in () end
 
 fun release_tool args =
@@ -597,11 +606,6 @@ fun release_tool args =
                end)
 
 (* --- file tools: hol_check and hol_file_status -------------------------- *)
-
-fun canonical_path path =
-  let val absolute = if OS.Path.isAbsolute path then path
-                     else OS.Path.concat (OS.FileSys.getDir (), path)
-  in (OS.FileSys.realPath absolute) handle _ => absolute end
 
 fun result_error_text result =
   case Json.find "content" [result] of
@@ -666,41 +670,61 @@ fun line_col_of_offset text offset =
       else loop (i + 1) line (col + 1)
   in loop 0 1 1 end
 
-(* Add the failing leaf's tactic text and its 1-based line and column to the
-   failed object of a hol_check answer. *)
-fun enrich_failed text leaves fields =
+(* Add the failing step's tactic text or structural node label and its
+   1-based line and column to the failed object of a hol_check answer. Leaf
+   failures keep their tactic text; structural failures (select solve,
+   case-count mismatch, unsupported node) use the matching plan node, and
+   any unmatched failure falls back to the last leaf so the keys always
+   exist. *)
+fun enrich_failed text plan leaves fields =
   let
+    fun path_of ff =
+      case List.find (fn (k, _) => k = "path") ff of
+          SOME (_, JSON.STRING p) => SOME p
+        | _ => NONE
     fun leaf_of ff =
       let
         val by_path =
-          case List.find (fn (k, _) => k = "path") ff of
-              SOME (_, JSON.STRING p) =>
+          case path_of ff of
+              SOME p =>
                 List.find (fn (l : HolbuildMcpFileStates.leaf) => #path l = p) leaves
-            | _ => NONE
+            | NONE => NONE
         val by_index =
           case List.find (fn (k, _) => k = "index") ff of
               SOME (_, JSON.INT i) =>
                 List.find (fn (l : HolbuildMcpFileStates.leaf) => IntInf.fromInt (#index l) = i) leaves
             | _ => NONE
       in case by_path of SOME l => SOME l | NONE => by_index end
+    fun fallback () =
+      case List.rev leaves of
+          l :: _ => (#start l, #text l)
+        | [] => (#tactic_start plan, "")
+    fun position_text ff =
+      case leaf_of ff of
+          SOME l => (#start l, #text l)
+        | NONE =>
+            (case path_of ff of
+                 SOME p =>
+                   (case HolbuildMcpFileStates.node_span plan p of
+                        SOME span => (#start span, #text span)
+                      | NONE => fallback ())
+               | NONE => fallback ())
     fun add (key, value) =
       if key <> "failed" then (key, value)
       else
         (case value of
              JSON.OBJECT ff =>
-               (case leaf_of ff of
-                    NONE => (key, value)
-                  | SOME l =>
-                      let
-                        val (line, column) = line_col_of_offset text (#start l)
-                        val kept = List.filter (fn (k, _) =>
-                                     k <> "text" andalso k <> "line" andalso k <> "column") ff
-                      in
-                        (key, JSON.OBJECT (kept @
-                           [("text", JSON.STRING (#text l)),
-                            ("line", JSON.INT (IntInf.fromInt line)),
-                            ("column", JSON.INT (IntInf.fromInt column))]))
-                      end)
+               let
+                 val (offset, label) = position_text ff
+                 val (line, column) = line_col_of_offset text offset
+                 val kept = List.filter (fn (k, _) =>
+                              k <> "text" andalso k <> "line" andalso k <> "column") ff
+               in
+                 (key, JSON.OBJECT (kept @
+                    [("text", JSON.STRING label),
+                     ("line", JSON.INT (IntInf.fromInt line)),
+                     ("column", JSON.INT (IntInf.fromInt column))]))
+               end
            | _ => (key, value))
   in List.map add fields end
 
@@ -731,7 +755,7 @@ fun file_check_tool args =
                       val looked = HolbuildMcpFileStates.lookup {file = path, theorem = name, text = text, leaves = leaves}
                       fun answer_result fields cached =
                         let
-                          val enriched = enrich_failed text leaves fields
+                          val enriched = enrich_failed text {tactic_start = tactic_start, steps = steps} leaves fields
                           val full = JSON.OBJECT (enriched @ meta_fields (hash, cached))
                           val budget = #max_output_chars (!effective_config)
                           val limited = HolbuildMcpOutputLimit.answer budget full

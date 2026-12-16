@@ -183,6 +183,96 @@ fun flatten {tactic_start, steps} =
     #2 (go_list 0 [] 0 steps)
   end
 
+(* A structural plan node's span and readable label, found by its plan_json
+   path for failures that are not attributed to a flattened leaf. *)
+type node_span = {start : int, stop : int, kind : string, text : string}
+
+fun node_label step =
+  case step of
+      HolbuildProofIr.StepTactic {program, ...} => program
+    | HolbuildProofIr.StepList {program, ...} => program
+    | HolbuildProofIr.StepEach _ => "each"
+    | HolbuildProofIr.StepSelect {selector, mode, ...} =>
+        "select " ^ HolbuildProofIr.selector_text selector ^ " " ^ mode_text mode
+    | HolbuildProofIr.StepCases _ => "cases"
+    | HolbuildProofIr.StepChoice {label, ...} => "choice " ^ label
+    | HolbuildProofIr.StepRepeat _ => "repeat"
+    | HolbuildProofIr.StepTry _ => "try"
+
+fun nodes_of_plan {tactic_start, steps} =
+  let
+    fun node kind path start_pos end_pos text =
+      (path_text path,
+       {start = tactic_start + start_pos, stop = tactic_start + end_pos,
+        kind = kind, text = text} : node_span)
+    fun go_list i path k steps =
+      case steps of
+          [] => (i, [])
+        | step :: rest =>
+            let
+              val item_path = path @ [HolbuildProofIr.PathStep k]
+              val (i', entries) = go_one i item_path step
+              val (i'', rest_entries) = go_list i' path (k + 1) rest
+            in (i'', entries @ rest_entries) end
+    and go_one i path step =
+      case step of
+          HolbuildProofIr.StepTactic {start_pos, end_pos, program, ...} =>
+            (i + 1, [node "tactic" path start_pos end_pos program])
+        | HolbuildProofIr.StepList {start_pos, end_pos, program, ...} =>
+            (i + 1, [node "list-step" path start_pos end_pos program])
+        | HolbuildProofIr.StepSelect {start_pos, end_pos, body, ...} =>
+            let
+              val select_path = path @ [HolbuildProofIr.PathSelect]
+              val (j, entries) = go_list (i + 1) select_path 0 body
+              val self = node "select" select_path start_pos end_pos (node_label step)
+            in (j + 1, self :: entries) end
+        | HolbuildProofIr.StepEach {start_pos, end_pos, body, ...} =>
+            let
+              val body_path = path @ [HolbuildProofIr.PathEach 0]
+              val (j, entries) = go_list (i + 1) body_path 0 body
+              val self = node "each" body_path start_pos end_pos (node_label step)
+            in (j + 1, self :: entries) end
+        | HolbuildProofIr.StepCases {start_pos, end_pos, cases, ...} =>
+            let
+              fun loop _ j entries [] = (j, entries)
+                | loop n j entries (body :: rest) =
+                    let val (k, body_entries) =
+                          go_list (j + 1) (path @ [HolbuildProofIr.PathCase n]) 0 body
+                    in loop (n + 1) k (entries @ body_entries) rest end
+              val (j, entries) = loop 1 (i + 1) [] cases
+              val self = node "cases" path start_pos end_pos (node_label step)
+            in (j + 1, self :: entries) end
+        | HolbuildProofIr.StepChoice {start_pos, end_pos, alternatives, ...} =>
+            let
+              fun loop _ j entries [] = (j, entries)
+                | loop n j entries (body :: rest) =
+                    let val (k, body_entries) =
+                          go_list (j + 1) (path @ [HolbuildProofIr.PathAlternative n]) 0 body
+                    in loop (n + 1) k (entries @ body_entries) rest end
+              val (j, entries) = loop 1 (i + 1) [] alternatives
+              val self = node "choice" path start_pos end_pos (node_label step)
+            in (j + 1, self :: entries) end
+        | HolbuildProofIr.StepRepeat {start_pos, end_pos, body, ...} =>
+            let
+              val body_path = path @ [HolbuildProofIr.PathRepeat 0]
+              val (j, entries) = go_list (i + 1) body_path 0 body
+              val self = node "repeat" body_path start_pos end_pos (node_label step)
+            in (j + 1, self :: entries) end
+        | HolbuildProofIr.StepTry {start_pos, end_pos, body, ...} =>
+            let
+              val body_path = path @ [HolbuildProofIr.PathTry]
+              val (j, entries) = go_list (i + 1) body_path 0 body
+              val self = node "try" body_path start_pos end_pos (node_label step)
+            in (j + 1, self :: entries) end
+  in
+    #2 (go_list 0 [] 0 steps)
+  end
+
+fun node_span plan target =
+  case List.find (fn (path, _) => path = target) (nodes_of_plan plan) of
+      SOME (_, span) => SOME span
+    | NONE => NONE
+
 (* Pointer to the worker state before one leaf's tactic, attached to the
    script text it was positioned in. *)
 type state_ref =
@@ -268,6 +358,11 @@ type cache_entry =
 
 val cache : cache_entry list ref = ref []
 val cache_limit = 256
+
+(* A restarted or stopped file session has a fresh worker whose state ids
+   restart from zero, so every cached answer for that file is stale. *)
+fun clear_file file =
+  cache := List.filter (fn e => #file e <> file) (!cache)
 
 fun find_entry (file, theorem) =
   List.find (fn e => #file e = file andalso #theorem e = theorem) (!cache)
