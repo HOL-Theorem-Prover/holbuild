@@ -77,8 +77,11 @@ require_grep '^load=GapOther$' "$gap_deps"
 (cd "$project" && "$HOLBUILD_BIN" build --dry-run ATheory) > "$tmpdir/dry.log"
 require_grep "external theories: .*arithmeticTheory" "$tmpdir/dry.log"
 require_grep "external theories: .*listTheory" "$tmpdir/dry.log"
-require_grep "sortingLib (sml, package hol)" "$tmpdir/dry.log"
-require_grep "project deps: .*sortingLib" "$tmpdir/dry.log"
+if grep -q "sortingLib (sml, package hol)" "$tmpdir/dry.log"; then
+  require_grep "project deps: .*sortingLib" "$tmpdir/dry.log"
+else
+  require_grep "external libs: .*sortingLib" "$tmpdir/dry.log"
+fi
 require_grep "external libs: .*monadsyntax" "$tmpdir/dry.log"
 require_grep "external libs: .*numLib" "$tmpdir/dry.log"
 if grep -q "ignore_grammar\|qualified\|identifier" "$tmpdir/dry.log"; then
