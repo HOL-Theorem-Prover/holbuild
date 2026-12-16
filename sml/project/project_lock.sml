@@ -3,6 +3,7 @@ struct
 
 structure Path = OS.Path
 structure FS = OS.FileSys
+structure Lock = HolbuildFileLock
 
 exception Error of string
 
@@ -82,6 +83,20 @@ fun with_held_lock lock f =
      raise e)
 
 fun with_lock project command f = with_held_lock (acquire project command) f
+
+fun with_machine_plan project prepare run =
+  let
+    val path = project_lock_path project
+    val (lock, plan) = Lock.with_exclusive_path_wait {path = path ^ ".plan"} (fn () =>
+      let
+        val _ = Lock.remove_obsolete_lock_dir "project" path
+        val lock = Lock.acquire_shared_path_wait {path = path}
+      in
+        (lock, prepare ()) handle e => (HolbuildToolchain.cleanup_active_children (); Lock.release lock; raise e)
+      end)
+  in
+    (run plan before Lock.release lock) handle e => (Lock.release lock; raise e)
+  end
 
 (* NONE, without running f, while another process holds the lock. *)
 fun try_with_lock project command f =

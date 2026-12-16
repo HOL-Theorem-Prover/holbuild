@@ -719,14 +719,17 @@ for share in share-heaps share-deps-heap; do
   shared_bytes=$(stat -c %s "$shared_preload")
   [[ "$shared_bytes" -gt 0 && $(exec_action_phase_ms "$share" keptfilebytes) == "$shared_bytes" ]]
 
-  printf '(* Reuse with sharing off. *)\n' >> "$project/src/DScript.sml"
-  reused_spec=$(dependent_spec)
-  run_exec_action_worker "$share-reused" "$seed_cache" "$reused_spec" "$seed_cwd" --checkout shared-preload
-  expect_exec_action "$share-reused" 0 "status=built"
-  [[ $(exec_action_phase_ms "$share-reused" resdepsn) == 1 ]]
-  [[ $(exec_action_phase_ms "$share-reused" checkpointsaves) == 0 ]]
-  [[ $(exec_action_phase_ms "$share-reused" keptfilebytes) == "$shared_bytes" ]]
 done
+
+# The retained preload can be reused with sharing disabled, including when
+# the checkpoint store is on a separate filesystem.
+printf '(* Reuse with sharing off. *)\n' >> "$project/src/DScript.sml"
+reused_spec=$(dependent_spec)
+run_exec_action_worker shared-reused "$seed_cache" "$reused_spec" "$seed_cwd" --checkout shared-preload
+expect_exec_action shared-reused 0 "status=built"
+[[ $(exec_action_phase_ms shared-reused resdepsn) == 1 ]]
+[[ $(exec_action_phase_ms shared-reused checkpointsaves) == 0 ]]
+[[ $(exec_action_phase_ms shared-reused keptfilebytes) == "$shared_bytes" ]]
 
 # A standalone prefix written while using a shared heap is still discoverable.
 mv "$seed_cache" "$tmpdir/shared-prefix-seed-worker"

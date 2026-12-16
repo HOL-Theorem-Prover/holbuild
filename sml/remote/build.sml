@@ -191,7 +191,7 @@ fun build_input_keys tc project options plan key =
 
 fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_checkpoints, prepared_or_watch,
            planning_ahead, plan_dropped, pending_plan_write, last_plan_record, last_checkout, write_pending_plan,
-           plan_build_with, plan_after_source_owners, build_theory_locally, execute_build}
+           plan_build_with, plan_after_source_owners, build_theory_locally, execute_build, after_success}
           ({url, remote_only, detach, attach, priority, batch_deadline, speculative_loading, probe,
             resubmit_args} : request) =
   let
@@ -643,7 +643,8 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
           in
             HolbuildCommandSummary.observe_plan project actual;
             remote_build_plan arguments
-              {rebuilt = rebuilt, attach = if rebuilt then NONE else attach, fast = fast_batch, record_verdict = true}
+              {rebuilt = rebuilt, attach = if rebuilt then NONE else attach, fast = fast_batch, record_verdict = true};
+            after_success actual
           end
   end
   (* The fast path's batch stays registered until its follow starts: a

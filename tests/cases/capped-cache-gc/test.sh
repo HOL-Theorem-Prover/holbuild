@@ -488,6 +488,8 @@ with action_lock(keys[0]) as first_lock, action_lock(keys[1]) as second_lock:
     assert result.returncode == 0 and all(path.is_file() for path in manifests) and not younger.exists(), result
 
 before = generation.read_bytes()
+journal_path = locks / "manifests.journal-v1"
+journal_size = journal_path.stat().st_size if journal_path.exists() else 0
 with (locks / "manifests.lock").open("a+") as lock:
     fcntl.lockf(lock, fcntl.LOCK_EX)
     trace = cache / "sweep.trace"
@@ -530,4 +532,7 @@ with (locks / "manifests.lock").open("a+") as lock:
 
 assert not any(path.exists() for path in manifests)
 assert generation.read_bytes() != before
+journal = journal_path.read_bytes()[journal_size:].decode().splitlines()
+evicted = {parts[5] for line in journal if (parts := line.split("\t"))[4] == "evict"}
+assert evicted == set(keys), evicted
 PYTHON

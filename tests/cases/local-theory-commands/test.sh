@@ -1,0 +1,1146 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+HOLBUILD_BIN=$1
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=../../lib.sh
+source "$SCRIPT_DIR/../../lib.sh"
+
+tmp=$(make_temp_dir)
+trap 'cleanup_test_server "$tmp" "${server_pid:-}" "$?"' EXIT
+write_simple_project "$tmp/project" local-theory-commands
+link_hol_toolchain_cache "$tmp/cache"
+cd "$tmp/project"
+cat >> holproject.toml <<'TOML'
+roots = ["ChildTheory"]
+
+[build.groups.requested]
+include_globs = ["src/MiddleScript.sml"]
+TOML
+
+cat > src/SharedLib.sml <<'SML'
+fun holbuild_extra_deps (_ : string list) = ();
+val _ = holbuild_extra_deps ["../data/table"];
+structure SharedLib = struct fun identity x = x end
+SML
+cat > src/LocalLib.sml <<'SML'
+structure LocalLib = struct val identity = SharedLib.identity end
+SML
+mkdir -p data
+printf '%s\n' fixture > data/message
+printf '%s\n' library > data/table
+cat > src/ParentScript.sml <<'SML'
+fun holbuild_extra_deps (_ : string list) = ();
+val _ = holbuild_extra_deps ["../data/message"];
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "Parent";
+val _ = LocalLib.identity ();
+Definition parent_def:
+  parent = T
+End
+Theorem parent_true: parent
+Proof
+  simp[parent_def]
+QED
+val _ = export_theory ();
+SML
+cat > src/MiddleScript.sml <<'SML'
+open HolKernel Parse boolLib bossLib listRangeTheory;
+val _ = new_theory "Middle";
+val _ = ParentFacts.fact;
+Definition middle_def:
+  middle = parent
+End
+Theorem middle_true: middle
+Proof
+  simp[middle_def, ParentFacts.fact]
+QED
+val _ = export_theory ();
+SML
+cat > src/ParentFacts.sig <<'SML'
+signature ParentFacts = sig val fact : Thm.thm end
+SML
+cat > src/ParentFacts.sml <<'SML'
+structure ParentFacts :> ParentFacts = struct val fact = ParentTheory.parent_true end
+SML
+cat > src/ChildScript.sml <<'SML'
+open HolKernel Parse boolLib bossLib MiddleTheory;
+val _ = new_theory "Child";
+Theorem child_true: middle
+Proof
+  simp[middle_true]
+QED
+val _ = export_theory ();
+SML
+
+managed_holdir=$("$HOLBUILD_BIN" --cache-dir "$tmp/cache" buildhol | tail -n 1)
+"$HOLBUILD_BIN" --cache-dir "$tmp/cache" plan --holdir "$managed_holdir" --json --skip-checkpoints > "$tmp/plan.json"
+"$HOLBUILD_BIN" plan --json --cache-dir "$tmp/cache" --skip-checkpoints --tactic-timeout 25 @requested > "$tmp/timeout.json"
+"$HOLBUILD_BIN" plan --json --cache-dir "$tmp/cache" --tactic-timeout 0.000001 ParentTheory > "$tmp/tiny-timeout.json"
+plan() {
+  "$HOLBUILD_BIN" plan --json --cache-dir "$tmp/cache" --skip-checkpoints "$@"
+}
+plan --context 'hol:*' --load boolLib > "$tmp/toolchain.json"
+plan --context hol:bool --stage hol:list --stage Unavailable > "$tmp/no-stage.json"
+plan --context hol:bool --stage Middle --load ParentFacts --load boolLib > "$tmp/staged.json"
+plan --context hol:bool --context local-theory-commands:MiddleTheory \
+  --load local-theory-commands:ParentFacts > "$tmp/contexts.json"
+plan MiddleTheory ParentFacts > "$tmp/targets.json"
+plan --load ParentFacts > "$tmp/loaded.json"
+printf '\n(* A transitive input changed. *)\n' >> src/SharedLib.sml
+"$HOLBUILD_BIN" plan --json --cache-dir "$tmp/cache" --skip-checkpoints > "$tmp/changed.json"
+
+python3 - "$tmp" "$managed_holdir" <<'PY'
+import json
+from pathlib import Path
+import re
+import sys
+
+temp = Path(sys.argv[1])
+theories = sorted(path.stem for path in (Path(sys.argv[2]) / "sigobj").glob("*Theory.uo")
+                  if path.stem != "Theory")
+assert "boolTheory" in theories and "listTheory" in theories
+
+def plan(file):
+    lines = (temp / file).read_text().splitlines()
+    assert len(lines) == 1, lines
+    graph = json.loads(lines[0])
+    assert set(graph) == {"api_version", "minimum_version", "toolchain", "nodes"}
+    assert graph["api_version"] == 1
+    assert re.fullmatch(r"\d+\.\d+\.\d+", graph["minimum_version"])
+    toolchain = graph["toolchain"]
+    assert set(toolchain) == {"git", "rev", "kernel", "theory_key", "exact_key", "base_state", "theories"}
+    assert toolchain["theories"] == theories
+    for name in ("theory_key", "exact_key", "base_state"):
+        assert re.fullmatch(r"[0-9a-f]{64}", toolchain[name])
+    nodes = graph["nodes"]
+    for node in nodes:
+        assert set(node) == {"id", "stem", "input_key", "self_key", "deps_key",
+                             "run_contract", "target", "edges", "pipeline", "reuse", "sources", "extra_inputs"}
+        assert set(node["reuse"]) == {"proof_timeout", "extra_outputs", "require_trace"}
+        assert isinstance(node["pipeline"], bool) and isinstance(node["target"], bool)
+        assert all(0 <= index < len(nodes) for index in node["edges"])
+        for name in ("input_key", "self_key", "deps_key", "run_contract"):
+            assert re.fullmatch(r"[0-9a-f]{64}", node[name])
+        for entry in node["sources"] + node["extra_inputs"]:
+            assert re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])
+        for path in [node["stem"]] + [x["path"] for x in node["sources"] + node["extra_inputs"]]:
+            assert all(part not in ("", ".", "..") for part in path.split("/")), path
+    return {n["id"]: n for n in nodes}, nodes
+
+initial, order = plan("plan.json")
+assert plan("toolchain.json")[1] == plan("no-stage.json")[1] == []
+assert json.loads((temp / "toolchain.json").read_text())["toolchain"] == \
+       json.loads((temp / "plan.json").read_text())["toolchain"]
+ordinary_cone = plan("targets.json")[1]
+assert [node["id"] for node in ordinary_cone] == ["ParentTheory", "MiddleTheory"]
+assert plan("staged.json")[1] == plan("contexts.json")[1] == ordinary_cone
+assert [node["id"] for node in plan("loaded.json")[1]] == ["ParentTheory"]
+timeout, _ = plan("timeout.json")
+tiny_timeout, _ = plan("tiny-timeout.json")
+assert tiny_timeout["ParentTheory"]["reuse"]["proof_timeout"] == 0.000001
+changed, _ = plan("changed.json")
+assert initial["ParentTheory"]["self_key"] != changed["ParentTheory"]["self_key"]
+assert initial["ChildTheory"]["self_key"] != changed["ChildTheory"]["self_key"]
+assert initial["ParentTheory"]["run_contract"] != timeout["ParentTheory"]["run_contract"]
+assert {name for name, node in initial.items() if node["target"]} == {"ChildTheory"}
+assert {name for name, node in timeout.items() if node["target"]} == {"MiddleTheory"}
+assert timeout["ParentTheory"]["reuse"]["proof_timeout"] == 25
+assert [order[i]["id"] for i in initial["ChildTheory"]["edges"]] == ["MiddleTheory"]
+assert {x["path"] for x in initial["ParentTheory"]["sources"]} == {
+    "src/ParentScript.sml", "src/LocalLib.sml", "src/SharedLib.sml"}
+assert "listRangeTheory" not in initial
+assert initial["ParentTheory"]["extra_inputs"][0]["path"] == "data/message"
+assert {x["path"] for x in initial["ParentTheory"]["extra_inputs"]} == {"data/message", "data/table"}
+assert {x["path"] for x in initial["ChildTheory"]["extra_inputs"]} == {"data/table"}
+(temp / "parent-key").write_text(changed["ParentTheory"]["input_key"])
+(temp / "middle-key").write_text(changed["MiddleTheory"]["input_key"])
+PY
+
+for invalid in --scratch-input --tool-cache --max-heap; do
+  if "$HOLBUILD_BIN" plan --json "$invalid" 100 ParentTheory > "$tmp/rejected"; then
+    echo "plan accepted $invalid" >&2
+    exit 1
+  fi
+  test ! -s "$tmp/rejected"
+done
+
+reject_plan() {
+  local diagnostic=$1
+  shift
+  if plan "$@" > "$tmp/rejected" 2> "$tmp/rejected.log"; then
+    echo "plan accepted $*" >&2
+    exit 1
+  fi
+  test ! -s "$tmp/rejected"
+  require_grep "$diagnostic" "$tmp/rejected.log"
+}
+
+for selector in --context --load --stage; do
+  reject_plan "cannot combine positional targets" ParentTheory "$selector" Middle
+  reject_plan "requires a value" "$selector"
+done
+reject_plan "requires the single context hol:bool" --context 'hol:*' --stage Middle
+reject_plan "wrong:MiddleTheory is not a theory" --context wrong:MiddleTheory
+reject_plan "ParentFacts is not a theory" --context ParentFacts
+reject_plan "wrong:ParentFacts is not a loadable object" --load wrong:ParentFacts
+reject_plan "MiddleTheory is not a loadable object" --load MiddleTheory
+
+key=$(cat "$tmp/parent-key")
+"$HOLBUILD_BIN" run-theory --cache-dir "$tmp/cache" --skip-checkpoints \
+  --target ParentTheory --input-key "$key" --event-fd 1 > "$tmp/events" || { cat "$tmp/events" >&2; exit 1; }
+python3 - "$tmp" "$key" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+temp, key = Path(sys.argv[1]), sys.argv[2]
+events = [json.loads(line) for line in (temp / "events").read_text().splitlines()]
+assert events[-2]["type"] == "verdict" and events[-2]["ok"], events
+assert events[-2]["hol_start_ms"] is not None and events[-2]["proof_exec_us"] is None, events
+assert any(event["type"] == "deps_loaded" for event in events), events
+outputs = events[-1]
+assert outputs["type"] == "outputs" and outputs["input_key"] == key, events
+action = temp / "cache" / "actions" / key
+manifest = (action / "manifest").read_bytes()
+assert outputs["manifest_sha256"] == hashlib.sha256(manifest).hexdigest()
+assert outputs["cutoff"] == json.loads((action / "cutoff").read_bytes())
+PY
+
+# run-theory reads no remote cache: a parent only there is a missing input.
+start_remote_cache_server "$tmp/remote" "$tmp/server"
+mkdir -p "$tmp/remote/ac" "$tmp/remote/cas"
+python3 "$SCRIPT_DIR/../../fixtures/remote_cache_entry.py" "$tmp/cache" "$key" "$tmp/remote/cas" \
+  "$tmp/remote/ac/$(exec_action_cache_key "$key")"
+mkdir "$tmp/offline"
+cp holproject.toml "$tmp/offline/"
+cp -R src data "$tmp/offline/"
+link_hol_toolchain_cache "$tmp/offline-cache"
+rc=0
+(cd "$tmp/offline" && HOLBUILD_REMOTE_CACHE_URL=$remote_url "$HOLBUILD_BIN" run-theory --cache-dir "$tmp/offline-cache" \
+  --holdir "$managed_holdir" --skip-checkpoints --target MiddleTheory --input-key "$(cat "$tmp/middle-key")" \
+  --event-fd 1) > "$tmp/offline-events" || rc=$?
+[[ $rc == 3 ]] || { echo "run-theory with a parent only in the remote cache exited $rc" >&2; cat "$tmp/offline-events" >&2; exit 1; }
+require_grep "\"theory $key\"" "$tmp/offline-events"
+[[ ! -s "$request_log" ]] || { echo "run-theory contacted the remote cache:" >&2; cat "$request_log" >&2; exit 1; }
+
+# Test both publishers from source in separate build roots.
+mkdir "$tmp/ordinary"
+cp holproject.toml "$tmp/ordinary/"
+cp -R src data "$tmp/ordinary/"
+link_hol_toolchain_cache "$tmp/ordinary-cache"
+(cd "$tmp/ordinary" && "$HOLBUILD_BIN" --cache-dir "$tmp/ordinary-cache" build --skip-checkpoints ParentTheory)
+cmp "$tmp/cache/actions/$key/manifest" "$tmp/ordinary-cache/actions/$key/manifest"
+
+python3 - "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$tmp" "$managed_holdir" <<'PY'
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+bin_path, temp_path, holdir = sys.argv[1:]
+temp = Path(temp_path)
+cache = temp / "cache"
+has_modules = Path(holdir, "tools-poly/poly/theory_modules.ML").is_file()
+base = [bin_path, "--cache-dir", str(cache)]
+flags = ["--skip-checkpoints"]
+plan = {n["id"]: n for n in json.loads((temp / "changed.json").read_text())["nodes"]}
+keys = {name: node["input_key"] for name, node in plan.items()}
+parent = keys["ParentTheory"]
+middle = keys["MiddleTheory"]
+parent_action = cache / "actions" / parent
+manifest = (parent_action / "manifest").read_bytes()
+
+def args(target, key, *extra, selected_holdir=holdir):
+    run_flags = [] if "--probes-may-follow" in extra else flags
+    holdir_flags = [] if selected_holdir is None else ["--holdir", selected_holdir]
+    return [*base, "run-theory", *run_flags, *holdir_flags, "--target", target,
+            "--input-key", key, "--event-fd", "1", *extra]
+
+def run(target, key, *extra, expected=0, env=None, selected_holdir=holdir):
+    command = args(target, key, *extra, selected_holdir=selected_holdir)
+    result = subprocess.run(command, capture_output=True, text=True, timeout=30, env=env)
+    assert result.returncode == expected, (result.returncode, result.stdout, result.stderr)
+    return [json.loads(line) for line in result.stdout.splitlines()]
+
+# 4294967298 would narrow to descriptor 2 in a C int.
+result = subprocess.run(args("ParentTheory", parent, "--event-fd", "4294967298"), capture_output=True, text=True, timeout=15)
+assert result.returncode == 4 and not result.stdout and "invalid --event-fd" in result.stderr, result
+mismatch, = run("ParentTheory", parent, selected_holdir=str(temp), expected=4)
+assert mismatch["type"] == "failed" and mismatch["kind"] == "rejected", mismatch
+assert "--holdir must match" in mismatch["detail"], mismatch
+
+missing, = run("ParentTheory", parent, "--cache-dir", str(temp / "empty-cache"), selected_holdir=None, expected=3)
+assert missing["type"] == "failed" and missing["kind"] == "infra", missing
+assert "HOL toolchain is not ready" in missing["detail"], missing
+
+reader, writer = os.pipe()
+os.close(reader)
+try:
+    broken = [*args("ParentTheory", parent)[:-1], str(writer)]
+    result = subprocess.run(broken, pass_fds=(writer,), capture_output=True, text=True, timeout=15)
+    assert result.returncode == 3, result
+finally:
+    os.close(writer)
+
+def timed_out(_signum, _frame):
+    raise TimeoutError("no theory event before the test deadline")
+
+signal.signal(signal.SIGALRM, timed_out)
+
+def streamed(target, key, *extra, react=None, early=(), prefix=(), on_start=None, env=None):
+    with (temp / "streamed.stderr").open("w+") as diagnostics:
+        controlled = react is not None or bool(early) or on_start is not None
+        command = [*prefix, *args(target, key, *extra)]
+        if controlled:
+            command.extend(("--control-fd", "0"))
+        process = subprocess.Popen(command, stdin=subprocess.PIPE if controlled else None,
+                                   stdout=subprocess.PIPE, stderr=diagnostics, text=True, env=env)
+        def send(type, **fields):
+            process.stdin.write(json.dumps({"type": type, **fields}) + "\n")
+            process.stdin.flush()
+        events = []
+        try:
+            signal.alarm(90)
+            for type, fields in early:
+                send(type, **fields)
+            if on_start is not None:
+                on_start(process, send)
+            for line in process.stdout:
+                events.append(json.loads(line))
+                if react is not None:
+                    react(events[-1], send)
+            code = process.wait(timeout=5)
+        finally:
+            signal.alarm(0)
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=10)
+            process.stdout.close()
+            if process.stdin is not None:
+                process.stdin.close()
+        diagnostics.seek(0)
+        return code, events, diagnostics.read()
+
+if sys.platform == "linux":
+    watcher_script = Path("src/WatcherScript.sml")
+    watcher_script.write_text("""open HolKernel Parse boolLib bossLib ParentTheory;
+val dir = valOf (OS.Process.getEnv "HOLBUILD_TOOL_CACHE_DIR");
+val _ = new_theory "Watcher";
+Theorem watcher_true: parent
+Proof
+  (fn goal => let
+      val () = TextIO.closeOut (TextIO.openOut (OS.Path.concat (dir, "proving")))
+      val () = TextIO.closeIn (TextIO.openIn (OS.Path.concat (dir, "release")))
+    in ACCEPT_TAC parent_true goal end)
+QED
+val _ = export_theory ();
+""")
+    watcher = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "WatcherTheory"]))["nodes"][-1]
+
+    def blocked(mode, *prefix, stdout=None):
+        """Starts a run of WatcherTheory whose proof waits for its release FIFO.
+        Its events go to the file events unless STDOUT is given."""
+        tools = temp / f"{mode}-watcher"
+        tools.mkdir()
+        os.mkfifo(tools / "release")
+        with (tools / "stderr").open("w") as diagnostics, (tools / "events").open("w") as events:
+            process = subprocess.Popen(
+                [*prefix, *args("WatcherTheory", watcher["input_key"], "--tool-cache-dir", str(tools))],
+                stdout=stdout or events, stderr=diagnostics, text=True, start_new_session=True)
+        return tools, process
+
+    def await_proof(tools, process):
+        signal.alarm(60)
+        while not (tools / "proving").is_file():
+            assert process.poll() is None, (process.returncode, (tools / "stderr").read_text())
+            time.sleep(0.02)
+        signal.alarm(0)
+
+    def release(tools):
+        signal.alarm(60)
+        (tools / "release").open("w").close()
+        signal.alarm(0)
+
+    def unpublished():
+        assert not (cache / "actions" / watcher["input_key"] / "manifest").exists()
+        assert not Path(watcher["stem"] + ".dat").exists()
+
+    tools, process = blocked("interrupted")
+    try:
+        await_proof(tools, process)
+        os.kill(process.pid, signal.SIGTERM)
+        process.wait(timeout=30)
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+    assert process.returncode == 3, (process.returncode, (tools / "events").read_text(), (tools / "stderr").read_text())
+    unpublished()
+
+    controlled_tools = temp / "controlled-live"
+    controlled_tools.mkdir()
+    os.mkfifo(controlled_tools / "release")
+
+    def cancel_proof(event, send):
+        if event["type"] == "tool_cache_need":
+            send("tool_cache_ready", key=event["key"], found=False)
+        if event["type"] == "module_need":
+            send("module_ready", key=event["key"], found=False)
+        if event["type"] == "deps_loaded":
+            send("cancel")
+
+    code, events, diagnostics = streamed("WatcherTheory", watcher["input_key"],
+        "--tool-cache-dir", str(controlled_tools), react=cancel_proof,
+        env={**os.environ, "HOLBUILD_PIPELINE": "off"})
+    assert code == 3 and events[-1] == {"type": "abandoned", "why": "cancelled"}, (events, diagnostics)
+    unpublished()
+
+    if shutil.which("strace"):
+        trace = temp / "wait.trace"
+
+        def cancel_wait(process, send):
+            while not trace.exists() or not any(
+                "= -1 EAGAIN" in line and str(lock_path) in line
+                for line in trace.read_text().splitlines()
+            ):
+                assert process.poll() is None, process.returncode
+                time.sleep(0.02)
+            send("cancel")
+
+        private_cache = temp / "locked-toolchain"
+        toolchains = private_cache / "hol-toolchains"
+        (toolchains / ".locks").mkdir(parents=True)
+        entry = Path(holdir).parent
+        (toolchains / entry.name).symlink_to(entry, target_is_directory=True)
+        usage = toolchains / ".locks" / f"hol-toolchain-{entry.name}.lock.usage"
+        cooperation = temp / "cooperation"
+        cooperation.mkdir()
+        for lock_path, lock, syscall, options in (
+            (usage, fcntl.lockf, "fcntl", ("--cache-dir", str(private_cache))),
+            (cooperation / "lock", fcntl.flock, "flock",
+             ("--cooperate-dir", str(cooperation), "--machine-max-mem", "1024", "--child-charge", "256")),
+        ):
+            trace.unlink(missing_ok=True)
+            with lock_path.open("w") as held:
+                lock(held, fcntl.LOCK_EX)
+                code, events, diagnostics = streamed("ParentTheory", parent, "--force=theory", *options,
+                    prefix=("strace", "-f", "-y", "-e", f"trace={syscall}", "-o", str(trace)),
+                    on_start=cancel_wait)
+            assert code == 3 and events == [{"type": "abandoned", "why": "cancelled"}], (events, diagnostics)
+
+    watcher_script.unlink()
+
+def plan_theory(target, *extra):
+    graph = subprocess.check_output([*base, "plan", "--json", *extra, target])
+    return next(node for node in json.loads(graph)["nodes"] if node["id"] == target)
+
+edit_script = Path("src/EditScript.sml")
+edit_input = Path("data/edit-input")
+edit_input.write_text("original")
+edit_script.write_text("""open HolKernel Parse boolLib bossLib ParentTheory;
+fun holbuild_extra_deps (_ : string list) = ();
+val _ = holbuild_extra_deps ["../data/edit-input"];
+val _ = new_theory "Edit";
+val edit_input = let val input = TextIO.openIn "../data/edit-input"
+                 in TextIO.inputAll input before TextIO.closeIn input end;
+val edit_aux = map OS.Process.getEnv ["HOLBUILD_TOOL_CACHE_DIR", "HOLBUILD_SCRATCH_INPUT"];
+Theorem initial: parent
+Proof
+  ACCEPT_TAC parent_true
+QED
+Theorem changed: T /\\ T
+Proof
+  conj_tac
+  >- simp[]
+  >- cheat
+QED
+""")
+marked = "--probes-may-follow"
+edit = plan_theory("EditTheory", marked)
+old_sha = hashlib.sha256(edit_script.read_bytes()).hexdigest()
+first = run("EditTheory", edit["input_key"], marked)
+verdict = next(event for event in first if event["type"] == "verdict")
+point, = [point for point in verdict["probe_points"] if "\tstate=saved" in point]
+assert verdict["ok"] and verdict["proof_exec_us"] >= 0 and verdict["hol_start_ms"] >= 0, first
+
+probe = temp / "probe.sml"
+probe.write_text("""val SOME point = HolbuildProbePoints.saved_point ();
+val [_] = #goals point;
+val "original" = edit_input;
+val _ = print "loaded saved goals\\n";
+""")
+result = subprocess.run(args("EditTheory", edit["input_key"], marked, "--probe-point", point,
+                             "--probe-script", str(probe)), capture_output=True, text=True, timeout=30)
+assert result.returncode == 0 and "loaded saved goals" in result.stderr, result
+assert [json.loads(line)["type"] for line in result.stdout.splitlines()] == ["verdict"], result
+
+aux_dir = temp / "probe-tools"
+aux_dir.mkdir()
+aux_file = aux_dir / "message"
+aux_file.write_text("tool cache")
+scratch_file = temp / "probe-scratch"
+scratch_file.write_text("scratch input")
+aux_flags = ("--tool-cache-dir", str(aux_dir), "--scratch-input", str(scratch_file))
+ambient_aux = dict(os.environ, HOLBUILD_TOOL_CACHE_DIR=str(temp / "unused-tools"),
+                   HOLBUILD_SCRATCH_INPUT=str(temp / "unused-scratch"))
+with_aux = run("EditTheory", edit["input_key"], marked, "--force=theory", *aux_flags, env=ambient_aux)
+aux_point, = [handle for event in with_aux if event["type"] == "verdict"
+             for handle in event["probe_points"] if "\tstate=saved" in handle]
+aux_probe = ("--probe-point", aux_point, "--probe-script", str(probe))
+probe.write_text(f"""val paths = map OS.Process.getEnv ["HOLBUILD_TOOL_CACHE_DIR", "HOLBUILD_SCRATCH_INPUT"];
+val [SOME "{aux_dir}", SOME "{scratch_file}"] = paths;
+val true = paths = edit_aux;
+""")
+assert run("EditTheory", edit["input_key"], marked, *aux_flags, *aux_probe, env=ambient_aux)[-1]["ok"]
+for path in (aux_file, scratch_file):
+    old_content = path.read_text()
+    path.write_text("changed")
+    run("EditTheory", edit["input_key"], marked, *aux_flags, *aux_probe, expected=4, env=ambient_aux)
+    path.write_text(old_content)
+
+without_aux = run("EditTheory", edit["input_key"], marked, "--force=theory", env=ambient_aux)
+plain_point, = [handle for event in without_aux if event["type"] == "verdict"
+                for handle in event["probe_points"] if "\tstate=saved" in handle]
+probe.write_text("""val [NONE, NONE] = edit_aux;
+val [NONE, NONE] = map OS.Process.getEnv ["HOLBUILD_TOOL_CACHE_DIR", "HOLBUILD_SCRATCH_INPUT"];
+""")
+assert run("EditTheory", edit["input_key"], marked, "--probe-point", plain_point,
+           "--probe-script", str(probe), env=ambient_aux)[-1]["ok"]
+edit_input.write_text("changed")
+changed_input = plan_theory("EditTheory", marked)
+assert changed_input["input_key"] != edit["input_key"]
+run("EditTheory", changed_input["input_key"], marked, "--probe-point", point, "--probe-script", str(probe), expected=4)
+edit_input.write_text("original")
+probe.write_text('val _ = raise Fail "probe script failed";\n')
+events = run("EditTheory", edit["input_key"], marked, "--probe-point", point, "--probe-script", str(probe), expected=1)
+assert [event["type"] for event in events] == ["verdict", "failed"], events
+assert not events[0]["ok"] and events[1]["kind"] == "proof", events
+run("EditTheory", edit["input_key"], "--edit-base-sha", "broken", expected=4)
+run("EditTheory", edit["input_key"], "--probe-point", point, expected=4)
+run("EditTheory", edit["input_key"], "--probe-point", "broken", "--probe-script", str(probe), expected=4)
+run("EditTheory", edit["input_key"], "--probe-point", point, "--probe-script", str(probe) + ".missing", expected=4)
+fields = dict(field.split("=", 1) for field in point.split("\t")[1:])
+generation = cache / "checkpoint-store" / fields["family"] / (fields["point"] + "." + fields["gen"] + ".gen")
+generation.unlink()
+run("EditTheory", edit["input_key"], "--probe-point", point, "--probe-script", str(probe), expected=3)
+
+edit_script.write_text(edit_script.read_text().replace(">- cheat", ">- simp[]"))
+edited = plan_theory("EditTheory", marked)
+run("EditTheory", edited["input_key"], "--probe-point", point, "--probe-script", str(probe), expected=4)
+warm = run("EditTheory", edited["input_key"], marked, "--edit-base-sha", old_sha)
+assert next(event for event in warm if event["type"] == "verdict")["resume_kind"] == "context", warm
+cold = run("EditTheory", edited["input_key"], marked, "--edit-base-sha", "0" * 64)
+assert next(event for event in cold if event["type"] == "verdict")["resume_kind"] in (None, "deps"), cold
+edit_script.unlink()
+
+# Give both attempts one private view of the installed HOL theory data.
+installed = Path(holdir).resolve()
+session_toolchains = temp / "session-toolchains"
+session_hol = session_toolchains / installed.parent.name / "hol"
+session_hol.mkdir(parents=True)
+for entry in installed.parent.iterdir():
+    if entry.name not in ("hol", "last-used"):
+        (session_hol.parent / entry.name).symlink_to(entry)
+for entry in installed.iterdir():
+    if entry.name not in ("sigobj", "src"):
+        (session_hol / entry.name).symlink_to(entry)
+for directory in ("sigobj", "src"):
+    (session_hol / directory).mkdir()
+    for entry in (installed / directory).iterdir():
+        (session_hol / directory / entry.name).symlink_to(entry)
+
+parent_uo = session_hol / "sigobj/listRangeTheory.uo"
+installed_uo = parent_uo.resolve()
+parent_uo.unlink()
+parent_uo.symlink_to("../src/listRangeTheory.uo")
+shutil.copyfile(installed_uo, session_hol / "src/listRangeTheory.uo")
+parent_dat = session_hol / "src/listRangeTheory.dat"
+parent_dat.write_bytes(installed_uo.with_suffix(".dat").read_bytes())
+parent_dat.with_suffix(".sml").symlink_to(installed_uo.with_suffix(".sml"))
+assert not parent_uo.with_suffix(".dat").exists()
+
+session_roots = [temp / name for name in ("session-first", "session-second")]
+session_caches = [temp / name for name in ("cache-first", "cache-second")]
+session = temp / "session"
+
+def session_command(root, attempt_cache, *args):
+    return subprocess.run([bin_path, "--cache-dir", str(attempt_cache), *args],
+                          cwd=root, capture_output=True, text=True, timeout=90)
+
+def session_run(root, attempt_cache, *extra, expected=0, selected_holdir=str(session_hol)):
+    target = "SessionTheory"
+    planned = session_command(root, attempt_cache, "plan", "--json", marked, target)
+    assert planned.returncode == 0, planned
+    target_key = json.loads(planned.stdout)["nodes"][-1]["input_key"]
+    result = session_command(root, attempt_cache, "run-theory", "--holdir", selected_holdir,
+                             "--target", target, "--input-key", target_key,
+                             "--event-fd", "1", marked, "--session-checkpoints", str(session), *extra)
+    events = [json.loads(line) for line in result.stdout.splitlines()]
+    assert result.returncode == expected, (result.returncode, events, result.stderr)
+    if expected:
+        assert events[-1]["type"] == "failed", events
+        return events[-1]
+    verdict, = [event for event in events if event["type"] == "verdict"]
+    assert verdict["ok"] and all(type(value) is int for value in verdict["timings"].values()), events
+    return verdict
+
+session_source = """open HolKernel Parse boolLib bossLib ParentTheory listRangeTheory;
+val _ = LocalLib.identity ();
+val _ = new_theory "Session";
+Theorem first: parent
+Proof
+  ACCEPT_TAC parent_true
+QED
+Theorem second: T /\\ T
+Proof
+  conj_tac >- simp[] >- cheat
+QED
+"""
+for root, attempt_cache in zip(session_roots, session_caches, strict=True):
+    root.mkdir()
+    attempt_cache.mkdir()
+    (attempt_cache / "hol-toolchains").symlink_to(cache / "hol-toolchains", target_is_directory=True)
+    shutil.copy("holproject.toml", root)
+    shutil.copytree("src", root / "src")
+    shutil.copytree("data", root / "data")
+    parent_built = session_command(root, attempt_cache, "build", "ParentTheory")
+    assert parent_built.returncode == 0, parent_built
+    (attempt_cache / "hol-toolchains").unlink()
+    (attempt_cache / "hol-toolchains").symlink_to(session_toolchains, target_is_directory=True)
+    (root / "src/SessionScript.sml").write_text(session_source)
+
+first_root, second_root = session_roots
+first_cache, second_cache = session_caches
+first_script = first_root / "src/SessionScript.sml"
+second_script = second_root / "src/SessionScript.sml"
+passing = session_source.replace(">- cheat", ">- simp[]")
+if has_modules:
+    first_script.write_text(passing)
+    session_run(first_root, first_cache)  # Populate the session's module store.
+    first_script.write_text(session_source)
+baseline = session_run(first_root, first_cache)
+assert baseline["timings"]["holload"] >= 0, baseline
+saved_point, = [point for point in baseline["probe_points"] if "\tstate=saved" in point]
+base_sha = hashlib.sha256(first_script.read_bytes()).hexdigest()
+shutil.rmtree(first_root)
+shutil.rmtree(first_cache)
+
+probe.write_text("""val SOME point = HolbuildProbePoints.saved_point ();
+val [_] = #goals point;
+val _ = LocalLib.identity (DB.fetch "Session" "first");
+""")
+probe_flags = ("--probe-point", saved_point, "--probe-script", str(probe))
+assert session_run(second_root, second_cache, *probe_flags)["resume_kind"] == "probe"
+
+point_fields = dict(field.split("=", 1) for field in saved_point.split("\t")[1:])
+family = session / "checkpoint-store" / point_fields["family"]
+generation = family / (point_fields["point"] + "." + point_fields["gen"] + ".gen")
+saved_generation = generation.read_text()
+assert any(line.startswith("parent listRange ") for line in saved_generation.splitlines()), saved_generation
+different_parent, count = re.subn(r"^parent Parent [0-9a-f]+$", "parent Parent " + "0" * 40,
+                                  saved_generation, flags=re.MULTILINE)
+assert count == 1, saved_generation
+generation.write_text(different_parent)
+session_run(second_root, second_cache, *probe_flags, expected=4)
+generation.write_text(saved_generation)
+if has_modules:
+    referenced = [line.split()[-1] for line in generation.read_text().splitlines() if line.startswith("module ")]
+    assert referenced, generation.read_text()
+    module, = session.glob(f"theory-modules/*/{referenced[0]}")
+    intact = temp / "saved-session-module.pmo"
+    module.rename(intact)
+    session_run(second_root, second_cache, *probe_flags, expected=3)
+    intact.rename(module)
+
+original_dat = parent_dat.read_bytes()
+parent_dat.write_bytes(original_dat + b"\n")
+invalid_probe = session_run(second_root, second_cache, *probe_flags, expected=4)
+assert "parent outputs have changed" in invalid_probe["detail"], invalid_probe
+second_script.write_text(passing)
+changed_library = session_run(second_root, second_cache, "--edit-base-sha", base_sha)
+assert changed_library["resume_kind"] in (None, "deps"), changed_library
+parent_dat.write_bytes(original_dat)
+
+session_run(second_root, second_cache, *probe_flags, expected=4)
+resumed = session_run(second_root, second_cache, "--edit-base-sha", base_sha)
+assert resumed["resume_kind"] == "context" and resumed["timings"]["resctxn"] == 1, resumed
+assert resumed["timings"]["resboundary"] > 0 and resumed["timings"]["rstdepskb"] > 0, resumed
+
+edited_sha = hashlib.sha256(second_script.read_bytes()).hexdigest()
+second_script.write_text("(* Edit before the first declaration. *)\n" + passing)
+preloaded = session_run(second_root, second_cache, "--edit-base-sha", edited_sha)
+assert preloaded["resume_kind"] == "deps" and preloaded["timings"]["resdepsn"] == 1, preloaded
+assert preloaded["timings"]["rstdepskb"] > 0, preloaded
+
+current_sha = hashlib.sha256(second_script.read_bytes()).hexdigest()
+index, = session.glob("checkpoint-store/checked-index.lease/*/current")
+valid_index = index.read_text()
+invalid_deps, count = re.subn(r"^deps_key=[0-9a-f]+$", "deps_key=" + "0" * 64, valid_index, flags=re.MULTILINE)
+assert count == 1, valid_index
+index.write_text(invalid_deps)
+deps_replay = session_run(second_root, second_cache, "--edit-base-sha", current_sha)
+assert deps_replay["resume_kind"] == "deps", deps_replay
+index.write_text(valid_index)
+
+# Select a distinct HOL installation with a different executable identity.
+other_cache = temp / "cache-other-toolchain"
+other = other_cache / "hol-toolchains" / installed.parent.name / "hol"
+(other / "bin").mkdir(parents=True)
+for entry in installed.parent.iterdir():
+    if entry.name not in ("hol", "last-used"):
+        (other.parent / entry.name).symlink_to(entry)
+for entry in installed.iterdir():
+    if entry.name != "bin":
+        (other / entry.name).symlink_to(entry)
+for entry in (installed / "bin").iterdir():
+    if entry.name != "hol":
+        (other / "bin" / entry.name).symlink_to(entry)
+other_hol = other / "bin/hol"
+other_hol.write_text(f'#!/bin/sh\nexec {shlex.quote(str(installed / "bin/hol"))} "$@"\n')
+other_hol.chmod(0o755)
+other_toolchain = session_run(second_root, other_cache, "--edit-base-sha", current_sha, selected_holdir=str(other))
+assert other_toolchain["resume_kind"] is None and "rstdepskb" not in other_toolchain["timings"], other_toolchain
+index.write_text(valid_index)
+
+parent_source = second_root / "src/ParentScript.sml"
+parent_source.write_text(parent_source.read_text().replace("parent = T", "parent = (T /\\ T)"))
+toolchains = second_cache / "hol-toolchains"
+toolchains.unlink()
+toolchains.symlink_to(cache / "hol-toolchains", target_is_directory=True)
+changed_parent = session_command(second_root, second_cache, "build", "ParentTheory")
+assert changed_parent.returncode == 0, changed_parent
+toolchains.unlink()
+toolchains.symlink_to(session_toolchains, target_is_directory=True)
+replayed = session_run(second_root, second_cache, "--edit-base-sha", current_sha)
+assert replayed["resume_kind"] is None and "resctxn" not in replayed["timings"], replayed
+
+if sys.platform == "linux":
+    gate = temp / "export-gate"
+    saved_gate = temp / "saved-export-gate"
+    os.mkfifo(gate)
+    export_lib = Path("src/ExportGateLib.sml")
+    export_lib.write_text(f"""structure ExportGateLib = struct
+fun wait path = if OS.FileSys.access (path, [])
+                then TextIO.closeIn (TextIO.openIn path) else ();
+val _ = Theory.register_hook ("preloaded export gate", fn TheoryDelta.ExportTheory "ExportGate" =>
+  wait "{gate}" | _ => ());
+end
+""")
+    export_script = Path("src/ExportGateScript.sml")
+    export_script.write_text(f"""open HolKernel Parse boolLib bossLib;
+val _ = new_theory "ExportGate";
+val _ = Theory.register_hook ("saved export gate", fn TheoryDelta.ExportTheory "ExportGate" =>
+  ExportGateLib.wait "{saved_gate}" | _ => ());
+Theorem verified: T
+Proof
+  simp[]
+QED
+Theorem revised: T
+Proof
+  simp[]
+QED
+val _ = Theory.export_theory ();
+""")
+    target = "ExportGateTheory"
+    export = plan_theory(target, marked)
+    export_sha = hashlib.sha256(export_script.read_bytes()).hexdigest()
+    active_gate = gate
+
+    def release_export(event, _send):
+        if event["type"] == "verdict":
+            assert event["ok"] and not (cache / "actions" / export["input_key"]).exists(), event
+            if active_gate == gate:
+                assert not Path(export["stem"] + ".dat").exists()
+            active_gate.open("w").close()
+
+    code, events, log = streamed(target, export["input_key"], marked, react=release_export)
+    assert code == 0 and [event["type"] for event in events] == ["deps_loaded", "verdict", "outputs"], (events, log)
+
+    gate.unlink()
+    os.mkfifo(saved_gate)
+    active_gate = saved_gate
+    export_script.write_text(export_script.read_text().replace(
+        "Theorem revised: T\nProof\n  simp[]", "Theorem revised: T\nProof\n  ACCEPT_TAC TRUTH"))
+    export = plan_theory(target, marked)
+    code, events, log = streamed(target, export["input_key"], marked, "--edit-base-sha", export_sha,
+                                 react=release_export)
+    assert code == 0 and [event["type"] for event in events] == ["deps_loaded", "verdict", "outputs"], (events, log)
+    assert events[1]["resume_kind"] == "context", events
+
+    saved_gate.unlink()
+    export_lib.write_text(export_lib.read_text().replace(
+        f'wait "{gate}"', 'raise Fail "test export failed"'))
+    export = plan_theory(target, *flags)
+    events = run(target, export["input_key"], expected=3)
+    assert [event["type"] for event in events] == ["deps_loaded", "verdict", "failed"], events
+    assert events[1]["ok"] and "test export failed" in events[2]["detail"], events
+
+    export_script.unlink()
+    export_lib.unlink()
+
+sig_hash = next(line.split()[2].decode() for line in manifest.splitlines() if line.startswith(b"blob sig "))
+changed_sig = (cache / "blobs" / sig_hash).read_bytes() + b"\n(* different final signature *)\n"
+changed_hash = hashlib.sha256(changed_sig).hexdigest()
+(cache / "blobs" / changed_hash).write_bytes(changed_sig)
+conflict = manifest.replace(b"blob sig " + sig_hash.encode(), b"blob sig " + changed_hash.encode())
+(parent_action / "manifest").write_bytes(conflict)
+events = run("ParentTheory", parent, "--force=theory", expected=3)
+assert [e["type"] for e in events if e["type"] in ("outputs", "verdict", "failed")] == ["verdict", "failed"], events
+assert events[-2]["ok"], events
+assert (parent_action / "manifest").read_bytes() == conflict
+clean = subprocess.run([*base, "clean", "ParentTheory"], capture_output=True, text=True, timeout=15)
+assert clean.returncode == 0, clean
+assert not Path(plan["ParentTheory"]["stem"] + ".dat").exists()
+(parent_action / "manifest").write_bytes(manifest)
+prior_log = Path(".holbuild/logs/current/local-theory-commands/ParentTheory/build.log")
+prior_log.parent.mkdir(parents=True, exist_ok=True)
+if prior_log.is_symlink():
+    prior_log.unlink()
+prior_log.write_text(
+    "holbuild probe-points:\nprior-handle\nholbuild probe-points-end\n"
+    "holbuild proof-execution\tstep\tproof\t10\t210\t1\tfinished\n"
+)
+cutoff = (parent_action / "cutoff").read_bytes()
+warm_events = run("ParentTheory", parent, "--probes-may-follow")
+warm, outputs = warm_events[-2:]
+assert outputs["cutoff"] == json.loads(cutoff)
+assert warm["type"] == "verdict" and warm["ok"] and warm["probe_points"] == [], warm
+for field in ("proof_exec_us", "hol_start_ms", "replay_ms", "required_steps_ms", "resume_kind"):
+    assert warm[field] is None, warm
+
+checked = run("ParentTheory", parent, "--check-only")
+assert checked[-1]["type"] == "verdict" and checked[-1]["ok"]
+assert not any(e["type"] == "outputs" for e in checked)
+assert (parent_action / "manifest").read_bytes() == manifest
+marked = run("ParentTheory", parent, "--check-only", "--probes-may-follow")[-1]
+assert marked["type"] == "verdict" and marked["ok"] and marked["proof_exec_us"] is not None, marked
+
+assert run("ParentTheory", parent, "--tactic-timeout", "1",
+           "--allow-cache-timeout-discrepancy")[-1]["type"] == "outputs"
+metadata = Path(".holbuild/dep/local-theory-commands/src/ParentScript.sml.key")
+assert "proof_timeout=2.5" in metadata.read_text().splitlines(), metadata.read_text()
+
+parent_dat = Path(plan["ParentTheory"]["stem"] + ".dat")
+installed_parent = parent_dat.read_bytes()
+strict = run("MiddleTheory", middle, "--check-only", "--tactic-timeout", "1", expected=3)
+assert strict[-1]["type"] == "failed" and strict[-1]["missing"] == [f"theory {parent}"], strict
+assert parent_dat.read_bytes() == installed_parent
+assert run("MiddleTheory", middle, "--check-only", "--tactic-timeout", "1",
+           "--allow-cache-timeout-discrepancy")[-1]["ok"]
+assert "proof_timeout=2.5" in metadata.read_text().splitlines(), metadata.read_text()
+
+registry_script = Path("src/RegistryScript.sml")
+registry_script.write_text("""open HolKernel Parse boolLib bossLib;
+fun holbuild_extra_outputs (_ : string list) = ();
+val () = holbuild_extra_outputs ["result.txt"];
+val _ = new_theory "Registry";
+val _ = export_theory ();
+""")
+registry = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "RegistryTheory"]))["nodes"][-1]
+
+# A script that exits cleanly without its declared output fails for good.
+unwritten = run("RegistryTheory", registry["input_key"], expected=1)
+assert unwritten[-1]["type"] == "failed" and "did not produce declared extra output" in unwritten[-1]["detail"], unwritten
+assert not (cache / "actions" / registry["input_key"] / "manifest").exists()
+
+# A forced run retires an output the theory no longer declares.
+write_result = 'val () = TextIO.closeOut (TextIO.openOut "result.txt");\n'
+registry_script.write_text(registry_script.read_text() + write_result)
+declared = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "RegistryTheory"]))["nodes"][-1]
+assert run("RegistryTheory", declared["input_key"])[-1]["type"] == "outputs"
+assert Path("src/result.txt").exists()
+registry_script.write_text(registry_script.read_text().replace('["result.txt"]', "[]").replace(write_result, ""))
+retired = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "RegistryTheory"]))["nodes"][-1]
+assert run("RegistryTheory", retired["input_key"], "--force=theory")[-1]["type"] == "outputs"
+assert not Path("src/result.txt").exists()
+subprocess.run([*base, "clean", "RegistryTheory"], check=True, capture_output=True, timeout=30)
+registry_script.unlink()
+
+config = Path("holproject.toml")
+original_config = config.read_text()
+for override in ("cache = false", "always_reexecute = true"):
+    config.write_text(original_config + f"\n[actions.ParentTheory]\n{override}\n")
+    restricted_plan = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "ParentTheory"]))
+    restricted_parent = restricted_plan["nodes"][-1]
+    assert not restricted_parent["pipeline"], restricted_parent
+    rejected = run("ParentTheory", restricted_parent["input_key"], expected=4)
+    assert rejected[-1]["kind"] == "rejected" and override.split()[0] in rejected[-1]["detail"], rejected
+config.write_text(original_config)
+assert (parent_action / "manifest").read_bytes() == manifest
+assert run("ParentTheory", "0" * 64, expected=4)[-1]["kind"] == "rejected"
+assert run("ParentTheory", parent, "--unrecognized", expected=4)[-1]["kind"] == "rejected"
+assert run("ParentTheory", parent, "--checkpoint-target", expected=4)[-1]["kind"] == "rejected"
+
+with (temp / "alternate-events").open("w+") as wire:
+    alternate = subprocess.run(
+        [*args("ParentTheory", parent)[:-1], str(wire.fileno())],
+        pass_fds=(wire.fileno(),), capture_output=True, text=True, timeout=30)
+    assert alternate.returncode == 0 and alternate.stdout == "", alternate
+    wire.seek(0)
+    assert json.loads(wire.readlines()[-1])["type"] == "outputs"
+
+assert run("MiddleTheory", middle, "--late-parent", "ParentTheory", expected=4)[-1]["kind"] == "rejected"
+assert run("ParentTheory", parent, "--control-fd", "1", expected=4)[-1]["kind"] == "rejected"
+
+def event_types(events):
+    return [event["type"] for event in events]
+
+def miss(event, send):
+    if event["type"] == "module_need":
+        send("module_ready", key=event["key"], found=False)
+
+final_parent = ("parent_final", {"input_key": parent})
+if plan["ParentTheory"]["pipeline"] and plan["MiddleTheory"]["pipeline"]:
+    outline_key = hashlib.sha256(f"holbuild-outline-v1\n{parent}\n".encode()).hexdigest()
+    outline_path = cache / "actions" / outline_key / "manifest"
+    parent_manifest = parent_action / "manifest"
+
+    # A failed outline write leaves no ready event or partial record.
+    outline_path.parent.write_text("block outline publication")
+    parent_manifest.unlink()
+    code, events, details = streamed("ParentTheory", parent, react=miss)
+    assert code == 0 and event_types(events)[-1] == "outputs", (events, details)
+    assert "outline_ready" not in event_types(events) and not outline_path.exists(), events
+    assert outline_path.parent.read_text() == "block outline publication"
+    outline_path.parent.unlink()
+
+    parent_manifest.unlink()
+    code, events, details = streamed("ParentTheory", parent, react=miss)
+    assert code == 0, (events, details)
+    outline = next(event for event in events if event["type"] == "outline_ready")
+    assert outline == {"type": "outline_ready", "outline_key": outline_key,
+                       "manifest_sha256": hashlib.sha256(outline_path.read_bytes()).hexdigest()}, outline
+    assert event_types(events).index("deps_loaded") < event_types(events).index("outline_ready")
+    early_outline = ("parent_outline", {"input_key": parent, "outline_key": outline_key})
+
+    def finish_parent(event, send):
+        miss(event, send)
+        if event["type"] == "deps_loaded":
+            send(final_parent[0], **final_parent[1])
+
+    def cancel_finish(event, send):
+        miss(event, send)
+        if event["type"] == "outline_ready":
+            send("cancel")
+
+    code, events, details = streamed("MiddleTheory", middle, "--late-parent", "ParentTheory",
+                                    early=(early_outline,), react=cancel_finish)
+    assert code == 3 and events[-1] == {"type": "abandoned", "why": "cancelled"}, (events, details)
+    assert not (cache / "actions" / middle / "manifest").exists(), events
+
+    parent_manifest.write_bytes(conflict)
+    code, events, details = streamed("MiddleTheory", middle, "--late-parent", "ParentTheory",
+                                    early=(early_outline,), react=finish_parent)
+    assert code == 3 and event_types(events)[-1] == "abandoned", (events, details)
+    assert "signature differs" in events[-1]["why"], (events, details)
+    assert not (cache / "actions" / middle / "manifest").exists(), events
+
+    parent_manifest.write_bytes(manifest)
+    code, events, details = streamed("MiddleTheory", middle, "--late-parent", "ParentTheory",
+                                    early=(early_outline,), react=finish_parent)
+    assert code == 0 and event_types(events).count("deps_loaded") == 1, (events, details)
+    assert event_types(events)[-2:] == ["verdict", "outputs"] and events[-2]["ok"], events
+    published = (cache / "actions" / middle / "manifest").read_bytes()
+    assert events[-1]["manifest_sha256"] == hashlib.sha256(published).hexdigest(), events
+
+    code, events, details = streamed("MiddleTheory", middle, "--late-parent", "ParentTheory",
+                                    early=(final_parent,), react=miss)
+    assert code == 0 and event_types(events).count("deps_loaded") == 1, (events, details)
+    assert event_types(events)[-1] == "outputs", events
+
+ordered_script = Path("src/OrderedScript.sml")
+ordered_script.write_text("""open HolKernel Parse boolLib bossLib;
+val _ = new_theory "Ordered";
+Theorem ordered: T
+Proof
+  simp[]
+QED
+val _ = export_theory ();
+""")
+config.write_text(original_config + '\n[actions.OrderedTheory]\ndeps = ["ParentTheory"]\n')
+ordered = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "OrderedTheory"]))["nodes"][-1]
+code, events, details = streamed("OrderedTheory", ordered["input_key"], "--late-parent", "ParentTheory",
+                                early=(final_parent,), react=miss)
+assert code == 0 and event_types(events)[-1] == "outputs", (events, details)
+assert "Parent" not in {entry["name"] for entry in events[-1]["cutoff"]["dat_parents"]}
+if ordered["pipeline"]:
+    outline_seen = temp / "ordered-outline-seen"
+    ordered_script.write_text(ordered_script.read_text().replace("val _ = export_theory ();", f"""Theorem writes_rewrites: T
+Proof
+  (fn g => let
+      fun await_outline () =
+        if OS.FileSys.access ("{outline_seen}", []) then ()
+        else (OS.Process.sleep (Time.fromMilliseconds 10); await_outline ())
+      val () = await_outline ()
+    in BasicProvers.export_rewrites ["ordered"]; ALL_TAC g end) >> ACCEPT_TAC TRUTH
+QED
+val _ = export_theory ();
+"""))
+
+    def release_rewrites(event, send):
+        miss(event, send)
+        if event["type"] == "outline_ready":
+            outline_seen.touch()
+
+    changed = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "OrderedTheory"]))["nodes"][-1]
+    ordered_key = changed["input_key"]
+    code, events, details = streamed("OrderedTheory", ordered_key, "--late-parent", "ParentTheory",
+                                    early=(final_parent,), react=release_rewrites)
+    assert code == 3 and "outline_ready" in event_types(events), (events, details)
+    assert event_types(events)[-1] == "abandoned" and "verdict" not in event_types(events), events
+    assert "simp.deltas" in events[-1]["why"], events
+    assert not (cache / "actions" / ordered_key / "manifest").exists()
+    assert run("OrderedTheory", ordered_key)[-1]["type"] == "outputs"
+config.write_text(original_config)
+ordered_script.unlink()
+
+tool_cache = temp / "tools"
+scratch = temp / "scratch"
+scratch.write_text("cache tool input")
+child_script = Path("src/ChildScript.sml")
+child_script.write_text("""open HolKernel Parse boolLib bossLib MiddleTheory;
+val _ = new_theory "Child";
+val dir = valOf (OS.Process.getEnv "HOLBUILD_TOOL_CACHE_DIR");
+val input = TextIO.openIn (valOf (OS.Process.getEnv "HOLBUILD_SCRATCH_INPUT"));
+val text = TextIO.inputAll input before TextIO.closeIn input;
+val out = TextIO.openOut (OS.Path.concat (dir, "message"));
+val _ = TextIO.output (out, text) before TextIO.closeOut out;
+Theorem child_tool_true: T
+Proof
+  simp[]
+QED
+val _ = export_theory ();
+""")
+child_plan = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "ChildTheory"]))
+child = child_plan["nodes"][-1]["input_key"]
+assert run("MiddleTheory", middle)[-1]["type"] == "outputs"
+
+# Fewer modules are missing than the fleet writer's threshold: the child writes them.
+if has_modules:
+    for file in [*cache.glob("theory-modules/*/*-Parent-*.pmo"), *cache.glob("theory-modules/*/*-Middle-*.pmo")]:
+        file.unlink()
+
+# Need events are informational: the run goes on without an answer.
+code, tool_events, diagnostics = streamed(
+    "ChildTheory", child, "--tool-cache-dir", str(tool_cache), "--scratch-input", str(scratch))
+assert code == 0, (code, tool_events, diagnostics)
+assert (tool_cache / "message").read_text() == scratch.read_text()
+need = next(e for e in tool_events if e["type"] == "tool_cache_need")
+written = next(e for e in tool_events if e["type"] == "tool_cache_written")
+assert written["key"] == need["key"] and written["files"] == ["message"]
+if has_modules:
+    needs = {e["name"].split("-")[0]: e["key"] for e in tool_events if e["type"] == "module_need"}
+    modules = {e["key"]: e["path"] for e in tool_events if e["type"] == "module_written"}
+    assert {needs["Parent"], needs["Middle"]} <= set(modules) <= set(needs.values()), (needs, modules, diagnostics)
+    assert all(Path(path).is_file() for path in modules.values()), modules
+
+def serve_aux(event, send):
+    if event["type"] == "tool_cache_need":
+        (tool_cache / "seed").write_text("restored before HOL starts")
+        send("tool_cache_ready", key=event["key"], found=True)
+    if event["type"] == "module_need":
+        source = recovered_module if event["key"] == recovered_key else None
+        if source is not None:
+            source.rename(Path(modules[recovered_key]))
+        send("module_ready", key=event["key"], found=source is not None)
+
+recovered_key = None
+if has_modules:
+    recovered_key = needs["Parent"]
+    recovered_module = temp / "module.pmo"
+    Path(modules[recovered_key]).rename(recovered_module)
+    Path(modules[needs["Middle"]]).unlink()
+code, tool_events, diagnostics = streamed(
+    "ChildTheory", child, "--force=theory", "--tool-cache-dir", str(tool_cache),
+    "--scratch-input", str(scratch), react=serve_aux)
+assert code == 0, (tool_events, diagnostics)
+written = next(event for event in tool_events if event["type"] == "tool_cache_written")
+assert written["key"] == need["key"] and sorted(written["files"]) == ["message", "seed"], written
+if has_modules:
+    assert not recovered_module.exists(), tool_events
+    assert {e["key"] for e in tool_events if e["type"] == "module_written"} == {needs["Middle"]}, tool_events
+
+script = Path("src/ParentScript.sml")
+original_script = script.read_text()
+script.write_text(script.read_text().replace("simp[parent_def]", "FAIL_TAC \"deliberate proof failure\""))
+new_plan = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "ParentTheory"]))
+failed = run("ParentTheory", new_plan["nodes"][-1]["input_key"], expected=1)
+assert failed[-2]["type"] == "verdict" and not failed[-2]["ok"], failed
+assert failed[-1]["kind"] == "proof", failed
+
+memory_events = temp / "memory.events"
+oom_cases = (('raise Fail "ordinary child failure"', 1, "proof", None),
+             ('raise Fail "Run out of store"', 2, "memory", "poly-out-of-store"))
+for failure, expected, kind, cause in oom_cases:
+    memory_events.write_text("oom_kill 0\n")
+    script.write_text(original_script.replace("val _ = export_theory ();", f"""
+val _ = let val output = TextIO.openOut (valOf (OS.Process.getEnv "HOLBUILD_TEST_MEMORY_EVENTS"))
+        in TextIO.output (output, "oom_kill 1\\n"); TextIO.closeOut output end;
+val _ = {failure};
+"""))
+    key = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "ParentTheory"]))["nodes"][-1]["input_key"]
+    result = subprocess.run(args("ParentTheory", key, "--force=theory"),
+                            env={**os.environ, "HOLBUILD_TEST_MEMORY_EVENTS": str(memory_events)},
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == expected, result
+    events = [json.loads(line) for line in result.stdout.splitlines()]
+    assert memory_events.read_text() == "oom_kill 1\n"
+    assert events[-1]["kind"] == kind and events[-1]["memory_cause"] == cause, events
+    assert events[-2]["type"] == "verdict" and events[-2]["failure"] == kind, events
+
+# A child's key names its parent's key, not its outputs. After a nondeterministic
+# parent rebuild the cached child no longer matches; its rebuild must replace it.
+script.write_text(original_script)
+Path("src/NondetScript.sml").write_text("""open HolKernel Parse boolLib bossLib;
+val _ = new_theory "Nondet";
+val _ = new_constant ("c" ^ LargeInt.toString (Time.toMicroseconds (Time.now ())), bool);
+val _ = export_theory ();
+""")
+Path("src/NondetChildScript.sml").write_text("""open HolKernel Parse boolLib bossLib NondetTheory;
+val _ = new_theory "NondetChild";
+Theorem nondet_child_true: T
+Proof
+  ACCEPT_TAC TRUTH
+QED
+val _ = export_theory ();
+""")
+nondet = {n["id"]: n["input_key"] for n in
+          json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "NondetChildTheory"]))["nodes"]}
+assert run("NondetTheory", nondet["NondetTheory"])[-1]["type"] == "outputs"
+assert run("NondetChildTheory", nondet["NondetChildTheory"])[-1]["type"] == "outputs"
+child_manifest = cache / "actions" / nondet["NondetChildTheory"] / "manifest"
+stale_child = child_manifest.read_bytes()
+rebuilt = subprocess.run([*base, "build", "--force", "NondetTheory"], capture_output=True, text=True, timeout=120)
+assert rebuilt.returncode == 0, rebuilt
+replaced = run("NondetChildTheory", nondet["NondetChildTheory"])
+assert replaced[-1]["type"] == "outputs", replaced
+assert child_manifest.read_bytes() != stale_child
+
+# A forced run drops a resident built against since-rebuilt parents before it publishes.
+stale_child = child_manifest.read_bytes()
+rebuilt = subprocess.run([*base, "build", "--force", "NondetTheory"], capture_output=True, text=True, timeout=120)
+assert rebuilt.returncode == 0, rebuilt
+forced = run("NondetChildTheory", nondet["NondetChildTheory"], "--force=theory")
+assert forced[-1]["type"] == "outputs", forced
+assert forced[-1]["manifest_sha256"] == hashlib.sha256(child_manifest.read_bytes()).hexdigest()
+assert forced[-1]["manifest_sha256"] != hashlib.sha256(stale_child).hexdigest()
+
+stale_child = child_manifest.read_bytes()
+rebuilt = subprocess.run([*base, "build", "--force", "NondetTheory"], capture_output=True, text=True, timeout=120)
+assert rebuilt.returncode == 0, rebuilt
+code, events, details = streamed("NondetChildTheory", nondet["NondetChildTheory"], "--late-parent", "NondetTheory",
+                                early=(("parent_final", {"input_key": nondet["NondetTheory"]}),), react=miss)
+assert code == 0 and events[-1]["type"] == "outputs", (events, details)
+assert events[-1]["manifest_sha256"] == hashlib.sha256(child_manifest.read_bytes()).hexdigest()
+assert child_manifest.read_bytes() != stale_child
+PY

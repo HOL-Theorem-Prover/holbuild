@@ -7,6 +7,8 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
 
+fail() { echo "$*" >&2; exit 1; }
+
 # Builds that plan from the plan record behave as builds that plan in full:
 # they rebuild what the cache lacks, honour --force, warn about unreachable
 # roots and apply tactic timeouts. Builds run in check mode.
@@ -149,6 +151,16 @@ root_tactic_timeouts() {
   expect_build "full (a root with its own tactic timeout is not selected)" "$p" "$tmpdir/root-timeout4.log" --dry-run ATheory
 }
 
+reject_machine_plan() {
+  local project=$1 diagnostic=$2
+  shift 2
+  if (cd "$project" && "$HOLBUILD_BIN" --verbose plan --json "$@") > "$tmpdir/machine-plan.json" 2> "$tmpdir/machine-plan.log"; then
+    fail "the machine plan accepted theory-generated inputs for $*"
+  fi
+  [[ ! -s "$tmpdir/machine-plan.json" ]] || fail "the rejected machine plan wrote JSON"
+  require_grep "$diagnostic" "$tmpdir/machine-plan.log"
+}
+
 # A theory may write an SML source that another action names as an input
 # or loads; the source exists only once that theory has run. The plan made
 # after it ran is recorded, and a restored plan keeps it while the theory is
@@ -177,6 +189,11 @@ val _ = new_theory "Use";
 val _ = export_theory();
 SML
   echo 'structure UseLib = struct val y = GenML.x + 1 end' > "$p/src/UseLib.sml"
+  local rejected='machine plan cannot include theories that generate SML sources: GenTheory'
+  HOLBUILD_PLAN_RECORD=off reject_machine_plan "$p" "$rejected" GenTheory
+  require_no_file "$p/src/GenML.sml"
+  (cd "$p" && "$HOLBUILD_BIN" plan --json ATheory) > "$tmpdir/ordinary-plan.json"
+  python3 -c 'import json, sys; assert [n["id"] for n in json.load(sys.stdin)["nodes"]] == ["ATheory"]' < "$tmpdir/ordinary-plan.json"
   sleep 1.1
   expect_build "full (no plan record" "$p" "$tmpdir/generated1.log"
   require_grep "plan record not written: GenTheory writes SML sources and is not up to date" "$tmpdir/generated1.log"
@@ -185,9 +202,13 @@ SML
   require_file "$p/src/GenML.sml"
   expect_build "from record" "$p" "$tmpdir/generated2.log"
   require_no_grep "theories that write SML sources ran" "$tmpdir/generated2.log"
+  reject_machine_plan "$p" "$rejected"
+  require_no_grep "holbuild: plan: full" "$tmpdir/machine-plan.log"
   # An edit to the writer plans in full, runs it first, and records the
   # plan made after it.
   sed -i 's/x = 42/x = 43/' "$p/src/GenScript.sml"
+  reject_machine_plan "$p" "$rejected" ATheory UseTheory
+  require_grep "x = 42" "$p/src/GenML.sml"
   expect_build "full (GenTheory writes SML sources and is not up to date)" "$p" "$tmpdir/generated3.log"
   require_grep "holbuild: plan: full (theories that write SML sources ran)" "$tmpdir/generated3.log"
   require_grep "x = 43" "$p/src/GenML.sml"
@@ -197,6 +218,52 @@ SML
   echo 'structure GenML = struct val x = 44 end' > "$p/src/GenML.sml"
   expect_build "full (a generated SML source changed: " "$p" "$tmpdir/generated5.log"
   require_grep "UseLib built" "$tmpdir/generated5.log"
+}
+
+generated_text_input() {
+  local p=$tmpdir/generated-text
+  make_project "$p"
+  cat >> "$p/holproject.toml" <<'TOML'
+
+[actions.GlobTheory]
+deps = ["ATheory"]
+extra_inputs = ["src/results/*.txt"]
+TOML
+  cat > "$p/src/AScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+fun holbuild_extra_outputs (_ : string list) = ();
+val () = holbuild_extra_outputs ["results/message.txt"];
+val out = TextIO.openOut "results/message.txt";
+val () = TextIO.output (out, "fresh\n");
+val () = TextIO.closeOut out;
+val _ = new_theory "A";
+val _ = export_theory ();
+SML
+  local name decl
+  local names=(File Directory Glob)
+  for name in "${names[@]}"; do
+    decl=
+    case "$name" in
+      File) decl='val () = holbuild_extra_deps ["results/message.txt"];';;
+      Directory) decl='val () = holbuild_extra_deps ["results"];';;
+    esac
+    cat > "$p/src/${name}Script.sml" <<SML
+open HolKernel Parse boolLib bossLib ATheory;
+fun holbuild_extra_deps (_ : string list) = ();
+$decl
+val _ = new_theory "$name";
+val _ = export_theory ();
+SML
+  done
+  for name in "${names[@]}"; do
+    reject_machine_plan "$p" "machine plan cannot key theory-generated extra inputs for ${name}Theory" "${name}Theory"
+  done
+  (cd "$p" && "$HOLBUILD_BIN" plan --json ATheory) > "$tmpdir/text-owner-plan.json"
+  require_grep '"id":"ATheory"' "$tmpdir/text-owner-plan.json"
+  mkdir "$p/src/results"
+  echo stale > "$p/src/results/message.txt"
+  build "$p" "$tmpdir/generated-text-build.log" FileTheory DirectoryTheory GlobTheory > /dev/null
+  require_grep "^fresh$" "$p/src/results/message.txt"
 }
 
 # A generator that runs for BTheory's declared input rewrites a file
@@ -238,6 +305,12 @@ SML
     exit 1
   fi
   expect_build "from record" "$p" "$tmpdir/generator4.log"
+  (cd "$p" && "$HOLBUILD_BIN" plan --json BTheory) > "$tmpdir/manifest-generator-plan.json"
+  python3 - "$tmpdir/manifest-generator-plan.json" "$(sed -n 's/^input_key=//p' "$tmpdir/generator2.key")" <<'PY'
+import json, sys
+nodes = {node["id"]: node for node in json.load(open(sys.argv[1]))["nodes"]}
+assert nodes["BTheory"]["input_key"] == sys.argv[2], (nodes["BTheory"]["input_key"], sys.argv[2])
+PY
   if ! cmp -s "$tmpdir/generator2.key" "$p/.holbuild/dep/record_builds/src/BScript.sml.key"; then
     echo "a restored plan gave a generated input another key" >&2
     exit 1
@@ -250,4 +323,5 @@ warn_unreachable
 tactic_timeouts
 root_tactic_timeouts
 generated_extra_input
+generated_text_input
 generator_rewrites_input

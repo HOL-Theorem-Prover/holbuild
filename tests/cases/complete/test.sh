@@ -66,7 +66,7 @@ outside=$tmpdir/outside
 mkdir "$outside"
 complete "$outside" none ""
 expect none action-spec build buildhol cache call check clean context exec-action executable \
-  execution-plan export gc heap import repl run run-action
+  execution-plan export gc heap import plan repl run run-action run-script run-theory
 complete "$outside" prefix b
 expect prefix build buildhol
 complete "$outside" global --v
@@ -91,6 +91,15 @@ complete "$outside" half-typed --source-dir
 require_grep "^--source-dir$" "$tmpdir/half-typed.out"
 complete "$outside" no-project build ""
 expect no-project
+complete "$outside" plan-timeout plan --tactic-timeout ""
+expect plan-timeout none
+complete "$outside" run-theory-keys run-theory --input
+expect run-theory-keys --input-key
+complete "$outside" run-theory-control run-theory --control
+expect run-theory-control --control-fd
+complete "$outside" run-theory-late-parent run-theory --late
+expect run-theory-late-parent --late-parent
+
 complete "$outside" call-target-option call --dry
 expect call-target-option --dry-run
 complete "$outside" call-request call --req

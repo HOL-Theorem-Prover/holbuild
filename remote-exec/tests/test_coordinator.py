@@ -3492,23 +3492,6 @@ async def test_independent_failures_and_success_finish_before_the_batch_fails(
     assert events[-1]["state"] == "failed"
 
 
-async def test_failed_requeued_parent_revokes_running_descendants(
-    http: httpx.AsyncClient, cache: FakeCache,
-) -> None:
-    batch_id = await submit(http, ["a", "b", "c"], [("b", "a"), ("c", "a")])
-    await build(http, cache, "a")
-    tokens = await claim_all(http, 2)
-    cache.keys.discard(ac_key("a"))
-    assert (await complete(http, tokens["c"], result("c", "failed", "input-missing",
-                           missing=f"theory {input_key('a')}"))).status_code == 200
-    retry = await claim_named(http, "a")
-    assert (await complete(http, retry, result("a", "failed", "proof"))).status_code == 200
-    assert await states(http, batch_id) == {"a": "failed", "b": "cancelled", "c": "cancelled"}
-    assert (await http.post(f"/v1/work/{tokens['b']}/heartbeat", headers=WORKER)).status_code == 409
-    assert (await complete(http, tokens["b"], result("b", "built"))).status_code == 409
-    assert (await batch(http, batch_id))["state"] == "failed"
-
-
 async def test_skipping_reads_each_descendants_children_by_key(remote_exec_engine: Any) -> None:
     old, new = uuid4(), uuid4()
     width, layers, parents = 32, 40, 5

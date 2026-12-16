@@ -47,6 +47,93 @@ local
   open HolbuildCacheBackend
   structure Backend = HolbuildFSCacheBackend
 in
+fun check_manifest_journal () =
+  let
+    val cache = Backend.filesystem (join (tmp, "journal-cache"))
+    val locks = Backend.action_locks_dir cache
+    val journal = join (locks, "manifests.journal-v1")
+    val generation = join (locks, "manifests.generation")
+    val key = HolbuildHash.string_sha256 "journal action"
+    fun install text = Backend.write_action cache {key = key, text = text}
+    fun read_rows () =
+      map (String.fields (fn c => c = #"\t")) (HolbuildKVCodec.lines (HolbuildFileUtil.read_text journal))
+    fun expect cause subject =
+      case List.last (read_rows ()) of
+          [epoch, _, _, token, name, subject'] =>
+            (assert ("wrong journal entry for " ^ manifest_bump_name cause)
+               (name = manifest_bump_name cause andalso subject' = subject andalso
+                SOME token = Backend.manifest_generation cache);
+             epoch)
+        | _ => fail "invalid journal row"
+    fun remove cause =
+      (install "manifest\n";
+       Backend.remove_action cache cause key;
+       ignore (expect cause key);
+       assert "remove left the manifest" (Backend.get_action cache key = NONE))
+    fun reset cause bump =
+      Backend.with_manifest_mutation cache {cause = cause, entry = Reset, bump = bump} (fn () =>
+        (assert "journal callback ran without the manifest lock" (not (Backend.manifests_settled cache));
+         ignore (expect cause "-")))
+    fun expect_gap old_token =
+      case rev (read_rows ()) of
+          _ :: [_, _, _, token, "gap", "-"] :: _ =>
+            assert "gap did not record the unmatched token" (token = old_token)
+        | _ => fail "the writer did not journal a reset before the mutation"
+  in
+    install "first\n";
+    assert "first install created a journal" (not (OS.FileSys.access (journal, [])));
+    install "replacement\n";
+    ignore (expect Replace key);
+    List.app remove [Outline, OutlinePublish, Rerun, Mismatch, BlobMissing, BadParent,
+                     Retired, Transient, Rejected, Drop];
+    reset Settle true;
+    reset Forget true;
+    let val before_forget = Backend.manifest_generation cache
+    in
+      reset Forget false;
+      assert "journal-only Forget changed the generation" (before_forget = Backend.manifest_generation cache)
+    end;
+    write_text generation "legacy-token";
+    remove Drop;
+    expect_gap "legacy-token";
+    let
+      val old_epoch = expect Drop key
+      val _ = write_text generation "after-partial"
+      val out = TextIO.openAppend journal
+      val _ = TextIO.output (out, "partial row");
+      val _ = TextIO.closeOut out
+      val token = valOf (Backend.manifest_generation cache)
+    in
+      remove Drop;
+      expect_gap token;
+      assert "a torn append retained the old sequence epoch" (expect Drop key <> old_epoch)
+    end;
+    let
+      val old_epoch = expect Drop key
+      val fd = Posix.FileSys.openf (journal, Posix.FileSys.O_WRONLY, Posix.FileSys.O.flags [])
+      val _ = Posix.FileSys.ftruncate (fd, Position.fromInt (4 * 1024 * 1024))
+      val _ = Posix.IO.close fd
+    in
+      remove Drop;
+      assert "rotation retained the old epoch" (expect Drop key <> old_epoch);
+      assert "rotation left an oversized journal" (OS.FileSys.fileSize journal < Position.fromInt 2048)
+    end;
+    OS.FileSys.rename {old = journal, new = journal ^ ".saved"};
+    OS.FileSys.mkDir journal;
+    install "before failed append\n";
+    Backend.remove_action cache Drop key;
+    assert "journal I/O failure prevented the manifest drop" (Backend.get_action cache key = NONE);
+    OS.FileSys.rmDir journal;
+    OS.FileSys.rename {old = journal ^ ".saved", new = journal};
+    let val token = valOf (Backend.manifest_generation cache)
+    in remove Drop; expect_gap token end
+  end
+end
+
+local
+  open HolbuildCacheBackend
+  structure Backend = HolbuildFSCacheBackend
+in
 fun denied_links () =
   let
     val cache = Backend.filesystem (join (tmp, "cache"))
@@ -369,6 +456,7 @@ val _ = case HolbuildFSCacheBackend.put_action cache HolbuildCacheBackend.PutIfA
           | _ => fail "PutIfAbsent replaced a resident action";
 val _ = resident_is weak;
 in
+  check_manifest_journal ();
   print "filesystem cache backend tests passed\n"
 end) handle e => fail (General.exnMessage e);
 SML
@@ -445,6 +533,49 @@ SML
   cat > "$tmpdir/full-disk.log" || { cat "$tmpdir/full-disk.log" >&2; exit 1; }
 [[ ! -e "$full/actions/full/manifest" ]] || { echo "a full disk kept the dropped manifest" >&2; exit 1; }
 [[ ! -e "$full/action-locks/manifests.generation" ]] || { echo "a full disk kept the old generation" >&2; exit 1; }
+
+python3 - "$tmpdir" "${HOLBUILD_POLY:-poly}" <<'PYTHON'
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+root = Path(sys.argv[1])
+cache = root / "stopped-writer"
+locks = cache / "action-locks"
+journal = locks / "manifests.journal-v1"
+generation = locks / "manifests.generation"
+manifest = cache / "actions/full/manifest"
+locks.mkdir(parents=True)
+manifest.parent.mkdir(parents=True)
+command = [sys.argv[2], "--script", str(root / "full-disk.sml")]
+env = os.environ | {"FULL_DISK_CACHE": str(cache)}
+manifest.write_text("seed\n")
+subprocess.run(command, env=env, check=True, capture_output=True, timeout=20)
+
+manifest.write_text("resident\n")
+prior_token = generation.read_text()
+prior_rows = journal.read_text()
+gate = root / "stopped-writer.gate"
+os.mkfifo(gate)
+with subprocess.Popen(command, env=env | {"HOLBUILD_TEST_MANIFEST_BUMPED_GATE": str(gate)}) as writer:
+    try:
+        deadline = time.monotonic() + 20
+        while generation.read_text() == prior_token and writer.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        stopped_token = generation.read_text()
+        assert stopped_token != prior_token and writer.poll() is None
+    finally:
+        writer.kill()
+assert manifest.read_text() == "resident\n"
+assert journal.read_text() == prior_rows
+
+subprocess.run(command, env=env, check=True, capture_output=True, timeout=20)
+rows = [row.split("\t")[3:] for row in journal.read_text().splitlines()]
+assert rows[-2:] == [[stopped_token, "gap", "-"], [generation.read_text(), "drop", "full"]], rows
+assert not manifest.exists()
+PYTHON
 
 if [[ -s "$tmpdir/cp.log" ]]; then
   echo "the fetch started cp:" >&2

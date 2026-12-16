@@ -37,14 +37,35 @@ val build_cache_valued =
    ("--checkpoint-seconds", Nothing),
    ("--tool-cache", Nothing), ("--scratch-input", Nothing)]
 
+val theory_run_flags = HolbuildCliOptions.theory_run_flags
+val theory_run_valued = [("--holdir", Nothing), ("--tactic-timeout", Words ["none"])]
+
 fun command name : command =
   case name of
       "build" =>
         {flags = ["--watch", "--dry-run", "--repl-on-failure", "--remote-only", "--detach",
-                  "--speculative-loading", "--probe", "--no-probe"] @
+                  "--speculative-loading", "--probe", "--no-probe",
+                  "--deny-unreachable", "--library-warnings"] @
                  build_cache_flags,
          valued = build_cache_valued @ remote_valued @ [("--priority", Nothing), ("--batch-deadline", Nothing), ("--attach", Nothing)],
          operands = Targets}
+    | "plan" =>
+        {flags = theory_run_flags,
+         valued = theory_run_valued @ [("--context", Theories), ("--load", Targets), ("--stage", Theories)],
+         operands = Targets}
+    | "run-theory" =>
+        {flags = ["--checkpoint-target", "--force=theory", "--allow-cache-timeout-discrepancy"] @ theory_run_flags,
+         valued = theory_run_valued @ [("--target", Theories), ("--input-key", Nothing),
+                   ("--event-fd", Nothing), ("--control-fd", Nothing), ("--late-parent", Theories),
+                   ("--tool-cache-dir", Nothing), ("--scratch-input", Nothing),
+                   ("--edit-base-sha", Nothing), ("--session-checkpoints", Nothing),
+                   ("--probe-point", Nothing), ("--probe-script", Nothing)], operands = Nothing}
+    | "run-script" =>
+        {flags = ["--streams", "--fetch-only"],
+         valued = [("--context", Theories), ("--stage", Theories)] @
+                  map (fn option => (option, Nothing))
+                    ["--script", "--support", "--load", "--output", "--timeout", "--held",
+                     "--probe-point", "--event-fd", "--control-fd"], operands = Nothing}
     | "action-spec" =>
         {flags = ["--upload", "--remote-only"] @ build_cache_flags, valued = build_cache_valued, operands = Targets}
     | "context" => {flags = ["--trknl"], valued = [], operands = Nothing}

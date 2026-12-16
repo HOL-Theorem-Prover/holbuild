@@ -16,8 +16,6 @@ fun send sock text =
       else write (Word8VectorSlice.subslice (slice, Socket.sendVec (sock, slice), NONE))
   in write (Word8VectorSlice.full (Byte.stringToBytes text)) end
 
-fun frame_header tag text = tag ^ " " ^ Int.toString (size text) ^ "\n"
-
 fun read_file path =
   let val input = BinIO.openIn path
   in Byte.bytesToString (BinIO.inputAll input) before BinIO.closeIn input end
@@ -83,7 +81,7 @@ fun run () =
     val _ = prevent_socket_inheritance fd
     val _ = Socket.connect (sock, UnixSock.toAddr "ch")
     val lock = Mutex.mutex ()
-    fun send_frame tag text = (send sock (frame_header tag text); send sock text)
+    fun send_frame tag text = (send sock (tag ^ " " ^ Int.toString (size text) ^ "\n"); send sock text)
     fun serial f =
       let
         val attributes = Thread.getAttributes ()
@@ -96,6 +94,7 @@ fun run () =
         (send_frame (if checked then "checked" else "candidate") text;
          Byte.bytesToString (Socket.recvVec (sock, 1)))) = "A" then ()
       else raise Thread.Interrupt
+    fun finish tag text = serial (fn () => send_frame tag text)
     fun run_entry () =
       let
         val _ = load_state ()
@@ -110,14 +109,14 @@ fun run () =
       in
         send_frame "entered" "";
         valOf (!entry) {arguments = arguments, emit = emit};
-        serial (fn () => send_frame "done" "")
+        finish "done" ""
       end
   in
     (run_entry ()
-     handle Thread.Interrupt => serial (fn () => send_frame "interrupted" "")
+     handle Thread.Interrupt => finish "interrupted" ""
           | StateUnavailable msg =>
               send_frame "unavailable" ("could not restore saved call state: " ^ msg)
-          | e => serial (fn () => send_frame "error" (General.exnMessage e)));
+          | e => finish "error" (General.exnMessage e));
     Socket.shutdown (sock, Socket.NO_SENDS);
     OS.Process.exit OS.Process.success
   end
