@@ -8,6 +8,7 @@ import io
 import os
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tarfile
@@ -16,7 +17,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import IO, Any
@@ -32,8 +33,8 @@ from remote_exec.cache import blob_key
 from remote_exec.coordinator import Coordinator as FleetCoordinator
 from remote_exec.coordinator.locality import theory_key
 from remote_exec.formats import DISK_FLOOR, AheadParent, InlineBlob, parse_result
-from remote_exec.memory_shadow import StartSample
-from remote_exec.worker import admission_shadow, cli, client, lifecycle, runner
+from remote_exec.worker import cli, client, lifecycle, runner
+from remote_exec.worker.directory_watch import DirectoryWatch
 from remote_exec.worker.cli import parse_args
 from remote_exec.worker.client import Claim, ClaimResult, Coordinator
 from remote_exec.worker.protection import Protection
@@ -103,6 +104,12 @@ if [ -n "$HOLBUILD_FAKE_PUBLISH" ]; then
 fi
 # Keep each lease state until the worker has sampled it; bound waits so a broken worker fails the test.
 if [ -n "$HOLBUILD_FAKE_LEASE" ]; then
+  if [ -n "$HOLBUILD_FAKE_TERM_RECORD" ]; then
+    result=; previous=
+    for arg in "$@"; do [ "$previous" != --result ] || result=$arg; previous=$arg; done
+    trap '[ "$HOLBUILD_FAKE_TERM_RECORD" != kill ] || kill -KILL $$; printf "%s" "$HOLBUILD_FAKE_TERM_RECORD" > "$result.tmp"; mv "$result.tmp" "$result"; exit 0' TERM
+  fi
+  echo ready > "$HOLBUILD_FAKE_LOG.ready"
   wait_sample() {{
     n=0
     while [ ! -e "$HOLBUILD_FAKE_LEASE.$1" ]; do
@@ -440,178 +447,166 @@ def test_eight_check_workers_start_only_four_actions_under_memory_pressure(
             action.result(timeout=10)
 
 
-@dataclass(frozen=True)
-class ShadowResult:
-    phase_ms: str | None
-    holadmit_ms: str
-    started_before: str
-    baseload_ms: str = "missing"
-    baselock_ms: str = "missing"
-    baseadmit_ms: str = "missing"
-
-
-HOL_AFTER_SHADOW = ShadowResult(
-    "holstart:1,holadmit:6,holend:1100,baseload:20,baselock:8,baseadmit:7",
-    "6", "false", baseload_ms="20", baselock_ms="8", baseadmit_ms="7",
-)
-
-
 @pytest.mark.parametrize(
-    ("mode", "short_from", "healthy_at", "busy_at", "admitted_at", "expected", "result"),
+    ("case", "release_at"),
     [
-        ("ordinary", 0, None, None, None, 60, HOL_AFTER_SHADOW),
-        pytest.param("ordinary", 0, None, None, 80, 60, HOL_AFTER_SHADOW, id="lease-arrives-with-result"),
-        ("ordinary", 10, None, None, None, 70, HOL_AFTER_SHADOW),
-        ("ordinary", 0, 45, None, None, None, HOL_AFTER_SHADOW),
-        ("ordinary", 0, None, 0, None, 61, HOL_AFTER_SHADOW),
-        ("ordinary", 0, None, 40, None, 62, HOL_AFTER_SHADOW),
-        ("ordinary", 10, None, None, 5, None, HOL_AFTER_SHADOW),
-        ("directory-replaced", 0, None, None, None, None, HOL_AFTER_SHADOW),
-        ("invalid-lease-pid", 0, None, None, None, 60, HOL_AFTER_SHADOW),
-        ("checks-only", 0, None, None, None, None, HOL_AFTER_SHADOW),
-        ("no-cooperate-dir", 0, None, None, None, None, HOL_AFTER_SHADOW),
-        pytest.param("ordinary", 0, None, None, None, 60,
-                     ShadowResult("holstart:1,holadmit:6,holend:900", "6", "true"), id="hol-ended-before-event"),
-        pytest.param("ordinary", 0, None, None, None, 60,
-                     ShadowResult("holstart:1,holadmit:6", "6", "unknown"), id="missing-holend"),
-        pytest.param("ordinary", 0, None, None, None, 60,
-                     ShadowResult("holstart:1,holend:900", "missing", "unknown"), id="missing-holadmit"),
-        pytest.param("ordinary", 0, None, None, None, 60,
-                     ShadowResult(None, "missing", "unknown"), id="missing-result"),
-        pytest.param("ordinary", 0, None, None, None, 60,
-                     ShadowResult("holadmit:" + "9" * 5000, "missing", "unknown"), id="invalid-phase-integer"),
-        pytest.param("ordinary", 0, None, None, None, 60,
-                     ShadowResult(f"holadmit:{'9' * 4300},holadmit:1,holend:900", "missing", "unknown"),
-                     id="invalid-summed-phase-integer"),
+        ("short-at-spawn", 120),
+        ("short-after-spawn", 130),
+        ("healthy-blip", 166),
+        ("busy-lock", 122),
+        ("lease-during-sample", None),
+        ("watch-moved", None),
+        ("watch-overflow", None),
+        ("watch-unavailable", None),
+        ("checks-only", None),
+        ("no-cooperate-dir", None),
+        ("protection-refused", None),
     ],
 )
-def test_worker_shadows_only_continuous_shortage_before_the_first_admission(
+def test_ordinary_worker_releases_only_after_sustained_shortage_before_the_first_lease(
     tmp_path: Path, server: Server, host: Host, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str], mode: str, short_from: int, healthy_at: int | None, busy_at: int | None,
-    admitted_at: int | None, expected: int | None, result: ShadowResult,
+    capsys: pytest.CaptureFixture[str], case: str, release_at: int | None,
 ) -> None:
     stage_release(tmp_path, server, "0.15.70")
     gate = tmp_path / "action-gate"
-    pid_file = logs[1].with_suffix(".pid")
     monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
     monkeypatch.setenv("HOLBUILD_FAKE_LEASE", str(gate))
-    if result.phase_ms is None:
-        monkeypatch.setenv("HOLBUILD_FAKE_CRASH", "TERM")
-        record = failed_record(SPEC, "unavailable", "exec-action was stopped by SIGTERM without a result")
-    else:
-        record = RECORD + f"phase-ms={result.phase_ms}\n"
-        monkeypatch.setenv("HOLBUILD_FAKE_RECORD", record)
     host.lease(3 * GIB)
-    if short_from == 0:
+    short_at_spawn = case not in ("short-after-spawn", "checks-only")
+    if short_at_spawn:
         host.available(10 * GIB)
-
-    extra = ["--name", "shadow-worker"]
-    if mode != "no-cooperate-dir":
-        extra += ["--cooperate-dir", str(host.dir)]
-    if mode == "checks-only":
-        extra += ["--checks-only", "--host-workers", "16"]
     worker = Coordinator(server.url, "w")
     action = replace(claim(), batch_id="batch-1", lease_s=300)
     wake = worker.drain.wake
     wait = wake.wait
-    clock = 1000.0
     tick = 0
-    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: clock))
-    monkeypatch.setattr(admission_shadow, "time", SimpleNamespace(time_ns=lambda: 1_000_000_000))
+    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: 1000.0 + tick))
 
-    if admitted_at == 80:
-        unlock_result = tmp_path / "reported"
-        monkeypatch.setenv("HOLBUILD_FAKE_HOLD", "0")
-        monkeypatch.setenv("HOLBUILD_FAKE_UNLOCK", str(unlock_result))
-        read_result = runner.read_result
-        complete = worker.complete
+    if case == "lease-during-sample":
+        shortfall = telemetry_module.HostMemory.shortfall
 
-        def result_after_gate(path: str) -> str | None:
-            if tick == 80:
-                wait_for_file(Path(path))
-            return read_result(path)
+        def admit_during_sample(memory: telemetry_module.HostMemory, charge: int) -> str | None:
+            if tick == 120:
+                pid = int(logs[1].with_suffix(".pid").read_text())
+                lease = host.dir / f"lease-{pid:X}-1"
+                lease.touch()
+                lease.unlink()
+            return shortfall(memory, charge)
 
-        def complete_with_delay(
-            token: str, record: str, retry_s: float, *, start_sample: StartSample | None = None,
-        ) -> None:
-            nonlocal clock
-            clock += 5
-            complete(token, record, retry_s, start_sample=start_sample)
-            unlock_result.touch()
+        monkeypatch.setattr(telemetry_module.HostMemory, "shortfall", admit_during_sample)
+    if case == "watch-overflow":
+        read = DirectoryWatch.read
 
-        monkeypatch.setattr(runner, "read_result", result_after_gate)
-        monkeypatch.setattr(worker, "complete", complete_with_delay)
+        def overflow(watch: DirectoryWatch) -> Iterator[bytes]:
+            yield from read(watch)
+            if tick == 30:
+                yield struct.pack("=iIII", -1, 0x4000, 0, 0)
 
-    with (host.dir / "lock").open() as lock, contextlib.ExitStack() as cleanup:
-        def hold_lock() -> None:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            unlock = threading.Timer(5, fcntl.flock, args=(lock.fileno(), fcntl.LOCK_UN))
-            unlock.start()
-            cleanup.callback(unlock.join)
-            cleanup.callback(unlock.cancel)
+        monkeypatch.setattr(DirectoryWatch, "read", overflow)
+    if case == "watch-unavailable":
+        init = DirectoryWatch.__init__
 
-        if busy_at == 0:
-            hold_lock()
+        def unavailable(watch: DirectoryWatch, directory: str, mask: int) -> None:
+            if directory == str(host.dir):
+                raise OSError(errno.ENOSPC, "watch limit")
+            init(watch, directory, mask)
 
+        monkeypatch.setattr(DirectoryWatch, "__init__", unavailable)
+
+    with (host.dir / "lock").open() as lock:
         def wait_tick(timeout: float | None = None) -> bool:
-            nonlocal tick, clock
-            if tick == 80:
+            nonlocal tick
+            if tick == 170:
                 return wait(timeout)
             if tick == 0:
-                wait_for_file(logs[1].with_suffix(".env"))
+                wait_for_file(logs[1].with_suffix(".ready"))
             tick += 1
-            clock += 0.25 if tick == 80 and admitted_at == 80 else 1
-            if tick == short_from or (healthy_at is not None and tick == healthy_at + 1):
+            if (case, tick) in (("short-after-spawn", 10), ("healthy-blip", 46), ("checks-only", 1)):
                 host.available(10 * GIB)
-            if tick == healthy_at:
+            if case == "healthy-blip" and tick == 45:
                 host.available(40 * GIB)
-            if tick == 30 and mode == "directory-replaced":
+            if case == "watch-moved" and tick == 30:
                 host.dir.rename(host.dir.with_suffix(".old"))
                 host.dir.mkdir()
                 (host.dir / "lock").touch()
                 host.lease(3 * GIB)
-            if tick == 30 and mode == "invalid-lease-pid":
-                (host.dir / "lease-FFFFFFFF-test-1").touch()
-            if tick == admitted_at or (expected is not None and admitted_at is None and tick == 75):
-                pid = int(pid_file.read_text())
-                lease_file = host.dir / f"lease-{pid:X}-test-1"
-                with lease_file.open("w") as file:
-                    fcntl.flock(file, fcntl.LOCK_EX)
-                    file.write(f"{3 * GIB}\n")
-                lease_file.unlink()
-            if tick == busy_at:
-                hold_lock()
-            if busy_at is not None and tick == busy_at + 1:
-                fcntl.flock(lock, fcntl.LOCK_UN)
-            if tick == 80:
+            if case == "busy-lock" and tick in (40, 41):
+                fcntl.flock(lock, fcntl.LOCK_EX if tick == 40 else fcntl.LOCK_UN)
+            if tick == 170:
                 for suffix in (".before", ".hol", ".after"):
                     gate.with_suffix(suffix).touch()
+                # The fake clock stays put while the child picks up the gates.
             return False
 
         monkeypatch.setattr(wake, "wait", wait_tick)
+        extra = ["--name", "ordinary"]
+        if case != "no-cooperate-dir":
+            extra += ["--cooperate-dir", str(host.dir)]
+        if case == "checks-only":
+            extra += ["--checks-only", "--host-workers", "16"]
+        if case == "protection-refused":
+            server.protection_reply = {"failure": {"Reason": "DEPLOYMENT_BLOCKED"}}
         retry = run_one(worker, worker_args(tmp_path, server, *extra), releases(tmp_path, server),
-                        Protection(None, None), action, Phases())
+                        Protection(None, server.url), action, Phases())
 
-    assert retry == (result.phase_ms is None)
-    assert server.completed == [record]
-    assert server.lease_posts == ["complete"]
-    messages = [line for line in capsys.readouterr().err.splitlines() if line.startswith("would-release")]
-    if expected is None:
-        assert messages == []
+    [record] = server.completed
+    assert retry == (case == "protection-refused")
+    if case == "protection-refused":
+        assert parse_result(record).failure == "declined"
+        assert not logs[1].exists()
+    elif release_at is None:
+        assert record == RECORD
     else:
-        event, end = messages
-        identity = f"batch=batch-1 theory='pkg:A' spec={SPEC} worker='shadow-worker' exec_pid={pid_file.read_text().strip()}"
-        assert event.startswith(f"would-release {identity} ")
-        assert f"seconds_since_spawn={expected}.000" in event
-        spawn = "unknown" if busy_at == 0 else str(short_from == 0).lower()
-        assert f"short_at_spawn={spawn}" in event
-        first_lease = 79.25 if admitted_at == 80 else 75
-        assert end == (
-            f"would-release-end {identity} holadmit_ms={result.holadmit_ms} "
-            f"baseload_ms={result.baseload_ms} baselock_ms={result.baselock_ms} baseadmit_ms={result.baseadmit_ms} "
-            f"seconds_to_first_lease={first_lease:.3f} "
-            f"lease_seen_before_would_release=false hol_started_before_would_release={result.started_before}"
-        )
+        result = parse_result(record)
+        assert result.failure == "memory_refused"
+        assert result.detail is not None and "MemAvailable" in result.detail
+        assert tick == release_at
+        [event] = [line for line in capsys.readouterr().err.splitlines() if line.startswith("admission-wait-expired")]
+        pid = logs[1].with_suffix(".pid").read_text().strip()
+        assert f"batch=batch-1 theory='pkg:A' spec={SPEC} worker='ordinary' exec_pid={pid}" in event
+        assert f"seconds_since_spawn={release_at}.000 short_at_spawn={str(short_at_spawn).lower()}" in event
+
+
+@pytest.mark.parametrize("term_record", ["kill", INTERRUPTED, RECORD, failed_record(SPEC, "proof")],
+                         ids=["recordless-sigkill", "interrupted", "built", "proof-failure"])
+def test_memory_refusal_preserves_a_completed_result_written_during_stop(
+    tmp_path: Path, server: Server, host: Host, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+    term_record: str,
+) -> None:
+    stage_release(tmp_path, server, "0.15.70")
+    gate = tmp_path / "action-gate"
+    monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("HOLBUILD_FAKE_LEASE", str(gate))
+    monkeypatch.setenv("HOLBUILD_FAKE_TERM_RECORD", term_record)
+    host.lease(3 * GIB)
+    host.available(10 * GIB)
+    worker = Coordinator(server.url, "w")
+    wait = worker.drain.wake.wait
+    tick = 0
+    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: 1000.0 + tick))
+
+    def wait_tick(timeout: float | None = None) -> bool:
+        nonlocal tick
+        if tick == 121:
+            return wait(timeout)
+        if tick == 0:
+            wait_for_file(logs[1].with_suffix(".ready"))
+        tick += 1
+        if tick == 121:
+            # Let the control finish even when the worker has no admission bound.
+            for suffix in (".before", ".hol", ".after"):
+                gate.with_suffix(suffix).touch()
+        return False
+
+    monkeypatch.setattr(worker.drain.wake, "wait", wait_tick)
+    assert not run_one(worker, worker_args(tmp_path, server, "--cooperate-dir", str(host.dir)),
+                       releases(tmp_path, server), Protection(None, None), replace(claim(), lease_s=300), Phases())
+    [record] = server.completed
+    if term_record in ("kill", INTERRUPTED):
+        assert parse_result(record).failure == "memory_refused"
+    else:
+        assert record == term_record
+    assert tick == 120
 
 
 # What the worker reports of an action it stopped at its drain deadline.
@@ -2777,6 +2772,129 @@ def test_worker_caps_memory_after_the_result_and_reaper_handoff(
         reaper.stop()
     assert "worker RssAnon cap exceeded" in log.read_text()
     assert server.completed == [RECORD]
+
+
+@pytest.mark.parametrize("ahead", [False, True], ids=["plain", "load-ahead"])
+async def test_a_memory_refusal_releases_the_claim_to_a_healthy_worker(
+    tmp_path: Path, server: Server, host: Host, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+    coordinator: FleetCoordinator, cache: helpers.FakeCache, telemetry: tuple[HostTelemetry, Path], ahead: bool,
+) -> None:
+    stage_release(tmp_path, server, "0.15.70")
+    server.specs[helpers.spec("action")] = server.specs[SPEC]
+    cache_dir = tmp_path / "cache"
+    gate = tmp_path / "action-gate"
+    monkeypatch.setenv("HOLBUILD_CACHE", str(cache_dir))
+    monkeypatch.setenv("REMOTE_EXEC_WORKER_TOKEN", helpers.WORKER_TOKEN)
+    monkeypatch.setenv("ECS_AGENT_URI", server.url)
+    host.lease(3 * GIB)
+    coordinator.settings.lease_seconds = 600
+    app = create_app(coordinator, coordinator.settings)
+    claim_count = 0
+
+    async def count_claims(scope: Scope, receive: Receive, send: Send) -> None:
+        nonlocal claim_count
+        if scope["type"] == "http" and scope["path"] == "/v1/work/claim":
+            claim_count += 1
+        await app(scope, receive, send)
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        endpoint = uvicorn.Server(uvicorn.Config(
+            count_claims, log_level="error", lifespan="off", interface="asgi3", ws="none",
+        ))
+        serving = asyncio.create_task(endpoint.serve(sockets=[listener]))
+        drain = lifecycle.Drain()
+        try:
+            await helpers.wait_until(lambda: endpoint.started, 3)
+            async with httpx.AsyncClient(base_url=url, trust_env=False) as http:
+                if ahead:
+                    batch_id = await helpers.submit(
+                        http, ["parent", "action"], [("action", "parent")], speculative_loading="4",
+                    )
+                    parent = await helpers.claim_named(http, "parent")
+                else:
+                    batch_id = await helpers.submit(http, ["action"])
+                args = worker_args(tmp_path, server, "--cooperate-dir", str(host.dir), "--name", "short")
+                args.coordinator = url
+                args.holbuild_source_url = releases(tmp_path, server).source_url
+                args.load_ahead = ahead
+
+                claim_count_before = claim_count
+                tick = 0
+                waits: list[float | None] = []
+                wait = drain.wake.wait
+
+                def wait_for_action_sample(timeout: float | None = None) -> bool:
+                    nonlocal tick
+                    if tick == 122:
+                        return wait(timeout)
+                    if tick == 0:
+                        wait_for_file(logs[1].with_suffix(".ready"))
+                        host.available(10 * GIB)
+                    tick += 1
+                    if tick == 122:
+                        for suffix in (".before", ".hol", ".after"):
+                            gate.with_suffix(suffix).touch()
+                    return False
+
+                def stop_after_wait(timeout: float | None = None) -> bool:
+                    waits.append(timeout)
+                    drain.stop.set()
+                    return True
+
+                with monkeypatch.context() as worker_patch:
+                    worker_patch.setenv("HOLBUILD_FAKE_LEASE", str(gate))
+                    worker_patch.setenv("HOLBUILD_FAKE_TERM_RECORD", failed_record(helpers.spec("action"), "unavailable"))
+                    worker_patch.setenv("HOLBUILD_FAKE_RECORD", helpers.result("action", "built"))
+                    worker_patch.setattr(cli, "parse_args", lambda: args)
+                    worker_patch.setattr(cli, "Drain", lambda _seconds: drain)
+                    worker_patch.setattr(drain, "installed", contextlib.nullcontext)
+                    worker_patch.setattr(drain.wake, "wait", wait_for_action_sample)
+                    worker_patch.setattr(drain.stop, "wait", stop_after_wait)
+                    clock = SimpleNamespace(monotonic=lambda: 1000.0 + tick)
+                    worker_patch.setattr(cli, "time", clock)
+                    worker_patch.setattr(runner, "time", clock)
+                    await asyncio.to_thread(cli.main)
+
+                assert tick == 121
+                assert ("--ahead-parent" in logs[1].read_text()) == ahead
+                assert waits == [runner.MEMORY_POLL_SECONDS]
+                assert claim_count == claim_count_before + 1
+                assert [request["ProtectionEnabled"] for request in server.protection] == [True, False]
+                status = await helpers.batch(http, batch_id)
+                action = next(action for action in status["actions"] if action["theory"] == "pkg:action")
+                assert action["state"] == ("waiting" if ahead else "ready")
+                assert (action["attempts"], action["interruptions"], action["last_failure"], action["failure_detail"]) == (
+                    0, 0, None, None,
+                )
+                queue = (await http.get("/v1/queue", headers=helpers.CLIENT)).json()
+                [short] = [h for h in queue["hosts"] if h["id"] == telemetry[0].id]
+                assert short["memory_short"] and short["quarantined"] is None
+                assert telemetry[0].id not in coordinator.hosts.infra_streak
+
+                if ahead:
+                    await helpers.complete_built(http, cache, parent, "parent")
+                host.available(40 * GIB)
+                healthy = HostTelemetry(str(host.dir), 3 * GIB)
+                healthy.id = "healthy"
+                worker = Coordinator(url, helpers.WORKER_TOKEN, healthy)
+                try:
+                    phases = Phases()
+                    retried = await asyncio.to_thread(worker.claim, ["standard"], "healthy", 0, phases)
+                    assert retried.action is not None and retried.action.theory == "pkg:action"
+                    cache.keys.add(helpers.ac_key("action"))
+                    monkeypatch.setenv("HOLBUILD_FAKE_RECORD", helpers.result("action", "built"))
+                    assert not await asyncio.to_thread(
+                        run_one, worker, args, releases(tmp_path, server), Protection(None, None), retried.action, phases,
+                    )
+                finally:
+                    worker.close()
+                assert (await helpers.batch(http, batch_id))["state"] == "done"
+        finally:
+            drain.stop.set()
+            endpoint.should_exit = True
+            await serving
 
 
 @pytest.mark.parametrize("mode", ["steady", "restart", "drain"])
