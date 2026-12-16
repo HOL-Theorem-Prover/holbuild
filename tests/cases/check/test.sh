@@ -508,7 +508,7 @@ require_grep "holbuild: check requires THEORY or THEORY:THEOREM" "$log"
 
 help_log=$tmpdir/help.log
 "$HOLBUILD_BIN" check --help > "$help_log"
-require_grep "holbuild \[GLOBAL OPTIONS\] check THEORY\[:THEOREM\]" "$help_log"
+require_grep "holbuild \[GLOBAL OPTIONS\] check \[--json\] THEORY\[:THEOREM\]" "$help_log"
 
 if find "$project/.holbuild" -maxdepth 1 -name 'holbuild-check-*.sml' -print -quit | grep -q .; then
   echo "check left its generated script behind" >&2

@@ -10,9 +10,9 @@ structure HolbuildCliSession : sig
     {index : HolbuildSourceIndex.t, components : HolbuildComponentProvider.project_components} ->
     string option -> HolbuildBuildExecRemoteClient.check_start
   val run_check :
-    HolbuildToolchain.t -> HolbuildProject.t ->
+    (string list -> 'a) -> HolbuildToolchain.t -> HolbuildProject.t ->
     {index : HolbuildSourceIndex.t, components : HolbuildComponentProvider.project_components} ->
-    string option -> string -> OS.Process.status
+    string option -> string -> 'a
 end =
 struct
 
@@ -258,7 +258,7 @@ fun run_hol_with runner tc cli_jobs subcommand args =
 fun run tc cli_jobs args = run_hol_with HolbuildToolchain.run_reserved tc cli_jobs "run" args
 fun repl tc cli_jobs args = run_hol_with HolbuildToolchain.run_interactive tc cli_jobs "repl" args
 
-fun run_check tc project (prepared as {index, ...}) theory_opt script =
+fun run_check runner tc project (prepared as {index, ...}) theory_opt script =
   let
     val from = case theory_opt of SOME theory => FromTheory theory | NONE => NoFrom
     (* A configured run heap could keep an older copy of a checked theory. *)
@@ -266,7 +266,7 @@ fun run_check tc project (prepared as {index, ...}) theory_opt script =
     val load_dirs = HolbuildSourceIndex.existing_object_dirs index
   in
     Project.with_load_stems index (#run_loads project)
-      (fn loads => run_session HolbuildToolchain.run_reserved tc project start load_dirs loads "run" [script])
+      (fn loads => run_session runner tc project start load_dirs loads "run" [script])
   end
 
 end

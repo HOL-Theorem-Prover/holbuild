@@ -224,6 +224,44 @@ val hash_runtime = ["sml/spawn.sml", "sml/temp_path.sml", "sml/hash.sml"]
 fun hash_runtime_script path_expression =
   String.concat (map (fn path => "use " ^ path_expression path ^ ";\n") hash_runtime)
 
+fun display_lines path output =
+  HolbuildFileUtil.with_input path (fn input =>
+    let fun copy () =
+      case TextIO.inputLine input of NONE => () | SOME line => (output line; copy ())
+    in copy () end)
+
+fun check_finished passed =
+  (if HolbuildStatus.json_mode () then
+     HolbuildStatus.emit_json "check_finished" [HolbuildStatus.json_bool_field "ok" passed]
+   else ();
+   if passed then ()
+   else (HolbuildCommandSummary.exit_code := 1; OS.Process.exit OS.Process.failure))
+
+fun local_check_runner argv =
+  if not (HolbuildStatus.json_mode ()) then HolbuildToolchain.success (HolbuildToolchain.run_reserved argv)
+  else
+    let
+      val dir = HolbuildTempPath.temporary "check-output"
+      val _ = OS.FileSys.mkDir dir
+      val stdout = OS.Path.concat (dir, "stdout")
+      val stderr = OS.Path.concat (dir, "stderr")
+      fun cleanup () = Base.remove_tree dir
+      fun execute () =
+        let
+          val status = HolbuildToolchain.run_tracked_in_dir (OS.FileSys.getDir ()) [] argv
+            {stdout = stdout, stderr = SOME stderr, status_file = OS.Path.concat (dir, "status"), timeout = NONE}
+          val _ = display_lines stdout HolbuildStatus.message_stdout
+          val _ = display_lines stderr HolbuildStatus.message_stderr
+        in
+          case Option.map #status status of
+              SOME Posix.Process.W_EXITED => true
+            | SOME (Posix.Process.W_EXITSTATUS 0w0) => true
+            | _ => false
+        end
+    in
+      (execute () before cleanup ()) handle e => (cleanup (); raise e)
+    end
+
 fun local_check tc {project, index, components, logical_names = _} from body =
   let
     val script = HolbuildToolchain.invocation_sml_file project "holbuild-check"
@@ -232,7 +270,7 @@ fun local_check tc {project, index, components, logical_names = _} from body =
                  (OS.Path.concat (HolbuildRuntimePaths.runtime_root (), path))) ^ body)
     fun cleanup () = HolbuildFileUtil.remove_file script
   in
-    (HolbuildToolchain.success (HolbuildCliSession.run_check tc project {index = index, components = components} from script)
+    (HolbuildCliSession.run_check local_check_runner tc project {index = index, components = components} from script
      before cleanup ()) handle e => (cleanup (); raise e)
   end
 
@@ -281,17 +319,21 @@ fun remote_check tc {project, index, components, logical_names = _} cli_jobs {ur
           "(OS.Path.concat (valOf (OS.Process.getEnv \"HOLBUILD_RUN_ROOT\"), " ^
           HolbuildToolchain.sml_string (OS.Path.concat (".holbuild/run-src", path)) ^ "))")
       in HolbuildFileUtil.write_text script (runtime ^ body) end
-    fun display reader output name run =
+    fun display reader write name run =
       let val path = OS.Path.concat (Client.run_output_dir dir (#name (run : Client.run)), name)
           val read = reader path
           fun copy input =
             case read input of
-                NONE => TextIO.flushOut output
-              | SOME chunk => (HolbuildBoundedOutput.text (output, chunk); copy input)
+                NONE => ()
+              | SOME chunk => (write chunk; copy input)
       in HolbuildFileUtil.with_input path copy end
     fun output_chunk _ input =
       case TextIO.inputN (input, 65536) of "" => NONE | chunk => SOME chunk
-    val display_output = display output_chunk TextIO.stdOut
+    val json = HolbuildStatus.json_mode ()
+    fun write stream text = (HolbuildBoundedOutput.text (stream, text); TextIO.flushOut stream)
+    val display_output =
+      if json then display (fn _ => TextIO.inputLine) HolbuildStatus.message_stdout
+      else display output_chunk (write TextIO.stdOut)
     fun diagnostic_paths NONE = (fn s => s)
       | diagnostic_paths (SOME {root = worker, holdir}) =
           let
@@ -339,7 +381,8 @@ fun remote_check tc {project, index, components, logical_names = _} cli_jobs {ur
           case #runs result of
               [(run, RunAction.Streams {status, paths})] =>
                 (display_output "STDOUT" run;
-                 display (diagnostic_chunk (diagnostic_paths paths)) TextIO.stdErr "STDERR" run;
+                 display (diagnostic_chunk (diagnostic_paths paths))
+                   (if json then HolbuildStatus.message_stderr else write TextIO.stdErr) "STDERR" run;
                  status = Client.Exited 0)
             | [(run, RunAction.Outputs)] =>
                 (RunAction.require_finished result;
@@ -384,7 +427,7 @@ fun run_check_script tc cli_jobs build_mode theories make_script =
             local_check tc context from
               (script (HolbuildToolchain.run_load_line o Base.source_load_stem) "TextIO.stdOut" "TextIO.stdOut")
   in
-    if passed then () else OS.Process.exit OS.Process.failure
+    check_finished passed
   end)
 
 type check_theorem = {oracles : string list, hypotheses : bool, axiom : bool}
@@ -481,7 +524,7 @@ fun check_stored_data tc selections {project, index, components, logical_names} 
             in summaries := Redblackmap.insert (!summaries, thy, summary); summary end
     fun qualified thy name = thy ^ "Theory." ^ name
     fun count n noun = Int.toString n ^ " " ^ noun ^ (if n = 1 then "" else "s")
-    fun out s = (HolbuildBoundedOutput.text (TextIO.stdOut, s ^ "\n"); TextIO.flushOut TextIO.stdOut)
+    fun out s = HolbuildStatus.message_stdout (s ^ "\n")
     fun check (logical_name, {theory = _, theorem}) =
       let
         val thy = TheoryActions.theory_name_from_logical logical_name
@@ -516,7 +559,7 @@ fun check_stored_data tc selections {project, index, components, logical_names} 
       end
     val failed = ListPair.mapEq check (logical_names, selections)
   in
-    if List.exists (fn failure => failure) failed then OS.Process.exit OS.Process.failure else ()
+    check_finished (not (List.exists (fn failure => failure) failed))
   end
 
 fun check_selectors tc cli_jobs build_mode {with_fingerprints} selectors =
