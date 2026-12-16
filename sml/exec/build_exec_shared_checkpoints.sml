@@ -134,15 +134,17 @@ fun read_shared_heap_claim remote key =
   HolbuildRemoteCache.revalidating (fn () =>
     Option.map #manifest (HolbuildRemoteCache.fetch_action remote key))
 
+fun shared_heap_claim_live (SOME text) =
+      shared_heap_claim_holds shared_heap_upload_seconds "" (Time.toSeconds (Time.now ())) text
+  | shared_heap_claim_live NONE = false
+
+fun shared_heap_claimed remote heap_key =
+  shared_heap_claim_live (read_shared_heap_claim remote (shared_heap_claim_key heap_key))
+
 fun await_shared_heap counted remote heap_key deadline =
   let
-    val claim_key = shared_heap_claim_key heap_key
     fun heap () = counted (fn () => read_heap_entry remote heap_key)
-    fun claimed () =
-      case counted (fn () => read_shared_heap_claim remote claim_key) of
-          SOME text =>
-            shared_heap_claim_holds shared_heap_upload_seconds "" (Time.toSeconds (Time.now ())) text
-        | NONE => false
+    fun claimed () = shared_heap_claim_live (counted (fn () => read_shared_heap_claim remote (shared_heap_claim_key heap_key)))
     (* Reread the heap after the claim disappears: the claimant publishes before releasing. *)
     fun found seen heap =
       (heap, case (seen, heap) of
@@ -1678,6 +1680,55 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
 
 val restore_shared_checkpoints = restore_shared_checkpoints_with_preload (fn _ => false) (fn () => ()) NONE
 
+fun owns_shared_heap_claim read remote heap_key text =
+  HolbuildRemoteCache.required (fn () => read (fn () => read_shared_heap_claim remote (shared_heap_claim_key heap_key)))
+  = SOME text
+
+fun claim_shared_heap read remote heap_key owner =
+  let
+    val now = Time.toSeconds (Time.now ())
+    val text = shared_heap_claim_text owner now
+    fun claim_new () =
+      case HolbuildRemoteCache.publish_action remote {key = shared_heap_claim_key heap_key, text = text} of
+          HolbuildCacheBackend.Published => SOME text
+        | _ => NONE
+  in
+    case read (fn () => read_shared_heap_claim remote (shared_heap_claim_key heap_key)) of
+        SOME held => if shared_heap_claim_active owner now held then NONE else claim_new ()
+      | NONE => claim_new ()
+  end
+
+fun release_shared_heap_claim read remote heap_key owner text =
+  (if owns_shared_heap_claim read remote heap_key text
+   then ignore (HolbuildRemoteCache.publish_action remote
+                  {key = shared_heap_claim_key heap_key, text = shared_heap_claim_text owner 0})
+   else ())
+  handle HolbuildRemoteCache.Unavailable _ => ()
+
+(* A passing build claims its fresh heap's upload before it answers, so a
+   sibling claimed on its result waits for the heap rather than building it.
+   The publish takes the claim over; the worker releases one left behind. *)
+val held_heap_claim = ref (NONE : {heap_key : string, owner : string, text : string} option)
+
+fun claim_heap_upload remote ({heap_key, deps_key, deps_loaded, ...} : shared_context) ({heap, ...} : shared_restore) =
+  if not (Option.isSome (!TheoryActions.captured_deps_heap)) orelse !TheoryActions.captured_deps_heap = heap orelse
+     not (ProofSetup.deps_checkpoint_exists deps_loaded deps_key) orelse
+     Option.isSome (read_heap_entry remote heap_key)
+  then ()
+  else
+    let val owner = HolbuildTempPath.new_token ()
+    in
+      held_heap_claim :=
+        Option.map (fn text => {heap_key = heap_key, owner = owner, text = text})
+          (claim_shared_heap (fn read => read ()) remote heap_key owner)
+    end
+
+fun release_heap_claim remote =
+  case !held_heap_claim of
+      NONE => ()
+    | SOME {heap_key, owner, text} =>
+        (held_heap_claim := NONE; release_shared_heap_claim (fn read => read ()) remote heap_key owner text)
+
 (* Stage before answering a failed action. Order the later upload by its record lock. *)
 datatype publish_mode = PublishNow | PublishEarly | PublishStandalone
                       | StageOnly of string * string option | PublishStaged of string
@@ -1792,26 +1843,13 @@ fun publish_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_
       if not (heap_parent_ok base_state heap_file) orelse not (modules_ok heap_file) then (verdict "refused"; NONE)
       else
         let
-          val claim_key = shared_heap_claim_key heap_key
-          val owner = HolbuildTempPath.new_token ()
-          fun now () = Time.toSeconds (Time.now ())
-          fun read_claim () = remote_read (fn () => read_shared_heap_claim remote claim_key)
-          fun write_claim text = HolbuildRemoteCache.publish_action remote {key = claim_key, text = text}
-          fun claim_new () =
-            let val text = shared_heap_claim_text owner (now ())
-            in
-              case write_claim text of
-                  HolbuildCacheBackend.Published => SOME text
-                | _ => NONE
-            end
-          fun claim () =
-            case read_claim () of
-                SOME text => if shared_heap_claim_active owner (now ()) text then NONE else claim_new ()
-              | NONE => claim_new ()
-          fun owns_claim text = HolbuildRemoteCache.required read_claim = SOME text
-          fun release text =
-            (if owns_claim text then ignore (write_claim (shared_heap_claim_text owner 0)) else ())
-            handle HolbuildRemoteCache.Unavailable _ => ()
+          val owner =
+            case !held_heap_claim of
+                SOME {owner, ...} => (held_heap_claim := NONE; owner)
+              | NONE => HolbuildTempPath.new_token ()
+          fun claim () = claim_shared_heap remote_read remote heap_key owner
+          val owns_claim = owns_shared_heap_claim remote_read remote heap_key
+          val release = release_shared_heap_claim remote_read remote heap_key owner
           (* Use the captured module snapshot when present so uploads match the saved heap. *)
           fun with_snapshot f =
             case !TheoryActions.captured_heap_modules of

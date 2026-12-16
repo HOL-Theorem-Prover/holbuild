@@ -310,6 +310,49 @@ grep -qE '^phase-ms=(.*,)?hydrate:[0-9]+,' "$tmpdir/reuse.result" || {
 repeated=$(exec_action_phases reuse | cut -d: -f1 | sort | uniq -d)
 [[ -z "$repeated" ]] || { echo "phase-ms repeats $repeated:" >&2; cat "$tmpdir/reuse.result" >&2; exit 1; }
 
+# A load ahead that finds the action's shared heap claimed builds plain,
+# which waits for the heap, rather than building the heap cold.  The first
+# run, of B as the target, publishes the heap at the action root both runs
+# share, but not its local cache.
+mv "$tmpdir/remote/ac/$ac_B" "$tmpdir/ac-B"
+exec_action_client action-spec --upload BTheory > "$tmpdir/batch-target.txt"
+spec_B_target=$(action_field "$tmpdir/batch-target.txt" "ahead:BTheory" 4)
+[[ -n "$spec_B_target" && "$(action_field "$tmpdir/batch-target.txt" "ahead:BTheory" 2)" == "$key_B" ]] || {
+  cat "$tmpdir/batch-target.txt" >&2
+  exit 1
+}
+run_exec_action_in_worker_dir claimed "$spec_B_target" --share-heaps
+expect claimed 0 "status=built"
+heap_key=$(sed -n 's/^holbuild shared-heap publish .* heap=\([^ ]*\) result=published .*/\1/p' "$tmpdir/claimed.log")
+[[ -n "$heap_key" ]] || { echo "claimed published no heap" >&2; cat "$tmpdir/claimed.log" >&2; exit 1; }
+heap_entry=$tmpdir/remote/ac/$(exec_action_cache_key "$heap_key")
+claim_entry=$tmpdir/remote/ac/$(exec_action_cache_key \
+  "$(printf 'holbuild-shared-heap-claim-v1\nheap=%s\n' "$heap_key" | sha256sum | cut -d' ' -f1)")
+mv "$heap_entry" "$tmpdir/heap-B"
+rm "$tmpdir/remote/ac/$ac_B"
+rm -rf "$tmpdir/worker-claimed"
+python3 "$SCRIPT_DIR/../../fixtures/shared_heap_claim.py" "$claim_entry" "$(date +%s)"
+mv "$tmpdir/remote/ac/$ac_A" "$tmpdir/ac-A"
+# The load ahead reads the claim once; the plain restore waits on it.
+claim_gets() { grep -c "^GET /ac/${claim_entry##*/}" "$tmpdir/server/requests.log" || true; }
+gets_before=$(claim_gets)
+worker_start claimed "$spec_B_target" --share-heaps --ahead-parent "$key_A:$spec_A"
+await_marker claimed waiting-ATheory
+mv "$tmpdir/ac-A" "$tmpdir/remote/ac/$ac_A"
+for _ in {1..3000}; do
+  [[ $(claim_gets) -ge $((gets_before + 2)) ]] && break
+  kill -0 "${worker_pid[claimed]}" 2>/dev/null || break
+  sleep 0.01
+done
+mv "$tmpdir/heap-B" "$heap_entry"
+worker_wait claimed
+expect claimed 0 "status=built"
+require_grep 'shared-heap lookup .* result=claimed$' "$tmpdir/claimed.log"
+require_grep 'loading ahead found a build to reuse' "$tmpdir/claimed.log"
+require_grep 'shared-heap lookup .* result=wait-hit$' "$tmpdir/claimed.log"
+require_grep 'shared-heap publish .* result=restored ' "$tmpdir/claimed.log"
+mv "$tmpdir/ac-B" "$tmpdir/remote/ac/$ac_B"
+
 # A final parent arriving with an unreadable header abandons the ahead run.
 mv "$tmpdir/remote/ac/$ac_A" "$tmpdir/ac-A"
 mv "$tmpdir/remote/ac/$ac_B" "$tmpdir/ac-B"

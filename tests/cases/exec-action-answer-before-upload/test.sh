@@ -1051,6 +1051,50 @@ published cold-upload-fails failed
 require_grep 'shared-heap publish .* result=failed checkpoints=0$' "$tmpdir/cold-upload-fails.log"
 require_no_file "$marker"
 
+# A passing check that saved a new deps heap claims its upload before it
+# answers: a sibling given the result waits for the heap rather than
+# building it.  The claim is released after a publish, after one that
+# finds the heap published meanwhile, and after one that fails.
+claims() { grep -lx 'holbuild-shared-heap-claim-v1' "$tmpdir"/remote/ac/* | sort || true; }
+# cold_pass NAME THEORY N: NAME, a passing check of T whose ancestor THEORY
+# is new, held after its result with its claim taken.
+cold_pass() {
+  local before
+  sed "s/^Theory A\$/Theory $2/" "$project/src/AScript.sml" > "$project/src/$2Script.sml"
+  ancestor=$2
+  write_t "$3"
+  sed -i "s/FAIL_TAC \"$3 failure\"/simp[]/" "$project/src/TScript.sml"
+  export_t "$1"
+  before=$(claims)
+  pause_env=HOLBUILD_TEST_DEFERRED_PAUSE start "$1" b1
+  grep -qx "status=built" "$tmpdir/$1.result" || { echo "$1 held its publish with no result" >&2; exit 1; }
+  claim=$(comm -13 <(echo "$before") <(claims))
+  [[ -n "$claim" && $(wc -l <<< "$claim") == 1 ]] || { echo "$1 answered with new claims '$claim'" >&2; exit 1; }
+  if grep -qx 'time=0' "$claim"; then echo "$1 answered with its claim released" >&2; exit 1; fi
+}
+cold_pass cold-pass E 29
+finish cold-pass
+expect_exec_action cold-pass 0 "status=built"
+require_grep 'shared-heap publish .* result=published ' "$tmpdir/cold-pass.log"
+require_grep '^time=0$' "$claim"
+cold_pass cold-pass-present F 30
+heap_key=$(sed -n 's/^holbuild shared-heap lookup .* heap=\([^ ]*\) result=miss$/\1/p' "$tmpdir/cold-pass-present.log")
+[[ -n "$heap_key" ]] || { echo "cold-pass-present looked up no heap" >&2; cat "$tmpdir/cold-pass-present.log" >&2; exit 1; }
+cp "$(grep -lx 'holbuild-shared-heap-v1' "$tmpdir"/remote/ac/* | head -n 1)" \
+  "$tmpdir/remote/ac/$(exec_action_cache_key "$heap_key")"
+finish cold-pass-present
+expect_exec_action cold-pass-present 0 "status=built"
+require_grep 'shared-heap publish .* result=present ' "$tmpdir/cold-pass-present.log"
+require_grep '^time=0$' "$claim"
+cold_pass cold-pass-fails G 31
+printf '500\n' > "$control/cas-put-status"
+finish cold-pass-fails
+rm "$control/cas-put-status"
+expect_exec_action cold-pass-fails 0 "status=built"
+require_grep 'shared-heap publish .* result=failed ' "$tmpdir/cold-pass-fails.log"
+require_grep '^time=0$' "$claim"
+ancestor=D
+
 # The marked worker's early result carries timings and handles while the
 # saved checkpoints are still waiting to upload.
 write_marked_t() {
