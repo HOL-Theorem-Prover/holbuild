@@ -265,7 +265,8 @@ fun cone_generation cache =
       NONE =>
         if isSome (HolbuildCache.manifest_generation cache) then NONE
         else
-          ((HolbuildCache.with_manifest_mutation cache HolbuildCacheBackend.Settle (fn () => ());
+          ((HolbuildCache.with_manifest_mutation cache
+              {cause = HolbuildCacheBackend.Settle, entry = HolbuildCacheBackend.Reset, bump = true} (fn () => ());
             settled_generation cache)
            handle e as IO.Io _ => (Base.warn ("no cone generation: " ^ General.exnMessage e); NONE)
                 | e as OS.SysErr _ => (Base.warn ("no cone generation: " ^ General.exnMessage e); NONE)
@@ -287,16 +288,30 @@ fun parse_cone_record text : {generation : string, cone : cone_cutoff} option =
 
 (* A record a generation bump left behind is stale; one read while the
    manifests stopped being settled is unsettled. *)
-datatype cone_record = ConeRecorded of cone_cutoff | ConeStale | ConeUnsettled | ConeAbsent
+datatype cone_record = ConeRecorded of cone_cutoff | ConeStale of string | ConeUnsettled | ConeAbsent
 
 (* GENERATION is cone_generation's, read before. *)
 fun read_cone_record cache path generation =
   case (parse_cone_record (Base.read_text path) handle IO.Io _ => NONE) of
       NONE => ConeAbsent
     | SOME {generation = recorded, cone} =>
-        if recorded <> generation then ConeStale
+        if recorded <> generation then ConeStale recorded
         else if settled_generation cache = SOME generation then ConeRecorded cone
         else ConeUnsettled
+
+fun when_cone_record_writable
+    {enabled, path, generation, cone, light : WorkerInputs.light_hydration option,
+     disk_manifest, base_loaded, mark} write =
+  case (path, generation, cone, light) of
+      (SOME path, SOME generation, SOME cone, SOME {hints, ...}) =>
+        if disk_manifest then mark "conewdisk"
+        else if Binarymap.numItems (hints ()) <> 0 then mark "conewhints"
+        else if not base_loaded then mark "conewbase"
+        else write path generation cone
+    | _ =>
+        (if enabled then () else mark "conewoff";
+         if isSome cone then () else mark "conewnocone";
+         if isSome light then () else mark "conewnolight")
 
 (* Written only if the manifests stayed settled at GENERATION, read before
    the cutoff was computed; a failed write leaves the next action to walk. *)
@@ -314,7 +329,9 @@ fun write_cone_record cache path generation ({deps_output_key, skipped} : cone_c
    record of its generation when the manifests didn't move. *)
 fun forget_cone_record cache {path, generation} =
   (Base.remove_file path;
-   if settled_generation cache = SOME generation then HolbuildCache.with_manifest_mutation cache HolbuildCacheBackend.Forget (fn () => ()) else ())
+   HolbuildCache.with_manifest_mutation cache
+     {cause = HolbuildCacheBackend.Forget, entry = HolbuildCacheBackend.Reset,
+      bump = settled_generation cache = SOME generation} (fn () => ()))
 
 fun dep_hashes_with dat file stem : dep_hashes =
   {dat = dat (stem ^ ".dat"), files = map (fn suffix => file (stem ^ suffix)) Resident.hashed_suffixes}

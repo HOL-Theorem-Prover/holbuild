@@ -158,6 +158,7 @@ chmod u+w "$delete_failure_family.deps/old"
 rm -rf "$delete_failure_family.deps"
 [[ ! -e "$cache/tmp/old" ]] || { echo "gc left stale cache tmp" >&2; exit 1; }
 [[ ! -e "$cache/actions/old" ]] || { echo "gc left stale cache action" >&2; exit 1; }
+cut -f5,6 "$cache/action-locks/manifests.journal-v1" | grep -qx $'stale\told'
 [[ ! -e "$cache/blobs/deadbeef" ]] || { echo "gc left stale cache blob" >&2; exit 1; }
 
 
