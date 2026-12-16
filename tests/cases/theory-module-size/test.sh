@@ -47,19 +47,22 @@ run_theory Large deps
 run_theory Seed target
 
 store=$tmpdir/worker-target/theory-modules
+# Model a host with the roster and neither the module nor a prior lookup.
+evict_module() {
+  local module
+  module=$(find "$store" -name "*-$1-*.pmo" -print)
+  rm -- "$module"
+  rm -f -- "${module%/*}/.probed-missing"
+}
 # Seed recorded the base theories and published Small on the first fill.
 require_grep 'modules_published=1 ' "$tmpdir/target.log"
-small_module=$(find "$store" -name '*-Small-*.pmo' -print)
-rm -- "$small_module"
+evict_module Small
 run_theory SmallConsumer target
 require_grep 'holmodhitn=0 holmodmissn=1 holmodwriten=0' "$tmpdir/target.log"
 require_grep 'modules_installed=0/1 .*modules_writer=none:threshold' "$tmpdir/target.log"
 
 run_theory LargeWriter target
 require_grep 'modules_installed=1/1 .*modules_published=1 ' "$tmpdir/target.log"
-large_module=$(find "$store" -name '*-Large-*.pmo' -print)
-# Reproduce a host with the roster but no module or prior lookup record.
-rm -- "$large_module"
-rm -f -- "${large_module%/*}/.probed-missing"
+evict_module Large
 run_theory LargeReader target
 require_grep 'holmodhitn=1 holmodmissn=0 holmodwriten=0' "$tmpdir/target.log"
