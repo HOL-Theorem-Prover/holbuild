@@ -172,6 +172,25 @@ printf '%s\n' \
 answer_has 1 "$enabled_answers" '"protocolVersion"'
 answer_has 2 "$enabled_answers" '"name":"hol_project_status"'
 
+# --- the skill: printed as shipped and installed into a directory
+skill_text=$tmpdir/SKILL.printed
+(cd "$project" && "$HOLBUILD_BIN" mcp skill) > "$skill_text" 2> "$tmpdir/skill.err" || {
+  echo "holbuild mcp skill failed" >&2
+  cat "$tmpdir/skill.err" >&2
+  exit 1
+}
+test "$(head -n 1 "$skill_text")" = "---" || { echo "the skill does not start with front matter" >&2; head -n 5 "$skill_text" >&2; exit 1; }
+require_grep 'hol_check' "$skill_text"
+test "$(cd "$project" && "$HOLBUILD_BIN" mcp skill | head -1)" = "---" || { echo "holbuild mcp skill | head -1 is not ---" >&2; exit 1; }
+install_dir=$tmpdir/skill-install/nested
+(cd "$project" && "$HOLBUILD_BIN" mcp skill install "$install_dir") > "$tmpdir/install.out" 2> "$tmpdir/install.err" || {
+  echo "holbuild mcp skill install failed" >&2
+  cat "$tmpdir/install.err" >&2
+  exit 1
+}
+test -f "$install_dir/SKILL.md" || { echo "mcp skill install did not create SKILL.md in $install_dir" >&2; exit 1; }
+cmp -s "$skill_text" "$install_dir/SKILL.md" || { echo "the installed skill differs from the printed text" >&2; exit 1; }
+
 # --- the plan fingerprint is the same with and without [mcp] tables in both files
 reset_manifest
 rm -f "$project/.holconfig.toml"

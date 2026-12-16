@@ -561,6 +561,7 @@ holbuild mcp run [--wall-ms N] [--cpu-ms N] [--rss-mb N] [--session S] -- COMMAN
 holbuild mcp rpc [the same options] -- COMMAND ARG...
 holbuild mcp status
 holbuild mcp kill [--id ID | --session S | --stale | --all]
+holbuild mcp skill [install DIR]
 holbuild mcp probe TEXT
 ```
 
@@ -586,6 +587,19 @@ object per line. It answers `initialize`, `ping`, `tools/list` and
 | `hol_wait` | a job's verdict: `running`, `proved`, `failed`, `timeout`, `out_of_memory` |
 | `hol_sync` | whether the script changed since the session opened |
 | `hol_release` | end a session and its worker |
+
+Tools are offered in groups: `file`, `session`, `search`, `build`,
+`background` and `slow`. `tools/list` lists only the groups named by the
+`tools` key of the `[mcp]` configuration, in the same order as the tools
+above; a call to a tool of a group that is off answers `tool_disabled`. By
+default all groups except `session` are on: the session tools stay callable by
+the server's other tools but are not listed to clients.
+
+The `[mcp]` configuration is the manifest's `[mcp]` table, overridden by the
+`.holconfig.toml` `[mcp]` table beside it and then by `--set KEY=VALUE` flags
+on `holbuild mcp config` and `holbuild mcp serve`. `holbuild mcp skill` prints
+the shipped `SKILL.md` for agents, and `holbuild mcp skill install DIR` copies
+it into `DIR/SKILL.md`.
 
 A session is one HOL worker of the kind described below, so its memory,
 its CPU time and its wall-clock time are bounded, and the server ends every
@@ -1008,6 +1022,13 @@ allow_empty = false
 Optional. The ceilings for the worker processes that `holbuild mcp` owns.
 The table is not required: every limit has a built-in default, and
 `holbuild context` prints the limits in force as one `mcp-limits` line.
+
+Besides the ceilings, the table sets `enabled` (whether the server runs,
+default `true`), `tools` (the tool groups offered, default all except
+`session`), session start and output policies, and the `background.*` and
+`slow.*` keys. The effective table is the manifest's `[mcp]`, overridden by
+`.holconfig.toml`'s `[mcp]` and then by `--set KEY=VALUE` on `holbuild mcp
+config` and `holbuild mcp serve`; an invalid value names the file and key.
 
 | Key | Meaning | Default |
 |---|---|---|

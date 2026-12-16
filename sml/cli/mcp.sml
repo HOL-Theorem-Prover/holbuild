@@ -18,6 +18,8 @@ val usage =
   \  holbuild mcp config [--set KEY=VALUE ...]   (the effective MCP configuration, one key=value per line)\n\
   \  holbuild mcp replace FILE NAME   (the script with NAME's proof body replaced by standard input)\n\
   \  holbuild mcp serve [--set KEY=VALUE ...]   (the MCP server: JSON-RPC on standard input and output)\n\
+  \  holbuild mcp skill   (prints the MCP skill, SKILL.md)\n\
+  \  holbuild mcp skill install DIR   (copies SKILL.md into DIR)\n\
   \  holbuild mcp rpc [--set KEY=VALUE ...] [--wall-ms N] [--cpu-ms N] [--rss-mb N] [--session S] -- COMMAND [ARG ...]\n\
   \  holbuild mcp probe TEXT   (prints one JSON text as the worker protocol writes it)\n"
 
@@ -309,6 +311,33 @@ fun kill args =
 
 fun bool_text b = if b then "true" else "false"
 
+(* The skill shipped beside the source tree, as the worker's sml dir is found. *)
+fun skill_path () =
+  OS.Path.concat (HolbuildRuntimePaths.compile_source_root, "skills/holbuild-mcp/SKILL.md")
+
+fun read_skill () = HolbuildFileUtil.read_text (skill_path ())
+
+fun skill_command () =
+  (let val text = read_skill ()
+   in TextIO.output (TextIO.stdOut, text); TextIO.flushOut TextIO.stdOut; OS.Process.success end)
+  handle e => (complain ("cannot read the skill at " ^ skill_path () ^ ": " ^ General.exnMessage e);
+               OS.Process.failure)
+
+fun skill_install dir =
+  if dir = "" then (complain "skill install needs a directory"; OS.Process.failure)
+  else
+    (let
+       val text = read_skill ()
+       val _ = HolbuildFileUtil.ensure_dir dir
+       val destination = OS.Path.concat (dir, "SKILL.md")
+       val _ = HolbuildFileUtil.write_text destination text
+     in
+       say ("installed " ^ destination ^ "\n");
+       OS.Process.success
+     end)
+    handle e => (complain ("cannot install the skill in " ^ dir ^ ": " ^ General.exnMessage e);
+                 OS.Process.failure)
+
 (* The effective configuration from defaults, the manifest, .holconfig.toml
    and --set flags, one key=value per line. *)
 fun config_command args =
@@ -375,6 +404,8 @@ fun dispatch args : OS.Process.status =
      | "probe" :: rest => probe rest
      | "outline" :: [path] => outline_command path
      | "replace" :: [path, name] => replace_command (path, name)
+     | ["skill"] => skill_command ()
+     | ["skill", "install", dir] => skill_install dir
      | "serve" :: rest =>
          let val c = effective_config (flags_only rest)
          in (HolbuildMcpSupervisor.serve c; OS.Process.success) end

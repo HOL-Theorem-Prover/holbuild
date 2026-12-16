@@ -99,7 +99,7 @@ request() { printf '%s\n' "$1"; }
   request '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"hol_release","arguments":{"session":"ses0"}}}'
   request '{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"hol_project_status","arguments":{}}}'
   request '{"jsonrpc":"2.0","id":13,"method":"nope"}'
-) | ( cd "$project" && exec "$HOLBUILD_BIN" mcp serve ) > "$answers" 2> "$tmpdir/serve.err"
+) | ( cd "$project" && exec "$HOLBUILD_BIN" mcp serve --set tools=file,search,build,session ) > "$answers" 2> "$tmpdir/serve.err"
 
 # An answer is a JSON line whose tool result is itself JSON text, so the
 # escaped quotes come back before the assertions look at it.
@@ -186,6 +186,26 @@ test "$(names 23)" = "$(names 23 | LC_ALL=C sort)" || { echo "search results are
 # the same query twice: the same bytes
 test "$(line 27 | sed 's/"id":27,//')" = "$(line 29 | sed 's/"id":29,//')" || { echo "two answers to one query differ" >&2; exit 1; }
 
+# --- defaults: the session group is off, so its tools are not listed and a
+#     call to one is an error that says which group and where it was turned off.
+group_answers=$tmpdir/groups.jsonl
+(
+  request '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
+  request '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+  request '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hol_apply_tactic","arguments":{"session":"ses0","state":"s0","tactic":"simp[]"}}}'
+) | ( cd "$project" && exec "$HOLBUILD_BIN" mcp serve ) > "$group_answers" 2> "$tmpdir/groups.err"
+answers=$group_answers
+expect 2 '"name":"hol_search"'
+for hidden in hol_open_session hol_goal hol_proof_state hol_apply_tactic hol_prove hol_release; do
+  if line 2 | grep -q "\"name\":\"$hidden\""; then
+    echo "$hidden is listed while the session group is off: $(line 2)" >&2
+    exit 1
+  fi
+done
+expect 3 '"isError":true'
+expect 3 'tool_disabled: session is off (default)'
+test "$(grep -c '' "$group_answers")" = "3" || { echo "expected 3 answers, got $(grep -c '' "$group_answers"):" >&2; cat "$group_answers" >&2; exit 1; }
+
 # --- a theory with no checkpoint: the worker starts from the HOL base state,
 #     where nothing the script opens is loaded, and loads the script's scope itself.
 bare=$tmpdir/bare
@@ -210,7 +230,7 @@ answers=$tmpdir/bare-answers.jsonl
   request '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hol_search","arguments":{"session":"ses0","name":"FUPDATE_SAME"}}}'
   request '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"hol_goal","arguments":{"session":"ses0","theorem":"X","statement":"!f k v. (f |+ (k, v)) '"'"' k = v"}}}'
   request '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"hol_apply_tactic","arguments":{"session":"ses0","state":"s0","tactic":"simp[FAPPLY_FUPDATE]"}}}'
-) | ( cd "$bare" && exec "$HOLBUILD_BIN" mcp serve ) > "$answers" 2> "$tmpdir/serve.err"
+) | ( cd "$bare" && exec "$HOLBUILD_BIN" mcp serve --set tools=file,search,build,session ) > "$answers" 2> "$tmpdir/serve.err"
 expect 2 '"session":"ses0"'
 expect 2 '"opens":\["HolKernel","Parse","boolLib","bossLib","finite_mapTheory"\]'
 expect 3 '"name":"FUPDATE_SAME","theory":"B","kind":"theorem"'

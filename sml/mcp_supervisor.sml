@@ -641,14 +641,54 @@ val tools =
    tool "hol_release" "End a session and its worker."
      (JSON.OBJECT [("session", property "string" "session")]) ["session"]]
 
+(* The group a tool belongs to: which `tools` entries list and allow it. A
+   name outside the table is a file tool, so an unknown name still answers
+   `no tool` while the file group is on. *)
+val session_tools =
+  ["hol_open_session", "hol_goal", "hol_proof_state", "hol_apply_tactic", "hol_prove", "hol_release"]
+val search_tools = ["hol_search", "hol_lookup", "hol_related", "hol_applicable"]
+val build_tools = ["hol_build", "hol_wait"]
+val file_tools =
+  ["hol_outline", "hol_write_proof", "hol_sync", "hol_project_status",
+   "hol_check", "hol_state_at", "hol_try", "hol_file_status"]
+
+fun member_tool name group = List.exists (fn tool => tool = name) group
+
+val grouped_tools =
+  [("session", session_tools), ("search", search_tools),
+   ("build", build_tools), ("file", file_tools)]
+
+fun tool_group name =
+  case List.find (fn (_, group) => member_tool name group) grouped_tools of
+      SOME (group, _) => group
+    | NONE => "file"
+
+fun group_enabled group =
+  List.exists (fn enabled => enabled = group) (HolbuildMcpConfig.tool_groups (!effective_config))
+
+fun tool_name (JSON.OBJECT fields) =
+      (case List.find (fn (key, _) => key = "name") fields of
+           SOME (_, JSON.STRING name) => name
+         | _ => "")
+  | tool_name _ = ""
+
+fun visible_tools () =
+  List.filter (fn tool => group_enabled (tool_group (tool_name tool))) tools
+
 fun call_tool args =
   let
     val name = case string_arg args "name" of SOME n => n | NONE => ""
     val arguments = case Json.find "arguments" [args] of
                         SOME value => value
                       | NONE => JSON.OBJECT []
+    fun disabled () =
+      let val group = tool_group name
+          val source = HolbuildMcpConfig.source_of (!effective_config) "tools"
+      in error_result ("tool_disabled: " ^ group ^ " is off (" ^ source ^ ")") end
   in
-    case name of
+    if name = "" then error_result "tools/call needs a name"
+    else if not (group_enabled (tool_group name)) then disabled ()
+    else case name of
         "hol_project_status" => status_tool ()
       | "hol_open_session" => open_session arguments
       | "hol_goal" => goal_tool arguments
@@ -665,7 +705,6 @@ fun call_tool args =
       | "hol_wait" => wait_tool arguments
       | "hol_sync" => sync_tool arguments
       | "hol_release" => release_tool arguments
-      | "" => error_result "tools/call needs a name"
       | other => error_result ("no tool " ^ other)
   end
 
@@ -712,7 +751,7 @@ fun dispatch request =
     | "tools/list" =>
         reply (id_of request)
           (if is_enabled ()
-           then JSON.OBJECT [("tools", JSON.ARRAY tools)]
+           then JSON.OBJECT [("tools", JSON.ARRAY (visible_tools ()))]
            else JSON.OBJECT [("tools", JSON.ARRAY []),
                              ("note", JSON.STRING (disabled_note ()))])
     | "tools/call" =>
