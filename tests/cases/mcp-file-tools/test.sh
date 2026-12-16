@@ -315,9 +315,11 @@ assert isinstance(a["cheats"], list) and len(a["cheats"]) == 1, a["cheats"]
 assert isinstance(a["cheats"][0].get("goals"), list) and a["cheats"][0]["goals"], a["cheats"]
 
 # 5. hol_state_at in NESTED's first >- branch sees the Induct base case
+# and only that focused branch, not the sibling tail goal T
 a = require_common("7")
 cs = concls(a)
 assert any("0 + 0 = 0" in c for c in cs), cs
+assert not any(c.strip() == "T" for c in cs), cs
 
 # 6. hol_try at BROKEN's failing step: simp[]/fs[] close, no_such_tac fails
 a = require_common("8")
