@@ -444,7 +444,7 @@ event with a boolean
 .IR ok .
 .RE
 .TP
-.B buildhol \fR[\fB\-\-trknl\fR] [\fB\-\-remote\-only\fR]
+.B buildhol \fR[\fB\-\-trknl\fR] [\fB\-\-remote\-only\fR | \fB\-\-restore\-only\fR]
 Build or reuse the declared HOL tree and print its path.
 A configured remote cache restores toolchains and publishes successful local
 builds automatically.
@@ -465,6 +465,9 @@ To prepare one, run
 with the same project and cache.
 If the diagnostic identifies an entry with a missing heap, remove that entry
 before seeding.
+.B \-\-restore\-only
+reuses a ready toolchain or restores one from the configured remote cache.
+If no usable archive is available, it exits 75.
 .TP
 .BI heap " NAME " [ \-\-remote\-exec " URL " [ \-\-remote\-only ]]
 Build a heap the manifest configures.

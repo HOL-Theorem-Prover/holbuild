@@ -125,11 +125,17 @@ fun context kernel_variant =
 fun buildhol holdir jobs args =
   let
     val remote_only = ref false
-    val flags = HolbuildCliOptions.split_switches [("--remote-only", remote_only)] args
+    val restore_only = ref false
+    val flags = HolbuildCliOptions.split_switches
+                  [("--remote-only", remote_only), ("--restore-only", restore_only)] args
     val kernel = parse_kernel_variant "buildhol" flags
+    val acquire =
+      if !restore_only then
+        if !remote_only then raise Error "buildhol --restore-only conflicts with --remote-only"
+        else HolbuildHolSharedCache.restore_only_with_kernel
+      else acquire_toolchain (!remote_only) jobs
   in
-    print (project_hol_holdir (acquire_toolchain (!remote_only) jobs) kernel
-             (load_without_holdir holdir) ^ "\n")
+    print (project_hol_holdir acquire kernel (load_without_holdir holdir) ^ "\n")
   end
 
 fun reject_object_target target =

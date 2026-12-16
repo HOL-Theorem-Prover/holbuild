@@ -293,6 +293,9 @@ Run `holbuild buildhol` with the same cache and project to prepare it.
 If the diagnostic identifies an entry with a missing heap, remove that entry
 before seeding.
 `holbuild buildhol --remote-only` prints the ready toolchain's path.
+Use `holbuild buildhol --restore-only` to reuse a ready toolchain or restore it
+from the configured remote cache. An archive miss or rejection exits 75.
+This mode cannot be combined with `--remote-only`.
 An unusable Poly/ML installation or a cache lease error is a configuration
 error and exits 1.
 

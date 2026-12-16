@@ -764,9 +764,10 @@ fun complete_toolchain_contents k =
     clean k holdir
   end
 
-fun warn_restore message =
+fun warn_restore fallback message =
   HolbuildBoundedOutput.text (TextIO.stdErr,
-    "holbuild: warning: remote HOL toolchain restore failed; building locally: " ^
+    "holbuild: warning: remote HOL toolchain restore failed" ^
+    (if fallback then "; building locally: " else ": ") ^
     message ^ "\n")
 
 fun warn_publish message =
@@ -809,7 +810,7 @@ fun check_installed k =
      raise HolbuildToolchainArchive.Rejected
              "restored HOL toolchain failed final validation")
 
-fun restore_entry k =
+fun restore_entry {fallback} k =
   let
     val _ = HolbuildOffline.require_online ("restore HOL toolchain at " ^ holdir_for_key k)
     fun restore url =
@@ -831,7 +832,7 @@ fun restore_entry k =
            handle error as HolbuildRemoteCache.Unavailable _ => (cleanup_restore_state k; raise error)
                 | error =>
              (cleanup_restore_state k;
-              warn_restore (archive_error_message error);
+              warn_restore fallback (archive_error_message error);
               case error of
                   HolbuildToolchainArchive.Rejected _ => Rejected
                 | _ => NotRestored))
@@ -865,7 +866,7 @@ fun publish_entry {replace} k =
 
 fun adopt_published_entry k =
   (remove_tree (run_mutation k) (entry_dir_for_key k);
-   case restore_entry k of
+   case restore_entry {fallback = true} k of
        Restored => ()
      | _ => die "could not restore the published HOL toolchain archive")
 
@@ -873,7 +874,7 @@ datatype publication = NoPublication | Publish of {replace : bool}
 
 fun restore_or_build_entry jobs req k =
   (HolbuildOffline.require_online ("prepare HOL toolchain " ^ #rev req ^ " at " ^ holdir_for_key k);
-  case restore_entry k of
+  case restore_entry {fallback = true} k of
       Restored => NoPublication
     | outcome =>
         (signal_test_lock_event "HOLBUILD_TEST_TOOLCHAIN_LOCAL_FALLBACK";
@@ -1068,15 +1069,25 @@ fun require_call_runtime check_running req =
               "); seed this cache with holbuild buildhol")
   end
 
-fun require_ready_using lease req =
+fun prepare_ready k =
   let
-    val k = key req
-    val _ = lease k
     val holdir = holdir_for_key k
     fun ready () =
       (path_exists (ok_for_key k) andalso built holdir andalso
        path_exists (Path.concat (holdir, ".git")) andalso toolchain_metadata_built k)
       handle Error _ => false | IO.Io _ => false | OS.SysErr _ => false
+  in
+    ready () andalso
+    (analyser_built k (analyser_key ()) orelse
+     (checkout_status HolbuildProcessGroup.run_shell_output holdir = "" andalso
+      (ignore (build_analyser k); true)))
+  end
+
+fun require_ready_using lease req =
+  let
+    val k = key req
+    val _ = lease k
+    val holdir = holdir_for_key k
     fun unready () =
       let
         val repair = if path_exists (ok_for_key k) andalso not (built holdir)
@@ -1090,11 +1101,7 @@ fun require_ready_using lease req =
         die ("HOL toolchain is not ready (HOL rev " ^ #rev req ^ ", toolchain key " ^ k ^
              "); " ^ repair ^ "seed this cache with holbuild buildhol" ^ kernel)
       end
-    val _ = if not (ready ()) then unready ()
-            else if analyser_built k (analyser_key ()) then ()
-            else if checkout_status HolbuildProcessGroup.run_shell_output holdir = ""
-            then ignore (build_analyser k)
-            else unready ()
+    val _ = if prepare_ready k then () else unready ()
   in
     touch_last_used k;
     holdir
@@ -1103,6 +1110,49 @@ fun require_ready_using lease req =
 fun require_ready_with_kernel req = require_ready_using hold_usage_lease req
 
 fun require_ready_checking check = require_ready_using (hold_usage_lease_checking check)
+
+fun with_toolchain_lock k f =
+  let val lock = acquire_lock k
+  in
+    (await_mutation_quiescence k; f () before release_lock lock)
+    handle e => (release_lock lock; raise e)
+  end
+
+fun restore_only_with_kernel req =
+  let
+    val k = key req
+    val _ = hold_usage_lease k
+    fun unavailable reason =
+      (local_build_needed := true;
+       die ("could not restore HOL toolchain (HOL rev " ^ #rev req ^ ", toolchain key " ^ k ^
+            "): " ^ reason))
+    fun restore () =
+      case restore_entry {fallback = false} k of
+          Restored =>
+            (if hol_source_manifest_built k then () else generate_hol_source_manifest k;
+             ignore (build_analyser k))
+        | NotRestored => unavailable "no usable archive in the remote cache"
+        | Rejected => unavailable "the remote archive was rejected"
+    fun prepare () =
+      (recover_replaced k;
+       if prepare_ready k then ()
+       (* A marked entry without theory metadata may still serve calls using its heap. *)
+       else if path_exists (ok_for_key k) andalso built (holdir_for_key k) andalso
+               not (theory_toolchain_built k) then
+         (case with_exclusive_lease k restore of
+              SOME () => ()
+            | NONE => unavailable "the incomplete entry is in use")
+       else restore ())
+    val _ =
+      if prepare_ready k then ()
+      else if HolbuildOffline.enabled () orelse not (Option.isSome (HolbuildRemoteCacheConfig.url ())) then
+        unavailable "no remote cache configured for this command"
+      else with_toolchain_lock k prepare
+           handle HolbuildRemoteCache.Unavailable reason => unavailable reason
+  in
+    touch_last_used k;
+    holdir_for_key k
+  end
 
 fun ensure_built_with_kernel jobs req =
   let
@@ -1114,13 +1164,7 @@ fun ensure_built_with_kernel jobs req =
     val holdir =
       if validate_entry req k andalso toolchain_metadata_built k andalso analyser_built k ak
       then holdir_for_key k
-      else
-        let val lock = acquire_lock k
-        in
-          (await_mutation_quiescence k;
-           finish_entry jobs req k before release_lock lock)
-          handle error => (release_lock lock; raise error)
-        end
+      else with_toolchain_lock k (fn () => finish_entry jobs req k)
   in
     touch_last_used k;
     holdir
