@@ -89,6 +89,41 @@ fun compile_text text =
          | _ => (TextIO.closeIn stream; false)
   end
 
+(* Compile SOURCE at the worker's top level, returning (ok, error message).
+   Compiler errors are collected through CPErrorMessageProc, which carries
+   the diagnostic text rather than only the Fail "Static Errors" exception. *)
+fun compile_source source =
+  let
+    val stream = TextIO.openString (HOLSource.fromString {quietOpen = false, print = fn _ => ()} source)
+    fun infn () = TextIO.input1 stream
+    val chunks : string list ref = ref []
+    fun pretty_string p =
+      let val pieces : string list ref = ref []
+      in PolyML.prettyPrint (fn chunk => pieces := chunk :: !pieces, 80) p;
+         String.concat (rev (!pieces)) end
+    fun error_message {context, hard, message, ...} =
+      if hard then
+        let val parts = (case context of NONE => [] | SOME p => [pretty_string p]) @
+                        [pretty_string message]
+        in chunks := !chunks @ [String.concat parts] end
+      else ()
+    val params = [PolyML.Compiler.CPOutStream (fn _ => ()),
+                  PolyML.Compiler.CPErrorMessageProc error_message]
+    fun loop () =
+      if TextIO.endOfStream stream then ()
+      else (PolyML.compiler (infn, params) (); loop ())
+  in
+    ((loop (); TextIO.closeIn stream;
+      if null (!chunks) then (true, "")
+      else (false, String.concatWith "\n" (!chunks)))
+     handle Interrupt => (TextIO.closeIn stream; raise Interrupt)
+          | e =>
+              (TextIO.closeIn stream;
+               let val m = General.exnMessage e
+                   val m = if m = "" then General.exnName e else m
+               in (false, if null (!chunks) then m else String.concatWith "\n" (!chunks)) end))
+  end
+
 (* --- replies ------------------------------------------------------------ *)
 
 fun object fields = JSON.OBJECT fields
@@ -138,6 +173,11 @@ fun strings_field value name =
   case lookup name value of
       SOME (JSON.ARRAY items) => List.mapPartial as_string items
     | _ => []
+
+fun bool_field value name fallback =
+  case lookup name value of
+      SOME (JSON.BOOL b) => b
+    | _ => fallback
 
 fun step_items_field request =
   case lookup "steps" request of
@@ -1237,6 +1277,155 @@ fun try_tactics id request =
           end
   end
 
+(* --- run_prefix --------------------------------------------------------- *)
+
+(* Compile a script prefix declaration by declaration at the worker's top
+   level, so that the names it brings in stay visible to run_proof.  A theorem
+   whose proof fails is retried with its body replaced by cheat when
+   cheat_failed is true. *)
+fun run_prefix id request =
+  let
+    val text = text_field request "text" ""
+    val cheat_failed = bool_field request "cheat_failed" false
+    fun lines_of s =
+      let
+        fun loop (pos, start, acc) =
+          if pos >= size s then
+            let val line = String.substring (s, start, size s - start)
+            in if line = "" then rev acc else rev ((start, line) :: acc) end
+          else if String.sub (s, pos) = #"\n" then
+            loop (pos + 1, pos + 1,
+                  (start, String.substring (s, start, pos - start)) :: acc)
+          else loop (pos + 1, start, acc)
+      in loop (0, 0, []) end
+    fun trim_left s =
+      let fun count i = if i < size s andalso Char.isSpace (String.sub (s, i)) then count (i + 1) else i
+          val n = count 0
+      in String.substring (s, n, size s - n) end
+    fun trim s =
+      let
+        fun left i = if i < size s andalso Char.isSpace (String.sub (s, i)) then left (i + 1) else i
+        fun right i = if i > 0 andalso Char.isSpace (String.sub (s, i - 1)) then right (i - 1) else i
+        val a = left 0
+        val b = right (size s)
+      in if b <= a then "" else String.substring (s, a, b - a) end
+    fun is_word_char c = Char.isAlphaNum c orelse c = #"_" orelse c = #"'" orelse c = #"."
+    fun word s =
+      let fun take i = if i < size s andalso is_word_char (String.sub (s, i)) then take (i + 1) else i
+          val n = take 0
+      in if n = 0 then "" else String.substring (s, 0, n) end
+    fun decl_parts ({kind, name, body, ...} : HolbuildMcpScript.declaration) = (kind, name, body)
+    fun split_source s =
+      let
+        val ds = HolbuildMcpScript.outline s
+        val all = lines_of s
+        fun match (d, (_, line)) =
+          let val (kind, name, _) = decl_parts d
+              val t = trim_left line
+              val k = word t
+              val after = trim_left (String.substring (t, size k, size t - size k))
+          in k = kind andalso word after = name end
+        fun place ([], _) = []
+          | place (d :: rest, lines) =
+              let
+                fun take [] = (NONE, [])
+                  | take ((l as (off, _)) :: more) =
+                      if match (d, l) then (SOME off, more) else take more
+                val (found, after) = take lines
+                val start = case found of SOME off => off | NONE => 0
+              in (d, start) :: place (rest, after) end
+        val placed = place (ds, all)
+        fun line_end offset =
+          case List.find (fn (off, _) => off = offset) all of
+              SOME (off, line) => off + size line
+            | NONE =>
+                let fun scan i = if i >= size s then size s
+                                 else if String.sub (s, i) = #"\n" then i
+                                 else scan (i + 1)
+                in scan offset end
+        fun end_of (d, start, next) =
+          let val (kind, _, body) = decl_parts d in
+            case body of
+                SOME {stop, ...} => line_end stop
+              | NONE =>
+                  if kind = "Theorem" orelse kind = "Triviality" then
+                    (case next of SOME n => n | NONE => size s)
+                  else
+                    let
+                      fun find [] = (case next of SOME n => n | NONE => size s)
+                        | find ((off, line) :: more) =
+                            if off <= start then find more
+                            else if (case next of SOME n => off >= n | NONE => false) then
+                              (case next of SOME n => n | NONE => size s)
+                            else if trim line = "End" then off + size line
+                            else find more
+                    in find all end
+          end
+        fun make_chunks [] = []
+          | make_chunks ((d, start) :: rest) =
+              let
+                val next = case rest of (_, off) :: _ => SOME off | [] => NONE
+                val stop = end_of (d, start, next)
+              in (d, String.substring (s, start, stop - start)) :: make_chunks rest end
+        val chunks = make_chunks placed
+        val preamble_end = case placed of (_, off) :: _ => off | [] => size s
+      in (String.substring (s, 0, preamble_end), chunks) end
+    val (preamble, first_chunks) = split_source text
+    fun failed_json (name, error) = JSON.OBJECT [str "name" name, str "error" error]
+    fun finish ran cheated failed =
+      reply id [num "ran" ran,
+                strings "cheated" cheated,
+                ("failed", case failed of NONE => JSON.NULL | SOME ne => failed_json ne)]
+    val preamble_ok = if trim preamble = "" then (true, "") else compile_source preamble
+    fun loop chunks ran cheated =
+      case chunks of
+          [] => finish ran cheated NONE
+        | (decl, chunk) :: rest =>
+            let val (kind, name, _) = decl_parts decl
+                val is_theorem = kind = "Theorem" orelse kind = "Triviality"
+            in
+              case compile_source chunk of
+                  (true, _) => loop rest (ran + 1) cheated
+                | (false, error) =>
+                    let val ran1 = ran + 1 in
+                      if is_theorem andalso cheat_failed then
+                        let
+                          val repl_result : string option ref = ref NONE
+                          val repl_error : string ref = ref error
+                          val _ =
+                            ((repl_result := SOME (HolbuildMcpScript.replace_body (text, decl, "cheat")))
+                             handle Interrupt => raise Interrupt
+                                  | e =>
+                                      let val m = General.exnMessage e
+                                          val m = if m = "" then General.exnName e else m
+                                      in repl_error := m end)
+                        in
+                          case !repl_result of
+                              NONE => finish ran1 cheated (SOME (name, !repl_error))
+                            | SOME replacement =>
+                                let
+                                  val (_, rchunks) = split_source replacement
+                                  fun same_name (d, _) =
+                                    let val (rk, rn, _) = decl_parts d
+                                    in rk = kind andalso rn = name end
+                                in
+                                  case List.find same_name rchunks of
+                                      NONE => finish ran1 cheated (SOME (name, error))
+                                    | SOME (_, rchunk) =>
+                                        (case compile_source rchunk of
+                                             (true, _) => loop rest (ran1 + 1) (cheated @ [name])
+                                           | (false, rerror) => finish (ran1 + 1) cheated (SOME (name, rerror)))
+                                end
+                        end
+                      else finish ran1 cheated (SOME (name, error))
+                    end
+            end
+  in
+    case preamble_ok of
+        (false, error) => finish 0 [] (SOME ("prefix", error))
+      | (true, _) => loop first_chunks 0 []
+  end
+
 fun dispatch request =
   let
     val id = text_field request "id" ""
@@ -1253,6 +1442,7 @@ fun dispatch request =
         | "goals" => goals_of id request
         | "verify" => verify id request
         | "run_proof" => run_proof id request
+        | "run_prefix" => run_prefix id request
         | "try_tactics" => try_tactics id request
         | "search" => search id request
         | "definition" => definition id request
