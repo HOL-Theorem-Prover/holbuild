@@ -10,6 +10,101 @@ struct
 structure Process = HolbuildMcpProcess
 structure Json = HolbuildMcpJson
 
+(* --- proof plans -------------------------------------------------------- *)
+
+(* The file tools ask commands.sml for a theorem's proof-IR plan through
+   plan_hook; commands.sml installs the hook, which is why this module needs
+   no compile-time reference to HolbuildCliExecutionPlan. The hook is lazy:
+   nothing is loaded unless plan_for is called. *)
+type plan_step = {index : int, path : string, text : string, start : int, stop : int}
+
+(* theorem and statement as written in the script; tactic_start is the file
+   offset of the theorem's tactic text, which every IR step span is relative
+   to; steps are the raw analyser IR nodes. *)
+type plan = {theorem : string, statement : string, tactic_start : int,
+             steps : HolbuildProofIr.step list}
+
+val plan_hook : ({file : string, theorem : string} -> plan option) ref =
+  ref (fn _ => NONE)
+
+fun plan_for args = (!plan_hook) args
+
+(* Flatten the raw IR to its executable leaf tactics in application order.
+   Paths follow proof_runtime's path_text convention: components joined by
+   "/", with PathStep n 0-based within its containing block, PathCase and
+   PathAlternative 1-based and PathEach/PathRepeat iteration 0 for the static
+   body. Each step's index is the 0-based display line index the execution
+   plan prints with format_index (structure lines such as each/cases/end are
+   counted). start and stop are absolute file offsets (tactic_start plus the
+   IR span, which is relative to the theorem's tactic_text). *)
+fun flatten_plan ({tactic_start, steps, ...} : plan) =
+  let
+    fun component_text component =
+      case component of
+          HolbuildProofIr.PathStep n => "step:" ^ Int.toString n
+        | HolbuildProofIr.PathEach n => "each:" ^ Int.toString n
+        | HolbuildProofIr.PathSelect => "select"
+        | HolbuildProofIr.PathCase n => "case:" ^ Int.toString n
+        | HolbuildProofIr.PathAlternative n => "alternative:" ^ Int.toString n
+        | HolbuildProofIr.PathTry => "try"
+        | HolbuildProofIr.PathRepeat n => "repeat:" ^ Int.toString n
+    fun path_text path = String.concatWith "/" (map component_text path)
+    fun leaf i path program start_pos end_pos =
+      {index = i, path = path_text path, text = program,
+       start = tactic_start + start_pos, stop = tactic_start + end_pos}
+    fun go_list i path k steps =
+      case steps of
+          [] => (i, [])
+        | step :: rest =>
+            let
+              val item_path = path @ [HolbuildProofIr.PathStep k]
+              val (i', entries) = go_one i item_path step
+              val (i'', rest_entries) = go_list i' path (k + 1) rest
+            in (i'', entries @ rest_entries) end
+    and go_one i path step =
+      case step of
+          HolbuildProofIr.StepTactic {start_pos, end_pos, program, ...} =>
+            (i + 1, [leaf i path program start_pos end_pos])
+        | HolbuildProofIr.StepList {start_pos, end_pos, program, ...} =>
+            (i + 1, [leaf i path program start_pos end_pos])
+        | HolbuildProofIr.StepEach {body, ...} =>
+            let val (j, entries) =
+                  go_list (i + 1) (path @ [HolbuildProofIr.PathEach 0]) 0 body
+            in (j + 1, entries) end
+        | HolbuildProofIr.StepSelect {body, ...} =>
+            let val (j, entries) =
+                  go_list (i + 1) (path @ [HolbuildProofIr.PathSelect]) 0 body
+            in (j + 1, entries) end
+        | HolbuildProofIr.StepCases {cases, ...} =>
+            let
+              fun loop _ j entries [] = (j, entries)
+                | loop n j entries (body :: rest) =
+                    let val (k, body_entries) =
+                          go_list (j + 1) (path @ [HolbuildProofIr.PathCase n]) 0 body
+                    in loop (n + 1) k (entries @ body_entries) rest end
+              val (j, entries) = loop 1 (i + 1) [] cases
+            in (j + 1, entries) end
+        | HolbuildProofIr.StepChoice {alternatives, ...} =>
+            let
+              fun loop _ j entries [] = (j, entries)
+                | loop n j entries (body :: rest) =
+                    let val (k, body_entries) =
+                          go_list (j + 1) (path @ [HolbuildProofIr.PathAlternative n]) 0 body
+                    in loop (n + 1) k (entries @ body_entries) rest end
+              val (j, entries) = loop 1 (i + 1) [] alternatives
+            in (j + 1, entries) end
+        | HolbuildProofIr.StepRepeat {body, ...} =>
+            let val (j, entries) =
+                  go_list (i + 1) (path @ [HolbuildProofIr.PathRepeat 0]) 0 body
+            in (j + 1, entries) end
+        | HolbuildProofIr.StepTry {body, ...} =>
+            let val (j, entries) =
+                  go_list (i + 1) (path @ [HolbuildProofIr.PathTry]) 0 body
+            in (j + 1, entries) end
+  in
+    #2 (go_list 0 [] 0 steps)
+  end
+
 val protocol_version = "2025-06-18"
 val server_version = "1"
 

@@ -1,5 +1,9 @@
 structure HolbuildCliExecutionPlan : sig
   val find_theory_source : string -> HolbuildSourceIndex.source list -> string -> HolbuildSourceIndex.source
+  val plan_for_file :
+    HolbuildProject.t -> HolbuildToolchain.t -> {file : string, theorem : string} ->
+    {theorem : string, statement : string, tactic_start : int,
+     steps : HolbuildProofIr.step list}
   val run : (unit -> HolbuildProject.t) -> HolbuildToolchain.t -> string list -> unit
 end =
 struct
@@ -219,6 +223,50 @@ fun find_theorem_in_source kind theorem source =
         raise Error ("proof unit not found for execution-plan: " ^ #logical_name source ^ ":" ^
                      (case kind of NONE => "" | SOME k => k ^ ":") ^ theorem ^
                      HolbuildSuggest.did_you_mean theorem (proof_unit_names kind source))
+
+fun find_source_for_file file index =
+  let
+    val abs = if OS.Path.isAbsolute file then file
+              else OS.Path.concat (OS.FileSys.getDir (), file)
+    fun canonical path =
+      OS.FileSys.realPath path handle _ =>
+        (OS.Path.mkCanonical path handle _ => path)
+    fun same source =
+      let val source_path = #source_path source
+      in source_path = abs orelse canonical source_path = canonical abs end
+  in
+    case List.filter same index of
+        [source] => source
+      | [] => raise Error ("no source for " ^ file)
+      | matches =>
+          raise Error ("ambiguous source for " ^ file ^ ": " ^
+                       String.concatWith ", " (map describe_source matches))
+  end
+
+fun statement_for path theorem =
+  let val text = HolbuildFileUtil.read_text path
+  in #statement (HolbuildMcpScript.find_declaration (text, theorem)) end
+  handle HolbuildMcpScript.Error _ => ""
+
+fun plan_for_file project tc {file, theorem} =
+  let
+    val _ = HolbuildDependencies.configure_analyser_for_holdir (#holdir tc)
+    val graph = HolbuildProjectGraph.resolve
+                  {project = project,
+                   resolution = HolbuildProject.standard_resolution}
+    val preparation = HolbuildPackagePrepare.prepare graph
+    val discovery = HolbuildSourceIndex.discover_prepared_with_inventories [] preparation
+    val components = HolbuildComponentProvider.load HolbuildComponentProvider.LiveProvider
+                       {preparation = preparation, discovery = discovery}
+    val index = HolbuildComponentProvider.sources components
+    val source = find_source_for_file file index
+    val unit = find_theorem_in_source NONE theorem source
+    val steps = analyser_proof_ir_plan_for_unit unit
+    val statement = statement_for (#source_path source) theorem
+  in
+    {theorem = theorem, statement = statement,
+     tactic_start = #tactic_start unit, steps = steps}
+  end
 
 fun print_execution_plan project selector =
   let

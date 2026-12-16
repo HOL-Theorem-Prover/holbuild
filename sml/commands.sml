@@ -84,7 +84,16 @@ fun dispatch_with_options identity_context
      | "context" :: rest =>
          let val kernel = Project.context_kernel holdir rest
          in reject_json "context"; Project.context kernel end
-     | "mcp" :: rest => (reject_json "mcp"; HolbuildCliMcp.run rest)
+     | "mcp" :: rest =>
+         (reject_json "mcp";
+          HolbuildMcpSupervisor.plan_hook :=
+            (fn {file, theorem} =>
+              SOME (HolbuildCliExecutionPlan.plan_for_file
+                      (Project.load ())
+                      (Project.toolchain_for_command holdir maxheap jobs [])
+                      {file = file, theorem = theorem})
+              handle _ => NONE);
+          HolbuildCliMcp.run rest)
      | _ =>
          let
            val _ =
