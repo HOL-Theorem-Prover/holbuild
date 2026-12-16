@@ -31,6 +31,9 @@ jobs:
       - uses: actions/checkout@v6
 
       - uses: astral-sh/setup-uv@v7
+      - name: Check shell syntax and lint
+        run: .githooks/pre-commit --check-shell
+
       - name: Bound coordinator HTTP liveness under 400 concurrent claimers
         working-directory: remote-exec
         run: uv run --frozen pytest -q -s tests/test_http_liveness.py

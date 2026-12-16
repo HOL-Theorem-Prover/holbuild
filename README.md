@@ -3244,6 +3244,13 @@ Useful caches:
 
 ## Running holbuild's own tests
 
+With Bash and [uv](https://docs.astral.sh/uv/) installed, run
+`.githooks/pre-commit --check-shell` to run the same shell checks as CI.
+Run `git config core.hooksPath .githooks` to enable the repository hooks
+for commits in your clone. The shell hooks check staged scripts and
+pre-commit installs the pinned ShellCheck on first use. The explicit
+legacy list in `.pre-commit-shell.yaml` applies only to ShellCheck.
+
 Repository tests resolve the schema 2 HOL toolchain cache automatically:
 
 ```sh

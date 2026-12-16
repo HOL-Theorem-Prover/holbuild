@@ -1,9 +1,16 @@
 #!/bin/sh
-if [ "${1:-}" = --check ]; then
-    set -- --all-files
-else
-    git diff --cached --quiet -- remote-exec/ .pre-commit-config.yaml .githooks/pre-commit && exit 0
-    set --
-fi
+run_checks() {
+    uv run --frozen --project remote-exec --group lint pre-commit run "$@"
+}
 
-exec uv run --frozen --project remote-exec --group lint pre-commit run "$@"
+case "${1:-}" in
+    --check) run_checks --all-files ;;
+    --check-shell) run_checks --config .pre-commit-shell.yaml --all-files ;;
+    *)
+        if ! git diff --cached --quiet -- '*.sh' .pre-commit-shell.yaml .githooks/pre-commit; then
+            run_checks --config .pre-commit-shell.yaml || exit $?
+        fi
+        git diff --cached --quiet -- remote-exec/ .pre-commit-config.yaml .githooks/pre-commit && exit 0
+        run_checks
+        ;;
+esac

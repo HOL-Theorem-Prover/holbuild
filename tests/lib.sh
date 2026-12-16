@@ -117,6 +117,8 @@ result_log_hash() {
 }
 
 exec_action_phases() {
+  # The sourcing test case sets tmpdir.
+  # shellcheck disable=SC2154
   sed -n 's/^phase-ms=//p' "$tmpdir/$1.result" | tr ',' '\n'
 }
 
@@ -146,6 +148,8 @@ start_remote_cache_server() {
   : > "$request_log"
   python3 "$lib_dir/fixtures/remote_cache_server.py" \
     "$root" "$port_file" "$request_log" "$control_dir" "$port" &
+  # The sourcing test case uses this PID for cleanup.
+  # shellcheck disable=SC2034
   server_pid=$!
   for _ in {1..100}; do
     [[ -s "$port_file" ]] && break

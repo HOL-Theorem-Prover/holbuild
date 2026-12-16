@@ -240,8 +240,8 @@ start_case() {
 remove_running_at() {
   local index=$1
   local last=$((${#running_pids[@]} - 1))
-  running_pids[$index]=${running_pids[$last]}
-  running_names[$index]=${running_names[$last]}
+  running_pids[index]=${running_pids[last]}
+  running_names[index]=${running_names[last]}
   unset 'running_pids[$last]'
   unset 'running_names[$last]'
 }
