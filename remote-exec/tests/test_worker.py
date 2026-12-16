@@ -2870,6 +2870,7 @@ async def test_a_memory_refusal_releases_the_claim_to_a_healthy_worker(
                     worker_patch.setattr(cli, "time", clock)
                     worker_patch.setattr(client, "time", clock)
                     worker_patch.setattr(runner, "time", clock)
+                    worker_patch.setattr(client, "time", clock)
                     await asyncio.to_thread(cli.main)
 
                 await coordinator.released()
