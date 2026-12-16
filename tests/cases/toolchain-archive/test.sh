@@ -76,9 +76,9 @@ cp "${action_files[0]}" "$original_action"
 cp "${cas_files[0]}" "$original_archive"
 published_put_count=$(grep -c '^PUT ' "$request_log")
 
-expect_remote_only() {
-  local name=$1 expected=$2
-  shift 2
+expect_toolchain_command() {
+  local name=$1 expected=$2 starts=$3
+  shift 3
   local status=0
   (
     cd "$project" || exit
@@ -90,7 +90,13 @@ expect_remote_only() {
     cat "$tmpdir/$name.err" >&2
     return 1
   fi
-  require_grep '"local_hol_starts":[[:space:]]*0,' "$tmpdir/$name.json"
+  require_grep "\"local_hol_starts\":[[:space:]]*$starts," "$tmpdir/$name.json"
+}
+
+expect_remote_only() {
+  local name=$1 expected=$2
+  shift 2
+  expect_toolchain_command "$name" "$expected" 0 "$@"
   if [[ $expected == 75 ]]; then
     require_grep 'seed this cache with holbuild buildhol' "$tmpdir/$name.err"
   fi
@@ -111,6 +117,12 @@ expect_unready() {
 requests_before=$(wc -l < "$request_log")
 expect_remote_only ready 0 --remote-cache "$remote_url" buildhol --remote-only
 [[ $(< "$tmpdir/ready.out") == "$published_holdir" ]]
+: > "$tmpdir/restore-ready.git"
+GIT_TRACE="$tmpdir/restore-ready.git" expect_toolchain_command restore-ready 0 0 \
+  --remote-cache "$remote_url" buildhol --restore-only
+[[ $(< "$tmpdir/restore-ready.out") == "$published_holdir" ]]
+require_no_grep 'git status' "$tmpdir/restore-ready.git"
+expect_toolchain_command restore-conflicting-flags 1 0 buildhol --restore-only --remote-only
 entry=$(dirname "$published_holdir")
 heap=$published_holdir/bin/hol.state
 mv "$heap" "$tmpdir/hidden-heap"
@@ -134,6 +146,38 @@ require_no_file "$entry"
 mv "$tmpdir/hidden-entry" "$entry"
 [[ $(wc -l < "$request_log") == "$requests_before" ]]
 [[ $(wc -l < "$build_count") -eq 1 ]]
+
+# Cold restore-only prepares the same entry using the published archive.
+(
+  export GIT_TRACE="$tmpdir/restore.git"
+  : > "$GIT_TRACE"
+  mv "$entry" "$tmpdir/hidden-entry"
+  expect_toolchain_command restore-no-remote 75 0 buildhol --restore-only
+  mv "${action_files[0]}" "$tmpdir/hidden-action"
+  expect_toolchain_command restore-missing 75 0 --remote-cache "$remote_url" buildhol --restore-only
+  printf 'blob=invalid\n' > "${action_files[0]}"
+  expect_toolchain_command restore-rejected 75 0 --remote-cache "$remote_url" buildhol --restore-only
+  require_no_file "$entry"
+  mv "$tmpdir/hidden-action" "${action_files[0]}"
+  expect_toolchain_command restore-present 0 1 --remote-cache "$remote_url" buildhol --restore-only
+  [[ $(< "$tmpdir/restore-present.out") == "$published_holdir" ]]
+  mv "$entry/theory-toolchain" "$tmpdir/hidden-theory-toolchain"
+  mv "${action_files[0]}" "$tmpdir/hidden-action"
+  expect_toolchain_command restore-keep-heap 75 0 --remote-cache "$remote_url" buildhol --restore-only
+  require_file "$entry/build.ok"
+  require_file "$heap"
+  mv "$tmpdir/hidden-action" "${action_files[0]}"
+  mv "$tmpdir/hidden-theory-toolchain" "$entry/theory-toolchain"
+
+  rm "$entry/hol-source.manifest.toml"
+  expect_toolchain_command restore-missing-manifest 0 1 --remote-cache "$remote_url" buildhol --restore-only
+  expect_remote_only restore-now-ready 0 --remote-cache "$remote_url" buildhol --remote-only
+  [[ $(wc -l < "$build_count") -eq 1 ]]
+  [[ $(grep -c '^PUT ' "$request_log") -eq "$published_put_count" ]]
+  mv "$entry" "$tmpdir/restored-entry"
+  mv "$tmpdir/hidden-entry" "$entry"
+  require_no_grep 'git clone' "$GIT_TRACE"
+)
 
 (
   unset HOLBUILD_POLY HOLBUILD_POLYC
@@ -415,6 +459,9 @@ with tarfile.open(destination, "w", format=tarfile.PAX_FORMAT, pax_headers={}) a
             member.size = len(data)
         if mutation == "corrupt-heap" and name == "hol/bin/hol.state":
             data = b"corrupt-state\n"
+            member.size = len(data)
+        if mutation == "corrupt-index" and name == "hol/.git/index":
+            data = b"corrupt index\n"
             member.size = len(data)
         member.pax_headers = {}
         member.uid = 0
@@ -778,12 +825,24 @@ invalid_restore missing-executable 'failed final validation'
 invalid_restore missing-holmake 'failed final validation'
 invalid_restore corrupt-heap 'failed final validation'
 
+python3 "$tmpdir/mutate_archive.py" \
+  "$original_archive" "$tmpdir/mutated-index.tar" "${action_files[0]}" "$remote_root/cas" corrupt-index
+builds_before_replace=$(wc -l < "$build_count")
+mkdir -p "$(dirname "$entry")"
+mv "$tmpdir/restored-entry" "$entry"
+rm "$entry/theory-toolchain"
+expect_toolchain_command restore-rollback 75 1 --remote-cache "$remote_url" buildhol --restore-only
+require_grep 'restored HOL toolchain failed final validation' "$tmpdir/restore-rollback.err"
+require_file "$entry/build.ok"
+require_file "$heap"
+require_no_file "$entry/theory-toolchain"
+[[ $(wc -l < "$build_count") -eq "$builds_before_replace" ]]
+rm -rf "$entry"
+
 # A builder that rejects an archive replaces it with its own local build.
 python3 "$tmpdir/mutate_archive.py" \
   "$original_archive" "$tmpdir/mutated-replace.tar" "${action_files[0]}" "$remote_root/cas" missing-theory-toolchain
 cp "${action_files[0]}" "$tmpdir/rejected-action"
-rm -rf "$cache/hol-toolchains"
-builds_before_replace=$(wc -l < "$build_count")
 replace_log=$tmpdir/replace-rejected.log
 (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" buildhol) > "$replace_log" 2>&1
 require_grep 'failed final validation' "$replace_log"

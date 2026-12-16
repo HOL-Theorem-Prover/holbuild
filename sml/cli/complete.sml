@@ -69,7 +69,7 @@ fun command name : command =
     | "action-spec" =>
         {flags = ["--upload", "--remote-only"] @ build_cache_flags, valued = build_cache_valued, operands = Targets}
     | "context" => {flags = ["--trknl"], valued = [], operands = Nothing}
-    | "buildhol" => {flags = ["--trknl", "--remote-only"], valued = [], operands = Nothing}
+    | "buildhol" => {flags = ["--trknl", "--remote-only", "--restore-only"], valued = [], operands = Nothing}
     | "repl" => {flags = ["--remote-only"], valued = ("--from", Theories) :: remote_valued, operands = Nothing}
     | "run" => {flags = ["--remote-only"], valued = ("--from", Theories) :: remote_valued, operands = Nothing}
     | "execution-plan" => {flags = [], valued = [], operands = Theories}

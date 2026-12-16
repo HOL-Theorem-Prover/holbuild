@@ -803,12 +803,17 @@ fun recorded_archive_blob k =
   SOME (trim (HolbuildFileUtil.read_text (archive_blob_for_key k))) handle IO.Io _ => NONE
 
 fun check_installed k =
-  (signal_test_lock_event "HOLBUILD_TEST_TOOLCHAIN_RENAMED";
-   wait_test_gate "HOLBUILD_TEST_TOOLCHAIN_RENAMED_GATE";
-   if complete_toolchain_contents k then ()
-   else
-     raise HolbuildToolchainArchive.Rejected
-             "restored HOL toolchain failed final validation")
+  let
+    fun rejected detail =
+      raise HolbuildToolchainArchive.Rejected
+              ("restored HOL toolchain failed final validation" ^ detail)
+  in
+    signal_test_lock_event "HOLBUILD_TEST_TOOLCHAIN_RENAMED";
+    wait_test_gate "HOLBUILD_TEST_TOOLCHAIN_RENAMED_GATE";
+    if (complete_toolchain_contents k handle Error reason => rejected (": " ^ reason))
+    then ()
+    else rejected ""
+  end
 
 fun restore_entry k =
   let
@@ -944,16 +949,18 @@ fun with_toolchain_lock_now k f =
 
 (* Keep the old entry through setup so a failed swap can roll back. After it goes to trash,
    write build.ok last. A kill in between makes the next use restore from the remote. *)
-fun replace_entry k {hash, staging_dir} =
+fun install_archive_entry k {hash, staging_dir} =
   let
     val final = entry_dir_for_key k
+    val replacing = path_exists final
     val aside = HolbuildToolchainArchive.replaced_path final
     val trash = Path.concat(trash_dir (), k ^ "." ^ HolbuildFileLock.current_pid_text () ^ ".replaced")
     fun put_back () =
       if path_exists aside then restore_replaced k {final = final, aside = aside}
+      else if not replacing then remove_tree (run_mutation k) final
       else ()
   in
-    (FS.rename {old = final, new = aside};
+    (if replacing then FS.rename {old = final, new = aside} else ();
      HolbuildToolchainArchive.install_staged {staging_dir = staging_dir, final_dir = final};
      check_installed k;
      if hol_source_manifest_built k then () else generate_hol_source_manifest k;
@@ -961,12 +968,14 @@ fun replace_entry k {hash, staging_dir} =
      signal_test_lock_event "HOLBUILD_TEST_TOOLCHAIN_REPLACE_COMPLETED";
      wait_test_gate "HOLBUILD_TEST_TOOLCHAIN_REPLACE_COMPLETED_GATE";
      record_archive_blob k hash;
-     ensure_dir (trash_dir ());
-     if path_exists trash then remove_tree (run_mutation k) trash else ();
-     FS.rename {old = aside, new = trash})
+     if replacing then
+       (ensure_dir (trash_dir ());
+        if path_exists trash then remove_tree (run_mutation k) trash else ();
+        FS.rename {old = aside, new = trash})
+     else ())
     handle e => (put_back (); raise e);
     write_file (ok_for_key k) "ok\n";
-    remove_tree (run_mutation k) trash
+    if replacing then remove_tree (run_mutation k) trash else ()
   end
 
 val published_check_interval = Time.fromSeconds 600
@@ -1007,7 +1016,7 @@ fun reconcile_with_published k =
                         (signal_test_lock_event "HOLBUILD_TEST_TOOLCHAIN_STAGED";
                          wait_test_gate "HOLBUILD_TEST_TOOLCHAIN_STAGED_GATE";
                          (* An action may have taken the entry while it was staged. *)
-                         Option.isSome (with_exclusive_lease k (fn () => replace_entry k staged))))
+                         Option.isSome (with_exclusive_lease k (fn () => install_archive_entry k staged))))
                before HolbuildToolchainArchive.cleanup_staging final)
               handle e => (HolbuildToolchainArchive.cleanup_staging final; raise e)
             (* Keep the local entry if republishing fails. Checking the checkout
@@ -1071,15 +1080,25 @@ fun require_call_runtime check_running req =
               "); seed this cache with holbuild buildhol")
   end
 
-fun require_ready_using lease req =
+fun prepare_ready k =
   let
-    val k = key req
-    val _ = lease k
     val holdir = holdir_for_key k
     fun ready () =
       (path_exists (ok_for_key k) andalso built holdir andalso
        path_exists (Path.concat (holdir, ".git")) andalso toolchain_metadata_built k)
       handle Error _ => false | IO.Io _ => false | OS.SysErr _ => false
+  in
+    ready () andalso
+    (analyser_built k (analyser_key ()) orelse
+     (checkout_status HolbuildProcessGroup.run_shell_output holdir = "" andalso
+      (ignore (build_analyser k); true)))
+  end
+
+fun require_ready_using lease req =
+  let
+    val k = key req
+    val _ = lease k
+    val holdir = holdir_for_key k
     fun unready () =
       let
         val repair = if path_exists (ok_for_key k) andalso not (built holdir)
@@ -1093,11 +1112,7 @@ fun require_ready_using lease req =
         die ("HOL toolchain is not ready (HOL rev " ^ #rev req ^ ", toolchain key " ^ k ^
              "); " ^ repair ^ "seed this cache with holbuild buildhol" ^ kernel)
       end
-    val _ = if not (ready ()) then unready ()
-            else if analyser_built k (analyser_key ()) then ()
-            else if checkout_status HolbuildProcessGroup.run_shell_output holdir = ""
-            then ignore (build_analyser k)
-            else unready ()
+    val _ = if prepare_ready k then () else unready ()
   in
     touch_last_used k;
     holdir
@@ -1106,6 +1121,54 @@ fun require_ready_using lease req =
 fun require_ready_with_kernel req = require_ready_using hold_usage_lease req
 
 fun require_ready_checking check = require_ready_using (hold_usage_lease_checking check)
+
+fun with_toolchain_lock k f =
+  let val lock = acquire_lock k
+  in
+    (await_mutation_quiescence k; f () before release_lock lock)
+    handle e => (release_lock lock; raise e)
+  end
+
+fun restore_only_with_kernel req =
+  let
+    val k = key req
+    val _ = hold_usage_lease k
+    fun unavailable reason =
+      (local_build_needed := true;
+       die ("could not restore HOL toolchain (HOL rev " ^ #rev req ^ ", toolchain key " ^ k ^
+            "): " ^ reason))
+    val final = entry_dir_for_key k
+    fun restore url =
+      (HolbuildToolchainArchive.cleanup_staging final;
+       case HolbuildToolchainArchive.stage
+              {remote = HolbuildRemoteCache.remote url, identity = archive_identity k,
+               final_dir = final} of
+           NONE => unavailable "no archive in the remote cache"
+         | SOME staged =>
+             if not (path_exists final) then install_archive_entry k staged
+             else
+               (case with_exclusive_lease k (fn () => install_archive_entry k staged) of
+                    SOME () => ()
+                  | NONE =>
+                      (HolbuildToolchainArchive.cleanup_staging final;
+                       unavailable "the incomplete entry is in use")))
+      handle HolbuildToolchainArchive.Rejected reason => unavailable reason
+           | HolbuildToolchainArchive.Error reason => unavailable reason
+           | HolbuildRemoteCache.Error reason => unavailable reason
+           | HolbuildRemoteCache.Unavailable reason => unavailable reason
+    val _ =
+      if prepare_ready k then ()
+      else
+        case HolbuildRemoteCacheConfig.url () of
+            NONE => unavailable "no remote cache configured for this command"
+          | SOME url =>
+              if HolbuildOffline.enabled () then unavailable "this command is offline"
+              else with_toolchain_lock k (fn () =>
+                (recover_replaced k; if prepare_ready k then () else restore url))
+  in
+    touch_last_used k;
+    holdir_for_key k
+  end
 
 fun ensure_built_with_kernel jobs req =
   let
@@ -1117,13 +1180,7 @@ fun ensure_built_with_kernel jobs req =
     val holdir =
       if validate_entry req k andalso toolchain_metadata_built k andalso analyser_built k ak
       then holdir_for_key k
-      else
-        let val lock = acquire_lock k
-        in
-          (await_mutation_quiescence k;
-           finish_entry jobs req k before release_lock lock)
-          handle error => (release_lock lock; raise error)
-        end
+      else with_toolchain_lock k (fn () => finish_entry jobs req k)
   in
     touch_last_used k;
     holdir
