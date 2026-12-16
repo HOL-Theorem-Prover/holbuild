@@ -541,28 +541,35 @@ async def test_a_pending_publication_ends_when_its_host_fails_the_theory_for_its
 async def test_a_build_is_not_held_for_the_upload_of_a_host_short_of_memory(
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """host-1, ``b``'s last host, is uploading its state and still runs ``a0``, so stays below the scale-in line, but
-    reports itself short of memory, and host-2 ran ``b`` before: host-3's claim leaves ``b2`` to host-2 for the usual
-    hold only, not until host-1's upload ends."""
-    monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(holds_module, "LOCALITY_HOLD_SECONDS", 0)
-        await run_on(http, cache, "host-2", "b0", "b", D1, failure="proof")
-        await run_on(http, cache, "host-1", "b1", "b", D1, failure="proof", pending=True)
-        await submit_as(http, "a0", "a")
-        running = await claim_on(http, "host-1")
-        assert running is not None and running["theory"] == "pkg:a"
-    coordinator.report_host(HostReport(id="host-1", memory_short=True, leases=1))
-    assert "host-1" in coordinator._kept_hosts()
-    await submit_as(http, "b2", "b")
     loop = asyncio.get_running_loop()
-    started = loop.time()
+    tick = loop.time()
+    now = coordinator.clock()
+    with monkeypatch.context() as clock:
+        clock.setattr(loop, "time", lambda: tick)
+        clock.setattr(coordinator, "clock", lambda: now)
+        with monkeypatch.context() as setup:
+            setup.setattr(holds_module, "LOCALITY_HOLD_SECONDS", 0)
+            await run_on(http, cache, "host-2", "b0", "b", D1, failure="proof")
+            await run_on(http, cache, "host-1", "b1", "b", D1, failure="proof", pending=True)
+            await submit_as(http, "a0", "a")
+            running = await claim_on(http, "host-1")
+            assert running is not None and running["theory"] == "pkg:a"
+        coordinator.report_host(HostReport(id="host-1", memory_short=True, leases=1))
+        batch = await submit_as(http, "b2", "b")
+        assert "host-1" in coordinator._kept_hosts()
+        publication = coordinator.holds.prefix_publication("pkg:b")
+        assert publication is not None and publication.host == "host-1"
 
-    claimed = await coordinator.claim(["standard"], "host-3-w", 30, host_id="host-3")
+        assert await coordinator.claim(["standard"], "host-3-w", host_id="host-3") is None
+        hold = coordinator.holds.builds[(batch, "standard")]
+        assert hold.publication is None
+        tick += holds_module.LOCALITY_HOLD_SECONDS
+        assert hold.until == tick < publication.deadline
 
-    assert claimed is not None and claimed.theory == "pkg:b"
-    assert loop.time() - started < holds_module.LOCALITY_HOLD_SECONDS + 1
-    assert coordinator.holds.prefix_publication("pkg:b").host == "host-1"
+        claimed = await coordinator.claim(["standard"], "host-3-w", host_id="host-3")
+
+        assert claimed is not None and claimed.batch_id == batch and claimed.theory == "pkg:b"
+        assert coordinator.holds.prefix_publication("pkg:b") == publication
 
 
 async def test_a_quarantined_host_s_result_registers_no_pending_publication(
