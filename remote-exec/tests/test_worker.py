@@ -2855,6 +2855,7 @@ async def test_a_memory_refusal_releases_the_claim_to_a_healthy_worker(
                     clock = SimpleNamespace(monotonic=lambda: 1000.0 + tick)
                     worker_patch.setattr(cli, "time", clock)
                     worker_patch.setattr(runner, "time", clock)
+                    worker_patch.setattr(client, "time", clock)
                     await asyncio.to_thread(cli.main)
 
                 assert tick == 121
