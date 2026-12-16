@@ -93,6 +93,31 @@ fun dispatch_with_options identity_context
                       (Project.toolchain_for_command holdir maxheap jobs [])
                       {file = file, theorem = theorem})
               handle _ => NONE);
+          HolbuildMcpSessionStart.theory_built_hook :=
+            (fn theory =>
+              let
+                val target = if String.isSuffix "Theory" theory then theory else theory ^ "Theory"
+                val project = Project.load ()
+                val tc = Project.toolchain_for_command holdir maxheap jobs []
+                val _ = HolbuildDependencies.configure_analyser_for_holdir (#holdir tc)
+                val {index, components} =
+                  Project.prepare_source_index "mcp.session_start"
+                    (Project.resolution_for_toolchain tc) project
+                val target_path = hd (HolbuildSourceIndex.resolve_path_targets index [target])
+                val plan = HolbuildBuildPlan.plan_targets components (#holdir tc) index [target_path]
+                fun target_node [] = raise Fail ("unknown theory target " ^ target)
+                  | target_node nodes =
+                      case List.find (HolbuildNames.is_theory_source o HolbuildBuildPlan.source_of) nodes of
+                          SOME node => node
+                        | NONE => (case nodes of node :: _ => node | [] => raise Fail ("unknown theory target " ^ target))
+                val node = target_node (HolbuildBuildPlan.lookup plan target)
+                val keys = Build.default_build_input_keys tc project index components plan
+              in
+                case HolbuildBuildExecLocalBuild.run_from_state tc project plan keys node of
+                    HolbuildBuildExecLocalBuild.DepsLoadedState {load = SOME _, ...} => true
+                  | _ => false
+              end
+              handle _ => false);
           HolbuildCliMcp.run rest)
      | _ =>
          let
