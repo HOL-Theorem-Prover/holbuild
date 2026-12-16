@@ -243,14 +243,16 @@ fun append_file path text =
 fun in_forked_process f =
   let
     (* Poly/ML's normal exit joins runtime threads, which do not exist in the
-       forked copy, so the copy ends with SIGKILL after f has run.  The caller
-       checks the saved state's .ok file. *)
-    fun terminate () =
-      Posix.Process.kill (Posix.Process.K_PROC (Posix.ProcEnv.getpid ()), Posix.Signal.kill)
+       forked copy, so the copy must end by a signal: SIGKILL after f succeeds,
+       SIGTERM if f raises, so the parent does not mistake a failed child for a
+       saved state (it still checks the state's .ok file as well). *)
+    fun terminate signal =
+      Posix.Process.kill (Posix.Process.K_PROC (Posix.ProcEnv.getpid ()), signal)
     val _ = PolyML.fullGC ()
   in
     case Posix.Process.fork () of
-        NONE => ((f (); terminate ()) handle _ => (terminate () handle _ => ()))
+        NONE => ((f (); terminate Posix.Signal.kill)
+                 handle _ => (terminate Posix.Signal.term handle _ => ()))
       | SOME pid =>
           (case Posix.Process.waitpid (Posix.Process.W_CHILD pid, []) of
                (_, Posix.Process.W_SIGNALED signal) =>

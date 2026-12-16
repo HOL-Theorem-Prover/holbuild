@@ -20,6 +20,17 @@ datatype run_from_state =
 fun built_here_for project node input_key =
   Option.isSome (current_input_metadata project node input_key)
 
+(* Built for the current source means the recorded input key matches the
+   plan's key and the installed output still matches its recorded digest. *)
+fun built_for_current_source project plan keys node =
+  let
+    val dat_hash_cache = Checkpoints.new_file_hash_cache ()
+  in
+    case current_input_metadata project node (HolbuildBuildPlan.input_key_for keys node) of
+        SOME text => TheoryActions.installed_output_matches dat_hash_cache node text
+      | NONE => false
+  end
+
 (* Run holds no project lock. If eviction wins, loading the chosen checkpoint fails safely. *)
 fun run_from_state tc project plan keys node =
   let

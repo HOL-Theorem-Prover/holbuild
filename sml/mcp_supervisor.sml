@@ -338,6 +338,18 @@ fun start_json_of path hash plan =
   in JSON.OBJECT [("kind", JSON.STRING (#kind plan)),
                   ("cheated", JSON.ARRAY (List.map JSON.STRING cheated))] end
 
+(* The proof cache is also keyed by the chosen start: a prefix answer must
+   not be replayed under a point or theory, nor under a different cheating
+   setting or set of cheated earlier theorems. *)
+fun start_cache_key path hash plan =
+  let
+    val base = #key plan ^ ":" ^ Bool.toString (#prefix_cheat_failed (!effective_config))
+  in
+    if #kind plan = "prefix"
+    then base ^ ":" ^ String.concatWith "," (cheated_now path hash plan)
+    else base
+  end
+
 fun json_string_field name value =
   case Json.find name [value] of
       SOME (JSON.STRING t) => t
@@ -457,10 +469,18 @@ fun open_session args =
                 case string_arg args "theorem" of
                     SOME t => SOME t
                   | NONE => first_theorem_name text
+              val explicit_theory =
+                case string_arg args "theory" of
+                    NONE => NONE
+                  | SOME t => SOME (HolbuildMcpSessionStart.theory_target t)
               val chosen =
-                case theorem_opt of
-                    SOME theorem => choose_plan {path = path, theorem = theorem, hash = hash}
-                  | NONE => (SOME (default_theory_plan text path), "")
+                case (explicit_theory, theorem_opt) of
+                    (SOME t, _) =>
+                      (SOME {kind = "theory", theory = t, key = "theory:" ^ t,
+                             point = NONE, prefix = NONE}, "")
+                  | (NONE, SOME theorem) =>
+                      choose_plan {path = path, theorem = theorem, hash = hash}
+                  | (NONE, NONE) => (SOME (default_theory_plan text path), "")
             in
               case chosen of
                   (NONE, message) => error_result message
@@ -722,7 +742,7 @@ fun stop_session ({id, script, child, channel, ...} : session) =
     val _ = sessions := List.filter (fn ({id = key, ...} : session) => key <> id) (!sessions)
     val _ = file_sessions := List.filter (fn (_, sid) => sid <> id) (!file_sessions)
     val _ = if is_file_session
-            then HolbuildMcpFileStates.clear_file (canonical_path script)
+            then HolbuildMcpFileStates.drop_worker_state (canonical_path script)
             else ()
   in () end
 
@@ -756,7 +776,8 @@ fun file_session_for {path, hash, text, theorem, tactic_start, plan} : session o
   let
     val canonical = canonical_path path
     fun open_fresh () =
-      (case launch_for_plan {path = canonical, text = text, hash = hash,
+      (HolbuildMcpFileStates.drop_worker_state canonical;
+       case launch_for_plan {path = canonical, text = text, hash = hash,
                              opens = script_opens text, plan = plan} of
            (NONE, message) => (NONE, message)
          | (SOME s, _) =>
@@ -883,7 +904,10 @@ fun file_check_tool args =
                         | (SOME ({theorem = name, statement, tactic_start, steps} : plan), _) =>
                             let
                               val leaves = HolbuildMcpFileStates.flatten {tactic_start = tactic_start, steps = steps}
-                              val looked = HolbuildMcpFileStates.lookup {file = path, theorem = name, text = text, leaves = leaves}
+                              val looked = HolbuildMcpFileStates.lookup
+                                {file = path, theorem = name,
+                                 start_key = start_cache_key path hash start_plan,
+                                 text = text, leaves = leaves}
                               fun answer_result fields cached =
                                 let
                                   val cleaned = List.filter (fn (key, _) =>
@@ -925,7 +949,9 @@ fun file_check_tool args =
                                                 let
                                                   val fields = object_fields (#value answer)
                                                   val _ = HolbuildMcpFileStates.store
-                                                    {file = path, theorem = name, file_hash = hash,
+                                                    {file = path, theorem = name,
+                                                     start_key = start_cache_key path hash start_plan,
+                                                     file_hash = hash,
                                                      text_hash = hash, tactic_start = tactic_start,
                                                      text = text, leaves = leaves, fields = fields}
                                                 in answer_result fields (#cached_steps looked) end
@@ -952,13 +978,6 @@ fun file_status_tool args =
                 (HolbuildMcpScript.outline text handle HolbuildMcpScript.Error _ => [])
               fun is_theorem ({kind, ...} : HolbuildMcpScript.declaration) =
                 kind = "Theorem" orelse kind = "Triviality"
-              fun theorem_json ({name, ...} : HolbuildMcpScript.declaration) =
-                let val status = case HolbuildMcpFileStates.status_of
-                                           {file = path, theorem = name, text = text} of
-                                     SOME s => s
-                                   | NONE => "not_checked"
-                in JSON.OBJECT [("name", JSON.STRING name),
-                                ("status", JSON.STRING status)] end
               val status_plan =
                 case List.find is_theorem declarations of
                     SOME ({name, ...} : HolbuildMcpScript.declaration) =>
@@ -966,6 +985,20 @@ fun file_status_tool args =
                            (SOME p, _) => p
                          | (NONE, _) => default_theory_plan text path)
                   | NONE => default_theory_plan text path
+              fun theorem_json ({name, ...} : HolbuildMcpScript.declaration) =
+                let
+                  val plan =
+                    case choose_plan {path = path, theorem = name, hash = hash} of
+                        (SOME p, _) => p
+                      | (NONE, _) => default_theory_plan text path
+                  val status_key = start_cache_key path hash plan
+                  val status = case HolbuildMcpFileStates.status_of
+                                     {file = path, theorem = name,
+                                      start_key = status_key, text = text} of
+                                   SOME s => s
+                                 | NONE => "not_checked"
+                in JSON.OBJECT [("name", JSON.STRING name),
+                                ("status", JSON.STRING status)] end
             in
               text_result (Json.encode (JSON.OBJECT
                 [("theorems", JSON.ARRAY (List.map theorem_json (List.filter is_theorem declarations))),
@@ -1062,42 +1095,52 @@ fun ensure_proof path text hash theorem =
             | (SOME ({theorem = name, statement, tactic_start, steps} : plan), _) =>
                 let
                   val leaves = HolbuildMcpFileStates.flatten {tactic_start = tactic_start, steps = steps}
-                  val looked = HolbuildMcpFileStates.lookup {file = path, theorem = name, text = text, leaves = leaves}
+                  val looked = HolbuildMcpFileStates.lookup
+                    {file = path, theorem = name,
+                     start_key = start_cache_key path hash start_plan,
+                     text = text, leaves = leaves}
                   fun done fields =
                     (SOME {name = name, tactic_start = tactic_start, fields = fields,
                            leaves = leaves, plan = start_plan}, "")
+                  fun has_state_ids fields =
+                    List.exists (fn (key, _) => key = "state_ids") fields
+                  fun run_proof_fresh () =
+                    let val (session_opt, message) =
+                          file_session_for {path = path, hash = hash, text = text,
+                                           theorem = name, tactic_start = tactic_start,
+                                           plan = start_plan} in
+                      case session_opt of
+                          NONE => (NONE, message)
+                        | SOME {channel, ...} =>
+                            let
+                              val plan_tree = HolbuildMcpFileStates.plan_json {tactic_start = tactic_start, steps = steps}
+                              val request =
+                                JSON.OBJECT [("id", JSON.STRING "check"),
+                                             ("op", JSON.STRING "run_proof"),
+                                             ("theorem", JSON.STRING name),
+                                             ("statement", JSON.STRING statement),
+                                             ("plan", plan_tree)]
+                              val answer = ask_worker (channel, request, worker_limits ())
+                            in
+                              if #ok answer then
+                                let
+                                  val fields = object_fields (#value answer)
+                                  val _ = HolbuildMcpFileStates.store
+                                    {file = path, theorem = name,
+                                     start_key = start_cache_key path hash start_plan,
+                                     file_hash = hash,
+                                     text_hash = hash, tactic_start = tactic_start,
+                                     text = text, leaves = leaves, fields = fields}
+                                in done fields end
+                              else (NONE, #kind answer ^ ": " ^ #message answer)
+                            end
+                    end
                 in
                   case #answer looked of
-                      SOME fields => done fields
-                    | NONE =>
-                        let val (session_opt, message) =
-                              file_session_for {path = path, hash = hash, text = text,
-                                               theorem = name, tactic_start = tactic_start,
-                                               plan = start_plan} in
-                          case session_opt of
-                              NONE => (NONE, message)
-                            | SOME {channel, ...} =>
-                                let
-                                  val plan_tree = HolbuildMcpFileStates.plan_json {tactic_start = tactic_start, steps = steps}
-                                  val request =
-                                    JSON.OBJECT [("id", JSON.STRING "check"),
-                                                 ("op", JSON.STRING "run_proof"),
-                                                 ("theorem", JSON.STRING name),
-                                                 ("statement", JSON.STRING statement),
-                                                 ("plan", plan_tree)]
-                                  val answer = ask_worker (channel, request, worker_limits ())
-                                in
-                                  if #ok answer then
-                                    let
-                                      val fields = object_fields (#value answer)
-                                      val _ = HolbuildMcpFileStates.store
-                                        {file = path, theorem = name, file_hash = hash,
-                                         text_hash = hash, tactic_start = tactic_start,
-                                         text = text, leaves = leaves, fields = fields}
-                                    in done fields end
-                                  else (NONE, #kind answer ^ ": " ^ #message answer)
-                                end
-                        end
+                      SOME fields =>
+                        if has_state_ids fields then done fields
+                        else run_proof_fresh ()
+                    | NONE => run_proof_fresh ()
                 end
         end
 

@@ -5,7 +5,7 @@
    A plan is the analyser's raw proof-IR step list, positioned at its
    tactic_start in the script. plan_json turns it into the worker's tree
    (tactic/list leaves and select blocks); flatten lists the executable
-   leaves for hashing. Cache entries are keyed by (file, theorem) and hold
+   leaves for hashing. Cache entries are keyed by (file, theorem, start_key) and hold
    the prefix hash of the script up to each leaf's stop (including the
    step's tactic text), so an edit after the theorem keeps every step cached,
    an in-place tactic edit invalidates that step, and an edit above clears
@@ -351,7 +351,8 @@ fun leaf_hashes (text, (leaves : leaf list)) =
     end
 
 type cache_entry =
-  {file : string, theorem : string, file_hash : string, text_hash : string,
+  {file : string, theorem : string, start_key : string,
+   file_hash : string, text_hash : string,
    status : string, leaf_hashes : (string * string) list,
    region_end : int, region_hash : string,
    fields : (string * JSON.value) list}
@@ -364,13 +365,27 @@ val cache_limit = 256
 fun clear_file file =
   cache := List.filter (fn e => #file e <> file) (!cache)
 
-fun find_entry (file, theorem) =
-  List.find (fn e => #file e = file andalso #theorem e = theorem) (!cache)
+(* Keep cached proof facts across a worker restart, but drop the old
+   worker's state_ids: they cannot be used with its replacement. *)
+fun drop_worker_state file =
+  cache := List.map
+    (fn (e : cache_entry) =>
+       if #file e = file then
+         {file = #file e, theorem = #theorem e, start_key = #start_key e,
+          file_hash = #file_hash e, text_hash = #text_hash e,
+          status = #status e, leaf_hashes = #leaf_hashes e,
+          region_end = #region_end e, region_hash = #region_hash e,
+          fields = List.filter (fn (key, _) => key <> "state_ids") (#fields e)}
+       else e) (!cache)
+
+fun find_entry (file, theorem, start_key) =
+  List.find (fn e => #file e = file andalso #theorem e = theorem
+                  andalso #start_key e = start_key) (!cache)
 
 (* How many current leaves' prefix hashes match the cached entry; the whole
    entry answers only when every leaf and the leaf count match. *)
-fun lookup {file, theorem, text, leaves} =
-  case find_entry (file, theorem) of
+fun lookup {file, theorem, start_key, text, leaves} =
+  case find_entry (file, theorem, start_key) of
       NONE => {cached_steps = 0, answer = NONE}
     | SOME entry =>
         let
@@ -389,7 +404,7 @@ fun lookup {file, theorem, text, leaves} =
            answer = if whole then SOME (#fields entry) else NONE}
         end
 
-fun store {file, theorem, file_hash, text_hash, tactic_start, text, leaves, fields} =
+fun store {file, theorem, start_key, file_hash, text_hash, tactic_start, text, leaves, fields} =
   let
     val status =
       case List.find (fn (key, _) => key = "status") fields of
@@ -401,18 +416,20 @@ fun store {file, theorem, file_hash, text_hash, tactic_start, text, leaves, fiel
       if region_end < 0 orelse region_end > size text then ""
       else (hd (HolbuildHash.prefix_sha256s text [region_end])) handle _ => ""
     val entry : cache_entry =
-      {file = file, theorem = theorem, file_hash = file_hash, text_hash = text_hash,
+      {file = file, theorem = theorem, start_key = start_key,
+       file_hash = file_hash, text_hash = text_hash,
        status = status, leaf_hashes = leaf_hashes (text, leaves),
        region_end = region_end, region_hash = region_hash, fields = fields}
-    val kept = List.filter (fn e => not (#file e = file andalso #theorem e = theorem)) (!cache)
+    val kept = List.filter (fn e => not (#file e = file andalso #theorem e = theorem
+                                         andalso #start_key e = start_key)) (!cache)
     val entries = entry :: kept
   in
     cache := (if List.length entries > cache_limit
               then List.take (entries, cache_limit) else entries)
   end
 
-fun status_of {file, theorem, text} =
-  case find_entry (file, theorem) of
+fun status_of {file, theorem, start_key, text} =
+  case find_entry (file, theorem, start_key) of
       SOME entry =>
         let
           val end_pos = #region_end entry
