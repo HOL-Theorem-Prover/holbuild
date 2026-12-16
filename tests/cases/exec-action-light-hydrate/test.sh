@@ -607,6 +607,7 @@ write_t "ALL_TAC >> ACCEPT_TAC TRUTH" "(* cone-install *)"
 worker cone-install
 expect_exec_action cone-install 0 "status=built"
 coned cone-install ""
+cone_install_spec=$spec
 cone_check cone-walk write
 cone_phase cone-walk coneabsent
 require_grep $'^holbuild: cone journal\twrite\t' "$tmpdir/remote/cas/$(result_log_hash "$tmpdir/cone-walk.result")"
@@ -620,6 +621,15 @@ replace_c
 cone_check cone-replaced stale,write
 require_grep $'^holbuild: cone journal\tstale\t' "$tmpdir/remote/cas/$(result_log_hash "$tmpdir/cone-replaced.result")"
 cone_check cone-hit-again hit
+
+# A cached result keeps the replay rows even though no HOL child ran.
+replace_c
+spec=$cone_install_spec run_spec cone-cached keep
+expect_exec_action cone-cached 0 "status=cached"
+coned cone-cached stale,write
+cone_cached_log="$tmpdir/remote/cas/$(result_log_hash "$tmpdir/cone-cached.result")"
+require_grep $'^holbuild: cone journal\tstale\t' "$cone_cached_log"
+require_grep $'^holbuild: cone journal\twrite\t' "$cone_cached_log"
 
 # Killed after the generation changed: a check that walked before records
 # nothing.

@@ -507,6 +507,17 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       end
       handle e => Base.warn ("could not write the action diagnostic: " ^ General.exnMessage e)
     fun append_cone_diagnostics path = List.app (append_to_log path) (rev (!cone_diagnostics))
+    fun upload_cached_cone_diagnostics () =
+      (case rev (!cone_diagnostics) of
+           [] => NONE
+         | lines =>
+             let val path = Base.temp_near (OS.Path.concat (cache, "action-log"))
+             in
+               (HolbuildFileUtil.write_text path (String.concatWith "\n" lines ^ "\n");
+                upload_log_from false path) before Base.remove_file path
+               handle e => (Base.remove_file path; raise e)
+             end)
+      handle e => log_failed (General.exnMessage e)
     fun upload_log () =
       if !HolbuildActionSandbox.child_completed then
         let val path = build_log ()
@@ -2193,7 +2204,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           else if !uploaded_before_publication then !published_log
           else case !run_stream_log of
                    SOME result => SOME result
-                 | NONE => phase "log" upload_log
+                 | NONE => if status = "cached" andalso not (!HolbuildActionSandbox.child_completed)
+                           then phase "log" upload_cached_cone_diagnostics
+                           else phase "log" upload_log
         (* The share pause holds after log upload and before staging.
            Upload the log before checkpoints can trip the cache breaker.
            Interrupted actions report before sharing because the worker
