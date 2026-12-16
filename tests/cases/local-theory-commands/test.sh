@@ -238,6 +238,8 @@ import fcntl
 import hashlib
 import json
 import os
+import re
+import shlex
 import shutil
 from pathlib import Path
 import signal
@@ -534,6 +536,147 @@ assert next(event for event in warm if event["type"] == "verdict")["resume_kind"
 cold = run("EditTheory", edited["input_key"], marked, "--edit-base-sha", "0" * 64)
 assert next(event for event in cold if event["type"] == "verdict")["resume_kind"] in (None, "deps"), cold
 edit_script.unlink()
+
+# Retain the same HOL installation but use two independent projects and caches.
+session_roots = [temp / name for name in ("session-first", "session-second")]
+session_caches = [temp / name for name in ("cache-first", "cache-second")]
+session = temp / "session"
+
+def session_command(root, attempt_cache, *args):
+    return subprocess.run([bin_path, "--cache-dir", str(attempt_cache), *args],
+                          cwd=root, capture_output=True, text=True, timeout=90)
+
+def session_run(root, attempt_cache, *extra, expected=0, selected_holdir=holdir):
+    target = "SessionTheory"
+    planned = session_command(root, attempt_cache, "plan", "--json", marked, target)
+    assert planned.returncode == 0, planned
+    target_key = json.loads(planned.stdout)["nodes"][-1]["input_key"]
+    result = session_command(root, attempt_cache, "run-theory", "--holdir", selected_holdir,
+                             "--target", target, "--input-key", target_key,
+                             "--event-fd", "1", marked, "--session-checkpoints", str(session), *extra)
+    events = [json.loads(line) for line in result.stdout.splitlines()]
+    assert result.returncode == expected, (result.returncode, events, result.stderr)
+    if expected:
+        assert events[-1]["type"] == "failed", events
+        return events[-1]
+    verdict, = [event for event in events if event["type"] == "verdict"]
+    assert verdict["ok"] and all(type(value) is int for value in verdict["timings"].values()), events
+    return verdict
+
+session_source = """open HolKernel Parse boolLib bossLib ParentTheory;
+val _ = LocalLib.identity ();
+val _ = new_theory "Session";
+Theorem first: parent
+Proof
+  ACCEPT_TAC parent_true
+QED
+Theorem second: T /\\ T
+Proof
+  conj_tac >- simp[] >- cheat
+QED
+"""
+for root, attempt_cache in zip(session_roots, session_caches, strict=True):
+    root.mkdir()
+    attempt_cache.mkdir()
+    (attempt_cache / "hol-toolchains").symlink_to(cache / "hol-toolchains", target_is_directory=True)
+    shutil.copy("holproject.toml", root)
+    shutil.copytree("src", root / "src")
+    shutil.copytree("data", root / "data")
+    parent_built = session_command(root, attempt_cache, "build", "ParentTheory")
+    assert parent_built.returncode == 0, parent_built
+    (root / "src/SessionScript.sml").write_text(session_source)
+
+first_root, second_root = session_roots
+first_cache, second_cache = session_caches
+first_script = first_root / "src/SessionScript.sml"
+second_script = second_root / "src/SessionScript.sml"
+passing = session_source.replace(">- cheat", ">- simp[]")
+if has_modules:
+    first_script.write_text(passing)
+    session_run(first_root, first_cache)  # Populate the session's module store.
+    first_script.write_text(session_source)
+baseline = session_run(first_root, first_cache)
+assert baseline["timings"]["holload"] >= 0, baseline
+saved_point, = [point for point in baseline["probe_points"] if "\tstate=saved" in point]
+base_sha = hashlib.sha256(first_script.read_bytes()).hexdigest()
+shutil.rmtree(first_root)
+shutil.rmtree(first_cache)
+
+probe.write_text("""val SOME point = HolbuildProbePoints.saved_point ();
+val [_] = #goals point;
+val _ = LocalLib.identity (DB.fetch "Session" "first");
+""")
+probe_flags = ("--probe-point", saved_point, "--probe-script", str(probe))
+assert session_run(second_root, second_cache, *probe_flags)["resume_kind"] == "probe"
+
+point_fields = dict(field.split("=", 1) for field in saved_point.split("\t")[1:])
+family = session / "checkpoint-store" / point_fields["family"]
+generation = family / (point_fields["point"] + "." + point_fields["gen"] + ".gen")
+saved_generation = generation.read_text()
+different_parent, count = re.subn(r"^parent Parent [0-9a-f]+$", "parent Parent " + "0" * 40,
+                                  saved_generation, flags=re.MULTILINE)
+assert count == 1, saved_generation
+generation.write_text(different_parent)
+session_run(second_root, second_cache, *probe_flags, expected=4)
+generation.write_text(saved_generation)
+if has_modules:
+    referenced = [line.split()[-1] for line in generation.read_text().splitlines() if line.startswith("module ")]
+    assert referenced, generation.read_text()
+    module, = session.glob(f"theory-modules/*/{referenced[0]}")
+    intact = temp / "saved-session-module.pmo"
+    module.rename(intact)
+    session_run(second_root, second_cache, *probe_flags, expected=3)
+    intact.rename(module)
+
+second_script.write_text(passing)
+session_run(second_root, second_cache, *probe_flags, expected=4)
+resumed = session_run(second_root, second_cache, "--edit-base-sha", base_sha)
+assert resumed["resume_kind"] == "context" and resumed["timings"]["resctxn"] == 1, resumed
+assert resumed["timings"]["resboundary"] > 0 and resumed["timings"]["rstdepskb"] > 0, resumed
+
+edited_sha = hashlib.sha256(second_script.read_bytes()).hexdigest()
+second_script.write_text("(* Edit before the first declaration. *)\n" + passing)
+preloaded = session_run(second_root, second_cache, "--edit-base-sha", edited_sha)
+assert preloaded["resume_kind"] == "deps" and preloaded["timings"]["resdepsn"] == 1, preloaded
+assert preloaded["timings"]["rstdepskb"] > 0, preloaded
+
+current_sha = hashlib.sha256(second_script.read_bytes()).hexdigest()
+index, = session.glob("checkpoint-store/checked-index.lease/*/current")
+valid_index = index.read_text()
+invalid_deps, count = re.subn(r"^deps_key=[0-9a-f]+$", "deps_key=" + "0" * 64, valid_index, flags=re.MULTILINE)
+assert count == 1, valid_index
+index.write_text(invalid_deps)
+deps_replay = session_run(second_root, second_cache, "--edit-base-sha", current_sha)
+assert deps_replay["resume_kind"] == "deps", deps_replay
+index.write_text(valid_index)
+
+# Select a distinct HOL installation with a different executable identity.
+other_cache = temp / "cache-other-toolchain"
+installed = Path(holdir).resolve()
+other = other_cache / "hol-toolchains" / installed.parent.name / "hol"
+(other / "bin").mkdir(parents=True)
+for entry in installed.parent.iterdir():
+    if entry.name not in ("hol", "last-used"):
+        (other.parent / entry.name).symlink_to(entry)
+for entry in installed.iterdir():
+    if entry.name != "bin":
+        (other / entry.name).symlink_to(entry)
+for entry in (installed / "bin").iterdir():
+    if entry.name != "hol":
+        (other / "bin" / entry.name).symlink_to(entry)
+other_hol = other / "bin/hol"
+other_hol.write_text(f'#!/bin/sh\nexec {shlex.quote(str(installed / "bin/hol"))} "$@"\n')
+other_hol.chmod(0o755)
+other_toolchain = session_run(second_root, other_cache, "--edit-base-sha", current_sha, selected_holdir=str(other))
+assert other_toolchain["resume_kind"] is None and "rstdepskb" not in other_toolchain["timings"], other_toolchain
+index.write_text(valid_index)
+
+parent_source = second_root / "src/ParentScript.sml"
+parent_source.write_text(parent_source.read_text().replace("parent = T", "parent = (T /\\ T)"))
+changed_parent = session_command(second_root, second_cache, "build", "ParentTheory")
+assert changed_parent.returncode == 0, changed_parent
+replayed = session_run(second_root, second_cache, "--edit-base-sha", current_sha)
+assert replayed["resume_kind"] is None and "resctxn" not in replayed["timings"], replayed
 
 if sys.platform == "linux":
     gate = temp / "export-gate"

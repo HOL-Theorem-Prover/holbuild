@@ -319,6 +319,10 @@ fun theory_load_line _ (LoadTheory name) = load_project_line name
   | theory_load_line _ (LoadLibrary name) = load_project_line name
   | theory_load_line root (LoadObject stem) = load_project_line (in_root root stem)
 
+fun theory_load_key_line (LoadTheory name) = "theory " ^ name
+  | theory_load_key_line (LoadLibrary name) = "library " ^ name
+  | theory_load_key_line (LoadObject stem) = "object " ^ stem
+
 fun checkpoint_ok_path path = HolbuildCheckpointStore.ok_path path
 
 (* The file a marked build's host writes in the script's stage directory, and
@@ -760,9 +764,26 @@ fun write_promoting_preload load_lines path =
    checkpoint.  The trace was renamed in HOL, so tolerate either spelling. *)
 val child_policy_traces = ["TheoryPP.include_docs", "TheoryPP.include_html_docs"]
 
+local
+  val directory = ref (NONE : string option)
+in
+  fun session_checkpoints () = !directory
+  fun with_session_checkpoints path run =
+    let
+      val _ = ensure_dir path
+      val saved = !directory
+      val _ = directory := SOME (FS.fullPath path)
+    in
+      (run () before directory := saved) handle e => (directory := saved; raise e)
+    end
+end
+
+fun checkpoint_cache_root () =
+  case session_checkpoints () of SOME path => path | NONE => HolbuildCache.cache_root ()
+
 fun module_stores () =
   HolbuildCache.theory_modules_dir
-    (Path.mkAbsolute {path = HolbuildCacheConfig.cache_root (), relativeTo = FS.getDir ()})
+    (Path.mkAbsolute {path = getOpt (session_checkpoints (), HolbuildCacheConfig.cache_root ()), relativeTo = FS.getDir ()})
 
 (* Each HOL toolchain keeps its modules in its own directory, named by its
    HOL directory.  A worker may trust any HOL repository, and a toolchain's

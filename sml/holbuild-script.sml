@@ -173,6 +173,7 @@ use "sml/exec/build_exec_worker_action.sml";
 use "sml/exec/call_request.sml";
 use "sml/exec/call_channel.sml";
 use "sml/exec/saved_point.sml";
+use "sml/exec/session_checkpoints.sml";
 use "sml/exec/call_worker.sml";
 use "sml/proof_ir_types.sml";
 use "sml/cli/watch.sml";

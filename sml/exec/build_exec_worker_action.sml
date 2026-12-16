@@ -1311,7 +1311,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                         (Shared.checked_preload_family (checked_heap_key ())))
               else NONE
             val placed = Option.mapPartial (fn location =>
-              LocalBuild.restore_local_heap location base_context checkpoint_root action) local_heap
+              LocalBuild.restore_local_heap (fn () => ()) location base_context checkpoint_root action) local_heap
             val _ = Actions.capture_deps_heap := (retains_checked orelse (isSome shared andalso not marked_check_only))
             val _ = if retains_checked then Actions.captured_deps_heap := NONE else ()
             (* Loading ahead found no heap to restore before it went on. *)
