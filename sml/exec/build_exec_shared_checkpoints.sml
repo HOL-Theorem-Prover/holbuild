@@ -1845,9 +1845,13 @@ fun publish_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_
         let
           val owner =
             case !held_heap_claim of
-                SOME {owner, ...} => (held_heap_claim := NONE; owner)
+                SOME {owner, ...} => owner
               | NONE => HolbuildTempPath.new_token ()
-          fun claim () = claim_shared_heap remote_read remote heap_key owner
+          (* An early claim stays the worker's to release until this refresh owns it. *)
+          fun claim () =
+            case claim_shared_heap remote_read remote heap_key owner of
+                SOME text => (held_heap_claim := NONE; SOME text)
+              | NONE => NONE
           val owns_claim = owns_shared_heap_claim remote_read remote heap_key
           val release = release_shared_heap_claim remote_read remote heap_key owner
           (* Use the captured module snapshot when present so uploads match the saved heap. *)

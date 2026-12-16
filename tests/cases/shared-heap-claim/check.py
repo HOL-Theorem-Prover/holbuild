@@ -4,12 +4,8 @@ import hashlib
 import os
 from pathlib import Path
 import subprocess
-import sys
 import time
 from collections.abc import Callable
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "fixtures"))
-from shared_heap_claim import claim_at  # noqa: E402
 
 
 directory = Path(os.environ["CLAIM_DIR"])
@@ -57,6 +53,17 @@ def action_writes() -> int:
 def stale_copy(path: Path, data: str, *, next_copy: bool = False) -> None:
     prefix = "ac-stale-next-" if next_copy else "ac-stale-"
     (control / f"{prefix}{path.name}").write_text(data)
+
+
+def claim_at(data: str, seconds: int) -> str:
+    header, manifest = data.split("manifest-text-v1\n", 1)
+    manifest = manifest.rsplit("time=", 1)[0] + f"time={seconds}\n"
+    return (
+        f"{header.splitlines()[0]}\n"
+        f"manifest-sha256 {hashlib.sha256(manifest.encode()).hexdigest()}\n"
+        f"manifest-size {len(manifest)}\n"
+        f"manifest-text-v1\n{manifest}"
+    )
 
 
 class Publisher:
