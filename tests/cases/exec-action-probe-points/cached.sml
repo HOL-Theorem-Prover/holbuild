@@ -13,6 +13,6 @@ val source_size = valOf (Position.fromString (#size source));
 val identity = {package = #package spec, relative_path = #path source};
 val _ = Checked.with_slot (env "CHECKED_CACHE") (SOME (env "CHECKED_CHECKOUT")) identity (fn slot =>
   case Checked.with_record slot (fn {inputs, source_hash, ...} =>
-         #spec (Checked.assemble inputs {source_hash = source_hash, source_size = source_size})) of
+         #spec (Checked.assemble (valOf inputs) {source_hash = source_hash, source_size = source_size})) of
       SOME assembled => if assembled = text then () else raise Fail "cached result recorded a different request"
     | NONE => raise Fail "cached result did not leave a readable checked record");

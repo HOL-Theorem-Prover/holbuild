@@ -137,7 +137,7 @@ fun parse (tc : HolbuildToolchain.t) args =
                                 String.tokens Char.isSpace (HolbuildFileUtil.read_text path)
                                 handle IO.Io _ => raise Error ("run-action: could not read --held " ^ path)}
   in
-    (mode, (flags, Client.run_planning_targets request))
+    (mode, (flags, Client.run_planning_targets (#selection request)))
   end
 
 fun export tc project jobs planned_runs request () =
@@ -153,7 +153,7 @@ fun export tc project jobs planned_runs request () =
 fun execute report (tc : HolbuildToolchain.t) project jobs planned_runs with_project_lock
     ({request, url, fetch_only, outputs_dir, profile, held, priority} : remote_request) =
   let
-    val {outputs, streams, stages, ...} = request
+    val {outputs, streams, selection = {stages, ...}, ...} = request
     fun run_keys runs = Binaryset.addList (Binaryset.empty String.compare,
                                            map (fn ({run_key, ...} : Client.run) => run_key) runs)
     fun has keys ({run_key, ...} : Client.run) = Binaryset.member (keys, run_key)

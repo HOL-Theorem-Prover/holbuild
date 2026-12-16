@@ -350,9 +350,10 @@ inside the declared source discovery boundary. If `roots` is omitted, no-target
 roots are configured, no-target `build` warns about discoverable theory scripts
 that are outside the roots' dependency closure.
 `[build].exclude` is an explicit package-root-relative path/subtree filter
-applied during source discovery. Use the package-root-relative glob filter
-`[build].exclude_globs` for wildcard patterns that exclude tests, examples, or
-platform variants.
+applied during source discovery. For backwards compatibility, glob entries are
+accepted with a deprecation warning and treated as `[build].exclude_globs`;
+new manifests should use that explicit package-root-relative glob filter for
+excluding tests, examples, or platform variants from a package boundary.
 Neither setting adds search paths or changes dependency resolution. Generated
 theory artifacts matching `*Theory.sml` and `*Theory.sig` are ignored by source
 discovery by default.
@@ -507,7 +508,12 @@ counts, and treat up-to-date/cache/source outcomes uniformly as completed DAG
 nodes. Separate holbuild processes must not concurrently mutate the same project
 `.holbuild/`; build and heap commands take a coarse project write lock with an
 owner file for diagnostics. If the lock owner is on the same host and its recorded
-process no longer exists, holbuild removes the stale lock and retries. The default
+process no longer exists, holbuild removes the stale lock and retries. The machine
+commands (`plan --json` and `run-theory`) instead hold that lock shared, so several
+can run against one checkout while no build does. They plan one at a time under a
+planner lock, run each theory under its own lock and claim extra outputs under the
+registry lock. `run-theory` runs offline: its
+dependencies come from the checkout and the local cache only. The default
 job count may come from local config or CPU detection because HOL/PolyML heaps can
 be memory-heavy and path-sensitive artifact installs need conservative discipline.
 Heap targets use `-j` for their declared object build phase, then export the heap

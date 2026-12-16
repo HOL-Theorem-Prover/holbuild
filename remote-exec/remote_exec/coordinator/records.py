@@ -382,6 +382,11 @@ class ChangedChild(BaseModel):
     old_state: str
 
 
+class SkippedAction(BaseModel):
+    input_key: str
+    refunded: bool
+
+
 class ReleasableAction(BaseModel):
     batch_id: UUID
     input_key: str
@@ -964,11 +969,15 @@ def close_revocations_statement(
     revocations: dict[UUID, datetime | None],
     state: str,
     counted: Counted,
+    *,
+    refunded: list[UUID],
 ) -> ReturningUpdate[tuple[UUID, datetime, datetime]]:
     expired = {token: sa.literal(deadline, ts) for token, deadline in revocations.items() if deadline is not None}
     statement = end_statement(list(revocations), AttemptEnd("revoked", counted, state))
     if expired:
         statement = statement.values(expired_at=sa.case(expired, value=attempt_token))
+    if refunded:
+        statement = statement.values(counted=sa.case((attempt_token.in_(refunded), "none"), else_=counted))
     return statement.returning(attempt_token, attempt_end, attempt_expired)
 
 

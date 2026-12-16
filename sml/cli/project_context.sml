@@ -60,23 +60,24 @@ fun project_hol_holdir acquire kernel_variant project =
       (HolbuildProject.resolved_hol_dependency_with resolution project)
   end
 
-fun effective_toolchain kernel_variant holdir maxheap jobs : HolbuildToolchain.t =
+fun toolchain_using acquire kernel_variant maxheap : HolbuildToolchain.t =
   let
-    val root = project_hol_holdir (HolbuildHolSharedCache.ensure_built_with_kernel jobs)
-                  kernel_variant (load_without_holdir holdir)
+    val root = project_hol_holdir acquire kernel_variant (load ())
     val _ = HolbuildManifestUtil.forget_checkout_absence (HolbuildHolSharedCache.hol_source_manifest_for_holdir root)
   in
     {holdir = root, maxheap = maxheap, kernel_variant = kernel_variant}
   end
 
+fun effective_toolchain kernel_variant holdir maxheap jobs =
+  (reject_holdir holdir;
+   toolchain_using (HolbuildHolSharedCache.ensure_built_with_kernel jobs) kernel_variant maxheap)
+
+fun command_kernel args =
+  if List.exists (fn arg => arg = "--trknl") args then HolbuildHolToolchainConfig.TracingKernel
+  else HolbuildHolToolchainConfig.StandardKernel
+
 fun toolchain_for_command holdir maxheap jobs args =
-  let
-    val kernel = if List.exists (fn arg => arg = "--trknl") args
-                 then HolbuildHolToolchainConfig.TracingKernel
-                 else HolbuildHolToolchainConfig.StandardKernel
-  in
-    effective_toolchain kernel holdir maxheap jobs
-  end
+  effective_toolchain (command_kernel args) holdir maxheap jobs
 
 fun call_toolchain holdir maxheap check_running : HolbuildToolchain.t =
   let
@@ -161,6 +162,63 @@ fun prepare_targets resolution components holdir project index requested =
 
 fun resolution_for_toolchain (tc : HolbuildToolchain.t) =
   {kernel_variant = #kernel_variant tc}
+
+(* Source-index IDs distinguish the implicit HOL package from project dependencies. *)
+fun hol_package_id tc project =
+  let
+    val graph = HolbuildProjectGraph.resolve {project = project, resolution = resolution_for_toolchain tc}
+    val hol = HolbuildProjectGraph.hol graph
+  in
+    case List.find (fn package => HolbuildProjectGraph.package_id package = hol)
+                   (HolbuildProjectGraph.packages graph) of
+        SOME package => HolbuildSourceIndex.source_graph_package_id package
+      | NONE => raise Error "dependency graph has no hol package"
+  end
+
+fun load_stems (index : HolbuildSourceIndex.t) name =
+  let
+    val sources = List.filter (fn source => #logical_name source = name) index
+    val (signatures, implementations) =
+      List.partition (fn source => #kind source = HolbuildSourceIndex.Sig) sources
+    val implementation =
+      case implementations of
+          source :: _ => HolbuildBuildExecBase.source_load_stem source
+        | [] => raise Error ("run load has no theory or structure: " ^ name)
+    val interface =
+      case signatures of
+          companion :: _ => HolbuildBuildExecBase.source_load_stem companion
+        | [] => implementation
+  in
+    {interface = interface, implementation = implementation}
+  end
+
+fun with_load_stems index names body =
+  let
+    val stems = map (load_stems index) names
+    fun split {interface, implementation} = interface <> implementation
+  in
+    if List.exists split stems then
+      let
+        val dir = HolbuildTempPath.temporary "check-loads"
+        fun place from to =
+          (HolbuildBuildExecBase.link_or_copy_file from to; HolbuildBuildExecBase.place_root_object to)
+        (* Meta.load opens both manifests at one stem. *)
+        fun load_stem (pair as {interface, implementation}) =
+          if split pair then
+            let val stem = OS.Path.concat (dir, OS.Path.file implementation)
+            in
+              place (interface ^ ".ui") (stem ^ ".ui");
+              place (implementation ^ ".uo") (stem ^ ".uo");
+              stem
+            end
+          else implementation
+        fun cleanup () = HolbuildBuildExecBase.remove_tree dir
+      in
+        (body (map load_stem stems) before cleanup ())
+        handle e => (cleanup (); raise e)
+      end
+    else body (map #implementation stems)
+  end
 
 fun prepare_source_index phase_prefix resolution project =
   let

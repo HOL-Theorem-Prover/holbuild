@@ -36,13 +36,21 @@ fun require_uncancelled_locked NONE = ()
 fun require_uncancelled token =
   with_active_child_lock (fn () => require_uncancelled_locked (SOME token))
 
+val cancellation_tag : bool ref option Universal.tag = Universal.tag ()
+
+fun current_cancellation_token () = Option.join (Thread.getLocal cancellation_tag)
+
 fun with_cancellation_token f =
   let
     val token = ref false
     val _ = with_active_child_lock
       (fn () => cancellation_tokens := (Thread.self (), token) :: !cancellation_tokens)
-    fun remove () = with_active_child_lock
-      (fn () => cancellation_tokens := List.filter (fn (_, t) => t <> token) (!cancellation_tokens))
+    val previous = current_cancellation_token ()
+    val _ = Thread.setLocal (cancellation_tag, SOME token)
+    fun remove () =
+      (Thread.setLocal (cancellation_tag, previous);
+       with_active_child_lock
+         (fn () => cancellation_tokens := List.filter (fn (_, t) => t <> token) (!cancellation_tokens)))
   in
     (f token before remove ()) handle e => (remove (); raise e)
   end
@@ -51,7 +59,8 @@ fun register_child_group_checked token launch =
   with_active_child_lock
     (fn () =>
         let
-          val _ = require_uncancelled_locked token
+          val _ = require_uncancelled_locked
+            (case token of NONE => current_cancellation_token () | SOME _ => token)
           (* Unix.execute briefly owns pipe ends that must not leak through
              another concurrent fork/exec.  Serialize only this short launch
              window, then release the registry lock while the child runs. *)
@@ -209,20 +218,22 @@ fun parent_watch_script parent_pid mutation_lease script =
       "trap 'holbuild_status=$?; kill \"$holbuild_parent_watch\" 2>/dev/null; exit $holbuild_status' EXIT",
       script])
 
-fun copy_child_stdout process =
+fun consume_child_output process output =
   let
     val input = Unix.textInstreamOf process
+    fun loop () =
+      let val text = TextIO.input input
+      in if text = "" then () else (output text; loop ()) end
+  in loop () end
+
+fun copy_child_stdout process =
+  let
     fun output text =
       (Mutex.lock child_output_mutex;
        (HolbuildBoundedOutput.text (TextIO.stdOut, text); TextIO.flushOut TextIO.stdOut)
        before Mutex.unlock child_output_mutex)
       handle e => (Mutex.unlock child_output_mutex; raise e)
-    fun loop () =
-      let val text = TextIO.inputN(input, 8192)
-      in if text = "" then () else (output text; loop ()) end
-  in
-    loop ()
-  end
+  in consume_child_output process output end
 
 fun launch_shell parent_pid mutation_lease script : child_process =
   let
@@ -293,7 +304,7 @@ fun run_shell script = run_shell_inheriting NONE script
    killed: the shell first, whose parent watch then kills the rest of the
    group.  The shell stays unreaped until its output ends, so its pid can't
    be reused while the watcher may still signal it. *)
-fun run_shell_inheriting_until inherit deadline script =
+fun run_shell_inheriting_until_checked token inherit deadline script =
   let
     val mutex = Mutex.mutex ()
     val finished = ref false
@@ -319,10 +330,12 @@ fun run_shell_inheriting_until inherit deadline script =
         finish ();
         reap ()
       end
-    val status = run_shell_process NONE inherit script consume
+    val status = run_shell_process_checked token NONE inherit script consume
   in
     {status = status, timed_out = locked (fn () => !timed_out)}
   end
+
+val run_shell_inheriting_until = run_shell_inheriting_until_checked NONE
 
 fun run_shell_output script = run_shell_process NONE NONE script reap_with_output
 

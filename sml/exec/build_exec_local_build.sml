@@ -291,24 +291,24 @@ fun action_checkpoints tc policy checkpoint_root action source_text =
   action_checkpoints_with NONE tc policy checkpoint_root action source_text
 
 (* Failed-prefix checkpoints can have descendants created by a successful resume. *)
-fun run_theory_action_checkpoints check_cancelled retrying observe_child observe_checked early_failure speculative_log cache_allowed policy
-                                 tc root checkpoint_root base_context (action : Base.theory_action) sources
+fun run_theory_action_checkpoints check_cancelled retrying observe_child observe_checked on_verdict early_failure speculative_log cache_allowed policy
+                                 tc root checkpoint_root base_context resume (action : Base.theory_action) sources
       {boundaries, theorem_checkpoints, declaration_checkpoints, termination_diagnostics, declarations, deps = _} =
   let
-    fun run_attempt failure policy =
-      TheoryActions.run_theory_action check_cancelled observe_child observe_checked failure speculative_log cache_allowed policy
-        tc root checkpoint_root base_context NONE action sources
+    fun run_attempt resume failure policy =
+      TheoryActions.run_theory_action check_cancelled observe_child observe_checked on_verdict failure speculative_log cache_allowed policy
+        tc root checkpoint_root base_context resume action sources
         boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations
-    fun run retries_left =
-      run_attempt early_failure policy
+    fun run resume retries_left =
+      run_attempt resume early_failure policy
       handle Base.RetryInvalidCheckpoint =>
         if not (ProofSetup.checkpoint_saves_enabled policy) then
           (retrying ();
-           run_attempt NONE (ProofSetup.without_checkpoints policy))
+           run_attempt NONE NONE (ProofSetup.without_checkpoints policy))
         else if retries_left <= 0 then raise Base.RetryInvalidCheckpoint
-        else (retrying (); run (retries_left - 1))
+        else (retrying (); run (Option.map (fn _ => TheoryActions.ReplayEdit) resume) (retries_left - 1))
   in
-    run (length theorem_checkpoints + length declaration_checkpoints + 1)
+    run resume (length theorem_checkpoints + length declaration_checkpoints + 1)
   end
 
 fun build_theory_action cache_allowed policy tc root checkpoint_root base_context (action : Base.theory_action) =
@@ -316,7 +316,7 @@ fun build_theory_action cache_allowed policy tc root checkpoint_root base_contex
     val source_text = Base.read_text (#source_file action)
     val checkpoints = action_checkpoints tc policy checkpoint_root action source_text
     val generated_metadata =
-      run_theory_action_checkpoints (fn () => ()) (fn () => ()) (fn _ => ()) NONE NONE NONE cache_allowed policy tc root checkpoint_root base_context action
+      run_theory_action_checkpoints (fn () => ()) (fn () => ()) (fn _ => ()) NONE NONE NONE NONE cache_allowed policy tc root checkpoint_root base_context NONE action
         {original_source = source_text, script_source = source_text} checkpoints
   in
     if ProofSetup.checkpoint_saves_enabled policy then ProofSetup.remove_failed_prefix_checkpoints (#theorem_checkpoints checkpoints) else ();
@@ -485,6 +485,32 @@ val fill_modules_before_child =
                 wanted : {deps : {target : string, stem : string, key : string} list,
                           loads : Base.theory_load list}}) => ())
 
+fun finish_theory project plan node (action : Base.theory_action) policy generated_metadata =
+  let
+    val root = Base.project_artifact_root project
+    val stage = TheoryActions.action_stage root action
+    val extra_output_paths = Base.source_extra_output_paths plan node
+  in
+    if ProofSetup.checks_only policy then Base.remove_tree (Checkpoints.stage_root_at root (#input_key action)) else
+    (Base.claim_extra_outputs project plan node extra_output_paths;
+    List.app
+      (fn declaration =>
+          let
+            val destination = HolbuildBuildPlan.extra_output_path node declaration
+            val staged = Base.staged_extra_output_path stage declaration
+            val matches =
+              case Base.existing_extra_output_hash destination of
+                  SOME hash => HolbuildHash.file_sha256 staged = hash
+                | NONE => false
+          in
+            if matches then () else Base.copy_binary staged destination
+          end)
+      (#extra_outputs action);
+    Base.record_materialized_extra_outputs project node extra_output_paths;
+    TheoryCache.write_local_theory_manifests plan node generated_metadata;
+    Base.remove_tree (Checkpoints.stage_root_at root (#input_key action)))
+  end
+
 fun build_theory dat_hash_cache cache_allowed policy tc project base_context plan keys toolchain_key node =
   let
     val root = Base.project_artifact_root project
@@ -523,27 +549,8 @@ fun build_theory dat_hash_cache cache_allowed policy tc project base_context pla
       Option.app (fn location => publish_local_heap location (#deps_key action) deps_loaded prior placed) heap_location
     val generated_metadata = run_action () handle e => (publish_heap (); raise e)
     val _ = publish_heap ()
-    val stage = TheoryActions.action_stage root action
-    val extra_output_paths = Base.source_extra_output_paths plan node
   in
-    if ProofSetup.checks_only policy then Base.remove_tree (Checkpoints.stage_root_at root (#input_key action)) else
-    (Base.claim_extra_outputs project plan node extra_output_paths;
-    List.app
-      (fn declaration =>
-          let
-            val destination = HolbuildBuildPlan.extra_output_path node declaration
-            val staged = Base.staged_extra_output_path stage declaration
-            val matches =
-              case Base.existing_extra_output_hash destination of
-                  SOME hash => HolbuildHash.file_sha256 staged = hash
-                | NONE => false
-          in
-            if matches then () else Base.copy_binary staged destination
-          end)
-      (#extra_outputs action);
-    Base.record_materialized_extra_outputs project node extra_output_paths;
-    TheoryCache.write_local_theory_manifests plan node generated_metadata;
-    Base.remove_tree (Checkpoints.stage_root_at root (#input_key action)))
+    finish_theory project plan node action policy generated_metadata
   end
 
 (* Deferred settlement leaves aliases for the next export to publish in parallel. *)
@@ -656,6 +663,25 @@ fun take_restore_misses () =
   (Mutex.lock restore_misses_mutex;
    (!restore_misses before (restore_misses := []; Mutex.unlock restore_misses_mutex)))
 
+(* Why the theory .dat at PATH can't stand for NODE under PLAN's current
+   parents, with true when the parents differ rather than can't be read. *)
+fun parent_rejection dat_hash_cache plan node path =
+  (if TheoryActions.dat_parent_hashes_match dat_hash_cache plan node path then NONE
+   else SOME (true, "parent outputs differ"))
+  handle TheoryActions.DatParentHeaderError msg => SOME (false, msg)
+
+(* parent_rejection for the .dat of the cache entry TEXT for INPUT_KEY, when
+   the cache holds that blob. *)
+fun cached_parent_rejection dat_hash_cache plan node input_key text =
+  let
+    val root = TheoryCache.cache_root ()
+    val {dat_hash, ...} = TheoryCache.cache_manifest_blobs_from_lines input_key (TheoryCache.cache_manifest_lines text)
+  in
+    if HolbuildCache.verify_blob root dat_hash then parent_rejection dat_hash_cache plan node (HolbuildCache.blob_path root dat_hash)
+    else NONE
+  end
+  handle _ => NONE
+
 fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_options) tc project base_context plan keys toolchain_key node input_key =
   let
     val policy = TheoryActions.checkpoint_policy_for_node options project node
@@ -671,18 +697,8 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
     fun materialize_valid_cache () =
       let
         val root = TheoryCache.cache_root ()
-        fun parent_rejection path =
-          (if TheoryActions.dat_parent_hashes_match dat_hash_cache plan node path then NONE
-           else SOME (true, "parent outputs differ"))
-          handle TheoryActions.DatParentHeaderError msg => SOME (false, msg)
-        fun cached_parent_rejection text =
-          let
-            val {dat_hash, ...} = TheoryCache.cache_manifest_blobs_from_lines input_key (TheoryCache.cache_manifest_lines text)
-          in
-            if HolbuildCache.verify_blob root dat_hash then parent_rejection (HolbuildCache.blob_path root dat_hash)
-            else NONE
-          end
-          handle _ => NONE
+        val parent_rejection = parent_rejection dat_hash_cache plan node
+        val cached_parent_rejection = cached_parent_rejection dat_hash_cache plan node input_key
         (* A local manifest can be unreadable or differ from a replica. Revalidate
            the remote copy after dropping it, unless a concurrent build has already replaced it. *)
         val usable = TheoryCache.manifest_timeout_satisfies allow_timeout_discrepancy (ProofSetup.tactic_timeout policy)
@@ -776,7 +792,7 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
        if not cache_restore_allowed then build_from_source ()
        else
          case materialize_valid_cache () of
-             TheoryCache.CacheRestored built_timeout => restore_from_cache built_timeout
+             TheoryCache.CacheRestored {proof_timeout, ...} => restore_from_cache proof_timeout
            | TheoryCache.CacheMiss =>
                (if #restore_only options then
                   (Mutex.lock restore_misses_mutex;
@@ -1195,15 +1211,23 @@ fun pipeline_enabled (options : ProofSetup.build_options) =
   not (#restore_only options) andalso not (#trknl options) andalso not (#trace_steps options) andalso
   not (#repl_on_failure options)
 
+fun pipeline_compatible policy plan node =
+  not (ProofSetup.trace_steps policy) andalso not (ProofSetup.probe_points_enabled policy) andalso
+  not (ProofSetup.repl_on_failure policy) andalso not (ProofSetup.trknl_enabled policy) andalso not (ProofSetup.checks_only policy) andalso
+  null (Base.source_extra_output_declarations plan node) andalso not (Base.always_reexecute node)
+
 fun pipelinable (options : ProofSetup.build_options) project plan node =
   let val policy = TheoryActions.checkpoint_policy_for_node options project node
   in
     (not (ProofSetup.theorem_checkpoints_enabled policy) orelse
      not (#all_checkpoints options orelse TheoryActions.force_target_node (#force_targets options) node)) andalso
-    not (ProofSetup.trace_steps policy) andalso not (ProofSetup.probe_points_enabled policy) andalso
-    not (ProofSetup.repl_on_failure policy) andalso not (ProofSetup.trknl_enabled policy) andalso not (ProofSetup.checks_only policy) andalso
-    null (Base.source_extra_output_declarations plan node) andalso not (Base.always_reexecute node)
+    pipeline_compatible policy plan node
   end
+
+fun pipelinable_machine_theory policy plan node =
+  (not (ProofSetup.theorem_saves_enabled policy) orelse
+   not (ProofSetup.checkpoint_target_enabled policy)) andalso
+  pipeline_compatible policy plan node
 
 (* Deferred proofs run in the context their goal was stated in, which needs
    the context-taking tactics of TC's HOL. *)
@@ -1720,13 +1744,15 @@ fun with_outline_watch stage on_outline f =
       if locked (fn () => !finished) then ()
       else if published () then (if claim () then on_outline () else ())
       else (OS.Process.sleep (Time.fromMilliseconds 30); watch ())
-    val watcher = Thread.fork (watch, [])
+    val failure = ref NONE
+    val watcher = Thread.fork (fn () => watch () handle e => failure := SOME e, [])
     fun stop () =
       (locked (fn () => finished := true);
        while Thread.isActive watcher do OS.Process.sleep (Time.fromMilliseconds 10))
-    val result = f () handle e => (stop (); raise e)
+    fun join () = (stop (); Option.app (fn e => raise e) (!failure))
+    val result = f () handle e => (join (); raise e)
   in
-    stop ();
+    join ();
     if published () andalso claim () then on_outline () else ();
     result
   end

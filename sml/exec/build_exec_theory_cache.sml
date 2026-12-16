@@ -168,6 +168,19 @@ val scratch_input_files : string list ref = ref []
 val scratch_input_bindings : (string * string) list ref = ref []
 val scratch_input_paths : string list ref = ref []
 
+val tool_cache_env = "HOLBUILD_TOOL_CACHE_DIR"
+val scratch_input_env = "HOLBUILD_SCRATCH_INPUT"
+
+fun theory_input_env {tools, scratch} =
+  let
+    fun unset name = if isSome (OS.Process.getEnv name) then ["-u", name] else []
+  in
+    (if isSome tools then [] else unset tool_cache_env) @
+    (if null scratch then unset scratch_input_env else []) @
+    (case tools of SOME dir => [tool_cache_env ^ "=" ^ dir] | NONE => []) @
+    (if null scratch then [] else [scratch_input_env ^ "=" ^ String.concatWith ":" scratch])
+  end
+
 fun source_load_context policy_target start =
   (if policy_target then "target-" else "nontarget-") ^ start
 
@@ -220,10 +233,7 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
           else ["-u", failure_env]
         val tool_env =
           clear_failure @
-          (case tools of SOME dir => ["HOLBUILD_TOOL_CACHE_DIR=" ^ dir] | NONE => []) @
-          (case scratch of
-               [] => []
-             | paths => ["HOLBUILD_SCRATCH_INPUT=" ^ String.concatWith ":" paths]) @
+          theory_input_env {tools = tools, scratch = scratch} @
           (if Base.timing_source_loads ()
            then ["HOLBUILD_TIMING_SOURCE_LOADS=1", "HOLBUILD_SOURCE_LOAD_CONTEXT=" ^ load_context]
            else []) @
@@ -956,7 +966,7 @@ fun write_cutoff_fields root key binding fields =
   HolbuildFileUtil.write_text_atomic (cutoff_path root key) (binding ^ fields)
   handle e => Base.warn ("could not publish cutoff sidecar: " ^ General.exnMessage e)
 
-fun write_cutoff_sidecar root key binding {dat_digest, sig_sha256, sml_sha256, dat_parents} =
+fun render_cutoff_fields {dat_digest, sig_sha256, sml_sha256, dat_parents} =
   let
     open HolbuildStatus
     fun parent ({thy, hash} : DatHeader.parent) =
@@ -967,8 +977,11 @@ fun write_cutoff_sidecar root key binding {dat_digest, sig_sha256, sml_sha256, d
        json_string_field "sml_sha256" sml_sha256,
        "\"dat_parents\":[" ^ String.concatWith "," (map parent dat_parents) ^ "]"]
   in
-    write_cutoff_fields root key binding (String.concatWith "," fields ^ "}\n")
+    String.concatWith "," fields ^ "}\n"
   end
+
+fun write_cutoff_sidecar root key binding metadata =
+  write_cutoff_fields root key binding (render_cutoff_fields metadata)
 
 (* The caller holds the new action's publication lock. *)
 fun alias_theory_cache root {old_key, new_key, manifest} =
@@ -980,7 +993,7 @@ fun alias_theory_cache root {old_key, new_key, manifest} =
       (cutoff_fields root old_key (fn () => cutoff_binding manifest))
   end
 
-fun publish_cache_manifest root cache_key subject staged_sig {path = published_sml, text = sml_text}
+fun publish_cache_manifest outline root cache_key subject staged_sig {path = published_sml, text = sml_text}
                            {path = staged_dat, parents = dat_parents} staged_trace staged_extras
                            cache_parents cache_mldeps proof_timeout =
   let
@@ -1006,19 +1019,20 @@ fun publish_cache_manifest root cache_key subject staged_sig {path = published_s
                            mldeps = cache_mldeps,
                            proof_timeout = timeout}
     val manifest = manifest_with proof_timeout
-    val existing = HolbuildCache.get_action root cache_key
+    val existing = if outline then NONE else HolbuildCache.get_action root cache_key
     fun sidecar binding =
       write_cutoff_sidecar root cache_key binding
         {dat_digest = Storage.written_dat_hash staged_dat sml_text,
          sig_sha256 = #1 sig_blob, sml_sha256 = #1 sml_blob, dat_parents = dat_parents}
     fun write_manifest text =
       (HolbuildCache.write_action_repair root repair {key = cache_key, text = text};
-       sidecar (cutoff_binding text))
+       if outline then () else sidecar (cutoff_binding text); SOME text)
     fun keep_manifest text =
       let val binding = cutoff_binding text
       in
         HolbuildCache.touch_action root cache_key;
-        if Option.isSome (cutoff_fields root cache_key (fn () => binding)) then () else sidecar binding
+        if Option.isSome (cutoff_fields root cache_key (fn () => binding)) then () else sidecar binding;
+        SOME text
       end
     fun publish_same_outputs old =
       let
@@ -1039,7 +1053,7 @@ fun publish_cache_manifest root cache_key subject staged_sig {path = published_s
             else if Manifest.stronger_but_for_dat cache_key manifest old then write_manifest manifest
             else
               ((require_portable_cache_entry root cache_key old;
-                cache_conflict_warning cache_key manifest_path subject old manifest)
+                cache_conflict_warning cache_key manifest_path subject old manifest; NONE)
                handle NonportableTheorySml _ => write_manifest manifest)
           else
             write_manifest manifest
@@ -1056,14 +1070,26 @@ fun publish_theory_cache subject input_key proof_timeout staged_sig published_sm
     val _ = HolbuildCache.ensure_layout root
     val cache_mldeps = List.filter (not o Manifest.transient_stage_mldep) mldeps
     fun publish () =
-      publish_cache_manifest root input_key subject staged_sig published_sml staged_dat staged_trace
+      publish_cache_manifest false root input_key subject staged_sig published_sml staged_dat staged_trace
                              staged_extras parents cache_mldeps proof_timeout
   in
     (if !publish_builds_remotely then
-       (HolbuildCache.with_action_publish_lock false root input_key publish (fn () => ());
-        publish_remote_cache_key_if_usable root input_key)
+       let val manifest = HolbuildCache.with_action_publish_lock false root input_key publish (fn () => NONE)
+       in publish_remote_cache_key_if_usable root input_key; manifest end
      else HolbuildCache.with_action_publish_lock_wait root input_key publish)
-    handle e => Base.warn ("could not publish cache entry: " ^ General.exnMessage e)
+    handle e => (Base.warn ("could not publish cache entry: " ^ General.exnMessage e); NONE)
+  end
+
+fun publish_outline_cache input_key subject proof_timeout {sig_path, sml_path, data_path} {parents, mldeps} =
+  let
+    val root = cache_root ()
+    val _ = HolbuildCache.ensure_layout root
+  in
+    HolbuildCache.with_action_publish_lock false root input_key
+      (fn () => publish_cache_manifest true root input_key subject sig_path
+        {path = sml_path, text = Base.read_text sml_path} {path = data_path, parents = []}
+        NONE [] parents (List.filter (not o Manifest.transient_stage_mldep) mldeps) proof_timeout)
+      (fn () => NONE)
   end
 
 (* A generated theory's parents and ML dependencies are names; a resolver
@@ -1134,7 +1160,7 @@ fun remove_failed_cache_outputs keep_checkpoints project node =
     if keep_checkpoints then () else Storage.remove_checkpoint_family (Storage.checkpoint_base project node)
   end
 
-datatype theory_cache_restore = CacheMiss | CacheRestored of real option
+datatype theory_cache_restore = CacheMiss | CacheRestored of {proof_timeout : real option, manifest_text : string}
 
 val cache_key_role = "source/dependency key"
 
@@ -1232,10 +1258,7 @@ fun materialize_theory_cache keep_checkpoints allow_timeout_discrepancy project 
     fun write_manifests metadata =
       (Base.record_materialized_extra_outputs project node extra_output_paths;
        write_local_theory_manifests plan node metadata)
-  in
-    CacheRestored
-      (#proof_timeout
-        (install_cache_entry
+    val {proof_timeout, ...} = (install_cache_entry
            {theory_blob = install_blob (HolbuildCache.restore_blob root),
             sml_text = fn hash => fn dst => (copy_blob hash dst; Base.read_text dst),
             object = fn path => Base.link_or_copy_file path (Base.hfs_remapped_path path),
@@ -1243,12 +1266,15 @@ fun materialize_theory_cache keep_checkpoints allow_timeout_discrepancy project 
            input_key subject entry
            {outputs = {sig_path = sig_path, sml_path = sml_path, data_path = data_path},
             install_extra = install_extra,
-            write_manifests = write_manifests}))
+            write_manifests = write_manifests}
+      handle e as NonportableTheorySml _ => raise e
+           | e => (remove_failed_cache_outputs keep_checkpoints project node; raise e))
+  in
+    CacheRestored {proof_timeout = proof_timeout, manifest_text = #manifest_text entry}
   end
   handle Base.Error "cache entry not found" => CacheMiss
        | e as NonportableTheorySml _ => raise e
-       | e => (remove_failed_cache_outputs keep_checkpoints project node;
-               cache_trace ("cache miss: " ^ Base.logical_name node ^ " " ^
+       | e => (cache_trace ("cache miss: " ^ Base.logical_name node ^ " " ^
                             cache_key_role ^ "=" ^ input_key ^
                             " (" ^ General.exnMessage e ^ ")");
                Base.warn ("cache entry unusable for " ^ Base.logical_name node ^ ": " ^ General.exnMessage e);

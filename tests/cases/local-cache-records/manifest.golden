@@ -1,0 +1,10 @@
+holbuild-cache-action-v4
+input_key=1111111111111111111111111111111111111111111111111111111111111111
+kind=theory
+proof-timeout=10.0
+load-metadata-v1
+parent ParentTheory
+mldep HelperLib
+blob sig 83fdfc9382351d7fdf81260cd41473880314ba8ed6336aa0b8e37e7ea3c07391
+blob sml be5e8bcbe7f607165bf30a61750903d8cb0eb688dcd3ea4afdb2a6b4c6e55e57
+blob dat 70bb7488b2f3f824025982e2605108eca845988eb8dca01bfaddd57386fc95ca

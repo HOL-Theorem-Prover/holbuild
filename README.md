@@ -458,6 +458,8 @@ holbuild repl --from MyTheory
 holbuild context
 holbuild context --trknl
 holbuild execution-plan MyTheory:my_theorem
+holbuild plan --json MyTheory
+holbuild --holdir PATH run-theory --target MyTheory --input-key SHA256 --event-fd 1
 holbuild check MyTheory OtherTheory:my_theorem
 holbuild check --fingerprint MyTheory OtherTheory
 holbuild check --with-fingerprints MyTheory:my_theorem
@@ -474,6 +476,28 @@ holbuild --remote-cache URL run-action --remote-exec URL --outputs-dir out --scr
 holbuild clean MyTheory
 holbuild gc
 ```
+
+`run-theory` uses the local cache and requires the input key from the current
+`plan --json`. It sends newline-delimited JSON to `--event-fd`. In an
+ordinary run, a passing `verdict` arrives before HOL exports the theory.
+A pipelined run can stage an outline first. It sends the verdict after
+verifying the final parents and before installing the theory. Wait for
+`outputs` before using the theory. A subsequent `failed` event means the
+run did not finish storing its outputs.
+
+Use `--probes-may-follow` to retain proof points and checked states when
+the theory runs. On a later edit, pass the SHA-256 of the previously
+checked script bytes to `--edit-base-sha`. If the matching state is
+unavailable or its dependencies changed, holbuild checks the edited
+script from its dependencies. To run a script at a saved point, pass
+the handle from `verdict.probe_points` to `--probe-point` together with
+`--probe-script FILE`. The script output streams to stderr. If the saved
+state's inputs no longer match the current run, the command exits with
+status 4 before executing the probe script.
+Pass the same tool cache and scratch inputs with `--tool-cache-dir`
+and `--scratch-input` when probing a run that used them.
+Edit and probe requests with late parents wait for those parents' final
+outputs before starting HOL.
 
 When a command, target, heap or executable, or an `execution-plan` theory or
 theorem isn't found, the error is followed by a line of up to three of the
@@ -975,7 +999,9 @@ allow_empty = false
 - `exclude` removes concrete package-root-relative paths from discovery; a
   directory entry excludes its subtree, and a file entry excludes just that file.
 - `exclude_globs` removes package-root-relative glob matches from discovery.
-  Put patterns containing `*` or `?` in `exclude_globs`. The `exclude` field rejects them.
+  For backwards compatibility, glob patterns in `exclude` are accepted with a
+  deprecation warning and treated as `exclude_globs`; new manifests should use
+  the explicit field.
 - `roots` are the default entry points when `holbuild build` is run with no
   target. Entries may be logical names (`MainTheory`), package-root-relative
   source paths, or `@name` build group references. Logical-name and source-path
@@ -3177,7 +3203,6 @@ a cache GC, `project_builds` the theories built, restored or exported that
 trigger a project GC; the values shown are the defaults. The cache thresholds
 come from the configuration of the project the command runs in, or the
 defaults outside a project. Local `exclude` and `exclude_globs` apply only to the root package.
-Put local wildcard patterns in `exclude_globs`.
 Dependency discovery is controlled by each dependency's committed manifest.
 
 `[overrides.NAME]` maps a declared dependency to local workstation source. Use

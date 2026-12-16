@@ -9,7 +9,6 @@ struct
 
 structure Base = HolbuildBuildExecBase
 structure Storage = HolbuildBuildExecCheckpointStorage
-structure Actions = HolbuildBuildExecTheoryActions
 structure Request = HolbuildCallRequest
 structure Channel = HolbuildCallChannel
 structure Group = HolbuildProcessGroup
@@ -67,80 +66,6 @@ fun write ({fd, offset} : result_file) tag text =
 
 fun require_running stop =
   case stop () of NONE => () | SOME ending => raise Ended ending
-
-fun with_family stop store family use =
-  (require_running stop;
-   if Storage.try_lease_store_family store family
-   then finally use (fn () => Storage.release_store_family store family)
-   else (OS.Process.sleep poll; with_family stop store family use))
-
-fun wait_for_save stop gen =
-  if Storage.file_exists gen then ()
-  else
-    (require_running stop;
-     if HolbuildFileLock.probe_locked {path = Actions.probe_pending_path gen}
-     then (OS.Process.sleep poll; wait_for_save stop gen)
-     else if Storage.file_exists gen then ()
-     else raise Ended (Unavailable "the saved generation is absent"))
-
-fun full_path unavailable path =
-  OS.FileSys.fullPath path
-  handle e as OS.SysErr (_, SOME error) =>
-    if error = Posix.Error.noent orelse error = Posix.Error.notdir then unavailable () else raise e
-
-fun state_chain store family reference =
-  let
-    val {states, modules, ...} =
-      Actions.probe_generation store family reference
-      handle IO.Io _ => raise Ended (Unavailable "the saved generation is absent")
-    val chain = map (Actions.store_path store family) (rev states)
-    fun unavailable () = raise Ended (Unavailable "the saved state's hierarchy is incomplete")
-    fun regular path = Posix.FileSys.ST.isReg (Posix.FileSys.stat path) handle OS.SysErr _ => false
-  in
-    if List.all regular chain then (map (full_path unavailable) chain, modules)
-    else unavailable ()
-  end
-
-fun with_saved_modules stop chain modules launch =
-  let
-    fun check () = require_running stop
-    fun unavailable () =
-      (check (); raise Ended (Unavailable "the saved state's theory modules are missing or changed"))
-    val _ = check ()
-    val loaded =
-      Actions.chain_module_ids chain
-      handle Fail _ => unavailable () | OS.SysErr _ => unavailable ()
-    val stores =
-      if null loaded then []
-      else
-        let
-          val root = full_path unavailable (Base.module_stores ())
-          fun store (_, path) =
-            let val dir = Path.dir (full_path unavailable path)
-            in if Path.dir dir = root andalso dir <> root then dir else unavailable () end
-        in Redblackset.listItems (Redblackset.addList (Redblackset.empty String.compare, map store loaded)) end
-    fun module_set references =
-      Redblackset.addList (Redblackset.empty String.compare,
-        map (fn {id, digest, file} => id ^ " " ^ digest ^ " " ^ file) references)
-    val recorded = module_set modules
-    fun module_reference (id, path) =
-      (let val digest = HolbuildFileUtil.checked_regular_sha256 check {source = path, copy_to = NONE}
-       in
-         if Actions.module_file_id path = SOME id
-         then {id = Actions.module_id_hex id, digest = digest, file = Path.file path}
-         else unavailable ()
-       end)
-      handle IO.Io _ => unavailable () | OS.SysErr _ => unavailable ()
-    fun verify () = Redblackset.equal (recorded, module_set (map module_reference loaded))
-    fun pin [] =
-          let val valid = verify ()
-          in check (); if valid then launch () else unavailable () end
-      | pin (store :: rest) =
-          (check ();
-           case HolbuildFileLock.try_acquire_shared_removable {path = HolbuildCache.module_store_lease_path store} of
-               SOME lock => finally (fn () => pin rest) (fn () => HolbuildFileLock.release lock)
-             | NONE => (OS.Process.sleep poll; pin (store :: rest)))
-  in pin stores end
 
 fun materialize stop dir chain (request : Request.t) =
   let
@@ -445,9 +370,6 @@ fun run toolchain (request : Request.t) {path, check} =
           SOME ending => SOME ending
         | NONE =>
             Option.mapPartial (fn t => if Time.>= (Time.now (), t) then SOME Limit else NONE) deadline
-    val {family, reference, saved} = #point request
-    val store = Storage.share_store (HolbuildCache.cache_root ())
-    val gen = Actions.probe_generation_path store family reference
     fun call (results as {offset, ...} : result_file) =
       let
         val _ = write results "invocation" (#invocation request)
@@ -455,6 +377,7 @@ fun run toolchain (request : Request.t) {path, check} =
         fun report ending = (reported := true; write results "status" (ending_text ending))
         fun classify (Ended ending) = ending
           | classify (IO.Io {cause, ...}) = Failed (General.exnMessage cause)
+          | classify (HolbuildSavedPoint.Unavailable msg) = Unavailable msg
           | classify (OS.SysErr (msg, _)) = Failed msg
           | classify (Base.Error msg) = Failed msg
           | classify (HolbuildFileLock.Error msg) = Failed msg
@@ -466,26 +389,20 @@ fun run toolchain (request : Request.t) {path, check} =
               else let val ending = classify e in report ending; ending end
         fun execute () =
           let
-            val ready = HolbuildToolchain.time_phase "call-find-state" (fn () =>
-              if saved then Storage.file_exists gen
-              else raise Ended (Unavailable "the point did not save a state"))
-            val _ = HolbuildToolchain.time_phase "call-wait-save" (fn () => if ready then () else wait_for_save stop gen)
+            val point = #point request
+            fun check () = require_running stop
+            val ready = HolbuildToolchain.time_phase "call-find-state" (fn () => HolbuildSavedPoint.ready point)
+            val _ = HolbuildToolchain.time_phase "call-wait-save" (fn () =>
+              if ready then () else HolbuildSavedPoint.wait check point)
             val pin_start = Time.now ()
             val pin_recorded = ref false
             fun pinned status =
               (pin_recorded := true;
                HolbuildToolchain.append_timing (HolbuildToolchain.phase_line
                  {name = "call-pin", status = status, start = pin_start, finish = Time.now ()}))
-            fun run_pinned () =
-              let val (chain, modules) = state_chain store family reference
-              in
-                with_saved_modules stop chain modules (fn () =>
-                  (pinned "ok";
-                   require_running stop;
-                   start (toolchain (fn () => require_running stop)) request stop results report report_error chain))
-              end
           in
-            with_family stop store family run_pinned
+            HolbuildSavedPoint.with_state check point (fn {chain, ...} =>
+              (pinned "ok"; check (); start (toolchain check) request stop results report report_error chain))
             handle e => (if !pin_recorded then () else pinned "fail"; raise e)
           end
       in

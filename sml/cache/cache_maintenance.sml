@@ -396,13 +396,8 @@ fun cache_roots strict cache =
   end
 
 fun with_action_root_lock cache f =
-  let
-    val _ = File.ensure_dir cache
-    val lock = HolbuildFileLock.acquire_exclusive_path_wait {path = Path.concat (cache, "action.lock")}
-  in
-    (f () before HolbuildFileLock.release lock)
-    handle e => (HolbuildFileLock.release lock; raise e)
-  end
+  (File.ensure_dir cache;
+   HolbuildFileLock.with_exclusive_path_wait {path = Path.concat (cache, "action.lock")} f)
 
 local
 fun sum sizes = List.foldl (op +) (0 : Position.int) sizes

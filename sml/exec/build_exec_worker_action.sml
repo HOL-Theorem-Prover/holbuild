@@ -360,10 +360,12 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         | SOME name =>
             let
               val (deps_key, context) = Modules.tool_cache_deps_keys (#deps_key spec) cutoff
-              val key = Modules.tool_cache_key spec deps_key name
+              val toolchain = Inputs.action_text_value spec "toolchain"
+              fun cache_key deps = HolbuildActionAuxKeys.tool_cache_key toolchain deps name
+              val key = cache_key deps_key
               val dir = prepare_tool_cache_dir name
               val restored = phase "toolrestore" (fn () => Modules.restore_tool_cache remote (Checkpoints.share_store cache) key dir)
-              val context_key = Option.map (fn k => Modules.tool_cache_key spec k name) context
+              val context_key = Option.map cache_key context
             in
               tool_cache_restore := SOME {key = key, context_key = context_key, files = length (#files restored)};
               SOME (key, dir, restored)
@@ -1014,7 +1016,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                       val {heap, stored, ...} = LocalBuild.host_heap_location store (Shared.checked_preload_family heap_key)
                       fun publish deps preload_family =
                         Shared.Checked.write slot
-                          {generation = generation, attempt = attempt_id, inputs = Shared.Checked.inputs (!marked_spec) spec deps,
+                          {generation = generation, attempt = attempt_id, inputs = SOME (Shared.Checked.inputs (!marked_spec) spec deps),
                            action = action, source = source, source_hash = #sha256 (#source spec), context_paths = [],
                            resumed_chain = [], resume_before = size source, declaration_ends = map #2 (#spans (#declarations checkpoints)),
                            theorem_checkpoints = #theorem_checkpoints checkpoints, evidence = Shared.Checked.cached_evidence parents,
@@ -1185,31 +1187,16 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
        them only the wait for its entry. *)
     and publish_outline (action : Base.theory_action) policy stage =
       let
-        val logical = #logical action
-        val key = Modules.outline_action_key (#input_key action)
-        fun file name = OS.Path.concat (outline_snapshot, name)
-        val _ = Modules.snapshot_outline stage logical outline_snapshot
-        val dat = file (logical ^ ".dat")
-        val dat_parents = Actions.read_dat_parents dat
-        val sml = file (logical ^ ".sml")
-        val sml_text = Base.read_text sml
-        val metadata =
-          Cache.read_generated_load_metadata {parents_report = file "holbuild-theory-parents.txt",
-                                        mldeps_report = file "holbuild-theory-mldeps.txt"}
+        val {key, manifest} =
+          case Modules.cache_outline (#input_key action) (#logical action) policy stage outline_snapshot of
+              SOME entry => entry
+            | NONE => raise Base.Error "the local cache refused its outline"
       in
-        (* An entry left from an earlier outline would stay in its place. *)
-        HolbuildCache.remove_action cache HolbuildCacheBackend.OutlinePublish key;
-        Cache.publish_theory_cache (Cache.cache_warning_subject logical (#source_file action)) key (ProofSetup.tactic_timeout policy)
-          (file (logical ^ ".sig")) {path = sml, text = sml_text}
-          {path = dat, parents = dat_parents} NONE [] metadata;
-        let val manifest = Inputs.local_entry_manifest key
-        in
-          ignore (Inputs.upload_entry_blobs remote (fn _ => false) manifest);
-          case HolbuildRemoteCache.replace_action_unconditionally remote {key = key, text = manifest} of
-              HolbuildCacheBackend.Published => ()
-            | HolbuildCacheBackend.AlreadyPresent => ()
-            | _ => raise Base.Error "the remote cache refused its entry"
-        end;
+        ignore (Inputs.upload_entry_blobs remote (fn _ => false) manifest);
+        (case HolbuildRemoteCache.replace_action_unconditionally remote {key = key, text = manifest} of
+             HolbuildCacheBackend.Published => ()
+           | HolbuildCacheBackend.AlreadyPresent => ()
+           | _ => raise Base.Error "the remote cache refused its entry");
         HolbuildStatus.message_stderr "holbuild: pipeline: published the outline\n";
         (* The worker tells the coordinator, which then lets the theory's
            children be claimed ahead beyond the batch's cap. *)
@@ -1573,7 +1560,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                             case retain_preload () of
                                 SOME preload_family => Shared.Checked.write slot
                                   {generation = Actions.run_stamp start, attempt = attempt_id,
-                                   inputs = Shared.Checked.inputs (!marked_spec) spec (valOf (#deps checkpoints)),
+                                   inputs = SOME (Shared.Checked.inputs (!marked_spec) spec (valOf (#deps checkpoints))),
                                    action = action, source = original_source, source_hash = source_hash, context_paths = context_paths,
                                    resumed_chain = resumed_chain, resume_before = resume_before,
                                    declaration_ends = map #2 (#spans (#declarations checkpoints)),
@@ -1599,9 +1586,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             fun run_hol () =
               (finish_checked false;
                LocalBuild.run_theory_action_checkpoints check_cancelled reset_checked observe_child
-                (if #probe_points spec then SOME observe_checked else NONE)
+                (if #probe_points spec then SOME observe_checked else NONE) NONE
                 early_failure (if pipelined then SOME log_dir else NONE) true policy tc
-                root checkpoint_root base_context action
+                root checkpoint_root base_context NONE action
                 {original_source = original_source, script_source = source_text} checkpoints)
             val metadata =
               phase "hol" (fn () =>
