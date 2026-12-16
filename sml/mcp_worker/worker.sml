@@ -154,6 +154,37 @@ fun parse_steps i [] = []
        path = text_field item "path" "",
        text = text_field item "text" ""} :: parse_steps (i + 1) rest
 
+datatype plan_node =
+    PlanLeaf of proof_step
+  | PlanSelect of {index : int, path : string, selector : string,
+                   mode : string, body : plan_node list}
+  | PlanUnsupported of {index : int, path : string, kind : string}
+
+type plan_context = {front : Tactic.goal list, tail : Tactic.goal list,
+                     validation : Tactic.validation}
+
+fun parse_plan_nodes i [] = []
+  | parse_plan_nodes i (item :: rest) =
+      let
+        val kind = text_field item "kind" ""
+        val index = int_field item "index" i
+        val path = text_field item "path" ""
+        val node =
+          case kind of
+              "tactic" => PlanLeaf {index = index, path = path, text = text_field item "text" ""}
+            | "list" => PlanLeaf {index = index, path = path, text = text_field item "text" ""}
+            | "select" =>
+                let
+                  val selector = text_field item "selector" "first"
+                  val mode = text_field item "mode" "solve"
+                  val body = case lookup "body" item of
+                                 SOME (JSON.ARRAY body_items) => parse_plan_nodes (i + 1) body_items
+                               | _ => []
+                in PlanSelect {index = index, path = path, selector = selector,
+                               mode = mode, body = body} end
+            | _ => PlanUnsupported {index = index, path = path, kind = kind}
+      in node :: parse_plan_nodes (i + 1) rest end
+
 (* --- the operations this worker has so far ----------------------------- *)
 
 fun hello id request =
@@ -599,7 +630,174 @@ fun failure_json {index, path, error, goals} =
 fun cheat_json (path, goals) =
   JSON.OBJECT [str "path" path, ("goals", goals_json goals)]
 
+fun run_proof_plan id request plan_items =
+  if not (load_proof_runtime ()) then
+    refusal id "proof_runtime_load_failed"
+      (case !proof_runtime_state of
+           SOME m => m
+         | NONE => "the proof runtime did not load")
+  else
+    let
+      val statement_text = text_field request "statement" ""
+      val limit = tactic_limit request
+      val (statement_opt, parse_error) =
+        ((SOME (Parse.Term [QUOTE statement_text]), "")
+         handle e => (NONE, General.exnMessage e))
+      val nodes = parse_plan_nodes 0 plan_items
+      val reports : proof_step_report list ref = ref []
+      val state_ids : string list ref = ref []
+      val cheats : (string * Tactic.goal list) list ref = ref []
+      val last_leaf : proof_step option ref = ref NONE
+      (* Called only after statement_opt is SOME; a parse failure returns
+         before any node runs. *)
+      fun proof_statement () =
+        case statement_opt of
+            SOME statement => statement
+          | NONE => raise Fail "the statement did not parse"
+      exception PlanFailed of proof_failure
+      exception PlanStopped
+      fun finish status failure =
+        reply id [str "status" status,
+                  ("per_step", JSON.ARRAY (List.map report_json (!reports))),
+                  ("failed", case failure of
+                                 NONE => JSON.NULL
+                               | SOME f => failure_json f),
+                  ("cheats", JSON.ARRAY (List.map cheat_json (!cheats))),
+                  ("state_ids", JSON.ARRAY (List.map JSON.STRING (!state_ids)))]
+      fun exec_leaf focused ({front, tail, validation} : plan_context) (st : proof_step) =
+        let
+          val full = front @ tail
+          val {index, path, text} = st
+          val (state_id, _) = new_state (proof_statement (), full, validation)
+          val _ = state_ids := (!state_ids) @ [state_id]
+          val _ = last_leaf := SOME st
+        in
+          if is_cheat_text text then
+            (reports := (!reports) @ [{index = index, ms = 0, goals_after = List.length full}];
+             cheats := (!cheats) @ [(path, full)];
+             raise PlanStopped)
+          else
+            case compile_tactic_thunk text of
+                NONE =>
+                  let val error = "the tactic did not compile: " ^ text
+                      val _ = reports := (!reports) @ [{index = index, ms = 0, goals_after = List.length full}]
+                  in raise PlanFailed {index = index, path = path, error = error, goals = full} end
+              | SOME make =>
+                  let
+                    val failure_ref : string option ref = ref NONE
+                    val t0 = Time.now ()
+                    val goals_to_apply = if focused then front else full
+                    val outcome =
+                      (SOME (within limit (fn () =>
+                               let val tactic = make ()
+                               in apply_to_goals (tactic, goals_to_apply) end)))
+                      handle Interrupt => raise Interrupt
+                           | TacticTimeout ms =>
+                               (failure_ref := SOME ("timeout: the step did not finish in " ^
+                                                     Int.toString ms ^ " ms"); NONE)
+                           | e =>
+                               (failure_ref := SOME
+                                  (let val m = General.exnMessage e
+                                   in if m = "" then General.exnName e else m ^ " [" ^ text ^ "]" end);
+                                NONE)
+                    val t1 = Time.now ()
+                    val ms = Real.round (Time.toReal (Time.- (t1, t0)) * 1000.0)
+                  in
+                    case outcome of
+                        NONE =>
+                          let val error = case !failure_ref of
+                                              SOME m => m
+                                            | NONE => "the step failed: " ^ text
+                              val _ = reports := (!reports) @ [{index = index, ms = ms, goals_after = List.length full}]
+                          in raise PlanFailed {index = index, path = path, error = error, goals = full} end
+                      | SOME (subgoals, validate_front) =>
+                          let
+                            val tail' = if focused then tail else []
+                            val next_validation = fn thms =>
+                              let val (fthms, tthms) = split_at (List.length subgoals) thms
+                              in validation (validate_front fthms @ tthms) end
+                            val report = {index = index, ms = ms,
+                                          goals_after = List.length subgoals + List.length tail'}
+                            val _ = reports := (!reports) @ [report]
+                          in {front = subgoals, tail = tail', validation = next_validation} : plan_context end
+                  end
+        end
+      fun exec_nodes focused ctx [] = ctx
+        | exec_nodes focused ctx (node :: rest) =
+            (case node of
+                 PlanLeaf st => exec_nodes focused (exec_leaf focused ctx st) rest
+               | PlanUnsupported {index, path, kind} =>
+                   raise PlanFailed {index = index, path = path,
+                                     error = "unsupported plan node: " ^ kind,
+                                     goals = (#front ctx) @ (#tail ctx)}
+               | PlanSelect {index, path, selector, mode, body} =>
+                   exec_nodes focused (exec_select index path selector mode body ctx) rest)
+      and exec_select index path selector mode body (ctx : plan_context) =
+        if selector <> "first" then
+          raise PlanFailed {index = index, path = path,
+                            error = "unsupported select selector: " ^ selector,
+                            goals = (#front ctx) @ (#tail ctx)}
+        else if mode <> "solve" andalso mode <> "keep" then
+          raise PlanFailed {index = index, path = path,
+                            error = "unsupported select mode: " ^ mode,
+                            goals = (#front ctx) @ (#tail ctx)}
+        else
+          let
+            val (selected, rest_front) =
+              case #front ctx of
+                  [] => ([], [])
+                | g :: gs => ([g], gs)
+            val inner : plan_context =
+              {front = selected, tail = rest_front @ (#tail ctx), validation = #validation ctx}
+            val inner1 = if null selected then inner else exec_nodes true inner body
+          in
+            case mode of
+                "solve" =>
+                  if null (#front inner1) then
+                    {front = rest_front, tail = #tail ctx, validation = #validation inner1} : plan_context
+                  else
+                    raise PlanFailed {index = index, path = path,
+                                      error = "selected goals were not solved: " ^ path,
+                                      goals = (#front inner1) @ (#tail inner1)}
+              | _ =>
+                  {front = (#front inner1) @ rest_front, tail = #tail ctx,
+                   validation = #validation inner1} : plan_context
+          end
+    in
+      case statement_opt of
+          NONE => refusal id "parse_failed"
+                    ("the statement did not parse: " ^ parse_error)
+        | SOME statement =>
+            let
+              val initial : plan_context =
+                {front = [([], statement)], tail = [], validation = fn [th] => th}
+            in
+              ((let val final = exec_nodes false initial nodes in
+                  if null ((#front final) @ (#tail final)) then
+                    finish "proved" NONE
+                  else
+                    let
+                      val full = (#front final) @ (#tail final)
+                      val (index, path) =
+                        case !last_leaf of
+                            SOME st => (#index st, #path st)
+                          | NONE => (~1, "")
+                      val failure =
+                        {index = index, path = path,
+                         error = "the proof did not close: " ^ Int.toString (List.length full) ^ " goal(s) left open",
+                         goals = full}
+                    in finish "failed" (SOME failure) end
+                end)
+               handle PlanFailed f => finish "failed" (SOME f)
+                    | PlanStopped => finish "has_cheat" NONE)
+            end
+    end
+
 fun run_proof id request =
+  case lookup "plan" request of
+      SOME (JSON.ARRAY plan_items) => run_proof_plan id request plan_items
+    | SOME _ => refusal id "bad_request" "plan must be a list"
+    | NONE =>
   case step_items_field request of
       NONE => refusal id "bad_request" "run_proof needs a steps list"
     | SOME items =>
