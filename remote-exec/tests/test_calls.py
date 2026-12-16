@@ -54,7 +54,7 @@ from remote_exec.worker.telemetry import HostTelemetry, Phases
 from worker_server import Server
 
 
-CALL_DRIVER_VERSION = "0.15.75"
+CALL_DRIVER_VERSION = "0.15.76"
 
 
 @dataclass(frozen=True)
@@ -1002,7 +1002,7 @@ async def test_worker_reports_source_unavailable(
     tmp_path: Path,
     source_missing: bool,
 ) -> None:
-    claim = await worker_claim(http, server, point.request("old-release"), version="0.15.74")
+    claim = await worker_claim(http, server, point.request("old-release"), version="0.15.75")
     if source_missing:
         del server.specs[claim.source_spec_sha256]
     worker = WorkerCoordinator(str(replica.base_url), WORKER_TOKEN, drain=proof_call_driver.drain)

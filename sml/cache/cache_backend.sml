@@ -16,6 +16,8 @@ datatype manifest_bump =
     Evict | Replace | Stale | Outline | OutlinePublish | Rerun | Mismatch | BlobMissing | BadParent | Retired
   | Transient | Rejected | Settle | Forget | Drop
 
+datatype manifest_entry = Key of action_key | Reset
+
 fun manifest_bump_name Evict = "evict"
   | manifest_bump_name Replace = "replace"
   | manifest_bump_name Stale = "stale"
@@ -102,9 +104,11 @@ sig
   val manifest_generation : t -> string option
   (* Whether no manifest mutation holds that lock, in any process. *)
   val manifests_settled : t -> bool
-  (* Runs a manifest replacement, drop or eviction under that lock, the
-     generation changed first. *)
-  val with_manifest_mutation : t -> HolbuildCacheBackend.manifest_bump -> (unit -> 'a) -> 'a
+  (* Journals the mutation under the manifest lock before running the callback.
+     A record contradiction can journal a reset without bumping the generation. *)
+  val with_manifest_mutation : t -> {cause : HolbuildCacheBackend.manifest_bump,
+                                    entry : HolbuildCacheBackend.manifest_entry,
+                                    bump : bool} -> (unit -> 'a) -> 'a
   (* The generation bumps this process made, by cause, in first-bump order. *)
   val manifest_bumps : unit -> (HolbuildCacheBackend.manifest_bump * int) list
   val touch_action : t -> string -> unit

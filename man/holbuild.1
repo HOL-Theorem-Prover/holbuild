@@ -128,6 +128,223 @@ With
 fail instead of building locally.
 .RE
 .TP
+.B plan \-\-json \fR[\fIRUN OPTIONS\fR] [\fITARGET ...\fR]
+Write one JSON line to standard output with the selected theories' sources,
+input keys and direct theory dependencies. Each edge is an index into the
+node array. Each node's \fBtarget\fR boolean marks a requested or default
+target after expansion. The plan gives source and input paths relative to
+the checkout when they are inside it, and absolute paths for external inputs.
+Diagnostics go to standard error.
+The toolchain object includes a sorted
+.B theories
+array of theory names from the toolchain's
+.B sigobj
+directory.
+For a script run, repeat
+.BI \-\-context " NAME" ,
+.BI \-\-load " MODULE" ,
+or
+.BI \-\-stage " THEORY"
+to select its contexts, loaded modules, and staged theories.
+Use
+.B hol:NAME
+or
+.B hol:*
+for toolchain contexts. Staging requires the single context
+.B hol:bool .
+These selectors cannot be combined with positional targets.
+The node array covers only the selected project dependencies and is empty
+when no project targets are needed.
+The machine plan rejects selected theories that generate discoverable SML sources
+and actions whose extra inputs include outputs from selected theories.
+The plan uses the HOL toolchain that the cache selects for the project pin,
+the requested kernel and the Poly/ML in use, and holds its usage lease.
+It never builds that toolchain: a missing or incomplete one gives exit status 3.
+The optional
+.BI \-\-holdir " PATH"
+must name that toolchain's directory.
+Run options are
+.BR \-\-trknl ", " \-\-tactic\-timeout " \fISECONDS\fR|none, "
+.BR \-\-skip\-proof\-steps ", " \-\-check\-only ", " \-\-skip\-checkpoints ", "
+.BR \-\-no\-checkpoint\-saves ", and " \-\-probes\-may\-follow .
+.TP
+.B run\-theory \-\-target \fITHEORY\fR \-\-input\-key \fISHA256\fR \-\-event\-fd \fIN\fR [\fIOPTIONS\fR]
+Run one theory locally. The supplied input key must match the plan and the
+other theories' outputs must be available in the checkout or the local cache.
+Targets with \fBcache = false\fR or \fBalways_reexecute = true\fR require
+the ordinary build command.
+Events are JSON lines on the given descriptor (use 1 for standard output).
+A write failure on the event descriptor stops the run and gives exit status 3.
+When a write fails before the theory is ready to install, the command leaves its
+checkout outputs in place.
+Invalid options give exit status 4.
+The output event names the manifest for the installed theory and includes
+cutoff metadata bound to that manifest. On a cache hit, the verdict has no
+probe handles and reports null for timings that require a HOL child.
+The command uses the same cached HOL toolchain as
+.BR plan .
+A missing or incomplete toolchain gives exit status 3.
+The optional
+.BI \-\-holdir " PATH"
+must name that toolchain's directory.
+The command runs offline, as with
+.BR \-\-offline :
+a dependency found only in a remote cache is missing, which gives exit status 3.
+SIGTERM or SIGINT stops the run and its HOL child with exit status 3.
+A run stopped before it publishes leaves no final cache entry.
+.TP
+.BI \-\-control\-fd " M"
+Read JSON lines on a separate readable descriptor. Each line has a
+.B type
+field. A
+.B cancel
+line stops the run and gives exit status 3.
+The optional cache requests
+.B module_need
+and
+.B tool_cache_need
+wait for
+.B module_ready
+and
+.B tool_cache_ready
+respectively, with the same
+.B key
+and a
+.B found
+boolean. A miss uses the ordinary load or an empty tool cache.
+Without a control descriptor, the need events are informational.
+The run reports added theory modules with
+.B module_written
+and lists the tool directory's files with
+.BR tool_cache_written .
+.TP
+.BI \-\-late\-parent " THEORY"
+Repeat for each dependency whose final is still pending. Requires a
+control descriptor. Send
+.B parent_final
+with the dependency's
+.B input_key
+once its final record is in the local cache.
+Eligible runs can start loading early and accept a
+.B parent_outline
+line with that
+.B input_key
+and an
+.B outline_key
+when the outline is in the local cache.
+A run that loaded an outline checks it against the final export before
+publishing. A mismatch or a failed speculative build with late dependencies emits
+.B abandoned
+and gives exit status 3. The controller can retry without
+.B \-\-late\-parent
+once the final parent records are available.
+.PP
+.B deps_loaded
+reports when HOL has loaded the dependencies, or when the final result is
+restored from cache.
+.B outline_ready
+names an outline's cache key and manifest digest once the record is written.
+.PP
+In addition to the run options of
+.B plan ,
+this command accepts
+.BR \-\-max\-heap ", " \-\-force=theory ", and " \-\-allow\-cache\-timeout\-discrepancy .
+.B \-\-checkpoint\-target
+saves per-theorem checkpoints for the requested target if checkpoint saves
+are enabled.
+.BI \-\-tool\-cache\-dir " PATH"
+provides a directory to the theory script.
+Repeat
+.BI \-\-scratch\-input " FILE"
+to supply additional scratch files.
+.BI \-\-edit\-base\-sha " SHA256"
+tries to resume from the checked state for the previous source digest.
+If the state is missing or its toolchain, dependency context or parent
+outputs have changed, the runner replays the source.
+.BI \-\-session\-checkpoints " DIR"
+keeps checked states, saved proof points and their theory modules in DIR.
+Use the same trusted directory when capturing states with
+.B \-\-probes\-may\-follow
+and when resuming an edit or running a probe. The project root and cache
+directory can differ across runs that use the same installed toolchain.
+The package, relative source path, dependency outputs and project object
+paths relative to the project root must match the saved state.
+.BI \-\-probe\-point " HANDLE"
+and
+.BI \-\-probe\-script " FILE"
+must be used together. Run the script in a saved local proof state and
+stream its output to standard error. A mismatched generation is rejected
+before the script runs.
+Edit and probe requests wait for the final outputs of any late parents
+before starting HOL.
+The
+.B verdict
+event includes a
+.B timings
+object containing available phase durations in milliseconds and integer
+resume and cache counters.
+Exit status is 0 for success, 1 for a final failure, 2 for HOL heap exhaustion,
+3 for a retryable failure or an interrupted run, and 4 for a rejected request.
+A child killed without a diagnostic gives exit status 3.
+.TP
+.B run\-script \-\-context \fITHEORY\fR \-\-script \fIFILE\fR \-\-cache\-dir \fIDIR\fR \-\-event\-fd \fIN\fR [\fIOPTIONS\fR]
+Run one HOL script offline in a theory context using ready artifacts in the local cache.
+Repeat
+.BR \-\-support ,
+.BR \-\-load ,
+and
+.B \-\-stage
+to add files, libraries and staged theories.
+Declare result names with
+.B \-\-output
+or capture
+.B STDOUT, STDERR
+and
+.B STATUS
+with
+.BR \-\-streams .
+An optional
+.BI \-\-timeout " SECONDS"
+starts when HOL is admitted.
+Pass a saved handle to
+.B \-\-probe\-point
+to start from its proof state.
+Results are written to
+.IR .holbuild/run\-output/PACKAGE/THEORY .
+.PP
+The event descriptor receives a JSON line with type
+.B run_need
+and the run's
+.IR key .
+When
+.BI \-\-control\-fd " M"
+is supplied, send a JSON line with type
+.BR run_ready ,
+the same
+.I key
+and a boolean
+.IR found .
+A message with type
+.B cancel
+stops the run.
+The terminal event is
+.B run_status
+with
+.IR name ,
+.I run_key
+and
+.I status
+(done, cached, held, missing or failed).
+.B \-\-held
+takes a file of keys to skip.
+.B \-\-fetch\-only
+reports cache presence.
+.B \-\-streams
+always executes and accepts neither of those two options.
+Exit status is 0 for a completed request, 1 for a final script failure,
+2 for memory exhaustion, 3 for a retryable failure or cancellation, and
+4 for a rejected request.
+.TP
 .B execution\-plan \fITHEORY\fR:[\fIKIND\fR:]\fINAME\fR
 Print the proof-step execution plan for a theorem or an explicit termination proof.
 Use
@@ -218,6 +435,13 @@ or
 Check the selectors and also print the fingerprint lines of their theories,
 in the same HOL session.
 The exit status is the check's.
+.TP
+.B \-\-json
+Write newline-delimited JSON events. Audit report lines and fingerprint rows
+are message events. A completed check ends with a
+.B check_finished
+event with a boolean
+.IR ok .
 .RE
 .TP
 .B buildhol \fR[\fB\-\-trknl\fR] [\fB\-\-remote\-only\fR]
@@ -233,6 +457,14 @@ when the toolchain is built here.
 selects the tracing kernel.
 .B \-\-remote\-only
 prints the path to a ready local toolchain or exits 75.
+Every command using this option requires a ready local toolchain.
+If only the current analyser is missing, holbuild compiles it against the
+installed HOL sources without loading a HOL heap.
+To prepare one, run
+.B holbuild buildhol
+with the same project and cache.
+If the diagnostic identifies an entry with a missing heap, remove that entry
+before seeding.
 .TP
 .BI heap " NAME " [ \-\-remote\-exec " URL " [ \-\-remote\-only ]]
 Build a heap the manifest configures.
@@ -1026,7 +1258,27 @@ in JSON mode, where failure evidence is otherwise bounded).
 Record output hashes for diagnostics.
 .TP
 .B \-\-warn\-unreachable
-Report discoverable theory scripts that are outside the root dependency closure.
+Report unused theory scripts in rooted packages on untargeted builds.
+.TP
+.B \-\-deny\-unreachable
+Fail an untargeted build if the root package declares build roots and has
+theory scripts unreachable from them. Prints the unreachable scripts.
+Dry runs check their plan. Explicit targets and rootless packages are unaffected.
+.TP
+.B \-\-library\-warnings
+After a successful build, compile the selected consumer SML libraries in a
+fresh local HOL session with Poly/ML warnings for unreferenced bindings and
+discarded non-unit expressions.
+The pass excludes theory scripts, generated sources and HOL sources.
+Warnings are informational. A compile or load error fails the pass.
+The pass writes no build artifacts or cache entries and changes no cache keys.
+Excludes
+.BR \-\-dry\-run ,
+.BR \-\-watch ,
+.BR \-\-detach ,
+.BR \-\-attach ,
+and
+.BR \-\-check\-only .
 .TP
 .B \-\-trknl
 Use the tracing-kernel toolchain.
@@ -1314,9 +1566,9 @@ Built HOL toolchains and analysers.
 .
 .SH EXIT STATUS
 0 on success, 1 on failure, including interruption.
-75 when a
-.B \-\-remote\-only
-build or
+75 when the local toolchain is unready under
+.BR \-\-remote\-only ,
+or when a remote-only build or
 .B run\-action
 stopped where a local build would go on.
 .

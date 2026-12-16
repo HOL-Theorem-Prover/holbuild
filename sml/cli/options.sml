@@ -137,6 +137,9 @@ fun parse_cooperation_options args =
     in (options, rest, List.concat taken) end
   end
 
+val theory_run_flags =
+  ["--trknl", "--skip-proof-steps", "--check-only", "--skip-checkpoints", "--no-checkpoint-saves", "--probes-may-follow"]
+
 fun configure_cooperation dir budget_mb charge_mb maxheap =
   let
     val dir =

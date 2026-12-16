@@ -42,8 +42,12 @@ from = "hol"
 path = "."
 manifest = "shims/holexamples.toml"
 TOML
+printf '%s\n' fixture > "$dep/a/message.txt"
 cat > "$dep/a/depScript.sml" <<'SML'
 Theory dep
+
+fun holbuild_extra_deps (_ : string list) = ();
+val _ = holbuild_extra_deps ["message.txt"];
 
 Theorem dep_thm:
   T
@@ -184,6 +188,31 @@ manifest_names() {
 # dependencies (metis's search), so the local build compared below with the
 # worker's builds plainly.
 link_hol_toolchain_cache "$tmpdir/local"
+(cd "$project" && HOLBUILD_CACHE=$tmpdir/local "$HOLBUILD_BIN" plan --json useTheory) > "$tmpdir/plan.json"
+python3 - "$tmpdir/plan.json" "$dep" <<'PYTEST'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+plan, dep = map(Path, sys.argv[1:])
+nodes = {node["id"]: node for node in json.loads(plan.read_text())["nodes"]}
+for node in nodes.values():
+    assert not Path(node["stem"]).is_absolute() and ".." not in Path(node["stem"]).parts, node
+for node, field, path in (
+    ("depTheory", "sources", dep / "a/depScript.sml"),
+    ("depTheory", "extra_inputs", dep / "a/message.txt"),
+):
+    entry = nodes[node][field][0]
+    actual = Path(entry["path"])
+    assert actual == path.resolve(), entry
+    assert entry["sha256"] == hashlib.sha256(actual.read_bytes()).hexdigest(), entry
+for theory in ("countcharsTheory", "sortingTheory"):
+    assert nodes[theory]["sources"] == [], nodes[theory]["sources"]
+assert {file["path"] for file in nodes["useTheory"]["sources"]} == {
+    "src/top/useScript.sml", "src/b/aLib.sml",
+}
+PYTEST
 (cd "$project" && HOLBUILD_CACHE=$tmpdir/local HOLBUILD_PIPELINE=off "$HOLBUILD_BIN" build useTheory) > "$tmpdir/local.log" 2>&1 ||
   { cat "$tmpdir/local.log" >&2; exit 1; }
 

@@ -17,11 +17,11 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from remote_exec.formats import DISK_FLOOR, POST_RESULT_SECONDS, AheadParent, sanitize_detail
+from remote_exec.formats import DISK_FLOOR, POST_RESULT_SECONDS, AheadParent, parse_result, sanitize_detail
 from remote_exec.memory_shadow import StartSample
 
 from . import lifecycle, telemetry
-from .admission_shadow import AdmissionShadow
+from .admission import AdmissionWait
 from .client import COORDINATOR_ERRORS, Claim, Coordinator
 from .directory_watch import IN_CREATE, IN_MOVED_TO, DirectoryWatch
 from .lifecycle import Drain, DrainStopped, stop_group
@@ -589,7 +589,7 @@ def execute(
     if drain.stop.is_set():
         return failed_record(spec, "unavailable", DRAINING)
     cooperate_dir = None if args.cooperate_dir is None else os.path.realpath(args.cooperate_dir)
-    admission = None if args.checks_only or cooperate_dir is None else AdmissionShadow(
+    admission = None if args.checks_only or cooperate_dir is None else AdmissionWait(
         cooperate_dir, telemetry.child_charge(args.max_heap), claim, args.name,
     )
     cleanup = contextlib.closing(admission) if admission is not None else contextlib.nullcontext()
@@ -616,7 +616,7 @@ class _StartedAction:
 
 def _start_action(
     args: argparse.Namespace, releases: Releases, lease: Lease, claim: Claim,
-    holbuild: str, head: SpecHead, scratch: str, cooperate_dir: str | None, admission: AdmissionShadow | None,
+    holbuild: str, head: SpecHead, scratch: str, cooperate_dir: str | None, admission: AdmissionWait | None,
 ) -> _StartedAction:
     spec = claim.spec_sha256
     version = head.version
@@ -692,7 +692,7 @@ def _start_action(
 
 def _watch_action(
     action: _StartedAction, scratch: str, drain: Drain, lease: Lease, claim: Claim,
-    phases: Phases, report: Callable[[str], None], *, reaper: Reaper | None, admission: AdmissionShadow | None,
+    phases: Phases, report: Callable[[str], None], *, reaper: Reaper | None, admission: AdmissionWait | None,
 ) -> str | None:
     process, memory, result = action.process, action.memory, action.result
     cooperate_dir, stepped = action.cooperate_dir, action.stepped
@@ -700,6 +700,7 @@ def _watch_action(
     theory = claim.theory
     waker = ResultWake.start(scratch, process, drain.wake)
     drained_out = lost = handed = False
+    refusal: str | None = None
     reported: str | None = None
     seen = after_result = 0.0
     # Posting may retry while the lease holds. The kill timer bounds the child separately.
@@ -749,7 +750,7 @@ def _watch_action(
                             break
                         reported = record
                     if admission is not None:
-                        admission.stop_observing(process.pid, now)
+                        admission.close()
                     pending = "publication=pending" in record.splitlines()
                     after_result = time.monotonic()
                     report(record)
@@ -778,9 +779,12 @@ def _watch_action(
                 if until_sample <= 0:
                     hol = telemetry.runs_hol(process.pid, cooperate_dir)
                     spans.step(now - stepped, hol=hol)
-                    if admission is not None:
-                        admission.observe(process.pid, now, hol=hol)
                     stepped = now
+                    if admission is not None:
+                        refusal = admission.observe(process.pid, now, hol=hol)
+                        if refusal is not None:
+                            drained_out = drain.remaining() == 0 and process.poll() is None
+                            break
                     until_sample = telemetry.HOL_SAMPLE_SECONDS
             if reported is None and waker is not None:
                 wait = min(drain.remaining(), max(0.0, lease.expires - now))
@@ -790,8 +794,8 @@ def _watch_action(
                 wait = min(POLL_SECONDS, drain.remaining(), until_sample)
             drain.wake.wait(wait)
     finally:
-        if admission is not None and reported is None:
-            admission.stop_observing(process.pid, time.monotonic())
+        if admission is not None:
+            admission.close()
         if waker is not None:
             waker.close()
         if hard_stop is not None:
@@ -799,12 +803,6 @@ def _watch_action(
         if not handed:
             timed_out = seen > 0 and time.monotonic() - seen >= POST_RESULT_SECONDS
             _stop_action(process, memory, drain, timed_out=timed_out)
-        if admission is not None and admission.event_ms is not None:
-            shadow_record = reported
-            if shadow_record is None:
-                with contextlib.suppress(OSError, UnicodeError):
-                    shadow_record = read_result(result)
-            admission.finish(process.pid, shadow_record)
         if pending and not told_published:
             _tell_published(lease, theory, seen, read_published(result) or False)
         if reported is not None:
@@ -826,7 +824,10 @@ def _watch_action(
     if reported is not None:
         print(f"{theory}: exit {process.returncode} after the result", file=sys.stderr, flush=True)
         return reported
-    return _late_result(action, claim, drain, lease, report, lost=lost, drained_out=drained_out)
+    return _late_result(
+        action, claim, drain, lease, report, lost=lost or (refusal is not None and lease.check()),
+        drained_out=drained_out, refusal=refusal,
+    )
 
 
 def _stop_action(
@@ -861,7 +862,7 @@ def _tell_published(lease: Lease, theory: str, seen: float, ok: bool) -> None:
 
 def _late_result(
     action: _StartedAction, claim: Claim, drain: Drain, lease: Lease,
-    report: Callable[[str], None], *, lost: bool, drained_out: bool,
+    report: Callable[[str], None], *, lost: bool, drained_out: bool, refusal: str | None,
 ) -> str | None:
     spec, theory = claim.spec_sha256, claim.theory
     if action.memory.detail is not None:
@@ -871,6 +872,13 @@ def _late_result(
         unavailable = failed_record(spec, "unavailable", "the worker's drain deadline passed before exec-action finished")
         log = next((line for line in (record or "").splitlines() if line.startswith("log=")), None)
         return unavailable if log is None else f"{unavailable}{log}\n"
+    if refusal is not None and not lost:
+        failure = "unavailable"
+        if record is not None:
+            with contextlib.suppress(ValueError):
+                failure = parse_result(record).failure
+        if failure == "unavailable":
+            return failed_record(spec, "memory_refused", refusal)
     returncode = action.process.returncode
     if record is None:
         if lost:
