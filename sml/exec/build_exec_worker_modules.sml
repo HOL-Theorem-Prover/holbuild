@@ -26,6 +26,21 @@ local
 
   fun stored_parts files =
     Binaryset.addList (Binaryset.empty String.compare, List.mapPartial theory_part files)
+
+  val module_min_missing_dat_bytes = 4 * 1024 * 1024 : Position.int
+
+  fun enough_missing_modules root missing =
+    let
+      fun enough_bytes _ [] = false
+        | enough_bytes remaining ((_, dat) :: rest) =
+            let val bytes = Checkpoints.file_size (Base.in_root root dat)
+            in bytes >= remaining orelse enough_bytes (remaining - bytes) rest end
+    in
+      case Shared.module_writer_min_missing_override () of
+          SOME count => length missing >= count
+        | NONE => length missing >= Shared.default_module_writer_min_missing orelse
+                  enough_bytes module_min_missing_dat_bytes missing
+    end
 in
 val module_file_theory_part = theory_part
 
@@ -759,8 +774,8 @@ fun release_heap_decline () =
     | SOME record => Base.remove_file record
 
 (* What a module writer run did, for module_store_trace: none ran, and
-   why (`covered`: no expected module missing; `threshold`: fewer missing
-   than module_writer_min_missing; `locked`: another process writes the
+   why (`covered`: no expected module missing; `threshold`: too few missing
+   modules for their .dat size; `locked`: another process writes the
    store; `time`: too little left before the deadline; `failed`: an error
    before it started; fill_module_store also traces `unsupported`: no
    module writer for the HOL), or its run failed, or it left
@@ -876,9 +891,9 @@ fun missing_modules listing expected =
   let val names = stored_parts listing
   in List.filter (fn (part, _) => not (Binaryset.member (names, part))) expected end
 
-fun worth_writing base_theories missing =
+fun worth_writing root base_theories missing =
   not (null missing) andalso
-  not (isSome base_theories andalso length missing < Shared.module_writer_min_missing ())
+  (not (isSome base_theories) orelse enough_missing_modules root missing)
 
 fun not_worth missing = WriterNotRun (if null missing then "covered" else "threshold")
 
@@ -1051,7 +1066,7 @@ fun write_missing_modules remote root tc ({expected, theories, base_theories} : 
                               other = length other, absent = map #1 absent, won = length (#won result)}
           end
       in
-        if not (worth_writing base_theories still) then run := not_worth still
+        if not (worth_writing root base_theories still) then run := not_worth still
         else if Time.>= (Time.now (), probe_by) then run := WriterNotRun "time"
         else if (HolbuildRemoteCache.probe_write_access remote probe_by; HolbuildRemoteCache.read_only remote) then
           run := WriterNotRun "read-only"
@@ -1062,7 +1077,7 @@ fun write_missing_modules remote root tc ({expected, theories, base_theories} : 
           handle e => (clean (); raise e)
       end
   in
-    if not (worth_writing base_theories missing) then run := not_worth missing
+    if not (worth_writing root base_theories missing) then run := not_worth missing
     else
       HolbuildCache.with_module_store_writer store
         {busy = fn () => run := WriterNotRun "locked",
@@ -1095,24 +1110,24 @@ fun fill_module_store remote root tc wanted deadline =
       write_missing_modules remote root tc (expected_modules (fn _ => NONE) root tc wanted) deadline
     else no_module_write "unsupported")
 
-fun prepare_module_writer remote tc cone =
+fun prepare_module_writer remote root tc cone =
   let
     val started = Time.now ()
     val expectations as {expected, theories, base_theories} : module_expectations = cone ()
     val files = map OS.Path.file (HolbuildCache.children (Base.module_store tc))
     val missing = missing_modules files expected
+    val stage = worth_writing root base_theories missing
     val preparation_ms = Time.toMilliseconds (Time.- (Time.now (), started))
-    val stage = worth_writing base_theories missing
     fun sources (_, stem) =
       if OS.Path.isAbsolute stem then NONE
       else
         let val dat = stem ^ ".dat"
             val sml = stem ^ ".sml"
         in SOME [dat, Base.hfs_remapped_path dat, sml, Base.hfs_remapped_path sml] end
-    fun write root deadline =
+    fun write writer_root deadline =
       module_write_result preparation_ms (fn () =>
         if not (Shared.module_writer_supported tc) then no_module_write "unsupported"
-        else if stage then write_missing_modules remote root tc (refresh_base_theories tc expectations) deadline
+        else if stage then write_missing_modules remote writer_root tc (refresh_base_theories tc expectations) deadline
         else {installed = 0, missing = length missing, probed = 0, fetched = 0, published = 0,
               trace = module_store_trace {files = files, expected = map #1 expected, run = not_worth missing}})
   in
@@ -1206,7 +1221,7 @@ fun prefetch_modules remote root tc cone =
                map (hd o String.tokens Char.isSpace) (probed ()))
           val missing = List.filter (fn (e, _) => not (Binaryset.member (known, e))) expected
         in
-          if length missing >= Shared.module_writer_min_missing () then missing else []
+          if enough_missing_modules root missing then missing else []
         end
       val give_up = Time.+ (Time.now (), module_prefetch_lock_wait)
       fun fetch () =

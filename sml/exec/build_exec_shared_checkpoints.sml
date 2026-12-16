@@ -217,11 +217,14 @@ fun shared_manifest_blob_line ((role, sha, arg) : shared_manifest_entry) =
 fun shared_manifest header kind entries =
   KV.render (header :: (case kind of SOME k => ["kind=" ^ k] | NONE => []) @ map shared_manifest_blob_line entries)
 
-(* Starting a module writer costs about as much as loading sixteen theories from .dat files. *)
+(* Starting a module writer costs about as much as loading sixteen small theories. *)
+val default_module_writer_min_missing = 16
+
+fun module_writer_min_missing_override () =
+  Option.mapPartial Int.fromString (OS.Process.getEnv "HOLBUILD_TEST_MODULE_MIN_MISSING")
+
 fun module_writer_min_missing () =
-  case Option.mapPartial Int.fromString (OS.Process.getEnv "HOLBUILD_TEST_MODULE_MIN_MISSING") of
-      SOME n => n
-    | NONE => 16
+  getOpt (module_writer_min_missing_override (), default_module_writer_min_missing)
 
 fun shared_manifest_entries text : shared_manifest_entry list =
   let
