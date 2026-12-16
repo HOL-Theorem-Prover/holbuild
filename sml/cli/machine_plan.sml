@@ -31,15 +31,6 @@ local
       else normalized
     end
 
-  fun file root path hash =
-    let
-      val absolute = OS.Path.mkAbsolute {path = path, relativeTo = root}
-      val rel = OS.Path.mkRelative {path = absolute, relativeTo = root}
-    in
-      Schema.object [JSON.json_string_field "path" (if escapes rel then absolute else rel),
-                     JSON.json_string_field "sha256" hash]
-    end
-
   fun hol_pin resolution project =
     case HolbuildProject.resolved_hol_dependency_with resolution project of
         SOME (HolbuildProject.Dependency {source = HolbuildProject.GitSource source, ...}) => source
@@ -97,6 +88,7 @@ fun render_nodes tc project options plan theory_key keys =
   let
     val root = Base.project_artifact_root project
     val source_root = #root project
+    val hol_prefix = OS.Path.mkCanonical (#holdir tc) ^ "/"
     val config = Actions.build_config_lines_for_node options project
     val pipeline = LocalBuild.pipeline_enabled options andalso LocalBuild.has_context_tactics tc
     val all = Plan.selected_nodes plan
@@ -123,7 +115,21 @@ fun render_nodes tc project options plan theory_key keys =
     val _ = List.app (fn node =>
       if is_theory node then () else Array.update (library_nodes, Plan.plan_node_id plan node,
         SOME (node, "lib " ^ Plan.self_input_key plan config theory_key node))) all
-    fun source dep = file source_root (Base.source_file dep) (Plan.source_hash plan dep)
+    (* The selected toolchain supplies these files separately. The plan still
+       uses their hashes when it computes the keys. *)
+    fun file path hash =
+      let
+        val absolute = OS.Path.mkCanonical (OS.Path.mkAbsolute {path = path, relativeTo = source_root})
+      in
+        if String.isPrefix hol_prefix absolute then NONE
+        else
+          let val rel = OS.Path.mkRelative {path = absolute, relativeTo = source_root}
+          in SOME (Schema.object
+               [JSON.json_string_field "path" (if escapes rel then absolute else rel),
+                JSON.json_string_field "sha256" hash])
+          end
+      end
+    fun source dep = file (Base.source_file dep) (Plan.source_hash plan dep)
     fun json_real value = String.map (fn #"~" => #"-" | c => c) (Real.toString value)
     fun node_json node =
       let
@@ -140,7 +146,7 @@ fun render_nodes tc project options plan theory_key keys =
         val inputs =
           Plan.unique_strings (List.concat (map (fn n => map #from (#inputs (Actions.theory_inputs plan n)))
                                                 (node :: map #1 libraries)))
-        fun extra from = file source_root from (Plan.input_hash plan from)
+        fun extra from = file from (Plan.input_hash plan from)
       in
         Schema.object
           [JSON.json_string_field "id" (Plan.logical_name node),
@@ -157,8 +163,8 @@ fun render_nodes tc project options plan theory_key keys =
              [Schema.field "proof_timeout" (Schema.nullable json_real (Proof.tactic_timeout policy)),
               Schema.field "extra_outputs" (Schema.array (map (Schema.string o relative) (Base.source_extra_output_declarations plan node))),
               JSON.json_bool_field "require_trace" (Proof.trknl_enabled policy)],
-           Schema.field "sources" (Schema.array (map source (node :: map #1 libraries))),
-           Schema.field "extra_inputs" (Schema.array (map extra inputs))]
+           Schema.field "sources" (Schema.array (List.mapPartial source (node :: map #1 libraries))),
+           Schema.field "extra_inputs" (Schema.array (List.mapPartial extra inputs))]
       end
     val ids = map Plan.logical_name theories
     val _ =
