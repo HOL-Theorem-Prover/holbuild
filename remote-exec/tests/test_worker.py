@@ -2774,10 +2774,14 @@ def test_worker_caps_memory_after_the_result_and_reaper_handoff(
     assert server.completed == [RECORD]
 
 
-@pytest.mark.parametrize("ahead", [False, True], ids=["plain", "load-ahead"])
+@pytest.mark.parametrize(
+    ("ahead", "recover"),
+    [(False, False), (True, False), (False, True)],
+    ids=["plain", "load-ahead", "recover-on-same-worker"],
+)
 async def test_a_memory_refusal_releases_the_claim_to_a_healthy_worker(
     tmp_path: Path, server: Server, host: Host, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
-    coordinator: FleetCoordinator, cache: helpers.FakeCache, telemetry: tuple[HostTelemetry, Path], ahead: bool,
+    coordinator: FleetCoordinator, cache: helpers.FakeCache, telemetry: tuple[HostTelemetry, Path], ahead: bool, recover: bool,
 ) -> None:
     stage_release(tmp_path, server, "0.15.70")
     server.specs[helpers.spec("action")] = server.specs[SPEC]
@@ -2790,21 +2794,28 @@ async def test_a_memory_refusal_releases_the_claim_to_a_healthy_worker(
     coordinator.settings.lease_seconds = 600
     app = create_app(coordinator, coordinator.settings)
     claim_count = 0
+    waits: list[float | None] = []
+    drain = lifecycle.Drain()
 
-    async def count_claims(scope: Scope, receive: Receive, send: Send) -> None:
+    async def track_worker(scope: Scope, receive: Receive, send: Send) -> None:
         nonlocal claim_count
-        if scope["type"] == "http" and scope["path"] == "/v1/work/claim":
-            claim_count += 1
+        completing_retry = False
+        if scope["type"] == "http":
+            if scope["path"] == "/v1/work/claim":
+                claim_count += 1
+            completing_retry = recover and bool(waits) and scope["path"].endswith("/complete")
+        if completing_retry:
+            cache.keys.add(helpers.ac_key("action"))
+            drain.stop.set()
         await app(scope, receive, send)
 
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         url = f"http://127.0.0.1:{listener.getsockname()[1]}"
         endpoint = uvicorn.Server(uvicorn.Config(
-            count_claims, log_level="error", lifespan="off", interface="asgi3", ws="none",
+            track_worker, log_level="error", lifespan="off", interface="asgi3", ws="none",
         ))
         serving = asyncio.create_task(endpoint.serve(sockets=[listener]))
-        drain = lifecycle.Drain()
         try:
             await helpers.wait_until(lambda: endpoint.started, 3)
             async with httpx.AsyncClient(base_url=url, trust_env=False) as http:
@@ -2822,7 +2833,6 @@ async def test_a_memory_refusal_releases_the_claim_to_a_healthy_worker(
 
                 claim_count_before = claim_count
                 tick = 0
-                waits: list[float | None] = []
                 wait = drain.wake.wait
 
                 def wait_for_action_sample(timeout: float | None = None) -> bool:
@@ -2838,8 +2848,12 @@ async def test_a_memory_refusal_releases_the_claim_to_a_healthy_worker(
                             gate.with_suffix(suffix).touch()
                     return False
 
-                def stop_after_wait(timeout: float | None = None) -> bool:
+                def wait_after_refusal(timeout: float | None = None) -> bool:
                     waits.append(timeout)
+                    if recover and len(waits) == 1:
+                        assert [request["ProtectionEnabled"] for request in server.protection] == [True, False]
+                        host.available(40 * GIB)
+                        return False
                     drain.stop.set()
                     return True
 
@@ -2851,19 +2865,30 @@ async def test_a_memory_refusal_releases_the_claim_to_a_healthy_worker(
                     worker_patch.setattr(cli, "Drain", lambda _seconds: drain)
                     worker_patch.setattr(drain, "installed", contextlib.nullcontext)
                     worker_patch.setattr(drain.wake, "wait", wait_for_action_sample)
-                    worker_patch.setattr(drain.stop, "wait", stop_after_wait)
-                    clock = SimpleNamespace(monotonic=lambda: 1000.0 + tick)
+                    worker_patch.setattr(drain.stop, "wait", wait_after_refusal)
+                    clock = SimpleNamespace(monotonic=lambda: 1000.0 + tick, sleep=time.sleep)
                     worker_patch.setattr(cli, "time", clock)
+                    worker_patch.setattr(client, "time", clock)
                     worker_patch.setattr(runner, "time", clock)
                     await asyncio.to_thread(cli.main)
 
-                assert tick == 121
+                await coordinator.released()
                 assert ("--ahead-parent" in logs[1].read_text()) == ahead
                 assert waits == [runner.MEMORY_POLL_SECONDS]
-                assert claim_count == claim_count_before + 1
-                assert [request["ProtectionEnabled"] for request in server.protection] == [True, False]
+                protection = [request["ProtectionEnabled"] for request in server.protection]
                 status = await helpers.batch(http, batch_id)
                 action = next(action for action in status["actions"] if action["theory"] == "pkg:action")
+                if recover:
+                    assert tick == 122
+                    assert claim_count == claim_count_before + 2
+                    assert protection == [True, False, True, False]
+                    assert status["state"] == "done"
+                    assert (action["attempts"], action["interruptions"]) == (1, 0)
+                    return
+
+                assert tick == 121
+                assert claim_count == claim_count_before + 1
+                assert protection == [True, False]
                 assert action["state"] == ("waiting" if ahead else "ready")
                 assert (action["attempts"], action["interruptions"], action["last_failure"], action["failure_detail"]) == (
                     0, 0, None, None,
@@ -2872,9 +2897,11 @@ async def test_a_memory_refusal_releases_the_claim_to_a_healthy_worker(
                 [short] = [h for h in queue["hosts"] if h["id"] == telemetry[0].id]
                 assert short["memory_short"] and short["quarantined"] is None
                 assert telemetry[0].id not in coordinator.hosts.infra_streak
+                assert not coordinator.holds.refusing_hosts
 
                 if ahead:
                     await helpers.complete_built(http, cache, parent, "parent")
+                    await coordinator.released()
                 host.available(40 * GIB)
                 healthy = HostTelemetry(str(host.dir), 3 * GIB)
                 healthy.id = "healthy"

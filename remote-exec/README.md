@@ -928,25 +928,25 @@ several coordinator replicas, give the command to one of them.
 
 ## Workers
 
-### Admission shadow
+### Local memory admission
 
-Ordinary workers with `--cooperate-dir` log `would-release` after 60
-seconds of observed memory shortage before the first lease. Every worker
-that shares the cooperation directory must use the same PID namespace
-for the shadow to match leases to actions. With separate containers, use
-the host PID namespace (`--pid=host` with Docker or `pid_mode = "host"`
-in an ECS task definition).
+Ordinary workers with `--cooperate-dir` give back a plain or load-ahead
+claim after 120 seconds of observed memory shortage before its first
+local HOL lease. The worker logs `admission-wait-expired` with the action,
+time since spawn and reason for the shortage. A healthy memory sample
+resets the timer, a busy admission lock pauses it, and an unavailable
+lease watch disables the bound for that action.
 
-The paired `would-release-end` log reports
-`hol_started_before_would_release=unknown` if the result or either of its
-`holadmit` and `holend` timings is unavailable. With both timings,
-`true` marks a recorded HOL phase that ended before the event.
-`false` means the watch found no admission before the event and the
-recorded HOL phase ended at or after it.
+The worker stops the action and reports `memory_refused`. If a completed
+result arrives during shutdown, the worker reports that result. The
+coordinator refunds a memory refusal. Before claiming again, the worker
+checks local memory and drops scale-in protection while it waits for
+memory to recover.
 
-The end record includes `baseload_ms`, `baselock_ms` and `baseadmit_ms`
-when supplied by the runtime and prints `missing` for absent timings.
-`baseload_ms` includes the lock and probe admission waits.
+Workers that share the cooperation directory must use the same PID
+namespace to match leases to actions. With separate containers, use the
+host PID namespace (`--pid=host` with Docker or `pid_mode = "host"` in
+an ECS task definition).
 
 ### Check workers
 
