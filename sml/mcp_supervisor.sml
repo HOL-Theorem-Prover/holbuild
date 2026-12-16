@@ -800,6 +800,322 @@ fun file_status_tool args =
             end
         end
 
+(* --- position to proof step (hol_state_at, hol_try) --------------------- *)
+
+fun line_bounds text line =
+  if line < 1 then NONE
+  else
+    let
+      val n = size text
+      fun find i current start =
+        if i >= n then
+          if current = line then SOME (start, i - start) else NONE
+        else if String.sub (text, i) = #"\n" then
+          if current = line then SOME (start, i - start)
+          else find (i + 1) (current + 1) (i + 1)
+        else find (i + 1) current start
+    in find 0 1 0 end
+
+(* The source offset of a 1-based line and optional 1-based column: with no
+   column, the line's first non-space character; either way clamped to the
+   line's length. *)
+fun line_position text (line_start, line_len) col_opt =
+  let
+    fun clamp offset = Int.max (0, Int.min (line_len, offset))
+    fun skip i = if i < line_len andalso Char.isSpace (String.sub (text, line_start + i))
+                 then skip (i + 1) else i
+    val offset = case col_opt of
+                     SOME col => clamp (col - 1)
+                   | NONE => skip 0
+  in line_start + offset end
+
+fun theorem_at_line text line_start =
+  let
+    val declarations = (HolbuildMcpScript.outline text handle _ => [])
+    fun is_theorem ({kind, ...} : HolbuildMcpScript.declaration) =
+      kind = "Theorem" orelse kind = "Triviality"
+    fun contains ({body, ...} : HolbuildMcpScript.declaration) =
+      case body of
+          SOME {start, stop, ...} => line_start >= start andalso line_start < stop
+        | NONE => false
+    fun pick pred =
+      case List.find (fn (d : HolbuildMcpScript.declaration) => pred d andalso contains d) declarations of
+          SOME d => SOME (#name d)
+        | NONE => NONE
+  in case pick is_theorem of SOME name => SOME name | NONE => pick (fn _ => true) end
+
+(* The leaf whose span contains POS, else the leaf of minimal distance to POS;
+   ties choose the earliest leaf in application order. *)
+fun pick_leaf pos leaves =
+  let
+    fun distance (l : HolbuildMcpFileStates.leaf) =
+      if pos < #start l then #start l - pos
+      else if pos > #stop l then pos - #stop l
+      else 0
+    fun loop i best best_distance [] = best
+      | loop i best best_distance (l :: rest) =
+          let val d = distance l in
+            if best = NONE orelse d < best_distance
+            then loop (i + 1) (SOME (i, l)) d rest
+            else loop (i + 1) best best_distance rest
+          end
+  in loop 0 NONE 0 leaves end
+
+fun state_ids_of fields =
+  case List.find (fn (key, _) => key = "state_ids") fields of
+      SOME (_, JSON.ARRAY items) =>
+        List.mapPartial (fn JSON.STRING s => SOME s | _ => NONE) items
+    | _ => []
+
+fun nth_opt xs i =
+  if i < 0 orelse i >= length xs then NONE else SOME (List.nth (xs, i))
+
+(* Resolve a theorem's plan and worker proof fields, from the content-keyed
+   cache or by running the plan once and storing it. *)
+fun ensure_proof path text hash theorem =
+  let
+    val planned =
+      (case plan_for {file = path, theorem = theorem} of
+           SOME p => (SOME p, "")
+         | NONE => (NONE, "no plan for theorem " ^ theorem ^ " in file " ^ path))
+      handle e => (NONE, General.exnMessage e)
+  in
+    case planned of
+        (NONE, message) => (NONE, message)
+      | (SOME ({theorem = name, statement, tactic_start, steps} : plan), _) =>
+          let
+            val leaves = HolbuildMcpFileStates.flatten {tactic_start = tactic_start, steps = steps}
+            val looked = HolbuildMcpFileStates.lookup {file = path, theorem = name, text = text, leaves = leaves}
+            fun done fields =
+              (SOME {name = name, fields = fields, leaves = leaves}, "")
+          in
+            case #answer looked of
+                SOME fields => done fields
+              | NONE =>
+                  let val (session_opt, message) = file_session path in
+                    case session_opt of
+                        NONE => (NONE, message)
+                      | SOME {channel, ...} =>
+                          let
+                            val plan_tree = HolbuildMcpFileStates.plan_json {tactic_start = tactic_start, steps = steps}
+                            val request =
+                              JSON.OBJECT [("id", JSON.STRING "check"),
+                                           ("op", JSON.STRING "run_proof"),
+                                           ("theorem", JSON.STRING name),
+                                           ("statement", JSON.STRING statement),
+                                           ("plan", plan_tree)]
+                            val answer = ask_worker (channel, request, worker_limits ())
+                          in
+                            if #ok answer then
+                              let
+                                val fields = object_fields (#value answer)
+                                val _ = HolbuildMcpFileStates.store
+                                  {file = path, theorem = name, file_hash = hash,
+                                   text_hash = hash, text = text, leaves = leaves,
+                                   fields = fields}
+                              in done fields end
+                            else (NONE, #kind answer ^ ": " ^ #message answer)
+                          end
+                  end
+          end
+  end
+
+fun find_step_for_line path text hash line col =
+  case line_bounds text line of
+      NONE => (NONE, "line " ^ Int.toString line ^ " is outside the script")
+    | SOME bounds =>
+        let
+          val (line_start, _) = bounds
+          val pos = line_position text bounds col
+        in
+          case theorem_at_line text line_start of
+              NONE => (NONE, "line " ^ Int.toString line ^ " is not inside a theorem's proof")
+            | SOME theorem =>
+                let val (proof_opt, message) = ensure_proof path text hash theorem in
+                  case proof_opt of
+                      NONE => (NONE, message)
+                    | SOME proof =>
+                        case pick_leaf pos (#leaves proof) of
+                            NONE => (NONE, "the theorem " ^ theorem ^ " has no proof steps")
+                          | SOME (flat_pos, leaf) =>
+                              case nth_opt (state_ids_of (#fields proof)) flat_pos of
+                                  NONE => (NONE, "no worker state before step " ^ #path leaf)
+                                | SOME state_id =>
+                                    (SOME {state = state_id, theorem = theorem,
+                                           leaf = leaf, line = line}, "")
+                end
+        end
+
+(* --- hol_state_at and hol_try ------------------------------------------- *)
+
+fun step_json (leaf : HolbuildMcpFileStates.leaf) =
+  JSON.OBJECT [("index", JSON.INT (IntInf.fromInt (#index leaf))),
+               ("path", JSON.STRING (#path leaf)),
+               ("text", JSON.STRING (#text leaf))]
+
+fun state_at_tool args =
+  case (string_arg args "file", int_arg args "line") of
+      (NONE, _) => error_result "hol_state_at needs a file"
+    | (_, NONE) => error_result "hol_state_at needs a line"
+    | (SOME file, SOME line) =>
+        let val path = canonical_path file in
+          if not (OS.FileSys.access (path, [OS.FileSys.A_READ])) then
+            error_result ("no script at " ^ path)
+          else
+            let
+              val text = read_text path
+              val hash = HolbuildHash.string_sha256 text
+              val col = int_arg args "col"
+              val all_goals =
+                (case Json.find "all_goals" [args] of
+                     SOME (JSON.BOOL b) => b
+                   | _ => false)
+              val (found, message) = find_step_for_line path text hash line col
+            in
+              case found of
+                  NONE => error_result message
+                | SOME {state = state_id, theorem, leaf, ...} =>
+                    let val (session_opt, session_message) = file_session path in
+                      case session_opt of
+                          NONE => error_result session_message
+                        | SOME {channel, ...} =>
+                            let
+                              val request = JSON.OBJECT [("id", JSON.STRING "state_at"),
+                                                         ("op", JSON.STRING "goals"),
+                                                         ("state", JSON.STRING state_id)]
+                              val answer = ask_worker (channel, request, worker_limits ())
+                            in
+                              if not (#ok answer) then
+                                error_result (#kind answer ^ ": " ^ #message answer)
+                              else
+                                let
+                                  val goals =
+                                    (case Json.find "goals" [#value answer] of
+                                         SOME (JSON.ARRAY items) => items
+                                       | _ => [])
+                                  val shown = if all_goals then goals
+                                              else (case goals of g :: _ => [g] | [] => [])
+                                  val limited = HolbuildMcpOutputLimit.goals
+                                                  (#max_output_chars (!effective_config)) shown
+                                  val limited_fields =
+                                    (case limited of
+                                         JSON.OBJECT fields => fields
+                                       | _ => [("goals", JSON.ARRAY []), ("cut", JSON.BOOL true)])
+                                  val base =
+                                    [("file_hash", JSON.STRING hash),
+                                     ("text_hash", JSON.STRING hash),
+                                     ("start", start_json ()),
+                                     ("theorem", JSON.STRING theorem),
+                                     ("theorem_name", JSON.STRING theorem),
+                                     ("line", JSON.INT (IntInf.fromInt line)),
+                                     ("step", step_json leaf)]
+                                in
+                                  text_result (Json.encode (JSON.OBJECT (limited_fields @ base)))
+                                end
+                            end
+                    end
+            end
+        end
+
+fun tactics_arg args =
+  case Json.find "tactics" [args] of
+      SOME (JSON.ARRAY items) =>
+        if length items < 1 orelse length items > 8 then NONE
+        else if List.exists (fn JSON.STRING s => size s = 0 | _ => true) items then NONE
+        else SOME (List.map (fn JSON.STRING s => s | _ => "") items)
+    | _ => NONE
+
+val tactics_error = "hol_try needs tactics: an array of 1 to 8 non-empty strings"
+
+(* Cut one try result's goals to a share of max_output_chars, keeping goals an
+   array and marking the result with cut: true when its goals were cut. *)
+fun limit_try_result budget result =
+  case result of
+      JSON.OBJECT fields =>
+        let
+          val goal_values =
+            (case List.find (fn (key, _) => key = "goals") fields of
+                 SOME (_, JSON.ARRAY items) => items
+               | _ => [])
+          val limited = HolbuildMcpOutputLimit.goals budget goal_values
+          val (new_goals, cut) =
+            case limited of
+                JSON.OBJECT lf =>
+                  ((case List.find (fn (key, _) => key = "goals") lf of
+                        SOME (_, JSON.ARRAY items) => items
+                      | _ => []),
+                   (case List.find (fn (key, _) => key = "cut") lf of
+                        SOME (_, JSON.BOOL b) => b
+                      | _ => true))
+              | _ => ([], true)
+          val fields' = List.map (fn (key, value) =>
+                             if key = "goals" then (key, JSON.ARRAY new_goals)
+                             else (key, value)) fields
+        in
+          if cut then JSON.OBJECT (fields' @ [("cut", JSON.BOOL true)])
+          else JSON.OBJECT fields'
+        end
+    | other => other
+
+fun try_tool args =
+  case (string_arg args "file", int_arg args "line") of
+      (NONE, _) => error_result "hol_try needs a file"
+    | (_, NONE) => error_result "hol_try needs a line"
+    | (SOME file, SOME line) =>
+        (case tactics_arg args of
+             NONE => error_result tactics_error
+           | SOME tactics =>
+               let val path = canonical_path file in
+                 if not (OS.FileSys.access (path, [OS.FileSys.A_READ])) then
+                   error_result ("no script at " ^ path)
+                 else
+                   let
+                     val text = read_text path
+                     val hash = HolbuildHash.string_sha256 text
+                     val col = int_arg args "col"
+                     val (found, message) = find_step_for_line path text hash line col
+                   in
+                     case found of
+                         NONE => error_result message
+                       | SOME {state = state_id, theorem, leaf, ...} =>
+                           let val (session_opt, session_message) = file_session path in
+                             case session_opt of
+                                 NONE => error_result session_message
+                               | SOME {channel, ...} =>
+                                   let
+                                     val request = with_timeout args
+                                       (JSON.OBJECT [("id", JSON.STRING "try"),
+                                                     ("op", JSON.STRING "try_tactics"),
+                                                     ("state", JSON.STRING state_id),
+                                                     ("tactics", JSON.ARRAY (List.map JSON.STRING tactics))])
+                                     val answer = ask_worker (channel, request, worker_limits ())
+                                   in
+                                     if not (#ok answer) then
+                                       error_result (#kind answer ^ ": " ^ #message answer)
+                                     else
+                                       case Json.find "results" [#value answer] of
+                                           SOME (JSON.ARRAY results) =>
+                                             let
+                                               val budget = #max_output_chars (!effective_config)
+                                               val share = Int.max (1, budget div Int.max (1, length results))
+                                               val limited = List.map (limit_try_result share) results
+                                               val base =
+                                                 [("file_hash", JSON.STRING hash),
+                                                  ("text_hash", JSON.STRING hash),
+                                                  ("start", start_json ()),
+                                                  ("theorem", JSON.STRING theorem),
+                                                  ("line", JSON.INT (IntInf.fromInt line)),
+                                                  ("step", step_json leaf)]
+                                             in
+                                               text_result (Json.encode
+                                                 (JSON.OBJECT (("results", JSON.ARRAY limited) :: base)))
+                                             end
+                                         | _ => error_result "try_tactics answered no results"
+                                   end
+                           end
+                   end
+               end)
+
 (* --- the tool table ----------------------------------------------------- *)
 
 fun schema properties required =
@@ -840,6 +1156,19 @@ val tools =
                    ("timeout_ms", property "integer" "stop each tactic after this many ms")]) ["file", "theorem"],
    tool "hol_file_status" "The theorems a script declares and whether their last check is still valid for its current text."
      (JSON.OBJECT [("file", property "string" "path to the script")]) ["file"],
+   tool "hol_state_at" "The goals before the proof plan's step at a script line: all goals when all_goals is true, otherwise the first goal only; goals are cut to max_output_chars with cut: true. Answers file_hash, text_hash, start, theorem, line and step; runs and caches the theorem's check when needed."
+     (JSON.OBJECT [("file", property "string" "path to the script"),
+                   ("line", property "integer" "1-based line number in the script"),
+                   ("col", property "integer" "1-based column on the line (default: the line's first non-space character)"),
+                   ("all_goals", property "boolean" "return every goal instead of only the first")]) ["file", "line"],
+   tool "hol_try" "Try 1 to 8 tactics from the state before the proof plan's step at a script line, each under its own limit; answers results in the same order with tactic, result, goals, error and ms, plus file_hash, text_hash, start, theorem, line and step."
+     (JSON.OBJECT [("file", property "string" "path to the script"),
+                   ("line", property "integer" "1-based line number in the script"),
+                   ("col", property "integer" "1-based column on the line (default: the line's first non-space character)"),
+                   ("tactics", JSON.OBJECT [("type", JSON.STRING "array"),
+                                            ("items", property "string" "tactic text"),
+                                            ("description", JSON.STRING "1 to 8 non-empty tactic strings")]),
+                   ("timeout_ms", property "integer" "stop each tactic after this many ms")]) ["file", "line", "tactics"],
    tool "hol_outline" "The script's declarations in order: kind, name, statement, and the byte range of each proof body (marked when it is a cheat)."
      (JSON.OBJECT [("session", property "string" "session")]) ["session"],
    tool "hol_write_proof" "Verify a proof text against the statement the script declares for a theorem, then write it into that theorem's body and nothing else. Answers verified_in_session, or stale if the file changed since the session read it. Only a build verdict makes it part of the theory."
@@ -934,6 +1263,8 @@ fun call_tool args =
       | "hol_prove" => prove_tool arguments
       | "hol_check" => file_check_tool arguments
       | "hol_file_status" => file_status_tool arguments
+      | "hol_state_at" => state_at_tool arguments
+      | "hol_try" => try_tool arguments
       | "hol_outline" => outline_tool arguments
       | "hol_write_proof" => write_proof_tool arguments
       | "hol_search" => search_tool arguments
