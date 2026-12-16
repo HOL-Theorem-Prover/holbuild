@@ -664,6 +664,142 @@ fun release_tool args =
                                                         ("released", JSON.BOOL true)]))
                end)
 
+(* --- file tools: hol_check and hol_file_status -------------------------- *)
+
+fun canonical_path path =
+  let val absolute = if OS.Path.isAbsolute path then path
+                     else OS.Path.concat (OS.FileSys.getDir (), path)
+  in (OS.FileSys.realPath absolute) handle _ => absolute end
+
+fun result_error_text result =
+  case Json.find "content" [result] of
+      SOME (JSON.ARRAY (JSON.OBJECT fields :: _)) =>
+        (case List.find (fn (key, _) => key = "text") fields of
+             SOME (_, JSON.STRING text) => text
+           | _ => "the worker session could not be started")
+    | _ => "the worker session could not be started"
+
+fun file_session path : session option * string =
+  let
+    val canonical = canonical_path path
+    val existing =
+      List.find (fn (s : session) => canonical_path (#script s) = canonical) (!sessions)
+  in
+    case existing of
+        SOME s => (SOME s, "")
+      | NONE =>
+          let val result = open_session (JSON.OBJECT [("script", JSON.STRING canonical)])
+          in
+            case Json.find "isError" [result] of
+                SOME (JSON.BOOL true) => (NONE, result_error_text result)
+              | _ => (case !sessions of
+                          s :: _ => (SOME s, "")
+                        | [] => (NONE, "the worker session was lost"))
+          end
+  end
+
+fun object_fields (JSON.OBJECT fields) =
+      List.filter (fn (key, _) => key <> "id" andalso key <> "ok") fields
+  | object_fields _ = []
+
+fun start_json () =
+  JSON.OBJECT [("kind", JSON.STRING "theory"), ("cheated", JSON.ARRAY [])]
+
+fun meta_fields (hash, cached_steps) =
+  [("file_hash", JSON.STRING hash), ("text_hash", JSON.STRING hash),
+   ("start", start_json ()),
+   ("cached_steps", JSON.INT (IntInf.fromInt cached_steps))]
+
+fun file_check_tool args =
+  case (string_arg args "file", string_arg args "theorem") of
+      (NONE, _) => error_result "hol_check needs a file"
+    | (_, NONE) => error_result "hol_check needs a theorem"
+    | (SOME file, SOME theorem) =>
+        let val path = canonical_path file in
+          if not (OS.FileSys.access (path, [OS.FileSys.A_READ])) then
+            error_result ("no script at " ^ path)
+          else
+            let
+              val text = read_text path
+              val hash = HolbuildHash.string_sha256 text
+              val planned =
+                (case plan_for {file = path, theorem = theorem} of
+                     SOME p => (SOME p, "")
+                   | NONE => (NONE, ""))
+                handle e => (NONE, General.exnMessage e)
+            in
+              case planned of
+                  (NONE, "") => error_result ("no plan for theorem " ^ theorem ^ " in file " ^ path)
+                | (NONE, message) => error_result message
+                | (SOME ({theorem = name, statement, tactic_start, steps} : plan), _) =>
+                    let
+                      val leaves = HolbuildMcpFileStates.flatten {tactic_start = tactic_start, steps = steps}
+                      val looked = HolbuildMcpFileStates.lookup {file = path, theorem = name, text = text, leaves = leaves}
+                      fun answer_result fields cached =
+                        text_result (Json.encode (JSON.OBJECT (fields @ meta_fields (hash, cached))))
+                    in
+                      case #answer looked of
+                          SOME fields => answer_result fields (#cached_steps looked)
+                        | NONE =>
+                            let val (session_opt, message) = file_session path in
+                              case session_opt of
+                                  NONE => error_result message
+                                | SOME {channel, ...} =>
+                                    let
+                                      val plan_tree = HolbuildMcpFileStates.plan_json {tactic_start = tactic_start, steps = steps}
+                                      val request = with_timeout args
+                                        (JSON.OBJECT [("id", JSON.STRING "check"),
+                                                      ("op", JSON.STRING "run_proof"),
+                                                      ("theorem", JSON.STRING name),
+                                                      ("statement", JSON.STRING statement),
+                                                      ("plan", plan_tree)])
+                                      val answer = ask_worker (channel, request, worker_limits ())
+                                    in
+                                      if #ok answer then
+                                        let
+                                          val fields = object_fields (#value answer)
+                                          val _ = HolbuildMcpFileStates.store
+                                            {file = path, theorem = name, file_hash = hash,
+                                             text_hash = hash, text = text, leaves = leaves,
+                                             fields = fields}
+                                        in answer_result fields (#cached_steps looked) end
+                                      else error_result (#kind answer ^ ": " ^ #message answer)
+                                    end
+                            end
+                    end
+            end
+        end
+
+fun file_status_tool args =
+  case string_arg args "file" of
+      NONE => error_result "hol_file_status needs a file"
+    | SOME file =>
+        let val path = canonical_path file in
+          if not (OS.FileSys.access (path, [OS.FileSys.A_READ])) then
+            error_result ("no script at " ^ path)
+          else
+            let
+              val text = read_text path
+              val hash = HolbuildHash.string_sha256 text
+              val declarations =
+                (HolbuildMcpScript.outline text handle HolbuildMcpScript.Error _ => [])
+              fun is_theorem ({kind, ...} : HolbuildMcpScript.declaration) =
+                kind = "Theorem" orelse kind = "Triviality"
+              fun theorem_json ({name, ...} : HolbuildMcpScript.declaration) =
+                let val status = case HolbuildMcpFileStates.status_of
+                                           {file = path, theorem = name, file_hash = hash} of
+                                     SOME s => s
+                                   | NONE => "not_checked"
+                in JSON.OBJECT [("name", JSON.STRING name),
+                                ("status", JSON.STRING status)] end
+            in
+              text_result (Json.encode (JSON.OBJECT
+                [("theorems", JSON.ARRAY (List.map theorem_json (List.filter is_theorem declarations))),
+                 ("file_hash", JSON.STRING hash), ("text_hash", JSON.STRING hash),
+                 ("start", start_json ())]))
+            end
+        end
+
 (* --- the tool table ----------------------------------------------------- *)
 
 fun schema properties required =
@@ -698,6 +834,12 @@ val tools =
    tool "hol_prove" "Check a state with no goals against the kernel, and report the theorem's statement, hypotheses and oracles."
      (JSON.OBJECT [("session", property "string" "session"),
                    ("state", property "string" "state")]) ["session", "state"],
+   tool "hol_check" "Check a script theorem against the analyser's proof plan, from the script text itself; answers proved, failed or has_cheat with per-step timings and a content-keyed cache (cached_steps)."
+     (JSON.OBJECT [("file", property "string" "path to the script"),
+                   ("theorem", property "string" "theorem name"),
+                   ("timeout_ms", property "integer" "stop each tactic after this many ms")]) ["file", "theorem"],
+   tool "hol_file_status" "The theorems a script declares and whether their last check is still valid for its current text."
+     (JSON.OBJECT [("file", property "string" "path to the script")]) ["file"],
    tool "hol_outline" "The script's declarations in order: kind, name, statement, and the byte range of each proof body (marked when it is a cheat)."
      (JSON.OBJECT [("session", property "string" "session")]) ["session"],
    tool "hol_write_proof" "Verify a proof text against the statement the script declares for a theorem, then write it into that theorem's body and nothing else. Answers verified_in_session, or stale if the file changed since the session read it. Only a build verdict makes it part of the theory."
@@ -790,6 +932,8 @@ fun call_tool args =
       | "hol_proof_state" => proof_state_tool arguments
       | "hol_apply_tactic" => apply_tool arguments
       | "hol_prove" => prove_tool arguments
+      | "hol_check" => file_check_tool arguments
+      | "hol_file_status" => file_status_tool arguments
       | "hol_outline" => outline_tool arguments
       | "hol_write_proof" => write_proof_tool arguments
       | "hol_search" => search_tool arguments

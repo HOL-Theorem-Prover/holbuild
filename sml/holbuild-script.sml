@@ -185,6 +185,7 @@ use "sml/mcp/output_limit.sml";
 use "sml/mcp_process.sml";
 use "sml/mcp_script.sml";
 use "sml/mcp_jobs.sml";
+use "sml/mcp/file_states.sml";
 use "sml/mcp_supervisor.sml";
 use "sml/cli/help.sml";
 use "sml/cli/mcp.sml";
