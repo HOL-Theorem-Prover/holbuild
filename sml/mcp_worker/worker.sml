@@ -668,25 +668,29 @@ fun run_proof_plan id request plan_items =
         let
           val full = front @ tail
           val {index, path, text} = st
-          val (state_id, _) = new_state (proof_statement (), full, validation)
+          (* Inside a select block the step applies only to the focused
+             goals (front); at top level it applies to all goals. Reports
+             and states record exactly the goals the step was applied to,
+             matching a build's failing-step report. *)
+          val goals_to_apply = if focused then front else full
+          val (state_id, _) = new_state (proof_statement (), goals_to_apply, validation)
           val _ = state_ids := (!state_ids) @ [state_id]
           val _ = last_leaf := SOME st
         in
           if is_cheat_text text then
             (reports := (!reports) @ [{index = index, ms = 0, goals_after = List.length full}];
-             cheats := (!cheats) @ [(path, full)];
+             cheats := (!cheats) @ [(path, goals_to_apply)];
              raise PlanStopped)
           else
             case compile_tactic_thunk text of
                 NONE =>
                   let val error = "the tactic did not compile: " ^ text
                       val _ = reports := (!reports) @ [{index = index, ms = 0, goals_after = List.length full}]
-                  in raise PlanFailed {index = index, path = path, error = error, goals = full} end
+                  in raise PlanFailed {index = index, path = path, error = error, goals = goals_to_apply} end
               | SOME make =>
                   let
                     val failure_ref : string option ref = ref NONE
                     val t0 = Time.now ()
-                    val goals_to_apply = if focused then front else full
                     val outcome =
                       (SOME (within limit (fn () =>
                                let val tactic = make ()
@@ -709,7 +713,7 @@ fun run_proof_plan id request plan_items =
                                               SOME m => m
                                             | NONE => "the step failed: " ^ text
                               val _ = reports := (!reports) @ [{index = index, ms = ms, goals_after = List.length full}]
-                          in raise PlanFailed {index = index, path = path, error = error, goals = full} end
+                          in raise PlanFailed {index = index, path = path, error = error, goals = goals_to_apply} end
                       | SOME (subgoals, validate_front) =>
                           let
                             val tail' = if focused then tail else []
@@ -758,7 +762,7 @@ fun run_proof_plan id request plan_items =
                   else
                     raise PlanFailed {index = index, path = path,
                                       error = "selected goals were not solved: " ^ path,
-                                      goals = (#front inner1) @ (#tail inner1)}
+                                      goals = #front inner1}
               | _ =>
                   {front = (#front inner1) @ rest_front, tail = #tail ctx,
                    validation = #validation inner1} : plan_context
@@ -773,8 +777,24 @@ fun run_proof_plan id request plan_items =
                 {front = [([], statement)], tail = [], validation = fn [th] => th}
             in
               ((let val final = exec_nodes false initial nodes in
+                  (* A closed plan is proved only after applying the full
+                     validation chain, which runs HOL's kernel over the
+                     whole proof; its failure is a failed proof, not a
+                     proved one. *)
                   if null ((#front final) @ (#tail final)) then
-                    finish "proved" NONE
+                    ((let val _ = (#validation final) [] in finish "proved" NONE end)
+                     handle e =>
+                       let
+                         val (index, path) =
+                           case !last_leaf of
+                               SOME st => (#index st, #path st)
+                             | NONE => (~1, "")
+                         val msg = let val m = General.exnMessage e
+                                   in if m = "" then General.exnName e else m end
+                         val failure =
+                           {index = index, path = path,
+                            error = "kernel check failed: " ^ msg, goals = []}
+                       in finish "failed" (SOME failure) end)
                   else
                     let
                       val full = (#front final) @ (#tail final)
@@ -839,7 +859,19 @@ fun run_proof id request =
               case todo of
                   [] =>
                     if null goals then
-                      finish "proved" reports NONE cheats state_ids
+                      ((let val _ = validation [] in finish "proved" reports NONE cheats state_ids end)
+                       handle e =>
+                         let
+                           val msg = let val m = General.exnMessage e
+                                     in if m = "" then General.exnName e else m end
+                           val (index, path) =
+                             case rev steps of
+                                 (st : proof_step) :: _ => (#index st, #path st)
+                               | [] => (~1, "")
+                           val failure =
+                             {index = index, path = path,
+                              error = "kernel check failed: " ^ msg, goals = []}
+                         in finish "failed" reports (SOME failure) cheats state_ids end)
                     else
                       finish "failed" reports (SOME (last_step_message steps goals)) cheats state_ids
                 | (st : proof_step) :: rest =>
