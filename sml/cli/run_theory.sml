@@ -22,7 +22,7 @@ local
   structure Keys = HolbuildActionAuxKeys
   structure Checked = HolbuildBuildExecSharedCheckpoints.Checked
   structure Shared = HolbuildBuildExecSharedCheckpoints
-  structure Call = HolbuildCallWorker
+  structure SavedPoint = HolbuildSavedPoint
   structure Toolchain = HolbuildToolchain
   structure Path = OS.Path
 
@@ -31,12 +31,6 @@ local
   type request = {target : string, key : string, control_fd : int option, late : string list,
                   tool_cache : string option, scratch : string list,
                   checkpoint_target : bool, flags : string list, operation : operation}
-
-  fun fd name text =
-    case (Int.fromString text handle Overflow => NONE) of
-        SOME n => if HolbuildVersion.all_digits text andalso n <= 2147483647 then n
-                  else raise Options.Error ("invalid " ^ name)
-      | NONE => raise Options.Error ("invalid " ^ name)
 
   fun required name value =
     case value of SOME text => text | NONE => raise Options.Error ("run-theory requires " ^ name)
@@ -59,7 +53,7 @@ local
         case (name, value) of
             ("--target", _) => path name (fn text => (target := SOME text; flags))
           | ("--input-key", _) => path name (fn text => (key := SOME text; flags))
-          | ("--control-fd", _) => path name (fn text => (control_fd := SOME (fd name text); flags))
+          | ("--control-fd", _) => path name (fn text => (control_fd := SOME (Wire.parse_fd name text); flags))
           | ("--late-parent", _) => path name (fn text => (late := text :: !late; flags))
           | ("--tool-cache-dir", _) => path name (fn text => (tool_cache := SOME text; flags))
           | ("--scratch-input", _) => path name (fn text => (scratch := text :: !scratch; flags))
@@ -90,7 +84,7 @@ local
           | (SOME handle_text, SOME filename) =>
               let
                 val _ = if isSome edit_base then raise Options.Error "--edit-base-sha cannot be used with --probe-point" else ()
-                val point = HolbuildCallRequest.parse_point handle_text
+                val point = HolbuildCallRequest.probe_point handle_text
                   handle HolbuildCallRequest.Error msg => raise Options.Error msg
                 val script = OS.FileSys.fullPath filename
                   handle OS.SysErr _ => raise Options.Error ("unreadable --probe-script " ^ HolbuildHash.quote filename)
@@ -434,6 +428,7 @@ local
           val heap_key = Proof.dependency_context_key project toolchain_key plan keys node
           val action = Actions.theory_action root plan keys toolchain_key heap_key node
           fun unavailable msg = raise Failure.ActionFailed (Failure.ToolchainFailure, msg)
+          fun check_probe () = (check (); if !interrupted then raise Control.Cancelled else ())
           val _ =
             if #runtime point <> Proof.runtime_identity () orelse #deps point <> heap_key orelse
                #file point <> HolbuildHash.file_sha256 (#source_file action)
@@ -495,8 +490,8 @@ local
               (launch () handle e => (cleanup (); raise e)) before cleanup ()
             end
         in
-          Call.with_saved_point (fn () => (check (); if !interrupted then SOME Call.Interrupted else NONE)) point run
-          handle Call.Ended (Call.Unavailable msg) => unavailable msg
+          (SavedPoint.wait check_probe point; SavedPoint.with_state check_probe point run)
+          handle SavedPoint.Unavailable msg => unavailable msg
         end
       fun plain edit_base =
         let
@@ -844,12 +839,9 @@ fun run interrupted holdir maxheap jobs args =
     (* Dependencies come only from the checkout and the local cache. *)
     val _ = HolbuildOffline.enable ()
     val (event_fd, args) =
-      Options.split_value "--event-fd" "--event-fd requires N" (SOME o fd "--event-fd") NONE args
+      Options.split_value "--event-fd" "--event-fd requires N" (SOME o Wire.parse_fd "--event-fd") NONE args
     val event_fd = required "--event-fd" event_fd
-    val _ =
-      ((if event_fd = 2 orelse #2 (Posix.IO.getfl (Posix.FileSys.wordToFD (SysWord.fromInt event_fd))) = Posix.FileSys.O_RDONLY
-        then raise Options.Error "--event-fd must be writable and distinct from stderr" else ())
-       handle OS.SysErr _ => raise Options.Error "--event-fd is not open")
+    val _ = Wire.event_fd event_fd
     fun report emit classification detail code =
       (failed emit classification detail [] NONE; code)
     val code = (Wire.with_events event_fd (fn emit =>

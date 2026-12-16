@@ -8,7 +8,7 @@ structure HolbuildCallRequest : sig
      data : blob list, cores : int, limits : string, wall : Time.time option,
      invocation : string}
 
-  val parse_point : string -> point
+  val probe_point : string -> point
   val parse : string -> t
 end =
 struct
@@ -49,7 +49,7 @@ fun hash value =
   if HolbuildHash.valid_sha256 value then value
   else raise Error ("expected a SHA-256 digest, got: " ^ value)
 
-fun parse_point line =
+fun parse_point line expected =
   let
     val fields =
       case String.fields (fn c => c = #"\t") line of
@@ -60,7 +60,9 @@ fun parse_point line =
     val deps = hash (field "deps")
     val runtime = hash (field "runtime")
     val family = HolbuildBuildExecTheoryActions.probe_family_for_runtime runtime deps file
-    val _ = if field "family" = family then () else raise Error "invalid probe-point family"
+    val _ =
+      if Option.getOpt (Option.map (fn pair => pair = (file, deps)) expected, true) andalso field "family" = family then ()
+      else raise Error "the checked file or dependency identity does not match the saved point"
     val saved =
       case field "state" of
           "saved" => true
@@ -70,6 +72,8 @@ fun parse_point line =
     {family = family, reference = hash (field "point") ^ "." ^ hash (field "gen"), saved = saved,
      file = file, deps = deps, runtime = runtime}
   end
+
+fun probe_point line = parse_point line NONE
 
 fun blob text =
   case String.tokens Char.isSpace text of
@@ -115,14 +119,10 @@ fun parse text =
           val _ =
             if length names = length (HolbuildBuildExecBase.unique_strings names)
             then () else raise Error "call files must have distinct names"
-          val point = parse_point (field "handle")
-          val _ =
-            if #file point = hash (field "file") andalso #deps point = hash (field "deps") then ()
-            else raise Error "the checked file or dependency identity does not match the saved point"
           val invocation = field "invocation"
           val _ = if invocation = "" then raise Error "call invocation must be nonempty" else ()
         in
-          {point = point,
+          {point = parse_point (field "handle") (SOME (hash (field "file"), hash (field "deps"))),
            entry = entry (field "entry"), arguments = hash (field "arguments"),
            modules = modules, data = data,
            cores = natural "cores" (Option.getOpt (optional fields "cores", "1")),

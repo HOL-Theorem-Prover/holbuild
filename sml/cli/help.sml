@@ -26,6 +26,7 @@ fun show_global () = print
   \Inspection and advanced commands:\n\
   \  plan --json [TARGET ...]     Print a machine-readable theory plan\n\
   \  run-theory --target THEORY  Execute one planned theory locally\n\
+  \  run-script --context T     Execute a HOL script locally\n\
   \  execution-plan T:[KIND:]NAME Inspect proof-step execution plan\n\
   \  check SELECTOR ...          Check for cheats, oracles, axioms and hypotheses\n\
   \  call --request F --results F  Run a solver entry at a saved proof point\n\
@@ -172,6 +173,17 @@ fun command_text "build" =
     \  --retain-debug-artifacts\n\
     \  --emit-output-hashes\n\
     \  --warn-unreachable\n\
+    \      Report unused theory scripts in rooted packages on untargeted builds.\n\
+    \  --deny-unreachable\n\
+    \      Fail untargeted builds if the root package declares build roots and\n\
+    \      any of its theory scripts are unreachable. Dry runs check their plan.\n\
+    \  --library-warnings\n\
+    \      After a successful build, compile its selected consumer SML libraries\n\
+    \      in a fresh local HOL session, with warnings for unreferenced bindings\n\
+    \      and discarded non-unit expressions. Excludes theory scripts, generated\n\
+    \      sources and HOL sources. Warnings are informational and the pass writes\n\
+    \      no build artifacts or cache entries. A compile or load error fails it.\n\
+    \      Excludes --dry-run, --watch, --detach, --attach and --check-only.\n\
     \  --trknl\n\
     \  --tool-cache NAME\n\
     \      Give theory children HOLBUILD_TOOL_CACHE_DIR, a directory a tool keeps\n\
@@ -236,6 +248,16 @@ fun command_text "build" =
     \Use --probe-point HANDLE --probe-script FILE to run a script at a saved point.\n\
     \" ^ theory_run_options ^
     "See man holbuild for details.\n"
+  | command_text "run-script" =
+    "Usage:\n\
+    \  holbuild run-script --context THEORY --script FILE [--support FILE]...\n\
+    \    [--load NAME]... [--stage THEORY]... (--output NAME... | --streams)\n\
+    \    [--timeout SECONDS] [--held FILE] [--fetch-only] [--probe-point HANDLE]\n\
+    \    --cache-dir DIR --event-fd N [--control-fd M]\n\n\
+    \Run offline in the selected theory context using the local cache.\n\
+    \Write JSON events on N and optionally read cache readiness and cancellation on M.\n\
+    \Results go under .holbuild/run-output/PACKAGE/THEORY.\n\n\
+    \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
   | command_text "execution-plan" =
     "Usage:\n\
     \  holbuild [GLOBAL OPTIONS] execution-plan THEORY:NAME\n\
@@ -260,9 +282,9 @@ fun command_text "build" =
     \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
   | command_text "check" =
     "Usage:\n\
-    \  holbuild [GLOBAL OPTIONS] check THEORY[:THEOREM] [THEORY[:THEOREM] ...] [--remote-exec URL [--remote-only]]\n\
-    \  holbuild [GLOBAL OPTIONS] check --fingerprint THEORY [THEORY ...] [--remote-exec URL [--remote-only]]\n\
-    \  holbuild [GLOBAL OPTIONS] check --with-fingerprints THEORY[:THEOREM] [...] [--remote-exec URL [--remote-only]]\n\n\
+    \  holbuild [GLOBAL OPTIONS] check [--json] THEORY[:THEOREM] [THEORY[:THEOREM] ...] [--remote-exec URL [--remote-only]]\n\
+    \  holbuild [GLOBAL OPTIONS] check --fingerprint [--json] THEORY [THEORY ...] [--remote-exec URL [--remote-only]]\n\
+    \  holbuild [GLOBAL OPTIONS] check --with-fingerprints [--json] THEORY[:THEOREM] [...] [--remote-exec URL [--remote-only]]\n\n\
     \Build THEORY if needed, load it in HOL and check the tags and hypotheses of its stored\n\
     \theorems, or of THEOREM alone. Prints one line per theorem that depends on an\n\
     \oracle other than DISK_THM (cheat, for instance), per theorem with\n\
@@ -284,6 +306,8 @@ fun command_text "build" =
     \With --with-fingerprints, check the selectors and also print the fingerprint\n\
     \lines of their theories, in the same HOL session; the exit status is the\n\
     \check's.\n\n\
+    \With --json, report lines and fingerprints are JSON message events.\n\
+    \A final check_finished event carries the boolean ok.\n\n\
     \The build runs without proof steps or checkpoints, so it reuses theories\n\
     \built by build --skip-proof-steps and applies no step timeout. With\n\
     \--remote-exec URL [--remote-only], uncached theories are built on the\n\

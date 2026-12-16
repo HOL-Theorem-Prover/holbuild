@@ -57,7 +57,6 @@ from .hosts import (
     HostLease,
     HostObservation,
     HostTracker,
-    MemoryBlockedWorkers,
     RoomAdmission,
     revoked_room_ttl,
 )
@@ -4941,7 +4940,8 @@ class Coordinator:
         now = self.clock()
         self._forget_silent_hosts(now)
         warm, burst = self.hosts.quarantined_workers(lambda: now)
-        samples.append((now, self._burst_demand(counts, warm, burst)))
+        blocked = self.hosts.memory_blocked_workers(now, self.claiming.keys())
+        samples.append((now, self._burst_demand(counts, warm + blocked.warm, burst)))
         desired = self._held_burst_target(samples, now)
         hosts = [
             HostStatus(
@@ -5114,25 +5114,9 @@ class Coordinator:
                 await self._report_ready_starvation(conn, counts, now)
             self._forget_silent_hosts(now)
             warm, burst = self.hosts.quarantined_workers(lambda: now)
+            blocked = self.hosts.memory_blocked_workers(now, self.claiming.keys())
+            warm += blocked.warm
             demand = self._burst_demand(counts, warm, burst)
-            scale_cmd = self.settings.scale_cmd
-            blocked = (
-                self.hosts.memory_blocked_workers(now, self.claiming.keys())
-                if scale_cmd is not None
-                else MemoryBlockedWorkers()
-            )
-            claimable = (
-                counts.claimable_standard
-                or counts.claimable_high
-                or read.ready_calls
-                or (counts.ready_run and counts.running_run < self.settings.run_slots)
-            )
-            blocked_burst = blocked.burst if claimable else 0
-            shadow_demand = (
-                self._burst_demand(counts, warm + blocked.warm, burst + blocked_burst)
-                if blocked.warm or blocked_burst
-                else demand
-            )
             async with self.engine.begin() as conn:
                 await conn.execute(
                     sa.text(
@@ -5146,8 +5130,17 @@ class Coordinator:
                 )
                 samples = await self._burst_samples(conn, now)
             desired = self._held_burst_target(samples, now)
+            scale_cmd = self.settings.scale_cmd
             if scale_cmd is None:
                 return
+            claimable = (
+                counts.claimable_standard
+                or counts.claimable_high
+                or read.ready_calls
+                or (counts.ready_run and counts.running_run < self.settings.run_slots)
+            )
+            blocked_burst = blocked.burst if claimable else 0
+            shadow_demand = self._burst_demand(counts, warm, burst + blocked_burst) if blocked_burst else demand
             shadow = self._shadow_burst_target(samples, now, demand, shadow_demand)
             scaling_logger.info(
                 "would-target=%d target=%d candidate-demand=%d demand=%d blocked-warm=%d blocked-burst=%d ready-standard=%d",

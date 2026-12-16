@@ -731,10 +731,12 @@ Theory Gen
 fun holbuild_extra_outputs (_ : string list) = ();
 val () = holbuild_extra_outputs ["GenML.sml"];
 val () = let val out = TextIO.openOut "GenML.sml"
-         in TextIO.output (out, "structure GenML = struct val x = 42 end\n"); TextIO.closeOut out end;
+         in TextIO.output (out, "structure GenML = struct local val generatedUnused = 0 in val x = 42 end end\n"); TextIO.closeOut out end;
 SML
 cat > "$generated/src/UseLib.sml" <<SML
-structure UseLib = struct val y = GenML.x + 1 end
+structure UseLib = struct
+local val consumerUnused = 0 in val y = GenML.x + 1 end
+end
 SML
 : > "$state/requests.log"
 (cd "$generated" && "$HOLBUILD_BIN" --remote-cache "$remote_url" build --remote-exec "$coordinator" --detach UseLib) \
@@ -747,10 +749,12 @@ require_grep "build before the rest is planned; restoring from the cache" "$tmpd
 require_no_grep "^POST /v1/batches" "$state/requests.log"
 : > "$state/requests.log"
 require_no_grep "GenTheory built" "$tmpdir/generated-only.log"
-project=$generated run generated 0 build --remote-exec "$coordinator" --remote-only UseLib
+project=$generated run generated 0 build --remote-exec "$coordinator" --remote-only --library-warnings UseLib
 require_grep "remote execution: remote workers finished 1 of 1 theories" "$tmpdir/generated.log"
 require_grep "GenTheory restored from cache" "$tmpdir/generated.log"
 require_grep "UseLib built" "$tmpdir/generated.log"
+require_grep 'UseLib.sml:.*warning: Value identifier (consumerUnused) has not been referenced' "$tmpdir/generated.log"
+require_no_grep 'GenML.sml:.*warning:.*generatedUnused' "$tmpdir/generated.log"
 require_no_grep "GenTheory built" "$tmpdir/generated.log"
 gen_batch=$(batch_ids generated | head -n 1)
 rm "$generated/src/GenML.sml"

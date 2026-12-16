@@ -232,7 +232,7 @@ val run_hol_in_dir_to_file = launch_in_dir_to_file HolbuildHolSharedCache.note_h
 
 (* As run_in_dir_to_file, killing the child at the time DEADLINE () gives
    once the memory reservation is granted. *)
-fun run_captured_in_dir dir environment argv output stderr deadline =
+fun run_captured_in_dir token dir environment argv output stderr deadline =
   let
     val timed_out = ref false
     val status =
@@ -246,8 +246,8 @@ fun run_captured_in_dir dir environment argv output stderr deadline =
                         (fn run =>
                           let val shell = child_script environment NONE dir argv run output stderr
                           in case deadline of
-                                 SOME deadline => HolbuildProcessGroup.run_shell_inheriting_until lease (deadline ()) shell
-                               | NONE => {status = HolbuildProcessGroup.run_shell_inheriting lease shell,
+                                 SOME deadline => HolbuildProcessGroup.run_shell_inheriting_until_checked token lease (deadline ()) shell
+                               | NONE => {status = HolbuildProcessGroup.run_shell_inheriting_checked token lease (fn () => ()) shell,
                                           timed_out = false}
                           end)
                         #status
@@ -261,19 +261,19 @@ fun run_captured_in_dir dir environment argv output stderr deadline =
   end
 
 fun run_in_dir_to_file_by dir argv output deadline =
-  run_captured_in_dir dir [] argv output NONE (SOME deadline)
+  run_captured_in_dir NONE dir [] argv output NONE (SOME deadline)
 
 (* As run_in_dir_to_file, killing the child once it has run for LIMIT.  The
    clock starts once the memory reservation is granted. *)
 fun run_in_dir_to_file_until dir argv output limit =
   run_in_dir_to_file_by dir argv output (fn () => Time.+ (Time.now (), limit))
 
-fun run_tracked_in_dir dir environment argv {stdout, stderr, status_file, timeout} =
+fun run_tracked_in_dir_checked token dir environment argv {stdout, stderr, status_file, timeout} =
   let
     val launch = HolbuildRuntimePaths.executable_path () ::
                    "--internal-record-child-status" :: status_file :: argv
     val deadline = Option.map (fn limit => fn () => Time.+ (Time.now (), limit)) timeout
-    val {status, timed_out} = run_captured_in_dir dir environment launch stdout stderr deadline
+    val {status, timed_out} = run_captured_in_dir token dir environment launch stdout stderr deadline
     fun result status cpu peak =
       SOME {status = status, cpu_ms = valOf (LargeInt.fromString cpu), peak_mb = valOf (Int.fromString peak)}
     fun read_status () =
@@ -289,6 +289,8 @@ fun run_tracked_in_dir dir environment argv {stdout, stderr, status_file, timeou
     else if success status then read_status ()
     else raise Error ("could not run " ^ hd argv ^ " (see its log)")
   end
+
+val run_tracked_in_dir = run_tracked_in_dir_checked NONE
 
 val ensure_parent = HolbuildFileUtil.ensure_parent
 

@@ -50,7 +50,9 @@ fun check_before_toolchain args =
           else ()
   end
 
-fun split_flags args =
+datatype reachability = IgnoreUnreachable | WarnUnreachable | DenyUnreachable
+
+fun parse_flags build args =
   let
     val emit_output_hashes = ref false
     val allow_cache_timeout_discrepancy = ref false
@@ -85,7 +87,11 @@ fun split_flags args =
     val trace_steps = ref false
     val repl_on_failure = ref false
     val retain_debug_artifacts = ref false
-    val warn_unreachable = ref false
+    val reachability = ref IgnoreUnreachable
+    val library_warnings = ref false
+    fun set_reachability mode = (reachability := mode; Options.Consume ())
+    fun build_option name set =
+      if build then set () else raise Error (name ^ " is a build option")
     fun set_force level = (force := level; Options.Consume ())
     fun skip_proof_steps () = (proof_steps := false; Options.Consume ())
     fun parse () (name, value, arg) =
@@ -114,7 +120,13 @@ fun split_flags args =
             raise Error "--goalfrag-trace has been replaced by --trace-steps and does not take an argument"
         | ("--repl-on-failure", NONE) => Options.set_flag repl_on_failure
         | ("--retain-debug-artifacts", NONE) => Options.set_flag retain_debug_artifacts
-        | ("--warn-unreachable", NONE) => Options.set_flag warn_unreachable
+        | ("--warn-unreachable", NONE) =>
+            if !reachability = DenyUnreachable then Options.Consume ()
+            else set_reachability WarnUnreachable
+        | ("--deny-unreachable", NONE) =>
+            build_option name (fn () => set_reachability DenyUnreachable)
+        | ("--library-warnings", NONE) =>
+            build_option name (fn () => Options.set_flag library_warnings)
         | ("--trknl", NONE) => Options.Consume ()
         | ("--proof-scope", _) =>
             Options.ReadValue ("--proof-scope requires root or all", fn scope => proof_scope := proof_scope_value scope)
@@ -134,11 +146,14 @@ fun split_flags args =
       tactic_timeout = !tactic_timeout, tactic_timeout_set = !tactic_timeout_set,
       heavy_tactic_timeout = heavy_tactic_timeout, trace_steps = !trace_steps,
       repl_on_failure = !repl_on_failure, retain_debug_artifacts = !retain_debug_artifacts,
-      warn_unreachable = !warn_unreachable, emit_output_hashes = !emit_output_hashes,
+      reachability = !reachability, library_warnings = !library_warnings, emit_output_hashes = !emit_output_hashes,
       allow_cache_timeout_discrepancy = !allow_cache_timeout_discrepancy,
       promote_preload = false, check_only = !check_only,
       probes_may_follow = !probes_may_follow}, targets)
   end
+
+val split_flags = parse_flags false
+val split_build_flags = parse_flags true
 
 (* All prebuilds reuse entries without proof steps. Check moves large preloads out of
    the counted heap without keeping the checkpoints that session and heap commands use. *)
@@ -150,7 +165,7 @@ fun prebuild_request {for_check} targets =
     proof_scope = HolbuildTacticTimeoutPolicy.ProofRoot,
     tactic_timeout = NONE, tactic_timeout_set = false, heavy_tactic_timeout = NONE,
     trace_steps = false, repl_on_failure = false, retain_debug_artifacts = false,
-    warn_unreachable = false, emit_output_hashes = false,
+    reachability = IgnoreUnreachable, library_warnings = false, emit_output_hashes = false,
     allow_cache_timeout_discrepancy = false, promote_preload = for_check, check_only = false,
     probes_may_follow = false},
    targets)
