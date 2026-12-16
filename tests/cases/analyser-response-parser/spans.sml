@@ -1,14 +1,15 @@
 use "tests/lib/diagnostic-prerequisites.sml";
 use "sml/plan/theory_diagnostics.sml";
 use "sml/plan/theory_spans.sml";
+use "tests/lib/analyser-fixture.sml";
 
 structure P = HolbuildAnalysisProtocol
 fun assert message condition = if condition then () else raise Fail message
 val tmp = valOf (OS.Process.getEnv "ANALYSER_RESPONSE_TEST_TMP")
 fun response_path name = OS.Path.concat (tmp, name)
-val _ = HolbuildDependencies.set_analyser {path = response_path "analyser", identity = "test"}
+val _ = configure_test_analyser (response_path "analyser")
 fun span_response fields =
-  HolbuildFileUtil.write_text (response_path "span-response.txt")
+  HolbuildFileUtil.write_text (response_path "response.txt")
     (String.concatWith "\n" (map P.join
        [["version", P.protocol_version], ["ok"], ["begin-file", "1"],
         fields, ["end-file", "1"], ["end"]]) ^ "\n")
@@ -29,7 +30,7 @@ val _ = reject_invalid_in_local terminations
   ["termination", "marker", "marker", "1", "64", "64", "5", "20", "30",
    "50", "marker n = n", "truex", "simp []", "marker_ind", ""]
 
-val _ = OS.FileSys.remove (response_path "span-response.txt")
+val _ = OS.FileSys.remove (response_path "response.txt")
 val _ = (boundaries (); raise Fail "span failure accepted")
   handle HolbuildTheoryCheckpoints.Error text =>
     assert "span failure identifies the source and preserves analyser stderr"

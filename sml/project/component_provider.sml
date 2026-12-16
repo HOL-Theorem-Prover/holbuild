@@ -1,4 +1,41 @@
-structure HolbuildComponentProvider =
+structure HolbuildComponentProvider : sig
+  exception Error of string
+
+  datatype provider = LiveProvider
+  type project_components
+  type node_analysis
+  type analysis_state
+
+  val analyse:
+     analysis_state ->
+       {cache_path: string, source: HolbuildSourceIndex.source} ->
+         node_analysis
+  val analysis_dependencies: node_analysis -> HolbuildDependencies.t
+  val analysis_key: HolbuildSourceIndex.source -> string
+  val component_symbolic_facts:
+     project_components ->
+       HolbuildSourceIndex.source ->
+         HolbuildPackageComponent.symbolic_fact list
+  val ensure_extra_input:
+     analysis_state ->
+       HolbuildSourceIndex.source -> string -> string -> unit
+  val load:
+     provider ->
+       {discovery: HolbuildSourceIndex.discovery,
+         preparation: HolbuildPackagePrepare.t} -> project_components
+  val new_analysis_state: project_components -> analysis_state
+  val prefetch:
+     analysis_state ->
+       {cache_path: string, source: HolbuildSourceIndex.source} list ->
+         unit
+  val restored_analysis_state:
+     HolbuildPackagePrepare.t ->
+       (HolbuildSourceIndex.source * string * HolbuildDependencies.t) list
+         -> analysis_state
+  val runs_generators: analysis_state -> bool
+  val source_hash: analysis_state -> HolbuildSourceIndex.source -> string
+  val sources: project_components -> HolbuildSourceIndex.t
+end =
 struct
 
 exception Error of string

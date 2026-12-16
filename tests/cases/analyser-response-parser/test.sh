@@ -15,11 +15,11 @@ cat > "$tmpdir/analyser" <<'SH'
 #!/usr/bin/env bash
 while [[ $# -gt 1 && $1 != --response ]]; do shift; done
 [[ $1 == --response ]] || exit 2
-if [[ ! -f "$ANALYSER_RESPONSE_TEST_TMP/span-response.txt" ]]; then
+if [[ ! -f "$ANALYSER_RESPONSE_TEST_TMP/response.txt" ]]; then
   echo "missing span response" >&2
   exit 2
 fi
-cp "$ANALYSER_RESPONSE_TEST_TMP/span-response.txt" "$2"
+cp "$ANALYSER_RESPONSE_TEST_TMP/response.txt" "$2"
 SH
 chmod +x "$tmpdir/analyser"
 
@@ -36,13 +36,24 @@ val tmp =
 val _ = OS.FileSys.chDir root;
 use "tests/lib/analyser-prerequisites.sml";
 use "sml/project/dependencies.sml";
+use "tests/lib/analyser-fixture.sml";
 
 structure D = HolbuildDependencies
 structure P = HolbuildAnalysisProtocol
 
+val _ = configure_test_analyser (OS.Path.concat (tmp, "analyser"))
+
 fun parse_response path requested =
-  let val input = TextIO.openIn path
-  in D.parse_analyser_response (TextIO.inputAll input before TextIO.closeIn input) requested end
+  let
+    val response = OS.Path.concat (tmp, "response.txt")
+    val _ = if path = response then () else HolbuildFileUtil.write_text response (HolbuildFileUtil.read_text path)
+    fun request (id, source_path) =
+      {source_hash = HolbuildHash.string_sha256 (path ^ "\000" ^ source_path), source_path = source_path,
+       cache_path = OS.Path.concat (tmp, id ^ ".deps")}
+    val facts = D.prefetch_cached_with_hash (map request requested)
+  in
+    ListPair.mapEq (fn ((id, _), deps) => (id, valOf deps)) (requested, facts)
+  end
 
 fun fail message = (TextIO.output (TextIO.stdErr, message ^ "\n");
                     OS.Process.exit OS.Process.failure)
@@ -169,7 +180,7 @@ val _ =
 val _ = print "analyser response parser unit tests passed\n"
 SML
 
-ANALYSER_RESPONSE_TEST_TMP="$tmpdir" "${HOLBUILD_POLY:-poly}" -q --error-exit \
+HOLBUILD_CACHE="$tmpdir/unit-cache" ANALYSER_RESPONSE_TEST_TMP="$tmpdir" "${HOLBUILD_POLY:-poly}" -q --error-exit \
   < "$tmpdir/analyser-response-parser-test.sml" \
   > "$tmpdir/analyser-response-parser-test.log" 2>&1 || {
     cat "$tmpdir/analyser-response-parser-test.log" >&2
@@ -177,7 +188,7 @@ ANALYSER_RESPONSE_TEST_TMP="$tmpdir" "${HOLBUILD_POLY:-poly}" -q --error-exit \
   }
 grep -q "analyser response parser unit tests passed" "$tmpdir/analyser-response-parser-test.log"
 
-(cd "$HOLBUILD_ROOT" && ANALYSER_RESPONSE_TEST_TMP="$tmpdir" \
+(cd "$HOLBUILD_ROOT" && HOLBUILD_CACHE="$tmpdir/unit-cache" ANALYSER_RESPONSE_TEST_TMP="$tmpdir" \
   "${HOLBUILD_POLY:-poly}" -q --error-exit --script "$SCRIPT_DIR/spans.sml")
 
 project=$tmpdir/project

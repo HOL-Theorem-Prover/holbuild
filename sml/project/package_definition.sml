@@ -1,4 +1,66 @@
-structure HolbuildPackageDefinition =
+structure HolbuildPackageDefinition : sig
+  datatype heap_kind = HeapImage | ExecutableImage of {main : string}
+  datatype heap =
+    Heap of {name : string, output : string, objects : string list,
+             kind : heap_kind}
+  type root_tactic_timeout = {root : string, timeout : real option}
+  type theory_tactic_timeout = {source : string, timeout : real option}
+  datatype extra_input = ExtraInput of {path : string}
+  datatype action_policy =
+    ActionPolicy of
+      { logical : string,
+        deps : string list,
+        loads : string list,
+        extra_inputs : extra_input list,
+        impure : bool,
+        cache : bool,
+        always_reexecute : bool }
+  datatype generator =
+    Generator of
+      { name : string,
+        command : string list,
+        inputs : string list,
+        outputs : string list,
+        deps : string list }
+  datatype group =
+    Group of
+      { name : string,
+        includes : string list,
+        include_globs : string list,
+        excludes : string list,
+        exclude_globs : string list,
+        allow_empty : bool }
+  datatype dependency_source =
+      GitSource of {git : string, rev : string}
+    | FromSource of {from : string, path : string, manifest : string}
+  datatype dependency_role = PackageDependency | HolToolchainDependency
+  datatype dependency =
+    Dependency of
+      {name : string, source : dependency_source, role : dependency_role}
+  type t
+  type compatibility = {minimum_version : string option}
+  type parsed =
+    {definition : t, compatibility : compatibility,
+     tactic_timeout : real option option,
+     theory_tactic_timeouts : theory_tactic_timeout list,
+     install_dependencies_first : bool}
+
+  val action_dependency_policy_id: t -> string
+  val action_execution_policy_id: t -> string
+  val action_input_policy_id: t -> string
+  val canonical_id: t -> string
+  val content_id: t -> string
+  val dependencies: t -> dependency list
+  val dependency_definition_id: t -> string
+  val entrypoint_definition_id: t -> string
+  val generator_definition_id: t -> string
+  val manifest_parse_count: unit -> int
+  val metadata_id: t -> string
+  val parse_table: (string * TOMLvalue_dtype.value) list -> parsed
+  val runtime_definition_id: t -> string
+  val source_definition_id: t -> string
+  val valid_group_name: string -> bool
+end =
 struct
 
 open HolbuildManifestUtil

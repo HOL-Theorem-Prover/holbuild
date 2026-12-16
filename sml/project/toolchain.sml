@@ -1,4 +1,112 @@
-structure HolbuildToolchain =
+structure HolbuildToolchain : sig
+  exception Error of string
+
+  datatype kernel_variant = datatype HolbuildHolToolchainConfig.kernel_variant
+  type t = {holdir : string, maxheap : int option, kernel_variant : kernel_variant}
+
+  val action_toolchain_key: t -> (t -> string) -> string
+  val append_timing: string -> unit
+  val base_state : t -> string
+  val child_script:
+     string list ->
+       int option ->
+         string ->
+           CharVector.vector list ->
+             string list -> string -> string option -> string
+  val cleanup_active_children: unit -> unit
+  val command: string list -> string
+  val file_hash: string -> string
+  val hash_text: string -> string
+  val hol : t -> string
+  val hol_subcommand_argv: t -> string -> string list
+  val invocation_sml_file: HolbuildProject.t -> string -> string
+  val kernel_variant_name: kernel_variant -> string
+  val kernel_variant_tracing: kernel_variant -> bool
+  val load_path_dirs_under: string -> string list
+  val loadable_object_file: string -> bool
+  val oom_score_setup: int option -> string
+  val phase_line:
+     {finish: Time.time, name: string, start: Time.time, status: string} ->
+       string
+  val phase_line_milliseconds:
+     {fields: string list, ms: LargeInt.int, name: string, status: string}
+       -> string
+  val quote: string -> string
+  val run: string list -> OS.Process.status
+  val run_context_load_path_dirs:
+     HolbuildProject.t -> HolbuildProject.package list -> string list
+  val run_hol_in_dir_to_file:
+     string -> string list -> string -> OS.Process.status
+  val run_in_dir_to_file: string -> string list -> string -> OS.Process.status
+  val run_in_dir_to_file_by:
+     string ->
+       string list ->
+         string ->
+           (unit -> Time.time) -> {status: OS.Process.status, timed_out: bool}
+  val run_in_dir_to_file_until:
+     string ->
+       string list ->
+         string -> Time.time -> {status: OS.Process.status, timed_out: bool}
+  val run_interactive: string list -> OS.Process.status
+  val run_load_line: string -> string
+  val run_reserved: string list -> OS.Process.status
+  val run_reserved_combined:
+     string list -> (string -> 'a) -> OS.Process.status
+  val run_runtime_hash: unit -> string
+  val run_scored_in_dir_to_file_prepared:
+     bool ref option ->
+       ((unit -> unit) -> 'a) ->
+         (unit -> 'b) ->
+           string list ->
+             int option ->
+               string ->
+                 (unit -> string list) -> string -> OS.Process.status option
+  val run_tracked_in_dir:
+     string ->
+       string list ->
+         string list ->
+           {status_file: string,
+             stderr: string option,
+             stdout: string, timeout: Time.time option} ->
+             {cpu_ms: LargeInt.int,
+               peak_mb: int, status: Posix.Process.exit_status} option
+  val run_tracked_in_dir_checked:
+     bool ref option ->
+       string ->
+         string list ->
+           string list ->
+             {status_file: string,
+               stderr: string option,
+               stdout: string, timeout: Time.time option} ->
+               {cpu_ms: LargeInt.int,
+                 peak_mb: int, status: Posix.Process.exit_status} option
+  val runtime_files: string list
+  val runtime_line: unit -> string
+  val set_phase_observer : (string * Time.time * Time.time -> unit) -> unit
+  val set_timing_writer : (string * string -> unit) -> unit
+  val sml_list: string list -> string
+  val sml_string: string -> string
+  val success: OS.Process.status -> bool
+  val theory_run_argv: t -> string list
+  val time_phase: string -> (unit -> 'a) -> 'a
+  val timing_detail_at: int -> bool
+  val timing_log_path: unit -> string option
+  val toolchain_key: t -> string
+  val toolchain_key_with: (string -> string) -> t -> string
+  val with_run_context:
+     HolbuildProject.t ->
+       {ancestor_replay: {loads: string list, log: string} option,
+         from_loads: string list,
+         load_dirs: string list,
+         loads: string list, prelude_lines: string list} ->
+         (string -> 'a) -> 'a
+  val write_run_prelude:
+     string ->
+       {ancestor_replay: {loads: string list, log: string} option,
+         from_loads: string list,
+         load_dirs: string list,
+         loads: string list, prelude_lines: string list} -> unit
+end =
 struct
 
 structure Path = OS.Path
@@ -59,6 +167,8 @@ val timing_writer = ref (fn (path, entry) =>
   let val out = TextIO.openAppend path
   in TextIO.output(out, entry); TextIO.closeOut out end)
 
+fun set_timing_writer write = timing_writer := write
+
 fun append_timing entry =
   case timing_log_path () of
       NONE => ()
@@ -98,6 +208,7 @@ fun phase_line_milliseconds {name, status, ms, fields} =
       "ms=" ^ LargeInt.toString ms] @ map timing_field fields) ^ "\n"
 
 val phase_observer = ref (fn (_ : string, _ : Time.time, _ : Time.time) => ())
+fun set_phase_observer observe = phase_observer := observe
 
 fun phase_line {name, status, start, finish} =
   (!phase_observer (name, start, finish);

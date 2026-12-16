@@ -19,6 +19,7 @@ val analyser_source_files =
    "../temp_path.sml",
    "../hash.sml",
    "analysis_protocol.sml",
+   "../sml_dependency_scan.sml",
    "dependency_extract.sml",
    "theory_span_extract.sml",
    "../proof_ir_types.sml",

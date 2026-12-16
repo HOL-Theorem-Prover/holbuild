@@ -118,6 +118,7 @@ use "sml/core/file_lock.sml";
 use "sml/cache/git_cache.sml";
 use "sml/cache/cache_backend.sml";
 use "sml/analyser/analysis_protocol.sml";
+use "sml/sml_dependency_scan.sml";
 use "sml/cache/theory_cache_manifest.sml";
 use "sml/cache/fs_cache_backend.sml";
 use "sml/cache/cache_transfer.sml";

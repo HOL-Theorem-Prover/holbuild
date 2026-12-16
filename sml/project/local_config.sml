@@ -1,4 +1,25 @@
-structure HolbuildLocalConfig =
+structure HolbuildLocalConfig : sig
+  datatype override =
+      OverridePath of {name : string, path : string}
+    | OverrideGit of {name : string, git : string}
+  type gc_config = {auto : bool, cache_gb : int, project_builds : int}
+  datatype t =
+    LocalConfig of
+      { overrides : override list,
+        build_excludes : string list,
+        build_exclude_globs : string list,
+        build_jobs : int option,
+        build_tactic_timeout : real option option,
+        checkpoint_limit_gb : int option,
+        remote_cache_url : string option,
+        remote_cache_curl_config : string option,
+        gc : gc_config }
+
+  val default_gc: gc_config
+  val for_dependency: t -> t
+  val gc: t -> gc_config
+  val parse: string -> t
+end =
 struct
 
 structure Path = OS.Path

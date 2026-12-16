@@ -38,6 +38,7 @@ on:
       - sml/hash.sml
       - sml/proof_ir_types.sml
       - sml/proof_ir.sml
+      - sml/sml_dependency_scan.sml
       - sml/analyser/**
       - vendor/hol/**
       - tests/lib.sh

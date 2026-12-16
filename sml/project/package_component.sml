@@ -1,4 +1,29 @@
-structure HolbuildPackageComponent =
+structure HolbuildPackageComponent : sig
+  exception Error of string
+
+  datatype symbolic_reason =
+      DeclaredDependency
+    | DeclaredLoad
+    | SignatureCompanion
+    | DeclaredExtraInput
+  datatype symbolic_fact =
+      LogicalReference of
+        {from_node : string, logical_name : string, reason : symbolic_reason}
+    | InputReference of
+        {from_node : string, relative_path : string, reason : symbolic_reason}
+  type t
+  type instance =
+    { package : HolbuildProject.package,
+      component : t,
+      sources : HolbuildSourceIndex.source list }
+
+  val component_of: instance -> t
+  val make :
+    {inventory : HolbuildSourceIndex.package_inventory, package : HolbuildProject.package,
+     requires_live_preparation : bool} -> t
+  val package_of: instance -> HolbuildProject.package
+  val symbolic_facts: t -> symbolic_fact list
+end =
 struct
 
 exception Error of string

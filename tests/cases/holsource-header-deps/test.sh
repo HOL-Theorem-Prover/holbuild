@@ -48,14 +48,31 @@ QED
 val _ = export_theory();
 SML
 
-cat > "$tmpdir/header-boundary.sml" <<SML
-use "$HOLBUILD_ROOT/sml/analyser/dependency_extract.sml";
-val expected = ["sortingLib"];
-val actual = HolbuildAnalyserDependencyExtract.header_libs
-  "Theory C\\nLibs sortingLib\\n\\nexport_theory();\\n";
-val _ = if actual = expected then () else raise Fail "Libs leaked into SML body";
+cat > "$project/src/GapScript.sml" <<'SML'
+Theory Gap
+
+val _ = "a\
+  \";
+val _ = load "GapLib";
+val _ = load "Gap\
+  \Other";
+
+val _ = export_theory();
 SML
-"$HOLDIR/bin/hol" < "$tmpdir/header-boundary.sml" > "$tmpdir/header-boundary.log"
+printf 'structure GapLib = struct end\n' > "$project/src/GapLib.sml"
+printf 'structure GapOther = struct end\n' > "$project/src/GapOther.sml"
+(cd "$project" && "$HOLBUILD_BIN" build --dry-run GapTheory) > "$tmpdir/gap.log"
+require_grep 'project deps: .*GapLib.*GapOther' "$tmpdir/gap.log"
+require_grep '^load=GapLib$' "$project/.holbuild/obj/src/GapScript.uo.deps"
+gap_deps=$project/.holbuild/obj/src/GapScript.uo.deps
+require_grep '^load=GapOther$' "$gap_deps"
+sed 's/holbuild-hol-analyser-deps-v4/holbuild-hol-analyser-deps-v3/; s/^load=GapOther$/load=StaleDependency/' \
+  "$gap_deps" > "$tmpdir/stale.deps"
+mv "$tmpdir/stale.deps" "$gap_deps"
+(cd "$project" && HOLBUILD_PLAN_RECORD=off "$HOLBUILD_BIN" build --dry-run GapTheory) > "$tmpdir/gap-reextract.log"
+require_grep '^load=GapOther$' "$gap_deps"
+
+(cd "$HOLBUILD_ROOT" && "${HOLBUILD_POLY:-poly}" -q --error-exit --script "$SCRIPT_DIR/string-gaps.sml")
 
 (cd "$project" && "$HOLBUILD_BIN" build --dry-run ATheory) > "$tmpdir/dry.log"
 require_grep "external theories: .*arithmeticTheory" "$tmpdir/dry.log"

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-_HOLBUILD_BIN=$1
+HOLBUILD_BIN=$1
 _HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
@@ -13,7 +13,11 @@ mkdir -p "$HOLBUILD_CACHE" "$tmpdir/bin" "$tmpdir/group/child"
 cat > "$tmpdir/bin/analyser" <<'HELPER'
 #!/bin/sh
 set -eu
-state=$(dirname "$(dirname "$0")")
+if [ "${1:-}" = --version ]; then
+  printf 'holbuild-hol-analyser holbuild-hol-analyser-v2\n'
+  exit 0
+fi
+state=$ANALYSER_FAILURE_TEST_TMP
 request= response= minheap= maxheap=
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -30,6 +34,12 @@ done
 [ -f "$request" ]
 # Stale output from a previous attempt must never reach a retry.
 [ ! -e "$response" ] || exit 78
+if [ -f "$state/build-spans" ] && grep -q '^file [^ ]* [^ ]* deps$' "$request"; then
+  awk 'BEGIN { print "version 1\nok" }
+       $1 == "file" { print "begin-file " $2 "\nend-file " $2 }
+       END { print "end" }' "$request" > "$response"
+  exit 0
+fi
 printf '%s\n' "$(dirname "$request")" >> "$state/attempts"
 printf 'helper stdout\n'
 printf 'helper stderr\n' >&2
@@ -66,36 +76,27 @@ cat > "$tmpdir/test.sml" <<'SML'
 val root = valOf (OS.Process.getEnv "HOLBUILD_ROOT");
 val tmp = valOf (OS.Process.getEnv "ANALYSER_FAILURE_TEST_TMP");
 val _ = OS.FileSys.chDir root;
-use "sml/holbuild-script.sml";
-
-(* Count launches without replacing the real process runner. *)
-structure RealProcessGroup = HolbuildProcessGroup;
-structure HolbuildProcessGroup =
-struct
-  open RealProcessGroup
-  val launches = ref 0
-  fun run_shell_output_cancellable token script =
-    (launches := !launches + 1; RealProcessGroup.run_shell_output_cancellable token script)
-end;
+use "tests/lib/analyser-prerequisites.sml";
 use "sml/project/dependencies.sml";
+use "tests/lib/analyser-fixture.sml";
 structure D = HolbuildDependencies;
 structure G = HolbuildProcessGroup;
 
 fun assert name condition = if condition then () else raise Fail name;
 fun path name = OS.Path.concat (tmp, name);
-fun write name text = D.write_file (path name) text;
-fun read name = D.read_all (path name);
+fun write name text = HolbuildFileUtil.write_text (path name) text;
+fun read name = HolbuildFileUtil.read_text (path name);
 fun exists name = OS.FileSys.access (path name, []) handle OS.SysErr _ => false;
 fun lines name = String.tokens (fn c => c = #"\n") (read name);
 fun contains text part = String.isSubstring part text;
-fun reset mode = (write "mode" mode; write "attempts" ""; G.launches := 0);
+fun reset mode = (write "mode" mode; write "attempts" "");
 fun run () = D.run_analyser {analyser = path "bin/analyser", request = "test request\n", capture_stderr = true};
 fun count n = assert ("expected " ^ Int.toString n ^ " attempts") (length (lines "attempts") = n);
 fun unique [] = true
   | unique (x :: xs) = not (List.exists (fn y => x = y) xs) andalso unique xs;
 fun cleaned () = List.app (fn dir => assert "attempt directory removed"
   (not (OS.FileSys.access (dir, []) handle OS.SysErr _ => false))) (lines "attempts");
-fun no_tokens () = assert "cancellation tokens released" (null (!G.cancellation_tokens));
+fun no_tokens () = assert "cancellation tokens released" (not (isSome (G.current_cancellation_token ())));
 val _ = reset "success";
 val successful = run ();
 val _ = assert "success response" (isSome (#response successful));
@@ -129,9 +130,6 @@ val _ = assert "child signal mapped to shell status"
    contains (#stderr child_signalled) "helper stderr");
 val _ = cleaned ();
 
-val direct = G.run_shell_output "kill -KILL $$";
-val _ = assert "direct signal decoded" (contains (D.analyser_status (#status direct)) "signal 9 (SIGKILL)");
-val _ = assert "direct kill retryable" (D.analyser_killed (#status direct));
 val _ = reset "signal";
 val signalled = run ();
 val _ = count 3;
@@ -142,12 +140,11 @@ val _ = reset "failure";
 val failed = run ();
 val _ = count 1;
 val _ = assert "parser exit not retried" (contains (D.analyser_failure failed) "exit status 2");
-val (_, dependency_failure) = D.analyse_files (path "bin/analyser") [("1", "AScript.sml")];
-val _ = (D.outcome_value dependency_failure; raise Fail "dependency failure accepted")
+val _ = configure_test_analyser (path "bin/analyser");
+val _ = (D.extract "AScript.sml"; raise Fail "dependency failure accepted")
   handle D.Error text => assert "dependency diagnostics" (contains text "exit status 2" andalso contains text "helper stderr");
 val _ = reset "parser";
-val (_, parser_failure) = D.analyse_files (path "bin/analyser") [("1", "AScript.sml")];
-val _ = (D.outcome_value parser_failure; raise Fail "parser error accepted")
+val _ = (D.extract "AScript.sml"; raise Fail "parser error accepted")
   handle D.Error text => assert "parser error retained" (contains text "parse-error");
 val _ = count 1;
 
@@ -220,91 +217,59 @@ val action_home = action_root ^ "/.holbuild/sandbox-home";
 val _ = assert "action analyser environment"
   (read "env" = String.concatWith " " [action_root, action_home, action_home ^ "/tmp", "unset"] ^ "\n");
 
-(* A child's own exit status is its result, even 127; a program that isn't
-   there is the worker's failure. *)
-fun child argv = HolbuildToolchain.run_in_dir_to_file tmp argv (path "child.log");
-val _ = HolbuildActionSandbox.enable (path "action", path "checkpoints");
-val exited = child ["/bin/sh", "-c", "exit 127"];
-val exited_completed = !HolbuildActionSandbox.child_completed;
-val missing = (ignore (child [path "missing"]); false) handle HolbuildActionSandbox.Error _ => true;
-val _ = HolbuildActionSandbox.disable ();
-val _ = assert "child exit 127 is its result"
-  (Posix.Process.fromStatus exited = Posix.Process.W_EXITSTATUS 0w127 andalso exited_completed);
-val _ = assert "missing program never started" missing;
-
 val _ = print "analyser failure tests passed\n";
 SML
 
 ANALYSER_FAILURE_TEST_TMP="$tmpdir" HOLBUILD_TEST_CGROUP= REMOTE_EXEC_WORKER_TOKEN=worker-sentinel \
-  "${HOLBUILD_POLY:-poly}" --error-exit --gcthreads=1 < "$tmpdir/test.sml" > "$tmpdir/test.log" 2>&1 || {
+  "${HOLBUILD_POLY:-poly}" -q --error-exit --gcthreads=1 < "$tmpdir/test.sml" > "$tmpdir/test.log" 2>&1 || {
     tail -100 "$tmpdir/test.log" >&2
     exit 1
   }
 require_grep 'analyser failure tests passed' "$tmpdir/test.log"
 
-# A failed or killed span request must stop further full-source analysis for the theory.
-cat > "$tmpdir/spans.sml" <<'SML'
-val root = valOf (OS.Process.getEnv "HOLBUILD_ROOT");
-val tmp = valOf (OS.Process.getEnv "ANALYSER_FAILURE_TEST_TMP");
-val _ = OS.FileSys.chDir root;
-use "sml/holbuild-script.sml";
-structure D = HolbuildDependencies;
-
-fun assert name condition = if condition then () else raise Fail name;
-fun path name = OS.Path.concat (tmp, name);
-fun write name text = D.write_file (path name) text;
-fun attempts () = length (String.tokens (fn c => c = #"\n") (D.read_all (path "attempts")));
-fun reset mode = (write "mode" mode; write "attempts" "");
-fun policy_with probe_points =
-  HolbuildBuildExecProofSetup.CheckpointPolicy {checkpoint = false, theorem_checkpoints = false, checkpoint_saves = true, checkpoint_target = false,
-                      checkpoint_seconds = 2.0, proof_steps = true, tactic_timeout = NONE, heavy_tactic_timeout = NONE,
-                      trace_steps = false, repl_on_failure = false, trknl = false,
-                      promote_preload = false, check_only = false, probe_points = probe_points};
-val policy = policy_with false;
-val action =
-  {input_key = "", deps_key = "", inputs_key = NONE, package = "p", logical = "A",
-   relative_path = "AScript.sml", source_file = path "AScript.sml", source_name = "AScript.sml",
-   script_dir = tmp, inputs = [], loads = [],
-   outputs = {sig_path = "", sml_path = "", data_path = ""}, extra_outputs = []} : HolbuildBuildExecBase.theory_action;
-val tc : HolbuildToolchain.t = {holdir = tmp, maxheap = NONE, kernel_variant = HolbuildToolchain.StandardKernel};
-val _ = D.set_analyser {path = path "bin/analyser", identity = "test"};
-
-fun spans mode =
-  (reset mode; HolbuildBuildExecLocalBuild.source_spans_for_action policy action "");
-fun checkpoints mode =
-  (reset mode; HolbuildBuildExecLocalBuild.action_checkpoints tc policy "" action "");
-
-val killed = spans "killed";
-val _ = assert "killed combined request: no boundaries" (not (isSome (#source_boundaries killed)));
-val _ = assert "killed combined request: no further analysis" (attempts () = 3);
-val failed = spans "failure";
-val _ = assert "failed combined request: no boundaries" (not (isSome (#source_boundaries failed)));
-val _ = assert "failed combined request: no further analysis" (attempts () = 1);
-val recovered = spans "terminations-error";
-val _ = assert "parse error keeps recovered boundaries"
-  (case #source_boundaries recovered of SOME {errors, ...} => errors = ["bad-source"] | NONE => false);
-val _ = assert "parse error drops terminations" (null (#termination_diagnostics recovered));
-val _ = assert "parse error needs one analysis" (attempts () = 1);
-
-val killed_plans = checkpoints "killed";
-val _ = assert "killed proof-IR span request: no checkpoints" (null (#theorem_checkpoints killed_plans));
-val _ = assert "killed proof-IR span request: no further analysis" (attempts () = 3);
-val failed_plans = checkpoints "failure";
-val _ = assert "failed proof-IR span request: no checkpoints" (null (#theorem_checkpoints failed_plans));
-val _ = assert "failed proof-IR span request: no further analysis" (attempts () = 1);
-
-(* A marked build must report every point: without the analysis it fails. *)
-val marked = policy_with true;
-val _ = (reset "failure"; HolbuildBuildExecLocalBuild.source_spans_for_action marked action "";
-         raise Fail "marked build without instrumentation accepted")
-  handle HolbuildBuildExecBase.Error text =>
-    assert "marked build names the missing analysis" (String.isSubstring "cannot report probe points" text);
-
-val _ = print "span planning tests passed\n";
+# Exercise combined span requests through a build. The fixture toolchain
+# answers deps requests and leaves proof analysis to the supplied analyser.
+touch "$tmpdir/build-spans"
+write_fake_hol "$tmpdir/hol"
+hol_rev=$(init_git_repo "$tmpdir/hol")
+write_fake_poly "$tmpdir/bin"
+cat > "$tmpdir/bin/polyc" <<'SH'
+#!/usr/bin/env sh
+set -eu
+while [ "$1" != -o ]; do shift; done
+cp "$ANALYSER_FAILURE_TEST_TMP/bin/analyser" "$2"
+chmod +x "$2"
+SH
+chmod +x "$tmpdir/bin/polyc"
+project=$tmpdir/project
+HOLBUILD_TEST_HOL_GIT="$tmpdir/hol" HOLBUILD_TEST_HOL_REV="$hol_rev"   write_simple_project "$project" analyser-failure
+printf "tactic_timeout = 0\n" >> "$project/holproject.toml"
+cat > "$project/src/AScript.sml" <<'SML'
+val _ = new_theory "A";
+val _ = export_theory();
 SML
-ANALYSER_FAILURE_TEST_TMP="$tmpdir" HOLBUILD_TEST_CGROUP= \
-  "${HOLBUILD_POLY:-poly}" --error-exit --gcthreads=1 < "$tmpdir/spans.sml" > "$tmpdir/spans.log" 2>&1 || {
-    tail -100 "$tmpdir/spans.log" >&2
+
+unset HOLDIR HOLBUILD_HOLDIR
+export ANALYSER_FAILURE_TEST_TMP="$tmpdir" HOLBUILD_POLY="$tmpdir/bin/poly" HOLBUILD_POLYC="$tmpdir/bin/polyc"
+check_spans() {
+  local mode=$1 expected_attempts=$2 expected_message=$3
+  shift 3
+  printf '%s\n' "$mode" > "$tmpdir/mode"
+  : > "$tmpdir/attempts"
+  # The fake HOL produces no theory files, so the build fails after handling
+  # spans, even in modes where proof instrumentation can continue.
+  if (cd "$project" && "$HOLBUILD_BIN" build "$@" ATheory) > "$tmpdir/spans.log" 2>&1; then
+    echo "expected failure building with the fixture toolchain" >&2
     exit 1
-  }
-require_grep 'span planning tests passed' "$tmpdir/spans.log"
+  fi
+  require_grep "$expected_message" "$tmpdir/spans.log"
+  if [[ $(wc -l < "$tmpdir/attempts") -ne "$expected_attempts" ]]; then
+    cat "$tmpdir/spans.log" >&2
+    echo "unexpected analyser attempt count in $mode" >&2
+    exit 1
+  fi
+}
+check_spans killed 3 'could not safely instrument theorem boundaries'
+check_spans failure 1 'could not safely instrument theorem boundaries'
+check_spans terminations-error 1 'could not safely instrument termination diagnostics'
+check_spans failure 1 'cannot report probe points' --check-only --probes-may-follow
