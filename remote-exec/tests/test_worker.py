@@ -2851,6 +2851,7 @@ async def test_a_memory_refusal_releases_the_claim_to_a_healthy_worker(
                 def wait_after_refusal(timeout: float | None = None) -> bool:
                     waits.append(timeout)
                     if recover and len(waits) == 1:
+                        assert [request["ProtectionEnabled"] for request in server.protection] == [True, False]
                         host.available(40 * GIB)
                         return False
                     drain.stop.set()
@@ -2865,8 +2866,9 @@ async def test_a_memory_refusal_releases_the_claim_to_a_healthy_worker(
                     worker_patch.setattr(drain, "installed", contextlib.nullcontext)
                     worker_patch.setattr(drain.wake, "wait", wait_for_action_sample)
                     worker_patch.setattr(drain.stop, "wait", wait_after_refusal)
-                    clock = SimpleNamespace(monotonic=lambda: 1000.0 + tick)
+                    clock = SimpleNamespace(monotonic=lambda: 1000.0 + tick, sleep=time.sleep)
                     worker_patch.setattr(cli, "time", clock)
+                    worker_patch.setattr(client, "time", clock)
                     worker_patch.setattr(runner, "time", clock)
                     await asyncio.to_thread(cli.main)
 
