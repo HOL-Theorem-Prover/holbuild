@@ -944,7 +944,6 @@ fun run interrupted holdir maxheap jobs args =
     val code = (Wire.with_events event_fd (fn emit =>
       (let
          val request = parse args
-         val holdir = SOME (required "--holdir" holdir)
          val control_fd = #control_fd request
          val _ =
            if control_fd = SOME event_fd orelse control_fd = SOME 1 orelse control_fd = SOME 2 then

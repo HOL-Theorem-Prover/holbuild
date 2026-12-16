@@ -187,7 +187,7 @@ reject_plan "wrong:ParentFacts is not a loadable object" --load wrong:ParentFact
 reject_plan "MiddleTheory is not a loadable object" --load MiddleTheory
 
 key=$(cat "$tmp/parent-key")
-"$HOLBUILD_BIN" run-theory --cache-dir "$tmp/cache" --holdir "$managed_holdir" --skip-checkpoints \
+"$HOLBUILD_BIN" run-theory --cache-dir "$tmp/cache" --skip-checkpoints \
   --target ParentTheory --input-key "$key" --event-fd 1 > "$tmp/events" || { cat "$tmp/events" >&2; exit 1; }
 python3 - "$tmp" "$key" <<'PY'
 import hashlib
@@ -260,22 +260,28 @@ middle = keys["MiddleTheory"]
 parent_action = cache / "actions" / parent
 manifest = (parent_action / "manifest").read_bytes()
 
-def args(target, key, *extra):
+def args(target, key, *extra, selected_holdir=holdir):
     run_flags = [] if "--probes-may-follow" in extra else flags
-    return [*base, "run-theory", *run_flags, "--holdir", holdir, "--target", target,
+    holdir_flags = [] if selected_holdir is None else ["--holdir", selected_holdir]
+    return [*base, "run-theory", *run_flags, *holdir_flags, "--target", target,
             "--input-key", key, "--event-fd", "1", *extra]
 
-def run(target, key, *extra, expected=0, env=None):
-    result = subprocess.run(args(target, key, *extra), capture_output=True, text=True, timeout=30, env=env)
+def run(target, key, *extra, expected=0, env=None, selected_holdir=holdir):
+    command = args(target, key, *extra, selected_holdir=selected_holdir)
+    result = subprocess.run(command, capture_output=True, text=True, timeout=30, env=env)
     assert result.returncode == expected, (result.returncode, result.stdout, result.stderr)
     return [json.loads(line) for line in result.stdout.splitlines()]
 
 # 4294967298 would narrow to descriptor 2 in a C int.
 result = subprocess.run(args("ParentTheory", parent, "--event-fd", "4294967298"), capture_output=True, text=True, timeout=15)
 assert result.returncode == 4 and not result.stdout and "invalid --event-fd" in result.stderr, result
-unpinned = subprocess.run([*base, "run-theory", *flags, "--target", "ParentTheory", "--input-key", parent, "--event-fd", "1"],
-                          capture_output=True, text=True, timeout=15)
-assert unpinned.returncode == 4 and json.loads(unpinned.stdout)["detail"] == "run-theory requires --holdir", unpinned
+mismatch, = run("ParentTheory", parent, selected_holdir=str(temp), expected=4)
+assert mismatch["type"] == "failed" and mismatch["kind"] == "rejected", mismatch
+assert "--holdir must match" in mismatch["detail"], mismatch
+
+missing, = run("ParentTheory", parent, "--cache-dir", str(temp / "empty-cache"), selected_holdir=None, expected=3)
+assert missing["type"] == "failed" and missing["kind"] == "infra", missing
+assert "HOL toolchain is not ready" in missing["detail"], missing
 
 reader, writer = os.pipe()
 os.close(reader)
