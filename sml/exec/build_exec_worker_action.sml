@@ -459,6 +459,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       end
     val run_log = ref NONE
     val run_stream_log = ref NONE
+    val cone_diagnostics = ref ([] : string list)
     fun build_log () =
       case !run_log of
           SOME path => path
@@ -491,8 +492,6 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
          end)
       handle HolbuildRemoteCache.Unavailable msg => (log_unavailable := SOME msg; log_failed msg)
            | e => log_failed (General.exnMessage e)
-    fun upload_log () =
-      if !HolbuildActionSandbox.child_completed then upload_log_from false (build_log ()) else NONE
     fun log_failure_kind () =
       if Option.isSome (!log_unavailable) then Inputs.UnavailableFailure else Inputs.PublishFailure
     (* A marked action's log ends with its block of handles. *)
@@ -507,6 +506,15 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         handle e => (TextIO.closeOut out; raise e)
       end
       handle e => Base.warn ("could not write the action diagnostic: " ^ General.exnMessage e)
+    fun append_cone_diagnostics path = List.app (append_to_log path) (rev (!cone_diagnostics))
+    fun upload_log () =
+      if !HolbuildActionSandbox.child_completed then
+        let val path = build_log ()
+        in
+          append_cone_diagnostics path;
+          upload_log_from false path
+        end
+      else NONE
     fun dependency_file (spec : Inputs.action_spec) name =
       let val base = OS.Path.base (OS.Path.file name)
       in List.exists (fn {stem, ...} => OS.Path.file stem = base) (#deps spec) end
@@ -800,16 +808,29 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val generation = Option.mapPartial (fn _ => Run.cone_generation cache) cone_record
         fun mark_cone_phase name = phases := (name, 1) :: !phases
         fun mark_cone_bundle () = Option.app (CacheMaintenance.note_cone_bundle cache) (#deps_bundle spec)
+        fun note_cone path event fields =
+          Option.app (fn bundle =>
+            let
+              val note = "holbuild: cone journal\t" ^
+                String.concatWith "\t" (event :: OS.Path.file path :: bundle ::
+                  IntInf.toString (Time.toNanoseconds (Time.now ())) :: fields)
+            in cone_diagnostics := note :: !cone_diagnostics end)
+            (#deps_bundle spec)
         val known_cone =
           case (cone_record, generation) of
               (SOME path, SOME settled) =>
                 (case Run.read_cone_record cache path settled of
                      Run.ConeRecorded cone => (mark_cone_bundle (); mark_cone_phase "conehit"; SOME cone)
-                   | Run.ConeStale => (mark_cone_phase "conestale"; NONE)
+                   | Run.ConeStale recorded =>
+                       (mark_cone_phase "conestale";
+                        note_cone path "stale" [String.toString recorded, String.toString settled];
+                        NONE)
                    | Run.ConeUnsettled => (mark_cone_phase "coneskip"; NONE)
-                   | Run.ConeAbsent => NONE)
+                   | Run.ConeAbsent => (mark_cone_phase "coneabsent"; NONE))
             | (SOME _, NONE) => (mark_cone_phase "coneskip"; NONE)
-            | _ => NONE
+            | _ =>
+                (if cone_records andalso light_hydrate then mark_cone_phase "conenopath" else ();
+                 NONE)
         (* The saved state starts loading once the source is in place: on a
            recorded cone, before the light hydrate's dependency walk. *)
         fun start_preload () =
@@ -925,18 +946,20 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                         (* Only from the host's own manifests, which the
                            generation covers. *)
                         val _ =
-                          case (cone_record, generation, cone, light) of
-                              (SOME path, SOME settled, SOME cone, SOME {hints, ...}) =>
-                                (* An empty base list is the probe's fallback, not the toolchain's. *)
-                                if not disk_manifest andalso Binarymap.numItems (hints ()) = 0 andalso
-                                   not (null (!base_loaded))
-                                then
-                                  (Actions.test_pause "HOLBUILD_TEST_CONE_WRITE_PAUSE";
-                                   if Run.write_cone_record cache path settled cone
-                                   then (mark_cone_bundle (); mark_cone_phase "conewrite")
-                                   else mark_cone_phase "coneskip")
-                                else ()
-                            | _ => ()
+                          Run.when_cone_record_writable
+                            {enabled = cone_records, path = cone_record, generation = generation, cone = cone,
+                             light = light, disk_manifest = disk_manifest, base_loaded = not (null (!base_loaded)),
+                             mark = mark_cone_phase}
+                            (fn path => fn settled => fn cone =>
+                              let
+                                val _ = Actions.test_pause "HOLBUILD_TEST_CONE_WRITE_PAUSE"
+                                val started = Time.toNanoseconds (Time.now ())
+                              in
+                                if Run.write_cone_record cache path settled cone
+                                then (mark_cone_bundle (); mark_cone_phase "conewrite";
+                                      note_cone path "write" [IntInf.toString started, String.toString settled])
+                                else mark_cone_phase "coneskip"
+                              end)
                       in
                         (cutoff, if disk_manifest then NONE
                                  else Option.map (fn {deps_key, ...} => (deps_key, snapshots)) cutoff)
@@ -1470,6 +1493,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                     val capped = Checkpoints.file_size log > Position.fromInt Diagnostics.log_upload_limit
                     val _ = if capped then Diagnostics.write_truncated_log log snapshot else Base.copy_binary log snapshot
                     val _ = append_to_log snapshot ("holbuild: exec-action failed: " ^ msg)
+                    val _ = append_cone_diagnostics snapshot
                   in
                     if not (Checkpoints.file_exists ready) then () else
                       let
