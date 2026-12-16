@@ -12,6 +12,7 @@ structure HolbuildStatus : sig
   val count_project_work: unit -> unit
   val create: {jobs: int, total: int} -> t
   val debug_artifacts_empty: debug_artifacts -> bool
+  val emit_json: string -> string list -> unit
   val error_with_debug_artifacts: string -> debug_artifacts -> unit
   val fail_with_debug_artifacts: t -> node_identity -> string -> debug_artifacts -> unit
   val failure_brief: string -> string
