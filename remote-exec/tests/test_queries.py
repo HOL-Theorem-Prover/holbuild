@@ -737,7 +737,7 @@ STATEMENTS = [
     Statement("SELECT fail_fast FROM batches", lambda f: {"id": f.fresh}, 100),
     Statement(
         sql.SKIP_DESCENDANTS,
-        lambda f: {"id": f.fresh, "key": f.arrival.keys("ready")[0], "reason": "dependency-failed"},
+        lambda f: {"id": f.fresh, "key": f.parent_of_ahead(), "reason": "dependency-failed"},
         230_000,
     ),
     Statement(
@@ -1190,7 +1190,7 @@ async def test_observation_queries_finish_under_the_statement_timeout_at_a_week_
         r.live_lease(token),
         r.end_statement([token], r.AttemptEnd("proof", "attempt", "failed")).returning(r.attempt_end),
         r.release_ended_statement([ids[-1]], r.AttemptEnd("expired", "attempt", "waiting")),
-        r.close_revocations_statement({ids[-2]: until}, "cancelled", "attempt"),
+        r.close_revocations_statement({ids[-2]: until}, "cancelled", "attempt", refunded=[ids[-2]]),
         r.release_statement(until).values(batch_id=batch, input_key=grant.key, spec_sha256=grant.spec),
         r.action_events.insert().values(batch_id=batch, action_key=input_key("grant"), at=until, kind="ready", left_state="ready"),
         r.remove_skipped_leases(batch, (grant.key,)),
