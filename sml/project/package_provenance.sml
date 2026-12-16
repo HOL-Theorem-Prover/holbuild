@@ -1,4 +1,53 @@
-structure HolbuildPackageProvenance =
+structure HolbuildPackageProvenance : sig
+  datatype source_snapshot =
+      WorkingTreeSnapshot
+    | GitSnapshot of {git : string, rev : string}
+    | ToolchainSnapshot of
+        {git : string, rev : string,
+         kernel_variant : HolbuildHolToolchainConfig.kernel_variant}
+  datatype definition_provenance =
+      RootManifest
+    | DependencyManifest of {dependency : string}
+    | ShimManifest of {from : string, path : string, manifest : string}
+    | ImplicitHolManifest
+  datatype retrieval_provenance =
+      WorkingTreeRetrieval
+    | DeclaredGitRetrieval of {git : string}
+    | AlternateGitRetrieval of {declared_git : string, retrieval_git : string}
+    | TrustedPathRetrieval of {path : string}
+    | ToolchainCacheRetrieval
+  datatype package_origin =
+      RootOrigin
+    | DependencyOrigin of {dependency : string}
+    | ShimOrigin of {dependency : string, from : string}
+    | ImplicitHolOrigin of
+        {git : string, rev : string,
+         kernel_variant : HolbuildHolToolchainConfig.kernel_variant}
+  type materialization =
+    {source_root : string, package_root : string, manifest : string}
+  type t =
+    {snapshot : source_snapshot,
+     definition : definition_provenance,
+     retrieval : retrieval_provenance,
+     materialization : materialization,
+     origin : package_origin}
+
+  val content_identity: string -> t -> string
+  val definition_text: definition_provenance -> string
+  val identity:
+     {content_id: string, metadata_id: string, name: string} -> string
+  val is_implicit_hol: t -> bool
+  val origin: t -> package_origin
+  val origin_text: package_origin -> string
+  val package_root: t -> string
+  val retrieval: t -> retrieval_provenance
+  val retrieval_description: retrieval_provenance -> string
+  val retrieval_text: retrieval_provenance -> string
+  val snapshot: t -> source_snapshot
+  val snapshot_description: source_snapshot -> string
+  val snapshot_text: source_snapshot -> string
+  val source_root: t -> string
+end =
 struct
 
 datatype source_snapshot =

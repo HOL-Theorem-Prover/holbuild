@@ -1,4 +1,36 @@
-structure HolbuildDependencies =
+structure HolbuildDependencies : sig
+  exception Error of string
+
+  type t =
+    { loads : string list,
+      uses : string list,
+      extra_deps : string list,
+      extra_outputs : string list,
+      holdep_mentions : string list }
+  datatype 'a outcome = Done of 'a | Failed of exn
+  type analyser_result =
+    {output : string, pressure : string, response : string option, status : OS.Process.status, stderr : string}
+
+  val add_response_field : (unit -> string) -> string -> string -> t -> t
+  val analyser_failure : analyser_result -> string
+  val analyser_response: string -> string -> string option
+  val blank_comments_and_strings: string -> string
+  val configure_analyser_for_holdir: string -> unit
+  val current_analyser_path: unit -> string option
+  val empty_deps: unit -> t
+  val extract : string -> t
+  val extract_cached_with_hash : {cache_path : string, source_hash : string, source_path : string} -> t
+  val extract_textual : string -> t
+  val finish_deps : t -> t
+  val is_word_char: char -> bool
+  val outcome_value: 'a outcome -> 'a
+  val prefetch_cached_with_hash:
+     {cache_path: string, source_hash: string, source_path: string} list ->
+       t option list
+  val run_analyser : {analyser : string, capture_stderr : bool, request : string} -> analyser_result
+  val set_analyser_jobs: int -> unit
+  val textual_extra_outputs: {regular: bool} -> string -> string list
+end =
 struct
 
 structure Path = OS.Path
@@ -13,8 +45,11 @@ type t =
     extra_outputs : string list,
     holdep_mentions : string list }
 
+type analyser_result =
+  {output : string, pressure : string, response : string option, status : OS.Process.status, stderr : string}
+
 val cache_version = "holbuild-dependencies-cache-v4"
-val extractor_version = "holbuild-hol-analyser-deps-v3"
+val extractor_version = "holbuild-hol-analyser-deps-v4"
 (* identity names what the analyser's answers depend on; see
    HolbuildHolSharedCache.analyser_identity_for_holdir. *)
 val analyser : {path : string, identity : string} option ref = ref NONE
@@ -59,9 +94,6 @@ fun analyser_runtime_args () =
    "--maxheap", "4096",
    "--gcpercent", Int.toString analyser_gc_percent]
 
-fun is_word_start c = Char.isAlpha c orelse c = #"_"
-fun is_word_char c = Char.isAlphaNum c orelse c = #"_" orelse c = #"'"
-
 fun add_unique item items =
   if List.exists (fn x => x = item) items then items else item :: items
 
@@ -85,144 +117,12 @@ fun read_all path =
     handle e => (TextIO.closeIn input; raise e)
   end
 
-fun scan_string text start =
-  let
-    val n = size text
-    fun sub i = String.sub(text, i)
-    fun loop i acc =
-      if i >= n then (String.implode (rev acc), i)
-      else
-        case sub i of
-            #"\"" => (String.implode (rev acc), i + 1)
-          | #"\\" =>
-              if i + 1 < n andalso Char.isSpace (sub (i + 1)) then
-                (* A gap: whitespace between two backslashes, which the
-                   string doesn't contain. *)
-                let fun gap j = if j >= n then j else if sub j = #"\\" then j + 1 else gap (j + 1)
-                in loop (gap (i + 1)) acc end
-              else if i + 1 < n then loop (i + 2) (sub (i + 1) :: acc)
-              else loop (i + 1) acc
-          | c => loop (i + 1) (c :: acc)
-  in
-    loop start []
-  end
+val is_word_char = HolbuildSmlDependencyScan.is_word_char
+val blank_comments_and_strings = HolbuildSmlDependencyScan.blank_comments_and_strings
 
-fun skip_string text start =
-  let
-    val n = size text
-    fun loop i =
-      if i >= n then i
-      else
-        case String.sub(text, i) of
-            #"\"" => i + 1
-          | #"\\" => loop (i + 2)
-          | _ => loop (i + 1)
-  in Int.min(loop start, n) end
-
-fun skip_comment text start =
-  let
-    val n = size text
-    fun sub i = String.sub(text, i)
-    fun opens i = i + 1 < n andalso sub i = #"(" andalso sub (i + 1) = #"*"
-    fun closes i = i + 1 < n andalso sub i = #"*" andalso sub (i + 1) = #")"
-    fun loop depth i =
-      if i >= n then i
-      else if opens i then loop (depth + 1) (i + 2)
-      else if closes i then
-        if depth = 1 then i + 2 else loop (depth - 1) (i + 2)
-      else loop depth (i + 1)
-  in
-    loop 1 start
-  end
-
-(* TEXT with its comments and string literals blanked, newlines kept, so
-   that names in them are not found and offsets and line numbers still
-   hold. *)
-fun blank_comments_and_strings text =
-  let
-    val n = size text
-    val out = CharArray.tabulate (n, fn i => String.sub (text, i))
-    fun blank (i, stop) =
-      if i >= stop then ()
-      else
-        ((if String.sub (text, i) = #"\n" then () else CharArray.update (out, i, #" "));
-         blank (i + 1, stop))
-    fun at i c = i < n andalso String.sub (text, i) = c
-    fun code i =
-      if i >= n then ()
-      else if at i #"(" andalso at (i + 1) #"*" then
-        let val stop = skip_comment text (i + 2)
-        in blank (i, stop); code stop end
-      else if at i #"\"" then
-        let val (_, stop) = scan_string text (i + 1)
-        in blank (i, stop); code stop end
-      else code (i + 1)
-  in
-    code 0;
-    CharArray.vector out
-  end
-
-fun scan_word text start =
-  let
-    val n = size text
-    fun loop i =
-      if i < n andalso is_word_char (String.sub(text, i)) then loop (i + 1)
-      else i
-    val stop = loop start
-  in
-    (String.substring(text, start, stop - start), stop)
-  end
-
-(* The dependency facts of a script's text in one pass: the literal after
-   each `load` or `use`, and the literals of each `holbuild_extra_deps` or
-   `holbuild_extra_outputs` list.  Other literals are skipped unread, so a
-   script holding large literals costs no more than its text. *)
 fun scan_dependencies text =
-  let
-    val n = size text
-    fun sub i = String.sub(text, i)
-    fun opens_comment i = i + 1 < n andalso sub i = #"(" andalso sub (i + 1) = #"*"
-    fun list_keyword word = word = "holbuild_extra_deps" orelse word = "holbuild_extra_outputs"
-    fun bad keyword = raise Error ("expected literal string list after " ^ keyword)
-    fun add_list keyword values {loads, uses, extra_deps, extra_outputs} =
-      if keyword = "holbuild_extra_deps"
-      then {loads = loads, uses = uses, extra_deps = values @ extra_deps, extra_outputs = extra_outputs}
-      else {loads = loads, uses = uses, extra_deps = extra_deps, extra_outputs = values @ extra_outputs}
-    (* PREVIOUS is the word just read, if the last token was one; LIST the
-       keyword and literals of the list being read. *)
-    fun loop i previous list (r as {loads, uses, extra_deps, extra_outputs}) =
-      if i >= n then (case list of SOME (keyword, _) => bad keyword | NONE => r)
-      else if Char.isSpace (sub i) then loop (i + 1) previous list r
-      else if opens_comment i then loop (skip_comment text (i + 2)) previous list r
-      else if sub i = #"\"" then
-        case (list, previous) of
-            (SOME (keyword, values), _) =>
-              let val (s, next) = scan_string text (i + 1)
-              in loop next NONE (SOME (keyword, add_unique s values)) r end
-          | (NONE, SOME "load") =>
-              let val (s, next) = scan_string text (i + 1)
-              in loop next NONE NONE {loads = add_unique s loads, uses = uses, extra_deps = extra_deps,
-                                      extra_outputs = extra_outputs} end
-          | (NONE, SOME "use") =>
-              let val (s, next) = scan_string text (i + 1)
-              in loop next NONE NONE {loads = loads, uses = add_unique s uses, extra_deps = extra_deps,
-                                      extra_outputs = extra_outputs} end
-          | (NONE, _) => loop (skip_string text (i + 1)) NONE NONE r
-      else if is_word_start (sub i) then
-        case list of
-            SOME (keyword, _) => bad keyword
-          | NONE => let val (word, next) = scan_word text i in loop next (SOME word) NONE r end
-      else
-        case (list, sub i, previous) of
-            (SOME _, #",", _) => loop (i + 1) NONE list r
-          | (SOME (keyword, values), #"]", _) => loop (i + 1) NONE NONE (add_list keyword values r)
-          | (SOME (keyword, _), _, _) => bad keyword
-          | (NONE, #"[", SOME word) =>
-              loop (i + 1) NONE (if list_keyword word then SOME (word, []) else NONE) r
-          | (NONE, _, _) => loop (i + 1) NONE NONE r
-  in
-    loop 0 NONE NONE {loads = [], uses = [], extra_deps = [], extra_outputs = []}
-  end
+  HolbuildSmlDependencyScan.scan_dependencies text
+  handle HolbuildSmlDependencyScan.Error msg => raise Error msg
 
 fun extract_textual path =
   let

@@ -68,7 +68,7 @@ fun run toolchain override args =
       toolchain check_running handle Error msg => raise HolbuildBuildExecBase.Error msg
     fun finish_record () = (check_destination (); destination := SOME record_path)
     val timing_entries = ref ([] : string list)
-    val _ = HolbuildToolchain.timing_writer := (fn (_, entry) => timing_entries := entry :: !timing_entries)
+    val _ = HolbuildToolchain.set_timing_writer (fn (_, entry) => timing_entries := entry :: !timing_entries)
     fun flush_timing () =
       case rev (!timing_entries) of
           [] => ()

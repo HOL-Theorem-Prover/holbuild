@@ -358,7 +358,7 @@ fun initialize () =
    destination := (case (OS.Process.getEnv "HOLBUILD_COMMAND_RECORD", OS.Process.getEnv "HOLBUILD_COMMAND_RECORD_PID") of
        (SOME path, SOME expected) => if expected = pid () then SOME path else NONE
      | _ => NONE);
-   HolbuildToolchain.phase_observer := observe_phase;
+   HolbuildToolchain.set_phase_observer observe_phase;
    J.command_outcome := outcome;
    J.command_failure := observe_failure;
    HolbuildRemoteExec.command_action := observe_action;

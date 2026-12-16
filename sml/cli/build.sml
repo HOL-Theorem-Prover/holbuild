@@ -297,8 +297,8 @@ fun run_once mode tc cli_jobs prepared
         val start_ns = Time.toNanoseconds (Time.now ())
         (* A generator that runs while planning can rewrite a file planning
            already read, so such a plan is neither restored nor recorded. *)
-        val generator_runs = !HolbuildGenerators.runs
-        fun generator_ran () = !HolbuildGenerators.runs <> generator_runs
+        val generator_runs = HolbuildGenerators.run_count ()
+        fun generator_ran () = HolbuildGenerators.run_count () <> generator_runs
         val record_mode = HolbuildPlanRecord.mode ()
         val _ = last_plan_record := NONE
         val graph = time "build.graph.resolve"
@@ -341,7 +341,7 @@ fun run_once mode tc cli_jobs prepared
             case HolbuildManifestUtil.checkout_reads () of
                 HolbuildManifestUtil.ConflictingRead path => say ("plan record not written: read different versions of " ^ path)
               | _ =>
-                  if runs <> !HolbuildGenerators.runs then say "plan record not written: a generator ran"
+                  if runs <> HolbuildGenerators.run_count () then say "plan record not written: a generator ran"
                   else
                     (last_plan_record := built;
                      if record_mode = HolbuildPlanRecord.Off then ()
@@ -353,12 +353,20 @@ fun run_once mode tc cli_jobs prepared
           let
             val _ = say ("full (" ^ reason ^ ")")
             val members = HolbuildPlanRecord.member_kinds graph
-            fun prepare () = with_options (prepare_plan targets (Project.prepare_source_index "build" resolution project))
+            fun prepare () =
+              let
+                val dirs = ref ([] : HolbuildSourceIndex.observed_dir list)
+                fun observe dir = dirs := dir :: !dirs
+                val sources = Project.prepare_source_index_observing observe "build" resolution project
+                val planned = with_options (prepare_plan targets sources)
+              in
+                (planned, rev (!dirs))
+              end
             val initial = prepare ()
-            val (planned as ({index, targets, plan, toolchain_key, ...}, _, keys), members, plan_runs) =
+            val ((planned as ({index, targets, plan, toolchain_key, ...}, _, keys), dirs), members, plan_runs) =
               if probes_may_follow andalso generator_ran () then
                 let
-                  val runs = !HolbuildGenerators.runs
+                  val runs = HolbuildGenerators.run_count ()
                   val members = HolbuildPlanRecord.member_kinds graph
                 in (prepare (), members, runs) end
               else (initial, members, generator_runs)
@@ -369,7 +377,7 @@ fun run_once mode tc cli_jobs prepared
                          " writes SML sources and is not up to date")
               | NONE =>
                   write plan_runs (context {members = members,
-                                  dirs = HolbuildPlanRecord.watched_dirs graph (rev (!HolbuildSourceIndex.observed_dirs)),
+                                  dirs = HolbuildPlanRecord.watched_dirs graph dirs,
                                   stamps = Binarymap.mkDict String.compare, index = index,
                                   targets = targets, toolchain_key = toolchain_key})
                     NONE plan (keys ())

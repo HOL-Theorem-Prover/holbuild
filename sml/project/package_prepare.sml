@@ -1,4 +1,16 @@
-structure HolbuildPackagePrepare =
+structure HolbuildPackagePrepare : sig
+  exception Error of string
+  exception ErrorWithDebugArtifacts of
+     string * HolbuildStatus.debug_artifacts
+
+  type t
+
+  val ensure_output: t -> string -> string -> unit
+  val ensure_outputs: t -> string -> (string -> bool) -> unit
+  val graph: t -> HolbuildProjectGraph.t
+  val prepare: HolbuildProjectGraph.t -> t
+  val requires_live_preparation: t -> bool
+end =
 struct
 
 exception Error of string

@@ -1,6 +1,8 @@
 (* Inspect the installed signature, as the tactic ABI loader does.  Ignore
    whitespace, but reject unknown constructor shapes rather than guessing. *)
-structure HolbuildTacticParseCapabilities =
+structure HolbuildTacticParseCapabilities : sig
+  val has_token_spans: string -> bool
+end =
 struct
   fun has_token_spans text =
     let
