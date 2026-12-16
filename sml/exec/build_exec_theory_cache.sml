@@ -91,17 +91,15 @@ val cache_trace = HolbuildStatus.cache_trace
 fun hol_run_file_arg stage file =
   if Storage.canonical_path (Path.dir file) = Storage.canonical_path stage then Path.file file else file
 
-(* started is when the run began waiting for admission; launched, whether
-   its process started. *)
 type child_observation =
-  {started : LargeInt.int option, launched : bool,
+  {started : LargeInt.int option,
    outcome : {status : OS.Process.status, ended : LargeInt.int} option}
 
-val unstarted_child : child_observation = {started = NONE, launched = false, outcome = NONE}
+val unstarted_child : child_observation = {started = NONE, outcome = NONE}
 
 fun delay_child_start (observation : child_observation ref) ms =
-  let val {started, launched, outcome} = !observation
-  in observation := {started = Option.map (fn start => start + ms) started, launched = launched, outcome = outcome} end
+  let val {started, outcome} = !observation
+  in observation := {started = Option.map (fn start => start + ms) started, outcome = outcome} end
 
 (* Elapsed child time for holdriver. A joined load-ahead child began before
    the HOL phase, so the aggregate becomes NONE. *)
@@ -186,6 +184,11 @@ fun theory_input_env {tools, scratch} =
 fun source_load_context policy_target start =
   (if policy_target then "target-" else "nontarget-") ^ start
 
+fun loads_deps_itself load_context = String.isSuffix "-cold" load_context
+
+(* Called with each HOL child's load context as its process starts. *)
+val on_child_launch = ref (fn (_ : string) => ())
+
 fun plain_file_name name =
   name <> "" andalso name <> "." andalso name <> ".." andalso
   CharVector.all (fn c => Char.isAlphaNum c orelse c = #"." orelse c = #"_" orelse c = #"-") name
@@ -215,13 +218,12 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
     val _ = Base.ensure_parent log
     val _ = create_current_log_link log current_log
     val started = Time.toMilliseconds (Time.now ())
-    val _ = observation := {started = SOME started, launched = false, outcome = NONE}
-    fun note_launch () =
-      (HolbuildHolSharedCache.note_hol_start ();
-       observation := {started = #started (!observation), launched = true, outcome = NONE})
+    val _ = observation := {started = SOME started, outcome = NONE}
     (* The child is the only one this process admits meanwhile: a load
        ahead's driver starts none while its child runs. *)
     val before_run = admission_totals ()
+    val launch_context = ref ""
+    fun note_launch () = (HolbuildHolSharedCache.note_hol_start (); !on_child_launch (!launch_context))
     fun start_at_admission () =
       let val (count, ms) = admission_since before_run
       in
@@ -232,6 +234,7 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
     fun argv () =
       let
         val (load_context, context, files) = prepare ()
+        val _ = launch_context := load_context
         val failure_env = "HOLBUILD_EARLY_FAILURE"
         val clear_failure =
           if isSome ready orelse not (isSome (OS.Process.getEnv failure_env)) then []
@@ -261,7 +264,7 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
            raise HolbuildActionSandbox.Error msg
          else raise Base.Error msg)
     val ended = Time.toMilliseconds (Time.now ())
-    val _ = observation := {started = #started (!observation), launched = true, outcome = SOME {status = status, ended = ended}}
+    val _ = observation := {started = #started (!observation), outcome = SOME {status = status, ended = ended}}
     val _ = hol_children_ms := Option.map (fn ms => ms + child_time (started, ended)) (!hol_children_ms)
     val detail_log = finalize_current_log log current_log
   in
