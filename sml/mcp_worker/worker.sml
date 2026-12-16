@@ -6,6 +6,11 @@
 structure HolbuildWorker =
 struct
 
+(* The worker is a request loop: a failed proof must raise back to the op
+   that runs it, not print and exit the process the way a batch HOL script
+   does. *)
+val _ = Globals.interactive := true;
+
 val protocol = "holmcp-worker/1"
 
 fun fail message = raise Fail message

@@ -115,7 +115,11 @@ fun dispatch_with_options identity_context
               in
                 case HolbuildBuildExecLocalBuild.run_from_state tc project plan keys node of
                     HolbuildBuildExecLocalBuild.DepsLoadedState {load = SOME _, ...} => true
-                  | _ => false
+                  | _ =>
+                      (* A built theory remains what a session loads when the
+                         source changed since or no checkpoint was kept. *)
+                      let val {data_path, ...} = HolbuildBuildExecBase.theory_outputs node
+                      in OS.FileSys.access (data_path, []) handle _ => false end
               end
               handle _ => false);
           HolbuildCliMcp.run rest)

@@ -241,12 +241,23 @@ fun append_file path text =
    in this process becomes the newest in Poly's hierarchy, the parent of every
    later save; the copy saves it and leaves this process's hierarchy as it was. *)
 fun in_forked_process f =
-  case Posix.Process.fork () of
-      NONE => ((f (); Posix.Process.exit 0w0) handle _ => Posix.Process.exit 0w1)
-    | SOME pid =>
-        (case Posix.Process.waitpid (Posix.Process.W_CHILD pid, []) of
-             (_, Posix.Process.W_EXITED) => ()
-           | _ => raise Fail "the process saving a probe point's state failed")
+  let
+    (* Poly/ML's normal exit joins runtime threads, which do not exist in the
+       forked copy, so the copy ends with SIGKILL after f has run.  The caller
+       checks the saved state's .ok file. *)
+    fun terminate () =
+      Posix.Process.kill (Posix.Process.K_PROC (Posix.ProcEnv.getpid ()), Posix.Signal.kill)
+    val _ = PolyML.fullGC ()
+  in
+    case Posix.Process.fork () of
+        NONE => ((f (); terminate ()) handle _ => (terminate () handle _ => ()))
+      | SOME pid =>
+          (case Posix.Process.waitpid (Posix.Process.W_CHILD pid, []) of
+               (_, Posix.Process.W_SIGNALED signal) =>
+                 if signal = Posix.Signal.kill then ()
+                 else raise Fail "the process saving a probe point's state failed"
+             | _ => raise Fail "the process saving a probe point's state failed")
+  end
 
 fun record config (point : point) save =
   let

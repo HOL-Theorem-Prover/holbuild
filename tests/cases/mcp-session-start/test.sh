@@ -51,7 +51,7 @@ val _ = new_theory "B";
 Theorem EARLY:
   T /\ T
 Proof
-  no_such_rule
+  FAIL_TAC "early fails"
 QED
 
 Theorem LATE:
@@ -219,7 +219,7 @@ then
 fi
 
 # --- 5. once B is fixed and built, default start is point or theory, never prefix
-sed -i 's/^  no_such_rule$/  conj_tac >> simp[]/' "$project/src/BScript.sml"
+sed -i 's/^  FAIL_TAC "early fails"$/  conj_tac >> simp[]/' "$project/src/BScript.sml"
 (cd "$project" && "$HOLBUILD_BIN" build BTheory) > "$tmpdir/build-fixed.log" 2>&1 || {
   echo "fixed BTheory did not build" >&2; tail -n 20 "$tmpdir/build-fixed.log" >&2; exit 1; }
 
