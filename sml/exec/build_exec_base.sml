@@ -1076,8 +1076,13 @@ val script_active_file = ".hol/holbuild-script-active"
 val script_finished_file = ".hol/holbuild-script-finished"
 val deps_loaded_marker = ".hol/holbuild-deps-loaded"
 val mark_deps_loaded = ref false
+val verdict_file = "holbuild-verdict.sml"
+(* A restored hook must look in this run's stage, not the stage it was saved in. *)
+val verdict_if_pending =
+  "if OS.FileSys.access (" ^ HolbuildToolchain.sml_string verdict_file ^
+  ", []) then HolbuildRuntime.use " ^ HolbuildToolchain.sml_string verdict_file ^ " else ()"
 
-fun write_theory_script_start time_declarations path source_file =
+fun write_theory_script_start verdict_target time_declarations path source_file =
   (* QUse checks for parse errors after evaluating the translated declaration.
      A recovered proof can run indefinitely before that check. *)
   let
@@ -1087,6 +1092,20 @@ fun write_theory_script_start time_declarations path source_file =
   write_text path (String.concatWith "\n" (
     [phase_mark_line "holscriptstart",
      "val HolbuildQUseFailOnError = ref false;"] @
+    (case verdict_target of
+         NONE => []
+       | SOME name =>
+           (* HOL calls listeners oldest first. Move the other hooks back in
+              their original order after registering the verdict hook. *)
+           ["val _ = let",
+            "  val hooks = Theory.delta_hook",
+            "  val _ = Listener.remove_listener hooks \"holbuild verdict\"",
+            "  val earlier = List.rev (Listener.listeners hooks)",
+            "  val _ = Theory.register_hook (\"holbuild verdict\", fn TheoryDelta.ExportTheory name => " ^
+            "if name = " ^ HolbuildToolchain.sml_string name ^
+            " then (" ^ verdict_if_pending ^ ") else () | _ => ())",
+            "in List.app (fn entry as (key, _) =>",
+            "  (ignore (Listener.remove_listener hooks key); Theory.register_hook entry)) earlier end;"]) @
     (if !mark_deps_loaded then
        ["val _ = TextIO.closeOut (TextIO.openOut " ^ HolbuildToolchain.sml_string deps_loaded_marker ^ ");"]
      else []) @
@@ -1117,11 +1136,26 @@ fun write_theory_script_start time_declarations path source_file =
    PIPELINED: whether the child defers its proofs (deferred_source), so it
    publishes its outline after the export and then proves them.  CHECK_ONLY:
    the child exports nothing, and only reports its peak memory. *)
-fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipelined, check_only} =
+fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipelined, check_only, verdict_ready} =
   let
+    val pending = Path.concat (Path.dir path, verdict_file)
+    val barrier =
+      case verdict_ready of
+          NONE => phase_mark_line "holscriptend"
+        | SOME ready =>
+            (write_text pending (String.concatWith "\n"
+               [phase_mark_line "holscriptend",
+                if_structure_has "HolbuildProbePoints" ["finish_declarations"] "val _ = HolbuildProbePoints.finish_declarations ();",
+                if_structure_has "HolbuildProofRuntime" ["print_hol_phases"]
+                  "val _ = (HolbuildProofRuntime.print_hol_phases true; TextIO.flushOut TextIO.stdErr);",
+                "val _ = let val ready = " ^ HolbuildToolchain.sml_string ready ^
+                " in TextIO.closeOut (TextIO.openOut ready); " ^
+                "while OS.FileSys.access (ready, []) do OS.Process.sleep (Time.fromMilliseconds 1) end;",
+                "val _ = OS.FileSys.remove " ^ HolbuildToolchain.sml_string pending ^ ";\n"]);
+             "val _ = " ^ verdict_if_pending ^ ";")
     val peak_rss = peak_rss_report_line (Path.concat(Path.dir path, peak_rss_report_name))
     val lines =
-      phase_mark_line "holscriptend" ::
+      [barrier] @
       (if check_only then [peak_rss] else
       generated_metadata_report_lines {parents_report = parents_report,
                                        mldeps_report = mldeps_report} @

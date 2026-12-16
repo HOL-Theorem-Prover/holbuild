@@ -256,6 +256,18 @@ provides a directory to the theory script.
 Repeat
 .BI \-\-scratch\-input " FILE"
 to supply additional scratch files.
+.BI \-\-edit\-base\-sha " SHA256"
+tries to resume from the checked state for the previous source digest.
+If the state is missing or its toolchain, dependency context or parent
+outputs have changed, the runner replays the source.
+.BI \-\-probe\-point " HANDLE"
+and
+.BI \-\-probe\-script " FILE"
+must be used together. Run the script in a saved local proof state and
+stream its output to standard error. A mismatched generation is rejected
+before the script runs.
+Edit and probe requests wait for the final outputs of any late parents
+before starting HOL.
 Exit status is 0 for success, 1 for a final failure, 2 for HOL heap exhaustion,
 3 for a retryable failure or an interrupted run, and 4 for a rejected request.
 A child killed without a diagnostic gives exit status 3.

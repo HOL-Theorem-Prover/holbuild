@@ -1,7 +1,7 @@
 structure HolbuildCallRequest : sig
   exception Error of string
 
-  type point = {family : string, reference : string, saved : bool}
+  type point = {family : string, reference : string, saved : bool, file : string, deps : string, runtime : string}
   type blob = {sha : string, name : string}
   type t =
     {point : point, entry : string, arguments : string, modules : blob list,
@@ -17,7 +17,7 @@ exception Error of string
 
 structure KV = HolbuildKVCodec
 
-type point = {family : string, reference : string, saved : bool}
+type point = {family : string, reference : string, saved : bool, file : string, deps : string, runtime : string}
 type blob = {sha : string, name : string}
 type t =
   {point : point, entry : string, arguments : string, modules : blob list,
@@ -58,7 +58,8 @@ fun parse_point line expected =
     val field = required fields
     val file = hash (field "file")
     val deps = hash (field "deps")
-    val family = HolbuildBuildExecTheoryActions.probe_family_for_runtime (hash (field "runtime")) deps file
+    val runtime = hash (field "runtime")
+    val family = HolbuildBuildExecTheoryActions.probe_family_for_runtime runtime deps file
     val _ =
       if Option.getOpt (Option.map (fn pair => pair = (file, deps)) expected, true) andalso field "family" = family then ()
       else raise Error "the checked file or dependency identity does not match the saved point"
@@ -68,7 +69,8 @@ fun parse_point line expected =
         | "none" => false
         | value => raise Error ("invalid probe-point state: " ^ value)
   in
-    {family = family, reference = hash (field "point") ^ "." ^ hash (field "gen"), saved = saved}
+    {family = family, reference = hash (field "point") ^ "." ^ hash (field "gen"), saved = saved,
+     file = file, deps = deps, runtime = runtime}
   end
 
 fun probe_point line = parse_point line NONE

@@ -2,7 +2,8 @@ structure HolbuildSavedPoint : sig
   exception Unavailable of string
   val ready : HolbuildCallRequest.point -> bool
   val wait : (unit -> unit) -> HolbuildCallRequest.point -> unit
-  val with_chain : (unit -> unit) -> HolbuildCallRequest.point -> (string list -> 'a) -> 'a
+  type state = {chain : string list, parents : (string * string) list, source_name_key : string}
+  val with_state : (unit -> unit) -> HolbuildCallRequest.point -> (state -> 'a) -> 'a
 end =
 struct
 
@@ -11,6 +12,7 @@ structure Storage = HolbuildBuildExecCheckpointStorage
 structure Actions = HolbuildBuildExecTheoryActions
 structure Path = OS.Path
 exception Unavailable of string
+type state = {chain : string list, parents : (string * string) list, source_name_key : string}
 
 val poll = Time.fromMilliseconds 20
 fun finally f cleanup =
@@ -36,16 +38,17 @@ fun full_path unavailable path =
   handle e as OS.SysErr (_, SOME error) =>
     if error = Posix.Error.noent orelse error = Posix.Error.notdir then unavailable () else raise e
 
-fun state_chain store family reference =
+fun read_state store family reference =
   let
-    val {states, modules, ...} =
+    val {states, modules, parents, source_name_key, ...} =
       Actions.probe_generation store family reference
       handle IO.Io _ => raise Unavailable "the saved generation is absent"
     val chain = map (Actions.store_path store family) (rev states)
     fun unavailable () = raise Unavailable "the saved state's hierarchy is incomplete"
     fun regular path = Posix.FileSys.ST.isReg (Posix.FileSys.stat path) handle OS.SysErr _ => false
   in
-    if List.all regular chain then (map (full_path unavailable) chain, modules)
+    if not (null chain) andalso List.all regular chain
+    then ({chain = map (full_path unavailable) chain, parents = parents, source_name_key = source_name_key}, modules)
     else unavailable ()
   end
 
@@ -91,20 +94,20 @@ fun with_saved_modules check chain modules launch =
 
 fun store () = Storage.share_store (HolbuildCache.cache_root ())
 
-fun generation ({family, reference, saved} : HolbuildCallRequest.point) =
+fun generation ({family, reference, saved, ...} : HolbuildCallRequest.point) =
   if saved then Actions.probe_generation_path (store ()) family reference
   else raise Unavailable "the point did not save a state"
 
 val ready = Storage.file_exists o generation
 fun wait check point = wait_for_save check (generation point)
 
-fun with_chain check ({family, reference, ...} : HolbuildCallRequest.point) launch =
+fun with_state check ({family, reference, ...} : HolbuildCallRequest.point) launch =
   let
     val cache = store ()
   in
     with_family check cache family (fn () =>
-      let val (chain, modules) = state_chain cache family reference
-      in with_saved_modules check chain modules (fn () => launch chain) end)
+      let val (state, modules) = read_state cache family reference
+      in with_saved_modules check (#chain state) modules (fn () => launch state) end)
   end
 
 end
