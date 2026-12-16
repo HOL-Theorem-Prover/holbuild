@@ -3074,14 +3074,55 @@ fun finish_failed_prefix kind name start tactic_text failed_prefix_path failed_p
        end
      end))
 
+fun cheat_failure_message e =
+  let
+    val msg = General.exnMessage e
+    val raw = if msg = "" then General.exnName e else msg
+    fun one_line [] = []
+      | one_line (#"\n" :: rest) = #" " :: one_line rest
+      | one_line (#"\r" :: rest) = one_line rest
+      | one_line (c :: rest) = c :: one_line rest
+  in
+    String.implode (one_line (String.explode raw))
+  end
+
+fun cheated_failure_theorem name g e =
+  (proving_with_proof_ir_ref := false;
+   theorem_info_ref := NONE;
+   context_info_ref := NONE;
+   plan_runner_ref := NONE;
+   active_plan_ref := NONE;
+   proof_context_ref := NONE;
+   proof_factories_ref := NONE;
+   failed_prefix_resume_active_ref := false;
+   failed_prefix_resumed_step_count_ref := NONE;
+   failed_step_end_ref := NONE;
+   failed_step_span_ref := NONE;
+   failed_plan_position_ref := NONE;
+   failed_goal_state_printed_ref := false;
+   failed_point_emitted_ref := false;
+   step_failure_reported_ref := false;
+   suppressed_failure_diagnostic_ref := NONE;
+   suppress_expected_failure_diagnostics_ref := false;
+   reset_built_leaves ();
+   drop_all ();
+   HolbuildBoundedOutput.text (TextIO.stdErr,
+     String.concat ["holbuild cheated-failure theory=", Theory.current_theory (),
+                    " theorem=", name, " error=", cheat_failure_message e, "\n"]);
+   TextIO.flushOut TextIO.stdErr;
+   Thm.mk_oracle_thm "holbuild_cheat_failure" g)
+
 fun prove_outer_theorem ctxt (g, tac) (_, name, tactic_text, _, _, _, _, _, _, _) =
   let
     val atomic = tactic_text = ""
     val th =
-      with_proof_ir_execution ctxt (fn () =>
-        with_theorem_trace name (fn () =>
-          if atomic then atomic_prove name g tac
-          else proof_ir_prove name g tac tactic_text))
+      (with_proof_ir_execution ctxt (fn () =>
+         with_theorem_trace name (fn () =>
+           if atomic then atomic_prove name g tac
+           else proof_ir_prove name g tac tactic_text))
+       handle e =>
+         if !cheat_failures_ref then cheated_failure_theorem name g e
+         else raise e)
     val _ = theorem_info_ref := NONE
   in
     th
