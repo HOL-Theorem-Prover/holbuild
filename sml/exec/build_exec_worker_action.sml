@@ -60,6 +60,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
        shared checkpoints, and anything left over, run after the result:
        DEFERRED. *)
     val deferred = ref (fn () => ())
+    val claim_heap = ref (fn () => ())
     val stage_failed = ref (fn (_ : string) => NONE : Diagnostics.pending_publication option)
     val drop_staged_heap = ref (fn () => ())
     val early_result = ref (NONE : (Inputs.action_failure * string) option)
@@ -273,6 +274,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       (empty_writable true; List.app Base.ensure_dir (checkpoint_root :: writable_dirs))
     fun discard_build () =
       (deferred := (fn () => ());
+       claim_heap := (fn () => ());
        stage_failed := (fn _ => NONE);
        tools_first := (fn () => ());
        write_modules := NONE;
@@ -1274,6 +1276,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         fun build_failure e =
           if not outlined then raise e else
             (deferred := (fn () => ());
+             claim_heap := (fn () => ());
              stage_failed := (fn _ => NONE);
              tools_first := (fn () => ());
              raise Inputs.ActionFailed (Inputs.AheadAbandoned, "built on an outline: " ^
@@ -1405,6 +1408,11 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                   | NONE => ())
                before Actions.drop_heap_snapshot ())
               handle e => (Actions.drop_heap_snapshot (); raise e)
+            fun claim_heap_upload () =
+              if !HolbuildActionSandbox.child_completed andalso ProofSetup.checkpoint_saves_enabled policy andalso
+                 ProofSetup.checkpoint_target_enabled policy andalso not marked_check_only
+              then Option.app (fn ctx => Shared.claim_heap_upload remote ctx restored) shared
+              else ()
             fun stage_shared attempt =
               if not (!HolbuildActionSandbox.child_completed andalso ProofSetup.checkpoint_saves_enabled policy) then NONE
               else
@@ -1615,6 +1623,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             finish_deps_heap_phases ();
             tools_first := (fn () => if !cancelled orelse ProofSetup.checks_only policy then ()
                                     else publish_tools (!HolbuildActionSandbox.child_completed));
+            claim_heap := claim_heap_upload;
             deferred :=
               (fn () =>
                  (if ProofSetup.checkpoint_target_enabled policy then publish_shared false Shared.PublishNow
@@ -2068,18 +2077,19 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                                       (HolbuildRemoteCache.get_action remote pair_key))
                  | NONE => false)
             val heap_label = #package built_action ^ ":" ^ #logical built_action
-            val heap_hit =
-              not built andalso probes_shared andalso
-              (Option.isSome (Shared.read_heap_entry remote shared_key)
-               handle e as HolbuildRemoteCache.Unavailable _ =>
-                 (Shared.shared_heap_line "lookup" heap_label shared_key "unavailable"; raise e))
             (* Probed only when no build was found to reuse.  The line is
                the heap's: a failed prefix published without one is a miss.
+               A claimed heap is on its way: the plain build waits for it.
                On a hit the plain build that follows reports its own lookup. *)
-            val _ =
-              if probes_shared andalso not built then
-                Shared.shared_heap_line "lookup" heap_label shared_key (if heap_hit then "hit" else "miss")
-              else ()
+            val heap_lookup =
+              if built orelse not probes_shared then NONE
+              else SOME (if Option.isSome (Shared.read_heap_entry remote shared_key) then "hit"
+                         else if Shared.shared_heap_claimed remote shared_key then "claimed"
+                         else "miss")
+              handle e as HolbuildRemoteCache.Unavailable _ =>
+                (Shared.shared_heap_line "lookup" heap_label shared_key "unavailable"; raise e)
+            val _ = Option.app (Shared.shared_heap_line "lookup" heap_label shared_key) heap_lookup
+            val heap_hit = heap_lookup = SOME "hit" orelse heap_lookup = SOME "claimed"
             val hit =
               built orelse heap_hit orelse
               (probes_shared andalso not deps_heap_only andalso
@@ -2225,6 +2235,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val _ = Option.app record_checked_bytes (!marked_checkout)
         val _ = if Option.isSome failure orelse !cancelled then () else publish_tools_now ()
         val _ =
+          if reported orelse Option.isSome failure orelse !cancelled then ()
+          else !claim_heap () handle e => Base.warn ("could not claim the shared deps-loaded heap's upload: " ^ General.exnMessage e)
+        val _ =
           if Option.isSome (!early_result) then ()
           else (report_result {status = status, failure = failure, log = log, pending = pending,
                                early = false, log_path = build_log (), child_start = #started (observed_child ()),
@@ -2241,6 +2254,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         (* Tests pause pending uploads separately from other deferred work. *)
         val _ = Actions.test_pause (if Option.isSome pending then "HOLBUILD_TEST_PUBLISH_PAUSE" else "HOLBUILD_TEST_DEFERRED_PAUSE")
         val _ = publish_deferred ()
+        val _ = Shared.release_heap_claim remote
         val _ = !drop_staged_heap ()
         val _ =
           case (pending, result_file) of
@@ -2264,7 +2278,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val _ = phase "cap" (fn () => sweep checkpoint_root false)
         val (status, normal_failure) = attempt ()
         val (failure, pending) =
-          report_outcome status normal_failure handle e => (finish_checked false; raise e)
+          report_outcome status normal_failure
+          handle e => (finish_checked false; Shared.release_heap_claim remote; raise e)
         val (t0, writer) = finish_publication pending
       in
         (failure, t0, writer)
