@@ -66,22 +66,22 @@ fun curl_args url options =
    isn't a regular file (a pipe can be read only once), can't be read, or
    holds what only the curl command knows, an option other than `header` or a
    header file (`@path`). *)
+fun headers_from_file path =
+  let
+    val options = HolbuildRemoteCacheConfig.parse_curl_config (HolbuildFileUtil.read_regular_text path)
+    fun header (name, value) =
+      name = "header" andalso not (String.isPrefix "@" value) andalso
+      not (CharVector.exists (fn c => c = #"\r" orelse c = #"\n" orelse c = #"\000") value)
+  in
+    if List.all header options then SOME (map #2 options) else NONE
+  end
+  handle HolbuildRemoteCacheConfig.Error _ => NONE | IO.Io _ => NONE | OS.SysErr _ => NONE
+
+fun curl_config_path () = OS.Process.getEnv "HOLBUILD_REMOTE_EXEC_CURL_CONFIG"
+
 fun libcurl_headers () =
   if not (HolbuildRemoteCacheConfig.uses_libcurl ()) then NONE
-  else
-    case OS.Process.getEnv "HOLBUILD_REMOTE_EXEC_CURL_CONFIG" of
-        NONE => SOME []
-      | SOME path =>
-          ((if not (Posix.FileSys.ST.isReg (Posix.FileSys.stat path)) then NONE
-            else
-              let val options = HolbuildRemoteCacheConfig.parse_curl_config (HolbuildHash.read_all path)
-              in
-                if List.all (fn (name, value) => name = "header" andalso not (String.isPrefix "@" value)) options
-                then SOME (map #2 options) else NONE
-              end)
-           handle HolbuildRemoteCacheConfig.Error _ => NONE
-                | IO.Io _ => NONE
-                | OS.SysErr _ => NONE)
+  else case curl_config_path () of NONE => SOME [] | SOME path => headers_from_file path
 
 (* Sends a request through libcurl with HEADERS, passing each line of the
    response to on_line as HolbuildSpawn.run_lines passes the curl command's
@@ -100,7 +100,7 @@ fun libcurl_lines admission headers {url, body, max_time} on_line =
         lines (String.fields (fn c => c = #"\n") (!partial ^ text))
       end
     val {status, failure} =
-      HolbuildHttp.stream admission
+      HolbuildHttp.stream NONE admission
         {url = url, headers = headers, body = body, connect_timeout = connect_timeout_seconds,
          max_time = max_time, on_data = on_data}
       handle HolbuildHttp.Error message => {status = 0, failure = SOME message}
@@ -120,6 +120,24 @@ fun libcurl_response admission headers request =
 
 fun endpoint base path =
   (if String.isSuffix "/" base then String.substring (base, 0, size base - 1) else base) ^ path
+
+fun call_coordinator_url url =
+  let
+    val scheme = String.map Char.toLower (Substring.string (Substring.takel (fn c => c <> #":") (Substring.full url)))
+    val prefix = scheme ^ "://"
+    val rest =
+      if (scheme = "https" orelse scheme = "http") andalso
+         String.isPrefix "://" (String.extract (url, size scheme, NONE))
+      then String.extract (url, size prefix, NONE)
+      else ""
+    val authority = Substring.takel (fn c => c <> #"/") (Substring.full rest)
+    fun invalid c = Char.isSpace c orelse Char.isCntrl c orelse
+                    c = #"\\" orelse c = #"?" orelse c = #"#"
+  in
+    if Substring.isEmpty authority orelse Substring.isSubstring "@" authority orelse
+       CharVector.exists invalid url
+    then NONE else SOME (endpoint (prefix ^ rest) "")
+  end
 
 (* The string value of a field in one JSON object, as the coordinator writes
    it: NONE when the field is missing or not a string.  Only the escapes a

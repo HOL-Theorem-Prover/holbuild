@@ -7,7 +7,9 @@ that serves the same database.
 
 The call protocol uses `/v1/calls` with the usual client bearer token and
 `/v1/call-work` with the usual worker bearer token. The reference client is
-`holbuild call --remote-exec` once the fleet client and worker are installed.
+`holbuild call --remote-exec URL`. Use `--build-record FILE` to read the
+coordinator URL and curl header file path from the marked build that
+provided the handle.
 Clients that make many calls can keep an HTTP connection and speak the protocol
 directly.
 

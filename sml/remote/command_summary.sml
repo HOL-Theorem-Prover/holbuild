@@ -10,6 +10,21 @@ val exit_code = ref 1
 val destination = ref (NONE : string option)
 (* What the command is, when it is no build. *)
 val command_kind = ref (NONE : string option)
+val call_id = ref (NONE : string option)
+val call_cursor = ref (NONE : LargeInt.int option)
+val call_fleet = ref (NONE : {coordinator : string, curl_config : string option} option)
+
+fun record_call_fleet url =
+  let
+    fun absolute path =
+      if OS.Path.isAbsolute path then path else OS.FileSys.getDir () ^ "/" ^ path
+  in
+    Option.app (fn coordinator =>
+      call_fleet := SOME
+        {coordinator = coordinator, curl_config = Option.map absolute (HolbuildRemoteExec.curl_config_path ())})
+      (HolbuildRemoteExec.call_coordinator_url url)
+  end
+
 val plans = ref ([] : string list)
 val follows = ref ([] : string list)
 (* Each batch the coordinator accepted, and when. *)
@@ -34,6 +49,15 @@ fun object fields = "{" ^ String.concatWith "," fields ^ "}"
 fun array values = "[" ^ String.concatWith "," values ^ "]"
 fun number name n = "\"" ^ name ^ "\":" ^ LargeInt.toString n
 fun timestamp name t = number name (Time.toMilliseconds t)
+
+fun call_fields () =
+  J.json_optional_string_field "call_id" (!call_id) @
+  J.json_optional_field number "call_cursor" (!call_cursor) @
+  (case !call_fleet of
+       NONE => []
+     | SOME {coordinator, curl_config} =>
+         J.json_string_field "call_coordinator" coordinator ::
+         J.json_optional_string_field "call_curl_config" curl_config)
 fun pid () = LargeInt.toString (SysWord.toLargeInt (Posix.Process.pidToWord (Posix.ProcEnv.getpid ())))
 
 fun locked f =
@@ -350,7 +374,7 @@ fun finish () = best_effort (fn () =>
           [J.json_object_field "local_outcomes"
              (ListPair.mapEq (fn (name, i) => J.json_int_field name (Array.sub (counts, i)))
                (["built", "restored_local", "restored_remote", "up_to_date"], [0, 1, 2, 3]))] @
-          !extra_fields ()) ^ "\n")
+          call_fields () @ !extra_fields ()) ^ "\n")
         end)
 
 fun initialize () =

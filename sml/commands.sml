@@ -83,7 +83,9 @@ fun dispatch_with_options identity_context call_record
    Option.app HolbuildRemoteCacheConfig.set_url remote_cache;
    Option.app HolbuildRemoteCacheConfig.set_prefetch_concurrency prefetch_concurrency;
    if HolbuildHelp.handle_global args orelse HolbuildHelp.handle_command args then () else
-   (case args of
+   (if (case args of "call" :: rest => HolbuildCliCall.selects rest | _ => false) then
+      (reject_json "call"; HolbuildCliCall.run (Project.call_toolchain holdir maxheap) call_record (tl args))
+    else case args of
        (* Workers use this to check trust before a release's first action. *)
        ["sandbox-check"] => ignore (HolbuildActionSandbox.trusted_repositories ())
      | "plan" :: rest => Build.machine_plan_command json holdir maxheap jobs rest
@@ -93,8 +95,6 @@ fun dispatch_with_options identity_context call_record
      | "cache" :: rest => (reject_json "cache"; HolbuildCliGc.cache rest)
      | "import" :: rest => (reject_json "import"; HolbuildCliArchive.import rest)
      | "buildhol" :: rest => Project.buildhol holdir jobs rest
-     | "call" :: (rest as "--request" :: _) =>
-         (reject_json "call"; HolbuildCliCall.run (Project.call_toolchain holdir maxheap) call_record rest)
      | "exec-call" :: rest =>
          (reject_json "exec-call"; Project.reject_holdir holdir; HolbuildCliExecCall.run maxheap rest)
      | "exec-action" :: rest =>
@@ -131,7 +131,7 @@ fun install_signal_handlers () =
   end
 
 fun may_select_call [] = false
-  | may_select_call ("call" :: rest) = List.exists (fn arg => arg = "--request") rest
+  | may_select_call ("call" :: rest) = HolbuildCliCall.selects rest
   | may_select_call (_ :: rest) = may_select_call rest
 
 fun main raw_args =
@@ -163,7 +163,7 @@ fun main raw_args =
          | _ => ()
      val call_record =
        case args of
-           "call" :: "--request" :: _ => override
+           "call" :: rest => if HolbuildCliCall.selects rest then override else NONE
          | _ => (if defer_record then destination := override else (); NONE)
      val identity_context =
        [Int.toString (length cooperation_args), Int.toString (length global_args)] @

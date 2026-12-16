@@ -15,7 +15,7 @@ structure HolbuildHttp : sig
   val put: {headers: string list, src: string, timeout: int, url: string} -> result
   val refresh_mark_line: string -> bool
   val setup: {user: string option} -> unit
-  val stream: admission ->
+  val stream: (unit -> unit) option -> admission ->
     {body: string option, connect_timeout: int, headers: string list,
      max_time: int option, on_data: string -> unit, url: string} ->
     {failure: string option, status: int}
@@ -682,26 +682,32 @@ val write_stream =
    transfer has finished.  When on_data raises, the pump stops the transfer,
    which is waited for before the exception goes on, since the pump uses the
    handle until then. *)
-fun run_streaming easy key pending on_data =
+fun run_streaming check easy key pending on_data =
   uninterruptible (fn () =>
     let
-      fun next () =
+      fun next check =
         with_pool_lock (fn () =>
           let
             fun look () =
+              (Option.app (fn check => check ()) check;
               case !pending of
                   [] =>
                     (case List.partition (fn (e, _) => e = easy) (!finished) of
                          ([(_, outcome)], others) => (finished := others; ([], SOME outcome))
-                       | _ => (ConditionVar.wait (pool_changed, pool_mutex); look ()))
-                | chunks => (pending := []; (rev chunks, NONE))
+                       | _ =>
+                           (case check of
+                                NONE => ConditionVar.wait (pool_changed, pool_mutex)
+                              | SOME _ => ignore (ConditionVar.waitUntil (pool_changed, pool_mutex,
+                                             Time.+ (Time.now (), Time.fromMilliseconds 100)));
+                            look ()))
+                | chunks => (pending := []; (rev chunks, NONE)))
           in
             look ()
           end)
-      fun loop deliver =
-        case next () of
+      fun loop check deliver =
+        case next check of
             (_, SOME outcome) => outcome
-          | (chunks, NONE) => (deliver chunks; loop deliver)
+          | (chunks, NONE) => (deliver chunks; loop check deliver)
       fun give_up () =
         with_pool_lock (fn () =>
           (List.app (fn (k, (_, aborted)) => if k = key then aborted := true else ()) (!streams);
@@ -718,12 +724,12 @@ fun run_streaming easy key pending on_data =
         (mcheck "curl_multi_wakeup" (multi_wakeup (current_multi ()));
          queued := easy :: !queued;
          ConditionVar.signal pump_wake));
-      loop (List.app on_data)
-      handle e => (give_up (); ignore (loop ignore); forget (); raise e)
+      loop check (List.app on_data)
+      handle e => (give_up (); ignore (loop NONE ignore); forget (); raise e)
     end)
 
 (* Match curl command output and timeout semantics for coordinator requests. *)
-fun stream_once admission {url, headers, body, connect_timeout, max_time, on_data} =
+fun stream_once running admission {url, headers, body, connect_timeout, max_time, on_data} =
   (HolbuildOffline.require_online "send an HTTP request";
    enter admission;
    ((let
@@ -764,14 +770,14 @@ fun stream_once admission {url, headers, body, connect_timeout, max_time, on_dat
              (check "POSTFIELDSIZE_LARGE" (setopt_long (easy, CURLOPT_POSTFIELDSIZE_LARGE, size text));
               check "COPYPOSTFIELDS" (setopt_str (easy, CURLOPT_COPYPOSTFIELDS, text)));
        with_pool_lock (fn () => streams := (key, (pending, ref false)) :: !streams);
-       result (run_streaming easy key pending on_data) before release ())
+       result (run_streaming running easy key pending on_data) before release ())
       handle e => (release (); raise e)
     end
     before leave ())
     handle e => (leave (); raise e)))
 
-fun stream admission args =
-  stream_once admission args
-  handle CaDirectoryNeeded => (clear_ca_directory := false; stream_once admission args)
+fun stream running admission args =
+  stream_once running admission args
+  handle CaDirectoryNeeded => (clear_ca_directory := false; stream_once running admission args)
 
 end

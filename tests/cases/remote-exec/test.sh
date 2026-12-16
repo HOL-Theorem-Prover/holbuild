@@ -618,10 +618,40 @@ require_grep "holbuild proof-ir trace:" "$tmpdir/trace.log"
 # A marked build prints the handles of what the workers ran.
 write_theories marked
 write_action_theorem "$project" B A b_thm "cheat (* marked *)"
-run marked 0 build --remote-exec "$coordinator" --remote-only --probes-may-follow BTheory
+mkdir "$tmpdir/header-child"
+ln -s "$tmpdir/header-child" "$project/.holbuild/header-link"
+HOLBUILD_REMOTE_EXEC_CURL_CONFIG=.holbuild/header-link/../coordinator.curl \
+  run marked 0 build --remote-exec "$coordinator" --remote-only --probes-may-follow BTheory
 require_grep "remote execution: remote workers finished" "$tmpdir/marked.log"
 require_grep_count 1 "holbuild probe-point.*decl=b_thm" "$tmpdir/marked.log"
 require_no_grep "building locally" "$tmpdir/marked.log"
+record=$(python3 - "$project" "$(batch_ids marked)" "$tmpdir" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+project, batch, scratch = sys.argv[1:]
+for path in (Path(project) / ".holbuild/commands").glob("*.json"):
+    if json.loads(path.read_text())["fleet_batches"] == [batch]:
+        print(path)
+        break
+else:
+    raise AssertionError("missing marked build command record")
+
+root = Path(scratch)
+handle, = (line for line in (root / "marked.log").read_text().splitlines()
+           if line.startswith("holbuild probe-point\t"))
+fields = dict(field.split("=", 1) for field in handle.split("\t")[1:])
+(root / "marked.call").write_text(
+    f"holbuild-call-request-v1\nhandle={handle}\nfile={fields['file']}\n"
+    f"deps={fields['deps']}\nentry=Solver.run\narguments={'a' * 64}\n"
+    "invocation=recorded-headers\n"
+)
+PY
+)
+(cd "$tmpdir" && run_logged call-record-headers 1 "$HOLBUILD_BIN" --remote-cache "$remote_url" \
+  call --build-record "$record" --request "$tmpdir/marked.call" --results "$tmpdir/marked.results")
+require_grep '^POST /v1/calls Bearer stub-token$' "$state/requests.log"
 # A worker whose log holds no block did not check for points.
 write_action_theorem "$project" B A b_thm "cheat (* unchecked *)"
 : > "$state/strip-probe-block"
