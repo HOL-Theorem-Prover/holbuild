@@ -270,6 +270,80 @@ async def test_batch_end_and_revocations_survive_lease_cleanup(
         assert before.outcome == "revoked" and before.left_state == "cancelled"
 
 
+@pytest.mark.parametrize("withdraw", [False, True], ids=["live-outline", "withdrawn-outline"])
+async def test_failed_parent_refunds_its_ahead_child_once(
+    http: httpx.AsyncClient,
+    coordinator: Coordinator,
+    withdraw: bool,
+) -> None:
+    batch_id = UUID(await submit(http, ["parent", "child"], [("child", "parent")], speculative_loading=1))
+    parent = await claim_named(http, "parent")
+    assert (await http.post(f"/v1/work/{parent}/outlined", headers=WORKER)).status_code == 204
+    child = await claim(http, ahead=True)
+    assert child is not None and child["theory"] == "pkg:child" and child["pipeline"]
+    token = child["attempt_token"]
+    if withdraw:
+        assert (await http.post(f"/v1/work/{parent}/outline-withdrawn", headers=WORKER)).status_code == 204
+    assert (await complete(http, parent, result("parent", "failed", "proof"))).is_success
+
+    status = await coordinator.get(batch_id)
+    assert status is not None and status.state == "failed"
+    action = next(action for action in status.actions if action.input_key == input_key("child"))
+    row = (await attempts(coordinator))[UUID(token)]
+    assert action.state == "cancelled" and row.outcome == "revoked"
+    assert (action.attempts, row.counted, row.left_state) == (0, "none", "waiting" if withdraw else "cancelled")
+    assert (await http.post(f"/v1/work/{token}/heartbeat", headers=WORKER)).status_code == 409
+
+
+async def test_failed_requeued_parent_keeps_its_plain_child_counted(
+    http: httpx.AsyncClient,
+    coordinator: Coordinator,
+    cache: FakeCache,
+) -> None:
+    batch_id = UUID(await submit(http, ["a", "b", "c"], [("b", "a"), ("c", "a")]))
+    await complete_built(http, cache, await claim_named(http, "a"), "a")
+    tokens = await claim_all(http, 2)
+    cache.keys.discard(ac_key("a"))
+    missing = result("c", "failed", "input-missing", missing=f"theory {input_key('a')}")
+    assert (await complete(http, tokens["c"], missing)).is_success
+    retry = await claim_named(http, "a")
+    assert (await complete(http, retry, result("a", "failed", "proof"))).is_success
+
+    status = await coordinator.get(batch_id)
+    assert status is not None and status.state == "failed"
+    assert {action.theory: action.state for action in status.actions} == {
+        "pkg:a": "failed",
+        "pkg:b": "cancelled",
+        "pkg:c": "cancelled",
+    }
+    assert next(action.attempts for action in status.actions if action.input_key == input_key("b")) == 1
+    row = (await attempts(coordinator))[UUID(tokens["b"])]
+    assert (row.outcome, row.counted, row.left_state) == ("revoked", "attempt", "cancelled")
+    assert (await http.post(f"/v1/work/{tokens['b']}/heartbeat", headers=WORKER)).status_code == 409
+    assert (await complete(http, tokens["b"], result("b", "built"))).status_code == 409
+
+
+async def test_ahead_action_reporting_a_failed_missing_input_keeps_its_attempt(
+    http: httpx.AsyncClient,
+    coordinator: Coordinator,
+) -> None:
+    batch_id = UUID(await submit(http, ["parent", "child", "missing"], [("child", "parent")], speculative_loading=1))
+    roots = await claim_all(http, 2)
+    assert (await complete(http, roots["missing"], result("missing", "failed", "proof"))).is_success
+    assert (await http.post(f"/v1/work/{roots['parent']}/outlined", headers=WORKER)).status_code == 204
+    child = await claim(http, ahead=True)
+    assert child is not None and child["theory"] == "pkg:child" and child["pipeline"]
+    missing = result("child", "failed", "input-missing", missing=f"theory {input_key('missing')}")
+    assert (await complete(http, child["attempt_token"], missing)).is_success
+
+    status = await coordinator.get(batch_id)
+    assert status is not None
+    action = next(action for action in status.actions if action.input_key == input_key("child"))
+    assert (action.state, action.attempts) == ("cancelled", 1)
+    row = (await attempts(coordinator))[UUID(child["attempt_token"])]
+    assert (row.outcome, row.counted, row.left_state) == ("input-missing", "attempt", "cancelled")
+
+
 async def expire(coordinator: Coordinator, token: UUID, *, seconds: float = 0) -> datetime:
     async with coordinator.engine.begin() as conn:
         return await conn.scalar(
