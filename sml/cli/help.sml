@@ -232,7 +232,12 @@ fun command_text "build" =
   | command_text "plan" =
     "Usage:\n\
     \  holbuild [GLOBAL OPTIONS] plan --json [RUN OPTIONS] [TARGET ...]\n\
-    \Print a single JSON line with theory inputs, keys and direct dependencies.\n\
+    \  holbuild [GLOBAL OPTIONS] plan --json [RUN OPTIONS]\n\
+    \    [--context C]... [--load L]... [--stage T]...\n\
+    \Print a single JSON line with the HOL toolchain's theories and the project\n\
+    \theory inputs, keys and direct dependencies. With --context, --load or\n\
+    \--stage, plan only the project dependencies of those inputs. For toolchain\n\
+    \contexts use hol:NAME or hol:*. --stage requires the single context hol:bool.\n\
     \" ^ theory_run_options ^
     "See man holbuild for details.\n"
   | command_text "run-theory" =

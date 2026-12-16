@@ -1171,19 +1171,23 @@ datatype check_start = BaseStart | DepsStart of {theory : string, load_target : 
 type fingerprint_check =
   {targets : {package : string option, logical : string} list, start : check_start}
 
+type run_selection = {contexts : run_context list, loads : run_load list, stages : run_context list}
+
 type run_request =
-  {contexts : run_context list, script : string, supports : string list,
-   loads : run_load list, outputs : string list, timeout : int option, closure : bool, streams : bool,
-   stages : run_context list, check : fingerprint_check option}
+  {selection : run_selection, script : string, supports : string list,
+   outputs : string list, timeout : int option, closure : bool, streams : bool,
+   check : fingerprint_check option}
 
 datatype resolved_context = ToolchainContext of string | PlannedContext of HolbuildBuildPlan.node
 
 type run = {name : string, context : string, run_key : string}
 
-fun run_token what text =
+fun token command what text =
   if text <> "" andalso not (CharVector.exists (fn c => Char.isSpace c orelse Char.isCntrl c) text)
   then text
-  else raise Base.Error ("run-action: " ^ what ^ " " ^ HolbuildHash.quote text ^ " is empty or contains whitespace")
+  else raise Base.Error (command ^ ": " ^ what ^ " " ^ HolbuildHash.quote text ^ " is empty or contains whitespace")
+
+val run_token = token "run-action"
 
 fun theory_logical_name name = size name > size "Theory" andalso Base.has_suffix "Theory" name
 
@@ -1202,14 +1206,20 @@ fun toolchain_theories holdir =
     Storage.sort_strings (loop [] before FS.closeDir dir)
   end
 
-fun qualified_name text =
-  case String.fields (fn c => c = #":") text of
-      [logical] => {package = NONE, logical = run_token "name" logical}
-    | [package, logical] =>
-        if package <> "" andalso logical <> "" then
-          {package = SOME (run_token "package" package), logical = run_token "name" logical}
-        else raise Base.Error ("run-action: expected NAME or PACKAGE:NAME, got " ^ HolbuildHash.quote text)
-    | _ => raise Base.Error ("run-action: expected NAME or PACKAGE:NAME, got " ^ HolbuildHash.quote text)
+fun qualified_name_for command text =
+  let
+    fun invalid () = raise Base.Error (command ^ ": expected NAME or PACKAGE:NAME, got " ^ HolbuildHash.quote text)
+  in
+    case String.fields (fn c => c = #":") text of
+        [logical] => {package = NONE, logical = token command "name" logical}
+      | [package, logical] =>
+          if package <> "" andalso logical <> "" then
+            {package = SOME (token command "package" package), logical = token command "name" logical}
+          else invalid ()
+      | _ => invalid ()
+  end
+
+val qualified_name = qualified_name_for "run-action"
 
 fun output_name text =
   if text = "KEY" orelse text = "CONTEXT" orelse text = "LOG" then
@@ -1220,10 +1230,11 @@ fun output_name text =
   else raise Base.Error ("run-action: output name " ^ HolbuildHash.quote text ^
                     " must be letters, digits, '.', '_' and '-', not starting with '.'")
 
-fun run_request holdir {targets, script, supports, loads, outputs, timeout, closure, streams, stages} : run_request =
+fun run_selection command holdir theories {contexts, loads, stages} : run_selection =
   let
+    val qualified_name = qualified_name_for command
     fun context target =
-      if target = "hol:*" then map HolContext (toolchain_theories holdir)
+      if target = "hol:*" then map HolContext (theories ())
       else
         case qualified_name target of
             name as {package = SOME "hol", logical} =>
@@ -1244,37 +1255,49 @@ fun run_request holdir {targets, script, supports, loads, outputs, timeout, clos
           name as {package = NONE, logical} =>
             if sigobj_has holdir logical then ToolchainLoad logical else PlannedLoad name
         | name => PlannedLoad name
-    val outputs = map output_name outputs
-    val contexts = List.concat (map context targets)
+    val contexts = List.concat (map context contexts)
   in
     if not (null stages) andalso contexts <> [HolContext "boolTheory"] then
-      raise Base.Error "run-action: --stage requires the single context hol:bool"
-    else if null targets then raise Base.Error "run-action: name at least one TARGET"
+      raise Base.Error (command ^ ": --stage requires the single context hol:bool")
+    else
+      {contexts = contexts, loads = map load loads, stages = map stage stages}
+  end
+
+fun run_request holdir {targets, script, supports, loads, outputs, timeout, closure, streams, stages} : run_request =
+  let
+    val outputs = map output_name outputs
+    val selection = run_selection "run-action" holdir (fn () => toolchain_theories holdir)
+                      {contexts = targets, loads = loads, stages = stages}
+  in
+    if null targets then raise Base.Error "run-action: name at least one TARGET"
     else if streams andalso not (null outputs) then raise Base.Error "run-action: --streams declares no outputs"
     else if not streams andalso null outputs then raise Base.Error "run-action: declare at least one --output"
     else if length (Base.unique_strings outputs) <> length outputs then raise Base.Error "run-action: an --output is declared twice"
     else
-      {contexts = contexts, script = script, supports = supports,
-       loads = map load loads, outputs = Storage.sort_strings outputs, timeout = timeout,
-       closure = closure, streams = streams, stages = map stage stages, check = NONE}
+      {selection = selection, script = script, supports = supports, outputs = Storage.sort_strings outputs,
+       timeout = timeout, closure = closure, streams = streams, check = NONE}
   end
 
 fun fingerprint_request {script, supports, loads, targets, start, streams} : run_request =
-  {contexts = [HolContext "boolTheory"], script = script, supports = supports,
-   loads = map (PlannedLoad o qualified_name) loads,
-   outputs = if streams then [] else ["fingerprints", "report"],
-   timeout = NONE, closure = false, streams = streams, stages = [],
+  {selection = {contexts = [HolContext "boolTheory"], loads = map (PlannedLoad o qualified_name) loads, stages = []},
+   script = script, supports = supports, outputs = if streams then [] else ["fingerprints", "report"],
+   timeout = NONE, closure = false, streams = streams,
    check = SOME {targets = map qualified_name targets, start = start}}
 
-fun run_stage_targets ({stages, ...} : run_request) (index : HolbuildSourceIndex.t) =
-  List.mapPartial (fn HolContext _ => NONE
-    | ProjectContext {package, logical} =>
+fun run_stage_targets ({stages, ...} : run_selection) =
+  let
+    val projects = List.mapPartial (fn HolContext _ => NONE | ProjectContext name => SOME name) stages
+    fun select (index : HolbuildSourceIndex.t) =
+      List.mapPartial (fn {package, logical} =>
         if List.exists (fn source => HolbuildNames.is_theory_source source andalso
              #logical_name source = logical andalso
              (case package of NONE => true | SOME name => #package source = name)) index
-        then SOME logical else NONE) stages
+        then SOME logical else NONE) projects
+  in
+    if null projects then NONE else SOME select
+  end
 
-fun run_planning_targets ({contexts, loads, ...} : run_request) =
+fun run_planning_targets ({contexts, loads, ...} : run_selection) =
   Base.unique_strings
     (List.mapPartial (fn ProjectContext {logical, ...} => SOME logical | HolContext _ => NONE) contexts @
      List.mapPartial (fn PlannedLoad {logical, ...} => SOME logical | ToolchainLoad _ => NONE) loads)
@@ -1282,7 +1305,7 @@ fun run_planning_targets ({contexts, loads, ...} : run_request) =
 fun qualified_text {package, logical} =
   case package of SOME p => p ^ ":" ^ logical | NONE => logical
 
-fun optional_run_node plan want (name as {package = wanted_package, logical}) =
+fun optional_run_node command plan want {package = wanted_package, logical} =
   let
     fun matches node =
       Base.logical_name node = logical andalso want node andalso
@@ -1291,13 +1314,30 @@ fun optional_run_node plan want (name as {package = wanted_package, logical}) =
     case List.filter matches (HolbuildBuildPlan.selected_nodes plan) of
         [node] => SOME node
       | [] => NONE
-      | _ => raise Base.Error ("run-action: several packages have " ^ logical ^ "; name it as PACKAGE:" ^ logical)
+      | _ => raise Base.Error (command ^ ": several packages have " ^ logical ^ "; name it as PACKAGE:" ^ logical)
   end
 
-fun planned_node plan kind want name =
-  case optional_run_node plan want name of
+fun planned_node command plan kind want name =
+  case optional_run_node command plan want name of
       SOME node => node
-    | NONE => raise Base.Error ("run-action: " ^ qualified_text name ^ " is not a " ^ kind ^ " of the project")
+    | NONE => raise Base.Error (command ^ ": " ^ qualified_text name ^ " is not a " ^ kind ^ " of the project")
+
+fun context_node command plan = planned_node command plan "theory" is_theory_node
+
+fun load_node command plan allow_theories =
+  let
+    fun object_node node =
+      case #kind (HolbuildBuildPlan.source_of node) of
+          HolbuildSourceIndex.Sml => true
+        | HolbuildSourceIndex.TheoryScript => allow_theories
+        | HolbuildSourceIndex.Sig => false
+  in planned_node command plan "loadable object" object_node end
+
+fun validate_run_selection plan ({contexts, loads, ...} : run_selection) =
+  (List.app (fn ToolchainLoad _ => ()
+              | PlannedLoad name => ignore (load_node "plan" plan false name)) loads;
+   List.app (fn HolContext _ => ()
+              | ProjectContext name => ignore (context_node "plan" plan name)) contexts)
 
 (* PATH as an absolute path, named as given: symbolic links are kept, since
    a script opens its files by these names. *)
@@ -1353,7 +1393,7 @@ fun run_node_name node = Base.package node ^ ":" ^ Base.logical_name node
 (* Resolve contexts and hash their inputs once, independently of the cache
    transport that will supply the staged artifacts. *)
 fun prepare_runs tc project planned missing_theories probe
-                 ({contexts, script, supports, loads, outputs, timeout, closure, streams, stages, check} : run_request) =
+                 ({selection = {contexts, loads, stages}, script, supports, outputs, timeout, closure, streams, check} : run_request) =
   let
     val _ =
       if HolbuildToolchain.kernel_variant_tracing (#kernel_variant tc) then
@@ -1379,15 +1419,10 @@ fun prepare_runs tc project planned missing_theories probe
     fun key_of node = HolbuildBuildPlan.input_key_for (#keys (the_plan ())) node
     fun bind node = run_node_name node ^ "@" ^ key_of node
     fun cone node = HolbuildBuildPlan.transitive_project_deps (#plan (the_plan ())) node @ [node]
-    fun object_node node =
-      case #kind (HolbuildBuildPlan.source_of node) of
-          HolbuildSourceIndex.Sml => true
-        | HolbuildSourceIndex.TheoryScript => Option.isSome check
-        | HolbuildSourceIndex.Sig => false
     val loads =
       map (fn ToolchainLoad name => (NONE, run_token "library" name)
             | PlannedLoad name =>
-                (SOME (planned_node (#plan (the_plan ())) "loadable object" object_node name), #logical name))
+                (SOME (load_node "run-action" (#plan (the_plan ())) (Option.isSome check) name), #logical name))
           loads
     (* Libraries of the hol package come with the toolchain, so the
        toolchain key fixes them, as it does sigobj's. *)
@@ -1402,7 +1437,7 @@ fun prepare_runs tc project planned missing_theories probe
       case check of
           NONE => []
         | SOME {targets, ...} =>
-            map (planned_node (#plan (the_plan ())) "theory" is_theory_node) targets
+            map (context_node "run-action" (#plan (the_plan ()))) targets
     val (startup, startup_nodes) =
       case check of
           NONE => ([], [])
@@ -1410,7 +1445,7 @@ fun prepare_runs tc project planned missing_theories probe
         | SOME {start = DepsStart {theory, load_target}, ...} =>
             let
               val plan = #plan (the_plan ())
-              val node = planned_node plan "theory" is_theory_node (qualified_name theory)
+              val node = context_node "run-action" plan (qualified_name theory)
               fun load_line (Base.LoadObject stem) = "start-load=object@" ^ stem
                 | load_line load = "start-load=hol@" ^ Base.load_name load
             in
@@ -1420,7 +1455,7 @@ fun prepare_runs tc project planned missing_theories probe
     fun stage_node (HolContext theory) = ("HOL:" ^ theory, SOME (ToolchainContext theory))
       | stage_node (ProjectContext name) =
           (qualified_text name, Option.map PlannedContext (Option.mapPartial
-            (fn {plan, ...} => optional_run_node plan is_theory_node name) planned))
+            (fn {plan, ...} => optional_run_node "run-action" plan is_theory_node name) planned))
     val stages = map stage_node stages
     fun unavailable nodes = missing_theories planned key_of nodes
     val stage_theories = unique_nodes (List.concat (List.mapPartial
@@ -1500,7 +1535,7 @@ fun prepare_runs tc project planned missing_theories probe
     val named =
       map (fn HolContext theory => ToolchainContext theory
             | ProjectContext wanted =>
-                PlannedContext (planned_node (#plan (the_plan ())) "theory" is_theory_node wanted))
+                PlannedContext (context_node "run-action" (#plan (the_plan ())) wanted))
           contexts
     val expanded =
       if closure then

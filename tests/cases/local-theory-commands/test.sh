@@ -77,16 +77,29 @@ managed_holdir=$("$HOLBUILD_BIN" --cache-dir "$tmp/cache" buildhol | tail -n 1)
 "$HOLBUILD_BIN" --cache-dir "$tmp/cache" plan --holdir "$managed_holdir" --json --skip-checkpoints > "$tmp/plan.json"
 "$HOLBUILD_BIN" plan --json --cache-dir "$tmp/cache" --skip-checkpoints --tactic-timeout 25 @requested > "$tmp/timeout.json"
 "$HOLBUILD_BIN" plan --json --cache-dir "$tmp/cache" --tactic-timeout 0.000001 ParentTheory > "$tmp/tiny-timeout.json"
+plan() {
+  "$HOLBUILD_BIN" plan --json --cache-dir "$tmp/cache" --skip-checkpoints "$@"
+}
+plan --context 'hol:*' --load boolLib > "$tmp/toolchain.json"
+plan --context hol:bool --stage hol:list --stage Unavailable > "$tmp/no-stage.json"
+plan --context hol:bool --stage Middle --load ParentFacts --load boolLib > "$tmp/staged.json"
+plan --context hol:bool --context local-theory-commands:MiddleTheory \
+  --load local-theory-commands:ParentFacts > "$tmp/contexts.json"
+plan MiddleTheory ParentFacts > "$tmp/targets.json"
+plan --load ParentFacts > "$tmp/loaded.json"
 printf '\n(* A transitive input changed. *)\n' >> src/SharedLib.sml
 "$HOLBUILD_BIN" plan --json --cache-dir "$tmp/cache" --skip-checkpoints > "$tmp/changed.json"
 
-python3 - "$tmp" <<'PY'
+python3 - "$tmp" "$managed_holdir" <<'PY'
 import json
 from pathlib import Path
 import re
 import sys
 
 temp = Path(sys.argv[1])
+theories = sorted(path.stem for path in (Path(sys.argv[2]) / "sigobj").glob("*Theory.uo")
+                  if path.stem != "Theory")
+assert "boolTheory" in theories and "listTheory" in theories
 
 def plan(file):
     lines = (temp / file).read_text().splitlines()
@@ -96,7 +109,8 @@ def plan(file):
     assert graph["api_version"] == 1
     assert re.fullmatch(r"\d+\.\d+\.\d+", graph["minimum_version"])
     toolchain = graph["toolchain"]
-    assert set(toolchain) == {"git", "rev", "kernel", "theory_key", "exact_key", "base_state"}
+    assert set(toolchain) == {"git", "rev", "kernel", "theory_key", "exact_key", "base_state", "theories"}
+    assert toolchain["theories"] == theories
     for name in ("theory_key", "exact_key", "base_state"):
         assert re.fullmatch(r"[0-9a-f]{64}", toolchain[name])
     nodes = graph["nodes"]
@@ -115,6 +129,13 @@ def plan(file):
     return {n["id"]: n for n in nodes}, nodes
 
 initial, order = plan("plan.json")
+assert plan("toolchain.json")[1] == plan("no-stage.json")[1] == []
+assert json.loads((temp / "toolchain.json").read_text())["toolchain"] == \
+       json.loads((temp / "plan.json").read_text())["toolchain"]
+ordinary_cone = plan("targets.json")[1]
+assert [node["id"] for node in ordinary_cone] == ["ParentTheory", "MiddleTheory"]
+assert plan("staged.json")[1] == plan("contexts.json")[1] == ordinary_cone
+assert [node["id"] for node in plan("loaded.json")[1]] == ["ParentTheory"]
 timeout, _ = plan("timeout.json")
 tiny_timeout, _ = plan("tiny-timeout.json")
 assert tiny_timeout["ParentTheory"]["reuse"]["proof_timeout"] == 0.000001
@@ -143,6 +164,27 @@ for invalid in --scratch-input --tool-cache --max-heap; do
   fi
   test ! -s "$tmp/rejected"
 done
+
+reject_plan() {
+  local diagnostic=$1
+  shift
+  if plan "$@" > "$tmp/rejected" 2> "$tmp/rejected.log"; then
+    echo "plan accepted $*" >&2
+    exit 1
+  fi
+  test ! -s "$tmp/rejected"
+  require_grep "$diagnostic" "$tmp/rejected.log"
+}
+
+for selector in --context --load --stage; do
+  reject_plan "cannot combine positional targets" ParentTheory "$selector" Middle
+  reject_plan "requires a value" "$selector"
+done
+reject_plan "requires the single context hol:bool" --context 'hol:*' --stage Middle
+reject_plan "wrong:MiddleTheory is not a theory" --context wrong:MiddleTheory
+reject_plan "ParentFacts is not a theory" --context ParentFacts
+reject_plan "wrong:ParentFacts is not a loadable object" --load wrong:ParentFacts
+reject_plan "MiddleTheory is not a loadable object" --load MiddleTheory
 
 key=$(cat "$tmp/parent-key")
 "$HOLBUILD_BIN" run-theory --cache-dir "$tmp/cache" --holdir "$managed_holdir" --skip-checkpoints \

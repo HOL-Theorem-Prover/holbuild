@@ -135,6 +135,26 @@ node array. Each node's \fBtarget\fR boolean marks a requested or default
 target after expansion. The plan gives source and input paths relative to
 the checkout when they are inside it, and absolute paths for external inputs.
 Diagnostics go to standard error.
+The toolchain object includes a sorted
+.B theories
+array of theory names from the toolchain's
+.B sigobj
+directory.
+For a script run, repeat
+.BI \-\-context " NAME" ,
+.BI \-\-load " MODULE" ,
+or
+.BI \-\-stage " THEORY"
+to select its contexts, loaded modules, and staged theories.
+Use
+.B hol:NAME
+or
+.B hol:*
+for toolchain contexts. Staging requires the single context
+.B hol:bool .
+These selectors cannot be combined with positional targets.
+The node array covers only the selected project dependencies and is empty
+when no project targets are needed.
 The machine plan rejects selected theories that generate discoverable SML sources
 and actions whose extra inputs include outputs from selected theories.
 The plan uses the HOL toolchain that the cache selects for the project pin,

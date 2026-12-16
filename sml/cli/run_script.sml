@@ -308,7 +308,7 @@ fun run interrupted holdir maxheap jobs cache_dir args =
             val tc = HolbuildCliMachinePlan.toolchain NONE holdir maxheap []
             val request = Client.run_request (#holdir tc) request
             val flags = HolbuildCliBuildOptions.split_flags
-              ("--skip-proof-steps" :: Client.run_planning_targets request)
+              ("--skip-proof-steps" :: Client.run_planning_targets (#selection request))
             val result = ref 3
             fun check () =
               if !interrupted then raise Cancelled else HolbuildProcessGroup.require_uncancelled token

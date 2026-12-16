@@ -693,7 +693,7 @@ fun run interrupted holdir maxheap jobs args =
                    result := execute_theory emit interrupted control request tc start context options project plan key keys
                in
                  HolbuildCliBuild.prebuild
-                   (HolbuildCliBuild.UsePlan {run = execute_plan,
+                   (HolbuildCliBuild.UsePlan {run = execute_plan, run_targets = NONE,
                      checkpoint_targets = fn targets => if #checkpoint_target request then targets else []}) tc jobs parsed;
                  !result
                end
