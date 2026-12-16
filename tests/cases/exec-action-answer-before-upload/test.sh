@@ -938,6 +938,7 @@ repeat_prefix() {
 }
 repeat_prefix matching
 require_grep '^phase-ms=.*preloaded:1' "$tmpdir/matching.result"
+require_grep '^deps-heap=local$' "$tmpdir/matching.result"
 # Offsets guide the prediction. The authoritative selector validates the
 # unchanged prefix metadata and chooses the failed prefix regardless.
 rec=$(record host-a)
@@ -997,6 +998,7 @@ finish_preload preload-deps 1 "status=failed" "failure=proof"
 failed preload-deps 27
 require_grep 'from: deps-loaded checkpoint' "$tmpdir/preload-deps.log"
 require_grep '^phase-ms=.*preloaded:1' "$tmpdir/preload-deps.result"
+require_grep '^deps-heap=local$' "$tmpdir/preload-deps.result"
 
 spec=$(action_field "$tmpdir/batch-pass.txt" abu:TTheory 4)
 action_field "$tmpdir/batch-pass.txt" abu:TTheory 3 > "$control/action-get-key"

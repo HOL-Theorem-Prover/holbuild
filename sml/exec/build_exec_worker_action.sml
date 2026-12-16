@@ -859,6 +859,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                         let val (chosen, start) = predict (#source_file action)
                         in
                           choice := SOME chosen;
+                          (* It launches from this host's saved state, before the restore that keeps it. *)
+                          deps_heap_start := SOME "local";
                           (Cache.source_load_context (ProofSetup.checkpoint_target_enabled (Inputs.spec_policy spec)) start, Cache.HolState chosen, files)
                         end
                       fun child_time (started, ended) =
