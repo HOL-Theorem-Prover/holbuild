@@ -525,6 +525,13 @@ echo token > "$full/action-locks/manifests.generation"
 cat > "$tmpdir/full-disk.sml" <<'SML'
 val _ = OS.FileSys.chDir (valOf (OS.Process.getEnv "HOLBUILD_ROOT"));
 use "sml/holbuild-script.sml";
+val _ =
+  case OS.Process.getEnv "FULL_DISK_READY" of
+      NONE => ()
+    | SOME path =>
+        (TextIO.closeOut (TextIO.openOut path);
+         if TextIO.inputLine TextIO.stdIn = SOME "\n" then ()
+         else raise Fail "manifest drop was not started");
 val _ = HolbuildFSCacheBackend.remove_action (HolbuildFSCacheBackend.filesystem (valOf (OS.Process.getEnv "FULL_DISK_CACHE"))) HolbuildCacheBackend.Drop "full"
   handle e => (TextIO.output (TextIO.stdErr, General.exnMessage e ^ "\n"); OS.Process.exit OS.Process.failure);
 val _ = OS.Process.exit OS.Process.success;
@@ -540,6 +547,8 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 root = Path(sys.argv[1])
 cache = root / "stopped-writer"
@@ -550,28 +559,55 @@ manifest = cache / "actions/full/manifest"
 locks.mkdir(parents=True)
 manifest.parent.mkdir(parents=True)
 command = [sys.argv[2], "--script", str(root / "full-disk.sml")]
-env = os.environ | {"FULL_DISK_CACHE": str(cache)}
+ready = root / "manifest-drop.ready"
+env = os.environ | {"FULL_DISK_CACHE": str(cache), "FULL_DISK_READY": str(ready)}
+
+
+@contextmanager
+def start_drop(**extra_env: str) -> Iterator[subprocess.Popen[bytes]]:
+    with subprocess.Popen(command, env=env | extra_env, stdin=subprocess.PIPE) as process:
+        try:
+            # Bound module loading separately from the manifest mutation.
+            deadline = time.monotonic() + 120
+            while not ready.exists():
+                if process.poll() is not None or time.monotonic() >= deadline:
+                    raise AssertionError("Poly/ML exited or timed out before the manifest drop was ready")
+                time.sleep(0.01)
+            ready.unlink()
+            assert process.stdin is not None
+            process.stdin.write(b"\n")
+            process.stdin.close()
+            yield process
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
+def drop_manifest() -> None:
+    with start_drop() as process:
+        status = process.wait(timeout=20)
+        if status:
+            raise subprocess.CalledProcessError(status, command)
+
+
 manifest.write_text("seed\n")
-subprocess.run(command, env=env, check=True, capture_output=True, timeout=20)
+drop_manifest()
 
 manifest.write_text("resident\n")
 prior_token = generation.read_text()
 prior_rows = journal.read_text()
 gate = root / "stopped-writer.gate"
 os.mkfifo(gate)
-with subprocess.Popen(command, env=env | {"HOLBUILD_TEST_MANIFEST_BUMPED_GATE": str(gate)}) as writer:
-    try:
-        deadline = time.monotonic() + 20
-        while generation.read_text() == prior_token and writer.poll() is None and time.monotonic() < deadline:
-            time.sleep(0.01)
-        stopped_token = generation.read_text()
-        assert stopped_token != prior_token and writer.poll() is None
-    finally:
-        writer.kill()
+with start_drop(HOLBUILD_TEST_MANIFEST_BUMPED_GATE=str(gate)) as writer:
+    deadline = time.monotonic() + 20
+    while generation.read_text() == prior_token and writer.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    stopped_token = generation.read_text()
+    assert stopped_token != prior_token and writer.poll() is None
 assert manifest.read_text() == "resident\n"
 assert journal.read_text() == prior_rows
 
-subprocess.run(command, env=env, check=True, capture_output=True, timeout=20)
+drop_manifest()
 rows = [row.split("\t")[3:] for row in journal.read_text().splitlines()]
 assert rows[-2:] == [[stopped_token, "gap", "-"], [generation.read_text(), "drop", "full"]], rows
 assert not manifest.exists()
