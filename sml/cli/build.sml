@@ -601,13 +601,15 @@ fun machine_plan_command json holdir maxheap jobs args =
         val selection =
           if run_mode then
             SOME (RunClient.run_selection "plan" (#holdir tc) (fn () => theories)
-                    {contexts = rev contexts, loads = rev loads, stages = rev stages})
+                    {contexts = rev contexts, loads = rev loads, stages = rev stages}
+                  handle HolbuildBuildExecBase.Error msg => raise Error msg)
           else NONE
         val run_targets =
           Option.map (fn selected => {staged = RunClient.run_stage_targets selected, empty = empty}) selection
         val targets = case selection of SOME selected => RunClient.run_planning_targets selected | NONE => targets
         fun run project options plan key keys =
-          (Option.app (RunClient.validate_run_selection plan) selection;
+          ((Option.app (RunClient.validate_run_selection plan) selection
+            handle HolbuildBuildExecBase.Error msg => raise Error msg);
            write project key (SOME (options, plan, keys)))
       in
         prebuild (UsePlan {checkpoint_targets = fn targets => targets, run_targets = run_targets, run = run})

@@ -483,6 +483,9 @@ holbuild clean MyTheory
 holbuild gc
 ```
 
+`plan --json` writes diagnostics to stderr. An invalid request exits with
+status 4. A missing or incomplete HOL toolchain exits with status 3.
+
 `run-theory` uses the local cache and requires the input key from the current
 `plan --json`. The matching HOL toolchain must already be ready in the cache.
 If supplied, `--holdir` must point to that toolchain.
@@ -492,6 +495,9 @@ A pipelined run can stage an outline first. It sends the verdict after
 verifying the final parents and before installing the theory. Wait for
 `outputs` before using the theory. A subsequent `failed` event means the
 run did not finish storing its outputs.
+The verdict's `hol_start_ms` measures the HOL load phase. Its
+`hol_started_at_ms` gives the HOL child's start time in Unix milliseconds
+when a child ran.
 
 Use `--probes-may-follow` to retain proof points and checked states when
 the theory runs. On a later edit, pass the SHA-256 of the previously
