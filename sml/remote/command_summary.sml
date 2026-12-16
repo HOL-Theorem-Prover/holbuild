@@ -260,6 +260,8 @@ fun observe_action (batch, line) =
            actions := Binarymap.insert (!actions, id, object
              [J.json_string_field "batch_id" batch,
               J.json_string_field "observation" observation,
+              J.json_string_field "deps_heap"
+                (if observation = "attempt" then "unknown" else getOpt (field "deps_heap", "unknown")),
               "\"action\":" ^ action])
       end
     val raw = without_inline_log (Substring.string (Substring.dropr Char.isSpace (Substring.full line)))

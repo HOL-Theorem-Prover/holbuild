@@ -144,6 +144,8 @@ class ActionStatus:
     # when it claimed the key.
     held_by: UUID | None = None
     held_since: datetime | None = None
+    deps_heap: str | None = None  # what the last result's HOL run started from; see formats.Result.deps_heap
+    heap_key: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -155,6 +157,7 @@ class MarkedActionStatus(ActionStatus):
 class PeerResult:
     log_sha256: str | None
     proof_attempt: str | None
+    heap_key: str | None
     ahead_batch: bool
 
 

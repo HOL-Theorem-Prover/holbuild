@@ -430,7 +430,7 @@ datatype pending_publication = PendingPrefix | PendingDeps
 
 (* For failures without a log, detail= is the client's only diagnostic. *)
 fun result_text (spec_sha256, input_key) {status, failure, memory_cause, wall_ms, phases, peak, log, log_inline, log_error,
-                                          fallback, pending, proof, proof_attempt} =
+                                          fallback, pending, proof, proof_attempt, heap_key, deps_heap} =
   KV.render
     ([HolbuildBuildExecRemoteClient.action_result_header,
       "spec=" ^ spec_sha256,
@@ -472,6 +472,8 @@ fun result_text (spec_sha256, input_key) {status, failure, memory_cause, wall_ms
      (case proof of
           SOME (source, deps) => ["proof-attempt=" ^ proof_attempt, "proof-source=" ^ source ^ " " ^ deps]
         | NONE => []) @
+     (case heap_key of SOME key => ["heap-key=" ^ key] | NONE => []) @
+     (case deps_heap of SOME source => ["deps-heap=" ^ source] | NONE => []) @
      (case log_inline of SOME hex => ["log-inline=" ^ hex] | NONE => []))
 
 (* A fleet action's build.log goes to the cache whole up to this size.  A

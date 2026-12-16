@@ -57,7 +57,8 @@ datatype build_mode =
 fun remote_prebuild_mode url remote_only priority =
   RemoteExec {url = url, remote_only = remote_only, detach = false, attach = NONE, priority = priority,
               batch_deadline = BuildOptions.default_batch_deadline (),
-              speculative_loading = NONE, probe = NONE, resubmit_args = "prebuild" :: CommandLine.arguments ()}
+              speculative_loading = NONE, probe = NONE, resubmit_args = "prebuild" :: CommandLine.arguments (),
+              wait_for_heaps = false}
 
 fun default_node_timeouts proof_scope (project : HolbuildProject.t) index entry_plan plan =
   let
@@ -508,7 +509,7 @@ fun run_once mode tc cli_jobs prepared
         time "action_spec.export"
           (fn () => HolbuildBoundedOutput.print (#batch (HolbuildBuildExecRemoteClient.export_action_specs build_options tc project plan (keys ()) toolchain_key jobs
                              {upload = upload, keep_specs = true, local_resumable = false, forced = [], skip = [], defer = false,
-                              publish = [], ledger = false, named_targets = not (null targets)})))
+                              publish = [], ledger = false, named_targets = not (null targets), submit = []})))
       end
     fun planned_runs () =
       if null targets then NONE
@@ -743,6 +744,8 @@ fun run identity_prefix toolchain cli_jobs args =
     val resubmit_args = identity_prefix @ args
     val args = BuildOptions.split_action_operands args
     val ({url, remote_only, detach, attach}, args) = BuildOptions.split_remote_exec_flags args
+    val wait_for_heaps = ref false
+    val args = Options.split_switches [("--wait-for-heaps", wait_for_heaps)] args
     val parsed as ({dry_run, watch, repl_on_failure, trace_steps, check_only, no_checkpoint_saves,
                     probes_may_follow, library_warnings, ...}, _) =
       BuildOptions.split_build_flags args
@@ -790,6 +793,10 @@ fun run identity_prefix toolchain cli_jobs args =
         raise Error "--probes-may-follow prints the handles from the batch it follows: remove --detach"
       else if detach andalso Option.isSome attach then
         raise Error "--detach and --attach exclude each other"
+      else if !wait_for_heaps andalso not remote_only then
+        raise Error "--wait-for-heaps needs --remote-only"
+      else if !wait_for_heaps andalso detach then
+        raise Error "--wait-for-heaps waits for the batch it follows: remove --detach"
       else ()
     fun execute mode =
       ((prebuild mode tc cli_jobs parsed;
@@ -810,7 +817,7 @@ fun run identity_prefix toolchain cli_jobs args =
           in
             execute (RemoteExec {url = url, remote_only = remote_only, detach = detach, attach = attach,
                                  priority = priority, batch_deadline = deadline, speculative_loading = speculative_loading,
-                                 probe = probe, resubmit_args = resubmit_args})
+                                 probe = probe, resubmit_args = resubmit_args, wait_for_heaps = !wait_for_heaps})
           end
       | NONE => if watch then build_watch tc cli_jobs parsed else execute BuildTargets
   end

@@ -1206,6 +1206,8 @@ remain unmarked regardless of the parameter.
         "worker": "<worker name>|null",
         "timings": {"<phase>": <ms>, ..., "wall": <ms>, "peak-rss-mb": <MiB>, "anon-cap-mb": <MiB>, "peak-anon-mb": <MiB>}|null,
         "log_inline": "<lowercase hex of the log>|null",
+        "deps_heap": "remote|staged|local|cold|null",
+        "heap_key": "<sha256>|null",
         "held_by": "<batch_id>|null",
         "held_since": "<ISO 8601 timestamp>|null"
       }
@@ -1228,6 +1230,8 @@ names are supplied by the worker, defaulting to its hostname and process ID.
 These fields retain only the latest attempt, not its retry history.
 `log_inline` is the log `log_sha256` names, when the worker's result
 carried it (`log-inline`, below), else null.
+`deps_heap` and `heap_key` are the latest accepted result's `deps-heap` and
+`heap-key` lines (below), else null.
 `held_by` and `held_since` are set while a ready build waits behind another
 batch's live lease of the same input key and spec (single-flight): that
 batch, and when it last claimed the key. Each status read and each event
@@ -1280,7 +1284,7 @@ nested phase durations. Do not add their totals to obtain elapsed wall time.
   stream with nothing to send for `REMOTE_EXEC_EVENTS_KEEPALIVE_SECONDS` sends
   an empty line, which clients skip, so a proxy doesn't close it as idle:
   ```json
-  {"type": "action", "input_key": "…", "theory": "…", "state": "…", "tier": "…", "attempts": 1, "interruptions": 0, "last_failure": null, "log_sha256": null, "failure_detail": null, "last_claimed_at": null, "finished_at": null, "worker": null, "timings": null, "log_inline": null, "held_by": null, "held_since": null}
+  {"type": "action", "input_key": "…", "theory": "…", "state": "…", "tier": "…", "attempts": 1, "interruptions": 0, "last_failure": null, "log_sha256": null, "failure_detail": null, "last_claimed_at": null, "finished_at": null, "worker": null, "timings": null, "log_inline": null, "deps_heap": null, "heap_key": null, "held_by": null, "held_since": null}
   {"type": "batch", "state": "done|failed|cancelled", "failure": "<message>|null"}
   ```
   A client detaches by closing the connection and reattaches by opening the
@@ -1432,6 +1436,13 @@ upload ends. Workers ask for that order
 (`exec-action --answer-before-upload`, releases 0.15.41 and later) unless
 started with `--upload-before-result` (`REMOTE_EXEC_UPLOAD_BEFORE_RESULT=1`),
 which keeps the upload before the result.
+A `deps-heap=remote|staged|local|cold` line says what the HOL run the action
+last started loaded its dependencies from: a published heap, a heap staged on
+the host, a host-local verified preload, or no saved heap; it is absent when
+the action started no HOL run. A `heap-key=<sha256>` line names the shared
+dependency heap of the action's dependency context. The coordinator keeps
+both with the result, serves them as `deps_heap` and `heap_key` and drops
+those a later result lacks. An older coordinator ignores the lines.
 A `log-inline=<lowercase hex>` line, which `exec-action --inline-log`
 (releases 0.15.55 and later) writes, carries the log `log=` names, of at most
 64 KiB, for a final `proof`, `tactic-timeout`, `script` or `timeout` failure
@@ -1441,7 +1452,8 @@ to `log=`, or another status or failure, and keeps it as the action's
 
 - 200 `{"accepted": true}`. For a lease its batch revoked, the coordinator
   keeps the record's log and any checked file and dependency digests supplied
-  for its proof point.
+  for its proof point, and, when the action is cancelled, its timings,
+  `deps-heap` and `heap-key`.
 - 400 when the record is malformed or is for another action than the lease's
   (a record with an empty `input-key`, which `exec-action` writes when it
   couldn't read the spec, is matched by its spec alone)

@@ -12,7 +12,7 @@ exception Error of string
 type request =
   {url : string, remote_only : bool, detach : bool, attach : string option, priority : int,
    batch_deadline : IntInf.int option, speculative_loading : int option,
-   probe : bool option, resubmit_args : string list}
+   probe : bool option, resubmit_args : string list, wait_for_heaps : bool}
 
 type planned =
   {index : HolbuildSourceIndex.t, targets : string list, entry_plan : HolbuildBuildPlan.t option,
@@ -189,11 +189,36 @@ fun build_input_keys tc project options plan key =
   HolbuildBuildPlan.input_keys (TheoryActions.build_config_lines_for_node options project)
     (action_toolchain_key tc key) plan
 
+fun target_theories plan =
+  List.filter (fn node => #kind (HolbuildBuildPlan.source_of node) = HolbuildSourceIndex.TheoryScript)
+    (HolbuildBuildPlan.root_nodes plan)
+
+fun target_keys plan keys = map (HolbuildBuildPlan.input_key_for keys) (target_theories plan)
+
+(* --wait-for-heaps: the shared heap each target theory's last fleet result
+   named is restorable from the remote cache. *)
+fun confirm_heaps plan keys =
+  let
+    val remote = HolbuildRemoteCache.remote (valOf (HolbuildRemoteCacheConfig.url ()))
+    fun confirm node =
+      let
+        fun fail why =
+          raise Error (HolbuildBuildPlan.logical_name node ^ ": dependency heap not in the remote cache: " ^ why)
+      in
+        case HolbuildRemoteExec.heap_key (HolbuildBuildPlan.input_key_for keys node) of
+            NONE => fail "no fleet run reported its key"
+          | SOME heap_key =>
+              Option.app fail (HolbuildBuildExecSharedCheckpoints.shared_heap_unrestorable remote heap_key)
+      end
+  in
+    List.app confirm (target_theories plan)
+  end
+
 fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_checkpoints, prepared_or_watch,
            planning_ahead, plan_dropped, pending_plan_write, last_plan_record, last_checkout, write_pending_plan,
            plan_build_with, plan_after_source_owners, build_theory_locally, execute_build, after_success}
           ({url, remote_only, detach, attach, priority, batch_deadline, speculative_loading, probe,
-            resubmit_args} : request) =
+            resubmit_args, wait_for_heaps} : request) =
   let
     val _ =
       if Option.isSome (HolbuildRemoteCacheConfig.url ()) then ()
@@ -321,7 +346,8 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
             val {batch, deferred = held, record, prefetch, exported} =
               HolbuildToolchain.time_phase "action_spec.export"
                 (fn () => HolbuildBuildExecRemoteClient.export_action_specs options tc project plan keys toolchain_key jobs
-                            {upload = true, keep_specs = false, local_resumable = not detach, forced = forced, skip = skip,
+                            {upload = true, keep_specs = false, local_resumable = not detach, forced = forced,
+                             submit = if wait_for_heaps then target_keys plan keys else [], skip = skip,
                              defer = defer, publish = !held_back, ledger = true,
                              named_targets = not (null targets)})
             val _ =
@@ -630,7 +656,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
       | (_ :: _, false, SOME batch_id) => follow_then_build batch_id
       | _ =>
           let
-            val (arguments as (_, actual, _, _), rebuilt) =
+            val (arguments as (_, actual, actual_keys, _), rebuilt) =
               (let
                  val (({plan, toolchain_key, ...} : planned, options, keys), rebuilt) =
                    plan_after_source_owners true build_owners initial
@@ -640,6 +666,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
             HolbuildCommandSummary.observe_plan project actual;
             remote_build_plan arguments
               {rebuilt = rebuilt, attach = if rebuilt then NONE else attach, fast = fast_batch, record_verdict = true};
+            if wait_for_heaps then confirm_heaps actual actual_keys else ();
             after_success actual
           end
   end

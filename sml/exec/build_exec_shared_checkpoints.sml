@@ -243,6 +243,35 @@ fun shared_manifest_file role entries =
       [file] => file
     | _ => raise Base.Error ("shared checkpoint manifest needs one " ^ role)
 
+(* Why the shared heap HEAP_KEY is not restorable from REMOTE, or NONE when
+   it is: its entry, awaited while a live claim says it is on its way, names
+   one heap, and every blob it names fetches whole. *)
+fun shared_heap_unrestorable remote heap_key =
+  let
+    val (entry, verdict) =
+      await_shared_heap (fn read => read ()) remote heap_key (Time.+ (Time.now (), shared_heap_wait))
+    fun unfetched (_, sha, _) =
+      let val dst = HolbuildTempPath.temporary "heap-blob"
+      in
+        (case HolbuildRemoteCache.fetch_unlisted_blob remote {hash = sha, dst = dst} of
+             HolbuildCacheBackend.Hit => NONE
+           | HolbuildCacheBackend.Miss => SOME ("blob " ^ sha ^ " is missing")
+           | HolbuildCacheBackend.Corrupt msg => SOME ("blob " ^ sha ^ " is corrupt: " ^ msg))
+        before Base.remove_file dst
+      end
+  in
+    case entry of
+        NONE => SOME ("no heap entry (" ^ verdict ^ ")")
+      | SOME text =>
+          let val entries = shared_manifest_entries text
+          in
+            ignore (shared_manifest_file "heap" entries);
+            TheoryCache.first_some unfetched entries
+          end
+          handle Base.Error msg => SOME msg
+  end
+  handle HolbuildRemoteCache.Unavailable msg => SOME ("the remote cache is unavailable: " ^ msg)
+
 fun shared_manifest_has_blob role matches entries =
   List.exists (fn (r, sha, _) => r = role andalso matches sha) entries
 
@@ -1149,10 +1178,10 @@ fun prefix_preload acquire_record store checkout checkpoint_root tc (action : Ba
 type shared_restore =
   {heap : string option, files : (string * string) list, stale : string list, missing : string list,
    poisoned : string option, entry : string option,
-   prefix : {key : string, entries : shared_manifest_entry list} option}
+   prefix : {key : string, entries : shared_manifest_entry list} option, staged : bool}
 
 val nothing_restored : shared_restore =
-  {heap = NONE, files = [], stale = [], missing = [], poisoned = NONE, entry = NONE, prefix = NONE}
+  {heap = NONE, files = [], stale = [], missing = [], poisoned = NONE, entry = NONE, prefix = NONE, staged = false}
 
 datatype heap_module_state = ModuleMatches | ModuleWrong | ModulePoisoned
 
@@ -1670,7 +1699,8 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
     shared_heap_line "lookup" theory heap_key (!lookup);
     {heap = heap, files = files, stale = !stale, missing = !missing, poisoned = !poisoned,
      entry = if Option.isSome heap then !heap_entry else NONE,
-     prefix = if Option.isSome heap then !restored_prefix else NONE}
+     prefix = if Option.isSome heap then !restored_prefix else NONE,
+     staged = Option.isSome heap andalso !lookup = "staged"}
   end
   handle e as WorkerInputs.ActionFailed _ => raise e
        | e => (Base.warn ("shared checkpoint restore failed: " ^ General.exnMessage e);
@@ -1736,7 +1766,7 @@ datatype publish_mode = PublishNow | PublishEarly | PublishStandalone
 
 fun publish_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_root, heap_key, index_key, standalone_key, base_state,
                                               deps_key, deps_loaded, candidates, module_store, ...} : shared_context)
-                               ({heap = restored_heap, files = restored, stale, missing, poisoned, prefix, entry} : shared_restore)
+                               ({heap = restored_heap, files = restored, stale, missing, poisoned, prefix, entry, ...} : shared_restore)
                                (captured : {missing : int, cone : int, infer : string -> int option} option) failed mode =
   let
     val heap_verdict = ref "none"

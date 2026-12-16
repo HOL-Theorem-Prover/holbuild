@@ -722,6 +722,7 @@ post_restore() {
   require_grep 'restored shared theorem_context checkpoint' "$tmpdir/$name-C.log"
   require_grep 'Required module missing or changed' "$tmpdir/$name-C.log"
   phase "$name-C" 'rstmodrejn:1'
+  require_grep '^deps-heap=cold$' "$tmpdir/$name-C.result"
   phase "$name-C" 'rstdropn:1'
   require_grep '^status=built$' "$tmpdir/$name-C.result"
   if [[ -n $size ]]; then

@@ -284,6 +284,7 @@ worker v1-local a2 --checkout local
 expect_exec_action v1-local 1
 failed v1-local 1
 require_grep 'shared-heap lookup .* result=staged$' "$tmpdir/v1-local.log"
+require_grep '^deps-heap=staged$' "$tmpdir/v1-local.result"
 require_grep 'shared-heap publish .* result=awaiting-heap checkpoints=0$' "$tmpdir/v1-local.log"
 spec=$cold_probe_spec
 worker v1-retry a2 --last-host
@@ -1132,6 +1133,10 @@ require_grep '^time=0$' "$claim"
 expect_exec_action cold-sibling 0 "status=built"
 require_grep 'shared-heap lookup .* result=wait-hit$' "$tmpdir/cold-sibling.log"
 require_grep 'shared-heap publish .* result=restored ' "$tmpdir/cold-sibling.log"
+require_grep '^deps-heap=remote$' "$tmpdir/cold-sibling.result"
+require_grep '^deps-heap=cold$' "$tmpdir/cold-pass.result"
+[[ $tmpdir/remote/ac/$(exec_action_cache_key "$(sed -n 's/^heap-key=//p' "$tmpdir/cold-sibling.result")") == "$heap_entry" ]] ||
+  { echo "cold-sibling's result names another heap" >&2; cat "$tmpdir/cold-sibling.result" >&2; exit 1; }
 
 cold_pass cold-pass-present F 30
 cp "$(grep -lx 'holbuild-shared-heap-v1' "$tmpdir"/remote/ac/* | head -n 1)" "$heap_entry"

@@ -300,6 +300,9 @@ class Handler(BaseHTTPRequestHandler):
                     event["log_sha256"] = record["log"].split()[0] if "log" in record else None
                 if result.exists():
                     recorded = dict(line.split("=", 1) for line in result.read_text().splitlines()[1:] if "=" in line)
+                    for line_name, event_name in (("heap-key", "heap_key"), ("deps-heap", "deps_heap")):
+                        if line_name in recorded:
+                            event[event_name] = recorded[line_name]
                     if "phase-ms" in recorded:
                         event["timings"] = {name: int(ms) for name, ms in
                                             (part.split(":") for part in recorded["phase-ms"].split(","))}

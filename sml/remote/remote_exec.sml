@@ -35,6 +35,14 @@ val command_action = ref (fn (_ : string * string) => ())
 val command_follow = ref (fn (_ : string * Time.time * Time.time) => ())
 val command_batch = ref (fn (_ : string) => ())
 
+(* The shared heap key each action's latest result named, by input key. *)
+val heap_keys = ref (Binarymap.mkDict String.compare : (string, string) Binarymap.dict)
+val heap_keys_mutex = Mutex.mutex ()
+fun with_heap_keys f =
+  (Mutex.lock heap_keys_mutex; (f () before Mutex.unlock heap_keys_mutex)
+   handle e => (Mutex.unlock heap_keys_mutex; raise e))
+fun heap_key input_key = with_heap_keys (fn () => Binarymap.peek (!heap_keys, input_key))
+
 val connect_timeout_seconds = 10
 val request_max_time_seconds = 60
 (* Waits before each retry of a request the coordinator couldn't answer (a
@@ -445,6 +453,8 @@ fun follow_reporting report_events url batch_id (on_change : string * string * s
             let
               val _ = !command_action (batch_id, line)
               val key = Option.getOpt (json_string_field "input_key" line, "")
+              val _ = Option.app (fn heap => with_heap_keys (fn () => heap_keys := Binarymap.insert (!heap_keys, key, heap)))
+                        (json_string_field "heap_key" line)
               val raw_state = json_string_field "state" line
               val state = Option.getOpt (raw_state, "")
               val failure = json_string_field "last_failure" line
@@ -471,6 +481,9 @@ fun follow_reporting report_events url batch_id (on_change : string * string * s
                  if Option.map (fn (_, (s, _, _), _) => s) previous = SOME state then ()
                  else (changed := true;
                        if report_events then report_action line (theory, raw_state, failure, detail, attempts, log)
+                       else ();
+                       if report_events andalso (state = "failed" orelse state = "cancelled") andalso Binaryset.member (!ran, key)
+                       then report key ("dependency heap " ^ Option.getOpt (json_string_field "deps_heap" line, "unknown"))
                        else ());
                  (case (state, log, json_string_field "log_inline" line) of
                       ("failed", SOME sha, SOME hex) => keep_inline_log sha hex

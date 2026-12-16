@@ -3651,6 +3651,7 @@ class Coordinator:
                             "keys": list(queued),
                             "logs": [peer.log_sha256 for peer in queued.values()],
                             "proof_attempts": [peer.proof_attempt for peer in queued.values()],
+                            "heap_keys": [peer.heap_key for peer in queued.values()],
                         },
                     )
                 )
@@ -3903,6 +3904,9 @@ class Coordinator:
             sql.KEEP_REVOKED_LOG,
             {
                 "log": result.log_sha256,
+                "timings": json.dumps(result.timings) if result.timings is not None else None,
+                "deps_heap": result.deps_heap,
+                "heap_key": result.heap_key,
                 "batch_id": batch_id,
                 "input_key": input_key,
                 "spec": result.spec_sha256,
@@ -4077,6 +4081,8 @@ class Coordinator:
                 "detail": result.detail,
                 "timings": json.dumps(result.timings) if result.timings is not None else None,
                 "log_inline": result.log_inline,
+                "deps_heap": result.deps_heap,
+                "heap_key": result.heap_key,
                 "batch_id": batch_id,
                 "input_key": input_key,
             },
@@ -4292,7 +4298,7 @@ class Coordinator:
         # held the worker's request through up to a dozen batch locks, which the copies' releases also take.
         for peer in peers:
             self.peers_done.setdefault(peer.batch_id, {})[action.input_key] = PeerResult(
-                result.log_sha256, result.proof_attempt, peer.ahead_batch
+                result.log_sha256, result.proof_attempt, result.heap_key, peer.ahead_batch
             )
             self.request_release(peer.batch_id)
 
