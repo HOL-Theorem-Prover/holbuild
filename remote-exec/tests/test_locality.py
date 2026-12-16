@@ -296,6 +296,7 @@ def test_result_records_carry_an_optional_deps_heap_and_heap_key() -> None:
     assert (parsed.deps_heap, parsed.heap_key) == ("staged", D1)
     bare = parse_result(result("a", "built"))
     assert (bare.deps_heap, bare.heap_key) == (None, None)
+    assert parse_result(result("a", "built", deps_heap="unknown")).deps_heap == "unknown"
     with pytest.raises(FormatError, match="deps-heap"):
         parse_result(result("a", "built", deps_heap="warm"))
     with pytest.raises(FormatError, match="heap-key"):

@@ -584,6 +584,10 @@ def lease_action(
             finished_at=None,
             worker=worker,
             ahead=ahead_status,
+            # The new attempt hasn't said where its HOL run starts from yet.
+            display_timings=action_display_timings.op("-")(sa.cast("deps_heap", string)).op("-")(
+                sa.cast("heap_key", string)
+            ),
         )
         .returning(
             action_class.label("action_class"),

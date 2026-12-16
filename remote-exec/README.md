@@ -1206,7 +1206,7 @@ remain unmarked regardless of the parameter.
         "worker": "<worker name>|null",
         "timings": {"<phase>": <ms>, ..., "wall": <ms>, "peak-rss-mb": <MiB>, "anon-cap-mb": <MiB>, "peak-anon-mb": <MiB>}|null,
         "log_inline": "<lowercase hex of the log>|null",
-        "deps_heap": "remote|staged|local|cold|null",
+        "deps_heap": "remote|staged|local|cold|unknown|null",
         "heap_key": "<sha256>|null",
         "held_by": "<batch_id>|null",
         "held_since": "<ISO 8601 timestamp>|null"
@@ -1231,7 +1231,7 @@ These fields retain only the latest attempt, not its retry history.
 `log_inline` is the log `log_sha256` names, when the worker's result
 carried it (`log-inline`, below), else null.
 `deps_heap` and `heap_key` are the latest accepted result's `deps-heap` and
-`heap-key` lines (below), else null.
+`heap-key` lines (below), else null; a new lease clears them.
 `held_by` and `held_since` are set while a ready build waits behind another
 batch's live lease of the same input key and spec (single-flight): that
 batch, and when it last claimed the key. Each status read and each event
@@ -1436,10 +1436,11 @@ upload ends. Workers ask for that order
 (`exec-action --answer-before-upload`, releases 0.15.41 and later) unless
 started with `--upload-before-result` (`REMOTE_EXEC_UPLOAD_BEFORE_RESULT=1`),
 which keeps the upload before the result.
-A `deps-heap=remote|staged|local|cold` line says what the HOL run the action
-last started loaded its dependencies from: a published heap, a heap staged on
-the host, a host-local verified preload, or no saved heap; it is absent when
-the action started no HOL run. A `heap-key=<sha256>` line names the shared
+A `deps-heap=remote|staged|local|cold|unknown` line says what the HOL child
+the action launched last loaded its dependencies from: a saved state restored
+from the remote cache, a heap staged on the host, a host-local verified
+preload, no saved state, or a state of no known origin; it is absent when the
+action launched no HOL child. A `heap-key=<sha256>` line names the shared
 dependency heap of the action's dependency context. The coordinator keeps
 both with the result, serves them as `deps_heap` and `heap_key` and drops
 those a later result lacks. An older coordinator ignores the lines.

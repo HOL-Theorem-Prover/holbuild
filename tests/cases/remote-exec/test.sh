@@ -1254,6 +1254,11 @@ log_sha=$(result_log_hash "$state/result-$b_key")
 require_grep "remote rxp:BTheory: cancelled (deadline: still running after 12 h)" "$tmpdir/deadline-only.log"
 require_grep "remote rxp:BTheory: failed (deadline), log /cas/$log_sha" "$tmpdir/deadline-only.log"
 require_grep "batch $batch failed: deadline: still running after 12 h" "$tmpdir/deadline-only.log"
+# The cancel's event names no heap; the stopped run's later result does.
+deps_heap=$(sed -n 's/^deps-heap=//p' "$state/result-$b_key")
+[[ -n "$deps_heap" && "$deps_heap" != unknown ]] || { cat "$state/result-$b_key" >&2; exit 1; }
+require_grep "remote rxp:BTheory: dependency heap unknown" "$tmpdir/deadline-only.log"
+require_grep "remote rxp:BTheory: dependency heap $deps_heap" "$tmpdir/deadline-only.log"
 [[ $(sha256sum < "$project/.holbuild/logs/current/rxp/BTheory/build.log" | cut -d' ' -f1) == "$log_sha" ]] ||
   { echo "the deadline-stopped theory's worker log was not restored" >&2; exit 1; }
 
@@ -3437,6 +3442,12 @@ b_result() {
 write_heap_theories 'ACCEPT_TAC a_thm (* unshared *)'
 run heaps-local 1 build --remote-exec "$coordinator" --wait-for-heaps BTheory
 require_grep 'holbuild: --wait-for-heaps needs --remote-only' "$tmpdir/heaps-local.log"
+for flag in --detach "--attach b1"; do
+  # shellcheck disable=SC2086
+  run "heaps-${flag%% *}" 1 build --remote-exec "$coordinator" --remote-only --wait-for-heaps $flag BTheory
+  require_grep "wait-for-heaps confirms the heaps of the batch it submits: remove --detach or --attach" \
+    "$tmpdir/heaps-${flag%% *}.log"
+done
 run heaps-unshared 1 build --remote-exec "$coordinator" --remote-only --wait-for-heaps BTheory
 require_grep 'holbuild: BTheory: dependency heap not in the remote cache: no fleet run reported its key' \
   "$tmpdir/heaps-unshared.log"

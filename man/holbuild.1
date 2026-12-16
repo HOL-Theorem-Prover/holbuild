@@ -1359,6 +1359,18 @@ Submit the batch and exit.
 .TP
 .BI \-\-attach " BATCH\-ID"
 Follow a submitted batch and restore it.
+.TP
+.B \-\-wait\-for\-heaps
+With
+.BR \-\-remote\-only ,
+exit 0 only once each target theory's shared dependency heap is restorable
+from the remote cache: its entry and every blob it names fetch, waiting up to
+60 s for one still uploading.
+Cached targets go to the fleet too, unforced, to name their heap.
+Excludes
+.B \-\-detach
+and
+.BR \-\-attach .
 .
 .SH DEPRECATED AND REMOVED OPTIONS
 .TP

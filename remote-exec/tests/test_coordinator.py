@@ -3863,7 +3863,7 @@ async def test_a_worker_stopped_by_a_cancel_reports_the_log_of_the_action(http: 
     assert (await batch(http, batch_id))["state"] == "cancelled"
 
 
-async def test_a_result_sets_and_a_later_one_clears_the_deps_heap_and_heap_key(http: httpx.AsyncClient) -> None:
+async def test_a_result_sets_the_deps_heap_and_heap_key_and_a_new_lease_clears_them(http: httpx.AsyncClient) -> None:
     batch_id = await submit(http, ["a"])
     first = await claim_named(http, "a")
     record = result("a", "failed", "publish", deps_heap="remote", heap_key="d" * 64)
@@ -3872,6 +3872,8 @@ async def test_a_result_sets_and_a_later_one_clears_the_deps_heap_and_heap_key(h
     assert (action["deps_heap"], action["heap_key"]) == ("remote", "d" * 64)
 
     second = await claim_named(http, "a")
+    action = (await batch(http, batch_id))["actions"][0]
+    assert (action["state"], action["deps_heap"], action["heap_key"]) == ("running", None, None)
     assert (await complete(http, second, result("a", "failed", "publish"))).status_code == 200
     action = (await batch(http, batch_id))["actions"][0]
     assert (action["deps_heap"], action["heap_key"]) == (None, None)

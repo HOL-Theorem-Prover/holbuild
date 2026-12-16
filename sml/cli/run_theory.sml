@@ -306,7 +306,7 @@ local
               | HolbuildSourceIndex.Sml => lock_theory dep (fn () => Actions.build_sml_like plan dep ".uo"))
           deps
       fun observed_phases early path =
-        let val {started, outcome} = !(!observation)
+        let val {started, outcome, ...} = !(!observation)
         in
           if isSome started then Diagnostics.merge_phases (Diagnostics.hol_log_phases early path started (Option.map #ended outcome))
           else []
@@ -888,7 +888,7 @@ local
           | Control.Rejected msg => (Failure.SpecRejected, msg)
           | _ =>
               let
-                val {started, outcome} = !(!observation)
+                val {started, outcome, ...} = !(!observation)
                 val detail = Schedule.build_error_message e
               in
                 if isSome started then

@@ -535,6 +535,9 @@ val rejected_heap_modules = ref 0
 (* A retry must bypass a deps heap the child gave up loading. *)
 val discarded_deps_heap = ref false
 
+(* The last HOL child run loads its dependencies itself, from no saved state. *)
+val child_loads_deps = ref false
+
 fun ensure_theorem_checkpoint_parents (checkpoints : HolbuildTheoryCheckpoints.checkpoint list) =
   List.app (fn {in_local, context_path, failed_prefix_path, ...} =>
     if in_local then () else
@@ -1446,7 +1449,12 @@ fun run_theory_action_once check_cancelled observe_child observe_checked on_verd
          | NONE => false)
     fun script_failed () =
       Storage.file_exists script_active andalso not (Storage.file_exists probe_failure) andalso child_exited_with_error ()
+    val load_context =
+      if List.exists (fn file => file = preload) (#files run_spec) then "cold"
+      else if TheoryCache.hol_context_path (#context run_spec) = deps_loaded then "deps"
+      else "prefix"
     fun run_child () =
+      (child_loads_deps := (load_context = "cold");
       case attached of
           SOME join =>
             if fresh_preload then join ()
@@ -1465,10 +1473,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked on_verd
             val _ = track_child observation
             fun run ready =
               TheoryCache.run_hol_files_to_log_with_failure ready observation tc
-              (TheoryCache.source_load_context (ProofSetup.checkpoint_target_enabled policy)
-                 (if List.exists (fn file => file = preload) (#files run_spec) then "cold"
-                  else if TheoryCache.hol_context_path (#context run_spec) = deps_loaded then "deps"
-                  else "prefix"))
+              (TheoryCache.source_load_context (ProofSetup.checkpoint_target_enabled policy) load_context)
               TheoryCache.theory_child_oom_score stage stage
               (#context run_spec)
               (restore_files @ [child_policy] @ #files run_spec @ [theory_exporter])
@@ -1487,7 +1492,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked on_verd
                     val child = start_in_background (fn () => run (SOME ready))
                   in observe_failure ready (SOME report) admission child end
               | NONE => run NONE
-          end)
+          end))
     (* Only a fresh preload saves the deps heap, and waits to hand it over. *)
     val captures = capture andalso fresh_preload
     val _ = leased (fn () =>

@@ -795,8 +795,9 @@ fun run identity_prefix toolchain cli_jobs args =
         raise Error "--detach and --attach exclude each other"
       else if !wait_for_heaps andalso not remote_only then
         raise Error "--wait-for-heaps needs --remote-only"
-      else if !wait_for_heaps andalso detach then
-        raise Error "--wait-for-heaps waits for the batch it follows: remove --detach"
+      (* An attached batch didn't submit the cached targets that report their heap key. *)
+      else if !wait_for_heaps andalso (detach orelse Option.isSome attach) then
+        raise Error "--wait-for-heaps confirms the heaps of the batch it submits: remove --detach or --attach"
       else ()
     fun execute mode =
       ((prebuild mode tc cli_jobs parsed;

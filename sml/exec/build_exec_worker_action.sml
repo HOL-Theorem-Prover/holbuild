@@ -346,9 +346,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     val heap_key_inputs =
       ref (NONE : {deps_key : string, deps_output : string option, preload : string, skipped : int,
                    rest : string} option)
-    (* The result's heap-key= and deps-heap=: the shared heap key of the
-       action's dependency context, and where the HOL run the action built
-       last got its dependencies from. *)
+    (* The result's heap-key=, the shared heap key of the action's
+       dependency context, and where a restore or the host's verified preload
+       placed the saved state a HOL child can start from. *)
     val result_heap_key = ref (NONE : string option)
     val deps_heap_start = ref (NONE : string option)
     fun note_heap_key_inputs tc (spec : Inputs.action_spec) (cutoff : Run.early_cutoff option) (action : Base.theory_action) =
@@ -629,9 +629,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
              proof = Option.mapPartial (fn _ => !Base.proof_source) log,
              proof_attempt = attempt_id, heap_key = !result_heap_key,
              deps_heap =
-               if not (Option.isSome (!hol_phase_start)) then NONE
-               else if !Actions.discarded_deps_heap then SOME "cold"
-               else !deps_heap_start}
+               if not (#launched (observed_child ())) then NONE
+               else if !Actions.child_loads_deps then SOME "cold"
+               else SOME (Option.getOpt (!deps_heap_start, "unknown"))}
       in
         (case failure of
              SOME (_, msg) => HolbuildStatus.message_stderr ("holbuild: exec-action failed: " ^ msg ^ "\n")
@@ -1284,6 +1284,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val _ = Actions.record_attempt := NONE
         val _ = Actions.publish_remote_reads := 0
         val _ = Actions.discarded_deps_heap := false
+        val _ = Actions.child_loads_deps := false
         val _ = Actions.preloaded_deps_heap := false
         val outlined = getOpt (Option.map #outlined ahead, false)
         (* An outline failure must be retried plain, with no pending uploads. *)
@@ -1366,11 +1367,11 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                         | NONE => restored
                     end
                 | _ => Shared.nothing_restored
-            val _ = deps_heap_start := SOME
-              (if validate_preloaded (#files restored) orelse Option.isSome placed then "local"
-               else if #staged restored then "staged"
-               else if Option.isSome (#heap restored) then "remote"
-               else "cold")
+            val _ = deps_heap_start :=
+              (if validate_preloaded (#files restored) orelse Option.isSome placed then SOME "local"
+               else if #staged restored then SOME "staged"
+               else if not (null (#files restored)) then SOME "remote"
+               else NONE)
             fun deps_link () = SOME (Posix.FileSys.readlink deps_loaded) handle OS.SysErr _ => NONE
             val restored_deps =
               if retains_checked andalso ProofSetup.deps_checkpoint_exists deps_loaded (#deps_key action)

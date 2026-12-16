@@ -212,7 +212,8 @@ fun command_text "build" =
     \--wait-for-heaps exits 0 only once each target theory's shared\n\
     \dependency heap is restorable from the remote cache: its entry and every\n\
     \blob it names fetch, waiting up to 60 s for one still uploading. Cached\n\
-    \targets go to the fleet too, unforced, to name their heap.\n\
+    \targets go to the fleet too, unforced, to name their heap. It refuses\n\
+    \--detach and --attach.\n\
     \--batch-deadline sends a positive number of whole seconds from the\n\
     \new batch's submission. Overrides HOLBUILD_BATCH_DEADLINE_SECONDS.\n\
     \Detached builds ignore the variable and reject this option.\n\

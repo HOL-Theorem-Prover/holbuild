@@ -409,6 +409,9 @@ fun follow_reporting report_events url batch_id (on_change : string * string * s
     val retried = ref (Binaryset.empty String.compare)
     val ran = ref (Binaryset.empty String.compare)
     val holds = ref (Binarymap.mkDict String.compare)
+    (* Each action's last state and deps_heap: a stopped action's dependency
+       heap line prints again when a revoked completion names its heap later. *)
+    val heap_lines = ref (Binarymap.mkDict String.compare)
     fun name key = Option.getOpt (Binarymap.peek (!names, key), key)
     fun report key suffix = HolbuildStatus.message_stderr ("holbuild: remote " ^ name key ^ ": " ^ suffix ^ "\n")
     fun ordered_actions select =
@@ -481,14 +484,21 @@ fun follow_reporting report_events url batch_id (on_change : string * string * s
                  if Option.map (fn (_, (s, _, _), _) => s) previous = SOME state then ()
                  else (changed := true;
                        if report_events then report_action line (theory, raw_state, failure, detail, attempts, log)
-                       else ();
-                       if report_events andalso (state = "failed" orelse state = "cancelled") andalso Binaryset.member (!ran, key)
-                       then report key ("dependency heap " ^ Option.getOpt (json_string_field "deps_heap" line, "unknown"))
                        else ());
                  (case (state, log, json_string_field "log_inline" line) of
                       ("failed", SOME sha, SOME hex) => keep_inline_log sha hex
                     | _ => ());
                  on_change (key, state, failure, log, detail));
+              let
+                val heap_line = (state, Option.getOpt (json_string_field "deps_heap" line, "unknown"))
+                val last = Binarymap.peek (!heap_lines, key)
+              in
+                heap_lines := Binarymap.insert (!heap_lines, key, heap_line);
+                if report_events andalso (state = "failed" orelse state = "cancelled") andalso
+                   Binaryset.member (!ran, key) andalso last <> SOME heap_line
+                then report key ("dependency heap " ^ #2 heap_line)
+                else ()
+              end;
               (* A hold starts or its holder claims again without a state
                  change, so it isn't one for the stream retries. *)
               case (state, json_string_field "held_by" line) of
