@@ -802,12 +802,17 @@ fun recorded_archive_blob k =
   SOME (trim (HolbuildFileUtil.read_text (archive_blob_for_key k))) handle IO.Io _ => NONE
 
 fun check_installed k =
-  (signal_test_lock_event "HOLBUILD_TEST_TOOLCHAIN_RENAMED";
-   wait_test_gate "HOLBUILD_TEST_TOOLCHAIN_RENAMED_GATE";
-   if complete_toolchain_contents k then ()
-   else
-     raise HolbuildToolchainArchive.Rejected
-             "restored HOL toolchain failed final validation")
+  let
+    fun rejected detail =
+      raise HolbuildToolchainArchive.Rejected
+              ("restored HOL toolchain failed final validation" ^ detail)
+  in
+    signal_test_lock_event "HOLBUILD_TEST_TOOLCHAIN_RENAMED";
+    wait_test_gate "HOLBUILD_TEST_TOOLCHAIN_RENAMED_GATE";
+    if (complete_toolchain_contents k handle Error reason => rejected (": " ^ reason))
+    then ()
+    else rejected ""
+  end
 
 fun restore_entry k =
   let

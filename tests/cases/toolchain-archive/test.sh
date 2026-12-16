@@ -460,6 +460,9 @@ with tarfile.open(destination, "w", format=tarfile.PAX_FORMAT, pax_headers={}) a
         if mutation == "corrupt-heap" and name == "hol/bin/hol.state":
             data = b"corrupt-state\n"
             member.size = len(data)
+        if mutation == "corrupt-index" and name == "hol/.git/index":
+            data = b"corrupt index\n"
+            member.size = len(data)
         member.pax_headers = {}
         member.uid = 0
         member.gid = 0
@@ -820,22 +823,24 @@ invalid_restore missing-executable 'failed final validation'
 invalid_restore missing-holmake 'failed final validation'
 invalid_restore corrupt-heap 'failed final validation'
 
-# A builder that rejects an archive replaces it with its own local build.
 python3 "$tmpdir/mutate_archive.py" \
-  "$original_archive" "$tmpdir/mutated-replace.tar" "${action_files[0]}" "$remote_root/cas" missing-theory-toolchain
-cp "${action_files[0]}" "$tmpdir/rejected-action"
-rm -rf "$cache/hol-toolchains"
+  "$original_archive" "$tmpdir/mutated-index.tar" "${action_files[0]}" "$remote_root/cas" corrupt-index
 builds_before_replace=$(wc -l < "$build_count")
 mkdir -p "$(dirname "$entry")"
 mv "$tmpdir/restored-entry" "$entry"
 rm "$entry/theory-toolchain"
-expect_toolchain_command restore-rollback 75 0 --remote-cache "$remote_url" buildhol --restore-only
+expect_toolchain_command restore-rollback 75 1 --remote-cache "$remote_url" buildhol --restore-only
 require_grep 'restored HOL toolchain failed final validation' "$tmpdir/restore-rollback.err"
 require_file "$entry/build.ok"
 require_file "$heap"
 require_no_file "$entry/theory-toolchain"
 [[ $(wc -l < "$build_count") -eq "$builds_before_replace" ]]
 rm -rf "$entry"
+
+# A builder that rejects an archive replaces it with its own local build.
+python3 "$tmpdir/mutate_archive.py" \
+  "$original_archive" "$tmpdir/mutated-replace.tar" "${action_files[0]}" "$remote_root/cas" missing-theory-toolchain
+cp "${action_files[0]}" "$tmpdir/rejected-action"
 replace_log=$tmpdir/replace-rejected.log
 (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" buildhol) > "$replace_log" 2>&1
 require_grep 'failed final validation' "$replace_log"
