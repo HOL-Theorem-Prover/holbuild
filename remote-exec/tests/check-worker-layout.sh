@@ -57,6 +57,8 @@ if [[ ${1:-} == --claim-handoffs ]]; then
     return 1
   }
   wait_for_proof_failure() {
+    # jq expands the --arg variables.
+    # shellcheck disable=SC2016
     wait_for_json "v1/batches/$1" '
       select(.state == "failed").actions[0] |
       select(.worker == $worker and .last_failure == "proof" and
@@ -76,6 +78,8 @@ if [[ ${1:-} == --claim-handoffs ]]; then
   docker stop -t 25 "$ordinary" >/dev/null
 
   repeat=$(submit "$2" true)
+  # jq expands $prefix.
+  # shellcheck disable=SC2016
   active=$(wait_for_json "v1/batches/$repeat" '
     select(.state == "running").actions[0] | .worker | strings | select(startswith($prefix))
   ' -r --arg prefix "$HOLBUILD_LAYOUT_NAME-check-")
@@ -113,6 +117,8 @@ else:
 PY
 
   docker kill --signal TERM "$active" >/dev/null
+  # jq expands $worker.
+  # shellcheck disable=SC2016
   wait_for_json v1/queue '
     .hosts[].check_workers[]? | select(.worker == $worker and .draining)
   ' --arg worker "$active"
@@ -193,7 +199,7 @@ else
     cooperate=cooperate
     flags=()
     if [[ "$slot" != ordinary ]]; then
-      cooperate=cooperate-check
+      cooperate='cooperate-check'
       vcpus=$(docker run --rm "$HOLBUILD_LAYOUT_IMAGE" python3 -c 'import os; print(os.cpu_count())')
       flags=(--checks-only --host-workers-by-vcpu "$vcpus:16" --cooperate-margin-gib 3)
     fi
