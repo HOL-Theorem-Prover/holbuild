@@ -537,7 +537,32 @@ cold = run("EditTheory", edited["input_key"], marked, "--edit-base-sha", "0" * 6
 assert next(event for event in cold if event["type"] == "verdict")["resume_kind"] in (None, "deps"), cold
 edit_script.unlink()
 
-# Retain the same HOL installation but use two independent projects and caches.
+# Give both attempts one private view of the installed HOL theory data.
+installed = Path(holdir).resolve()
+session_toolchains = temp / "session-toolchains"
+session_hol = session_toolchains / installed.parent.name / "hol"
+session_hol.mkdir(parents=True)
+for entry in installed.parent.iterdir():
+    if entry.name not in ("hol", "last-used"):
+        (session_hol.parent / entry.name).symlink_to(entry)
+for entry in installed.iterdir():
+    if entry.name not in ("sigobj", "src"):
+        (session_hol / entry.name).symlink_to(entry)
+for directory in ("sigobj", "src"):
+    (session_hol / directory).mkdir()
+    for entry in (installed / directory).iterdir():
+        (session_hol / directory / entry.name).symlink_to(entry)
+
+parent_uo = session_hol / "sigobj/listRangeTheory.uo"
+installed_uo = parent_uo.resolve()
+parent_uo.unlink()
+parent_uo.symlink_to("../src/listRangeTheory.uo")
+shutil.copyfile(installed_uo, session_hol / "src/listRangeTheory.uo")
+parent_dat = session_hol / "src/listRangeTheory.dat"
+parent_dat.write_bytes(installed_uo.with_suffix(".dat").read_bytes())
+parent_dat.with_suffix(".sml").symlink_to(installed_uo.with_suffix(".sml"))
+assert not parent_uo.with_suffix(".dat").exists()
+
 session_roots = [temp / name for name in ("session-first", "session-second")]
 session_caches = [temp / name for name in ("cache-first", "cache-second")]
 session = temp / "session"
@@ -546,7 +571,7 @@ def session_command(root, attempt_cache, *args):
     return subprocess.run([bin_path, "--cache-dir", str(attempt_cache), *args],
                           cwd=root, capture_output=True, text=True, timeout=90)
 
-def session_run(root, attempt_cache, *extra, expected=0, selected_holdir=holdir):
+def session_run(root, attempt_cache, *extra, expected=0, selected_holdir=str(session_hol)):
     target = "SessionTheory"
     planned = session_command(root, attempt_cache, "plan", "--json", marked, target)
     assert planned.returncode == 0, planned
@@ -563,7 +588,7 @@ def session_run(root, attempt_cache, *extra, expected=0, selected_holdir=holdir)
     assert verdict["ok"] and all(type(value) is int for value in verdict["timings"].values()), events
     return verdict
 
-session_source = """open HolKernel Parse boolLib bossLib ParentTheory;
+session_source = """open HolKernel Parse boolLib bossLib ParentTheory listRangeTheory;
 val _ = LocalLib.identity ();
 val _ = new_theory "Session";
 Theorem first: parent
@@ -584,6 +609,8 @@ for root, attempt_cache in zip(session_roots, session_caches, strict=True):
     shutil.copytree("data", root / "data")
     parent_built = session_command(root, attempt_cache, "build", "ParentTheory")
     assert parent_built.returncode == 0, parent_built
+    (attempt_cache / "hol-toolchains").unlink()
+    (attempt_cache / "hol-toolchains").symlink_to(session_toolchains, target_is_directory=True)
     (root / "src/SessionScript.sml").write_text(session_source)
 
 first_root, second_root = session_roots
@@ -613,6 +640,7 @@ point_fields = dict(field.split("=", 1) for field in saved_point.split("\t")[1:]
 family = session / "checkpoint-store" / point_fields["family"]
 generation = family / (point_fields["point"] + "." + point_fields["gen"] + ".gen")
 saved_generation = generation.read_text()
+assert any(line.startswith("parent listRange ") for line in saved_generation.splitlines()), saved_generation
 different_parent, count = re.subn(r"^parent Parent [0-9a-f]+$", "parent Parent " + "0" * 40,
                                   saved_generation, flags=re.MULTILINE)
 assert count == 1, saved_generation
@@ -628,7 +656,15 @@ if has_modules:
     session_run(second_root, second_cache, *probe_flags, expected=3)
     intact.rename(module)
 
+original_dat = parent_dat.read_bytes()
+parent_dat.write_bytes(original_dat + b"\n")
+invalid_probe = session_run(second_root, second_cache, *probe_flags, expected=4)
+assert "parent outputs have changed" in invalid_probe["detail"], invalid_probe
 second_script.write_text(passing)
+changed_library = session_run(second_root, second_cache, "--edit-base-sha", base_sha)
+assert changed_library["resume_kind"] in (None, "deps"), changed_library
+parent_dat.write_bytes(original_dat)
+
 session_run(second_root, second_cache, *probe_flags, expected=4)
 resumed = session_run(second_root, second_cache, "--edit-base-sha", base_sha)
 assert resumed["resume_kind"] == "context" and resumed["timings"]["resctxn"] == 1, resumed
@@ -652,7 +688,6 @@ index.write_text(valid_index)
 
 # Select a distinct HOL installation with a different executable identity.
 other_cache = temp / "cache-other-toolchain"
-installed = Path(holdir).resolve()
 other = other_cache / "hol-toolchains" / installed.parent.name / "hol"
 (other / "bin").mkdir(parents=True)
 for entry in installed.parent.iterdir():
@@ -673,8 +708,13 @@ index.write_text(valid_index)
 
 parent_source = second_root / "src/ParentScript.sml"
 parent_source.write_text(parent_source.read_text().replace("parent = T", "parent = (T /\\ T)"))
+toolchains = second_cache / "hol-toolchains"
+toolchains.unlink()
+toolchains.symlink_to(cache / "hol-toolchains", target_is_directory=True)
 changed_parent = session_command(second_root, second_cache, "build", "ParentTheory")
 assert changed_parent.returncode == 0, changed_parent
+toolchains.unlink()
+toolchains.symlink_to(session_toolchains, target_is_directory=True)
 replayed = session_run(second_root, second_cache, "--edit-base-sha", current_sha)
 assert replayed["resume_kind"] is None and "resctxn" not in replayed["timings"], replayed
 
