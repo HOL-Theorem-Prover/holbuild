@@ -42,6 +42,30 @@ expect_config_failure() {
   fi
 }
 
+expect_mcp_failure_status() {
+  local out=$1
+  shift
+  local status=0
+  (cd "$project" && "$HOLBUILD_BIN" mcp "$@") > "$out" 2> "$tmpdir/err" || status=$?
+  if [[ $status -ne 1 ]]; then
+    echo "holbuild mcp $* exited $status, expected 1" >&2
+    cat "$out" >&2
+    cat "$tmpdir/err" >&2
+    exit 1
+  fi
+}
+
+expect_serve_failure_status() {
+  local out=$1 status=0
+  (cd "$project" && printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | "$HOLBUILD_BIN" mcp serve) > "$out" 2> "$tmpdir/err" || status=$?
+  if [[ $status -ne 1 ]]; then
+    echo "holbuild mcp serve exited $status, expected 1" >&2
+    cat "$out" >&2
+    cat "$tmpdir/err" >&2
+    exit 1
+  fi
+}
+
 answer_has() {
   local id=$1 file=$2 pattern=$3 line
   line=$(grep -F "\"id\":$id," "$file" | head -n 1 || true)
@@ -96,6 +120,50 @@ require_grep '^tools=file,search$' "$tmpdir/typed.out"
 require_grep '^slow\.min_ms=250$' "$tmpdir/typed.out"
 require_grep '^background\.provers=eprover=/bin/eprover,z3=/bin/z3$' "$tmpdir/typed.out"
 
+# --- --set splits list values only at commas outside brackets and quotes
+run_config "$tmpdir/bracket-closers.out" --set 'background.closers=simp[a,b],fs[]'
+require_grep '^background\.closers=simp\[a,b\],fs\[\]$' "$tmpdir/bracket-closers.out"
+run_config "$tmpdir/bracket-project-closers.out" --set 'background.project_closers=simp[a,b],fs[]'
+require_grep '^background\.project_closers=simp\[a,b\],fs\[\]$' "$tmpdir/bracket-project-closers.out"
+# A comma inside a bracketed path is part of one provers pair.
+run_config "$tmpdir/bracket-provers.out" --set 'background.provers=a=/tmp/p[1,2],b=/tmp/p2'
+require_grep '^background\.provers=a=/tmp/p\[1,2\],b=/tmp/p2$' "$tmpdir/bracket-provers.out"
+# The printed closers value re-parses to exactly two items, so the inner comma
+# must stay inside the first item: feeding it to a checked list key reports
+# the whole tactic, not a truncated "simp[a".
+closers_value=$(sed -n 's/^background\.closers=//p' "$tmpdir/bracket-closers.out")
+run_config "$tmpdir/bracket-roundtrip.out" --set "background.closers=$closers_value"
+cmp "$tmpdir/bracket-closers.out" "$tmpdir/bracket-roundtrip.out"
+expect_config_failure "$tmpdir/bracket-count.out" --set "tools=$closers_value"
+require_grep 'tools has unknown entry: simp\[a,b\]' "$tmpdir/err"
+
+# Count probe on the parsed lists themselves.
+cat > "$tmpdir/splitter-test.sml" <<'SML'
+val root =
+  case OS.Process.getEnv "HOLBUILD_ROOT" of
+      SOME path => path
+    | NONE => raise Fail "HOLBUILD_ROOT not set";
+val _ = OS.FileSys.chDir root;
+use "sml/holbuild-script.sml";
+structure C = HolbuildMcpConfig;
+fun cfg flags = C.effective {manifest = NONE, local_config = NONE, flags = flags};
+fun check label condition =
+  if condition then () else raise Fail ("--set list splitting: " ^ label);
+val closers = #closers (#background (cfg [("background.closers", "simp[a,b],fs[]")]));
+val _ = check "simp[a,b],fs[] is two closers" (closers = ["simp[a,b]", "fs[]"]);
+val project = #project_closers
+  (#background (cfg [("background.project_closers", "simp[a,b],fs[]")]));
+val _ = check "project_closers is two items" (project = ["simp[a,b]", "fs[]"]);
+val mixed = #closers
+  (#background (cfg [("background.closers", "tac(A,B),tac{C,D},'q,r',\"x,y\",z")]));
+val _ = check "commas in parens, braces and quotes stay inside items"
+  (mixed = ["tac(A,B)", "tac{C,D}", "'q,r'", "\"x,y\"", "z"]);
+SML
+(cd "${HOLBUILD_ROOT:?}" && "${HOLBUILD_POLY:-poly}" -q --error-exit --script "$tmpdir/splitter-test.sml") > "$tmpdir/splitter-test.log" 2>&1 || {
+  cat "$tmpdir/splitter-test.log" >&2
+  exit 1
+}
+
 # --- [mcp.background] is the same table as the dotted key
 reset_manifest
 rm -f "$project/.holconfig.toml"
@@ -128,6 +196,45 @@ no_such_key = 1
 TOML
 expect_config_failure "$tmpdir/unknown-local.out"
 require_grep '\.holconfig\.toml: unknown field in \[mcp\]: no_such_key' "$tmpdir/err"
+
+# --- a TOML syntax error names the file in every mcp command, for both files
+reset_manifest
+rm -f "$project/.holconfig.toml"
+cat > "$project/.holconfig.toml" <<'TOML'
+[mcp]
+enabled = tru
+TOML
+for subcommand in 'config' 'run -- /bin/true' 'rpc -- /bin/true'; do
+  # shellcheck disable=SC2086
+  expect_mcp_failure_status "$tmpdir/syntax-local.out" $subcommand
+  require_grep '\.holconfig\.toml' "$tmpdir/err"
+  require_grep 'unexpected' "$tmpdir/err"
+  require_grep 'expected' "$tmpdir/err"
+done
+expect_serve_failure_status "$tmpdir/syntax-local-serve.out"
+require_grep '\.holconfig\.toml' "$tmpdir/err"
+require_grep 'unexpected' "$tmpdir/err"
+require_grep 'expected' "$tmpdir/err"
+
+reset_manifest
+rm -f "$project/.holconfig.toml"
+cat >> "$project/holproject.toml" <<'TOML'
+
+[mcp]
+enabled = tru
+TOML
+for subcommand in 'config' 'run -- /bin/true' 'rpc -- /bin/true'; do
+  # shellcheck disable=SC2086
+  expect_mcp_failure_status "$tmpdir/syntax-manifest.out" $subcommand
+  require_grep 'holproject\.toml' "$tmpdir/err"
+  require_grep 'unexpected' "$tmpdir/err"
+  require_grep 'expected' "$tmpdir/err"
+done
+expect_serve_failure_status "$tmpdir/syntax-manifest-serve.out"
+require_grep 'holproject\.toml' "$tmpdir/err"
+require_grep 'unexpected' "$tmpdir/err"
+require_grep 'expected' "$tmpdir/err"
+reset_manifest
 
 # --- Review Focus 4: an invalid .holconfig.toml [mcp] stops mcp serve too
 cat > "$project/.holconfig.toml" <<'TOML'

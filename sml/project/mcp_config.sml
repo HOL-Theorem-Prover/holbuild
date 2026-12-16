@@ -280,8 +280,48 @@ fun merge base value file =
       TOML.TABLE table => merge_table base table file
     | _ => fail file "must be a table"
 
+(* Split a flag list at commas outside brackets, parentheses, braces and
+   quoted strings, so a tactic such as simp[a,b] stays one item. *)
 fun split_comma s =
-  if s = "" then [] else String.fields (fn c => c = #",") s
+  if s = "" then []
+  else
+    let
+      val n = size s
+      fun emit start i acc = String.substring (s, start, i - start) :: acc
+      fun go (i, start, parens, brackets, braces, quote, escaped, acc) =
+        if i >= n then rev (emit start n acc)
+        else
+          let val c = String.sub (s, i)
+          in
+            case quote of
+                SOME q =>
+                  if escaped then
+                    go (i + 1, start, parens, brackets, braces, SOME q, false, acc)
+                  else if q = #"\"" andalso c = #"\\" then
+                    go (i + 1, start, parens, brackets, braces, SOME q, true, acc)
+                  else if c = q then
+                    go (i + 1, start, parens, brackets, braces, NONE, false, acc)
+                  else go (i + 1, start, parens, brackets, braces, SOME q, false, acc)
+              | NONE =>
+                  if c = #"\"" orelse c = #"'" then
+                    go (i + 1, start, parens, brackets, braces, SOME c, false, acc)
+                  else if c = #"(" then
+                    go (i + 1, start, parens + 1, brackets, braces, NONE, false, acc)
+                  else if c = #")" then
+                    go (i + 1, start, Int.max (0, parens - 1), brackets, braces, NONE, false, acc)
+                  else if c = #"[" then
+                    go (i + 1, start, parens, brackets + 1, braces, NONE, false, acc)
+                  else if c = #"]" then
+                    go (i + 1, start, parens, Int.max (0, brackets - 1), braces, NONE, false, acc)
+                  else if c = #"{" then
+                    go (i + 1, start, parens, brackets, braces + 1, NONE, false, acc)
+                  else if c = #"}" then
+                    go (i + 1, start, parens, brackets, Int.max (0, braces - 1), NONE, false, acc)
+                  else if c = #"," andalso parens = 0 andalso brackets = 0 andalso braces = 0 then
+                    go (i + 1, i + 1, parens, brackets, braces, NONE, false, emit start i acc)
+                  else go (i + 1, start, parens, brackets, braces, NONE, false, acc)
+          end
+    in go (0, 0, 0, 0, 0, NONE, false, []) end
 
 fun parse_int_string s =
   let
@@ -403,6 +443,8 @@ fun effective ({manifest, local_config, flags} :
       let
         val name = OS.Path.file path
         val root = TOML.fromString (HolbuildFileUtil.read_text path)
+                   handle TOMLerror.ParseError e =>
+                     raise HolbuildManifestUtil.Error (name ^ ": " ^ TOMLerror.toString e)
       in
         case TOML.lookupInTable root ["mcp"] of
             NONE => c
@@ -429,6 +471,8 @@ fun tool_groups ({tools, ...} : config) = tools
 
 fun config_of_manifest_text_named name text =
   let val root = TOML.fromString text
+                   handle TOMLerror.ParseError e =>
+                     raise HolbuildManifestUtil.Error (name ^ ": " ^ TOMLerror.toString e)
   in
     case TOML.lookupInTable root ["mcp"] of
         NONE => defaults
@@ -442,34 +486,203 @@ fun config_of_manifest manifest =
       NONE => defaults
     | SOME value => merge defaults value "holproject.toml"
 
-(* The manifest text without its [mcp] tables. The plan fingerprint hashes
-   this text (HolbuildPlanRecord.fingerprint): the limits of a tool are not
-   build inputs. A table starts at a line whose first non-blank character is
-   "[", so a line from a header "[mcp]" or "[mcp.…" up to the next table
-   header is dropped. A manifest without such a header is returned as it
-   is, so every existing manifest keeps its fingerprint. The blank lines
-   directly before the table go with it, so a manifest the table was
-   appended to hashes as the one it was appended to. *)
-fun trimmed line = Substring.string (Substring.dropl Char.isSpace (Substring.full line))
-fun mcp_header line =
-  let val t = trimmed line
-  in String.isPrefix "[mcp]" t orelse String.isPrefix "[mcp." t end
-fun table_header line = String.isPrefix "[" (trimmed line)
-fun drop_blank [] = []
-  | drop_blank (line :: rest) = if line = "" then drop_blank rest else line :: rest
+(* The manifest or .holconfig.toml text without its [mcp] configuration.
+   The plan fingerprint hashes this text (HolbuildPlanRecord.fingerprint):
+   the limits of a tool are not build inputs. A table header whose first key
+   component is mcp ([mcp], [ mcp ], [mcp.background], quoted or array table)
+   and its contents go, as does a top-level mcp key in any spelling
+   (mcp.enabled = false, mcp = {enabled = false}), including multiline values.
+   A key whose name merely starts with mcp (mcpfoo, [mcpfoo]) is kept. Text
+   without any mcp key is returned as it is, so every existing manifest keeps
+   its fingerprint. Blank lines directly before a dropped table go with it,
+   so a manifest the table was appended to hashes as the one it was appended
+   to. *)
+fun trim_ws s =
+  let
+    val n = size s
+    fun space c = c = #" " orelse c = #"\t" orelse c = #"\r"
+    fun left i = if i < n andalso space (String.sub (s, i)) then left (i + 1) else i
+    fun right i = if i > 0 andalso space (String.sub (s, i - 1)) then right (i - 1) else i
+    val a = left 0
+    val b = right n
+  in if b <= a then "" else String.substring (s, a, b - a) end
+
+fun first_key_name s =
+  let
+    val n = size s
+    fun skip_ws i =
+      if i < n andalso (String.sub (s, i) = #" " orelse String.sub (s, i) = #"\t")
+      then skip_ws (i + 1) else i
+    fun single_quoted i acc =
+      if i >= n then implode (rev acc)
+      else if String.sub (s, i) = #"'" then implode (rev acc)
+      else single_quoted (i + 1) (String.sub (s, i) :: acc)
+    fun double_quoted i escaped acc =
+      if i >= n then implode (rev acc)
+      else
+        let val c = String.sub (s, i)
+        in
+          if escaped then double_quoted (i + 1) false (c :: acc)
+          else if c = #"\\" then double_quoted (i + 1) true acc
+          else if c = #"\"" then implode (rev acc)
+          else double_quoted (i + 1) false (c :: acc)
+        end
+    fun plain i acc =
+      if i >= n then implode (rev acc)
+      else
+        let val c = String.sub (s, i)
+        in
+          if Char.isAlphaNum c orelse c = #"-" orelse c = #"_" then
+            plain (i + 1) (c :: acc)
+          else implode (rev acc)
+        end
+    val i = skip_ws 0
+  in
+    if i >= n then ""
+    else case String.sub (s, i) of
+        #"\"" => double_quoted (i + 1) false []
+      | #"'" => single_quoted (i + 1) []
+      | _ => plain i []
+  end
+
+fun line_is_header t = size t > 0 andalso String.sub (t, 0) = #"["
+fun header_first_name t =
+  let val start = if size t > 1 andalso String.sub (t, 1) = #"[" then 2 else 1
+      val rest = if start <= size t then String.substring (t, start, size t - start) else ""
+  in first_key_name rest end
+
+fun find_keyval_eq s =
+  let
+    val n = size s
+    fun go i quote escaped =
+      if i >= n then NONE
+      else
+        let val c = String.sub (s, i)
+        in
+          case quote of
+              NONE =>
+                if c = #"#" then NONE
+                else if c = #"\"" orelse c = #"'" then go (i + 1) (SOME c) false
+                else if c = #"=" then SOME i
+                else go (i + 1) NONE false
+            | SOME q =>
+                if escaped then go (i + 1) (SOME q) false
+                else if q = #"\"" andalso c = #"\\" then go (i + 1) (SOME q) true
+                else if c = q then go (i + 1) NONE false
+                else go (i + 1) (SOME q) false
+        end
+  in go 0 NONE false end
+
+fun line_is_mcp_keyval t =
+  case find_keyval_eq t of
+      NONE => false
+    | SOME i => first_key_name (String.substring (t, 0, i)) = "mcp"
+
+datatype mcp_value_state =
+    McpValueState of {brackets : int, braces : int, parens : int, triple : char option}
+
+val no_mcp_value_state = McpValueState {brackets = 0, braces = 0, parens = 0, triple = NONE}
+
+fun mcp_value_open (McpValueState {brackets, braces, parens, triple}) =
+  brackets > 0 orelse braces > 0 orelse parens > 0 orelse isSome triple
+
+fun scan_mcp_value (McpValueState {brackets, braces, parens, triple}) line =
+  let
+    val n = size line
+    fun starts_triple i q =
+      i + 2 < n andalso String.sub (line, i) = q andalso
+      String.sub (line, i + 1) = q andalso String.sub (line, i + 2) = q
+    fun skip_quoted i q escaped =
+      if i >= n then i
+      else if escaped then skip_quoted (i + 1) q false
+      else if q = #"\"" andalso String.sub (line, i) = #"\\" then skip_quoted (i + 1) q true
+      else if String.sub (line, i) = q then i + 1
+      else skip_quoted (i + 1) q false
+    fun find_triple i q =
+      if i >= n then (false, n)
+      else if q = #"\"" andalso String.sub (line, i) = #"\\" then
+        if i + 1 < n then find_triple (i + 2) q else (false, n)
+      else if starts_triple i q then (true, i + 3)
+      else find_triple (i + 1) q
+    fun loop i bs br pa tr =
+      if i >= n then McpValueState {brackets = bs, braces = br, parens = pa, triple = tr}
+      else
+        case tr of
+            SOME q =>
+              (case find_triple i q of
+                   (true, j) => loop j bs br pa NONE
+                 | (false, _) => McpValueState {brackets = bs, braces = br, parens = pa, triple = SOME q})
+          | NONE =>
+              let val c = String.sub (line, i)
+              in
+                if c = #"#" then McpValueState {brackets = bs, braces = br, parens = pa, triple = NONE}
+                else if c = #"\"" orelse c = #"'" then
+                  if starts_triple i c then loop (i + 3) bs br pa (SOME c)
+                  else loop (skip_quoted (i + 1) c false) bs br pa NONE
+                else if c = #"[" then loop (i + 1) (bs + 1) br pa NONE
+                else if c = #"]" then loop (i + 1) (Int.max (0, bs - 1)) br pa NONE
+                else if c = #"{" then loop (i + 1) bs (br + 1) pa NONE
+                else if c = #"}" then loop (i + 1) bs (Int.max (0, br - 1)) pa NONE
+                else if c = #"(" then loop (i + 1) bs br (pa + 1) NONE
+                else if c = #")" then loop (i + 1) bs br (Int.max (0, pa - 1)) NONE
+                else loop (i + 1) bs br pa NONE
+              end
+  in loop 0 brackets braces parens triple end
+
+fun split_mcp_lines text =
+  let
+    val n = size text
+    val ends_newline = n > 0 andalso String.sub (text, n - 1) = #"\n"
+    val stop = if ends_newline then n - 1 else n
+    fun loop i start acc =
+      if i >= stop then List.rev (String.substring (text, start, stop - start) :: acc)
+      else if String.sub (text, i) = #"\n" then
+        loop (i + 1) (i + 1) (String.substring (text, start, i - start) :: acc)
+      else loop (i + 1) start acc
+  in (loop 0 0 [], ends_newline) end
+
 fun text_without_mcp text =
-  if not (List.exists mcp_header (String.fields (fn c => c = #"\n") text)) then text
-  else
-    let
-      fun keep (line, (acc, dropping)) =
-        if mcp_header line then
-          (* the blank lines before the header, kept just before, go too *)
-          (drop_blank acc, true)
-        else if dropping andalso table_header line then (line :: acc, false)
-        else if dropping then (acc, true)
-        else (line :: acc, false)
-      val (kept, _) = List.foldl keep ([], false) (String.fields (fn c => c = #"\n") text)
-    in String.concatWith "\n" (rev kept) ^ "\n" end
+  let
+    val (initial_lines, ends_newline) = split_mcp_lines text
+    fun join kept_rev =
+      String.concatWith "\n" (rev kept_rev) ^ (if ends_newline then "\n" else "")
+    fun go (lines, kept_rev, pending_rev, in_mcp, at_root, value_state, drop_value, changed) =
+      case (lines, value_state) of
+          ([], _) =>
+            if changed then join (pending_rev @ kept_rev) else text
+        | (line :: rest, SOME vs) =>
+            let
+              val vs' = scan_mcp_value vs line
+              val (kept_rev', pending_rev') =
+                if drop_value then (kept_rev, pending_rev)
+                else (line :: (pending_rev @ kept_rev), [])
+              val value_state' = if mcp_value_open vs' then SOME vs' else NONE
+            in go (rest, kept_rev', pending_rev', in_mcp, at_root, value_state', drop_value, changed) end
+        | (line :: rest, NONE) =>
+            let val t = trim_ws line
+            in
+              if t = "" then
+                if in_mcp then go (rest, kept_rev, [], in_mcp, at_root, NONE, false, true)
+                else go (rest, kept_rev, line :: pending_rev, in_mcp, at_root, NONE, false, changed)
+              else if line_is_header t then
+                if header_first_name t = "mcp" then
+                  go (rest, kept_rev, [], true, false, NONE, false, true)
+                else
+                  go (rest, line :: (pending_rev @ kept_rev), [], false, false, NONE, false, changed)
+              else if String.sub (t, 0) = #"#" then
+                if in_mcp then go (rest, kept_rev, [], in_mcp, at_root, NONE, false, changed)
+                else
+                  go (rest, line :: (pending_rev @ kept_rev), [], in_mcp, at_root, NONE, false, changed)
+              else
+                let
+                  val drop = in_mcp orelse (at_root andalso line_is_mcp_keyval t)
+                  val kept_rev' = if drop then kept_rev else line :: (pending_rev @ kept_rev)
+                  val vs = scan_mcp_value no_mcp_value_state line
+                  val value_state' = if mcp_value_open vs then SOME vs else NONE
+                  val changed' = changed orelse drop
+                in go (rest, kept_rev', [], in_mcp, at_root, value_state', drop, changed') end
+            end
+  in go (initial_lines, [], [], false, true, NONE, false, false) end
 
 (* One line of key=value fields; holbuild context prints it after the ids. *)
 fun limits_text ({max_workers, max_total_mb, max_heap_mb, max_rss_mb, max_wall_ms, max_cpu_ms,
