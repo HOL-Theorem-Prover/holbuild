@@ -656,6 +656,54 @@ fun meta_fields (hash, cached_steps) =
    ("start", start_json ()),
    ("cached_steps", JSON.INT (IntInf.fromInt cached_steps))]
 
+fun line_col_of_offset text offset =
+  let
+    val n = size text
+    val stop = Int.max (0, Int.min (n, offset))
+    fun loop i line col =
+      if i >= stop then (line, col)
+      else if String.sub (text, i) = #"\n" then loop (i + 1) (line + 1) 1
+      else loop (i + 1) line (col + 1)
+  in loop 0 1 1 end
+
+(* Add the failing leaf's tactic text and its 1-based line and column to the
+   failed object of a hol_check answer. *)
+fun enrich_failed text leaves fields =
+  let
+    fun leaf_of ff =
+      let
+        val by_path =
+          case List.find (fn (k, _) => k = "path") ff of
+              SOME (_, JSON.STRING p) =>
+                List.find (fn (l : HolbuildMcpFileStates.leaf) => #path l = p) leaves
+            | _ => NONE
+        val by_index =
+          case List.find (fn (k, _) => k = "index") ff of
+              SOME (_, JSON.INT i) =>
+                List.find (fn (l : HolbuildMcpFileStates.leaf) => IntInf.fromInt (#index l) = i) leaves
+            | _ => NONE
+      in case by_path of SOME l => SOME l | NONE => by_index end
+    fun add (key, value) =
+      if key <> "failed" then (key, value)
+      else
+        (case value of
+             JSON.OBJECT ff =>
+               (case leaf_of ff of
+                    NONE => (key, value)
+                  | SOME l =>
+                      let
+                        val (line, column) = line_col_of_offset text (#start l)
+                        val kept = List.filter (fn (k, _) =>
+                                     k <> "text" andalso k <> "line" andalso k <> "column") ff
+                      in
+                        (key, JSON.OBJECT (kept @
+                           [("text", JSON.STRING (#text l)),
+                            ("line", JSON.INT (IntInf.fromInt line)),
+                            ("column", JSON.INT (IntInf.fromInt column))]))
+                      end)
+           | _ => (key, value))
+  in List.map add fields end
+
 fun file_check_tool args =
   case (string_arg args "file", string_arg args "theorem") of
       (NONE, _) => error_result "hol_check needs a file"
@@ -682,7 +730,14 @@ fun file_check_tool args =
                       val leaves = HolbuildMcpFileStates.flatten {tactic_start = tactic_start, steps = steps}
                       val looked = HolbuildMcpFileStates.lookup {file = path, theorem = name, text = text, leaves = leaves}
                       fun answer_result fields cached =
-                        text_result (Json.encode (JSON.OBJECT (fields @ meta_fields (hash, cached))))
+                        let
+                          val enriched = enrich_failed text leaves fields
+                          val full = JSON.OBJECT (enriched @ meta_fields (hash, cached))
+                          val budget = #max_output_chars (!effective_config)
+                          val limited = HolbuildMcpOutputLimit.answer budget full
+                        in
+                          text_result (Json.encode limited)
+                        end
                     in
                       case #answer looked of
                           SOME fields => answer_result fields (#cached_steps looked)
@@ -943,10 +998,11 @@ fun state_at_tool args =
                                     (case Json.find "goals" [#value answer] of
                                          SOME (JSON.ARRAY items) => items
                                        | _ => [])
+                                  val total = List.length goals
                                   val shown = if all_goals then goals
                                               else (case goals of g :: _ => [g] | [] => [])
-                                  val limited = HolbuildMcpOutputLimit.goals
-                                                  (#max_output_chars (!effective_config)) shown
+                                  val budget = #max_output_chars (!effective_config)
+                                  val limited = HolbuildMcpOutputLimit.goals budget shown
                                   val limited_fields =
                                     (case limited of
                                          JSON.OBJECT fields => fields
@@ -958,9 +1014,12 @@ fun state_at_tool args =
                                      ("theorem", JSON.STRING theorem),
                                      ("theorem_name", JSON.STRING theorem),
                                      ("line", JSON.INT (IntInf.fromInt line)),
+                                     ("count", JSON.INT (IntInf.fromInt total)),
                                      ("step", step_json leaf)]
+                                  val full = JSON.OBJECT (limited_fields @ base)
+                                  val wrapped = HolbuildMcpOutputLimit.answer budget full
                                 in
-                                  text_result (Json.encode (JSON.OBJECT (limited_fields @ base)))
+                                  text_result (Json.encode wrapped)
                                 end
                             end
                     end
@@ -1058,8 +1117,12 @@ fun try_tool args =
                                                   ("line", JSON.INT (IntInf.fromInt line)),
                                                   ("step", step_json leaf)]
                                              in
-                                               text_result (Json.encode
-                                                 (JSON.OBJECT (("results", JSON.ARRAY limited) :: base)))
+                                               let
+                                                 val full = JSON.OBJECT (("results", JSON.ARRAY limited) :: base)
+                                                 val wrapped = HolbuildMcpOutputLimit.answer budget full
+                                               in
+                                                 text_result (Json.encode wrapped)
+                                               end
                                              end
                                          | _ => error_result "try_tactics answered no results"
                                    end

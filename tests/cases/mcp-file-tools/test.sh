@@ -304,6 +304,9 @@ f = a["failed"]
 assert f["path"] == broken_path, (f["path"], broken_path)
 assert isinstance(f.get("goals"), list) and f["goals"], f
 assert "no_such_rule" in f.get("error", ""), f
+assert "no_such_rule" in f.get("text", ""), f
+assert isinstance(f.get("line"), int) and f["line"] > 0, f
+assert isinstance(f.get("column"), int) and f["column"] > 0, f
 
 # 4. HOLE has exactly one cheat, with goals
 a = require_common("6")
@@ -368,6 +371,7 @@ test -n "$long_line" || { echo "could not find LONG's cheat line" >&2; cat -n "$
   cd "$project" || exit 1
   request '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
   request "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"hol_state_at\",\"arguments\":{\"file\":\"src/AScript.sml\",\"line\":$long_line,\"all_goals\":true}}}"
+  request "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"hol_state_at\",\"arguments\":{\"file\":\"src/AScript.sml\",\"line\":$long_line}}}"
 ) | ( cd "$project" && exec "$HOLBUILD_BIN" mcp serve --set max_output_chars=200 --set tools=file,search,build,session ) > "$cut_answers" 2> "$tmpdir/cut.err"
 
 if ! python3 - "$cut_answers" <<'PY'
@@ -394,11 +398,66 @@ def has_cut(value):
     return False
 
 assert has_cut(a), a
+res = answers["3"]["result"]
+assert not res.get("isError"), res
+b = json.loads(res["content"][0]["text"])
+for key in ("file_hash", "start", "text_hash"):
+    assert key in b, (key, b)
+assert isinstance(b.get("count"), int) and b["count"] >= 1, b
+assert has_cut(b), b
 PY
 then
   echo "cut assertion failed" >&2
   echo "--- server stderr:" >&2; tail -n 20 "$tmpdir/cut.err" >&2
   echo "--- answers:" >&2; cat "$cut_answers" >&2
+  exit 1
+fi
+
+# --- an in-place edit of ADD_ZERO's last leaf invalidates its cache entry
+add_zero_line=$(awk '/^Theorem ADD_ZERO:/{t=NR} t && /Induct >> simp\[\]/{print NR; exit}' "$script")
+test -n "$add_zero_line" || { echo "could not find ADD_ZERO's Induct line" >&2; cat -n "$script" >&2; exit 1; }
+edit_answers=$tmpdir/edit.jsonl
+(
+  cd "$project" || exit 1
+  request '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
+  request '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+  request '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hol_check","arguments":{"file":"src/AScript.sml","theorem":"ADD_ZERO"}}}'
+  for _ in $(seq 1 600); do grep -qF '"id":2,' "$edit_answers" 2>/dev/null && break; sleep 0.1; done
+  request '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hol_check","arguments":{"file":"src/AScript.sml","theorem":"ADD_ZERO"}}}'
+  for _ in $(seq 1 600); do grep -qF '"id":3,' "$edit_answers" 2>/dev/null && break; sleep 0.1; done
+  sed -i "${add_zero_line}s/Induct >> simp\[\]/cheat/" "$script"
+  request '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"hol_check","arguments":{"file":"src/AScript.sml","theorem":"ADD_ZERO"}}}'
+  for _ in $(seq 1 600); do grep -qF '"id":4,' "$edit_answers" 2>/dev/null && break; sleep 0.1; done
+) | ( cd "$project" && exec "$HOLBUILD_BIN" mcp serve --set tools=file,search,build,session ) > "$edit_answers" 2> "$tmpdir/edit.err"
+
+if ! python3 - "$edit_answers" <<'PYEDIT'
+import json, sys
+
+answers = {}
+for raw in open(sys.argv[1]):
+    obj = json.loads(raw)
+    if "id" in obj:
+        answers[str(obj["id"])] = obj
+
+def result_json(rid):
+    res = answers[rid]["result"]
+    assert not res.get("isError"), res
+    return json.loads(res["content"][0]["text"])
+
+a = result_json("2")
+assert a["status"] == "proved", a
+assert a.get("cached_steps") == 0, a
+a = result_json("3")
+assert a["status"] == "proved", a
+assert a.get("cached_steps") == 2, a
+a = result_json("4")
+assert a["status"] == "has_cheat", a
+assert a.get("cached_steps") == 0, a
+PYEDIT
+then
+  echo "in-place edit cache assertion failed" >&2
+  echo "--- server stderr:" >&2; tail -n 20 "$tmpdir/edit.err" >&2
+  echo "--- answers:" >&2; cat "$edit_answers" >&2
   exit 1
 fi
 
