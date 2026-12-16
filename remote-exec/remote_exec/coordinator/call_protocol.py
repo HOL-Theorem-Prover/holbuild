@@ -7,11 +7,11 @@ from uuid import UUID
 
 from pydantic import Base64Encoder, BaseModel, EncodedBytes, Field, model_validator
 
+from remote_exec.call_work import FinishOutcome, FrameKind
 from remote_exec.formats import MAX_PG_INT, SHA256
 
 __all__ = [
     "BatchState",
-    "CallClaim",
     "CallError",
     "CallFinish",
     "CallFrame",
@@ -140,6 +140,7 @@ class CallRequest(BaseModel):
     source: Digest
     deps: Digest
     text: str
+    wall_s: _Natural | None
 
     def validate_identity(self) -> None:
         if not self.identity.matches(self.source, self.deps):
@@ -153,7 +154,12 @@ class CallRequest(BaseModel):
         try:
             fields = _request_fields(lines)
             return cls(
-                invocation=fields.invocation, identity=fields.point(), source=fields.file, deps=fields.deps, text=text
+                invocation=fields.invocation,
+                identity=fields.point(),
+                source=fields.file,
+                deps=fields.deps,
+                text=text,
+                wall_s=fields.wall,
             )
         except ValueError as error:
             raise CallError("invalid_call_request", 422) from error
@@ -161,15 +167,6 @@ class CallRequest(BaseModel):
 
 class CallId(BaseModel):
     call_id: UUID
-
-
-class CallClaim(CallId):
-    attempt_token: UUID
-    source_attempt: UUID
-    source_spec_sha256: Digest
-    request: str
-    lease_s: int
-    off_host: bool
 
 
 class CallHeartbeat(BaseModel):
@@ -184,7 +181,7 @@ class _FrameEncoding(Base64Encoder):
 
 
 class CallFrame(BaseModel):
-    kind: Literal["candidate", "checked"]
+    kind: FrameKind
     content: Annotated[bytes, EncodedBytes(encoder=_FrameEncoding)]
 
 
@@ -212,7 +209,7 @@ class Collected(CursorAck):
 
 
 class CallFinish(BaseModel):
-    outcome: Literal["done", "failed", "cancelled", "stale_handle", "unavailable", "memory_refused"]
+    outcome: FinishOutcome
     replayed: bool = False
     saved: bool = False
 

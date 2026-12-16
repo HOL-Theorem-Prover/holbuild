@@ -1,0 +1,60 @@
+"""Call lease data shared by the coordinator and the standalone worker."""
+
+from dataclasses import dataclass
+from typing import Literal
+from uuid import UUID
+
+from .formats import SHA256, FormatError
+
+__all__ = ["CallClaim", "FinishOutcome", "FrameKind", "JsonValue"]
+
+type FinishOutcome = Literal["done", "failed", "cancelled", "stale_handle", "unavailable", "memory_refused"]
+type FrameKind = Literal["candidate", "checked"]
+type JsonValue = dict[str, JsonValue] | list[JsonValue] | str | int | float | bool | None
+
+
+@dataclass(frozen=True, slots=True)
+class CallClaim:
+    call_id: UUID
+    attempt_token: UUID
+    source_attempt: UUID
+    source_spec_sha256: str
+    request: str
+    lease_s: int
+    off_host: bool
+    max_heap_mb: int | None = None
+    wall_s: int | None = None
+
+    @classmethod
+    def from_wire(cls, body: JsonValue) -> "CallClaim":
+        match body:
+            case {
+                "call_id": str(call_id),
+                "attempt_token": str(attempt),
+                "source_attempt": str(source),
+                "source_spec_sha256": str(spec),
+                "request": str(request),
+                "lease_s": int(lease),
+                "off_host": bool(off_host),
+            } if type(lease) is int and lease > 0 and SHA256.fullmatch(spec):
+                match body:
+                    case {"max_heap_mb": None}:
+                        heap = None
+                    case {"max_heap_mb": int(value)} if type(value) is int and value > 0:
+                        heap = value
+                    case _ if "max_heap_mb" not in body:
+                        heap = None
+                    case _:
+                        raise FormatError("invalid heap cap in call claim")
+                match body:
+                    case {"wall_s": int(value)} if type(value) is int and value > 0:
+                        wall = value
+                    case {"wall_s": None}:
+                        wall = None
+                    case _ if "wall_s" not in body:
+                        wall = None
+                    case _:
+                        raise FormatError("invalid wall limit in call claim")
+                return cls(UUID(call_id), UUID(attempt), UUID(source), spec, request, lease, off_host, heap, wall)
+            case _:
+                raise FormatError("invalid call claim")

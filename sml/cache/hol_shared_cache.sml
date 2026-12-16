@@ -1062,6 +1062,8 @@ fun require_call_runtime check_running req =
     val version = checked_poly_version poly (OS.Process.isSuccess status) output
     val k = HolbuildHash.string_sha256 (key_material_using version req)
     val _ = hold_usage_lease_checking check_running k
+    val _ = reconcile_with_published k
+    val _ = check_running ()
     val holdir = holdir_for_key k
   in
     if path_exists (ok_for_key k) andalso built holdir then (touch_last_used k; holdir)

@@ -1,9 +1,13 @@
 structure HolbuildCallWorker : sig
-  datatype ending = Completed | Cancelled | Interrupted | Limit | Unavailable of string | Failed of string
-  exception ResultsBusy
+  datatype ending = Completed | Cancelled | Interrupted | Limit | MemoryRefused | Unavailable of string | Failed of string
+  type fleet =
+    {remote : HolbuildRemoteCache.t, attempt : string, lost : unit -> bool,
+     admit : {scratch : string, module_stores : string list} -> bool,
+     emit : string -> string -> unit}
   val ending_text : ending -> string
   val run : ((unit -> unit) -> HolbuildToolchain.t) -> HolbuildCallRequest.t ->
     {path : string, check : unit -> unit} -> ending
+  val run_fleet : ((unit -> unit) -> HolbuildToolchain.t) -> HolbuildCallRequest.t -> fleet -> ending
 end =
 struct
 
@@ -15,14 +19,19 @@ structure Group = HolbuildProcessGroup
 structure Path = OS.Path
 structure P = Posix.Process
 
-datatype ending = Completed | Cancelled | Interrupted | Limit | Unavailable of string | Failed of string
+datatype ending = Completed | Cancelled | Interrupted | Limit | MemoryRefused | Unavailable of string | Failed of string
 exception Ended of ending
-exception ResultsBusy
+
+type fleet =
+  {remote : HolbuildRemoteCache.t, attempt : string, lost : unit -> bool,
+   admit : {scratch : string, module_stores : string list} -> bool,
+   emit : string -> string -> unit}
 
 fun ending_text Completed = "completed"
   | ending_text Cancelled = "cancelled"
   | ending_text Interrupted = "interrupted"
   | ending_text Limit = "limit"
+  | ending_text MemoryRefused = "memory-refused"
   | ending_text (Unavailable why) = "unavailable " ^ why
   | ending_text (Failed why) = "failed " ^ why
 
@@ -36,38 +45,12 @@ fun phase name start finish =
   HolbuildToolchain.append_timing
     (HolbuildToolchain.phase_line {name = name, status = "ok", start = start, finish = finish})
 
-type result_file = {fd : Posix.IO.file_desc, offset : Position.int option ref}
-
-fun write ({fd, offset} : result_file) tag text =
-  let
-    val start = valOf (!offset)
-    val header = Channel.header tag text
-    fun write_slice slice =
-      if Word8VectorSlice.length slice = 0 then ()
-      else
-        let
-          val count = Int.min (Word8VectorSlice.length slice, HolbuildBoundedOutput.max_write)
-          val written = Posix.IO.writeVec (fd, Word8VectorSlice.subslice (slice, 0, SOME count))
-        in
-          if written = 0 then raise Fail "could not write call results"
-          else write_slice (Word8VectorSlice.subslice (slice, written, NONE))
-        end
-    fun put bytes = write_slice (Word8VectorSlice.full (Byte.stringToBytes bytes))
-  in
-    (put header; put text; Posix.IO.fsync fd;
-     offset := SOME (Position.+ (start, Position.fromInt (size header + size text))))
-    handle e =>
-      (offset := NONE;
-       Posix.FileSys.ftruncate (fd, start);
-       ignore (Posix.IO.lseek (fd, start, Posix.IO.SEEK_SET));
-       offset := SOME start;
-       raise e)
-  end
+val write = HolbuildCallResults.write
 
 fun require_running stop =
   case stop () of NONE => () | SOME ending => raise Ended ending
 
-fun materialize stop dir chain (request : Request.t) =
+fun materialize stop remote dir chain (request : Request.t) =
   let
     val cache = HolbuildCache.cache_root ()
     val files = Path.concat (dir, "files")
@@ -76,10 +59,14 @@ fun materialize stop dir chain (request : Request.t) =
         val _ = require_running stop
         val source = HolbuildCache.blob_path cache sha
       in
-        if not (Storage.file_exists source) then raise Ended (Failed ("the cache has no blob " ^ sha))
-        else if HolbuildFileUtil.checked_regular_sha256 (fn () => require_running stop)
-          {source = source, copy_to = SOME destination} = sha
-        then () else raise Ended (Failed ("the cache blob " ^ sha ^ " is corrupt"))
+        case remote of
+            SOME cache =>
+              HolbuildBuildExecWorkerInputs.fetch_spec_blob cache {hash = sha, dst = destination}
+          | NONE =>
+              if not (Storage.file_exists source) then raise Ended (Failed ("the cache has no blob " ^ sha))
+              else if HolbuildFileUtil.checked_regular_sha256 (fn () => require_running stop)
+                {source = source, copy_to = SOME destination} = sha
+              then () else raise Ended (Failed ("the cache blob " ^ sha ^ " is corrupt"))
       end
     fun put {sha, name} =
       let
@@ -159,7 +146,7 @@ fun with_child_tree dir lease launch =
          finally (fn () => launch ("exec " ^ slot ^ ">" ^ HolbuildHash.quote path ^ ";\n") NONE) wait)
     in finally run (fn () => Posix.IO.close reader) end
 
-fun serve stop dir channel results report report_error admitted reap_writers (process, reap) =
+fun serve stop dir channel deliver report report_error admitted reap_writers (process, reap) =
   let
     val output_closed = ref false
     val group = ref NONE
@@ -205,7 +192,7 @@ fun serve stop dir channel results report report_error admitted reap_writers (pr
       if !interruptible andalso isSome (!group) andalso not (!output_closed) andalso not (isSome (!status))
       then (interruptible := false; signal_writers Posix.Signal.int) else ()
     fun record tag text =
-      let val _ = write results tag text
+      let val _ = deliver tag text
           val at = Time.now ()
       in
         if isSome (!first_result) then () else first_result := SOME at;
@@ -321,7 +308,7 @@ fun admit stop launch =
     wait () handle e => (if !waiting then record "fail" (Time.now ()) else (); raise e)
   end
 
-fun start tc request stop results report report_error chain =
+fun start tc request stop remote before_admit deliver report report_error chain =
   let
     val scratch = HolbuildTempPath.temporary "call"
     val _ = OS.FileSys.mkDir scratch
@@ -331,8 +318,8 @@ fun start tc request stop results report report_error chain =
         val runtime = HolbuildRuntimePaths.runtime_root ()
         val file = Path.concat (runtime, "sml/call_entry_runtime.sml")
         val argv = HolbuildToolchain.theory_run_argv tc @ ["--noconfig", "--poly", file]
-        val quote = HolbuildToolchain.quote
-        val _ = materialize stop dir chain request
+        val _ = materialize stop remote dir chain request
+        val _ = Option.app (fn _ => HolbuildActionSandbox.enable (dir, dir)) remote
         val channel = listen_in dir
         fun launch lease admitted =
           let
@@ -347,21 +334,28 @@ fun start tc request stop results report report_error chain =
                   "\nstatus=$?; printf '\\n'; exit \"$status\""
               in
                 Group.run_shell_process_checked NONE NONE lease script
-                  (serve stop dir channel results report report_error admitted reap_writers)
+                  (serve stop dir channel deliver report report_error admitted reap_writers)
               end)
           in HolbuildActionSandbox.launch argv launch_child #status end
-      in finally (fn () => #ending (admit stop launch)) (fn () => Channel.close channel) end
+      in
+        finally (fn () => (before_admit dir; #ending (admit stop launch)))
+          (fn () => Channel.close channel)
+      end
   in finally run (fn () => HolbuildRemoveTree.remove_untrusted scratch) end
 
-fun run toolchain (request : Request.t) {path, check} =
+fun execute toolchain (request : Request.t) (fleet : fleet option) deliver can_write =
   let
     val started = Time.now ()
     val deadline = Option.map (fn wall => Time.+ (started, wall)) (#wall request)
     val signalled = ref NONE
-    val term = Signal.signal (Posix.Signal.term, Signal.SIG_HANDLE (fn _ => signalled := SOME Cancelled))
-    val int = Signal.signal (Posix.Signal.int, Signal.SIG_HANDLE (fn _ => signalled := SOME Interrupted))
+    fun signal ending _ =
+      (signalled := SOME ending;
+       HolbuildRemoteCache.refresh_replicas := false;
+       HolbuildRemoteCache.retry_one_node := false)
+    val term = Signal.signal (Posix.Signal.term, Signal.SIG_HANDLE (signal Cancelled))
+    val int = Signal.signal (Posix.Signal.int, Signal.SIG_HANDLE (signal Interrupted))
     val pipe = Signal.signal (Posix.Signal.pipe, Signal.SIG_IGN)
-    fun restore () =
+    fun restore_signals () =
       (ignore (Signal.signal (Posix.Signal.term, term));
        ignore (Signal.signal (Posix.Signal.int, int));
        ignore (Signal.signal (Posix.Signal.pipe, pipe)))
@@ -369,59 +363,64 @@ fun run toolchain (request : Request.t) {path, check} =
       case !signalled of
           SOME ending => SOME ending
         | NONE =>
-            Option.mapPartial (fn t => if Time.>= (Time.now (), t) then SOME Limit else NONE) deadline
-    fun call (results as {offset, ...} : result_file) =
+            if Option.getOpt (Option.map (fn f => #lost f ()) fleet, false) then SOME Cancelled
+            else Option.mapPartial (fn t => if Time.>= (Time.now (), t) then SOME Limit else NONE) deadline
+    fun check () = require_running stop
+    val point = #point request
+    val reported = ref false
+    fun report ending = (reported := true; deliver "status" (ending_text ending))
+    fun classify (Ended ending) = ending
+      | classify (IO.Io {cause, ...}) = Failed (General.exnMessage cause)
+      | classify (HolbuildSavedPoint.Unavailable msg) = Unavailable msg
+      | classify (OS.SysErr (msg, _)) = Failed msg
+      | classify (Base.Error msg) = Failed msg
+      | classify (HolbuildFileLock.Error msg) = Failed msg
+      | classify (HolbuildMachineMemory.Error msg) = Failed msg
+      | classify e = Failed (General.exnMessage e)
+    fun report_error Thread.Interrupt = raise Thread.Interrupt
+      | report_error e =
+          if !reported orelse not (can_write ()) then raise e
+          else
+            let val ending = case !signalled of SOME ending => ending | NONE => classify e
+            in report ending; ending end
+    fun run () =
       let
-        val _ = write results "invocation" (#invocation request)
-        val reported = ref false
-        fun report ending = (reported := true; write results "status" (ending_text ending))
-        fun classify (Ended ending) = ending
-          | classify (IO.Io {cause, ...}) = Failed (General.exnMessage cause)
-          | classify (HolbuildSavedPoint.Unavailable msg) = Unavailable msg
-          | classify (OS.SysErr (msg, _)) = Failed msg
-          | classify (Base.Error msg) = Failed msg
-          | classify (HolbuildFileLock.Error msg) = Failed msg
-          | classify (HolbuildMachineMemory.Error msg) = Failed msg
-          | classify e = Failed (General.exnMessage e)
-        fun report_error Thread.Interrupt = raise Thread.Interrupt
-          | report_error e =
-              if !reported orelse not (isSome (!offset)) then raise e
-              else let val ending = classify e in report ending; ending end
-        fun execute () =
-          let
-            val point = #point request
-            fun check () = require_running stop
-            val ready = HolbuildToolchain.time_phase "call-find-state" (fn () => HolbuildSavedPoint.ready point)
-            val _ = HolbuildToolchain.time_phase "call-wait-save" (fn () =>
-              if ready then () else HolbuildSavedPoint.wait check point)
-            val pin_start = Time.now ()
-            val pin_recorded = ref false
-            fun pinned status =
-              (pin_recorded := true;
-               HolbuildToolchain.append_timing (HolbuildToolchain.phase_line
-                 {name = "call-pin", status = status, start = pin_start, finish = Time.now ()}))
-          in
-            HolbuildSavedPoint.with_state check NONE point (fn {chain, ...} =>
-              (pinned "ok"; check (); start (toolchain check) request stop results report report_error chain))
-            handle e => (if !pin_recorded then () else pinned "fail"; raise e)
-          end
+        val _ = deliver "invocation" (#invocation request)
+        val ready = HolbuildToolchain.time_phase "call-find-state" (fn () => HolbuildSavedPoint.ready point)
+        val _ = HolbuildToolchain.time_phase "call-wait-save" (fn () =>
+          if ready then ()
+          else HolbuildSavedPoint.wait check point
+            handle e as HolbuildSavedPoint.Unavailable _ => if isSome fleet then () else raise e)
+        val pin_start = Time.now ()
+        val pin_recorded = ref false
+        fun pinned status =
+          (pin_recorded := true;
+           HolbuildToolchain.append_timing (HolbuildToolchain.phase_line
+             {name = "call-pin", status = status, start = pin_start, finish = Time.now ()}))
+        fun before_admit module_stores dir =
+          case fleet of
+              NONE => ()
+            | SOME transport =>
+                if #admit transport {scratch = dir, module_stores = module_stores}
+                then () else raise Ended MemoryRefused
+        fun run_pinned (state : HolbuildSavedPoint.state, stores) =
+          (pinned "ok"; check ();
+           start (toolchain check) request stop (Option.map #remote fleet) (before_admit stores)
+             deliver report report_error (#chain state))
       in
-        execute () handle e => report_error e
+        (case fleet of
+             NONE => HolbuildSavedPoint.with_state check NONE point (fn state => run_pinned (state, []))
+           | SOME {remote, attempt, ...} =>
+               HolbuildSavedPoint.with_fleet_state check remote attempt point run_pinned)
+        handle e => (if !pin_recorded then () else pinned "fail"; raise e)
       end
-    fun open_results () =
-      let
-        val permissions = Posix.FileSys.S.flags [Posix.FileSys.S.irusr, Posix.FileSys.S.iwusr]
-        fun open_file () =
-          Posix.FileSys.createf (path, Posix.FileSys.O_WRONLY, Posix.FileSys.O.nonblock, permissions)
-        fun write_results fd =
-          (check ();
-           Posix.FileSys.ftruncate (fd, 0);
-           call {fd = fd, offset = ref (SOME 0)})
-      in
-        case HolbuildFileLock.with_regular_exclusive {path = path, open_file = open_file} write_results of
-            SOME ending => ending
-          | NONE => raise ResultsBusy
-      end
-  in finally open_results restore end
+  in finally (fn () => run () handle e => report_error e) restore_signals end
+
+fun run toolchain request output =
+  HolbuildCallResults.with_file output
+    (fn results => execute toolchain request NONE (write results) (fn () => HolbuildCallResults.can_write results))
+
+fun run_fleet toolchain request (fleet : fleet) =
+  execute toolchain request (SOME fleet) (#emit fleet) (not o #lost fleet)
 
 end

@@ -95,6 +95,8 @@ fun dispatch_with_options identity_context call_record
      | "buildhol" :: rest => Project.buildhol holdir jobs rest
      | "call" :: (rest as "--request" :: _) =>
          (reject_json "call"; HolbuildCliCall.run (Project.call_toolchain holdir maxheap) call_record rest)
+     | "exec-call" :: rest =>
+         (reject_json "exec-call"; Project.reject_holdir holdir; HolbuildCliExecCall.run maxheap rest)
      | "exec-action" :: rest =>
          (reject_json "exec-action"; Project.reject_holdir holdir;
           HolbuildCliExecAction.run Build.build_iteration_error_message maxheap jobs rest)

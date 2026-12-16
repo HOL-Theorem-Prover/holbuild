@@ -87,7 +87,7 @@ for mode in ordinary marked; do
   require_grep '^script-lines: 101,101,200,0$' <(log_of "location-$mode")
 done
 
-worker built "$spec_a" --checkout kept
+HOLBUILD_PROBE_LEASE=31fae0b5-7beb-4730-a417-65d837036cac worker built "$spec_a" --checkout kept
 expect_exec_action built 0 "status=built"
 [[ $(log_of built | tail -n 1) == "holbuild probe-points-end" ]]
 [[ $(log_of built | tail -n 2 | head -n 1) == $'holbuild probe-point\t'*$'\tstate=saved\t'* ]]
@@ -114,13 +114,47 @@ for spec in "$spec_a" "$spec_cached_check"; do
   assert_cached_spec "$tmpdir/worker-built" kept "$spec"
 done
 
-worker failed "$spec_b" --inline-log
+HOLBUILD_PROBE_LEASE=2a5918a1-5be9-48f2-aa0b-9716363e789e worker failed "$spec_b" --inline-log
 expect_exec_action failed 1 "status=failed" "failure=proof"
 [[ $(log_of failed | tail -n 1) == "holbuild probe-points-end" ]]
 [[ $(block_of failed | grep -c $'^holbuild probe-point\t.*\tkind=failed\t.*\tstate=saved\t') == 1 ]]
 [[ $(block_of failed | wc -l) == 1 ]]
 log_of failed > "$tmpdir/marked-failure.log"
 [[ $(grep -c $'^holbuild proof-execution\t' "$tmpdir/marked-failure.log") == 87 ]]
+
+cat > "$tmpdir/compile-call.sml" <<SML
+use "$HOLBUILD_ROOT/sml/call_runtime.sml";
+structure FleetTest =
+struct
+  fun run ({goals, arguments, emit, ...} : HolbuildCall.input) =
+    let
+      val input = TextIO.openIn "files/input.save"
+      val text = TextIO.inputAll input before TextIO.closeIn input
+      val _ = if text = "call input" then () else raise Fail "wrong call input"
+      fun found () = emit {checked = false, text = "ACCEPT_TAC TRUTH"}
+    in case arguments of
+        "find" => found ()
+      | "wait" => (found (); OS.Process.sleep (Time.fromSeconds 30))
+      | "ACCEPT_TAC TRUTH" =>
+          if null goals then raise Fail "no goals were restored"
+          else
+            (List.app (fn {goal, ...} =>
+               ignore (Tactical.TAC_PROOF (goal, Tactic.ACCEPT_TAC boolTheory.TRUTH))) goals;
+             emit {checked = true, text = arguments})
+      | other => raise Fail ("unexpected arguments " ^ other)
+    end
+end;
+val (base_id, _) = hd (PolyML.SaveState.showHierarchyWithIds ());
+PolyML.SaveState.saveDependentModule
+  ("$tmpdir/FleetTest.pmo", {sigs = [], structs = ["FleetTest"], functors = [], onStartup = NONE}, [(base_id, "")]);
+SML
+(cd "$project" && "$HOLBUILD_BIN" run "$tmpdir/compile-call.sml") > "$tmpdir/compile-call.log" 2>&1 ||
+  { cat "$tmpdir/compile-call.log" >&2; exit 1; }
+use_call_cache=$tmpdir/call-worker
+link_hol_toolchain_cache "$use_call_cache"
+PYTHONPATH="$HOLBUILD_ROOT/remote-exec" HOLBUILD_CACHE="$use_call_cache" \
+  timeout 120 python3 "$SCRIPT_DIR/check_calls.py" "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$remote_url" "$tmpdir" \
+    "$spec_b" "$(block_of failed)" "$spec_a" "$(block_of built)"
 
 # The same bytes at a different source path need a new point generation.
 mkdir "$project/moved"

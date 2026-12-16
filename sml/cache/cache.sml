@@ -28,6 +28,14 @@ fun action_locks_dir root = HolbuildFSCacheBackend.action_locks_dir (filesystem_
 fun theory_modules_dir root = Path.concat(root, "theory-modules")
 fun module_store_lease_path store = Path.concat (store, "pin.lock")
 
+fun with_module_store_pin store stop f =
+  (stop ();
+   case HolbuildFileLock.try_acquire_shared_removable {path = module_store_lease_path store} of
+       SOME lock =>
+         ((f () before HolbuildFileLock.release lock)
+          handle e => (HolbuildFileLock.release lock; raise e))
+     | NONE => (OS.Process.sleep (Time.fromMilliseconds 50); with_module_store_pin store stop f))
+
 fun try_with_module_store_mutation store f =
   case HolbuildFileLock.try_acquire_removable {path = module_store_lease_path store} of
       NONE => NONE

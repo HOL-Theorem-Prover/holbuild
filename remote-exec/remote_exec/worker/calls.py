@@ -1,0 +1,381 @@
+import argparse
+import contextlib
+import os
+import select
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Callable, Generator
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import cast
+
+from remote_exec.call_work import CallClaim, FinishOutcome, FrameKind
+
+from .call_pins import CallPins
+from .client import COMPLETE_RETRY_DELAYS, COORDINATOR_ERRORS, Coordinator
+from .lifecycle import DrainStopped, stop_group
+from .protection import Protection
+from .releases import RELEASE, MissingSpec, Releases, Unreleased, exec_action_env
+from .runner import ANON_HEADROOM_MIB, DEFAULT_MAX_HEAP_MB, Lease, effective_max_heap
+from .telemetry import ActionMemory, CheckMemory, Phases
+
+__all__ = ["run_call"]
+
+_POLL_MS = 100
+_DRAIN_GRACE = 8.0
+_FRAME_TIMEOUT = 4.0
+_FIRST_CALL_DRIVER_RELEASE = (0, 15, 76)
+
+
+class _PreparationStopped(Exception):
+    def __init__(self, outcome: FinishOutcome) -> None:
+        self.outcome: FinishOutcome = outcome
+
+
+@dataclass(frozen=True)
+class _Frame:
+    tag: str
+    body: bytes
+
+
+class _Bridge:
+    def __init__(self, socket_: socket.socket, tick: Callable[[], bool]) -> None:
+        self._socket = socket_
+        self._tick = tick
+        self._buffer = bytearray()
+        self._poller = select.poll()
+        self._poller.register(socket_, select.POLLIN)
+
+    def _read(self) -> bool:
+        while self._tick():
+            if self._poller.poll(_POLL_MS):
+                data = self._socket.recv(65536)
+                if not data:
+                    return False
+                self._buffer.extend(data)
+                return True
+        return False
+
+    def frame(self) -> _Frame | None:
+        split = self._buffer.find(b"\n")
+        while split < 0:
+            if not self._read():
+                return None
+            split = self._buffer.find(b"\n")
+        tag, size = self._buffer[:split].decode("ascii").split()
+        length = int(size)
+        if length < 0:
+            raise ValueError("invalid proof call frame length")
+        end = split + 1 + length
+        while len(self._buffer) < end:
+            if not self._read():
+                return None
+        payload = bytes(self._buffer[split + 1 : end])
+        del self._buffer[:end]
+        return _Frame(tag, payload)
+
+    def answer(self, accepted: bool = True) -> None:
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            self._socket.sendall(b"A" if accepted else b"S")
+
+
+class _Attempt:
+    def __init__(self, coordinator: Coordinator, claim: CallClaim, pins: CallPins) -> None:
+        self.coordinator = coordinator
+        self.claim = claim
+        self.pins = pins
+        self.cancelled = False
+        self.deadline = None if claim.wall_s is None else time.monotonic() + claim.wall_s
+        self.stopping_at: float | None = None
+        self.wall_expired = False
+        self.family: str | None = None
+        self.pin_failed = False
+        self.seq = 0
+
+    def heartbeat(self, draining: bool) -> bool:
+        response = self.coordinator.heartbeat_call(self.claim, draining=draining)
+        if response is None:
+            return False
+        self.cancelled |= response
+        return True
+
+    def check_preparing(self, lease: Lease) -> None:
+        if self.cancelled:
+            raise _PreparationStopped("cancelled")
+        if lease.check() or self.coordinator.drain.stop.is_set():
+            raise _PreparationStopped("memory_refused")
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            raise _PreparationStopped("failed")
+
+    def tick(self, process: subprocess.Popen[bytes], lease: Lease) -> bool:
+        now = time.monotonic()
+        reached_limit = self.deadline is not None and now >= self.deadline
+        if self.stopping_at is None and (
+            reached_limit or self.cancelled or lease.check() or self.coordinator.drain.remaining() == 0
+        ):
+            self.stopping_at = now
+            self.wall_expired = reached_limit
+            with contextlib.suppress(ProcessLookupError):
+                process.terminate()
+        return self.stopping_at is None or now < self.stopping_at + _DRAIN_GRACE
+
+    def _frame_timeout(self) -> float:
+        limit = self.deadline if self.stopping_at is None else self.stopping_at + _DRAIN_GRACE
+        return _FRAME_TIMEOUT if limit is None else min(_FRAME_TIMEOUT, limit - time.monotonic())
+
+    def _wait_for_frame_retry(self, delay: float, tick: Callable[[], bool]) -> None:
+        until = time.monotonic() + delay
+        while tick() and time.monotonic() < until:
+            time.sleep(_POLL_MS / 1000)
+
+    def append(
+        self,
+        kind: FrameKind,
+        content: bytes,
+        tick: Callable[[], bool],
+    ) -> bool:
+        delay_index = 0
+        while tick():
+            timeout = self._frame_timeout()
+            if timeout <= 0:
+                continue
+            try:
+                committed = self.coordinator.call_frame(self.claim, self.seq, kind, content, timeout)
+            except COORDINATOR_ERRORS as error:
+                delay = COMPLETE_RETRY_DELAYS[delay_index]
+                delay_index = min(delay_index + 1, len(COMPLETE_RETRY_DELAYS) - 1)
+                print(f"call frame {self.seq} could not be posted ({error}), retrying", file=sys.stderr)
+                self._wait_for_frame_retry(delay, tick)
+                continue
+            if not committed:
+                return False
+            if self.family is None:
+                raise ValueError("proof call driver did not name the saved state family")
+            try:
+                self.pins.pin(self.claim.call_id, self.family)
+            except OSError as error:
+                self.pin_failed = True
+                print(f"call {self.claim.call_id} could not retain its saved point: {error}", file=sys.stderr)
+            else:
+                self.pin_failed = False
+            self.seq += 1
+            return True
+        return False
+
+    def finish(self, outcome: FinishOutcome) -> None:
+        deadline = time.monotonic() + self.claim.lease_s
+        drain = self.coordinator.drain
+        delay_index = 0
+        while True:
+            drain_deadline = drain.deadline
+            left = min(deadline, drain_deadline + _DRAIN_GRACE if drain_deadline is not None else deadline)
+            timeout = max(0.1, min(_FRAME_TIMEOUT, left - time.monotonic()))
+            try:
+                self.coordinator.finish_call(self.claim, outcome, timeout)
+                return
+            except COORDINATOR_ERRORS:
+                delay = COMPLETE_RETRY_DELAYS[delay_index]
+                if time.monotonic() + delay >= left:
+                    raise
+                delay_index = min(delay_index + 1, len(COMPLETE_RETRY_DELAYS) - 1)
+                time.sleep(delay)
+
+
+def _outcome(status: bytes) -> FinishOutcome:
+    match status.split(b" ", 1):
+        case [b"completed"]:
+            return "done"
+        case [b"unavailable", _]:
+            return "unavailable"
+        case [b"cancelled"] | [b"interrupted"]:
+            return "cancelled"
+        case [b"memory-refused"]:
+            return "memory_refused"
+        case _:
+            return "failed"
+
+
+def _serve(
+    bridge: _Bridge,
+    attempt: _Attempt,
+    tick: Callable[[], bool],
+    cooperate_dir: str | None,
+    process: subprocess.Popen[bytes],
+) -> FinishOutcome:
+    status: FinishOutcome = "failed"
+    while (frame := bridge.frame()) is not None:
+        match frame.tag:
+            case "family":
+                attempt.family = frame.body.decode("ascii")
+                bridge.answer()
+            case "admit":
+                if cooperate_dir is None:
+                    bridge.answer()
+                else:
+                    with CheckMemory(cooperate_dir).reserve() as pending:
+                        accepted = pending.refusal is None
+                        if accepted:
+                            pending.track(process)
+                        bridge.answer(accepted)
+            case "candidate" | "checked":
+                if not attempt.append(frame.tag, frame.body, tick):
+                    bridge.answer(False)
+                    return "failed"
+                bridge.answer()
+            case "status":
+                status = _outcome(frame.body)
+                bridge.answer()
+            case _:
+                raise ValueError("unknown proof call worker frame")
+    return status
+
+
+def _drive(
+    args: argparse.Namespace,
+    releases: Releases,
+    lease: Lease,
+    attempt: _Attempt,
+    phases: Phases,
+) -> FinishOutcome:
+    def check_preparing() -> None:
+        attempt.check_preparing(lease)
+
+    releases = replace(releases, check_preparing=check_preparing)
+    check_preparing()
+    with phases.timed("release"):
+        head = releases.read_spec(attempt.claim.source_spec_sha256)
+        check_preparing()
+        if RELEASE.fullmatch(head.version) and tuple(map(int, head.version.split("."))) < _FIRST_CALL_DRIVER_RELEASE:
+            return "unavailable"
+        holbuild = releases.holbuild(head.version)
+    if not lease.protected(phases):
+        return "memory_refused"
+    check_preparing()
+    with tempfile.TemporaryDirectory(prefix="holbuild-call-") as scratch, socket.socket(socket.AF_UNIX) as listener:
+        root = Path(scratch)
+        (root / "request").write_text(attempt.claim.request)
+        (root / "spec").write_bytes(head.text)
+        listener.bind(str(root / "bridge"))
+        listener.listen(1)
+        cooperate_dir = cast(str | None, args.cooperate_dir)
+        if cooperate_dir is not None:
+            cooperate_dir = os.path.realpath(cooperate_dir)
+        heap = effective_max_heap(args, attempt.claim.max_heap_mb) or DEFAULT_MAX_HEAP_MB
+        command = [holbuild, "--remote-cache", releases.remote_cache, "--max-heap", str(heap)]
+        if cooperate_dir is not None:
+            command += ["--cooperate-dir", cooperate_dir]
+        command += [
+            "exec-call",
+            attempt.claim.source_spec_sha256,
+            str(attempt.claim.source_attempt),
+            "--cache-limit-gb",
+            str(cast(int, args.cache_limit_gb)),
+            "--cache-min-free-gb",
+            str(cast(int, args.cache_min_free_gb)),
+        ]
+        env = exec_action_env(version=head.version, discovery_config=releases.discovery_config)
+        env.pop("HOLBUILD_PROBE_LEASE", None)
+        for name in ("HOLBUILD_CACHE", "HOLBUILD_REMOTE_CACHE_CURL_CONFIG"):
+            if name in env:
+                env[name] = os.path.abspath(env[name])
+        with _driver(command, root, env, heap, attempt) as process:
+            return _run_bridge(listener, process, lease, attempt, cooperate_dir)
+
+
+def _run_bridge(
+    listener: socket.socket,
+    process: subprocess.Popen[bytes],
+    lease: Lease,
+    attempt: _Attempt,
+    cooperate_dir: str | None,
+) -> FinishOutcome:
+    def tick() -> bool:
+        return attempt.tick(process, lease)
+
+    poller = select.poll()
+    poller.register(listener, select.POLLIN)
+    while tick():
+        if poller.poll(_POLL_MS):
+            with listener.accept()[0] as conn:
+                return _serve(_Bridge(conn, tick), attempt, tick, cooperate_dir, process)
+        if process.poll() is not None:
+            break
+    return "failed"
+
+
+@contextlib.contextmanager
+def _driver(
+    command: list[str],
+    root: Path,
+    env: dict[str, str],
+    heap: int,
+    attempt: _Attempt,
+) -> Generator[subprocess.Popen[bytes]]:
+    process = subprocess.Popen(command, cwd=root, env=env, start_new_session=True, stdin=subprocess.DEVNULL)
+    try:
+        memory = ActionMemory(process, heap + ANON_HEADROOM_MIB, "proof call")
+        try:
+            yield process
+        finally:
+            memory.stop()
+    except BaseException:
+        with contextlib.suppress(ProcessLookupError):
+            process.terminate()
+        raise
+    finally:
+        if process.poll() is None:
+            stopped = attempt.stopping_at
+            remaining = _DRAIN_GRACE if stopped is None else stopped + _DRAIN_GRACE - time.monotonic()
+            try:
+                process.wait(timeout=max(0.1, remaining))
+            except subprocess.TimeoutExpired:
+                stop_group(process)
+
+
+def run_call(
+    coordinator: Coordinator,
+    args: argparse.Namespace,
+    releases: Releases,
+    protection: Protection,
+    claim: CallClaim,
+    pins: CallPins,
+    phases: Phases,
+    started: float,
+) -> bool:
+    attempt = _Attempt(coordinator, claim, pins)
+    with Lease(
+        coordinator, str(claim.attempt_token), claim.lease_s, protection, claimed=started, renew=attempt.heartbeat
+    ).held(phases) as lease:
+        outcome: FinishOutcome
+        try:
+            outcome = _drive(args, releases, lease, attempt, phases)
+        except DrainStopped:
+            outcome = "memory_refused"
+        except _PreparationStopped as stopped:
+            outcome = stopped.outcome
+        except (Unreleased, MissingSpec):
+            outcome = "unavailable"
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            print(f"proof call {claim.call_id} failed: {error}", file=sys.stderr)
+            outcome = "failed"
+        if lease.check():
+            # The coordinator requeues unheld or expired leases. A driver drained
+            # after lease loss can report "cancelled" without a caller cancellation.
+            return True
+        if attempt.cancelled:
+            outcome = "cancelled"
+        elif attempt.wall_expired:
+            outcome = "failed"
+        elif coordinator.drain.stop.is_set() and outcome != "done":
+            outcome = "memory_refused"
+        elif outcome == "done" and attempt.pin_failed:
+            outcome = "failed"
+        lease.completing.set()
+        try:
+            attempt.finish(outcome)
+        finally:
+            lease.stop_renewing()
+    return outcome == "memory_refused"

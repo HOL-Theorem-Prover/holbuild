@@ -82,18 +82,23 @@ Uncollected results expire with their ordinary batch under
 `REMOTE_EXEC_RETENTION_HOURS`. The default is 168 hours.
 The periodic sweep fails a pending call once it reaches the global batch
 deadline. A granted attempt follows its lease and the request's wall limit.
+Exceeding the wall limit ends the call as failed. An explicit cancellation
+ends it as cancelled. Both drain results already emitted by the child.
 
 ## Worker operations
 
 Use the call-work endpoints for a call lease. The ordinary heartbeat and
 completion endpoints refuse it, and ordinary build hints have no effect.
 
+- Capable workers set `accept_calls: true` on `POST /v1/work/claim` to wait
+  for either a build or a proof call and receive at most one lease.
 - `POST /v1/call-work/claim` takes a worker report in the same shape as the
   build claim. Check host memory before asking and report a refusal with
   `host.memory_short: true`. The reply is HTTP 204 when no call can be
   granted. A grant supplies `call_id`, `attempt_token`, `lease_s`,
   `source_attempt`, `source_spec_sha256`, the original `request` and
-  `off_host`.
+  `off_host`. Optional `max_heap_mb` and `wall_s` set the heap cap in MiB
+  and the time limit in seconds.
 - `POST /v1/call-work/{call_id}/{attempt_token}/heartbeat` takes the usual
   heartbeat body. A live lease returns `lease_s` and `stop`. A true
   `stop` requests a drain. A revoked lease returns HTTP 409.
@@ -108,14 +113,23 @@ completion endpoints refuse it, and ordinary build hints have no effect.
   replay. Send finish after draining the child. The newest attempt may set the
   call's status while it holds a lease. A finish without that lease returns
   the current tail. `unavailable` reports that the named generation cannot be
-  opened. `memory_refused` returns the call for another worker.
+  opened, its source spec has expired, or the source build used a release
+  without a call driver. `memory_refused` returns the call for another worker.
 - `POST /v1/call-work/pins` takes `{"call_ids":[...]}` and returns
   `{"release":[...]}` for the collected or expired calls in the list.
 
 The host that ran the source attempt has first access through repeat-check
 routing. A refusal, lack of room for the repeat, or expiry of the placement hold
 opens the call to ordinary workers elsewhere. A call counts against the same
-host room as a check.
+host room as a check. A check worker's memory sample applies to its own call
+claim. Ordinary worker observations continue to drive build admission and packing.
+
+When a build republishes a saved generation, it can reuse the shared cache's
+exact theory module blobs after the local copies have been evicted.
+
+Before starting HOL, the worker applies its cache size and free space limits
+while holding the saved generation. The sweep counts the call's scratch bytes
+toward the size limit and leaves all request inputs in place.
 
 `GET /v1/calls/metrics` reports retained outcomes and frame rows.
 `off_host` counts terminal calls whose last grant was away from the state host,

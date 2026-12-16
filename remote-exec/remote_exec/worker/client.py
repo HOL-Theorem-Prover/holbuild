@@ -12,10 +12,14 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from base64 import b64encode
 from dataclasses import dataclass
 from email.message import Message
 from typing import IO, cast, override
+from uuid import UUID
 
+from remote_exec.call_work import CallClaim, FinishOutcome, FrameKind
+from remote_exec.call_work import JsonValue as _JSON
 from remote_exec.formats import AheadParent, FormatError, InlineBlob, WorkerKind
 from remote_exec.membership import REFRESH_SECONDS, Membership
 from remote_exec.memory_shadow import StartSample
@@ -33,9 +37,6 @@ COMPLETE_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0)
 # Under the coordinator's 5 s keep-alive, so a kept connection is rarely closed under a request.
 IDLE_S = 4.0
 MAX_IDLE = 4
-
-
-type _JSON = dict[str, _JSON] | list[_JSON] | str | int | float | bool | None
 
 
 def _optional[T](fields: dict[str, _JSON], name: str, kind: type[T]) -> T | None:
@@ -124,6 +125,7 @@ class Claim:
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ClaimResult:
     action: Claim | None = None
+    call: CallClaim | None = None
     timed_out: bool = False
 
 
@@ -170,6 +172,22 @@ class _ProxyHTTPHandler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler)
         return self.do_open(_HTTPSConnection, req)
 
 
+@dataclass(frozen=True)
+class _CallFrame:
+    kind: FrameKind
+    content: str
+
+
+@dataclass(frozen=True)
+class _CallFinish:
+    outcome: FinishOutcome
+
+
+@dataclass(frozen=True)
+class _PinQuery:
+    call_ids: list[str]
+
+
 @dataclass(frozen=True, slots=True)
 class _Reply:
     status: int
@@ -196,6 +214,7 @@ class _WorkerReport:
 class _ClaimRequest(_WorkerReport):
     wait_s: float
     phases: dict[str, float]
+    accept_calls: bool
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -232,7 +251,11 @@ class _Idle:
 
 def _stale(sock: socket.socket) -> bool:
     """Whether the coordinator closed the connection or sent something unasked."""
-    return (isinstance(sock, ssl.SSLSocket) and sock.pending() > 0) or bool(select.select([sock], [], [], 0)[0])
+    if isinstance(sock, ssl.SSLSocket) and sock.pending() > 0:
+        return True
+    poller = select.poll()
+    poller.register(sock, select.POLLIN)
+    return bool(poller.poll(0))
 
 
 class _Connections:
@@ -303,7 +326,9 @@ class Coordinator:
         if draining:
             headers["Holbuild-Draining"] = "1"
         claim = path == "/v1/work/claim"
-        interruptible = self.drain.interruptible() if claim else contextlib.nullcontext()
+        interruptible = (
+            self.drain.interruptible() if claim or path == "/v1/call-work/claim" else contextlib.nullcontext()
+        )
         if self._connections is None:
             request = urllib.request.Request(self.url + path, data=body, method="POST", headers=headers)
             try:
@@ -342,18 +367,24 @@ class Coordinator:
         if self._connections is not None:
             self._connections.close()
 
-    def _host_report(self) -> HostReport | _Host | None:
+    def _host_report(self, *, for_call: bool = False) -> HostReport | _Host | None:
         # The coordinator can still quarantine and pack by id and rank without a sample.
         if self.host is None:
             return None
-        return self.host.report() or _Host(self.host.id, self.host.rank)
+        return self.host.report(for_call=for_call) or _Host(self.host.id, self.host.rank)
 
-    def _post_json(self, path: str, body: _WorkerReport | _HostReport | _Published, timeout: float) -> _Reply:
+    def _post_json(
+        self,
+        path: str,
+        body: _WorkerReport | _HostReport | _Published | _CallFrame | _CallFinish | _PinQuery,
+        timeout: float,
+    ) -> _Reply:
         return self._post(path, json.dumps(body, default=vars).encode(), "application/json", timeout)
 
     def claim(self, tiers: list[str], worker: str, wait_s: float, phases: Phases) -> ClaimResult:
         report = phases.take()
         self.spilled = False
+        accept_calls = self.host is not None and "standard" in tiers
         try:
             with phases.timed("claim"):
                 request = _AheadClaimRequest if self.load_ahead else _ClaimRequest
@@ -365,7 +396,8 @@ class Coordinator:
                     phases=report,
                     kind=self.kind,
                     host_workers=self.host_workers,
-                    host=self._host_report(),
+                    host=self._host_report(for_call=accept_calls),
+                    accept_calls=accept_calls,
                 )
                 reply = self._post_json("/v1/work/claim", body, 30 + wait_s)
         except COORDINATOR_ERRORS as error:
@@ -378,12 +410,72 @@ class Coordinator:
             return ClaimResult(timed_out=True)
         if reply.status == 200:
             try:
-                return ClaimResult(action=Claim.from_wire(reply.body))
-            except FormatError as error:
+                match reply.body:
+                    case {"call_id": str()} if accept_calls:
+                        return ClaimResult(call=CallClaim.from_wire(reply.body))
+                    case _:
+                        return ClaimResult(action=Claim.from_wire(reply.body))
+            except ValueError as error:
                 print(f"claim failed: {error}", file=sys.stderr)
         else:
             print(f"claim failed: claim answered {reply.status}: {reply.body}", file=sys.stderr)
         return ClaimResult()
+
+    def heartbeat_call(self, claim: CallClaim, *, draining: bool) -> bool | None:
+        reply = self._post_json(
+            f"/v1/call-work/{claim.call_id}/{claim.attempt_token}/heartbeat",
+            _Heartbeat(self._host_report(), draining),
+            REQUEST_TIMEOUT_S,
+        )
+        if reply.status == 409:
+            return None
+        if reply.status != 200:
+            raise RuntimeError(f"call heartbeat answered HTTP {reply.status}")
+        match reply.body:
+            case {"stop": bool(stop)}:
+                return stop
+            case _:
+                raise FormatError("invalid call heartbeat response")
+
+    def call_frame(self, claim: CallClaim, seq: int, kind: FrameKind, content: bytes, timeout: float) -> bool:
+        reply = self._post_json(
+            f"/v1/call-work/{claim.call_id}/{claim.attempt_token}/frames/{seq}",
+            _CallFrame(kind, b64encode(content).decode("ascii")),
+            timeout,
+        )
+        if 400 <= reply.status < 500 and reply.status != 429:
+            return False
+        if reply.status != 200:
+            raise RuntimeError(f"call frame answered HTTP {reply.status}")
+        match reply.body:
+            case {"cursor": int(cursor)} if type(cursor) is int and cursor > 0:
+                return True
+            case _:
+                raise FormatError("invalid call frame acknowledgement")
+
+    def finish_call(self, claim: CallClaim, outcome: FinishOutcome, timeout: float) -> None:
+        reply = self._post_json(
+            f"/v1/call-work/{claim.call_id}/{claim.attempt_token}/finish",
+            _CallFinish(outcome),
+            timeout,
+        )
+        if reply.status not in (200, 404):
+            raise RuntimeError(f"call finish answered HTTP {reply.status}")
+
+    def call_pins_to_release(self, call_ids: list[UUID]) -> list[UUID]:
+        reply = self._post_json("/v1/call-work/pins", _PinQuery([str(call_id) for call_id in call_ids]), 2)
+        if reply.status != 200:
+            raise RuntimeError(f"call pin query answered HTTP {reply.status}")
+        match reply.body:
+            case {"release": list(released)}:
+                result: list[UUID] = []
+                for call_id in released:
+                    if type(call_id) is not str:
+                        raise FormatError("invalid call ID in pin query response")
+                    result.append(UUID(call_id))
+                return result
+            case _:
+                raise FormatError("invalid call pin query response")
 
     def report(self, tiers: list[str], worker: str, *, idle: bool = True) -> None:
         draining = self.drain.stop.is_set()

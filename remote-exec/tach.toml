@@ -28,6 +28,15 @@ from = ["remote_exec.memory_shadow"]
 expose = ["DEFAULT_CHARGE_MIB", "STARTUP_SECONDS", "MEMORY_FLOOR", "MEMORY_WINDOW", "MemoryDecision", "MemoryReading", "StartMemory", "StartSample", "memory_gate", "start_memory_decision"]
 
 [[modules]]
+path = "remote_exec.call_work"
+layer = "shared"
+depends_on = ["remote_exec.formats"]
+
+[[interfaces]]
+from = ["remote_exec.call_work"]
+expose = ["CallClaim", "FinishOutcome", "FrameKind", "JsonValue"]
+
+[[modules]]
 path = "remote_exec.membership"
 layer = "shared"
 depends_on = ["remote_exec.cache"]

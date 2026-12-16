@@ -7,20 +7,20 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from typing import Literal
+from typing import Literal, cast
 from uuid import UUID, uuid4, uuid5
 
 import asyncpg
 from pydantic import BaseModel, TypeAdapter
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from remote_exec.call_work import CallClaim
 from remote_exec.formats import ProofSource, WorkerKind
 
 from . import call_queries as q
 from . import records as r
 from .call_protocol import (
     BatchState,
-    CallClaim,
     CallError,
     CallFinish,
     CallFrame,
@@ -109,6 +109,7 @@ class _Page:
 class _Anchor(BaseModel):
     host: str | None
     spec: str
+    max_heap_mb: int | None
 
 
 class _Ready(BaseModel):
@@ -216,6 +217,7 @@ class _Notifications:
     def __init__(self, engine: AsyncEngine) -> None:
         self._dsn = engine.url.set(drivername="postgresql").render_as_string(hide_password=False)
         self._followers: dict[UUID, set[asyncio.Event]] = {}
+        self._ready: asyncio.Future[None] | None = None
 
     @contextmanager
     def follow(self, call_id: UUID) -> Generator[asyncio.Event]:
@@ -229,7 +231,22 @@ class _Notifications:
             if not watchers:
                 del self._followers[call_id]
 
-    def _received(self, call_id: UUID) -> None:
+    def ready(self) -> asyncio.Future[None]:
+        if self._ready is None:
+            self._ready = asyncio.get_running_loop().create_future()
+        return self._ready
+
+    def _wake_ready(self) -> None:
+        if self._ready is not None:
+            self._ready.set_result(None)
+            self._ready = None
+
+    def _received_ready(self) -> None:
+        self._wake_ready()
+        asyncio.get_running_loop().call_later(LOCALITY_HOLD_SECONDS, self._wake_ready)
+
+    def _received(self, payload: str) -> None:
+        call_id = _uuid.validate_python(payload)
         for event in self._followers.get(call_id, ()):
             event.set()
 
@@ -250,10 +267,10 @@ class _Notifications:
         )
         try:
             conn.add_termination_listener(lambda _: closed.set())
-            await conn.add_listener(
-                q.CHANNEL, lambda _c, _pid, _ch, payload: self._received(_uuid.validate_python(payload))
-            )
+            await conn.add_listener(q.CHANNEL, lambda _c, _pid, _ch, payload: self._received(cast(str, payload)))
+            await conn.add_listener(q.READY_CHANNEL, lambda _c, _pid, _ch, _payload: self._received_ready())
             await conn.execute(str(q.LISTENER_READY.compile(compile_kwargs={"literal_binds": True})))
+            self._wake_ready()
             for watchers in self._followers.values():
                 for event in watchers:
                     event.set()
@@ -295,6 +312,9 @@ class CallCoordinator:
     async def listen(self) -> None:
         await self._notifications.listen()
 
+    def ready(self) -> asyncio.Future[None]:
+        return self._notifications.ready()
+
     async def submit(self, text: str) -> CallId:
         try:
             return await self._submit(CallRequest.parse(text))
@@ -335,6 +355,7 @@ class CallCoordinator:
             # A waiting carrier supplies the lease foreign key. It has no release edge or ordinary claim.
             control = _Control(target=anchor.host).model_dump_json()
             await conn.execute(q.CREATE_CARRIER, vars(_CarrierWrite(call_id, digest, control)))
+            await conn.execute(q.NOTIFY_READY)
         return CallId(call_id=call_id)
 
     @staticmethod
@@ -437,12 +458,12 @@ class CallCoordinator:
         if not self._worker_available(host, worker, kind):
             return None
         now = self._clock()
-        if report.memory_short or self._hosts.memory_short(host, self._clock):
+        if report.memory_short or (kind == "ordinary" and self._hosts.memory_short(host, self._clock)):
             if host == call.control.target:
                 call.control.refused = True
                 await self._save(conn, call)
             return None
-        if not await self._offered(conn, call, host, kind, now):
+        if not await self._offered(conn, call, report, kind, now):
             return None
         body = _bytes.validate_python(await conn.scalar(q.READ_REQUEST, vars(_RequestKey(call_id, call.request_sha))))
         request = CallRequest.parse(body.decode())
@@ -451,9 +472,11 @@ class CallCoordinator:
         except CallError:
             await self._end(conn, call, "failed", "stale_handle")
             return None
-        if not await self._fits_packing(conn, reading, kind) or await disconnected():
-            return None
-        if not self._worker_available(host, worker, kind):
+        if (
+            not await self._fits_packing(conn, reading, kind)
+            or await disconnected()
+            or not self._worker_available(host, worker, kind)
+        ):
             return None
 
         lease = HostLease(
@@ -501,6 +524,8 @@ class CallCoordinator:
             request=request.text,
             lease_s=self._settings.lease_seconds,
             off_host=off_host,
+            max_heap_mb=anchor.max_heap_mb,
+            wall_s=request.wall_s,
         )
 
     def _worker_available(self, host: str, worker: str, kind: WorkerKind) -> bool:
@@ -512,7 +537,15 @@ class CallCoordinator:
         ready = _count.validate_python(await conn.scalar(q.COUNT_OPEN, dict(hold_cutoff=self._clock() - _hold)))
         return self._ordinary_allowed(reading, max(1, ready))
 
-    async def _offered(self, conn: AsyncConnection, call: _Call, host: str, kind: WorkerKind, now: datetime) -> bool:
+    async def _offered(
+        self,
+        conn: AsyncConnection,
+        call: _Call,
+        report: HostReport,
+        kind: WorkerKind,
+        now: datetime,
+    ) -> bool:
+        host = report.id
         target = call.control.target
         if target is None or call.control.refused:
             return kind == "ordinary"
@@ -525,6 +558,7 @@ class CallCoordinator:
                 frozenset,
                 now,
                 asyncio.get_running_loop().time(),
+                memory_report=report if kind == "check" and host == target else None,
             )
             if not call.control.released and route.released is not None:
                 call.control.released = True
@@ -603,6 +637,7 @@ class CallCoordinator:
             call.control.pending = True
             call.control.refused |= not call.control.off_host
             await self._save(conn, call)
+            await conn.execute(q.NOTIFY_READY)
         elif finish.outcome == "done":
             if finish.replayed:
                 outcome: Outcome | None = "replayed"
@@ -691,6 +726,7 @@ class CallCoordinator:
             else:
                 call.control.pending = True
                 await self._save(conn, call, reset_hold=reason != "give_back")
+                await conn.execute(q.NOTIFY_READY)
         await r.close_attempts(conn, [token], r.AttemptEnd(reason, charged, call.state, expired=expiry), release=False)
 
     async def cancel(self, call_id: UUID) -> CallTail:

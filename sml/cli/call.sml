@@ -79,7 +79,7 @@ fun run toolchain override args =
        before flush_timing ())
     val ending =
       (execute ()
-       handle HolbuildCallWorker.ResultsBusy => raise Error ("call results are already in use: " ^ results_path)
+       handle HolbuildCallResults.ResultsBusy => raise Error ("call results are already in use: " ^ results_path)
             | e => (finish_record (); raise e))
       before finish_record ()
   in
