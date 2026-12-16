@@ -8,8 +8,8 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
 
 # The effective MCP configuration: built-in defaults, then the manifest's
-# [mcp] table, then .holconfig.toml's [mcp] table, then --set flags. No HOL
-# process runs in this case.
+# [mcp] table, then .holconfig.toml's [mcp] table, then --set flags. The plan
+# fingerprint check at the end builds one trivial script.
 
 tmpdir=$(make_temp_dir)
 cleanup() { rm -rf "$tmpdir"; }
@@ -38,6 +38,19 @@ expect_config_failure() {
   if (cd "$project" && "$HOLBUILD_BIN" mcp config "$@") > "$out" 2> "$tmpdir/err"; then
     echo "holbuild mcp config accepted invalid config: $*" >&2
     cat "$out" >&2
+    exit 1
+  fi
+}
+
+answer_has() {
+  local id=$1 file=$2 pattern=$3 line
+  line=$(grep -F "\"id\":$id," "$file" | head -n 1 || true)
+  if [[ -z "$line" ]] || ! grep -q -- "$pattern" <<< "$line"; then
+    echo "answer $id lacks '$pattern': ${line:-<missing>}" >&2
+    echo "--- complete answers:" >&2
+    cat "$file" >&2
+    echo "--- server stderr:" >&2
+    cat "$tmpdir/serve.err" >&2 || true
     exit 1
   fi
 }
@@ -115,5 +128,88 @@ no_such_key = 1
 TOML
 expect_config_failure "$tmpdir/unknown-local.out"
 require_grep '\.holconfig\.toml: unknown field in \[mcp\]: no_such_key' "$tmpdir/err"
+
+# --- Review Focus 4: an invalid .holconfig.toml [mcp] stops mcp serve too
+cat > "$project/.holconfig.toml" <<'TOML'
+[mcp]
+max_workers = 0
+TOML
+if (cd "$project" && printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | "$HOLBUILD_BIN" mcp serve) > "$tmpdir/serve-bad.out" 2> "$tmpdir/serve-bad.err"; then
+  echo "holbuild mcp serve accepted an invalid .holconfig.toml [mcp]" >&2
+  cat "$tmpdir/serve-bad.out" >&2
+  exit 1
+fi
+require_grep '\.holconfig\.toml' "$tmpdir/serve-bad.err"
+require_grep 'max_workers' "$tmpdir/serve-bad.err"
+
+# --- enabled = false in .holconfig.toml: initialize still answers, tools/list
+#     is empty and says where it was disabled, and no tool runs
+reset_manifest
+cat > "$project/.holconfig.toml" <<'TOML'
+[mcp]
+enabled = false
+TOML
+disabled_answers=$tmpdir/disabled.jsonl
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hol_project_status","arguments":{}}}' |
+  (cd "$project" && exec "$HOLBUILD_BIN" mcp serve) > "$disabled_answers" 2> "$tmpdir/serve.err"
+answer_has 1 "$disabled_answers" '"protocolVersion"'
+answer_has 2 "$disabled_answers" '"tools":\[\]'
+answer_has 2 "$disabled_answers" '"note":"disabled by \.holconfig\.toml"'
+answer_has 3 "$disabled_answers" '"isError":true'
+answer_has 3 "$disabled_answers" 'disabled by \.holconfig\.toml'
+
+# --- --set is accepted by mcp serve and leaves the server enabled
+reset_manifest
+rm -f "$project/.holconfig.toml"
+enabled_answers=$tmpdir/enabled.jsonl
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' |
+  (cd "$project" && exec "$HOLBUILD_BIN" mcp serve --set background.enabled=true) > "$enabled_answers" 2> "$tmpdir/serve.err"
+answer_has 1 "$enabled_answers" '"protocolVersion"'
+answer_has 2 "$enabled_answers" '"name":"hol_project_status"'
+
+# --- the plan fingerprint is the same with and without [mcp] tables in both files
+reset_manifest
+rm -f "$project/.holconfig.toml"
+cat > "$project/src/AScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+
+val _ = new_theory "A";
+
+val a_thm = store_thm("a_thm", ``T``, ACCEPT_TAC TRUTH);
+
+val _ = export_theory();
+SML
+plan_names() {
+  rm -rf "$project/.holbuild/plan"
+  (cd "$project" && "$HOLBUILD_BIN" build > "$tmpdir/build.out" 2>&1) || {
+    cat "$tmpdir/build.out" >&2
+    exit 1
+  }
+  ls "$project/.holbuild/plan" | sort > "$1"
+  test -s "$1" || { echo "no plan record was written" >&2; exit 1; }
+}
+plan_names "$tmpdir/plan-plain"
+cat >> "$project/holproject.toml" <<'TOML'
+
+[mcp]
+enabled = true
+max_workers = 1
+TOML
+cat > "$project/.holconfig.toml" <<'TOML'
+[mcp]
+enabled = false
+background.enabled = true
+TOML
+plan_names "$tmpdir/plan-mcp"
+if ! cmp -s "$tmpdir/plan-plain" "$tmpdir/plan-mcp"; then
+  echo "an [mcp] table in the manifest or .holconfig.toml changed the plan fingerprint" >&2
+  diff "$tmpdir/plan-plain" "$tmpdir/plan-mcp" >&2 || true
+  exit 1
+fi
 
 echo "mcp-config: ok"

@@ -458,6 +458,16 @@ fun argument_text arg =
 fun fingerprint {project : HolbuildProject.t, graph, holdir, kernel_variant, targets} =
   let
     val target_args = map argument_text targets
+    (* The [mcp] table configures a tool, not a build: it is left out of both
+       the manifest and .holconfig.toml. A local file left with nothing but
+       whitespace hashes as an absent one. *)
+    fun without_mcp text = HolbuildMcpConfig.text_without_mcp text
+    fun local_config_text path =
+      case read_optional path of
+          NONE => "\001"
+        | SOME text =>
+            let val kept = without_mcp text
+            in if List.all Char.isSpace (String.explode kept) then "\001" else kept end
     fun package_text package =
       [HolbuildProject.package_name package, HolbuildProject.package_root package,
        HolbuildProject.package_artifact_root package, HolbuildProject.package_manifest package,
@@ -466,8 +476,7 @@ fun fingerprint {project : HolbuildProject.t, graph, holdir, kernel_variant, tar
        String.concatWith "\002" (HolbuildProject.package_members package),
        String.concatWith "\002" (HolbuildProject.package_excludes package),
        String.concatWith "\002" (HolbuildProject.package_exclude_globs package),
-       (* The [mcp] table configures a tool, not a build: it is left out. *)
-       getOpt (Option.map HolbuildMcpConfig.text_without_mcp
+       getOpt (Option.map without_mcp
                  (read_optional (HolbuildProject.package_manifest package)),
                "\001")]
   in
@@ -475,7 +484,7 @@ fun fingerprint {project : HolbuildProject.t, graph, holdir, kernel_variant, tar
       (BP.canonical_fields
         ([format, HolbuildVersion.version, OS.FileSys.getDir (), holdir,
           HolbuildHolToolchainConfig.kernel_variant_name kernel_variant,
-          getOpt (read_optional (OS.Path.concat (#root project, ".holconfig.toml")), "\001")] @
+          local_config_text (OS.Path.concat (#root project, ".holconfig.toml"))] @
          BP.canonical_list "env" (BP.sort_strings (List.filter recorded_env_var (Posix.ProcEnv.environ ()))) @
          List.concat (map (fn package => BP.canonical_list "package" (package_text package))
                           (HolbuildProjectGraph.packages graph))))

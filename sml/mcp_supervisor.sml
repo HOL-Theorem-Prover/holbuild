@@ -119,6 +119,9 @@ type session =
 val sessions : session list ref = ref []
 val next_session = ref 0
 
+(* The effective configuration, set by serve before the protocol loop runs. *)
+val effective_config : HolbuildMcpConfig.config ref = ref HolbuildMcpConfig.defaults
+
 fun stamp_of path = (hd (HolbuildHash.files_sha256 [path])) handle _ => ""
 
 fun find_session id =
@@ -192,7 +195,7 @@ fun with_timeout args request =
 
 (* The per-request budgets a worker is given. *)
 fun worker_limits () =
-  let val c = HolbuildMcpConfig.defaults
+  let val c = !effective_config
   in {wall_ms = #max_wall_ms c, cpu_ms = #max_cpu_ms c, rss_mb = #max_rss_mb c} end
 
 fun project_of path =
@@ -210,7 +213,7 @@ fun binary () = CommandLine.name ()
 fun status_tool () =
   let
     val dir = OS.FileSys.getDir ()
-    val c = HolbuildMcpConfig.defaults
+    val c = !effective_config
     val limits = worker_limits ()
   in
     text_result (Json.encode (JSON.OBJECT
@@ -691,6 +694,12 @@ val has_id = fn request => case Json.find "id" [request] of SOME _ => true | NON
 
 fun params_of request = case Json.find "params" [request] of SOME value => value | NONE => JSON.OBJECT []
 
+fun is_enabled () = #enabled (!effective_config)
+
+fun disabled_source () = HolbuildMcpConfig.source_of (!effective_config) "enabled"
+
+fun disabled_note () = "disabled by " ^ disabled_source ()
+
 fun dispatch request =
   case method_of request of
       "initialize" =>
@@ -700,8 +709,17 @@ fun dispatch request =
            ("serverInfo", JSON.OBJECT [("name", JSON.STRING "holbuild-mcp"),
                                        ("version", JSON.STRING server_version)])])
     | "ping" => reply (id_of request) (JSON.OBJECT [])
-    | "tools/list" => reply (id_of request) (JSON.OBJECT [("tools", JSON.ARRAY tools)])
-    | "tools/call" => reply (id_of request) (call_tool (params_of request))
+    | "tools/list" =>
+        reply (id_of request)
+          (if is_enabled ()
+           then JSON.OBJECT [("tools", JSON.ARRAY tools)]
+           else JSON.OBJECT [("tools", JSON.ARRAY []),
+                             ("note", JSON.STRING (disabled_note ()))])
+    | "tools/call" =>
+        reply (id_of request)
+          (if is_enabled ()
+           then call_tool (params_of request)
+           else error_result (disabled_note ()))
     | "notifications/initialized" => ()
     | "notifications/cancelled" => ()
     | other => failure (id_of request) ~32601 ("no method " ^ other)
@@ -731,6 +749,7 @@ fun stop_all () = List.app (fn ({child, channel, ...} : session) =>
                               (Process.close_channel channel; ignore (Process.stop (child, 1000))))
                            (!sessions)
 
-fun serve () = (loop (); stop_all ())
+fun serve config =
+  (effective_config := config; loop (); stop_all ())
 
 end

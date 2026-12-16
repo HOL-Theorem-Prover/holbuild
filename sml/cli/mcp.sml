@@ -11,23 +11,22 @@ structure Table = Process.Table
 
 val usage =
   "Usage:\n\
-  \  holbuild mcp run [--wall-ms N] [--cpu-ms N] [--rss-mb N] [--session S] -- COMMAND [ARG ...]\n\
+  \  holbuild mcp run [--set KEY=VALUE ...] [--wall-ms N] [--cpu-ms N] [--rss-mb N] [--session S] -- COMMAND [ARG ...]\n\
   \  holbuild mcp status\n\
   \  holbuild mcp kill [--id N | --session S | --stale | --all]\n\
   \  holbuild mcp outline FILE   (the declarations of a script, one line each)\n\
   \  holbuild mcp config [--set KEY=VALUE ...]   (the effective MCP configuration, one key=value per line)\n\
   \  holbuild mcp replace FILE NAME   (the script with NAME's proof body replaced by standard input)\n\
-  \  holbuild mcp serve   (the MCP server: JSON-RPC on standard input and output)\n\
-  \  holbuild mcp rpc [--wall-ms N] [--cpu-ms N] [--rss-mb N] [--session S] -- COMMAND [ARG ...]\n\
+  \  holbuild mcp serve [--set KEY=VALUE ...]   (the MCP server: JSON-RPC on standard input and output)\n\
+  \  holbuild mcp rpc [--set KEY=VALUE ...] [--wall-ms N] [--cpu-ms N] [--rss-mb N] [--session S] -- COMMAND [ARG ...]\n\
   \  holbuild mcp probe TEXT   (prints one JSON text as the worker protocol writes it)\n"
 
 fun say text = (TextIO.output (TextIO.stdOut, text); TextIO.flushOut TextIO.stdOut)
 fun complain text = (TextIO.output (TextIO.stdErr, "holbuild mcp: " ^ text ^ "\n"); TextIO.flushOut TextIO.stdErr)
 
-val defaults = HolbuildMcpConfig.defaults
-
 (* The nearest manifest above the working directory, NONE outside a project.
-   The worker limits are the [mcp] table of that manifest when it has one. *)
+   The effective configuration comes from that manifest's [mcp] table, the
+   .holconfig.toml beside it and the command's --set flags. *)
 fun manifest_above dir =
   case HolbuildManifestUtil.select_manifest_in dir of
       SOME path => SOME path
@@ -35,13 +34,65 @@ fun manifest_above dir =
         let val parent = OS.Path.dir dir
         in if parent = dir then NONE else manifest_above parent end
 
-fun ceilings () =
-  case manifest_above (OS.FileSys.getDir ()) of
-      NONE => defaults
+fun local_config_beside manifest =
+  case manifest of
+      NONE => NONE
     | SOME path =>
-        HolbuildMcpConfig.config_of_manifest_text (HolbuildFileUtil.read_text path)
-        handle HolbuildManifestUtil.Error message =>
-          (complain ("using the default worker limits: " ^ message); defaults)
+        let val candidate = OS.Path.concat (OS.Path.dir path, ".holconfig.toml")
+        in if HolbuildFileUtil.readable candidate then SOME candidate else NONE end
+
+fun effective_config flags =
+  let val manifest = manifest_above (OS.FileSys.getDir ())
+  in HolbuildMcpConfig.effective
+       {manifest = manifest, local_config = local_config_beside manifest, flags = flags}
+  end
+
+fun split_flag spec =
+  let
+    val n = size spec
+    fun find i =
+      if i >= n then NONE
+      else if String.sub (spec, i) = #"=" then SOME i
+      else find (i + 1)
+  in
+    case find 0 of
+        NONE => NONE
+      | SOME i =>
+          let
+            val key = String.substring (spec, 0, i)
+            val value = String.extract (spec, i + 1, NONE)
+          in
+            if key = "" then NONE else SOME (key, value)
+          end
+  end
+
+fun flag_pair spec =
+  case split_flag spec of
+      SOME kv => kv
+    | NONE => raise Process.Error ("--set expects KEY=VALUE, not: " ^ spec)
+
+(* --set KEY=VALUE pairs, all the options the config command and serve take. *)
+fun flags_only args =
+  let
+    fun go acc rest =
+      case rest of
+          [] => rev acc
+        | "--set" :: spec :: tail => go (flag_pair spec :: acc) tail
+        | ["--set"] => raise Process.Error "--set needs KEY=VALUE"
+        | other :: _ => raise Process.Error ("unknown option: " ^ other)
+  in go [] args end
+
+(* The --set pairs before --, for run and rpc; the other options are theirs. *)
+fun flags_until_dashdash args =
+  let
+    fun go acc rest =
+      case rest of
+          [] => rev acc
+        | "--" :: _ => rev acc
+        | "--set" :: spec :: tail => go (flag_pair spec :: acc) tail
+        | ["--set"] => raise Process.Error "--set needs KEY=VALUE"
+        | _ :: tail => go acc tail
+  in go [] args end
 
 type request = {wall_ms : int, cpu_ms : int, rss_mb : int, session : string, command : string list}
 
@@ -49,7 +100,7 @@ type request = {wall_ms : int, cpu_ms : int, rss_mb : int, session : string, com
    is refused, not clipped. *)
 fun parse_run args : request =
   let
-    val c = ceilings ()
+    val c = effective_config (flags_until_dashdash args)
     type chosen = {wall : int, cpu : int, rss : int, session : string}
     fun go ({wall, cpu, rss, session} : chosen) args =
       case args of
@@ -57,6 +108,8 @@ fun parse_run args : request =
             if null command then raise Process.Error "run needs a command after --"
             else {wall_ms = wall, cpu_ms = cpu, rss_mb = rss, session = session, command = command}
         | "--session" :: value :: rest => go {wall = wall, cpu = cpu, rss = rss, session = value} rest
+        | "--set" :: _ :: rest => go {wall = wall, cpu = cpu, rss = rss, session = session} rest
+        | ["--set"] => raise Process.Error "--set needs KEY=VALUE"
         | flag :: value :: rest =>
             let
               fun refused ceiling =
@@ -256,48 +309,11 @@ fun kill args =
 
 fun bool_text b = if b then "true" else "false"
 
-fun split_flag spec =
-  let
-    val n = size spec
-    fun find i =
-      if i >= n then NONE
-      else if String.sub (spec, i) = #"=" then SOME i
-      else find (i + 1)
-  in
-    case find 0 of
-        NONE => NONE
-      | SOME i =>
-          let
-            val key = String.substring (spec, 0, i)
-            val value = String.extract (spec, i + 1, NONE)
-          in
-            if key = "" then NONE else SOME (key, value)
-          end
-  end
-
 (* The effective configuration from defaults, the manifest, .holconfig.toml
    and --set flags, one key=value per line. *)
 fun config_command args =
   (let
-     fun flags_of acc rest =
-       case rest of
-           [] => rev acc
-         | "--set" :: spec :: tail =>
-             (case split_flag spec of
-                  SOME kv => flags_of (kv :: acc) tail
-                | NONE => raise Process.Error ("--set expects KEY=VALUE, not: " ^ spec))
-         | ["--set"] => raise Process.Error "--set needs KEY=VALUE"
-         | other :: _ => raise Process.Error ("unknown option: " ^ other)
-     val flags = flags_of [] args
-     val manifest = manifest_above (OS.FileSys.getDir ())
-     val local_path =
-       case manifest of
-           NONE => NONE
-         | SOME path =>
-             let val candidate = OS.Path.concat (OS.Path.dir path, ".holconfig.toml")
-             in if HolbuildFileUtil.readable candidate then SOME candidate else NONE end
-     val c : HolbuildMcpConfig.config =
-       HolbuildMcpConfig.effective {manifest = manifest, local_config = local_path, flags = flags}
+     val c : HolbuildMcpConfig.config = effective_config (flags_only args)
      val bg : HolbuildMcpConfig.background = #background c
      val sl : HolbuildMcpConfig.slow = #slow c
      val provers_text =
@@ -359,13 +375,16 @@ fun dispatch args : OS.Process.status =
      | "probe" :: rest => probe rest
      | "outline" :: [path] => outline_command path
      | "replace" :: [path, name] => replace_command (path, name)
-     | ["serve"] => (HolbuildMcpSupervisor.serve (); OS.Process.success)
+     | "serve" :: rest =>
+         let val c = effective_config (flags_only rest)
+         in (HolbuildMcpSupervisor.serve c; OS.Process.success) end
      | "rpc" :: rest => rpc_command (parse_run rest)
      | ["status"] => status ()
      | "kill" :: rest => kill rest
      | _ => (say usage; OS.Process.failure)
   end
   handle Process.Error message => (complain message; OS.Process.failure)
+       | HolbuildManifestUtil.Error message => (complain message; OS.Process.failure)
 
 (* Every command ends the process, as holbuild's other commands do. *)
 val status = ref OS.Process.success
