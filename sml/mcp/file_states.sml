@@ -36,8 +36,8 @@ fun int_json n = JSON.INT (IntInf.fromInt n)
 fun str_json s = JSON.STRING s
 
 (* Index and paths follow execution-plan's display conventions: the index
-   counts structural lines (select/cases/each/end), and a select block adds
-   PathSelect before its body's steps. *)
+   counts structural lines (select/cases/each/end), and blocks add their path
+   component before their body's steps. *)
 fun plan_json {tactic_start, steps} =
   let
     fun leaf_node kind i path program start_pos end_pos =
@@ -46,6 +46,11 @@ fun plan_json {tactic_start, steps} =
                    ("text", str_json program),
                    ("start", int_json (tactic_start + start_pos)),
                    ("stop", int_json (tactic_start + end_pos))]
+    fun block_node kind i path start_pos end_pos fields =
+      JSON.OBJECT ([("kind", str_json kind), ("index", int_json i),
+                    ("path", str_json (path_text path)),
+                    ("start", int_json (tactic_start + start_pos)),
+                    ("stop", int_json (tactic_start + end_pos))] @ fields)
     fun go_list i path k steps =
       case steps of
           [] => (i, [])
@@ -55,34 +60,62 @@ fun plan_json {tactic_start, steps} =
               val (i', node) = go_one i item_path step
               val (i'', nodes) = go_list i' path (k + 1) rest
             in (i'', node :: nodes) end
+    and go_headed i path component start_n bodies =
+      let
+        fun loop n j [] acc = (j, rev acc)
+          | loop n j (body :: rest) acc =
+              let
+                val body_path = path @ [component n]
+                val (k, body_nodes) = go_list (j + 1) body_path 0 body
+              in loop (n + 1) k rest (body_nodes :: acc) end
+      in loop start_n i bodies [] end
     and go_one i path step =
       case step of
           HolbuildProofIr.StepTactic {start_pos, end_pos, program, ...} =>
             (i + 1, leaf_node "tactic" i path program start_pos end_pos)
         | HolbuildProofIr.StepList {start_pos, end_pos, program, ...} =>
-            (i + 1, leaf_node "list" i path program start_pos end_pos)
+            (i + 1, leaf_node "list-step" i path program start_pos end_pos)
         | HolbuildProofIr.StepSelect {start_pos, end_pos, selector, mode, body} =>
             let
               val select_path = path @ [HolbuildProofIr.PathSelect]
               val (j, body_nodes) = go_list (i + 1) select_path 0 body
               val node =
-                JSON.OBJECT [("kind", str_json "select"), ("index", int_json i),
-                             ("path", str_json (path_text select_path)),
-                             ("selector", str_json (selector_text selector)),
-                             ("mode", str_json (mode_text mode)),
-                             ("body", JSON.ARRAY body_nodes)]
+                block_node "select" i select_path start_pos end_pos
+                  [("selector", str_json (selector_text selector)),
+                   ("mode", str_json (mode_text mode)),
+                   ("body", JSON.ARRAY body_nodes)]
             in (j + 1, node) end
-        | other =>
+        | HolbuildProofIr.StepEach {start_pos, end_pos, body} =>
             let
-              val kind = HolbuildProofIr.step_kind other
-              val start_pos = HolbuildProofIr.step_start other
-              val end_pos = HolbuildProofIr.step_end other
-              val node =
-                JSON.OBJECT [("kind", str_json kind), ("index", int_json i),
-                             ("path", str_json (path_text path)),
-                             ("start", int_json (tactic_start + start_pos)),
-                             ("stop", int_json (tactic_start + end_pos))]
-            in (i + 1, node) end
+              val body_path = path @ [HolbuildProofIr.PathEach 0]
+              val (j, body_nodes) = go_list (i + 1) body_path 0 body
+            in (j + 1, block_node "each" i body_path start_pos end_pos
+                          [("body", JSON.ARRAY body_nodes)]) end
+        | HolbuildProofIr.StepCases {start_pos, end_pos, cases} =>
+            let
+              val (j, case_nodes) =
+                go_headed (i + 1) path HolbuildProofIr.PathCase 1 cases
+            in (j + 1, block_node "cases" i path start_pos end_pos
+                          [("cases", JSON.ARRAY (List.map JSON.ARRAY case_nodes))]) end
+        | HolbuildProofIr.StepChoice {start_pos, end_pos, label, alternatives} =>
+            let
+              val (j, alt_nodes) =
+                go_headed (i + 1) path HolbuildProofIr.PathAlternative 1 alternatives
+            in (j + 1, block_node "choice" i path start_pos end_pos
+                          [("label", str_json label),
+                           ("alternatives", JSON.ARRAY (List.map JSON.ARRAY alt_nodes))]) end
+        | HolbuildProofIr.StepRepeat {start_pos, end_pos, body} =>
+            let
+              val body_path = path @ [HolbuildProofIr.PathRepeat 0]
+              val (j, body_nodes) = go_list (i + 1) body_path 0 body
+            in (j + 1, block_node "repeat" i body_path start_pos end_pos
+                          [("body", JSON.ARRAY body_nodes)]) end
+        | HolbuildProofIr.StepTry {start_pos, end_pos, body} =>
+            let
+              val body_path = path @ [HolbuildProofIr.PathTry]
+              val (j, body_nodes) = go_list (i + 1) body_path 0 body
+            in (j + 1, block_node "try" i body_path start_pos end_pos
+                          [("body", JSON.ARRAY body_nodes)]) end
   in
     JSON.ARRAY (#2 (go_list 0 [] 0 steps))
   end
