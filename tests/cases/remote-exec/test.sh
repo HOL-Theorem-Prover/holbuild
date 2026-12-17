@@ -1581,6 +1581,11 @@ PY
 write_broken json
 run proof-json 1 --json build --remote-exec "$coordinator" --remote-only BTheory CTheory
 json_events proof-json $'node_finished ATheory\nnode_failed BTheory proof_failure b_thm\nerror'
+cp "$HOLBUILD_ROOT/tests/fixtures/UnterminatedOutputScript.sml" "$project/src/UnterminatedOutputScript.sml"
+run unterminated-json 1 --json build --remote-exec "$coordinator" --remote-only UnterminatedOutputTheory
+json_events unterminated-json $'node_failed UnterminatedOutputTheory child_failure\nerror'
+require_grep 'child failure:\\nUncaught exception at UnterminatedOutputScript\.sml:4:' "$tmpdir/unterminated-json.log"
+
 write_broken json-memory
 echo rxp:BTheory > "$state/memory-failure"
 run memory-json 75 --json build --remote-exec "$coordinator" --remote-only BTheory CTheory
