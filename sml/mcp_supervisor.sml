@@ -365,12 +365,14 @@ fun json_string_list_field name value =
       SOME (JSON.ARRAY items) => List.mapPartial (fn JSON.STRING s => SOME s | _ => NONE) items
     | _ => []
 
-fun prepare_prover_dir () =
+fun prepare_prover_dir root =
   let
     val bg = #background (!effective_config)
   in
     if #holyhammer bg andalso not (null (#provers bg))
-    then SOME (HolbuildMcpProvers.prepare (#provers bg))
+    then
+      (HolbuildMcpProvers.ensure_holyhammer root;
+       SOME (HolbuildMcpProvers.prepare (#provers bg)))
     else NONE
   end
 
@@ -379,12 +381,12 @@ fun prover_env NONE = []
 
 fun launch_for_plan {path, text, hash, opens, plan} =
   let
-    val prover_dir = prepare_prover_dir ()
+    val project = project_of path
+    val prover_dir = prepare_prover_dir project
     fun release_prover () =
       (case prover_dir of SOME dir => (HolbuildMcpProvers.release dir handle _ => ()) | NONE => ())
     fun run () =
       let
-        val project = project_of path
         val theory = #theory plan
         val base_env = [("HOLMCP_SML_DIR", HolbuildRuntimePaths.compile_source_root ^ "/sml"),
                         ("HOLMCP_RUNTIME", "holbuild " ^ HolbuildVersion.version)] @
@@ -485,12 +487,12 @@ fun launch_for_plan {path, text, hash, opens, plan} =
 fun launch_bg_worker {path, text, hash, opens, plan} =
   let
     val _ = hash
-    val prover_dir = prepare_prover_dir ()
+    val project = project_of path
+    val prover_dir = prepare_prover_dir project
     fun release_prover () =
       (case prover_dir of SOME dir => (HolbuildMcpProvers.release dir handle _ => ()) | NONE => ())
     fun run () =
       let
-        val project = project_of path
         val theory = #theory plan
         val base_env = [("HOLMCP_SML_DIR", HolbuildRuntimePaths.compile_source_root ^ "/sml"),
                         ("HOLMCP_RUNTIME", "holbuild " ^ HolbuildVersion.version)] @

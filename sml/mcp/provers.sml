@@ -76,6 +76,30 @@ fun release_all () =
 
 val _ = OS.Process.atExit release_all
 
+
+fun quote s =
+  "'" ^ String.translate (fn #"'" => "'\\''" | c => String.str c) s ^ "'"
+
+(* The implicit HOL package builds its unused default libraries only when a
+   target needs them; the worker's runtime load of holyHammer needs the
+   package's holyHammer target in the project object tree first. *)
+fun ensure_holyhammer root =
+  let
+    val marker = Path.concat (root, ".holbuild/packages/hol/obj/src/holyhammer/holyHammer.ui")
+  in
+    if HolbuildFileUtil.path_exists marker then ()
+    else
+      let
+        val command =
+          "cd " ^ quote root ^ " && " ^ quote (HolbuildRuntimePaths.executable_path ()) ^
+          " build holyHammer > /dev/null 2>&1"
+        val status = OS.Process.system command
+      in
+        if OS.Process.isSuccess status then ()
+        else raise Error "could not build holyHammer from the implicit HOL package"
+      end
+  end
+
 fun prepare provers =
   let
     val holdir = toolchain_holdir ()

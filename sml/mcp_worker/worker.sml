@@ -305,6 +305,13 @@ type state = {statement : Term.term, goals : Tactic.goal list, validation : Tact
 val states : (string * state) list ref = ref []
 val next_state = ref 0
 
+(* Installed by mcp_worker/hammer.sml when it is loaded; its runtime loader
+   installs hammer_runtime once holyHammer is needed. *)
+type hammer_request = {dir : string, goal : Tactic.goal, premises : int, timeout_s : int}
+type hammer_result = {tactic_text : string, lemmas : string list}
+val hammer_hook : (hammer_request -> hammer_result option) option ref = ref NONE
+val hammer_runtime : (hammer_request -> hammer_result option) option ref = ref NONE
+
 fun new_state (statement, goals, validation) =
   let val id = "s" ^ Int.toString (!next_state)
   in
@@ -1449,13 +1456,51 @@ fun search_gap id request =
                   if isSome (!found) orelse remaining () <= 0 then ()
                   else try_tactic 3 tactic) (applicable_names top)
 
+              fun stage4 st =
+                if not (#holyhammer st) then ()
+                else if isSome (!found) orelse remaining () <= 0 then ()
+                else if null (#provers st) then note_ref := SOME "holyhammer: no prover"
+                else
+                  case goals of
+                      [goal] =>
+                        let
+                          val dir =
+                            case OS.Process.getEnv "HOLMCP_PROVERS_DIR" of
+                                SOME d => d
+                              | NONE => ""
+                          val limit = Int.min (attempt_cap, remaining ())
+                        in
+                          if limit <= 0 then ()
+                          else if dir = "" then note_ref := SOME "holyhammer: no prover"
+                          else
+                            let
+                              val t0 = Time.now ()
+                              val result =
+                                case !hammer_hook of
+                                    NONE => NONE
+                                  | SOME run =>
+                                      ((within limit (fn () =>
+                                          run {dir = dir, goal = goal, premises = 128,
+                                               timeout_s = Int.max (1, limit div 1000)}))
+                                       handle Interrupt => raise Interrupt
+                                            | TacticTimeout _ => (timed_out := !timed_out + 1; NONE)
+                                            | _ => NONE)
+                              val ms = Real.round (Time.toReal (Time.- (Time.now (), t0)) * 1000.0)
+                              val _ = if ms > !longest_ms then longest_ms := ms else ()
+                              val _ = tried := !tried + 1
+                            in
+                              case result of
+                                  NONE => ()
+                                | SOME {tactic_text, lemmas = _} =>
+                                    if isSome (!found) orelse remaining () <= 0 then ()
+                                    else try_tactic 4 tactic_text
+                            end
+                        end
+                    | _ => ()
+
               fun run_stage st =
                 if isSome (!found) orelse remaining () <= 0 then ()
-                else if #stage st = 4 then
-                  (if #holyhammer st then
-                     (if null (#provers st) then note_ref := SOME "holyhammer: no prover"
-                      else ())
-                   else ())
+                else if #stage st = 4 then stage4 st
                 else if #stage st = 3 orelse (#tactics st = [] andalso #applicable_top st > 0) then
                   stage3 (#applicable_top st)
                 else
@@ -1475,6 +1520,44 @@ fun search_gap id request =
               reply id [("found", found_json), num "tried" (!tried),
                         num "timed_out" (!timed_out), num "ms" (!longest_ms),
                         ("note", note_json)]
+            end
+  end
+
+(* --- hammer ------------------------------------------------------------- *)
+
+fun hammer_goal id request =
+  let
+    val state_id = text_field request "state" ""
+    val timeout_ms = tactic_limit request
+    val provers = strings_field request "provers"
+    val dir = case OS.Process.getEnv "HOLMCP_PROVERS_DIR" of SOME d => d | NONE => ""
+  in
+    case find_state state_id of
+        NONE => refusal id "unknown_state" ("no state " ^ state_id)
+      | SOME (_, {goals = [], ...}) =>
+          reply id [("found", JSON.NULL), ("note", JSON.STRING "no goals")]
+      | SOME (_, {goals = goal :: _, ...}) =>
+          if null provers orelse dir = "" then
+            reply id [("found", JSON.NULL), ("note", JSON.STRING "holyhammer: no prover")]
+          else
+            let
+              val result =
+                case !hammer_hook of
+                    NONE => NONE
+                  | SOME run =>
+                      ((within timeout_ms (fn () =>
+                          run {dir = dir, goal = goal, premises = 128,
+                               timeout_s = Int.max (1, timeout_ms div 1000)}))
+                       handle Interrupt => raise Interrupt
+                            | TacticTimeout _ => NONE
+                            | _ => NONE)
+            in
+              case result of
+                  NONE => reply id [("found", JSON.NULL)]
+                | SOME {tactic_text, lemmas} =>
+                    reply id [("found", JSON.OBJECT
+                      [str "tactic" tactic_text,
+                       ("lemmas", JSON.ARRAY (List.map (fn s => JSON.STRING s) lemmas))])]
             end
   end
 
@@ -1646,6 +1729,7 @@ fun dispatch request =
         | "run_prefix" => run_prefix id request
         | "try_tactics" => try_tactics id request
         | "search_gap" => search_gap id request
+        | "hammer" => hammer_goal id request
         | "search" => search id request
         | "definition" => definition id request
         | "related" => related id request
@@ -1653,7 +1737,9 @@ fun dispatch request =
         | "" => refusal id "bad_request" "the request has no op"
         | other => refusal id "bad_request" ("unknown op: " ^ other)
   in
-    run () handle e => refusal id "worker_error" (General.exnName e)
+    run () handle e =>
+      refusal id "worker_error"
+        (let val m = General.exnMessage e in if m = "" then General.exnName e else m end)
   end
 
 fun loop stream =

@@ -309,7 +309,8 @@ fun run_task (task : task) =
                ConditionVar.broadcast cv))
           in
             case worker_opt of
-                NONE => mark_open (ms_between started (Time.now ()))
+                NONE => mark_open_note (if message = "" then NONE else SOME message)
+                          (ms_between started (Time.now ()))
               | SOME (child, channel) =>
                   let
                     val cancelled_now =
@@ -384,7 +385,11 @@ fun run_task (task : task) =
                                               (SOME tactic) stage (SOME ms) answer_note
                                           end
                                       | _ => mark_open_note answer_note open_ms
-                                  else mark_open_note answer_note open_ms
+                                  else mark_open_note
+                                    (case answer_note of
+                                         SOME n => SOME n
+                                       | NONE => SOME (#kind answer ^ ": " ^ #message answer))
+                                    open_ms
                               in
                                 (* the worker is ended after its gap; if a user
                                    preempted it, it is already gone from active *)
