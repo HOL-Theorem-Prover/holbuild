@@ -439,14 +439,15 @@ def timed_out(_signum, _frame):
 
 signal.signal(signal.SIGALRM, timed_out)
 
-def streamed(target, key, *extra, react=None, early=(), prefix=(), on_start=None, env=None):
+def streamed(target, key, *extra, react=None, early=(), prefix=(), on_start=None, env=None,
+             command=None, cwd=None):
     with (temp / "streamed.stderr").open("w+") as diagnostics:
         controlled = react is not None or bool(early) or on_start is not None
-        command = [*prefix, *args(target, key, *extra)]
+        command = [*prefix, *(args(target, key, *extra) if command is None else command)]
         if controlled:
             command.extend(("--control-fd", "0"))
         process = subprocess.Popen(command, stdin=subprocess.PIPE if controlled else None,
-                                   stdout=subprocess.PIPE, stderr=diagnostics, text=True, env=env)
+                                   stdout=subprocess.PIPE, stderr=diagnostics, text=True, env=env, cwd=cwd)
         def send(type, **fields):
             process.stdin.write(json.dumps({"type": type, **fields}) + "\n")
             process.stdin.flush()
@@ -716,30 +717,38 @@ assert not parent_uo.with_suffix(".dat").exists()
 session_roots = [temp / name for name in ("session-first", "session-second")]
 session_caches = [temp / name for name in ("cache-first", "cache-second")]
 session = temp / "session"
+worker_cache = temp / "worker-cache"
+shared_stores = ("theory-modules", "checkpoint-store")
+for name in shared_stores:
+    (worker_cache / name).mkdir(parents=True)
 
 def session_command(root, attempt_cache, *args):
     return subprocess.run([bin_path, "--cache-dir", str(attempt_cache), *args],
                           cwd=root, capture_output=True, text=True, timeout=90)
 
-def session_plan(root, attempt_cache, *extra):
-    planned = session_command(root, attempt_cache, "plan", "--json", marked, "SessionTheory", *extra)
+def session_plan(root, attempt_cache, *extra, mark=True):
+    marker = (marked,) if mark else ()
+    planned = session_command(root, attempt_cache, "plan", "--json", *marker, "SessionTheory", *extra)
     assert planned.returncode == 0, planned
     keys = {node["id"]: node["input_key"] for node in json.loads(planned.stdout)["nodes"]}
     assert "integerTheory" in keys, keys
     return keys["SessionTheory"]
 
-def session_run(root, attempt_cache, *extra, expected=0, selected_holdir=str(session_hol), handoff=None):
-    target_key = session_plan(root, attempt_cache)
+def session_run(root, attempt_cache, *extra, expected=0, selected_holdir=str(session_hol),
+                handoff=None, session_dir=session, mark=True):
+    target_key = session_plan(root, attempt_cache, mark=mark)
+    marker = (marked,) if mark else ()
+    session_flags = ("--session-checkpoints", str(session_dir)) if session_dir is not None else ()
     if handoff is not None:
         extra = (*extra, "--plan", str(handoff))
     result = session_command(root, attempt_cache, "run-theory", "--holdir", selected_holdir,
                              "--target", "SessionTheory", "--input-key", target_key,
-                             "--event-fd", "1", marked, "--session-checkpoints", str(session), *extra)
+                             "--event-fd", "1", *marker, *session_flags, *extra)
     events = [json.loads(line) for line in result.stdout.splitlines()]
     assert result.returncode == expected, (result.returncode, events, result.stderr)
     if expected:
         assert events[-1]["type"] == "failed", events
-        return events[-1]
+        return next(event for event in events if event["type"] == "verdict") if expected == 1 else events[-1]
     verdict, = [event for event in events if event["type"] == "verdict"]
     assert verdict["ok"] and all(type(value) is int for value in verdict["timings"].values()), events
     return verdict
@@ -767,6 +776,11 @@ for root, attempt_cache in zip(session_roots, session_caches, strict=True):
     assert parent_built.returncode == 0, parent_built
     (attempt_cache / "hol-toolchains").unlink()
     (attempt_cache / "hol-toolchains").symlink_to(session_toolchains, target_is_directory=True)
+    for name in shared_stores:
+        local_store = attempt_cache / name
+        if local_store.exists():
+            shutil.rmtree(local_store)
+        local_store.symlink_to(worker_cache / name, target_is_directory=True)
     (root / "src/SessionScript.sml").write_text(session_source)
 
 first_root, second_root = session_roots
@@ -778,14 +792,126 @@ second_holdir = second_cache / "hol-toolchains" / installed.parent.name / "hol"
 session_handoff = temp / "session.handoff"
 target_key = session_plan(first_root, first_cache, "--holdir", str(session_hol), "--plan-out", str(session_handoff))
 assert session_plan(second_root, second_cache, "--holdir", str(second_holdir)) == target_key
-ordinary = session_command(second_root, second_cache, "run-theory", "--holdir", str(second_holdir),
-                           "--target", "SessionTheory", "--input-key", target_key, "--event-fd", "1", marked)
-assert ordinary.returncode == 0, ordinary
+
+def fresh_run(label, *flags, source=passing, use_session=False, expected=0):
+    second_script.write_text(f"(* {label} *)\n" + source)
+    directory = temp / label if use_session else None
+    return session_run(second_root, second_cache, *flags, expected=expected,
+                       selected_holdir=str(second_holdir), session_dir=directory, mark=False)
+
 if has_modules:
-    first_script.write_text(passing)
-    session_run(first_root, first_cache)  # Populate the session's module store.
-    first_script.write_text(session_source)
+    first_script.write_text("(* Populate theory modules. *)\n" + passing)
+    session_run(first_root, first_cache, "--skip-checkpoints", session_dir=None, mark=False)
+first_script.write_text(passing)
+seed = session_run(first_root, first_cache, "--checkpoint-target", session_dir=None, mark=False)
+assert not seed["probe_points"] and "rstdepskb" not in seed["timings"], seed
+heap, = worker_cache.glob("checkpoint-store/probe-deps-*/deps_loaded.save")
+heap_stat = heap.stat()
+
+for use_session, name in ((False, "ordinary"), (True, "fresh-session")):
+    modules = fresh_run(name + "-modules", "--skip-checkpoints", use_session=use_session)
+    if has_modules:
+        assert modules["timings"]["holmodhitn"] > 0, modules
+
+def snapshot(directory):
+    if not directory.exists():
+        return {}
+    result = {}
+    for path in (directory, *directory.rglob("*")):
+        state = path.stat()
+        result[path.relative_to(directory)] = (state.st_ino, state.st_mtime_ns, state.st_size)
+    return result
+
+project_checkpoints = second_root / ".holbuild/checkpoints"
+project_before = snapshot(project_checkpoints)
+store_before = snapshot(heap.parent)
+heap_path_log = temp / "readonly-heap-path"
+readonly_source = passing + f"""
+val SOME loaded = List.find (fn path => OS.Path.file path = "deps_loaded.save")
+                            (PolyML.SaveState.showHierarchy ());
+val out = TextIO.openOut "{heap_path_log}";
+val () = TextIO.output (out, loaded);
+val () = TextIO.closeOut out;
+"""
+for use_session in (False, True):
+    readonly = fresh_run("readonly-session" if use_session else "readonly-ordinary",
+                         "--no-checkpoint-saves", source=readonly_source, use_session=use_session)
+    assert readonly["resume_kind"] == "deps" and readonly["timings"]["rstdepskb"] > 0, readonly
+    assert snapshot(project_checkpoints) == project_before, "read-only restore changed project checkpoints"
+    assert snapshot(heap.parent) == store_before, "read-only restore changed the shared heap family"
+
+cold_scratch = temp / "readonly-input"
+cold_scratch.write_text("Use a different shared dependency heap key.")
+cold = fresh_run("readonly-miss", "--no-checkpoint-saves",
+                 "--scratch-input", str(cold_scratch))
+assert cold["resume_kind"] is None and "rstdepskb" not in cold["timings"], cold
+assert snapshot(project_checkpoints) == project_before
+assert list(worker_cache.glob("checkpoint-store/probe-deps-*/deps_loaded.save")) == [heap]
+
+if plan["ParentTheory"]["pipeline"]:
+    second_script.write_text("(* Speculative build with a warm preload. *)\n" + passing)
+    key = session_plan(second_root, second_cache, mark=False)
+    command = [bin_path, "--cache-dir", str(second_cache), "run-theory", "--holdir", str(second_holdir),
+               "--target", "SessionTheory", "--input-key", key, "--event-fd", "1"]
+
+    def miss_session_module(event, send):
+        if event["type"] == "module_need":
+            send("module_ready", key=event["key"], found=False)
+
+    code, events, diagnostics = streamed("SessionTheory", key, command=command, cwd=second_root,
+                                         react=miss_session_module, env={**os.environ, "HOLBUILD_PIPELINE": "on"})
+    assert code == 0 and any(event["type"] == "outline_ready" for event in events), (events, diagnostics)
+    verdict, = [event for event in events if event["type"] == "verdict"]
+    assert verdict["ok"] and verdict["resume_kind"] is None and "rstdepskb" not in verdict["timings"], verdict
+    assert snapshot(heap.parent) == store_before
+
+ordinary = fresh_run("ordinary-preload")
+assert ordinary["resume_kind"] == "deps" and ordinary["timings"]["rstdepskb"] > 0, ordinary
+
+for flag, extra in (
+    ("--force=theory", ("--checkpoint-target",)),
+    ("--check-only", ()),
+    ("--skip-checkpoints", ()),
+):
+    skipped = fresh_run(flag.removeprefix("--"), flag, *extra, use_session=True)
+    assert skipped["resume_kind"] is None and "rstdepskb" not in skipped["timings"], skipped
+
+config = second_root / "holproject.toml"
+original = config.read_text()
+config.write_text(original + "\n[actions.SessionTheory]\nimpure = true\n")
+impure = fresh_run("impure", "--checkpoint-target", use_session=True, expected=4)
+assert impure["kind"] == "rejected", impure
+config.write_text(original)
+
+declared = passing + """fun holbuild_extra_outputs (_ : string list) = ();
+val () = holbuild_extra_outputs ["result.txt"];
+val out = TextIO.openOut "result.txt";
+val () = TextIO.output (out, "from the script");
+val () = TextIO.closeOut out;
+"""
+extra = fresh_run("extra-output", source=declared, use_session=True)
+assert extra["resume_kind"] == "deps" and extra["timings"]["rstdepskb"] > 0, extra
+assert (second_root / "src/result.txt").read_text() == "from the script"
+
+attempts = temp / "static-error-attempts"
+static_source = passing + f"""
+val count = TextIO.openAppend "{attempts}";
+val () = TextIO.output (count, "run\\n");
+val () = TextIO.closeOut count;
+val bad : int = "static error";
+"""
+error = fresh_run("static-error", source=static_source, use_session=True, expected=1)
+assert "static error" in error["detail"] and attempts.read_text().splitlines() == ["run"], error
+assert error["resume_kind"] == "deps" and error["timings"]["rstdepskb"] > 0, error
+assert heap.stat().st_ino == heap_stat.st_ino and heap.stat().st_mtime_ns == heap_stat.st_mtime_ns
+assert list(worker_cache.glob("checkpoint-store/probe-deps-*/deps_loaded.save")) == [heap]
+
+first_script.write_text(session_source)
+second_script.write_text(session_source)
 baseline = session_run(first_root, first_cache)
+assert baseline["resume_kind"] == "deps" and baseline["timings"]["rstdepskb"] > 0, baseline
+assert not (session / "theory-modules").exists()
+assert not list(session.glob("checkpoint-store/probe-deps-*"))
 assert baseline["timings"]["holload"] >= 0, baseline
 saved_point, = [point for point in baseline["probe_points"] if "\tstate=saved" in point]
 base_sha = hashlib.sha256(first_script.read_bytes()).hexdigest()
@@ -816,7 +942,7 @@ generation.write_text(saved_generation)
 if has_modules:
     referenced = [line.split()[-1] for line in generation.read_text().splitlines() if line.startswith("module ")]
     assert referenced, generation.read_text()
-    module, = session.glob(f"theory-modules/*/{referenced[0]}")
+    module, = worker_cache.glob(f"theory-modules/*/{referenced[0]}")
     intact = temp / "saved-session-module.pmo"
     module.rename(intact)
     session_run(second_root, second_cache, *probe_flags, expected=3)
@@ -877,6 +1003,20 @@ other_toolchain = session_run(second_root, other_cache, "--edit-base-sha", curre
 assert other_toolchain["resume_kind"] is None and "rstdepskb" not in other_toolchain["timings"], other_toolchain
 index.write_text(valid_index)
 
+# A probe kept outside a private session still checks the installed HOL parent.
+second_script.write_text("(* Ordinary probe. *)\n" + session_source)
+ordinary_probe = session_run(second_root, second_cache, selected_holdir=str(second_holdir), session_dir=None)
+ordinary_point, = [point for point in ordinary_probe["probe_points"] if "\tstate=saved" in point]
+ordinary_flags = ("--probe-point", ordinary_point, "--probe-script", str(probe))
+assert session_run(second_root, second_cache, *ordinary_flags, selected_holdir=str(second_holdir),
+                   session_dir=None)["resume_kind"] == "probe"
+parent_dat.write_bytes(original_dat + b"\n")
+rejected = session_run(second_root, second_cache, *ordinary_flags, selected_holdir=str(second_holdir),
+                       session_dir=None, expected=4)
+assert "parent outputs have changed" in rejected["detail"], rejected
+parent_dat.write_bytes(original_dat)
+second_script.write_text("(* Edit before the first declaration. *)\n" + passing)
+
 parent_source = second_root / "src/ParentScript.sml"
 parent_source.write_text(parent_source.read_text().replace("parent = T", "parent = (T /\\ T)"))
 toolchains = second_cache / "hol-toolchains"
@@ -888,6 +1028,16 @@ toolchains.unlink()
 toolchains.symlink_to(session_toolchains, target_is_directory=True)
 replayed = session_run(second_root, second_cache, "--edit-base-sha", current_sha)
 assert replayed["resume_kind"] is None and "resctxn" not in replayed["timings"], replayed
+
+# Recreate the heap link an interrupted run would leave at its staging path.
+staged_heap = Path(heap_path_log.read_text())
+assert staged_heap.is_relative_to(second_root / ".holbuild") and not staged_heap.exists(), staged_heap
+staged_heap.parent.mkdir(parents=True)
+os.link(heap, staged_heap)
+clean = session_command(second_root, second_cache, "gc", "--clean-only", "--retention-days", "0")
+assert clean.returncode == 0, clean
+assert not staged_heap.exists(), "project GC left the staged preload"
+assert heap.is_file()
 
 if sys.platform == "linux":
     gate = temp / "export-gate"

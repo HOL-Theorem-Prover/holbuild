@@ -413,7 +413,17 @@ fun sweep_local_heap_store () =
   end
   handle e => Base.warn ("could not sweep the host deps heap store: " ^ General.exnMessage e)
 
-fun restore_local_heap module_rejected (location as {stored, ...}) base_context checkpoint_root (action : Base.theory_action) =
+fun has_local_checkpoint checkpoint_root (action : Base.theory_action) =
+  let
+    val base = TheoryActions.action_checkpoint_base checkpoint_root action
+    val deps_key = #deps_key action
+  in
+    ProofSetup.deps_checkpoint_exists (Checkpoints.deps_loaded_path base deps_key) deps_key orelse
+    Checkpoints.contains_failed_prefix_ok (Checkpoints.theorem_checkpoints_for_deps_root base deps_key)
+  end
+
+fun restore_local_heap_with {update_store, module_rejected} (location as {stored, ...})
+                            base_context checkpoint_root (action : Base.theory_action) =
   let
     val base = TheoryActions.action_checkpoint_base checkpoint_root action
     val deps_key = #deps_key action
@@ -444,10 +454,10 @@ fun restore_local_heap module_rejected (location as {stored, ...}) base_context 
            Base.link_or_copy_file stored deps_loaded;
            if parent_ok () andalso modules_ok () then
              (Base.write_text (Base.checkpoint_ok_path deps_loaded) (ProofSetup.deps_checkpoint_ok_text deps_key);
-              TheoryActions.touch_dir (OS.Path.concat(store, heap));
+              if update_store then TheoryActions.touch_dir (OS.Path.concat(store, heap)) else ();
               placed)
            else
-             (if !module_missing then rejected := placed else ();
+             (if update_store andalso !module_missing then rejected := placed else ();
               Base.remove_checkpoint deps_loaded;
               NONE)
          end))
@@ -470,11 +480,12 @@ fun restore_local_heap module_rejected (location as {stored, ...}) base_context 
       end
   in
     (* Placing a heap can delete a failed prefix that resumes farther than the heap. *)
-    if ProofSetup.deps_checkpoint_exists deps_loaded deps_key orelse
-       Checkpoints.contains_failed_prefix_ok (Checkpoints.theorem_checkpoints_for_deps_root base deps_key) then NONE
-    else
-      if Checkpoints.file_exists stored then place location else NONE
+    if has_local_checkpoint checkpoint_root action orelse not (Checkpoints.file_exists stored) then NONE
+    else place location
   end
+
+fun restore_local_heap module_rejected =
+  restore_local_heap_with {update_store = true, module_rejected = module_rejected}
 
 val fill_modules_before_child =
   ref (fn (_ : {root : string, tc : HolbuildToolchain.t,
