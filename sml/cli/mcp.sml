@@ -17,6 +17,7 @@ val usage =
   \  holbuild mcp outline FILE   (the declarations of a script, one line each)\n\
   \  holbuild mcp config [--set KEY=VALUE ...]   (the effective MCP configuration, one key=value per line)\n\
   \  holbuild mcp replace FILE NAME   (the script with NAME's proof body replaced by standard input)\n\
+  \  holbuild mcp repair [--write] [--closers T,...] [--holyhammer] [--attempt-ms N] [--total-ms N] [TARGET ...]\n\
   \  holbuild mcp serve [--set KEY=VALUE ...]   (the MCP server: JSON-RPC on standard input and output)\n\
   \  holbuild mcp skill   (prints the MCP skill, SKILL.md)\n\
   \  holbuild mcp skill install DIR   (copies SKILL.md into DIR)\n\
@@ -396,6 +397,85 @@ fun probe_json text =
 fun probe [text] = probe_json text
   | probe other = raise Process.Error ("probe takes one JSON text as its only argument, not: " ^ String.concatWith " " other)
 
+(* holbuild mcp repair: one-shot background search over the targets' theory
+   scripts, optionally writing found tactics and keeping only build-accepted
+   writes.  Its own flags override the effective [mcp] configuration for this
+   run. *)
+fun parse_repair args =
+  let
+    fun positive flag value =
+      case Int.fromString value of
+          SOME n => if n > 0 then n
+                    else raise Process.Error (flag ^ " must be a positive whole number")
+        | NONE => raise Process.Error (flag ^ " needs a whole number")
+    fun parse_closers value =
+      List.filter (fn s => s <> "")
+        (List.map HolbuildMcpScript.trim (String.fields (fn c => c = #",") value))
+    fun go {write, closers, holyhammer, attempt_ms, total_ms} set_flags targets rest =
+      case rest of
+          [] => {options = {write = write, closers = closers,
+                            holyhammer = holyhammer, attempt_ms = attempt_ms,
+                            total_ms = total_ms},
+                 set_flags = rev set_flags, targets = rev targets}
+        | "--write" :: more =>
+            go {write = true, closers = closers, holyhammer = holyhammer,
+                attempt_ms = attempt_ms, total_ms = total_ms} set_flags targets more
+        | "--holyhammer" :: more =>
+            go {write = write, closers = closers, holyhammer = true,
+                attempt_ms = attempt_ms, total_ms = total_ms} set_flags targets more
+        | "--closers" :: value :: more =>
+            go {write = write, closers = SOME (parse_closers value), holyhammer = holyhammer,
+                attempt_ms = attempt_ms, total_ms = total_ms} set_flags targets more
+        | ["--closers"] => raise Process.Error "--closers needs tactic texts separated by commas"
+        | "--attempt-ms" :: value :: more =>
+            go {write = write, closers = closers, holyhammer = holyhammer,
+                attempt_ms = SOME (positive "--attempt-ms" value), total_ms = total_ms}
+               set_flags targets more
+        | ["--attempt-ms"] => raise Process.Error "--attempt-ms needs a whole number"
+        | "--total-ms" :: value :: more =>
+            go {write = write, closers = closers, holyhammer = holyhammer,
+                attempt_ms = attempt_ms, total_ms = SOME (positive "--total-ms" value)}
+               set_flags targets more
+        | ["--total-ms"] => raise Process.Error "--total-ms needs a whole number"
+        | "--set" :: spec :: more =>
+            go {write = write, closers = closers, holyhammer = holyhammer,
+                attempt_ms = attempt_ms, total_ms = total_ms}
+               (flag_pair spec :: set_flags) targets more
+        | ["--set"] => raise Process.Error "--set needs KEY=VALUE"
+        | flag :: more =>
+            (case split_flag flag of
+                 SOME ("--closers", value) =>
+                   go {write = write, closers = SOME (parse_closers value), holyhammer = holyhammer,
+                       attempt_ms = attempt_ms, total_ms = total_ms} set_flags targets more
+               | SOME ("--attempt-ms", value) =>
+                   go {write = write, closers = closers, holyhammer = holyhammer,
+                       attempt_ms = SOME (positive "--attempt-ms" value), total_ms = total_ms}
+                      set_flags targets more
+               | SOME ("--total-ms", value) =>
+                   go {write = write, closers = closers, holyhammer = holyhammer,
+                       attempt_ms = attempt_ms, total_ms = SOME (positive "--total-ms" value)}
+                      set_flags targets more
+               | SOME _ => raise Process.Error ("unknown option: " ^ flag)
+               | NONE =>
+                   if String.isPrefix "-" flag then raise Process.Error ("unknown option: " ^ flag)
+                   else go {write = write, closers = closers, holyhammer = holyhammer,
+                            attempt_ms = attempt_ms, total_ms = total_ms}
+                           set_flags (flag :: targets) more)
+    val start = {write = false, closers = NONE, holyhammer = false,
+                 attempt_ms = NONE, total_ms = NONE}
+  in go start [] [] args end
+
+fun repair_command args =
+  let
+    val parsed = parse_repair args
+    val base = effective_config (#set_flags parsed)
+    val config = HolbuildMcpRepair.with_options base (#options parsed)
+    val _ = HolbuildMcpSupervisor.effective_config := config
+  in
+    HolbuildMcpRepair.run {config = config, write = #write (#options parsed),
+                           targets = #targets parsed}
+  end
+
 fun dispatch args : OS.Process.status =
   let val _ = watch_signals () in
    case args of
@@ -404,6 +484,7 @@ fun dispatch args : OS.Process.status =
      | "probe" :: rest => probe rest
      | "outline" :: [path] => outline_command path
      | "replace" :: [path, name] => replace_command (path, name)
+     | "repair" :: rest => repair_command rest
      | ["skill"] => skill_command ()
      | ["skill", "install", dir] => skill_install dir
      | "serve" :: rest =>
@@ -416,6 +497,7 @@ fun dispatch args : OS.Process.status =
   end
   handle Process.Error message => (complain message; OS.Process.failure)
        | HolbuildManifestUtil.Error message => (complain message; OS.Process.failure)
+       | HolbuildMcpRepair.Error message => (complain message; OS.Process.failure)
 
 (* Every command ends the process, as holbuild's other commands do. *)
 val status = ref OS.Process.success

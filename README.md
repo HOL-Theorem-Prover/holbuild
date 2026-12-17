@@ -570,9 +570,8 @@ holbuild mcp status
 holbuild mcp kill [--id ID | --session S | --stale | --all]
 holbuild mcp skill [install DIR]
 holbuild mcp probe TEXT
+holbuild mcp repair [--write] [--closers T,...] [--holyhammer] [--attempt-ms N] [--total-ms N] [TARGET ...]
 ```
-
-`serve` is the MCP server: JSON-RPC 2.0 over standard input and output, one
 object per line. It answers `initialize`, `ping`, `tools/list` and
 `tools/call`, and nothing else (`-32601`). The tools of this version are:
 
@@ -607,6 +606,17 @@ The `[mcp]` configuration is the manifest's `[mcp]` table, overridden by the
 on `holbuild mcp config` and `holbuild mcp serve`. `holbuild mcp skill` prints
 the shipped `SKILL.md` for agents, and `holbuild mcp skill install DIR` copies
 it into `DIR/SKILL.md`.
+
+`holbuild mcp repair` finds the open gaps and failing steps of the target
+theory scripts (the project's default targets when no `TARGET` is given),
+runs the configured background stages on each, and prints one line per gap or
+failure: `repair theory=… theorem=… path=… status=closed|open tactic=… stage=… ms=…`.
+Without `--write` it reports only and exits 0. With `--write` it writes each
+found tactic into the script (a whole-proof gap's body, or the failing step's
+text), rebuilds the targets, reverts every write the build rejects, and ends
+with `repair written=N kept=M reverted=K`. `--closers`, `--holyhammer`,
+`--attempt-ms` and `--total-ms` override the `[mcp]` background settings for
+that run, and `--set KEY=VALUE` sets other configuration keys.
 
 A session is one HOL worker of the kind described below, so its memory,
 its CPU time and its wall-clock time are bounded, and the server ends every

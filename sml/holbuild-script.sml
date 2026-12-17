@@ -189,6 +189,7 @@ use "sml/mcp/file_states.sml";
 use "sml/mcp/session_start.sml";
 use "sml/mcp/background.sml";
 use "sml/mcp_supervisor.sml";
+use "sml/mcp/repair.sml";
 use "sml/cli/help.sml";
 use "sml/cli/mcp.sml";
 use "sml/cli/options.sml";
