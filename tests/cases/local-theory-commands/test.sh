@@ -400,6 +400,27 @@ rejected, = run("ParentTheory", parent, "--plan", str(handoff), expected=4)
 assert rejected["kind"] == "rejected", rejected
 input_path.write_bytes(original)
 
+# A configured root's dependency closure can set the target's budget without
+# being part of the target's own action key.
+project_manifest = Path("holproject.toml")
+original_manifest = project_manifest.read_text()
+project_manifest.write_text(original_manifest + '\n[build.root_tactic_timeouts]\nChildTheory = 0.1\n')
+budget_handoff = temp / "budget.handoff"
+plan_command = [*base, "plan", "--json", *flags]
+before = json.loads(subprocess.check_output([*plan_command, "--plan-out", str(budget_handoff)]))
+parent_before = next(node for node in before["nodes"] if node["id"] == "ParentTheory")
+assert parent_before["reuse"]["proof_timeout"] == 0.1, parent_before
+bridge = Path("src/MiddleScript.sml")
+original_bridge = bridge.read_text()
+bridge.write_text('open HolKernel;\nval _ = new_theory "Middle";\nval _ = export_theory ();\n')
+after = json.loads(subprocess.check_output([*plan_command, "ParentTheory"]))["nodes"][-1]
+assert after["input_key"] == parent_before["input_key"] == parent, after
+assert after["reuse"]["proof_timeout"] == 2.5, after
+rejected, = run("ParentTheory", parent, "--plan", str(budget_handoff), expected=4)
+assert rejected["kind"] == "rejected" and "tactic timeout source changed" in rejected["detail"], rejected
+bridge.write_text(original_bridge)
+project_manifest.write_text(original_manifest)
+
 missing, = run("ParentTheory", parent, "--cache-dir", str(temp / "empty-cache"), selected_holdir=None, expected=3)
 assert missing["type"] == "failed" and missing["kind"] == "infra", missing
 assert "HOL toolchain is not ready" in missing["detail"], missing

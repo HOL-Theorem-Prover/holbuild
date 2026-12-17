@@ -6,6 +6,7 @@ structure HolbuildTheoryHandoff : sig
   val write : string -> {project : HolbuildProject.t, graph : HolbuildProjectGraph.t,
     toolchain_key : string, options : options,
     planned : {index : HolbuildSourceIndex.t, plan : HolbuildBuildPlan.t,
+               entry_plan : HolbuildBuildPlan.t option,
                timeouts : HolbuildTacticTimeoutPolicy.timeouts} option} -> unit
   val read : string -> {project : HolbuildProject.t, preparation : HolbuildPackagePrepare.t,
     index : HolbuildSourceIndex.t, holdir : string, toolchain_key : string,
@@ -59,7 +60,7 @@ fun options_text ({proof_steps, proof_scope, tactic_timeout} : options) =
 
 fun node_tag key = "N" ^ Record.items (String.fields (fn c => c = #"\000") key)
 
-fun node_rows {index, plan, timeouts} =
+fun node_rows {index, plan, entry_plan, timeouts} =
   let
     val nodes = Plan.selected_nodes plan
     val positions = Plan.build_key_index nodes
@@ -68,16 +69,24 @@ fun node_rows {index, plan, timeouts} =
         ([node_tag (Plan.key n), Plan.source_hash plan n,
           timeout_text (Timeout.timeout_of timeouts (Plan.key n))] @
          Record.encode_dependencies plan (Plan.indexed_key_id positions) n)
+    (* A timeout root outside the target's closure can grant or lose a path to it. *)
+    val budget_sources =
+      case entry_plan of
+          NONE => []
+        | SOME entries => List.concat
+            (map (fn n => [node_tag (Plan.key n), Plan.source_hash entries n])
+                 (Plan.selected_nodes entries))
   in
-    (index, map node nodes)
+    (index, budget_sources, map node nodes)
   end
 
 fun write path {project, graph, toolchain_key, options, planned} =
   let
     val _ = require_no_generators graph
-    val (index, rows) = case planned of NONE => ([], []) | SOME plan => node_rows plan
+    val (index, budget_sources, rows) = case planned of NONE => ([], [], []) | SOME plan => node_rows plan
     val text = String.concat
-      (Record.line "H" [identity project graph index, toolchain_key, options_text options] :: rows)
+      (Record.line "H" [identity project graph index, toolchain_key, options_text options] ::
+       Record.line "" ("B" :: budget_sources) :: rows)
   in
     File.write_text_atomic path (format ^ Hash.string_sha256 text ^ "\n" ^ text)
   end
@@ -100,20 +109,23 @@ fun read path {project, preparation, index, holdir, toolchain_key, options, targ
     val rows = List.filter (fn row => row <> [""]) (Record.lines_fields body)
     val graph = HolbuildPackagePrepare.graph preparation
     val _ = require_no_generators graph
-    val (saved_identity, nodes) =
+    val (saved_identity, budget_sources, nodes) =
       case rows of
-          [tag, saved_tc, saved_options] :: nodes =>
+          [tag, saved_tc, saved_options] :: ("B" :: sources) :: nodes =>
             (if saved_tc <> toolchain_key then reject "toolchain changed"
              else if saved_options <> options_text options then reject "planning options changed"
-             else (tag, Vector.fromList nodes))
+             else (tag, sources, Vector.fromList nodes))
         | _ => reject "missing request header"
     val by_key = List.foldl (fn (source, m) => Binarymap.insert (m, Plan.source_key source, source))
                    (Binarymap.mkDict String.compare) index
-    fun node_key (tag :: _) =
-          if String.isPrefix "N" tag
-          then String.concatWith "\000" (Record.split_items (String.extract (tag, 1, NONE)))
-          else reject "unknown entry"
-      | node_key _ = reject "invalid node entry"
+    fun node_key tag =
+      if String.isPrefix "N" tag
+      then String.concatWith "\000" (Record.split_items (String.extract (tag, 1, NONE)))
+      else reject "unknown entry"
+    fun source_for key =
+      case Binarymap.peek (by_key, key) of
+          SOME source => source
+        | NONE => reject ("source no longer exists: " ^ key)
     val target_tags =
       List.mapPartial (fn source =>
         if #kind source = HolbuildSourceIndex.TheoryScript andalso #logical_name source = target
@@ -127,21 +139,24 @@ fun read path {project, preparation, index, holdir, toolchain_key, options, targ
         | _ => reject "--target must name one theory in the handoff"
     val _ = if saved_identity = "H" ^ identity project graph index then ()
             else reject "project configuration or source inventory changed"
+    fun check_budget_sources [] = ()
+      | check_budget_sources (tag :: expected :: rest) =
+          let val path = #source_path (source_for (node_key tag))
+          in
+            if File.hash_regular path = expected then check_budget_sources rest
+            else reject ("tactic timeout source changed: " ^ path)
+          end
+      | check_budget_sources _ = reject "invalid tactic timeout sources"
+    val _ = check_budget_sources budget_sources
     val included = Array.array (Vector.length nodes, NONE)
     fun include_node position =
       if isSome (Array.sub (included, position)) then ()
       else
-        let
-          val row = Vector.sub (nodes, position)
-          val key = node_key row
-          val source =
-            case Binarymap.peek (by_key, key) of
-                SOME source => source
-              | NONE => reject ("source no longer exists: " ^ key)
-        in
-          case row of
-              _ :: expected :: timeout :: fields =>
+          case Vector.sub (nodes, position) of
+              tag :: expected :: timeout :: fields =>
                 let
+                  val key = node_key tag
+                  val source = source_for key
                   val hash = File.hash_regular (#source_path source)
                   val _ = if hash = expected then () else reject ("source changed: " ^ #source_path source)
                   val {deps, edges} = Record.decode_dependencies fields
@@ -157,7 +172,6 @@ fun read path {project, preparation, index, holdir, toolchain_key, options, targ
                   Array.update (included, position, SOME (source, hash, deps, edges, (key, time)))
                 end
             | _ => reject "invalid node entry"
-        end
     val _ = include_node root
     val positions = Array.array (Vector.length nodes, ~1)
     fun collect (old_id, SOME (source, hash, deps, {symbolic, resolved, external}, timeout),

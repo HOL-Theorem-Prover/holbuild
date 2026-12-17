@@ -559,11 +559,12 @@ fun run_once mode tc cli_jobs prepared
                          graph = HolbuildProjectGraph.resolve {project = project, resolution = resolution},
                          toolchain_key = toolchain_key, options = handoff_options, planned = planned})
                 | _ => ()
-            fun finish (({index, plan, toolchain_key, ...} : HolbuildRemoteBuild.planned), options, keys) =
+            fun finish (({index, plan, entry_plan, toolchain_key, ...} : HolbuildRemoteBuild.planned), options, keys) =
               let
                 val keys = keys ()
                 val _ = write_handoff toolchain_key
-                  (SOME {index = index, plan = plan, timeouts = #node_tactic_timeouts options})
+                  (SOME {index = index, plan = plan, entry_plan = entry_plan,
+                         timeouts = #node_tactic_timeouts options})
               in fn () => run project options plan toolchain_key keys end
             fun empty_plan empty =
               let
