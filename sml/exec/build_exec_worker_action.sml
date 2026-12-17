@@ -1297,7 +1297,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           Modules.inferred_heap_missing tc (#heap_key ctx) module_count_inputs resident_cone
         fun set_write_modules () =
           if !HolbuildActionSandbox.child_completed andalso Shared.module_writer_supported tc
-          then write_modules := SOME (fn () => Modules.prepare_module_writer remote tc cone) else ()
+          then write_modules := SOME (fn () => Modules.prepare_module_writer remote root tc cone) else ()
         val action = Inputs.spec_theory_action root spec (Run.cutoff_context spec cutoff)
         val _ = note_heap_key_inputs tc spec cutoff action
         val _ = (cone_modules := NONE; Modules.store_missing_modules := NONE)
