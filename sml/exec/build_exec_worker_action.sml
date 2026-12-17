@@ -1430,12 +1430,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               raise Inputs.ActionFailed (Inputs.PublishFailure, "a dependency file was missing after the edit passed")
             else raise LightRerun
           else if #check_only spec then check_cone_hit spec cutoff
-          else
-            (install_light spec tc cutoff;
-             (* This passing edit keeps its saved states, but publishes its own outputs. *)
-             if isSome (!edit_passed_at) andalso isSome (HolbuildCache.get_action cache (#input_key spec))
-             then HolbuildCache.remove_action cache HolbuildCacheBackend.Rerun (#input_key spec)
-             else ())
+          else install_light spec tc cutoff
         fun set_hooks preload passed report =
           (Base.before_fresh_preload := preload; Base.after_child_passed := passed; Base.report_missing_loads := report)
         fun clear_hooks () = set_hooks (fn () => ()) (fn _ => ()) false

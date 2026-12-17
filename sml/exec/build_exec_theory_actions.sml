@@ -1640,11 +1640,14 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
         val _ =
           if speculative then ()
           else
-            install_theory_stage check_cancelled cache_allowed policy
+            (if !passed andalso cache_allowed then
+               HolbuildCache.remove_action (TheoryCache.cache_root ()) HolbuildCacheBackend.Rerun input_key
+             else ();
+             install_theory_stage check_cancelled cache_allowed policy
               {stage = stage, logical = logical, source_file = source_file, input_key = input_key,
                outputs = {sig_path = sig_path, sml_path = sml_path, data_path = data_path},
                staged_extra_outputs = staged_extra_outputs,
-               generated_metadata = generated_metadata, log_dir = log_dir}
+               generated_metadata = generated_metadata, log_dir = log_dir})
       in
         generated_metadata
       end

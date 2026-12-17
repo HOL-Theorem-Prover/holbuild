@@ -306,13 +306,21 @@ passing_spec = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory
 busy = edit(PASSED, Seed(failure["action"], b.spec), previous=below, refuse_build=True)
 assert busy["verdict"] == "declined" and busy["reason"] == "build_in_flight", busy
 assert not (ROOT / "remote" / "ac" / cache_key(passing_spec.action)).exists()
+
+
+def seed_conflicting_manifest(cache, action):
+    manifest = first_parent.split(b"manifest-text-v1\n", 1)[1].replace(
+        f"input_key={a.action}".encode(), f"input_key={action}".encode(),
+    )
+    entry = ROOT / cache / "actions" / action / "manifest"
+    entry.parent.mkdir(parents=True, exist_ok=True)
+    entry.write_bytes(manifest)
+    return entry
+
+
 # An old local entry under this key must not stand in for this edit's output.
-previous_manifest = first_parent.split(b"manifest-text-v1\n", 1)[1].replace(
-    f"input_key={a.action}".encode(), f"input_key={passing_spec.action}".encode(),
-)
-local_entry = ROOT / "worker" / "actions" / passing_spec.action / "manifest"
-local_entry.parent.mkdir(parents=True, exist_ok=True)
-local_entry.write_bytes(previous_manifest)
+local_entry = seed_conflicting_manifest("worker", passing_spec.action)
+previous_manifest = local_entry.read_bytes()
 passed = edit(PASSED, Seed(failure["action"], b.spec), previous=below)
 assert passed["verdict"] == "passed", passed
 assert passed["statistics"]["executions"] == 1, passed
@@ -402,16 +410,28 @@ caught_source = PASSED.replace(
             OS.FileSys.remove (c_module ^ ".ui");
             OS.FileSys.remove ("../../../obj/src/.hol/objs/C" ^ "Theory.ui"))
     val c_loaded = (load ("../../../obj/src/C" ^ "Theory"); true) handle _ => false
-  in if c_loaded then raise Fail "loaded C after rerun" else () end
+  in if c_loaded then ignore (save_thm ("loaded_after_rerun", TRUTH)) else () end
   else ();''',
 )
 SCRIPT.write_bytes(caught_source)
 caught_seed = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
 build(caught_seed, "caught-load")
-SCRIPT.write_bytes(PASSED)
 caught_load = caught_source.replace(b"if false then\n  let", b"if true then\n  let")
+SCRIPT.write_bytes(caught_load)
+rerun_spec = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
+SCRIPT.write_bytes(PASSED)
+rerun_entry = seed_conflicting_manifest("caught-load", rerun_spec.action)
+rerun_before = rerun_entry.read_bytes()
 reran = edit(caught_load, caught_seed, "caught-load", previous=caught_source)
-assert reran["verdict"] == "failed" and "loaded C after rerun" in reran["detail"], reran
+assert reran["verdict"] == "passed" and reran["publication"]["status"] == "ready", reran
+assert reran["action"] == rerun_spec.action
+objects = ROOT / "caught-load/action/.holbuild/obj/src"
+assert (objects / "CTheory.removed").is_file()
+assert b"loaded_after_rerun" in (objects / "BTheory.sig").read_bytes()
+assert rerun_entry.read_bytes() != rerun_before
+assert rerun_entry.read_bytes() == (ROOT / "remote" / "ac" / cache_key(rerun_spec.action)).read_bytes().split(
+    b"manifest-text-v1\n", 1,
+)[1]
 
 # A cone-free worker cannot answer. A worker with the old cone and parent
 # must consult the store before answering even while HOL has already run.
