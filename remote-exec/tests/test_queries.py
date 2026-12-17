@@ -367,6 +367,8 @@ async def seed_edit_calls(connection: sa.ext.asyncio.AsyncConnection, reading: r
                 "outcome": "on_host",
                 "edit_seed": {"spec": REQUEST_SHA, "checkout": REQUEST_SHA},
                 "edit_receipt": {"file": REQUEST_SHA, "action": EDITED_ACTION, "verdict": "passed"},
+                "edit_build": {"spec_sha256": REQUEST_SHA},
+                "publication": {"status": "ready", "action": EDITED_ACTION, "proof_deps": "b" * 64},
             })
         await connection.execute(calls.CREATE_CARRIER, {
             "call_id": call_id, "request_sha": REQUEST_SHA, "control": json.dumps(control),
@@ -807,6 +809,8 @@ STATEMENTS = [
     Statement(calls.END_EDIT_BUILD,
               lambda f: {"call_id": LEASED_CALL, "build_key": EDITED_ACTION, "end_state": "done"}, 8),
     Statement(calls.FIND_ANCHOR, lambda f: {"token": ANCHOR_TOKEN, "action": key(0), "source": CALL_SOURCE}, 12),
+    Statement(calls.FIND_EDIT_ANCHOR,
+              lambda f: {"token": EDIT_TOKEN, "action": EDITED_ACTION, "source": CALL_SOURCE}, 12),
     Statement(calls.FIND_EDIT_SEED, lambda f: {"token": ANCHOR_TOKEN, "action": key(0), "theory": "pkg:t0"}, 12),
     Statement(calls.FIND_EDIT_PREDECESSOR,
               lambda f: {"token": EDIT_TOKEN, "action": EDITED_ACTION, "theory": "pkg:t0"}, 12),

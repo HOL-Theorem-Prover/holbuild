@@ -705,20 +705,19 @@ WHERE batch_id = :batch_id AND input_key = :input_key AND spec_sha256 = :spec
 
 
 _lease_token = sa.bindparam("token", type_=r.uuid)
-_call_lease = sa.exists(sa.select(r.batch_id).where(r.batch_id == r.lease_batch, r.batch_mark == CALL_BATCH_MARK))
-LEASE_BATCH = sa.select(r.lease_batch, r.lease_key, _call_lease.label("call_work")).where(r.lease_token == _lease_token)
+LEASE_BATCH = sa.select(r.lease_batch, r.lease_key, r.call_lease.label("call_work")).where(r.lease_token == _lease_token)
 RENEW_LEASE = (
     r.leases.update()
     .where(
         r.lease_token == _lease_token,
         r.lease_expiry > sa.func.now(),
-        _call_lease == sa.bindparam("call_work", type_=sa.Boolean()),
+        r.call_lease == sa.bindparam("call_work", type_=sa.Boolean()),
     )
     .values(expires_at=sa.func.now() + sa.func.make_interval(0, 0, 0, 0, 0, 0, sa.bindparam("lease")))
     .returning(r.lease_worker, r.lease_expiry)
 )
 _ending_lease = r.leases.delete().where(r.lease_token == _lease_token).returning(
-    r.lease_key, r.lease_worker, r.lease_expiry, _call_lease.label("call_work")
+    r.lease_key, r.lease_worker, r.lease_expiry, r.call_lease.label("call_work")
 )
 GIVE_BACK_LEASE = _ending_lease.where(r.lease_expiry > sa.func.now())
 EXPIRE_LEASE = _ending_lease.where(r.lease_expiry <= sa.func.now())

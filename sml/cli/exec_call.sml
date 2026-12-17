@@ -54,7 +54,9 @@ fun drive maxheap (limit, floor) spec_digest attempt =
         val _ = HolbuildCommandSummary.command_kind := SOME "edit-check"
         fun emit kind text =
           if not (Channel.send_frame channel kind text) then
-            raise (Error ("the call worker stopped accepting " ^ kind))
+            if kind = "edit-build" then
+              raise Edit.Decline (Edit.BuildInFlight, "the ordinary build already holds the publication lease")
+            else raise Error ("the call worker stopped accepting " ^ kind)
           else if kind = "edit-result" then
             (HolbuildCommandSummary.extra_fields := (fn () => ["\"edit_check\":" ^ text]); answered := true)
           else if kind = "edit-publication" then

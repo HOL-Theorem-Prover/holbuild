@@ -254,7 +254,7 @@ async def test_edit_verdict_is_committed_once_and_seeds_another_edit(http, cache
     assert replacement["attempt_token"] != expired["attempt_token"]
 
 
-@pytest.mark.parametrize("settle", ["ready", "export_error", "lease_lost"])
+@pytest.mark.parametrize("settle", ["ready", "export_error", "lease_lost", "build_in_flight"])
 async def test_passing_edit_holds_only_its_ordinary_spec(
     http: httpx.AsyncClient, cache, coordinator: Coordinator, settle: str
 ) -> None:
@@ -282,9 +282,6 @@ async def test_passing_edit_holds_only_its_ordinary_spec(
         )
 
     registration = {"input_key": key, "spec_sha256": descriptor}
-    assert (await post(0, "edit-build", registration)).is_success
-    assert (await post(0, "edit-build", registration)).is_success
-    assert (await http.post(f"{path}/heartbeat", headers=WORKER)).is_success
     verdict = {
         "verdict": "passed",
         "file": file,
@@ -295,8 +292,27 @@ async def test_passing_edit_holds_only_its_ordinary_spec(
         "execution_rows": "",
         "statistics": {"phases_ms": {}, "executions": 0},
     }
-    assert (await post(1, "edit-result", verdict)).is_success
     text = batch_text(["edited"], theories={"edited": "seed"})
+    if settle == "build_in_flight":
+        same = await submit_text(http, text)
+        ordinary = await claim(http)
+        assert ordinary is not None and ordinary["batch_id"] == same
+        refused = await post(0, "edit-build", registration)
+        assert refused.status_code == 409 and refused.json()["detail"] == "build_in_flight"
+        declined = dict(verdict, verdict="declined", reason="build_in_flight")
+        assert (await post(0, "edit-result", declined)).is_success
+        assert (await finish(http, call_id, attempt)).is_success
+        frame, tail = await follow(http, call_id)
+        assert json.loads(b64decode(frame["frame"]["content"])) == declined
+        assert tail["outcome"] == "edit_declined" and tail["publication"] is None
+        assert (await batch(http, same))["actions"][0]["state"] == "running"
+        return
+    assert (await post(0, "edit-build", registration)).is_success
+    assert (await post(0, "edit-build", registration)).is_success
+    assert (await http.post(f"{path}/heartbeat", headers=WORKER)).is_success
+    assert (await post(1, "edit-result", verdict)).is_success
+    assert (await http.post(f"/v1/work/{attempt}/outlined", headers=WORKER)).status_code == 204
+    assert UUID(attempt) not in coordinator.outlined_tokens
     same = await submit_text(http, text)
     assert await claim(http) is None
     assert (await batch(http, same))["actions"][0]["held_by"] == call_id
@@ -330,6 +346,8 @@ async def test_passing_edit_holds_only_its_ordinary_spec(
                     "phases_ms": times,
                     "log": "a" * 64,
                     "proof_attempt": "F" * 16,
+                    "proof_deps": "b" * 64,
+                    "heap_key": "c" * 64,
                 },
             )
         ).is_success
@@ -379,6 +397,12 @@ async def test_passing_edit_holds_only_its_ordinary_spec(
         await coordinator.released()
         peer = (await batch(http, same))["actions"][0]
         assert (peer["state"], peer["attempts"], peer["outputs"]) == ("done", 0, outputs)
+        assert peer["heap_key"] == "c" * 64
+        point = Point(call_id, attempt, "edited", file=file)
+        followup = await start_call(http, point.request(str(uuid4())))
+        grant = await call_claim(http)
+        assert grant.json()["call_id"] == followup
+        assert grant.json()["source_spec_sha256"] == descriptor
     else:
         assert publication["status"] == "not_stored"
         assert publication["error"] and "outputs" not in publication

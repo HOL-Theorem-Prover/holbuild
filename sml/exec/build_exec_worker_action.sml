@@ -122,6 +122,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     val edit_answered = ref false
     val edit_verdict = ref (NONE : (Actions.verdict_event * Time.time) option)
     val edit_passed_at = ref NONE
+    val publish_edit_spec = ref (fn () => ())
     val outputs = ref (NONE : string option)
     val first_changed = ref 0
     val edit_scan = ref NONE
@@ -872,7 +873,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                                            Json.json_string_field "error" (Diagnostics.result_detail message)]
                   | NONE => [Json.json_string_field "status" "ready",
                              "\"outputs\":" ^ valOf (!outputs),
-                             Json.json_string_field "proof_attempt" attempt_id] @
+                             Json.json_string_field "proof_attempt" attempt_id,
+                             Json.json_string_field "proof_deps" (#2 (valOf (!Base.proof_source)))] @
+                            Json.json_optional_string_field "heap_key" (!result_heap_key) @
                             Json.json_optional_string_field "log" (Option.map #1 (!published_log))
             in
               emit "edit-publication" ("{" ^ String.concatWith ","
@@ -959,9 +962,24 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val _ = input_key := #input_key spec
         val _ = Inputs.verify_action_spec spec
         val _ = Option.app (fn ({emit, ...} : Edit.observer) =>
-          emit "edit-build" ("{" ^ String.concatWith ","
-            [Json.json_string_field "input_key" (#input_key spec),
-             Json.json_string_field "spec_sha256" (HolbuildHash.string_sha256 spec_text)] ^ "}")) edit
+          let
+            val hash = HolbuildHash.string_sha256 spec_text
+            fun publish () =
+              let
+                val file = HolbuildTempPath.temporary "edit-spec"
+                fun put () =
+                  (Base.write_text file spec_text;
+                   case HolbuildRemoteCache.required (fn () =>
+                          HolbuildRemoteCache.publish_hashed_blob remote {hash = hash, src = file}) of
+                       HolbuildCacheBackend.Published => ()
+                     | HolbuildCacheBackend.AlreadyPresent => ()
+                     | _ => raise Inputs.ActionFailed (Inputs.PublishFailure, "could not store the edited action spec"))
+              in (put () before Base.remove_file file) handle e => (Base.remove_file file; raise e) end
+          in
+            emit "edit-build" ("{" ^ String.concatWith ","
+              [Json.json_string_field "input_key" (#input_key spec), Json.json_string_field "spec_sha256" hash] ^ "}");
+            publish_edit_spec := publish
+          end) edit
         (* Names the build log, so only once the names are known safe. *)
         val _ = target := (#package spec, #logical spec)
         val _ = Base.source_load_timing_option := #source_load_timing spec
@@ -1407,9 +1425,17 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
            stem's name, wherever the script looked for it.  A file no
            dependency has stays missing on a full install. *)
         fun after_pass log =
-          if light () andalso Diagnostics.log_names_missing_file (dependency_file spec) log then raise LightRerun
+          if light () andalso Diagnostics.log_names_missing_file (dependency_file spec) log then
+            if isSome (!edit_passed_at) then
+              raise Inputs.ActionFailed (Inputs.PublishFailure, "a dependency file was missing after the edit passed")
+            else raise LightRerun
           else if #check_only spec then check_cone_hit spec cutoff
-          else install_light spec tc cutoff
+          else
+            (install_light spec tc cutoff;
+             (* This passing edit keeps its saved states, but publishes its own outputs. *)
+             if isSome (!edit_passed_at) andalso isSome (HolbuildCache.get_action cache (#input_key spec))
+             then HolbuildCache.remove_action cache HolbuildCacheBackend.Rerun (#input_key spec)
+             else ())
         fun set_hooks preload passed report =
           (Base.before_fresh_preload := preload; Base.after_child_passed := passed; Base.report_missing_loads := report)
         fun clear_hooks () = set_hooks (fn () => ()) (fn _ => ()) false
@@ -2150,7 +2176,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                   raise Inputs.ActionFailed (log_failure_kind (), "could not upload the required build log"))
                else ());
               check_cancelled ();
-              phase "publish" (fn () => Inputs.check_remote_publication remote root spec);
+              phase "publish" (fn () => (!publish_edit_spec (); Inputs.check_remote_publication remote root spec));
               if #probe_points spec then outputs := SOME (Run.output_identities root spec) else ();
               Option.app (fn {pair_key, ...} => Run.publish_early_cutoff remote pair_key (#input_key spec)) cutoff));
            set_write_modules ());

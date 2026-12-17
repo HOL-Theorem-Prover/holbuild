@@ -378,7 +378,7 @@ fun output_identities root (spec : WorkerInputs.action_spec) =
       [field "dat_digest" (Storage.hol_dat_hash (Base.in_root root data)),
        field "sig_sha256" sig_hash, field "sml_sha256" sml_hash,
        field "ui_sha256" (hash ui), field "uo_sha256" (hash uo),
-       HolbuildStatus.json_object_field "extras" (map (fn (path, sha) => field path sha) extra_hashes)] ^ "}"
+       HolbuildStatus.json_object_field "extras" (map (fn (path, sha) => field (HolbuildStatus.json_escape path) sha) extra_hashes)] ^ "}"
   end
 
 fun earlier_build_key (spec : WorkerInputs.action_spec) text =

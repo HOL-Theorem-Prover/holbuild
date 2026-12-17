@@ -1614,8 +1614,10 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
           end
         end)
     val _ = check_cancelled () handle e => (finish_probe_points false; raise e)
-    val _ = !Base.after_child_passed build_log
-    in finish_probe_points true end)
+    in
+      if !passed then (finish_probe_points true; !Base.after_child_passed build_log)
+      else (!Base.after_child_passed build_log; finish_probe_points true)
+    end)
     val _ =
       if ProofSetup.trace_steps policy then
         if HolbuildStatus.json_mode () then

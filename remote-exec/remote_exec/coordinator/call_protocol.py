@@ -296,6 +296,8 @@ class TheoryReady(_Publication):
     outputs: TheoryOutputs
     log: Digest
     proof_attempt: Annotated[str, Field(pattern=r"^[0-9A-F]{16}$")]
+    proof_deps: Digest
+    heap_key: Digest | None = None
 
 
 class TheoryNotStored(_Publication):

@@ -60,12 +60,12 @@ def build(seed, cache="worker", expected=0, options=()):
             "--cache-limit-gb", "100", *options, expected=expected)
 
 
-def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure):
+def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure, refuse_build):
     with listener.accept()[0] as connection, connection.makefile("rb") as frames:
         connection.settimeout(30)
 
-        def next_frame():
-            connection.sendall(b"A")
+        def next_frame(ack=b"A"):
+            connection.sendall(ack)
             tag, size = frames.readline().split()
             return tag, frames.read(int(size))
 
@@ -74,7 +74,7 @@ def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure)
         registered = None
         if tag == b"edit-build":
             registered = json.loads(payload)
-            tag, payload = next_frame()
+            tag, payload = next_frame(b"S" if refuse_build else b"A")
         if worker_failure:
             assert tag == b"status" and payload == b"failed", (tag, payload)
             connection.sendall(b"A")
@@ -100,7 +100,7 @@ def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure)
 
 
 def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: None, record=None,
-         from_shared_heap=False, worker_failure=None, lose_worker=False):
+         from_shared_heap=False, worker_failure=None, lose_worker=False, refuse_build=False):
     record = RECORD if record is None else record
     identifier = uuid4()
     request = edit_check_request(
@@ -126,7 +126,7 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
         ) as process:
             try:
                 result, publication, registered = read_edit_frames(
-                    listener, process, on_verdict, lose_worker, worker_failure,
+                    listener, process, on_verdict, lose_worker, worker_failure, refuse_build,
                 )
                 if lose_worker:
                     return result
@@ -303,6 +303,16 @@ if shared_memory.is_dir() and os.access(shared_memory, os.W_OK) and shared_memor
 
 SCRIPT.write_bytes(PASSED)
 passing_spec = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
+busy = edit(PASSED, Seed(failure["action"], b.spec), previous=below, refuse_build=True)
+assert busy["verdict"] == "declined" and busy["reason"] == "build_in_flight", busy
+assert not (ROOT / "remote" / "ac" / cache_key(passing_spec.action)).exists()
+# An old local entry under this key must not stand in for this edit's output.
+previous_manifest = first_parent.split(b"manifest-text-v1\n", 1)[1].replace(
+    f"input_key={a.action}".encode(), f"input_key={passing_spec.action}".encode(),
+)
+local_entry = ROOT / "worker" / "actions" / passing_spec.action / "manifest"
+local_entry.parent.mkdir(parents=True, exist_ok=True)
+local_entry.write_bytes(previous_manifest)
 passed = edit(PASSED, Seed(failure["action"], b.spec), previous=below)
 assert passed["verdict"] == "passed", passed
 assert passed["statistics"]["executions"] == 1, passed
@@ -310,6 +320,7 @@ assert passed["registered"] == {"input_key": passing_spec.action, "spec_sha256":
 assert passed["publication"]["status"] == "ready", passed
 passing_entry = ROOT / "remote" / "ac" / cache_key(passing_spec.action)
 assert passing_entry.is_file()
+assert local_entry.read_bytes() != previous_manifest
 passing_entry.unlink()
 ordinary_result = ROOT / "passing-ordinary.result"
 build(passing_spec, "ordinary", options=("--result", str(ordinary_result)))
@@ -318,6 +329,43 @@ ordinary_outputs = json.loads(next(
 ))
 assert ordinary_outputs == passed["publication"]["outputs"]
 assert passing_entry.is_file()
+
+# Lose an unused dependency's signature after the proof passes. Publication
+# needs to install C, while the checked context must survive the refusal.
+c_manifest = (ROOT / "remote" / "ac" / cc).read_text()
+c_sig = next(line.split()[2] for line in c_manifest.splitlines() if line.startswith("blob sig "))
+unavailable = CONTROL / f"cas-get-status-{c_sig}"
+worker_cache = ROOT / "ordinary"
+c_sig_paths = [
+    worker_cache / "blobs" / c_sig,
+    worker_cache / "action/.holbuild/obj/src/CTheory.sig",
+    worker_cache / "action/.holbuild/obj/src/.hol/objs/CTheory.sig",
+]
+
+
+def fail_late_hydrate(result):
+    assert result["verdict"] == "passed", result
+    for path in c_sig_paths:
+        path.unlink(missing_ok=True)
+    unavailable.write_text("404")
+
+
+new_theorem = b"\nTheorem after_storage:\n  T\nProof\n  simp[]\nQED\n"
+unstored_source = PASSED + new_theorem
+try:
+    unstored = edit(unstored_source, passing_spec, "ordinary", previous=PASSED, on_verdict=fail_late_hydrate)
+finally:
+    unavailable.unlink(missing_ok=True)
+assert unstored["verdict"] == "passed" and unstored["publication"]["status"] == "not_stored", unstored
+assert unstored["publication"]["error"], unstored
+assert not (ROOT / "remote" / "ac" / cache_key(unstored["action"])).exists()
+store = worker_cache / "checkpoint-store"
+index, = store.glob("checked-index.lease/*/current")
+rows = index.read_text().splitlines()
+assert f"source={sha256(unstored_source).hexdigest()}" in rows, rows
+family = next(row.removeprefix("family=") for row in rows if row.startswith("family="))
+contexts = [row.split() for row in rows if row.startswith("context ")]
+assert any(int(fields[2]) >= len(PASSED) and (store / family / fields[5]).is_file() for fields in contexts), rows
 
 lost_source = PASSED + b"\n(* worker lost before export *)\n"
 lost = edit(lost_source, Seed(passed["action"], b.spec), previous=PASSED, lose_worker=True)

@@ -22,6 +22,7 @@ __all__ = [
     "DROP_EDIT_BUILD",
     "DROP_REQUEST",
     "FIND_ANCHOR",
+    "FIND_EDIT_ANCHOR",
     "FIND_EDIT_SEED",
     "FIND_EDIT_PREDECESSOR",
     "EDIT_METRICS",
@@ -183,6 +184,30 @@ FIND_EDIT_SEED = _build_anchor.where(
     _edit_theory, sa.func.jsonb_extract_path_text(_source_record, "file", type_=r.string).is_not(None)
 )
 _EDIT_RESULT = _control["edit_receipt"]
+_edited_file = sa.func.jsonb_extract_path_text(_EDIT_RESULT, "file", type_=r.string)
+_edit_seed = _control["edit_seed"]
+_edit_publication = _control["publication"]
+FIND_EDIT_ANCHOR = (
+    sa.select(
+        r.attempt_host.label("host"),
+        sa.func.jsonb_extract_path_text(_control["edit_build"], "spec_sha256", type_=r.string).label("spec"),
+        sa.cast(sa.func.jsonb_extract_path_text(_edit_seed, "max_heap_mb"), sa.Integer()).label("max_heap_mb"),
+        sa.func.jsonb_extract_path_text(_edit_seed, "checkout", type_=r.string).label("checkout"),
+        _edited_file.label("previous_source"),
+    )
+    .select_from(_attempt_action)
+    .where(
+        _is_call,
+        r.attempt_token == _token,
+        r.action_key == r.EDIT_CALL_ACTION,
+        _latest == _token,
+        sa.func.jsonb_extract_path_text(_edit_publication, "status") == "ready",
+        sa.func.jsonb_extract_path_text(_edit_publication, "action") == sa.bindparam("action", type_=r.string),
+        _edited_file == sa.func.jsonb_extract_path_text(_source, "file"),
+        sa.func.jsonb_extract_path_text(_edit_publication, "proof_deps")
+        == sa.func.jsonb_extract_path_text(_source, "deps"),
+    )
+)
 FIND_EDIT_PREDECESSOR = (
     sa.select(
         r.attempt_host.label("host"),

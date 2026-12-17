@@ -26,6 +26,7 @@ class EditDecline(StrEnum):
     CONE_MISSING = "cone_missing"
     CONE_CHANGED = "cone_changed"
     PARENT_CHANGED = "parent_changed"
+    BUILD_IN_FLIGHT = "build_in_flight"
 
 
 @dataclass(frozen=True, slots=True)

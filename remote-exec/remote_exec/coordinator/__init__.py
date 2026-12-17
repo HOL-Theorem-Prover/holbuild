@@ -4522,6 +4522,7 @@ class Coordinator:
                     peak_rss_mb=None,
                     log_sha256=publication.log,
                     proof_attempt=publication.proof_attempt,
+                    heap_key=publication.heap_key,
                     outputs=publication.outputs,
                 ),
             )

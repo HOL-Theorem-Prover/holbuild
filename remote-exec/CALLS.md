@@ -120,8 +120,9 @@ success. The coordinator exposes their totals through the call metrics.
 The worker registers the assembled action under the call's lease before
 reporting `passed`. An ordinary build with the same key and spec waits
 for the lease and can reuse a successful publication. A different spec
-can run independently. If the lease ends without publication, a waiting
-ordinary build can claim the action.
+can run independently. If a matching build already holds the lease, the
+edit request declines with `build_in_flight`. If the edit lease ends
+without publication, a waiting ordinary build can claim the action.
 
 ## Worker operations
 

@@ -498,6 +498,8 @@ class CallCoordinator:
         key = _AnchorKey(identity.attempt, identity.action, _proof_source.dump_json(source).decode())
         row = (await conn.execute(q.FIND_ANCHOR, vars(key))).mappings().first()
         if row is None:
+            row = (await conn.execute(q.FIND_EDIT_ANCHOR, vars(key))).mappings().first()
+        if row is None:
             raise CallError("stale_handle", 409)
         return _Anchor.model_validate(row)
 
@@ -831,7 +833,7 @@ class CallCoordinator:
             raise CallError("edit_result_mismatch", 422)
         key = {"key": build.input_key, "spec": build.spec_sha256}
         if not await conn.scalar(sql.LOCK_KEY, key) or await conn.scalar(sql.KEY_LEASED, key):
-            raise CallError("build_in_flight", 409)
+            raise CallError(EditDecline.BUILD_IN_FLIGHT, 409)
         request = await self._request(conn, call)
         if not isinstance(request, EditRequest):
             raise CallError("invalid_edit_request", 422)
