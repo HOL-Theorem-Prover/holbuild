@@ -825,9 +825,17 @@ def snapshot(directory):
 project_checkpoints = second_root / ".holbuild/checkpoints"
 project_before = snapshot(project_checkpoints)
 store_before = snapshot(heap.parent)
+heap_path_log = temp / "readonly-heap-path"
+readonly_source = passing + f"""
+val SOME loaded = List.find (fn path => OS.Path.file path = "deps_loaded.save")
+                            (PolyML.SaveState.showHierarchy ());
+val out = TextIO.openOut "{heap_path_log}";
+val () = TextIO.output (out, loaded);
+val () = TextIO.closeOut out;
+"""
 for use_session in (False, True):
     readonly = fresh_run("readonly-session" if use_session else "readonly-ordinary",
-                         "--no-checkpoint-saves", use_session=use_session)
+                         "--no-checkpoint-saves", source=readonly_source, use_session=use_session)
     assert readonly["resume_kind"] == "deps" and readonly["timings"]["rstdepskb"] > 0, readonly
     assert snapshot(project_checkpoints) == project_before, "read-only restore changed project checkpoints"
     assert snapshot(heap.parent) == store_before, "read-only restore changed the shared heap family"
@@ -1020,6 +1028,16 @@ toolchains.unlink()
 toolchains.symlink_to(session_toolchains, target_is_directory=True)
 replayed = session_run(second_root, second_cache, "--edit-base-sha", current_sha)
 assert replayed["resume_kind"] is None and "resctxn" not in replayed["timings"], replayed
+
+# Recreate the heap link an interrupted run would leave at its staging path.
+staged_heap = Path(heap_path_log.read_text())
+assert staged_heap.is_relative_to(second_root / ".holbuild") and not staged_heap.exists(), staged_heap
+staged_heap.parent.mkdir(parents=True)
+os.link(heap, staged_heap)
+clean = session_command(second_root, second_cache, "gc", "--clean-only", "--retention-days", "0")
+assert clean.returncode == 0, clean
+assert not staged_heap.exists(), "project GC left the staged preload"
+assert heap.is_file()
 
 if sys.platform == "linux":
     gate = temp / "export-gate"

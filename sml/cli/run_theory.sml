@@ -241,9 +241,8 @@ local
       val checkpoint_root = Storage.default_checkpoint_root root
       fun with_temporary_checkpoints run =
         let
-          val parent = Path.dir checkpoint_root
-          val _ = Base.ensure_dir parent
-          val temporary = HolbuildTempPath.near checkpoint_root ""
+          val temporary = HolbuildTempPath.near (Storage.stage_root_at root "checkpoints") ""
+          val _ = Base.ensure_parent temporary
           val _ = OS.FileSys.mkDir temporary
         in (run temporary before Base.remove_tree temporary) handle e => (Base.remove_tree temporary; raise e) end
       fun with_checkpoint_root run =
