@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -56,7 +57,8 @@ def build(seed, cache="worker", expected=0, options=()):
             "--cache-limit-gb", "100", *options, expected=expected)
 
 
-def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: None, record=None):
+def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: None, record=None,
+         from_shared_heap=False):
     record = RECORD if record is None else record
     identifier = uuid4()
     request = edit_check_request(
@@ -92,12 +94,24 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
                     assert frames.read(9) == b"completed"
                     connection.sendall(b"A")
                 assert process.wait(timeout=30) == 0
+                if from_shared_heap:
+                    output.seek(0)
+                    assert any(
+                        line.startswith("holbuild shared-heap lookup ") and line.rstrip().endswith("result=hit")
+                        for line in output
+                    ), "the worker did not restore the dependency heap from the shared store"
             except BaseException:
                 process.kill()
                 output.seek(0)
                 print(output.read(), file=sys.stderr)
                 raise
         assert json.loads((work / "command.json").read_text())["edit_check"] == result
+    statistics = result["statistics"]
+    assert set(statistics["phases_ms"]) == {
+        "validate", "analyse", "select", "cone", "parents", "admit", "start_hol",
+        "replay", "run", "answer",
+    }
+    assert statistics["executions"] == len(result["execution_rows"].splitlines())
     assert result["file"] == sha256(source).hexdigest() and result["record"] == record.identity
     assert result["prepare"] is True
     return result
@@ -167,6 +181,14 @@ assert edit(PASSED.replace(b"Ancestors A", b"Ancestors bool"), b)["reason"] == "
 # A cone-free worker cannot answer. A worker with the old cone and parent
 # must consult the store before answering even while HOL has already run.
 assert edit(PASSED, b, "fresh")["reason"] == "cone_missing"
+# Another host may know the dependency cone without holding this checkout's states.
+build(b, "peer", expected=1, options=("--checkout", "f" * 64))
+for directory in ("checkpoints", "checkpoint-store"):
+    path = ROOT / "peer" / directory
+    if path.exists():
+        shutil.rmtree(path)
+off_host = edit(PASSED, b, "peer", from_shared_heap=True)
+assert off_host["verdict"] == "passed" and off_host["statistics"]["executions"] == 3, off_host
 assert edit(PASSED, b, record=replace(RECORD, theory="editcheck:CTheory"))["reason"] == "stale_seed"
 assert edit(PASSED, b, previous=b"no such source")["reason"] == "source_unavailable"
 # Keep the HOL runtime, but make its analyser unavailable in this worker's cache.

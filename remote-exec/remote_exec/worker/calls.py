@@ -251,10 +251,11 @@ def _drive(
 
     releases = replace(releases, check_preparing=check_preparing)
     check_preparing()
+    previous_source = attempt.claim.previous_source
     with phases.timed("release"):
         head = releases.read_spec(attempt.claim.source_spec_sha256)
         check_preparing()
-        minimum = _FIRST_CALL_DRIVER_RELEASE if attempt.claim.previous_source is None else _FIRST_EDIT_DRIVER_RELEASE
+        minimum = _FIRST_CALL_DRIVER_RELEASE if previous_source is None else _FIRST_EDIT_DRIVER_RELEASE
         if RELEASE.fullmatch(head.version) and tuple(map(int, head.version.split("."))) < minimum:
             return "unavailable"
         holbuild = releases.holbuild(head.version)
@@ -267,9 +268,6 @@ def _drive(
         (root / "spec").write_bytes(head.text)
         if attempt.claim.checkout is not None:
             (root / "checkout").write_text(attempt.claim.checkout)
-        if attempt.claim.previous_source is not None:
-            (root / "previous-source").write_text(attempt.claim.previous_source)
-            (root / "call-attempt").write_text(str(attempt.claim.attempt_token))
         listener.bind(str(root / "bridge"))
         listener.listen(1)
         cooperate_dir = cast(str | None, args.cooperate_dir)
@@ -289,10 +287,12 @@ def _drive(
             str(cast(int, args.cache_min_free_gb)),
         ]
         env = exec_action_env(version=head.version, discovery_config=releases.discovery_config)
-        if attempt.claim.previous_source is None:
-            env.pop("HOLBUILD_PROBE_LEASE", None)
-        else:
-            env["HOLBUILD_PROBE_LEASE"] = str(attempt.claim.attempt_token)
+        env.pop("HOLBUILD_PROBE_LEASE", None)
+        if previous_source is not None:
+            (root / "previous-source").write_text(previous_source)
+            token = str(attempt.claim.attempt_token)
+            (root / "call-attempt").write_text(token)
+            env["HOLBUILD_PROBE_LEASE"] = token
         for name in ("HOLBUILD_CACHE", "HOLBUILD_REMOTE_CACHE_CURL_CONFIG"):
             if name in env:
                 env[name] = os.path.abspath(env[name])

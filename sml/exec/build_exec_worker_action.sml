@@ -119,9 +119,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     val input_key = ref ""
     val target = ref ("", "")
     val edit_answered = ref false
-    val edit_executions = ref ""
-    val edit_log = ref NONE
-    val edit_verdict_at = ref NONE
+    val edit_verdict = ref (NONE : (Actions.verdict_event * Time.time) option)
     val first_changed = ref 0
     val edit_scan = ref NONE
     val edit_cone = ref NONE
@@ -794,14 +792,15 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       Option.app (fn ({request, emit} : Edit.observer) =>
         if !edit_answered then () else
           let
-            val rows = !edit_executions
+            val rows = getOpt (Option.map (#executions o #1) (!edit_verdict), "")
             val counts = length (String.tokens (fn c => c = #"\n") rows)
-            val view = Diagnostics.hol_log_phases true (getOpt (!edit_log, build_log ())) (#started (observed_child ()))
+            val log = getOpt (Option.map (#log o #1) (!edit_verdict), build_log ())
+            val view = Diagnostics.hol_log_phases true log (#started (observed_child ()))
                          (Option.map #ended (#outcome (observed_child ())))
             val display = Diagnostics.merge_phases (!phases @ view @ !Actions.resume_steps)
             fun measured name = getOpt (Option.map #2 (List.find (fn (key, _) => key = name) display), 0)
-            val answer_ms = case !edit_verdict_at of
-                NONE => 0 | SOME start => Time.toMilliseconds (Time.- (Time.now (), start))
+            val answer_ms = case !edit_verdict of
+                NONE => 0 | SOME (_, start) => Time.toMilliseconds (Time.- (Time.now (), start))
             val timings =
               [("validate", measured "validate"), ("analyse", measured "analyse"), ("select", measured "select"),
                ("cone", measured "editcone"), ("parents", measured "editparents"),
@@ -1863,9 +1862,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               in chosen_parents := SOME (parents, #1 o wait, stop) end
             fun stop_parent_checks () =
               (Option.app (fn (_, _, stop) => stop ()) (!chosen_parents); chosen_parents := NONE)
-            fun report_edit ({log, executions, parents, failure, ...} : Actions.verdict_event) =
+            fun report_edit (event as {log, parents, failure, ...} : Actions.verdict_event) =
               let
-                val _ = (edit_executions := executions; edit_log := SOME log; edit_verdict_at := SOME (Time.now ()))
+                val _ = edit_verdict := SOME (event, Time.now ())
                 val _ = check_cancelled ()
                 val _ = if needs_light_rerun spec (getOpt (failure, "")) log then raise LightRerun else ()
                 val _ = phase "editparents" (fn () =>
@@ -2610,8 +2609,15 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val (failure, pending) =
           (if isSome edit then
              let
+               fun decline_input (Inputs.InputMissing _, msg) =
+                     edit_result "declined" (SOME Edit.SourceUnavailable) msg
+                 | decline_input (Inputs.UnavailableFailure, msg) =
+                     edit_result "declined" (SOME Edit.SourceUnavailable) msg
+                 | decline_input (Inputs.SpecRejected, msg) =
+                     edit_result "declined" (SOME Edit.IneligibleSeed) msg
+                 | decline_input _ = ()
                val _ = if not (!edit_answered) andalso not (!cancelled) then
-                         Option.app (fn (_, msg) => edit_result "declined" (SOME Edit.SourceUnavailable) msg) normal_failure
+                         Option.app decline_input normal_failure
                        else ()
                val _ = finish_checked (!edit_answered andalso
                  (case normal_failure of NONE => true | SOME (kind, _) => final_failure kind))
