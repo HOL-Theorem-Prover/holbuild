@@ -46,7 +46,12 @@ SML
 
 leftovers() {
   ps -axo pid=,comm=,args= |
-    awk -v s="mcp_worker/bootstrap.sml" 'index($0, s) && ($2 == "poly" || $2 == "holbuild") { print $1 }'
+    awk -v s="mcp_worker/bootstrap.sml" \
+        'index($0, s) && ($2 == "poly" || $2 == "holbuild") { print $1 }' |
+    while IFS= read -r pid; do
+      if [ "$(readlink "/proc/$pid/cwd" 2>/dev/null)" = "$project" ]; then printf '%s\n' "$pid"; fi
+    done
+  true
 }
 
 (cd "$project" && "$HOLBUILD_BIN" build -j2 > "$tmpdir/build.log" 2>&1) || {

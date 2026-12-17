@@ -1807,7 +1807,7 @@ val _ =
                   val wanted =
                     if failed orelse log_cheated then
                       mentions_log orelse (not (null targets) andalso target_match)
-                    else file_has_cheat
+                    else file_has_cheat andalso (null targets orelse target_match)
                   val trigger = failed orelse log_cheated orelse file_has_cheat
                 in
                   if wanted andalso trigger then
