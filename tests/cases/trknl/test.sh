@@ -137,6 +137,21 @@ require_file "$trace"
 require_file "$remapped"
 require_grep "ATheory restored from cache" "$missing_trace_log"
 
+# A machine run may request a checkpoint target with the tracing kernel.
+cp "$project/src/AScript.sml" "$tmpdir/original.sml"
+printf '\n(* Machine tracing run. *)\n' >> "$project/src/AScript.sml"
+(cd "$project" && trknl_holbuild plan --trknl --json ATheory) > "$tmpdir/machine-plan.json"
+key=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["nodes"][-1]["input_key"])' < "$tmpdir/machine-plan.json")
+(cd "$project" && trknl_holbuild run-theory --trknl --checkpoint-target --target ATheory \
+  --input-key "$key" --event-fd 1) > "$tmpdir/machine-events"
+require_grep '"type":"outputs"' "$tmpdir/machine-events"
+require_no_grep '"rstdepskb":' "$tmpdir/machine-events"
+if compgen -G "$HOLBUILD_CACHE/checkpoint-store/probe-deps-*/deps_loaded.save" >/dev/null; then
+  echo "tracing run retained a shared dependency heap" >&2
+  exit 1
+fi
+mv "$tmpdir/original.sml" "$project/src/AScript.sml"
+
 rm -f "$trace" "$remapped"
 normal_log=$tmpdir/normal.log
 (cd "$project" && "$HOLBUILD_BIN" --verbose build ATheory) > "$normal_log" 2>&1

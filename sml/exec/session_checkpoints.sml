@@ -1,7 +1,7 @@
 structure HolbuildSessionCheckpoints : sig
   type preload
   val preload : HolbuildToolchain.t -> string -> string -> HolbuildBuildExecBase.theory_action -> string -> preload
-  val retain : preload -> (Posix.FileSys.dev * Posix.FileSys.ino) option -> string option
+  val retain : preload -> unit
   val with_restored_preload : (unit -> unit) -> preload -> HolbuildBuildExecTheoryCache.hol_context ->
     string -> HolbuildBuildExecBase.theory_action ->
     {restored : {heap : string, modules : string list} -> unit, rejected : unit -> unit} -> (unit -> 'a) -> 'a
@@ -28,7 +28,7 @@ struct
     Storage.with_store_family_lease store heap
       (fn () => HolbuildFileLock.with_exclusive_path_wait {path = stored ^ ".write.lock"} run)
 
-  fun retain ({location, deps_loaded, base_state, module_store, deps_key} : preload) placed =
+  fun retain ({location, deps_loaded, base_state, module_store, deps_key} : preload) =
     case (!Actions.captured_deps_heap, !Actions.captured_heap_modules) of
         (SOME sha, SOME {modules, ...}) =>
           locked location (fn () =>
@@ -39,12 +39,9 @@ struct
               let
                 fun reference (id, snapshot) =
                   String.concatWith " " [Actions.module_id_hex id, HolbuildHash.file_sha256 snapshot, OS.Path.file snapshot]
-                val _ = HolbuildFileUtil.write_text_atomic (#stored location ^ ".modules") (KV.render (map reference modules))
-              in SOME (#heap location) end
-            else NONE)
-      | _ =>
-          if isSome placed andalso placed = Storage.file_id deps_loaded
-          then SOME (#heap location) else NONE
+              in HolbuildFileUtil.write_text_atomic (#stored location ^ ".modules") (KV.render (map reference modules)) end
+            else ())
+      | _ => ()
 
   fun with_restored_preload check ({location, deps_loaded, module_store, ...} : preload)
       context checkpoint_root action {restored, rejected} run =
