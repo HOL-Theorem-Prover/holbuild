@@ -478,7 +478,7 @@ fun command_text "build" =
     \--support F     A file the script reads, under the script's directory.\n\
     \--input SHA256|RUN_KEY:OUTPUT\n\
     \                A cached blob or an earlier run's output. Staged in\n\
-    \                order as files 0, 1, ... in HOLBUILD_RUN_INPUT_DIR.\n\
+    \                order as files 1, 2, ... in HOLBUILD_RUN_INPUT_DIR.\n\
     \--load L        A library to load before the script, in order.\n\
     \--stage T       With hol:bool, make a theory and its ancestors available\n\
     \                to the script's own loads if the cache holds their outputs.\n\
