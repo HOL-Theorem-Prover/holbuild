@@ -239,14 +239,15 @@ local
       val dat_cache = Storage.new_file_hash_cache ()
       fun lock_theory n = HolbuildFileLock.with_exclusive_path_wait {path = Cache.metadata_path project n ^ ".run.lock"}
       val checkpoint_root = Storage.default_checkpoint_root root
+      fun with_temporary_checkpoints run =
+        let
+          val parent = Path.dir checkpoint_root
+          val _ = Base.ensure_dir parent
+          val temporary = HolbuildTempPath.near checkpoint_root ""
+          val _ = OS.FileSys.mkDir temporary
+        in (run temporary before Base.remove_tree temporary) handle e => (Base.remove_tree temporary; raise e) end
       fun with_checkpoint_root run =
-        if not session then run checkpoint_root
-        else
-          let
-            val _ = Base.ensure_dir checkpoint_root
-            val temporary = HolbuildTempPath.near (Path.concat (checkpoint_root, "session")) ""
-            val _ = OS.FileSys.mkDir temporary
-          in (run temporary before Base.remove_tree temporary) handle e => (Base.remove_tree temporary; raise e) end
+        if session then with_temporary_checkpoints run else run checkpoint_root
       val restore_metrics = ref []
       fun metric name value = restore_metrics := (name, value) :: !restore_metrics
       fun count name value = metric name (LargeInt.fromInt value)
@@ -580,11 +581,12 @@ local
             else NONE
           val checkout = if session then NONE else SOME ("run-theory:" ^ root)
           val identity = {package = #package action, relative_path = #relative_path action}
-          val preload =
-            if shared_preload then Option.map (Session.preload tc cache checkpoint_root action) worker_key else NONE
+          val preload_key = if shared_preload then worker_key else NONE
+          val saves = Proof.checkpoint_saves_enabled policy
+          fun preload_at directory = Session.preload tc cache directory action
           fun retain_preload () =
             if !Actions.capture_deps_heap andalso not (!Actions.discarded_deps_heap)
-            then Option.app Session.retain preload else ()
+            then Option.app (Session.retain o preload_at checkpoint_root) preload_key else ()
             handle IO.Io _ => () | OS.SysErr _ => ()
                  | Base.Error msg => Base.warn msg
                  | HolbuildFileLock.Error msg => Base.warn msg
@@ -631,22 +633,28 @@ local
              export_start := SOME (Time.now ()))
           fun execute resume =
             let
-              fun run () = with_marker marker (fn () => loaded heap_key) (fn marker_check =>
+              fun run directory selected = with_marker marker (fn () => loaded heap_key) (fn marker_check =>
                 LocalBuild.run_theory_action_checkpoints (fn () => (marker_check (); check ()))
                   (fn () => ()) observe observer (SOME proved) NONE NONE false policy
-                  tc root checkpoint_root context resume action {original_source = source, script_source = source} checkpoints)
+                  tc root directory context resume action {original_source = source, script_source = source} selected)
+              fun restore key directory selected =
+                Session.with_restored_preload check (preload_at directory key) context directory action
+                  {update_store = saves, rejected = fn () => count "rstmodrejn" 1}
+                  (fn {heap, modules} => (restored_heap heap modules; run directory (selected ())))
+              fun try_preload key =
+                if saves orelse session then restore key checkpoint_root (fn () => checkpoints)
+                else if LocalBuild.has_local_checkpoint checkpoint_root action then NONE
+                else with_temporary_checkpoints (fn temporary =>
+                  restore key temporary (fn () => LocalBuild.action_checkpoints tc policy temporary action source))
               fun with_preload () =
-                case preload of
-                    SOME preload =>
-                      Session.with_restored_preload check preload context checkpoint_root action
-                        {restored = fn {heap, modules} => restored_heap heap modules,
-                         rejected = fn () => count "rstmodrejn" 1} run
-                  | NONE => run ()
+                case Option.mapPartial try_preload preload_key of
+                    SOME result => result
+                  | NONE => run checkpoint_root checkpoints
             in
               case resume of
                   NONE => with_preload ()
                 | SOME Actions.ReplayEdit => with_preload ()
-                | _ => run ()
+                | _ => run checkpoint_root checkpoints
             end
           fun resume_edit NONE = execute (SOME Actions.ReplayEdit)
             | resume_edit (SOME ({resume, modules, deps_heap} : Checked.edit_state)) =
@@ -661,7 +669,7 @@ local
                       (count "rstmodrejn" 1; execute (SOME Actions.ReplayEdit))
                   else run ()
                 end
-          val _ = Actions.capture_deps_heap := (isSome preload andalso Proof.saves_progress policy)
+          val _ = Actions.capture_deps_heap := (isSome preload_key andalso Proof.saves_progress policy)
           fun release_capture () =
             if !Actions.capture_deps_heap then
               (Actions.capture_deps_heap := false; Actions.drop_heap_snapshot ())

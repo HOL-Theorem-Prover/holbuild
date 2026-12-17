@@ -4,7 +4,7 @@ structure HolbuildSessionCheckpoints : sig
   val retain : preload -> unit
   val with_restored_preload : (unit -> unit) -> preload -> HolbuildBuildExecTheoryCache.hol_context ->
     string -> HolbuildBuildExecBase.theory_action ->
-    {restored : {heap : string, modules : string list} -> unit, rejected : unit -> unit} -> (unit -> 'a) -> 'a
+    {update_store : bool, rejected : unit -> unit} -> ({heap : string, modules : string list} -> 'a) -> 'a option
 end =
 struct
   structure Base = HolbuildBuildExecBase
@@ -44,7 +44,7 @@ struct
       | _ => ()
 
   fun with_restored_preload check ({location, deps_loaded, module_store, ...} : preload)
-      context checkpoint_root action {restored, rejected} run =
+      context checkpoint_root action {update_store, rejected} run =
     let
       val {stored, ...} = location
       fun reference line =
@@ -54,17 +54,20 @@ struct
       fun place () =
         if not (Storage.file_exists stored andalso Storage.file_exists (stored ^ ".modules")) then NONE
         else locked location (fn () =>
-          let val modules = map reference (KV.lines (Base.read_text (stored ^ ".modules")))
-          in Option.map (fn _ => modules) (LocalBuild.restore_local_heap rejected location context checkpoint_root action) end)
+          let
+            val modules = map reference (KV.lines (Base.read_text (stored ^ ".modules")))
+            val placed = LocalBuild.restore_local_heap_with {update_store = update_store, module_rejected = rejected}
+                           location context checkpoint_root action
+          in Option.map (fn _ => modules) placed end)
         handle IO.Io _ => NONE | OS.SysErr _ => NONE | HolbuildFileLock.Error _ => NONE
              | HolbuildSavedPoint.Unavailable _ => (rejected (); NONE)
     in
       case place () of
-          NONE => run ()
+          NONE => NONE
         | SOME modules =>
             HolbuildSavedPoint.with_modules check (SOME module_store) [deps_loaded] modules
-              (fn () => (restored {heap = deps_loaded, modules = map #file modules}; run ()))
+              (fn () => SOME (run {heap = deps_loaded, modules = map #file modules}))
             handle HolbuildSavedPoint.Unavailable _ =>
-              (Base.remove_checkpoint deps_loaded; rejected (); run ())
+              (Base.remove_checkpoint deps_loaded; rejected (); NONE)
     end
 end

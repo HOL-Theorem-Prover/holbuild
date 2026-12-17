@@ -439,14 +439,15 @@ def timed_out(_signum, _frame):
 
 signal.signal(signal.SIGALRM, timed_out)
 
-def streamed(target, key, *extra, react=None, early=(), prefix=(), on_start=None, env=None):
+def streamed(target, key, *extra, react=None, early=(), prefix=(), on_start=None, env=None,
+             command=None, cwd=None):
     with (temp / "streamed.stderr").open("w+") as diagnostics:
         controlled = react is not None or bool(early) or on_start is not None
-        command = [*prefix, *args(target, key, *extra)]
+        command = [*prefix, *(args(target, key, *extra) if command is None else command)]
         if controlled:
             command.extend(("--control-fd", "0"))
         process = subprocess.Popen(command, stdin=subprocess.PIPE if controlled else None,
-                                   stdout=subprocess.PIPE, stderr=diagnostics, text=True, env=env)
+                                   stdout=subprocess.PIPE, stderr=diagnostics, text=True, env=env, cwd=cwd)
         def send(type, **fields):
             process.stdin.write(json.dumps({"type": type, **fields}) + "\n")
             process.stdin.flush()
@@ -812,10 +813,52 @@ for use_session, name in ((False, "ordinary"), (True, "fresh-session")):
     if has_modules:
         assert modules["timings"]["holmodhitn"] > 0, modules
 
+def snapshot(directory):
+    if not directory.exists():
+        return {}
+    result = {}
+    for path in (directory, *directory.rglob("*")):
+        state = path.stat()
+        result[path.relative_to(directory)] = (state.st_ino, state.st_mtime_ns, state.st_size)
+    return result
+
+project_checkpoints = second_root / ".holbuild/checkpoints"
+project_before = snapshot(project_checkpoints)
+store_before = snapshot(heap.parent)
+for use_session in (False, True):
+    readonly = fresh_run("readonly-session" if use_session else "readonly-ordinary",
+                         "--no-checkpoint-saves", use_session=use_session)
+    assert readonly["resume_kind"] == "deps" and readonly["timings"]["rstdepskb"] > 0, readonly
+    assert snapshot(project_checkpoints) == project_before, "read-only restore changed project checkpoints"
+    assert snapshot(heap.parent) == store_before, "read-only restore changed the shared heap family"
+
+cold_scratch = temp / "readonly-input"
+cold_scratch.write_text("Use a different shared dependency heap key.")
+cold = fresh_run("readonly-miss", "--no-checkpoint-saves",
+                 "--scratch-input", str(cold_scratch))
+assert cold["resume_kind"] is None and "rstdepskb" not in cold["timings"], cold
+assert snapshot(project_checkpoints) == project_before
+assert list(worker_cache.glob("checkpoint-store/probe-deps-*/deps_loaded.save")) == [heap]
+
+if plan["ParentTheory"]["pipeline"]:
+    second_script.write_text("(* Speculative build with a warm preload. *)\n" + passing)
+    key = session_plan(second_root, second_cache, mark=False)
+    command = [bin_path, "--cache-dir", str(second_cache), "run-theory", "--holdir", str(second_holdir),
+               "--target", "SessionTheory", "--input-key", key, "--event-fd", "1"]
+
+    def miss_session_module(event, send):
+        if event["type"] == "module_need":
+            send("module_ready", key=event["key"], found=False)
+
+    code, events, diagnostics = streamed("SessionTheory", key, command=command, cwd=second_root,
+                                         react=miss_session_module, env={**os.environ, "HOLBUILD_PIPELINE": "on"})
+    assert code == 0 and any(event["type"] == "outline_ready" for event in events), (events, diagnostics)
+    verdict, = [event for event in events if event["type"] == "verdict"]
+    assert verdict["ok"] and verdict["resume_kind"] is None and "rstdepskb" not in verdict["timings"], verdict
+    assert snapshot(heap.parent) == store_before
+
 ordinary = fresh_run("ordinary-preload")
 assert ordinary["resume_kind"] == "deps" and ordinary["timings"]["rstdepskb"] > 0, ordinary
-readonly = fresh_run("readonly-preload", "--no-checkpoint-saves", use_session=True)
-assert readonly["resume_kind"] == "deps" and readonly["timings"]["rstdepskb"] > 0, readonly
 
 for flag, extra in (
     ("--force=theory", ("--checkpoint-target",)),
