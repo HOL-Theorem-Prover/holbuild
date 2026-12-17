@@ -208,8 +208,8 @@ fun serve stop dir channel deliver report report_error admitted reap_writers (pr
       end
     fun frame {tag, text} =
       case tag of
-          "hello" =>
-            (interruptible := true; mark "call-start-hol")
+          "booted" => mark "call-start-hol"
+        | "hello" => (interruptible := true; mark "call-load-state")
         | "replay-start" => replay_start := SOME (Time.now ())
         | "replay-ready" =>
             Option.app (fn start =>
@@ -362,7 +362,8 @@ fun start tc request stop remote before_admit deliver report report_error prepar
                 val cwd = if isSome replay then directory else call_dir
                 val argv = (if null env then [] else "env" :: env) @
                   HolbuildToolchain.theory_run_argv tc @ ["--noconfig", "--poly", file]
-                val _ = materialize stop remote call_dir chain request
+                val _ = HolbuildToolchain.time_phase "call-inputs"
+                  (fn () => materialize stop remote call_dir chain request)
                 val channel = listen_in call_dir
                 fun report_result ending =
                   if rejected ending then ()

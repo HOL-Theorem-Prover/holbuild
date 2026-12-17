@@ -75,6 +75,16 @@ Cursors increase in database commit order across all attempts of the call.
 The terminal line has `type: "tail"`, `cursor`, `state`, `outcome`,
 `off_host` and `collected`. The state is `done`, `failed` or `cancelled`.
 A successful call that used no replay has a null outcome when its saver host is unknown.
+For a proof call, `ready_at` is when the request became claimable after
+resolving any producer inputs. Its batch status records the number of grants
+in `attempts` and the most recent grant's `worker` and `last_claimed_at`.
+Compare `ready_at` with `last_claimed_at` to measure the time to claim on a
+call that ran once.
+When available, `phase_ms` in the tail gives the completing proof call
+attempt's worker phase durations in milliseconds. A phase that occurred
+several times gives the sum of its durations. Older workers can omit these
+timings. Recent drivers record input staging, HOL startup and state loading
+as separate phases. The result frames are available before the phase summary.
 An older attempt can still append a complete frame after the terminal line.
 Use collection to learn whether any such frames have committed.
 
@@ -122,7 +132,8 @@ completion endpoints refuse it, and ordinary build hints have no effect.
   cursor, including when the attempt's lease is gone.
 - `POST /v1/call-work/{call_id}/{attempt_token}/finish` takes `outcome`
   (`done`, `failed`, `cancelled`, `stale_handle`, `unavailable` or `memory_refused`)
-  and optional booleans `replayed` and `saved`. A save must come from a
+  and optional booleans `replayed` and `saved`. A proof call worker can also
+  send its `phase_ms` summary. A save must come from a
   replay. Send finish after draining the child. The newest attempt may set the
   call's status while it holds a lease. A finish without that lease returns
   the current tail. `unavailable` reports that the named generation cannot be

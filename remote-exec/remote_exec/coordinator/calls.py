@@ -26,6 +26,7 @@ from .call_protocol import (
     CallFinish,
     CallFrame,
     CallId,
+    CallPhaseMilliseconds,
     CallRequest,
     CallTail,
     Collected,
@@ -95,9 +96,11 @@ class _Control(BaseModel):
     edit: bool = False
     edit_seed: _Anchor | None = None
     edit_receipt: _EditReceipt | None = None
+    phase_ms: CallPhaseMilliseconds | None = None
 
 
 class _Status(BaseModel):
+    ready_at: datetime
     state: BatchState
     mark: str
     control: _Control
@@ -111,12 +114,13 @@ class _Status(BaseModel):
             outcome="edit_declined" if declined else self.control.outcome,
             off_host=self.control.off_host,
             collected=self.mark == q.COLLECTED,
+            ready_at=self.ready_at if not self.control.edit else None,
+            phase_ms=self.control.phase_ms,
         )
 
 
 class _Call(_Status):
     call_id: UUID
-    ready_at: datetime
     request_sha: str
 
     @property
@@ -197,6 +201,11 @@ class CallMetrics(BaseModel):
 @dataclass(frozen=True)
 class _Key:
     call_id: UUID
+
+
+@dataclass(frozen=True)
+class _ProofClaim(_Key):
+    worker: str
 
 
 @dataclass(frozen=True)
@@ -633,7 +642,10 @@ class CallCoordinator:
             room.observation,
             kind,
         )
-        await conn.execute(q.LAST_CLAIM, vars(_Key(call_id)))
+        if isinstance(request, EditRequest):
+            await conn.execute(q.LAST_CLAIM, vars(_Key(call_id)))
+        else:
+            await conn.execute(q.PROOF_CLAIM, vars(_ProofClaim(call_id, worker)))
         await r.record_grant(conn, grant, self._settings.lease_seconds)
         call.control.latest = token
         call.control.off_host = off_host
@@ -808,6 +820,7 @@ class CallCoordinator:
         elif finish.outcome == "done" and call.control.edit:
             await self._end(conn, call, "failed", "failed")
         elif finish.outcome == "done":
+            call.control.phase_ms = finish.phase_ms
             if finish.replayed:
                 outcome: Outcome | None = "replayed"
             elif call.control.off_host:

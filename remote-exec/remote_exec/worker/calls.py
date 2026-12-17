@@ -1,6 +1,7 @@
 import argparse
 import contextlib
 import os
+import re
 import select
 import socket
 import subprocess
@@ -29,6 +30,7 @@ _DRAIN_GRACE = 8.0
 _FRAME_TIMEOUT = 4.0
 _FIRST_CALL_DRIVER_RELEASE = (0, 15, 76)
 _FIRST_EDIT_DRIVER_RELEASE = (0, 15, 79)
+_CALL_PHASE = re.compile(rb"^phase\tname=(call-[a-z-]{1,59})\tstatus=(?:ok|fail)\tms=([0-9]{1,12})(?:\t|$)")
 
 
 class _PreparationStopped(Exception):
@@ -97,6 +99,7 @@ class _Attempt:
         self.seq = 0
         self.replayed = False
         self.saved = False
+        self.phase_ms: dict[str, int] | None = None
 
     def heartbeat(self, draining: bool) -> bool:
         response = self.coordinator.heartbeat_call(self.claim, draining=draining)
@@ -176,7 +179,9 @@ class _Attempt:
             left = min(deadline, drain_deadline + _DRAIN_GRACE if drain_deadline is not None else deadline)
             timeout = max(0.1, min(_FRAME_TIMEOUT, left - time.monotonic()))
             try:
-                self.coordinator.finish_call(self.claim, outcome, timeout, replayed=self.replayed, saved=self.saved)
+                self.coordinator.finish_call(
+                    self.claim, outcome, timeout, replayed=self.replayed, saved=self.saved, phase_ms=self.phase_ms
+                )
                 return
             except COORDINATOR_ERRORS:
                 delay = COMPLETE_RETRY_DELAYS[delay_index]
@@ -286,18 +291,46 @@ def _drive(
             "--cache-min-free-gb",
             str(cast(int, args.cache_min_free_gb)),
         ]
-        env = exec_action_env(version=head.version, discovery_config=releases.discovery_config)
-        env.pop("HOLBUILD_PROBE_LEASE", None)
-        if previous_source is not None:
-            (root / "previous-source").write_text(previous_source)
-            token = str(attempt.claim.attempt_token)
-            (root / "call-attempt").write_text(token)
-            env["HOLBUILD_PROBE_LEASE"] = token
-        for name in ("HOLBUILD_CACHE", "HOLBUILD_REMOTE_CACHE_CURL_CONFIG"):
-            if name in env:
-                env[name] = os.path.abspath(env[name])
+        timing = root / "call-timing"
+        env = _driver_env(head.version, releases, attempt.claim, timing)
         with _driver(command, root, env, heap, attempt) as process:
-            return _run_bridge(listener, process, lease, attempt, cooperate_dir)
+            outcome = _run_bridge(listener, process, lease, attempt, cooperate_dir)
+        if outcome == "done" and previous_source is None:
+            attempt.phase_ms = _call_phases(timing)
+        return outcome
+
+
+def _driver_env(version: str, releases: Releases, claim: CallClaim, timing: Path) -> dict[str, str]:
+    env = exec_action_env(version=version, discovery_config=releases.discovery_config)
+    env.pop("HOLBUILD_PROBE_LEASE", None)
+    if claim.previous_source is None:
+        env["HOLBUILD_TIMING_LOG"] = str(timing)
+    else:
+        root = timing.parent
+        (root / "previous-source").write_text(claim.previous_source)
+        token = str(claim.attempt_token)
+        (root / "call-attempt").write_text(token)
+        env["HOLBUILD_PROBE_LEASE"] = token
+    for name in ("HOLBUILD_CACHE", "HOLBUILD_REMOTE_CACHE_CURL_CONFIG"):
+        if name in env:
+            env[name] = os.path.abspath(env[name])
+    return env
+
+
+def _call_phases(path: Path) -> dict[str, int] | None:
+    phases: dict[str, int] = {}
+    try:
+        with path.open("rb") as log:
+            for line in log:
+                if match := _CALL_PHASE.match(line):
+                    name = match[1].decode("ascii")
+                    phases[name] = phases.get(name, 0) + int(match[2])
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        print(f"could not read proof call timings: {error}", file=sys.stderr)
+        return None
+    return phases or None
 
 
 def _run_bridge(

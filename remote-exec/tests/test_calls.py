@@ -390,8 +390,20 @@ async def send_frame(http: httpx.AsyncClient, call_id: str, attempt: str, seq: i
     )
 
 
-async def finish(http: httpx.AsyncClient, call_id: str, attempt: str, outcome: str = "done") -> httpx.Response:
-    return await http.post(f"{attempt_path(call_id, attempt)}/finish", json={"outcome": outcome}, headers=WORKER)
+async def finish(
+    http: httpx.AsyncClient,
+    call_id: str,
+    attempt: str,
+    outcome: str = "done",
+    *,
+    phase_ms: dict[str, int] | None = None,
+) -> httpx.Response:
+    body = {"outcome": outcome}
+    if phase_ms is not None:
+        return await http.post(
+            f"{attempt_path(call_id, attempt)}/finish", json={**body, "phase_ms": phase_ms}, headers=WORKER
+        )
+    return await http.post(f"{attempt_path(call_id, attempt)}/finish", json=body, headers=WORKER)
 
 
 async def collect(http: httpx.AsyncClient, call_id: str, cursor: int) -> httpx.Response:
@@ -515,23 +527,31 @@ async def test_invocation_retries_join_and_frames_survive_expired_and_replaced_a
     assert stale["state"] == "running" and stale["cursor"] == 1
     async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
         async with lock_call(coordinator, first) as (observer, blocker):
-            claim_work = tasks.create_task(take_call(http, first))
+            claim_work = tasks.create_task(call_claim(http, worker="replacement@abc123"))
             placer = await blocked_by(observer, blocker)
             append = tasks.create_task(send_frame(replica, first, original, 1))
             await blocked_by(observer, placer)
-    replacement = claim_work.result()
+    claim_reply = claim_work.result()
+    assert claim_reply.status_code == 200 and claim_reply.json()["call_id"] == first
+    replacement = claim_reply.json()["attempt_token"]
     assert replacement != original
     assert append.result().json() == {"cursor": 2}
     assert (await send_frame(http, first, original, 1)).json() == {"cursor": 2}
-    assert (await finish(replica, first, original)).json()["state"] == "running"
+    assert (await finish(replica, first, original, phase_ms={"call-replay": 999})).json()["state"] == "running"
     assert (await send_frame(http, first, replacement, 0)).json() == {"cursor": 3}
-    assert (await finish(http, first, replacement)).json()["state"] == "done"
-    assert (await finish(replica, first, replacement)).json()["cursor"] == 3
+    phases = {"call-start-hol": 120, "call-load-modules": 18}
+    assert (await finish(http, first, replacement, phase_ms=phases)).json()["state"] == "done"
+    assert (await finish(replica, first, replacement, phase_ms={"call-replay": 999})).json()["cursor"] == 3
     assert (await http.post(f"{attempt_path(first, replacement)}/heartbeat", headers=WORKER)).status_code == 409
 
     rows = await follow(replica, first, 1)
     assert [row["cursor"] for row in rows] == [2, 3, 3]
     assert [row["attempt_token"] for row in rows[:-1]] == [original, replacement]
+    assert rows[-1]["phase_ms"] == phases
+    batch = await http.get(f"/v1/batches/{first}", headers=CLIENT)
+    [action] = batch.json()["actions"]
+    assert (action["attempts"], action["worker"]) == (2, "replacement@abc123")
+    assert datetime.fromisoformat(rows[-1]["ready_at"]) <= datetime.fromisoformat(action["last_claimed_at"])
 
 
 async def test_disconnected_worker_does_not_take_a_call_while_waiting_for_its_lock(
