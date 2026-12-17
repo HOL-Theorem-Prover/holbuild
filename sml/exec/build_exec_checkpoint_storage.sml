@@ -224,6 +224,12 @@ fun remove_store_family strict dir =
    else ();
    (if strict then HolbuildRemoveTree.remove_strict else Base.remove_tree) dir)
 
+fun lease_cleanup_error strict path e =
+  if File.missing_entry e then ()
+  else
+    let val message = "could not reclaim checkpoint store lease at " ^ path ^ ": " ^ General.exnMessage e
+    in if strict then raise Base.Error message else Base.warn message end
+
 (* Removes a store family no process leases when ELIGIBLE () holds under the
    exclusive lease lock; the bytes freed, or NONE if kept. *)
 fun evict_store_family_if strict eligible dir =
@@ -238,17 +244,18 @@ fun evict_store_family_if strict eligible dir =
           | SOME lock =>
               let
                 fun evict () =
-                  if not (eligible ()) then NONE
-                  else
-                    let
-                      val measure = measure_tree strict Posix.FileSys.ST.size
-                      val bytes = measure dir
-                      fun fence_bytes () = if strict andalso is_checked_index_family dir then measure (dir ^ ".generation") else 0
-                      val previous_fence = fence_bytes ()
-                    in
-                      remove_store_family strict dir;
-                      if File.entry_exists strict dir then NONE else SOME (bytes + previous_fence - fence_bytes ())
-                    end
+                  let
+                    val measure = measure_tree strict Posix.FileSys.ST.size
+                    fun fence_bytes () = if strict andalso is_checked_index_family dir then measure (dir ^ ".generation") else 0
+                    val removed =
+                      if eligible () then SOME (measure dir, fence_bytes ()) before remove_store_family strict dir
+                      else NONE
+                  in
+                    if File.entry_exists strict dir then NONE
+                    else
+                      ((FS.remove lease handle e as OS.SysErr _ => lease_cleanup_error strict lease e);
+                       Option.map (fn (bytes, previous_fence) => bytes + previous_fence - fence_bytes ()) removed)
+                  end
               in
                 (evict () before HolbuildFileLock.release lock)
                 handle e => (HolbuildFileLock.release lock; raise e)
@@ -276,6 +283,42 @@ fun evictable_store_families strict store =
   in
     store_families strict store @
     (if strict andalso not (store_directory true checked) then [] else store_families strict checked)
+  end
+
+fun reclaim_store_leases strict store =
+  let
+    val checked = checked_index_store store
+    val checked_name = Path.file checked
+    fun reclaim lease family =
+      with_store_leases (fn () =>
+        if Option.isSome (find_store_lease lease) orelse
+           not (Posix.FileSys.ST.isReg (Posix.FileSys.lstat lease)) then ()
+        else
+          let
+            fun open_file () = Posix.FileSys.openf (lease, Posix.FileSys.O_RDWR, Posix.FileSys.O.nonblock)
+            fun reclaim_if_orphan _ = if File.entry_exists true family then () else FS.remove lease
+          in
+            ignore (HolbuildFileLock.with_regular_exclusive {path = lease, open_file = open_file} reclaim_if_orphan)
+          end)
+      handle e as OS.SysErr _ => lease_cleanup_error strict lease e
+    fun sweep dir =
+      let
+        val children = HolbuildCache.children_of strict dir
+                       handle e as OS.SysErr _ => (lease_cleanup_error strict dir e; [])
+        val (leases, entries) = List.partition (String.isSuffix ".lease") children
+        val present = Redblackset.addList (Redblackset.empty String.compare, entries)
+        fun visit lease =
+          let val family = Base.drop_suffix ".lease" lease
+          in
+            if Redblackset.member (present, family) orelse Path.file lease = checked_name then ()
+            else reclaim lease family
+          end
+      in List.app visit leases end
+    val checked_exists = store_directory true checked
+                        handle e as OS.SysErr _ => (lease_cleanup_error strict checked e; false)
+  in
+    sweep store;
+    if checked_exists then sweep checked else ()
   end
 
 (* How many links a host deps heap family's heap has: the store's own, and

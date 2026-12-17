@@ -387,6 +387,7 @@ fun publish_local_heap {store, heap, stored} deps_key deps_loaded prior placed =
 (* Unlinked store heaps can outlive a removed worktree; evict them by age and budget. *)
 fun sweep_local_heap_store () =
   let
+    val store = Checkpoints.share_store (HolbuildCache.cache_root ())
     val cutoff = Time.-(Time.now (), Time.fromSeconds 86400)
     val max_bytes = Checkpoints.gb_to_bytes Checkpoints.default_max_checkpoints_gb
     fun step (dir, remaining) =
@@ -400,8 +401,8 @@ fun sweep_local_heap_store () =
             {dir = dir, mtime = mtime, bytes = Checkpoints.tree_bytes dir} :: remaining
           else remaining
         end
-    val remaining =
-      List.foldl step [] (Checkpoints.evictable_store_families false (Checkpoints.share_store (HolbuildCache.cache_root ())))
+    val _ = Checkpoints.reclaim_store_leases false store
+    val remaining = List.foldl step [] (Checkpoints.evictable_store_families false store)
     val total =
       List.foldl (fn ({bytes, ...}, sum) => sum + bytes) (0 : Position.int) remaining
   in
