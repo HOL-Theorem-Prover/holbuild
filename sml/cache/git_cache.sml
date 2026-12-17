@@ -133,10 +133,13 @@ fun remove_temp_dirs {dir, prefix} =
       String.isPrefix prefix entry andalso
       let val pid = String.extract(entry, size prefix, NONE)
       in size pid > 0 andalso CharVector.all Char.isDigit pid end
+    fun remove_temp entry =
+      if is_temp entry then HolbuildRemoveTree.remove_untrusted_strict (Path.concat(dir, entry))
+      else ()
   in
-    List.app (fn entry => if is_temp entry then remove_tree (Path.concat(dir, entry)) else ())
-             (list_dir dir)
+    List.app remove_temp (list_dir dir)
   end
+  handle HolbuildRemoveTree.Error msg => die msg
 
 (* Clones into a temporary directory and renames it into place, so a mirror
    path that exists always holds a complete clone. Runs under the mirror lock. *)
@@ -200,6 +203,7 @@ fun checkout_trash_dir () = Path.concat(checkouts_dir (), ".trash")
    checkouts they made, so those are never used again, only collected. *)
 fun checkout_key git rev = url_hash git ^ "-" ^ rev ^ "-v2"
 fun checkout_dir k = Path.concat(checkouts_dir (), k)
+fun checkout_path {git, rev} = checkout_dir (checkout_key git rev)
 fun last_used_path k = checkout_dir k ^ ".last-used"
 fun usage_lease_path k = Path.concat(checkout_locks_dir (), k ^ ".usage")
 fun checkout_lock_path k = Path.concat(checkout_locks_dir (), k ^ ".lock")
@@ -245,23 +249,26 @@ fun create_checkout git rev k =
     remove_index ()
   end
 
+(* Lease before checking, so GC cannot remove the checkout in between. *)
+fun lease_checkout k =
+  (ensure_dir (checkout_locks_dir ());
+   hold_usage_lease k;
+   HolbuildFileUtil.is_dir (checkout_dir k))
+
 (* The shared checkout of dependency name (git at rev), made if missing (or
-   collected), leased by this process and marked used. Offline, a missing one
-   is not made, as a missing private clone is not. *)
+   collected), leased by this process and marked used. Offline, a missing
+   checkout is not made. *)
 fun shared_checkout name git rev =
   let
     val k = checkout_key git rev
     val dir = checkout_dir k
     fun create () =
-      if path_exists dir then ()
+      if HolbuildFileUtil.is_dir dir then ()
       else
         (HolbuildOffline.require_online ("materialize dependency " ^ name ^ " at " ^ rev);
          create_checkout git rev k)
   in
-    ensure_dir (checkout_locks_dir ());
-    (* Lease before checking, so GC cannot remove the checkout in between. *)
-    hold_usage_lease k;
-    if path_exists dir then () else with_lock (checkout_lock_path k) create;
+    if lease_checkout k then () else with_lock (checkout_lock_path k) create;
     touch_last_used k;
     dir
   end
@@ -323,18 +330,19 @@ fun gc_checkout cutoff k =
             GcRemoved
           end))
 
-fun materialized_head dest =
-  if path_exists dest then
-    let
-      val run = HolbuildOffline.git_run ["-C", dest, "rev-parse", "HEAD"]
-    in
-      if HolbuildSpawn.succeeded run then SOME (trim (#output run)) else NONE
-    end
-  else NONE
-
 fun link_target path = SOME (FS.readLink path) handle OS.SysErr _ => NONE
 
 fun entry_exists path = (ignore (Posix.FileSys.lstat path); true) handle OS.SysErr _ => false
+
+fun materialized_head {dest, stamp} =
+  if not (HolbuildFileUtil.is_dir dest) then NONE
+  else if entry_exists (Path.concat(dest, ".git")) then
+    let val result = HolbuildOffline.git_run ["-C", dest, "rev-parse", "HEAD"]
+    in
+      if HolbuildSpawn.succeeded result then SOME (trim (#output result)) else NONE
+    end
+  else (SOME (trim (HolbuildFileUtil.read_regular_text stamp))
+        handle OS.SysErr _ => NONE | IO.Io _ => NONE)
 
 (* A process that has seen a checkout at its pinned commit holds a shared
    lease on it until exit, and replacing a checkout takes the lease
@@ -359,26 +367,35 @@ fun drop_lease path =
 
 (* Moves a complete checkout or link to dest, replacing an existing one only
    while no other process holds its lease. *)
-fun publish_checkout {tmp, dest, lease} =
-  if not (entry_exists dest) then FS.rename {old = tmp, new = dest}
-  else
-    case HolbuildFileLock.try_acquire_path {path = lease, obsolete_kind = NONE}
-         handle HolbuildFileLock.Error msg => die msg of
-        NONE =>
-          die ("cannot replace dependency checkout " ^ dest ^
-               ": another holbuild process is using it" ^ holder_text lease)
-      | SOME lock =>
-          ((remove_tree dest; FS.rename {old = tmp, new = dest}; HolbuildFileLock.release lock)
-           handle e => (HolbuildFileLock.release lock; raise e))
+fun publish_checkout {tmp, dest, lease, stamp, copied_rev} =
+  let
+    fun install replace =
+      (if entry_exists stamp then remove_tree stamp else ();
+       if replace then remove_tree dest else ();
+       FS.rename {old = tmp, new = dest};
+       case copied_rev of
+           SOME rev => HolbuildFileUtil.write_text_atomic stamp (rev ^ "\n")
+         | NONE => ())
+  in
+    if not (entry_exists dest) then install false
+    else
+      case HolbuildFileLock.try_acquire_path {path = lease, obsolete_kind = NONE}
+           handle HolbuildFileLock.Error msg => die msg of
+          NONE =>
+            die ("cannot replace dependency checkout " ^ dest ^
+                 ": another holbuild process is using it" ^ holder_text lease)
+        | SOME lock =>
+            ((install true before HolbuildFileLock.release lock)
+             handle e => (HolbuildFileLock.release lock; raise e))
+  end
 
 fun warn_fallback msg =
-  (HolbuildBoundedOutput.text (TextIO.stdErr, "holbuild: cannot use a shared dependency checkout, cloning instead: " ^ msg ^ "\n");
+  (HolbuildBoundedOutput.text (TextIO.stdErr, "holbuild: cannot use a shared dependency checkout, using a private checkout: " ^ msg ^ "\n");
    TextIO.flushOut TextIO.stdErr)
 
-(* Makes .holbuild/src/<name> hold git at rev. With shared, it links to the
-   shared checkout, or, if that cannot be made, falls back to a private clone;
-   without, it is a private clone, which a dependency writing into its own
-   tree needs. A private clone already at rev is kept either way. *)
+(* Makes .holbuild/src/<name> hold git at rev. A private materialization
+   copies an available shared checkout and otherwise clones from the mirror.
+   A private checkout already at rev is kept either way. *)
 fun materialize {name, git, rev, artifact_root, shared} =
   let
     val _ = validate_name name
@@ -388,9 +405,10 @@ fun materialize {name, git, rev, artifact_root, shared} =
     val dest = Path.concat(src_root, name)
     val locks = Path.concat(Path.concat(holbuild_dir, "locks"), "src")
     val lease = Path.concat(locks, name ^ ".lease")
+    val stamp = Path.concat(locks, name ^ ".rev")
     val tmp_prefix = ".tmp-" ^ name ^ "-"
     (* The shared checkout is made and leased only once a link needs it, so a
-       private clone already at rev is used as it is, offline too. *)
+       private checkout already at rev is used as it is, offline too. *)
     val target_memo = ref NONE
     fun target () =
       case !target_memo of
@@ -409,30 +427,47 @@ fun materialize {name, git, rev, artifact_root, shared} =
     fun pinned () =
       case link_target dest of
           SOME link => SOME link = target ()
-        | NONE => materialized_head dest = SOME rev
+        | NONE => materialized_head {dest = dest, stamp = stamp} = SOME rev
     fun publish make =
       let val tmp = Path.concat(src_root, tmp_prefix ^ HolbuildFileLock.current_pid_text ())
       in
         remove_temp_dirs {dir = src_root, prefix = tmp_prefix};
-        (make tmp; publish_checkout {tmp = tmp, dest = dest, lease = lease})
-        handle e => (if entry_exists tmp then remove_tree tmp else (); raise e)
+        (let val copied_rev = make tmp
+         in publish_checkout {tmp = tmp, dest = dest, lease = lease, stamp = stamp,
+                              copied_rev = copied_rev} end)
+        handle e =>
+          (HolbuildRemoveTree.remove_untrusted tmp; raise e)
       end
+    fun copy checkout tmp =
+      (run ("cp -RHp -- " ^ quote checkout ^ " " ^ quote tmp);
+       run ("find " ^ quote (lexical_absolute tmp) ^
+            " \\( -type f -o -type d \\) -exec chmod u+w {} +");
+       SOME rev)
     fun clone tmp =
       let
         val _ = HolbuildOffline.require_online ("materialize dependency " ^ name ^ " at " ^ rev)
         val (remote, commit) = ensure_commit git rev
       in
         run (HolbuildOffline.git_command () ^ " clone " ^ quote remote ^ " " ^ quote tmp);
-        run (HolbuildOffline.git_command () ^ " -C " ^ quote tmp ^ " checkout --detach " ^ quote commit)
+        run (HolbuildOffline.git_command () ^ " -C " ^ quote tmp ^ " checkout --detach " ^ quote commit);
+        NONE
+      end
+    fun private_checkout tmp =
+      let
+        val k = checkout_key git rev
+        val cached = lease_checkout k handle Error _ => false | OS.SysErr _ => false
+      in
+        if cached then (touch_last_used k; copy (checkout_dir k) tmp)
+        else clone tmp
       end
     (* Runs under the checkout lock. *)
     fun checkout () =
       case target () of
           SOME checkout =>
             publish (fn tmp =>
-                        Posix.FileSys.symlink {old = checkout, new = tmp}
-                        handle OS.SysErr (msg, _) => (warn_fallback msg; clone tmp))
-        | NONE => publish clone
+                        (Posix.FileSys.symlink {old = checkout, new = tmp}; NONE)
+                        handle OS.SysErr (msg, _) => (warn_fallback msg; copy checkout tmp))
+        | NONE => publish private_checkout
   in
     ensure_dir src_root;
     (* The link or HEAD is checked again under the lease: a checkout replaced

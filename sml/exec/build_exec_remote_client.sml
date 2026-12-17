@@ -1179,7 +1179,7 @@ type run_selection = {contexts : run_context list, loads : run_load list, stages
 type run_request =
   {selection : run_selection, script : string, supports : string list,
    outputs : string list, timeout : int option, closure : bool, streams : bool,
-   check : fingerprint_check option}
+   inputs : HolbuildRunInputs.t list, check : fingerprint_check option}
 
 datatype resolved_context = ToolchainContext of string | PlannedContext of HolbuildBuildPlan.node
 
@@ -1266,7 +1266,7 @@ fun run_selection command holdir theories {contexts, loads, stages} : run_select
       {contexts = contexts, loads = map load loads, stages = map stage stages}
   end
 
-fun run_request holdir {targets, script, supports, loads, outputs, timeout, closure, streams, stages} : run_request =
+fun run_request holdir {targets, script, supports, loads, outputs, timeout, closure, streams, stages, inputs} : run_request =
   let
     val outputs = map output_name outputs
     val selection = run_selection "run-action" holdir (fn () => toolchain_theories holdir)
@@ -1278,13 +1278,13 @@ fun run_request holdir {targets, script, supports, loads, outputs, timeout, clos
     else if length (Base.unique_strings outputs) <> length outputs then raise Base.Error "run-action: an --output is declared twice"
     else
       {selection = selection, script = script, supports = supports, outputs = Storage.sort_strings outputs,
-       timeout = timeout, closure = closure, streams = streams, check = NONE}
+       timeout = timeout, closure = closure, streams = streams, inputs = inputs, check = NONE}
   end
 
 fun fingerprint_request {script, supports, loads, targets, start, streams} : run_request =
   {selection = {contexts = [HolContext "boolTheory"], loads = map (PlannedLoad o qualified_name) loads, stages = []},
    script = script, supports = supports, outputs = if streams then [] else ["fingerprints", "report"],
-   timeout = NONE, closure = false, streams = streams,
+   timeout = NONE, closure = false, streams = streams, inputs = [],
    check = SOME {targets = map qualified_name targets, start = start}}
 
 fun run_stage_targets ({stages, ...} : run_selection) =
@@ -1396,7 +1396,7 @@ fun run_node_name node = Base.package node ^ ":" ^ Base.logical_name node
 (* Resolve contexts and hash their inputs once, independently of the cache
    transport that will supply the staged artifacts. *)
 fun prepare_runs tc project planned missing_theories probe
-                 ({selection = {contexts, loads, stages}, script, supports, outputs, timeout, closure, streams, check} : run_request) =
+                 ({selection = {contexts, loads, stages}, script, supports, outputs, timeout, closure, streams, inputs, check} : run_request) =
   let
     val _ =
       if HolbuildToolchain.kernel_variant_tracing (#kernel_variant tc) then
@@ -1528,6 +1528,7 @@ fun prepare_runs tc project planned missing_theories probe
     val run_text_tail =
       ["script=" ^ script_sha256] @
       map (fn {rel, path} => "support=" ^ rel ^ "@" ^ hash_file path) supports @
+      map (fn input => "run-input=" ^ HolbuildRunInputs.text input) inputs @
       map load_key_line loads @
       map (fn name => "output=" ^ name) outputs @
       map (fn (name, staged) => (if Option.isSome staged then "stage=" else "stage-omitted=") ^ name) stages @
@@ -1768,7 +1769,10 @@ fun run_output_dir dir name =
       [package, theory] => Path.concat (Path.concat (dir, package), theory)
     | _ => raise Base.Error ("internal error: run context " ^ name)
 
-fun with_run_outputs dir ({name, context, run_key} : run) fetch =
+fun with_run_output_lock check final =
+  HolbuildFileLock.with_exclusive_path_wait_checked check {path = final ^ ".lock"}
+
+fun with_run_outputs lock dir ({name, context, run_key} : run) fetch =
   let
     val final = run_output_dir dir name
     val tmp = HolbuildTempPath.near final ".fetch"
@@ -1781,17 +1785,19 @@ fun with_run_outputs dir ({name, context, run_key} : run) fetch =
        | SOME result =>
            (Base.write_text (Path.concat (tmp, "KEY")) (run_key ^ "\n");
             Base.write_text (Path.concat (tmp, "CONTEXT")) (context ^ "\n");
-            Base.remove_tree final;
-            FS.rename {old = tmp, new = final};
+            lock final (fn () => (Base.remove_tree final; FS.rename {old = tmp, new = final}));
             SOME result))
     handle e => (cleanup (); raise e)
   end
+
+fun fetch_run_outputs dir run fetch =
+  with_run_outputs (with_run_output_lock (fn () => ())) dir run fetch
 
 fun fetch_run remote dir outputs (run : run) =
   case remote_run_entry remote (#run_key run) outputs of
       NONE => false
     | SOME (_, found) =>
-        Option.isSome (with_run_outputs dir run (fn tmp =>
+        Option.isSome (fetch_run_outputs dir run (fn tmp =>
           if List.all (fn (output, hash) =>
                HolbuildRemoteCache.required (fn () =>
                  HolbuildRemoteCache.fetch_blob remote {hash = hash, dst = Path.concat (tmp, output)}) =
@@ -1799,7 +1805,7 @@ fun fetch_run remote dir outputs (run : run) =
           then SOME () else NONE))
 
 fun fetch_run_streams remote dir (run : run) {log, accepts, queued} =
-  with_run_outputs dir run (fn tmp =>
+  fetch_run_outputs dir run (fn tmp =>
     let
       val out = Path.concat (tmp, "STDOUT")
       val err = Path.concat (tmp, "STDERR")
@@ -1833,7 +1839,7 @@ fun fetch_run_streams remote dir (run : run) {log, accepts, queued} =
 
 (* A diagnostic fetch failure must not hide the known run failure. *)
 fun fetch_failed_run remote dir (run : run) log_sha256 =
-  ignore (with_run_outputs dir run (fn tmp =>
+  ignore (fetch_run_outputs dir run (fn tmp =>
     let
       val log = Path.concat (tmp, "LOG")
       val _ =

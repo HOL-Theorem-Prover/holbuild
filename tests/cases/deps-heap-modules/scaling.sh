@@ -5,8 +5,11 @@ trace_action() {
   shift 3
   # The primer can reuse a stamp even if its roots have changed.
   rm -f "$cache/locks/worker-cache-cap-v3.state"
+  mkdir -p "$cache/checkpoint-store"
+  touch "$cache/checkpoint-store/orphan.lease"
   HOLBUILD_CACHE=$cache "$HOLBUILD_BIN" exec-action --sweep-only --cache-limit-gb 1000 \
     > "$tmpdir/$name.primer" 2>&1 || { cat "$tmpdir/$name.primer" >&2; return 2; }
+  require_no_file "$cache/checkpoint-store/orphan.lease"
   HOLBUILD_CACHE=$cache strace -f -ff -qq -ttt -s 0 -y \
     -e trace=open,openat,openat2,getdents64,rename,renameat,renameat2,link,linkat,execve -o "$tmpdir/$name.trace" \
     "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --remote-cache "$remote_url" exec-action "$spec" \

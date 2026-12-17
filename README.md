@@ -712,12 +712,13 @@ holbuild build MyTheory
 holbuild --offline build MyTheory
 ```
 
-A dependency whose shared checkout is missing fails before checkout or fetch,
-even if its commit is in a local bare mirror; one already in the cache is
-linked as usual. Holbuild 0.14.75 names shared checkouts differently from
-earlier releases, so a project prepared with one of those needs one more run
-with offline mode unset. A missing or invalid HOL
-toolchain also fails before restore or replacement. The error names what needs
+A pinned shared checkout can be linked into a fresh project offline. A
+dependency with generators gets a writable private copy from that checkout.
+Existing private checkouts at the pinned revision also work offline. A bare
+mirror alone cannot materialize a missing checkout offline. Holbuild 0.14.75
+names shared checkouts differently from earlier releases, so a project
+prepared with one of those needs one more run with offline mode unset. A missing
+or invalid HOL toolchain also fails before restore or replacement. The error names what needs
 preparing; rerun without `--offline` and with `HOLBUILD_OFFLINE` unset. Valid
 local toolchains can regenerate analyser and source metadata offline.
 Local artifact caching stays enabled, including reads and writes.
@@ -959,9 +960,12 @@ generator layers. `holbuild context` reports canonical IDs for the package and
 independently reusable policy layers; TOML formatting and table order do not
 affect these IDs. It also reports typed package provenance: authoritative source
 snapshot, definition and retrieval origins, logical/source roots, and implicit
-HOL toolchain origin. Retrieval and materialization paths are excluded from
-semantic package identities. Package declarations are resolved into one typed
-project graph per kernel variant; context, source discovery, watching, and HOL
+HOL toolchain origin. For Git-retrieved dependencies it prints
+`package-cache-checkout: <name> <path>` with the absolute path reserved for
+the shared checkout, including when the project uses a private copy or the
+cache entry has been collected. Retrieval and materialization paths are
+excluded from semantic package identities. Package declarations are resolved into
+one typed project graph per kernel variant; context, source discovery, watching, and HOL
 selection reuse its stable package instances rather than reparsing manifests.
 Commands that need sources then run an explicit impure generator-preparation
 phase before read-only source discovery; metadata-only context does not execute
@@ -1662,7 +1666,7 @@ summary of failures.
 Important paths:
 
 ```text
-.holbuild/src/<package>               # dependency source checkouts (links into git/checkouts)
+.holbuild/src/<package>               # dependency source checkouts (shared links or private trees)
 .holbuild/packages/<package>          # package build artefacts
 .holbuild/plan/<fingerprint>          # plan records
 .holbuild/resubmit/<fingerprint>-<identity>  # re-submit records
@@ -2130,7 +2134,7 @@ outputs (see "Running scripts on remote workers").
 
 ```sh
 holbuild --remote-cache https://cache.example.org run-action --export-only \
-  --script run.sml [--support F]... [--load L]... --output N... \
+  --script run.sml [--support F]... [--load L]... [--input SHA256|RUN_KEY:OUTPUT]... --output N... \
   [--option timeout=SECONDS] TARGET...
 ```
 
@@ -2167,6 +2171,7 @@ context=<package>:<logical>@<input_key>   (or context=HOL:<logical>)
 context-input-layout=package-v1          (only contexts declaring extra inputs)
 script=<sha256>
 support=<relpath>@<sha256>                  (sorted)
+run-input=<sha256 or run_key:output>        (one per --input, in order)
 load=<package>:<logical>@<input_key>        (a project library; in order)
 load=<name>                                 (a toolchain or hol package library)
 output=<name>                               (sorted)
@@ -3105,6 +3110,7 @@ writes:
 holbuild --remote-cache https://cache.example.org run-action \
   --remote-exec https://exec.example.org [--remote-only] --outputs-dir out \
   [--profile P] --script run.sml [--support F]... [--load L]... [--stage T]... \
+  [--input SHA256|RUN_KEY:OUTPUT]... [--prefer-host HOST] \
   (--output N... | --streams) [--option timeout=SECONDS] [--closure] \
   [--held FILE] [--priority N] TARGET...
 ```
@@ -3112,6 +3118,20 @@ holbuild --remote-cache https://cache.example.org run-action \
 The project write lock covers planning, cache checks, and spec export. It
 is released before submitting or following the batch and fetching outputs,
 so another command can build the same project while the remote run is in flight.
+
+Use `--input SHA256` for a cached blob or `--input RUN_KEY:OUTPUT` for a
+named output from an earlier run. The run key includes the references in
+argument order and can be computed before the outputs exist. The script
+reads them as files `1`, `2`, and so on in `HOLBUILD_RUN_INPUT_DIR`.
+The coordinator waits for named producers and joins concurrent submissions
+of the same output-producing run. Both waits happen before taking a worker
+slot. `--prefer-host` gives the named worker host a short head start to
+claim the run. Another host fetches its inputs by hash.
+
+Without a coordinator, `run-action` uses the same keys and script runner
+with the local cache. Concurrent local submissions sharing that cache
+join through a per-key lock. Local inputs must already be cached or have
+a producer holding the lock.
 
 Contexts reuse artifacts built with any proof-step timeout, including
 `build --skip-proof-steps`, in remote, fetch-only and export-only modes.
@@ -3135,7 +3155,7 @@ output names, so the same run is done once. The command:
 4. Submits them as one batch with `POST URL/v1/batches?class=run` (and
    `&profile=P` with `--profile`, the coordinator's memory profile), and
    follows its events, printing each run's state as it changes, as
-   `build --remote-exec` does. A run batch has no edges, and an action that
+   `build --remote-exec` does. A run batch has no intra-batch edges, and an action that
    fails fails only itself.
 5. Fetches each `done` or `cached` run's entry and outputs into
    `D/<package>/<theory>/` (`D/HOL/<theory>/` for a toolchain theory),
@@ -3178,11 +3198,10 @@ theory whose closure is unavailable is omitted and reported on stderr. If a
 staged input disappears after planning, the command exits 75. `--priority N`
 sets the batch's coordinator priority.
 
-`--fetch-only` fetches what the remote cache already holds and prints
+`--fetch-only` fetches what the configured remote cache already holds or
+copies results from the local cache. It prints
 `cached` or `missing` for each run, without exporting, publishing or
-submitting anything, so it needs no `--remote-exec`. Runs never execute
-locally: without `--remote-exec` or one of `--fetch-only` and
-`--export-only`, the command is a usage error.
+submitting anything, so it needs no `--remote-exec`.
 
 `--held FILE` names run keys, one per line, whose outputs the caller already
 has, such as a cache of earlier fetches: those runs print `held` and are

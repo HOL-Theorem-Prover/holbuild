@@ -561,7 +561,9 @@ fun run_once mode tc cli_jobs prepared
       | RunAction (HolbuildCliRunAction.Export request) =>
           with_build_lock "run-action" (HolbuildCliRunAction.export tc project jobs planned_runs request)
       | RunAction (HolbuildCliRunAction.Remote request) =>
-          HolbuildCliRunAction.remote tc project jobs planned_runs (with_build_lock "run-action") request
+          if HolbuildCliRunAction.uses_coordinator_or_remote_cache request then
+            HolbuildCliRunAction.remote tc project jobs planned_runs (with_build_lock "run-action") request
+          else HolbuildCliRunAction.run_local tc project planned_runs (with_build_lock "run-action") request
       | BuildTargets =>
           with_build_lock (if dry_run then "dry-run" else "build")
             (if dry_run then describe_dry_run else execute_build)

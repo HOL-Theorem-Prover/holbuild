@@ -370,7 +370,7 @@ fun remote_check tc {project, index, components, logical_names = _} cli_jobs {ur
              {request = Client.fingerprint_request
                 {script = script, supports = supports, loads = loads, targets = Base.unique_strings targets,
                  start = start, streams = streams},
-              url = SOME url, fetch_only = false, outputs_dir = dir, profile = NONE, held = [], priority = priority}
+              url = SOME url, fetch_only = false, outputs_dir = dir, profile = NONE, held = [], preferred_host = NONE, priority = priority}
           in
             write_script streams;
             HolbuildStatus.set_verbosity HolbuildStatus.Quiet;

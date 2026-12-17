@@ -22,6 +22,7 @@ __all__ = [
     "PROCESS_STOP_GRACE_SECONDS",
     "ProofSource",
     "Result",
+    "RunOutput",
     "SHA256",
     "WorkerKind",
     "parse_batch",
@@ -34,6 +35,7 @@ WorkerKind = Literal["ordinary", "check"]
 # Where the HOL run an action last started got its dependencies.
 DepsHeap = Literal["remote", "staged", "local", "cold", "unknown"]
 
+_OUTPUT_NAME = re.compile(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]*")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 INLINE_MAX_BYTES = 64 * 1024
 INLINE_MAX_BLOBS = 4
@@ -130,11 +132,22 @@ class AheadParent:
     spec_sha256: str
 
 
+@dataclass(frozen=True)
+class RunOutput:
+    key: str
+    output: str
+
+    def __post_init__(self) -> None:
+        _expect(SHA256, self.key, "producer key")
+        _expect(_OUTPUT_NAME, self.output, "producer output")
+
+
 @dataclass
 class Batch:
     actions: list[BatchAction] = field(default_factory=list)
     edges: list[tuple[str, str]] = field(default_factory=list)  # (input_key, parent input_key)
     inline: list[InlineBlob] = field(default_factory=list)
+    run_inputs: list[RunOutput] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -242,12 +255,16 @@ def parse_batch(text: str) -> Batch:
                 )
             case ["edge", input_key, parent]:
                 batch.edges.append((input_key, parent))
+            case ["run-input", key, name]:
+                batch.run_inputs.append(RunOutput(key, name))
             case ["inline", sha256, content]:
                 batch.inline.append(_inline_blob(sha256, content, batch.inline))
             case _:
                 raise FormatError(f"bad batch line: {line!r}")
     if batch.inline and len(batch.actions) != 1:
         raise FormatError("inline files ride only with a batch of one action")
+    if any(output.key in keys for output in batch.run_inputs):
+        raise FormatError("a run batch cannot consume its own outputs")
     _check_edges(batch.edges, keys)
     return batch
 

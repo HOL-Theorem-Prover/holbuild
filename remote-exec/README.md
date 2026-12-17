@@ -485,8 +485,13 @@ A batch has one class: `build` (the default) or `run`, selected with
 `POST /v1/batches?class=run`. Run actions execute submitted scripts in cached
 HOL contexts through the same worker protocol. The coordinator stores the
 class on every action and treats its `input_key` as opaque.
-Run batches contain independent actions and accept no dependency edges;
-submitting a run batch with an `edge` returns 400.
+Run batches accept no intra-batch dependency edges. A `run-input KEY OUTPUT`
+line names a cached producer output that every action in the batch needs.
+The coordinator waits for an in-flight producer before it makes dependent
+actions ready. With `join=true`, actions sharing a key with an in-flight
+run join its result without taking a lease. With `preferred_host=HOST`,
+the coordinator gives that host a short window to claim a ready run.
+These options preserve the run class and slot limits.
 
 Each `action` line is one theory to build or one script to run; each `edge`
 says a theory needs another theory of the same batch first. Parents that were already cached at

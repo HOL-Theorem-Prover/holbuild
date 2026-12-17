@@ -43,6 +43,8 @@ per line.
   its arguments blob. Each `module` and `data` line contains `SHA256 NAME`.
   Use `producer-module=KEY OUTPUT NAME` or `producer-data=KEY OUTPUT NAME`
   to supply the SHA-256 producer key, its output name, and the file name.
+  The coordinator waits for an in-flight producer and reads its cached
+  manifest before admitting the call. It sends the worker the output hash.
   Workers that support explicit loads can receive repeated `load=MODULE`
   lines in load order. The coordinator forwards these lines unchanged.
 - `cores` defaults to one. `limits` is the solver's limit text. `wall`
@@ -53,7 +55,7 @@ The request's file and dependency digests must match the marked build's
 record for the source attempt. A mismatch or missing record returns HTTP 409
 with `detail: "stale_handle"`. The coordinator checks the record again before
 it grants the work. The worker checks the actual point state before it starts the solver.
-Replay and producer references require workers that implement those operations.
+Replay requires a worker that implements the replay operation.
 
 ## Follow, cancel and collect
 

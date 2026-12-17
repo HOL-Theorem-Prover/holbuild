@@ -125,12 +125,12 @@ c_action_spec=$(action_field "$tmpdir/batch.txt" spec:CTheory 4)
 [[ -n "$c_action_spec" ]] || { cat "$tmpdir/batch.txt" >&2; exit 1; }
 cp "$project/.holbuild/action-specs/$c_action_spec" "$tmpdir/c-action-spec"
 
-# Without --export-only, a run needs a coordinator: runs never execute here.
+# An executing run needs an output directory.
 if exec_action_client run-action --script "$runner/run.sml" --output o spec:CTheory > "$tmpdir/no-export.out" 2> "$tmpdir/no-export.err"; then
-  echo "run-action without --export-only or --remote-exec succeeded" >&2
+  echo "run-action without --outputs-dir succeeded" >&2
   exit 1
 fi
-require_grep 'pass --remote-exec URL' "$tmpdir/no-export.err"
+require_grep 'run-action needs --outputs-dir' "$tmpdir/no-export.err"
 require_grep 'usage: holbuild run-action' "$tmpdir/no-export.err"
 exec_action_client run-action --help > "$tmpdir/help.out"
 require_grep 'run-action --export-only --script S' "$tmpdir/help.out"

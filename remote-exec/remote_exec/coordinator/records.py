@@ -74,6 +74,10 @@ action_remaining = sa.column("remaining_deps", integer)
 action_theory = sa.column("theory", string)
 action_tier = sa.column("tier", string)
 action_display_timings = sa.column("display_timings", JSONB())
+action_failure = sa.column("last_failure", string)
+action_failure_detail = sa.column("failure_detail", string)
+action_log = sa.column("log_sha256", string)
+action_display_log = sa.column("display_log", sa.LargeBinary())
 actions = sa.table(
     "actions",
     action_batch,
@@ -92,6 +96,10 @@ actions = sa.table(
     action_last_claimed,
     action_finished,
     action_display_timings,
+    action_failure,
+    action_failure_detail,
+    action_log,
+    action_display_log,
     sa.column("worker", string),
     action_descendants,
 )
@@ -445,6 +453,8 @@ class ClaimCandidate(BaseModel):
     spec_sha256: str
     check_mark: str | None
     check_last_claimed_at: datetime | None
+    ready_at: datetime | None = None
+    preferred_host: str | None = None
     running: int
     last_claimed_at: datetime | None
     created_at: datetime

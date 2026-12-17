@@ -101,8 +101,8 @@ fun command name : command =
         {flags = ["--remote-only", "--closure", "--fetch-only", "--export-only", "--streams"],
          valued = [("--stage", Theories), ("--priority", Nothing)] @ remote_valued @
                   map (fn option => (option, Nothing))
-                    ["--outputs-dir", "--profile", "--script", "--support", "--load", "--output", "--option",
-                     "--held"],
+                    ["--outputs-dir", "--profile", "--script", "--support", "--input", "--load",
+                     "--output", "--option", "--held", "--prefer-host"],
          operands = Theories}
     | _ => {flags = [], valued = [], operands = Nothing}
 

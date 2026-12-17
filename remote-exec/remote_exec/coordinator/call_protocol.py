@@ -8,7 +8,7 @@ from uuid import UUID
 from pydantic import Base64Encoder, BaseModel, EncodedBytes, Field, model_validator
 
 from remote_exec.call_work import FinishOutcome, FrameKind
-from remote_exec.formats import MAX_PG_INT, SHA256
+from remote_exec.formats import MAX_PG_INT, SHA256, RunOutput
 
 __all__ = [
     "BatchState",
@@ -82,15 +82,29 @@ class _Handle(_Identity):
         return super().matches(source, deps) and self.family == "probe-" + sha256(family.encode()).hexdigest()
 
 
+_FileName = Annotated[str, Field(pattern=r"^[^/\s]+$")]
+
+
 class _Blob(BaseModel):
     sha256: Digest
-    name: Annotated[str, Field(pattern=r"^[^/\s]+$")]
+    name: _FileName
 
 
-class _ProducedBlob(BaseModel):
-    producer: Digest
-    output: Annotated[str, Field(min_length=1)]
-    name: Annotated[str, Field(pattern=r"^[^/\s]+$")]
+class _ProducerFile(BaseModel):
+    output: RunOutput
+    name: _FileName
+    line: int
+    kind: Literal["module", "data"]
+
+    @classmethod
+    def parse(cls, line: int, key: str, value: str) -> "_ProducerFile":
+        run, output, name = value.split()
+        return cls(
+            output=RunOutput(run, output),
+            name=name,
+            line=line,
+            kind="module" if key == "producer-module" else "data",
+        )
 
 
 class _Fields(BaseModel):
@@ -107,6 +121,7 @@ class _Fields(BaseModel):
     arguments: Digest
     cores: _Natural = 1
     wall: _Natural | None = None
+    producers: list[_ProducerFile]
 
     def point(self) -> _Identity:
         if self.handle is not None and self.location is None:
@@ -125,21 +140,28 @@ class _Fields(BaseModel):
 
 def _request_fields(lines: list[str]) -> _Fields:
     scalars: dict[str, str] = {}
-    for line in lines:
+    names = {".", ".."}
+    producers: list[_ProducerFile] = []
+    for index, line in enumerate(lines, start=1):
         key, value = line.split("=", 1)
-        if key in {"module", "data"}:
+        if key in ("producer-module", "producer-data"):
+            producer = _ProducerFile.parse(index, key, value)
+            producers.append(producer)
+            name = producer.name
+        elif key in ("module", "data"):
             digest, name = value.split()
             _Blob(sha256=digest, name=name)
-        elif key in {"producer-module", "producer-data"}:
-            producer, output, name = value.split()
-            _ProducedBlob(producer=producer, output=output, name=name)
-        elif key == "location":
+        elif key == "load":
+            continue
+        elif key == "location" or key not in scalars:
             scalars.setdefault(key, value)
-        elif key != "load":
-            if key in scalars:
-                raise ValueError("duplicate field")
-            scalars[key] = value
-    return _Fields.model_validate(scalars)
+            continue
+        else:
+            raise ValueError("duplicate field")
+        if name in names:
+            raise ValueError("duplicate call file name")
+        names.add(name)
+    return _Fields.model_validate(dict(scalars, producers=producers))
 
 
 class CallRequest(BaseModel):
@@ -149,6 +171,16 @@ class CallRequest(BaseModel):
     deps: Digest
     text: str
     wall_s: _Natural | None
+    producers: list[_ProducerFile]
+
+    def producer_inputs(self) -> list[RunOutput]:
+        return [producer.output for producer in self.producers]
+
+    def resolved_text(self, hashes: list[str]) -> str:
+        lines = self.text.rstrip("\n").split("\n")
+        for producer, digest in zip(self.producers, hashes, strict=True):
+            lines[producer.line] = f"{producer.kind}={digest} {producer.name}"
+        return "\n".join(lines) + "\n"
 
     def validate_identity(self) -> None:
         if not self.identity.matches(self.source, self.deps):
@@ -168,6 +200,7 @@ class CallRequest(BaseModel):
                 deps=fields.deps,
                 text=text,
                 wall_s=fields.wall,
+                producers=fields.producers,
             )
         except ValueError as error:
             raise CallError("invalid_call_request", 422) from error

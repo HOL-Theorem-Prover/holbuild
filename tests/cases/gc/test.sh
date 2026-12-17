@@ -600,21 +600,53 @@ if [[ $(uname -s) == Linux ]]; then
   command -v strace > /dev/null || { echo "strace is required" >&2; exit 1; }
   for size in 20 2000; do
     lease_cache=$tmpdir/lease-cache-$size
-    store=$lease_cache/checkpoint-store
-    mkdir -p "$store"/{first,second}
-    touch -d '2 days ago' "$store"/{first,second}
-    python3 - "$store" "$size" <<'PYSEED'
+    python3 - "$HOLBUILD_BIN" "$lease_cache" "$size" <<'PYLEASE'
+from contextlib import ExitStack
+import fcntl
+import os
 from pathlib import Path
+import subprocess
 import sys
 
-store = Path(sys.argv[1])
-for n in range(int(sys.argv[2])):
-    (store / f"unused-{n}.lease").touch()
-PYSEED
-    strace -f -qq -s 0 -y -e trace=%file -o "$tmpdir/lease-$size.trace" \
-      "$HOLBUILD_BIN" --cache-dir "$lease_cache" gc --cache-only --retention-days 1 \
-      > "$tmpdir/lease-$size.log" 2>&1
-    require_grep '^checkpoint store gc: removed families=2$' "$tmpdir/lease-$size.log"
-    require_no_grep 'stat[^[:space:]]*(.*unused-[0-9][0-9]*\.lease"' "$tmpdir/lease-$size.trace"
+exe, cache_path, count = sys.argv[1:]
+cache = Path(cache_path)
+store = cache / "checkpoint-store"
+checked = store / "checked-index.lease"
+checked.mkdir(parents=True)
+live = [store / f"kept-{n}" for n in range(int(count))] + [checked / "checked-live"]
+expired = [store / "first", store / "second", checked / "checked-old"]
+for family in live + expired:
+    family.mkdir()
+    family.with_suffix(".lease").touch()
+generation = "012345678901234567890123"
+(expired[-1] / "current").write_text(f"holbuild-checked-index\nrun={generation}\n")
+for family in expired:
+    os.utime(family, (1, 1))
+fence = expired[-1].with_suffix(".generation")
+
+directories = (store, checked)
+orphans = [directory / "orphan.lease" for directory in directories]
+held = [directory / "held.lease" for directory in directories]
+for orphan in orphans:
+    orphan.touch()
+live_leases = {family.with_suffix(".lease") for family in live}
+command = [exe, "--cache-dir", cache_path, "gc", "--cache-only", "--retention-days", "1"]
+with ExitStack() as locks:
+    for path in held:
+        fcntl.lockf(locks.enter_context(path.open("w+b")), fcntl.LOCK_SH)
+    trace = cache.with_suffix(".trace")
+    result = subprocess.run(["strace", "-f", "-qq", "-s", "0", "-y", "-e", "trace=%file",
+                             "-o", str(trace), *command], capture_output=True, text=True)
+    assert result.returncode == 0, result
+    assert "checkpoint store gc: removed families=3" in result.stderr.splitlines(), result
+    assert not any(path.exists() for path in expired + orphans + [p.with_suffix(".lease") for p in expired])
+    assert all(path.is_file() for path in live_leases.union(held))
+    assert checked.is_dir() and fence.read_text() == generation
+
+subprocess.run(command, check=True)
+assert {p for directory in directories for p in directory.glob("*.lease") if p.is_file()} == live_leases
+assert checked.is_dir() and fence.read_text() == generation
+PYLEASE
+    require_no_grep 'stat[^[:space:]]*(.*\(kept-[0-9][0-9]*\|checked-live\)\.lease"' "$lease_cache.trace"
   done
 fi

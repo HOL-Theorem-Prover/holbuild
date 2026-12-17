@@ -36,6 +36,7 @@ from .database import BatchTurns, probe_connection
 from .holds import LOCALITY_HOLD_SECONDS, Holds
 from .hosts import HostLease, HostTracker
 from .models import HostReport, QueueCounts, ReadyCheck, Settings
+from .producers import ProducerUnavailable, RunProducers
 
 __all__ = ["CALL_ACTION", "CallCoordinator", "CallMetrics"]
 
@@ -57,6 +58,8 @@ class _Control(BaseModel):
     target: str | None
     latest: UUID | None = None
     pending: bool = True
+    producer_wait: bool = False
+    resolved_sha: str | None = None
     refused: bool = False
     released: bool = False
     cancel_requested: bool = False
@@ -86,6 +89,10 @@ class _Call(_Status):
     call_id: UUID
     ready_at: datetime
     request_sha: str
+
+    @property
+    def claimable(self) -> bool:
+        return self.state == "running" and self.control.pending and not self.control.producer_wait
 
     def join(self, digest: str) -> CallId:
         if self.request_sha != digest:
@@ -297,6 +304,7 @@ class CallCoordinator:
         room_released: Callable[[UUID, bool], None],
         rollback_grant: Callable[[UUID], None],
         ordinary_allowed: Callable[[r.ClaimReading, int], bool],
+        producers: RunProducers,
     ) -> None:
         self._engine = engine
         self._settings = settings
@@ -307,6 +315,7 @@ class CallCoordinator:
         self._room_released = room_released
         self._rollback_grant = rollback_grant
         self._ordinary_allowed = ordinary_allowed
+        self._producers = producers
         self._notifications = _Notifications(engine)
         self._stale_submissions = 0
 
@@ -328,6 +337,7 @@ class CallCoordinator:
         call_id = uuid5(_NAMESPACE, request.invocation)
         body = request.text.encode()
         digest = sha256(body).hexdigest()
+        producer_wait = bool(request.producer_inputs())
         async with self._turns.enter(call_id), self._engine.begin() as conn:
             if (existing := await self._read(conn, call_id)) is not None:
                 return existing.join(digest)
@@ -354,10 +364,54 @@ class CallCoordinator:
                 return existing.join(digest)
             await conn.execute(q.PUT_REQUEST, vars(_RequestWrite(call_id, digest, body)))
             # A waiting carrier supplies the lease foreign key. It has no release edge or ordinary claim.
-            control = _Control(target=anchor.host).model_dump_json()
+            control = _Control(target=anchor.host, producer_wait=producer_wait).model_dump_json()
             await conn.execute(q.CREATE_CARRIER, vars(_CarrierWrite(call_id, digest, control)))
-            await conn.execute(q.NOTIFY_READY)
+            if not producer_wait:
+                await conn.execute(q.NOTIFY_READY)
+        if producer_wait:
+            await self.release_producers(call_id)
         return CallId(call_id=call_id)
+
+    async def release_producers(self, call_id: UUID | None = None) -> None:
+        query = q.PRODUCER_WAITERS if call_id is None else q.PRODUCER_WAITERS.where(r.batch_id == call_id)
+        async with self._engine.connect() as conn:
+            waiting = _ids.validate_python(list((await conn.scalars(query)).all()))
+        for key in waiting:
+            await self._resolve_producers(key)
+
+    async def _resolve_producers(self, call_id: UUID) -> None:
+        async with self._engine.connect() as conn:
+            call = await self._read(conn, call_id)
+            if call is None or call.state != "running" or not call.control.producer_wait:
+                return
+            request = await self._request(conn, call)
+        try:
+            digests = await self._producers.resolve(request.producer_inputs())
+        except ProducerUnavailable:
+            async with self._turns.enter(call_id), self._engine.begin() as conn:
+                call = await self._read(conn, call_id, lock=True)
+                if call is not None and call.state == "running" and call.control.producer_wait:
+                    await self._end(conn, call, "failed", "unavailable")
+            return
+        if digests is None:
+            return
+        body = request.resolved_text(digests).encode()
+        digest = sha256(body).hexdigest()
+        async with self._turns.enter(call_id), self._engine.begin() as conn:
+            call = await self._read(conn, call_id, lock=True)
+            if call is None or call.state != "running" or not call.control.producer_wait:
+                return
+            await conn.execute(q.PUT_REQUEST, vars(_RequestWrite(call_id, digest, body)))
+            call.control.producer_wait = False
+            call.control.resolved_sha = digest
+            await self._save(conn, call, reset_hold=True)
+            await conn.execute(q.NOTIFY_READY)
+
+    @staticmethod
+    async def _request(conn: AsyncConnection, call: _Call) -> CallRequest:
+        digest = call.control.resolved_sha or call.request_sha
+        body = _bytes.validate_python(await conn.scalar(q.READ_REQUEST, vars(_RequestKey(call.call_id, digest))))
+        return CallRequest.parse(body.decode())
 
     @staticmethod
     async def record_source(
@@ -453,7 +507,7 @@ class CallCoordinator:
         disconnected: Callable[[], Awaitable[bool]],
     ) -> CallClaim | None:
         call = await self._read(conn, call_id, lock=True)
-        if call is None or call.state != "running" or not call.control.pending or await disconnected():
+        if call is None or not call.claimable or await disconnected():
             return None
         host = report.id
         if not self._worker_available(host, worker, kind):
@@ -466,8 +520,7 @@ class CallCoordinator:
             return None
         if not await self._offered(conn, call, report, kind, now):
             return None
-        body = _bytes.validate_python(await conn.scalar(q.READ_REQUEST, vars(_RequestKey(call_id, call.request_sha))))
-        request = CallRequest.parse(body.decode())
+        request = await self._request(conn, call)
         try:
             anchor = await self._anchor(conn, request)
         except CallError:
