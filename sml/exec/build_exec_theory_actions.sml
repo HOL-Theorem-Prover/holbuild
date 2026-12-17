@@ -860,7 +860,7 @@ fun cheated_failure_lines path =
                 val line0 = if String.isSuffix "\n" raw then String.substring (raw, 0, size raw - 1) else raw
                 val line = strip_cr line0
               in
-                if String.isPrefix "holbuild cheated-failure " line then
+                if String.isPrefix "holbuild cheated-failure" line then
                   if valid_cheated_failure_line line then loop (line :: acc)
                   else raise Base.Error ("malformed holbuild cheated-failure line: " ^ line)
                 else loop acc
@@ -1081,22 +1081,35 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
       ignore (TheoryCache.finalize_current_log build_log (SOME (Storage.current_build_log log_dir)))
     (* Stores the states the build saved, then prints its probe-point handles
        and ends the build's log with them. *)
+    fun cheated_build_lines () =
+      if ProofSetup.cheat_failures_enabled policy andalso Storage.file_exists build_log
+      then cheated_failure_lines build_log
+      else []
     fun store_probe_points () =
       if not (ProofSetup.probe_points_enabled policy) then ()
       else
         let
-          val _ = if Storage.file_exists (Path.concat (probe_points_dir, Base.probe_failed_file))
-                  then raise Base.Error "the build could not record or save a probe point" else ()
+          val cheated = cheated_build_lines ()
           val handles_path = Path.concat (probe_points_dir, Base.probe_handles_file)
-          val handles =
-            (let val handles = if Storage.file_exists handles_path then Base.probe_handles (Base.read_text handles_path) else []
-             in publish_probe_points probe_store family probe_points_dir; handles end
-             handle e => raise Base.Error ("could not store probe points: " ^ General.exnMessage e))
         in
-          Base.remove_file handles_path;
-          List.app (fn line => HolbuildStatus.message_stdout (line ^ "\n")) handles;
-          let val out = TextIO.openAppend build_log
-          in (HolbuildBoundedOutput.text (out, Base.probe_block handles); TextIO.closeOut out; refresh_current_log ()) end
+          if not (null cheated) then
+            ((Base.remove_file handles_path handle _ => ());
+             (Base.remove_tree probe_points_dir handle _ => ());
+             (Base.remove_tree (Path.concat (probe_store, family)) handle _ => ()))
+          else
+            let
+              val _ = if Storage.file_exists (Path.concat (probe_points_dir, Base.probe_failed_file))
+                      then raise Base.Error "the build could not record or save a probe point" else ()
+              val handles =
+                (let val handles = if Storage.file_exists handles_path then Base.probe_handles (Base.read_text handles_path) else []
+                 in publish_probe_points probe_store family probe_points_dir; handles end
+                 handle e => raise Base.Error ("could not store probe points: " ^ General.exnMessage e))
+            in
+              Base.remove_file handles_path;
+              List.app (fn line => HolbuildStatus.message_stdout (line ^ "\n")) handles;
+              let val out = TextIO.openAppend build_log
+              in (HolbuildBoundedOutput.text (out, Base.probe_block handles); TextIO.closeOut out; refresh_current_log ()) end
+            end
         end
     fun finish_probe_points () = store_probe_points () handle e => (Base.probe_storage_failed := true; raise e)
     fun describe_failure msg =

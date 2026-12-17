@@ -37,6 +37,7 @@ val theory_epoch_ref = ref 0
 val theorem_epoch_ref = ref 0
 val theorem_cheated_ref = ref false
 val cheated_theory_ref = ref false
+fun cheated_theory () = !cheated_theory_ref
 val theorem_info_ref = ref NONE : (string * string * string * string * string * string * string * (string * string list) list * int * int) option ref
 val context_info_ref = ref NONE : (string * string * int) option ref
 val termination_completion_ref =
@@ -1351,7 +1352,8 @@ fun active_focus_snapshot label =
    the statement and what the state itself stands at, which is the point's own
    unless a timeout's outer combinator saves it. *)
 fun probe_point kind path span note saved count goals =
-  case !theorem_info_ref of
+  if !cheated_theory_ref then ()
+  else case !theorem_info_ref of
       NONE => ()
     | SOME (_, name, _, _, _, _, _, _, depth, start) =>
         let
@@ -3186,6 +3188,7 @@ fun install ({checkpoint_enabled, context_checkpoints, share_failed_prefix, chea
    share_failed_prefix_ref := share_failed_prefix;
    cheat_failures_ref := cheat_failures;
    cheated_theory_ref := false;
+   theorem_cheated_ref := false;
    tactic_timeout_ref := tactic_timeout;
    heavy_tactic_timeout_ref := heavy_tactic_timeout;
    tactic_timeout_marker_ref := timeout_marker;

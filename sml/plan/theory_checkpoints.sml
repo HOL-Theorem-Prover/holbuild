@@ -113,6 +113,10 @@ fun save_declaration_context_line timed ({safe_name, context_path, context_ok, .
          ", default_share = false, path = ", HolbuildToolchain.sml_string context_path,
          ", ok_text = ", HolbuildToolchain.sml_string context_ok,
          ", depth = HolbuildRuntime.save_hierarchy_depth ()}"]
+    val save =
+      if timed then
+        "if HolbuildProofRuntime.cheated_theory () then () else (" ^ save ^ ")"
+      else save
   in
     if timed then "\nval _ = HolbuildProofRuntime.timed_hol_phase \"holsave\" (fn () => " ^ save ^ ");\n"
     else "\nval _ = " ^ save ^ ";\n"
