@@ -21,6 +21,7 @@ from sqlalchemy.engine import AdaptedConnection, Connection, ExecutionContext
 from sqlalchemy.engine.interfaces import DBAPICursor
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 from starlette.requests import Request
+from starlette.types import Message, Receive, Scope, Send
 
 from remote_exec import app as app_module
 from remote_exec import coordinator as coordinator_module
@@ -3194,18 +3195,21 @@ def memory_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
 
 
 @pytest.mark.parametrize(
-    ("second", "withheld"),
+    ("second", "matches", "enforce"),
     [
-        ({"memory_cause": "poly-out-of-store", "max_heap_mb": "12000"}, True),
-        # Not the same evidence, cap or state: the retry may go otherwise.
-        ({"memory_cause": "kernel-oom", "max_heap_mb": "12000"}, False),
-        ({"memory_cause": "poly-out-of-store", "max_heap_mb": "8000"}, False),
-        ({"memory_cause": "poly-out-of-store", "max_heap_mb": "12000", "phase_ms": "resfpn:1,resstepn:40"}, False),
-        ({"memory_cause": "poly-out-of-store", "max_heap_mb": "12000", "phase_ms": "pubckptn:2"}, False),
+        ({"memory_cause": "poly-out-of-store", "max_heap_mb": "12000"}, True, True),
+        ({"memory_cause": "poly-out-of-store", "max_heap_mb": "12000"}, True, False),
+        ({"memory_cause": "kernel-oom", "max_heap_mb": "12000"}, False, True),
+        ({"memory_cause": "both", "max_heap_mb": "12000"}, False, True),
+        ({"memory_cause": "sigkill-unknown", "max_heap_mb": "12000"}, False, True),
+        ({"memory_cause": "poly-out-of-store", "max_heap_mb": "8000"}, False, True),
+        ({"memory_cause": "poly-out-of-store", "max_heap_mb": "12000", "phase_ms": "resdepsn:1"}, False, True),
+        ({"memory_cause": "poly-out-of-store", "max_heap_mb": "12000", "phase_ms": "pubckptn:2"}, False, True),
     ],
 )
-async def test_a_retry_after_two_like_out_of_store_failures_is_only_logged_as_one_to_withhold(
-    http: httpx.AsyncClient, caplog: pytest.LogCaptureFixture, second: dict[str, str], withheld: bool
+async def test_memory_retry_cutoff_matches_shadow_even_on_another_coordinator(
+    http: httpx.AsyncClient, coordinator: Coordinator, caplog: pytest.LogCaptureFixture,
+    second: dict[str, str], matches: bool, enforce: bool,
 ) -> None:
     caplog.set_level(logging.INFO, logger="uvicorn.memory")
     batch_id = await submit(http, ["a"])
@@ -3213,19 +3217,32 @@ async def test_a_retry_after_two_like_out_of_store_failures_is_only_logged_as_on
     first = result("a", "failed", "memory", memory_cause="poly-out-of-store", max_heap_mb="12000")
     assert (await complete(http, token, first)).status_code == 200
     token = await claim_named(http, "a", "high")
-    assert (await complete(http, token, result("a", "failed", "memory", **second))).status_code == 200
+    settings = coordinator.settings.model_copy(update={"withhold_memory_retries": enforce})
+    other = Coordinator(coordinator.engine, coordinator.cache, settings)
+    async with httpx.AsyncClient(
+        base_url="http://coordinator.test", transport=Settled(create_app(other, settings), other)
+    ) as second_http:
+        assert (await complete(second_http, token, result("a", "failed", "memory", **second))).status_code == 200
+    await other.released()
 
     # A retry that fails for memory again has its outcome logged too.
     assert f"memory retry outcome batch={batch_id} theory=pkg:a attempt=2 after=1 status=failed failure=memory" in (
         memory_lines(caplog)
     )
-    shadow = [line for line in memory_lines(caplog) if line.startswith("memory shadow would-withhold")]
-    assert shadow == (
-        [f"memory shadow would-withhold batch={batch_id} theory=pkg:a attempt=3 max_heap_mb=12000 resumed=0,0,0,0,0 "
-         "withheld=1"]
-        if withheld else []
-    )
-    # Every retry still runs.
+    if matches and enforce:
+        assert await claim(http, "high") is None
+        response = await http.get(f"/v1/batches/{batch_id}/events", headers=CLIENT)
+        action, terminal = (json.loads(line) for line in response.text.splitlines() if line)
+        assert action["state"] == "failed"
+        assert action["attempts"] == 2
+        assert action["last_failure"] == "memory"
+        assert "retry withheld" in action["failure_detail"]
+        assert "12000 MiB" in action["failure_detail"]
+        assert terminal["failure"] == "pkg:a: memory: " + action["failure_detail"]
+        assert any("attempt=2/3 retry=0" in line for line in memory_lines(caplog))
+        return
+
+    assert any(line.startswith("memory shadow would-withhold") for line in memory_lines(caplog)) == matches
     assert await states(http, batch_id) == {"a": "ready"}
     await claim_named(http, "a", "high")
 
@@ -4024,6 +4041,61 @@ async def test_events_stream_action_states_then_the_batch(http: httpx.AsyncClien
 
     assert [(e["type"], e["state"]) for e in events] == [("action", "done"), ("batch", "done")]
     assert events[0]["log_sha256"] == "a" * 64
+
+
+async def test_events_describe_the_queued_memory_retry_without_a_host_lease(
+    http: httpx.AsyncClient, coordinator: Coordinator
+) -> None:
+    batch_id = await submit(http, ["a"])
+    token = await claim_named(http, "a")
+    path = f"/v1/batches/{batch_id}/events"
+    app = create_app(coordinator, coordinator.settings)
+    started = asyncio.Event()
+    noticed = asyncio.Event()
+    retry = {"max_attempts": 3, "cause": "kernel-oom", "max_heap_mb": 12000}
+
+    async def observe(scope: Scope, receive: Receive, send: Send) -> None:
+        async def capture(message: Message) -> None:
+            if message["type"] == "http.response.body" and (body := message.get("body", b"")).strip():
+                event = json.loads(body)
+                if event["type"] == "action" and event["state"] == "running":
+                    started.set()
+                if (
+                    event["type"] == "action"
+                    and event["state"] in ("waiting", "ready")
+                    and event.get("memory_retry") == retry
+                ):
+                    noticed.set()
+            await send(message)
+
+        await app(scope, receive, capture)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=observe), base_url="http://coordinator.test"
+    ) as follower:
+        following = asyncio.create_task(follower.get(path, headers=CLIENT))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            record = result("a", "failed", "memory", memory_cause="kernel-oom", max_heap_mb="12000")
+            assert (await complete(http, token, record)).status_code == 200
+            await asyncio.wait_for(noticed.wait(), 5)
+
+            token = await claim_named(http, "a", "high")
+            assert not coordinator.hosts.leases  # no worker reported a host; the database lease is live
+            assert (await complete(http, token, record)).status_code == 200
+            token = await claim_named(http, "a", "high")
+            assert (await complete(http, token, record)).status_code == 200
+            assert (await asyncio.wait_for(following, 5)).status_code == 200
+        finally:
+            following.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await following
+
+        response = await follower.get(path, headers=CLIENT)
+        action, terminal = (json.loads(line) for line in response.text.splitlines() if line)
+        assert action["memory_retry"] is None
+        assert action["last_failure"] == "memory"
+        assert terminal["state"] == "failed"
 
 
 @pytest.mark.parametrize("status", ["built", "cached", "failed"])

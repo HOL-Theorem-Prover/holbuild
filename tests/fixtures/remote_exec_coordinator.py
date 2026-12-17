@@ -255,6 +255,7 @@ class Handler(BaseHTTPRequestHandler):
                     retried = {"type": "action", "input_key": fields[1], "theory": fields[4], "state": "waiting",
                                "tier": "high", "attempts": 1, "last_failure": "memory",
                                "log_sha256": "c" * 64, "failure_detail": "killed by SIGKILL"}
+                    retried.update(json.loads((state / "retried").read_text()))
                     self.wfile.write((json.dumps(retried) + "\n").encode())
                 for _ in range(2):
                     running = {"type": "action", "input_key": fields[1], "theory": fields[4],

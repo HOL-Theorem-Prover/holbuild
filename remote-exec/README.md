@@ -75,12 +75,12 @@ the host (`boot8`) and worker, the age of the host's last report and its availab
 the attempt resumed from (its `resdepsn`, `resctxn`,
 `resfpn`, `resboundary` and `resstepn` phases) and the shared checkpoints it published (`pubckptn`). A retry's result,
 built or failed, memory included, logs a `memory retry outcome` line, as does a lease of it that expires and costs the
-attempt (`failure=lease-expired`); one that costs no attempt (a declined claim, a refunded interruption, an input the
-batch is still to build) leaves that to the next. A `memory shadow would-withhold` line, with a running count, marks a
-retry a rule under trial would withhold: after two attempts in a row that Poly/ML ran out of store under the same cap,
-resuming from the same checkpoint, the second publishing none. It is counted when the retry is queued, so one whose
-batch ends first counts too. The lines only log: the retry runs. The coordinator keeps the last such attempt per action
-in memory, so a restart forgets it.
+attempt (`failure=lease-expired`). Claims that cost no attempt leave the outcome for the next charged attempt.
+After two consecutive Poly/ML out-of-store results at the same cap and resume point, with no checkpoint published
+by the second attempt, the action fails with `memory` and the coordinator logs `memory retry withheld`. The
+previous retry's facts are stored on the action and survive a coordinator restart. To restore shadow-only mode,
+set `REMOTE_EXEC_WITHHOLD_MEMORY_RETRIES=false` and restart the coordinator. A matching retry then runs and logs
+`memory shadow would-withhold`.
 
 Without the image, from this directory: `uv sync`, then `uv run alembic
 upgrade head` and `uv run uvicorn --factory remote_exec.app:app --port 8090`.
@@ -157,6 +157,7 @@ The coordinator reads its settings from the environment:
 | `REMOTE_EXEC_CACHE_URL` | remote cache base URL, for the readiness check of parents' entries; credentials go in its userinfo | required |
 | `REMOTE_EXEC_LEASE_SECONDS` | lease length; a heartbeat renews it | 120 |
 | `REMOTE_EXEC_MAX_ATTEMPTS` | claims of one action before a retryable failure becomes final | 3 |
+| `REMOTE_EXEC_WITHHOLD_MEMORY_RETRIES` | stop identical out-of-store retries after the second failure | true |
 | `REMOTE_EXEC_MAX_INTERRUPTIONS` | `unavailable` results of one action retried without counting the claim; later ones count | 5 |
 | `REMOTE_EXEC_STANDARD_TIER_MB` | peak memory from which a theory goes to the high-memory tier | 16000 |
 | `REMOTE_EXEC_RETENTION_HOURS` | age after which a finished batch is deleted | 168 |
@@ -791,7 +792,7 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
 
   | `failure` | What happens |
   |---|---|
-  | `memory` | on the standard tier, retried on the high-memory tier, unless a worker that also takes high-tier work reported a host OOM (`memory-cause` `kernel-oom` or `sigkill-unknown`), which a neighbour may have caused: then retried on the standard tier; on the high tier, retried there; until the action has been claimed `MAX_ATTEMPTS` times |
+  | `memory` | retried up to `MAX_ATTEMPTS`, subject to the identical out-of-store cutoff above. A standard-tier action retries on the high tier unless a worker that also takes high-tier work reports `kernel-oom` or `sigkill-unknown`. Those failures retry on the standard tier. High-tier actions retry there. |
   | `publish`, `toolchain`, `internal` | retried, until the action has been claimed `MAX_ATTEMPTS` times |
   | `disk` | retried once; a second `disk` in a row, or `MAX_ATTEMPTS` claims, is final |
   | `input-missing` naming a theory of the batch other than the action itself or one that depends on it | that theory is built again and the action waits for it, until the action has been claimed `MAX_ATTEMPTS` times |
@@ -1297,6 +1298,10 @@ nested phase durations. Do not add their totals to obtain elapsed wall time.
   A client detaches by closing the connection and reattaches by opening the
   stream again with the same `batch_id`. A read of the batch that fails while
   the database is out of reach is retried; the stream stays open.
+  An action retrying after a memory failure has a `memory_retry` object in
+  its status and event, with `max_attempts`, `cause` and `max_heap_mb` in MiB.
+  The latter two can be null when the worker did not report them. Older
+  coordinators omit the object.
 - 404 when there is no such batch
 
 `GET /v1/queue`

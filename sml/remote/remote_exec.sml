@@ -357,23 +357,39 @@ fun report_action line (theory, raw_state, failure, detail, attempts, log) =
     val state = if raw_state = SOME "cancelled" andalso
                    String.isPrefix "skipped because of " (Option.getOpt (failure, ""))
                 then "skipped" else Option.getOpt (raw_state, "?")
-    (* A done action's detail says why it has no log, or why its pipelined
-       attempt was given up. *)
+    (* An action back to waiting, ready or running after a failure is
+       being retried: the attempts it has used, its tier, and the log a
+       failed attempt left tell a retry loop from a slow proof. *)
+    val retried = Option.isSome failure andalso (state = "waiting" orelse state = "ready" orelse state = "running")
+    val max_attempts =
+      if retried andalso failure = SOME "memory" then json_int_field "max_attempts" line else NONE
+    val detail =
+      case max_attempts of
+          NONE => detail
+        | SOME _ =>
+            let
+              val cause = case json_string_field "cause" line of
+                              SOME "poly-out-of-store" => "Poly out of heap"
+                            | SOME code => code
+                            | NONE => "unknown cause"
+              val cap = case json_int_field "max_heap_mb" line of
+                            SOME n => " at " ^ LargeInt.toString n ^ " MiB"
+                          | NONE => ", heap cap unknown"
+            in
+              SOME (cause ^ cap ^ (case detail of SOME text => ": " ^ text | NONE => ""))
+            end
     val failure_text =
       case (failure, detail) of
           (SOME f, SOME detail) => " (" ^ f ^ ": " ^ detail ^ ")"
         | (SOME f, NONE) => " (" ^ f ^ ")"
         | (NONE, SOME detail) => " (" ^ detail ^ ")"
         | (NONE, NONE) => ""
-    (* An action back to waiting, ready or running after a failure is
-       being retried: the attempts it has used, its tier, and the log a
-       failed attempt left tell a retry loop from a slow proof. *)
-    val retried = Option.isSome failure andalso (state = "waiting" orelse state = "ready" orelse state = "running")
     val attempt =
       if not retried then ""
       else
         (case attempts of
-             SOME n => ", attempts " ^ LargeInt.toString n
+             SOME n => ", attempts " ^ LargeInt.toString n ^
+                       (case max_attempts of SOME total => " of " ^ LargeInt.toString total | NONE => "")
            | NONE => "") ^
         (case json_string_field "tier" line of SOME tier => ", tier " ^ tier | NONE => "")
     (* A cancelled action's log is the one its worker uploaded as it
