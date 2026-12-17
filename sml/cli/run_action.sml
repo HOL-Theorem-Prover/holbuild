@@ -236,9 +236,10 @@ fun execute report (tc : HolbuildToolchain.t) project jobs planned_runs with_pro
                       stopped := SOME (reason ^ "; " ^ batch ^ " is left running", true)
               end)
       end
-    val _ =
-      if streams then List.app (fn ({name, ...} : Client.run) =>
-        HolbuildBuildExecBase.remove_tree (Client.run_output_dir outputs_dir name)) runs else ()
+    fun clear_streams ({name, ...} : Client.run) =
+      let val path = Client.run_output_dir outputs_dir name
+      in Client.with_run_output_lock (fn () => ()) path (fn () => HolbuildBuildExecBase.remove_tree path) end
+    val _ = if streams then List.app clear_streams runs else ()
     val _ = with_coordinator exported () submit_and_follow
     fun queued failure = !batch_deadline andalso failure <> SOME "deadline"
     fun ended_as ({run_key, ...} : Client.run) =
