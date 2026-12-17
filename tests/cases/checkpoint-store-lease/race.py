@@ -50,6 +50,38 @@ def has_open_inode(process: subprocess.Popen[bytes], fd: int) -> bool:
     return False
 
 
+def check_reclaim(store: Path, sweeper: subprocess.Popen[bytes]) -> None:
+    checked = store / "checked-index.lease"
+    checked.mkdir()
+    generation = checked / "checked-heap.generation"
+    generation.write_text("generation")
+    directory = store / "directory.lease"
+    directory.mkdir()
+    symlink = store / "symlink.lease"
+    symlink.symlink_to(generation)
+    orphan = checked / "checked-orphan.lease"
+    orphan.touch()
+    held = store / "held.lease"
+    with held.open("w+b") as lock:
+        fcntl.lockf(lock, fcntl.LOCK_SH)
+        advance(sweeper)
+        wait_for(sweeper, "orphan sweep", (store.parent / "orphan-sweep").exists)
+        assert not orphan.exists() and held.is_file()
+        assert directory.is_dir() and symlink.is_symlink() and checked.is_dir()
+        assert generation.read_text() == "generation"
+        local = store / "same-process.lease"
+        with local.open("r+b") as probe:
+            try:
+                fcntl.lockf(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                raise AssertionError("the sweeper dropped its own shared lease")
+    advance(sweeper)
+    assert sweeper.wait(timeout=10) == 0
+    assert not held.exists() and not local.exists()
+
+
 def check_race(root: Path) -> None:
     family = root / "checkpoint-store/heap"
     family.mkdir(parents=True)
@@ -81,8 +113,7 @@ def check_race(root: Path) -> None:
             wait_for(sweeper, "shared lease checks", (root / "shared-checked").exists)
             advance(waiter)
             assert waiter.wait(timeout=10) == 0
-            advance(sweeper)
-            assert sweeper.wait(timeout=10) == 0
+            check_reclaim(family.parent, sweeper)
             assert not family.exists() and not lease.exists()
 
 

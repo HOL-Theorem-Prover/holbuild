@@ -241,16 +241,16 @@ fun store_cache_families strict cache =
    The caller holds the cache's GC lock. *)
 fun collect_checkpoint_store cache days =
   let
+    val store = Checkpoints.share_store cache
     val cutoff = Checkpoints.retention_cutoff days
     fun removable dir = Time.<(Checkpoints.modified_time dir, cutoff) andalso Checkpoints.store_heap_links dir <= 1
+    val _ = Checkpoints.reclaim_store_leases false store
   in
-    if not (File.path_exists (Checkpoints.share_store cache)) then 0
-    else
-      List.foldl
-        (fn (dir, n) =>
-            if removable dir andalso Option.isSome (Checkpoints.try_evict_store_family_if (fn () => removable dir) dir)
-            then n + 1 else n)
-        0 (Checkpoints.evictable_store_families false (Checkpoints.share_store cache))
+    List.foldl
+      (fn (dir, n) =>
+          if removable dir andalso Option.isSome (Checkpoints.try_evict_store_family_if (fn () => removable dir) dir)
+          then n + 1 else n)
+      0 (Checkpoints.evictable_store_families false store)
   end
 
 fun gc_checkpoint_store days =
@@ -530,7 +530,9 @@ fun cache_sweep strict label {cache, private_root, checkpoint_root, pinned_modul
       end
   in
     {roots = roots, root_ids = root_ids, private_bytes = private_bytes,
-     measure = fn () => timed "walk" measure_shared, remeasure = remeasure, evict = evict,
+     measure = fn () => timed "walk" (fn () =>
+       (Checkpoints.reclaim_store_leases strict (Checkpoints.share_store cache); measure_shared ())),
+     remeasure = remeasure, evict = evict,
      lock_path = lock_path, locked = locked, wait_for_lock = wait_for_lock}
   end
 in

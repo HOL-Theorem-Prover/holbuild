@@ -113,8 +113,11 @@ os.utime(within / "manifest", (1, 1))
 within_generation = within_cache / "action-locks" / "manifests.generation"
 within_generation.parent.mkdir()
 within_generation.write_text("before\n")
+within_orphan = within_cache / "checkpoint-store" / "orphan.lease"
+sparse_artifact(within_orphan, 0)
 result = subprocess.run([*cap, "--cache-dir", str(within_cache)], capture_output=True, timeout=10)
 assert result.returncode == 0 and within.is_dir() and within_generation.read_bytes() == b"before\n", result
+assert not within_orphan.exists(), "the under-cap scan kept an orphan lease"
 
 def wait_until(process: subprocess.Popen[bytes], condition: Callable[[], bool], detail: str) -> None:
     deadline = time.monotonic() + 20
@@ -241,11 +244,14 @@ sparse_artifact(other_checked / "payload", 2 << 30)
 local_store = alias_cache / "checkpoint-store"
 local_store.mkdir()
 (local_store / "checked-index.lease").symlink_to(other_checked.parent, target_is_directory=True)
+other_orphan = other_checked.parent / "orphan.lease"
+other_orphan.touch()
 with (other_cache / "action.lock").open("a") as lock:
     fcntl.lockf(lock, fcntl.LOCK_EX)
     result = capped_sweep(alias_cache)
 assert result.returncode == 0 and not local_action.exists(), result
 assert other_checkpoint.is_file() and (other_checked / "payload").is_file()
+assert other_orphan.is_file(), "the scan reclaimed an orphan through a symlinked checked index"
 
 if sys.platform == "linux":
     action_cache = cache.parent / "active-action-cache"

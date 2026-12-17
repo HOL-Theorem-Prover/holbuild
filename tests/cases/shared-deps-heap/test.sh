@@ -210,10 +210,12 @@ family=$(dirname "$stored")
 orphan=$store/orphan-family
 mkdir -p "$orphan"
 cp "$stored" "$orphan/deps_loaded.save"
+touch "$store/already-absent.lease"
 touch -d '2 days ago' "$orphan" "$family"
 (cd "$second" && "$HOLBUILD_BIN" build BTheory) > "$tmpdir/sweep.log" 2>&1 \
   || { cat "$tmpdir/sweep.log" >&2; exit 1; }
 [[ ! -e "$orphan" ]] || { echo "a build kept an unlinked, unused store heap" >&2; exit 1; }
+require_no_file "$store/already-absent.lease"
 [[ -e "$stored" ]] || { echo "a build swept a store heap a tree still links" >&2; exit 1; }
 
 # gc removes families no build used within the retention window. It runs
@@ -237,7 +239,7 @@ require_grep "checkpoint store gc: removed families=1" "$tmpdir/gc.log"
 
 # Cleaning a project's checkpoints keeps the store family while another tree
 # links it or while a process leases it, and evicts it once the last tree link
-# goes with no lease held (retaining the .lease file).
+# goes with no lease held.
 family_dir=$(dirname "$stored")
 fourth_heap=$(deps_heap "$fourth" B)
 third_heap=$(deps_heap "$third" B)
@@ -274,7 +276,7 @@ printf '%s\n' "$fourth_ok" > "$fourth_heap.ok"
 (cd "$fourth" && "$HOLBUILD_BIN" gc --clean-only --days 0) > "$tmpdir/clean-last.log" 2>&1 \
   || { cat "$tmpdir/clean-last.log" >&2; exit 1; }
 [[ ! -e "$family_dir" ]] || { echo "clean-only gc kept an unlinked, unleased store family" >&2; exit 1; }
-[[ -e "$family_dir.lease" ]] || { echo "clean-only gc unlinked the store family lease file" >&2; exit 1; }
+require_no_file "$family_dir.lease"
 
 # A build's local store sweep caps recent unlinked (st_nlink == 1) families at
 # 5 GB, evicting oldest first, not counting leased families that could not be
@@ -301,8 +303,9 @@ cleanup_pids TERM "$lease_pid"
 lease_pid=
 
 [[ ! -e "$orphan_old" ]] || { echo "cap sweep kept the oldest unlinked family over budget" >&2; exit 1; }
-[[ -e "$orphan_old.lease" ]] || { echo "cap sweep removed the evicted family's lease file" >&2; exit 1; }
+require_no_file "$orphan_old.lease"
 [[ -e "$orphan_leased" ]] || { echo "cap sweep removed a leased family" >&2; exit 1; }
+[[ -f "$orphan_leased.lease" ]] || { echo "cap sweep removed a held lease" >&2; exit 1; }
 [[ -e "$orphan_new" ]] || { echo "cap sweep removed a newer family within the 5 GB cap" >&2; exit 1; }
 [[ -e "$linked_big" ]] || { echo "cap sweep removed a linked store family" >&2; exit 1; }
 [[ -e "$remote_big" ]] || { echo "cap sweep removed a remote-exec store family" >&2; exit 1; }
