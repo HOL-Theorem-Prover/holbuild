@@ -478,7 +478,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       end
     val run_log = ref NONE
     val run_stream_log = ref NONE
-    val cone_diagnostics = ref ([] : string list)
+    datatype cone_diagnostic = ConeJournal of string | ConeHints of (int -> int * string option)
+    val cone_diagnostics = ref ([] : cone_diagnostic list)
     fun build_log () =
       case !run_log of
           SOME path => path
@@ -525,17 +526,39 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         handle e => (TextIO.closeOut out; raise e)
       end
       handle e => Base.warn ("could not write the action diagnostic: " ^ General.exnMessage e)
-    fun append_cone_diagnostics path = List.app (append_to_log path) (rev (!cone_diagnostics))
+    fun append_cone_hints path render =
+      if isSome (!marked_checkout) then ()
+      else
+        let
+          val bytes = Checkpoints.file_size path
+          val inline_limit = Position.fromInt HolbuildFileUtil.inline_max_bytes
+          val upload_limit = Position.fromInt Diagnostics.log_upload_limit
+          val budget =
+            if inline_log andalso bytes <= inline_limit then Position.toInt (inline_limit - bytes)
+            else if bytes <= upload_limit then Position.toInt (upload_limit - bytes)
+            else Diagnostics.log_tail_bytes
+          val (omitted, line) = render (budget - 2)
+        in
+          if omitted > 0 then phases := ("conewhintdropn", LargeInt.fromInt omitted) :: !phases else ();
+          Option.app (append_to_log path) line
+        end
+    fun append_cone_diagnostics path =
+      List.app (fn ConeJournal line => append_to_log path line | ConeHints render => append_cone_hints path render)
+        (rev (!cone_diagnostics))
     fun upload_cached_cone_diagnostics () =
-      (case rev (!cone_diagnostics) of
+      let val diagnostics = rev (!cone_diagnostics)
+      in
+      (case List.mapPartial (fn ConeJournal line => SOME line | ConeHints _ => NONE) diagnostics of
            [] => NONE
          | lines =>
              let val path = Base.temp_near (OS.Path.concat (cache, "action-log"))
              in
                (HolbuildFileUtil.write_text path (String.concatWith "\n" lines ^ "\n");
+                List.app (fn ConeHints render => append_cone_hints path render | ConeJournal _ => ()) diagnostics;
                 upload_log_from false path) before Base.remove_file path
                handle e => (Base.remove_file path; raise e)
              end)
+      end
       handle e => log_failed (General.exnMessage e)
     fun upload_log () =
       if !HolbuildActionSandbox.child_completed then
@@ -837,7 +860,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
            leaves the dependencies' records unread until they are wanted. *)
         val cone_record = if cone_records andalso light_hydrate then Option.map (Run.cone_record_path cache root tc) (#deps_bundle spec) else NONE
         fun intersects keys = List.exists (fn {key, ...} => Binaryset.member (keys, key)) (#deps spec)
-        fun mark_cone_phase name = phases := (name, 1) :: !phases
+        fun cone_phase phase = phases := phase :: !phases
+        fun mark_cone_phase name = cone_phase (name, 1)
         fun mark_cone_bundle () = Option.app (CacheMaintenance.note_cone_bundle cache) (#deps_bundle spec)
         fun note_cone path event fields =
           Option.app (fn bundle =>
@@ -845,7 +869,11 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               val note = "holbuild: cone journal\t" ^
                 String.concatWith "\t" (event :: OS.Path.file path :: bundle ::
                   IntInf.toString (Time.toNanoseconds (Time.now ())) :: fields)
-            in cone_diagnostics := note :: !cone_diagnostics end)
+            in cone_diagnostics := ConeJournal note :: !cone_diagnostics end)
+            (#deps_bundle spec)
+        fun note_cone_hints hints =
+          Option.app (fn bundle =>
+            cone_diagnostics := ConeHints (Diagnostics.cone_hint_line bundle (#deps spec) hints) :: !cone_diagnostics)
             (#deps_bundle spec)
         fun fence_columns (SOME ({epoch, ordinal, generation} : HolbuildCacheBackend.manifest_fence)) =
               [epoch, IntInf.toString ordinal, String.toString generation]
@@ -1002,7 +1030,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                           Run.when_cone_record_writable
                             {enabled = cone_records, path = cone_record, fence = start_fence, cone = cone,
                              light = light, disk_manifest = disk_manifest, base_loaded = not (null (!base_loaded)),
-                             mark = mark_cone_phase}
+                             mark = cone_phase, note_hints = note_cone_hints}
                             (fn path => fn start => fn cone =>
                               let
                                 val _ = Actions.test_pause "HOLBUILD_TEST_CONE_WRITE_PAUSE"

@@ -300,17 +300,25 @@ fun read_cone_record cache path intersects =
 
 fun when_cone_record_writable
     {enabled, path, fence, cone, light : WorkerInputs.light_hydration option,
-     disk_manifest, base_loaded, mark} write =
-  case (path, fence, cone, light) of
+     disk_manifest, base_loaded, mark, note_hints} write =
+  let fun flag name = mark (name, 1)
+  in case (path, fence, cone, light) of
       (SOME path, SOME fence, SOME cone, SOME {hints, ...}) =>
-        if disk_manifest then mark "conewdisk"
-        else if Binarymap.numItems (hints ()) <> 0 then mark "conewhints"
-        else if not base_loaded then mark "conewbase"
-        else write path fence cone
+        if disk_manifest then flag "conewdisk"
+        else
+          let val entries = hints ()
+              val count = Binarymap.numItems entries
+          in
+            if count <> 0 then
+              (flag "conewhints"; mark ("conewhintn", LargeInt.fromInt count); note_hints entries)
+            else if not base_loaded then flag "conewbase"
+            else write path fence cone
+          end
     | _ =>
-        (if enabled then () else mark "conewoff";
-         if isSome cone then () else mark "conewnocone";
-         if isSome light then () else mark "conewnolight")
+        (if enabled then () else flag "conewoff";
+         if isSome cone then () else flag "conewnocone";
+         if isSome light then () else flag "conewnolight")
+  end
 
 datatype cone_write = ConeWritten of HolbuildCacheBackend.manifest_fence | ConeWriteRefused of string
 

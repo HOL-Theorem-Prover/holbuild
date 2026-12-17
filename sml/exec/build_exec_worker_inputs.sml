@@ -744,7 +744,8 @@ structure Resident = HolbuildActionResident
 
 val theory_suffixes = [".sig", ".sml", ".dat", ".tr.gz", ".ui", ".uo"]
 
-type manifest_hints = (string, string) Binarymap.dict
+datatype hint_reason = LocalMiss | LocalRetired | LocalRejected
+type manifest_hints = (string, {text : string, reason : hint_reason}) Binarymap.dict
 (* The records of the dependencies a light hydrate left out, and the remote
    manifests it read for them: read on first use after a LightKnown hydrate. *)
 type light_hydration = {records : unit -> Resident.t, hints : unit -> manifest_hints}
@@ -1032,28 +1033,31 @@ fun hydrate_spec_deps_from fetch_blob remote root resident scratch files (spec :
         val unknown = ref false
         val hints = ref (Binarymap.mkDict String.compare)
         val hints_lock = Mutex.mutex ()
-        fun remember key text =
+        fun remember key text reason =
           (Mutex.lock hints_lock;
-           hints := Binarymap.insert (!hints, key, text);
+           hints := Binarymap.insert (!hints, key, {text = text, reason = reason});
            Mutex.unlock hints_lock)
-        fun record {target, stem, key} = with_portable_entry cache key (fn _ => fn check =>
+        fun record {target, stem, key} = with_portable_entry cache key
+          (let val origin = ref NONE
+           in fn _ => fn check =>
           let
             val path = Base.in_root root stem
             (* The remote's manifest is read, not copied with its blobs, as
                checked_cache_entry would copy them. *)
-            fun read_remote () =
+            fun read_remote reason =
               case HolbuildRemoteCache.required
                      (fn () => Option.mapPartial (fn cache => HolbuildRemoteCache.get_action_using
                          (not o Manifest.retired_theory_manifest key) cache key) remote) of
-                  SOME text => (remember key text; text)
+                  SOME text => (origin := SOME reason; remember key text reason; text)
                 | NONE => raise Base.Error ("cache entry " ^ key ^ " not found")
             val source_text =
               case HolbuildCache.get_action cache key of
                   SOME text =>
                     if Manifest.retired_theory_manifest key text then
-                      (ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Retired key text); read_remote ())
+                      (ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Retired key text);
+                       read_remote LocalRetired)
                     else text
-                | NONE => read_remote ()
+                | NONE => read_remote (getOpt (!origin, LocalMiss))
             (* As checked_cache_entry does, a manifest with a transient stage
                mldep is dropped, so a retry finds the remote's entry. *)
             val _ =
@@ -1071,6 +1075,8 @@ fun hydrate_spec_deps_from fetch_blob remote root resident scratch files (spec :
               handle e as ActionFailed (InputMissing _, _) =>
                 (ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.BlobMissing key source_text); raise e)
             val _ = check source_text (fn () => Cache.require_portable_theory_sml (path ^ ".sml") sml_text)
+              handle e as Cache.NonportableTheorySml _ =>
+                (if isSome (!origin) then () else origin := SOME LocalRejected; raise e)
             val ui = [stem ^ ".sig"]
             val uo = uo_lines stem {parents = parents, mldeps = mldeps}
           in
@@ -1081,7 +1087,7 @@ fun hydrate_spec_deps_from fetch_blob remote root resident scratch files (spec :
                      (Resident.Theory {target = target, key = key, source = HolbuildHash.string_sha256 source_text,
                                        parents = parents, mldeps = mldeps, dat_hash = dat_hash, dat_parents = [],
                                        hashes = [sig_hash, sml_hash, manifest_hash ui, manifest_hash uo]})
-          end)
+          end end)
       in
         hydrate_count "hydlightn" (length stale);
         hydrate_step "hydforget" (fn () =>
@@ -1194,7 +1200,7 @@ fun hydrate_spec_deps_from fetch_blob remote root resident scratch files (spec :
     (* The prune may remove an earlier entry that shared a path the files
        were just written to. *)
     ((if light then (prune (); write_files ()) else ());
-    restore_deps (fn key => Binarymap.peek (hints, key));
+    restore_deps (fn key => Option.map #text (Binarymap.peek (hints, key)));
     ignore (refresh false (direct ()));
     case misfits () of
         [] => ()
