@@ -48,6 +48,10 @@ fun start {project, targets, mode, limits, cheat_failures} =
 
 fun find id = List.find (fn ({id = key, ...} : state) => key = id) (!jobs)
 
+fun active_count () =
+  List.length (List.filter (fn ({outcome, ...} : state) =>
+    case !outcome of NONE => true | SOME _ => false) (!jobs))
+
 (* Waits until the job has an outcome, sampling every 50 ms. *)
 fun wait ({outcome, started, ...} : state, wall_ms) =
   let
@@ -63,6 +67,8 @@ fun state_name NONE = "running"
   | state_name (SOME (Process.Lost {status, ...})) = if status = "0" then "proved" else "failed"
   | state_name (SOME (Process.OverBudget {budget, ...})) =
       if budget = "memory" then "out_of_memory" else "timeout"
+
+fun state_of ({outcome, ...} : state) = state_name (!outcome)
 
 fun describe (state as {id, log, outcome, started, ...} : state) =
   [("job", JSON.STRING id), ("state", JSON.STRING (state_name (!outcome))),

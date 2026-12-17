@@ -23,13 +23,14 @@ type gap =
    launch : unit -> ((Process.child * Process.channel) option * string)}
 
 type task =
-  {id : int, file : string, gap : gap, config : HolbuildMcpConfig.config,
+  {id : int, file : string, file_hash : string, gap : gap, config : HolbuildMcpConfig.config,
    deadline : Time.time, released : bool ref}
 
 val mutex = Mutex.mutex ()
 val cv = ConditionVar.conditionVar ()
 
-val findings_table : (string * finding list) list ref = ref []
+val findings_table : ((string * string) * finding list) list ref = ref []
+val user_charge : (unit -> int) ref = ref (fn () => 0)
 val pending : task list ref = ref []
 val active : (int * Process.child * Process.channel * task) list ref = ref []
 val next_job = ref 0
@@ -91,14 +92,30 @@ fun finding_of_gap (g : gap) : finding =
   {theorem = #theorem g, path = #path g, kind = #kind g, status = "searching",
    tactic = NONE, stage = NONE, ms = NONE}
 
-fun put_file_findings file fs =
-  locked (fn () =>
-    findings_table := (file, fs) :: List.filter (fn (p, _) => p <> file) (!findings_table))
-
-fun update_finding file theorem path status tactic stage ms =
+fun put_file_findings file file_hash gaps =
   locked (fn () =>
     let
-      val current = case List.find (fn (p, _) => p = file) (!findings_table) of
+      val key = (file, file_hash)
+      val current = case List.find (fn (k, _) => k = key) (!findings_table) of
+                        SOME (_, fs) => fs
+                      | NONE => []
+      fun merge (f, acc) =
+        let fun same (x : finding) = #theorem x = #theorem f andalso #path x = #path f
+        in
+          if List.exists same acc
+          then List.map (fn x => if same x then f else x) acc
+          else acc @ [f]
+        end
+      val next = List.foldl (fn (g, acc) => merge (finding_of_gap g, acc)) current gaps
+      val _ = findings_table :=
+        (key, next) :: List.filter (fn (k, _) => k <> key) (!findings_table)
+    in broadcast_locked () end)
+
+fun update_finding file file_hash theorem path status tactic stage ms =
+  locked (fn () =>
+    let
+      val key = (file, file_hash)
+      val current = case List.find (fn (k, _) => k = key) (!findings_table) of
                         SOME (_, fs) => fs
                       | NONE => []
       fun same (f : finding) = #theorem f = theorem andalso #path f = path
@@ -113,13 +130,13 @@ fun update_finding file theorem path status tactic stage ms =
         else changed @ [{theorem = theorem, path = path, kind = "gap", status = status,
                          tactic = tactic, stage = stage, ms = ms}]
     in
-      findings_table := (file, changed) :: List.filter (fn (p, _) => p <> file) (!findings_table);
+      findings_table := (key, changed) :: List.filter (fn (k, _) => k <> key) (!findings_table);
       broadcast_locked ()
     end)
 
-fun findings file =
+fun findings file file_hash =
   locked (fn () =>
-    case List.find (fn (p, _) => p = file) (!findings_table) of
+    case List.find (fn (k, _) => k = (file, file_hash)) (!findings_table) of
         SOME (_, fs) => fs
       | NONE => [])
 
@@ -202,9 +219,10 @@ fun admissible (task : task) =
   let
     val c = #config task
     val bg = #background c
+    val slots_cap = Int.min (#max_workers bg, #max_workers c)
   in
-    !slots_used < #max_workers bg andalso
-    !charge_used + charge_mb c <= total_mb c
+    !slots_used < slots_cap andalso
+    !charge_used + (!user_charge ()) + charge_mb c <= total_mb c
   end
 
 fun stages_json (bg : HolbuildMcpConfig.background) =
@@ -252,6 +270,7 @@ fun stop_channel_child (channel, child) =
 fun run_task (task : task) =
   let
     val file = #file task
+    val file_hash = #file_hash task
     val gap = #gap task
     val c = #config task
     val bg = #background c
@@ -260,7 +279,7 @@ fun run_task (task : task) =
     val theorem = #theorem gap
     val path = #path gap
     fun mark_open elapsed =
-      update_finding file theorem path "open" NONE NONE (SOME elapsed)
+      update_finding file file_hash theorem path "open" NONE NONE (SOME elapsed)
   in
     ((let
         val can_launch = locked (fn () => not (!cancelled))
@@ -346,7 +365,7 @@ fun run_task (task : task) =
                                               in if n >= 0 then n else elapsed end
                                           in
                                             if tactic = "" then mark_open open_ms
-                                            else update_finding file theorem path "closed"
+                                            else update_finding file file_hash theorem path "closed"
                                               (SOME tactic) stage (SOME ms)
                                           end
                                       | _ => mark_open open_ms
@@ -423,7 +442,7 @@ and dispatcher_loop () =
 
 (* --- the public interface ----------------------------------------------- *)
 
-fun start (config : HolbuildMcpConfig.config) {file : string, gaps : gap list} =
+fun start (config : HolbuildMcpConfig.config) {file : string, file_hash : string, gaps : gap list} =
   let
     val id = locked (fn () =>
       let val n = !next_job + 1 in (next_job := n; "bg" ^ Int.toString n) end)
@@ -434,9 +453,9 @@ fun start (config : HolbuildMcpConfig.config) {file : string, gaps : gap list} =
         let val n = !next_task + 1 in (next_task := n; n) end)
     val tasks =
       List.map (fn (g : gap) =>
-        {id = next_task_id (), file = file, gap = g, config = config,
+        {id = next_task_id (), file = file, file_hash = file_hash, gap = g, config = config,
          deadline = deadline, released = ref false}) gaps
-    val _ = put_file_findings file (List.map finding_of_gap gaps)
+    val _ = put_file_findings file file_hash gaps
     val _ = locked (fn () =>
       (pending := !pending @ tasks; ConditionVar.broadcast cv))
     val _ = ensure_dispatcher ()
@@ -465,10 +484,11 @@ fun preempt_for_user () =
             in found end)
   in
     case chosen of
-        NONE => ()
+        NONE => false
       | SOME (_, child, channel, _) =>
           ((Process.close_channel channel handle _ => ());
-           ignore (Process.stop (child, 2000)))
+           ignore (Process.stop (child, 2000));
+           true)
   end
 
 fun stop_all () =
