@@ -828,7 +828,7 @@ class Coordinator:
                     max_heap_mb,
                     priority,
                     ahead_cap,
-                    preferred_host if action_class == "run" else checkout,
+                    checkout,
                     mark,
                     fail_fast=fail_fast,
                     running=bool(batch.actions),
@@ -839,7 +839,14 @@ class Coordinator:
                 logger.warning("batch %s was submitted again; answering with the batch already stored", batch_id)
                 return batch_id
             peaks = await self._store_graph(
-                conn, batch_id, batch, profile, action_class, refresh_age, join_runs=join_runs
+                conn,
+                batch_id,
+                batch,
+                profile,
+                action_class,
+                refresh_age,
+                join_runs=join_runs,
+                preferred_host=preferred_host,
             )
         await self.release(batch_id)
         if join_runs or batch.run_inputs:
@@ -859,6 +866,7 @@ class Coordinator:
         refresh_age: timedelta,
         *,
         join_runs: bool,
+        preferred_host: str | None,
     ) -> records.SubmitPeakHints:
         parents: defaultdict[str, int] = defaultdict(int)
         for child, _ in batch.edges:
@@ -880,8 +888,15 @@ class Coordinator:
                 descendant_count=[dag_priority[a.input_key].descendant_count for a in batch.actions],
             )
             await conn.execute(records.INSERT_BATCH_ACTIONS, vars(action_rows))
-            if join_runs or batch.run_inputs:
-                await self.producers.record(conn, batch_id, action_rows.input_key, batch.run_inputs, join=join_runs)
+            if join_runs or batch.run_inputs or preferred_host is not None:
+                await self.producers.record(
+                    conn,
+                    batch_id,
+                    action_rows.input_key,
+                    batch.run_inputs,
+                    join=join_runs,
+                    preferred_host=preferred_host,
+                )
         if batch.edges:
             edge_rows = records.BatchEdgeRows(
                 batch_id=batch_id,
@@ -2075,7 +2090,7 @@ class Coordinator:
         result = await conn.execute(sql.CLAIM_CANDIDATES, {"tiers": tiers, "classes": ["run"], "run_slots": slots})
         for item in result.mappings():
             candidate = records.ClaimCandidate.model_validate(item)
-            preferred = candidate.checkout
+            preferred = candidate.preferred_host
             if (
                 preferred is not None
                 and preferred != host

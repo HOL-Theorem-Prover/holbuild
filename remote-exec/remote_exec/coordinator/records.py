@@ -446,6 +446,7 @@ class ClaimCandidate(BaseModel):
     check_mark: str | None
     check_last_claimed_at: datetime | None
     ready_at: datetime | None = None
+    preferred_host: str | None = None
     running: int
     last_claimed_at: datetime | None
     created_at: datetime

@@ -70,7 +70,7 @@ _set = (
     )
     .values(
         display_timings=sa.bindparam("control", type_=sa.JSON()),
-        remaining_deps=1,
+        remaining_deps=sa.bindparam("unresolved", type_=r.integer),
     )
 )
 _unblock = (
@@ -106,7 +106,8 @@ class _Wait(BaseModel):
 
 
 class _Metadata(BaseModel):
-    producer: _Wait
+    producer: _Wait | None = None
+    preferred_host: str | None = None
 
 
 class WaitingRun(BaseModel):
@@ -168,6 +169,7 @@ class RunProducers:
         inputs: list[RunOutput],
         *,
         join: bool,
+        preferred_host: str | None,
     ) -> None:
         leaders: dict[str, UUID] = {}
         if join:
@@ -175,9 +177,18 @@ class RunProducers:
             leaders = {run.input_key: run.batch_id for run in map(_Run.model_validate, rows.mappings())}
         for key in keys:
             leader = leaders.get(key)
-            if leader is not None or inputs:
-                control = _Metadata(producer=_Wait(joined=leader, inputs=inputs))
-                await conn.execute(_set, dict(run_batch=batch_id, key=key, control=control.model_dump(mode="json")))
+            wait = _Wait(joined=leader, inputs=inputs) if leader is not None or inputs else None
+            if wait is not None or preferred_host is not None:
+                control = _Metadata(producer=wait, preferred_host=preferred_host)
+                await conn.execute(
+                    _set,
+                    dict(
+                        run_batch=batch_id,
+                        key=key,
+                        control=control.model_dump(mode="json", exclude_none=True),
+                        unresolved=int(wait is not None),
+                    ),
+                )
 
     async def waiting(self) -> list[WaitingRun]:
         async with self._engine.connect() as conn:

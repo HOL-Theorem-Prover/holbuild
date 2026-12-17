@@ -178,6 +178,7 @@ WITH run_capacity AS MATERIALIZED (
 SELECT b.id AS batch_id, c.class AS action_class, t.tier, b.max_heap_mb, b.priority, b.checkout, ready.theory,
     ready.critical_depth, ready.descendant_count, ready.ready_at, ready.input_key, ready.spec_sha256, b.check_mark,
     ready.last_claimed_at AS check_last_claimed_at,
+    ready.preferred_host,
     (SELECT count(*) FROM actions r WHERE r.batch_id = b.id AND r.state = 'running') AS running,
     (SELECT max(l.last_claimed_at) FROM actions l WHERE l.batch_id = b.id) AS last_claimed_at,
     b.created_at,
@@ -187,7 +188,9 @@ FROM batches b
 CROSS JOIN (SELECT DISTINCT unnest(CAST(:classes AS text[]))) c (class)
 CROSS JOIN (SELECT DISTINCT unnest(CAST(:tiers AS text[]))) t (tier)
 CROSS JOIN LATERAL (
-    SELECT a.theory, a.critical_depth, a.descendant_count, a.ready_at, a.input_key, a.spec_sha256, a.last_claimed_at FROM actions a
+    SELECT a.theory, a.critical_depth, a.descendant_count, a.ready_at, a.input_key, a.spec_sha256, a.last_claimed_at,
+        CASE WHEN a.class = 'run' THEN a.display_timings->>'preferred_host' END AS preferred_host
+    FROM actions a
     WHERE a.batch_id = b.id AND a.state = 'ready' AND a.class = c.class AND a.tier = t.tier
     AND (a.class = 'run' OR (a.input_key, a.spec_sha256) NOT IN {LEASED_SPECS})
     ORDER BY a.critical_depth DESC, a.descendant_count DESC, a.theory, a.input_key
@@ -201,7 +204,7 @@ _candidates = _CANDIDATE_ROWS.columns(
     sa.column("max_heap_mb", r.integer), sa.column("priority", r.integer), r.batch_checkout,
     sa.column("theory", r.string), r.action_depth, sa.column("descendant_count", r.integer),
     _candidate_ready, _candidate_key, _candidate_spec, _candidate_mark,
-    sa.column("check_last_claimed_at", r.ts),
+    sa.column("check_last_claimed_at", r.ts), sa.column("preferred_host", r.string),
     sa.column("running", r.integer), sa.column("last_claimed_at", r.ts), r.batch_created,
     sa.column("running_priority", r.integer),
 ).subquery("candidates")
