@@ -136,9 +136,9 @@ Proof
 QED
 
 Theorem changes_state:
-  T
+  T /\ T
 Proof
-  (probe_replay_state := 10; FAIL_TAC "stops replay")
+  NO_TAC ORELSE (ALL_TAC >- (conj_tac >> (probe_replay_state := 10; ALL_TAC)))
 QED
 
 Theorem after_failure:
@@ -152,6 +152,22 @@ spec_replay=$(action_field "$tmpdir/replay.batch" marked:ReplayTheory 4)
 HOLBUILD_PROBE_LEASE=8615a317-7aff-4d47-91ae-26aa82cfb98b worker replay "$spec_replay"
 expect_exec_action replay 1 "status=failed" "failure=proof"
 block_of replay > "$tmpdir/replay.handles"
+
+cat > "$project/src/RecallScript.sml" <<'SML'
+Theory Recall
+Ancestors A
+
+Theorem recall:
+  T
+Proof
+  cheat
+QED
+SML
+exec_action_client action-spec --upload --check-only --probes-may-follow RecallTheory > "$tmpdir/retained.batch"
+spec_retained=$(action_field "$tmpdir/retained.batch" marked:RecallTheory 4)
+HOLBUILD_PROBE_LEASE=b0928cb2-9fbd-43ee-8621-c113732595bc worker retained "$spec_retained" --checkout kept
+expect_exec_action retained 0 "status=built"
+printf '%s\n' "$(block_of retained)" > "$tmpdir/retained.handles"
 
 # A different revision of the same script must not reuse the old location.
 cp "$project/src/AScript.sml" "$tmpdir/A.original"
@@ -167,8 +183,19 @@ struct
   fun describe ({goals, statement = (_, term), emit, ...} : HolbuildCall.input) =
     emit {checked = false, text = Int.toString (length goals) ^ ":" ^ Parse.term_to_string term}
   val observation = ref 0
-  fun observe ({statement = (_, term), emit, ...} : HolbuildCall.input) =
+  fun observe ({statement = (_, term), arguments, emit, ...} : HolbuildCall.input) =
     let
+      val _ =
+        case arguments of
+            "slow" => OS.Process.sleep (Time.fromSeconds 4)
+          | "private" =>
+              let
+                val input = TextIO.openIn "files/input.save"
+                val text = TextIO.inputAll input before TextIO.closeIn input
+                val _ = if text = "call input" then () else raise Fail "input was changed by a previous solver"
+                val output = TextIO.openOut "files/input.save"
+              in TextIO.output (output, "changed"); TextIO.closeOut output end
+          | _ => ()
       val text = ref (explode "val _ = (FleetTest.observation := !probe_replay_state; probe_replay_state := 100);")
       fun read () = case !text of [] => NONE | c :: rest => (text := rest; SOME c)
       val _ = PolyML.compiler (read, []) ()
@@ -201,7 +228,7 @@ use_call_cache=$tmpdir/call-worker
 link_hol_toolchain_cache "$use_call_cache"
 PYTHONPATH="$HOLBUILD_ROOT/remote-exec" HOLBUILD_CACHE="$use_call_cache" \
   timeout 120 python3 "$SCRIPT_DIR/check_calls.py" "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$remote_url" "$tmpdir" \
-    "$spec_b" "$(block_of failed)" "$spec_a" "$(block_of built)" "$spec_replay" "$spec_changed"
+    "$spec_b" "$(block_of failed)" "$spec_a" "$(block_of built)" "$spec_replay" "$spec_changed" "$spec_retained"
 
 # The same bytes at a different source path need a new point generation.
 mkdir "$project/moved"

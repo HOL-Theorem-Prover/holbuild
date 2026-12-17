@@ -338,36 +338,58 @@ fun start tc request stop remote before_admit deliver report report_error prepar
         val dir = OS.FileSys.fullPath scratch
         val runtime = HolbuildRuntimePaths.runtime_root ()
         val file = Path.concat (runtime, "sml/call_entry_runtime.sml")
-        fun run_in {directory, env, chain, publish} =
+        val launches = ref 0
+        fun run_in {directory, env, chain, publish, replay} =
           let
-            val argv = (if null env then [] else "env" :: env) @
-              HolbuildToolchain.theory_run_argv tc @ ["--noconfig", "--poly", file]
-            val _ = materialize stop remote dir chain request
-            val channel = listen_in dir
-            fun report_result ending =
-              (case ending of
-                   Completed => List.app (deliver "saved") (publish ())
-                 | _ => ();
-               report ending)
-        fun launch lease admitted =
-          let
-            val _ = HolbuildHolSharedCache.note_hol_start ()
-            fun launch_child run = with_child_tree dir lease (fn prefix => fn reap_writers =>
+            val call_dir = Path.concat (dir, "launch-" ^ Int.toString (!launches))
+            val _ = launches := !launches + 1
+            val _ = OS.FileSys.mkDir call_dir
+            val retry_restore = Option.getOpt (Option.map (not o #base) replay, false)
+            fun rejected (Unavailable _) = retry_restore
+              | rejected _ = false
+            fun run_child () =
               let
-                val script =
-                  "printf '%s\\n' \"$$\";\n" ^ prefix ^
-                  HolbuildToolchain.child_script (environment request)
-                    (SOME HolbuildBuildExecTheoryCache.theory_child_oom_score)
-                    directory argv run (Path.concat (dir, "hol.log")) NONE ^
-                  "\nstatus=$?; printf '\\n'; exit \"$status\""
+                val replay_env = case replay of
+                    NONE => []
+                  | SOME {script, setup, base, isolate} =>
+                      ["HOLBUILD_CALL_DIR=" ^ call_dir, "HOLBUILD_CALL_REPLAY=" ^ script,
+                       "HOLBUILD_CALL_SETUP=" ^ setup] @ (if base then ["HOLBUILD_CALL_BASE=1"] else []) @
+                      (if isolate then ["HOLBUILD_CALL_ISOLATE=1"] else [])
+                val env = env @ replay_env
+                val cwd = if isSome replay then directory else call_dir
+                val argv = (if null env then [] else "env" :: env) @
+                  HolbuildToolchain.theory_run_argv tc @ ["--noconfig", "--poly", file]
+                val _ = materialize stop remote call_dir chain request
+                val channel = listen_in call_dir
+                fun report_result ending =
+                  if rejected ending then ()
+                  else (case ending of
+                            Completed => List.app (deliver "saved") (publish ())
+                          | _ => ();
+                        report ending)
+                fun launch lease admitted =
+                  let
+                    val _ = HolbuildHolSharedCache.note_hol_start ()
+                    fun launch_child run = with_child_tree call_dir lease (fn prefix => fn reap_writers =>
+                      let
+                        val script =
+                          "printf '%s\\n' \"$$\";\n" ^ prefix ^
+                          HolbuildToolchain.child_script (environment request)
+                            (SOME HolbuildBuildExecTheoryCache.theory_child_oom_score)
+                            cwd argv run (Path.concat (call_dir, "hol.log")) NONE ^
+                          "\nstatus=$?; printf '\\n'; exit \"$status\""
+                      in
+                        Group.run_shell_process_checked NONE NONE lease script
+                          (serve stop call_dir channel deliver report_result report_error admitted reap_writers)
+                      end)
+                  in HolbuildActionSandbox.launch argv launch_child #status end
+                val ending = finally (fn () => (before_admit dir; #ending (admit stop launch)))
+                  (fn () => Channel.close channel)
               in
-                Group.run_shell_process_checked NONE NONE lease script
-                  (serve stop dir channel deliver report_result report_error admitted reap_writers)
-              end)
-          in HolbuildActionSandbox.launch argv launch_child #status end
-      in
-        finally (fn () => (before_admit dir; #ending (admit stop launch)))
-          (fn () => Channel.close channel)
+                if rejected ending then raise HolbuildCallReplay.RestoreFailed else ending
+              end
+          in
+            finally run_child (fn () => HolbuildRemoveTree.remove_untrusted call_dir)
           end
       in prepare dir run_in end
   in finally run (fn () => HolbuildRemoveTree.remove_untrusted scratch) end
@@ -436,7 +458,7 @@ fun execute toolchain spec (request : Request.t) (fleet : fleet option) deliver 
            start (toolchain check) request stop (Option.map #remote fleet) (before_admit stores)
              deliver report report_error (fn dir => fn run =>
                (Option.app (fn _ => HolbuildActionSandbox.enable (dir, dir)) fleet;
-                run {directory = dir, env = [], chain = #chain state,
+                run {directory = dir, env = [], chain = #chain state, replay = NONE,
                      publish = fn () => []})))
       in
         (case fleet of
@@ -457,10 +479,10 @@ fun execute toolchain spec (request : Request.t) (fleet : fleet option) deliver 
                 HolbuildCallReplay.with_source check remote tc
                   {spec = spec, attempt = attempt, checkout = checkout, file = file, deps = deps, locations = locations,
                    placeholders = placeholders, statement = statement} dir
-                  (fn {directory, state, chain, environment, publish} =>
+                  (fn {directory, state, chain, environment, script, setup, publish} =>
                     run {directory = directory, chain = if null chain then [state] else chain, publish = publish,
-                         env = environment @ ["HOLBUILD_CALL_DIR=" ^ dir] @
-                               (if null chain then ["HOLBUILD_CALL_BASE=1"] else [])})
+                         env = environment, replay = SOME
+                           {script = script, setup = setup, base = null chain, isolate = length locations > 1}})
             in start tc request stop (SOME remote) before_admit deliver report report_error prepare end
         | _ => raise Ended (Unavailable "replay requires a source build on the fleet")
     fun run () =

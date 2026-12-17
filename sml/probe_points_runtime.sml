@@ -32,16 +32,17 @@ fun saved_point () = !saved_ref
 
 datatype replay_location = Visit of int * string * string * int * string | Before of int | End
 type replay =
-  {locations : replay_location list ref, placeholders : bool,
+  {locations : replay_location list ref, placeholders : bool, serving_visit : bool ref,
    solve : saved option -> unit, finish : unit -> unit,
    refuse : string -> unit}
 val replay : replay option ref = ref NONE
 
 fun replaying () = isSome (!replay)
 fun skips_proofs () = Option.getOpt (Option.map #placeholders (!replay), false)
+fun serving_visit () = Option.getOpt (Option.map (fn state => !(#serving_visit state)) (!replay), false)
 
 fun install_replay locations placeholders solve finish refuse =
-  replay := SOME {locations = ref locations, placeholders = placeholders, solve = solve,
+  replay := SOME {locations = ref locations, placeholders = placeholders, serving_visit = ref false, solve = solve,
                   finish = finish, refuse = refuse}
 
 fun replay_at location state =
@@ -60,9 +61,7 @@ fun replay_at location state =
 fun replay_proof_failed name =
   Option.app (fn {refuse, ...} => refuse name) (!replay)
 
-fun replay_ended () =
-  (replay_at End NONE;
-   Option.app (fn {refuse, ...} => refuse "") (!replay))
+fun replay_ended () = replay_at End NONE
 
 val config_ref : config option ref = ref NONE
 fun enabled () = Option.isSome (!config_ref)
@@ -144,9 +143,7 @@ fun load stage_dir =
       (case path of
            SOME path => if OS.FileSys.access (path, []) then configure (read path) else NONE
          | NONE => NONE);
-    Option.app (fn dir =>
-      let val setup = OS.Path.concat (dir, "holbuild-call-location.sml")
-      in if OS.FileSys.access (setup, []) then PolyML.use setup else () end) stage_dir
+    Option.app PolyML.use (OS.Process.getEnv "HOLBUILD_CALL_SETUP")
   end
 
 fun next_visit key =
@@ -394,22 +391,8 @@ fun in_forked_process f =
              (_, Posix.Process.W_EXITED) => ()
            | _ => raise Fail "the process saving a probe point's state failed")
 
-fun record config (point : point) {save, continuation_ok, state} =
+fun record_point config (point : point) visit selected {save, continuation_ok, state} =
   let
-    val visit =
-      next_visit (String.concatWith "\n"
-                    [#decl point, Int.toString (#decl_start point), #path point,
-                     span_option (#span point), #kind point])
-    val selected =
-      case !replay of
-          SOME {locations, ...} =>
-            (case !locations of
-                 (target as Visit (decl, path, span, n, kind)) :: _ =>
-                   if decl = #decl_start point andalso path = #path point andalso n = visit andalso
-                      kind = #kind point andalso (span = "-" orelse span = span_option (#span point))
-                   then SOME target else NONE
-               | _ => NONE)
-        | NONE => NONE
     val save = if skips_proofs () orelse (#note point = "nested" andalso not (isSome selected)) then NONE else save
     val identity = identity config point visit
     val metadata =
@@ -438,6 +421,27 @@ fun record config (point : point) {save, continuation_ok, state} =
     Option.app (fn target => replay_at target (Option.map (fn value => value ()) state)) selected
   end
 
+fun record live_failure config (point : point) data =
+  let
+    val span = span_option (#span point)
+    val visit = next_visit (String.concatWith "\n"
+      [#decl point, Int.toString (#decl_start point), #path point, span,
+       if live_failure then "live failure" else #kind point])
+    val selected =
+      case !replay of
+          SOME {locations, serving_visit, ...} =>
+            (case !locations of
+                 (target as Visit (decl, path, expected_span, n, kind)) :: _ =>
+                   if decl = #decl_start point andalso path = #path point andalso n = visit andalso
+                      kind = #kind point andalso (kind <> "failed" orelse live_failure) andalso
+                      (expected_span = "-" orelse expected_span = span)
+                   then (serving_visit := true; SOME target) else NONE
+               | _ => NONE)
+        | NONE => NONE
+  in
+    if live_failure andalso not (isSome selected) then () else record_point config point visit selected data
+  end
+
 fun end_run e =
   ((((case !config_ref of
           SOME {points_dir, ...} => TextIO.closeOut (TextIO.openOut (OS.Path.concat (points_dir, failed_file)))
@@ -458,11 +462,11 @@ fun wants_point decl path kind =
                           | _ => false)
     | NONE => false
 
-fun report point state =
+fun report live_failure point state =
   case !config_ref of
       NONE => ()
     | SOME config =>
-        record config point state
+        record live_failure config point state
         handle Interrupt => raise Interrupt
              | e => end_run e
 

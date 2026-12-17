@@ -1,7 +1,9 @@
 structure HolbuildCallReplay : sig
   exception Stale
+  exception RestoreFailed
   type launch = {directory : string, state : string, chain : string list,
-                 environment : string list, publish : unit -> string list}
+                 environment : string list, script : string, setup : string,
+                 publish : unit -> string list}
   val with_source : (unit -> unit) -> HolbuildRemoteCache.t -> HolbuildToolchain.t ->
     {spec : string, attempt : string, checkout : string option, file : string, deps : string,
      locations : HolbuildCallRequest.location list, placeholders : bool, statement : string option} ->
@@ -25,15 +27,18 @@ structure TC = HolbuildToolchain
 structure Path = OS.Path
 
 exception Stale
+exception RestoreFailed
 type launch = {directory : string, state : string, chain : string list,
-                 environment : string list, publish : unit -> string list}
+                 environment : string list, script : string, setup : string,
+                 publish : unit -> string list}
 
 fun location_code (Request.Before byte) = "HolbuildProbePoints.Before " ^ Int.toString byte
   | location_code Request.End = "HolbuildProbePoints.End"
   | location_code (Request.Visit {declaration, path, span, visit, kind}) =
       "HolbuildProbePoints.Visit (" ^ String.concatWith ", "
         [Int.toString declaration, TC.sml_string path, TC.sml_string span, Int.toString visit,
-         TC.sml_string (case kind of Request.Step => "step" | Request.Hole => "hole")] ^ ")"
+         TC.sml_string (case kind of Request.Step => "step" | Request.Hole => "hole"
+                                   | Request.FailedVisit => "failed")] ^ ")"
 
 fun location_limit source place =
   case place of
@@ -109,12 +114,14 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, loc
         | SOME _ =>
             "let val input = TextIO.openIn " ^ TC.sml_string statement_path ^
             " val text = TextIO.inputAll input before TextIO.closeIn input in Parse.Term [QUOTE text] end"
-    val _ = Base.write_text (Path.concat (stage, "holbuild-call-location.sml"))
+    val setup = Path.concat (dir, "location.sml")
+    val _ = Base.write_text setup
       ("val _ = HolbuildProbePoints.install_replay [" ^ String.concatWith ", " (map location_code locations) ^ "] " ^
        Bool.toString placeholders ^
        " (fn saved => (HolbuildCallEntry.replay_ready (); HolbuildCallEntry.solve (fn () => " ^
-       "HolbuildProbePoints.saved_ref := (case saved of SOME point => SOME point | NONE => " ^
-       "SOME {statement = ([], " ^ statement_code ^ "), path = \"\", goals = [], focus = 0, application = \"\"})))) " ^
+       "(HolbuildProbePoints.replay := NONE; HolbuildProbePoints.saved_ref := " ^
+       "(case saved of SOME point => SOME point | NONE => " ^
+       "SOME {statement = ([], " ^ statement_code ^ "), path = \"\", goals = [], focus = 0, application = \"\"}))))) " ^
        "HolbuildCallEntry.finish_replay HolbuildCallEntry.refuse_replay;\n")
     val child_policy = Path.concat (stage, "holbuild-child-policy.sml")
     val preload = Path.concat (stage, "holbuild-preload.sml")
@@ -131,7 +138,8 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, loc
         val restore =
           if null chain then "val _ = use " ^ TC.sml_string preload ^ ";\n"
           else ""
-        val _ = Base.write_text (Path.concat (dir, "replay.sml"))
+        val script = Path.concat (dir, "replay.sml")
+        val _ = Base.write_text script
           ("val _ = use " ^ TC.sml_string child_policy ^ ";\n" ^ restore ^
            "val _ = HolbuildRuntime.use " ^ TC.sml_string start ^ ";\n" ^
            "val _ = HolbuildProbePoints.replay_ended ();\n")
@@ -149,7 +157,7 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, loc
                 {store = store, family = family, handles = lines, stop = check} attempt
             in lines end
       in launch {directory = stage, state = TC.base_state tc, chain = chain,
-                 environment = environment, publish = publish} end
+                 environment = environment, script = script, setup = setup, publish = publish} end
     fun from_context () =
       let
         val resident_root = Path.concat (cache, "action")
@@ -172,8 +180,10 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, loc
                         val launched = ref false
                       in
                         SOME (HolbuildSavedPoint.with_modules check NONE chain modules
-                          (fn () => (launched := true; run boundary chain)))
-                        handle e as HolbuildSavedPoint.Unavailable _ => if !launched then raise e else NONE
+                          (fn () => (launched := true;
+                            TC.time_phase "call-replay-context" (fn () => run boundary chain))))
+                        handle RestoreFailed => NONE
+                             | e as HolbuildSavedPoint.Unavailable _ => if !launched then raise e else NONE
                       end
                   in
                     if #source_hash record = file then
@@ -191,7 +201,8 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, loc
                   in
                     HolbuildCache.with_module_store_pin (Base.module_store tc) check (fn () =>
                       case Local.restore_local_heap ignore location base checkpoints action of
-                          SOME _ => run 0 [TC.base_state tc, path]
+                          SOME _ => (TC.time_phase "call-replay-deps" (fn () => run 0 (rev (Actions.saved_chain [] path)))
+                                     handle RestoreFailed => run 0 [])
                         | NONE => run 0 [])
                   end
               in

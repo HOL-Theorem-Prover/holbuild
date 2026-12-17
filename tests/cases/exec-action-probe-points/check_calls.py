@@ -98,7 +98,8 @@ def put_blob(remote: Path, body: bytes) -> str:
 
 
 def main(
-    binary: str, url: str, root: Path, point: Point, unrelated: Point, replay_spec: str, changed_spec: str
+    binary: str, url: str, root: Path, point: Point, unrelated: Point, replay_spec: str, changed_spec: str,
+    retained_spec: str,
 ) -> None:
     cache = Path(os.environ["HOLBUILD_CACHE"])
     remote = root / "remote"
@@ -118,6 +119,7 @@ def main(
     def call(
         pins: CallPins, saved: Point, arguments: str, *, wall_s: int | None = None, lease_s: int = 60,
         input_sha: str = data, selector: str | None = None, entry: str = "FleetTest.run",
+        checkout: str | None = None,
     ) -> None:
         argument_sha = put_blob(remote, arguments.encode())
         if selector is None:
@@ -127,7 +129,10 @@ def main(
             f"entry={entry}\nmodule={module} FleetTest.pmo\ndata={input_sha} input.save\n"
             f"arguments={argument_sha}\ninvocation={uuid4()}\n"
         )
-        claim = CallClaim(uuid4(), uuid4(), UUID(saved.field("lease")), saved.spec, request, lease_s, True, wall_s=wall_s)
+        claim = CallClaim(
+            uuid4(), uuid4(), UUID(saved.field("lease")), saved.spec, request, lease_s, True,
+            wall_s=wall_s, checkout=checkout,
+        )
         worker.frames.clear()
         worker.outcome = None
         assert not run_call(
@@ -215,17 +220,30 @@ def main(
         assert worker.outcome == "done" and worker.replayed and worker.saved, worker.frames
         call(pins, Point(changed_spec, unrelated.handle), "find", selector=location(unrelated, hole))
         assert worker.outcome == "stale_handle", worker.outcome
+        call(pins, unrelated, "find",
+             selector=location(unrelated, f"step {unrelated.field('decl_start')} step:999 - 1"))
+        assert worker.outcome == "failed" and all(kind != "refused" for kind, _ in worker.frames), worker.frames
+        handles = (root / "replay.handles").read_text().splitlines()
         repeated = [
             Point(replay_spec, line)
-            for line in (root / "replay.handles").read_text().splitlines()
+            for line in handles
             if "\tdecl=repeated\t" in line and "\tkind=hole\t" in line
         ]
         assert [point.field("visit") for point in repeated] == ["1", "2"]
         assert all(point.field("gen") == "" and point.field("state") == "none" for point in repeated)
         for visit, nested in enumerate(repeated, 1):
-            call(pins, nested, "find", entry="FleetTest.observe")
+            call(pins, nested, "slow" if visit == 2 else "find", wall_s=15, entry="FleetTest.observe")
             assert worker.outcome == "done" and worker.saved, worker.frames
             assert ("candidate", f"{visit}:T ∧ T".encode()) in worker.frames, worker.frames
+
+        failed, = (
+            Point(replay_spec, line) for line in handles
+            if "\tdecl=changes_state\t" in line and "\tkind=failed\t" in line
+        )
+        assert failed.field("state") == "none" and failed.field("note") == "outer-combinator", failed
+        call(pins, failed, "find", entry="FleetTest.describe")
+        assert worker.outcome == "done" and worker.saved, worker.frames
+        assert ("candidate", "2:T ∧ T".encode()) in worker.frames, worker.frames
 
         source = (root / "project" / "src" / "ReplayScript.sml").read_bytes()
         before_changes = source.index(b"Theorem changes_state:")
@@ -246,16 +264,44 @@ def main(
         # sets it to 100 in its own process, which the second must never observe.
         earlier = source.index(b"Theorem repeated:")
         combined = header + "placeholders=true\n" + location(base, f"before {earlier}", f"before {before_after}")
-        call(pins, base, "find", selector=combined, entry="FleetTest.observe")
+        call(pins, base, "private", selector=combined, entry="FleetTest.observe")
         assert worker.outcome == "done" and not worker.saved, worker.frames
         assert [value for kind, value in worker.frames if kind == "candidate"] == ["0:¬F".encode(), "0:¬F".encode()], worker.frames
         call(pins, base, "find", selector=location(base, f"step {base.field('decl_start')} step:0 - 1"),
              entry="FleetTest.describe")
         assert worker.outcome == "done" and worker.saved, worker.frames
 
+    kept = root / "worker-retained"
+    retained = Point(retained_spec, (root / "retained.handles").read_text().strip())
+    worker_args.cache_limit_gb = 1000
+
+    with patch.dict(os.environ, HOLBUILD_CACHE=str(kept)), closing(CallPins(kept, worker)) as pins:
+        def call_end() -> str:
+            timing.unlink()
+            call(pins, retained, "find", selector=location(retained, "end"),
+                 entry="FleetTest.describe", checkout="kept")
+            assert worker.outcome == "done" and worker.replayed, worker.frames
+            return timing.read_text()
+
+        phases = call_end()
+        assert "name=call-replay-context\tstatus=ok" in phases, phases
+        store = kept / "checkpoint-store"
+        index, = (store / "checked-index.lease").glob("checked-*/current")
+        evidence = index.read_text().splitlines()
+        saved_context, = (line.split()[5] for line in evidence if line.startswith("context "))
+        preload_family, = (line.removeprefix("preload_family=") for line in evidence if line.startswith("preload_family="))
+        context_file = store / retained.field("family") / saved_context
+        # A readable state with the wrong parent passes module inspection but cannot load in the hierarchy.
+        context_file.unlink()
+        context_file.hardlink_to(store / preload_family / "deps_loaded.save")
+        phases = call_end()
+        assert "name=call-replay-context\tstatus=fail" in phases, phases
+        assert "name=call-replay-deps\tstatus=ok" in phases, phases
+
     worker.close()
 
 
 if __name__ == "__main__":
-    binary, url, root, spec, handle, other_spec, other_handle, replay_spec, changed_spec = sys.argv[1:]
-    main(binary, url, Path(root), Point(spec, handle), Point(other_spec, other_handle), replay_spec, changed_spec)
+    binary, url, root, spec, handle, other_spec, other_handle, replay_spec, changed_spec, retained_spec = sys.argv[1:]
+    main(binary, url, Path(root), Point(spec, handle), Point(other_spec, other_handle),
+         replay_spec, changed_spec, retained_spec)

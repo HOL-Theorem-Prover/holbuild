@@ -329,7 +329,13 @@ fun timeout clock seconds f x =
        as interrupted, like an Interrupt raised in the worker itself.
        Interrupts are deferred meanwhile so another broadcast can't cut
        interruptkill short. *)
-    val completed = ConditionVar.waitUntil (c, m, Time.now () + Time.fromReal seconds)
+    (* A selected visit is handled under the call's limits. *)
+    fun wait_for_visit () =
+      if isSome (!resultref) then true
+      else (ConditionVar.wait (c, m); wait_for_visit ())
+    val completed =
+      (ConditionVar.waitUntil (c, m, Time.now () + Time.fromReal seconds) orelse
+       (HolbuildProbePoints.serving_visit () andalso wait_for_visit ()))
       handle Interrupt =>
         (stop_clock ();
          Mutex.unlock m;
@@ -1432,7 +1438,7 @@ fun active_focus_snapshot label =
    goals it is applied to.  A state is saved here when SAVED is given: it holds
    the statement and what the state itself stands at, which is the point's own
    unless a timeout's outer combinator saves it. *)
-fun probe_point kind path span note saved count goals =
+fun probe_point_at live_failure kind path span note saved count goals =
   case !theorem_info_ref of
       NONE => ()
     | SOME (proof_kind, name, _, _, _, prefix_path, prefix_ok, attrs, depth, start) =>
@@ -1445,7 +1451,8 @@ fun probe_point kind path span note saved count goals =
                        | Interrupt => raise Interrupt
                        | e => HolbuildProbePoints.end_run e
           val continuation_ok =
-            if (kind = "failed" orelse kind = "continuation") andalso Option.isSome (!active_plan_ref) andalso
+            if not live_failure andalso (kind = "failed" orelse kind = "continuation") andalso
+               Option.isSome (!active_plan_ref) andalso
                failed_prefix_save_eligible proof_kind prefix_path attrs andalso
                !theorem_epoch_ref = !theory_epoch_ref
             then SOME prefix_ok else NONE
@@ -1462,12 +1469,14 @@ fun probe_point kind path span note saved count goals =
                 {label = "probe_point", default_share = false, path = save_path, ok_text = ok_text,
                  depth = if !failed_prefix_resume_active_ref then depth - 1 else depth}))
         in
-          HolbuildProbePoints.report
+          HolbuildProbePoints.report live_failure
             {kind = kind, decl = name, decl_start = start, path = path_text path,
              span = span, goal_count = count, goal = (#contents buffer) (), note = note}
             {save = Option.map save saved, continuation_ok = continuation_ok,
              state = Option.map (fn state => fn () => saved_state state) saved}
         end
+
+val probe_point = probe_point_at false
 
 (* The tactic text a step's span covers. *)
 fun step_source (start_pos, end_pos) =
@@ -1487,6 +1496,17 @@ fun probe_state_here path application focus =
    applied to. *)
 type failed_step = {path : HolbuildProofIr.proof_path, span : (int * int) option, goals : Abbrev.goal list,
                     application : string, reported : int option}
+
+fun replay_wants kind path =
+  case !theorem_info_ref of
+      SOME (_, _, _, _, _, _, _, _, _, start) => HolbuildProbePoints.wants_point start (path_text path) kind
+    | NONE => false
+
+fun replay_failure note ({path, span, goals, application, ...} : failed_step) =
+  if replay_wants "failed" path then
+    probe_point_at true "failed" path span note
+      (SOME (probe_state_here path application (length goals))) (length goals) goals
+  else ()
 
 fun failed_step_now goals : failed_step =
   let val span = Option.getOpt (!failed_step_span_ref, (0, size (!active_tactic_text_ref)))
@@ -1537,6 +1557,7 @@ fun probe_structural_failure reported note path proof_step =
                   application = HolbuildProofIr.step_label proof_step ^ " " ^ step_source (start_pos, end_pos),
                   reported = reported}
     in
+      replay_failure note step;
       if !suppress_expected_failure_diagnostics_ref
       then suppressed_failure_diagnostic_ref := SOME (fn outer => probe_failed_step note outer step)
       else probe_failed_step note NONE step
@@ -1586,11 +1607,6 @@ fun probe_hole_step proof_step =
         else ()
     | _ => ()
 
-fun replay_wants kind path =
-  case !theorem_info_ref of
-      SOME (_, _, _, _, _, _, _, _, _, start) => HolbuildProbePoints.wants_point start (path_text path) kind
-    | NONE => false
-
 fun probe_nested_hole (span, goal) =
   outside_execution (fn () =>
     let
@@ -1630,6 +1646,7 @@ fun emit_step_failure_diagnostic label goals here outer e =
 fun report_step_failure_with_goals label goals e =
   let val here = if HolbuildProbePoints.enabled () then SOME (failed_step_now goals) else NONE
       val _ = step_failure_reported_ref := true
+      val _ = case e of Interrupt => () | _ => Option.app (replay_failure "") here
   in
     case (e, !suppress_expected_failure_diagnostics_ref) of
         (TacticTimeout _, true) =>

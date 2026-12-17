@@ -24,6 +24,34 @@ fun read_file path =
   let val input = BinIO.openIn path
   in Byte.bytesToString (BinIO.inputAll input) before BinIO.closeIn input end
 
+fun finally f cleanup = (f () handle e => (cleanup (); raise e)) before cleanup ()
+
+fun copy_file source destination =
+  let val input = BinIO.openIn source
+  in
+    finally (fn () =>
+      let
+        val output = BinIO.openOut destination
+        fun copy () =
+          let val bytes = BinIO.inputN (input, 65536)
+          in if Word8Vector.length bytes = 0 then () else (BinIO.output (output, bytes); copy ()) end
+      in finally copy (fn () => BinIO.closeOut output) end)
+      (fn () => BinIO.closeIn input)
+  end
+
+fun private_inputs source destination =
+  let
+    fun copy name = copy_file (OS.Path.concat (source, name)) (OS.Path.concat (destination, name))
+    val _ = OS.FileSys.mkDir destination
+    val _ = List.app copy ["arguments", "modules"]
+    val _ = OS.FileSys.mkDir (OS.Path.concat (destination, "files"))
+    val files = OS.FileSys.openDir (OS.Path.concat (source, "files"))
+    fun loop () =
+      case OS.FileSys.readDir files of
+          NONE => ()
+        | SOME name => (copy (OS.Path.concat ("files", name)); loop ())
+  in finally loop (fn () => OS.FileSys.closeDir files) end
+
 fun prevent_socket_inheritance fd =
   (Posix.IO.setfd (fd, Posix.IO.FD.cloexec);
    if List.exists (fn field => field = ("sysname", "Darwin")) (Posix.ProcEnv.uname ()) then
@@ -87,23 +115,22 @@ fun load_state base =
     val paths = map (valOf o String.fromString) (String.tokens (fn c => c = #"\n") (read_file "chain"))
   in
     ((if base then PolyML.SaveState.loadState (hd paths) else PolyML.SaveState.loadHierarchy paths)
-     handle Fail msg => raise StateUnavailable msg);
+     handle Fail msg => raise StateUnavailable msg
+          | e as OS.SysErr _ => raise StateUnavailable (General.exnMessage e));
     #enterStruct ns ("HolbuildCallEntry", bridge)
   end
 
 fun run () =
   let
     val dir = Option.getOpt (OS.Process.getEnv "HOLBUILD_CALL_DIR", ".")
-    val replay = isSome (OS.Process.getEnv "HOLBUILD_CALL_DIR")
-    fun input name = OS.Path.concat (dir, name)
+    val replay = OS.Process.getEnv "HOLBUILD_CALL_REPLAY"
     val sock = UnixSock.Strm.socket ()
     val fd = valOf (Posix.FileSys.iodToFD (Socket.ioDesc sock))
     val _ = prevent_socket_inheritance fd
     val previous = OS.FileSys.getDir ()
-    fun in_call_dir f =
-      (OS.FileSys.chDir dir;
-       (f () handle e => (OS.FileSys.chDir previous; raise e)) before OS.FileSys.chDir previous)
-    val _ = in_call_dir (fn () => Socket.connect (sock, UnixSock.toAddr "ch"))
+    fun in_dir path f =
+      (OS.FileSys.chDir path; finally f (fn () => OS.FileSys.chDir previous))
+    val _ = in_dir dir (fn () => Socket.connect (sock, UnixSock.toAddr "ch"))
     val lock = Mutex.mutex ()
     fun send_frame tag text = (send sock (tag ^ " " ^ Int.toString (size text) ^ "\n"); send sock text)
     fun serial f =
@@ -123,8 +150,9 @@ fun run () =
     val _ = Signal.signal (Posix.Signal.int, Signal.SIG_HANDLE (fn _ => Thread.interrupt owner))
     fun end_process tag text =
       (finish tag text; Socket.shutdown (sock, Socket.NO_SENDS); OS.Process.exit OS.Process.success)
-    fun invoke () =
+    fun invoke cwd =
       let
+        fun input name = OS.Path.concat (cwd, name)
         val names = String.tokens (fn c => c = #"\n") (read_file (input "modules"))
         val _ = List.app (fn name => ignore (PolyML.SaveState.loadModule (input (OS.Path.concat ("files", name))))) names
         val _ = send_frame "loaded" ""
@@ -134,15 +162,23 @@ fun run () =
         send_frame "entered" "";
         valOf (!entry) {arguments = arguments, emit = emit}
       end
-    fun run_replay () =
+    fun run_replay script =
       let
-        val _ = in_call_dir (fn () => load_state (isSome (OS.Process.getEnv "HOLBUILD_CALL_BASE")))
+        val _ = in_dir dir (fn () => load_state (isSome (OS.Process.getEnv "HOLBUILD_CALL_BASE")))
         val _ = send_frame "hello" ""
         val _ = send_frame "replay-start" ""
+        val isolate = isSome (OS.Process.getEnv "HOLBUILD_CALL_ISOLATE")
+        val solvers = ref 0
+        fun working_dir () =
+          if isolate then
+            let val path = OS.Path.concat (dir, "solver-" ^ Int.toString (!solvers))
+            in solvers := !solvers + 1; private_inputs dir path; path end
+          else dir
         fun fork_solver prepare =
-          case Posix.Process.fork () of
+          let val cwd = working_dir ()
+          in case Posix.Process.fork () of
               NONE =>
-                ((prepare (); in_call_dir invoke; Posix.Process.exit 0w0)
+                ((prepare (); in_dir cwd (fn () => invoke cwd); Posix.Process.exit 0w0)
                  handle Thread.Interrupt => Posix.Process.exit 0w2
                       | e => (finish "error" (General.exnMessage e); Posix.Process.exit 0w1))
             | SOME pid =>
@@ -152,17 +188,19 @@ fun run () =
                    | (_, Posix.Process.W_EXITSTATUS 0w1) =>
                        (Socket.shutdown (sock, Socket.NO_SENDS); OS.Process.exit OS.Process.failure)
                    | _ => end_process "error" "the replay solver failed")
+          end
         val _ = replay_ready_ref := (fn () => send_frame "replay-ready" "")
         val _ = solve_ref := fork_solver
         val _ = finish_ref := (fn () => end_process "done" "")
         val _ = refuse_ref := (fn name => end_process "refused" name)
       in
-        use (input "replay.sml");
+        use script;
         end_process "error" "the replay ended without reaching its location"
       end
     fun run_entry () =
-      if replay then run_replay ()
-      else (load_state false; send_frame "hello" ""; invoke (); finish "done" "")
+      case replay of
+          SOME script => run_replay script
+        | NONE => (load_state false; send_frame "hello" ""; invoke "."; finish "done" "")
 
   in
     (run_entry ()

@@ -2,7 +2,7 @@ structure HolbuildCallRequest : sig
   exception Error of string
 
   type point = {family : string, reference : string, saved : bool, file : string, deps : string, runtime : string}
-  datatype visit_kind = Step | Hole
+  datatype visit_kind = Step | Hole | FailedVisit
   datatype location = Visit of {declaration : int, path : string, span : string, visit : int, kind : visit_kind}
                     | Before of int
                     | End
@@ -26,7 +26,7 @@ exception Error of string
 structure KV = HolbuildKVCodec
 
 type point = {family : string, reference : string, saved : bool, file : string, deps : string, runtime : string}
-datatype visit_kind = Step | Hole
+datatype visit_kind = Step | Hole | FailedVisit
 datatype location = Visit of {declaration : int, path : string, span : string, visit : int, kind : visit_kind}
                   | Before of int
                   | End
@@ -156,7 +156,11 @@ fun parse_target fields =
               else Saved point
             else
               let
-                val kind = if field "kind" = "hole" then Hole else Step
+                val kind = case field "kind" of
+                    "hole" => Hole
+                  | "failed" => FailedVisit
+                  | "step" => Step
+                  | other => raise Error ("invalid replay handle kind: " ^ other)
               in
                 replay [Visit {declaration = offset (field "decl_start"), path = field "path",
                                span = field "span", visit = natural "visit" (field "visit"), kind = kind}]
