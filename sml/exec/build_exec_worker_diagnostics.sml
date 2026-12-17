@@ -484,6 +484,43 @@ val log_upload_limit = 64 * 1024 * 1024
 val log_head_bytes = 16 * 1024 * 1024
 val log_tail_bytes = log_upload_limit - log_head_bytes
 
+(* Each character names a theory row in the bundle. Stop once all distinct
+   keys are accounted for, and give the number omitted if the log budget ends first. *)
+fun cone_hint_line bundle (deps : {key : string, stem : string, target : string} list)
+                   (hints : Inputs.manifest_hints) =
+  let
+    val total = Binarymap.numItems hints
+    val count = Int.toString total
+    val prefix = "holbuild: cone hints\t" ^ bundle ^ "\t" ^ count ^ "\t"
+    val header_bytes = size prefix + size count + 1
+    fun code Inputs.LocalMiss = #"m"
+      | code Inputs.LocalRetired = #"t"
+      | code Inputs.LocalRejected = #"r"
+    fun encode 0 _ remaining chars = (remaining, chars)
+      | encode _ [] remaining chars = (remaining, chars)
+      | encode n ({key, ...} :: more) remaining chars =
+          if Binarymap.numItems remaining = 0 then (remaining, chars)
+          else
+            case (SOME (Binarymap.remove (remaining, key)) handle Binarymap.NotFound => NONE) of
+                NONE => encode (n - 1) more remaining (#"." :: chars)
+              | SOME (rest, {reason, ...}) => encode (n - 1) more rest (code reason :: chars)
+    val (remaining, chars) = encode (16 * 1024 - header_bytes) deps hints []
+    val omitted = Binarymap.numItems remaining
+    val evidence = String.implode (rev chars)
+    fun line omitted text = (omitted, SOME (prefix ^ Int.toString omitted ^ "\t" ^ text))
+  in
+    fn budget =>
+      let val room = budget - header_bytes
+      in
+        if room < 0 then (total, NONE)
+        else if room >= size evidence then line omitted evidence
+        else
+          let val text = String.substring (evidence, 0, room)
+              val shown = CharVector.foldl (fn (c, n) => if c = #"." then n else n + 1) 0 text
+          in line (total - shown) text end
+      end
+  end
+
 fun write_truncated_log src dst =
   let
     val total = FS.fileSize src
