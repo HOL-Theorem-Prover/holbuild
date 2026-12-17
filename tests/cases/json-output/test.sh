@@ -477,6 +477,27 @@ assert 'handled diagnostic' not in summary, summary
 assert len(summary.strip().splitlines()) <= 12, summary
 PY
 
+cp "$HOLBUILD_ROOT/tests/fixtures/UnterminatedOutputScript.sml" "$project/src/UnterminatedOutputScript.sml"
+for option in --skip-checkpoints --probes-may-follow; do
+  status=0
+  (cd "$project" && "$HOLBUILD_BIN" --json build "$option" UnterminatedOutputTheory) \
+    > "$tmpdir/unterminated.jsonl" 2> "$tmpdir/unterminated.stderr" || status=$?
+  [[ $status -eq 1 ]] || { echo "$option: expected exit 1, got $status" >&2; exit 1; }
+  python3 - "$tmpdir/unterminated.jsonl" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+events = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines()]
+failure = next(e for e in events if e['event'] == 'node_failed')
+assert failure['target'] == 'UnterminatedOutputTheory', failure
+assert failure['failure']['kind'] == 'child_failure', failure
+message = next(e['message'] for e in events if e['event'] == 'error')
+assert '\nUncaught exception at UnterminatedOutputScript.sml:4:' in message, message
+assert '\nunterminated output\n' in message, message
+PY
+done
+
 # A statement that HOL's term type checker rejects is a type error, not an opaque child failure.
 cat > "$project/src/StatementTypeErrorScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;

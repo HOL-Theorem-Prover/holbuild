@@ -1142,11 +1142,17 @@ fun write_theory_script_start verdict_target time_declarations path source_file 
      "  val {read, fileline, eof} = HOLSource.streamToReader {quietOpen = false, print = parse_error} file input",
      "  fun line () = #line (fileline ()) + 1",
      "in",
-     "  while not (eof ()) do (",
-     "    " ^ (if time_declarations then "(" ^ compile ^ " handle e => (" ^ abort ^ "raise e))" else compile) ^ ";",
+     (* HOL's uncaught exception can otherwise share the last line of script output. *)
+     "  (while not (eof ()) do (",
+     "    " ^ (if time_declarations then "(" ^ compile ^ " handle e => (" ^ abort ^
+             "PolyML.Exception.reraise e))" else compile) ^ ";",
      "    if !HolbuildQUseFailOnError andalso QUse.hadError () then " ^
        (if time_declarations then "(" ^ abort ^ "OS.Process.exit OS.Process.failure)" else "OS.Process.exit OS.Process.failure") ^
-       " else ());",
+       " else ())",
+     "   handle e => (",
+     "     ((TextIO.flushOut TextIO.stdOut; TextIO.output (TextIO.stdErr, \"\\n\");",
+     "       TextIO.flushOut TextIO.stdErr) handle IO.Io _ => () | OS.SysErr _ => ());",
+     "     PolyML.Exception.reraise e));",
      "  if marked then OS.FileSys.rename {old = active, new = " ^ HolbuildToolchain.sml_string script_finished_file ^ "} else ();",
      "  HOLFileSys.closeIn input",
      "end;", ""]))
