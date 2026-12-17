@@ -570,8 +570,10 @@ holbuild mcp status
 holbuild mcp kill [--id ID | --session S | --stale | --all]
 holbuild mcp skill [install DIR]
 holbuild mcp probe TEXT
-holbuild mcp repair [--write] [--closers T,...] [--holyhammer] [--attempt-ms N] [--total-ms N] [TARGET ...]
+holbuild mcp repair [--write] [--closers T,...] [--holyhammer] [--attempt-ms N] [--total-ms N] [--set KEY=VALUE ...] [TARGET ...]
 ```
+
+`serve` is the MCP server: JSON-RPC 2.0 over standard input and output, one
 object per line. It answers `initialize`, `ping`, `tools/list` and
 `tools/call`, and nothing else (`-32601`). The tools of this version are:
 

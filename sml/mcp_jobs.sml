@@ -9,6 +9,7 @@ struct
 structure Process = HolbuildMcpProcess
 
 type state = {id : string, log : string, started : Time.time,
+              child : Process.child,
               outcome : Process.outcome option ref, mutable : bool ref}
 
 val jobs : state list ref = ref []
@@ -32,7 +33,8 @@ fun start {project, targets, mode, limits, cheat_failures} =
     val child = Process.launch {command = command, session = id, requests = false,
                                 cwd = SOME project, env = [], quiet = false, log = SOME log}
     val outcome = ref NONE
-    val state = {id = id, log = log, started = Time.now (), outcome = outcome, mutable = ref true}
+    val state = {id = id, log = log, started = Time.now (), child = child,
+                 outcome = outcome, mutable = ref true}
     fun run () =
       let val result = Process.await child limits
       in
@@ -47,6 +49,10 @@ fun start {project, targets, mode, limits, cheat_failures} =
   end
 
 fun find id = List.find (fn ({id = key, ...} : state) => key = id) (!jobs)
+
+fun stop ({child, outcome, ...} : state) =
+  if Option.isSome (!outcome) then ()
+  else ((Process.stop (child, 1000)) handle _ => ())
 
 fun active_count () =
   List.length (List.filter (fn ({outcome, ...} : state) =>

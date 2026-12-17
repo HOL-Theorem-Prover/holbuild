@@ -17,7 +17,7 @@ val usage =
   \  holbuild mcp outline FILE   (the declarations of a script, one line each)\n\
   \  holbuild mcp config [--set KEY=VALUE ...]   (the effective MCP configuration, one key=value per line)\n\
   \  holbuild mcp replace FILE NAME   (the script with NAME's proof body replaced by standard input)\n\
-  \  holbuild mcp repair [--write] [--closers T,...] [--holyhammer] [--attempt-ms N] [--total-ms N] [TARGET ...]\n\
+  \  holbuild mcp repair [--write] [--closers T,...] [--holyhammer] [--attempt-ms N] [--total-ms N] [--set KEY=VALUE ...] [TARGET ...]\n\
   \  holbuild mcp serve [--set KEY=VALUE ...]   (the MCP server: JSON-RPC on standard input and output)\n\
   \  holbuild mcp skill   (prints the MCP skill, SKILL.md)\n\
   \  holbuild mcp skill install DIR   (copies SKILL.md into DIR)\n\
@@ -410,7 +410,7 @@ fun parse_repair args =
         | NONE => raise Process.Error (flag ^ " needs a whole number")
     fun parse_closers value =
       List.filter (fn s => s <> "")
-        (List.map HolbuildMcpScript.trim (String.fields (fn c => c = #",") value))
+        (List.map HolbuildMcpScript.trim (HolbuildMcpConfig.split_comma value))
     fun go {write, closers, holyhammer, attempt_ms, total_ms} set_flags targets rest =
       case rest of
           [] => {options = {write = write, closers = closers,

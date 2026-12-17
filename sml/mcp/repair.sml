@@ -17,8 +17,6 @@ type options =
   {write : bool, closers : string list option, holyhammer : bool,
    attempt_ms : int option, total_ms : int option}
 
-type source_file = {path : string, logical : string, theory : string}
-
 type edit = {file : string, start : int, stop : int, replacement : string}
 
 type result =
@@ -147,10 +145,7 @@ fun leaf_span (file, theorem, path) =
         in
           case List.find (fn (l : HolbuildMcpFileStates.leaf) => #path l = path) leaves of
               SOME l => SOME (#start l, #stop l)
-            | NONE =>
-                (case HolbuildMcpFileStates.node_span {tactic_start = tactic_start, steps = steps} path of
-                    SOME span => SOME (#start span, #stop span)
-                  | NONE => NONE)
+            | NONE => NONE
         end
     | NONE => NONE
 
@@ -349,17 +344,161 @@ fun result_line (r : result) =
 
 (* --- writing and the build verdict -------------------------------------- *)
 
-fun build_passes (root, config, targets) =
+datatype cheated_line = Not_cheated | Malformed_cheated | Cheated of string * string
+
+fun find_marker text marker =
+  let
+    val n = size text
+    val m = size marker
+    fun loop i =
+      if i + m > n then NONE
+      else if String.substring (text, i, m) = marker then SOME i
+      else loop (i + 1)
+  in
+    if m = 0 then SOME 0 else loop 0
+  end
+
+fun strip_newline line =
+  let
+    val n = size line
+    val line = if n > 0 andalso String.sub (line, n - 1) = #"\n"
+               then String.substring (line, 0, n - 1) else line
+    val n = size line
+  in
+    if n > 0 andalso String.sub (line, n - 1) = #"\r"
+    then String.substring (line, 0, n - 1) else line
+  end
+
+fun read_lines path =
+  let
+    val input = TextIO.openIn path
+    fun loop acc =
+      case TextIO.inputLine input of
+          NONE => rev acc
+        | SOME line => loop (strip_newline line :: acc)
+  in
+    (case loop [] of
+         lines => (TextIO.closeIn input; lines))
+    handle e => (TextIO.closeIn input handle _ => (); raise e)
+  end
+
+(* Matches only a line that starts with the runtime's marker.  The build's
+   final summary line repeats the marker after its own prefix; that is not a
+   second failed theorem. *)
+fun parse_cheated_line line =
+  let
+    val prefix = "holbuild cheated-failure theory="
+    val theorem_marker = " theorem="
+    val error_marker = " error="
+  in
+    if not (String.isPrefix "holbuild cheated-failure" line) then Not_cheated
+    else if not (String.isPrefix prefix line) then Malformed_cheated
+    else
+      let val rest = String.extract (line, size prefix, NONE) in
+        case find_marker rest theorem_marker of
+            NONE => Malformed_cheated
+          | SOME i =>
+              let
+                val theory = String.substring (rest, 0, i)
+                val rest2 = String.extract (rest, i + size theorem_marker, NONE)
+              in
+                case find_marker rest2 error_marker of
+                    NONE => Malformed_cheated
+                  | SOME j =>
+                      let
+                        val theorem = String.substring (rest2, 0, j)
+                        val detail = String.extract (rest2, j + size error_marker, NONE)
+                      in
+                        if theory = "" orelse theorem = "" orelse detail = ""
+                        then Malformed_cheated else Cheated (theory, theorem)
+                      end
+              end
+      end
+  end
+
+fun failed_theory_line line =
+  let
+    val suffix = " failed:"
+    val n = size line
+    val m = size suffix
+  in
+    if n > m andalso String.substring (line, n - m, m) = suffix
+    then SOME (String.substring (line, 0, n - m))
+    else NONE
+  end
+
+fun built_theory_line line =
+  let
+    val suffix = " built"
+    val n = size line
+    val m = size suffix
+  in
+    if n > m andalso String.substring (line, n - m, m) = suffix
+    then SOME (String.substring (line, 0, n - m))
+    else NONE
+  end
+
+type build_verdict =
+  {proved : bool, cheated : (string * string) list,
+   failed_theories : string list, built : string list, attributed : bool}
+
+fun build_verdict (root, config, targets) =
   let
     val limits = Bg.worker_limits config
     val job = HolbuildMcpJobs.start
                 {project = root, targets = targets, mode = "build",
-                 limits = limits, cheat_failures = false}
+                 limits = limits, cheat_failures = true}
+    val waited = HolbuildMcpJobs.wait (job, #max_wall_ms config)
+    val _ = if Option.isSome waited then () else HolbuildMcpJobs.stop job
+    val state = if Option.isSome waited then HolbuildMcpJobs.state_of job else "timeout"
+    val lines = (read_lines (#log job) handle _ => [])
+    val cheated = ref []
+    val malformed = ref false
+    val failed_theories = ref []
+    val built = ref []
+    val _ =
+      List.app
+        (fn line =>
+           case parse_cheated_line line of
+               Not_cheated =>
+                 (case failed_theory_line line of
+                      SOME theory => failed_theories := theory :: !failed_theories
+                    | NONE =>
+                        (case built_theory_line line of
+                             SOME theory => built := theory :: !built
+                           | NONE => ()))
+             | Malformed_cheated => malformed := true
+             | Cheated pair => cheated := pair :: !cheated)
+        lines
   in
-    case HolbuildMcpJobs.wait (job, #max_wall_ms config) of
-        NONE => false
-      | SOME _ => HolbuildMcpJobs.state_of job = "proved"
+    {proved = state = "proved", cheated = !cheated,
+     failed_theories = !failed_theories, built = !built,
+     attributed = not (!malformed) andalso
+                  (not (null (!cheated)) orelse not (null (!failed_theories)) orelse
+                   state = "proved") andalso
+                  (state = "proved" orelse state = "failed")}
   end
+
+fun theory_name_matches (logged, theory) =
+  logged = theory orelse logged = theory ^ "Theory" orelse theory = logged ^ "Theory"
+
+fun verdict_accepts (verdict : build_verdict, r : result) =
+  if #proved verdict then true
+  else if not (#attributed verdict) then false
+  else
+    let
+      val theorem_rejected =
+        List.exists (fn (theory, theorem) =>
+          theory = #theory r andalso theorem = #theorem r) (#cheated verdict)
+      val theory_failed =
+        List.exists (fn theory => theory_name_matches (theory, #theory r))
+          (#failed_theories verdict)
+      val theory_built =
+        List.exists (fn theory => theory_name_matches (theory, #theory r))
+          (#built verdict)
+    in
+      not theorem_rejected andalso not theory_failed andalso theory_built
+    end
 
 fun write_selection (originals, edits) =
   List.app
@@ -367,8 +506,9 @@ fun write_selection (originals, edits) =
        let
          val mine = List.filter (fn (e : edit) => #file e = file) edits
          val text = apply_edits (original, mine)
+         val current = read_text file handle _ => ""
        in
-         write_file (file, text)
+         if current = text then () else write_file (file, text)
        end)
     originals
 
@@ -386,32 +526,37 @@ fun finish_write (root, config, targets, originals, results) =
       else write_selection (originals, edits)
     val (kept, reverted) =
       if null edits then (0, 0)
-      else if build_passes (root, config, targets) then (written, 0)
       else
         let
-          (* The build rejected the combined writes: check each write alone
-             against the build, keeping the ones it accepts and restoring the
-             original bytes of every one it rejects. *)
-          val _ = write_selection (originals, [])
-          val kept_edits = ref ([] : edit list)
-          val kept_count = ref 0
-          val reverted_count = ref 0
-          fun one ({edit = edit_opt, ...} : result) =
-            let
-              val e = valOf edit_opt
-              val trial = (!kept_edits) @ [e]
-              val _ = write_selection (originals, trial)
-            in
-              if build_passes (root, config, targets) then
-                (kept_edits := trial; kept_count := !kept_count + 1)
-              else
-                (reverted_count := !reverted_count + 1;
-                 write_selection (originals, !kept_edits))
-            end
-          val _ = List.app one found
-          val _ = write_selection (originals, !kept_edits)
+          val verdict = build_verdict (root, config, targets)
         in
-          (!kept_count, !reverted_count)
+          if List.all (fn r => verdict_accepts (verdict, r)) found then (written, 0)
+          else
+            let
+              (* The build rejected at least one write: check each write alone
+                 against the build, keeping the ones it accepts and restoring
+                 the original bytes of every one it rejects. *)
+              val _ = write_selection (originals, [])
+              val kept_edits = ref ([] : edit list)
+              val kept_count = ref 0
+              val reverted_count = ref 0
+              fun one (r : result, e : edit) =
+                let
+                  val trial = (!kept_edits) @ [e]
+                  val _ = write_selection (originals, trial)
+                  val verdict = build_verdict (root, config, targets)
+                in
+                  if verdict_accepts (verdict, r) then
+                    (kept_edits := trial; kept_count := !kept_count + 1)
+                  else
+                    (reverted_count := !reverted_count + 1;
+                     write_selection (originals, !kept_edits))
+                end
+              val _ = List.app one (ListPair.zip (found, edits))
+              val _ = write_selection (originals, !kept_edits)
+            in
+              (!kept_count, !reverted_count)
+            end
         end
   in
     say ("repair written=" ^ Int.toString written ^ " kept=" ^
@@ -443,12 +588,14 @@ fun discover_entries {project, resolution, index} requested =
         val hash = HolbuildHash.string_sha256 text
         val theory = theory_of_script (path, text)
         val previous = session_ids ()
-        val gaps =
+        fun collect () =
           Sup.collect_gaps {path = path, text = text, hash = hash, theorems = NONE}
-          handle e =>
-            let val m = General.exnMessage e
-            in raise Error (if m = "" then General.exnName e else m) end
-        val _ = stop_sessions_not previous
+        val gaps =
+          ((collect () handle e =>
+              let val m = General.exnMessage e
+              in stop_sessions_not previous;
+                 raise Error (if m = "" then General.exnName e else m) end)
+           before stop_sessions_not previous)
       in
         List.map (fn gap =>
           {theory = theory, file = path, text = text, hash = hash, gap = gap})
@@ -460,31 +607,38 @@ fun discover_entries {project, resolution, index} requested =
 
 fun run {config : HolbuildMcpConfig.config, write : bool, targets : string list} =
   let
-    val indexed = project_index ()
-    val entries = discover_entries indexed targets
-    val total = #total_ms (#background config)
-    val deadline = Time.+ (Time.now (), Time.fromMilliseconds (IntInf.fromInt total))
-    val results = List.map (fn entry => start_of_gap entry (config, deadline)) entries
-    val _ = List.app (fn r => say (result_line r)) results
-    val project = #project indexed
-  in
-    if write then
+    val initial_sessions = session_ids ()
+    fun cleanup () = stop_sessions_not initial_sessions
+    fun body () =
       let
-        val originals =
-          List.foldl
-            (fn (entry, acc) =>
-               if List.exists (fn (p, _) => p = #file entry) acc then acc
-               else (#file entry, #text entry) :: acc)
-            [] entries
+        val indexed = project_index ()
+        val entries = discover_entries indexed targets
+        val total = #total_ms (#background config)
+        val deadline = Time.+ (Time.now (), Time.fromMilliseconds (IntInf.fromInt total))
+        val results = List.map (fn entry => start_of_gap entry (config, deadline)) entries
+        val _ = List.app (fn r => say (result_line r)) results
+        val project = #project indexed
       in
-        finish_write (#root project, config, targets, originals, results)
+        if write then
+          let
+            val originals =
+              List.foldl
+                (fn (entry, acc) =>
+                   if List.exists (fn (p, _) => p = #file entry) acc then acc
+                   else (#file entry, #text entry) :: acc)
+                [] entries
+          in
+            finish_write (#root project, config, targets, originals, results)
+          end
+        else ();
+        OS.Process.success
       end
-    else ();
-    OS.Process.success
+  in
+    ((body () handle Thread.Interrupt => (cleanup (); raise Thread.Interrupt))
+       handle e => (cleanup ();
+                    let val m = General.exnMessage e
+                    in raise Error (if m = "" then General.exnName e else m) end))
+      before cleanup ()
   end
-  handle Thread.Interrupt => raise Thread.Interrupt
-       | e =>
-           let val m = General.exnMessage e
-           in raise Error (if m = "" then General.exnName e else m) end
 
 end

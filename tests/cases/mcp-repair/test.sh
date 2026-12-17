@@ -210,4 +210,99 @@ fi
 test "$(sha256sum "$badscript" | cut -d' ' -f1)" = "$sha_bad" || {
   echo "the rejected replacement was not reverted" >&2; cat -n "$badscript" >&2; exit 1; }
 
+# --- 4. mixed accepted and rejected writes in one run, and a comma inside
+#     parentheses in --closers. The first closer closes T only, and fails to
+#     compile in a build; fs[] closes the boolean assumption theorem.
+mixproject=$tmpdir/mixproject
+write_simple_project "$mixproject" mcprepairmix
+mixscript=$mixproject/src/MScript.sml
+cat > "$mixscript" <<'SML'
+open HolKernel Parse boolLib bossLib;
+open arithmeticTheory;
+val _ = new_theory "M";
+
+Theorem BAD_WRITE:
+  T
+Proof
+  cheat
+QED
+
+Theorem GOOD_WRITE:
+  !x:num. ~(x = 5) = F ==> x = 5
+Proof
+  REPEAT GEN_TAC >> DISCH_TAC >> cheat
+QED
+
+val _ = export_theory();
+SML
+(cd "$mixproject" && "$HOLBUILD_BIN" mcp repair --write \
+  --closers '(let val _ = (HolbuildWorker.protocol, HolbuildWorker.protocol) in simp[] end),fs[]' MTheory) \
+  > "$tmpdir/mix.out" 2> "$tmpdir/mix.err" || {
+  echo "mixed repair --write failed" >&2
+  cat "$tmpdir/mix.err" >&2; cat "$tmpdir/mix.out" >&2; exit 1; }
+if [[ "$(tail -n 1 "$tmpdir/mix.out")" != "repair written=2 kept=1 reverted=1" ]]; then
+  echo "unexpected mixed-repair summary: $(tail -n 1 "$tmpdir/mix.out")" >&2
+  cat "$tmpdir/mix.out" >&2; tail -n 20 "$tmpdir/mix.err" >&2; exit 1
+fi
+if ! python3 - "$mixscript" <<'PY'
+import sys
+text = open(sys.argv[1]).read()
+assert "HolbuildWorker.protocol" not in text, text
+assert "REPEAT GEN_TAC >> DISCH_TAC >> fs[]" in text, text
+def body(name):
+    start = text.index("Theorem " + name + ":")
+    end = text.index("Theorem ", start + 1) if "Theorem " in text[start + 1:] else len(text)
+    return text[start:end].split("Proof", 1)[1].split("QED", 1)[0].strip()
+assert body("BAD_WRITE") == "cheat", body("BAD_WRITE")
+PY
+then
+  echo "mixed repair assertions failed" >&2
+  cat -n "$mixscript" >&2; exit 1
+fi
+
+# --- 5. a pre-existing failing proof in another target: --cheat-failures
+#     reports it but the accepted write is still kept.
+preproject=$tmpdir/preproject
+write_simple_project "$preproject" mcprepairpre
+cat > "$preproject/src/GOODScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "GOOD";
+
+Theorem GOOD_GAP:
+  T
+Proof
+  cheat
+QED
+
+val _ = export_theory();
+SML
+cat > "$preproject/src/PREScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "PRE";
+
+Theorem IMPOSSIBLE:
+  F
+Proof
+  FAIL_TAC "boom"
+QED
+
+val _ = export_theory();
+SML
+(cd "$preproject" && "$HOLBUILD_BIN" mcp repair --write --closers 'fs[]' GOODTheory PRETheory) \
+  > "$tmpdir/pre.out" 2> "$tmpdir/pre.err" || {
+  echo "pre-existing-failure repair --write failed" >&2
+  cat "$tmpdir/pre.err" >&2; cat "$tmpdir/pre.out" >&2; exit 1; }
+if [[ "$(tail -n 1 "$tmpdir/pre.out")" != "repair written=1 kept=1 reverted=0" ]] ||
+   ! grep -q '^  fs\[\]$' "$preproject/src/GOODScript.sml" ||
+   ! grep -q '^  FAIL_TAC "boom"$' "$preproject/src/PREScript.sml"; then
+  echo "pre-existing-failure repair assertions failed" >&2
+  cat "$tmpdir/pre.out" >&2; cat -n "$preproject/src/GOODScript.sml" >&2; exit 1
+fi
+
+for p in "$project" "$badproject" "$mixproject" "$preproject"; do
+  if [[ -n "$(leftovers "$p")" ]]; then
+    echo "repair left worker processes in $p: $(leftovers "$p")" >&2; exit 1
+  fi
+done
+
 echo "mcp-repair: ok"
