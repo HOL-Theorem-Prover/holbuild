@@ -250,19 +250,27 @@ def check_new_parent(result):
 edit(loads_c, Seed(result["action"], b.spec), previous=after, on_verdict=check_new_parent)
 assert edit(PASSED.replace(b"Ancestors A", b"Ancestors bool"), b)["reason"] == "dependencies_changed"
 
-# Keep the checked states and cone but start with an empty action root.
-# The first replay can catch the missing C and appear to pass.
-caught_source = PASSED + b"\n(* caught load seed *)\n"
+# Lose both paths to C's signature after hydration. The first run catches the
+# failed load and would pass. The full install restores C for the retry.
+caught_source = PASSED.replace(
+    b'val _ = if false then load ("../../../obj/src/C" ^ "Theory") else ();',
+    b'''val _ = if false then
+  let
+    val c_module = "../../../obj/src/C" ^ "Theory"
+    val _ =
+      if OS.FileSys.access (c_module ^ ".removed", []) then ()
+      else (TextIO.closeOut (TextIO.openOut (c_module ^ ".removed"));
+            OS.FileSys.remove (c_module ^ ".ui");
+            OS.FileSys.remove ("../../../obj/src/.hol/objs/C" ^ "Theory.ui"))
+    val c_loaded = (load ("../../../obj/src/C" ^ "Theory"); true) handle _ => false
+  in if c_loaded then raise Fail "loaded C after rerun" else () end
+  else ();''',
+)
 SCRIPT.write_bytes(caught_source)
 caught_seed = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
 build(caught_seed, "caught-load")
 SCRIPT.write_bytes(PASSED)
-(ROOT / "caught-load" / "action" / ".holbuild" / "resident").unlink()
-caught_load = caught_source.replace(
-    b'val _ = if false then load ("../../../obj/src/C" ^ "Theory") else ();',
-    b'''val c_loaded = (load ("../../../obj/src/C" ^ "Theory"); true) handle _ => false;
-val _ = if c_loaded then raise Fail "loaded C after rerun" else ();''',
-)
+caught_load = caught_source.replace(b"if false then\n  let", b"if true then\n  let")
 reran = edit(caught_load, caught_seed, "caught-load", previous=caught_source)
 assert reran["verdict"] == "failed" and "loaded C after rerun" in reran["detail"], reran
 
@@ -324,7 +332,11 @@ val _ = Theory.register_hook ("write replayed output", fn TheoryDelta.ExportTheo
   if true then TextIO.closeOut (TextIO.openOut "replayed")
   else if false then raise Fail "extra output hook failed" else () | _ => ());
 """
-with_output = ORIGINAL.replace(b"Ancestors A\n", b"Ancestors A\n" + output_header)
+# A plain ML header leaves export to the generated exporter.
+with_output = ORIGINAL.replace(
+    b"Theory B\nAncestors A\n",
+    b'open HolKernel Parse boolLib bossLib ATheory;\nval _ = Theory.new_theory "B";\n' + output_header,
+)
 SCRIPT.write_bytes(with_output)
 output_seed = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
 build(output_seed, "stale-fail", expected=1)
