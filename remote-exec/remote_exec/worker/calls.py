@@ -94,6 +94,8 @@ class _Attempt:
         self.family: str | None = None
         self.pin_failed = False
         self.seq = 0
+        self.replayed = False
+        self.saved = False
 
     def heartbeat(self, draining: bool) -> bool:
         response = self.coordinator.heartbeat_call(self.claim, draining=draining)
@@ -152,15 +154,14 @@ class _Attempt:
                 continue
             if not committed:
                 return False
-            if self.family is None:
-                raise ValueError("proof call driver did not name the saved state family")
-            try:
-                self.pins.pin(self.claim.call_id, self.family)
-            except OSError as error:
-                self.pin_failed = True
-                print(f"call {self.claim.call_id} could not retain its saved point: {error}", file=sys.stderr)
-            else:
-                self.pin_failed = False
+            if self.family is not None:
+                try:
+                    self.pins.pin(self.claim.call_id, self.family)
+                except OSError as error:
+                    self.pin_failed = True
+                    print(f"call {self.claim.call_id} could not retain its saved point: {error}", file=sys.stderr)
+                else:
+                    self.pin_failed = False
             self.seq += 1
             return True
         return False
@@ -174,7 +175,7 @@ class _Attempt:
             left = min(deadline, drain_deadline + _DRAIN_GRACE if drain_deadline is not None else deadline)
             timeout = max(0.1, min(_FRAME_TIMEOUT, left - time.monotonic()))
             try:
-                self.coordinator.finish_call(self.claim, outcome, timeout)
+                self.coordinator.finish_call(self.claim, outcome, timeout, replayed=self.replayed, saved=self.saved)
                 return
             except COORDINATOR_ERRORS:
                 delay = COMPLETE_RETRY_DELAYS[delay_index]
@@ -188,6 +189,8 @@ def _outcome(status: bytes) -> FinishOutcome:
     match status.split(b" ", 1):
         case [b"completed"]:
             return "done"
+        case [b"stale"]:
+            return "stale_handle"
         case [b"unavailable", _]:
             return "unavailable"
         case [b"cancelled"] | [b"interrupted"]:
@@ -220,7 +223,9 @@ def _serve(
                         if accepted:
                             pending.track(process)
                         bridge.answer(accepted)
-            case "candidate" | "checked":
+            case "candidate" | "checked" | "saved" | "replay-us" | "refused":
+                attempt.replayed |= frame.tag in {"replay-us", "saved", "refused"}
+                attempt.saved |= frame.tag == "saved"
                 if not attempt.append(frame.tag, frame.body, tick):
                     bridge.answer(False)
                     return "failed"
@@ -258,6 +263,8 @@ def _drive(
         root = Path(scratch)
         (root / "request").write_text(attempt.claim.request)
         (root / "spec").write_bytes(head.text)
+        if attempt.claim.checkout is not None:
+            (root / "checkout").write_text(attempt.claim.checkout)
         listener.bind(str(root / "bridge"))
         listener.listen(1)
         cooperate_dir = cast(str | None, args.cooperate_dir)

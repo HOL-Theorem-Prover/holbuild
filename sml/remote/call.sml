@@ -299,7 +299,7 @@ fun run ({url, headers} : remote) body (request : HolbuildCallRequest.t) output 
                       else
                         let val kind = required "kind" line
                         in
-                          if kind = "candidate" orelse kind = "checked" then
+                          if List.exists (fn name => name = kind) ["candidate", "checked", "saved", "replay-us", "refused"] then
                             (write kind (base64 (required "content" line));
                              cursor := next; Record.call_cursor := SOME next)
                           else raise Error "invalid call result kind"

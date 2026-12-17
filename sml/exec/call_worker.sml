@@ -1,13 +1,13 @@
 structure HolbuildCallWorker : sig
-  datatype ending = Completed | Cancelled | Interrupted | Limit | MemoryRefused | Unavailable of string | Failed of string
+  datatype ending = Completed | Cancelled | Interrupted | Limit | MemoryRefused | Unavailable of string | Failed of string | Stale | Refused of string
   type fleet =
-    {remote : HolbuildRemoteCache.t, attempt : string, lost : unit -> bool,
+    {remote : HolbuildRemoteCache.t, attempt : string, checkout : string option, lost : unit -> bool,
      admit : {scratch : string, module_stores : string list} -> bool,
      emit : string -> string -> unit}
   val ending_text : ending -> string
   val run : ((unit -> unit) -> HolbuildToolchain.t) -> HolbuildCallRequest.t ->
     {path : string, check : unit -> unit} -> ending
-  val run_fleet : ((unit -> unit) -> HolbuildToolchain.t) -> HolbuildCallRequest.t -> fleet -> ending
+  val run_fleet : ((unit -> unit) -> HolbuildToolchain.t) -> string -> HolbuildCallRequest.t -> fleet -> ending
 end =
 struct
 
@@ -19,11 +19,11 @@ structure Group = HolbuildProcessGroup
 structure Path = OS.Path
 structure P = Posix.Process
 
-datatype ending = Completed | Cancelled | Interrupted | Limit | MemoryRefused | Unavailable of string | Failed of string
+datatype ending = Completed | Cancelled | Interrupted | Limit | MemoryRefused | Unavailable of string | Failed of string | Stale | Refused of string
 exception Ended of ending
 
 type fleet =
-  {remote : HolbuildRemoteCache.t, attempt : string, lost : unit -> bool,
+  {remote : HolbuildRemoteCache.t, attempt : string, checkout : string option, lost : unit -> bool,
    admit : {scratch : string, module_stores : string list} -> bool,
    emit : string -> string -> unit}
 
@@ -34,6 +34,8 @@ fun ending_text Completed = "completed"
   | ending_text MemoryRefused = "memory-refused"
   | ending_text (Unavailable why) = "unavailable " ^ why
   | ending_text (Failed why) = "failed " ^ why
+  | ending_text Stale = "stale"
+  | ending_text (Refused name) = "refused " ^ name
 
 val stop_grace = Time.fromSeconds 2
 val poll = Time.fromMilliseconds 20
@@ -186,6 +188,8 @@ fun serve stop dir channel deliver report report_error admitted reap_writers (pr
             in exit end
     val terminal = ref NONE
     val last_mark = ref admitted
+    val replay_us = ref (0 : LargeInt.int)
+    val replay_start = ref NONE
     val first_result = ref NONE
     val last_result = ref NONE
     fun mark name =
@@ -198,7 +202,7 @@ fun serve stop dir channel deliver report report_error admitted reap_writers (pr
       let val _ = deliver tag text
           val at = Time.now ()
       in
-        if isSome (!first_result) then () else first_result := SOME at;
+        if isSome (!first_result) then () else first_result := SOME (!last_mark, at);
         last_result := SOME at;
         if isSome (!status) then () else Channel.acknowledge channel (not (isSome (!stopping)))
       end
@@ -206,6 +210,15 @@ fun serve stop dir channel deliver report report_error admitted reap_writers (pr
       case tag of
           "hello" =>
             (interruptible := true; mark "call-start-hol")
+        | "replay-start" => replay_start := SOME (Time.now ())
+        | "replay-ready" =>
+            Option.app (fn start =>
+              let val now = Time.now ()
+              in phase "call-replay" start now;
+                 last_mark := now;
+                 replay_us := !replay_us + Time.toMicroseconds (Time.- (now, start));
+                 replay_start := NONE
+              end) (!replay_start)
         | "loaded" => mark "call-load-modules"
         | "entered" => mark "call-enter"
         | "candidate" => record tag text
@@ -214,6 +227,7 @@ fun serve stop dir channel deliver report report_error admitted reap_writers (pr
         | "interrupted" => terminal := SOME Interrupted
         | "unavailable" => terminal := SOME (Unavailable text)
         | "error" => terminal := SOME (Failed text)
+        | "refused" => terminal := SOME (Refused text)
         | _ => raise Fail ("unknown call frame: " ^ tag)
     fun drain eof_by =
       let
@@ -254,8 +268,8 @@ fun serve stop dir channel deliver report report_error admitted reap_writers (pr
       handle IO.Io _ => "HOL exited before the solver finished"
     fun result_phases () =
       case (!first_result, !last_result) of
-          (SOME first, SOME last) =>
-            (phase "call-first-result" (!last_mark) first; phase "call-last-result" first last)
+          (SOME (entered, first), SOME last) =>
+            (phase "call-first-result" entered first; phase "call-last-result" first last)
         | _ => ()
     fun drain_ending () =
       let
@@ -272,7 +286,14 @@ fun serve stop dir channel deliver report report_error admitted reap_writers (pr
       let
         val _ = Thread.fork (launch_output, [])
         val ending = finally drain_ending result_phases
-      in report ending; ending end
+      in
+        Option.app (fn start =>
+          if ending = Completed then () else
+            replay_us := !replay_us + Time.toMicroseconds (Time.- (Time.now (), start))) (!replay_start);
+        if !replay_us > 0 then deliver "replay-us" (LargeInt.toString (!replay_us)) else ();
+        (case ending of Refused name => deliver "refused" name | _ => ());
+        report ending; ending
+      end
     fun failed error =
       ((ignore (reap_launch true) handle cleanup => (ignore (report_error error); raise cleanup));
        report_error error)
@@ -311,7 +332,7 @@ fun admit stop launch =
     wait () handle e => (if !waiting then record "fail" (Time.now ()) else (); raise e)
   end
 
-fun start tc request stop remote before_admit deliver report report_error chain =
+fun start tc request stop remote before_admit deliver report report_error prepare =
   let
     val scratch = HolbuildTempPath.temporary "call"
     val _ = OS.FileSys.mkDir scratch
@@ -320,33 +341,63 @@ fun start tc request stop remote before_admit deliver report report_error chain 
         val dir = OS.FileSys.fullPath scratch
         val runtime = HolbuildRuntimePaths.runtime_root ()
         val file = Path.concat (runtime, "sml/call_entry_runtime.sml")
-        val argv = HolbuildToolchain.theory_run_argv tc @ ["--noconfig", "--poly", file]
-        val _ = materialize stop remote dir chain request
-        val _ = Option.app (fn _ => HolbuildActionSandbox.enable (dir, dir)) remote
-        val channel = listen_in dir
-        fun launch lease admitted =
+        val launches = ref 0
+        fun run_in {directory, env, chain, publish, replay} =
           let
-            val _ = HolbuildHolSharedCache.note_hol_start ()
-            fun launch_child run = with_child_tree dir lease (fn prefix => fn reap_writers =>
+            val call_dir = Path.concat (dir, "launch-" ^ Int.toString (!launches))
+            val _ = launches := !launches + 1
+            val _ = OS.FileSys.mkDir call_dir
+            val retry_restore = Option.getOpt (Option.map (not o #base) replay, false)
+            fun rejected (Unavailable _) = retry_restore
+              | rejected _ = false
+            fun run_child () =
               let
-                val script =
-                  "printf '%s\\n' \"$$\";\n" ^ prefix ^
-                  HolbuildToolchain.child_script (environment request)
-                    (SOME HolbuildBuildExecTheoryCache.theory_child_oom_score)
-                    dir argv run (Path.concat (dir, "hol.log")) NONE ^
-                  "\nstatus=$?; printf '\\n'; exit \"$status\""
+                val replay_env = case replay of
+                    NONE => []
+                  | SOME {script, setup, base, isolate} =>
+                      ["HOLBUILD_CALL_DIR=" ^ call_dir, "HOLBUILD_CALL_REPLAY=" ^ script,
+                       "HOLBUILD_CALL_SETUP=" ^ setup] @ (if base then ["HOLBUILD_CALL_BASE=1"] else []) @
+                      (if isolate then ["HOLBUILD_CALL_ISOLATE=1"] else [])
+                val env = env @ replay_env
+                val cwd = if isSome replay then directory else call_dir
+                val argv = (if null env then [] else "env" :: env) @
+                  HolbuildToolchain.theory_run_argv tc @ ["--noconfig", "--poly", file]
+                val _ = materialize stop remote call_dir chain request
+                val channel = listen_in call_dir
+                fun report_result ending =
+                  if rejected ending then ()
+                  else (case ending of
+                            Completed => List.app (deliver "saved") (publish ())
+                          | _ => ();
+                        report ending)
+                fun launch lease admitted =
+                  let
+                    val _ = HolbuildHolSharedCache.note_hol_start ()
+                    fun launch_child run = with_child_tree call_dir lease (fn prefix => fn reap_writers =>
+                      let
+                        val script =
+                          "printf '%s\\n' \"$$\";\n" ^ prefix ^
+                          HolbuildToolchain.child_script (environment request)
+                            (SOME HolbuildBuildExecTheoryCache.theory_child_oom_score)
+                            cwd argv run (Path.concat (call_dir, "hol.log")) NONE ^
+                          "\nstatus=$?; printf '\\n'; exit \"$status\""
+                      in
+                        Group.run_shell_process_checked NONE NONE lease script
+                          (serve stop call_dir channel deliver report_result report_error admitted reap_writers)
+                      end)
+                  in HolbuildActionSandbox.launch argv launch_child #status end
+                val ending = finally (fn () => (before_admit dir; #ending (admit stop launch)))
+                  (fn () => Channel.close channel)
               in
-                Group.run_shell_process_checked NONE NONE lease script
-                  (serve stop dir channel deliver report report_error admitted reap_writers)
-              end)
-          in HolbuildActionSandbox.launch argv launch_child #status end
-      in
-        finally (fn () => (before_admit dir; #ending (admit stop launch)))
-          (fn () => Channel.close channel)
-      end
+                if rejected ending then raise HolbuildCallReplay.RestoreFailed else ending
+              end
+          in
+            finally run_child (fn () => HolbuildRemoveTree.remove_untrusted call_dir)
+          end
+      in prepare dir run_in end
   in finally run (fn () => HolbuildRemoveTree.remove_untrusted scratch) end
 
-fun execute toolchain (request : Request.t) (fleet : fleet option) deliver can_write =
+fun execute toolchain spec (request : Request.t) (fleet : fleet option) deliver can_write =
   let
     val started = Time.now ()
     val deadline = Option.map (fn wall => Time.+ (started, wall)) (#wall request)
@@ -369,12 +420,12 @@ fun execute toolchain (request : Request.t) (fleet : fleet option) deliver can_w
             if Option.getOpt (Option.map (fn f => #lost f ()) fleet, false) then SOME Cancelled
             else Option.mapPartial (fn t => if Time.>= (Time.now (), t) then SOME Limit else NONE) deadline
     fun check () = require_running stop
-    val point = #point request
     val reported = ref false
     fun report ending = (reported := true; deliver "status" (ending_text ending))
     fun classify (Ended ending) = ending
       | classify (IO.Io {cause, ...}) = Failed (General.exnMessage cause)
       | classify (HolbuildSavedPoint.Unavailable msg) = Unavailable msg
+      | classify HolbuildCallReplay.Stale = Stale
       | classify (OS.SysErr (msg, _)) = Failed msg
       | classify (Base.Error msg) = Failed msg
       | classify (HolbuildRunInputs.Error msg) = Failed msg
@@ -387,9 +438,8 @@ fun execute toolchain (request : Request.t) (fleet : fleet option) deliver can_w
           else
             let val ending = case !signalled of SOME ending => ending | NONE => classify e
             in report ending; ending end
-    fun run () =
+    fun saved point =
       let
-        val _ = deliver "invocation" (#invocation request)
         val ready = HolbuildToolchain.time_phase "call-find-state" (fn () => HolbuildSavedPoint.ready point)
         val _ = HolbuildToolchain.time_phase "call-wait-save" (fn () =>
           if ready then ()
@@ -410,7 +460,10 @@ fun execute toolchain (request : Request.t) (fleet : fleet option) deliver can_w
         fun run_pinned (state : HolbuildSavedPoint.state, stores) =
           (pinned "ok"; check ();
            start (toolchain check) request stop (Option.map #remote fleet) (before_admit stores)
-             deliver report report_error (#chain state))
+             deliver report report_error (fn dir => fn run =>
+               (Option.app (fn _ => HolbuildActionSandbox.enable (dir, dir)) fleet;
+                run {directory = dir, env = [], chain = #chain state, replay = NONE,
+                     publish = fn () => []})))
       in
         (case fleet of
              NONE => HolbuildSavedPoint.with_state check NONE point (fn state => run_pinned (state, []))
@@ -418,13 +471,34 @@ fun execute toolchain (request : Request.t) (fleet : fleet option) deliver can_w
                HolbuildSavedPoint.with_fleet_state check remote attempt point run_pinned)
         handle e => (if !pin_recorded then () else pinned "fail"; raise e)
       end
+    fun replay {file, deps, locations, placeholders, statement} =
+      case (spec, fleet) of
+          (SOME spec, SOME {remote, attempt, checkout, admit, ...}) =>
+            let
+              val tc = toolchain check
+              fun before_admit scratch =
+                if admit {scratch = scratch, module_stores = [Base.module_store tc]}
+                then () else raise Ended MemoryRefused
+              fun prepare dir run =
+                HolbuildCallReplay.with_source check remote tc
+                  {spec = spec, attempt = attempt, checkout = checkout, file = file, deps = deps, locations = locations,
+                   placeholders = placeholders, statement = statement} dir
+                  (fn {directory, state, chain, environment, script, setup, publish} =>
+                    run {directory = directory, chain = if null chain then [state] else chain, publish = publish,
+                         env = environment, replay = SOME
+                           {script = script, setup = setup, base = null chain, isolate = length locations > 1}})
+            in start tc request stop (SOME remote) before_admit deliver report report_error prepare end
+        | _ => raise Ended (Unavailable "replay requires a source build on the fleet")
+    fun run () =
+      (deliver "invocation" (#invocation request);
+       case #target request of Request.Saved point => saved point | Request.Replay location => replay location)
   in finally (fn () => run () handle e => report_error e) restore_signals end
 
 fun run toolchain request output =
   HolbuildCallResults.with_file output
-    (fn results => execute toolchain request NONE (write results) (fn () => HolbuildCallResults.can_write results))
+    (fn results => execute toolchain NONE request NONE (write results) (fn () => HolbuildCallResults.can_write results))
 
-fun run_fleet toolchain request (fleet : fleet) =
-  execute toolchain request (SOME fleet) (#emit fleet) (not o #lost fleet)
+fun run_fleet toolchain spec request (fleet : fleet) =
+  execute toolchain (SOME spec) request (SOME fleet) (#emit fleet) (not o #lost fleet)
 
 end

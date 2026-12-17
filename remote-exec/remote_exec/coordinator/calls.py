@@ -117,6 +117,7 @@ class _Anchor(BaseModel):
     host: str | None
     spec: str
     max_heap_mb: int | None
+    checkout: str | None
 
 
 class _Ready(BaseModel):
@@ -579,6 +580,7 @@ class CallCoordinator:
             off_host=off_host,
             max_heap_mb=anchor.max_heap_mb,
             wall_s=request.wall_s,
+            checkout=anchor.checkout,
         )
 
     def _worker_available(self, host: str, worker: str, kind: WorkerKind) -> bool:

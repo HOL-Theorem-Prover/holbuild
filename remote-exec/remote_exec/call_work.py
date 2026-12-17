@@ -9,7 +9,7 @@ from .formats import SHA256, FormatError
 __all__ = ["CallClaim", "FinishOutcome", "FrameKind", "JsonValue"]
 
 type FinishOutcome = Literal["done", "failed", "cancelled", "stale_handle", "unavailable", "memory_refused"]
-type FrameKind = Literal["candidate", "checked"]
+type FrameKind = Literal["candidate", "checked", "saved", "replay-us", "refused"]
 type JsonValue = dict[str, JsonValue] | list[JsonValue] | str | int | float | bool | None
 
 
@@ -24,6 +24,7 @@ class CallClaim:
     off_host: bool
     max_heap_mb: int | None = None
     wall_s: int | None = None
+    checkout: str | None = None
 
     @classmethod
     def from_wire(cls, body: JsonValue) -> "CallClaim":
@@ -55,6 +56,14 @@ class CallClaim:
                         wall = None
                     case _:
                         raise FormatError("invalid wall limit in call claim")
-                return cls(UUID(call_id), UUID(attempt), UUID(source), spec, request, lease, off_host, heap, wall)
+                try:
+                    checkout = body["checkout"]
+                except KeyError:
+                    checkout = None
+                if checkout is not None and not isinstance(checkout, str):
+                    raise FormatError("invalid checkout in call claim")
+                return cls(
+                    UUID(call_id), UUID(attempt), UUID(source), spec, request, lease, off_host, heap, wall, checkout
+                )
             case _:
                 raise FormatError("invalid call claim")

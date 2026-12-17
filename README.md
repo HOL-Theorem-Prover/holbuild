@@ -360,15 +360,14 @@ unqualified `cheat`, prints a handle on standard output: a line starting with
 `holbuild probe-point` of tab-separated `key=value` fields (theory,
 declaration, proof path, hole span as offsets in the declaration's tactic
 text, visit, focused goal and the number of focused goals, file hash, deps heap
-key, runtime identity, generation, whether a state was saved). A failing step
-and a hole that is a step of the proof save a state, whatever the proof's
-attributes: the failing step's is the state its failed-prefix checkpoint would
-hold, a hole's is the state just before it, saved on every visit. A hole inside
-a tactic the proof plan does not split has a handle and no state. A timeout
-inside `TRY` saves the state where the outermost combinator started its body,
-and the handle says so. A step applied to several goals (`ALLGOALS`) shows the first of them in its handle, and its state holds them all. A failure inside a choice that restores its state saves the state where the
-choice started, as the failed-prefix checkpoint does, and its handle describes the
-failing step. A hole in a proof inside `local`, whose tactics are built in the
+key, runtime identity, generation, whether a state was saved). A generation
+names a state saved at exactly that point. A hole that is a step of the proof
+saves a state just before it on each visit. An unsplit hole has a location
+handle with no generation. A timeout inside `TRY` or a failure inside a
+restored choice can leave a continuation state at an enclosing combinator.
+The failing step's handle names its own location when the continuation is
+elsewhere. A step applied to several goals (`ALLGOALS`) shows the first in its
+handle and its state holds them all. A hole in a proof inside `local`, whose tactics are built in the
 local scope, is not marked. Nor is a proof given to an ML call such as
 `store_thm` or `prove` at the top of a script: only `Theorem`, `Resume` and
 termination proofs are planned, so a hole or failure there reports no point.
@@ -620,6 +619,11 @@ record. With just a URL, the client uses `HOLBUILD_REMOTE_EXEC_CURL_CONFIG`.
 The file must be regular and contain only curl `header` options with literal
 values. The call sends these headers only to its coordinator and follows no
 redirects. The fleet fetches call inputs from the remote cache.
+
+The fleet can replay to a proof visit, a declaration boundary or the end of a
+checked source revision. It replays an unsaved handle's location and returns
+any new generations it saves. A later call can open a returned generation.
+See the [fleet call protocol](remote-exec/CALLS.md) for location requests.
 
 The fleet acknowledges each solver frame after the coordinator commits it.
 The client writes those frames to the results file in cursor order and can

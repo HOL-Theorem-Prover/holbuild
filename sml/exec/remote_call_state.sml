@@ -1,4 +1,6 @@
 structure HolbuildRemoteCallState : sig
+  val publish_for_attempt : HolbuildRemoteCache.t -> HolbuildToolchain.t ->
+    {store : string, family : string, handles : string list, stop : unit -> unit} -> string -> unit
   val publish : HolbuildRemoteCache.t -> HolbuildToolchain.t ->
     {store : string, family : string, handles : string list, stop : unit -> unit} -> unit
   val restore : HolbuildRemoteCache.t ->
@@ -22,7 +24,7 @@ val header = "holbuild-shared-probe-generation-v1"
 fun key attempt family reference =
   HolbuildHash.string_sha256 (KV.render [header, attempt, family, reference])
 
-fun publish remote tc {store, family, handles, stop} =
+fun publish_using on_error remote tc {store, family, handles, stop} attempt =
   let
     val published = ref (Redblackset.empty String.compare)
     fun seen hash = Redblackset.member (!published, hash)
@@ -107,14 +109,16 @@ fun publish remote tc {store, family, handles, stop} =
               | _ => raise Base.Error "could not publish a saved proof point generation"
           end
       end
-    fun publish_point attempt line =
-      point attempt line
-      handle Thread.Interrupt => raise Thread.Interrupt
-           | e => (stop (); Base.warn ("could not publish saved proof points: " ^ General.exnMessage e))
-  in
-    Option.app (fn attempt => List.app (publish_point attempt) handles)
-      (OS.Process.getEnv "HOLBUILD_PROBE_LEASE")
-  end
+  in List.app (fn line => point attempt line handle e => on_error e) handles end
+
+fun publish_for_attempt remote tc request attempt =
+  publish_using (fn e => raise e) remote tc request attempt
+
+fun publish remote tc request =
+  let
+    fun warn Thread.Interrupt = raise Thread.Interrupt
+      | warn e = (#stop request (); Base.warn ("could not publish a saved proof point: " ^ General.exnMessage e))
+  in Option.app (publish_using warn remote tc request) (OS.Process.getEnv "HOLBUILD_PROBE_LEASE") end
 
 exception Missing
 

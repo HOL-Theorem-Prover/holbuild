@@ -25,13 +25,20 @@ per line.
   The handle includes `lease`, the fleet attempt UUID used for routing.
   Supply `file` and `deps` separately with the checked source digest and
   dependency identity the caller expects.
-- A replay request supplies `location=SELECTOR` in place of `handle`. The
-  selector is a nonempty single line in the replay worker's format. It names
-  a proof-position visit, a boundary before a declaration, or the end of the
-  checked script. Supply the original `action` and fleet lease UUID as
-  `attempt`, with their `checked-file` and `checked-deps` identities. Supply
-  `file` and `deps` for the caller's expected identities, as with a handle.
-  The coordinator validates the identities and passes the selector through.
+- A handle with a generation opens that exact state or returns `unavailable`.
+  An unsaved handle with an empty generation requests a replay at its visit.
+- To address a location directly, supply `location` as
+  `hole DECL_START PATH SPAN VISIT`, `step DECL_START PATH SPAN VISIT`,
+  `before DECL_START`, or `end`. Declaration starts are byte offsets in
+  the source and visits start at one. Use the handle's proof path and span
+  format. A span of `-` matches any span.
+  Supply `action` (the marked build action's `input_key`), `attempt` (its
+  `proof_lease`), and `checked-file` and `checked-deps` (its `proof_source`
+  digests). Supply the caller's expected `file` and `deps` as with a handle.
+- A before-declaration request may repeat `location` in increasing byte
+  order. Each solver runs in its own process at the boundary. An optional
+  `statement` is the SHA-256 of a HOL term in a cache blob, parsed at each
+  boundary. `placeholders=true` skips earlier proofs and disables state saves.
 - `entry` names the qualified SML function. `arguments` is the SHA-256 of
   its arguments blob. Each `module` and `data` line contains `SHA256 NAME`.
   Use `producer-module=KEY OUTPUT NAME` or `producer-data=KEY OUTPUT NAME`
@@ -59,8 +66,10 @@ Blank lines keep a quiet stream open at `REMOTE_EXEC_EVENTS_KEEPALIVE_SECONDS`.
 committed results without a notification.
 
 A frame line has `type: "frame"`, `cursor`, `attempt_token`, `seq` and a
-`frame` object. The object's `kind` is `candidate` or `checked` and
-`content` is the Base64 encoding of the bytes delivered by the solver.
+`frame` object. Its `content` is Base64-encoded. The `candidate` and
+`checked` frames carry solver results. For a replay, `replay-us` gives the
+time spent replaying in microseconds, `saved` carries a new point handle
+and `refused` names an earlier declaration whose proof failed.
 Cursors increase in database commit order across all attempts of the call.
 
 The terminal line has `type: "tail"`, `cursor`, `state`, `outcome`,

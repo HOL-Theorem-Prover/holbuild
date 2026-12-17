@@ -58,8 +58,14 @@ class _Handle(_Identity):
     family: str
     runtime: Digest
     point: Digest
-    gen: Digest
+    gen: Digest | Literal[""] = ""
     state: Literal["saved", "none"]
+
+    @model_validator(mode="after")
+    def saved_has_generation(self) -> "_Handle":
+        if self.state == "saved" and not self.gen:
+            raise ValueError("saved point has no generation")
+        return self
 
     @classmethod
     def parse(cls, line: str) -> "_Handle":
@@ -134,7 +140,7 @@ class _Fields(BaseModel):
 
 def _request_fields(lines: list[str]) -> _Fields:
     scalars: dict[str, str] = {}
-    names: set[str] = set()
+    names = {".", ".."}
     producers: list[_ProducerFile] = []
     for index, line in enumerate(lines, start=1):
         key, value = line.split("=", 1)
@@ -145,13 +151,14 @@ def _request_fields(lines: list[str]) -> _Fields:
         elif key in ("module", "data"):
             digest, name = value.split()
             _Blob(sha256=digest, name=name)
-        else:
-            if key != "load":
-                if key in scalars:
-                    raise ValueError("duplicate field")
-                scalars[key] = value
+        elif key == "load":
             continue
-        if name in {".", ".."} or name in names:
+        elif key == "location" or key not in scalars:
+            scalars.setdefault(key, value)
+            continue
+        else:
+            raise ValueError("duplicate field")
+        if name in names:
             raise ValueError("duplicate call file name")
         names.add(name)
     return _Fields.model_validate(dict(scalars, producers=producers))

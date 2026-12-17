@@ -398,9 +398,9 @@ def _optional_pattern(fields: dict[str, str], name: str, pattern: re.Pattern[str
     return _expect(pattern, value, name) if value else None
 
 
-def _proof_attempt(fields: dict[str, str], log_sha256: str | None) -> str | None:
+def _proof_attempt(fields: dict[str, str], log_sha256: str | None, *, cached: bool) -> str | None:
     proof_attempt = _optional_pattern(fields, "proof-attempt", re.compile(r"[0-9A-F]{16}"))
-    if proof_attempt is not None and log_sha256 is None:
+    if proof_attempt is not None and log_sha256 is None and not cached:
         raise FormatError("proof-attempt requires a log")
     return proof_attempt
 
@@ -432,7 +432,7 @@ def parse_result(text: str) -> Result:
     peak = _unsigned(fields, "peak-rss-mb", ascii_only=False)
     log = fields.get("log")
     log_sha256 = _expect(SHA256, log.split(" ")[0], "log") if log else None
-    proof_attempt = _proof_attempt(fields, log_sha256)
+    proof_attempt = _proof_attempt(fields, log_sha256, cached=status == "cached")
     return Result(
         spec_sha256=_expect(SHA256, fields.get("spec", ""), "spec"),
         input_key=_optional_pattern(fields, "input-key", SHA256),

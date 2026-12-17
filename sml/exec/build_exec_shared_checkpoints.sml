@@ -465,6 +465,9 @@ sig
                  {input_key : string, action_text : string, spec : string}
   val with_record : slot -> (record -> 'a) -> 'a option
   val with_retained_paths : slot -> (string list -> 'a) -> 'a option
+  val replay_contexts : slot -> record ->
+    {action : Base.theory_action, source : string, first_changed : int, deps_output_key : string,
+     heap_key : string, declaration_ends : int list, requested_timeouts : ProofSetup.proof_timeouts} -> state list
   val select_context : slot -> record ->
     {action : Base.theory_action, source : string, first_changed : int, deps_output_key : string,
      heap_key : string, declaration_ends : int list, requested_timeouts : ProofSetup.proof_timeouts} -> state option
@@ -677,11 +680,14 @@ struct
       map #1 (List.filter matches (ListPair.zipEq (candidates, hashes)))
     end
 
-  fun select_context ({store, ...} : slot) record identity =
-    let fun deeper (context : state, best : state option) =
-          case best of SOME prior => if #boundary prior >= #boundary context then best else SOME context
-                     | NONE => SOME context
-    in foldl deeper NONE (matching_contexts store record identity) end
+  fun replay_contexts ({store, ...} : slot) record identity =
+    let
+      fun add (context : state, contexts) = Binarymap.insert (contexts, #boundary context, context)
+      val contexts = foldl add (Binarymap.mkDict Int.compare) (matching_contexts store record identity)
+    in List.rev (map #2 (Binarymap.listItems contexts)) end
+
+  fun select_context slot record identity =
+    Option.map #1 (List.getItem (replay_contexts slot record identity))
 
   fun bindings pairs = Protocol.join (map parent_text pairs)
 

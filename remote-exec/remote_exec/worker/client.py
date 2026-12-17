@@ -181,6 +181,8 @@ class _CallFrame:
 @dataclass(frozen=True)
 class _CallFinish:
     outcome: FinishOutcome
+    replayed: bool
+    saved: bool
 
 
 @dataclass(frozen=True)
@@ -454,10 +456,12 @@ class Coordinator:
             case _:
                 raise FormatError("invalid call frame acknowledgement")
 
-    def finish_call(self, claim: CallClaim, outcome: FinishOutcome, timeout: float) -> None:
+    def finish_call(
+        self, claim: CallClaim, outcome: FinishOutcome, timeout: float, *, replayed: bool = False, saved: bool = False
+    ) -> None:
         reply = self._post_json(
             f"/v1/call-work/{claim.call_id}/{claim.attempt_token}/finish",
-            _CallFinish(outcome),
+            _CallFinish(outcome, replayed, saved),
             timeout,
         )
         if reply.status not in (200, 404):

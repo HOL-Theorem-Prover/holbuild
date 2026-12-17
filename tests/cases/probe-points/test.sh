@@ -557,23 +557,27 @@ done
 # A timeout inside TRY saves at the outer combinator, and the handle says so.
 build "$tmpdir/d.log" --probes-may-follow --tactic-timeout 0.5 DTheory && { echo "expected a failure" >&2; exit 1; }
 timed=$(handle_of "$tmpdir/d.log" timed_out | head -n 1)
-[[ $(field "$timed" state) == saved && $(field "$timed" note) == outer-combinator ]]
+[[ $(field "$timed" state) == none && -z $(field "$timed" gen) && $(field "$timed" note) == outer-combinator ]]
 
 # The handle keeps the point of the failed step; the state holds the outer
 # combinator's goal, from which a replay starts.
 build "$tmpdir/e.log" --probes-may-follow --tactic-timeout 0.5 ETheory && { echo "expected a failure" >&2; exit 1; }
 changed=$(handle_of "$tmpdir/e.log" timed_changed | head -n 1)
 [[ $(field "$changed" note) == outer-combinator && $(field "$changed" goals) == 2 ]]
-[[ $(state_value "$changed" 'Int.toString (length (#goals (valOf (HolbuildProbePoints.saved_point ()))))') == 1 ]]
-[[ $(state_value "$changed" 'String.substring (#application (valOf (HolbuildProbePoints.saved_point ())), 0, 3)') == try ]]
+changed_outer=$(handle_of "$tmpdir/e.log" timed_changed | tail -n 1)
+[[ $(field "$changed_outer" kind) == continuation && $(field "$changed_outer" state) == saved ]]
+[[ $(state_value "$changed_outer" 'Int.toString (length (#goals (valOf (HolbuildProbePoints.saved_point ()))))') == 1 ]]
+[[ $(state_value "$changed_outer" 'String.substring (#application (valOf (HolbuildProbePoints.saved_point ())), 0, 3)') == try ]]
 
 # When every alternative of an ORELSE fails, the handle is the last
 # alternative's failing step and the state is where the choice started.
 build "$tmpdir/f.log" --probes-may-follow FTheory && { echo "expected a failure" >&2; exit 1; }
 chosen=$(handle_of "$tmpdir/f.log" choice_fails | head -n 1)
 [[ $(field "$chosen" note) == outer-combinator && $(field "$chosen" goals) == 2 ]]
-[[ $(state_value "$chosen" 'Int.toString (length (#goals (valOf (HolbuildProbePoints.saved_point ()))))') == 1 ]]
-[[ $(state_value "$chosen" 'Bool.toString (String.isSubstring "conj_tac" (#application (valOf (HolbuildProbePoints.saved_point ()))))') == true ]]
+chosen_outer=$(handle_of "$tmpdir/f.log" choice_fails | tail -n 1)
+[[ $(field "$chosen_outer" kind) == continuation && $(field "$chosen_outer" state) == saved ]]
+[[ $(state_value "$chosen_outer" 'Int.toString (length (#goals (valOf (HolbuildProbePoints.saved_point ()))))') == 1 ]]
+[[ $(state_value "$chosen_outer" 'Bool.toString (String.isSubstring "conj_tac" (#application (valOf (HolbuildProbePoints.saved_point ()))))') == true ]]
 
 # A cheat the script rebinds outside the proof keeps the meaning it has there.
 build "$tmpdir/i.log" --probes-may-follow ITheory && { echo "expected the rebound cheat to fail the build" >&2; exit 1; }
