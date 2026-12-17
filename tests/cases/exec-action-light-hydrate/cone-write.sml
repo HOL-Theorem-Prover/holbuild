@@ -17,7 +17,7 @@ fun check (name, enabled, cone, light, disk, base) =
     val marks = ref ([] : string list)
     val path = if enabled then SOME "record" else NONE
     val () = Run.when_cone_record_writable
-      {enabled = enabled, path = path, generation = SOME "generation", cone = cone,
+      {enabled = enabled, path = path, fence = SOME {epoch = "epoch", ordinal = 1, generation = "generation"}, cone = cone,
        light = light, disk_manifest = disk, base_loaded = base,
        mark = fn phase => marks := phase :: !marks}
       (fn _ => fn _ => fn _ => raise Fail ("unexpected cone write for " ^ name))

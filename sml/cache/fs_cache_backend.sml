@@ -271,13 +271,9 @@ fun publish_blob_using install cache {hash, src} =
 
 fun publish_blob cache = publish_blob_using (commit_blob cache) cache
 
-(* Replacing, dropping or evicting an action manifest first bumps the host's
-   manifest generation under one host-wide lock, so that what a reader
-   derived from manifests (a worker's cone record) holds while the lock is
-   free and the generation unchanged.  A first write needs no bump: nothing
-   derived rests on a manifest that wasn't there.  fcntl locks don't show
-   this process's own holder, and probing one drops it, so this process's
-   mutations also hold manifest_mutex, which a probe takes too. *)
+(* A first install needs no bump: nothing derived rests on a manifest that
+   wasn't there. fcntl probes must take the mutex to avoid dropping this
+   process's own lock. *)
 val manifest_mutex = Mutex.mutex ()
 val bump_counts : (HolbuildCacheBackend.manifest_bump * int) list ref = ref []
 fun manifest_bumps () = !bump_counts
@@ -319,29 +315,23 @@ fun with_manifest_lock cache f =
     handle e => (release (); raise e)
   end
 
-fun mutate_manifests cache {cause, entry, bump} f =
+fun mutate_manifests cache {cause, entry} f =
   let
     val current = manifest_generation cache
     fun increment [] = [(cause, 1)]
       | increment ((entry as (counted, n)) :: rest) =
           if counted = cause then (counted, n + 1) :: rest
           else entry :: increment rest
-    val next =
-      if bump then
-        let val generation = bump_generation cache
-        in
-          bump_counts := increment (!bump_counts);
-          test_gate "HOLBUILD_TEST_MANIFEST_BUMPED_GATE";
-          generation
-        end
-      else current
+    val next = bump_generation cache
+    val _ = bump_counts := increment (!bump_counts)
+    val _ = test_gate "HOLBUILD_TEST_MANIFEST_BUMPED_GATE"
     fun warn e =
       HolbuildBoundedOutput.text (TextIO.stdErr,
         "holbuild: warning: manifest journal append failed: " ^ General.exnMessage e ^ "\n")
   in
     (HolbuildManifestJournal.append (manifest_journal_path cache) {current = current, next = next, cause = cause, entry = entry}
      handle e as IO.Io _ => warn e | e as OS.SysErr _ => warn e);
-    f () before (if bump then test_gate "HOLBUILD_TEST_MANIFEST_MUTATED_GATE" else ())
+    f () before test_gate "HOLBUILD_TEST_MANIFEST_MUTATED_GATE"
   end
 
 fun with_manifest_mutation cache mutation f = with_manifest_lock cache (fn () => mutate_manifests cache mutation f)
@@ -352,10 +342,57 @@ fun manifests_settled cache =
                      [manifest_lock_path cache, legacy_manifest_lock_path cache])
    before Mutex.unlock manifest_mutex)
 
+fun check_manifest_fence cache anchor intersects =
+  let
+    open HolbuildCacheBackend
+    val generation = manifest_generation cache
+    fun settled () = manifests_settled cache
+  in
+    if not (settled ()) then ManifestsBusy
+    else
+      case generation of
+          NONE => ManifestUnfenced "missing-generation"
+        | SOME generation =>
+            let
+              val checked = HolbuildManifestJournal.check (manifest_journal_path cache)
+                {generation = generation, anchor = anchor, intersects = intersects, settled = settled}
+            in
+              if manifest_generation cache = SOME generation then checked else ManifestsBusy
+            end
+  end
+
+fun settle_manifest_fence cache =
+  let
+    open HolbuildCacheBackend
+    val journal = manifest_journal_path cache
+    fun repair () =
+      if HolbuildFileLock.is_locked {path = legacy_manifest_lock_path cache} then false
+      else
+        case HolbuildManifestJournal.head journal of
+            SOME {generation, ...} => if manifest_generation cache = SOME generation then true else reset ()
+          | NONE => reset ()
+    and reset () =
+      HolbuildManifestJournal.can_append journal andalso
+      (mutate_manifests cache {cause = Settle, entry = Reset} (fn () => ()); true)
+    fun try_repair () =
+      case HolbuildFileLock.try_acquire_path {path = manifest_lock_path cache, obsolete_kind = NONE} of
+          NONE => false
+        | SOME lock =>
+            (repair () handle e => (HolbuildFileLock.release lock; raise e)) before HolbuildFileLock.release lock
+    fun did_repair () =
+      Mutex.trylock manifest_mutex andalso
+      ((try_repair () handle e => (Mutex.unlock manifest_mutex; raise e)) before Mutex.unlock manifest_mutex)
+  in
+    if did_repair () then check_manifest_fence cache NONE (fn _ => false) else ManifestsBusy
+  end
+  handle IO.Io _ => HolbuildCacheBackend.ManifestUnfenced "settle-io"
+       | OS.SysErr _ => HolbuildCacheBackend.ManifestUnfenced "settle-io"
+       | HolbuildFileLock.Error _ => HolbuildCacheBackend.ManifestUnfenced "settle-lock"
+
 fun install_manifest cache key {old, new} =
   (Posix.FileSys.link {old = old, new = new}; remove_file old)
   handle OS.SysErr _ =>
-    with_manifest_mutation cache {cause = HolbuildCacheBackend.Replace, entry = HolbuildCacheBackend.Key key, bump = true}
+    with_manifest_mutation cache {cause = HolbuildCacheBackend.Replace, entry = HolbuildCacheBackend.Key key}
       (fn () => rename_replace {old = old, new = new})
 
 (* A worker inventory must start before the blob refresh or after the manifest
@@ -401,7 +438,7 @@ fun remove_action cache cause key =
     if entry_present path then
       with_manifest_lock cache (fn () =>
         if entry_present path then
-          mutate_manifests cache {cause = cause, entry = HolbuildCacheBackend.Key key, bump = true} (fn () => remove_file path)
+          mutate_manifests cache {cause = cause, entry = HolbuildCacheBackend.Key key} (fn () => remove_file path)
         else ())
     else ()
   end

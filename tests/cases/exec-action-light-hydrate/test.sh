@@ -550,14 +550,14 @@ val _ = HolbuildCache.write_action cache {key = key, text = HolbuildFileUtil.rea
 val _ = OS.Process.exit OS.Process.success;
 SML
 generation() { cat "$worker_cache/action-locks/manifests.generation" 2>/dev/null || true; }
-# replace_c [GATE]: replaces C's manifest on the worker with its own text;
+# replace_c [GATE] [KEY]: replaces a manifest on the worker with its own text;
 # with GATE, the replacement stops there and is killed.
 replace_c() {
-  local before inode
+  local before inode key=${2:-$c_key}
   before=$(generation)
-  inode=$(stat -c %i "$worker_cache/actions/$c_key/manifest")
+  inode=$(stat -c %i "$worker_cache/actions/$key/manifest")
   if [[ -z ${1:-} ]]; then
-    HOLBUILD_CACHE=$worker_cache REPLACE_KEY=$c_key "${HOLBUILD_POLY:-poly}" --script "$tmpdir/replace.sml" \
+    HOLBUILD_CACHE=$worker_cache REPLACE_KEY=$key "${HOLBUILD_POLY:-poly}" --script "$tmpdir/replace.sml" \
       > "$tmpdir/replace.out" 2>&1 || { cat "$tmpdir/replace.out" >&2; exit 1; }
     return
   fi
@@ -591,14 +591,14 @@ pause_writer() {
   writer_pid=$!
   wait_for_exec_action_marker "$tmpdir/cone.pause/reached" "$writer_pid"
 }
-# Releases the paused check, which records nothing.
 release_writer() {
   touch "$tmpdir/cone.pause/release"
   wait "$writer_pid"
+  writer_pid=""
   rm -rf "$tmpdir/cone.pause"
   worker_status=$(cat "$tmpdir/$1.status")
   expect_exec_action "$1" 1 "status=failed" "failure=proof"
-  coned "$1" stale,skip
+  coned "$1" "${2:-stale,skip}"
 }
 
 # A passing check installs the dependencies, whose manifests the worker
@@ -617,10 +617,59 @@ marks=("$worker_cache"/action-locks/cone-deps/*)
 touch -d @946684800 "${marks[0]}"
 cone_check cone-hit hit
 (( $(stat -c %Y "${marks[0]}") > 946684800 )) || { echo "a record hit did not refresh its bundle mark" >&2; exit 1; }
+unrelated_key=$(printf 'unrelated manifest' | sha256sum | cut -d ' ' -f1)
+mkdir -p "$worker_cache/actions/$unrelated_key"
+cp "$worker_cache/actions/$c_key/manifest" "$worker_cache/actions/$unrelated_key/manifest"
+replace_c "" "$unrelated_key"
+cone_check cone-unrelated hit
+cone_phase cone-unrelated coneadvance
+record=$(find "$worker_cache/action-locks" -name 'cone-*' -type f)
+grep -Fx "generation=$(generation)" "$record"
+cone_check cone-advanced hit
+if exec_action_phases cone-advanced | grep -Fx 'coneadvance:1'; then exit 1; fi
 replace_c
 cone_check cone-replaced stale,write
 require_grep $'^holbuild: cone journal\tstale\t' "$tmpdir/remote/cas/$(result_log_hash "$tmpdir/cone-replaced.result")"
 cone_check cone-hit-again hit
+
+flags=$worker_cache/action-locks
+journal=$flags/manifests.journal-v1
+cone_reason() {
+  local logged
+  logged="$tmpdir/remote/cas/$(result_log_hash "$tmpdir/$1.result")"
+  require_grep $'^holbuild: cone journal\tstale\t[^\t]*\t[^\t]*\t[0-9]*\t'"$2"$'\t' "$logged"
+}
+
+# v0.15.76 can append a Forget reset without bumping the generation.
+IFS=$'\t' read -r epoch ordinal stamp token _ < <(tail -1 "$journal")
+printf '%s\t%s\t%s\t%s\tforget\t-\n' "$epoch" "$((ordinal + 1))" "$stamp" "$token" >> "$journal"
+cone_check cone-reset stale,write
+cone_reason cone-reset reset
+
+# An unjournaled bump and a torn tail both recover on an otherwise quiet cache.
+printf '%s' legacy-token > "$flags/manifests.generation"
+cone_check cone-unjournaled stale,write
+cone_reason cone-unjournaled journal-token
+cone_check cone-repaired hit
+printf 'torn row' >> "$journal"
+cone_check cone-torn stale,write
+cone_reason cone-torn invalid-journal
+cone_check cone-torn-repaired hit
+
+# A new epoch can't validate a record even when the mutation is unrelated.
+truncate -s 4194304 "$journal"
+replace_c "" "$unrelated_key"
+cone_check cone-rotated stale,write
+cone_reason cone-rotated missing-anchor
+cone_check cone-rotation-rewritten hit
+
+# The rollback reader requires the v2 header. The v3 reader also refuses a
+# token-only record even if one is placed at the v3 path with the live token.
+grep -Fx 'holbuild-cone-record-v3' "$record"
+sed -i -e '1s/v3/v2/' -e '/^epoch=/d' -e '/^ordinal=/d' "$record"
+cone_check cone-old-format write
+cone_phase cone-old-format coneabsent
+grep -Fx 'holbuild-cone-record-v3' "$record"
 
 # A cached result keeps the replay rows even though no HOL child ran.
 replace_c
@@ -631,6 +680,12 @@ cone_cached_log="$tmpdir/remote/cas/$(result_log_hash "$tmpdir/cone-cached.resul
 require_grep $'^holbuild: cone journal\tstale\t' "$cone_cached_log"
 require_grep $'^holbuild: cone journal\twrite\t' "$cone_cached_log"
 
+pause_writer cone-in-flight-unrelated
+replace_c "" "$unrelated_key"
+release_writer cone-in-flight-unrelated stale,write
+grep -Fx "generation=$(generation)" "$record"
+cone_check cone-in-flight-unrelated-rewritten hit
+
 # Killed after the generation changed: a check that walked before records
 # nothing.
 pause_writer cone-in-flight
@@ -638,6 +693,8 @@ replace_c HOLBUILD_TEST_MANIFEST_BUMPED_GATE
 kill_replace
 release_writer cone-in-flight
 cone_check cone-after-bump stale,write
+cone_reason cone-after-bump journal-token
+cone_check cone-after-bump-rewritten hit
 
 # Killed after it replaced the file: a check that walked before records
 # nothing, and a check while the lock is held neither reads nor writes one.
@@ -706,10 +763,22 @@ cp "$worker_cache/action-resident" "$tmpdir/action-resident"
 sed -i "s/$sig/$(printf '0%.0s' {1..64})/" "$worker_cache/action-resident"
 write_t "ALL_TAC >> ACCEPT_TAC TRUTH" "(* cone-check-only-contradicted *)"
 export_spec cone-check-only-contradicted "" --check-only
-run_spec cone-check-only-contradicted keep
+mkdir "$tmpdir/cone.pause"
+(HOLBUILD_TEST_BUILD_PAUSE=$tmpdir/cone.pause run_spec cone-check-only-contradicted keep
+ echo "$worker_status" > "$tmpdir/cone-check-only-contradicted.status") &
+writer_pid=$!
+wait_for_exec_action_marker "$tmpdir/cone.pause/reached" "$writer_pid"
+replace_c "" "$unrelated_key"
+before=$(generation)
+touch "$tmpdir/cone.pause/release"
+wait "$writer_pid"
+writer_pid=""
+rm -rf "$tmpdir/cone.pause"
+worker_status=$(cat "$tmpdir/cone-check-only-contradicted.status")
 expect_exec_action cone-check-only-contradicted 3 "status=failed" "failure=internal"
 coned cone-check-only-contradicted hit
 [[ ! -e "$record" ]] || { echo "the contradicted cone record survived a check-only run" >&2; exit 1; }
+[[ $(generation) != "$before" ]] || { echo "Forget kept the concurrently advanced generation" >&2; exit 1; }
 cp "$tmpdir/action-resident" "$worker_cache/action-resident"
 
 # A host that can't start a generation, here for a lock it can't take,
