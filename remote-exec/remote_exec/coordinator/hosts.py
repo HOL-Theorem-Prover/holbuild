@@ -34,6 +34,7 @@ class WorkerSighting:
     tiers: tuple[str, ...]
     kind: WorkerKind = "ordinary"
     draining: bool = False
+    accepts_edits: bool = False
 
 
 
@@ -178,6 +179,7 @@ class HostTracker:
     def seen(
         self, host_id: str, worker: str, tiers: list[str], clock: Callable[[], datetime], *,
         kind: WorkerKind = "ordinary", host_workers: int | None = None, draining: bool = False,
+        accepts_edits: bool | None = None,
     ) -> bool:
         sightings = self._sightings(kind)
         if host_id not in sightings and len(sightings) >= MAX_HOSTS:
@@ -193,7 +195,9 @@ class HostTracker:
         workers = sightings.setdefault(host_id, {})
         previous = workers.get(worker)
         first_seen = at if previous is None else previous.first_seen
-        workers[worker] = WorkerSighting(at, first_seen, tuple(tiers), kind, activity.draining)
+        if accepts_edits is None:
+            accepts_edits = previous is not None and previous.accepts_edits
+        workers[worker] = WorkerSighting(at, first_seen, tuple(tiers), kind, activity.draining, accepts_edits)
         if kind == "check" and host_workers is not None:
             self.host_bases[host_id] = host_workers
             self.spans.observe_check_host(host_id, host_workers, at)

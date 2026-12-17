@@ -34,9 +34,7 @@ __all__ = [
 
 type Cursor = Annotated[int, Field(ge=0, le=2**63 - 1)]
 type Digest = Annotated[str, Field(pattern=f"^{SHA256.pattern}$")]
-type Outcome = Literal[
-    "on_host", "off_host", "replayed", "stale_handle", "unavailable", "failed", "cancelled", "edit_declined"
-]
+type Outcome = Literal["on_host", "off_host", "replayed", "stale_handle", "unavailable", "failed", "cancelled"]
 type BatchState = Literal["running", "done", "failed", "cancelled"]
 
 _HEADER = "holbuild-call-request-v1"
@@ -313,7 +311,7 @@ class FollowFrame(CursorAck):
 class CallTail(CursorAck):
     type: Literal["tail"] = "tail"
     state: BatchState
-    outcome: Outcome | None = None
+    outcome: Outcome | Literal["edit_declined"] | None = None
     off_host: bool = False
     collected: bool = False
 

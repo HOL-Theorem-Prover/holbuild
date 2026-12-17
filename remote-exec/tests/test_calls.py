@@ -144,9 +144,9 @@ async def test_edit_verdict_is_committed_once_and_seeds_another_edit(http, cache
     digest = sha256(source).hexdigest()
     edited_action = sha256(b"edited action").hexdigest()
 
-    def request(action: str, attempt: str, *, checkout_id: str = checkout) -> str:
+    def request(action: str, attempt: str, *, checkout_id: str = checkout, theory: str = "edit") -> str:
         return (
-            f"holbuild-edit-check-v1\ninvocation={uuid4()}\ntheory=pkg:edit\n"
+            f"holbuild-edit-check-v1\ninvocation={uuid4()}\ntheory=pkg:{theory}\n"
             f"action={action}\nattempt={attempt}\nhost=wrong-hint\n"
             f"checkout={checkout_id}\nrecord={record}\nfile={digest}\nsource={source.hex()}\nprepare=true\n"
         )
@@ -154,6 +154,7 @@ async def test_edit_verdict_is_committed_once_and_seeds_another_edit(http, cache
     action = input_key(point.name)
     for body, reason in (
         (request(action, str(uuid4())), "stale_seed"),
+        (request(action, point.attempt, theory="other"), "stale_seed"),
         (request(action, point.attempt, checkout_id="e" * 64), "wrong_checkout"),
     ):
         response = await http.post("/v1/calls", content=body, headers=CLIENT)
@@ -163,6 +164,16 @@ async def test_edit_verdict_is_committed_once_and_seeds_another_edit(http, cache
     first, second = await asyncio.gather(*(start_call(http, request(action, point.attempt)) for _ in range(2)))
     assert first != second
     assert (await call_claim(http)).status_code == 204
+    async with coordinator.engine.connect() as conn:
+        # The previous coordinator joins only the original carrier key in its claim and metrics queries.
+        legacy = await conn.scalar(
+            sa.text(
+                "SELECT count(*) FROM batches b JOIN actions a ON a.batch_id = b.id AND a.input_key = 'call' "
+                "WHERE b.id = ANY(:ids)"
+            ),
+            {"ids": [UUID(first), UUID(second)]},
+        )
+        assert legacy == 0
     leases = [(await call_claim(http, accept_edits=True)).json() for _ in range(2)]
     assert {lease["call_id"] for lease in leases} == {first, second}
     assert all(lease["previous_source"] == point.file and not lease["off_host"] for lease in leases)
@@ -198,7 +209,11 @@ async def test_edit_verdict_is_committed_once_and_seeds_another_edit(http, cache
     assert (await finish(http, call_id, attempt)).json()["outcome"] == "on_host"
     frames = await follow(http, call_id)
     assert frames[0]["frame"]["kind"] == "edit-result"
-    assert (await collect(http, call_id, frames[-1]["cursor"])).is_success
+    assert (await collect(http, call_id, frames[-1]["cursor"])).json()["collected"]
+
+    wrong_theory = await http.post("/v1/calls", content=request(edited_action, attempt, theory="other"), headers=CLIENT)
+    assert wrong_theory.status_code == 409
+    assert wrong_theory.json()["detail"] == "stale_seed"
 
     next_call = await start_call(http, request(edited_action, attempt))
     next_lease = (await call_claim(http, accept_edits=True)).json()
@@ -207,9 +222,7 @@ async def test_edit_verdict_is_committed_once_and_seeds_another_edit(http, cache
     assert next_lease["previous_source"] == digest
     declined = await commit(next_lease, verdict="declined", reason="cone_missing")
     assert declined.is_success, declined.text
-    assert (await finish(http, next_call, next_lease["attempt_token"], "edit_declined")).json()[
-        "outcome"
-    ] == "edit_declined"
+    assert (await finish(http, next_call, next_lease["attempt_token"])).json()["outcome"] == "edit_declined"
 
     off_host_call = await start_call(http, request(edited_action, attempt))
     later = coordinator.clock() + timedelta(seconds=10)
@@ -225,7 +238,37 @@ async def test_edit_verdict_is_committed_once_and_seeds_another_edit(http, cache
     assert metrics["edit_off_host"] == 1
     assert metrics["edit_executions"] == 3
     assert metrics["edit_phases_ms"] == {"analyse": 6, "run": 39}
-    assert metrics["edit_declined"] == {"stale_seed": 1, "wrong_checkout": 1, "cone_missing": 1}
+    assert metrics["edit_declined"] == {"stale_seed": 3, "wrong_checkout": 1, "cone_missing": 1}
+
+    incomplete = await start_call(http, request(edited_action, attempt))
+    lease = (await call_claim(http, accept_edits=True)).json()
+    assert lease["call_id"] == incomplete
+    tail = (await finish(http, incomplete, lease["attempt_token"])).json()
+    assert (tail["state"], tail["outcome"], tail["cursor"]) == ("failed", "failed", 0)
+
+    await expire(coordinator, expired["attempt_token"], previous_image=True)
+    replacement = (await call_claim(http, accept_edits=True)).json()
+    assert replacement["call_id"] == second
+    assert replacement["attempt_token"] != expired["attempt_token"]
+
+
+async def test_edit_packing_excludes_legacy_workers(http, cache) -> None:
+    checkout = sha256(b"checkout").hexdigest()
+    point = await save_point(http, cache, "edit", host=None, checkout=checkout)
+    edit = await start_call(
+        http,
+        (
+            f"holbuild-edit-check-v1\ninvocation={uuid4()}\ntheory=pkg:edit\n"
+            f"action={input_key(point.name)}\nattempt={point.attempt}\nhost=saver\n"
+            f"checkout={checkout}\nrecord={spec('record')}\nfile={sha256(b'Theory T').hexdigest()}\n"
+            f"source={b'Theory T'.hex()}\nprepare=false\n"
+        ),
+    )
+    assert (await call_claim(http, "warm")).status_code == 204
+    response = await call_claim(http, "burst", tier="high", accept_edits=True)
+    assert response.status_code == 200, response.text
+    assert response.json()["call_id"] == edit
+    assert response.json()["off_host"]
 
 
 async def test_an_inflight_run_is_joined_by_another_submit_a_run_and_a_call(http, point, cache) -> None:

@@ -29,6 +29,8 @@ boolean = sa.Boolean()
 tiers = sa.ARRAY(string)
 
 CALL_ACTION = "call"
+EDIT_CALL_ACTION = "edit-call"
+CALL_ACTIONS = (CALL_ACTION, EDIT_CALL_ACTION)
 CALL_BATCH_MARK = "call"
 
 batch_id = sa.column("id", uuid)
@@ -776,7 +778,7 @@ async def record_revoked_result(
 async def published(conn: AsyncConnection, token: UUID, at: datetime, *, ok: bool) -> None:
     await conn.execute(
         attempts.update()
-        .where(attempt_token == token, attempt_key != CALL_ACTION, attempt_published.is_(None))
+        .where(attempt_token == token, attempt_key.not_in(CALL_ACTIONS), attempt_published.is_(None))
         .values(
             published_at=at,
             published_ok=ok,
@@ -785,7 +787,9 @@ async def published(conn: AsyncConnection, token: UUID, at: datetime, *, ok: boo
 
 
 def live_lease(token: UUID) -> sa.Select[tuple[UUID]]:
-    return sa.select(lease_token).where(lease_token == token, lease_key != CALL_ACTION, lease_expiry > sa.func.now())
+    return sa.select(lease_token).where(
+        lease_token == token, lease_key.not_in(CALL_ACTIONS), lease_expiry > sa.func.now()
+    )
 
 
 def outline_statement(token: UUID, *, reported: bool) -> sa.Select[tuple[UUID]]:
@@ -1228,7 +1232,7 @@ DEADLINE_SNAPSHOT = (
 CLAIMED_WITHIN = sa.select(
     sa.exists().where(
         attempt_leased > sa.func.now() - sa.bindparam("window", type_=sa.Interval()),
-        attempt_key != CALL_ACTION,
+        attempt_key.not_in(CALL_ACTIONS),
         _successful_claim,
     )
 )
