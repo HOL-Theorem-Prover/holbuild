@@ -907,9 +907,13 @@ fun send {spec_dir, jobs} submit =
            val hit = ref false
            val cached = TheoryActions.start_in_background (fn () =>
              Option.isSome (HolbuildRemoteCache.get_action remote input_key) andalso (hit := true; true))
-           val _ = RemoteClient.upload_spec_files hash_of remote jobs {known = fn _ => false, learn = fn _ => (), stopped = fn () => !hit}
-                     (map #1 hashes)
-                   handle e => (remove (); #stop cached (); raise e)
+           val record =
+             (let
+                val {upload, record, ...} = RemoteClient.action_upload_ledger remote true
+              in
+                upload hash_of jobs {is_spec = fn path => path = spec, stopped = fn () => !hit} (map #1 hashes);
+                record
+              end) handle e => (remove (); #stop cached (); raise e)
            val _ = remove ()
            val _ =
              if #1 (HolbuildToolchain.time_phase "remote_exec.lookup" (#wait cached))
@@ -935,7 +939,7 @@ fun send {spec_dir, jobs} submit =
                (RemoteClient.action_batch_header ::
                 String.concatWith " " ["action", input_key, HolbuildRemoteCache.remote_action_key input_key, spec_sha256, name] ::
                 map RemoteClient.inline_batch_line inline) ^ "\n"
-           fun answered (HolbuildRemoteExec.Ok batch_id) = SOME batch_id
+           fun answered (HolbuildRemoteExec.Ok batch_id) = SOME {batch_id = batch_id, record = record}
              | answered (HolbuildRemoteExec.Refused {reason, ...}) =
                  decline ("the coordinator refused the fast path's batch: " ^ reason)
            val response = submit (batch inline)
