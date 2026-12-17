@@ -621,43 +621,94 @@ fun follow_reporting report_events url batch_id (on_change : string * string * s
 
 val follow = follow_reporting true
 
-(* Asks the coordinator to cancel a batch; true when it did.  It answers
-   with the batch's state, which for a batch that already ended is that
-   end, not "cancelled".  A failure only warns, since the coordinator ends
-   an abandoned batch at its deadline anyway. *)
-fun cancel_within max_time_seconds url batch_id =
+val interrupt_cancel_seconds = 5
+
+local
+fun request_cancel max_time_seconds url batch_id =
   let
     val _ = HolbuildOffline.require_online "cancel a remote batch"
     val target = endpoint url ("/v1/batches/" ^ batch_id ^ "/cancel")
     fun curl_cancel () =
       let
         (* Keep curl alive if the process group is interrupted during cancellation. *)
-        val {output, ...} =
+        val {output, status = exit_status} =
           HolbuildSpawn.run_with_blocked_signals [Posix.Signal.int, Posix.Signal.term]
             {program = "curl",
              args = curl_args target
-               ["--max-time", Int.toString max_time_seconds, "-X", "POST", "-w", "\n%{http_code}"],
+               ["--max-time", Int.toString max_time_seconds, "--retry", "0",
+                "--no-location", "--globoff", "-X", "POST", "-w", "\n%{http_code}"],
              stderr = HolbuildSpawn.Merge}
+        val (lines, status) = split_status output
       in
-        split_status output
+        if exit_status <> Posix.Process.W_EXITED andalso status < 300 then (lines, 0)
+        else (lines, status)
       end
-    val (lines, status) =
-      case libcurl_headers () of
-          SOME headers =>
-            (libcurl_response HolbuildHttp.NoWait headers
-               {url = target, body = SOME "", max_time = SOME max_time_seconds}
-             handle HolbuildHttp.PoolBusy => curl_cancel ())
-        | NONE => curl_cancel ()
   in
-    if status >= 200 andalso status < 300 then
+    case libcurl_headers () of
+        SOME headers =>
+          (libcurl_response HolbuildHttp.NoWait headers
+             {url = target, body = SOME "", max_time = SOME max_time_seconds}
+           handle HolbuildHttp.PoolBusy => curl_cancel ())
+      | NONE => curl_cancel ()
+  end
+
+fun http_ok status = status >= 200 andalso status < 300
+
+fun cancel_error batch_id (lines, status) =
+  "could not cancel remote batch " ^ batch_id ^
+  (if status = 0 then "" else " (HTTP " ^ Int.toString status ^ ")") ^
+  (case lines of [] => "" | _ => ": " ^ String.concatWith " " lines)
+
+fun cancel_field name lines =
+  let
+    val input = JSONParser.openString (String.concatWith "\n" lines)
+    val value = JSONParser.parse input handle Fail _ => JSON.NULL
+    val (tail, _) = valOf (!input)
+    val complete = CharVector.all Char.isSpace (#1 (TextIO.StreamIO.inputAll tail))
+    val _ = JSONParser.close input
+  in
+    case value of
+        JSON.OBJECT [(key, JSON.STRING text)] =>
+          if complete andalso name = key then SOME text else NONE
+      | _ => NONE
+  end
+in
+
+fun cancel_within max_time_seconds url batch_id =
+  let val response as (lines, status) = request_cancel max_time_seconds url batch_id
+  in
+    if http_ok status then
       json_string_field "state" (String.concatWith "\n" lines) = SOME "cancelled"
     else
-      (HolbuildStatus.message_stderr
-         ("holbuild: warning: could not cancel remote batch " ^ batch_id ^
-          (if status = 0 then "" else " (HTTP " ^ Int.toString status ^ ")") ^
-          (case lines of [] => "" | _ => ": " ^ String.concatWith " " lines) ^ "\n");
+      (HolbuildStatus.message_stderr ("holbuild: warning: " ^ cancel_error batch_id response ^ "\n");
        false)
   end
+
+datatype batch_cancel = BatchCancelled | BatchEnded of string | UnknownBatch | CancelFailed of string
+
+fun cancel_batch url batch_id =
+  case call_coordinator_url url of
+      NONE => CancelFailed "--remote-exec requires an HTTP or HTTPS coordinator URL"
+    | SOME base =>
+        let val response as (lines, status) = request_cancel interrupt_cancel_seconds base batch_id
+        in
+          if http_ok status then
+            (case cancel_field "state" lines of
+                 SOME "cancelled" => BatchCancelled
+               | SOME "done" => BatchEnded "done"
+               | SOME "failed" => BatchEnded "failed"
+               | _ => CancelFailed (cancel_error batch_id (["unexpected cancellation response"], status)))
+          else if status = 404 andalso
+                  Option.map (String.map Char.toLower) (cancel_field "detail" lines) =
+                    SOME ("no batch " ^ String.map Char.toLower batch_id)
+          then UnknownBatch
+          else CancelFailed (cancel_error batch_id response)
+        end
+        handle HolbuildOffline.Error msg => CancelFailed msg
+             | OS.SysErr (msg, _) => CancelFailed (cancel_error batch_id ([msg], 0))
+             | IO.Io {cause, ...} => CancelFailed (cancel_error batch_id ([General.exnMessage cause], 0))
+
+end
 
 val cancel = cancel_within request_max_time_seconds
 
@@ -719,7 +770,6 @@ fun register url batch_id = followed := SOME (url, batch_id)
 fun unregister () = followed := NONE
 
 (* Whoever interrupts a build may kill it soon after, so this waits briefly. *)
-val interrupt_cancel_seconds = 5
 val interrupt_status_seconds = 2
 
 (* With HOLBUILD_KEEP_BATCH_ON_INTERRUPT=1 an interrupt leaves the batch

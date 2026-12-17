@@ -97,6 +97,7 @@ fun command name : command =
                    ("--result", Nothing), ("--spec-file", Nothing), ("--blob-file", Nothing), ("--ahead-parent", Nothing),
                    ("--ahead-wait-seconds", Nothing), ("--checkout", Nothing)],
          operands = Nothing}
+    | "cancel-batch" => {flags = [], valued = remote_valued, operands = Nothing}
     | "run-action" =>
         {flags = ["--remote-only", "--closure", "--fetch-only", "--export-only", "--streams"],
          valued = [("--stage", Theories), ("--priority", Nothing)] @ remote_valued @
