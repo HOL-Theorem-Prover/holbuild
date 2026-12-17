@@ -507,7 +507,8 @@ fun preempt_for_user () =
         NONE => false
       | SOME (_, child, channel, _) =>
           ((Process.close_channel channel handle _ => ());
-           ignore (Process.stop (child, 2000));
+           (Process.stop (child, 2000) handle _ => ());
+           (HolbuildMcpProvers.release_pid (#pid child) handle _ => ());
            true)
   end
 

@@ -258,7 +258,8 @@ fun start_of_gap (entry : {theory : string, file : string, text : string,
                 let
                   fun cleanup () =
                     ((Process.close_channel channel handle _ => ());
-                     (Process.stop (child, 1000) handle _ => ()))
+                     (Process.stop (child, 1000) handle _ => ());
+                     (HolbuildMcpProvers.release_pid (#pid child) handle _ => ()))
                   fun search () =
                     let
                       val plan_request =

@@ -352,4 +352,10 @@ if [[ "$after_listing" != "$before_listing" ]]; then
   exit 1
 fi
 
+prover_dirs=$(find "$HOLBUILD_CACHE/mcp/provers" -mindepth 1 -maxdepth 1 2>/dev/null || true)
+if [[ -n "$prover_dirs" ]]; then
+  echo "per-session prover directories were left behind: $prover_dirs" >&2
+  exit 1
+fi
+
 echo "mcp-hammer: ok"

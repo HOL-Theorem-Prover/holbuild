@@ -15,6 +15,9 @@ val scripts = ["eprover", "vampire", "z3"]
 val counter = ref 0
 val owned : string list ref = ref []
 val attached : (int * string) list ref = ref []
+val mutex = Mutex.mutex ()
+
+fun locked f = (Mutex.lock mutex; f () before Mutex.unlock mutex)
 
 fun safe_name name =
   name <> "" andalso
@@ -40,39 +43,48 @@ fun unique_dir () =
   let
     val root = OS.Path.concat (HolbuildCacheConfig.cache_root (), "mcp/provers")
     val _ = HolbuildFileUtil.ensure_dir root
+    val pid =
+      Int.toString (SysWord.toInt (Posix.Process.pidToWord (Posix.ProcEnv.getpid ())))
+      handle _ => "0"
     fun loop () =
       let
         val n = !counter
         val _ = counter := n + 1
-        val dir = OS.Path.concat (root, Int.toString n)
+        val dir = OS.Path.concat (root, pid ^ "-" ^ Int.toString n)
       in
-        if HolbuildFileUtil.path_exists dir then loop () else dir
+        ((OS.FileSys.mkDir dir; dir) handle OS.SysErr _ => loop ())
       end
   in loop () end
 
 fun remove_dir dir =
   (HolbuildRemoveTree.remove_untrusted dir handle _ => ())
 
-fun release_dir dir =
+fun release_dir_locked dir =
   (owned := List.filter (fn d => d <> dir) (!owned);
    attached := List.filter (fn (_, d) => d <> dir) (!attached);
    remove_dir dir)
 
 fun release dir =
-  if List.exists (fn d => d = dir) (!owned) then release_dir dir else ()
+  locked (fn () =>
+    if List.exists (fn d => d = dir) (!owned) then release_dir_locked dir else ())
 
 fun attach (pid, dir) =
-  attached := (pid, dir) :: List.filter (fn (p, _) => p <> pid) (!attached)
+  locked (fn () =>
+    attached := (pid, dir) :: List.filter (fn (p, _) => p <> pid) (!attached))
 
 fun release_pid pid =
-  case List.find (fn (p, _) => p = pid) (!attached) of
-      NONE => ()
-    | SOME (_, dir) => release dir
+  locked (fn () =>
+    case List.find (fn (p, _) => p = pid) (!attached) of
+        NONE => ()
+      | SOME (_, dir) => release_dir_locked dir)
 
 fun release_all () =
-  (List.app remove_dir (!owned);
-   owned := [];
-   attached := [])
+  let
+    val dirs = locked (fn () =>
+      let val ds = !owned in owned := []; attached := []; ds end)
+  in
+    List.app remove_dir dirs
+  end
 
 val _ = OS.Process.atExit release_all
 
@@ -128,7 +140,7 @@ fun prepare provers =
   in
     ((List.app copy_script scripts;
       List.app link_prover provers;
-      owned := dir :: !owned;
+      locked (fn () => owned := dir :: !owned);
       dir)
      handle e => (remove_dir dir; raise e))
   end

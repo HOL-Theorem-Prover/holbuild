@@ -1496,7 +1496,7 @@ fun search_gap id request =
                                     else try_tactic 4 tactic_text
                             end
                         end
-                    | _ => ()
+                    | _ => note_ref := SOME "holyhammer: multiple goals"
 
               fun run_stage st =
                 if isSome (!found) orelse remaining () <= 0 then ()
@@ -1529,15 +1529,16 @@ fun hammer_goal id request =
   let
     val state_id = text_field request "state" ""
     val timeout_ms = tactic_limit request
-    val provers = strings_field request "provers"
     val dir = case OS.Process.getEnv "HOLMCP_PROVERS_DIR" of SOME d => d | NONE => ""
   in
     case find_state state_id of
         NONE => refusal id "unknown_state" ("no state " ^ state_id)
       | SOME (_, {goals = [], ...}) =>
           reply id [("found", JSON.NULL), ("note", JSON.STRING "no goals")]
-      | SOME (_, {goals = goal :: _, ...}) =>
-          if null provers orelse dir = "" then
+      | SOME (_, {goals = _ :: _ :: _, ...}) =>
+          reply id [("found", JSON.NULL), ("note", JSON.STRING "holyhammer: multiple goals")]
+      | SOME (_, {goals = [goal], statement, validation}) =>
+          if dir = "" then
             reply id [("found", JSON.NULL), ("note", JSON.STRING "holyhammer: no prover")]
           else
             let
@@ -1551,13 +1552,37 @@ fun hammer_goal id request =
                        handle Interrupt => raise Interrupt
                             | TacticTimeout _ => NONE
                             | _ => NONE)
+              fun verified tactic_text =
+                case compile_tactic_thunk tactic_text of
+                    NONE => false
+                  | SOME make =>
+                      ((within timeout_ms (fn () =>
+                          let
+                            val (subgoals, validate) = apply_to_goals (make (), [goal])
+                          in
+                            if null subgoals then
+                              let
+                                val th = validation (validate [])
+                                val oracles =
+                                  List.filter (fn tag => tag <> "DISK_THM")
+                                    (#1 (Tag.dest_tag (Thm.tag th)))
+                              in
+                                Term.aconv (Thm.concl th) statement andalso null oracles
+                              end
+                            else false
+                          end))
+                       handle Interrupt => raise Interrupt
+                            | TacticTimeout _ => false
+                            | _ => false)
             in
               case result of
                   NONE => reply id [("found", JSON.NULL)]
                 | SOME {tactic_text, lemmas} =>
-                    reply id [("found", JSON.OBJECT
-                      [str "tactic" tactic_text,
-                       ("lemmas", JSON.ARRAY (List.map (fn s => JSON.STRING s) lemmas))])]
+                    if verified tactic_text then
+                      reply id [("found", JSON.OBJECT
+                        [str "tactic" tactic_text,
+                         ("lemmas", JSON.ARRAY (List.map (fn s => JSON.STRING s) lemmas))])]
+                    else reply id [("found", JSON.NULL)]
             end
   end
 
