@@ -708,12 +708,13 @@ holbuild build MyTheory
 holbuild --offline build MyTheory
 ```
 
-A dependency whose shared checkout is missing fails before checkout or fetch,
-even if its commit is in a local bare mirror; one already in the cache is
-linked as usual. Holbuild 0.14.75 names shared checkouts differently from
-earlier releases, so a project prepared with one of those needs one more run
-with offline mode unset. A missing or invalid HOL
-toolchain also fails before restore or replacement. The error names what needs
+A pinned shared checkout can be linked into a fresh project offline. A
+dependency with generators gets a writable private copy from that checkout.
+Existing private checkouts at the pinned revision also work offline. A bare
+mirror alone cannot materialize a missing checkout offline. Holbuild 0.14.75
+names shared checkouts differently from earlier releases, so a project
+prepared with one of those needs one more run with offline mode unset. A missing
+or invalid HOL toolchain also fails before restore or replacement. The error names what needs
 preparing; rerun without `--offline` and with `HOLBUILD_OFFLINE` unset. Valid
 local toolchains can regenerate analyser and source metadata offline.
 Local artifact caching stays enabled, including reads and writes.
@@ -955,9 +956,12 @@ generator layers. `holbuild context` reports canonical IDs for the package and
 independently reusable policy layers; TOML formatting and table order do not
 affect these IDs. It also reports typed package provenance: authoritative source
 snapshot, definition and retrieval origins, logical/source roots, and implicit
-HOL toolchain origin. Retrieval and materialization paths are excluded from
-semantic package identities. Package declarations are resolved into one typed
-project graph per kernel variant; context, source discovery, watching, and HOL
+HOL toolchain origin. For Git-retrieved dependencies it prints
+`package-cache-checkout: <name> <path>` with the absolute path reserved for
+the shared checkout, including when the project uses a private copy or the
+cache entry has been collected. Retrieval and materialization paths are
+excluded from semantic package identities. Package declarations are resolved into
+one typed project graph per kernel variant; context, source discovery, watching, and HOL
 selection reuse its stable package instances rather than reparsing manifests.
 Commands that need sources then run an explicit impure generator-preparation
 phase before read-only source discovery; metadata-only context does not execute
@@ -1658,7 +1662,7 @@ summary of failures.
 Important paths:
 
 ```text
-.holbuild/src/<package>               # dependency source checkouts (links into git/checkouts)
+.holbuild/src/<package>               # dependency source checkouts (shared links or private trees)
 .holbuild/packages/<package>          # package build artefacts
 .holbuild/plan/<fingerprint>          # plan records
 .holbuild/resubmit/<fingerprint>-<identity>  # re-submit records

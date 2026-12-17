@@ -507,8 +507,7 @@ context "$upgrade"
 [[ $(readlink "$upgrade/.holbuild/src/lib") == "$(checkout_of "$tmpdir/lib" "$lib_rev")" ]] ||
   fail "repinned clone was not replaced by a link"
 
-# A dependency with generators writes into its own sources, so it gets a
-# private clone, which later runs keep.
+# A dependency with generators gets a writable private copy.
 write_manifest "$tmpdir/gen" gen
 cat >> "$tmpdir/gen/holproject.toml" <<'TOML'
 
@@ -519,11 +518,17 @@ outputs = ["out.txt"]
 TOML
 gen_rev=$(init_git_repo "$tmpdir/gen")
 write_manifest "$tmpdir/gen-project" gen_project gen
-for _ in 1 2; do
-  context "$tmpdir/gen-project"
-  [[ -d $tmpdir/gen-project/.holbuild/src/gen/.git && ! -L $tmpdir/gen-project/.holbuild/src/gen ]] ||
-    fail "dependency with generators did not get a private clone"
-done
+context "$tmpdir/gen-project"
+gen_private=$tmpdir/gen-project/.holbuild/src/gen
+[[ -d $gen_private && ! -L $gen_private && ! -e $gen_private/.git ]] ||
+  fail "dependency with generators did not get a private copy"
+echo repinned > "$tmpdir/gen/version.txt"
+git -C "$tmpdir/gen" add version.txt
+git -C "$tmpdir/gen" commit -qm repin
+gen_rev=$(git -C "$tmpdir/gen" rev-parse HEAD)
+write_manifest "$tmpdir/gen-project" gen_project gen
+context "$tmpdir/gen-project"
+cmp "$tmpdir/gen/version.txt" "$gen_private/version.txt"
 
 # Without a usable shared checkout directory, holbuild warns and clones.
 export HOLBUILD_CACHE=$tmpdir/fallback-cache
@@ -532,5 +537,5 @@ mkdir -p "$HOLBUILD_CACHE/git"
 fallback=$tmpdir/fallback
 write_manifest "$fallback" fallback lib
 (cd "$fallback" && "$HOLBUILD_BIN" context) > /dev/null 2> "$tmpdir/fallback.log"
-require_grep "cannot use a shared dependency checkout, cloning instead" "$tmpdir/fallback.log"
+require_grep "cannot use a shared dependency checkout, using a private checkout" "$tmpdir/fallback.log"
 [[ -d $fallback/.holbuild/src/lib/.git && ! -L $fallback/.holbuild/src/lib ]] || fail "fallback did not clone"
