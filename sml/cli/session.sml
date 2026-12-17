@@ -147,6 +147,10 @@ fun run_start tc project prepare run_heap from =
           (true, SOME heap) => (heap, "[run].heap " ^ heap)
         | _ => (HolbuildToolchain.base_state tc, "the HOL base state")
     val fallback_start = {holstate = fallback, context_lines = [], loads = []}
+    val prefix_deps_only =
+      (case OS.Process.getEnv "HOLBUILD_MCP_PREFIX_DEPS_ONLY" of
+           SOME "1" => true
+         | _ => false)
     fun start label theory =
       let
         fun note text =
@@ -155,8 +159,12 @@ fun run_start tc project prepare run_heap from =
       in
         case from_theory_state tc project (prepare ()) theory of
             LocalBuild.DepsLoadedState {path, load = SOME stem} =>
-              (note ("starting from its deps_loaded checkpoint and loading " ^ OS.Path.file stem);
-               checkpoint_start path [stem])
+              if prefix_deps_only then
+                (note ("starting from its deps_loaded checkpoint, which has only its ancestors loaded");
+                 checkpoint_start path [])
+              else
+                (note ("starting from its deps_loaded checkpoint and loading " ^ OS.Path.file stem);
+                 checkpoint_start path [stem])
           | LocalBuild.DepsLoadedState {path, load = NONE} =>
               (note ("it is not built for its current source; starting from its deps_loaded " ^
                      "checkpoint, which has only its ancestors loaded");

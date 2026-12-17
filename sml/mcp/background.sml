@@ -1,0 +1,505 @@
+(* Background search jobs of holbuild mcp: a queue of gaps, the stages and
+   budgets configured under [mcp.background], and findings kept per file.
+   Worker processes are owned here: charged against background.max_workers and
+   the memory pool, stopped when a user request needs a slot (the newest
+   background worker first), and all ended when the client disconnects. *)
+
+structure HolbuildMcpBackground =
+struct
+
+structure Process = HolbuildMcpProcess
+structure Json = HolbuildMcpJson
+
+type finding =
+  {theorem : string, path : string, kind : string, status : string,
+   tactic : string option, stage : int option, ms : int option}
+
+(* A gap or failing step to search: its theorem, the proof plan that reaches
+   it, the state index before the gap, and a thunk that launches a fresh worker
+   already carrying the script's scope (its start point, prefix or theory). *)
+type gap =
+  {theorem : string, path : string, kind : string, state_index : int,
+   statement : string, plan_json : JSON.value,
+   launch : unit -> ((Process.child * Process.channel) option * string)}
+
+type task =
+  {id : int, file : string, gap : gap, config : HolbuildMcpConfig.config,
+   deadline : Time.time, released : bool ref}
+
+val mutex = Mutex.mutex ()
+val cv = ConditionVar.conditionVar ()
+
+val findings_table : (string * finding list) list ref = ref []
+val pending : task list ref = ref []
+val active : (int * Process.child * Process.channel * task) list ref = ref []
+val next_job = ref 0
+val next_task = ref 0
+val slots_used = ref 0
+val charge_used = ref 0
+val launching = ref 0
+val running_threads = ref 0
+val dispatcher_started = ref false
+val cancelled = ref false
+
+fun locked f =
+  (Mutex.lock mutex; f () before Mutex.unlock mutex)
+
+fun broadcast_locked () = ConditionVar.broadcast cv
+
+fun find_field name fields =
+  case List.find (fn (k, _) => k = name) fields of
+      SOME (_, v) => SOME v
+    | NONE => NONE
+
+fun json_object_fields value =
+  case value of
+      JSON.OBJECT fields => fields
+    | _ => []
+
+fun json_string_field name value =
+  case find_field name (json_object_fields value) of
+      SOME (JSON.STRING s) => s
+    | _ => ""
+
+fun json_int_field name value =
+  case find_field name (json_object_fields value) of
+      SOME (JSON.INT n) => (IntInf.toInt n handle Overflow => ~1)
+    | _ => ~1
+
+fun json_string_list_field name value =
+  case find_field name (json_object_fields value) of
+      SOME (JSON.ARRAY items) =>
+        List.mapPartial (fn JSON.STRING s => SOME s | _ => NONE) items
+    | _ => []
+
+fun lookup_json name value =
+  case value of
+      JSON.OBJECT fields => find_field name fields
+    | _ => NONE
+
+fun as_string value =
+  case value of
+      JSON.STRING s => SOME s
+    | _ => NONE
+
+fun as_int value =
+  case value of
+      JSON.INT n => SOME (IntInf.toInt n handle Overflow => 0)
+    | _ => NONE
+
+fun finding_of_gap (g : gap) : finding =
+  {theorem = #theorem g, path = #path g, kind = #kind g, status = "searching",
+   tactic = NONE, stage = NONE, ms = NONE}
+
+fun put_file_findings file fs =
+  locked (fn () =>
+    findings_table := (file, fs) :: List.filter (fn (p, _) => p <> file) (!findings_table))
+
+fun update_finding file theorem path status tactic stage ms =
+  locked (fn () =>
+    let
+      val current = case List.find (fn (p, _) => p = file) (!findings_table) of
+                        SOME (_, fs) => fs
+                      | NONE => []
+      fun same (f : finding) = #theorem f = theorem andalso #path f = path
+      val changed =
+        List.map (fn f =>
+          if same f
+          then {theorem = #theorem f, path = #path f, kind = #kind f, status = status,
+                tactic = tactic, stage = stage, ms = ms}
+          else f) current
+      val changed =
+        if List.exists same current then changed
+        else changed @ [{theorem = theorem, path = path, kind = "gap", status = status,
+                         tactic = tactic, stage = stage, ms = ms}]
+    in
+      findings_table := (file, changed) :: List.filter (fn (p, _) => p <> file) (!findings_table);
+      broadcast_locked ()
+    end)
+
+fun findings file =
+  locked (fn () =>
+    case List.find (fn (p, _) => p = file) (!findings_table) of
+        SOME (_, fs) => fs
+      | NONE => [])
+
+fun active_worker_count () = locked (fn () => length (!active))
+
+(* --- worker protocol --------------------------------------------------- *)
+
+fun worker_limits (c : HolbuildMcpConfig.config) =
+  {wall_ms = #max_wall_ms c, cpu_ms = #max_cpu_ms c, rss_mb = #max_rss_mb c}
+
+type answer = {ok : bool, value : JSON.value, kind : string, message : string}
+
+fun ask_worker (channel : Process.channel, request : JSON.value, limits) =
+  let
+    val id = case request of
+                 JSON.OBJECT fields =>
+                   (case find_field "id" fields of
+                        SOME (JSON.STRING s) => s
+                      | _ => "")
+               | _ => ""
+    val text = Json.encode request
+  in
+    Process.send (channel, text);
+    case Process.receive channel limits of
+        Process.Replied line =>
+          let
+            val value = Json.decode line
+            val ok = case lookup_json "ok" value of
+                         SOME (JSON.BOOL b) => b
+                       | _ => false
+          in
+            if ok then {ok = true, value = value, kind = "", message = ""}
+            else {ok = false, value = value,
+                  kind = json_string_field "kind" value,
+                  message = json_string_field "message" value}
+          end
+      | Process.OverLimit {budget, wall_ms, ...} =>
+          {ok = false, value = JSON.NULL,
+           kind = if budget = "memory" then "out_of_memory" else "timeout",
+           message = "the background worker passed its " ^ budget ^ " budget after " ^
+                     Int.toString wall_ms ^ " ms"}
+      | Process.EndedWithoutReply {status, wall_ms} =>
+          {ok = false, value = JSON.NULL, kind = "worker_lost",
+           message = "the background worker ended with status " ^ status ^
+                     " after " ^ Int.toString wall_ms ^ " ms"}
+  end
+  handle e =>
+    {ok = false, value = JSON.NULL, kind = "worker_lost",
+     message = (let val m = General.exnMessage e
+                in if m = "" then General.exnName e else m end)}
+
+(* --- budgets and admission --------------------------------------------- *)
+
+fun ms_between t0 t1 =
+  Real.round (Time.toReal (Time.- (t1, t0)) * 1000.0)
+
+fun ms_until deadline =
+  let
+    val now = Time.now ()
+  in
+    if Time.>= (now, deadline) then 0
+    else Real.round (Time.toReal (Time.- (deadline, now)) * 1000.0)
+  end
+
+fun total_mb (c : HolbuildMcpConfig.config) =
+  let
+    val configured = #max_total_mb c
+  in
+    if configured > 0 then configured
+    else
+      case HolbuildMachineMemory.mem_total () of
+          SOME bytes => Int.max (4096, bytes div (4 * 1024 * 1024))
+        | NONE => 4096
+  end
+
+fun charge_mb (c : HolbuildMcpConfig.config) =
+  Int.min (#max_heap_mb c, total_mb c)
+
+fun admissible (task : task) =
+  let
+    val c = #config task
+    val bg = #background c
+  in
+    !slots_used < #max_workers bg andalso
+    !charge_used + charge_mb c <= total_mb c
+  end
+
+fun stages_json (bg : HolbuildMcpConfig.background) =
+  let
+    fun tactics xs = JSON.ARRAY (List.map JSON.STRING xs)
+    fun int n = JSON.INT (IntInf.fromInt n)
+  in
+    JSON.ARRAY
+      [JSON.OBJECT [("stage", int 1), ("tactics", tactics (#closers bg))],
+       JSON.OBJECT [("stage", int 2), ("tactics", tactics (#project_closers bg))],
+       JSON.OBJECT [("stage", int 3), ("applicable_top", int (#applicable_top bg))]]
+  end
+
+(* --- task execution ----------------------------------------------------- *)
+
+fun take_active id =
+  locked (fn () =>
+    let
+      fun loop [] acc = (NONE, rev acc)
+        | loop ((entry as (k, ch, chan, t)) :: rest) acc =
+            if k = id then (SOME (ch, chan), rev acc @ rest)
+            else loop rest (entry :: acc)
+      val (found, rest) = loop (!active) []
+      val _ = active := rest
+      val _ = ConditionVar.broadcast cv
+    in found end)
+
+fun release_task task =
+  locked (fn () =>
+    let
+      val released = #released task
+    in
+      if !released then ()
+      else
+        (released := true;
+         slots_used := Int.max (0, !slots_used - 1);
+         charge_used := Int.max (0, !charge_used - charge_mb (#config task));
+         ConditionVar.broadcast cv)
+    end)
+
+fun stop_channel_child (channel, child) =
+  ((Process.close_channel channel handle _ => ());
+   (Process.stop (child, 1000) handle _ => ()))
+
+fun run_task (task : task) =
+  let
+    val file = #file task
+    val gap = #gap task
+    val c = #config task
+    val bg = #background c
+    val limits = worker_limits c
+    val started = Time.now ()
+    val theorem = #theorem gap
+    val path = #path gap
+    fun mark_open elapsed =
+      update_finding file theorem path "open" NONE NONE (SOME elapsed)
+  in
+    ((let
+        val can_launch = locked (fn () => not (!cancelled))
+      in
+        if not can_launch then ()
+        else
+          let
+            val _ = locked (fn () => (launching := !launching + 1))
+            val (worker_opt, message) =
+              (#launch gap) ()
+              handle e =>
+                (NONE, (let val m = General.exnMessage e
+                        in if m = "" then General.exnName e else m end))
+            val _ = locked (fn () =>
+              (launching := Int.max (0, !launching - 1);
+               ConditionVar.broadcast cv))
+          in
+            case worker_opt of
+                NONE => mark_open (ms_between started (Time.now ()))
+              | SOME (child, channel) =>
+                  let
+                    val cancelled_now =
+                      locked (fn () =>
+                        if !cancelled then true
+                        else (active := !active @ [(#id task, child, channel, task)]; false))
+                  in
+                    if cancelled_now then
+                      stop_channel_child (channel, child)
+                    else
+                      let
+                        val plan_request =
+                          JSON.OBJECT
+                            [("id", JSON.STRING "plan"),
+                             ("op", JSON.STRING "run_proof"),
+                             ("theorem", JSON.STRING theorem),
+                             ("statement", JSON.STRING (#statement gap)),
+                             ("plan", #plan_json gap)]
+                        val plan_answer = ask_worker (channel, plan_request, limits)
+                        val state_ids =
+                          if #ok plan_answer
+                          then json_string_list_field "state_ids" (#value plan_answer)
+                          else []
+                        val state_opt =
+                          let
+                            fun nth [] _ = NONE
+                              | nth (x :: xs) i = if i <= 0 then SOME x else nth xs (i - 1)
+                          in
+                            nth state_ids (#state_index gap)
+                          end
+                      in
+                        case state_opt of
+                            NONE => mark_open (ms_between started (Time.now ()))
+                          | SOME state_id =>
+                              let
+                                val remaining = ms_until (#deadline task)
+                                val gap_ms = Int.max (1, Int.min (#gap_ms bg, remaining))
+                                val search_start = Time.now ()
+                                val search_request =
+                                  JSON.OBJECT
+                                    [("id", JSON.STRING "gap"),
+                                     ("op", JSON.STRING "search_gap"),
+                                     ("state", JSON.STRING state_id),
+                                     ("stages", stages_json bg),
+                                     ("attempt_ms", JSON.INT (IntInf.fromInt (#attempt_ms bg))),
+                                     ("gap_ms", JSON.INT (IntInf.fromInt gap_ms))]
+                                val answer = ask_worker (channel, search_request, limits)
+                                val elapsed = ms_between search_start (Time.now ())
+                                val open_ms =
+                                  case lookup_json "ms" (#value answer) of
+                                      SOME (JSON.INT n) => (IntInf.toInt n handle Overflow => elapsed)
+                                    | _ => elapsed
+                                val _ =
+                                  if #ok answer then
+                                    case lookup_json "found" (#value answer) of
+                                        SOME (found as JSON.OBJECT _) =>
+                                          let
+                                            val tactic = json_string_field "tactic" found
+                                            val stage =
+                                              let val n = json_int_field "stage" found
+                                              in if n >= 0 then SOME n else NONE end
+                                            val ms =
+                                              let val n = json_int_field "ms" found
+                                              in if n >= 0 then n else elapsed end
+                                          in
+                                            if tactic = "" then mark_open open_ms
+                                            else update_finding file theorem path "closed"
+                                              (SOME tactic) stage (SOME ms)
+                                          end
+                                      | _ => mark_open open_ms
+                                  else mark_open open_ms
+                              in
+                                (* the worker is ended after its gap; if a user
+                                   preempted it, it is already gone from active *)
+                                (case take_active (#id task) of
+                                     SOME (ch, chan) => stop_channel_child (chan, ch)
+                                   | NONE => ())
+                              end
+                      end
+                  end
+          end
+      end)
+      handle e =>
+        mark_open (ms_between started (Time.now ())));
+    (case take_active (#id task) of
+         SOME (ch, chan) => stop_channel_child (chan, ch)
+       | NONE => ());
+    release_task task;
+    locked (fn () =>
+      (running_threads := Int.max (0, !running_threads - 1);
+       ConditionVar.broadcast cv))
+  end
+
+(* --- dispatcher --------------------------------------------------------- *)
+
+fun ensure_dispatcher () =
+  let
+    val need = locked (fn () =>
+      if !dispatcher_started then false
+      else (dispatcher_started := true; true))
+  in
+    if need then ignore (Thread.fork (dispatcher_loop, [])) else ()
+  end
+
+and dispatcher_loop () =
+  let
+    fun loop () =
+      let
+        val chosen : task option ref = ref NONE
+        val _ = Mutex.lock mutex
+        val _ =
+          if !cancelled then ()
+          else
+            let
+              fun scan prefix [] = (pending := prefix; NONE)
+                | scan prefix (t :: ts) =
+                    if admissible t then
+                      (pending := prefix @ ts;
+                       slots_used := !slots_used + 1;
+                       charge_used := !charge_used + charge_mb (#config t);
+                       running_threads := !running_threads + 1;
+                       SOME t)
+                    else scan (prefix @ [t]) ts
+              val found = scan [] (!pending)
+            in
+              case found of
+                  SOME t => chosen := SOME t
+                | NONE =>
+                    (ignore (ConditionVar.wait (cv, mutex))
+                     handle e => (Mutex.unlock mutex; raise e))
+            end
+        val task = !chosen
+        val stop = !cancelled
+        val _ = Mutex.unlock mutex
+      in
+        case task of
+            SOME t => (ignore (Thread.fork (fn () => run_task t, [])); loop ())
+          | NONE => if stop then () else loop ()
+      end
+  in loop () end
+
+(* --- the public interface ----------------------------------------------- *)
+
+fun start (config : HolbuildMcpConfig.config) {file : string, gaps : gap list} =
+  let
+    val id = locked (fn () =>
+      let val n = !next_job + 1 in (next_job := n; "bg" ^ Int.toString n) end)
+    val bg = #background config
+    val deadline = Time.+ (Time.now (), Time.fromMilliseconds (IntInf.fromInt (#total_ms bg)))
+    fun next_task_id () =
+      locked (fn () =>
+        let val n = !next_task + 1 in (next_task := n; n) end)
+    val tasks =
+      List.map (fn (g : gap) =>
+        {id = next_task_id (), file = file, gap = g, config = config,
+         deadline = deadline, released = ref false}) gaps
+    val _ = put_file_findings file (List.map finding_of_gap gaps)
+    val _ = locked (fn () =>
+      (pending := !pending @ tasks; ConditionVar.broadcast cv))
+    val _ = ensure_dispatcher ()
+  in id end
+
+fun preempt_for_user () =
+  let
+    val chosen = locked (fn () =>
+      case List.rev (!active) of
+          [] => NONE
+        | newest as (k, ch, chan, task) :: _ =>
+            let
+              fun without [] acc = (NONE, rev acc)
+                | without ((entry as (id, _, _, _)) :: rest) acc =
+                    if id = k then (SOME entry, rev acc @ rest)
+                    else without rest (entry :: acc)
+              val (found, rest) = without (!active) []
+              val _ = active := rest
+              val released = #released task
+              val _ =
+                if !released then ()
+                else (released := true;
+                      slots_used := Int.max (0, !slots_used - 1);
+                      charge_used := Int.max (0, !charge_used - charge_mb (#config task)))
+              val _ = ConditionVar.broadcast cv
+            in found end)
+  in
+    case chosen of
+        NONE => ()
+      | SOME (_, child, channel, _) =>
+          ((Process.close_channel channel handle _ => ());
+           ignore (Process.stop (child, 2000)))
+  end
+
+fun stop_all () =
+  let
+    val _ = locked (fn () =>
+      (cancelled := true; pending := []; ConditionVar.broadcast cv))
+    fun take_all () =
+      locked (fn () =>
+        let
+          val entries = !active
+          val _ = active := []
+          val _ = List.app (fn (_, _, _, task) =>
+            let val released = #released task
+            in if !released then ()
+               else (released := true;
+                     slots_used := Int.max (0, !slots_used - 1);
+                     charge_used := Int.max (0, !charge_used - charge_mb (#config task))) end)
+            entries
+          val _ = ConditionVar.broadcast cv
+        in entries end)
+    fun wait () =
+      let
+        val entries = take_all ()
+        val _ = List.app (fn (_, child, channel, _) => stop_channel_child (channel, child)) entries
+        val done_now = locked (fn () => !launching = 0 andalso null (!active) andalso !running_threads = 0)
+      in
+        if done_now then ()
+        else (OS.Process.sleep (Time.fromMilliseconds 20); wait ())
+      end
+  in
+    wait ()
+  end
+
+end

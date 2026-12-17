@@ -27,6 +27,11 @@ val plan_hook : ({file : string, theorem : string} -> plan option) ref =
 
 fun plan_for args = (!plan_hook) args
 
+(* Hooks from the file tools and the build tool to the background search;
+   the background functions are defined after the proof cache below. *)
+val background_open_hook : (string * string -> unit) ref = ref (fn _ => ())
+val background_build_hook : (string -> unit) ref = ref (fn _ => ())
+
 val protocol_version = "2025-06-18"
 val server_version = "1"
 
@@ -367,12 +372,18 @@ fun launch_for_plan {path, text, hash, opens, plan} =
     val base_env = [("HOLMCP_SML_DIR", HolbuildRuntimePaths.compile_source_root ^ "/sml"),
                     ("HOLMCP_RUNTIME", "holbuild " ^ HolbuildVersion.version)]
     val env =
-      case #point plan of
+      (case #point plan of
           SOME {chain, ...} =>
             ("HOLMCP_POINT_CHAIN", HolbuildMcpSessionStart.point_env chain) :: base_env
-        | NONE => base_env
+        | NONE => base_env) @
+      (if #kind plan = "prefix" then [("HOLBUILD_MCP_PREFIX_DEPS_ONLY", "1")] else [])
     val command = [binary (), "run", "--from", theory,
                    HolbuildRuntimePaths.compile_source_root ^ "/sml/mcp_worker/bootstrap.sml"]
+    fun preempt_for_user_if_needed () =
+      let val c = !effective_config
+          val live = length (!sessions) + HolbuildMcpBackground.active_worker_count ()
+      in if live >= #max_workers c then HolbuildMcpBackground.preempt_for_user () else () end
+    val _ = preempt_for_user_if_needed ()
     val child = Process.launch {command = command, session = "", requests = true,
                                 cwd = SOME project, env = env, quiet = true, log = NONE}
     val channel = Process.open_channel child
@@ -441,6 +452,85 @@ fun launch_for_plan {path, text, hash, opens, plan} =
         | _ => make_session []
   end
   handle Process.Error message => (NONE, message)
+
+(* A worker for one background gap: everything launch_for_plan does to bring
+   the script's scope into a worker, without registering a session. *)
+fun launch_bg_worker {path, text, hash, opens, plan} =
+  let
+    val _ = hash
+    val project = project_of path
+    val theory = #theory plan
+    val base_env = [("HOLMCP_SML_DIR", HolbuildRuntimePaths.compile_source_root ^ "/sml"),
+                    ("HOLMCP_RUNTIME", "holbuild " ^ HolbuildVersion.version)]
+    val env =
+      (case #point plan of
+          SOME {chain, ...} =>
+            ("HOLMCP_POINT_CHAIN", HolbuildMcpSessionStart.point_env chain) :: base_env
+        | NONE => base_env) @
+      (if #kind plan = "prefix" then [("HOLBUILD_MCP_PREFIX_DEPS_ONLY", "1")] else [])
+    val command = [binary (), "run", "--from", theory,
+                   HolbuildRuntimePaths.compile_source_root ^ "/sml/mcp_worker/bootstrap.sml"]
+    val child = Process.launch {command = command, session = "background", requests = true,
+                                cwd = SOME project, env = env, quiet = true, log = NONE}
+    val channel = Process.open_channel child
+    fun fail message =
+      ((Process.close_channel channel handle _ => ());
+       Process.stop (child, 1000);
+       (NONE, message))
+    fun limits () = worker_limits ()
+    val hello =
+      ask_worker (channel,
+        JSON.OBJECT [("id", JSON.STRING "hello"),
+                     ("op", JSON.STRING "hello"),
+                     ("theory", JSON.STRING theory),
+                     ("opens", JSON.ARRAY (List.map JSON.STRING opens))],
+        limits ())
+  in
+    if not (#ok hello) then fail ("the background worker did not start: " ^ #message hello)
+    else
+      case #kind plan of
+          "theory" =>
+            let val scope =
+                  ask_worker (channel,
+                    JSON.OBJECT [("id", JSON.STRING "scope"),
+                                 ("op", JSON.STRING "scope"),
+                                 ("theory", JSON.STRING theory),
+                                 ("opens", JSON.ARRAY (List.map JSON.STRING opens))],
+                    limits ())
+            in
+              if not (#ok scope) then
+                fail ("the script's scope did not compile: " ^ #message scope)
+              else (SOME (child, channel), "")
+            end
+        | "point" => (SOME (child, channel), "")
+        | "prefix" =>
+            let
+              val p = valOf (#prefix plan)
+              val request =
+                JSON.OBJECT
+                  [("id", JSON.STRING "prefix"),
+                   ("op", JSON.STRING "run_prefix"),
+                   ("text", JSON.STRING (#text p)),
+                   ("theorems_before", JSON.ARRAY (List.map JSON.STRING (#theorems_before p))),
+                   ("cheat_failed", JSON.BOOL (#prefix_cheat_failed (!effective_config)))]
+              val answer = ask_worker (channel, request, limits ())
+            in
+              if not (#ok answer) then
+                fail ("the prefix failed: " ^ #kind answer ^ ": " ^ #message answer)
+              else
+                case Json.find "failed" [#value answer] of
+                    SOME JSON.NULL => (SOME (child, channel), "")
+                  | SOME failed =>
+                      fail ("the prefix failed at " ^ json_string_field "name" failed ^
+                            ": " ^ json_string_field "error" failed)
+                  | NONE => fail "the prefix failed without a result"
+            end
+        | _ => (SOME (child, channel), "")
+  end
+  handle Process.Error message => (NONE, message)
+       | e =>
+           let val m = General.exnMessage e
+           in (NONE, if m = "" then General.exnName e else m) end
 
 fun first_theorem_name text =
   case (HolbuildMcpScript.outline text handle _ => []) of
@@ -694,8 +784,17 @@ fun build_tool args =
         if wait then
           case HolbuildMcpJobs.wait (job, #wall_ms limits) of
               NONE => error_result "the job is still running after its wall-clock budget"
-            | SOME _ => text_result (Json.encode (JSON.OBJECT (HolbuildMcpJobs.describe job)))
-        else text_result (Json.encode (JSON.OBJECT (HolbuildMcpJobs.describe job)))
+            | SOME _ =>
+                let
+                  val _ = (!background_build_hook) project
+                  val answer = text_result (Json.encode (JSON.OBJECT (HolbuildMcpJobs.describe job)))
+                in answer end
+        else
+          (ignore (Thread.fork (fn () =>
+             ((ignore (HolbuildMcpJobs.wait (job, #wall_ms limits));
+               (!background_build_hook) project)
+              handle _ => ()), []));
+           text_result (Json.encode (JSON.OBJECT (HolbuildMcpJobs.describe job))))
       end
   end
 
@@ -814,6 +913,22 @@ fun meta_fields (hash, cached_steps, start_value) =
    ("start", start_value),
    ("cached_steps", JSON.INT (IntInf.fromInt cached_steps))]
 
+fun option_string_json NONE = JSON.NULL
+  | option_string_json (SOME s) = JSON.STRING s
+
+fun option_int_json NONE = JSON.NULL
+  | option_int_json (SOME n) = JSON.INT (IntInf.fromInt n)
+
+fun finding_json (f : HolbuildMcpBackground.finding) =
+  JSON.OBJECT
+    [("theorem", JSON.STRING (#theorem f)),
+     ("path", JSON.STRING (#path f)),
+     ("kind", JSON.STRING (#kind f)),
+     ("status", JSON.STRING (#status f)),
+     ("tactic", option_string_json (#tactic f)),
+     ("stage", option_int_json (#stage f)),
+     ("ms", option_int_json (#ms f))]
+
 fun line_col_of_offset text offset =
   let
     val n = size text
@@ -918,16 +1033,35 @@ fun file_check_tool args =
                               fun answer_result fields cached =
                                 let
                                   val cleaned = List.filter (fn (key, _) =>
-                                                   key <> "start" andalso key <> "rests_on") fields
+                                                   key <> "start" andalso key <> "rests_on"
+                                                   andalso key <> "findings" andalso key <> "closed_by") fields
                                   val enriched = enrich_failed text {tactic_start = tactic_start, steps = steps} leaves cleaned
                                   val cheated = cheated_now path hash start_plan
                                   val rests = if null cheated then []
                                               else [("rests_on", JSON.ARRAY (List.map JSON.STRING cheated))]
+                                  val all_findings = HolbuildMcpBackground.findings path
+                                  val theorem_findings = List.filter (fn f => #theorem f = name) all_findings
+                                  val finding_fields =
+                                    [("findings", JSON.ARRAY (List.map finding_json theorem_findings))]
+                                  val closed_fields =
+                                    (case List.find (fn f => #theorem f = name andalso #status f = "closed")
+                                                    theorem_findings of
+                                         SOME f =>
+                                           (case #tactic f of
+                                                SOME tactic =>
+                                                  let val secs = case #ms f of
+                                                                    SOME ms => Real.toString (Real./ (real ms, 1000.0))
+                                                                  | NONE => "?"
+                                                  in [("closed_by", JSON.STRING
+                                                       ("closed by " ^ tactic ^ " in " ^ secs ^ " s"))] end
+                                              | NONE => [])
+                                       | NONE => [])
                                   val full = JSON.OBJECT
-                                    (enriched @ rests @
+                                    (enriched @ rests @ finding_fields @ closed_fields @
                                      meta_fields (hash, cached, start_json_of path hash start_plan))
                                   val budget = #max_output_chars (!effective_config)
                                   val limited = HolbuildMcpOutputLimit.answer budget full
+                                  val _ = (!background_open_hook) (path, hash)
                                 in
                                   text_result (Json.encode limited)
                                 end
@@ -992,6 +1126,7 @@ fun file_status_tool args =
                            (SOME p, _) => p
                          | (NONE, _) => default_theory_plan text path)
                   | NONE => default_theory_plan text path
+              val all_findings = HolbuildMcpBackground.findings path
               fun theorem_json ({name, ...} : HolbuildMcpScript.declaration) =
                 let
                   val plan =
@@ -1004,11 +1139,14 @@ fun file_status_tool args =
                                       start_key = status_key, text = text} of
                                    SOME s => s
                                  | NONE => "not_checked"
+                  val mine = List.filter (fn f => #theorem f = name) all_findings
                 in JSON.OBJECT [("name", JSON.STRING name),
-                                ("status", JSON.STRING status)] end
+                                ("status", JSON.STRING status),
+                                ("findings", JSON.ARRAY (List.map finding_json mine))] end
             in
               text_result (Json.encode (JSON.OBJECT
                 [("theorems", JSON.ARRAY (List.map theorem_json (List.filter is_theorem declarations))),
+                 ("findings", JSON.ARRAY (List.map finding_json all_findings)),
                  ("file_hash", JSON.STRING hash), ("text_hash", JSON.STRING hash),
                  ("start", start_json_of path hash status_plan)]))
             end
@@ -1107,8 +1245,9 @@ fun ensure_proof path text hash theorem =
                      start_key = start_cache_key path hash start_plan,
                      text = text, leaves = leaves}
                   fun done fields =
-                    (SOME {name = name, tactic_start = tactic_start, fields = fields,
-                           leaves = leaves, plan = start_plan}, "")
+                    (SOME {name = name, statement = statement, tactic_start = tactic_start,
+                           steps = steps, fields = fields, leaves = leaves,
+                           plan = start_plan}, "")
                   fun has_state_ids fields =
                     List.exists (fn (key, _) => key = "state_ids") fields
                   fun run_proof_fresh () =
@@ -1363,6 +1502,280 @@ fun try_tool args =
                    end
                end)
 
+(* --- background search -------------------------------------------------- *)
+
+fun field_string name fields =
+  case List.find (fn (key, _) => key = name) fields of
+      SOME (_, JSON.STRING s) => s
+    | _ => ""
+
+fun first_cheat_path fields =
+  case List.find (fn (key, _) => key = "cheats") fields of
+      SOME (_, JSON.ARRAY (JSON.OBJECT cf :: _)) =>
+        (case List.find (fn (key, _) => key = "path") cf of
+             SOME (_, JSON.STRING p) => SOME p
+           | _ => NONE)
+    | _ => NONE
+
+fun failed_gap_path fields =
+  case List.find (fn (key, _) => key = "failed") fields of
+      SOME (_, JSON.OBJECT ff) =>
+        (case List.find (fn (key, _) => key = "path") ff of
+             SOME (_, JSON.STRING p) => SOME p
+           | _ => NONE)
+    | _ => NONE
+
+fun leaf_index_of_path target leaves =
+  let
+    fun loop i [] = NONE
+      | loop i (l :: rest) =
+          if #path (l : HolbuildMcpFileStates.leaf) = target then SOME i
+          else loop (i + 1) rest
+  in loop 0 leaves end
+
+fun collect_gaps {path, text, hash, theorems} =
+  let
+    val canonical = canonical_path path
+    val opens = script_opens text
+    val declarations =
+      (HolbuildMcpScript.outline text handle HolbuildMcpScript.Error _ => [])
+    fun is_theorem ({kind, ...} : HolbuildMcpScript.declaration) =
+      kind = "Theorem" orelse kind = "Triviality"
+    fun matches ({name, ...} : HolbuildMcpScript.declaration) =
+      case theorems of
+          NONE => true
+        | SOME names => List.exists (fn wanted => wanted = name) names
+    val selected = List.filter (fn d => is_theorem d andalso matches d) declarations
+    fun make_gap (theorem, statement, tactic_start, steps, start_plan, state_index, gap_path, kind) =
+      let
+        val plan_json =
+          HolbuildMcpFileStates.plan_json {tactic_start = tactic_start, steps = steps}
+        val launch =
+          fn () => launch_bg_worker {path = canonical, text = text, hash = hash,
+                                     opens = opens, plan = start_plan}
+      in
+        {theorem = theorem, path = gap_path, kind = kind,
+         state_index = state_index, statement = statement,
+         plan_json = plan_json, launch = launch}
+          : HolbuildMcpBackground.gap
+      end
+    fun gap_for ({name, body, ...} : HolbuildMcpScript.declaration) =
+      let
+        val plan_choice = choose_plan {path = canonical, theorem = name, hash = hash}
+      in
+        case plan_choice of
+            (NONE, _) => NONE
+          | (SOME start_plan, _) =>
+              (case body of
+                   SOME {cheat = true, ...} =>
+                     (case (plan_for {file = canonical, theorem = name} handle _ => NONE) of
+                          NONE => NONE
+                        | SOME ({theorem = tn, statement, tactic_start, steps} : plan) =>
+                            let val leaves = HolbuildMcpFileStates.flatten
+                                               {tactic_start = tactic_start, steps = steps} in
+                              case rev leaves of
+                                  [] => NONE
+                                | last :: _ =>
+                                    let val idx = length leaves - 1 in
+                                      SOME (make_gap (tn, statement, tactic_start, steps,
+                                                      start_plan, idx, #path last, "gap"))
+                                    end
+                            end)
+                 | _ =>
+                     (case ensure_proof canonical text hash name of
+                          (NONE, _) => NONE
+                        | (SOME proof, _) =>
+                            let
+                              val fields = #fields proof
+                              val status = field_string "status" fields
+                              val gap_info =
+                                if status = "has_cheat" then
+                                  (case first_cheat_path fields of
+                                       SOME p => SOME (p, "gap")
+                                     | NONE => NONE)
+                                else if status = "failed" then
+                                  (case failed_gap_path fields of
+                                       SOME p => SOME (p, "failure")
+                                     | NONE => NONE)
+                                else NONE
+                            in
+                              case gap_info of
+                                  NONE => NONE
+                                | SOME (gap_path, kind) =>
+                                    let
+                                      val leaves = #leaves proof
+                                      val state_ids = state_ids_of fields
+                                      val fallback = Int.max (0, length state_ids - 1)
+                                      val idx =
+                                        case leaf_index_of_path gap_path leaves of
+                                            SOME i => Int.min (i, fallback)
+                                          | NONE => fallback
+                                    in
+                                      SOME (make_gap (#name proof, #statement proof,
+                                                      #tactic_start proof, #steps proof,
+                                                      #plan proof, idx, gap_path, kind))
+                                    end
+                            end))
+      end
+    val gaps = List.mapPartial gap_for selected
+  in gaps end
+
+val auto_mutex = Mutex.mutex ()
+val auto_started : string list ref = ref []
+
+fun locked_auto f = (Mutex.lock auto_mutex; f () before Mutex.unlock auto_mutex)
+
+fun start_job_for_file {path, text, hash, theorems} =
+  let
+    val c = !effective_config
+    val canonical = canonical_path path
+    val gaps = collect_gaps {path = canonical, text = text, hash = hash, theorems = theorems}
+    val job_id = HolbuildMcpBackground.start c {file = canonical, gaps = gaps}
+  in (job_id, gaps) end
+
+fun auto_start {key, path, text, hash, theorems} =
+  let
+    val c = !effective_config
+    val bg = #background c
+  in
+    if not (#enabled bg) then ()
+    else
+      let
+        val take = locked_auto (fn () =>
+          if List.exists (fn k => k = key) (!auto_started) then false
+          else (auto_started := key :: !auto_started; true))
+      in
+        if take then
+          (let val (_, gaps) = start_job_for_file {path = path, text = text, hash = hash,
+                                                   theorems = theorems}
+           in ignore gaps end
+             handle _ => ())
+        else ()
+      end
+  end
+
+fun sml_files_under root =
+  let
+    fun entries dir =
+      let
+        val stream = OS.FileSys.openDir dir
+        fun loop acc =
+          case OS.FileSys.readDir stream of
+              NONE => rev acc
+            | SOME name => loop (name :: acc)
+      in
+        (loop [] before OS.FileSys.closeDir stream)
+        handle e => (OS.FileSys.closeDir stream handle _ => (); raise e)
+      end
+    fun walk dir =
+      if not (HolbuildFileUtil.is_dir dir) then []
+      else
+        List.concat
+          (List.map (fn name =>
+             if name = "." orelse name = ".." orelse
+                (name <> "" andalso String.sub (name, 0) = #".")
+             then []
+             else
+               let val path = OS.Path.concat (dir, name) in
+                 if HolbuildFileUtil.is_dir path then walk path
+                 else if String.isSuffix ".sml" name then [path] else []
+               end) (entries dir))
+  in walk root end
+
+fun parse_theorems_arg args =
+  case Json.find "theorems" [args] of
+      NONE => SOME NONE
+    | SOME (JSON.ARRAY items) =>
+        let
+          fun one (JSON.STRING s) = SOME s
+            | one _ = NONE
+          val parsed = List.map one items
+        in
+          if List.exists (fn x => not (Option.isSome x)) parsed then NONE
+          else SOME (SOME (List.map valOf parsed))
+        end
+    | SOME _ => NONE
+
+fun hol_search_gaps_tool args =
+  case string_arg args "file" of
+      NONE => error_result "hol_search_gaps needs a file"
+    | SOME file =>
+        let val path = canonical_path file in
+          if not (OS.FileSys.access (path, [OS.FileSys.A_READ])) then
+            error_result ("no script at " ^ path)
+          else
+            let
+              val c = !effective_config
+              val bg = #background c
+            in
+              if not (#enabled bg) then
+                error_result ("tool_disabled: background is off (" ^
+                              HolbuildMcpConfig.source_of c "background.enabled" ^ ")")
+              else
+                case parse_theorems_arg args of
+                    NONE =>
+                      error_result "hol_search_gaps theorems must be an array of strings"
+                  | SOME theorems =>
+                      let
+                        val text = read_text path
+                        val hash = HolbuildHash.string_sha256 text
+                        val (job_id, gaps) =
+                          start_job_for_file {path = path, text = text, hash = hash,
+                                              theorems = theorems}
+                        val findings = HolbuildMcpBackground.findings path
+                      in
+                        text_result (Json.encode (JSON.OBJECT
+                          [("job_id", JSON.STRING job_id),
+                           ("file", JSON.STRING path),
+                           ("file_hash", JSON.STRING hash),
+                           ("text_hash", JSON.STRING hash),
+                           ("gaps", JSON.INT (IntInf.fromInt (length gaps))),
+                           ("findings", JSON.ARRAY (List.map finding_json findings))]))
+                      end
+            end
+        end
+
+val _ =
+  (background_open_hook :=
+     (fn (path, hash) =>
+        let val c = !effective_config
+            val bg = #background c
+        in
+          if #enabled bg andalso #when_ bg = "open" then
+            let val canonical = canonical_path path in
+              auto_start {key = "open:" ^ canonical ^ ":" ^ hash,
+                          path = canonical, text = read_text canonical,
+                          hash = hash, theorems = NONE}
+            end
+          else ()
+        end
+        handle _ => ());
+   background_build_hook :=
+     (fn project =>
+        let val c = !effective_config
+            val bg = #background c
+        in
+          if #enabled bg andalso #when_ bg = "build" then
+            let
+              val src = OS.Path.concat (project, "src")
+              val root = if HolbuildFileUtil.is_dir src then src else project
+              val files = sml_files_under root
+            in
+              List.app (fn path =>
+                let
+                  val text = read_text path
+                  val hash = HolbuildHash.string_sha256 text
+                  val canonical = canonical_path path
+                in
+                  auto_start {key = "build:" ^ canonical ^ ":" ^ hash,
+                              path = canonical, text = text, hash = hash,
+                              theorems = NONE}
+                end handle _ => ()) files
+            end
+          else ()
+        end
+        handle _ => ()))
+
 (* --- the tool table ----------------------------------------------------- *)
 
 fun schema properties required =
@@ -1416,6 +1829,11 @@ val tools =
                                             ("items", property "string" "tactic text"),
                                             ("description", JSON.STRING "1 to 8 non-empty tactic strings")]),
                    ("timeout_ms", property "integer" "stop each tactic after this many ms")]) ["file", "line", "tactics"],
+   tool "hol_search_gaps" "Start a background search over a script's gaps (cheat proofs) and failing steps: stage 1 closers, stage 2 project closers, stage 3 metis_tac with applicable theorems. Findings are reported by hol_file_status and hol_check."
+     (JSON.OBJECT [("file", property "string" "path to the script"),
+                   ("theorems", JSON.OBJECT [("type", JSON.STRING "array"),
+                                             ("items", property "string" "theorem name"),
+                                             ("description", JSON.STRING "only these theorems (default: all in the file)")])]) ["file"],
    tool "hol_outline" "The script's declarations in order: kind, name, statement, and the byte range of each proof body (marked when it is a cheat)."
      (JSON.OBJECT [("session", property "string" "session")]) ["session"],
    tool "hol_write_proof" "Verify a proof text against the statement the script declares for a theorem, then write it into that theorem's body and nothing else. Answers verified_in_session, or stale if the file changed since the session read it. Only a build verdict makes it part of the theory."
@@ -1462,6 +1880,7 @@ val session_tools =
   ["hol_open_session", "hol_goal", "hol_proof_state", "hol_apply_tactic", "hol_prove", "hol_release"]
 val search_tools = ["hol_search", "hol_lookup", "hol_related", "hol_applicable"]
 val build_tools = ["hol_build", "hol_wait"]
+val background_tools = ["hol_search_gaps"]
 val file_tools =
   ["hol_outline", "hol_write_proof", "hol_sync", "hol_project_status",
    "hol_check", "hol_state_at", "hol_try", "hol_file_status"]
@@ -1470,7 +1889,7 @@ fun member_tool name group = List.exists (fn tool => tool = name) group
 
 val grouped_tools =
   [("session", session_tools), ("search", search_tools),
-   ("build", build_tools), ("file", file_tools)]
+   ("build", build_tools), ("background", background_tools), ("file", file_tools)]
 
 fun tool_group name =
   case List.find (fn (_, group) => member_tool name group) grouped_tools of
@@ -1511,6 +1930,7 @@ fun call_tool args =
       | "hol_prove" => prove_tool arguments
       | "hol_check" => file_check_tool arguments
       | "hol_file_status" => file_status_tool arguments
+      | "hol_search_gaps" => hol_search_gaps_tool arguments
       | "hol_state_at" => state_at_tool arguments
       | "hol_try" => try_tool arguments
       | "hol_outline" => outline_tool arguments
@@ -1602,9 +2022,11 @@ fun loop () =
           loop ()
         end
 
-fun stop_all () = List.app (fn ({child, channel, ...} : session) =>
-                              (Process.close_channel channel; ignore (Process.stop (child, 1000))))
-                           (!sessions)
+fun stop_all () =
+  (List.app (fn ({child, channel, ...} : session) =>
+               (Process.close_channel channel; ignore (Process.stop (child, 1000))))
+            (!sessions);
+   HolbuildMcpBackground.stop_all ())
 
 fun serve config =
   (effective_config := config; loop (); stop_all ())

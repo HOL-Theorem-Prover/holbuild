@@ -1282,6 +1282,190 @@ fun try_tactics id request =
           end
   end
 
+(* --- search_gap --------------------------------------------------------- *)
+
+(* Try the configured stages from a state until one closes its goals: stage 1
+   the configured closers, stage 2 the project's closers, stage 3 one metis_tac
+   over the top applicable theorems. Each attempt has its own limit (inside
+   attempt_ms and the gap's remaining gap_ms), and a closing tactic is
+   re-applied once and checked through the kernel before it is reported. *)
+type gap_stage = {stage : int, tactics : string list, applicable_top : int}
+
+fun parse_gap_stage i item =
+  {stage = int_field item "stage" (i + 1),
+   tactics = strings_field item "tactics",
+   applicable_top = int_field item "applicable_top" 0}
+
+fun gap_stages request =
+  case lookup "stages" request of
+      SOME (JSON.ARRAY items) =>
+        let
+          fun loop i [] = []
+            | loop i (item :: rest) = parse_gap_stage i item :: loop (i + 1) rest
+        in loop 0 items end
+    | _ => []
+
+fun search_gap id request =
+  let
+    val state_id = text_field request "state" ""
+    val asked_attempt = int_field request "attempt_ms" 5000
+    val asked_gap = int_field request "gap_ms" 30000
+    val attempt_cap = if asked_attempt < 1 then 5000 else asked_attempt
+    val gap_cap = if asked_gap < 1 then 30000 else asked_gap
+    val stages = gap_stages request
+  in
+    case find_state state_id of
+        NONE => refusal id "unknown_state" ("no state " ^ state_id)
+      | SOME (_, {statement, goals, validation}) =>
+          if null goals then
+            reply id [("found", JSON.NULL), num "tried" 0, num "timed_out" 0]
+          else
+            let
+              val deadline =
+                Time.+ (Time.now (), Time.fromMilliseconds (IntInf.fromInt gap_cap))
+              fun remaining () =
+                let val now = Time.now () in
+                  if Time.>= (now, deadline) then 0
+                  else Real.round (Time.toReal (Time.- (deadline, now)) * 1000.0)
+                end
+              val tried = ref 0
+              val timed_out = ref 0
+              val longest_ms = ref 0
+              val found : {tactic : string, stage : int, ms : int} option ref = ref NONE
+
+              fun verify_closed tactic =
+                let val rem = remaining () in
+                  if rem <= 0 then false
+                  else
+                    case compile_tactic_thunk tactic of
+                        NONE => false
+                      | SOME make =>
+                          let
+                            val limit = Int.min (attempt_cap, rem)
+                            val verified =
+                              within limit (fn () =>
+                                let
+                                  val (subgoals, validate) = apply_to_goals (make (), goals)
+                                in
+                                  if null subgoals then
+                                    let
+                                      val th = validation (validate [])
+                                      val concl = Thm.concl th
+                                      val oracles =
+                                        List.filter (fn tag => tag <> "DISK_THM")
+                                                    (#1 (Tag.dest_tag (Thm.tag th)))
+                                    in
+                                      Term.aconv concl statement andalso null oracles
+                                    end
+                                  else false
+                                end)
+                          in
+                            verified
+                            handle Interrupt => raise Interrupt
+                                 | TacticTimeout _ => (timed_out := !timed_out + 1; false)
+                                 | _ => false
+                          end
+                end
+
+              fun try_tactic stage tactic =
+                let val rem = remaining () in
+                  if rem <= 0 orelse isSome (!found) then ()
+                  else
+                    let
+                      val _ = tried := !tried + 1
+                      val limit = Int.min (attempt_cap, rem)
+                      val t0 = Time.now ()
+                      val outcome =
+                        case compile_tactic_thunk tactic of
+                            NONE => "failed"
+                          | SOME make =>
+                              ((case within limit (fn () =>
+                                  let
+                                    val (subgoals, _) = apply_to_goals (make (), goals)
+                                  in
+                                    if null subgoals then "closed" else "progress"
+                                  end) of
+                                    result => result)
+                               handle Interrupt => raise Interrupt
+                                    | TacticTimeout _ => "timeout"
+                                    | _ => "failed")
+                      val t1 = Time.now ()
+                      val ms = Real.round (Time.toReal (Time.- (t1, t0)) * 1000.0)
+                      val _ = if ms > !longest_ms then longest_ms := ms else ()
+                    in
+                      case outcome of
+                          "closed" =>
+                            if verify_closed tactic then
+                              found := SOME {tactic = tactic, stage = stage, ms = ms}
+                            else ()
+                        | "timeout" => timed_out := !timed_out + 1
+                        | _ => ()
+                    end
+                end
+
+              fun uniq_strings (xs : string list) =
+                List.foldl (fn (x, acc) =>
+                  if List.exists (fn y => y = x) acc then acc else acc @ [x]) [] xs
+
+              fun applicable_names top =
+                let
+                  val fields = HolbuildRetrieval.applicable {goals = goals, limit = top}
+                               handle _ => []
+                  val entries =
+                    case List.find (fn (k, _) => k = "results") fields of
+                        SOME (_, JSON.ARRAY items) => items
+                      | _ => []
+                  fun pair item =
+                    case item of
+                        JSON.OBJECT _ =>
+                          let
+                            val name = text_field item "name" ""
+                            val theory = text_field item "theory" ""
+                          in
+                            if name = "" then NONE else SOME (theory, name)
+                          end
+                      | _ => NONE
+                  val pairs = List.mapPartial pair entries
+                  val pairs = if top > 0 then List.take (pairs, Int.min (top, length pairs)) else []
+                  val current = (Theory.current_theory () handle _ => "")
+                  fun plain (_, n) = n
+                  fun mixed (t, n) = if t = "" orelse t = current then n else t ^ "Theory." ^ n
+                  fun qual (t, n) = if t = "" then n else t ^ "Theory." ^ n
+                  fun names f = String.concatWith "," (List.map f pairs)
+                  val texts =
+                    List.map (fn f => "metis_tac[" ^ names f ^ "]") [plain, mixed, qual]
+                  val texts = uniq_strings texts
+                in
+                  List.filter (fn s => s <> "") texts
+                end
+
+              fun stage3 top =
+                if top <= 0 orelse remaining () <= 0 orelse isSome (!found) then ()
+                else List.app (fn tactic =>
+                  if isSome (!found) orelse remaining () <= 0 then ()
+                  else try_tactic 3 tactic) (applicable_names top)
+
+              fun run_stage st =
+                if isSome (!found) orelse remaining () <= 0 then ()
+                else if #stage st = 3 orelse (#tactics st = [] andalso #applicable_top st > 0) then
+                  stage3 (#applicable_top st)
+                else
+                  List.app (fn tactic =>
+                    if isSome (!found) orelse remaining () <= 0 then ()
+                    else try_tactic (#stage st) tactic) (#tactics st)
+
+              val _ = List.app run_stage stages
+              val found_json =
+                case !found of
+                    NONE => JSON.NULL
+                  | SOME {tactic, stage, ms} =>
+                      JSON.OBJECT [str "tactic" tactic, num "stage" stage, num "ms" ms]
+            in
+              reply id [("found", found_json), num "tried" (!tried),
+                        num "timed_out" (!timed_out), num "ms" (!longest_ms)]
+            end
+  end
+
 (* --- run_prefix --------------------------------------------------------- *)
 
 (* Compile a script prefix declaration by declaration at the worker's top
@@ -1449,6 +1633,7 @@ fun dispatch request =
         | "run_proof" => run_proof id request
         | "run_prefix" => run_prefix id request
         | "try_tactics" => try_tactics id request
+        | "search_gap" => search_gap id request
         | "search" => search id request
         | "definition" => definition id request
         | "related" => related id request
