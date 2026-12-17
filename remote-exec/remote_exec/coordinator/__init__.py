@@ -3017,6 +3017,14 @@ class Coordinator:
             self.hosts.spans.gap(token, "publication", self.clock())
             logger.warning("could not record publication for attempt %s", token, exc_info=True)
 
+    def _edit_workers(self, now: datetime) -> set[tuple[str, str]]:
+        return {
+            (host, worker)
+            for host in self.hosts.workers
+            for worker, sighting in self.hosts.ordinary_workers(host)
+            if sighting.accepts_edits and (now - sighting.at).total_seconds() < HOST_REPORT_SECONDS
+        }
+
     def _kept_hosts(
         self,
         ready: int = 0,
@@ -3033,14 +3041,7 @@ class Coordinator:
         now = self.clock()
         full = self.hosts.hosts_at_base(now)
         burst_only = tier == "high" or ahead
-        eligible = None
-        if edit:
-            eligible = {
-                (host, worker)
-                for host in self.hosts.workers
-                for worker, sighting in self.hosts.ordinary_workers(host)
-                if sighting.accepts_edits and (now - sighting.at).total_seconds() < HOST_REPORT_SECONDS
-            }
+        eligible = self._edit_workers(now) if edit else None
         ordinary = [
             lease
             for lease in self.hosts.ordinary_leases()
@@ -3059,9 +3060,10 @@ class Coordinator:
             self._burst_ranks(now),
             eligible,
         )
+        live_hosts = self.hosts.workers if eligible is None else {host for host, _ in eligible}
         hosts = [
             capacity
-            for host in self.hosts.workers
+            for host in live_hosts
             if (capacity := self._packing_capacity(host, packing, include_full_check_hosts)) is not None
         ]
         if burst_only:
@@ -3107,9 +3109,8 @@ class Coordinator:
     ) -> _HostCapacity | None:
         fresh = [
             "high" in sighting.tiers
-            for worker, sighting in self.hosts.ordinary_workers(host)
-            if (packing.eligible is None or (host, worker) in packing.eligible)
-            and (packing.now - sighting.at).total_seconds() < HOST_REPORT_SECONDS
+            for _, sighting in self.hosts.ordinary_workers(host)
+            if (packing.now - sighting.at).total_seconds() < HOST_REPORT_SECONDS
             and (not packing.burst_only or "high" in sighting.tiers)
         ]
         if not fresh or self.hosts.quarantine(host, self.clock) is not None:
