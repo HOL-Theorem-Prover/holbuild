@@ -454,23 +454,13 @@ local
         in fn () => (check (); Option.app (fn publish => publish ()) tools; modules unresolved) end
       fun parents_match recorded =
         let
-          fun toolchain_matches (parent, hash) =
-            let
-              val stem = Path.concat (#holdir tc, "sigobj/" ^ parent ^ "Theory")
-              val direct = stem ^ ".dat"
-              val data =
-                if Storage.file_exists direct then direct
-                else Path.base (OS.FileSys.realPath (stem ^ ".uo")) ^ ".dat"
-              (* Installed HOL records the SHA-1 of the data file itself. *)
-            in Storage.hol_file_sha1 data = hash end
-            handle IO.Io _ => false | OS.SysErr _ => false
           fun matches (parent, hash) =
             let
               fun named dep = Actions.theory_name_from_logical (Base.logical_name dep) = parent
               fun matches_hash path = Storage.cached_file_hash dat_cache path = SOME hash
             in
               case List.filter named theory_deps of
-                  [] => Path.file parent = parent andalso toolchain_matches (parent, hash)
+                  [] => Storage.installed_parent_matches (#holdir tc) (parent, hash)
                 | deps => List.all (matches_hash o #data_path o Base.theory_outputs) deps
             end
         in List.all matches recorded end
@@ -627,14 +617,14 @@ local
                        then Failure.ActionFailed (Failure.ScriptFailure, msg) else e
                    | NONE => e)
             | script_failure e = e
-          fun proved {log, handles, executions} =
+          fun proved ({log, handles, executions, ...} : Actions.verdict_event) =
             (check (); loaded heap_key; send_verdict (observed_phases true log) handles (proof_time (String.tokens (fn c => c = #"\n") executions)) NONE "";
              export_start := SOME (Time.now ()))
           fun execute resume =
             let
               fun run directory selected = with_marker marker (fn () => loaded heap_key) (fn marker_check =>
                 LocalBuild.run_theory_action_checkpoints (fn () => (marker_check (); check ()))
-                  (fn () => ()) observe observer (SOME proved) NONE NONE false policy
+                  (fn () => ()) observe observer (SOME {edit = false, report = proved}) NONE NONE false policy
                   tc root directory context resume action {original_source = source, script_source = source} selected)
               fun restore key directory selected =
                 Session.with_restored_preload check (preload_at directory key) context directory action
@@ -656,7 +646,7 @@ local
                 | _ => run checkpoint_root checkpoints
             end
           fun resume_edit NONE = execute (SOME Actions.ReplayEdit)
-            | resume_edit (SOME ({resume, modules, deps_heap} : Checked.edit_state)) =
+            | resume_edit (SOME ({resume, modules, deps_heap, ...} : Checked.edit_state)) =
                 let
                   fun run () =
                     (Option.app (fn file => restored_heap file (map #file modules)) deps_heap;
@@ -681,7 +671,8 @@ local
                    if Proof.checkpoint_enabled policy andalso Actions.checkpoint_source_reusable policy action then
                      Checked.with_slot checkpoint_cache checkout identity (fn slot =>
                        Checked.with_edit_resume slot base
-                         {action = action, source = source, deps_output_key = deps_key, heap_key = valOf checked_key,
+                         {action = action, source = source, first_changed = size source,
+                          deps_output_key = deps_key, heap_key = valOf checked_key,
                           declaration_ends = declaration_ends, requested_timeouts = Proof.proof_timeouts policy,
                           theorem_checkpoints = #theorem_checkpoints checkpoints, parents_match = parents_match}
                          resume_edit)

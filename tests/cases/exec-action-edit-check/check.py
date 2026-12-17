@@ -1,0 +1,446 @@
+"""Drive an edit through the worker's lease bridge and check the cache reads."""
+
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
+from hashlib import sha256
+from pathlib import Path
+from time import monotonic, sleep
+from uuid import uuid4
+
+from holbuild_checkout import (
+    CheckoutRecord, EditCheckResult, ProofRun, deducted_proof_time_us, edit_check_request,
+)
+
+BINARY, TMP, REMOTE = sys.argv[1:]
+BINARY = os.environ.get("REAL_HOLBUILD_BIN", BINARY)
+ROOT = Path(TMP)
+PROJECT = ROOT / "project"
+SCRIPT = PROJECT / "src/BScript.sml"
+CAS = ROOT / "remote" / "cas"
+CONTROL = ROOT / "control"
+READS = CONTROL / "no-cache-gets"
+ORIGINAL = SCRIPT.read_bytes()
+PASSED = ORIGINAL.replace(b'FAIL_TAC "original failure"', b"simp[]")
+LEASE = uuid4()
+
+
+@dataclass(frozen=True)
+class Seed:
+    action: str
+    spec: str
+
+
+def action_specs(*args):
+    command = [BINARY, "--remote-cache", REMOTE, "action-spec", "--upload", *args]
+    text = subprocess.run(command, cwd=PROJECT, capture_output=True, text=True, check=True).stdout
+    return {fields[4]: Seed(fields[1], fields[3]) for line in text.splitlines()
+            if (fields := line.split()) and fields[0] == "action"}
+
+
+def command(cache, *args, expected=0):
+    result = subprocess.run(
+        [BINARY, "--remote-cache", REMOTE, *args],
+        env={**os.environ, "HOLBUILD_CACHE": str(ROOT / cache), "HOLBUILD_PROBE_LEASE": str(LEASE)},
+        capture_output=True, text=True, timeout=90,
+    )
+    assert result.returncode == expected, result.stdout + result.stderr
+    return result.stdout
+
+
+def build(seed, cache="worker", expected=0, options=()):
+    return command(cache, "exec-action", seed.spec, "--checkout", CHECKOUT, "--cone-records", "--share-heaps",
+            "--cache-limit-gb", "100", *options, expected=expected)
+
+
+def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: None, record=None,
+         from_shared_heap=False, worker_failure=None):
+    record = RECORD if record is None else record
+    identifier = uuid4()
+    request = edit_check_request(
+        record, checkout_root=PROJECT, action=seed.action, attempt=LEASE, invocation=str(identifier),
+        source=source, prepare=True,
+    )
+    with tempfile.TemporaryDirectory(dir=ROOT, prefix="edit-") as directory, socket.socket(socket.AF_UNIX) as listener:
+        work = Path(directory)
+        (work / "request").write_bytes(request)
+        (work / "spec").write_bytes((CAS / seed.spec).read_bytes())
+        (work / "checkout").write_text(CHECKOUT)
+        (work / "previous-source").write_text(sha256(previous).hexdigest())
+        (work / "call-attempt").write_text(str(identifier))
+        listener.settimeout(30)
+        listener.bind(str(work / "bridge"))
+        listener.listen(1)
+        env = {**os.environ, "HOLBUILD_CACHE": str(ROOT / cache), "HOLBUILD_PROBE_LEASE": str(identifier),
+               "HOLBUILD_COMMAND_RECORD": str(work / "command.json")}
+        argv = [BINARY, "--remote-cache", REMOTE, "exec-call", seed.spec, str(LEASE), "--cache-limit-gb", "100"]
+        with (work / "output").open("w+") as output, subprocess.Popen(
+            ["sh", "-c", 'export HOLBUILD_COMMAND_RECORD_PID=$$; exec "$@"', "exec-call", *argv],
+            cwd=work, env=env, stdout=output, stderr=output,
+        ) as process:
+            try:
+                with listener.accept()[0] as connection, connection.makefile("rb") as frames:
+                    connection.settimeout(30)
+                    assert frames.readline() == b"admit 0\n"
+                    connection.sendall(b"A")
+                    tag, size = frames.readline().split()
+                    payload = frames.read(int(size))
+                    if worker_failure is None:
+                        assert tag == b"edit-result", (tag, payload)
+                        result = json.loads(payload)
+                        on_verdict(result)
+                        connection.sendall(b"A")
+                        assert frames.readline() == b"status 9\n"
+                        assert frames.read(9) == b"completed"
+                    else:
+                        assert tag == b"status" and payload == b"failed", (tag, payload)
+                        result = None
+                    connection.sendall(b"A")
+                assert process.wait(timeout=30) == 0
+                if from_shared_heap or worker_failure:
+                    output.seek(0)
+                if worker_failure:
+                    assert worker_failure in output.read()
+                if from_shared_heap:
+                    assert any(
+                        line.startswith("holbuild shared-heap lookup ") and line.rstrip().endswith("result=hit")
+                        for line in output
+                    ), "the worker did not restore the dependency heap from the shared store"
+            except BaseException:
+                process.kill()
+                output.seek(0)
+                print(output.read(), file=sys.stderr)
+                raise
+        summary = json.loads((work / "command.json").read_text())
+        if worker_failure:
+            assert "edit_check" not in summary
+            return None
+        assert summary["edit_check"] == result
+    statistics = result["statistics"]
+    assert set(statistics["phases_ms"]) == {
+        "validate", "analyse", "select", "cone", "parents", "admit", "start_hol",
+        "replay", "run", "answer",
+    }
+    assert statistics["executions"] == len(result["execution_rows"].splitlines())
+    assert result["file"] == sha256(source).hexdigest() and result["record"] == record.identity
+    assert result["prepare"] is True
+    return result
+
+
+CHECKOUT = sha256(os.fsencode(f"host={os.uname().nodename}\nroot={PROJECT.resolve()}\n")).hexdigest()
+RECORD = CheckoutRecord(Path(), "unused", "editcheck:BTheory", SCRIPT, "unused", sha256(b"checkout record").hexdigest())
+seeds = action_specs("--probes-may-follow", "BTheory")
+a, b, c = (seeds[f"editcheck:{name}Theory"] for name in "ABC")
+
+
+def cache_key(action):
+    return sha256(f"holbuild-remote-ac-v1\n{action}\n".encode()).hexdigest()
+
+
+ac, cc = cache_key(a.action), cache_key(c.action)
+
+
+def parent_reads():
+    return [key for key in READS.read_text().splitlines() if key in {ac, cc}]
+parent = ROOT / "remote" / "ac" / ac
+build(a)
+build(c)
+first_parent = parent.read_bytes()
+parent.unlink()
+build(a, "alternate")
+replacement = parent.read_bytes()
+assert replacement != first_parent
+parent.write_bytes(first_parent)
+build(b, expected=1)
+
+statement = ORIGINAL.replace(b"Theorem edited:\n  T", b"Theorem edited:\n  T /\\ (1:num)")
+ill_typed = edit(statement, b)
+assert ill_typed["verdict"] == "failed" and "Type error in function application" in ill_typed["detail"], ill_typed
+
+# E installs D into this worker's resident objects. B's concatenated load
+# name is outside its recorded dependency cone.
+d = action_specs("--probes-may-follow", "DTheory")["editcheck:DTheory"]
+e = action_specs("--probes-may-follow", "ETheory")["editcheck:ETheory"]
+build(d)
+build(e)
+assert (ROOT / "worker/action/.holbuild/obj/src/DTheory.ui").is_file()
+outside = PASSED.replace(b'if false then load ("../../../obj/src/C"', b'if true then load ("../../../obj/src/D"')
+unlisted_parent = edit(outside, b)
+assert unlisted_parent["verdict"] == "declined" and unlisted_parent["reason"] == "parent_changed", unlisted_parent
+assert unlisted_parent["statistics"]["executions"] > 0, unlisted_parent
+
+build(b, expected=1)
+READS.unlink(missing_ok=True)
+
+# Watch the execution before acknowledging the result. No failed state for
+# this source is visible to callers until the child receives that acknowledgment.
+below = ORIGINAL + b"\n(* after the failure *)\n"
+probes = ROOT / "worker" / "checkpoint-store"
+prior_generations = set(probes.glob("probe-*/*.gen"))
+
+
+def before_save(result):
+    assert result["verdict"] == "failed" and "original failure" in result["detail"], result
+    assert "failed tactic input goals: 1" in result["detail"], result
+    assert set(probes.glob("probe-*/*.gen")) == prior_generations
+    marker, = (ROOT / "worker" / "action").glob(".holbuild/stage/*/*/holbuild-edit-failure-ready")
+    sleep(5.2)
+    assert marker.is_file(), "HOL gave up waiting for the verdict acknowledgement"
+    assert set(probes.glob("probe-*/*.gen")) == prior_generations
+
+failure = edit(below, b, on_verdict=before_save)
+assert set(probes.glob("probe-*/*.gen")) - prior_generations
+assert failure["statistics"]["executions"] == 1, failure
+assert parent_reads() == [ac]
+
+build(b, "above", expected=1)
+above = ORIGINAL.replace(b"simp[]", b'FAIL_TAC "failure above the saved step"', 1)
+SCRIPT.write_bytes(above)
+above_spec = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
+ordinary_result = ROOT / "above-ordinary.result"
+build(above_spec, "ordinary", expected=1, options=("--result", str(ordinary_result)))
+log_sha = next(line.split()[0][4:] for line in ordinary_result.read_text().splitlines() if line.startswith("log="))
+ordinary = (CAS / log_sha).read_text()
+SCRIPT.write_bytes(ORIGINAL)
+with ThreadPoolExecutor(max_workers=2) as calls:
+    earlier_call = calls.submit(edit, above, b, "above")
+    later_call = calls.submit(edit, below, b, "above")
+    earlier = earlier_call.result()
+    later = later_call.result()
+assert earlier["verdict"] == "failed" and "failure above the saved step" in earlier["detail"], earlier
+assert later["verdict"] == "failed" and "original failure" in later["detail"], later
+assert earlier["statistics"]["executions"] == 1, earlier
+theorem_diagnostic = next(line.strip() for line in ordinary.splitlines() if "Failed to prove theorem" in line)
+assert theorem_diagnostic in earlier["detail"], earlier
+goal_count = next(line.split(": ", 1)[1] for line in ordinary.splitlines() if "failed tactic input goal count:" in line)
+assert f"failed tactic input goals: {goal_count}" in earlier["detail"], earlier
+
+# A mutation inside the failing tactic rules out saving its proof state.
+mutated = ORIGINAL.replace(
+    b'FAIL_TAC "original failure"',
+    b'(fn goal => (Theory.new_type ("edit_state", 0); FAIL_TAC "failure after theory mutation" goal))',
+)
+mutation = edit(mutated, b, "above")
+assert mutation["verdict"] == "failed" and "failure after theory mutation" in mutation["detail"], mutation
+
+# With a separate blob mount, losing a symbolic link's target is a worker
+# failure even when HOL has already reported a failed proof.
+shared_memory = Path("/dev/shm")
+if shared_memory.is_dir() and os.access(shared_memory, os.W_OK) and shared_memory.stat().st_dev != ROOT.stat().st_dev:
+    scratch = ROOT / "scratch.txt"
+    scratch.write_text("edit-check scratch input\n")
+    scratch_proof = ORIGINAL.replace(
+        b'FAIL_TAC "original failure"',
+        b'''(fn goal =>
+          (if false then
+             OS.FileSys.remove (Posix.FileSys.readlink (valOf (OS.Process.getEnv "HOLBUILD_SCRATCH_INPUT")))
+           else ();
+           FAIL_TAC "original failure" goal))''',
+    )
+    SCRIPT.write_bytes(scratch_proof)
+    scratch_seed = action_specs("--probes-may-follow", "--scratch-input", str(scratch), "BTheory")["editcheck:BTheory"]
+    SCRIPT.write_bytes(ORIGINAL)
+    with tempfile.TemporaryDirectory(dir=shared_memory, prefix="holbuild-edit-") as blob_mount:
+        scratch_cache = ROOT / "evicted"
+        scratch_cache.mkdir()
+        (scratch_cache / "blobs").symlink_to(blob_mount)
+        (scratch_cache / "hol-toolchains").symlink_to((ROOT / "worker" / "hol-toolchains").resolve())
+        build(scratch_seed, "evicted", expected=1)
+        edit(scratch_proof.replace(b"if false then\n", b"if true then\n"), scratch_seed, "evicted",
+             previous=scratch_proof, worker_failure="a scratch input left the worker's cache")
+
+passed = edit(PASSED, Seed(failure["action"], b.spec), previous=below)
+assert passed["verdict"] == "passed", passed
+assert passed["statistics"]["executions"] == 1, passed
+SCRIPT.write_bytes(PASSED)
+assert action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"].action == passed["action"]
+
+after = PASSED + b"\nval _ = ();\n"
+result = edit(after, Seed(passed["action"], b.spec), previous=PASSED)
+assert result["verdict"] == "passed", result
+READS.unlink(missing_ok=True)
+loads_c = after.replace(b"if false then", b"if true then")
+def check_new_parent(result):
+    assert result["verdict"] == "passed", result
+    assert sorted(parent_reads()) == sorted([ac, cc])
+
+edit(loads_c, Seed(result["action"], b.spec), previous=after, on_verdict=check_new_parent)
+assert edit(PASSED.replace(b"Ancestors A", b"Ancestors bool"), b)["reason"] == "dependencies_changed"
+
+# Lose both paths to C's signature after hydration. The first run catches the
+# failed load and would pass. The full install restores C for the retry.
+caught_source = PASSED.replace(
+    b'val _ = if false then load ("../../../obj/src/C" ^ "Theory") else ();',
+    b'''val _ = if false then
+  let
+    val c_module = "../../../obj/src/C" ^ "Theory"
+    val _ =
+      if OS.FileSys.access (c_module ^ ".removed", []) then ()
+      else (TextIO.closeOut (TextIO.openOut (c_module ^ ".removed"));
+            OS.FileSys.remove (c_module ^ ".ui");
+            OS.FileSys.remove ("../../../obj/src/.hol/objs/C" ^ "Theory.ui"))
+    val c_loaded = (load ("../../../obj/src/C" ^ "Theory"); true) handle _ => false
+  in if c_loaded then raise Fail "loaded C after rerun" else () end
+  else ();''',
+)
+SCRIPT.write_bytes(caught_source)
+caught_seed = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
+build(caught_seed, "caught-load")
+SCRIPT.write_bytes(PASSED)
+caught_load = caught_source.replace(b"if false then\n  let", b"if true then\n  let")
+reran = edit(caught_load, caught_seed, "caught-load", previous=caught_source)
+assert reran["verdict"] == "failed" and "loaded C after rerun" in reran["detail"], reran
+
+# A cone-free worker cannot answer. A worker with the old cone and parent
+# must consult the store before answering even while HOL has already run.
+assert edit(PASSED, b, "fresh")["reason"] == "cone_missing"
+# Another host may know the dependency cone without holding this checkout's states.
+build(b, "peer", expected=1, options=("--checkout", "f" * 64))
+for directory in ("checkpoints", "checkpoint-store"):
+    path = ROOT / "peer" / directory
+    if path.exists():
+        shutil.rmtree(path)
+off_host = edit(PASSED, b, "peer", from_shared_heap=True)
+assert off_host["verdict"] == "passed" and off_host["statistics"]["executions"] == 3, off_host
+assert edit(PASSED, b, record=replace(RECORD, theory="editcheck:CTheory"))["reason"] == "stale_seed"
+assert edit(PASSED, b, previous=b"no such source")["reason"] == "source_unavailable"
+# Keep the HOL runtime, but make its analyser unavailable in this worker's cache.
+toolchains = ROOT / "fresh" / "hol-toolchains"
+shared_toolchains = toolchains.resolve()
+entry = Path(os.environ["HOLDIR"]).resolve().parent.name
+toolchains.unlink()
+(toolchains / entry).mkdir(parents=True)
+for name in ("hol", "build.ok", "theory-toolchain", "hol-source.manifest.toml", "hol-source.members"):
+    (toolchains / entry / name).symlink_to(shared_toolchains / entry / name)
+assert edit(PASSED, b, "fresh")["reason"] == "analysis_failed"
+check_only = action_specs("--probes-may-follow", "--check-only", "BTheory")["editcheck:BTheory"]
+assert edit(PASSED, check_only)["reason"] == "ineligible_seed"
+SCRIPT.write_bytes(ORIGINAL)
+skip_checkpoints = action_specs("--probes-may-follow", "--skip-checkpoints", "BTheory")["editcheck:BTheory"]
+changed_statement = PASSED.replace(b"Theorem edited:\n  T", b"Theorem edited:\n  T /\\ T")
+build(b, "checkpoint-policy", expected=1)
+without_checkpoints = edit(changed_statement, skip_checkpoints, "checkpoint-policy")
+assert without_checkpoints["verdict"] == "passed", without_checkpoints
+assert without_checkpoints["statistics"]["executions"] == 3, without_checkpoints
+for source, cache in ((PASSED, "stale-pass"), (below, "stale-fail")):
+    parent.write_bytes(first_parent)
+    build(b, cache, expected=1)
+    local_manifest = ROOT / cache / "actions" / a.action / "manifest"
+    assert local_manifest.read_bytes() == first_parent.split(b"manifest-text-v1\n", 1)[1]
+    parent.write_bytes(replacement)
+    (CONTROL / f"ac-stale-{ac}").write_bytes(first_parent)
+    READS.unlink(missing_ok=True)
+    result = edit(source, b, cache)
+    assert result["verdict"] == "declined" and result["reason"] == "parent_changed", result
+    assert result["statistics"]["executions"] > 0, result
+    decline = EditCheckResult(
+        result["verdict"], result["file"], result["record"], result["execution_rows"], action=result["action"],
+    )
+    assert not decline.proof_executions(RECORD)
+    assert parent_reads() == [ac]
+    assert not local_manifest.exists()
+    assert not list((ROOT / cache / "action-locks").glob("*/cone-*"))
+    ordinary = ROOT / "ordinary.result"
+    build(b, cache, expected=1, options=("--result", str(ordinary)))
+    fields = dict(line.split("=", 1) for line in ordinary.read_text().splitlines() if "=" in line)
+    log = (CAS / fields["log"].split()[0]).read_text()
+    run = ProofRun.from_log(log, run_id=fields["proof-attempt"])
+    assert run is not None and run.executions
+    selected = run.executions + decline.proof_executions(RECORD)
+    assert deducted_proof_time_us(selected, 0) == deducted_proof_time_us(run.executions, 0) > 0
+    assert local_manifest.read_bytes() == replacement.split(b"manifest-text-v1\n", 1)[1]
+
+# Give the generation check a state this checkout just used.
+before_generation = edit(below, b, "stale-fail")
+assert before_generation["verdict"] == "failed" and before_generation["statistics"]["executions"] == 1, before_generation
+generation = ROOT / "stale-fail" / "action-locks" / "manifests.generation"
+generation.write_text("new generation")
+replaced_local = edit(below + b"\n", Seed(before_generation["action"], b.spec), "stale-fail", previous=below)
+assert replaced_local["reason"] == "cone_changed", replaced_local
+assert replaced_local["statistics"]["executions"] == 0, replaced_local
+
+build(b, "stale-miss", expected=1)
+local_manifest = ROOT / "stale-miss" / "actions" / a.action / "manifest"
+assert local_manifest.is_file()
+parent.unlink()
+miss = edit(below, b, "stale-miss")
+assert miss["verdict"] == "declined" and miss["reason"] == "parent_changed", miss
+assert not local_manifest.exists()
+parent.write_bytes(replacement)
+
+build(b, "stale-miss", expected=1)
+published = local_manifest.read_bytes()
+refused_get = CONTROL / f"ac-get-status-{ac}"
+refused_get.write_text("403")
+try:
+    unreadable = edit(below, b, "stale-miss")
+    assert unreadable["verdict"] == "declined" and unreadable["reason"] == "parent_changed", unreadable
+    assert local_manifest.read_bytes() == published
+finally:
+    refused_get.unlink()
+
+build(b, "stale-miss", expected=1)
+parent.unlink()
+held_get = CONTROL / "action-get-enable"
+released_get = CONTROL / "action-get-release"
+observed_get = CONTROL / "action-get-count"
+(CONTROL / "action-get-key").write_text(ac)
+held_get.touch()
+with ThreadPoolExecutor(max_workers=1) as calls:
+    pending = calls.submit(edit, below, b, "stale-miss")
+    try:
+        deadline = monotonic() + 12
+        while not observed_get.exists() and not pending.done() and monotonic() < deadline:
+            sleep(0.01)
+        assert observed_get.exists(), "the parent revalidation did not reach the cache"
+        new_text = first_parent.split(b"manifest-text-v1\n", 1)[1]
+        assert local_manifest.read_bytes() != new_text
+        new_manifest = local_manifest.with_suffix(".replacement")
+        new_manifest.write_bytes(new_text)
+        new_manifest.replace(local_manifest)
+    finally:
+        released_get.touch()
+    raced = pending.result()
+    assert raced["verdict"] == "declined" and raced["reason"] == "parent_changed", raced
+    assert local_manifest.read_bytes() == new_text
+held_get.unlink()
+parent.write_bytes(replacement)
+
+output_header = b"""
+fun holbuild_extra_outputs (_ : string list) = ();
+val _ = holbuild_extra_outputs ["replayed"];
+val _ = Theory.register_hook ("write replayed output", fn TheoryDelta.ExportTheory "B" =>
+  if true then TextIO.closeOut (TextIO.openOut "replayed")
+  else if false then (OS.Process.sleep (Time.fromMilliseconds 20); raise Fail "extra output hook failed")
+  else () | _ => ());
+"""
+# A plain ML header leaves export to the generated exporter.
+with_output = ORIGINAL.replace(
+    b"Theory B\nAncestors A\n",
+    b'open HolKernel Parse boolLib bossLib ATheory;\nval _ = Theory.new_theory "B";\n' + output_header,
+)
+SCRIPT.write_bytes(with_output)
+output_seed = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
+build(output_seed, "stale-fail", expected=1)
+output_result = edit(with_output.replace(b'FAIL_TAC "original failure"', b"simp[]"), output_seed,
+                     "stale-fail", previous=with_output)
+assert output_result["verdict"] == "passed", output_result
+assert output_result["statistics"]["executions"] == 3, output_result
+without_output = with_output.replace(b'FAIL_TAC "original failure"', b"simp[]").replace(
+    b'if true then TextIO.closeOut', b'if false then TextIO.closeOut',
+)
+missing = edit(without_output, output_seed, "stale-fail", previous=with_output)
+assert missing["verdict"] == "failed" and "did not produce declared extra output: replayed" in missing["detail"], missing
+
+bad_export = without_output.replace(b'else if false then (OS.Process.sleep', b'else if true then (OS.Process.sleep')
+exported = edit(bad_export, output_seed, "stale-fail", previous=with_output)
+assert exported["verdict"] == "failed" and "extra output hook failed" in exported["detail"], exported
+assert exported["statistics"]["phases_ms"]["run"] >= 20, exported
+
+print("PASS edit checks resume, bind source and revalidate only the parents before each verdict")

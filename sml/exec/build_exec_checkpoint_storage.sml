@@ -925,6 +925,17 @@ fun hol_file_sha1 path =
       | NONE => SHA1_ML.sha1_file {filename = path}
   else SHA1_ML.sha1_file {filename = path}
 
+fun installed_parent_matches holdir (parent, hash) =
+  Path.file parent = parent andalso
+  (let
+     val stem = Path.concat (holdir, "sigobj/" ^ parent ^ "Theory")
+     val direct = stem ^ ".dat"
+     val data = if file_exists direct then direct
+                else Path.base (FS.realPath (stem ^ ".uo")) ^ ".dat"
+   (* Installed HOL records the SHA-1 of the data file itself. *)
+   in hol_file_sha1 data = hash end
+   handle IO.Io _ => false | OS.SysErr _ => false)
+
 (* The hash literal of a generated Theory.sml: `hash =` and a quoted
    SHA-1, the only such literal in the file. *)
 fun theory_sml_hash_literal text =

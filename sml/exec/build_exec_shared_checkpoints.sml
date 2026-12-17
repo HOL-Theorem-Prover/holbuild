@@ -472,9 +472,9 @@ sig
     {action : Base.theory_action, source : string, first_changed : int, deps_output_key : string,
      heap_key : string, declaration_ends : int list, requested_timeouts : ProofSetup.proof_timeouts} -> state option
   type edit_state =
-    {resume : TheoryActions.edit_resume, modules : TheoryActions.module_reference list, deps_heap : string option}
+    {resume : TheoryActions.edit_resume, modules : TheoryActions.module_reference list, deps_heap : string option, parents : (string * string) list}
   val with_edit_resume : slot -> string ->
-    {action : Base.theory_action, source : string, deps_output_key : string, heap_key : string,
+    {action : Base.theory_action, source : string, first_changed : int, deps_output_key : string, heap_key : string,
      declaration_ends : int list, requested_timeouts : ProofSetup.proof_timeouts,
      theorem_checkpoints : HolbuildTheoryCheckpoints.checkpoint list,
      parents_match : (string * string) list -> bool} ->
@@ -832,10 +832,10 @@ struct
     in List.mapPartial point handles end
 
   type edit_state =
-    {resume : TheoryActions.edit_resume, modules : TheoryActions.module_reference list, deps_heap : string option}
+    {resume : TheoryActions.edit_resume, modules : TheoryActions.module_reference list, deps_heap : string option, parents : (string * string) list}
 
   fun with_edit_resume (slot as {store, ...} : slot) base
-        {action, source, deps_output_key, heap_key, declaration_ends, requested_timeouts, theorem_checkpoints,
+        {action, source, first_changed, deps_output_key, heap_key, declaration_ends, requested_timeouts, theorem_checkpoints,
          parents_match} run =
     let
       fun use (prior : record) =
@@ -845,25 +845,25 @@ struct
           fun context_resume () =
             let
               val candidates = matching_contexts store prior
-                {action = action, source = source, first_changed = size source, deps_output_key = deps_output_key,
+                {action = action, source = source, first_changed = first_changed, deps_output_key = deps_output_key,
                  heap_key = heap_key, declaration_ends = declaration_ends, requested_timeouts = requested_timeouts}
               fun deepest (state : state, best : state option) =
                 if #boundary state > getOpt (Option.map #boundary best, 0) andalso parents_match (#parents state)
                 then SOME state else best
-              fun resume ({boundary, files, modules, ...} : state) : edit_state =
+              fun resume ({boundary, files, modules, parents, ...} : state) : edit_state =
                 let
                   val chain = List.mapPartial
                     (fn (name, sha) => if String.isSuffix ".ok" name then NONE else SOME (path sha)) files
                   val deps_heap = Option.map (path o #2)
                     (List.find (fn (name, _) => Path.file name = "deps_loaded.save") files)
                 in {resume = TheoryActions.CheckedContext {boundary = boundary, chain = chain},
-                    modules = modules, deps_heap = deps_heap}
+                    modules = modules, deps_heap = deps_heap, parents = parents}
                 end
             in Option.map resume (List.foldl deepest NONE candidates) end
           fun failed_resume ({start, reference, kind, parents, ...} : state, best) =
             case kind of
                 FailedStep _ =>
-                  if start < #1 best orelse not (parents_match parents) then best
+                  if start > first_changed orelse start < #1 best orelse not (parents_match parents) then best
                   else
                     (let val {continuation_ok, timeouts, source_name_key, states, modules, parents} =
                            TheoryActions.probe_generation store family reference
@@ -876,7 +876,7 @@ struct
                                  {start = start, timeouts = timeouts, source_name_key = source_name_key, continuation_ok = ok}
                             then (start, SOME {resume = TheoryActions.CheckedFailedPoint
                               {start = start, chain = chain, timeouts = timeouts, source_name_key = source_name_key,
-                               continuation_ok = ok}, modules = modules, deps_heap = NONE})
+                               continuation_ok = ok}, modules = modules, deps_heap = NONE, parents = parents})
                             else best
                         | NONE => best
                     end handle IO.Io _ => best | OS.SysErr _ => best | Base.Error _ => best)

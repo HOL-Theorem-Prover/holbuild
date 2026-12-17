@@ -758,10 +758,12 @@ import os
 import shutil
 import sys
 from contextlib import nullcontext
+from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
 
-from holbuild_checkout import validate_checkout
+from holbuild_checkout import EditCheckResult, validate_checkout, validate_edit_check_result
 
 project, executable, expected, *argv = sys.argv[1:]
 build_environment = dict(os.environ)
@@ -789,6 +791,24 @@ assert not alternate or redirected, "extra-input open was not exercised"
 assert (record is not None) == (expected == "accept"), record
 if record:
     assert record.theory == "marked:BTheory", record
+    if action := os.environ.get("MARKED_EDIT_VERDICT"):
+        verdict = EditCheckResult(
+            "failed", sha256(record.script.read_bytes()).hexdigest(), record.identity,
+            "holbuild proof-execution\t0\t5\t10\t23\t0\treported-failure\n",
+            action=action,
+        )
+        assert validate_edit_check_result(record, verdict)
+        assert len(verdict.proof_executions(record)) == 1
+        assert not replace(verdict, verdict="declined").proof_executions(record)
+        assert not validate_edit_check_result(record, replace(verdict, action="0" * 64))
+        ancestor = Path(project) / "src/AScript.sml"
+        previous = ancestor.read_bytes()
+        try:
+            ancestor.write_bytes(previous + b"\n(* changed while the edit request ran *)\n")
+            assert not validate_edit_check_result(record, verdict)
+            assert not verdict.proof_executions(record)
+        finally:
+            ancestor.write_bytes(previous)
 PY
 }
 marked_options=(--probes-may-follow)
@@ -940,6 +960,10 @@ record_dir=$project/.holbuild/resubmit
 record=("$record_dir"/*)
 [[ ${#record[@]} -eq 1 ]]
 cp "${record[0]}" "$tmpdir/marked-original"
+marked_spec=$(cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" action-spec --probes-may-follow BTheory)
+marked_key=$(awk '$1 == "action" && $5 == "marked:BTheory" {print $2}' <<< "$marked_spec")
+[[ $marked_key =~ ^[a-f0-9]{64}$ ]]
+MARKED_EDIT_VERDICT=$marked_key python_marked accept
 
 mv "${record[0]}" "$tmpdir/marked-saved-record"
 mkfifo "${record[0]}"

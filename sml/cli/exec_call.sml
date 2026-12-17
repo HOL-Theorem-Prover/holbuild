@@ -5,6 +5,7 @@ struct
 
 structure Channel = HolbuildCallChannel
 structure Inputs = HolbuildBuildExecWorkerInputs
+structure Edit = HolbuildEditCheckRequest
 exception Error = HolbuildCliOptions.Error
 
 fun drive maxheap (limit, floor) spec_digest attempt =
@@ -18,7 +19,6 @@ fun drive maxheap (limit, floor) spec_digest attempt =
           SOME url => HolbuildRemoteCache.remote url
         | NONE => raise Error "exec-call requires a remote cache"
     val body = HolbuildFileUtil.read_regular_text "request"
-    val request = HolbuildCallRequest.parse body handle HolbuildCallRequest.Error msg => raise Error msg
     val spec = HolbuildFileUtil.read_regular_text "spec"
     val checkout = if OS.FileSys.access ("checkout", []) then SOME (HolbuildFileUtil.read_regular_text "checkout") else NONE
     val _ = if HolbuildHash.string_sha256 spec = spec_digest then ()
@@ -42,8 +42,34 @@ fun drive maxheap (limit, floor) spec_digest attempt =
           handle HolbuildHolSharedCache.Error _ =>
             (check (); HolbuildHolSharedCache.ensure_built_with_kernel (SOME 1) dependency)
       in {holdir = holdir, maxheap = maxheap, kernel_variant = kernel_variant} end
-    fun connect channel =
+    fun check channel () =
+      if Channel.disconnected channel then raise Error "the call worker disconnected" else ()
+    fun edit_check channel =
       let
+        val request = Edit.parse
+          {text = body, previous_source = HolbuildFileUtil.read_regular_text "previous-source",
+           attempt = HolbuildFileUtil.read_regular_text "call-attempt"}
+        val limit_bytes = case limit of SOME bytes => bytes | NONE => raise Error "edit checks need a worker cache limit"
+        val answered = ref false
+        val _ = HolbuildCommandSummary.command_kind := SOME "edit-check"
+        fun emit text =
+          if Channel.send_frame channel "edit-result" text then
+            (HolbuildCommandSummary.extra_fields := (fn () => ["\"edit_check\":" ^ text]); answered := true)
+          else raise Error "the call worker stopped accepting the edit result"
+        val began = Time.now ()
+        val admitted = Channel.send_frame channel "admit" ""
+        val admit_ms = Time.toMilliseconds (Time.- (Time.now (), began))
+        val _ = if not admitted then () else ignore (HolbuildBuildExecWorkerAction.exec_action
+          {spec_sha256 = spec_digest, spec_file = SOME "spec", blob_files = [], result_file = NONE,
+           inline_log = false, cache_cap = {limit_bytes = limit_bytes, reserve_bytes = limit_bytes div 10, min_free_bytes = floor},
+           share_heaps = true, deps_heap_only = false, toolchain = fn _ => toolchain (check channel),
+           ahead_parents = [], pipeline = false, last_host = false, checkout = checkout,
+           answer_before_upload = false, cone_records = true, edit = SOME {request = request, admit_ms = admit_ms, emit = emit}})
+        val status = if not admitted then "memory-refused" else if !answered then "completed" else "failed"
+      in ignore (Channel.send_frame channel "status" status) end
+    fun proof_call channel =
+      let
+        val request = HolbuildCallRequest.parse body handle HolbuildCallRequest.Error msg => raise Error msg
         fun send tag text = Channel.send_frame channel tag text
         fun admit {scratch, module_stores} =
           (Option.app (fn limit_bytes =>
@@ -64,7 +90,7 @@ fun drive maxheap (limit, floor) spec_digest attempt =
           {remote = remote, attempt = attempt, checkout = checkout, lost = fn () => Channel.disconnected channel,
            admit = admit, emit = emit})
       end
-  in Channel.with_sender "bridge" connect end
+  in Channel.with_sender "bridge" (if String.isPrefix Edit.header body then edit_check else proof_call) end
 
 fun run maxheap args =
   let
