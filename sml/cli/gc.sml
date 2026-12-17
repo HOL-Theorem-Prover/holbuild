@@ -1,11 +1,15 @@
-structure HolbuildCliGc =
+structure HolbuildCliGc : sig
+  val automatic : (unit -> HolbuildProject.t option) -> unit
+  val cache : string list -> unit
+  val run : (unit -> HolbuildProject.t) -> string list -> unit
+end =
 struct
 
 local
   structure Options = HolbuildCliOptions
   structure Cache = HolbuildCache
   structure Checkpoints = HolbuildBuildExecCheckpointStorage
-  structure Maintenance = HolbuildCacheMaintenance
+  structure Maintenance = HolbuildBuildExecCacheGc
   exception Error = Options.Error
 
   datatype scope = ProjectOnly | CacheOnly | ToolchainsOnly

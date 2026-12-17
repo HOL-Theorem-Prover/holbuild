@@ -1,4 +1,32 @@
-structure HolbuildCacheTransfer =
+structure HolbuildCacheTransfer : sig
+  type destination =
+     {has_blob: string -> bool,
+       publish_blob: {hash: string, src: string} -> HolbuildCacheBackend.publish_result,
+       put_action:
+       HolbuildCacheBackend.action_publish_policy ->
+         {key: string, text: string} -> HolbuildCacheBackend.publish_result}
+  type source =
+     {fetch_blob: {dst: string, hash: string} -> HolbuildCacheBackend.fetch_result,
+       get_action: string -> string option}
+  exception Error of string
+  val below_disk_floor : string -> bool
+  val copy_blob : source -> destination -> string -> string -> int * int -> int * int
+  val copy_entries :
+     {destination: destination, source: source, stage_dir: string} ->
+       string list ->
+         {action: HolbuildCacheBackend.publish_result,
+           blobs: int, key: string, reused_blobs: int, uploaded_blobs: int} list
+  val copy_entry :
+     {destination: destination, source: source, stage_dir: string} ->
+       string ->
+         {action: HolbuildCacheBackend.publish_result,
+           blobs: int, key: string, reused_blobs: int, uploaded_blobs: int}
+  val disk_free : string -> {bytes: LargeInt.int, inodes: LargeInt.int option} option
+  val no_space : string
+  val out_of_space : string -> bool
+  val temp_blob_path : string -> string -> string
+  val unique_blobs : string -> string list
+end =
 struct
 
 structure Path = OS.Path

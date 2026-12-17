@@ -1,5 +1,80 @@
-structure HolbuildCache =
+structure HolbuildCache : sig
+  type gc_counts =
+     {actions: int,
+       analysis: int,
+       blobs: int,
+       checkouts: int,
+       checkouts_busy: int,
+       locks: int, modules: int, tmp: int, toolchains: int, toolchains_busy: int}
+  type gc_lock
+  exception Error of string
+  val action_dir : string -> string -> string
+  val action_inventory_time : string -> Time.time
+  val action_live_blobs : string -> string Redblackset.set
+  val action_locks_dir : string -> string
+  val action_manifest : string -> string -> string
+  val actions_dir : string -> string
+  val blob_path : string -> string -> string
+  val blobs_dir : string -> string
+  val cache_root : unit -> string
+  val check_manifest_fence :
+     string ->
+       HolbuildCacheBackend.manifest_fence option ->
+         (string Binaryset.set -> bool) -> HolbuildCacheBackend.manifest_check
+  val children : string -> string list
+  val children_of : bool -> string -> string list
+  val collect_root : string -> int -> gc_lock -> gc_counts
+  val default_retention_days : int
+  val ensure_layout : string -> unit
+  val fetch_blob : string -> {dst: string, hash: string} -> HolbuildCacheBackend.fetch_result
+  val gc_counts_removed : gc_counts -> bool
+  val gc_counts_text : gc_counts -> string
+  val gc_lock_path : string -> string
+  val gc_root : string -> int -> unit
+  val gc_toolchains_root : string -> int -> unit
+  val get_action : string -> string -> string option
+  val growth_since_gc : string -> Position.int
+  val is_regular_entry : string -> bool
+  val locks_dir : string -> string
+  val manifest_bumps : unit -> (HolbuildCacheBackend.manifest_bump * int) list
+  val manifest_path : string -> string
+  val missing_file : exn -> bool
+  val module_store_lease_path : string -> string
+  val parse_days : string -> int
+  val publish_blob : string -> {hash: string, src: string} -> HolbuildCacheBackend.publish_result
+  val put_action :
+     string ->
+       HolbuildCacheBackend.action_publish_policy ->
+         {key: string, text: string} -> HolbuildCacheBackend.publish_result
+  val remove_action : string -> HolbuildCacheBackend.manifest_bump -> string -> unit
+  val remove_unheld_action_lock : string -> string -> bool
+  val restore_blob : string -> {dst: string, hash: string} -> HolbuildCacheBackend.fetch_result
+  val settle_manifest_fence : string -> HolbuildCacheBackend.manifest_check
+  val theory_modules_dir : string -> string
+  val touch : string -> unit
+  val touch_action : string -> string -> unit
+  val try_evict_action_blobs : string -> (unit -> 'a) -> 'a option
+  val try_retire_module_store : bool -> string -> string option
+  val try_with_lock_value : string -> (gc_lock -> 'a) -> 'a option
+  val try_with_module_store_mutation : string -> (unit -> 'a) -> 'a option
+  val verified_blobs : string -> string list -> string list
+  val verify_blob : string -> string -> bool
+  val with_action_publish_lock : bool -> string -> string -> (unit -> 'a) -> (unit -> 'a) -> 'a
+  val with_action_publish_lock_wait : string -> string -> (unit -> 'a) -> 'a
+  val with_lock : string -> (unit -> 'a) -> 'a
+  val with_manifest_mutation :
+     string ->
+       {cause: HolbuildCacheBackend.manifest_bump, entry: HolbuildCacheBackend.manifest_entry} ->
+         (unit -> 'a) -> 'a
+  val with_module_store_pin : string -> (unit -> 'a) -> (unit -> 'b) -> 'b
+  val with_module_store_writer : string -> {busy: unit -> 'a, held: HolbuildFileLock.t -> 'a} -> 'a
+  val write_action : string -> {key: string, text: string} -> unit
+  val write_action_repair :
+     string -> (string -> string option) -> {key: string, text: string} -> unit
+end =
 struct
+
+open HolbuildFSCacheBackend
 
 structure Path = OS.Path
 structure File = HolbuildFileUtil
@@ -9,22 +84,13 @@ exception Error of string
 
 val default_retention_days = 7
 
-fun filesystem_cache root = HolbuildFSCacheBackend.filesystem root
-
-fun default_backend () =
+fun cache_root () =
   HolbuildFSCacheBackend.default ()
   handle HolbuildFSCacheBackend.Error msg => raise Error msg
 
-fun cache_root () = HolbuildFSCacheBackend.root (default_backend ())
-
-fun actions_dir root = HolbuildFSCacheBackend.actions_dir (filesystem_cache root)
-fun blobs_dir root = HolbuildFSCacheBackend.blobs_dir (filesystem_cache root)
-fun tmp_dir root = HolbuildFSCacheBackend.tmp_dir (filesystem_cache root)
-fun locks_dir root = HolbuildFSCacheBackend.locks_dir (filesystem_cache root)
 fun remove_unheld_action_lock root key =
-  HolbuildFSCacheBackend.remove_unheld_action_lock
-    (HolbuildFSCacheBackend.action_lock (filesystem_cache root) key)
-fun action_locks_dir root = HolbuildFSCacheBackend.action_locks_dir (filesystem_cache root)
+  HolbuildFSCacheBackend.remove_unheld_action_lock (action_lock root key)
+
 fun theory_modules_dir root = Path.concat(root, "theory-modules")
 fun module_store_lease_path store = Path.concat (store, "pin.lock")
 
@@ -78,36 +144,6 @@ fun try_retire_module_store strict store =
   handle e as HolbuildFileLock.Error _ => if strict then raise e else NONE
 
 fun analysis_dir root = Path.concat(root, "analysis")
-fun action_dir root key = HolbuildFSCacheBackend.action_dir (filesystem_cache root) key
-fun action_manifest root key = HolbuildFSCacheBackend.action_manifest (filesystem_cache root) key
-fun blob_path root hash = HolbuildFSCacheBackend.blob_path (filesystem_cache root) hash
-
-val touch = HolbuildFSCacheBackend.touch
-
-fun ensure_layout root = HolbuildFSCacheBackend.ensure_layout (filesystem_cache root)
-fun action_inventory_time root = HolbuildFSCacheBackend.action_inventory_time (filesystem_cache root)
-fun try_evict_action_blobs root f = HolbuildFSCacheBackend.try_evict_action_blobs (filesystem_cache root) f
-
-fun get_action root key = HolbuildFSCacheBackend.get_action (filesystem_cache root) key
-fun put_action root policy request = HolbuildFSCacheBackend.put_action (filesystem_cache root) policy request
-fun write_action root request = HolbuildFSCacheBackend.write_action (filesystem_cache root) request
-fun write_action_repair root repair request =
-  HolbuildFSCacheBackend.write_action_repair (filesystem_cache root) repair request
-fun remove_action root cause key = HolbuildFSCacheBackend.remove_action (filesystem_cache root) cause key
-fun check_manifest_fence root = HolbuildFSCacheBackend.check_manifest_fence (filesystem_cache root)
-fun settle_manifest_fence root = HolbuildFSCacheBackend.settle_manifest_fence (filesystem_cache root)
-fun with_manifest_mutation root mutation f =
-  HolbuildFSCacheBackend.with_manifest_mutation (filesystem_cache root) mutation f
-val manifest_bumps = HolbuildFSCacheBackend.manifest_bumps
-fun touch_action root key = HolbuildFSCacheBackend.touch_action (filesystem_cache root) key
-fun has_blob root hash = HolbuildFSCacheBackend.has_blob (filesystem_cache root) hash
-fun verify_blob root hash = HolbuildFSCacheBackend.verify_blob (filesystem_cache root) hash
-fun verified_blobs root hashes = HolbuildFSCacheBackend.verified_blobs (filesystem_cache root) hashes
-fun fetch_blob root request = HolbuildFSCacheBackend.fetch_blob (filesystem_cache root) request
-fun restore_blob root request = HolbuildFSCacheBackend.restore_blob (filesystem_cache root) request
-fun publish_blob root request = HolbuildFSCacheBackend.publish_blob (filesystem_cache root) request
-fun link_or_copy request = HolbuildFSCacheBackend.link_or_copy request
-
 fun children_of strict dir =
   if not (File.entry_exists strict dir) then []
   else map (fn name => Path.concat (dir, name)) (File.directory_names dir)
@@ -538,14 +574,6 @@ fun try_with_lock root f = Option.map (fn lock => with_gc_lock lock f) (try_acqu
 fun try_with_lock_value root f =
   Option.map (fn lock => with_gc_lock_value lock f) (try_acquire_lock root)
 
-fun with_action_publish_lock strict root key publish skip =
-  HolbuildFSCacheBackend.with_action_publish_lock strict (filesystem_cache root) key publish skip
-
-fun with_action_publish_lock_wait root key publish =
-  HolbuildFSCacheBackend.with_action_publish_lock_wait (filesystem_cache root) key publish
-
-fun growth_since_gc root = HolbuildFSCacheBackend.growth_since_gc (filesystem_cache root)
-
 type gc_counts =
   {tmp : int, locks : int, actions : int, blobs : int, modules : int, analysis : int,
    toolchains : int, toolchains_busy : int, checkouts : int, checkouts_busy : int}
@@ -555,7 +583,7 @@ type gc_counts =
 fun collect_root root days gc_lock : gc_counts =
   let
     val cutoff = retention_cutoff days
-    val _ = HolbuildFSCacheBackend.reset_growth (filesystem_cache root)
+    val _ = reset_growth root
     val tmp = remove_stale_children "tmp" cutoff (tmp_dir root)
     val modules = remove_stale_module_stores root cutoff
     val analysis = remove_stale_children "analysis" cutoff (analysis_dir root)

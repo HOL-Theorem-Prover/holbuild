@@ -4,7 +4,9 @@
    lists the sources of the project and of the dependencies already on disk.
    It takes no lock, builds or fetches nothing, runs no generator and never
    fails: whatever goes wrong, it prints what it has and exits 0. *)
-structure HolbuildComplete =
+structure HolbuildComplete : sig
+  val main : string list -> 'a
+end =
 struct
 
 val max_candidates = 200

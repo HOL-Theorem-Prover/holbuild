@@ -1,4 +1,32 @@
-structure HolbuildCliOptions =
+structure HolbuildCliOptions : sig
+  datatype 'a flag_action = Consume of 'a | Keep of 'a | ReadValue of string * (string -> 'a)
+  exception Error of string
+  val configure_cooperation : string option -> int option -> int option -> int option -> unit
+  val parse_cooperation_options :
+     string list -> (string option * int option * int option) * string list * string list
+  val parse_cooperation_options_report :
+     (string -> 'a) ->
+       string list -> (string option * int option * int option) * string list * string list
+  type global_options =
+    {cache_dir : string option, holdir : string option, jobs : int option, json : bool,
+     maxheap : int option, prefetch_concurrency : int option, remote_cache : string option,
+     source_dir : string option, verbosity : HolbuildStatus.verbosity}
+  val parse_global_options : string list -> global_options * string list * string list
+  val parse_global_options_report :
+     (string -> 'a) -> string list -> global_options * string list * string list
+  val positive_int : string -> string -> int
+  val read_gb : string -> (IntInf.int -> 'a) -> 'a flag_action
+  val read_operand : string -> (string -> 'a) -> 'a flag_action
+  val reject_runtime_options : string list -> string list -> unit
+  val runtime_options : string list -> string list
+  val set_flag : bool ref -> unit flag_action
+  val split_options :
+     ('a -> string * string option * string -> 'a flag_action) ->
+       'a -> string list -> 'a * string list
+  val split_switches : (string * bool ref) list -> string list -> string list
+  val split_value : string -> string -> (string -> 'a) -> 'a -> string list -> 'a * string list
+  val theory_run_flags : string list
+end =
 struct
 
 exception Error of string
@@ -83,6 +111,11 @@ fun verbosity_value "quiet" = HolbuildStatus.Quiet
   | verbosity_value "normal" = HolbuildStatus.Normal
   | verbosity_value "verbose" = HolbuildStatus.Verbose
   | verbosity_value _ = raise Error "--verbosity must be one of: quiet, normal, verbose"
+
+type global_options =
+  {cache_dir : string option, holdir : string option, jobs : int option, json : bool,
+   maxheap : int option, prefetch_concurrency : int option, remote_cache : string option,
+   source_dir : string option, verbosity : HolbuildStatus.verbosity}
 
 fun parse_global_options_report report args =
   let

@@ -639,9 +639,11 @@ vectors = []
 owners = set()
 for i in range(32):
     digest = hashlib.sha256(str(i).encode()).hexdigest()
+    action = hashlib.sha256(f"holbuild-remote-ac-v1\n{digest}\n".encode()).hexdigest()
     ranked = sorted(nodes, key=lambda url: hashlib.sha256(f"{url}:{digest}".encode()).hexdigest(), reverse=True)
+    ranked_action = sorted(nodes, key=lambda url: hashlib.sha256(f"{url}:{action}".encode()).hexdigest(), reverse=True)
     owners.add(ranked[0])
-    vectors.append(" ".join([digest, *ranked]))
+    vectors.append(" ".join([str(i), digest, *ranked, *ranked_action]))
 assert owners == set(nodes)
 ring_dir = pathlib.Path(sys.argv[1])
 (ring_dir / "vectors").write_text("\n".join(vectors))
@@ -661,6 +663,7 @@ for transport in libcurl cli; do
       exit 1
     }
   require_grep 'cache ring passed' "$ring_dir/$transport.log"
+  require_grep 'warning: remote cache restore failed: .*metadata missing manifest marker' "$ring_dir/$transport.log"
   require_grep 'remote cache entry unusable for replica-timeout-contract: .*source cache blob missing:' "$ring_dir/$transport.log"
   if [[ "$transport" == libcurl ]]; then
     require_grep "remote cache decode .*/cas/$large_listed_hash zstd threads=4" "$ring_dir/$transport.log"

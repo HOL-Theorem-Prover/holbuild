@@ -1,4 +1,11 @@
-structure HolbuildRuntimePaths =
+(* Primitives, core utilities and protocol types. *)
+structure HolbuildRuntimePaths : sig
+  val compile_source_root : string
+  val executable_path : unit -> string
+  val runtime_marker : string -> string
+  val runtime_root : unit -> string
+  val runtime_selection : string -> {root : string, tried : string list}
+end =
 struct
   val compile_source_root = OS.FileSys.getDir ()
   val compile_datadir = OS.Process.getEnv "HOLBUILD_COMPILE_DATADIR"
@@ -58,6 +65,7 @@ val vendored_hol_source = path_join(HolbuildRuntimePaths.compile_source_root, "v
 
 fun use_hol rel = use (path_join(vendored_hol_source, rel));
 
+(* Shared primitives, core and protocol. *)
 use_hol("tools-poly/poly/Binarymap.sig");
 use_hol("tools-poly/poly/Binarymap.sml");
 use_hol("tools-poly/poly/Binaryset.sig");
@@ -89,12 +97,78 @@ use_hol("src/portableML/json/JSONSource.sml");
 use_hol("src/portableML/json/JSONParser.sig");
 use_hol("src/portableML/json/JSONParser.sml");
 
+
 use "sml/sha256.sml";
 use "sml/bounded_output.sml";
-
 use "sml/spawn.sml";
 use "sml/temp_path.sml";
 use "sml/hash.sml";
+use "sml/diagnostic_limits.sml";
+
+structure HolbuildSha256 : sig
+  structure W : WORD where type word = Word32.word
+  val compress : W.word array * W.word array -> unit
+  val hex_digest : W.word array -> string
+  val initial : W.word list
+  val string_hex : string -> string
+end = HolbuildSha256;
+
+structure HolbuildBoundedOutput : sig
+  val binary : BinIO.outstream * Word8Vector.vector -> unit
+  val max_write : int
+  val print : string -> unit
+  val text : TextIO.outstream * string -> unit
+end = HolbuildBoundedOutput;
+
+structure HolbuildSpawn : sig
+  type result = {output: string, status: Posix.Process.exit_status}
+  datatype stderr = Discard | Inherit | Merge
+  val run : {args: string list, program: string, stderr: stderr} -> result
+  val run_chunks_checking :
+     {args: string list, program: string, stderr: stderr} ->
+       (unit -> 'a) -> (string -> 'b) -> Posix.Process.exit_status
+  val run_lines :
+     {args: string list, program: string, stderr: stderr} -> (string -> 'a) -> Posix.Process.exit_status
+  val run_with_blocked_signals :
+     int list -> {args: string list, program: string, stderr: stderr} -> result
+  val succeeded : result -> bool
+  val with_launch_lock : (unit -> 'a) -> 'a
+end = HolbuildSpawn;
+
+structure HolbuildTempPath : sig
+  val near : string -> string -> string
+  val new_token : unit -> string
+  val suffix : unit -> string
+  val temporary : string -> string
+end = HolbuildTempPath;
+
+structure HolbuildHash : sig
+  val all_files_sha256 : string list -> string list option
+  val external_hash : string -> (string -> bool) -> string -> string option
+  val external_hash_limit : int
+  val file_prefix_parts_sha256 : string -> int -> int -> string * string
+  val file_sha256 : string -> string
+  val files_sha1 : (string -> string) -> string list -> string list
+  val files_sha256 : string list -> string list
+  val first_token : string -> string option
+  val large_file : string -> bool
+  val native_stream_sha256 : ((string -> unit) -> unit) -> CharVector.vector option
+  val prefix_sha256s : string -> int list -> string list
+  val quote : string -> string
+  val read_all : string -> string
+  val string_sha256 : string -> string
+  val uses_libcrypto : unit -> bool
+  val valid_hex : int -> string -> bool
+  val valid_sha256 : string -> bool
+end = HolbuildHash;
+
+structure HolbuildDiagnosticLimits : sig
+  val failed_goals : unit -> int
+  val goal_state : unit -> int
+  val strict_nonnegative_int : string -> int option
+  val validate : unit -> unit
+end = HolbuildDiagnosticLimits;
+
 use "sml/core/process_group.sml";
 use "sml/core/remove_tree.sml";
 use "sml/core/file_util.sml";
@@ -103,37 +177,42 @@ use "sml/core/sync_set.sml";
 use "sml/core/stat_cache.sml";
 use "sml/core/module_verification.sml";
 use "sml/version.sml";
-use "sml/diagnostic_limits.sml";
 use "sml/core/suggest.sml";
+use "sml/core/offline.sml";
+use "sml/core/http.sml";
+use "sml/core/zstd.sml";
+use "sml/core/file_lock.sml";
+use "sml/analyser/analysis_protocol.sml";
+use "sml/sml_dependency_scan.sml";
+use "sml/core/status.sml";
+use "sml/core/machine_memory.sml";
+use "sml/core/tar_archive.sml";
+use "sml/core/manifest_util.sml";
+use "sml/proof_ir_types.sml";
+
+(* Caches. *)
 use "sml/cache/hol_toolchain_config.sml";
 use "sml/cache/builtin_manifests.sml";
 use "sml/cache/hol_source_manifest.sml";
 use "sml/cache/cache_config.sml";
-use "sml/core/offline.sml";
-use "sml/core/http.sml";
-use "sml/core/zstd.sml";
 use "sml/cache/remote_cache_config.sml";
 use "sml/cache/cache_discovery.sml";
-use "sml/core/file_lock.sml";
 use "sml/cache/git_cache.sml";
 use "sml/cache/cache_backend.sml";
 use "sml/cache/manifest_journal.sml";
-use "sml/analyser/analysis_protocol.sml";
-use "sml/sml_dependency_scan.sml";
 use "sml/cache/theory_cache_manifest.sml";
 use "sml/cache/fs_cache_backend.sml";
 use "sml/cache/cache_transfer.sml";
-use "sml/core/status.sml";
-use "sml/core/machine_memory.sml";
 use "sml/cache/remote_cache.sml";
-use "sml/core/tar_archive.sml";
 use "sml/cache/toolchain_archive.sml";
 use "sml/cache/action_sandbox.sml";
-use "sml/cache/action_resident.sml";
 use "sml/cache/hol_shared_cache.sml";
-use "sml/core/manifest_util.sml";
 use "sml/cache/cache_archive.sml";
 use "sml/cache/action_aux_keys.sml";
+use "sml/cache/cache.sml";
+use "sml/cache/cache_maintenance.sml";
+
+(* Project discovery and preparation. *)
 use "sml/project/package_definition.sml";
 use "sml/project/package_provenance.sml";
 use "sml/project/local_config.sml";
@@ -147,15 +226,18 @@ use "sml/project/source_index.sml";
 use "sml/project/names.sml";
 use "sml/project/package_component.sml";
 use "sml/project/component_provider.sml";
+use "sml/project/project_lock.sml";
+
+(* Planning. *)
 use "sml/plan/build_plan.sml";
 use "sml/plan/plan_record.sml";
 use "sml/plan/theory_checkpoints.sml";
 use "sml/plan/checkpoint_store.sml";
 use "sml/plan/theory_diagnostics.sml";
-use "sml/project/project_lock.sml";
 use "sml/plan/theory_spans.sml";
-use "sml/cache/cache.sml";
 use "sml/plan/tactic_timeout_policy.sml";
+
+(* Execution and resubmission. *)
 use "sml/exec/build_exec_base.sml";
 use "sml/exec/build_exec_checkpoint_storage.sml";
 use "sml/exec/build_exec_theory_cache.sml";
@@ -165,8 +247,9 @@ use "sml/exec/build_exec_local_build.sml";
 use "sml/exec/build_exec_scheduling.sml";
 use "sml/exec/run_inputs.sml";
 use "sml/exec/build_exec_remote_client.sml";
+use "sml/cache/action_resident.sml";
 use "sml/exec/build_exec_worker_inputs.sml";
-use "sml/cache/cache_maintenance.sml";
+use "sml/exec/build_exec_cache_gc.sml";
 use "sml/exec/build_exec_worker_cache.sml";
 use "sml/exec/build_exec_worker_diagnostics.sml";
 use "sml/exec/build_exec_shared_checkpoints.sml";
@@ -183,14 +266,15 @@ use "sml/exec/build_exec_worker_action.sml";
 use "sml/exec/session_checkpoints.sml";
 use "sml/exec/call_replay.sml";
 use "sml/exec/call_worker.sml";
-use "sml/proof_ir_types.sml";
-use "sml/cli/watch.sml";
 use "sml/remote/remote_exec.sml";
 use "sml/remote/command_summary.sml";
 use "sml/remote/resubmit_record.sml";
 use "sml/remote/build_follow.sml";
 use "sml/remote/build_recovery.sml";
 use "sml/remote/build.sml";
+
+(* CLI and command dispatch. *)
+use "sml/cli/watch.sml";
 use "sml/cli/theory_handoff.sml";
 use "sml/cli/help.sml";
 use "sml/cli/options.sml";

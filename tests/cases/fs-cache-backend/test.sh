@@ -50,7 +50,7 @@ local
 in
 fun check_manifest_journal () =
   let
-    val cache = Backend.filesystem (join (tmp, "journal-cache"))
+    val cache = join (tmp, "journal-cache")
     val locks = Backend.action_locks_dir cache
     val journal = join (locks, "manifests.journal-v1")
     val generation = join (locks, "manifests.generation")
@@ -137,7 +137,7 @@ local
 in
 fun denied_links () =
   let
-    val cache = Backend.filesystem (join (tmp, "cache"))
+    val cache = join (tmp, "cache")
     val _ = Backend.ensure_layout cache
     val bytes = "permission fallback\n"
     val hash = HolbuildHash.string_sha256 bytes
@@ -175,7 +175,7 @@ end
 
 val _ = (if OS.Process.getEnv "FS_CACHE_BACKEND_TEST_DENIED_LINKS" = SOME "1" then denied_links ()
 else let
-val cache = HolbuildFSCacheBackend.filesystem (join (tmp, "cache"));
+val cache = (join (tmp, "cache"));
 val _ = HolbuildFSCacheBackend.ensure_layout cache;
 val source = join (tmp, "source");
 val _ = write_text source "valid cache blob\n";
@@ -298,7 +298,7 @@ val _ =
     | NONE => ();
 
 (* Hydrating a new action can reuse blobs already held for another action. *)
-val source_cache = HolbuildFSCacheBackend.filesystem (join (tmp, "source-cache"));
+val source_cache = (join (tmp, "source-cache"));
 val _ = HolbuildFSCacheBackend.ensure_layout source_cache;
 val _ = HolbuildFSCacheBackend.publish_blob source_cache {hash = hash, src = source};
 val fetches = ref 0;
@@ -353,7 +353,7 @@ val _ = OS.FileSys.remove (HolbuildFSCacheBackend.blob_path cache hash);
 val _ = replace_text (HolbuildFSCacheBackend.blob_path source_cache hash) "corrupt source\n";
 val _ = assert "corrupt transfer source was accepted"
   ((transfer (); false) handle HolbuildCacheTransfer.Error _ => true);
-val _ = assert "failed transfer published a blob" (not (HolbuildFSCacheBackend.has_blob cache hash));
+val _ = assert "failed transfer published a blob" (not (HolbuildFileUtil.path_exists (HolbuildFSCacheBackend.blob_path cache hash)));
 
 val key = HolbuildHash.string_sha256 "timeout theory";
 val _ = write_text source "valid cache blob\n";
@@ -537,7 +537,7 @@ val _ =
         (TextIO.closeOut (TextIO.openOut path);
          if TextIO.inputLine TextIO.stdIn = SOME "\n" then ()
          else raise Fail "manifest drop was not started");
-val _ = HolbuildFSCacheBackend.remove_action (HolbuildFSCacheBackend.filesystem (valOf (OS.Process.getEnv "FULL_DISK_CACHE"))) HolbuildCacheBackend.Drop "full"
+val _ = HolbuildFSCacheBackend.remove_action ((valOf (OS.Process.getEnv "FULL_DISK_CACHE"))) HolbuildCacheBackend.Drop "full"
   handle e => (TextIO.output (TextIO.stdErr, General.exnMessage e ^ "\n"); OS.Process.exit OS.Process.failure);
 val _ = OS.Process.exit OS.Process.success;
 SML

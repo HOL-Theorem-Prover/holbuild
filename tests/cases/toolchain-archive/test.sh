@@ -596,22 +596,42 @@ fun wait_until label test =
         | loop n = if test () then () else (OS.Process.sleep (Time.fromMilliseconds 10); loop (n - 1))
   in loop 1000 end;
 val marker = entry_file "hol/stale-build";
-val stamp = HolbuildHolSharedCache.published_check_path k;
+fun lock_file suffix = HolbuildHolSharedCache.toolchains_dir () ^ "/.locks/hol-toolchain-" ^ k ^ ".lock" ^ suffix;
+val stamp = lock_file ".published-check";
 fun recorded () = read (entry_file "archive-blob");
 fun make_stale () =
   (write marker ""; write (entry_file "archive-blob") (env "ORIGINAL_BLOB" ^ "\n");
    OS.FileSys.remove stamp handle OS.SysErr _ => ());
-(* Each call stands for a new action's process. *)
-fun reconcile () =
-  (HolbuildHolSharedCache.reconciled_keys := []; HolbuildHolSharedCache.reconcile_with_published k);
+fun require_runtime () =
+  HolbuildHolSharedCache.require_call_runtime (fn () => ())
+    {git = env "HOL_GIT", rev = env "HOL_REV", kernel_variant = HolbuildHolToolchainConfig.StandardKernel};
+(* Each call is a new action, with its own lease and first-use check. *)
+fun reconcile adopt allow_unready =
+  let val command = "RECONCILE_ADOPT=" ^ Bool.toString adopt ^ " RECONCILE_ALLOW_UNREADY=" ^ Bool.toString allow_unready ^
+                    " " ^ HolbuildHash.quote (env "RECONCILE_POLY") ^ " -q --error-exit --script " ^
+                    HolbuildHash.quote (env "RECONCILE_TMP" ^ "/reconcile-action.sml")
+  in sh command end;
 (* Whether another process could take the usage lease in MODE now. *)
 fun lease_free mode =
   OS.Process.isSuccess (OS.Process.system ("python3 " ^ env "RECONCILE_TMP" ^ "/lock_probe.py " ^
-                                           HolbuildHolSharedCache.usage_lease_path k ^ " " ^ mode));
+                                           lock_file ".usage" ^ " " ^ mode));
 val _ = HolbuildHttp.setup {user = NONE};
 val _ = HolbuildRemoteCacheConfig.set_url (env "RECONCILE_URL");
 val _ = HolbuildRemoteCacheConfig.setup_client ();
-val _ = HolbuildHolSharedCache.hold_usage_lease k;
+SML
+cat > "$tmpdir/reconcile-action.sml" <<'SML'
+use (OS.Path.concat (valOf (OS.Process.getEnv "RECONCILE_TMP"), "reconcile-prelude.sml"));
+val _ = HolbuildHolSharedCache.adopt_published_archive := env "RECONCILE_ADOPT" = "true";
+val _ = (ignore (require_runtime ())
+         handle HolbuildHolSharedCache.Error message =>
+           assert message (env "RECONCILE_ALLOW_UNREADY" = "true" andalso String.isSubstring "not ready" message));
+val _ = assert "the action dropped its usage lease" (lease_free "shared" andalso not (lease_free "exclusive"));
+val _ =
+  if OS.Process.getEnv "RECONCILE_REPEAT" = SOME "1" then
+    (make_stale ();
+     ignore (require_runtime ());
+     assert "compared again in the same process" (exists marker andalso not (exists stamp)))
+  else ();
 SML
 # When the store has lost the archive's blob (while a cache in front of it
 # still answers for it) or its record too, the entry is published again, as
@@ -637,14 +657,14 @@ val _ = write sidecar "bool\n";
 
 val _ = sh ("chmod a-x " ^ holmake);
 val _ = lose_blob ();
-val _ = reconcile ();
+val _ = reconcile true true;
 val _ = assert "published again a toolchain a restore would reject"
   (not (exists blob_path) andalso names_blob () andalso recorded () = blob ^ "\n");
 val _ = sh ("chmod a+x " ^ holmake);
 
 val _ = lose_blob ();
 val _ = check_again ();
-val _ = reconcile ();
+val _ = reconcile true false;
 val _ = assert "did not ask past the cache" (not (exists cached));
 val _ = assert "did not publish again a toolchain whose blob the store lost" (exists blob_path);
 val _ = assert "publishing again changed the blob" (recorded () = blob ^ "\n" andalso names_blob ());
@@ -653,13 +673,13 @@ val _ = assert "comparison not recorded" (exists stamp);
 val _ = OS.FileSys.remove action;
 val _ = write action_status "403";
 val _ = check_again ();
-val _ = reconcile ();
+val _ = reconcile true false;
 val _ = assert "published again over a record it could not read" (not (exists action));
 val _ = OS.FileSys.remove action_status;
 
 val _ = lose_blob ();
 val _ = check_again ();
-val _ = reconcile ();
+val _ = reconcile true false;
 val _ = assert "did not ask past the cache before publishing a lost record" (not (exists cached));
 val _ = assert "did not publish again a toolchain the store has no record of"
   (exists blob_path andalso names_blob ());
@@ -673,7 +693,7 @@ tar -xf "$original_archive" -C "$reconcile_entry" ./hol/.git/index
 republish_log=$tmpdir/reconcile-republish.log
 RECONCILE_ENTRY=$reconcile_entry RECONCILE_URL=$remote_url RECONCILE_TMP=$tmpdir ORIGINAL_BLOB=$original_blob \
   REMOTE_CAS=$remote_root/cas REMOTE_ACTION=${action_files[0]} SERVER_CONTROL=$server_control \
-  "$real_poly" -q --error-exit --script "$tmpdir/reconcile-republish.sml" > "$republish_log" 2>&1 ||
+  HOL_GIT=$hol HOL_REV=$hol_rev RECONCILE_POLY=$real_poly "$real_poly" -q --error-exit --script "$tmpdir/reconcile-republish.sml" > "$republish_log" 2>&1 ||
   { cat "$republish_log" >&2; exit 1; }
 rm -f "$server_control/cas-cached-$original_blob"
 python3 "$tmpdir/mutate_archive.py" \
@@ -689,21 +709,21 @@ fun leftovers () =
                in names [] before OS.FileSys.closeDir d end);
 
 val _ = make_stale ();
-val _ = reconcile ();
+val _ = reconcile false false;
 val _ = assert "a local build compared its toolchain" (exists marker andalso not (exists stamp));
 val _ = HolbuildHolSharedCache.adopt_published_archive := true;
 
 val held = env "RECONCILE_TMP" ^ "/lease-held";
 val release = env "RECONCILE_TMP" ^ "/lease-release";
 val _ = sh ("python3 " ^ env "RECONCILE_TMP" ^ "/hold_lease.py " ^
-            HolbuildHolSharedCache.usage_lease_path k ^ " " ^ held ^ " " ^ release ^ " &");
+            lock_file ".usage" ^ " " ^ held ^ " " ^ release ^ " &");
 val _ = wait_until "lease holder" (fn () => exists held);
-val _ = reconcile ();
+val _ = reconcile true false;
 val _ = assert "replaced a toolchain another process uses" (exists marker);
 val _ = assert "a deferred comparison counted as done" (not (exists stamp));
 val _ = write release "";
 val _ = wait_until "lease release" (fn () => not (exists held));
-val _ = assert "the busy check dropped this process's lease" (not (lease_free "exclusive"));
+
 
 (* An action that starts while the remote's archive is staged keeps the
    toolchain it found. *)
@@ -711,8 +731,8 @@ val staged_event = env "RECONCILE_TMP" ^ "/staged-event";
 val staged_gate = env "RECONCILE_TMP" ^ "/staged-gate";
 val _ = sh ("rm -f " ^ release ^ " " ^ staged_event ^ " " ^ staged_gate ^ " && mkfifo " ^ staged_gate);
 val _ = sh ("python3 " ^ env "RECONCILE_TMP" ^ "/late_action.py " ^ staged_event ^ " " ^
-            HolbuildHolSharedCache.usage_lease_path k ^ " " ^ held ^ " " ^ release ^ " " ^ staged_gate ^ " &");
-val _ = reconcile ();
+            lock_file ".usage" ^ " " ^ held ^ " " ^ release ^ " " ^ staged_gate ^ " &");
+val _ = reconcile true false;
 val _ = assert "replaced a toolchain an action took while it was staged"
   (exists marker andalso recorded () = env "ORIGINAL_BLOB" ^ "\n" andalso exists (entry_file "build.ok"));
 val _ = assert "a swap deferred after staging counted as done" (not (exists stamp));
@@ -721,30 +741,27 @@ val _ = write release "";
 val _ = wait_until "late action release" (fn () => not (exists held));
 val _ = sh ("rm -f " ^ staged_gate ^ " && touch " ^ staged_gate);
 
-val _ = HolbuildHolSharedCache.reconciled_keys := [];
-val _ = HolbuildHolSharedCache.require_call_runtime (fn () => ())
-  {git = env "HOL_GIT", rev = env "HOL_REV", kernel_variant = HolbuildHolToolchainConfig.StandardKernel};
+val _ = reconcile true false;
 val _ = assert "kept a toolchain the remote no longer holds" (not (exists marker));
 val _ = assert "did not install the remote's archive" (exists (entry_file "republished"));
 val _ = assert "did not record the remote's archive" (recorded () = env "REPUBLISHED_BLOB" ^ "\n");
 val _ = assert "replaced toolchain is incomplete" (exists (entry_file "build.ok"));
 val _ = assert "comparison not recorded" (exists stamp);
-val _ = assert "the lease is not shared again after the swap"
-  (lease_free "shared" andalso not (lease_free "exclusive"));
 val _ = assert "replaced toolchain has no analyser"
-  (HolbuildHolSharedCache.analyser_built k (HolbuildHolSharedCache.analyser_key ()));
+  (OS.FileSys.access (#path (HolbuildHolSharedCache.analyser_for_holdir (entry_file "hol")), [OS.FileSys.A_EXEC]));
 val _ = assert "left the old toolchain or a staged archive behind" (not (leftovers ()));
 
-val _ = make_stale ();
-val _ = HolbuildHolSharedCache.reconcile_with_published k;
-val _ = assert "compared again in the same process" (exists marker andalso not (exists stamp));
+val _ = OS.FileSys.remove stamp;
+val _ = sh ("RECONCILE_REPEAT=1 RECONCILE_ADOPT=true RECONCILE_ALLOW_UNREADY=false " ^
+            HolbuildHash.quote (env "RECONCILE_POLY") ^ " -q --error-exit --script " ^
+            HolbuildHash.quote (env "RECONCILE_TMP" ^ "/reconcile-action.sml"));
 val _ = write stamp "";
-val _ = reconcile ();
+val _ = reconcile true false;
 val _ = assert "compared again within the interval" (exists marker);
 
 val _ = sh (env "CORRUPT_COMMAND");
 val _ = make_stale ();
-val _ = reconcile ();
+val _ = reconcile true false;
 val _ = assert "a failed replacement lost the toolchain"
   (exists marker andalso exists (entry_file "build.ok") andalso recorded () = env "ORIGINAL_BLOB" ^ "\n");
 val _ = OS.Process.exit OS.Process.success;
@@ -752,7 +769,7 @@ SML
 reconcile_log=$tmpdir/reconcile.log
 touch "$tmpdir/staged-gate"
 RECONCILE_ENTRY=$reconcile_entry RECONCILE_URL=$remote_url RECONCILE_TMP=$tmpdir \
-  ORIGINAL_BLOB=$original_blob REPUBLISHED_BLOB=$republished_blob HOL_GIT=$hol HOL_REV=$hol_rev \
+  ORIGINAL_BLOB=$original_blob REPUBLISHED_BLOB=$republished_blob HOL_GIT=$hol HOL_REV=$hol_rev RECONCILE_POLY=$real_poly \
   CORRUPT_COMMAND="python3 $tmpdir/mutate_archive.py $original_archive $tmpdir/reconcile-corrupt.tar ${action_files[0]} $remote_root/cas corrupt-heap" \
   HOLBUILD_TEST_TOOLCHAIN_STAGED="$tmpdir/staged-event" HOLBUILD_TEST_TOOLCHAIN_STAGED_GATE="$tmpdir/staged-gate" \
   "$real_poly" -q --error-exit --script "$tmpdir/reconcile.sml" > "$reconcile_log" 2>&1 ||
@@ -771,7 +788,7 @@ use (OS.Path.concat (valOf (OS.Process.getEnv "RECONCILE_TMP"), "reconcile-prelu
 val _ = HolbuildHolSharedCache.adopt_published_archive := true;
 val _ = OS.FileSys.remove stamp handle OS.SysErr _ => ();
 val _ = write (entry_file "archive-blob") (env "ORIGINAL_BLOB" ^ "\n");
-val _ = reconcile ();
+val _ = reconcile true false;
 val _ = assert "the swap was not interrupted" false;
 SML
 replace_event=$tmpdir/replace-event

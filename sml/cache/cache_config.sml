@@ -1,4 +1,8 @@
-structure HolbuildCacheConfig =
+structure HolbuildCacheConfig : sig
+  exception Error of string
+  val cache_root : unit -> string
+  val set_cache_root : string -> unit
+end =
 struct
 
 structure Path = OS.Path

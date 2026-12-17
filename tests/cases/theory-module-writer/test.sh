@@ -230,7 +230,9 @@ val _ = check "a writer ran for an unsupported toolchain" (runs "hol2" = 1);
 
 (* The cache cap's sweep skips a store while its writer holds the lock. *)
 fun sweep cache pinned =
-  List.app (fn {evict, ...} => ignore (evict ())) (HolbuildCacheMaintenance.module_cache_families false cache pinned);
+  HolbuildBuildExecCacheGc.enforce_worker_cache_cap pinned false
+    {cache = cache, private_root = "$tmpdir/project", limit_bytes = 0,
+     min_free_bytes = 0, refresh = false, reserve_bytes = 0};
 val writer = lock_store "hol1";
 val _ = sweep "$tmpdir/cache" [];
 val _ = check "the sweep evicted a store its writer was filling" (stored "hol1" b);
@@ -494,7 +496,8 @@ val _ = check "a writer on two nodes did not publish P14" (#published (fill6 ())
 val p14_bytes = Base.read_text (OS.Path.concat (store "hol6", p14));
 val p14_sha = HolbuildHash.file_sha256 (OS.Path.concat (store "hol6", p14));
 val (first_node, second_node) =
-  if String.isPrefix "$remote2_url/cas/" (hd (HolbuildRemoteCache.cas_urls remote2 p14_sha))
+  if String.compare (HolbuildHash.string_sha256 ("$remote2_url:" ^ p14_sha),
+                     HolbuildHash.string_sha256 ("$remote_url:" ^ p14_sha)) = GREATER
   then ("remote2", "remote") else ("remote", "remote2");
 val _ = Base.write_text ("$tmpdir/" ^ second_node ^ "/cas/" ^ p14_sha) p14_bytes;
 val _ = OS.FileSys.remove ("$tmpdir/" ^ first_node ^ "/cas/" ^ p14_sha) handle OS.SysErr _ => ();
@@ -930,6 +933,24 @@ val {installed, published, ...} = install host1 retry_store staged1 [(file, retr
 val _ = check "the worker did not retry publication within the deadline"
   (published = 1 andalso installed = [file] andalso not (exists (control1 ^ "cas-put-fail-once")));
 
+SML
+run_writer worker-writer
+
+cat > "$tmpdir/worker-stalled.sml" <<SML
+$writer_prelude
+structure Cache = HolbuildRemoteCache;
+val host1 = Cache.remote "$host1_url";
+val prefix = valOf (OS.Process.getEnv "HOLBUILD_TEST_STALL_TRANSPORT");
+val _ = HolbuildRemoteCacheConfig.set_url "$host1_url";
+val _ = if prefix = "libcurl" then HolbuildRemoteCacheConfig.setup_client () else ();
+val _ = Cache.fail_closed := true;
+val store1 = "$tmpdir/worker1-store";
+val staged1 = "$tmpdir/worker1-stage";
+val control1 = "$tmpdir/host1-control/";
+val retry = HolbuildHash.string_sha256 "module to retry";
+fun install remote store staging modules until =
+  Modules.converge_modules remote {store = store, staging = staging, modules = modules, deadline = until};
+
 (* Four transfers cut off by their caller must not trip the breaker or
    admit unpublished files to the worker's store. *)
 fun check_stalled_lookups prefix =
@@ -955,13 +976,10 @@ fun check_stalled_lookups prefix =
     check "the scoped timeouts disabled subsequent cache requests"
       (not (Cache.tripped ()) andalso isSome (Cache.get_action host1 retry))
   end;
-val _ = if HolbuildRemoteCacheConfig.uses_libcurl () then check_stalled_lookups "B" else ();
-val _ = HolbuildRemoteCacheConfig.libcurl_ready := SOME false;
-val _ = Base.write_text "$tmpdir/writer.curl" "max-time = 30\n";
-val _ = HolbuildRemoteCacheConfig.local_curl_config := SOME "$tmpdir/writer.curl";
-val _ = check_stalled_lookups "C";
+val _ = if prefix = "cli" orelse HolbuildRemoteCacheConfig.uses_libcurl () then check_stalled_lookups prefix else ();
 SML
-run_writer worker-writer
+HOLBUILD_TEST_STALL_TRANSPORT=libcurl run_writer worker-stalled
+HOLBUILD_TEST_STALL_TRANSPORT=cli run_writer worker-stalled
 
 # Two local builds' fills (not fail-closed) race the same way: each keeps
 # the module the upstream ends with, and so does a fetch that read the

@@ -345,9 +345,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       let val dir = tool_path name
       in
         Base.ensure_dir dir;
-        Cache.tool_cache_dir := SOME dir;
-        Cache.tool_cache_name := SOME name;
-        dir
+        {name = name, dir = dir}
       end
     val tool_cache_restore = ref (NONE : {key : string, context_key : string option, files : int} option)
     (* The inputs of the shared heap key of the action built last, for the
@@ -394,12 +392,12 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               val toolchain = Inputs.action_text_value spec "toolchain"
               fun cache_key deps = HolbuildActionAuxKeys.tool_cache_key toolchain deps name
               val key = cache_key deps_key
-              val dir = prepare_tool_cache_dir name
+              val tool as {dir, ...} = prepare_tool_cache_dir name
               val restored = phase "toolrestore" (fn () => Modules.restore_tool_cache remote (Checkpoints.share_store cache) key dir)
               val context_key = Option.map cache_key context
             in
               tool_cache_restore := SOME {key = key, context_key = context_key, files = length (#files restored)};
-              SOME (key, dir, restored)
+              SOME (key, tool, restored)
             end
     (* A theory child reads each scratch input in place, the local cache's
        blob itself, through .holbuild/scratch/<sha> in the root, which it
@@ -482,11 +480,11 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         scratch_blobs := [];
         scratch_symlinked := [];
         case #scratch_inputs spec of
-            [] => Cache.scratch_input_paths := []
+            [] => []
           | inputs =>
               phase "scratch" (fn () =>
-                (Cache.scratch_input_paths := map stage inputs;
-                 phases := ("scratchcopyn", LargeInt.fromInt (!copied)) :: !phases))
+                let val paths = map stage inputs
+                in phases := ("scratchcopyn", LargeInt.fromInt (!copied)) :: !phases; paths end)
       end
     val run_log = ref NONE
     val run_stream_log = ref NONE
@@ -598,9 +596,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       let
         val file_bytes =
           Shared.Checked.with_slot cache checkout identity (fn slot =>
-            Option.getOpt (Shared.Checked.with_retained_paths slot CacheMaintenance.retained_bytes, 0))
+            Option.getOpt (Shared.Checked.with_retained_paths slot HolbuildBuildExecCacheGc.retained_bytes, 0))
           handle e => (Base.warn ("could not measure the retained checked index: " ^ General.exnMessage e); 0)
-        val host_bytes = CacheMaintenance.checked_store_bytes cache
+        val host_bytes = HolbuildBuildExecCacheGc.checked_store_bytes cache
       in
         phases := ("keptfilebytes", Position.toLarge file_bytes) ::
                   ("kepthostbytes", Position.toLarge host_bytes) ::
@@ -1750,11 +1748,16 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                Restore using the dependency outputs before its join lets
                it run the theory script. *)
             val tool_cache = release_decline_on_error (fn () => setup_tool_cache spec cutoff)
-            val _ = if isSome ahead then () else release_decline_on_error (fn () => stage_scratch_input spec)
+            val scratch =
+              case ahead of
+                  SOME {scratch, ...} => scratch
+                | NONE => release_decline_on_error (fn () => stage_scratch_input spec)
+            val inputs : Cache.action_inputs =
+              {tool_cache = Option.map #2 tool_cache, scratch = scratch}
             fun publish_tools completed =
               if not completed then () else
               case tool_cache of
-                  SOME (key, dir, restored) =>
+                  SOME (key, {dir, ...}, restored) =>
                     phase "toolpublish" (fn () => Modules.publish_tool_cache (fn () => !cancelled) remote (Checkpoints.share_store cache) key dir restored)
                 | NONE => ()
             fun publish_failed_tools () =
@@ -1993,7 +1996,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               LocalBuild.run_theory_action_checkpoints check_cancelled reset_checked observe_child
                 (if #probe_points spec then SOME observe_checked else NONE)
                 (Option.map (fn _ => {edit = true, report = report_edit}) edit)
-                early_failure (if pipelined then SOME log_dir else NONE) (not (isSome edit)) policy tc
+                early_failure (if pipelined then SOME log_dir else NONE) (not (isSome edit)) policy inputs tc
                 root checkpoint_root base_context resume action
                 {original_source = original_source, script_source = source_text} checkpoints
             fun edit_run (request : Edit.request) =
@@ -2178,8 +2181,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               SOME hash => hash
             | NONE => raise Base.Error ("no hash recorded for " ^ path)
         val source_text = Base.read_text (Base.in_root root (Inputs.action_source_path package (#path (#source spec))))
-        val _ = Option.app (ignore o prepare_tool_cache_dir) (#tool_cache spec)
-        val _ = stage_scratch_input spec
+        val tool_cache = Option.map prepare_tool_cache_dir (#tool_cache spec)
+        val scratch = stage_scratch_input spec
+        val inputs : Cache.action_inputs = {tool_cache = tool_cache, scratch = scratch}
         (* The stage's names don't depend on the deps context. *)
         val action = Inputs.spec_theory_action root spec (Run.cutoff_context spec NONE)
         val stage = Actions.action_stage root action
@@ -2216,7 +2220,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             (List.tabulate (length late, fn n => List.filter (fn parent => length (late_ancestors parent) = n) late))
         fun marker name = OS.Path.concat (dir, name)
         val {launch, observation} =
-          Scheduling.prepare_ahead_child tc root (#loads spec)
+          Scheduling.prepare_ahead_child inputs tc root (#loads spec)
             {stage = stage, dir = dir,
              share = not pipelined andalso share_heaps andalso ProofSetup.saves_progress (Inputs.spec_policy spec) andalso
                      Checkpoints.env_bool "HOLBUILD_SHARE_COMMON_DATA" true}
@@ -2534,7 +2538,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                   released = fn () => released := SOME (Time.now ()), joined = joined, abandon = abandon})
             fun build_ahead pipelined =
               build spec tc false cutoff
-                (SOME {source_text = source_text, outlined = not (null (!outlined)), finals = finals, join = join})
+                (SOME {source_text = source_text, outlined = not (null (!outlined)), finals = finals, join = join, scratch = scratch})
                 pipelined
           in
             (* What a hit takes may not be what the parents' outlines

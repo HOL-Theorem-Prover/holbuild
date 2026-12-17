@@ -90,9 +90,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return
                 time.sleep(0.01)
             self.reply(200, b"ok\n")
-        elif self.path == "/missing":
+        elif self.path in ("/missing", "/cas/missing"):
             self.reply(404, b"not found\n")
-        elif self.path == "/error":
+        elif self.path in ("/error", "/cas/error"):
             self.reply(500, b"server error\n")
         elif self.path == "/connections":
             with connections_lock:
@@ -602,7 +602,8 @@ run_unit() {
     return 1
   }
 }
-run_unit "$SCRIPT_DIR/curl-config.sml" "$tmpdir/curl-config.log"
+run_unit "$SCRIPT_DIR/curl-config.sml" "$tmpdir/curl-config.log" env -u HOLBUILD_REMOTE_CACHE_CURL_CONFIG
+require_grep 'unsupported option proxy' "$tmpdir/curl-config.log"
 run_unit "$SCRIPT_DIR/cache-client.sml" "$tmpdir/cache-client.log" \
   env HOLBUILD_REMOTE_CACHE_CURL_CONFIG="$tmpdir/user.curl"
 run_unit "$tmpdir/http-test.sml" "$tmpdir/http-test.log" env HOLBUILD_TEST_HTTP_IDLE_MS=3000

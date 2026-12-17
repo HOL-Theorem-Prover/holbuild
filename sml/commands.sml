@@ -1,4 +1,6 @@
-structure HolbuildCommands =
+structure HolbuildCommands : sig
+  val main : string list -> unit
+end =
 struct
 
 structure Options = HolbuildCliOptions
@@ -14,25 +16,20 @@ exception Error = Options.Error
 val interrupted = ref false
 val interrupted_status = ref 1
 
-(* 75 is EX_TEMPFAIL, the exit status of a --remote-only build that stopped
-   where a local build would go on (HolbuildHolSharedCache.local_build_needed);
-   plan --json, which never builds its toolchain, exits with 3, retryable.
-   Poly/ML's OS.Process.status is the exit code, but opaque. *)
-val local_build_needed_status = ref 75
-
 val machine_run = ref false
 val planning = ref false
 
-fun err_with_debug_artifacts msg artifacts =
+fun err_with_status status msg artifacts =
   let
-    val code = if !interrupted then !interrupted_status
-               else if !HolbuildHolSharedCache.local_build_needed then !local_build_needed_status else 1
+    val code = if !interrupted then !interrupted_status else status
   in
     HolbuildCommandSummary.exit_code := code;
     if HolbuildStatus.json_mode () then HolbuildStatus.error_with_debug_artifacts msg artifacts
     else HolbuildStatus.message_stderr ("holbuild: " ^ msg ^ "\n");
     OS.Process.exit (RunCall.unsafeCast code)
   end
+
+fun err_with_debug_artifacts msg artifacts = err_with_status 1 msg artifacts
 
 fun err msg = err_with_debug_artifacts msg HolbuildStatus.no_debug_artifacts
 
@@ -168,7 +165,6 @@ fun main raw_args =
        case args of
            "run-theory" :: _ => (interrupted_status := 3; machine_run := true)
          | "run-script" :: _ => (interrupted_status := 3; machine_run := true)
-         | "plan" :: _ => local_build_needed_status := 3
          | _ => ()
      val call_record =
        case args of
@@ -221,6 +217,8 @@ fun main raw_args =
        | HolbuildBuildPlan.UnknownTarget unknown => plan_error (HolbuildBuildPlan.unknown_target_message unknown)
        | HolbuildBuildExecBase.Error msg => err msg
        | HolbuildBuildExecBase.ErrorWithDebugArtifacts (msg, artifacts) => err_with_debug_artifacts msg artifacts
+       | HolbuildStatus.LocalBuildNeeded (msg, artifacts) =>
+           err_with_status (if !planning then 3 else 75) msg artifacts
        | HolbuildHolSharedCache.Error msg => err msg
        | HolbuildProcessGroup.Error msg => err msg
        | HolbuildCache.Error msg => err msg

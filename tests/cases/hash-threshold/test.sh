@@ -32,7 +32,7 @@ val tmp =
     | NONE => raise Fail "HASH_THRESHOLD_TEST_TMP not set";
 
 val _ = OS.FileSys.chDir root;
-use "sml/holbuild-script.sml";
+use "tests/lib/cache-primitives.sml";
 
 fun fail message = (TextIO.output (TextIO.stdErr, message ^ "\n");
                     OS.Process.exit OS.Process.failure)
@@ -144,7 +144,7 @@ val tmp =
     | NONE => raise Fail "HASH_THRESHOLD_TEST_TMP not set";
 
 val _ = OS.FileSys.chDir root;
-use "sml/holbuild-script.sml";
+use "tests/lib/cache-primitives.sml";
 
 fun fail message = (TextIO.output (TextIO.stdErr, message ^ "\n");
                     OS.Process.exit OS.Process.failure)

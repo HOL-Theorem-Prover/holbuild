@@ -1,5 +1,7 @@
 structure HolbuildStatus : sig
   type debug_artifacts = {log: string option}
+  exception LocalBuildNeeded of string * debug_artifacts
+  val needs_local_build : string -> 'a
   type node_identity = {key: string, label: string, source_path: string}
   datatype outcome = Built | Restored | RestoredRemote | UpToDate
   type t
@@ -100,6 +102,10 @@ val json_mutex = Mutex.mutex ()
 type debug_artifacts = {log : string option}
 
 val no_debug_artifacts : debug_artifacts = {log = NONE}
+
+exception LocalBuildNeeded of string * debug_artifacts
+
+fun needs_local_build message = raise LocalBuildNeeded (message, no_debug_artifacts)
 
 val clear_to_eol = "\027[0K"
 

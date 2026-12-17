@@ -1,4 +1,84 @@
-structure HolbuildFSCacheBackend : HOLBUILD_FS_CACHE_BACKEND =
+structure HolbuildFSCacheBackend : sig
+  type t = string
+
+  exception Error of string
+
+  val default : unit -> t
+
+  val actions_dir : t -> string
+  val blobs_dir : t -> string
+  val tmp_dir : t -> string
+  val locks_dir : t -> string
+  val action_locks_dir : t -> string
+  val action_lock : t -> string -> string
+  val action_dir : t -> string -> string
+  val action_manifest : t -> string -> string
+  val blob_path : t -> string -> string
+  (* The blob hash a manifest line references, if any. *)
+  val blob_ref : string -> string option
+
+  val link_or_copy : {src : string, dst : string} -> unit
+  val restore_blob : t -> {hash : string, dst : string} -> HolbuildCacheBackend.fetch_result
+  val verify_blob : t -> string -> bool
+  (* Return the hashes whose resident blobs pass content verification. *)
+  val verified_blobs : t -> string list -> string list
+  (* Takes ownership of a temporary file whose bytes have already been
+     verified against hash. Other publishers must use publish_blob. *)
+  val consume_verified_blob : t -> {hash : string, src : string} -> HolbuildCacheBackend.publish_result
+
+  val ensure_layout : t -> unit
+  val touch : string -> unit
+  (* Waits for ongoing cache commits before taking the worker inventory cutoff. *)
+  val action_inventory_time : t -> Time.time
+  val try_evict_action_blobs : t -> (unit -> 'a) -> 'a option
+  (* Operations that do not acquire the per-key publication lock.
+     put_action acquires that lock itself and must not be nested inside it. *)
+  val write_action : t -> {key : string, text : string} -> unit
+  val write_action_repair : t -> (string -> string option) -> {key : string, text : string} -> unit
+  val remove_action : t -> HolbuildCacheBackend.manifest_bump -> string -> unit
+  val check_manifest_fence : t -> HolbuildCacheBackend.manifest_fence option ->
+    (string Binaryset.set -> bool) -> HolbuildCacheBackend.manifest_check
+  val settle_manifest_fence : t -> HolbuildCacheBackend.manifest_check
+  (* Replaces the generation and journals the mutation before the callback, under the manifest lock. *)
+  val with_manifest_mutation : t -> {cause : HolbuildCacheBackend.manifest_bump,
+                                    entry : HolbuildCacheBackend.manifest_entry} -> (unit -> 'a) -> 'a
+  (* The generation bumps this process made, by cause, in first-bump order. *)
+  val manifest_bumps : unit -> (HolbuildCacheBackend.manifest_bump * int) list
+  val touch_action : t -> string -> unit
+  val with_action_publish_lock : bool -> t -> string -> (unit -> 'a) -> (unit -> 'a) -> 'a
+  (* Waits for a concurrent publisher before running the callback. *)
+  val with_action_publish_lock_wait : t -> string -> (unit -> 'a) -> 'a
+  (* put_action, which skips the put (Skipped) unless FITS (), asked under
+     the action publication lock. *)
+  val put_action_if : (unit -> bool) -> t -> HolbuildCacheBackend.action_publish_policy ->
+                      {key : string, text : string} -> HolbuildCacheBackend.publish_result
+  (* Unlinks an action lock file under action_locks_dir unless a process or one
+     of this process's threads holds it; true if it did. *)
+  val remove_unheld_action_lock : string -> bool
+
+  (* Bytes written into the cache since its last GC, counting this process's
+     writes not yet flushed. *)
+  val growth_since_gc : t -> Position.int
+  (* Appends this process's writes to each cache's growth journal. *)
+  val flush_growth : unit -> unit
+  (* Called by every cache GC: the cache counts as just collected. *)
+  val reset_growth : t -> unit
+  (* Drops this process's unflushed writes, for a throwaway cache that is
+     removed before the process exits. *)
+  val discard_growth : t -> unit
+
+  val get_action : t -> string -> string option
+  val put_action : t -> HolbuildCacheBackend.action_publish_policy ->
+                    {key : string,
+                     text : string} -> HolbuildCacheBackend.publish_result
+
+  (* Blob transfer crosses the backend/local-filesystem boundary.  dst and src
+     are local filesystem paths, not backend object names. *)
+  val fetch_blob : t -> {hash : string,
+                         dst : string} -> HolbuildCacheBackend.fetch_result
+  val publish_blob : t -> {hash : string,
+                           src : string} -> HolbuildCacheBackend.publish_result
+end =
 struct
 
 structure Path = OS.Path
@@ -7,15 +87,11 @@ structure TheoryManifest = HolbuildTheoryCacheManifest
 
 exception Error of string
 
-datatype t = FSCache of {root : string}
-
-fun filesystem root = FSCache {root = root}
+type t = string
 
 fun default () =
-  filesystem (HolbuildCacheConfig.cache_root ())
+  HolbuildCacheConfig.cache_root ()
   handle HolbuildCacheConfig.Error msg => raise Error msg
-
-fun root (FSCache {root}) = root
 
 val path_exists = HolbuildFileUtil.path_exists
 val ensure_dir = HolbuildFileUtil.ensure_dir
@@ -64,11 +140,11 @@ fun file_hash_matches path hash =
   path_exists path andalso HolbuildHash.file_sha256 path = hash
   handle _ => false
 
-fun actions_dir cache = Path.concat(root cache, "actions")
-fun blobs_dir cache = Path.concat(root cache, "blobs")
-fun tmp_dir cache = Path.concat(root cache, "tmp")
-fun locks_dir cache = Path.concat(root cache, "locks")
-fun action_locks_dir cache = Path.concat(root cache, "action-locks")
+fun actions_dir cache = Path.concat(cache, "actions")
+fun blobs_dir cache = Path.concat(cache, "blobs")
+fun tmp_dir cache = Path.concat(cache, "tmp")
+fun locks_dir cache = Path.concat(cache, "locks")
+fun action_locks_dir cache = Path.concat(cache, "action-locks")
 
 fun action_dir cache key = Path.concat(actions_dir cache, key)
 fun action_manifest cache key = Path.concat(action_dir cache key, "manifest")
@@ -87,8 +163,8 @@ fun with_growth f =
 
 fun add_growth cache bytes =
   with_growth (fn () =>
-    growth := Redblackmap.insert (!growth, root cache,
-                                   bytes + Option.getOpt (Redblackmap.peek (!growth, root cache), 0)))
+    growth := Redblackmap.insert (!growth, cache,
+                                   bytes + Option.getOpt (Redblackmap.peek (!growth, cache), 0)))
 
 fun take_growth root =
   with_growth (fn () =>
@@ -106,7 +182,7 @@ fun flush_growth () =
                                          growth := Redblackmap.mkDict String.compare)
     fun append (root, bytes) =
       let
-        val path = growth_journal (filesystem root)
+        val path = growth_journal root
         val _ = ensure_parent path
         val output = TextIO.openAppend path
       in
@@ -125,16 +201,16 @@ fun growth_since_gc cache =
                  0 (String.tokens (fn c => c = #"\n") (read_text (growth_journal cache)))
       handle IO.Io _ => 0
   in
-    journal + with_growth (fn () => Option.getOpt (Redblackmap.peek (!growth, root cache), 0))
+    journal + with_growth (fn () => Option.getOpt (Redblackmap.peek (!growth, cache), 0))
   end
 
-fun discard_growth cache = ignore (take_growth (root cache))
+fun discard_growth cache = ignore (take_growth cache)
 
 (* Overwritten in place: a locks/ directory full or written by older holbuild
    versions may refuse the new name an atomic replace needs, and GC must still
    run there. A lost reset only makes the next automatic GC come early. *)
 fun reset_growth cache =
-  (ignore (take_growth (root cache));
+  (ignore (take_growth cache);
    HolbuildFileUtil.write_text (growth_journal cache) "0\n"
    handle IO.Io _ => () | OS.SysErr _ => ())
 

@@ -8,7 +8,7 @@ local
   structure TheoryActions = HolbuildBuildExecTheoryActions
   structure LocalBuild = HolbuildBuildExecLocalBuild
 in
-fun prepare_ahead_child tc root loads {stage, dir, share} =
+fun prepare_ahead_child inputs tc root loads {stage, dir, share} =
   let
     val preload = OS.Path.concat (stage, "holbuild-ahead-preload.sml")
     val _ = LocalBuild.write_ahead_preload
@@ -22,7 +22,7 @@ fun prepare_ahead_child tc root loads {stage, dir, share} =
       outcome :=
         SOME ((let val {load_context, base_context, log} = context ()
                in
-                 TheoryCache.run_hol_files_to_log observation tc load_context TheoryCache.ahead_child_oom_score stage stage base_context
+                 TheoryCache.run_hol_files_to_log inputs observation tc load_context TheoryCache.ahead_child_oom_score stage stage base_context
                    files "holbuild-build.log" (SOME log) "hol run failed while building theory script";
                  NONE
                end)
@@ -82,12 +82,12 @@ fun finish_ahead_child marker outcome parents {replace, released, joined, abando
      | _ => ())
 
 (* The local scheduler cancels the caller thread's children. *)
-fun load_ahead_locally {tc, root, plan, base_context, view, dir, late, stand_in, arrived, check, observe_child}
+fun load_ahead_locally {inputs, tc, root, plan, base_context, view, dir, late, stand_in, arrived, check, observe_child}
                        (action : Base.theory_action) stage log_dir run =
   let
     val _ = (TheoryActions.prepare_theory_stage true false false tc root action; Base.remove_tree dir; Base.ensure_dir dir)
     fun marker name = OS.Path.concat (dir, name)
-    val {launch, observation} = prepare_ahead_child tc root (#loads action) {stage = stage, dir = dir, share = false}
+    val {launch, observation} = prepare_ahead_child inputs tc root (#loads action) {stage = stage, dir = dir, share = false}
     val _ = observe_child observation
     val child : exn option option ref = ref NONE
     val result = ref NONE
@@ -190,7 +190,7 @@ fun build_speculative {check, observe_child, current_log_dir} options tc project
         val generated_metadata =
           LocalBuild.with_outline_watch stage (fn () => on_outline stage)
             (fn () =>
-                LocalBuild.run_theory_action_checkpoints check (fn () => ()) observe_child NONE NONE NONE (SOME log_dir) false policy tc root checkpoint_root base_context NONE
+                LocalBuild.run_theory_action_checkpoints check (fn () => ()) observe_child NONE NONE NONE (SOME log_dir) false policy (#inputs options) tc root checkpoint_root base_context NONE
                   action {original_source = source_text, script_source = deferred}
                   (LocalBuild.action_checkpoints tc policy checkpoint_root action deferred))
         val _ =
@@ -211,11 +211,13 @@ fun build_error_message e =
   case e of
       Base.Error msg => msg
     | Base.ErrorWithDebugArtifacts (msg, _) => msg
+    | HolbuildStatus.LocalBuildNeeded (msg, _) => msg
     | _ => General.exnMessage e
 
 fun build_error_debug_artifacts e =
   case e of
       Base.ErrorWithDebugArtifacts (_, artifacts) => artifacts
+    | HolbuildStatus.LocalBuildNeeded (_, artifacts) => artifacts
     | _ => HolbuildStatus.no_debug_artifacts
 
 fun report_build_failure status node e =
@@ -228,6 +230,8 @@ fun reported_failure e =
     case e of
         Base.Error msg => Base.Error (HolbuildStatus.failure_brief msg)
       | Base.ErrorWithDebugArtifacts (msg, artifacts) => Base.ErrorWithDebugArtifacts (HolbuildStatus.failure_brief msg, artifacts)
+      | HolbuildStatus.LocalBuildNeeded (msg, artifacts) =>
+          HolbuildStatus.LocalBuildNeeded (HolbuildStatus.failure_brief msg, artifacts)
       | _ => e
   else e
 
@@ -241,7 +245,9 @@ fun raise_build_failures failures =
                     String.concatWith "\n\n" (map (fn (name, e) => name ^ ": " ^ build_error_message e) failures)
           val artifacts = build_error_debug_artifacts first
         in
-          if HolbuildStatus.debug_artifacts_empty artifacts then raise Base.Error msg
+          if List.exists (fn (_, HolbuildStatus.LocalBuildNeeded _) => true | _ => false) failures then
+            raise HolbuildStatus.LocalBuildNeeded (msg, artifacts)
+          else if HolbuildStatus.debug_artifacts_empty artifacts then raise Base.Error msg
           else raise Base.ErrorWithDebugArtifacts (msg, artifacts)
         end
 
@@ -1252,7 +1258,7 @@ fun build_parallel is_settled is_failed dat_hash_cache status options tc project
           if null late then NONE
           else
             SOME (load_ahead_locally
-                    {tc = tc, root = root, plan = plan, base_context = base_context, view = ahead_view, dir = dir,
+                    {inputs = #inputs options, tc = tc, root = root, plan = plan, base_context = base_context, view = ahead_view, dir = dir,
                      late = late_nodes, stand_in = stand_in, check = fn () => (), observe_child = fn _ => (),
                      arrived = fn parent =>
                        arrived id gen (valOf (List.find (fn (p, _) => p = node_id parent) late))})
@@ -1656,7 +1662,7 @@ fun build options tc project plan toolchain_key jobs =
 fun remote_restore_options restore_only ({use_cache, force_targets, checkpoint_targets, skip_checkpoints, no_checkpoint_saves, checkpoint_seconds, proof_steps,
                            proof_scope, node_tactic_timeouts, heavy_tactic_timeout, repl_on_failure,
                            emit_output_hashes, allow_cache_timeout_discrepancy, trknl, fail_fast, all_checkpoints, promote_preload,
-                           check_only_targets, probes_may_follow, ...} : ProofSetup.build_options)
+                           check_only_targets, probes_may_follow, inputs, ...} : ProofSetup.build_options)
     : ProofSetup.build_options =
   {use_cache = use_cache, force = ProofSetup.ForceNone, force_targets = force_targets,
    checkpoint_targets = checkpoint_targets, check_only_targets = check_only_targets, skip_checkpoints = skip_checkpoints,
@@ -1668,7 +1674,7 @@ fun remote_restore_options restore_only ({use_cache, force_targets, checkpoint_t
    allow_cache_timeout_discrepancy = allow_cache_timeout_discrepancy, trknl = trknl,
    restore_only = restore_only, fail_fast = if restore_only then false else fail_fast,
    all_checkpoints = all_checkpoints, promote_preload = promote_preload,
-   probes_may_follow = probes_may_follow}
+   probes_may_follow = probes_may_follow, inputs = inputs}
 
 (* Settle only after all dependencies have their final outputs; publish reused entries at the next export. *)
 fun settle_deferred (settled : settled option) (options : ProofSetup.build_options) tc project plan keys toolchain_key deferred =
@@ -1687,7 +1693,6 @@ fun settle_deferred (settled : settled option) (options : ProofSetup.build_optio
       Binaryset.addList (deferred, map HolbuildBuildPlan.key (List.concat
         (map (HolbuildBuildPlan.transitive_project_deps plan) nodes)))
     val unsettled = ref (Binaryset.empty String.compare)
-    val local_build_needed = !HolbuildHolSharedCache.local_build_needed
     fun settle node =
       let val key = HolbuildBuildPlan.key node
       in
@@ -1702,6 +1707,7 @@ fun settle_deferred (settled : settled option) (options : ProofSetup.build_optio
            Binaryset.member (deferred, key))
           handle Base.Error _ => (unsettled := Binaryset.add (!unsettled, key); false)
                | Base.ErrorWithDebugArtifacts _ => (unsettled := Binaryset.add (!unsettled, key); false)
+               | HolbuildStatus.LocalBuildNeeded _ => (unsettled := Binaryset.add (!unsettled, key); false)
       end
     fun forget_unchecked_digests () =
       List.app (fn node => if is_checked node then () else HolbuildBuildPlan.forget_output_digest plan node)
@@ -1714,7 +1720,6 @@ fun settle_deferred (settled : settled option) (options : ProofSetup.build_optio
     LocalBuild.publish_aliases := true;
     (* Digests taken here go stale once the next batch's outputs land. *)
     forget_unchecked_digests ();
-    HolbuildHolSharedCache.local_build_needed := local_build_needed;
     (reused, {nodes = !passed, dat_hash_cache = dat_hash_cache})
   end
 
@@ -1785,33 +1790,33 @@ fun download_remote_log log log_sha256 =
               | _ => (Base.remove_file log; NONE))
    handle e => (Base.remove_file log; raise e))
 
-fun fetch_log required log log_sha256 =
-  Option.map (fn path => (if required orelse !Base.show_probe_handles then hold_probe_log required path else (); path))
+fun fetch_log probes_may_follow required log log_sha256 =
+  Option.map (fn path => (if required orelse probes_may_follow then hold_probe_log required path else (); path))
     (download_remote_log log log_sha256)
 
-fun fetch_build_log required project node log_sha256 =
-  fetch_log required
+fun fetch_build_log probes_may_follow required project node log_sha256 =
+  fetch_log probes_may_follow required
     (Checkpoints.current_build_log
       (Checkpoints.current_log_dir (Base.project_artifact_root project) (Base.package node) (Base.logical_name node)))
     log_sha256
 
-val fetch_remote_log = fetch_log false
-val fetch_remote_build_log = fetch_build_log false
+fun fetch_remote_log probes_may_follow = fetch_log probes_may_follow false
+fun fetch_remote_build_log probes_may_follow = fetch_build_log probes_may_follow false
 
 (* Name an unassigned batch log by its validated hash, leaving theory logs alone. *)
-fun fetch_remote_batch_log project log_sha256 =
+fun fetch_remote_batch_log probes_may_follow project log_sha256 =
   if not (HolbuildHash.valid_sha256 log_sha256)
   then raise Base.Error ("the coordinator named a malformed log hash: " ^ log_sha256)
   else
-    fetch_remote_log
+    fetch_remote_log probes_may_follow
       (OS.Path.concat(OS.Path.concat(Base.project_artifact_root project, ".holbuild/logs/remote"), log_sha256 ^ ".log"))
       log_sha256
 
-fun report_batch_log project theory log_sha256 =
+fun report_batch_log probes_may_follow project theory log_sha256 =
   let
     fun warn_log reason = Base.warn ("remote execution: could not fetch the build log of " ^ theory ^ ": " ^ reason)
   in
-    (case fetch_remote_batch_log project log_sha256 of
+    (case fetch_remote_batch_log probes_may_follow project log_sha256 of
          SOME path => HolbuildStatus.message_stderr (TheoryCache.child_log_detail path ^ "\n")
        | NONE => warn_log "the remote cache doesn't hold it")
     handle HolbuildRemoteCache.Unavailable reason => warn_log reason
@@ -1834,14 +1839,14 @@ fun restore_finished_build_logs (options : ProofSetup.build_options) tc project 
       (Redblackmap.mkDict String.compare) theories
     (* A marked target that passed has its handles in this log only. *)
     fun require node sha =
-      case fetch_build_log true project node sha of
+      case fetch_build_log (#probes_may_follow options) true project node sha of
           SOME _ => ()
         | NONE => raise Base.Error ("could not fetch the remote build log for " ^ Base.package node ^ ":" ^ Base.logical_name node)
     fun restore (key, SOME sha) =
           (case Redblackmap.peek (nodes, key) of
                SOME node =>
                  if marked_node options project node then require node sha
-                 else ((ignore (fetch_remote_build_log project node sha))
+                 else ((ignore (fetch_remote_build_log (#probes_may_follow options) project node sha))
                        handle Thread.Interrupt => raise Thread.Interrupt
                             | _ => ())
              | NONE => ())
@@ -1870,7 +1875,7 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
         val reported = Redblackmap.peek (log_table, key)
         val reported_sha = Option.join reported
         val log =
-          Option.mapPartial (fetch_build_log (marked node) project node) reported_sha
+          Option.mapPartial (fetch_build_log (#probes_may_follow options) (marked node) project node) reported_sha
           handle e as HolbuildRemoteCache.Unavailable _ => if required then raise e else NONE
         val reason =
           (if Option.isSome reported then "could not fetch the remote build log for "

@@ -56,7 +56,6 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
     fun proof_failed reason failures spans early restore_finished_logs later =
       let
         val _ = HolbuildStatus.message_stderr ("holbuild: remote execution: " ^ reason ^ "\n")
-        val needs_local = ref false
         fun diagnose ({input_key, kind, log_sha256, ...} : HolbuildRemoteExec.action_failure) =
           case node_with_input_key input_key of
               NONE => (NONE, input_key, Base.Error ("failed remote action " ^ input_key ^ ": " ^ kind), false)
@@ -73,18 +72,18 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                             if is_proof then diagnose_proof node (spans node) kind sha
                             else Option.map (fn path => TheoryCache.error_with_captured_output
                                        (worker_failure name kind) (SOME (TheoryCache.RetainedLog path)))
-                                   (Scheduling.fetch_remote_build_log project node sha))) log_sha256
+                                   (Scheduling.fetch_remote_build_log (#probes_may_follow build_options) project node sha))) log_sha256
                   fun without_log () =
-                    let val e = Base.Error (missing_log ^ ": " ^ name ^ " (" ^ kind ^ ")")
+                    let val message = missing_log ^ ": " ^ name ^ " (" ^ kind ^ ")"
                     in
-                      if remote_only then (needs_local := true; e)
+                      if remote_only then HolbuildStatus.LocalBuildNeeded (message, HolbuildStatus.no_debug_artifacts)
                       else if is_proof then
                         (warn_log ("; building " ^ name ^ " locally");
                          (HolbuildStatus.reporting_finished_only (fn () => build_theory_locally name);
                           record_proof_verdict input_key;
                           Base.Error (name ^ " failed remotely: " ^ kind))
                          handle Thread.Interrupt => raise Thread.Interrupt | e => e)
-                      else e
+                      else Base.Error message
                     end
                 in
                   (SOME (Base.status_identity node), name,
@@ -105,7 +104,6 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                  else e)
       in
         List.app report diagnosed;
-        HolbuildHolSharedCache.local_build_needed := (!needs_local orelse !HolbuildHolSharedCache.local_build_needed);
         Scheduling.raise_build_failures (map final_error diagnosed @ later_errors)
       end
 
@@ -114,9 +112,9 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
         let fun warn reason = warn_log (": " ^ input_key ^ ": " ^ reason)
         in
           (case node_with_input_key input_key of
-               NONE => Scheduling.report_batch_log project theory sha
+               NONE => Scheduling.report_batch_log (#probes_may_follow build_options) project theory sha
              | SOME node =>
-                 case Scheduling.fetch_remote_build_log project node sha of
+                 case Scheduling.fetch_remote_build_log (#probes_may_follow build_options) project node sha of
                      NONE => warn_log (": " ^ HolbuildBuildPlan.logical_name node)
                    | SOME path => HolbuildStatus.message_stderr (TheoryCache.child_log_detail path ^ "\n"))
           handle HolbuildRemoteCache.Unavailable reason => warn reason
@@ -197,7 +195,7 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                   {name = "remote_exec.first_failure", status = "ok",
                    ms = Time.toMilliseconds (Time.- (Time.now (), follow_start)), fields = []}))
         fun queue_failure (key, kind, sha) =
-          if is_proof_failure kind andalso not (!Base.show_probe_handles) andalso
+          if is_proof_failure kind andalso not (#probes_may_follow build_options) andalso
              not (Redblackset.member (!early_queued, key))
           then (early_queued := Redblackset.add (!early_queued, key); #add early_pool (key, kind, sha))
           else ()

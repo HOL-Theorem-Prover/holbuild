@@ -79,14 +79,14 @@ type record =
    timing, which the plan record's fingerprint leaves out, and the scratch
    inputs), the runtime the worker loads and the toolchain the action keys
    on. *)
-fun identity argv {runtime, action_toolchain_key} =
+fun identity scratch argv {runtime, action_toolchain_key} =
   ["version=" ^ HolbuildVersion.version,
    (* A digest: the command line may name credentials, as in a remote
       cache URL's userinfo. *)
    "argv=" ^ HolbuildHash.string_sha256 (String.concatWith "\000" argv),
    "source-load-timing=" ^ Bool.toString (Base.timing_source_loads ()),
    (* As resolved this run: one argument may name another file each time. *)
-   "scratch-inputs=" ^ String.concatWith "\003" (!TheoryCache.scratch_input_files),
+   "scratch-inputs=" ^ String.concatWith "\003" scratch,
    "runtime=" ^ runtime,
    "action-toolchain=" ^ action_toolchain_key]
 
@@ -357,7 +357,7 @@ fun track_executable () =
       (PR.stamp path)
   end handle OS.SysErr _ => started_executable := NONE
 
-fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments
+fun capture ({scratch, ...} : TheoryCache.action_inputs) scratch_bindings (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments
             {toolchain_key, action_toolchain_key} : checkout =
   let
     val (executable, startup_stamp) =
@@ -403,9 +403,9 @@ fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments
     val theory_toolchain = HolbuildHolSharedCache.theory_toolchain_for_holdir (#holdir tc)
     val paths = SI.sort_unique_strings
       (executable :: poly :: HolbuildToolchain.hol tc :: HolbuildToolchain.base_state tc ::
-       runtime @ analyser @ existing @ map #1 loader_files @ !TheoryCache.scratch_input_files)
+       runtime @ analyser @ existing @ map #1 loader_files @ scratch)
     fun binding arg = let val path = absolute cwd arg in (path, resolved_path path) end
-    val scratch = map (fn (arg, used) => (absolute cwd arg, used)) (!TheoryCache.scratch_input_bindings)
+    val scratch = map (fn (arg, used) => (absolute cwd arg, used)) scratch_bindings
     val target_paths = List.concat (map SI.path_target_candidates (List.filter SI.is_path_target arguments))
     val bindings = (analyser_dir, analyser_root) ::
                    (map binding (runtime_candidates @ target_paths) @ scratch @ loader_bindings)
@@ -478,7 +478,7 @@ fun recording fallback f =
 (* The record of a check whose batch held only the action EXPORTED, of the
    plan whose plan record is PLAN_RECORD and that selected PLAN_SIZE's
    sources. *)
-fun write project argv (plan_record : PR.t) (checkout : checkout option) plan_size {runtime, action_toolchain_key}
+fun write scratch project argv (plan_record : PR.t) (checkout : checkout option) plan_size {runtime, action_toolchain_key}
           ({node, action_parts, spec_parts} : RemoteClient.exported_spec) =
   let
     val source = BP.source_of node
@@ -495,8 +495,7 @@ fun write project argv (plan_record : PR.t) (checkout : checkout option) plan_si
             then raise PR.Unrecordable ("the script is a generator's file: " ^ path)
             else ()
     val {hol, state, racy, ...} = #toolchain plan_record
-    val scratch = !TheoryCache.scratch_input_files
-    val identity = identity argv {runtime = runtime, action_toolchain_key = action_toolchain_key} @
+    val identity = identity scratch argv {runtime = runtime, action_toolchain_key = action_toolchain_key} @
       (case checkout of SOME {invocation, ...} => ["checkout-argv=" ^ #argv invocation] | NONE => [])
     val record =
       {fingerprint = #fingerprint plan_record,
@@ -512,7 +511,7 @@ fun write project argv (plan_record : PR.t) (checkout : checkout option) plan_si
     save project record
   end
 
-fun checkout_for_plan targets plan node (plan_record : PR.t) ({invocation, absent, files, bindings} : checkout) =
+fun checkout_for_plan scratch targets plan node (plan_record : PR.t) ({invocation, absent, files, bindings} : checkout) =
   let
     val source = BP.source_of node
     val path = #source_path source
@@ -531,7 +530,7 @@ fun checkout_for_plan targets plan node (plan_record : PR.t) ({invocation, absen
     val read_as_input = List.exists (fn (input, _) => input = path) (BP.input_hashes plan)
     val inputs = if read_as_input then List.filter (fn {path = input, ...} => path = input) (#files plan_record)
                  else []
-    val keep_scratch = not read_as_input andalso List.exists (fn input => input = path) (!TheoryCache.scratch_input_files)
+    val keep_scratch = not read_as_input andalso List.exists (fn input => input = path) scratch
   in
     {invocation = invocation, absent = absent,
      files = inputs @ List.filter (fn {path = input, ...} => input <> path orelse keep_scratch) files, bindings = bindings}
@@ -553,7 +552,8 @@ fun prepare_checkout project tc argv targets last_plan_record snapshot (options 
                               action_toolchain_key = #action_toolchain_key plan_record}
             in
               fn () => recording () (fn () =>
-                write project argv plan_record (SOME (checkout_for_plan targets plan node plan_record snapshot))
+                write (#scratch (#inputs options)) project argv plan_record
+                  (SOME (checkout_for_plan (#scratch (#inputs options)) targets plan node plan_record snapshot))
                   plan_size identity exported)
             end
       | _ => ignore)
@@ -602,13 +602,13 @@ fun mark_at at name =
 val marked = ref (Time.now ())
 fun mark name = mark_at marked name
 
-fun legacy_record project (tc : HolbuildToolchain.t) argv plan_identity =
+fun legacy_record scratch project (tc : HolbuildToolchain.t) argv plan_identity =
   let
     val {graph, fingerprint} = plan_identity ()
     val action_toolchain_key =
       HolbuildToolchain.action_toolchain_key tc (fn _ => decline "a tracing kernel keys on the exact toolchain")
     val runtime = HolbuildBuildExecProofSetup.runtime_identity ()
-    val current = identity argv {runtime = runtime, action_toolchain_key = action_toolchain_key}
+    val current = identity scratch argv {runtime = runtime, action_toolchain_key = action_toolchain_key}
     val dir = record_dir project
     val text =
       case PR.read_optional (OS.Path.concat (dir, record_name fingerprint current)) of
@@ -682,12 +682,12 @@ fun checkout_record project (tc : HolbuildToolchain.t) =
       | NONE => decline "no marked re-submit record"
   end
 
-fun attempt {project, tc : HolbuildToolchain.t, argv, plan_identity} =
+fun attempt probes_may_follow {project, tc : HolbuildToolchain.t, argv, scratch, plan_identity} =
   let
     val _ = mark "inputs"
     val record =
-      if !Base.show_probe_handles then checkout_record project tc
-      else legacy_record project tc argv plan_identity
+      if probes_may_follow then checkout_record project tc
+      else legacy_record scratch project tc argv plan_identity
     val _ = mark "identity"
     val {path = script, cache_path, deps} = #script record
     val recorded_hash = Option.map #hash (List.find (fn {path, ...} => path = script) (#files record))
@@ -840,11 +840,11 @@ fun note_decline reason =
 
 (* Runs the fast path, timed, for a check that may take it, before the full
    path plans. *)
-fun start inputs =
+fun start probes_may_follow inputs =
   let
     val began = Time.now ()
     val _ = marked := began
-    val attempt = attempt (inputs ())
+    val attempt = attempt probes_may_follow (inputs ())
                   handle Thread.Interrupt => raise Thread.Interrupt
                        | e => Declined ("internal error: " ^ General.exnMessage e)
     val finished = Time.now ()
@@ -865,8 +865,8 @@ fun active () = case !fast of Off => false | Fast _ => true
    each, for its worker to take from the coordinator. *)
 val inline_files = 4
 
-fun small_file path =
-  let val input = if !Base.show_probe_handles then #1 (File.open_regular path) else TextIO.openIn path
+fun small_file probes_may_follow path =
+  let val input = if probes_may_follow then #1 (File.open_regular path) else TextIO.openIn path
   in
     File.with_input_stream input (fn input =>
       let val bytes = TextIO.inputN (input, File.inline_max_bytes + 1)
@@ -876,7 +876,7 @@ fun small_file path =
 (* NONE lets the full planning path take over.  A coordinator that refuses
    the batch with inline files as a request it won't take (a 4xx other than
    429), as an older one does, gets it again without them. *)
-fun send {spec_dir, jobs} submit =
+fun send {probes_may_follow, spec_dir, jobs} submit =
   case ready () of
       NONE => NONE
     | SOME {input_key, submission, script, hash, name, scratch, ...} =>
@@ -927,7 +927,7 @@ fun send {spec_dir, jobs} submit =
                (fn ((path, hash), inline) =>
                   if length inline = inline_files orelse List.exists (fn (h, _) => h = hash) inline then inline
                   else
-                    case small_file path of
+                    case small_file probes_may_follow path of
                         NONE => inline
                       | SOME bytes =>
                           if HolbuildHash.string_sha256 bytes = hash then inline @ [(hash, bytes)]
@@ -953,12 +953,12 @@ fun send {spec_dir, jobs} submit =
               | Thread.Interrupt => raise Thread.Interrupt
               | e => (note_decline ("the fast path's batch was not sent: " ^ General.exnMessage e); NONE))
 
-fun confirm_plan root_key =
+fun confirm_plan probes_may_follow root_key =
   case ready () of
       SOME {input_key, script, hash, ...} =>
         if root_key = input_key then true
         else
-          (note_decline (if ((if !Base.show_probe_handles then File.hash_regular else HolbuildHash.file_sha256) script
+          (note_decline (if ((if probes_may_follow then File.hash_regular else HolbuildHash.file_sha256) script
                               handle _ => "") <> hash
                          then "an edit landed while the check ran"
                          else "the plan's input key differs");

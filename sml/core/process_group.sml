@@ -1,4 +1,40 @@
-structure HolbuildProcessGroup =
+structure HolbuildProcessGroup : sig
+  type child_process = (TextIO.instream, unit) Unix.proc
+  exception Error of string
+  val cleanup_active_children : unit -> unit
+  val cleanup_count : unit -> int
+  val consume_child_output : (TextIO.instream, 'a) Unix.proc -> (string -> 'b) -> unit
+  val current_cancellation_token : unit -> bool ref option
+  val kill_child : int -> ('a, 'b) Unix.proc -> unit
+  val kill_thread_children : Thread.thread -> unit
+  val pid_text : Posix.Process.pid -> string
+  val reap_with_output :
+     (TextIO.instream, 'a) Unix.proc * (unit -> 'b) -> {output: string, status: 'b}
+  val require_uncancelled : bool ref -> unit
+  val run_shell : string -> OS.Process.status
+  val run_shell_inheriting : Posix.IO.file_desc option -> string -> OS.Process.status
+  val run_shell_inheriting_checked :
+     bool ref option -> Posix.IO.file_desc option -> (unit -> 'a) -> string -> OS.Process.status
+  val run_shell_inheriting_until_checked :
+     bool ref option ->
+       Posix.IO.file_desc option -> Time.time -> string -> {status: OS.Process.status, timed_out: bool}
+  val run_shell_output : string -> {output: string, status: OS.Process.status}
+  val run_shell_output_cancellable : bool ref -> string -> {output: string, status: OS.Process.status}
+  val run_shell_output_checking :
+     (unit -> 'a) -> string -> {output: string, status: OS.Process.status}
+  val run_shell_output_with_mutation_lease :
+     {lease_path: string, script: string} -> {output: string, status: OS.Process.status}
+  val run_shell_process :
+     string option ->
+       Posix.IO.file_desc option -> string -> (child_process * (unit -> OS.Process.status) -> 'a) -> 'a
+  val run_shell_process_checked :
+     bool ref option ->
+       string option ->
+         Posix.IO.file_desc option -> string -> (child_process * (unit -> OS.Process.status) -> 'a) -> 'a
+  val run_shell_with_mutation_lease : {lease_path: string, script: string} -> OS.Process.status
+  val try_lease_lock : unit -> string
+  val with_cancellation_token : (bool ref -> 'a) -> 'a
+end =
 struct
 
 exception Error of string
@@ -79,7 +115,6 @@ fun unregister_child_group id =
     (fn () => active_child_groups := List.filter (fn {id = active_id, ...} => active_id <> id)
                                                  (!active_child_groups))
 
-fun active_child_group_snapshot () = with_active_child_lock (fn () => !active_child_groups)
 
 fun kill_child signal process = Unix.kill (process, signal) handle OS.SysErr _ => ()
 
@@ -335,7 +370,6 @@ fun run_shell_inheriting_until_checked token inherit deadline script =
     {status = status, timed_out = locked (fn () => !timed_out)}
   end
 
-val run_shell_inheriting_until = run_shell_inheriting_until_checked NONE
 
 fun run_shell_output script = run_shell_process NONE NONE script reap_with_output
 

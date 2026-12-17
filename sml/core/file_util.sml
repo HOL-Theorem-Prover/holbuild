@@ -1,6 +1,41 @@
 (* File-system helpers shared by the client's modules.  Runtime sources keep
    their own copies: they are part of the runtime identity. *)
-structure HolbuildFileUtil =
+structure HolbuildFileUtil : sig
+  val bytes_to_hex : string -> CharVector.vector
+  val checked_regular_sha256 : (unit -> 'a) -> {copy_to: string option, source: string} -> string
+  val directory_names : string -> string list
+  val ensure_dir : string -> unit
+  val ensure_parent : string -> unit
+  val entry_exists : bool -> string -> bool
+  val has_prefix : string -> string -> bool
+  val has_suffix : string -> string -> bool
+  val hash_regular : string -> string
+  val hash_regular_checked : string -> (Posix.FileSys.ST.stat -> 'a) -> 'a * string
+  val hash_regular_with_stat : string -> Posix.FileSys.ST.stat * string
+  val hex_to_bytes : string -> CharVector.vector option
+  val inline_max_bytes : int
+  val is_dir : string -> bool
+  val measure_tree : bool -> (Posix.FileSys.ST.stat -> Position.int) -> string -> Position.int
+  val missing_entry : exn -> bool
+  val modified_time : string -> Time.time
+  val open_regular : string -> TextIO.instream * Posix.FileSys.ST.stat
+  val path_exists : string -> bool
+  val read_regular_text : string -> string
+  val read_text : string -> string
+  val read_text_and_close : TextIO.instream -> string
+  val read_text_by_line : string -> string
+  val readable : string -> bool
+  val remove_file : string -> unit
+  val rename_replace : {new: string, old: string} -> unit
+  val sort_by_mtime_ascending : ('a -> Time.time) -> 'a list -> 'a list
+  val tree_bytes_with : (Posix.FileSys.ST.stat -> Position.int) -> string -> Position.int
+  val with_input : string -> (TextIO.instream -> 'a) -> 'a
+  val with_input_stream : TextIO.instream -> (TextIO.instream -> 'a) -> 'a
+  val write_text : string -> string -> unit
+  val write_text_and_close : TextIO.outstream * string -> unit
+  val write_text_atomic : string -> string -> unit
+  val write_text_atomic_using : ({new: string, old: string} -> 'a) -> string -> string -> 'a
+end =
 struct
 
 structure Path = OS.Path
@@ -263,6 +298,54 @@ fun hex_to_bytes hex =
   in
     if size hex mod 2 <> 0 then NONE
     else SOME (CharVector.tabulate (size hex div 2, byte)) handle Domain => NONE
+  end
+
+
+fun measure_tree strict count path =
+  let val st = Posix.FileSys.lstat path
+  in
+    if Posix.FileSys.ST.isLink st then 0
+    else if Posix.FileSys.ST.isDir st then
+      List.foldl (fn (child, total) => total + measure_tree strict count child)
+        (0 : Position.int) (map (fn name => Path.concat (path, name)) (directory_names path))
+    else count st
+  end
+  handle e as OS.SysErr (msg, error) =>
+    if not strict orelse missing_entry e then 0
+    else raise OS.SysErr ("could not measure cache path " ^ path ^ ": " ^ msg, error)
+
+fun tree_bytes_with count = measure_tree false count
+
+fun modified_time path = FS.modTime path handle OS.SysErr _ => Time.zeroTime
+
+fun sort_by_mtime_ascending (mtime_of : 'a -> Time.time) families =
+  let
+    fun split xs =
+      let
+        fun loop left right rest =
+          case rest of
+              [] => (left, right)
+            | [x] => (x :: left, right)
+            | x :: y :: more => loop (x :: left) (y :: right) more
+      in
+        loop [] [] xs
+      end
+    fun merge left right =
+      case (left, right) of
+          ([], _) => right
+        | (_, []) => left
+        | (x :: xs, y :: ys) =>
+            if Time.<=(mtime_of x, mtime_of y) then x :: merge xs right
+            else y :: merge left ys
+    fun sort xs =
+      case xs of
+          [] => []
+        | [_] => xs
+        | _ =>
+            let val (left, right) = split xs
+            in merge (sort left) (sort right) end
+  in
+    sort families
   end
 
 end

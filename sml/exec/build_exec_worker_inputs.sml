@@ -487,7 +487,7 @@ fun spec_proof_failure project (spec : action_spec) source_file spans {kind, log
   let
     val log = Checkpoints.current_build_log (Checkpoints.current_log_dir (Base.project_artifact_root project) (#package spec) (#logical spec))
     fun diagnose () =
-      case Base.detail_time_phase "build.remote_failure.log" (fn () => Scheduling.fetch_remote_log log log_sha256) of
+      case Base.detail_time_phase "build.remote_failure.log" (fn () => Scheduling.fetch_remote_log false log log_sha256) of
           NONE => NONE
         | SOME log =>
             SOME (Remote.remote_proof_error (spec_policy spec) (spec_action_here spec source_file) log
@@ -1397,7 +1397,7 @@ fun local_entry_manifest key =
 
 fun upload_entry_blobs remote already_served manifest =
   let
-    val local_cache = HolbuildFSCacheBackend.filesystem (Cache.cache_root ())
+    val local_cache = Cache.cache_root ()
     val source = Cache.fs_cache_source local_cache
     val destination = Cache.remote_cache_destination remote
     val stage_dir = HolbuildFSCacheBackend.blobs_dir local_cache

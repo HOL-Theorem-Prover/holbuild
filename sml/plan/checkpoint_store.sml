@@ -1,4 +1,12 @@
-structure HolbuildCheckpointStore =
+structure HolbuildCheckpointStore : sig
+  val checkpoint_file_paths : string -> string list
+  val ok_current : string -> (string * string) list -> bool
+  val ok_matches : (string -> 'a) -> string -> (string * string) list -> bool
+  val ok_path : string -> string
+  val ok_text : string -> (string * string) list -> string
+  val remove_checkpoint : string -> unit
+  val remove_checkpoint_with : (string -> unit) -> string -> unit
+end =
 struct
 
 structure FS = OS.FileSys

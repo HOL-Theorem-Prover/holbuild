@@ -1,4 +1,20 @@
-structure HolbuildRemoteCacheConfig =
+structure HolbuildRemoteCacheConfig : sig
+  exception Error of string
+  val curl_config : unit -> string option
+  val node_identity : string -> string
+  val parse_curl_config : string -> (string * string) list
+  val preferred_identities : unit -> string list
+  val prefetch_concurrency : int option ref
+  val replace_userinfo : string -> string -> string
+  val set_local_curl_config : string option -> unit
+  val set_local_url : string option -> unit
+  val set_prefetch_concurrency : int -> unit
+  val set_url : string -> unit
+  val setup_client : unit -> unit
+  val url : unit -> string option
+  val urls : string -> string list
+  val uses_libcurl : unit -> bool
+end =
 struct
 
 exception Error of string
@@ -6,8 +22,6 @@ exception Error of string
 val override_url : string option ref = ref NONE
 val local_url : string option ref = ref NONE
 val local_curl_config : string option ref = ref NONE
-(* Overrides HOLBUILD_REMOTE_CACHE_PREFERRED_URLS when set. *)
-val override_preferred : string option ref = ref NONE
 (* How many threads copy remote theory entries ahead of the build; NONE
    means max(50, 2 * jobs). *)
 val prefetch_concurrency : int option ref = ref NONE
@@ -72,14 +86,10 @@ fun env_url () =
 (* Nodes this client reaches most cheaply, such as replicas in its own data
    center; requests try them before the rest of the ring. *)
 fun preferred_identities () =
-  case (case !override_preferred of
-            SOME text => SOME text
-          | NONE => OS.Process.getEnv "HOLBUILD_REMOTE_CACHE_PREFERRED_URLS") of
+  case OS.Process.getEnv "HOLBUILD_REMOTE_CACHE_PREFERRED_URLS" of
       SOME "" => []
     | SOME text => map node_identity (urls text)
     | NONE => []
-
-fun set_preferred_urls text = override_preferred := SOME text
 
 fun configured_url () =
   if HolbuildOffline.enabled () then NONE else

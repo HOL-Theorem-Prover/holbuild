@@ -18,7 +18,11 @@ fi
 command -v strace > /dev/null || { echo "strace is required" >&2; exit 1; }
 
 tmpdir=$(make_temp_dir)
-trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
+cleanup() {
+  cleanup_pids TERM "${server_pid:-}"
+  cleanup_temp_dir "$tmpdir" "$1"
+}
+trap 'cleanup "$?"' EXIT
 mkdir -p "$tmpdir"/out/{file-util,remote-cache,blob,zstd} "$tmpdir/cache"
 
 python3 - "$SCRIPT_DIR/../../fixtures" "$tmpdir" <<'PY'
@@ -34,6 +38,8 @@ data = os.urandom(3 << 20)
 (out / "blob").write_bytes(data)
 (out / "blob.zst").write_bytes(zstd_encode(data))
 PY
+
+start_remote_cache_server "$tmpdir/upstream" "$tmpdir/server"
 
 cat > "$tmpdir/bounded-writes.sml" <<'SML'
 val root = valOf (OS.Process.getEnv "HOLBUILD_ROOT");
@@ -54,17 +60,24 @@ val _ =
     if HolbuildFileUtil.read_text output = text then ()
     else fail "shared atomic writer or chunked reader changed the text"
   end
-val _ = HolbuildRemoteCache.write_text (path "out/remote-cache/file") text
-val _ = List.app (fn name =>
-          if HolbuildBuildExecBase.read_text (path ("out/" ^ name ^ "/file")) = text then ()
-          else fail (name ^ " wrote different text"))
-        ["build-exec", "remote-cache"]
+val _ =
+  if HolbuildBuildExecBase.read_text (path "out/build-exec/file") = text then ()
+  else fail "build-exec wrote different text"
+
+val url = valOf (OS.Process.getEnv "BOUNDED_WRITES_URL")
+val _ = HolbuildRemoteCacheConfig.set_url url
+val _ = HolbuildRemoteCacheConfig.setup_client ()
+val remote = HolbuildRemoteCache.remote url
+val _ =
+  if HolbuildRemoteCache.publish_action remote {key = "bounded-write", text = text} = HolbuildCacheBackend.Published
+     andalso HolbuildRemoteCache.get_action remote "bounded-write" = SOME text then ()
+  else fail "remote-cache changed the action metadata"
 
 (* Without libcrypto, fetch_blob links a blob this size instead of copying it. *)
 val _ = if HolbuildHash.uses_libcrypto () then ()
         else (print "SKIP bounded-writes (fetch_blob copies blobs only with libcrypto)\n";
               OS.Process.exit OS.Process.success)
-val cache = HolbuildFSCacheBackend.filesystem (path "cache")
+val cache = (path "cache")
 val _ = HolbuildFSCacheBackend.ensure_layout cache
 val hash = HolbuildHash.file_sha256 (path "blob")
 val _ =
@@ -79,13 +92,13 @@ val _ =
 val _ = HolbuildZstd.decode_file {src = path "blob.zst", dst = path "out/zstd/decoded", threads = 2}
 
 val _ = List.app (fn name =>
-          if HolbuildHash.read_binary_all (path name) = HolbuildHash.read_binary_all (path "blob") then ()
+          if HolbuildHash.file_sha256 (path name) = hash then ()
           else fail (name ^ " differs from the blob"))
         ["out/blob/fetched", "out/zstd/decoded"]
 val _ = print "bounded writes wrote\n"
 SML
 
-BOUNDED_WRITES_DIR="$tmpdir" strace -f -qq -s 0 -y -e trace=write,pwrite64 -o "$tmpdir/strace.log" \
+TMPDIR="$tmpdir/out/remote-cache" BOUNDED_WRITES_URL="$remote_url" BOUNDED_WRITES_DIR="$tmpdir" strace -f -qq -s 0 -y -e trace=write,pwrite64 -o "$tmpdir/strace.log" \
   "${HOLBUILD_POLY:-poly}" < "$tmpdir/bounded-writes.sml" > "$tmpdir/check.log" 2>&1 || {
   cat "$tmpdir/check.log" >&2
   exit 1
@@ -109,6 +122,8 @@ for line in open(log):
     if not match or not match.group(2).startswith(out + "/"):
         continue
     group = match.group(2)[len(out) + 1:].split("/")[0]
+    if group == "remote-cache" and "/remote-cache-action-put-" not in match.group(2):
+        continue
     size = int(match.group(3))
     largest[group] = max(largest.get(group, 0), size)
     written[group] = written.get(group, 0) + size

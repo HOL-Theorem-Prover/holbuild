@@ -3,7 +3,7 @@ use "sml/holbuild-script.sml";
 
 structure Checked = HolbuildBuildExecSharedCheckpoints.Checked;
 structure Storage = HolbuildBuildExecCheckpointStorage;
-structure WorkerCache = HolbuildCacheMaintenance;
+structure WorkerCache = HolbuildBuildExecCacheGc;
 structure Inputs = HolbuildBuildExecWorkerInputs;
 structure Base = HolbuildBuildExecBase;
 structure Actions = HolbuildBuildExecTheoryActions;
@@ -101,7 +101,7 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
         val _ = Base.write_text (#source_file action) text
         val {boundaries, theorem_checkpoints, declaration_checkpoints, termination_diagnostics, declarations, ...} =
           LocalBuild.action_checkpoints tc policy checkpoint_root action text
-        val _ = Actions.run_theory_action (fn () => ()) (fn _ => children := !children + 1) observe NONE NONE NONE false policy
+        val _ = Actions.run_theory_action (fn () => ()) (fn _ => children := !children + 1) observe NONE NONE NONE false policy HolbuildBuildExecTheoryCache.no_action_inputs
           tc replay checkpoint_root (HolbuildBuildExecTheoryCache.toolchain_base_context tc)
           (SOME (Actions.CheckedFailedPoint point)) action {original_source = text, script_source = text}
           boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations
@@ -428,7 +428,8 @@ val _ =
       val _ = stale_writer ()
       val _ = assert "an older writer cannot replace the checked index after legacy eviction"
         (Base.read_text current = newest)
-      val _ = assert "the current collector evicts the aged index" (WorkerCache.collect_checkpoint_store cache 7 = 1)
+      val _ = WorkerCache.gc_checkpoint_store 7
+      val _ = assert "the current collector evicts the aged index" (not (Storage.path_exists index_dir))
       val fence_bytes = OS.FileSys.fileSize (index_dir ^ ".generation")
       val family_bytes = WorkerCache.retained_bytes (List.filter Storage.is_probe_family (Storage.store_families false store))
       val _ = assert "the host counts the generation fence after index eviction"

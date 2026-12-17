@@ -18,7 +18,7 @@ val transfer_ref = "blob trace " ^ transfer_hash ^ "\n";
 val transfer_blob = Cache.blob_path cache transfer_hash;
 val staged_transfer = OS.Path.concat (cache, "staged-transfer");
 val blobs_dir = Cache.blobs_dir cache;
-val rebuild_lock = HolbuildFSCacheBackend.action_lock (Cache.filesystem_cache cache) "rebuild";
+val rebuild_lock = HolbuildFSCacheBackend.action_lock cache "rebuild";
 fun write_action key text =
   Cache.with_action_publish_lock_wait cache key (fn () => Cache.write_action cache {key = key, text = text});
 
@@ -33,14 +33,14 @@ val _ = FS.setTime (staged_transfer, SOME old);
 val _ = FS.mkDir rebuild;
 val _ = FS.setTime (rebuild, SOME later);
 val _ = FS.setTime (blobs_dir, SOME old);
-val {entries, old_orphans, young_orphans = []} = HolbuildCacheMaintenance.local_cache_families cache (Time.now ());
+val {entries, old_orphans, young_orphans = []} = HolbuildCacheMaintenance.local_cache_families false cache (Time.now ());
 val families = old_orphans @ entries;
 val scan_tick = FS.modTime blobs_dir;
 val ([old_owner, old_orphan], [rebuilding]) =
   List.partition (fn family => #mtime family = old) families;
 
 val _ = write_action "rebuild" ("blob sig " ^ shared_hash ^ "\nblob dat " ^ orphan_hash ^ "\n");
-val HolbuildCacheBackend.Published = HolbuildFSCacheBackend.consume_verified_blob (Cache.filesystem_cache cache)
+val HolbuildCacheBackend.Published = HolbuildFSCacheBackend.consume_verified_blob cache
   {hash = transfer_hash, src = staged_transfer};
 val _ = List.app (fn blob => FS.setTime (blob, SOME scan_tick)) [shared, orphan];
 val _ = if HolbuildFileUtil.path_exists rebuild_lock then () else raise Fail "publisher left no lock to reclaim";
@@ -71,10 +71,10 @@ val HolbuildCacheBackend.AlreadyPresent = publish ();
 (* The publisher accepted this blob before a later inventory started. *)
 val _ = FS.setTime (Cache.blob_path cache hash, SOME old);
 val _ = FS.setTime (Cache.action_manifest cache "prior", SOME old);
-val {entries = families, ...} = HolbuildCacheMaintenance.local_cache_families cache (Time.now ());
+val {entries = families, ...} = HolbuildCacheMaintenance.local_cache_families false cache (Time.now ());
 val [prior] = List.filter (fn family => #mtime family = old) families;
 val SOME _ = #evict prior ();
-val _ = if Cache.has_blob cache hash then raise Fail "cap did not evict the reused blob" else ();
+val _ = if HolbuildFileUtil.path_exists (Cache.blob_path cache hash) then raise Fail "cap did not evict the reused blob" else ();
 fun repair missing = if missing = hash then SOME source else NONE;
 val _ = Cache.with_action_publish_lock_wait cache "next" (fn () =>
   Cache.write_action_repair cache repair {key = "next", text = text});
@@ -84,7 +84,7 @@ val _ = if Cache.verify_blob cache hash andalso Cache.get_action cache "next" = 
 val next_manifest = Cache.action_manifest cache "next";
 val tick = FS.modTime next_manifest;
 val scan_start = Time.+ (tick, Time.fromMilliseconds 500);
-val {entries = families, ...} = HolbuildCacheMaintenance.local_cache_families cache scan_start;
+val {entries = families, ...} = HolbuildCacheMaintenance.local_cache_families false cache scan_start;
 val [racy] = List.filter (fn family => #mtime family = tick) families;
 val _ =
   if Option.isSome (#evict racy ()) orelse not (HolbuildFileUtil.path_exists next_manifest)

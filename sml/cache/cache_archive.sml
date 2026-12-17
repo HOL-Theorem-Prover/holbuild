@@ -1,4 +1,23 @@
-structure HolbuildCacheArchive =
+structure HolbuildCacheArchive : sig
+  type export_entry =
+     {key: string, logical: string, package: string, root: bool, source_path: string}
+  type metadata =
+     {created_at: string option,
+       hol_repo: string option,
+       hol_rev: string option, source_repo: string option, source_rev: string option}
+  exception Error of string
+  val create_export :
+     {archive_path: string,
+       entries: export_entry list,
+       metadata: metadata, source: HolbuildCacheTransfer.source, targets: string list} -> unit
+  val format : string
+  val fs_destination : HolbuildFSCacheBackend.t -> HolbuildCacheTransfer.destination
+  val fs_source : HolbuildFSCacheBackend.t -> HolbuildCacheTransfer.source
+  val with_entries :
+     {archive_path: string,
+       f: {keys: string list, source: HolbuildCacheTransfer.source} -> 'a, stage_parent: string}
+       -> 'a
+end =
 struct
 
 structure Path = OS.Path
@@ -205,7 +224,7 @@ fun stage_cache stage_dir {source, entries, targets, metadata} =
   let
     val keys = unique_strings (map entry_key entries)
     val payload = Path.concat(stage_dir, payload_dir)
-    val cache = HolbuildFSCacheBackend.filesystem payload
+    val cache = payload
   in
     ensure_dir payload;
     HolbuildFSCacheBackend.ensure_layout cache;
@@ -265,7 +284,7 @@ fun with_entries {archive_path, stage_parent, f} =
     val _ = if null members then raise Error ("archive has no cache payload: " ^ archive_path) else ()
     val stage_dir = make_stage_dir stage_parent
     val payload = Path.concat(stage_dir, payload_dir)
-    val cache = HolbuildFSCacheBackend.filesystem payload
+    val cache = payload
     fun cleanup () = remove_tree stage_dir handle _ => ()
   in
     (tar_operation (fn () => HolbuildTar.extract_members

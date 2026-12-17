@@ -29,7 +29,28 @@ fun node_dir node =
   dir ^ (if node = one then "/one" else if node = two then "/two" else if node = three then "/three" else "/four");
 fun control node name = node_dir node ^ "/control/" ^ name;
 fun stored node kind digest = node_dir node ^ "/store/" ^ kind ^ "/" ^ digest;
-fun put node name text = RC.write_text (control node name) text;
+fun write path text = (HolbuildFileUtil.ensure_parent path; HolbuildFileUtil.write_text path text);
+fun action_nodes cache key =
+  let val suffix = "/ac/" ^ RC.remote_action_key key
+  in map (fn url => String.substring (url, 0, size url - size suffix)) (RC.action_urls cache key) end;
+fun cas_nodes urls digest =
+  let
+    fun scored url = (HolbuildHash.string_sha256 (url ^ ":" ^ digest), url)
+    fun compare ((a, _), (b, _)) = String.compare (b, a)
+  in map #2 (Redblackset.listItems (Redblackset.fromList compare (map scored urls))) end;
+fun metadata manifest blobs =
+  let val fixture = RC.remote one
+      val _ = List.app (RC.remember_blob fixture) blobs
+  in RC.action_metadata fixture "test fixture" manifest end;
+fun stored_manifest path =
+  let
+    val marker = "manifest-text-v1\n"
+    val (_, tail) = Substring.position marker (Substring.full (HolbuildFileUtil.read_text path))
+  in
+    if Substring.isEmpty tail then raise Fail ("missing manifest in " ^ path)
+    else Substring.string (Substring.triml (size marker) tail)
+  end;
+fun put node name text = write (control node name) text;
 fun clear node name = HolbuildFileUtil.remove_file (control node name);
 val src = dir ^ "/source";
 val dst = dir ^ "/download";
@@ -40,30 +61,27 @@ fun publish remote digest = RC.put_blob remote {hash = digest, src = src};
 val vectors = String.tokens (fn c => c = #"\n") (HolbuildFileUtil.read_text (dir ^ "/vectors"));
 fun check_vector line =
   let
-    val [digest, primary, backup] = String.tokens Char.isSpace line
-    val _ = assert "SML/Python ranking agrees" (RC.ranked_urls cache digest = [primary, backup])
+    val [text, digest, primary, backup, ac_primary, ac_backup] = String.tokens Char.isSpace line
+    val _ = assert "SML/Python action ranking agrees" (action_nodes cache digest = [ac_primary, ac_backup])
     val _ = assert "credentials do not change rankings"
-      (RC.ranked_urls auth_cache digest = map authenticated [primary, backup])
-    val _ = assert "order independent" (RC.ranked_urls reversed digest = [primary, backup])
-    val _ = RC.write_text src digest
-    (* curl PUT takes arbitrary digest paths; publish a real digest below. *)
-    val _ = assert "CAS primary PUT"
-      (RC.curl_put_urls [] {urls = RC.cas_urls cache digest, src = src} = CB.Published)
+      (action_nodes auth_cache digest = map authenticated [ac_primary, ac_backup])
+    val _ = assert "order independent" (action_nodes reversed digest = [ac_primary, ac_backup])
+    val _ = write src text
+    val _ = assert "CAS primary PUT" (publish cache digest = CB.Published)
     val _ = assert "CAS sharding" (HolbuildFileUtil.path_exists (stored primary "cas" digest) andalso
                                   not (HolbuildFileUtil.path_exists (stored backup "cas" digest)))
-    val _ = assert "AC primary PUT"
-      (RC.publish_action_metadata cache digest (RC.metadata_text digest []) = CB.Published)
+    val _ = assert "AC primary PUT" (RC.publish_action cache {key = digest, text = digest} = CB.Published)
     val ac = RC.remote_action_key digest
-    val owner = hd (RC.ranked_urls cache ac)
-    val _ = assert "AC sharding" (HolbuildFileUtil.path_exists (stored owner "ac" ac))
+    val _ = assert "AC sharding" (HolbuildFileUtil.path_exists (stored ac_primary "ac" ac) andalso
+                                 not (HolbuildFileUtil.path_exists (stored ac_backup "ac" ac)))
   in () end;
 val _ = List.app check_vector vectors;
 
 val text = "ring payload";
 val digest = HolbuildHash.string_sha256 text;
-val [primary, backup] = RC.ranked_urls cache digest;
-val _ = RC.write_text src text;
-val _ = RC.write_text (stored backup "cas" digest) text;
+val [primary, backup] = cas_nodes [one, two] digest;
+val _ = write src text;
+val _ = write (stored backup "cas" digest) text;
 val _ = put backup "authorization" "Basic dXNlcjpwYXNz";
 val _ = assert "request keeps inline credentials" (RC.required (fn () => fetch auth_cache digest) = CB.Hit);
 val _ = clear backup "authorization";
@@ -86,16 +104,16 @@ val _ = put backup "refresh-checks" "";
 val _ = HolbuildFileUtil.remove_file (stored backup "cas" digest);
 val _ = assert "a probe's marked 404 past a failed check" (RC.blob_probe cache digest = RC.BlobMissing);
 val _ = clear primary ("cas-head-status-" ^ digest);
-val _ = RC.write_text (stored primary "cas" digest) text;
+val _ = write (stored primary "cas" digest) text;
 val _ = assert "a probe's 200" (RC.blob_probe cache digest = RC.BlobPresent);
 val _ = HolbuildFileUtil.remove_file (stored primary "cas" digest);
-val _ = RC.write_text (stored backup "cas" digest) text;
+val _ = write (stored backup "cas" digest) text;
 val _ = clear primary "refresh-checks";
 val _ = clear backup "refresh-checks";
 val key = "handoff-action";
 val ac = RC.remote_action_key key;
-val [ac_primary, ac_backup] = RC.ranked_urls cache ac;
-val _ = RC.write_text (stored ac_backup "ac" ac) (RC.metadata_text text []);
+val [ac_primary, ac_backup] = action_nodes cache key;
+val _ = write (stored ac_backup "ac" ac) (metadata text []);
 val _ = assert "AC GET 404 handoff" (RC.required (fn () => RC.get_action cache key) = SOME text);
 fun transient_case code =
   (put primary "get-status" code;
@@ -107,7 +125,7 @@ fun transient_case code =
    clear primary "get-status"; clear primary "head-status"; clear primary "cas-put-status";
    put ac_primary "get-status" code; put ac_primary "ac-put-status" code;
    assert "AC GET transient fallback" (RC.get_action cache key = SOME text);
-   assert "AC PUT transient fallback" (RC.publish_action_metadata cache key (RC.metadata_text text []) = CB.Published);
+   assert "AC PUT transient fallback" (RC.publish_action cache {key = key, text = text} = CB.Published);
    clear ac_primary "get-status"; clear ac_primary "ac-put-status");
 val _ = List.app transient_case ["503", "429"];
 val _ = put primary "get-status" "401";
@@ -152,9 +170,9 @@ val degraded = RC.remote (down ^ "," ^ one);
 fun down_digest i =
   let val text = "down " ^ Int.toString i
       val hash = HolbuildHash.string_sha256 text
-  in if hd (RC.ranked_urls degraded hash) = down then (text, hash) else down_digest (i + 1) end;
+  in if hd (cas_nodes [down, one] hash) = down then (text, hash) else down_digest (i + 1) end;
 val (down_text, down_hash) = down_digest 0;
-val _ = RC.write_text src down_text;
+val _ = write src down_text;
 (* More than three successful failovers must not trip the transport breaker. *)
 val _ = List.app (fn _ => assert "PUT down-primary fallback" (publish degraded down_hash = CB.Published)) [1,2,3,4];
 val _ = assert "GET down-primary fallback" (fetch degraded down_hash = CB.Hit andalso HolbuildFileUtil.read_text dst = down_text);
@@ -164,16 +182,28 @@ val _ = assert "healthy backup keeps ring enabled" (not (RC.disabled ()));
 val replicas = RC.remote (one ^ "," ^ two ^ "," ^ three);
 val theory_key = "replica-timeout-contract";
 val theory_ac = RC.remote_action_key theory_key;
-val [first, second, third] = RC.ranked_urls replicas theory_ac;
+val [first, second, third] = action_nodes replicas theory_key;
 fun theory_manifest timeout =
   String.concatWith "\n"
     ["holbuild-cache-action-v4", "input_key=" ^ theory_key, "kind=theory",
      "proof-timeout=" ^ timeout, "load-metadata-v1",
      "blob sig " ^ digest, "blob sml " ^ digest, "blob dat " ^ digest, ""];
 val blob = {sha256 = digest, size = Int.toString (size text)};
-fun seed node manifest = RC.write_text (stored node "ac" theory_ac) (RC.metadata_text manifest [blob]);
-fun manifest_at node = #manifest (RC.metadata_manifest (HolbuildFileUtil.read_text (stored node "ac" theory_ac)));
+fun seed node manifest = write (stored node "ac" theory_ac) (metadata manifest [blob]);
+fun manifest_at node = stored_manifest (stored node "ac" theory_ac);
 fun timed manifest = HolbuildBuildExecTheoryCache.manifest_timeout_satisfies false (SOME 10.0) manifest;
+val malformed_metadata = "incomplete action metadata";
+val _ = write (stored first "ac" theory_ac) malformed_metadata;
+val _ = seed second (theory_manifest "10.0");
+val _ = assert "malformed metadata does not hide a usable replica"
+  (RC.get_action_using timed replicas theory_key = SOME (theory_manifest "10.0"));
+val revalidation_log = control first "no-cache-gets";
+val _ = HolbuildFileUtil.remove_file revalidation_log;
+val _ = assert "persistent malformed metadata is a miss"
+  (RC.get_action_using timed (RC.remote first) theory_key = NONE);
+val _ = assert "persistent malformed metadata is revalidated once"
+  (HolbuildFileUtil.path_exists revalidation_log andalso
+   HolbuildFileUtil.read_text revalidation_log = theory_ac ^ "\n");
 val _ = seed first (theory_manifest "none");
 val _ = seed second (theory_manifest "none");
 val _ = seed third (theory_manifest "10.0");
@@ -194,7 +224,7 @@ fun requests node =
   String.tokens (fn c => c = #"\n") (HolbuildFileUtil.read_text (node_dir node ^ "/state/requests.log"));
 fun asked_during f =
   let
-    val nodes = RC.ranked_urls quad theory_ac
+    val nodes = action_nodes quad theory_key
     val before = map (length o requests) nodes
     val result = f ()
   in
@@ -204,7 +234,7 @@ fun asked_during f =
                                      | _ => NONE)
                        (List.drop (requests node, n))) (nodes, before))
   end;
-val [q1, _, q3, q4] = RC.ranked_urls quad theory_ac;
+val [q1, _, q3, q4] = action_nodes quad theory_key;
 fun required f = RC.required f;
 (* An optional read ends at the first plain 404: every node serves what the
    shared backing store holds, so it misses only an entry another node took
@@ -228,26 +258,26 @@ val _ = HolbuildFileUtil.remove_file (stored q1 "ac" theory_ac);
 (* A client restoring what a remote batch reported done reads it as
    required, on whichever thread copies it. *)
 val local_root = dir ^ "/local-cache";
-val _ = List.app (fn node => RC.write_text (stored node "cas" digest) text) (RC.ranked_urls quad digest);
+val _ = List.app (fn node => write (stored node "cas" digest) text) (cas_nodes [one, two, three, four] digest);
 fun copy () = HolbuildBuildExecTheoryCache.copy_remote_cache_entry local_root (RC.base_url quad) theory_key;
 val _ = assert "a client reads a key no batch reported done as optional"
   (asked_during copy = (false, [["GET"], [], [], []]));
 (* The blobs a found entry names are read as required, as the entry can
    reach the store before them. *)
 val _ = seed q1 (theory_manifest "10.0");
-val _ = List.app (fn node => HolbuildFileUtil.remove_file (stored node "cas" digest)) (List.take (RC.ranked_urls quad digest, 3));
+val _ = List.app (fn node => HolbuildFileUtil.remove_file (stored node "cas" digest)) (List.take (cas_nodes [one, two, three, four] digest, 3));
 val _ = assert "a client restores an entry whose blob only the last node holds"
   (HolbuildBuildExecTheoryCache.copy_remote_cache_entry (dir ^ "/local-cache-2") (RC.base_url quad) theory_key andalso
    HolbuildCache.get_action (dir ^ "/local-cache-2") theory_key = SOME (theory_manifest "10.0"));
 val _ = HolbuildFileUtil.remove_file (stored q1 "ac" theory_ac);
-val _ = List.app (fn node => RC.write_text (stored node "cas" digest) text) (RC.ranked_urls quad digest);
+val _ = List.app (fn node => write (stored node "cas" digest) text) (cas_nodes [one, two, three, four] digest);
 val _ = HolbuildBuildExecTheoryCache.expect_remote_entry theory_key;
 val _ = assert "a client reads a key a batch reported done as required"
   (#1 (asked_during copy) andalso
    HolbuildCache.get_action local_root theory_key = SOME (theory_manifest "10.0"));
 (* A shared-checkpoint blob is read as required: the manifest naming it can
    reach the store before the blob does. *)
-val blob_nodes = RC.ranked_urls quad digest;
+val blob_nodes = cas_nodes [one, two, three, four] digest;
 val _ = List.app (fn node => HolbuildFileUtil.remove_file (stored node "cas" digest)) (List.take (blob_nodes, 3));
 val placed = dir ^ "/placed-blob";
 val _ = HolbuildBuildExecSharedCheckpoints.place_shared_blob quad (dir ^ "/shared-store") "family"
@@ -270,26 +300,29 @@ val _ = assert "a probe's 503 does not hide a later hit"
 val _ = clear q3 "head-status";
 val _ = HolbuildFileUtil.remove_file (stored q4 "ac" theory_ac);
 
+val setenv = Foreign.buildCall3 (Foreign.getSymbol (Foreign.loadExecutable ()) "setenv",
+                                (Foreign.cString, Foreign.cString, Foreign.cInt), Foreign.cInt);
+fun prefer urls = assert "set preferred URLs" (setenv ("HOLBUILD_REMOTE_CACHE_PREFERRED_URLS", urls, 1) = 0);
 (* A preferred node takes writes and is read first; the rest keep rendezvous order. *)
-val _ = HolbuildRemoteCacheConfig.set_preferred_urls (authenticated third);
+val _ = prefer (authenticated third);
 val _ = assert "preferred node ranks first"
-  (RC.ranked_urls replicas theory_ac = [third, first, second]);
+  (action_nodes replicas theory_key = [third, first, second]);
 val preferred_text = "written near";
 val preferred_hash = HolbuildHash.string_sha256 preferred_text;
-val _ = RC.write_text src preferred_text;
+val _ = write src preferred_text;
 val _ = assert "PUT goes to the preferred node"
   (publish replicas preferred_hash = CB.Published andalso
    HolbuildFileUtil.path_exists (stored third "cas" preferred_hash) andalso
    not (HolbuildFileUtil.path_exists (stored first "cas" preferred_hash)) andalso
    not (HolbuildFileUtil.path_exists (stored second "cas" preferred_hash)));
-val _ = HolbuildRemoteCacheConfig.set_preferred_urls (authenticated first ^ "," ^ authenticated second);
+val _ = prefer (authenticated first ^ "," ^ authenticated second);
 val _ = assert "an optional reader preferring other nodes misses a fresh write"
   (fetch replicas preferred_hash = CB.Miss);
 val _ = assert "a required reader preferring other nodes still finds it"
   (RC.required (fn () => fetch replicas preferred_hash) = CB.Hit andalso HolbuildFileUtil.read_text dst = preferred_text);
-val _ = HolbuildRemoteCacheConfig.set_preferred_urls "";
+val _ = prefer "";
 val _ = assert "no preference keeps rendezvous order"
-  (RC.ranked_urls replicas theory_ac = [first, second, third]);
+  (action_nodes replicas theory_key = [first, second, third]);
 
 val _ = seed first (theory_manifest "10.0");
 val _ = seed second (theory_manifest "none");
@@ -366,14 +399,14 @@ val _ = HolbuildFileUtil.remove_file (stored second "ac" theory_ac);
 val index_key = "replica-checkpoint-index";
 val index_ac = RC.remote_action_key index_key;
 fun index_text n = "holbuild-shared-checkpoint-index-v1\ncheckpoint=" ^ Int.toString n ^ "\n";
-fun index_at node = #manifest (RC.metadata_manifest (HolbuildFileUtil.read_text (stored node "ac" index_ac)));
-fun seed_index node text = RC.write_text (stored node "ac" index_ac) (RC.metadata_text text []);
+fun index_at node = stored_manifest (stored node "ac" index_ac);
+fun seed_index node text = write (stored node "ac" index_ac) (metadata text []);
 val _ = List.app (fn node => seed_index node (index_text 1)) [first, second, third];
 val _ = assert "replace everywhere publishes"
   (RC.replace_action_everywhere replicas {key = index_key, text = index_text 2} = CB.Published);
 val _ = assert "replace everywhere refreshes every node"
   (List.all (fn node => index_at node = index_text 2) [first, second, third]);
-val [index_first, index_second, index_third] = RC.ranked_urls replicas index_ac;
+val [index_first, index_second, index_third] = action_nodes replicas index_key;
 val _ = put index_third "ac-put-status" "503";
 val _ = assert "a failed replica write does not fail the publication"
   (RC.replace_action_everywhere replicas {key = index_key, text = index_text 3} = CB.Published);
@@ -394,7 +427,7 @@ val _ = assert ("a stalled replica held the refresh " ^ LargeInt.toString hold_s
 val dead = RC.remote (one ^ ",http://127.0.0.1:1,http://127.0.0.1:2,http://127.0.0.1:3");
 fun dead_key n =
   let val key = "replica-dead-" ^ Int.toString n
-  in if hd (RC.ranked_urls dead (RC.remote_action_key key)) = one then key else dead_key (n + 1) end;
+  in if hd (action_nodes dead key) = one then key else dead_key (n + 1) end;
 val _ = assert "unanswered replica writes do not fail the publication"
   (RC.replace_action_everywhere dead {key = dead_key 0, text = index_text 5} = CB.Published);
 val _ = assert "unanswered replica writes do not trip the breaker" (not (RC.tripped ()));
@@ -410,9 +443,9 @@ val _ = assert "a plain replacement writes one node"
   (length (List.filter (fn node => index_at node = index_text 4) [first, second, third]) = 1);
 
 val _ = HolbuildRemoteCacheConfig.set_url one;
-val _ = RC.write_text (stored one "cas" digest) text;
+val _ = write (stored one "cas" digest) text;
 val _ = seed one (theory_manifest "10.0");
-val broken_action = RC.metadata_text (other_dat_manifest "10.0")
+val broken_action = metadata (other_dat_manifest "10.0")
   [blob, {sha256 = other_dat, size = Int.toString (size other_dat_text)}];
 fun hydrate_case name run expected revalidations =
   let
@@ -431,7 +464,7 @@ fun hydrate_case name run expected revalidations =
 val _ = hydrate_case "normal-hit" (fn f => f ()) true "";
 val _ = put one ("ac-stale-" ^ theory_ac) broken_action;
 val _ = hydrate_case "stale-manifest" (fn f => f ()) true (theory_ac ^ "\n");
-val _ = RC.write_text (stored one "ac" theory_ac) broken_action;
+val _ = write (stored one "ac" theory_ac) broken_action;
 val _ = hydrate_case "blob-still-missing" (fn f => f ()) false (theory_ac ^ "\n");
 val _ = hydrate_case "already-revalidating" RC.revalidating false (theory_ac ^ "\n");
 
@@ -442,26 +475,26 @@ val heap_manifest = String.concat
   "blob=" ^ hd heap_refs ^ " file duplicate.pmo\n";
 val _ = assert "heap blobs keep first occurrence order"
   (HolbuildCacheTransfer.unique_blobs heap_manifest = heap_refs);
-val heap_metadata = RC.metadata_text heap_manifest
+val heap_metadata = metadata heap_manifest
   (map (fn hash => {sha256 = hash, size = "1"}) heap_refs);
 val heap_ac = RC.remote_action_key heap_key;
-val _ = RC.write_text (stored one "ac" heap_ac) heap_metadata;
+val _ = write (stored one "ac" heap_ac) heap_metadata;
 val heap_cache = RC.remote one;
 val _ = assert "read an action wrapper with thousands of module records"
   (RC.get_action heap_cache heap_key = SOME heap_manifest andalso RC.has_blob heap_cache (List.last heap_refs));
-val _ = RC.write_text (stored one "ac" heap_ac) (heap_metadata ^ "stale");
+val _ = write (stored one "ac" heap_ac) (heap_metadata ^ "stale");
 val _ = assert "reject a corrupt action wrapper" (RC.get_action heap_cache heap_key = NONE);
 
 val listed = "listed restore payload";
 val listed_hash = HolbuildHash.string_sha256 listed;
-val _ = RC.write_text (stored one "cas" listed_hash) listed;
-val _ = RC.remember_blob heap_cache {sha256 = listed_hash, size = Int.toString RC.large_blob_bytes};
+val _ = write (stored one "cas" listed_hash) listed;
+val _ = RC.remember_blob heap_cache {sha256 = listed_hash, size = "67108864"};
 fun fetch_listed () = RC.fetch_blob heap_cache {hash = listed_hash, dst = dst};
 fun corrupt what (CB.Corrupt message) = String.isSubstring what message | corrupt _ _ = false;
 val _ = assert "listed restore checks the decoded size" (corrupt "size mismatch" (fetch_listed ()));
 val _ = RC.remember_blob heap_cache {sha256 = listed_hash, size = Int.toString (size listed)};
 val _ = assert "listed restore returns decoded content" (fetch_listed () = CB.Hit andalso HolbuildFileUtil.read_text dst = listed);
-val _ = RC.write_text (stored one "cas" listed_hash) (CharVector.map (fn _ => #"x") listed);
+val _ = write (stored one "cas" listed_hash) (CharVector.map (fn _ => #"x") listed);
 val _ = assert "listed restore checks the decoded digest" (corrupt "SHA256 mismatch" (fetch_listed ()));
 
 val _ =
@@ -477,7 +510,7 @@ val _ =
          HolbuildHash.file_sha256 dst = hash)
     end
   else ();
-val _ = RC.write_text src text;
+val _ = write src text;
 val _ = put primary "cas-put-status" "503";
 val _ = put backup "cas-put-status" "405";
 val _ = assert "a read-only member does not hide a writable member's temporary outage"
@@ -488,12 +521,12 @@ val _ = put primary "cas-put-status" "405";
 val _ = HolbuildFileUtil.remove_file (stored backup "cas" digest);
 val _ = assert "a read-only primary hands off publication to its backup"
   (publish cache digest = CB.Published andalso HolbuildFileUtil.path_exists (stored backup "cas" digest));
-val _ = RC.write_text (stored primary "cas" digest) text;
+val _ = write (stored primary "cas" digest) text;
 val _ = assert "read-only primary still serves GET and HEAD"
   (fetch (RC.remote primary) digest = CB.Hit andalso RC.blob_confirmed (RC.remote primary) digest);
 
 val actions = RC.remote (four ^ "," ^ three);
-val _ = HolbuildRemoteCacheConfig.set_preferred_urls four;
+val _ = prefer four;
 val _ = RC.remember_blob actions blob;
 val _ = seed four (theory_manifest "none");
 val _ = seed three (theory_manifest "2.5");
@@ -503,16 +536,15 @@ val _ = assert "a refused theory update preserves the backup's stronger entry"
           {key = theory_key, text = theory_manifest "10.0"} of
         CB.Conflict detail => String.isSubstring "HTTP 405" detail
       | _ => false) andalso manifest_at three = theory_manifest "2.5");
-val _ = HolbuildRemoteCacheConfig.set_preferred_urls "";
-val metadata = RC.metadata_text text [];
+val _ = prefer "";
 val probe = RC.remote (authenticated three);
 val _ = assert "an AC write can succeed before any CAS write"
-  (RC.publish_action_metadata probe key metadata = CB.Published);
+  (RC.publish_action probe {key = key, text = text} = CB.Published);
 val _ = put three "cas-put-status" "403";
 val _ = RC.fail_closed := false;
 val _ = RC.probe_write_access probe (Time.+ (Time.now (), Time.fromSeconds 10));
 val _ = assert "an AC success does not suppress the CAS write-access probe" (RC.read_only probe);
-val _ = HolbuildRemoteCacheConfig.set_preferred_urls four;
+val _ = prefer four;
 val backup_action = stored three "ac" theory_ac;
 val backup_bytes = HolbuildFileUtil.read_text backup_action;
 fun traffic node = OS.FileSys.fileSize (node_dir node ^ "/state/requests.log");
@@ -523,7 +555,7 @@ fun unanswered () =
 val _ = unanswered ();
 val _ = unanswered ();
 val _ = assert "a remembered action refusal sends no PUT and leaves the backup intact"
-  ((case RC.publish_action_metadata actions theory_key metadata of
+  ((case RC.publish_action actions {key = theory_key, text = text} of
         CB.Conflict detail => String.isSubstring "HTTP 405" detail
       | _ => false) andalso (traffic four, traffic three) = before_put andalso
    HolbuildFileUtil.read_text backup_action = backup_bytes);

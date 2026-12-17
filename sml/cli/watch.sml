@@ -1,4 +1,15 @@
-structure HolbuildWatch =
+structure HolbuildWatch : sig
+  type watch_set = {input_files: string list, manifest_dirs: string list, paths: string list}
+  exception Error of string
+  val ensure_inotifywait : unit -> unit
+  val snapshot : watch_set -> (string * string) list
+  val wait_for_change : watch_set -> unit
+  val watch_paths_with :
+     HolbuildProject.resolution ->
+       HolbuildProject.t ->
+         HolbuildSourceIndex.source list ->
+           {input_files: string list, manifest_dirs: string list, paths: string list}
+end =
 struct
 
 structure Path = OS.Path

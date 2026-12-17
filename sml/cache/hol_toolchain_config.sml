@@ -1,4 +1,17 @@
-structure HolbuildHolToolchainConfig =
+structure HolbuildHolToolchainConfig : sig
+  datatype kernel_variant = StandardKernel | TracingKernel
+  type sequence
+  type t = {kernel_variant: kernel_variant, no_helpdocs: bool, sequence: sequence}
+  val build_args_text : t -> string
+  val config : 'a -> {kernel_variant: 'a, no_helpdocs: bool, sequence: sequence}
+  val default : {kernel_variant: kernel_variant, no_helpdocs: bool, sequence: sequence}
+  val full_build_args_text : t -> string
+  val kernel_variant_name : kernel_variant -> string
+  val kernel_variant_tracing : kernel_variant -> bool
+  val key_material_fields : t -> string list
+  val required_sequence_file : t -> string option
+  val sequence_file : sequence -> string
+end =
 struct
 
 datatype sequence = UptoHol

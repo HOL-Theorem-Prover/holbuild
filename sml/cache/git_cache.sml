@@ -1,4 +1,19 @@
-structure HolbuildGitCache =
+structure HolbuildGitCache : sig
+  datatype gc_outcome = GcBusy | GcKept | GcRemoved
+  exception Error of string
+  val checkout_keys : unit -> string list
+  val checkout_path : {git: string, rev: string} -> string
+  val checkout_trash : unit -> string list
+  val ensure_dir : string -> unit
+  val gc_checkout : Time.time -> string -> gc_outcome
+  val materialize :
+     {artifact_root: string, git: string, name: string, rev: string, shared: bool} -> string
+  val remove_if_exists : string -> unit
+  val remove_tree : string -> unit
+  val trim : string -> string
+  val validate_rev : string -> unit
+  val with_lock : string -> (unit -> 'a) -> 'a
+end =
 struct
 
 structure Path = OS.Path

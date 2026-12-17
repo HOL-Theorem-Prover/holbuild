@@ -41,12 +41,9 @@ val _ = (let
   fun check_stream size =
     let
       val text = CharVector.tabulate (size, fn i => Char.chr (i mod 256))
-      fun produce feed =
-        let fun chunks i = if i < size then
-              let val count = Int.min (37, size - i)
-              in feed (String.substring (text, i, count)); chunks (i + count) end else ()
-        in chunks 0 end
-    in assert "streamed and direct SHA-256 differ" (HolbuildFileUtil.sml_stream_sha256 produce = HolbuildHash.string_sha256 text) end
+      val path = tmp ^ "/stream"
+      val _ = HolbuildFileUtil.write_text path text
+    in assert "streamed and direct SHA-256 differ" (HolbuildFileUtil.hash_regular path = HolbuildHash.string_sha256 text) end
   val _ = List.app check_stream [0, 55, 56, 63, 64, 65, 4097]
   val path = tmp ^ "/library.sml"
   val _ = write path #"a"

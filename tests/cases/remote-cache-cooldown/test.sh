@@ -11,12 +11,33 @@ trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 cat > "$tmpdir/test.sml" <<'SML'
 val root = valOf (OS.Process.getEnv "HOLBUILD_ROOT");
 val _ = OS.FileSys.chDir root;
-use "sml/holbuild-script.sml";
+use "tests/lib/remote-cache-prerequisites.sml";
 
 (* Advance the clock without sleeping or changing the production cooldown.
    It starts at the real time, which HolbuildHttp's own clock reads. *)
 val clock = ref (Time.now ());
 structure Time = struct open Time fun now () = !clock end;
+val requests = ref 0;
+val response = ref (fn () => HolbuildHttp.Response 404);
+exception RequestError;
+fun mock_head () = (requests := !requests + 1; (!response) ());
+val put_failure = ref false;
+structure HolbuildHttp =
+struct
+  open HolbuildHttp
+  fun head _ = mock_head ()
+  fun put _ = raise IO.Io {name = "stub", function = "open", cause = RequestError}
+end;
+structure HolbuildSpawn =
+struct
+  open HolbuildSpawn
+  fun run {program = "curl", ...} =
+        if !put_failure then {status = Posix.Process.W_EXITSTATUS 0w26, output = ""}
+        else (case mock_head () of
+                HolbuildHttp.Response code => {status = Posix.Process.W_EXITED, output = Int.toString code}
+              | HolbuildHttp.Failed _ => {status = Posix.Process.W_EXITSTATUS 0w7, output = ""})
+    | run request = HolbuildSpawn.run request
+end;
 structure HolbuildRemoteCacheConfig = struct
   open HolbuildRemoteCacheConfig
   fun uses_libcurl () = OS.Process.getEnv "HOLBUILD_TEST_COOLDOWN_TRANSPORT" = SOME "libcurl"
@@ -26,9 +47,13 @@ use "sml/cache/remote_cache.sml";
 fun assert message condition = if condition then () else raise Fail message;
 fun advance seconds = clock := Time.+ (!clock, Time.fromSeconds seconds);
 val remote = HolbuildRemoteCache.remote "http://stub";
-val requests = ref 0;
-fun request result () = (requests := !requests + 1; result);
-fun send result = HolbuildRemoteCache.send "GET" "stub" "" (request result);
+fun send result =
+  let
+    val answered = ref false
+    val _ = response := (fn () => (answered := true; result))
+    val present = HolbuildRemoteCache.blob_confirmed remote "test"
+    val _ = assert "only a 200 confirms the blob" (present = (!answered andalso result = HolbuildHttp.Response 200))
+  in if !answered then SOME result else NONE end;
 val failed = HolbuildHttp.Failed "stub connection refused";
 val missing = HolbuildHttp.Response 404;
 val _ = send failed;
@@ -54,8 +79,9 @@ fun gated_request result () =
    result);
 fun start_gated result =
   (started := false; released := false; done := false;
+   response := gated_request result;
    ignore (Thread.fork (fn () =>
-     (ignore (HolbuildRemoteCache.send "GET" "stub" "" (gated_request result));
+     (ignore (HolbuildRemoteCache.blob_confirmed remote "test");
       Mutex.lock mutex;
       done := true;
       ConditionVar.broadcast changed;
@@ -88,9 +114,9 @@ val before_burst = !requests;
 val remaining = ref 32;
 val unexpected = ref false;
 val _ = List.tabulate (32, fn _ => Thread.fork (fn () =>
-  let val result = send missing in
+  let val present = HolbuildRemoteCache.blob_confirmed remote "test" in
     Mutex.lock mutex;
-    if result = NONE then () else unexpected := true;
+    if present then unexpected := true else ();
     remaining := !remaining - 1;
     ConditionVar.broadcast changed;
     Mutex.unlock mutex
@@ -125,21 +151,20 @@ val _ = send failed;
 val _ = send failed;
 val _ = send failed;
 val _ = advance 60;
-exception RequestError;
-val _ = ((ignore (HolbuildRemoteCache.send "GET" "stub" "" (fn () => raise RequestError));
-          raise Fail "request exception was lost") handle RequestError => ());
+val _ = response := (fn () => raise RequestError);
+val _ = assert "a failed HEAD cannot confirm the blob" (not (HolbuildRemoteCache.blob_confirmed remote "test"));
 val _ = assert "exception starts cooldown" (send missing = NONE);
 val _ = advance 60;
 val _ = assert "probe recovers after exception" (send missing = SOME missing);
 
 val _ = List.tabulate (3, fn _ => send failed);
 val _ = advance 60;
-val absent = OS.FileSys.tmpName ();
-val _ = HolbuildFileUtil.remove_file absent;
-val _ = assert "a PUT without an input file fails locally"
-  (case HolbuildRemoteCache.curl_put_urls [] {urls = ["http://stub/cas/missing"], src = absent} of
-        HolbuildCacheBackend.Conflict detail => String.isSubstring "could not open" detail
+val _ = put_failure := true;
+val _ = assert "a PUT that cannot open its input fails locally"
+  (case HolbuildRemoteCache.publish_action remote {key = "test", text = ""} of
+        HolbuildCacheBackend.Conflict _ => true
       | _ => false);
+val _ = put_failure := false;
 val _ = assert "a local PUT exception leaves recovery available" (send missing = SOME missing);
 val _ = print "remote cache cooldown passed\n";
 SML

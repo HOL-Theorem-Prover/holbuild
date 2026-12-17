@@ -19,7 +19,7 @@ touch -d '10 days ago' "$cache/blobs/$hash"
 
 HOLBUILD_ROOT=${HOLBUILD_ROOT:-$(cd "$SCRIPT_DIR/../../.." && pwd)} \
 HOLBUILD_CACHE="$cache" BLOB_HASH="$hash" BLOB_SRC="$tmpdir/output" \
-  poly --script "$SCRIPT_DIR/race.sml" > "$tmpdir/race.log" 2>&1 ||
+  timeout 60 poly --script "$SCRIPT_DIR/race.sml" > "$tmpdir/race.log" 2>&1 ||
   { cat "$tmpdir/race.log" >&2; exit 1; }
 require_grep "blob-kept" "$tmpdir/race.log"
 require_grep "touched-blob-kept" "$tmpdir/race.log"

@@ -416,16 +416,16 @@ fun tree_digest dir =
    this run or are read only to run a build.  Poly stamps every save, so
    equal runs never give equal bytes; a point is one generation for as long
    as this is the same. *)
-fun probe_inputs tc (action : Base.theory_action) =
+fun probe_inputs ({tool_cache, scratch} : TheoryCache.action_inputs) tc (action : Base.theory_action) =
   String.concatWith ","
     ("holbuild-probe-inputs-v1" :: Base.exact_toolchain_key tc :: FS.fullPath (#holdir tc) ::
      Option.getOpt (#inputs_key action, "") ::
-     Option.getOpt (!TheoryCache.tool_cache_name, "") ::
-     String.concatWith ";" (case !TheoryCache.tool_cache_dir of SOME dir => tree_digest dir | NONE => []) ::
-     map HolbuildHash.file_sha256 (!TheoryCache.scratch_input_paths))
+     Option.getOpt (Option.map #name tool_cache, "") ::
+     String.concatWith ";" (case tool_cache of SOME {dir, ...} => tree_digest dir | NONE => []) ::
+     map HolbuildHash.file_sha256 scratch)
 
-fun probe_run_inputs tc (action : Base.theory_action) =
-  let val inputs = probe_inputs tc action
+fun probe_run_inputs inputs tc (action : Base.theory_action) =
+  let val inputs = probe_inputs inputs tc action
   in
     if isSome (Base.session_checkpoints ()) then
       inputs ^ "," ^ HolbuildHash.string_sha256 (HolbuildKVCodec.render
@@ -1080,7 +1080,7 @@ type verdict_event =
    failure : string option}
 type verdict_observer = {edit : bool, report : verdict_event -> unit}
 
-fun run_theory_action_once check_cancelled observe_child observe_checked (on_verdict : verdict_observer option) early_failure speculative_log cache_allowed policy tc root checkpoint_root base_context resume (action : Base.theory_action)
+fun run_theory_action_once check_cancelled observe_child observe_checked (on_verdict : verdict_observer option) early_failure speculative_log cache_allowed policy inputs tc root checkpoint_root base_context resume (action : Base.theory_action)
       {original_source, script_source = source_text} boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations =
   let
     val _ = check_cancelled ()
@@ -1141,7 +1141,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
     val probe_attempt = if ProofSetup.probe_points_enabled policy then Base.probe_attempt_id () else ""
     val probe_inputs = if probe_attempt <> "" orelse
                           (isSome (Base.session_checkpoints ()) andalso isSome resume)
-                       then probe_run_inputs tc action else ""
+                       then probe_run_inputs inputs tc action else ""
     val plumbing = if probe_inputs = "" then [] else probe_plumbing ()
     val _ = Base.proof_source := NONE
     fun state_depth path depth =
@@ -1519,7 +1519,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
             val observation = ref TheoryCache.unstarted_child
             val _ = track_child observation
             fun run ready =
-              TheoryCache.run_hol_files_to_log_with_failure ready observation tc
+              TheoryCache.run_hol_files_to_log_with_failure inputs ready observation tc
               (TheoryCache.source_load_context (ProofSetup.checkpoint_target_enabled policy)
                  (if List.exists (fn file => file = preload) (#files run_spec) then "cold"
                   else if TheoryCache.hol_context_path (#context run_spec) = deps_loaded then "deps"
@@ -1654,12 +1654,12 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
       end
   end
 
-fun run_theory_action check_cancelled observe_child observe_checked on_verdict early_failure speculative_log cache_allowed policy
+fun run_theory_action check_cancelled observe_child observe_checked on_verdict early_failure speculative_log cache_allowed policy inputs
                       tc root checkpoint_root base_context resume action
                       sources boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations =
   let
     fun run point =
-      run_theory_action_once check_cancelled observe_child observe_checked on_verdict early_failure speculative_log cache_allowed policy
+      run_theory_action_once check_cancelled observe_child observe_checked on_verdict early_failure speculative_log cache_allowed policy inputs
         tc root checkpoint_root base_context point action
         sources boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations
     fun usable ({start, chain, timeouts, source_name_key, continuation_ok} : failed_point_resume) =

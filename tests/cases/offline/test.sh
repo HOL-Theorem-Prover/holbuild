@@ -309,16 +309,20 @@ val _ = denied "HTTP setup" (fn () => HolbuildHttp.setup {user = NONE});
 val _ = denied "libcurl GET" (fn () => ignore (HolbuildHttp.get_with_headers {url=url, dst=tmp ^ "/get", headers=[], timeout=1}));
 val _ = denied "libcurl HEAD" (fn () => ignore (HolbuildHttp.head {url=url, headers=[], timeout=1}));
 val _ = denied "libcurl PUT" (fn () => ignore (HolbuildHttp.put {url=url, src=tmp ^ "/version", headers=[], timeout=1}));
-val _ = HolbuildRemoteCacheConfig.libcurl_ready := SOME false;
 val _ = assert "curl CLI"
-  (case HolbuildRemoteCache.curl_get {url=url, dst=tmp ^ "/cli-get"} of
+  (case HolbuildRemoteCache.fetch_unlisted_blob (HolbuildRemoteCache.remote url) {hash = "test", dst = tmp ^ "/cli-get"} of
        HolbuildCacheBackend.Corrupt message => String.isSubstring "offline" message
      | _ => false);
 val _ = denied "submit" (fn () => ignore (HolbuildRemoteExec.submit false url NONE "batch"));
 val _ = denied "follow" (fn () => ignore (HolbuildRemoteExec.follow url "batch" (fn _ => ())));
 val _ = denied "cancel" (fn () => ignore (HolbuildRemoteExec.cancel url "batch"));
-val _ = denied "restore" (fn () => ignore (HolbuildHolSharedCache.restore_entry "missing"));
-val missing = ((ignore (HolbuildGitCache.verify_commit (tmp ^ "/promisor") revision); false)
+val _ = assert "offline restore-only reports local build needed"
+  ((ignore (HolbuildHolSharedCache.restore_only_with_kernel
+       {git = "", rev = revision, kernel_variant = HolbuildHolToolchainConfig.StandardKernel}); false)
+   handle HolbuildStatus.LocalBuildNeeded (message, _) => String.isSubstring "no remote cache configured" message);
+val missing = ((ignore (HolbuildGitCache.materialize
+                 {artifact_root = tmp ^ "/checkout", git = tmp ^ "/promisor", name = "promisor",
+                  rev = revision, shared = true}); false)
                handle HolbuildGitCache.Error _ => true);
 val _ = assert "missing commit unexpectedly fetched" missing;
 val _ = OS.Process.exit OS.Process.success;

@@ -291,12 +291,12 @@ fun action_checkpoints tc policy checkpoint_root action source_text =
   action_checkpoints_with NONE tc policy checkpoint_root action source_text
 
 (* Failed-prefix checkpoints can have descendants created by a successful resume. *)
-fun run_theory_action_checkpoints check_cancelled retrying observe_child observe_checked on_verdict early_failure speculative_log cache_allowed policy
+fun run_theory_action_checkpoints check_cancelled retrying observe_child observe_checked on_verdict early_failure speculative_log cache_allowed policy inputs
                                  tc root checkpoint_root base_context resume (action : Base.theory_action) sources
       {boundaries, theorem_checkpoints, declaration_checkpoints, termination_diagnostics, declarations, deps = _} =
   let
     fun run_attempt resume failure policy =
-      TheoryActions.run_theory_action check_cancelled observe_child observe_checked on_verdict failure speculative_log cache_allowed policy
+      TheoryActions.run_theory_action check_cancelled observe_child observe_checked on_verdict failure speculative_log cache_allowed policy inputs
         tc root checkpoint_root base_context resume action sources
         boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations
     fun run resume retries_left =
@@ -311,12 +311,12 @@ fun run_theory_action_checkpoints check_cancelled retrying observe_child observe
     run resume (length theorem_checkpoints + length declaration_checkpoints + 1)
   end
 
-fun build_theory_action cache_allowed policy tc root checkpoint_root base_context (action : Base.theory_action) =
+fun build_theory_action cache_allowed policy inputs tc root checkpoint_root base_context (action : Base.theory_action) =
   let
     val source_text = Base.read_text (#source_file action)
     val checkpoints = action_checkpoints tc policy checkpoint_root action source_text
     val generated_metadata =
-      run_theory_action_checkpoints (fn () => ()) (fn () => ()) (fn _ => ()) NONE NONE NONE NONE cache_allowed policy tc root checkpoint_root base_context NONE action
+      run_theory_action_checkpoints (fn () => ()) (fn () => ()) (fn _ => ()) NONE NONE NONE NONE cache_allowed policy inputs tc root checkpoint_root base_context NONE action
         {original_source = source_text, script_source = source_text} checkpoints
   in
     if ProofSetup.checkpoint_saves_enabled policy then ProofSetup.remove_failed_prefix_checkpoints (#theorem_checkpoints checkpoints) else ();
@@ -518,7 +518,7 @@ fun finish_theory project plan node (action : Base.theory_action) policy generat
     Base.remove_tree (Checkpoints.stage_root_at root (#input_key action)))
   end
 
-fun build_theory dat_hash_cache cache_allowed policy tc project base_context plan keys toolchain_key node =
+fun build_theory dat_hash_cache cache_allowed policy inputs tc project base_context plan keys toolchain_key node =
   let
     val root = Base.project_artifact_root project
     val action = TheoryActions.theory_action root plan keys toolchain_key
@@ -545,7 +545,7 @@ fun build_theory dat_hash_cache cache_allowed policy tc project base_context pla
                    loads = #loads action}}
     fun run_action () =
       (Thread.setLocal (TheoryActions.fresh_preload_fill_tag, if cache_allowed then SOME fill else NONE);
-       build_theory_action cache_allowed policy tc root checkpoint_root base_context action
+       build_theory_action cache_allowed policy inputs tc root checkpoint_root base_context action
        before Thread.setLocal (TheoryActions.fresh_preload_fill_tag, NONE))
       handle e => (Thread.setLocal (TheoryActions.fresh_preload_fill_tag, NONE); raise e)
     val deps_loaded = Checkpoints.deps_loaded_path (TheoryActions.action_checkpoint_base checkpoint_root action) (#deps_key action)
@@ -777,15 +777,14 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
        if TheoryCache.copied_from_remote input_key then HolbuildStatus.RestoredRemote else HolbuildStatus.Restored)
     fun build_from_source () =
       if #restore_only options then
-        (HolbuildHolSharedCache.local_build_needed := true;
-         raise Base.Error (not_in_remote_cache (Base.logical_name node)))
+        HolbuildStatus.needs_local_build (not_in_remote_cache (Base.logical_name node))
       else
       case speculated of
           SOME result =>
             (commit_speculative dat_hash_cache options project plan keys toolchain_key node result;
              HolbuildStatus.Built)
         | NONE =>
-      (build_theory dat_hash_cache cache_allowed policy tc project base_context plan keys toolchain_key node;
+      (build_theory dat_hash_cache cache_allowed policy (#inputs options) tc project base_context plan keys toolchain_key node;
        invalidate_node_dat_hash ();
        TheoryActions.write_metadata (#emit_output_hashes options) policy (ProofSetup.tactic_timeout policy)
          project plan keys input_key toolchain_key node;
@@ -847,10 +846,9 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
         (Mutex.lock restore_misses_mutex;
          restore_misses := (input_key, false) :: !restore_misses;
          Mutex.unlock restore_misses_mutex;
-         HolbuildHolSharedCache.local_build_needed := true;
-         raise Base.Error (not_in_remote_cache (Base.logical_name node)))
+         HolbuildStatus.needs_local_build (not_in_remote_cache (Base.logical_name node)))
       else
-        (build_theory dat_hash_cache cache_allowed policy tc project base_context plan keys toolchain_key node;
+        (build_theory dat_hash_cache cache_allowed policy (#inputs options) tc project base_context plan keys toolchain_key node;
          HolbuildStatus.Built)
       end
   in

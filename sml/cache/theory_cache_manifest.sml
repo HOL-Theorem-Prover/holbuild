@@ -1,4 +1,33 @@
-structure HolbuildTheoryCacheManifest =
+structure HolbuildTheoryCacheManifest : sig
+  exception Error of string
+  val cache_manifest_blobs_from_lines :
+     string ->
+       string list ->
+         {dat_hash: string,
+           extra_hashes: (string * string) list,
+           mldeps: string list,
+           parents: string list, sig_hash: string, sml_hash: string, trace_hash: string option}
+  val cache_manifest_contract :
+     string -> string -> {non_timeout_text: string, proof_timeout: real option, sml_hash: string}
+  val cache_manifest_lines : string -> string list
+  val cache_manifest_outputs_equal_but_dat : string -> string -> string -> bool
+  val cache_manifest_proof_timeout : string list -> real option
+  val cache_manifest_proof_timeout_text : string -> string -> real option
+  val header : string
+  val is_run_manifest : string -> bool
+  val parse_nonnegative_finite_real_text : string -> real option
+  val parse_timeout_text : string -> real option option
+  val retired_theory_manifest : string -> string -> bool
+  val run_manifest_outputs : string -> string -> (string * string) list
+  val run_manifest_text :
+     {input_key: string, outputs: (string * string) list, parent: string option} -> string
+  val stronger_but_for_dat : string -> string -> string -> bool
+  val timeout_at_least_as_strong : real option -> real option -> bool
+  val timeout_satisfies : real option -> real option -> bool
+  val transient_stage_mldep : string -> bool
+  val valid_mldep_name : string -> bool
+  val valid_sha1_text : string -> bool
+end =
 struct
 
 exception Error of string

@@ -1,4 +1,10 @@
-structure HolbuildBuiltinManifests =
+structure HolbuildBuiltinManifests : sig
+  val empty_hol_manifest_text : string
+  val hol_source_manifest_version : string
+  val holdir_manifest_name : string
+  val manifest_text : string list -> string
+  val toml_string : string -> string
+end =
 struct
 
 val holdir_manifest_name = "builtin:HOLDIR"

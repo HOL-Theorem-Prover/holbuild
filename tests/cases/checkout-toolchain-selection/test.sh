@@ -16,16 +16,16 @@ cat > "$tmpdir/check.sml" <<'SML'
 use "sml/holbuild-script.sml";
 
 structure Cache = HolbuildHolSharedCache
-val poly = OS.FileSys.fullPath (Cache.poly_command ())
+val poly = Cache.poly_executable_path ()
 val request = {git = "", rev = "test", kernel_variant = HolbuildHolToolchainConfig.StandardKernel}
 val marked = OS.Process.getEnv "CHECKOUT_MARKED" = SOME "1"
 val _ = if marked then Cache.track_poly_selection () else ()
-val key = Cache.key request
+val key = OS.Path.file (OS.Path.dir (Cache.holdir_for_with_kernel request))
 val _ = print (key ^ "\n")
 val _ = if marked then
   (if Option.isSome (Cache.selected_poly ()) then () else raise Fail "no selected executable";
    OS.FileSys.rename {old = poly ^ "-replacement", new = poly};
-   if Cache.key request = key andalso not (Option.isSome (Cache.selected_poly ()))
+   if OS.Path.file (OS.Path.dir (Cache.holdir_for_with_kernel request)) = key andalso not (Option.isSome (Cache.selected_poly ()))
    then () else raise Fail "a replacement executable inherited the cached version")
   else ()
 SML

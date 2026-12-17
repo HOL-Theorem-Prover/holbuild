@@ -86,7 +86,7 @@ fun remote_proof_error policy (action : Base.theory_action) log
 fun remote_proof_failure (options : ProofSetup.build_options) tc project plan keys toolchain_key node spans {kind, log_sha256} =
   let
     fun diagnose node =
-      case Base.detail_time_phase "build.remote_failure.log" (fn () => Scheduling.fetch_remote_build_log project node log_sha256) of
+      case Base.detail_time_phase "build.remote_failure.log" (fn () => Scheduling.fetch_remote_build_log (#probes_may_follow options) project node log_sha256) of
           NONE => NONE
         | SOME log =>
             if Scheduling.marked_node options project node andalso not (Option.isSome (Base.probe_handle_block (Base.read_text log)))
@@ -279,18 +279,18 @@ fun scratch_input_entries root =
   Binarymap.listItems (!(#entries (HolbuildStatCache.load {path = scratch_input_stats root})))
   handle Overflow => []
 
-fun scratch_input_seed root =
-  if null (!TheoryCache.scratch_input_files) then []
+fun scratch_input_seed scratch root =
+  if null scratch then []
   else
-    List.filter (fn (file, _) => List.exists (fn f => f = file) (!TheoryCache.scratch_input_files))
+    List.filter (fn (file, _) => List.exists (fn f => f = file) scratch)
       (scratch_input_entries root)
 
 (* Keep a few other builds' hashes so alternating inputs need no rehash. *)
 val scratch_input_stats_limit = 8
 
-fun record_scratch_input_hash root recorded =
+fun record_scratch_input_hash scratch root recorded =
   case List.mapPartial (fn file => Option.map (fn entry => (file, entry)) (recorded file))
-         (!TheoryCache.scratch_input_files) of
+         scratch of
       [] => ()
     | fresh =>
         let
@@ -408,7 +408,7 @@ fun bundle_checkout_parts (parts as {runtime, toolchain_line, deps_key, target, 
            SOME blob)
   end
 
-fun action_spec_parts spec_file bundle {root, plan, keys, action_toolchain_key, runtime, toolchain_line} policy
+fun action_spec_parts (tool_cache : TheoryCache.tool_cache option) spec_file bundle {root, plan, keys, action_toolchain_key, runtime, toolchain_line} policy
                       {theorem_checkpoints, forced, skip_checkpoints, pipeline, install_dependencies_first}
                       (action : Base.theory_action) node : spec_parts =
   let
@@ -453,7 +453,7 @@ fun action_spec_parts spec_file bundle {root, plan, keys, action_toolchain_key, 
        (if ProofSetup.trace_steps policy then [bool_option "trace-steps" true] else []) @
        (if pipeline then [bool_option "pipeline" true] else []) @
        (if install_dependencies_first then [bool_option "install-dependencies-first" true] else []) @
-       (case !TheoryCache.tool_cache_name of SOME name => ["option tool-cache=" ^ name] | NONE => []),
+       (case tool_cache of SOME {name, ...} => ["option tool-cache=" ^ name] | NONE => []),
      timing = if Base.timing_source_loads () then [bool_option "source-load-timing" true] else [],
      files = map #from (#inputs action) @ library_files @ #files deps}
   end
@@ -480,16 +480,16 @@ fun action_spec_assemble ({runtime, toolchain_line, deps_key, target, body, opti
      ["action-text"]) ^ action_text
 
 (* Omit default options to preserve specs from older clients. *)
-fun action_spec_text hash_file bundle context policy flags (action : Base.theory_action) node action_text =
+fun action_spec_text ({tool_cache, scratch} : TheoryCache.action_inputs) hash_file bundle context policy flags (action : Base.theory_action) node action_text =
   let
-    val parts = action_spec_parts (file_line hash_file) bundle context policy flags action node
+    val parts = action_spec_parts tool_cache (file_line hash_file) bundle context policy flags action node
     val source = #source_file action
   in
     {parts = parts,
      text = action_spec_assemble parts
               {input_key = #input_key action, action_text = action_text, source_hash = hash_file source,
-               source_size = FS.fileSize source, scratch_hashes = map hash_file (!TheoryCache.scratch_input_files)},
-     files = source :: #files parts @ !TheoryCache.scratch_input_files}
+               source_size = FS.fileSize source, scratch_hashes = map hash_file scratch},
+     files = source :: #files parts @ scratch}
   end
 
 (* A theory waits for the nearest uncached theories it depends on, looking
@@ -878,7 +878,7 @@ fun checkout_action (plan_record : HolbuildPlanRecord.t) options tc project plan
     val policy = TheoryActions.checkpoint_policy_for_node options project node
     val flags = action_spec_flags options project plan named_targets (LocalBuild.pipeline_switched_on ())
                   (installs_dependencies_first plan) policy node
-    val spec_parts = action_spec_parts spec_file (fn lines => {lines = lines, files = []})
+    val spec_parts = action_spec_parts (#tool_cache (#inputs options)) spec_file (fn lines => {lines = lines, files = []})
                        context policy flags action node
   in
     {node = node, action_parts = parts, spec_parts = spec_parts}
@@ -887,7 +887,7 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
       {upload, keep_specs, local_resumable, forced, submit, skip, defer, publish, ledger, named_targets} =
   let
     val root = Base.project_artifact_root project
-    val {hash = hash_file, recorded} = export_file_hash (scratch_input_seed root)
+    val {hash = hash_file, recorded} = export_file_hash (scratch_input_seed (#scratch (#inputs options)) root)
     val _ = if upload then HolbuildOffline.require_online "upload action specs" else ()
     val install_first = installs_dependencies_first plan
     val remote =
@@ -1073,7 +1073,7 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
           else raise Base.Error ("internal error: action text of " ^ Base.logical_name node ^ " does not hash to its input key")
         val policy = TheoryActions.checkpoint_policy_for_node options project node
         val {parts = spec_parts, text, files} =
-          action_spec_text hash_file (bundled_deps root) context policy
+          action_spec_text (#inputs options) hash_file (bundled_deps root) context policy
             (action_spec_flags options project plan named_targets pipelining install_first policy node)
             action node action_text
         val spec_sha256 = HolbuildHash.string_sha256 text
@@ -1119,7 +1119,7 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
        else ())
       handle e => (remove_specs (); raise e)
     val _ = remove_specs ()
-    val _ = record_scratch_input_hash root recorded
+    val _ = record_scratch_input_hash (#scratch (#inputs options)) root recorded
   in
     {batch = KV.render (action_batch_header :: action_lines),
      deferred = map (HolbuildBuildPlan.key o #1) deferred, record = record,

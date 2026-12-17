@@ -1,4 +1,45 @@
-structure HolbuildFileLock =
+structure HolbuildFileLock : sig
+  type t
+  exception Error of string
+  val acquire_exclusive_path_wait : {path: string} -> t
+  val acquire_removable_wait : {path: string} -> t
+  val acquire_shared_path_wait : {path: string} -> t
+  val acquire_shared_removable_wait : {path: string} -> t
+  val at_path : t -> bool
+  val close_fd : Posix.IO.file_desc -> unit
+  val current_boot_id : unit -> string
+  val current_host : unit -> string
+  val current_pid_namespace : unit -> string
+  val current_pid_text : unit -> string
+  val is_locked : {path: string} -> bool
+  val is_write_locked : {path: string} -> bool
+  val lock_holder_pid : {path: string} -> string option
+  val lock_mode : unit -> Posix.FileSys.S.flags
+  val make_shared : t -> unit
+  val open_lock_file : string -> Posix.FileSys.file_desc
+  val owner_summary : string -> string
+  val owner_value : string -> string -> string option
+  val path : t -> string
+  val probe_locked : {path: string} -> bool
+  val proc_starttime : string -> string
+  val release : t -> unit
+  val remove_obsolete_lock_dir : string -> string -> unit
+  val remove_unheld : {path: string} -> bool
+  val set_close_on_exec : Posix.IO.file_desc -> unit
+  val truncate_held : t -> unit
+  val try_acquire_path : {obsolete_kind: string option, path: string} -> t option
+  val try_acquire_path_as :
+     Posix.IO.lock_type -> {obsolete_kind: string option, path: string} -> t option
+  val try_acquire_removable : {path: string} -> t option
+  val try_acquire_shared_removable : {path: string} -> t option
+  val try_exclusive : t -> bool
+  val with_exclusive_path_wait : {path: string} -> (unit -> 'a) -> 'a
+  val with_exclusive_path_wait_checked : (unit -> 'a) -> {path: string} -> (unit -> 'b) -> 'b
+  val with_regular_exclusive :
+     {open_file: unit -> Posix.FileSys.file_desc, path: string} ->
+       (Posix.FileSys.file_desc -> 'a) -> 'a option
+  val write_held : t -> string -> unit
+end =
 struct
 structure Path = OS.Path
 structure FS = OS.FileSys

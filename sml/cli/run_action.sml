@@ -112,8 +112,7 @@ fun parse (tc : HolbuildToolchain.t) args =
       else if !streams andalso (!fetch_only orelse Option.isSome (!held)) then
         usage "run-action --streams takes neither --fetch-only nor --held"
       else if !remote_only andalso not (!fetch_only orelse isSome (!url)) then
-        (HolbuildHolSharedCache.local_build_needed := true;
-         raise Error "run-action --remote-only: no coordinator to run on; pass --remote-exec URL")
+        HolbuildStatus.needs_local_build "run-action --remote-only: no coordinator to run on; pass --remote-exec URL"
       else if isSome (!preferred_host) andalso not (isSome (!url)) then
         usage "run-action --prefer-host needs --remote-exec"
       else if not (!export_only) andalso not (Option.isSome (!outputs_dir)) then
@@ -312,15 +311,14 @@ fun execute report (tc : HolbuildToolchain.t) project jobs planned_runs with_pro
     {runs = runs, stopped = !stopped, refused = not (null refused)}
   end
   handle HolbuildRemoteCache.Unavailable reason =>
-    (HolbuildHolSharedCache.local_build_needed := true;
-     raise Error ("remote cache: " ^ reason))
+    HolbuildStatus.needs_local_build ("remote cache: " ^ reason)
 
 fun require_finished {runs, stopped, refused} =
   case stopped of
       NONE => if refused then raise refused_runs else ()
     | SOME (reason, retryable) =>
-        (if retryable then HolbuildHolSharedCache.local_build_needed := true else ();
-         raise Error ("remote execution: " ^ reason))
+        if retryable then HolbuildStatus.needs_local_build ("remote execution: " ^ reason)
+        else raise Error ("remote execution: " ^ reason)
 
 fun run_local tc project planned_runs with_project_lock
     ({request, outputs_dir, held, fetch_only, ...} : remote_request) =

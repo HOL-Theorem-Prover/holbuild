@@ -31,8 +31,7 @@ holdir=$(cd "$tmpdir/toolchain" && "$HOLBUILD_BIN" buildhol 2>&1 | tail -n 1)
 cat > "$tmpdir/analyser-path.sml" <<'SML'
 val _ = OS.FileSys.chDir (valOf (OS.Process.getEnv "HOLBUILD_ROOT"));
 use "sml/holbuild-script.sml";
-val _ = print ("analyser=" ^ HolbuildHolSharedCache.analyser_path_for_holdir
-                               (valOf (OS.Process.getEnv "LARGE_SCRIPT_HOLDIR")) ^ "\n");
+val _ = print ("analyser=" ^ #path (HolbuildHolSharedCache.analyser_for_holdir (valOf (OS.Process.getEnv "LARGE_SCRIPT_HOLDIR"))) ^ "\n");
 SML
 analyser=$(LARGE_SCRIPT_HOLDIR="$holdir" "${HOLBUILD_POLY:-poly}" < "$tmpdir/analyser-path.sml" 2>&1 |
              sed -n 's/^analyser=//p')

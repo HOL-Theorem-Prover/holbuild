@@ -1,4 +1,52 @@
-structure HolbuildHolSharedCache =
+structure HolbuildHolSharedCache : sig
+  datatype gc_outcome = GcBusy | GcKept | GcRemoved
+  exception Error of string
+  val adopt_published_archive : bool ref
+  val analyser_for_holdir : string -> {identity: string, path: string}
+  val analyser_source_dir : unit -> string
+  val analyser_source_files : string list
+  val analyser_source_hash : unit -> string
+  val analyser_source_hash_with : (string -> string) -> string -> string
+  val base_loaded_for_holdir : string -> string -> string
+  val command_output : string -> string
+  val ensure_built_with_kernel :
+     int option ->
+       {git: string, kernel_variant: HolbuildHolToolchainConfig.kernel_variant, rev: string} ->
+         string
+  val entry_dir_for_key : string -> string
+  val gc_entry : bool -> Time.time option -> string -> gc_outcome
+  val hol_source_manifest_for_holdir : string -> string
+  val holdir_for_with_kernel :
+     {git: 'a, kernel_variant: HolbuildHolToolchainConfig.kernel_variant, rev: string} -> string
+  val last_use_time : string -> Time.time option
+  val local_hol_starts : unit -> int
+  val note_hol_start : unit -> unit
+  val parse_theory_toolchain_key : string -> string -> string
+  val platform_identity : unit -> {arch: string, libc: string, os: string}
+  val poly_executable_path : unit -> string
+  val poly_version : unit -> string
+  val quote : string -> string
+  val remove_unlocked_tree : bool -> string -> unit
+  val require_call_runtime :
+     (unit -> 'a) ->
+       {git: 'b, kernel_variant: HolbuildHolToolchainConfig.kernel_variant, rev: string} -> string
+  val require_ready_checking :
+     (unit -> 'a) ->
+       {git: 'b, kernel_variant: HolbuildHolToolchainConfig.kernel_variant, rev: string} -> string
+  val require_ready_with_kernel :
+     {git: 'a, kernel_variant: HolbuildHolToolchainConfig.kernel_variant, rev: string} -> string
+  val restore_only_with_kernel :
+     {git: 'a, kernel_variant: HolbuildHolToolchainConfig.kernel_variant, rev: string} -> string
+  val selected_poly : unit -> (string * HolbuildStatCache.ident) option
+  val theory_toolchain_for_holdir : string -> string
+  val theory_toolchain_key_for_holdir : string -> string
+  val toolchain_keys : bool -> string list
+  val toolchain_trash : bool -> string list
+  val toolchains_dir : unit -> string
+  val track_poly_selection : unit -> unit
+  val trim : string -> string
+  val wait_test_gate : string -> unit
+end =
 struct
 
 structure Path = OS.Path
@@ -631,7 +679,6 @@ fun archive_identity k =
 (* Set when --remote-only stops for a reason a local build would get past;
    holbuild then exits with status 75 (EX_TEMPFAIL), so that whoever ran it
    can tell such a stop from an error and build locally instead. *)
-val local_build_needed = ref false
 
 local
   val starts = ref 0
@@ -1108,8 +1155,7 @@ fun require_ready_using lease req =
                          HolbuildHolToolchainConfig.TracingKernel => " --trknl"
                        | _ => ""
       in
-        local_build_needed := true;
-        die ("HOL toolchain is not ready (HOL rev " ^ #rev req ^ ", toolchain key " ^ k ^
+        HolbuildStatus.needs_local_build ("HOL toolchain is not ready (HOL rev " ^ #rev req ^ ", toolchain key " ^ k ^
              "); " ^ repair ^ "seed this cache with holbuild buildhol" ^ kernel)
       end
     val _ = if prepare_ready k then () else unready ()
@@ -1134,9 +1180,8 @@ fun restore_only_with_kernel req =
     val k = key req
     val _ = hold_usage_lease k
     fun unavailable reason =
-      (local_build_needed := true;
-       die ("could not restore HOL toolchain (HOL rev " ^ #rev req ^ ", toolchain key " ^ k ^
-            "): " ^ reason))
+      HolbuildStatus.needs_local_build
+        ("could not restore HOL toolchain (HOL rev " ^ #rev req ^ ", toolchain key " ^ k ^ "): " ^ reason)
     val final = entry_dir_for_key k
     fun restore url =
       (HolbuildToolchainArchive.cleanup_staging final;

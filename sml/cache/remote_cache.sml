@@ -1,4 +1,71 @@
-structure HolbuildRemoteCache =
+structure HolbuildRemoteCache : sig
+  datatype 'a action_probe = ActionCorrupt | ActionFound of 'a | ActionMissing | ActionUnreadable
+  type blob_entry = {sha256: string, size: string}
+  type blob_map = (string, blob_entry) Redblackmap.dict
+  datatype blob_probe = BlobMissing | BlobPresent | BlobUnknown
+  type t
+  exception Error of string
+  exception Unavailable of string
+  val action_metadata : t -> string -> string -> string
+  val action_urls : t -> string -> string list
+  val base_url : t -> string
+  val blob_confirmed : t -> string -> bool
+  val blob_confirmed_by_get : t -> string -> bool
+  val blob_map : t -> blob_map ref
+  val blob_present : t -> string -> bool
+  val blob_probe : t -> string -> blob_probe
+  val blob_served : t -> string -> bool
+  val disabled : unit -> bool
+  val fail_closed : bool ref
+  val fetch_action :
+     t -> string -> {blobs: {sha256: string, size: string} list, manifest: string} option
+  val fetch_blob : t -> {dst: string, hash: string} -> HolbuildCacheBackend.fetch_result
+  val fetch_unlisted_blob : t -> {dst: string, hash: string} -> HolbuildCacheBackend.fetch_result
+  val fetch_unlisted_blob_within :
+     int -> t -> {dst: string, hash: string} -> HolbuildCacheBackend.fetch_result
+  val get_action : t -> string -> string option
+  val get_action_using : (string -> bool) -> t -> string -> string option
+  val has_blob : t -> string -> bool
+  val lookup_blob : t -> string -> blob_entry option
+  val probe_action : t -> string -> string action_probe
+  val probe_write_access : t -> Time.time -> unit
+  val publish_action : t -> {key: string, text: string} -> HolbuildCacheBackend.publish_result
+  val publish_blob : t -> {hash: string, src: string} -> HolbuildCacheBackend.publish_result
+  val publish_hashed_blob : t -> {hash: string, src: string} -> HolbuildCacheBackend.publish_result
+  val put_action :
+     t ->
+       HolbuildCacheBackend.action_publish_policy ->
+         {key: string, text: string} -> HolbuildCacheBackend.publish_result
+  val put_action_if :
+     (unit -> bool) ->
+       t ->
+         HolbuildCacheBackend.action_publish_policy ->
+           {key: string, text: string} -> HolbuildCacheBackend.publish_result
+  val put_blob : t -> {hash: string, src: string} -> HolbuildCacheBackend.publish_result
+  val read_only : t -> bool
+  val reads_revalidate : unit -> bool
+  val redact_userinfo : string -> string
+  val refresh_action_replicas : t -> string -> string -> string option -> unit
+  val refresh_replicas : bool ref
+  val remember_action : t -> {blobs: blob_entry list, manifest: 'a} -> 'a
+  val remember_blob : t -> blob_entry -> unit
+  val remote : string -> t
+  val remote_action_key : string -> string
+  val repair_action_replicas :
+     t -> {attempts: int, key: string, should_replace: string -> bool, text: string} -> unit
+  val replace_action_everywhere :
+     t -> {key: string, text: string} -> HolbuildCacheBackend.publish_result
+  val replace_action_unconditionally :
+     t -> {key: string, text: string} -> HolbuildCacheBackend.publish_result
+  val required : (unit -> 'a) -> 'a
+  val retry_one_node : bool ref
+  val retrying_within : Time.time -> (unit -> 'a) -> 'a
+  val revalidating : (unit -> 'a) -> 'a
+  val stall_timeout_seconds : int
+  val temp_path : string -> string
+  val transient_put_failure : string -> bool
+  val tripped : unit -> bool
+end =
 struct
 
 structure FS = OS.FileSys
@@ -597,8 +664,6 @@ fun routed_status_using usable method probe urls path request =
          (hd urls, HolbuildHttp.Failed "no cache response")
   end
 
-fun routed_status method urls path request = routed_status_using (fn _ => true) method request urls path request
-
 fun send_result transport method url request =
   case begin_request () of
       NONE =>
@@ -622,9 +687,6 @@ fun send_result transport method url request =
           if !fail_closed then require_answer method answered_url result else ();
           SOME (answered_url, result)
         end
-
-fun send method url path request =
-  Option.map #2 (send_result (fn result => result) method url (fn () => (url, traced method url path request)))
 
 (* exec-action's cache of one node, as each fleet host's own: a request it
    leaves without a usable answer (none at all, 429 or 5xx), as while that
@@ -723,13 +785,6 @@ fun curl_get_urls_by get usable {urls, dst, timeout} =
           HolbuildCacheBackend.Corrupt ("HTTP " ^ Int.toString code ^ " from " ^ redact_userinfo url))
   handle e as Unavailable _ => raise e
        | e => (HolbuildCacheBackend.Corrupt (General.exnMessage e))
-
-fun curl_get_urls_using usable {urls, dst} =
-  curl_get_urls_by get_status usable {urls = urls, dst = dst, timeout = stall_timeout_seconds}
-
-fun curl_get_urls request = curl_get_urls_using (fn _ => true) request
-
-fun curl_get {url, dst} = curl_get_urls {urls = [url], dst = dst}
 
 fun put_conflict url code =
   HolbuildCacheBackend.Conflict ("HTTP " ^ Int.toString code ^ " from " ^ redact_userinfo url)
@@ -918,19 +973,26 @@ fun fetch_action_using usable cache key =
     val tmp = temp_path "action"
     fun cleanup () = File.remove_file tmp
     val passed_over = ref false
+    val parse_error = ref NONE
     val parsed = ref NONE
     fun usable_body path =
-      (parsed := NONE;
-       (let
-          val action = metadata_manifest (File.read_text path)
-          val _ = parsed := SOME action
-        in
-          if usable (#manifest action) then true
-          else (passed_over := true; false)
-        end handle _ => true))
+      let
+        val action = SOME (metadata_manifest (File.read_text path))
+          handle Error message => (parse_error := SOME message; NONE)
+      in
+        case action of
+            SOME entry =>
+              if usable (#manifest entry) then (parsed := SOME entry; true)
+              else (passed_over := true; false)
+          | NONE => (passed_over := true; false)
+      end
     val get = action_get ()
-    fun again () = !passed_over andalso not (reads_revalidate ())
-    fun revalidated () = revalidating (fn () => fetch_action_using usable cache key)
+    fun no_hit failure =
+      if !passed_over andalso not (reads_revalidate ()) then
+        revalidating (fn () => fetch_action_using usable cache key)
+      else
+        (Option.app warn_restore_once (case !parse_error of SOME message => SOME message | NONE => failure);
+         NONE)
     val result =
       curl_get_urls_by get usable_body {urls = action_urls cache key, dst = tmp, timeout = stall_timeout_seconds}
       before cleanup ()
@@ -938,9 +1000,8 @@ fun fetch_action_using usable cache key =
   in
     case result of
         HolbuildCacheBackend.Hit => !parsed
-      | HolbuildCacheBackend.Miss => if again () then revalidated () else NONE
-      | HolbuildCacheBackend.Corrupt message =>
-          if again () then revalidated () else (warn_restore_once message; NONE)
+      | HolbuildCacheBackend.Miss => no_hit NONE
+      | HolbuildCacheBackend.Corrupt message => no_hit (SOME message)
   end
   handle e as Unavailable _ => raise e
        | _ => NONE

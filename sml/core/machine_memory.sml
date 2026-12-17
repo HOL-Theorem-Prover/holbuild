@@ -33,7 +33,22 @@
    it follows the machine's size.  An operator resizes the domain by
    replacing that file while holding DIR/lock; existing reservations then
    drain, and new admissions use the new value. *)
-structure HolbuildMachineMemory =
+structure HolbuildMachineMemory : sig
+  type settings = {budget_mb: int option, charge_mb: int, dir: string}
+  exception Error of string
+  val admission_ms : LargeInt.int ref
+  val admissions : int ref
+  val cgroup_memory_events : unit -> (string * (string * IntInf.int) list) list
+  val configure : settings -> unit
+  val default_charge_mb : int
+  val has_mem_available : unit -> bool
+  val read_text : string -> string option
+  val reserve : bool -> ((unit -> unit) -> 'a) -> (Posix.IO.file_desc option -> 'b) -> 'b option
+  val retry_delay : unit -> Time.time
+  val settings : settings option ref
+  val try_reserve_regular : (Posix.IO.file_desc option -> 'a) -> 'a option
+  val with_reservation : (Posix.IO.file_desc option -> 'a) -> 'a
+end =
 struct
 
 structure Path = OS.Path

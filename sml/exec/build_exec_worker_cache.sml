@@ -3,7 +3,7 @@ struct
 
 local
 fun enforce_cap stores evict_checkpoints options =
-  HolbuildCacheMaintenance.enforce_worker_cache_cap stores evict_checkpoints options
+  HolbuildBuildExecCacheGc.enforce_worker_cache_cap stores evict_checkpoints options
   handle e => HolbuildBuildExecBase.warn ("worker cache sweep failed: " ^ General.exnMessage e)
 in
 val enforce_cache_cap = enforce_cap [] true

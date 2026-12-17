@@ -391,8 +391,7 @@ fun remote_check tc {project, index, components, logical_names = _} cli_jobs {ur
                 raise Error "remote check worker ran out of memory"
             | _ =>
                 (RunAction.require_finished result;
-                 HolbuildHolSharedCache.local_build_needed := true;
-                 raise Error "remote check did not produce a result")
+                 HolbuildStatus.needs_local_build "remote check did not produce a result")
       in
         if not (null loads) then collect (execute true)
         else

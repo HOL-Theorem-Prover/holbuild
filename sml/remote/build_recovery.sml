@@ -81,8 +81,7 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
             in
               if not fast andalso null forced andalso not blob then NONE
               else
-                (HolbuildHolSharedCache.local_build_needed := false;
-                 HolbuildStatus.message_stderr ("holbuild: remote execution: " ^ reason ^ "; resubmitting" ^
+                (HolbuildStatus.message_stderr ("holbuild: remote execution: " ^ reason ^ "; resubmitting" ^
                    (if null forced then "" else " with " ^ Int.toString (length forced) ^ " theories rebuilt or rechecked") ^ "\n");
                  remember_retry logs forced;
                  resubmitted_from := SOME (batch_id, seen);
@@ -106,7 +105,6 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
                 ("holbuild: remote execution: " ^ Int.toString (length recorded) ^
                  " theories the remote cache seemed to hold did not restore; resubmitting with " ^
                  Int.toString (length forced) ^ " theories rebuilt or rechecked\n");
-              HolbuildHolSharedCache.local_build_needed := false;
               remember_retry logs forced;
               attempts := items :: !attempts;
               forced

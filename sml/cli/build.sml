@@ -1,4 +1,61 @@
-structure HolbuildCliBuild =
+structure HolbuildCliBuild : sig
+  datatype theory_plan_transfer =
+      PlanHere
+    | ReadPlan of {path: string, target: string}
+    | WritePlan of string
+  datatype build_mode =
+      BuildTargets
+    | ExportActionSpecs of {upload: bool}
+    | RemoteExec of HolbuildRemoteBuild.request
+    | RunAction of HolbuildCliRunAction.mode
+    | UsePlan of
+        {checkpoint_targets: string list -> string list,
+          run:
+          HolbuildProject.t ->
+            HolbuildBuildExecProofSetup.build_options ->
+              HolbuildBuildPlan.t -> string -> (string, string) Binarymap.dict -> unit,
+          run_targets:
+          {empty: HolbuildProject.t -> string -> unit,
+            staged: (HolbuildSourceIndex.t -> string list) option} option,
+          transfer: theory_plan_transfer}
+    | UseRunPlan of
+        HolbuildProject.t ->
+          {options: HolbuildBuildExecProofSetup.build_options, plan: HolbuildBuildPlan.t, toolchain_key: string}
+          option -> unit
+  val action_spec_command : HolbuildToolchain.t -> int option -> string list -> unit
+  val build_iteration_error_message : exn -> string option
+  val default_build_input_keys :
+     HolbuildToolchain.t ->
+       HolbuildProject.t ->
+         HolbuildSourceIndex.source list ->
+           HolbuildComponentProvider.project_components ->
+             HolbuildBuildPlan.t -> (string, string) Binarymap.dict
+  val machine_plan_command :
+     bool -> string option -> 'a option -> int option -> string list -> unit
+  val prebuild :
+     build_mode ->
+       HolbuildToolchain.t ->
+         int option ->
+           (HolbuildCliBuildOptions.flags * string list) -> unit
+  val remote_prebuild_mode : string -> bool -> int -> build_mode
+  val run : string list -> (unit -> HolbuildToolchain.t) -> int option -> string list -> unit
+  val run_action_command : HolbuildToolchain.t -> int option -> string list -> unit
+  val run_with_stages :
+     build_mode ->
+       HolbuildToolchain.t ->
+         int option ->
+           HolbuildBuildExecRemoteClient.run_request ->
+             (HolbuildCliBuildOptions.flags * string list) -> unit
+  val with_theory_plan :
+     theory_plan_transfer ->
+       (HolbuildProject.t ->
+         HolbuildBuildExecProofSetup.build_options ->
+           HolbuildBuildPlan.t -> string -> (string, string) Binarymap.dict -> unit) ->
+         bool ->
+           HolbuildToolchain.t ->
+             int option ->
+               (HolbuildCliBuildOptions.flags * string list) -> unit
+end =
 struct
 
 structure Options = HolbuildCliOptions
@@ -96,7 +153,7 @@ fun run_once mode tc cli_jobs prepared
       proof_steps, proof_scope, tactic_timeout, tactic_timeout_set,
       heavy_tactic_timeout, trace_steps, repl_on_failure, retain_debug_artifacts,
       reachability, library_warnings, emit_output_hashes, allow_cache_timeout_discrepancy,
-      promote_preload, check_only, probes_may_follow}, targets) =
+      promote_preload, check_only, probes_may_follow, operands = (inputs, scratch_bindings)}, targets) =
   let
     val project =
       case prepared of
@@ -113,7 +170,6 @@ fun run_once mode tc cli_jobs prepared
          proof_steps andalso debug_proof_steps)
       else (skip_checkpoints, proof_steps)
     val _ = HolbuildStatus.set_retain_debug_artifacts retain_debug_artifacts
-    val _ = HolbuildBuildExecBase.show_probe_handles := probes_may_follow
     val jobs = if repl_on_failure then 1 else Project.effective_jobs project cli_jobs
     val _ = HolbuildDependencies.set_analyser_jobs jobs
     val _ =
@@ -178,7 +234,7 @@ fun run_once mode tc cli_jobs prepared
        check_only_targets = check_only_targets,
        fail_fast = fail_fast,
        all_checkpoints = all_checkpoints,
-       probes_may_follow = probes_may_follow,
+       probes_may_follow = probes_may_follow, inputs = inputs,
        skip_checkpoints = skip_checkpoints,
        no_checkpoint_saves = no_checkpoint_saves,
        checkpoint_seconds = checkpoint_seconds,
@@ -456,7 +512,7 @@ fun run_once mode tc cli_jobs prepared
                   (last_checkout := NONE;
                    Option.app (fn (record : HolbuildPlanRecord.t) =>
                      HolbuildResubmit.recording () (fn () =>
-                       last_checkout := SOME (HolbuildResubmit.capture project tc targets
+                       last_checkout := SOME (HolbuildResubmit.capture inputs scratch_bindings project tc targets
                          {toolchain_key = #toolchain_key (#1 planned),
                           action_toolchain_key = #action_toolchain_key record}))) (!last_plan_record))
                 else ()
@@ -630,7 +686,7 @@ fun run_once mode tc cli_jobs prepared
               HolbuildRemoteBuild.build
                 {tc = tc, project = project, resolution = resolution, jobs = jobs, targets = targets,
                  fail_fast = fail_fast, check_only = check_only, skip_checkpoints = skip_checkpoints,
-                 prepared_or_watch = prepared_or_watch,
+                 probes_may_follow = probes_may_follow, inputs = inputs, prepared_or_watch = prepared_or_watch,
                  planning_ahead = planning_ahead, plan_dropped = plan_dropped, pending_plan_write = pending_plan_write,
                  last_plan_record = last_plan_record, last_checkout = last_checkout,
                  plan_build_with = plan_build_with,
@@ -721,7 +777,7 @@ fun action_spec_command tc cli_jobs args =
     val upload = ref false
     val args = Options.split_switches [("--upload", upload), ("--remote-only", ref false)] args
     val parsed as ({dry_run, watch, repl_on_failure, ...}, _) =
-      BuildOptions.split_flags (BuildOptions.split_action_operands args)
+      BuildOptions.split_action_spec_flags args
     val _ =
       if dry_run orelse watch orelse repl_on_failure then
         raise Error "action-spec does not run builds: remove --dry-run, --watch and --repl-on-failure"
@@ -772,6 +828,7 @@ fun build_iteration_error_message exn =
     | HolbuildBuildPlan.UnknownTarget unknown => SOME (HolbuildBuildPlan.unknown_target_message unknown)
     | HolbuildBuildExecBase.Error msg => SOME msg
     | HolbuildBuildExecBase.ErrorWithDebugArtifacts (msg, _) => SOME msg
+    | HolbuildStatus.LocalBuildNeeded (msg, _) => SOME msg
     | HolbuildHolSharedCache.Error msg => SOME msg
     | HolbuildCache.Error msg => SOME msg
     | HolbuildCacheConfig.Error msg => SOME msg
@@ -844,13 +901,13 @@ fun run identity_prefix toolchain cli_jobs args =
     val (speculative_loading, args) = BuildOptions.split_speculative_loading args
     val (probe, args) = BuildOptions.split_probe args
     val resubmit_args = identity_prefix @ args
-    val args = BuildOptions.split_action_operands args
+    val (operands, args) = BuildOptions.split_action_operands args
     val ({url, remote_only, detach, attach}, args) = BuildOptions.split_remote_exec_flags args
     val wait_for_heaps = ref false
     val args = Options.split_switches [("--wait-for-heaps", wait_for_heaps)] args
     val parsed as ({dry_run, watch, repl_on_failure, trace_steps, check_only, no_checkpoint_saves,
                     probes_may_follow, library_warnings, ...}, _) =
-      BuildOptions.split_build_flags args
+      BuildOptions.split_build_flags operands args
     val _ =
       if library_warnings andalso (dry_run orelse watch orelse detach orelse Option.isSome attach orelse check_only)
       then raise Error "--library-warnings requires a completed build; remove --dry-run, --watch, --detach, --attach or --check-only"

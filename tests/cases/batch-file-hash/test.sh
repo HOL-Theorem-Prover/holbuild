@@ -35,7 +35,7 @@ val dir =
     | NONE => raise Fail "BATCH_FILE_HASH_DIR not set";
 
 val _ = OS.FileSys.chDir root;
-use "sml/holbuild-script.sml";
+use "tests/lib/cache-primitives.sml";
 
 fun fail message = (TextIO.output (TextIO.stdErr, message ^ "\n");
                     OS.Process.exit OS.Process.failure)

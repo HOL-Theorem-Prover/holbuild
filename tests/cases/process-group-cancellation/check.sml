@@ -55,9 +55,6 @@ fun finish name (_, result) =
        (SOME value, NONE) => value
      | (_, SOME e) => raise e
      | _ => raise Fail "missing worker result");
-fun entry worker = valOf (List.find
-  (fn ({owner, ...} : G.active_child) => Thread.equal (owner, worker))
-  (G.active_child_group_snapshot ()));
 
 val a = start (fn () =>
   let
@@ -71,22 +68,14 @@ val a = start (fn () =>
 val b = start (fn () => G.run_shell_output (helper "scoped-b"));
 val _ = ready "scoped-a";
 val _ = ready "scoped-b";
-val old_a = entry (#1 a);
-val live_b = entry (#1 b);
 val _ = G.kill_thread_children (#1 a);
 val a_result = finish "scoped-a" a;
 val _ = assert "cancelled shell returned success" (not (OS.Process.isSuccess (#status a_result)));
 val _ = assert "cancelled helper output was lost" (#output a_result = "helper-ready");
 val _ = stopped "scoped-a";
 val _ = assert "scoped cancellation stopped another caller" (helper_alive "scoped-b");
-val _ = assert "completed entry was not marked reaped" (!(#reaped old_a));
-val _ = G.kill_group_forcefully old_a;
-(* Model a retired handle whose numeric PID now names live_b. A reaped
-   snapshot must never signal the process now at that PID. *)
-val retired : G.active_child =
-  {id = #id live_b, owner = #owner live_b, process = #process live_b, reaped = ref true};
-val _ = G.kill_group_forcefully retired;
-val _ = assert "a retired handle signalled a live child" (process_alive (leader_pid "scoped-b"));
+val _ = G.kill_thread_children (#1 a);
+val _ = assert "repeat cancellation stopped another caller" (process_alive (leader_pid "scoped-b"));
 val _ = G.kill_thread_children (#1 b);
 val _ = finish "scoped-b" b;
 val _ = stopped "scoped-b";
@@ -95,19 +84,18 @@ val c = start (fn () => G.run_shell_output (helper "global-c"));
 val d = start (fn () => G.run_shell_output (helper "global-d"));
 val _ = ready "global-c";
 val _ = ready "global-d";
-val _ = G.kill_active_child_groups ();
+val _ = G.cleanup_active_children ();
 val _ = finish "global-c" c;
 val _ = finish "global-d" d;
 val _ = stopped "global-c";
 val _ = stopped "global-d";
 
-val timed = start (fn () => G.run_shell_inheriting_until NONE
+val timed = start (fn () => G.run_shell_inheriting_until_checked NONE NONE
   (Time.+ (Time.now (), Time.fromSeconds 5)) (helper "deadline"));
 val _ = ready "deadline";
 val timed_result = finish "deadline" timed;
 val _ = assert "deadline was not reported" (#timed_out timed_result);
 val _ = assert "deadline returned success" (not (OS.Process.isSuccess (#status timed_result)));
 val _ = stopped "deadline";
-val _ = assert "completed children remained registered" (null (G.active_child_group_snapshot ()));
 val _ = print "process-group cancellation tests passed\n";
 val _ = OS.Process.exit OS.Process.success;

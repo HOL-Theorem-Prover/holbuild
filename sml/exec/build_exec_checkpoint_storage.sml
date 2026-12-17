@@ -113,23 +113,10 @@ val children = HolbuildCache.children
 
 fun file_size path = FS.fileSize path handle OS.SysErr _ => 0
 
-fun measure_tree strict count path =
-  let val st = Posix.FileSys.lstat path
-  in
-    if Posix.FileSys.ST.isLink st then 0
-    else if Posix.FileSys.ST.isDir st then
-      List.foldl (fn (child, total) => total + measure_tree strict count child)
-        (0 : Position.int) (list_children path)
-    else count st
-  end
-  handle e as OS.SysErr (msg, _) =>
-    if not strict orelse File.missing_entry e then 0
-    else raise Base.Error ("could not measure cache path " ^ path ^ ": " ^ msg)
-
-fun tree_bytes_with count = measure_tree false count
-val tree_bytes = tree_bytes_with Posix.FileSys.ST.size
-
-fun modified_time path = FS.modTime path handle OS.SysErr _ => Time.zeroTime
+val measure_tree = File.measure_tree
+val tree_bytes_with = File.tree_bytes_with
+val tree_bytes = File.tree_bytes_with Posix.FileSys.ST.size
+val modified_time = File.modified_time
 
 fun file_id path =
   let val st = Posix.FileSys.stat path
@@ -765,35 +752,7 @@ fun gb_decimal_text bytes =
     IntInf.toString whole ^ "." ^ IntInf.toString frac
   end
 
-fun sort_by_mtime_ascending (mtime_of : 'a -> Time.time) families =
-  let
-    fun split xs =
-      let
-        fun loop left right rest =
-          case rest of
-              [] => (left, right)
-            | [x] => (x :: left, right)
-            | x :: y :: more => loop (x :: left) (y :: right) more
-      in
-        loop [] [] xs
-      end
-    fun merge left right =
-      case (left, right) of
-          ([], _) => right
-        | (_, []) => left
-        | (x :: xs, y :: ys) =>
-            if Time.<=(mtime_of x, mtime_of y) then x :: merge xs right
-            else y :: merge left ys
-    fun sort xs =
-      case xs of
-          [] => []
-        | [_] => xs
-        | _ =>
-            let val (left, right) = split xs
-            in merge (sort left) (sort right) end
-  in
-    sort families
-  end
+val sort_by_mtime_ascending = File.sort_by_mtime_ascending
 
 fun remove_stale_checkpoint_families cutoff dir =
   if not (path_exists dir) then 0

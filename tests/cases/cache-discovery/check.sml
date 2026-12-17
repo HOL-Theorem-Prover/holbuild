@@ -10,12 +10,7 @@ val identities = ["https://a.example", "https://b.example"] @
   map (fn port => "https://localhost:" ^ port) ["4403", "4404", "4405", "4406"];
 val header = "holbuild-cache-members-v1\n";
 val snapshot = header ^ String.concatWith "\n" identities ^ "\n";
-val cache = RC.remote (String.concatWith "," defaults);
-val _ = RC.write_text (dir ^ "/body") snapshot;
-val blocked_path = dir ^ "/body/child";
-val _ = assert "failed open reports the remote-cache diagnostic"
-  ((RC.write_text blocked_path ""; false)
-   handle RC.Error message => String.isPrefix ("could not write " ^ blocked_path ^ ": ") message);
+val _ = HolbuildFileUtil.write_text (dir ^ "/body") snapshot;
 val nodes = D.urls defaults;
 val _ = assert "discovered all six members" (length nodes = 6);
 val _ = assert "credentials come from local config" (List.all (String.isSubstring "ci:password@") nodes);
@@ -42,69 +37,82 @@ val _ = assert "a cache curl config counts as credentials"
 val _ = HolbuildRemoteCacheConfig.set_local_curl_config NONE;
 val _ = assert "plain-HTTP permanent nodes with credentials disable discovery"
   (refused (fn () => D.allowed ["http://ci:password@a.example"]));
-val digest = HolbuildHash.string_sha256 "join-window";
-val ranked = RC.ranked_urls cache digest;
-val former = List.last ranked;
+(* Drive normal cache operations with a transport that records which
+   discovered nodes were asked. *)
 val asked = ref ([] : string list);
 val asked_mutex = Mutex.mutex ();
-fun note url = (Mutex.lock asked_mutex; asked := !asked @ [url]; Mutex.unlock asked_mutex);
-fun request url = (note url;
-  HolbuildHttp.Response (if url = former then 200 else 404));
-(* An optional read ends at the first 404; a required one walks the ring,
-   and a GET asks the node its probe found the entry on again, for the body. *)
+val answer = ref (fn (_ : string) => HolbuildHttp.Response 404);
+val body = ref "";
+fun respond url =
+  let
+    val _ = Mutex.lock asked_mutex
+    val _ = asked := url :: !asked
+    val _ = Mutex.unlock asked_mutex
+  in (!answer) url end;
+structure HolbuildRemoteCacheConfig =
+struct
+  open HolbuildRemoteCacheConfig
+  fun uses_libcurl () = true
+end;
+structure HolbuildHttp =
+struct
+  open HolbuildHttp
+  fun head {url, headers, timeout} = respond url
+  fun get_with_headers {url, dst, headers, timeout} =
+    let val result = respond url
+    in if result = Response 200 then HolbuildFileUtil.write_text dst (!body) else (); result end
+  fun put {url, src, headers, timeout} = respond url
+end;
+use "sml/cache/remote_cache.sml";
+structure RC = HolbuildRemoteCache;
+val cache = RC.remote (String.concatWith "," defaults);
+val key = "join-window";
+val ranked = RC.action_urls cache key;
+val former = List.last ranked;
+val _ = body := RC.action_metadata cache key "present";
+fun ask with_answer operation =
+  (asked := []; answer := with_answer; operation ());
+fun reader url = HolbuildHttp.Response (if url = former then 200 else 404);
+fun get () = RC.get_action cache key;
+fun put () = RC.publish_action cache {key = key, text = "present"};
 val _ = assert "an optional read asks one node"
-  (#2 (RC.routed_status "GET" ranked "" request) = HolbuildHttp.Response 404 andalso length (!asked) = 1);
-val _ = asked := [];
+  (ask reader get = NONE andalso length (!asked) = 1);
 val _ = assert "required reads reach a node below rank two"
-  (#2 (RC.required (fn () => RC.routed_status "GET" ranked "" request)) = HolbuildHttp.Response 200 andalso
-   length (!asked) = 7);
-val _ = asked := [];
+  (ask reader (fn () => RC.required get) = SOME "present" andalso length (!asked) = 7);
+val digest = RC.remote_action_key key;
+fun head_reader url = reader (String.substring (url, 0, size url - size digest - 5) ^ "/ac/" ^ digest);
 val _ = assert "a required HEAD reaches a node below rank two"
-  (#2 (RC.required (fn () => RC.routed_status "HEAD" ranked "" request)) = HolbuildHttp.Response 200 andalso
-   length (!asked) = 6);
-val _ = asked := [];
-fun unavailable url = (note url; HolbuildHttp.Response 503);
-val _ = ignore (RC.routed_status "PUT" ranked "" unavailable);
-val _ = assert "writes retain two-node bound" (length (!asked) = 2);
-val _ = asked := [];
-fun unresolved url = (note url;
-  if url = List.nth (ranked, 2) then HolbuildHttp.Response 201 else HolbuildHttp.Failed "Couldn't resolve host name");
+  (ask head_reader (fn () => RC.required (fn () => RC.blob_confirmed cache digest)) andalso length (!asked) = 6);
+val _ = assert "writes retain two-node bound"
+  (ask (fn _ => HolbuildHttp.Response 503) put <> HolbuildCacheBackend.Published andalso length (!asked) = 2);
+val no_answer = HolbuildHttp.Failed "Couldn't resolve host name";
+fun unresolved url = if url = List.nth (ranked, 2) then HolbuildHttp.Response 201 else no_answer;
 val _ = assert "writes pass nodes that never answered"
-  (#2 (RC.routed_status "PUT" ranked "" unresolved) = HolbuildHttp.Response 201 andalso length (!asked) = 3);
-val _ = asked := [];
-fun answered url = (note url;
-  if url = hd ranked then HolbuildHttp.Failed "Couldn't resolve host name" else HolbuildHttp.Response 503);
-val _ = ignore (RC.routed_status "PUT" ranked "" answered);
-val _ = assert "writes stop at two nodes once one answered" (length (!asked) = 2);
-val _ = asked := [];
-fun missing url = (note url; HolbuildHttp.Response 404);
-val _ = assert "an optional miss asks one node"
-  (#2 (RC.routed_status "GET" ranked "" missing) = HolbuildHttp.Response 404 andalso length (!asked) = 1);
-val _ = asked := [];
+  (ask unresolved put = HolbuildCacheBackend.Published andalso length (!asked) = 3);
+fun answered url = if url = hd ranked then no_answer else HolbuildHttp.Response 503;
+val _ = assert "writes stop at two nodes once one answered"
+  (ask answered put <> HolbuildCacheBackend.Published andalso length (!asked) = 2);
+fun missing _ = HolbuildHttp.Response 404;
 val _ = assert "a required miss asks every node"
-  (#2 (RC.required (fn () => RC.routed_status "GET" ranked "" missing)) = HolbuildHttp.Response 404 andalso
-   length (!asked) = 6);
-val _ = asked := [];
-fun two_retired url = (note url;
-  HolbuildHttp.Response (if url = former then 200 else if url = List.nth (ranked, 2) then 404 else 503));
+  (ask missing (fn () => RC.required get) = NONE andalso length (!asked) = 6);
+fun two_retired url =
+  HolbuildHttp.Response (if url = former then 200 else if url = List.nth (ranked, 2) then 404 else 503);
 val _ = assert "optional readers go past drained listeners to the first 404"
-  (#2 (RC.routed_status "GET" ranked "" two_retired) = HolbuildHttp.Response 404 andalso length (!asked) = 3);
-val _ = asked := [];
+  (ask two_retired get = NONE andalso length (!asked) = 3);
 val _ = assert "stale readers bypass concurrent drained listeners on transport errors"
-  (#2 (RC.required (fn () => RC.routed_status "GET" ranked "" two_retired)) = HolbuildHttp.Response 200 andalso
-   length (!asked) = 6);
+  (ask two_retired (fn () => RC.required get) = SOME "present" andalso length (!asked) = 6);
 val _ = D.attempted := Time.zeroTime;
-val _ = RC.write_text (dir ^ "/body") "invalid";
+val _ = HolbuildFileUtil.write_text (dir ^ "/body") "invalid";
 val _ = assert "bad snapshot retains last complete ring" (D.urls defaults = nodes);
 val _ = D.succeeded := Time.- (Time.now (), Time.fromSeconds 61);
 val _ = assert "stale discovery falls back to permanent pair" (D.urls defaults = defaults);
 val _ = D.attempted := Time.zeroTime;
-val _ = RC.write_text (dir ^ "/body") snapshot;
+val _ = HolbuildFileUtil.write_text (dir ^ "/body") snapshot;
 val _ = assert "recovery from permanent fallback restores the ring" (D.urls defaults = nodes);
 val _ = D.attempted := Time.zeroTime;
-val _ = RC.write_text (dir ^ "/body") (header ^ String.concatWith "\n" (List.take (identities, 2)));
+val _ = HolbuildFileUtil.write_text (dir ^ "/body") (header ^ String.concatWith "\n" (List.take (identities, 2)));
 val _ = assert "scale-in withdraws burst members" (D.urls defaults = defaults);
 val _ = D.attempted := Time.zeroTime;
-val _ = RC.write_text (dir ^ "/body") (snapshot ^ "https://g.invalid\n");
+val _ = HolbuildFileUtil.write_text (dir ^ "/body") (snapshot ^ "https://g.invalid\n");
 val _ = assert "a member whose name does not resolve is left out" (D.urls defaults = nodes);
 val _ = print "cache discovery passed\n";

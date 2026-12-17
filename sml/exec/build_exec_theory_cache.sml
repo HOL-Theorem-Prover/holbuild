@@ -160,15 +160,13 @@ fun exit_detail status log =
   exit_detail_for (Posix.Process.fromStatus status) (death_signal status) (fn () => Storage.file_size log = 0)
 
 (* Specs carry the tool cache name. Children get its directory through HOLBUILD_TOOL_CACHE_DIR. *)
-val tool_cache_name : string option ref = ref NONE
-val tool_cache_dir : string option ref = ref NONE
+type tool_cache = {name : string, dir : string}
 
 (* Specs carry scratch input content hashes for transport, but action keys
    omit them, so scratch contents must not affect build outputs.
    Children see the corresponding paths, staged on a worker, in HOLBUILD_SCRATCH_INPUT. *)
-val scratch_input_files : string list ref = ref []
-val scratch_input_bindings : (string * string) list ref = ref []
-val scratch_input_paths : string list ref = ref []
+type action_inputs = {tool_cache : tool_cache option, scratch : string list}
+val no_action_inputs : action_inputs = {tool_cache = NONE, scratch = []}
 
 val tool_cache_env = "HOLBUILD_TOOL_CACHE_DIR"
 val scratch_input_env = "HOLBUILD_SCRATCH_INPUT"
@@ -292,14 +290,14 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
         ([error_message] @ exit_detail status log @ [child_log_detail detail_log]))
   end
 
-fun run_hol_files_to_log_with_failure ready observation tc load_context oom_score stage workdir context files log_name current_log error_message =
+fun run_hol_files_to_log_with_failure ({tool_cache, scratch} : action_inputs) ready observation tc load_context oom_score stage workdir context files log_name current_log error_message =
   run_hol_files_to_log_prepared
     {token = NONE, on_lease = fn _ => (), child_time = fn (started, ended) => ended - started,
-     tools = !tool_cache_dir, scratch = !scratch_input_paths, ready = ready,
+     tools = Option.map #dir tool_cache, scratch = scratch, ready = ready,
      missing_loads = !Base.report_missing_loads}
     observation tc oom_score stage workdir (fn () => (load_context, context, files)) log_name current_log error_message
 
-val run_hol_files_to_log = run_hol_files_to_log_with_failure NONE
+fun run_hol_files_to_log inputs = run_hol_files_to_log_with_failure inputs NONE
 
 fun toolchain_base_context tc = HolState (HolbuildToolchain.base_state tc)
 
@@ -848,7 +846,7 @@ fun with_demand_key key f = HolbuildSyncSet.with_member demand_keys key f
 (* A remote miss or skipped put returns false. Errors on unusable entries propagate. *)
 fun copy_remote_cache_entry_with preferred fits usable root remote key =
   let
-    val local_cache = HolbuildFSCacheBackend.filesystem root
+    val local_cache = root
     val restorable = current_theory_manifest key usable
     fun lookup () = HolbuildRemoteCache.get_action_using restorable remote key
     fun copy_manifest manifest =
@@ -953,7 +951,7 @@ fun publish_remote_cache_key root key =
           if HolbuildRemoteCache.read_only remote then ()
           else
             let
-              val local_cache = HolbuildFSCacheBackend.filesystem root
+              val local_cache = root
               val {get_action, fetch_blob} = fs_cache_source local_cache
               fun get_portable key =
                 Option.map (fn text => (require_portable_cache_entry root key text; text)) (get_action key)

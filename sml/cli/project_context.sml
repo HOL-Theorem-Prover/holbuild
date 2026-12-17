@@ -1,4 +1,65 @@
-structure HolbuildCliProjectContext =
+structure HolbuildCliProjectContext : sig
+  val build_generated_source_owners :
+     (HolbuildBuildPlan.t -> 'a) ->
+       HolbuildComponentProvider.project_components ->
+         string -> HolbuildSourceIndex.source list -> HolbuildBuildPlan.t -> bool
+  val buildhol : 'a option -> int option -> string list -> unit
+  val call_toolchain : 'a option -> int option -> (unit -> 'b) -> HolbuildToolchain.t
+  val command_kernel : string list -> HolbuildHolToolchainConfig.kernel_variant
+  val context : HolbuildHolToolchainConfig.kernel_variant -> unit
+  val context_kernel : 'a option -> string list -> HolbuildHolToolchainConfig.kernel_variant
+  val default_build_targets :
+     HolbuildProject.resolution ->
+       HolbuildProject.t -> HolbuildSourceIndex.source list -> string list -> string list
+  val effective_jobs : HolbuildProject.t -> int option -> int
+  val effective_toolchain :
+     ({git: string, kernel_variant: HolbuildHolToolchainConfig.kernel_variant, rev: string} ->
+       string) ->
+       HolbuildHolToolchainConfig.kernel_variant -> 'a option -> int option -> HolbuildToolchain.t
+  val hol_package_id : HolbuildToolchain.t -> HolbuildProject.t -> string
+  val load : unit -> HolbuildProject.t
+  val prepare_source_index :
+     string ->
+       HolbuildProject.resolution ->
+         HolbuildProject.t ->
+           {components: HolbuildComponentProvider.project_components, index: HolbuildSourceIndex.t}
+  val prepare_source_index_with :
+     {observe_dirs: bool, record_generator_runs: int -> unit} ->
+       string ->
+         HolbuildProject.resolution ->
+           HolbuildProject.t ->
+             {dirs: HolbuildSourceIndex.observed_dir list,
+               sources:
+               {components: HolbuildComponentProvider.project_components,
+                 index: HolbuildSourceIndex.t}}
+  val prepare_source_inventory :
+     {observe_dirs: bool, record_generator_runs: int -> unit} ->
+       string ->
+         HolbuildProject.resolution ->
+           HolbuildProject.t ->
+             {dirs: HolbuildSourceIndex.observed_dir list,
+               discovery: HolbuildSourceIndex.discovery, preparation: HolbuildPackagePrepare.t}
+  val prepare_targets :
+     HolbuildProject.resolution ->
+       HolbuildComponentProvider.project_components ->
+         string ->
+           HolbuildProject.t ->
+             HolbuildSourceIndex.source list ->
+               string list -> {plan: HolbuildBuildPlan.t, targets: string list}
+  val reject_holdir : 'a option -> unit
+  val reject_object_targets : string list -> unit
+  val reset_extra_output_roots : HolbuildProject.resolution -> HolbuildProject.t -> bool
+  val resolution_for_toolchain :
+     HolbuildToolchain.t -> {kernel_variant: HolbuildHolToolchainConfig.kernel_variant}
+  val resolved_packages :
+     HolbuildProject.resolution -> HolbuildProject.t -> HolbuildProject.package list
+  val toolchain_for_command :
+     'a option -> int option -> int option -> string list -> HolbuildToolchain.t
+  val toolchain_using :
+     ({git: string, kernel_variant: HolbuildHolToolchainConfig.kernel_variant, rev: string} ->
+       string) -> HolbuildHolToolchainConfig.kernel_variant -> int option -> HolbuildToolchain.t
+  val with_load_stems : HolbuildSourceIndex.t -> string list -> (string list -> 'a) -> 'a
+end =
 struct
 
 exception Error = HolbuildCliOptions.Error

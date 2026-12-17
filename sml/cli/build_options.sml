@@ -1,4 +1,35 @@
-structure HolbuildCliBuildOptions =
+structure HolbuildCliBuildOptions : sig
+  datatype reachability = DenyUnreachable | IgnoreUnreachable | WarnUnreachable
+  type action_operands = HolbuildBuildExecTheoryCache.action_inputs * (string * string) list
+  type flags =
+    {dry_run : bool, watch : bool, force : HolbuildBuildExecProofSetup.force_level,
+     use_cache : bool, skip_checkpoints : bool, no_checkpoint_saves : bool, checkpoint_seconds : real,
+     fail_fast : bool, all_checkpoints : bool, proof_steps : bool, proof_scope : HolbuildTacticTimeoutPolicy.proof_scope,
+     tactic_timeout : real option, tactic_timeout_set : bool, heavy_tactic_timeout : real option option,
+     trace_steps : bool, repl_on_failure : bool, retain_debug_artifacts : bool,
+     reachability : reachability, library_warnings : bool, emit_output_hashes : bool,
+     allow_cache_timeout_discrepancy : bool, promote_preload : bool, check_only : bool,
+     probes_may_follow : bool, operands : action_operands}
+  val check_before_toolchain : string list -> unit
+  val default_batch_deadline : unit -> IntInf.int option
+  val execution_defaults :
+    {node_tactic_timeouts : HolbuildTacticTimeoutPolicy.timeouts, proof_steps : bool, trknl : bool} ->
+      HolbuildBuildExecProofSetup.build_options
+  val prebuild_request : {for_check : bool} -> string list -> flags * string list
+  val split_action_operands : string list -> action_operands * string list
+  val split_batch_deadline : string list -> IntInf.int option * string list
+  val split_build_flags : action_operands -> string list -> flags * string list
+  val split_build_priority : string list -> int option * string list
+  val split_flags : string list -> flags * string list
+  val split_action_spec_flags : string list -> flags * string list
+  val split_probe : string list -> bool option * string list
+  val split_remote_exec_flags :
+     string list ->
+       {attach: string option, detach: bool, remote_only: bool, url: string option} * string list
+  val split_remote_prebuild_flags :
+     string -> string list -> {remote_only: bool, url: string option} * string list
+  val split_speculative_loading : string list -> int option * string list
+end =
 struct
 local
   structure Options = HolbuildCliOptions
@@ -51,8 +82,19 @@ fun check_before_toolchain args =
   end
 
 datatype reachability = IgnoreUnreachable | WarnUnreachable | DenyUnreachable
+type action_operands = HolbuildBuildExecTheoryCache.action_inputs * (string * string) list
+type flags =
+  {dry_run : bool, watch : bool, force : HolbuildBuildExecProofSetup.force_level,
+   use_cache : bool, skip_checkpoints : bool, no_checkpoint_saves : bool, checkpoint_seconds : real,
+   fail_fast : bool, all_checkpoints : bool, proof_steps : bool, proof_scope : HolbuildTacticTimeoutPolicy.proof_scope,
+   tactic_timeout : real option, tactic_timeout_set : bool, heavy_tactic_timeout : real option option,
+   trace_steps : bool, repl_on_failure : bool, retain_debug_artifacts : bool,
+   reachability : reachability, library_warnings : bool, emit_output_hashes : bool,
+   allow_cache_timeout_discrepancy : bool, promote_preload : bool, check_only : bool,
+   probes_may_follow : bool, operands : action_operands}
 
-fun parse_flags build args =
+
+fun parse_flags build (operands : action_operands) args =
   let
     val emit_output_hashes = ref false
     val allow_cache_timeout_discrepancy = ref false
@@ -149,10 +191,11 @@ fun parse_flags build args =
       reachability = !reachability, library_warnings = !library_warnings, emit_output_hashes = !emit_output_hashes,
       allow_cache_timeout_discrepancy = !allow_cache_timeout_discrepancy,
       promote_preload = false, check_only = !check_only,
-      probes_may_follow = !probes_may_follow}, targets)
+      probes_may_follow = !probes_may_follow, operands = operands}, targets)
   end
 
-val split_flags = parse_flags false
+val no_operands : action_operands = (TheoryCache.no_action_inputs, [])
+val split_flags = parse_flags false no_operands
 val split_build_flags = parse_flags true
 
 (* All prebuilds reuse entries without proof steps. Check moves large preloads out of
@@ -167,7 +210,7 @@ fun prebuild_request {for_check} targets =
     trace_steps = false, repl_on_failure = false, retain_debug_artifacts = false,
     reachability = IgnoreUnreachable, library_warnings = false, emit_output_hashes = false,
     allow_cache_timeout_discrepancy = false, promote_preload = for_check, check_only = false,
-    probes_may_follow = false},
+    probes_may_follow = false, operands = no_operands},
    targets)
 
 fun execution_defaults {proof_steps, node_tactic_timeouts, trknl} =
@@ -179,25 +222,24 @@ fun execution_defaults {proof_steps, node_tactic_timeouts, trknl} =
    trace_steps = false, repl_on_failure = false, emit_output_hashes = false,
    allow_cache_timeout_discrepancy = false, trknl = trknl,
    restore_only = false, fail_fast = false, all_checkpoints = false, promote_preload = false,
-   probes_may_follow = false}
+   probes_may_follow = false, inputs = TheoryCache.no_action_inputs}
 
 fun split_action_operands args =
   let
-    fun scan flag missing action = #2 o Options.split_options
-      (fn () => fn (name, value, _) =>
-        if name = flag andalso not (isSome value) then Options.ReadValue (missing, action)
-        else Options.Keep ()) ()
-    fun tool_cache name =
+    fun scan flag missing action =
+      Options.split_options (fn state => fn (name, value, _) =>
+        if name = flag andalso not (isSome value) then Options.ReadValue (missing, action state)
+        else Options.Keep state)
+    fun tool_cache _ name =
       if TheoryCache.plain_file_name name then
         let val dir = OS.Path.concat (HolbuildCache.cache_root (), "tool-cache/" ^ name)
         in
           HolbuildFileUtil.ensure_dir dir;
-          TheoryCache.tool_cache_name := SOME name;
-          TheoryCache.tool_cache_dir := SOME (OS.FileSys.fullPath dir)
+          SOME {name = name, dir = OS.FileSys.fullPath dir}
         end
       else raise Error ("--tool-cache NAME takes letters, digits, '.', '_' and '-', not " ^
                         HolbuildHash.quote name)
-    fun scratch_input file =
+    fun scratch_input (has_input, delimited, bindings) file =
       let val path = OS.FileSys.fullPath file
                      handle OS.SysErr _ => raise Error ("--scratch-input: no file " ^ HolbuildHash.quote file)
       in
@@ -206,24 +248,31 @@ fun split_action_operands args =
         if not (Posix.FileSys.ST.isReg (Posix.FileSys.stat path)) then
           raise Error ("--scratch-input takes a regular file, not " ^ HolbuildHash.quote file)
         else
-          let val files = !TheoryCache.scratch_input_files @ [path]
-          in
-            (* Children get the paths joined by ":". *)
-            case List.find (fn file => CharVector.exists (fn c => c = #":") file) files of
+          let
+            val delimited =
+              if Option.isSome delimited then delimited
+              else if CharVector.exists (fn c => c = #":") path then SOME path else NONE
+            val _ = case delimited of
                 SOME file =>
-                  if null (tl files) then ()
-                  else raise Error ("--scratch-input given more than once takes no path with \":\": " ^
-                                    HolbuildHash.quote file)
-              | NONE => ();
-            TheoryCache.scratch_input_files := files;
-            TheoryCache.scratch_input_bindings := (file, path) :: !TheoryCache.scratch_input_bindings;
-            TheoryCache.scratch_input_paths := files
+                  if has_input then
+                    raise Error ("--scratch-input given more than once takes no path with \":\": " ^
+                                 HolbuildHash.quote file)
+                  else ()
+              | NONE => ()
+          in
+            (true, delimited, (file, path) :: bindings)
           end
       end
+    val (tool_cache, args) = scan "--tool-cache" "--tool-cache requires NAME" tool_cache NONE args
+    val ((_, _, bindings), args) =
+      scan "--scratch-input" "--scratch-input requires FILE" scratch_input (false, NONE, []) args
   in
-    scan "--scratch-input" "--scratch-input requires FILE" scratch_input
-      (scan "--tool-cache" "--tool-cache requires NAME" tool_cache args)
+    (({tool_cache = tool_cache, scratch = rev (map #2 bindings)}, bindings), args)
   end
+
+fun split_action_spec_flags args =
+  let val (operands, rest) = split_action_operands args
+  in parse_flags false operands rest end
 
 fun split_remote_exec_flags args =
   let

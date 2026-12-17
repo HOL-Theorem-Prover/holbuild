@@ -468,9 +468,6 @@ fun probe_handles text =
     rev (fold_sidecar_lines keep [] text)
   end
 
-(* Whether this build prints the handles it finds in worker logs: a marked one. *)
-val show_probe_handles = ref false
-
 (* The attempt a worker's action runs as, which its handles name; a local
    build has none and gives each theory's build its own. *)
 val probe_attempt = ref (NONE : string option)

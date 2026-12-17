@@ -374,9 +374,9 @@ local
       val _ = Cache.publish_builds_remotely := false
       val _ = Base.mark_deps_loaded := true
       val _ = Base.speculative_module_cache := null late_nodes
-      val _ = Cache.scratch_input_paths := scratch
-      val _ = Cache.tool_cache_name := Option.map Path.file tool_cache
-      val _ = Cache.tool_cache_dir := tool_cache
+      val inputs : Cache.action_inputs =
+        {tool_cache = Option.map (fn dir => {name = Path.file dir, dir = dir}) tool_cache,
+         scratch = scratch}
       fun drop_cached text =
         ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Rejected key text)
       fun drop_rejected text =
@@ -498,7 +498,7 @@ local
                   val _ = Base.write_text boot
                     ("val _ = PolyML.SaveState.loadHierarchy " ^ Toolchain.sml_list chain ^ ";\n" ^
                      "val _ = if HolbuildProbePoints.matches_generation_inputs " ^
-                     Toolchain.sml_string (Actions.probe_run_inputs tc action) ^ " " ^
+                     Toolchain.sml_string (Actions.probe_run_inputs inputs tc action) ^ " " ^
                      Toolchain.sml_list (Actions.probe_plumbing ()) ^ " then () else Posix.Process.exit 0w4;\n" ^
                      "val _ = Meta.loadPath := List.filter (fn dir => not (String.isSubstring \"/.holbuild/stage/\" (dir ^ \"/\"))) (!Meta.loadPath);\n" ^
                      "val _ = TextIO.closeOut (TextIO.openOut " ^ Toolchain.sml_string ready ^ ");\n" ^
@@ -555,7 +555,7 @@ local
                  isSome (Base.cache_only_restriction node)) andalso Proof.checkpoint_enabled policy
           val deps_output_key =
             if checked orelse shared_preload then Proof.deps_output_key project toolchain_key plan node else NONE
-          fun input_key heap = HolbuildHash.string_sha256 (heap ^ "\n" ^ Actions.probe_inputs tc action)
+          fun input_key heap = HolbuildHash.string_sha256 (heap ^ "\n" ^ Actions.probe_inputs inputs tc action)
           val worker_key =
             if (shared_preload orelse (session andalso checked)) andalso isSome deps_output_key then
               let
@@ -624,7 +624,7 @@ local
             let
               fun run directory selected = with_marker marker (fn () => loaded heap_key) (fn marker_check =>
                 LocalBuild.run_theory_action_checkpoints (fn () => (marker_check (); check ()))
-                  (fn () => ()) observe observer (SOME {edit = false, report = proved}) NONE NONE false policy
+                  (fn () => ()) observe observer (SOME {edit = false, report = proved}) NONE NONE false policy inputs
                   tc root directory context resume action {original_source = source, script_source = source} selected)
               fun restore key directory selected =
                 Session.with_restored_preload check (preload_at directory key) context directory action
@@ -798,7 +798,7 @@ local
           fun launch action stage log_dir run =
             let
               val f = if null late_nodes then run else fn () =>
-                Schedule.load_ahead_locally {tc = tc, root = root, plan = plan, base_context = context,
+                Schedule.load_ahead_locally {inputs = inputs, tc = tc, root = root, plan = plan, base_context = context,
                   view = view, dir = ahead_dir, late = late_nodes, stand_in = stem_at ahead_dir,
                   arrived = arrive, check = check, observe_child = observe} action stage log_dir run
             in with_marker (Path.concat (stage, Base.deps_loaded_marker)) (fn () => loaded heap_key) (fn _ => f ()) end

@@ -1,4 +1,11 @@
-structure HolbuildHolSourceManifest =
+structure HolbuildHolSourceManifest : sig
+  exception Error of string
+  val generate :
+     {holdir: string,
+       manifest_path: string,
+       members_path: string, run_command: string -> {output: string, status: OS.Process.status}} ->
+       unit
+end =
 struct
 
 structure Path = OS.Path
