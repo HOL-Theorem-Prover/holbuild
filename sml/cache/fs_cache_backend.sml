@@ -336,17 +336,15 @@ fun mutate_manifests cache {cause, entry} f =
 
 fun with_manifest_mutation cache mutation f = with_manifest_lock cache (fn () => mutate_manifests cache mutation f)
 
-fun manifests_settled cache =
-  Mutex.trylock manifest_mutex andalso
-  (not (List.exists (fn path => HolbuildFileLock.is_locked {path = path})
-                     [manifest_lock_path cache, legacy_manifest_lock_path cache])
-   before Mutex.unlock manifest_mutex)
-
 fun check_manifest_fence cache anchor intersects =
   let
     open HolbuildCacheBackend
     val generation = manifest_generation cache
-    fun settled () = manifests_settled cache
+    val lock_paths = [manifest_lock_path cache, legacy_manifest_lock_path cache]
+    fun settled () =
+      Mutex.trylock manifest_mutex andalso
+      (not (List.exists (fn path => HolbuildFileLock.is_locked {path = path}) lock_paths)
+       before Mutex.unlock manifest_mutex)
   in
     if not (settled ()) then ManifestsBusy
     else

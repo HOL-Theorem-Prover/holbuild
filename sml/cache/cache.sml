@@ -94,8 +94,7 @@ fun write_action root request = HolbuildFSCacheBackend.write_action (filesystem_
 fun write_action_repair root repair request =
   HolbuildFSCacheBackend.write_action_repair (filesystem_cache root) repair request
 fun remove_action root cause key = HolbuildFSCacheBackend.remove_action (filesystem_cache root) cause key
-fun check_manifest_fence root anchor intersects =
-  HolbuildFSCacheBackend.check_manifest_fence (filesystem_cache root) anchor intersects
+fun check_manifest_fence root = HolbuildFSCacheBackend.check_manifest_fence (filesystem_cache root)
 fun settle_manifest_fence root = HolbuildFSCacheBackend.settle_manifest_fence (filesystem_cache root)
 fun with_manifest_mutation root mutation f =
   HolbuildFSCacheBackend.with_manifest_mutation (filesystem_cache root) mutation f
