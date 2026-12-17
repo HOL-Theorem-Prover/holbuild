@@ -634,8 +634,9 @@ async def test_check_claim_reaches_runnable_work_after_a_page_of_stale_points(
     for index in range(32):
         await start_call(http, former.request(f"stale-{index}"))
     await forget_point(coordinator, former)
+    cache.publish_run("producer", "Solver.uo", spec("solver-module"))
     request = point.request("next-page")
-    call_id = await start_call(http, request + f"producer-module={spec('producer')} Solver.uo Solver.uo\n")
+    call_id = await start_call(http, request + f"producer-module={input_key('producer')} Solver.uo Solver.uo\n")
     await take_call(http, call_id, kind="check")
 
 
