@@ -72,6 +72,7 @@ require_grep "resolved-manifest=$leaf/holproject.toml" "$direct_log"
 require_grep "package: leaf \[root=$leaf" "$direct_log"
 require_grep "package-snapshot: leaf .*git-v1" "$direct_log"
 require_grep "package-retrieval: leaf trusted-path:$leaf" "$direct_log"
+require_no_grep "^package-cache-checkout: " "$direct_log"
 if [ -e "$project/.holbuild/src/leaf" ]; then
   echo "overridden direct dependency was materialized into .holbuild/src" >&2
   exit 1
@@ -111,6 +112,7 @@ require_grep "local=$git_project/.holbuild/src/git_leaf" "$git_log"
 require_grep "package: git_leaf \[root=$git_project/.holbuild/src/git_leaf" "$git_log"
 link=$(readlink "$git_project/.holbuild/src/git_leaf")
 [[ $link == *-"$git_leaf_rev"-v2 ]]
+grep -Fx "package-cache-checkout: git_leaf $link" "$git_log"
 
 transitive=$tmpdir/transitive
 make_project_dir "$transitive" transitive "
