@@ -799,6 +799,7 @@ if record:
         )
         assert validate_edit_check_result(record, verdict)
         assert len(verdict.proof_executions(record)) == 1
+        assert not replace(verdict, verdict="declined").proof_executions(record)
         assert not validate_edit_check_result(record, replace(verdict, action="0" * 64))
         ancestor = Path(project) / "src/AScript.sml"
         previous = ancestor.read_bytes()

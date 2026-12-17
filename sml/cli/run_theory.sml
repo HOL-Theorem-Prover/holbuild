@@ -454,23 +454,13 @@ local
         in fn () => (check (); Option.app (fn publish => publish ()) tools; modules unresolved) end
       fun parents_match recorded =
         let
-          fun toolchain_matches (parent, hash) =
-            let
-              val stem = Path.concat (#holdir tc, "sigobj/" ^ parent ^ "Theory")
-              val direct = stem ^ ".dat"
-              val data =
-                if Storage.file_exists direct then direct
-                else Path.base (OS.FileSys.realPath (stem ^ ".uo")) ^ ".dat"
-              (* Installed HOL records the SHA-1 of the data file itself. *)
-            in Storage.hol_file_sha1 data = hash end
-            handle IO.Io _ => false | OS.SysErr _ => false
           fun matches (parent, hash) =
             let
               fun named dep = Actions.theory_name_from_logical (Base.logical_name dep) = parent
               fun matches_hash path = Storage.cached_file_hash dat_cache path = SOME hash
             in
               case List.filter named theory_deps of
-                  [] => Path.file parent = parent andalso toolchain_matches (parent, hash)
+                  [] => Storage.installed_parent_matches (#holdir tc) (parent, hash)
                 | deps => List.all (matches_hash o #data_path o Base.theory_outputs) deps
             end
         in List.all matches recorded end

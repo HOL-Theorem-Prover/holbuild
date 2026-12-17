@@ -2,6 +2,7 @@ structure HolbuildRuntime =
 struct
   (* The script loader is compiled before the proof runtime may be loaded. *)
   val on_edit_exception = ref (fn (_ : exn) => ())
+  val on_edit_script_failure = ref (fn () => ())
 
   (* Poly/ML's GC no longer shares common data by itself, and loading a
      theory keeps its decoded .dat live.  Where each theory's .dat repeats

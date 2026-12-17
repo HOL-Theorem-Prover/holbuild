@@ -970,6 +970,8 @@ val statement_error_line =
       "in TextIO.output (TextIO.stdErr, " ^
       sml_string ("\n" ^ HolbuildTheoryDiagnostics.statement_error_marker) ^
       " ^ location ^ \"\\n\"); TextIO.flushOut TextIO.stdErr end) else () | _ => ()); " ^
+      (* The child policy installs this shim before the cold preload loads HolbuildRuntime. *)
+      "CompilerSpecific.quietbind \"val _ = (!HolbuildRuntime.on_edit_script_failure) ();\"; " ^
       "OS.Process.exit OS.Process.failure end end end "
     fun shim with_context =
       let val ctxt = if with_context then " ctxt" else ""
@@ -1091,10 +1093,12 @@ fun withheld_outline stage =
 (* The build sets this from HOLBUILD_PROOF_THREADS or uses up to four of its jobs. *)
 val pipeline_proof_threads = ref 1
 
+fun phase_mark_expression name =
+  "(TextIO.output (TextIO.stdErr, \"\\nholbuild hol-phases " ^ name ^ "=\" ^ " ^
+  "LargeInt.toString (Time.toMilliseconds (Time.now ())) ^ \"\\n\"); TextIO.flushOut TextIO.stdErr)"
+
 (* Bind no names and start a fresh log line even after unterminated script output. *)
-fun phase_mark_line name =
-  "val _ = (TextIO.output (TextIO.stdErr, \"\\nholbuild hol-phases " ^ name ^ "=\" ^ " ^
-  "LargeInt.toString (Time.toMilliseconds (Time.now ())) ^ \"\\n\"); TextIO.flushOut TextIO.stdErr);"
+fun phase_mark_line name = "val _ = " ^ phase_mark_expression name ^ ";"
 
 (* This stage file runs after the preload, including on checkpoint resume. *)
 val script_start_file = "holbuild-script-start.sml"
@@ -1113,17 +1117,21 @@ fun edit_parent_event path =
   "HolbuildRuntime.write_lines " ^ HolbuildToolchain.sml_string path ^
   " (map (fn thy => thy ^ \" \" ^ Theory.hash thy) (Theory.parents \"-\"))"
 
+val edit_failure_event = "(!HolbuildRuntime.on_edit_script_failure) ()"
+
 fun write_theory_script_start verdict_target edit_parents time_declarations path source_file =
   (* QUse checks for parse errors after evaluating the translated declaration.
      A recovered proof can run indefinitely before that check. *)
   let
     val abort = if time_declarations then "(!HolbuildAbortDeclaration) (); " else ""
-    val failure_event = case edit_parents of NONE => "" | SOME path => edit_parent_event path ^ "; "
+    val failure_report = Option.map (fn path => edit_parent_event path ^ "; " ^ phase_mark_expression "holscriptend") edit_parents
+    val failure_event = if isSome edit_parents then edit_failure_event ^ "; " else ""
     val pending_failure = if isSome edit_parents then "(!HolbuildRuntime.on_edit_exception) e; " else ""
     val compile = "PolyML.compiler (read, [PolyML.Compiler.CPFileName file, PolyML.Compiler.CPLineNo line]) ()"
   in
   write_text path (String.concatWith "\n" (
     [phase_mark_line "holscriptstart",
+     "val _ = HolbuildRuntime.on_edit_script_failure := (fn () => (" ^ getOpt (failure_report, "()") ^ "));",
      "val HolbuildQUseFailOnError = ref false;"] @
     (case verdict_target of
          NONE => []
@@ -1201,7 +1209,7 @@ fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipeli
     val export =
       case if verdict_after_export then edit_parents else NONE of
           NONE => export
-        | SOME file => export ^ " handle e => (" ^ edit_parent_event file ^ "; PolyML.Exception.reraise e)"
+        | SOME _ => export ^ " handle e => (" ^ edit_failure_event ^ "; PolyML.Exception.reraise e)"
     val lines =
       (if verdict_after_export then [] else [barrier]) @
       (if check_only then [peak_rss] else

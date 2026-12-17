@@ -1859,20 +1859,30 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                   | check (hash, (dep : {target : string, stem : string, key : string}) :: rest) =
                       let
                         val key = #key dep
-                        val observed = Inputs.revalidated_parent remote key
+                        val observed = SOME (Inputs.revalidated_parent remote key)
                           handle HolbuildRemoteCache.Unavailable _ => NONE
-                               | Inputs.ActionFailed _ => NONE
+                               | Inputs.ActionFailed _ => SOME NONE
                                | IO.Io _ => NONE
-                               | Base.Error _ => NONE
-                        val ok = Option.mapPartial #1 observed = SOME hash
+                               | Base.Error _ => SOME NONE
+                        val ok = Option.mapPartial (Option.mapPartial #1) observed = SOME hash
+                        fun changed local_text =
+                          case observed of
+                              NONE => false
+                            | SOME NONE => true
+                            | SOME (SOME (_, current)) => not (Cache.cache_manifest_outputs_equal key local_text current)
                         val _ = if ok then () else
-                          (case (HolbuildCache.get_action cache key, observed) of
-                               (SOME local_text, SOME (_, current)) =>
-                                 if Cache.cache_manifest_outputs_equal key local_text current then ()
-                                 else ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Mismatch key local_text)
+                          (case HolbuildCache.get_action cache key of
+                               SOME local_text =>
+                                 if changed local_text then
+                                   ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Mismatch key local_text)
+                                 else ()
                              | _ => ())
                       in check (hash, rest) andalso ok end
-              in fn (name, hash) => check (hash, getOpt (Binarymap.peek (by_name, name), [])) end
+              in fn parent as (name, hash) =>
+                case Binarymap.peek (by_name, name) of
+                    NONE => Checkpoints.installed_parent_matches (#holdir tc) parent
+                  | SOME deps => check (hash, deps)
+              end
             val check_parent = if isSome edit then parent_checks () else fn _ => true
             fun check_all parents =
               let val results = map (fn parent => (parent, ref false)) parents
@@ -1944,7 +1954,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                            handle HolbuildSavedPoint.Unavailable _ => replay ())
                   end
                 fun choose () =
-                  if not (Actions.checkpoint_source_reusable policy action) then select NONE
+                  if not (ProofSetup.checkpoint_enabled policy andalso Actions.checkpoint_source_reusable policy action) then select NONE
                   else Shared.Checked.with_slot cache checkout {package = #package action, relative_path = #relative_path action}
                     (fn slot => Shared.Checked.with_edit_resume slot (#previous_source request)
                       {action = action, source = original_source, first_changed = !first_changed,

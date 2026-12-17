@@ -1361,12 +1361,13 @@ fun early_failure_path e =
 fun failure_marker_exists file =
   OS.FileSys.access (file, []) handle OS.SysErr _ => false
 
-fun wait_failure_ready path =
+fun wait_failure_ready timeout path =
   let
-    val deadline = Time.+ (Time.now (), Time.fromSeconds 5)
+    val deadline = Option.map (fn interval => Time.+ (Time.now (), interval)) timeout
+    fun expired () = case deadline of NONE => false | SOME stop => Time.>= (Time.now (), stop)
     fun await () =
       if not (failure_marker_exists path) then true
-      else if Time.>= (Time.now (), deadline) then (OS.FileSys.remove path; false)
+      else if expired () then (OS.FileSys.remove path; false)
       else (ignore (Posix.Process.sleep (Time.fromMilliseconds 1)); await ())
     val _ = print_hol_phases true
     val _ = TextIO.flushOut TextIO.stdOut
@@ -1403,7 +1404,7 @@ fun print_failure_exception e =
   end
 
 fun signal_failure_ready path e =
-  (print_failure_exception e; ignore (wait_failure_ready path); pause_failure_save ())
+  (print_failure_exception e; ignore (wait_failure_ready (SOME (Time.fromSeconds 5)) path); pause_failure_save ())
   handle OS.SysErr _ => () | IO.Io _ => ()
 
 val pending_edit_failure = ref (NONE : (string * (bool -> unit)) option)
@@ -1419,7 +1420,7 @@ fun finish_edit_failure uncaught =
              HolbuildCheckpointSaveRuntime.write_text_atomically (path ^ ".parents")
                (String.concat (map (fn thy => thy ^ " " ^ Theory.hash thy ^ "\n") (Theory.parents "-")));
              add_hol_phase "holscriptend" (Time.toMilliseconds (Time.now ()));
-             wait_failure_ready path)
+             wait_failure_ready NONE path)
           val accepted = acknowledge () handle e => (finish false; raise e)
         in finish accepted end
 

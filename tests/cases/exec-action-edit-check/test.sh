@@ -15,7 +15,7 @@ trap 'cleanup "$?"' EXIT
 
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server" "$tmpdir/control"
 use_case_cache "$tmpdir/client"
-for worker in worker alternate ordinary above caught-load fresh peer stale-pass stale-fail; do
+for worker in worker alternate ordinary above caught-load fresh peer stale-pass stale-fail stale-miss checkpoint-policy; do
   link_hol_toolchain_cache "$tmpdir/$worker"
 done
 project=$tmpdir/project
@@ -26,6 +26,8 @@ cat >> "$project/holproject.toml" <<'TOML'
 deps = ["CTheory"]
 TOML
 write_action_theorem "$project" C bool c 'ACCEPT_TAC TRUTH'
+write_action_theorem "$project" D bool d 'ACCEPT_TAC TRUTH'
+write_action_theorem "$project" E D e 'ACCEPT_TAC TRUTH'
 cat > "$project/src/AScript.sml" <<'SML'
 Theory A
 Ancestors bool

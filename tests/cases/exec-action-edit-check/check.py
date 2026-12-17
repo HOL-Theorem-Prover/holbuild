@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
+from time import sleep
 from uuid import uuid4
 
 from holbuild_checkout import (
@@ -157,6 +158,24 @@ replacement = parent.read_bytes()
 assert replacement != first_parent
 parent.write_bytes(first_parent)
 build(b, expected=1)
+
+statement = ORIGINAL.replace(b"Theorem edited:\n  T", b"Theorem edited:\n  T /\\ (1:num)")
+ill_typed = edit(statement, b)
+assert ill_typed["verdict"] == "failed" and "Type error in function application" in ill_typed["detail"], ill_typed
+
+# E installs D into this worker's resident objects. B's concatenated load
+# name is outside its recorded dependency cone.
+d = action_specs("--probes-may-follow", "DTheory")["editcheck:DTheory"]
+e = action_specs("--probes-may-follow", "ETheory")["editcheck:ETheory"]
+build(d)
+build(e)
+assert (ROOT / "worker/action/.holbuild/obj/src/DTheory.ui").is_file()
+outside = PASSED.replace(b'if false then load ("../../../obj/src/C"', b'if true then load ("../../../obj/src/D"')
+unlisted_parent = edit(outside, b)
+assert unlisted_parent["verdict"] == "declined" and unlisted_parent["reason"] == "parent_changed", unlisted_parent
+assert unlisted_parent["statistics"]["executions"] > 0, unlisted_parent
+
+build(b, expected=1)
 READS.unlink(missing_ok=True)
 
 # Watch the execution before acknowledging the result. No failed state for
@@ -169,6 +188,10 @@ prior_generations = set(probes.glob("probe-*/*.gen"))
 def before_save(result):
     assert result["verdict"] == "failed" and "original failure" in result["detail"], result
     assert "failed tactic input goals: 1" in result["detail"], result
+    assert set(probes.glob("probe-*/*.gen")) == prior_generations
+    marker, = (ROOT / "worker" / "action").glob(".holbuild/stage/*/*/holbuild-edit-failure-ready")
+    sleep(5.2)
+    assert marker.is_file(), "HOL gave up waiting for the verdict acknowledgement"
     assert set(probes.glob("probe-*/*.gen")) == prior_generations
 
 failure = edit(below, b, on_verdict=before_save)
@@ -299,6 +322,12 @@ assert edit(PASSED, b, "fresh")["reason"] == "analysis_failed"
 check_only = action_specs("--probes-may-follow", "--check-only", "BTheory")["editcheck:BTheory"]
 assert edit(PASSED, check_only)["reason"] == "ineligible_seed"
 SCRIPT.write_bytes(ORIGINAL)
+skip_checkpoints = action_specs("--probes-may-follow", "--skip-checkpoints", "BTheory")["editcheck:BTheory"]
+changed_statement = PASSED.replace(b"Theorem edited:\n  T", b"Theorem edited:\n  T /\\ T")
+build(b, "checkpoint-policy", expected=1)
+without_checkpoints = edit(changed_statement, skip_checkpoints, "checkpoint-policy")
+assert without_checkpoints["verdict"] == "passed", without_checkpoints
+assert without_checkpoints["statistics"]["executions"] == 3, without_checkpoints
 for source, cache in ((PASSED, "stale-pass"), (below, "stale-fail")):
     parent.write_bytes(first_parent)
     build(b, cache, expected=1)
@@ -310,7 +339,9 @@ for source, cache in ((PASSED, "stale-pass"), (below, "stale-fail")):
     result = edit(source, b, cache)
     assert result["verdict"] == "declined" and result["reason"] == "parent_changed", result
     assert result["statistics"]["executions"] > 0, result
-    decline = EditCheckResult(result["verdict"], result["file"], result["record"], result["execution_rows"])
+    decline = EditCheckResult(
+        result["verdict"], result["file"], result["record"], result["execution_rows"], action=result["action"],
+    )
     assert not decline.proof_executions(RECORD)
     assert parent_reads() == [ac]
     assert not local_manifest.exists()
@@ -325,12 +356,31 @@ for source, cache in ((PASSED, "stale-pass"), (below, "stale-fail")):
     assert deducted_proof_time_us(selected, 0) == deducted_proof_time_us(run.executions, 0) > 0
     assert local_manifest.read_bytes() == replacement.split(b"manifest-text-v1\n", 1)[1]
 
+# Give the generation check a state this checkout just used.
+before_generation = edit(below, b, "stale-fail")
+assert before_generation["verdict"] == "failed" and before_generation["statistics"]["executions"] == 1, before_generation
+generation = ROOT / "stale-fail" / "action-locks" / "manifests.generation"
+generation.write_text("new generation")
+replaced_local = edit(below + b"\n", Seed(before_generation["action"], b.spec), "stale-fail", previous=below)
+assert replaced_local["reason"] == "cone_changed", replaced_local
+assert replaced_local["statistics"]["executions"] == 0, replaced_local
+
+build(b, "stale-miss", expected=1)
+local_manifest = ROOT / "stale-miss" / "actions" / a.action / "manifest"
+assert local_manifest.is_file()
+parent.unlink()
+miss = edit(below, b, "stale-miss")
+assert miss["verdict"] == "declined" and miss["reason"] == "parent_changed", miss
+assert not local_manifest.exists()
+parent.write_bytes(replacement)
+
 output_header = b"""
 fun holbuild_extra_outputs (_ : string list) = ();
 val _ = holbuild_extra_outputs ["replayed"];
 val _ = Theory.register_hook ("write replayed output", fn TheoryDelta.ExportTheory "B" =>
   if true then TextIO.closeOut (TextIO.openOut "replayed")
-  else if false then raise Fail "extra output hook failed" else () | _ => ());
+  else if false then (OS.Process.sleep (Time.fromMilliseconds 20); raise Fail "extra output hook failed")
+  else () | _ => ());
 """
 # A plain ML header leaves export to the generated exporter.
 with_output = ORIGINAL.replace(
@@ -350,16 +400,9 @@ without_output = with_output.replace(b'FAIL_TAC "original failure"', b"simp[]").
 missing = edit(without_output, output_seed, "stale-fail", previous=with_output)
 assert missing["verdict"] == "failed" and "did not produce declared extra output: replayed" in missing["detail"], missing
 
-bad_export = without_output.replace(b'else if false then raise', b'else if true then raise')
+bad_export = without_output.replace(b'else if false then (OS.Process.sleep', b'else if true then (OS.Process.sleep')
 exported = edit(bad_export, output_seed, "stale-fail", previous=with_output)
 assert exported["verdict"] == "failed" and "extra output hook failed" in exported["detail"], exported
-
-# Model a manifest replacement after the failed-step state was kept.
-# The cone is stale and no HOL child should start on that state.
-generation = ROOT / "stale-fail" / "action-locks" / "manifests.generation"
-generation.write_text("new generation")
-replaced_local = edit(with_output + b"\n", output_seed, "stale-fail", previous=with_output)
-assert replaced_local["reason"] == "cone_changed", replaced_local
-assert replaced_local["statistics"]["executions"] == 0, replaced_local
+assert exported["statistics"]["phases_ms"]["run"] >= 20, exported
 
 print("PASS edit checks resume, bind source and revalidate only the parents before each verdict")
