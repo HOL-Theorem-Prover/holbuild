@@ -308,8 +308,8 @@ fun fetch_published_modules remote {store, staging, wanted, deadline} =
       in
         count (fn () => probes := !probes + 1);
         case HolbuildRemoteCache.revalidating get of
-            {found = NONE, missing = true} => count (fn () => unpublished := name :: !unpublished)
-          | {found = SOME _, ...} => count (fn () => observed := item :: !observed)
+            HolbuildRemoteCache.ActionMissing => count (fn () => unpublished := name :: !unpublished)
+          | HolbuildRemoteCache.ActionFound _ => count (fn () => observed := item :: !observed)
           | _ => ()
       end
     fun confirm (name, key) =
@@ -1393,7 +1393,7 @@ fun publish_tool_cache stop remote store key dir {files = restored, lost, stale}
        them now; none when it holds no entry or one that can't be read. *)
     fun others () =
       case HolbuildRemoteCache.revalidating (fn () => HolbuildRemoteCache.probe_action remote key) of
-          {found = SOME text, ...} =>
+          HolbuildRemoteCache.ActionFound text =>
             (List.filter (fn (name, _) => not (Base.member_string name names orelse Base.member_string name gone))
                (tool_cache_entry_files text)
              handle Base.Error _ => [])

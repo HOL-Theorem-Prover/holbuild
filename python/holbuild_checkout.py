@@ -12,9 +12,13 @@ from dataclasses import dataclass
 from enum import StrEnum
 from io import BufferedReader
 from pathlib import Path
+from uuid import UUID
 
 __all__ = [
     "CheckoutRecord",
+    "EditCheckResult",
+    "edit_check_request",
+    "validate_edit_check_result",
     "ProofExecutionOutcome",
     "ProofRun",
     "ProofStepExecution",
@@ -44,6 +48,7 @@ class CheckoutRecord:
     theory: str
     script: Path
     deps_key: str
+    identity: str
 
 
 class ProofExecutionOutcome(StrEnum):
@@ -79,26 +84,31 @@ class ProofRun:
         if start < 0:
             return None
         start += len(marker)
-        end = result_log.find("holbuild proof-executions-end\n\nholbuild probe-points:\n", start)
+        end = result_log.find(
+            "holbuild proof-executions-end\n\nholbuild probe-points:\n", start
+        )
         if end < 0:
             raise ValueError("incomplete proof execution block")
-        rows = result_log[start:end]
-        executions = []
-        for row in rows.splitlines():
-            label, first, last, began, ended, probe, outcome = row.split("\t")
-            if label != "holbuild proof-execution":
-                raise ValueError(f"invalid proof execution record: {label!r}")
-            executions.append(
-                ProofStepExecution(
-                    int(first),
-                    int(last),
-                    int(began),
-                    int(ended),
-                    int(probe),
-                    ProofExecutionOutcome(outcome),
-                )
+        return cls(run_id, _proof_executions(result_log[start:end]))
+
+
+def _proof_executions(rows: str) -> tuple[ProofStepExecution, ...]:
+    executions = []
+    for row in rows.splitlines():
+        label, first, last, began, ended, probe, outcome = row.split("\t")
+        if label != "holbuild proof-execution":
+            raise ValueError(f"invalid proof execution record: {label!r}")
+        executions.append(
+            ProofStepExecution(
+                int(first),
+                int(last),
+                int(began),
+                int(ended),
+                int(probe),
+                ProofExecutionOutcome(outcome),
             )
-        return cls(run_id, tuple(executions))
+        )
+    return tuple(executions)
 
 
 def deducted_proof_time_us(
@@ -337,11 +347,14 @@ class _Record:
     files: tuple[_File, ...]
     inputs: tuple[_File, ...]
     input_dirs: tuple[_Directory, ...]
+    action_head: tuple[str, ...]
+    action_tail: tuple[str, ...]
 
     @classmethod
     def load(cls, path: Path) -> _Record:
         with _open_regular(path) as stream:
-            header, *lines = os.fsdecode(stream.read()).split("\n")
+            data = stream.read()
+        header, *lines = os.fsdecode(data).split("\n")
         if header != _FORMAT or lines[-2:] != ["E", ""]:
             raise _Decline("record format")
         single: dict[str, list[str]] = {}
@@ -371,9 +384,9 @@ class _Record:
                     input_dirs.append(
                         _Directory(Path(directory), _Stamp.parse(stamp), racy == "1")
                     )
-                case ("F" | "S" | "n" | "p" | "C" | "N") as tag, fields:
+                case ("F" | "S" | "n" | "a" | "p" | "C" | "N") as tag, fields:
                     single[tag] = fields
-                case "I" | "T" | "a" | "x" | "z" | "b", _:
+                case "I" | "T" | "x" | "z" | "b", _:
                     pass
                 case _:
                     raise _Decline("record entry")
@@ -396,8 +409,16 @@ class _Record:
         script, *_ = single["S"]
         theory, *_ = single["n"]
         _, _, deps_key, *_ = single["p"]
+        action_head, action_tail = single["a"]
         return cls(
-            CheckoutRecord(path, fingerprint, theory, Path(script), deps_key),
+            CheckoutRecord(
+                path,
+                fingerprint,
+                theory,
+                Path(script),
+                deps_key,
+                hashlib.sha256(data).hexdigest(),
+            ),
             invocation,
             tuple(map(Path, absent_paths)),
             tuple(map(_Binding.parse, _items(bindings))),
@@ -406,7 +427,13 @@ class _Record:
             tuple(files),
             tuple(inputs),
             tuple(input_dirs),
+            tuple(_items(action_head)),
+            tuple(_items(action_tail)),
         )
+
+    def action_key(self, source_hash: str) -> str:
+        lines = (*self.action_head, f"source-sha256={source_hash}", *self.action_tail)
+        return hashlib.sha256(os.fsencode("\n".join(lines) + "\n")).hexdigest()
 
     def matches(self, script: Path) -> bool:
         kept = {file.path for file in self.files}
@@ -481,3 +508,78 @@ def validate_checkout(
     except (OSError, RuntimeError, ValueError):
         pass
     return None
+
+
+@dataclass(frozen=True)
+class EditCheckResult:
+    verdict: str
+    file: str
+    record: str
+    execution_rows: str = ""
+    action: str | None = None
+
+    def proof_executions(self, checkout: CheckoutRecord) -> tuple[ProofStepExecution, ...]:
+        """Return timing evidence only for a verdict the live checkout can use."""
+        if not validate_edit_check_result(checkout, self):
+            return ()
+        return _proof_executions(self.execution_rows)
+
+
+def edit_check_request(
+    record: CheckoutRecord,
+    *,
+    checkout_root: Path,
+    action: str,
+    attempt: UUID,
+    invocation: str,
+    source: bytes,
+    prepare: bool,
+    host: str | None = None,
+) -> bytes:
+    """Encode an edit check for POST /v1/calls on the caller's connection."""
+    checkout = hashlib.sha256(
+        os.fsencode(
+            f"host={os.uname().nodename}\nroot={checkout_root.resolve(strict=True)}\n"
+        )
+    ).hexdigest()
+    fields = [
+        "holbuild-edit-check-v1",
+        f"invocation={invocation}",
+        f"theory={record.theory}",
+        f"action={action}",
+        f"attempt={attempt}",
+        f"checkout={checkout}",
+        f"record={record.identity}",
+        f"file={hashlib.sha256(source).hexdigest()}",
+        f"source={source.hex()}",
+        f"prepare={'true' if prepare else 'false'}",
+    ]
+    if host is not None:
+        fields.append(f"host={host}")
+    if any("\n" in field or "\r" in field for field in fields):
+        raise ValueError("edit check field contains a line break")
+    return ("\n".join(fields) + "\n").encode()
+
+
+def validate_edit_check_result(record: CheckoutRecord, result: EditCheckResult) -> bool:
+    """Require the same record and live checkout and the exact answered script."""
+    if result.verdict not in ("passed", "failed") or result.record != record.identity:
+        return False
+    try:
+        record_stamp = _Stamp.read(record.path, regular=True)
+        current = _Record.load(record.path)
+        if current.checkout != record:
+            return False
+        script = record.script.resolve(strict=True)
+        stamp = _Stamp.read(script, regular=True)
+        with _open_regular(script, stamp=stamp) as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        return (
+            digest == result.file
+            and result.action == current.action_key(digest)
+            and current.matches(script)
+            and _Stamp.read(script, regular=True) == stamp
+            and _Stamp.read(record.path, regular=True) == record_stamp
+        )
+    except (OSError, KeyError, RuntimeError, ValueError):
+        return False

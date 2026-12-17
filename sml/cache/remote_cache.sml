@@ -954,22 +954,27 @@ fun get_action_using usable cache key = Option.map (remember_action cache) (fetc
 
 fun get_action cache key = get_action_using (fn _ => true) cache key
 
+datatype 'a action_probe = ActionFound of 'a | ActionMissing | ActionCorrupt | ActionUnreadable
+
 fun probe_action cache key =
   let
     val tmp = temp_path "action"
-    fun found () = SOME (remember_action cache (metadata_manifest (File.read_text tmp))) handle _ => NONE
+    fun found () =
+      ActionFound (remember_action cache (metadata_manifest (File.read_text tmp)))
+      handle Error _ => ActionCorrupt
     val get = action_get ()
     val result =
-      case send_urls "GET" (action_urls cache key) tmp
-             (fn url => get {url = url, dst = tmp, timeout = stall_timeout_seconds}) of
-          SOME (_, HolbuildHttp.Response 200) => {found = found (), missing = false}
-        | SOME (_, HolbuildHttp.Response 404) => {found = NONE, missing = true}
-        | _ => {found = NONE, missing = false}
+      (case send_urls "GET" (action_urls cache key) tmp
+              (fn url => get {url = url, dst = tmp, timeout = stall_timeout_seconds}) of
+           SOME (_, HolbuildHttp.Response 200) => found ()
+         | SOME (_, HolbuildHttp.Response 404) => ActionMissing
+         | _ => ActionUnreadable)
+      handle e => (File.remove_file tmp; raise e)
   in
     File.remove_file tmp; result
   end
   handle e as Unavailable _ => raise e
-       | _ => {found = NONE, missing = false}
+       | _ => ActionUnreadable
 
 fun action_metadata cache key text =
   let

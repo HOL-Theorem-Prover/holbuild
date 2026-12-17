@@ -130,6 +130,13 @@ fun spec_lines section format label text =
       | [] => reject_spec "empty spec"
   end
 
+fun inline_cone_key text =
+  let
+    val (lines, _) = spec_lines "action-text" Remote.action_spec_header "an ActionSpec" text
+    fun dependency line =
+      List.exists (fn prefix => String.isPrefix prefix line) ["file library ", "dep theory ", "lib ", "order ", "load "]
+  in HolbuildHash.string_sha256 (KV.render (List.filter dependency lines)) end
+
 fun sha256_text text =
   size text = 64 andalso CharVector.all (fn c => Char.isDigit c orelse (c >= #"a" andalso c <= #"f")) text
 
@@ -679,13 +686,8 @@ fun spec_parent_hashes_match known root (spec : spec_deps) data_path =
       (Binarymap.listItems (Actions.read_dat_parent_hashes data_path))
   end
 
-fun remote_parent_hashes_match remote (spec : spec_deps) recorded =
-  let
-    val by_name = deps_by_parent_name spec
-    fun required (name, hash) =
-      map (fn {key, ...} => (key, hash, ref false)) (getOpt (Binarymap.peek (by_name, name), []))
-    val checks = List.concat (map required recorded)
-    fun read_blob hash read =
+local
+    fun read_blob remote hash read =
       let
         val path = HolbuildTempPath.temporary "checked-parent"
         val request = {hash = hash, dst = path}
@@ -700,22 +702,41 @@ fun remote_parent_hashes_match remote (spec : spec_deps) recorded =
         (fetch () before Base.remove_file path)
         handle e => (Base.remove_file path; raise e)
       end
-    fun parent_hash key text =
+    fun parent_hash remote key text =
       let
         val {sml_hash, dat_hash, ...} = Cache.cache_manifest_blobs_from_lines key (Cache.cache_manifest_lines text)
       in
-        case read_blob sml_hash Checkpoints.read_theory_sml_hash_literal of
+        case read_blob remote sml_hash Checkpoints.read_theory_sml_hash_literal of
             SOME (SOME hash) => SOME hash
-          | SOME NONE => read_blob dat_hash Checkpoints.hol_file_sha1
+          | SOME NONE => read_blob remote dat_hash Checkpoints.hol_file_sha1
           | NONE => NONE
       end
-    fun check (key, hash, matched) =
-      matched := HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.revalidating (fn () =>
-        Option.mapPartial (parent_hash key) (HolbuildRemoteCache.get_action remote key))) = SOME hash
-  in
-    ProofSetup.parallel_all Scheduling.remote_probe_width check checks;
-    List.all (fn (_, _, matched) => !matched) checks
-  end
+in
+  fun revalidated_parent remote key =
+    HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.revalidating (fn () =>
+      case HolbuildRemoteCache.probe_action remote key of
+          HolbuildRemoteCache.ActionFound text =>
+            (HolbuildRemoteCache.ActionFound (parent_hash remote key text, text)
+             handle Base.Error _ => HolbuildRemoteCache.ActionCorrupt)
+        | HolbuildRemoteCache.ActionMissing => HolbuildRemoteCache.ActionMissing
+        | HolbuildRemoteCache.ActionCorrupt => HolbuildRemoteCache.ActionCorrupt
+        | HolbuildRemoteCache.ActionUnreadable => HolbuildRemoteCache.ActionUnreadable))
+
+  fun remote_parent_hashes_match remote (spec : spec_deps) recorded =
+    let
+      val by_name = deps_by_parent_name spec
+      fun required (name, hash) =
+        map (fn {key, ...} => (key, hash, ref false)) (getOpt (Binarymap.peek (by_name, name), []))
+      val checks = List.concat (map required recorded)
+      fun check (key, hash, matched) =
+        matched := (case revalidated_parent remote key of
+                        HolbuildRemoteCache.ActionFound (current, _) => current = SOME hash
+                      | _ => false)
+    in
+      ProofSetup.parallel_all Scheduling.remote_probe_width check checks;
+      List.all (fn (_, _, matched) => !matched) checks
+    end
+end
 
 (* The time each step of a hydrate took, summed over repeats; exec-action
    reports them beside its hydrate phase. *)

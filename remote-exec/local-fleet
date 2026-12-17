@@ -266,7 +266,7 @@ for i in $(seq "$workers"); do
       PYTHONPATH=$tree/remote-exec
     # The caller stands in for the worker image here: its HOL4_* solver settings pass, as the image's would.
     isolate REMOTE_EXEC_WORKER_TOKEN HOLBUILD_CACHE HOLBUILD_REMOTE_CACHE_CURL_CONFIG \
-      HOLBUILD_EXEC_TRUSTED_HOL_REPOSITORIES PYTHONPATH $(compgen -e | grep '^HOL4_' || true)
+      HOLBUILD_EXEC_TRUSTED_HOL_REPOSITORIES PYTHONPATH REMOTE_EXEC_CONE_RECORDS $(compgen -e | grep '^HOL4_' || true)
     exec env "${unenv[@]}" setsid "$python" -m remote_exec.worker \
       --coordinator "$url" --remote-cache "$cache_url" --tier high --also-claim standard --load-ahead \
       --max-heap 12000 --drain-seconds 20 --share-heaps --cooperate-dir "$dir/cooperate" --cache-limit-gb 100 \

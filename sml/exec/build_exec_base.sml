@@ -970,6 +970,8 @@ val statement_error_line =
       "in TextIO.output (TextIO.stdErr, " ^
       sml_string ("\n" ^ HolbuildTheoryDiagnostics.statement_error_marker) ^
       " ^ location ^ \"\\n\"); TextIO.flushOut TextIO.stdErr end) else () | _ => ()); " ^
+      (* The child policy installs this shim before the cold preload loads HolbuildRuntime. *)
+      "CompilerSpecific.quietbind \"val _ = (!HolbuildRuntime.on_edit_script_failure) ();\"; " ^
       "OS.Process.exit OS.Process.failure end end end "
     fun shim with_context =
       let val ctxt = if with_context then " ctxt" else ""
@@ -1091,10 +1093,12 @@ fun withheld_outline stage =
 (* The build sets this from HOLBUILD_PROOF_THREADS or uses up to four of its jobs. *)
 val pipeline_proof_threads = ref 1
 
+fun phase_mark_expression name =
+  "(TextIO.output (TextIO.stdErr, \"\\nholbuild hol-phases " ^ name ^ "=\" ^ " ^
+  "LargeInt.toString (Time.toMilliseconds (Time.now ())) ^ \"\\n\"); TextIO.flushOut TextIO.stdErr)"
+
 (* Bind no names and start a fresh log line even after unterminated script output. *)
-fun phase_mark_line name =
-  "val _ = (TextIO.output (TextIO.stdErr, \"\\nholbuild hol-phases " ^ name ^ "=\" ^ " ^
-  "LargeInt.toString (Time.toMilliseconds (Time.now ())) ^ \"\\n\"); TextIO.flushOut TextIO.stdErr);"
+fun phase_mark_line name = "val _ = " ^ phase_mark_expression name ^ ";"
 
 (* This stage file runs after the preload, including on checkpoint resume. *)
 val script_start_file = "holbuild-script-start.sml"
@@ -1109,15 +1113,25 @@ val verdict_if_pending =
   "if OS.FileSys.access (" ^ HolbuildToolchain.sml_string verdict_file ^
   ", []) then HolbuildRuntime.use " ^ HolbuildToolchain.sml_string verdict_file ^ " else ()"
 
-fun write_theory_script_start verdict_target time_declarations path source_file =
+fun edit_parent_event path =
+  "HolbuildRuntime.write_lines " ^ HolbuildToolchain.sml_string path ^
+  " (map (fn thy => thy ^ \" \" ^ Theory.hash thy) (Theory.parents \"-\"))"
+
+val edit_failure_event = "(!HolbuildRuntime.on_edit_script_failure) ()"
+
+fun write_theory_script_start verdict_target edit_parents time_declarations path source_file =
   (* QUse checks for parse errors after evaluating the translated declaration.
      A recovered proof can run indefinitely before that check. *)
   let
     val abort = if time_declarations then "(!HolbuildAbortDeclaration) (); " else ""
+    val failure_report = Option.map (fn path => edit_parent_event path ^ "; " ^ phase_mark_expression "holscriptend") edit_parents
+    val failure_event = if isSome edit_parents then edit_failure_event ^ "; " else ""
+    val pending_failure = if isSome edit_parents then "(!HolbuildRuntime.on_edit_exception) e; " else ""
     val compile = "PolyML.compiler (read, [PolyML.Compiler.CPFileName file, PolyML.Compiler.CPLineNo line]) ()"
   in
   write_text path (String.concatWith "\n" (
     [phase_mark_line "holscriptstart",
+     "val _ = HolbuildRuntime.on_edit_script_failure := (fn () => (" ^ getOpt (failure_report, "()") ^ "));",
      "val HolbuildQUseFailOnError = ref false;"] @
     (case verdict_target of
          NONE => []
@@ -1142,7 +1156,7 @@ fun write_theory_script_start verdict_target time_declarations path source_file 
      "  val file = " ^ HolbuildToolchain.sml_string (Path.file source_file),
      "  val active = " ^ HolbuildToolchain.sml_string script_active_file,
      "  val marked = OS.FileSys.access (" ^ HolbuildToolchain.sml_string probe_config_file ^ ", [])",
-     "  fun parse_error msg = (" ^ abort ^ "TextIO.print msg; OS.Process.exit OS.Process.failure)",
+     "  fun parse_error msg = (" ^ abort ^ failure_event ^ "TextIO.print msg; OS.Process.exit OS.Process.failure)",
      "  val input = HOLFileSys.openIn " ^ HolbuildToolchain.sml_string generated_script_file,
      "  val _ = if marked then TextIO.closeOut (TextIO.openOut active) else ()",
      "  val {read, fileline, eof} = HOLSource.streamToReader {quietOpen = false, print = parse_error} file input",
@@ -1153,12 +1167,12 @@ fun write_theory_script_start verdict_target time_declarations path source_file 
      "    " ^ (if time_declarations then "(" ^ compile ^ " handle e => (" ^ abort ^
              "PolyML.Exception.reraise e))" else compile) ^ ";",
      "    if !HolbuildQUseFailOnError andalso QUse.hadError () then " ^
-       (if time_declarations then "(" ^ abort ^ "OS.Process.exit OS.Process.failure)" else "OS.Process.exit OS.Process.failure") ^
+       (if time_declarations then "(" ^ abort ^ failure_event ^ "OS.Process.exit OS.Process.failure)" else "OS.Process.exit OS.Process.failure") ^
        " else ())",
      "   handle e => (",
      "     ((TextIO.flushOut TextIO.stdOut; TextIO.output (TextIO.stdErr, \"\\n\");",
      "       TextIO.flushOut TextIO.stdErr) handle IO.Io _ => () | OS.SysErr _ => ());",
-     "     PolyML.Exception.reraise e));",
+     "     " ^ pending_failure ^ failure_event ^ "PolyML.Exception.reraise e));",
      "  if marked then OS.FileSys.rename {old = active, new = " ^ HolbuildToolchain.sml_string script_finished_file ^ "} else ();",
      "  HOLFileSys.closeIn input",
      "end;", ""]))
@@ -1169,7 +1183,8 @@ fun write_theory_script_start verdict_target time_declarations path source_file 
    PIPELINED: whether the child defers its proofs (deferred_source), so it
    publishes its outline after the export and then proves them.  CHECK_ONLY:
    the child exports nothing, and only reports its peak memory. *)
-fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipelined, check_only, verdict_ready} =
+fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipelined, check_only,
+                           verdict_ready, edit_parents, verdict_after_export} =
   let
     val pending = Path.concat (Path.dir path, verdict_file)
     val barrier =
@@ -1177,6 +1192,9 @@ fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipeli
           NONE => phase_mark_line "holscriptend"
         | SOME ready =>
             (write_text pending (String.concatWith "\n"
+               (Option.getOpt (Option.map (fn file => [if_structure_has "HolbuildProofRuntime" ["discard_edit_failure"]
+                                                      "val _ = HolbuildProofRuntime.discard_edit_failure ();",
+                                                    "val _ = " ^ edit_parent_event file ^ ";"]) edit_parents, []) @
                [phase_mark_line "holscriptend",
                 if_structure_has "HolbuildProbePoints" ["finish_declarations"] "val _ = HolbuildProbePoints.finish_declarations ();",
                 if_structure_has "HolbuildProofRuntime" ["print_hol_phases"]
@@ -1184,15 +1202,21 @@ fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipeli
                 "val _ = let val ready = " ^ HolbuildToolchain.sml_string ready ^
                 " in TextIO.closeOut (TextIO.openOut ready); " ^
                 "while OS.FileSys.access (ready, []) do OS.Process.sleep (Time.fromMilliseconds 1) end;",
-                "val _ = OS.FileSys.remove " ^ HolbuildToolchain.sml_string pending ^ ";\n"]);
+                "val _ = OS.FileSys.remove " ^ HolbuildToolchain.sml_string pending ^ ";\n"]));
              "val _ = " ^ verdict_if_pending ^ ";")
     val peak_rss = peak_rss_report_line (Path.concat(Path.dir path, peak_rss_report_name))
+    val export = "HolbuildRuntime.export_theory_if_needed " ^ HolbuildToolchain.sml_string sig_path
+    val export =
+      case if verdict_after_export then edit_parents else NONE of
+          NONE => export
+        | SOME _ => export ^ " handle e => (" ^ edit_failure_event ^ "; PolyML.Exception.reraise e)"
     val lines =
-      [barrier] @
+      (if verdict_after_export then [] else [barrier]) @
       (if check_only then [peak_rss] else
       generated_metadata_report_lines {parents_report = parents_report,
                                        mldeps_report = mldeps_report} @
-      ["val _ = HolbuildRuntime.export_theory_if_needed " ^ HolbuildToolchain.sml_string sig_path ^ ";"] @
+      ["val _ = " ^ export ^ ";"] @
+      (if verdict_after_export then [barrier] else []) @
       (if pipelined then
          [phase_mark_line "holexportend",
           "val _ = HolbuildDeferred.publish_outline {sig_path = " ^ HolbuildToolchain.sml_string sig_path ^

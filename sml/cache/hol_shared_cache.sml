@@ -1036,16 +1036,16 @@ fun reconcile_with_published k =
             fun compare () =
               case HolbuildRemoteCache.revalidating (fn () =>
                      HolbuildRemoteCache.probe_action remote (archive_identity k)) of
-                  {found = SOME text, ...} =>
+                  HolbuildRemoteCache.ActionFound text =>
                     let val hash = HolbuildToolchainArchive.parse_remote_record text
                     in
                       if recorded <> SOME hash then Option.getOpt (with_toolchain_lock_now k replace, false)
                       else stored hash orelse Option.isSome (with_toolchain_lock_now k republish)
                     end
-                | {found = NONE, missing = true} =>
+                | HolbuildRemoteCache.ActionMissing =>
                     (Option.app (ignore o stored) recorded;
                      Option.isSome (with_toolchain_lock_now k republish))
-                | {found = NONE, missing = false} => true
+                | _ => true
             val done = compare () handle error => (warn_reconcile (archive_error_message error); true)
           in
             if done then (write_file (published_check_path k) "" handle IO.Io _ => ()) else ()
