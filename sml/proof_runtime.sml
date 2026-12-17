@@ -36,6 +36,7 @@ val trace_current_theorem_ref = ref ""
 val theory_epoch_ref = ref 0
 val theorem_epoch_ref = ref 0
 val theorem_cheated_ref = ref false
+val cheated_theory_ref = ref false
 val theorem_info_ref = ref NONE : (string * string * string * string * string * string * string * (string * string list) list * int * int) option ref
 val context_info_ref = ref NONE : (string * string * int) option ref
 val termination_completion_ref =
@@ -845,6 +846,9 @@ fun save_failed_prefix_checkpoint () = timed_hol_phase "holsave" (fn () =>
       NONE => ()
     | SOME (kind, _, _, _, _, failed_prefix_path, failed_prefix_ok, proof_attrs, depth, start) =>
         if not (failed_prefix_save_eligible kind failed_prefix_path proof_attrs) then ()
+        else if !cheated_theory_ref then
+          (* Never leave a checkpoint that can restore around an oracle theorem. *)
+          (if !failed_prefix_resume_active_ref then () else discard_failed_prefix failed_prefix_path)
         else if !theorem_epoch_ref <> !theory_epoch_ref then
           (* Rewinding proof history cannot undo theory deltas. *)
           (if !failed_prefix_resume_active_ref then ()
@@ -918,7 +922,8 @@ fun finish_theorem_declaration () =
         NONE => ()
       | SOME (context_path, context_ok, depth) =>
           (context_info_ref := NONE;
-           if cheated orelse not (!checkpoint_enabled_ref andalso !context_checkpoints_ref) then ()
+           if cheated orelse !cheated_theory_ref orelse
+              not (!checkpoint_enabled_ref andalso !context_checkpoints_ref) then ()
            else
              timed_hol_phase "holsave" (fn () =>
                HolbuildCheckpointSaveRuntime.save_context_checkpoint
@@ -3099,6 +3104,7 @@ fun cheated_failure_theorem name g e =
           if failed_prefix_path <> "" then discard_failed_prefix failed_prefix_path else ()
       | NONE => ());
    theorem_cheated_ref := true;
+   cheated_theory_ref := true;
    failed_leaf_ref := NONE;
    proving_with_proof_ir_ref := false;
    theorem_info_ref := NONE;
@@ -3179,6 +3185,7 @@ fun install ({checkpoint_enabled, context_checkpoints, share_failed_prefix, chea
    context_checkpoints_ref := context_checkpoints;
    share_failed_prefix_ref := share_failed_prefix;
    cheat_failures_ref := cheat_failures;
+   cheated_theory_ref := false;
    tactic_timeout_ref := tactic_timeout;
    heavy_tactic_timeout_ref := heavy_tactic_timeout;
    tactic_timeout_marker_ref := timeout_marker;

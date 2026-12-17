@@ -209,6 +209,10 @@ fun source_spans_unavailable policy (action : Base.theory_action) msg =
    then raise Base.Error ("cannot report probe points while building " ^ #logical action ^
                           " because theorem instrumentation is unavailable\n" ^ msg)
    else ();
+   if ProofSetup.cheat_failures_enabled policy
+   then raise Base.Error ("cannot carry on past failing proofs while building " ^ #logical action ^
+                          " because theorem instrumentation is unavailable\n" ^ msg)
+   else ();
    Base.warn ("could not safely instrument theorem boundaries for " ^ #logical action ^
          "; building without proof steps/checkpoints for this theory\n" ^ msg);
    {source_boundaries = NONE, termination_diagnostics = []})

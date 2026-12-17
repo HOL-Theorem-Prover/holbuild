@@ -860,7 +860,9 @@ fun cheated_failure_lines path =
                 val line0 = if String.isSuffix "\n" raw then String.substring (raw, 0, size raw - 1) else raw
                 val line = strip_cr line0
               in
-                if valid_cheated_failure_line line then loop (line :: acc)
+                if String.isPrefix "holbuild cheated-failure " line then
+                  if valid_cheated_failure_line line then loop (line :: acc)
+                  else raise Base.Error ("malformed holbuild cheated-failure line: " ^ line)
                 else loop acc
               end
       val found = loop [] handle e => (TextIO.closeIn input; raise e)
@@ -1220,6 +1222,8 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
         else
           let
             val failure_error = describe_failure msg
+            val failure_cheated_lines =
+              if ProofSetup.cheat_failures_enabled policy then cheated_failure_lines build_log else []
             val _ =
               (ProofSetup.run_failure_repl tc policy theorem_checkpoints (#failure_checkpoints run_spec) deps_loaded stage
                  (TheoryCache.checkpoint_failure_output log_dir stage)
@@ -1227,18 +1231,14 @@ fun run_theory_action check_cancelled observe_child early_failure speculative_lo
               handle e => (clear_termination_repl (); raise e)
             val _ = if HolbuildStatus.json_mode () then Base.remove_tree stage_root else ()
             val _ =
-              if ProofSetup.cheat_failures_enabled policy then
-                let val lines = cheated_failure_lines build_log in
-                  if null lines then ()
-                  else
-                    let val base = action_checkpoint_base checkpoint_root action in
-                      (Storage.remove_checkpoint_family base;
-                       (Base.remove_tree (base ^ ".points") handle _ => ());
-                       List.app (fn line => HolbuildStatus.message_stderr (line ^ "\n")) lines;
-                       TheoryCache.note_cheated_failure logical lines)
-                    end
+              if null failure_cheated_lines then ()
+              else
+                let val base = action_checkpoint_base checkpoint_root action in
+                  (Storage.remove_checkpoint_family base;
+                   (Base.remove_tree (base ^ ".points") handle _ => ());
+                   List.app (fn line => HolbuildStatus.message_stderr (line ^ "\n")) failure_cheated_lines;
+                   TheoryCache.note_cheated_failure logical failure_cheated_lines)
                 end
-              else ()
           in
             raise failure_error
           end)

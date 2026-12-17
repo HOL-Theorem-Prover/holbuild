@@ -94,6 +94,10 @@ if ! grep -a -q 'holbuild_cheat_failure' "$project/.holbuild/obj/src/BTheory.dat
   echo "BTheory.dat lacks the holbuild_cheat_failure oracle tag" >&2
   exit 1
 fi
+if ! grep -a -q 'AFTER_FAILING' "$project/.holbuild/obj/src/BTheory.dat"; then
+  echo "BTheory.dat lacks the theorem after the cheated theorem" >&2
+  exit 1
+fi
 
 cheat_count=$(grep -c '^holbuild cheated-failure ' "$tmpdir/cheated.log" || true)
 if [[ "$cheat_count" != 1 ]]; then
