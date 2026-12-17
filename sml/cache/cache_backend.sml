@@ -18,6 +18,13 @@ datatype manifest_bump =
 
 datatype manifest_entry = Key of action_key | Reset
 
+type manifest_fence = {epoch : string, ordinal : IntInf.int, generation : string}
+
+datatype manifest_check =
+    ManifestsBusy
+  | ManifestUnfenced of string
+  | ManifestFenced of {fence : manifest_fence, refusal : string option}
+
 fun manifest_bump_name Evict = "evict"
   | manifest_bump_name Replace = "replace"
   | manifest_bump_name Stale = "stale"
@@ -97,18 +104,12 @@ sig
   val write_action : t -> {key : string, text : string} -> unit
   val write_action_repair : t -> (string -> string option) -> {key : string, text : string} -> unit
   val remove_action : t -> HolbuildCacheBackend.manifest_bump -> string -> unit
-  (* The host's manifest generation, which every manifest replacement, drop
-     and eviction changes, under one host-wide lock, before it mutates (or
-     removes, when there's no space for a new one); NONE when there's none
-     or it can't be read. *)
-  val manifest_generation : t -> string option
-  (* Whether no manifest mutation holds that lock, in any process. *)
-  val manifests_settled : t -> bool
-  (* Journals the mutation under the manifest lock before running the callback.
-     A record contradiction can journal a reset without bumping the generation. *)
+  val check_manifest_fence : t -> HolbuildCacheBackend.manifest_fence option ->
+    (string Binaryset.set -> bool) -> HolbuildCacheBackend.manifest_check
+  val settle_manifest_fence : t -> HolbuildCacheBackend.manifest_check
+  (* Replaces the generation and journals the mutation before the callback, under the manifest lock. *)
   val with_manifest_mutation : t -> {cause : HolbuildCacheBackend.manifest_bump,
-                                    entry : HolbuildCacheBackend.manifest_entry,
-                                    bump : bool} -> (unit -> 'a) -> 'a
+                                    entry : HolbuildCacheBackend.manifest_entry} -> (unit -> 'a) -> 'a
   (* The generation bumps this process made, by cause, in first-bump order. *)
   val manifest_bumps : unit -> (HolbuildCacheBackend.manifest_bump * int) list
   val touch_action : t -> string -> unit

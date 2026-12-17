@@ -57,7 +57,7 @@ fun checkpoint name =
                   else (OS.Process.sleep (Time.fromMilliseconds 10); wait ());
   in Base.write_text (dir ^ "/" ^ name ^ ".ready") "ready"; wait () end;
 val _ = checkpoint "publish";
-val _ = SharedCheckpoints.publish_shared_checkpoints acquire_record cache ctx
+val _ = SharedCheckpoints.publish_shared_checkpoints (fn () => false) acquire_record cache ctx
   (restored (if failing then [bad] else [])) NONE false SharedCheckpoints.PublishNow;
 (* An edit can request the next action immediately after publication. Do
    this before repeat publication or repair, with no local files or store. *)
@@ -75,7 +75,7 @@ fun restore_latest () =
 val _ = restore_latest ();
 val _ = checkpoint "published";
 (* Existing manifests skip all uploads. *)
-val _ = if failing then () else ignore (SharedCheckpoints.publish_shared_checkpoints acquire_record cache ctx
+val _ = if failing then () else ignore (SharedCheckpoints.publish_shared_checkpoints (fn () => false) acquire_record cache ctx
   (restored []) NONE false SharedCheckpoints.PublishNow);
 val _ = checkpoint "repeated";
 val _ = if failing then () else
@@ -88,7 +88,8 @@ val _ = if failing then () else
     val _ = Base.remove_file (dir ^ "/remote/ac/" ^ RC.remote_action_key key)
     val fresh = RC.remote url
     val _ = RC.remember_blob fresh {sha256 = heap, size = Position.toString (OS.FileSys.fileSize deps)}
-    val _ = SharedCheckpoints.publish_shared_checkpoints acquire_record fresh ctx (restored []) NONE false SharedCheckpoints.PublishNow
+    val _ = SharedCheckpoints.publish_shared_checkpoints (fn () => false) acquire_record fresh ctx
+      (restored []) NONE false SharedCheckpoints.PublishNow
   in assert "un-restored manifests must not hide a missing blob" (HolbuildBuildExecCheckpointStorage.file_exists (dir ^ "/remote/cas/" ^ sha)) end;
 val _ = checkpoint "repaired";
 val _ = restore_latest ();

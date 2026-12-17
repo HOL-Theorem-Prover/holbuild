@@ -23,7 +23,7 @@ fun check (name, enabled, cone, light, disk, base) =
     val expected = if name = "conewhints" then [("conewhintn", 3), (name, 1)] else [(name, 1)]
     val path = if enabled then SOME "record" else NONE
     val () = Run.when_cone_record_writable
-      {enabled = enabled, path = path, generation = SOME "generation", cone = cone,
+      {enabled = enabled, path = path, fence = SOME {epoch = "epoch", ordinal = 1, generation = "generation"}, cone = cone,
        light = light, disk_manifest = disk, base_loaded = base,
        mark = fn phase => marks := phase :: !marks,
        note_hints = fn hints => noted := Binarymap.numItems hints}

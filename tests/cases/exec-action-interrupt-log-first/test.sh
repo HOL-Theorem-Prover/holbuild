@@ -53,7 +53,9 @@ QED
 val _ = (print "holbuild-test: running on\n"; TextIO.flushOut TextIO.stdOut;
          OS.Process.sleep (Time.fromSeconds 600));
 SML
-exec_action_client action-spec --upload ATheory > "$tmpdir/batch.txt"
+write_action_theorem "$project" SeedPlain bool seed_plain 'ACCEPT_TAC TRUTH'
+write_action_theorem "$project" SeedFlag bool seed_flag 'ACCEPT_TAC TRUTH'
+exec_action_client action-spec --upload ATheory SeedPlainTheory SeedFlagTheory > "$tmpdir/batch.txt"
 spec=$(action_field "$tmpdir/batch.txt" il:ATheory 4)
 [[ -n "$spec" ]] || { cat "$tmpdir/batch.txt" >&2; exit 1; }
 
@@ -61,11 +63,15 @@ spec=$(action_field "$tmpdir/batch.txt" il:ATheory 4)
 # only a failed check's order, so an interrupted one answers first either way
 # and says no upload is pending.
 interrupted() {
-  local name=$1
-  shift
+  local name=$1 seed_theory=$2 seed
+  shift 2
   worker=$tmpdir/worker-$name
   result=$tmpdir/result-$name
   link_hol_toolchain_cache "$worker"
+  # Seed at this root so the stopped action can share checkpoints on that heap.
+  seed=$(action_field "$tmpdir/batch.txt" "il:$seed_theory" 4)
+  run_exec_action_worker "seed-$name" "$worker" "$seed" "$PWD" --share-heaps
+  expect_exec_action "seed-$name" 0 "status=built"
   # The binary itself, not the suite's wrapper: the signal must reach it.
   HOLBUILD_CACHE=$worker "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --remote-cache "$remote_url" exec-action "$spec" \
     --share-heaps --cache-limit-gb 1000 --result "$result" "$@" > "$tmpdir/action-$name.log" 2>&1 &
@@ -81,10 +87,10 @@ interrupted() {
     cat "$tmpdir/action-$name.log" >&2
     exit 1
   }
+  require_grep 'shared-heap lookup .* result=hit$' "$tmpdir/action-$name.log"
 
-  # Checkpoint uploads stall; the log's doesn't.  The gate sees the bytes
-  # sent, compressed: a heap's are tens of KB or more, the log's a few
-  # hundred.
+  # The gate sees compressed bytes and holds checkpoint uploads while the
+  # smaller action log can finish.
   rm -f "$tmpdir/control/cas-put-count"
   echo 16384 > "$tmpdir/control/min-bytes.tmp"
   mv "$tmpdir/control/min-bytes.tmp" "$tmpdir/control/cas-put-enable-min-bytes"
@@ -117,5 +123,5 @@ interrupted() {
   rm -f "$tmpdir/control/cas-put-enable-min-bytes"
 }
 
-interrupted plain
-interrupted flag --answer-before-upload
+interrupted plain SeedPlainTheory
+interrupted flag SeedFlagTheory --answer-before-upload
