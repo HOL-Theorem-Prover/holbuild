@@ -15,6 +15,9 @@ local
   structure Shared = HolbuildBuildExecSharedCheckpoints
   structure Run = HolbuildBuildExecWorkerRun
   structure Modules = HolbuildBuildExecWorkerModules
+  structure Edit = HolbuildEditCheckRequest
+  structure KV = HolbuildKVCodec
+  structure Json = HolbuildStatus
 
   fun deps_heap_phases {captured, captured_missing : unit -> int option, restored_missing,
                        discarded, preloaded, deps_loaded}
@@ -48,7 +51,7 @@ in
    (--checkout) names the client checkout whose failed-prefix record the
    host keeps (local_record_key). *)
 fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, cache_cap, share_heaps, deps_heap_only, toolchain, ahead_parents, pipeline,
-                 last_host, checkout, answer_before_upload, cone_records} =
+                 last_host, checkout, answer_before_upload, cone_records, edit : Edit.observer option} =
   let
     val cancelled = ref false
     val publishing_checkpoints = ref false
@@ -66,6 +69,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     val early_result = ref (NONE : (Inputs.action_failure * string) option)
     val release_prefix_save = ref (fn () => ())
     val attempt_id = HolbuildTempPath.new_token ()
+    val edit_request = Option.map #request edit
     val tools_first = ref (fn () => ())
     fun publish_tools_now () =
       let val publish = !tools_first
@@ -114,6 +118,13 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       handle Base.Error msg => Base.warn ("could not mark the outline withdrawn: " ^ msg)
     val input_key = ref ""
     val target = ref ("", "")
+    val edit_answered = ref false
+    val edit_executions = ref ""
+    val edit_log = ref NONE
+    val edit_verdict_at = ref NONE
+    val first_changed = ref 0
+    val edit_scan = ref NONE
+    val edit_cone = ref NONE
     val peak = ref NONE
     val phases = ref ([] : (string * LargeInt.int) list)
     (* The hydrate time inside the current hol phase: a light hydrate's
@@ -701,6 +712,117 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       case HolbuildCache.publish_blob cache {hash = HolbuildHash.file_sha256 file, src = file} of
           HolbuildCacheBackend.Conflict msg => Base.warn ("could not keep blob file " ^ file ^ ": " ^ msg)
         | _ => ()
+    fun edit_spec parse spec_text (request : Edit.request) =
+      let
+        val seed = phase "validate" (fn () =>
+          let
+            val spec = parse spec_text
+            val _ = Inputs.verify_action_spec spec
+            val _ =
+              if not (Edit.eligible spec) then raise Edit.Decline (Edit.IneligibleSeed, "the seed isn't a marked plain check")
+              else if #package spec ^ ":" ^ #logical spec <> #theory request
+              then raise Edit.Decline (Edit.StaleSeed, "the seed is for a different theory")
+              else ()
+          in spec end)
+        val tc = verified_toolchain (fn () => toolchain (#toolchain seed))
+                   (fn () => Inputs.action_text_value seed "toolchain") "edit seed"
+        val _ = HolbuildDependencies.configure_analyser_for_holdir (#holdir tc)
+        val identity = {package = #package seed, relative_path = #path (#source seed)}
+        val source_file = Base.in_root root (Inputs.action_source_path (#package identity) (#relative_path identity))
+        fun old_text hash =
+          let
+            val file = HolbuildTempPath.temporary "edit-source"
+            fun read () =
+              (Inputs.fetch_spec_blob remote {hash = hash, dst = file}; Base.read_text file)
+              handle HolbuildRemoteCache.Unavailable msg => raise Edit.Decline (Edit.SourceUnavailable, msg)
+                   | Inputs.ActionFailed (_, msg) => raise Edit.Decline (Edit.SourceUnavailable, msg)
+          in
+            (read () before Base.remove_file file) handle e => (Base.remove_file file; raise e)
+          end
+        val previous = old_text (#previous_source request)
+        val _ = first_changed := Edit.first_change previous (#source request)
+        fun scan source =
+          let
+            val scratch = HolbuildTempPath.temporary "edit-analysis"
+            val path = OS.Path.concat (scratch, OS.Path.file source_file)
+            fun analyse () =
+              (Base.write_text path source; HolbuildTheorySpans.scan_with_proof_ir_plans true path source)
+              handle HolbuildTheoryCheckpoints.Error msg => raise Edit.Decline (Edit.AnalysisFailed, msg)
+          in
+            OS.FileSys.mkDir scratch;
+            (analyse () before Base.remove_tree scratch)
+            handle e => (Base.remove_tree scratch; raise e)
+          end
+        val (assembled, scanned) = phase "analyse" (fn () =>
+          let
+            val prior_inputs = Shared.Checked.with_slot cache checkout identity (fn slot =>
+              Option.join (Shared.Checked.with_record slot (fn {input_key, source_hash, inputs, ...} =>
+                if input_key = #previous_action request andalso source_hash = #previous_source request
+                then Option.map Shared.Checked.dependency_facts inputs else NONE)))
+            val prior_deps =
+              case prior_inputs of
+                  SOME deps => deps
+                | NONE =>
+                    let val seed_text = if #sha256 (#source seed) = #previous_source request then previous
+                                        else old_text (#sha256 (#source seed))
+                    in valOf (#deps (scan seed_text)) end
+            val recipe = Shared.Checked.inputs spec_text seed prior_deps
+            val scanned = scan (#source request)
+            val _ = if #deps scanned = SOME prior_deps then ()
+                    else raise Edit.Decline (Edit.DependenciesChanged, "the script's dependency facts changed")
+          in
+            (Shared.Checked.assemble recipe {source_hash = #file request, source_size = Position.fromInt (size (#source request))}, scanned)
+          end)
+        val file = HolbuildTempPath.temporary "edit-source"
+        fun keep () =
+          let
+            val _ = Base.write_text file (#source request)
+            val _ = case HolbuildCache.publish_blob cache {hash = #file request, src = file} of
+                HolbuildCacheBackend.Conflict msg => raise Edit.Decline (Edit.SourceUnavailable, msg) | _ => ()
+          in
+            case HolbuildRemoteCache.required (fn () =>
+                HolbuildRemoteCache.publish_hashed_blob remote {hash = #file request, src = file}) of
+                HolbuildCacheBackend.Published => ()
+              | HolbuildCacheBackend.AlreadyPresent => ()
+              | _ => raise Edit.Decline (Edit.SourceUnavailable, "could not keep the submitted source in the shared cache")
+          end
+        val _ = (keep () before Base.remove_file file) handle e => (Base.remove_file file; raise e)
+        val _ = edit_scan := SOME scanned
+      in (#spec assembled, tc) end
+
+    fun edit_result verdict decline detail =
+      Option.app (fn ({request, emit} : Edit.observer) =>
+        if !edit_answered then () else
+          let
+            val rows = !edit_executions
+            val counts = length (String.tokens (fn c => c = #"\n") rows)
+            val view = Diagnostics.hol_log_phases true (getOpt (!edit_log, build_log ())) (#started (observed_child ()))
+                         (Option.map #ended (#outcome (observed_child ())))
+            val display = Diagnostics.merge_phases (!phases @ view @ !Actions.resume_steps)
+            fun measured name = getOpt (Option.map #2 (List.find (fn (key, _) => key = name) display), 0)
+            val answer_ms = case !edit_verdict_at of
+                NONE => 0 | SOME start => Time.toMilliseconds (Time.- (Time.now (), start))
+            val timings =
+              [("validate", measured "validate"), ("analyse", measured "analyse"), ("select", measured "select"),
+               ("cone", measured "editcone"), ("parents", measured "editparents"),
+               ("admit", !Cache.hol_children_admission_ms), ("start_hol", measured "holload"),
+               ("replay", measured "holreplay"), ("run", measured "holscript"), ("answer", answer_ms)]
+            val body = "{" ^ String.concatWith ","
+              ([Json.json_string_field "verdict" verdict,
+                Json.json_string_field "file" (#file request),
+                Json.json_string_field "record" (#record request),
+                Json.json_bool_field "prepare" (#prepare request),
+                Json.json_string_field "detail" detail,
+                Json.json_string_field "execution_rows" rows,
+                Json.json_object_field "statistics"
+                  [Json.json_object_field "phases_ms"
+                     (map (fn (name, ms) => "\"" ^ name ^ "\":" ^ LargeInt.toString (LargeInt.max (0, ms))) timings),
+                   Json.json_int_field "executions" counts]] @
+                Json.json_optional_string_field "reason" (Option.map Edit.reason decline) @
+                Json.json_optional_string_field "action" (if !input_key = "" then NONE else SOME (!input_key))) ^ "}"
+
+          in emit body; edit_answered := true end) edit
+
     fun run () =
       let
         val _ = phase "reset" reset
@@ -727,8 +849,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
              case spec_file of SOME file => take_spec file | NONE => fetch_spec ()))
         val spec_text = Base.read_text spec_path
       in
-        if String.isPrefix (Remote.run_spec_header ^ "\n") spec_text then run_script spec_text
-        else run_theory spec_text
+        if not (String.isPrefix (Remote.run_spec_header ^ "\n") spec_text) then run_theory spec_text
+        else if isSome edit_request then raise Edit.Decline (Edit.IneligibleSeed, "the seed is a run action")
+        else run_script spec_text
       end
     and run_script spec_text =
       let
@@ -765,10 +888,11 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       let
         val _ = theory_action := true
         val _ = HolbuildActionSandbox.action_write_dirs := SOME writable_dirs
-        val spec =
-          Inputs.parse_action_spec
+        val parse = Inputs.parse_action_spec
             (fn hash => Inputs.fetch_spec_text remote {hash = hash, dst = OS.Path.concat(root, ".holbuild/action-spec-deps")})
-            spec_text
+        val prepared = Option.map (edit_spec parse spec_text) edit_request
+        val spec_text = getOpt (Option.map #1 prepared, spec_text)
+        val spec = parse spec_text
         val _ = input_key := #input_key spec
         val _ = Inputs.verify_action_spec spec
         (* Names the build log, so only once the names are known safe. *)
@@ -783,13 +907,15 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val _ = Base.probe_attempt := SOME attempt_id
         val _ = Base.probe_storage_failed := false
         val _ = Cache.publish_builds_remotely := false
-        val tc = verified_toolchain
+        val tc = case prepared of
+            SOME (_, tc) => tc
+          | NONE => verified_toolchain
           (fn () => phase "toolchain" (fn () => toolchain (#toolchain spec)))
           (fn () => Inputs.action_text_value spec "toolchain") "action"
         (* The client marks what only it knows (targets, --all-checkpoints);
            what the spec shows is checked here too, so an ineligible spec builds plain. *)
         val pipelined =
-          pipeline andalso #pipeline spec andalso not forced andalso not (#probe_points spec) andalso null (#extra_outputs spec) andalso
+          not (isSome edit) andalso pipeline andalso #pipeline spec andalso not forced andalso not (#probe_points spec) andalso null (#extra_outputs spec) andalso
           not (#check_only spec) andalso
           LocalBuild.has_context_tactics tc
         val _ = phase "baseload" (fn () =>
@@ -830,12 +956,20 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         (* A check-only action, or a target, which resumes from a checkpoint
            when it can, reads no dependency file then: they are installed
            only when it doesn't, or once it passes (build_light). *)
+        val editing = isSome edit
+        val record_marked = cone_records andalso Edit.eligible spec
+        fun bundle () =
+          case #deps_bundle spec of SOME hash => hash
+            | NONE => Inputs.inline_cone_key (!marked_spec)
         val light_hydrate =
-          not forced andalso not pipelined andalso not (#install_dependencies_first spec) andalso not (#probe_points spec) andalso
-          (#check_only spec orelse (#checkpoint_target spec andalso not (#skip_checkpoints spec) andalso share_heaps))
+          editing orelse (not forced andalso not pipelined andalso not (#install_dependencies_first spec) andalso not (#probe_points spec) andalso
+          (#check_only spec orelse (#checkpoint_target spec andalso not (#skip_checkpoints spec) andalso share_heaps)))
         (* A cone's cutoff the host recorded: the light hydrate then
            leaves the dependencies' records unread until they are wanted. *)
-        val cone_record = if cone_records andalso light_hydrate then Option.map (Run.cone_record_path cache root tc) (#deps_bundle spec) else NONE
+        val cone_record =
+          if editing orelse record_marked then SOME (Run.cone_record_path cache root tc (bundle ()))
+          else if cone_records andalso light_hydrate then Option.map (Run.cone_record_path cache root tc) (#deps_bundle spec)
+          else NONE
         val generation = Option.mapPartial (fn _ => Run.cone_generation cache) cone_record
         fun mark_cone_phase name = phases := (name, 1) :: !phases
         fun mark_cone_bundle () = Option.app (CacheMaintenance.note_cone_bundle cache) (#deps_bundle spec)
@@ -862,6 +996,19 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             | _ =>
                 (if cone_records andalso light_hydrate then mark_cone_phase "conenopath" else ();
                  NONE)
+        val _ =
+          if editing then
+            phase "editcone" (fn () =>
+              case (cone_record, generation, known_cone) of
+                  (SOME path, SOME generation, SOME cone) =>
+                    edit_cone := SOME {path = path, generation = generation, key = #deps_output_key cone}
+                | (_, NONE, _) => raise Edit.Decline (Edit.ConeChanged, "the worker's dependency generation is unsettled")
+                | (SOME path, _, _) =>
+                    if Checkpoints.file_exists path
+                    then raise Edit.Decline (Edit.ConeChanged, "the worker's dependency generation moved")
+                    else raise Edit.Decline (Edit.ConeMissing, "the worker has no dependency cone record")
+                | _ => raise Edit.Decline (Edit.ConeMissing, "the worker has no dependency cone record"))
+          else ()
         (* The saved state starts loading once the source is in place: on a
            recorded cone, before the light hydrate's dependency walk. *)
         fun start_preload () =
@@ -915,7 +1062,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                           (fn token => Cache.run_hol_files_to_log_prepared
                              {token = SOME token, on_lease = fn await => await_lease := await,
                               child_time = child_time, tools = Option.map tool_path (#tool_cache spec),
-                              scratch = map scratch_path (#scratch_inputs spec), ready = ready, missing_loads = true}
+                              scratch = map scratch_path (#scratch_inputs spec), ready = Option.map Cache.PrefixFailure ready, missing_loads = true}
                              observation tc Cache.theory_child_oom_score stage stage prepare "holbuild-build.log"
                              (SOME (Checkpoints.current_build_log (Checkpoints.current_log_dir root (#package spec) (#logical spec))))
                              "hol run failed while building theory script"))
@@ -950,7 +1097,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
            takes is stopped.  Without proof steps the boundary scan runs
            after them, as before. *)
         val _ =
-          if not (ProofSetup.proof_steps_enabled (Inputs.spec_policy spec)) then ()
+          if editing orelse not (ProofSetup.proof_steps_enabled (Inputs.spec_policy spec)) then ()
           else
             let
               val source_file = Base.in_root root (Inputs.action_source_path (#package spec) (#path (#source spec)))
@@ -973,13 +1120,20 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                     SOME cone => (Run.known_early_cutoff spec cone, NONE)
                   | NONE =>
                       let
+                        val settled = if record_marked then Run.settled_generation cache else NONE
                         val {snapshots, cone, disk_manifest} =
                           walked_cone spec ((case light of SOME {records, ...} => [records ()] | NONE => []) @ [!resident])
                         val cutoff = Option.mapPartial (Run.known_early_cutoff spec) cone
                         (* Only from the host's own manifests, which the
                            generation covers. *)
                         val _ =
-                          Run.when_cone_record_writable
+                          if record_marked then
+                            (case (cone_record, settled, cone) of
+                                 (SOME path, SOME token, SOME current) =>
+                                   if not disk_manifest andalso Run.write_cone_record cache path token current
+                                   then mark_cone_phase "conewrite" else ()
+                               | _ => ())
+                          else Run.when_cone_record_writable
                             {enabled = cone_records, path = cone_record, generation = generation, cone = cone,
                              light = light, disk_manifest = disk_manifest, base_loaded = not (null (!base_loaded)),
                              mark = mark_cone_phase}
@@ -1021,7 +1175,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                 phases := List.mapPartial (fn (name, took) => Option.map (fn ms => (name, ms)) (!took))
                                           [("cutoffdone", done_ms), ("cutoffpair", pair_ms)] @ !phases
               val _ =
-                if forced then ()
+                if forced orelse editing then ()
                 else
                   ((phase "cutoffremote" (fn () =>
                       ProofSetup.parallel_all 2 (fn look_up => look_up ())
@@ -1104,7 +1258,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             "cached"
           end
       in
-        if done then
+        if editing then build_light spec tc false cutoff
+        else if done then
           (* The entry may have come from the worker's local cache, so make
              sure the remote, where the result counts, holds it too.  A
              light hydrate's dependencies are installed first, which checks
@@ -1312,7 +1467,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
            the ones now restored.  A forced check-only action replaces no
            entry, so it keeps the one it skipped. *)
         val _ =
-          case HolbuildCache.get_action cache (#input_key spec) of
+          case if isSome edit then NONE else HolbuildCache.get_action cache (#input_key spec) of
               SOME _ =>
                 ((if forced andalso #check_only spec then () else HolbuildCache.remove_action cache HolbuildCacheBackend.Rerun (#input_key spec));
                  if forced orelse not (ProofSetup.checkpoint_saves_enabled policy) then ()
@@ -1355,7 +1510,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                 LocalBuild.deferred_source (ProofSetup.has_suspension_pruning tc) original_source
                   (ProofSetup.discover_theorem_boundaries_strict (#source_file action) original_source)
                 handle Base.Error msg => raise Inputs.ActionFailed (Inputs.ScriptFailure, "cannot defer the proofs: " ^ msg)
-            val early = take_early_scan policy (#source_file action) source_text
+            val early = case !edit_scan of SOME scanned => SOME (fn () => scanned)
+                                       | NONE => take_early_scan policy (#source_file action) source_text
             val checkpoints =
               phase "analyse" (fn () => LocalBuild.action_checkpoints_with early tc policy checkpoint_root action source_text)
             val _ = Actions.test_pause "HOLBUILD_TEST_BUILD_PAUSE"
@@ -1596,6 +1752,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                                             (Shared.local_record_path (#store ctx) heap (#record_key ctx)))
                     else NONE
                 | _ => NONE
+            val verified_edit_parents = ref ([] : (string * string) list)
             fun observe_checked {publishable, context_paths, resumed_chain, declaration_path, handles, resume_before, source_hash, saves_before_contexts} =
               (checked_saves := !checked_saves + length context_paths + saves_before_contexts;
                finish_checked false;
@@ -1632,7 +1789,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                             {action = action, deps_output_key = deps_output_key, handles = handles}
                         in
                           if Inputs.remote_parent_hashes_match remote (Inputs.theory_spec_deps spec)
-                               (Shared.Checked.recorded_parents evidence points)
+                               (List.filter (fn parent => not (List.exists (fn verified => verified = parent) (!verified_edit_parents)))
+                                 (Shared.Checked.recorded_parents evidence points))
                           then
                             case retain_preload () of
                                 SOME preload_family => Shared.Checked.write slot
@@ -1663,13 +1821,108 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             fun reset_checked () =
               (finish_checked false; active_child := NONE; preload_timing := NONE;
                if retains_checked then (Actions.captured_deps_heap := NONE; Actions.preloaded_deps_heap := false) else ())
+            fun cone_at_verdict () =
+              let val {path, generation, key} = valOf (!edit_cone)
+              in
+                case Run.read_cone_record cache path generation of
+                    Run.ConeRecorded {deps_output_key, ...} =>
+                      if deps_output_key = key then ()
+                      else raise Edit.Decline (Edit.ConeChanged, "the worker's dependency outputs changed")
+                  | _ => raise Edit.Decline (Edit.ConeChanged, "the worker's dependency generation changed")
+              end
+            val chosen_parents = ref (NONE : ((string * string) list * (unit -> bool) * (unit -> unit)) option)
+            fun parent_checks () =
+              let
+                val by_name = Inputs.deps_by_parent_name (Inputs.theory_spec_deps spec)
+                fun check (_, []) = true
+                  | check (hash, (dep : {target : string, stem : string, key : string}) :: rest) =
+                      let
+                        val key = #key dep
+                        val observed = Inputs.revalidated_parent remote key
+                          handle HolbuildRemoteCache.Unavailable _ => NONE
+                               | Inputs.ActionFailed _ => NONE
+                               | IO.Io _ => NONE
+                               | Base.Error _ => NONE
+                        val ok = Option.mapPartial #1 observed = SOME hash
+                        val _ = if ok then () else
+                          (case (HolbuildCache.get_action cache key, observed) of
+                               (SOME local_text, SOME (_, current)) =>
+                                 if Cache.cache_manifest_outputs_equal key local_text current then ()
+                                 else ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Mismatch key local_text)
+                             | _ => ())
+                      in check (hash, rest) andalso ok end
+              in fn (name, hash) => check (hash, getOpt (Binarymap.peek (by_name, name), [])) end
+            val check_parent = if isSome edit then parent_checks () else fn _ => true
+            fun check_all parents =
+              let val results = map (fn parent => (parent, ref false)) parents
+                  val _ = ProofSetup.parallel_all Scheduling.remote_probe_width
+                    (fn (parent, result) => result := check_parent parent) results
+              in List.all (fn (_, result) => !result) results end
+            fun start_parent_checks parents =
+              let val {wait, stop, ...} = Actions.start_in_background (fn () => check_all parents)
+              in chosen_parents := SOME (parents, #1 o wait, stop) end
+            fun stop_parent_checks () =
+              (Option.app (fn (_, _, stop) => stop ()) (!chosen_parents); chosen_parents := NONE)
+            fun report_edit ({log, executions, parents, failure, ...} : Actions.verdict_event) =
+              let
+                val _ = (edit_executions := executions; edit_log := SOME log; edit_verdict_at := SOME (Time.now ()))
+                val _ = check_cancelled ()
+                val _ = if needs_light_rerun spec (getOpt (failure, "")) log then raise LightRerun else ()
+                val _ = phase "editparents" (fn () =>
+                  let
+                    val (old, valid) =
+                      case !chosen_parents of NONE => ([], true) | SOME (prior, wait, _) => (prior, wait ())
+                    fun previous name = List.find (fn (checked, _) => checked = name) old
+                    fun new (name, _) = not (isSome (previous name))
+                    fun agrees (name, hash) =
+                      case previous name of NONE => true | SOME (_, old_hash) => old_hash = hash
+                    val all_valid = check_all (List.filter new parents) andalso valid andalso List.all agrees parents
+                  in
+                    if all_valid then verified_edit_parents := old @ List.filter new parents
+                    else
+                      (Option.app (fn {path, generation, ...} => Run.forget_cone_record cache {path = path, generation = generation}) (!edit_cone);
+                       raise Edit.Decline (Edit.ParentChanged, "a parent differs from the current cache entry or cannot be read"))
+                  end)
+                val _ = phase "editcone" cone_at_verdict
+                val _ = check_cancelled ()
+              in
+                edit_result (if isSome failure then "failed" else "passed") NONE (getOpt (failure, ""))
+              end
+            fun execute resume =
+              LocalBuild.run_theory_action_checkpoints check_cancelled reset_checked observe_child
+                (if #probe_points spec then SOME observe_checked else NONE)
+                (Option.map (fn _ => {edit = true, report = report_edit}) edit)
+                early_failure (if pipelined then SOME log_dir else NONE) (not (isSome edit)) policy tc
+                root checkpoint_root base_context resume action
+                {original_source = original_source, script_source = source_text} checkpoints
+            fun edit_run (request : Edit.request) =
+              let
+                fun replay () = execute (SOME Actions.ReplayEdit)
+                val at = Time.now ()
+                fun select picked =
+                  let val ms = Time.toMilliseconds (Time.- (Time.now (), at))
+                      val _ = phases := ("select", ms) :: !phases
+                  in
+                    case picked of
+                        NONE => replay ()
+                      | SOME ({resume, modules, parents, ...} : Shared.Checked.edit_state) =>
+                          (HolbuildSavedPoint.with_modules check_cancelled NONE (Actions.resume_chain resume) modules
+                            (fn () => (start_parent_checks parents; execute (SOME resume)))
+                           handle HolbuildSavedPoint.Unavailable _ => replay ())
+                  end
+                fun choose () =
+                  if not (Actions.checkpoint_source_reusable policy action) then select NONE
+                  else Shared.Checked.with_slot cache checkout {package = #package action, relative_path = #relative_path action}
+                    (fn slot => Shared.Checked.with_edit_resume slot (#previous_source request)
+                      {action = action, source = original_source, first_changed = !first_changed,
+                       deps_output_key = #key (valOf (!edit_cone)), heap_key = checked_heap_key (),
+                       declaration_ends = map #2 (#spans (#declarations checkpoints)),
+                       requested_timeouts = ProofSetup.proof_timeouts policy,
+                       theorem_checkpoints = #theorem_checkpoints checkpoints, parents_match = fn _ => true} select)
+              in (choose () before stop_parent_checks ()) handle e => (stop_parent_checks (); raise e) end
             fun run_hol () =
               (finish_checked false;
-               LocalBuild.run_theory_action_checkpoints check_cancelled reset_checked observe_child
-                (if #probe_points spec then SOME observe_checked else NONE) NONE
-                early_failure (if pipelined then SOME log_dir else NONE) true policy tc
-                root checkpoint_root base_context NONE action
-                {original_source = original_source, script_source = source_text} checkpoints)
+               case edit_request of SOME request => edit_run request | NONE => execute NONE)
             val metadata =
               phase "hol" (fn () =>
                 if pipelined then LocalBuild.with_outline_watch stage (fn () => publish_outline action policy stage) run_hol
@@ -1745,7 +1998,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                input_key = #input_key action, outputs = Actions.action_outputs root action, staged_extra_outputs = [],
                generated_metadata = generated_metadata, log_dir = log_dir}
       in
-        if ProofSetup.checks_only policy then () else
+        if isSome edit orelse ProofSetup.checks_only policy then () else
           (phase "check" (fn () =>
              (* The retry restores the remote's parents when local copies are stale. *)
              (if Inputs.drop_stale_dep_copies false remote (Inputs.theory_spec_deps spec)
@@ -2223,7 +2476,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       let
         val result =
           ((run (), NONE)
-           handle Inputs.ActionFailed failure => ("failed", SOME failure)
+           handle Edit.Decline (why, msg) =>
+                    (edit_result "declined" (SOME why) msg;
+                     ("failed", SOME (Inputs.InputMissing [], msg)))
+                | Inputs.ActionFailed failure => ("failed", SOME failure)
                 | Actions.DatParentHeaderError msg => ("failed", SOME (Inputs.PublishFailure, msg))
                 | HolbuildRemoteCache.Unavailable msg => ("failed", SOME (Inputs.classify_failure Inputs.UnavailableFailure msg))
                 | e => ("failed", SOME (Diagnostics.exception_failure e)))
@@ -2352,7 +2608,15 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val _ = phase "cap" (fn () => sweep checkpoint_root false)
         val (status, normal_failure) = attempt ()
         val (failure, pending) =
-          report_outcome status normal_failure
+          (if isSome edit then
+             let
+               val _ = if not (!edit_answered) andalso not (!cancelled) then
+                         Option.app (fn (_, msg) => edit_result "declined" (SOME Edit.SourceUnavailable) msg) normal_failure
+                       else ()
+               val _ = finish_checked (!edit_answered andalso
+                 (case normal_failure of NONE => true | SOME (kind, _) => final_failure kind))
+             in (normal_failure, NONE) end
+           else report_outcome status normal_failure)
           handle e => (finish_checked false; Shared.release_heap_claim remote; raise e)
         val (t0, writer) = finish_publication pending
       in

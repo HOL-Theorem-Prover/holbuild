@@ -758,10 +758,11 @@ import os
 import shutil
 import sys
 from contextlib import nullcontext
+from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
 
-from holbuild_checkout import validate_checkout
+from holbuild_checkout import EditCheckResult, validate_checkout, validate_edit_check_result
 
 project, executable, expected, *argv = sys.argv[1:]
 build_environment = dict(os.environ)
@@ -789,6 +790,16 @@ assert not alternate or redirected, "extra-input open was not exercised"
 assert (record is not None) == (expected == "accept"), record
 if record:
     assert record.theory == "marked:BTheory", record
+    if os.environ.get("MARKED_EDIT_VERDICT"):
+        verdict = EditCheckResult("passed", sha256(record.script.read_bytes()).hexdigest(), record.identity)
+        assert validate_edit_check_result(record, verdict)
+        ancestor = Path(project) / "src/AScript.sml"
+        previous = ancestor.read_bytes()
+        try:
+            ancestor.write_bytes(previous + b"\n(* changed while the edit request ran *)\n")
+            assert not validate_edit_check_result(record, verdict)
+        finally:
+            ancestor.write_bytes(previous)
 PY
 }
 marked_options=(--probes-may-follow)
@@ -940,6 +951,7 @@ record_dir=$project/.holbuild/resubmit
 record=("$record_dir"/*)
 [[ ${#record[@]} -eq 1 ]]
 cp "${record[0]}" "$tmpdir/marked-original"
+MARKED_EDIT_VERDICT=1 python_marked accept
 
 mv "${record[0]}" "$tmpdir/marked-saved-record"
 mkfifo "${record[0]}"

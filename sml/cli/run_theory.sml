@@ -618,14 +618,14 @@ local
                        then Failure.ActionFailed (Failure.ScriptFailure, msg) else e
                    | NONE => e)
             | script_failure e = e
-          fun proved {log, handles, executions} =
+          fun proved ({log, handles, executions, ...} : Actions.verdict_event) =
             (check (); loaded heap_key; send_verdict (observed_phases true log) handles (proof_time (String.tokens (fn c => c = #"\n") executions)) NONE "";
              export_start := SOME (Time.now ()))
           fun execute resume =
             let
               fun run () = with_marker marker (fn () => loaded heap_key) (fn marker_check =>
                 LocalBuild.run_theory_action_checkpoints (fn () => (marker_check (); check ()))
-                  (fn () => ()) observe observer (SOME proved) NONE NONE false policy
+                  (fn () => ()) observe observer (SOME {edit = false, report = proved}) NONE NONE false policy
                   tc root checkpoint_root context resume action {original_source = source, script_source = source} checkpoints)
             in
               case (preload, resume) of
@@ -637,7 +637,7 @@ local
                 | _ => run ()
             end
           fun resume_edit NONE = execute (SOME Actions.ReplayEdit)
-            | resume_edit (SOME ({resume, modules, deps_heap} : Checked.edit_state)) =
+            | resume_edit (SOME ({resume, modules, deps_heap, ...} : Checked.edit_state)) =
                 let
                   fun run () =
                     (Option.app (fn file => restored_heap file (map #file modules)) deps_heap;
@@ -660,7 +660,8 @@ local
                    if Proof.checkpoint_enabled policy andalso Actions.checkpoint_source_reusable policy action then
                      Checked.with_slot checkpoint_cache checkout identity (fn slot =>
                        Checked.with_edit_resume slot base
-                         {action = action, source = source, deps_output_key = deps_key, heap_key = valOf checked_key,
+                         {action = action, source = source, first_changed = size source,
+                          deps_output_key = deps_key, heap_key = valOf checked_key,
                           declaration_ends = declaration_ends, requested_timeouts = Proof.proof_timeouts policy,
                           theorem_checkpoints = #theorem_checkpoints checkpoints, parents_match = parents_match}
                          resume_edit)

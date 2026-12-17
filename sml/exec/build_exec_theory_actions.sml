@@ -440,7 +440,7 @@ val probe_lease_env = "HOLBUILD_PROBE_LEASE"
 fun probe_plumbing () =
   ["TMPDIR=", "TMP=", "TEMP=", "PWD=", "OLDPWD=", "_=", "HOLBUILD_ACTION_ROOT=",
    TheoryCache.tool_cache_env ^ "=", TheoryCache.scratch_input_env ^ "=", "HOLBUILD_EARLY_FAILURE=",
-   "HOLBUILD_SOURCE_LOAD_CONTEXT=", Base.report_missing_loads_env ^ "=", probe_lease_env ^ "="] @
+   "HOLBUILD_EDIT_FAILURE=", "HOLBUILD_SOURCE_LOAD_CONTEXT=", Base.report_missing_loads_env ^ "=", probe_lease_env ^ "="] @
   (if HolbuildActionSandbox.active () then ["HOME="] else []) @
   HolbuildPlanRecord.execution_env_prefixes
 
@@ -789,7 +789,7 @@ fun theory_name_from_logical logical =
 
 (* Callers prepare the stage before choosing the final dependency context,
    so staged files here must not depend on parent outputs. *)
-fun prepare_theory_stage_with_verdict verdict_ready speculative check_only marked tc root (action : Base.theory_action) =
+fun prepare_theory_stage_with_verdict verdict_ready edit_parents speculative check_only marked tc root (action : Base.theory_action) =
   let
     val stage_root = Storage.stage_root_at root (#input_key action)
     val stage = action_stage root action
@@ -811,17 +811,18 @@ fun prepare_theory_stage_with_verdict verdict_ready speculative check_only marke
     List.app stage_input (#inputs action);
     Base.write_child_policy_with {module_cache = not speculative orelse !Base.speculative_module_cache orelse HolbuildActionSandbox.active ()} tc
       (Path.concat(stage, "holbuild-child-policy.sml"));
-    Base.write_theory_script_start (Option.map (fn _ => theory_name_from_logical (#logical action)) verdict_ready)
-      marked (Path.concat(stage, Base.script_start_file)) (#source_file action);
+    Base.write_theory_script_start
+      (if isSome edit_parents then NONE else Option.map (fn _ => theory_name_from_logical (#logical action)) verdict_ready)
+      edit_parents marked (Path.concat(stage, Base.script_start_file)) (#source_file action);
     Base.write_theory_exporter
       {sig_path = Storage.staged_theory_file stage (#logical action) ".sig",
        path = Path.concat(stage, "holbuild-export-theory.sml"),
        parents_report = SOME (Path.concat(stage, "holbuild-theory-parents.txt")),
        mldeps_report = SOME (Path.concat(stage, "holbuild-theory-mldeps.txt")),
-       pipelined = speculative, check_only = check_only, verdict_ready = verdict_ready}
+       pipelined = speculative, check_only = check_only, verdict_ready = verdict_ready, edit_parents = edit_parents}
   end
 
-val prepare_theory_stage = prepare_theory_stage_with_verdict NONE
+val prepare_theory_stage = prepare_theory_stage_with_verdict NONE NONE
 
 (* Set for the next run_theory_action on the same thread: the theory child
    exec-action or a local pipelined build started ahead of the action's
@@ -1072,7 +1073,12 @@ fun write_probe_config policy (action : Base.theory_action)
                        "lease=" ^ lease])
   end
 
-fun run_theory_action_once check_cancelled observe_child observe_checked on_verdict early_failure speculative_log cache_allowed policy tc root checkpoint_root base_context resume (action : Base.theory_action)
+type verdict_event =
+  {log : string, handles : string list, executions : string, parents : (string * string) list,
+   failure : string option}
+type verdict_observer = {edit : bool, report : verdict_event -> unit}
+
+fun run_theory_action_once check_cancelled observe_child observe_checked (on_verdict : verdict_observer option) early_failure speculative_log cache_allowed policy tc root checkpoint_root base_context resume (action : Base.theory_action)
       {original_source, script_source = source_text} boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations =
   let
     val _ = check_cancelled ()
@@ -1083,7 +1089,15 @@ fun run_theory_action_once check_cancelled observe_child observe_checked on_verd
     val stage_root = Storage.stage_root_at root input_key
     val stage = action_stage root action
     val verdict_ready = Option.map (fn _ => Path.concat (stage, "holbuild-verdict-ready")) on_verdict
+    val edit_parents = if Option.map #edit on_verdict = SOME true then SOME (Path.concat(stage, "holbuild-edit-parents")) else NONE
+    fun current_parents path =
+      let
+        fun parent line =
+          case String.tokens Char.isSpace line of [name, hash] => (name, hash)
+            | _ => raise Base.Error "invalid parent in edit-check verdict"
+      in map parent (HolbuildKVCodec.lines (Base.read_text path)) end
     val passed = ref false
+    val failed_reported = ref false
     val staged_source = Path.concat(stage, Path.file source_file)
     val child_policy = Path.concat(stage, "holbuild-child-policy.sml")
     val preload = Path.concat(stage, "holbuild-preload.sml")
@@ -1105,7 +1119,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked on_verd
     val attached = take_attached_child ()
     val preloaded = take_preloaded_child ()
     val _ = if Option.isSome attached orelse Option.isSome preloaded then ()
-            else prepare_theory_stage_with_verdict verdict_ready speculative (ProofSetup.checks_only policy)
+            else prepare_theory_stage_with_verdict verdict_ready edit_parents speculative (ProofSetup.checks_only policy)
                    (ProofSetup.probe_points_enabled policy) tc root action
     (* A script can read its own source even when the child runs only a suffix. *)
     val _ = Base.write_text staged_source original_source
@@ -1388,24 +1402,35 @@ fun run_theory_action_once check_cancelled observe_child observe_checked on_verd
            refresh_current_log ();
            Base.proof_source := SOME (source_hash, deps_key)
          end) (!prepared_probe_footer))
-    fun await_verdict ready report child =
-      let
-        fun watch () =
-          if #done child () then ()
-          else if Storage.file_exists ready then
-            let
-              val (handles, executions) = prepare_probe_footer ()
-              val _ = report {log = build_log, handles = handles, executions = executions}
-            in passed := true; Base.remove_file ready end
-          else (OS.Process.sleep (Time.fromMilliseconds 1); watch ())
-        val _ = watch () handle e => (#stop child (); ignore (#wait child () handle _ => ((), Time.zeroTime)); raise e)
-      in ignore (#wait child ()) end
     fun describe_failure msg =
       if Storage.file_exists timeout_marker then tactic_timeout_error ()
       else if null boundaries andalso null termination_diagnostics andalso
               not (HolbuildTheoryDiagnostics.has_child_parse_error source_file msg)
       then Base.Error msg
       else checkpoint_failure_error msg
+    fun read_executions () =
+      Base.read_proof_executions (Path.concat (probe_points_dir, Base.proof_executions_file))
+    fun await_verdict ready failure_ready report child =
+      let
+        fun watch () =
+          if #done child () then ()
+          else if Storage.file_exists ready then
+            let
+              val (handles, executions) = prepare_probe_footer ()
+              val _ = report {log = build_log, handles = handles, executions = executions,
+                              parents = Option.getOpt (Option.map current_parents edit_parents, []), failure = NONE}
+            in passed := true; Base.remove_file ready end
+          else if Option.isSome failure_ready andalso Storage.file_exists (valOf failure_ready) then
+            let
+              val marker = valOf failure_ready
+              val msg = failure_message ^ "\n" ^ TheoryCache.child_log_detail build_log
+              val detail = case describe_failure msg of Base.Error text => text | e => General.exnMessage e
+              val _ = report {log = build_log, handles = [], executions = read_executions (),
+                              parents = current_parents (marker ^ ".parents"), failure = SOME detail}
+            in failed_reported := true; Base.remove_file marker end
+          else (OS.Process.sleep (Time.fromMilliseconds 1); watch ())
+        val _ = watch () handle e => (#stop child (); ignore (#wait child () handle _ => ((), Time.zeroTime)); raise e)
+      in ignore (#wait child ()) end
     (* Only a normal child on a checkpoint is eligible. A cold child can
        be waiting for the deps-heap capture during the same run. *)
     val on_ready =
@@ -1491,14 +1516,19 @@ fun run_theory_action_once check_cancelled observe_child observe_checked on_verd
               failure_message
           in
             case (verdict_ready, on_verdict) of
-                (SOME ready, SOME report) =>
-                  await_verdict ready report (start_in_background (fn () => run NONE))
+                (SOME ready, SOME {report, ...}) =>
+                  let
+                    val failure_ready =
+                      Option.map (fn _ => Path.concat (stage, "holbuild-edit-failure-ready")) edit_parents
+                  in await_verdict ready failure_ready report
+                       (start_in_background (fn () => run (Option.map TheoryCache.EditFailure failure_ready)))
+                  end
               | _ => case on_ready of
                 SOME report =>
                   let
                     val ready = Base.temp_near (Path.concat (stage, "holbuild-failure-ready"))
                     val admission = observed_admission ()
-                    val child = start_in_background (fn () => run (SOME ready))
+                    val child = start_in_background (fn () => run (SOME (TheoryCache.PrefixFailure ready)))
                   in observe_failure ready (SOME report) admission child end
               | NONE => run NONE
           end)
@@ -1524,6 +1554,15 @@ fun run_theory_action_once check_cancelled observe_child observe_checked on_verd
            val checked = not invalid_state andalso not invalid_resume andalso not (isSome invalid_prefix) andalso
              (script_failed () orelse (Storage.file_exists script_finished andalso child_exited_with_error ()))
          in
+           (case (on_verdict, edit_parents) of
+                (SOME {report, ...}, SOME path) =>
+                  if not (!passed orelse !failed_reported) andalso checked andalso Storage.file_exists path then
+                    let
+                      val detail = case describe_failure msg of Base.Error text => text | e => General.exnMessage e
+                    in report {log = build_log, handles = [], executions = read_executions (),
+                               parents = current_parents path, failure = SOME detail} end
+                  else ()
+              | _ => ());
            (if Storage.file_exists build_log then finish_probe_points checked else ())
            handle Base.Error reason => raise Base.Error (msg ^ "\n" ^ reason);
            check_cancelled ();

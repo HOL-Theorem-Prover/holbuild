@@ -212,6 +212,8 @@ fun admission_since (count_before, ms_before) =
 
 exception PreloadUnavailable
 
+datatype failure_barrier = PrefixFailure of string | EditFailure of string
+
 fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, ready, missing_loads}
                                      (observation : child_observation ref)
                                      tc oom_score stage workdir prepare log_name current_log error_message =
@@ -244,10 +246,14 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
       let
         val (load_context, context, files) = prepare ()
         val _ = launch_context := load_context
-        val failure_env = "HOLBUILD_EARLY_FAILURE"
-        val clear_failure =
-          if isSome ready orelse not (isSome (OS.Process.getEnv failure_env)) then []
-          else ["-u", failure_env]
+        val prefix_env = "HOLBUILD_EARLY_FAILURE"
+        val edit_env = "HOLBUILD_EDIT_FAILURE"
+        val clear_failure = List.concat (map (fn name =>
+          if isSome (OS.Process.getEnv name) then ["-u", name] else []) [prefix_env, edit_env])
+        val failure_env =
+          case ready of NONE => []
+            | SOME (PrefixFailure path) => [prefix_env ^ "=" ^ path]
+            | SOME (EditFailure path) => [edit_env ^ "=" ^ path]
         val tool_env =
           clear_failure @
           theory_input_env {tools = tools, scratch = scratch} @
@@ -255,7 +261,7 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
            then ["HOLBUILD_TIMING_SOURCE_LOADS=1", "HOLBUILD_SOURCE_LOAD_CONTEXT=" ^ load_context]
            else []) @
           (if missing_loads then [Base.report_missing_loads_env ^ "=1"] else []) @
-          (case ready of SOME path => [failure_env ^ "=" ^ path] | NONE => [])
+          failure_env
       in
         (if null tool_env then [] else "env" :: tool_env) @
         HolbuildToolchain.theory_run_argv tc @ ["--noconfig"] @

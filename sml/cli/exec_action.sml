@@ -100,7 +100,7 @@ fun run error_message maxheap jobs args =
           deps_heap_only = !deps_heap_only,
           toolchain = toolchain, ahead_parents = rev (!ahead_parents), pipeline = !pipeline,
           last_host = !last_host, checkout = !checkout, answer_before_upload = !answer_before_upload,
-          cone_records = !cone_records})
+          cone_records = !cone_records, edit = NONE})
       handle e =>
         (HolbuildStatus.message_stderr
            ("holbuild: exec-action failed: " ^
