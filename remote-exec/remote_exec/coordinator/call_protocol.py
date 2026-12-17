@@ -9,7 +9,7 @@ from uuid import UUID
 from pydantic import Base64Encoder, BaseModel, EncodedBytes, Field, model_validator
 
 from remote_exec.call_work import EditDecline, FinishOutcome, FrameKind
-from remote_exec.formats import MAX_PG_INT, SHA256, RunOutput
+from remote_exec.formats import MAX_PG_INT, SHA256, RunOutput, TheoryOutputs
 
 __all__ = [
     "BatchState",
@@ -24,12 +24,16 @@ __all__ = [
     "Cursor",
     "CursorAck",
     "EditRequest",
+    "EditBuild",
+    "EditPublication",
     "EditResult",
     "EditStatistics",
     "FollowFrame",
     "Outcome",
     "PinQuery",
     "PinRelease",
+    "TheoryNotStored",
+    "TheoryReady",
 ]
 
 type Cursor = Annotated[int, Field(ge=0, le=2**63 - 1)]
@@ -277,6 +281,31 @@ class EditResult(BaseModel):
         return self
 
 
+class EditBuild(BaseModel):
+    input_key: Digest
+    spec_sha256: Digest
+
+
+class _Publication(BaseModel):
+    action: Digest
+    phases_ms: dict[str, Annotated[int, Field(ge=0)]]
+
+
+class TheoryReady(_Publication):
+    status: Literal["ready"] = "ready"
+    outputs: TheoryOutputs
+    log: Digest
+    proof_attempt: Annotated[str, Field(pattern=r"^[0-9A-F]{16}$")]
+
+
+class TheoryNotStored(_Publication):
+    status: Literal["not_stored"] = "not_stored"
+    error: str
+
+
+type EditPublication = Annotated[TheoryReady | TheoryNotStored, Field(discriminator="status")]
+
+
 class CallId(BaseModel):
     call_id: UUID
 
@@ -314,6 +343,7 @@ class CallTail(CursorAck):
     outcome: Outcome | Literal["edit_declined"] | None = None
     off_host: bool = False
     collected: bool = False
+    publication: EditPublication | None = None
 
 
 class Collected(CursorAck):

@@ -2,7 +2,7 @@ structure HolbuildEditCheckRequest : sig
   type request =
     {theory : string, previous_action : string, file : string, source : string, previous_source : string,
      record : string, prepare : bool, attempt : string}
-  type observer = {request : request, admit_ms : LargeInt.int, emit : string -> unit}
+  type observer = {request : request, admit_ms : LargeInt.int, emit : string -> string -> unit}
   datatype decline = StaleSeed | IneligibleSeed | SourceUnavailable | AnalysisFailed |
                      DependenciesChanged | ConeMissing | ConeChanged | ParentChanged
   exception Decline of decline * string
@@ -19,7 +19,7 @@ struct
   type request =
     {theory : string, previous_action : string, file : string, source : string, previous_source : string,
      record : string, prepare : bool, attempt : string}
-  type observer = {request : request, admit_ms : LargeInt.int, emit : string -> unit}
+  type observer = {request : request, admit_ms : LargeInt.int, emit : string -> string -> unit}
 
   datatype decline = StaleSeed | IneligibleSeed | SourceUnavailable | AnalysisFailed |
                      DependenciesChanged | ConeMissing | ConeChanged | ParentChanged

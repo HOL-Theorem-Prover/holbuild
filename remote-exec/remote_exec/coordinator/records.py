@@ -336,6 +336,7 @@ class ExpiringLease(BaseModel):
     input_key: str
     worker: str
     expires_at: datetime
+    call_work: bool
 
 
 class LeaseIdentity(BaseModel):
@@ -346,6 +347,7 @@ class LeaseIdentity(BaseModel):
 class LeaseAction(BaseModel):
     batch_id: UUID
     input_key: str
+    call_work: bool
 
 
 class ReadyAction(BaseModel):

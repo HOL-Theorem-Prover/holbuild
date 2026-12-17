@@ -17,7 +17,7 @@ import time
 from collections import Counter, defaultdict, deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Generator, Iterable
 from contextvars import ContextVar
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Literal, NamedTuple
 from uuid import UUID, uuid4
@@ -44,8 +44,10 @@ from .call_protocol import (
     Collected,
     Cursor,
     CursorAck,
+    EditBuild,
     PinQuery,
     PinRelease,
+    TheoryReady,
 )
 from .calls import CallCoordinator, CallMetrics
 from .database import BatchTurns, DatabaseAuth, create_database_engine, is_auth_failure
@@ -723,6 +725,7 @@ class Coordinator:
             self._rollback_grant,
             self._ordinary_call_allowed,
             self.producers,
+            self._edit_build_settled,
         )
         self.check_routes: dict[tuple[UUID, str], CheckRouting] = {}
         self.check_timers: dict[tuple[UUID, str], asyncio.TimerHandle] = {}
@@ -3824,6 +3827,10 @@ class Coordinator:
                             "logs": [peer.log_sha256 for peer in queued.values()],
                             "proof_attempts": [peer.proof_attempt for peer in queued.values()],
                             "heap_keys": [peer.heap_key for peer in queued.values()],
+                            "outputs": [
+                                json.dumps(asdict(peer.outputs)) if peer.outputs is not None else None
+                                for peer in queued.values()
+                            ],
                         },
                     )
                 )
@@ -4171,7 +4178,7 @@ class Coordinator:
                 await self._finish_revoked_result(conn, token, origin, spawned=not gave_back)
                 return False
             lease = records.LeaseAction.model_validate(row)
-            if lease.input_key in records.CALL_ACTIONS:
+            if lease.call_work:
                 return False
             batch_id = lease.batch_id
         async with self._revoking_transaction(batch_id, shared=built) as (conn, revoked):
@@ -4275,6 +4282,7 @@ class Coordinator:
                 "log_inline": result.log_inline,
                 "deps_heap": result.deps_heap,
                 "heap_key": result.heap_key,
+                "outputs": json.dumps(asdict(result.outputs)) if result.outputs is not None else None,
                 "batch_id": batch_id,
                 "input_key": input_key,
             },
@@ -4482,7 +4490,7 @@ class Coordinator:
     def _share_result(
         self,
         peers: list[records.PeerAction],
-        action: records.CompletingAction,
+        action: records.ActionIdentity,
         result: Result,
     ) -> None:
         if result.status == "failed":
@@ -4492,9 +4500,31 @@ class Coordinator:
         # held the worker's request through up to a dozen batch locks, which the copies' releases also take.
         for peer in peers:
             self.peers_done.setdefault(peer.batch_id, {})[action.input_key] = PeerResult(
-                result.log_sha256, result.proof_attempt, result.heap_key, peer.ahead_batch
+                result.log_sha256, result.proof_attempt, result.heap_key, peer.ahead_batch, result.outputs
             )
             self.request_release(peer.batch_id)
+
+    async def _edit_build_settled(self, batch_id: UUID, build: EditBuild, publication: TheoryReady | None) -> None:
+        action = records.ActionIdentity(input_key=build.input_key, spec_sha256=build.spec_sha256, action_class="build")
+        peers = await self._peers(batch_id, action)
+        if publication is None:
+            self._wake_peers(peers)
+        else:
+            self._share_result(
+                peers,
+                action,
+                Result(
+                    spec_sha256=build.spec_sha256,
+                    input_key=build.input_key,
+                    status="built",
+                    failure=None,
+                    missing=None,
+                    peak_rss_mb=None,
+                    log_sha256=publication.log,
+                    proof_attempt=publication.proof_attempt,
+                    outputs=publication.outputs,
+                ),
+            )
 
     def _log_memory(
         self,
@@ -4885,15 +4915,7 @@ class Coordinator:
             lease_row = (
                 (
                     await conn.execute(
-                        sa.text(
-                            "DELETE FROM leases WHERE attempt_token = :token AND expires_at > now() "
-                            "RETURNING input_key, worker, expires_at"
-                        )
-                        if outcome != "expired"
-                        else sa.text(
-                            "DELETE FROM leases WHERE attempt_token = :token AND expires_at <= now() "
-                            "RETURNING input_key, worker, expires_at"
-                        ),
+                        sql.EXPIRE_LEASE if outcome == "expired" else sql.GIVE_BACK_LEASE,
                         {"token": token},
                     )
                 )
@@ -4904,32 +4926,33 @@ class Coordinator:
                 return
             lease = records.ExpiringLease.model_validate(lease_row)
             expired_at = lease.expires_at if outcome == "expired" else None
-            action = await self._expiring_build_or_run(conn, batch_id, token, lease.input_key, outcome, expired_at)
-            if action is None:
-                await conn.commit()
-                self._stopped_child(token, placement)
-                return
-            expiry = await self._expire_running(conn, batch_id, lease, action, given_back=given_back, unheld=unheld)
-            ended = await records.close_attempts(
-                conn,
-                [token],
-                records.AttemptEnd(
-                    outcome,
-                    expiry.counted,
-                    expiry.state,
-                    expired=expired_at,
-                ),
-                release=False,
-            )
-            if action.action_class == "build":
-                await records.release_keys(
-                    conn,
-                    [records.BuildRelease(batch_id, action.input_key, action.spec_sha256)],
-                    expired_at or ended,
+            if lease.call_work:
+                action = None
+                edit_build, edit_publication = await self.calls.lost(conn, batch_id, token, outcome, expired_at)
+            else:
+                action = await self._expiring_build_or_run(conn, batch_id, token, lease.input_key, expired_at)
+                edit_build, edit_publication = None, None
+            if action is not None:
+                expiry = await self._end_build_or_run(
+                    conn, batch_id, token, lease, action, outcome, expired_at, given_back=given_back, unheld=unheld
                 )
-            if expiry.state == "failed":
-                await self._finish_failed_action(conn, batch_id, expiry.batch_failure)
+            else:
+                expiry = None
+        if action is None or expiry is None:
+            self._stopped_child(token, placement)
+            await self.calls.build_released(batch_id, edit_build, edit_publication)
+            return
         self._forget_lease(token)
+        await self._wake_ended_build_or_run(batch_id, action, expiry, revoked, placement)
+
+    async def _wake_ended_build_or_run(
+        self,
+        batch_id: UUID,
+        action: records.ExpiringAction,
+        expiry: _LeaseExpiry,
+        revoked: set[records.BuildRelease],
+        placement: HostLease | records.RestoredLease | None,
+    ) -> None:
         # After the commit, so the claims woken see the slots of the cap this freed.
         await self._wake_revocation_peers(batch_id, revoked)
         self._refresh_check_wakes()
@@ -4942,18 +4965,39 @@ class Coordinator:
         self._wake_peers(await self._peers(batch_id, action))
         self._batch_changed(batch_id)
 
+    async def _end_build_or_run(
+        self,
+        conn: AsyncConnection,
+        batch_id: UUID,
+        token: UUID,
+        lease: records.ExpiringLease,
+        action: records.ExpiringAction,
+        outcome: str,
+        expired_at: datetime | None,
+        *,
+        given_back: bool,
+        unheld: bool,
+    ) -> _LeaseExpiry:
+        expiry = await self._expire_running(conn, batch_id, lease, action, given_back=given_back, unheld=unheld)
+        ended = await records.close_attempts(
+            conn, [token], records.AttemptEnd(outcome, expiry.counted, expiry.state, expired=expired_at), release=False
+        )
+        if action.action_class == "build":
+            await records.release_keys(
+                conn, [records.BuildRelease(batch_id, action.input_key, action.spec_sha256)], expired_at or ended
+            )
+        if expiry.state == "failed":
+            await self._finish_failed_action(conn, batch_id, expiry.batch_failure)
+        return expiry
+
     async def _expiring_build_or_run(
         self,
         conn: AsyncConnection,
         batch_id: UUID,
         token: UUID,
         input_key: str,
-        outcome: Literal["give_back", "expired", "unheld"],
         expired_at: datetime | None,
     ) -> records.ExpiringAction | None:
-        if input_key in records.CALL_ACTIONS:
-            await self.calls.lost(conn, batch_id, token, outcome, expired_at)
-            return None
         action_row = (
             (
                 await conn.execute(

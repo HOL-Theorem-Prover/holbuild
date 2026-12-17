@@ -52,10 +52,15 @@ fun drive maxheap (limit, floor) spec_digest attempt =
         val limit_bytes = case limit of SOME bytes => bytes | NONE => raise Error "edit checks need a worker cache limit"
         val answered = ref false
         val _ = HolbuildCommandSummary.command_kind := SOME "edit-check"
-        fun emit text =
-          if Channel.send_frame channel "edit-result" text then
+        fun emit kind text =
+          if not (Channel.send_frame channel kind text) then
+            raise (Error ("the call worker stopped accepting " ^ kind))
+          else if kind = "edit-result" then
             (HolbuildCommandSummary.extra_fields := (fn () => ["\"edit_check\":" ^ text]); answered := true)
-          else raise Error "the call worker stopped accepting the edit result"
+          else if kind = "edit-publication" then
+            let val prior = !HolbuildCommandSummary.extra_fields
+            in HolbuildCommandSummary.extra_fields := (fn () => prior () @ ["\"edit_publication\":" ^ text]) end
+          else ()
         val began = Time.now ()
         val admitted = Channel.send_frame channel "admit" ""
         val admit_ms = Time.toMilliseconds (Time.- (Time.now (), began))

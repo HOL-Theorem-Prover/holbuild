@@ -1184,7 +1184,7 @@ fun write_theory_script_start verdict_target edit_parents time_declarations path
    publishes its outline after the export and then proves them.  CHECK_ONLY:
    the child exports nothing, and only reports its peak memory. *)
 fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipelined, check_only,
-                           verdict_ready, edit_parents, verdict_after_export} =
+                           verdict_ready, edit_parents} =
   let
     val pending = Path.concat (Path.dir path, verdict_file)
     val barrier =
@@ -1206,17 +1206,13 @@ fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipeli
              "val _ = " ^ verdict_if_pending ^ ";")
     val peak_rss = peak_rss_report_line (Path.concat(Path.dir path, peak_rss_report_name))
     val export = "HolbuildRuntime.export_theory_if_needed " ^ HolbuildToolchain.sml_string sig_path
-    val export =
-      case if verdict_after_export then edit_parents else NONE of
-          NONE => export
-        | SOME _ => export ^ " handle e => (" ^ edit_failure_event ^ "; PolyML.Exception.reraise e)"
     val lines =
-      (if verdict_after_export then [] else [barrier]) @
+      [barrier] @
       (if check_only then [peak_rss] else
+      (if isSome edit_parents then [phase_mark_line "holexportstart"] else []) @
       generated_metadata_report_lines {parents_report = parents_report,
                                        mldeps_report = mldeps_report} @
       ["val _ = " ^ export ^ ";"] @
-      (if verdict_after_export then [barrier] else []) @
       (if pipelined then
          [phase_mark_line "holexportend",
           "val _ = HolbuildDeferred.publish_outline {sig_path = " ^ HolbuildToolchain.sml_string sig_path ^

@@ -53,4 +53,4 @@ QED
 val _ = if false then load ("../../../obj/src/C" ^ "Theory") else ();
 SML
 
-PYTHONPATH="$HOLBUILD_ROOT/python" python3 "$SCRIPT_DIR/check.py" "$HOLBUILD_BIN" "$tmpdir" "$remote_url"
+HOLDIR="$2" PYTHONPATH="$HOLBUILD_ROOT/python" python3 "$SCRIPT_DIR/check.py" "$HOLBUILD_BIN" "$tmpdir" "$remote_url"

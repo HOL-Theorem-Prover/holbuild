@@ -368,6 +368,26 @@ fun same_resident_outputs root (spec : WorkerInputs.action_spec) initial install
     List.all same (#deps spec)
   end
 
+fun output_identities root (spec : WorkerInputs.action_spec) =
+  let
+    val key = #input_key spec
+    val data = #data_path (#outputs spec)
+    val manifest = WorkerInputs.local_entry_manifest key
+    val {sig_hash, sml_hash, extra_hashes, parents, mldeps, ...} =
+      TheoryCache.cache_manifest_blobs_from_lines key (TheoryCache.cache_manifest_lines manifest)
+    val resolver = WorkerInputs.spec_resolver (WorkerInputs.theory_spec_deps spec)
+    val {ui, uo} = WorkerInputs.theory_interfaces root resolver (Base.drop_suffix ".dat" data)
+                    {parents = parents, mldeps = mldeps}
+    val hash = Base.load_manifest_hash root NONE o Base.manifest_text
+    val field = HolbuildStatus.json_string_field
+  in
+    "{" ^ String.concatWith ","
+      [field "dat_digest" (Storage.hol_dat_hash (Base.in_root root data)),
+       field "sig_sha256" sig_hash, field "sml_sha256" sml_hash,
+       field "ui_sha256" (hash ui), field "uo_sha256" (hash uo),
+       HolbuildStatus.json_object_field "extras" (map (fn (path, sha) => field path sha) extra_hashes)] ^ "}"
+  end
+
 fun earlier_build_key (spec : WorkerInputs.action_spec) text =
   case KV.lines text of
       [header, line] =>
