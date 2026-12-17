@@ -558,20 +558,22 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       List.app (fn ConeJournal line => append_to_log path line | ConeHints render => append_cone_hints path render)
         (rev (!cone_diagnostics))
     fun upload_cached_cone_diagnostics () =
-      let val diagnostics = rev (!cone_diagnostics)
-      in
-      (case List.mapPartial (fn ConeJournal line => SOME line | ConeHints _ => NONE) diagnostics of
-           [] => NONE
-         | lines =>
-             let val path = Base.temp_near (OS.Path.concat (cache, "action-log"))
-             in
-               (HolbuildFileUtil.write_text path (String.concatWith "\n" lines ^ "\n");
-                List.app (fn ConeHints render => append_cone_hints path render | ConeJournal _ => ()) diagnostics;
-                upload_log_from false path) before Base.remove_file path
-               handle e => (Base.remove_file path; raise e)
-             end)
-      end
-      handle e => log_failed (General.exnMessage e)
+      if isSome (!marked_checkout) then NONE
+      else
+        let val diagnostics = rev (!cone_diagnostics)
+        in
+          case List.mapPartial (fn ConeJournal line => SOME line | ConeHints _ => NONE) diagnostics of
+              [] => NONE
+            | lines =>
+                let val path = Base.temp_near (OS.Path.concat (cache, "action-log"))
+                in
+                  (HolbuildFileUtil.write_text path (String.concatWith "\n" lines ^ "\n");
+                   List.app (fn ConeHints render => append_cone_hints path render | ConeJournal _ => ()) diagnostics;
+                   upload_log_from false path) before Base.remove_file path
+                  handle e => (Base.remove_file path; raise e)
+                end
+        end
+        handle e => log_failed (General.exnMessage e)
     fun upload_log () =
       if !HolbuildActionSandbox.child_completed then
         let val path = build_log ()
