@@ -624,23 +624,29 @@ val follow = follow_reporting true
 val interrupt_cancel_seconds = 5
 
 local
-fun request_cancel max_time_seconds url batch_id =
+datatype cancel_policy = BuildCancel | StandaloneCancel
+
+fun request_cancel policy max_time_seconds url batch_id =
   let
     val _ = HolbuildOffline.require_online "cancel a remote batch"
     val target = endpoint url ("/v1/batches/" ^ batch_id ^ "/cancel")
     fun curl_cancel () =
       let
         (* Keep curl alive if the process group is interrupted during cancellation. *)
+        val options =
+          case policy of
+              BuildCancel => []
+            | StandaloneCancel => ["--retry", "0", "--no-location", "--globoff"]
         val {output, status = exit_status} =
           HolbuildSpawn.run_with_blocked_signals [Posix.Signal.int, Posix.Signal.term]
             {program = "curl",
              args = curl_args target
-               ["--max-time", Int.toString max_time_seconds, "--retry", "0",
-                "--no-location", "--globoff", "-X", "POST", "-w", "\n%{http_code}"],
+               (["--max-time", Int.toString max_time_seconds] @ options @ ["-X", "POST", "-w", "\n%{http_code}"]),
              stderr = HolbuildSpawn.Merge}
         val (lines, status) = split_status output
       in
-        if exit_status <> Posix.Process.W_EXITED andalso status < 300 then (lines, 0)
+        if policy = StandaloneCancel andalso exit_status <> Posix.Process.W_EXITED andalso status < 300
+        then (lines, 0)
         else (lines, status)
       end
   in
@@ -675,7 +681,7 @@ fun cancel_field name lines =
 in
 
 fun cancel_within max_time_seconds url batch_id =
-  let val response as (lines, status) = request_cancel max_time_seconds url batch_id
+  let val response as (lines, status) = request_cancel BuildCancel max_time_seconds url batch_id
   in
     if http_ok status then
       json_string_field "state" (String.concatWith "\n" lines) = SOME "cancelled"
@@ -690,7 +696,7 @@ fun cancel_batch url batch_id =
   case call_coordinator_url url of
       NONE => CancelFailed "--remote-exec requires an HTTP or HTTPS coordinator URL"
     | SOME base =>
-        let val response as (lines, status) = request_cancel interrupt_cancel_seconds base batch_id
+        let val response as (lines, status) = request_cancel StandaloneCancel interrupt_cancel_seconds base batch_id
         in
           if http_ok status then
             (case cancel_field "state" lines of
