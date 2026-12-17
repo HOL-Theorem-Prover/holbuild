@@ -1025,6 +1025,7 @@ class Coordinator:
         ahead: bool,
         kind: WorkerKind,
         accept_calls: bool,
+        accept_edits: bool = False,
     ) -> Claim | CallClaim | None:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + wait_s
@@ -1037,7 +1038,7 @@ class Coordinator:
             wait = wait_s
             if call_host is not None:
                 call_ready = self.calls.ready()
-                call = await self.calls.claim(call_host, tiers, worker, kind, disconnected)
+                call = await self.calls.claim(call_host, tiers, worker, kind, disconnected, accept_edits=accept_edits)
                 if call is not None:
                     return call
                 wait = min(CLAIM_RECHECK_SECONDS, max(0, deadline - loop.time()))

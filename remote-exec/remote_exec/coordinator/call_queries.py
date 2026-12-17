@@ -20,9 +20,13 @@ __all__ = [
     "CREATE_CARRIER",
     "DROP_REQUEST",
     "FIND_ANCHOR",
+    "FIND_EDIT_SEED",
+    "FIND_EDIT_PREDECESSOR",
+    "EDIT_METRICS",
     "FRAME_CURSOR",
     "LAST_CLAIM",
     "LEASE_END",
+    "LEASE_CURRENT",
     "LISTENER_READY",
     "LOCK_CALL",
     "MARK_COLLECTED",
@@ -103,6 +107,8 @@ CALLS_READY = (
     .where(
         _active,
         _runnable,
+        sa.bindparam("accept_edits", type_=sa.Boolean())
+        | ~sa.func.coalesce(sa.cast(sa.func.jsonb_extract_path_text(_control, "edit"), sa.Boolean()), False),
         ~sa.bindparam("checks_only", type_=r.boolean) | (_home & ~_refused),
         sa.tuple_(*_ready_key)
         > sa.tuple_(
@@ -140,18 +146,49 @@ WORK_COUNTS = (
 )
 # Keep provenance by lease even when another attempt replaces the displayed log.
 _source = sa.cast(sa.bindparam("source", type_=r.string), JSONB())
-FIND_ANCHOR = (
-    sa.select(r.attempt_host.label("host"), r.attempt_spec.label("spec"), r.batches.c.max_heap_mb, r.batch_checkout)
-    .select_from(
-        r.attempts.join(r.actions, (r.action_batch == r.attempt_batch) & (r.action_key == r.attempt_key)).join(
-            r.batches, r.batch_id == r.attempt_batch
-        )
+_source_record = _control[sa.cast(_token, r.string)]
+_attempt_action = r.attempts.join(
+    r.actions, (r.action_batch == r.attempt_batch) & (r.action_key == r.attempt_key)
+).join(r.batches, r.batch_id == r.attempt_batch)
+_build_anchor = (
+    sa.select(
+        r.attempt_host.label("host"),
+        r.attempt_spec.label("spec"),
+        r.batches.c.max_heap_mb,
+        r.batch_checkout,
+        sa.func.jsonb_extract_path_text(_source_record, "file", type_=r.string).label("previous_source"),
     )
+    .select_from(_attempt_action)
     .where(
         r.attempt_token == _token,
         r.attempt_key == sa.bindparam("action", type_=r.string),
         r.attempt_class == "build",
-        _control[sa.cast(_token, r.string)] == _source,
+    )
+)
+FIND_ANCHOR = _build_anchor.where(_source_record == _source)
+FIND_EDIT_SEED = _build_anchor.where(
+    sa.func.jsonb_extract_path_text(_source_record, "file", type_=r.string).is_not(None)
+)
+_EDIT_RESULT = _control["edit_receipt"]
+FIND_EDIT_PREDECESSOR = (
+    sa.select(
+        r.attempt_host.label("host"),
+        sa.func.jsonb_extract_path_text(_control, "edit_seed", "spec", type_=r.string).label("spec"),
+        sa.cast(
+            sa.func.jsonb_extract_path_text(_control, "edit_seed", "max_heap_mb", type_=r.string), sa.Integer()
+        ).label("max_heap_mb"),
+        sa.func.jsonb_extract_path_text(_control, "edit_seed", "checkout", type_=r.string).label("checkout"),
+        sa.func.jsonb_extract_path_text(_control, "edit_receipt", "file", type_=r.string).label("previous_source"),
+        sa.func.jsonb_extract_path_text(_control, "edit_receipt", "record", type_=r.string).label("record"),
+    )
+    .select_from(_attempt_action)
+    .where(
+        _is_call,
+        r.attempt_token == _token,
+        _latest == _token,
+        sa.func.jsonb_extract_path_text(_control, "edit_receipt", "action", type_=r.string)
+        == sa.bindparam("action", type_=r.string),
+        sa.func.jsonb_extract_path_text(_control, "edit_receipt", "verdict", type_=r.string).in_(("passed", "failed")),
     )
 )
 STORE_SOURCE = (
@@ -203,11 +240,9 @@ LAST_CLAIM = (
         last_claimed_at=sa.func.clock_timestamp(),
     )
 )
-LEASE_END = (
-    r.leases.delete()
-    .where(r.lease_batch == _id, r.lease_token == _token, r.lease_expiry > sa.func.statement_timestamp())
-    .returning(r.lease_token)
-)
+_held = (r.lease_batch == _id, r.lease_token == _token, r.lease_expiry > sa.func.statement_timestamp())
+LEASE_CURRENT = sa.select(r.lease_token).where(*_held).with_for_update()
+LEASE_END = r.leases.delete().where(*_held).returning(r.lease_token)
 BATCH_END = (
     r.batches.update()
     .where(r.batch_id == _id)
@@ -278,3 +313,9 @@ METRICS = (
     .group_by(_outcome, _off_host)
 )
 RESULT_COUNT = sa.select(sa.func.count()).select_from(_results)
+
+EDIT_METRICS = (
+    sa.select(_EDIT_RESULT.label("receipt"), _off_host.label("off_host"))
+    .select_from(_call)
+    .where(_is_call, sa.func.jsonb_extract_path_text(_control, "edit_receipt", "verdict", type_=r.string).is_not(None))
+)

@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -11,10 +12,10 @@ from typing import Literal, cast
 from uuid import UUID, uuid4, uuid5
 
 import asyncpg
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from remote_exec.call_work import CallClaim
+from remote_exec.call_work import CallClaim, EditDecline
 from remote_exec.formats import ProofSource, WorkerKind
 
 from . import call_queries as q
@@ -28,6 +29,9 @@ from .call_protocol import (
     CallRequest,
     CallTail,
     Collected,
+    EditRequest,
+    EditResult,
+    EditStatistics,
     FollowFrame,
     Outcome,
     PinRelease,
@@ -54,6 +58,25 @@ _proof_source = TypeAdapter(ProofSource)
 logger = logging.getLogger(__name__)
 
 
+class _EditReceipt(BaseModel):
+    verdict: Literal["passed", "failed", "declined"]
+    reason: EditDecline | None
+    action: str | None
+    file: str
+    record: str
+    prepare: bool
+    statistics: EditStatistics
+
+
+class _Anchor(BaseModel):
+    host: str | None
+    spec: str
+    max_heap_mb: int | None
+    checkout: str | None
+    previous_source: str | None
+    record: str | None = None
+
+
 class _Control(BaseModel):
     target: str | None
     latest: UUID | None = None
@@ -68,6 +91,9 @@ class _Control(BaseModel):
     cursor: int = 0
     outcome: Outcome | None = None
     off_host: bool = False
+    edit: bool = False
+    edit_seed: _Anchor | None = None
+    edit_receipt: _EditReceipt | None = None
 
 
 class _Status(BaseModel):
@@ -113,13 +139,6 @@ class _Page:
     frames: list[FollowFrame]
 
 
-class _Anchor(BaseModel):
-    host: str | None
-    spec: str
-    max_heap_mb: int | None
-    checkout: str | None
-
-
 class _Ready(BaseModel):
     rank: int
     ready_at: datetime
@@ -130,6 +149,7 @@ class _Ready(BaseModel):
 class _ClaimPage:
     host: str
     checks_only: bool
+    accept_edits: bool
     rank: int
     ready_at: datetime
     call_id: UUID
@@ -146,6 +166,11 @@ class _WorkCounts(BaseModel):
     running: int
 
 
+class _EditMetric(BaseModel):
+    receipt: _EditReceipt
+    off_host: bool
+
+
 class CallMetrics(BaseModel):
     on_host: int = 0
     off_host: int = 0
@@ -155,6 +180,11 @@ class CallMetrics(BaseModel):
     failed: int = 0
     cancelled: int = 0
     result_rows: int
+    edit_on_host: int = 0
+    edit_off_host: int = 0
+    edit_declined: dict[EditDecline, int] = {}
+    edit_executions: int = 0
+    edit_phases_ms: dict[str, int] = {}
 
 
 @dataclass(frozen=True)
@@ -318,6 +348,7 @@ class CallCoordinator:
         self._producers = producers
         self._notifications = _Notifications(engine)
         self._stale_submissions = 0
+        self._edit_rejections: Counter[EditDecline] = Counter()
 
     async def listen(self) -> None:
         await self._notifications.listen()
@@ -325,15 +356,21 @@ class CallCoordinator:
     def ready(self) -> asyncio.Future[None]:
         return self._notifications.ready()
 
+    @staticmethod
+    def _parse(text: str) -> CallRequest | EditRequest:
+        return EditRequest.parse(text) if text.startswith("holbuild-edit-check-v1\n") else CallRequest.parse(text)
+
     async def submit(self, text: str) -> CallId:
         try:
-            return await self._submit(CallRequest.parse(text))
+            return await self._submit(self._parse(text))
         except CallError as error:
             if str(error) == "stale_handle":
                 self._stale_submissions += 1
+            elif str(error) in EditDecline:
+                self._edit_rejections[EditDecline(str(error))] += 1
             raise
 
-    async def _submit(self, request: CallRequest) -> CallId:
+    async def _submit(self, request: CallRequest | EditRequest) -> CallId:
         call_id = uuid5(_NAMESPACE, request.invocation)
         body = request.text.encode()
         digest = sha256(body).hexdigest()
@@ -364,7 +401,12 @@ class CallCoordinator:
                 return existing.join(digest)
             await conn.execute(q.PUT_REQUEST, vars(_RequestWrite(call_id, digest, body)))
             # A waiting carrier supplies the lease foreign key. It has no release edge or ordinary claim.
-            control = _Control(target=anchor.host, producer_wait=producer_wait).model_dump_json()
+            control = _Control(
+                target=anchor.host,
+                producer_wait=producer_wait,
+                edit=isinstance(request, EditRequest),
+                edit_seed=anchor if isinstance(request, EditRequest) else None,
+            ).model_dump_json()
             await conn.execute(q.CREATE_CARRIER, vars(_CarrierWrite(call_id, digest, control)))
             if not producer_wait:
                 await conn.execute(q.NOTIFY_READY)
@@ -386,6 +428,8 @@ class CallCoordinator:
                 return
             request = await self._request(conn, call)
         try:
+            if not isinstance(request, CallRequest):
+                raise ValueError("edit checks do not have producer files")
             digests = await self._producers.resolve(request.producer_inputs())
         except ProducerUnavailable:
             async with self._turns.enter(call_id), self._engine.begin() as conn:
@@ -408,10 +452,10 @@ class CallCoordinator:
             await conn.execute(q.NOTIFY_READY)
 
     @staticmethod
-    async def _request(conn: AsyncConnection, call: _Call) -> CallRequest:
+    async def _request(conn: AsyncConnection, call: _Call) -> CallRequest | EditRequest:
         digest = call.control.resolved_sha or call.request_sha
         body = _bytes.validate_python(await conn.scalar(q.READ_REQUEST, vars(_RequestKey(call.call_id, digest))))
-        return CallRequest.parse(body.decode())
+        return CallCoordinator._parse(body.decode())
 
     @staticmethod
     async def record_source(
@@ -421,7 +465,9 @@ class CallCoordinator:
         await conn.execute(q.STORE_SOURCE, vars(key))
 
     @staticmethod
-    async def _anchor(conn: AsyncConnection, request: CallRequest) -> _Anchor:
+    async def _anchor(conn: AsyncConnection, request: CallRequest | EditRequest) -> _Anchor:
+        if isinstance(request, EditRequest):
+            return await CallCoordinator._edit_anchor(conn, request)
         request.validate_identity()
         identity = request.identity
         source = ProofSource(request.source, request.deps)
@@ -430,6 +476,19 @@ class CallCoordinator:
         if row is None:
             raise CallError("stale_handle", 409)
         return _Anchor.model_validate(row)
+
+    @staticmethod
+    async def _edit_anchor(conn: AsyncConnection, request: EditRequest) -> _Anchor:
+        key = dict(token=request.attempt, action=request.action)
+        seed = (await conn.execute(q.FIND_EDIT_SEED, key)).mappings().first()
+        if seed is None:
+            seed = (await conn.execute(q.FIND_EDIT_PREDECESSOR, key)).mappings().first()
+        if seed is None:
+            raise CallError(EditDecline.STALE_SEED, 409)
+        anchor = _Anchor.model_validate(seed)
+        if anchor.checkout != request.checkout or (anchor.record is not None and anchor.record != request.record):
+            raise CallError(EditDecline.WRONG_CHECKOUT, 409)
+        return anchor
 
     @staticmethod
     async def _read(conn: AsyncConnection, call_id: UUID, *, lock: bool = False) -> _Call | None:
@@ -452,6 +511,8 @@ class CallCoordinator:
         worker: str,
         kind: WorkerKind,
         disconnected: Callable[[], Awaitable[bool]],
+        *,
+        accept_edits: bool = False,
     ) -> CallClaim | None:
         host = report.id
         if q.TIER not in tiers or report.memory_short is None or not self._worker_available(host, worker, kind):
@@ -459,7 +520,7 @@ class CallCoordinator:
         reading = r.ClaimReading(host, report.rank, tiers, self._clock(), report.mem_available)
         cursor = _Ready(rank=0, ready_at=datetime.min.replace(tzinfo=UTC), call_id=UUID(int=0))
         while not await disconnected():
-            scan = _ClaimPage(host, kind == "check", cursor.rank, cursor.ready_at, cursor.call_id)
+            scan = _ClaimPage(host, kind == "check", accept_edits, cursor.rank, cursor.ready_at, cursor.call_id)
             async with self._engine.connect() as conn:
                 ready = await conn.execute(q.CALLS_READY, vars(scan))
                 page = [_Ready.model_validate(row) for row in ready.mappings()]
@@ -513,16 +574,13 @@ class CallCoordinator:
         if not self._worker_available(host, worker, kind):
             return None
         now = self._clock()
-        if report.memory_short or (kind == "ordinary" and self._hosts.memory_short(host, self._clock)):
-            if host == call.control.target:
-                call.control.refused = True
-                await self._save(conn, call)
+        if not await self._has_call_memory(conn, call, report, kind):
             return None
         if not await self._offered(conn, call, report, kind, now):
             return None
         request = await self._request(conn, call)
         try:
-            anchor = await self._anchor(conn, request)
+            anchor = call.control.edit_seed or await self._anchor(conn, request)
         except CallError:
             await self._end(conn, call, "failed", "stale_handle")
             return None
@@ -573,7 +631,7 @@ class CallCoordinator:
         return CallClaim(
             call_id=call_id,
             attempt_token=token,
-            source_attempt=request.identity.attempt,
+            source_attempt=request.attempt if isinstance(request, EditRequest) else request.identity.attempt,
             source_spec_sha256=anchor.spec,
             request=request.text,
             lease_s=self._settings.lease_seconds,
@@ -581,6 +639,7 @@ class CallCoordinator:
             max_heap_mb=anchor.max_heap_mb,
             wall_s=request.wall_s,
             checkout=anchor.checkout,
+            previous_source=anchor.previous_source if isinstance(request, EditRequest) else None,
         )
 
     def _worker_available(self, host: str, worker: str, kind: WorkerKind) -> bool:
@@ -591,6 +650,14 @@ class CallCoordinator:
             return True
         ready = _count.validate_python(await conn.scalar(q.COUNT_OPEN, dict(hold_cutoff=self._clock() - _hold)))
         return self._ordinary_allowed(reading, max(1, ready))
+
+    async def _has_call_memory(self, conn: AsyncConnection, call: _Call, report: HostReport, kind: WorkerKind) -> bool:
+        if not (report.memory_short or (kind == "ordinary" and self._hosts.memory_short(report.id, self._clock))):
+            return True
+        if report.id == call.control.target:
+            call.control.refused = True
+            await self._save(conn, call)
+        return False
 
     async def _offered(
         self,
@@ -649,6 +716,32 @@ class CallCoordinator:
             (previous_cursor,) = existing
             if previous_cursor is not None:
                 return previous_cursor
+            if call.control.edit:
+                if (
+                    frame.kind != "edit-result"
+                    or call.control.latest != token
+                    or call.control.pending
+                    or call.state != "running"
+                    or call.control.cancel_requested
+                    or call.control.edit_receipt is not None
+                ):
+                    raise CallError("lease_revoked", 409)
+                if await conn.scalar(q.LEASE_CURRENT, vars(_AttemptKey(call_id, token))) is None:
+                    raise CallError("lease_revoked", 409)
+                try:
+                    edit = EditResult.model_validate_json(frame.content)
+                except ValidationError as error:
+                    raise CallError("invalid_edit_result", 422) from error
+                request = await self._request(conn, call)
+                if not isinstance(request, EditRequest) or (edit.file, edit.record, edit.prepare) != (
+                    request.file,
+                    request.record,
+                    request.prepare == "true",
+                ):
+                    raise CallError("edit_result_mismatch", 422)
+                call.control.edit_receipt = _EditReceipt.model_validate(edit.model_dump())
+            elif frame.kind == "edit-result":
+                raise CallError("invalid_call_frame", 422)
             cursor = call.control.cursor + 1
             await conn.execute(
                 q.APPEND_FRAME,
@@ -685,7 +778,11 @@ class CallCoordinator:
         return call.tail()
 
     async def _finish_attempt(self, conn: AsyncConnection, call: _Call, token: UUID, finish: CallFinish) -> None:
-        if call.control.cancel_requested or finish.outcome == "cancelled":
+        if call.control.edit_receipt is not None:
+            await self._end_edit(conn, call)
+        elif finish.outcome == "edit_declined":
+            await self._end(conn, call, "failed", "failed")
+        elif call.control.cancel_requested or finish.outcome == "cancelled":
             await self._end(conn, call, "cancelled", "cancelled")
         elif finish.outcome == "memory_refused":
             call.control.latest = None
@@ -716,6 +813,15 @@ class CallCoordinator:
             ),
             release=False,
         )
+
+    async def _end_edit(self, conn: AsyncConnection, call: _Call) -> None:
+        receipt = call.control.edit_receipt
+        if receipt is None:
+            raise ValueError("edit check has no receipt")
+        if receipt.verdict == "declined":
+            await self._end(conn, call, "failed", "edit_declined")
+        else:
+            await self._end(conn, call, "done", "off_host" if call.control.off_host else "on_host")
 
     async def lost(
         self,
@@ -774,7 +880,9 @@ class CallCoordinator:
             elif reason != "give_back":
                 call.control.lost += 1
                 charged = "attempt"
-            if call.control.cancel_requested:
+            if call.control.edit_receipt is not None:
+                await self._end_edit(conn, call)
+            elif call.control.cancel_requested:
                 await self._end(conn, call, "cancelled", "cancelled")
             elif call.control.lost >= self._settings.max_attempts:
                 await self._end(conn, call, "failed", "failed")
@@ -912,10 +1020,11 @@ class CallCoordinator:
         async with self._engine.connect() as conn:
             rows = (await conn.execute(q.METRICS)).mappings().all()
             results = _count.validate_python(await conn.scalar(q.RESULT_COUNT))
+            edits = (await conn.execute(q.EDIT_METRICS)).mappings().all()
         totals = CallMetrics(result_rows=results, stale_submissions=self._stale_submissions)
         for row in map(_OutcomeCount.model_validate, rows):
             match row.outcome:
-                case "off_host":
+                case "off_host" | "edit_declined":
                     pass
                 case "on_host":
                     totals.on_host += row.count
@@ -929,4 +1038,17 @@ class CallCoordinator:
                     totals.cancelled += row.count
             if row.off_host:
                 totals.off_host += row.count
+        declined = self._edit_rejections.copy()
+        phases: Counter[str] = Counter()
+        for edit in map(_EditMetric.model_validate, edits):
+            if edit.receipt.reason is not None:
+                declined[edit.receipt.reason] += 1
+            elif edit.off_host:
+                totals.edit_off_host += 1
+            else:
+                totals.edit_on_host += 1
+            totals.edit_executions += edit.receipt.statistics.executions
+            phases.update(edit.receipt.statistics.phases_ms)
+        totals.edit_declined = dict(declined)
+        totals.edit_phases_ms = dict(phases)
         return totals

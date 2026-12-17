@@ -1,13 +1,14 @@
 """Wire types for remote proof calls."""
 
 from base64 import b64decode
+from binascii import unhexlify
 from hashlib import sha256
 from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import Base64Encoder, BaseModel, EncodedBytes, Field, model_validator
 
-from remote_exec.call_work import FinishOutcome, FrameKind
+from remote_exec.call_work import EditDecline, FinishOutcome, FrameKind
 from remote_exec.formats import MAX_PG_INT, SHA256, RunOutput
 
 __all__ = [
@@ -22,6 +23,9 @@ __all__ = [
     "Collected",
     "Cursor",
     "CursorAck",
+    "EditRequest",
+    "EditResult",
+    "EditStatistics",
     "FollowFrame",
     "Outcome",
     "PinQuery",
@@ -30,10 +34,13 @@ __all__ = [
 
 type Cursor = Annotated[int, Field(ge=0, le=2**63 - 1)]
 type Digest = Annotated[str, Field(pattern=f"^{SHA256.pattern}$")]
-type Outcome = Literal["on_host", "off_host", "replayed", "stale_handle", "unavailable", "failed", "cancelled"]
+type Outcome = Literal[
+    "on_host", "off_host", "replayed", "stale_handle", "unavailable", "failed", "cancelled", "edit_declined"
+]
 type BatchState = Literal["running", "done", "failed", "cancelled"]
 
 _HEADER = "holbuild-call-request-v1"
+_EDIT_HEADER = "holbuild-edit-check-v1"
 type _Natural = Annotated[int, Field(gt=0, le=MAX_PG_INT)]
 
 
@@ -204,6 +211,72 @@ class CallRequest(BaseModel):
             )
         except ValueError as error:
             raise CallError("invalid_call_request", 422) from error
+
+
+class _EditFields(BaseModel, extra="forbid"):
+    invocation: Annotated[str, Field(min_length=1, max_length=256)]
+    theory: Annotated[str, Field(pattern=r"^[^\s:]+:[^\s:]+$")]
+    action: Digest
+    attempt: UUID
+    host: Annotated[str, Field(pattern=r"^[^\s]+$", max_length=256)] | None = None
+    checkout: Digest
+    record: Digest
+    file: Digest
+    source: str
+    prepare: Literal["true", "false"]
+
+
+class EditRequest(_EditFields):
+    text: str
+    wall_s: _Natural | None = None
+
+    @classmethod
+    def parse(cls, text: str) -> "EditRequest":
+        header, *lines = text.removesuffix("\n").split("\n")
+        if header != _EDIT_HEADER:
+            raise CallError("unsupported_call_request", 422)
+        try:
+            fields: dict[str, str] = {}
+            for line in lines:
+                key, value = line.split("=", 1)
+                if key in fields:
+                    raise ValueError("duplicate field")
+                fields[key] = value
+            request = cls.model_validate(dict(fields, text=text))
+            if sha256(unhexlify(request.source)).hexdigest() != request.file:
+                raise ValueError("source hash does not match")
+            return request
+        except ValueError as error:
+            raise CallError("invalid_edit_request", 422) from error
+
+    def producer_inputs(self) -> list[RunOutput]:
+        return []
+
+
+class EditStatistics(BaseModel):
+    phases_ms: dict[str, Annotated[int, Field(ge=0)]]
+    executions: Annotated[int, Field(ge=0)]
+
+
+class EditResult(BaseModel):
+    verdict: Literal["passed", "failed", "declined"]
+    reason: EditDecline | None = None
+    file: Digest
+    record: Digest
+    action: Digest | None = None
+    prepare: bool
+    detail: str
+    execution_rows: str
+    statistics: EditStatistics
+
+    @model_validator(mode="after")
+    def decision(self) -> "EditResult":
+        if self.verdict == "declined":
+            if self.reason is None:
+                raise ValueError("a declined edit check requires a reason")
+        elif self.action is None or self.reason is not None:
+            raise ValueError("an edit verdict requires its action key")
+        return self
 
 
 class CallId(BaseModel):
