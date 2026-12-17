@@ -1548,20 +1548,17 @@ fun leaf_index_of_path target leaves =
   in loop 0 leaves end
 
 fun state_index_for_path plan leaves state_ids gap_path =
-  let val fallback = Int.max (0, length state_ids - 1)
-  in
-    case leaf_index_of_path gap_path leaves of
-        SOME i => Int.min (i, fallback)
-      | NONE =>
-          (case HolbuildMcpFileStates.node_span plan gap_path of
-               SOME span =>
-                 let
-                   fun count [] acc = acc
-                     | count ((l : HolbuildMcpFileStates.leaf) :: rest) acc =
-                         if #start l < #start span then count rest (acc + 1) else acc
-                 in Int.min (count leaves 0, fallback) end
-             | NONE => fallback)
-  end
+  case leaf_index_of_path gap_path leaves of
+      SOME i => i
+    | NONE =>
+        (case HolbuildMcpFileStates.node_span plan gap_path of
+             SOME span =>
+               let
+                 fun count [] acc = acc
+                   | count ((l : HolbuildMcpFileStates.leaf) :: rest) acc =
+                       if #start l < #start span then count rest (acc + 1) else acc
+               in count leaves 0 end
+           | NONE => length state_ids)
 
 fun collect_gaps {path, text, hash, theorems} =
   let
@@ -1616,8 +1613,11 @@ fun collect_gaps {path, text, hash, theorems} =
                             let val leaves = HolbuildMcpFileStates.flatten
                                                {tactic_start = tactic_start, steps = steps} in
                               List.map (fn l =>
-                                make_gap (tn, statement, tactic_start, steps,
-                                          start_plan, #index l, #path l, "gap")) leaves
+                                let val idx = case leaf_index_of_path (#path l) leaves of
+                                                  SOME i => i
+                                                | NONE => #index l
+                                in make_gap (tn, statement, tactic_start, steps,
+                                             start_plan, idx, #path l, "gap") end) leaves
                             end)
                  | _ =>
                      (case ensure_proof canonical text hash name of
@@ -1780,7 +1780,7 @@ val _ =
         let val c = !effective_config
             val bg = #background c
             val log_text = read_text log handle _ => ""
-            val log_cheated = String.isSubstring "cheat" log_text
+            val log_cheated = String.isSubstring "holbuild cheated-failure" log_text
         in
           if #enabled bg andalso #when_ bg = "build" then
             let
@@ -1796,12 +1796,21 @@ val _ =
                   val declarations = HolbuildMcpScript.outline text handle _ => []
                   fun has_cheat ({body = SOME {cheat = true, ...}, ...} : HolbuildMcpScript.declaration) = true
                     | has_cheat _ = false
-                  val wanted =
-                    null targets orelse
+                  val file_has_cheat = List.exists has_cheat declarations
+                  val mentions_log =
+                    String.isSubstring canonical log_text orelse
+                    String.isSubstring (OS.Path.base path) log_text orelse
+                    String.isSubstring thy log_text
+                  val target_match =
                     List.exists (fn t => t = thy orelse t = path orelse
                                          t = canonical orelse t = OS.Path.base path) targets
+                  val wanted =
+                    if failed orelse log_cheated then
+                      mentions_log orelse (not (null targets) andalso target_match)
+                    else file_has_cheat
+                  val trigger = failed orelse log_cheated orelse file_has_cheat
                 in
-                  if wanted andalso (failed orelse log_cheated orelse List.exists has_cheat declarations) then
+                  if wanted andalso trigger then
                     let val hash = HolbuildHash.string_sha256 text in
                       auto_start {key = "build:" ^ canonical ^ ":" ^ hash,
                                   path = canonical, text = text, hash = hash,

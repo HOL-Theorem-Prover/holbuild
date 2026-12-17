@@ -30,7 +30,8 @@ script=$project/src/GScript.sml
 
 leftovers() {
   ps -axo pid=,comm=,args= |
-    awk -v s="mcp_worker/bootstrap.sml" 'index($0, s) && ($2 == "poly" || $2 == "holbuild") { print $1 }'
+    awk -v s="mcp_worker/bootstrap.sml" -v p="$project" \
+        'index($0, s) && index($0, p) && ($2 == "poly" || $2 == "holbuild") { print $1 }'
 }
 
 # my_p and q_p are relations defined in the script's own preamble; my_tac is

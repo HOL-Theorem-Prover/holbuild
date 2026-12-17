@@ -108,7 +108,7 @@ fun put_file_findings file file_hash gaps =
         end
       val next = List.foldl (fn (g, acc) => merge (finding_of_gap g, acc)) current gaps
       val _ = findings_table :=
-        (key, next) :: List.filter (fn (k, _) => k <> key) (!findings_table)
+        (key, next) :: List.filter (fn (k, _) => #1 k <> file) (!findings_table)
     in broadcast_locked () end)
 
 fun update_finding file file_hash theorem path status tactic stage ms =
