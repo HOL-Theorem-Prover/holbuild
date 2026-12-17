@@ -220,10 +220,14 @@ link_hol_toolchain_cache "$worker_cache"
 mkdir -p "$worker_cache/actions/$c_key"
 mv "$tmpdir/retired-c" "$worker_cache/actions/$c_key/manifest"
 write_t 'ALL_TAC >> FAIL_TAC "resumed failure"'
-worker resume-fail keep
+HOLBUILD_TEST_DEPS_BUNDLE_BYTES=0 worker resume-fail keep
 expect_exec_action resume-fail 1 "status=failed" "failure=proof"
 require_grep "resumed failure" "$tmpdir/resume-fail.log"
 hydrated resume-fail 2 0
+exec_action_phases resume-fail | grep -qx "conewhints:1"
+exec_action_phases resume-fail | grep -qx "conewhintn:2"
+resume_log="$tmpdir/remote/cas/$(result_log_hash "$tmpdir/resume-fail.result")"
+grep -Eq $'^holbuild: cone hints\t[0-9a-f]{64}\t2\t0\t(mt|tm)$' "$resume_log"
 
 write_t 'ALL_TAC >> (fn g => (load ("../../../obj/src/C" ^ "Theory"); FAIL_TAC "after preload rerun" g))'
 export_spec preload-rerun "" --no-checkpoint-saves
