@@ -554,9 +554,8 @@ fun publish_spec_blob remote stopped {hash, path} =
    shares it.  The remote cache can lose either; a worker that finds one
    missing fails its batch, and the build then forgets the ledger
    (forget_remote_ledger) and resubmits.  Builds change it under its lock,
-   rewriting it whole; a build that would take it past
-   max_remote_ledger_entries keeps only those it used or learned, so it
-   grows past that bound only as far as one build's own entries.
+   rewriting it whole. When one kind exceeds its cap, only entries of
+   that kind used or learned by this build survive.
 
    A remote cache may drop what it holds after a while, however often it is
    read (one over S3 expires each object a fixed time after it was written).
@@ -577,7 +576,7 @@ val remote_ledger_started = "#started "
 
 fun live_remote_ledger now text =
   let
-    val first = hd (String.fields (fn c => c = #"\n") text)
+    val first = Substring.string (Substring.takel (fn c => c <> #"\n") (Substring.full text))
     val started =
       if String.isPrefix remote_ledger_started first
       then LargeInt.fromString (String.extract (first, size remote_ledger_started, NONE))
@@ -631,22 +630,35 @@ fun with_remote_ledger_lock path f =
                    HolbuildFileLock.acquire_exclusive_path_wait {path = path ^ ".lock"})
   in (f () before HolbuildFileLock.release lock) handle e => (HolbuildFileLock.release lock; raise e) end
 
-(* Merge against the current ledger under the lock, preserving concurrent
-   additions without restoring entries just forgotten. Over the size limit,
-   only entries used by this export survive alongside the newly learned ones. *)
+(* Filter the locked union so that a used entry forgotten by another build
+   stays forgotten. *)
 fun record_remote_ledger_entries path {learned, used} =
   with_remote_ledger_lock path (fn () =>
     let
       val (started, existing) = Base.detail_time_phase "action_spec.ledger.parse" (fn () => read_remote_ledger path)
-      val merged = Binaryset.addList (existing, learned)
+      val merged = Binaryset.addList (existing, Binaryset.listItems learned)
+      val lines = Binaryset.listItems merged
       val entries =
-        if Binaryset.numItems merged <= max_remote_ledger_entries then merged
-        else Binaryset.addList (Binaryset.intersection (existing, used), learned)
+        if Binaryset.numItems merged <= max_remote_ledger_entries then lines
+        else
+          let
+            val (blobs, theories) =
+              List.foldl (fn (line, (blobs, theories)) =>
+                if String.isPrefix "blob " line then (blobs + 1, theories)
+                else if String.isPrefix "theory " line then (blobs, theories + 1)
+                else (blobs, theories)) (0, 0) lines
+            fun over_cap line =
+              (blobs > max_remote_ledger_entries andalso String.isPrefix "blob " line) orelse
+              (theories > max_remote_ledger_entries andalso String.isPrefix "theory " line)
+          in
+            List.filter (fn line => not (over_cap line) orelse
+              Binaryset.member (used, line) orelse Binaryset.member (learned, line)) lines
+          end
     in
       Base.detail_time_phase "action_spec.ledger.write" (fn () =>
         Base.write_text path (String.concat (map (fn line => line ^ "\n")
                                           ((remote_ledger_started ^ LargeInt.toString started) ::
-                                           Binaryset.listItems entries))))
+                                           entries))))
     end)
   handle e => Base.warn ("could not record the remote ledger " ^ path ^ ": " ^ General.exnMessage e)
 
@@ -775,6 +787,36 @@ fun upload_spec_files hash_file remote jobs {known, learn, stopped} files =
            ignore (failing_on_pool remote jobs "uploading to remote cache" "files" uploaded files))
   end
 
+fun action_upload_ledger remote enabled =
+  let
+    val path = if enabled then SOME (remote_ledger_path remote) else NONE
+    val text =
+      case path of
+          NONE => ""
+        | SOME path => Base.detail_time_phase "action_spec.ledger.read" (fn () => #2 (read_live_remote_ledger path))
+    val used = ref (Binaryset.empty String.compare)
+    val learned = ref (Binaryset.empty String.compare)
+    val mutex = Mutex.mutex ()
+    fun add entries item =
+      (Mutex.lock mutex;
+       (entries := Binaryset.add (!entries, item); Mutex.unlock mutex)
+       handle e => (Mutex.unlock mutex; raise e))
+    fun known item = sorted_lines_member text item andalso (add used item; true)
+    fun learn item = if enabled then add learned item else ()
+    (* A missing spec is rejected without input-missing recovery. *)
+    fun upload hash_file jobs {is_spec, stopped} files =
+      upload_spec_files hash_file remote jobs
+        {known = fn (path, hash) => not (is_spec path) andalso known ("blob " ^ hash),
+         learn = fn (path, hash) => if is_spec path then () else learn ("blob " ^ hash),
+         stopped = stopped} files
+    fun record () =
+      if Binaryset.isEmpty (!learned) then ()
+      else Option.app (fn path => record_remote_ledger_entries path {learned = !learned, used = !used}) path
+  in
+    {known_theory = fn key => known ("theory " ^ key),
+     learn_theory = fn key => learn ("theory " ^ key), upload = upload, record = record}
+  end
+
 (* Writes the ActionSpec of every theory in the plan the remote cache can't
    satisfy, or whose input key is in forced, uploads them and their sources
    with upload, removes the spec files unless keep_specs, and returns the
@@ -858,15 +900,6 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
       else if not (#use_cache options) then
         raise Base.Error "action-spec: a remote action's result is its cache entry, so --no-cache can't apply"
       else ()
-    val ledger_path = remote_ledger_path remote
-    val used = ref (Binaryset.empty String.compare)
-    val learned = ref (Binaryset.empty String.compare)
-    val ledger_mutex = Mutex.mutex ()
-    fun add set item =
-      (Mutex.lock ledger_mutex;
-       (set := Binaryset.add (!set, item); Mutex.unlock ledger_mutex)
-       handle e => (Mutex.unlock ledger_mutex; raise e))
-    fun learn item = if ledger then add learned item else ()
     val config_lines = TheoryActions.build_config_lines_for_node options project
     val action_toolchain_key = HolbuildToolchain.action_toolchain_key tc (fn _ => toolchain_key)
     val theories = List.filter is_theory_node (HolbuildBuildPlan.selected_nodes plan)
@@ -1001,23 +1034,17 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
        its verdict, no entry. *)
     val deps_actions = List.filter (fn (node, _) => Binaryset.member (batch_deps, HolbuildBuildPlan.key node) andalso
                                                     not (TheoryActions.check_only_node options node)) here_actions
-    (* Read once, without the lock, as writers replace the file by rename;
-       and only by an export with something to look up, so a build with
-       nothing to do reads none of it. *)
-    val ledger_text =
-      if ledger andalso not (null uncached_actions andalso null deps_actions) then
-        #2 (read_live_remote_ledger ledger_path)
-      else ""
-    fun known item = sorted_lines_member ledger_text item andalso (add used item; true)
-    fun known_theory (node, action) =
-      not (Binaryset.member (held, HolbuildBuildPlan.key node)) andalso known ("theory " ^ #input_key action)
+    val {known_theory, learn_theory, upload = upload_files_with_ledger, record} =
+      action_upload_ledger remote (ledger andalso not (null uncached_actions andalso null deps_actions))
+    fun known_dep (node, action) =
+      not (Binaryset.member (held, HolbuildBuildPlan.key node)) andalso known_theory (#input_key action)
     fun available remote (node, action) =
       remote_available remote options project plan node (#input_key action) upload andalso
-      (learn ("theory " ^ #input_key action); true)
+      (learn_theory (#input_key action); true)
     (* If the ledger knows every dependency, no pool thread starts. *)
     val unavailable =
       Base.detail_time_phase "action_spec.export.publish_deps" (fn () =>
-        failing "checking remote cache" "theories" available (List.filter (not o known_theory) deps_actions))
+        failing "checking remote cache" "theories" available (List.filter (not o known_dep) deps_actions))
     val uncached_actions =
       if null unavailable then uncached_actions
       else
@@ -1080,11 +1107,6 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
         List.foldl add_spec {seen = Binaryset.empty String.compare, files = [], lines = [], specs = [], exported = NONE}
           uncached_actions)
     val (upload_files, action_lines, specs) = (rev upload_files, rev action_lines, rev specs)
-    (* A worker rejects a spec it can't fetch rather than reporting it
-       missing, so a spec the ledger hid would never be uploaded again: specs
-       skip the ledger, and as no lookup would read them, the ledger doesn't
-       learn them. *)
-    fun is_spec path = String.isPrefix (spec_dir ^ "/") path
     (* Once uploaded, workers read a spec from the remote cache alone, so
        without keep_specs nothing reads the local copy again. *)
     fun remove_specs () =
@@ -1092,20 +1114,12 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
       else List.app Base.remove_file (specs @ List.filter (String.isPrefix (deps_bundle_dir root ^ "/")) upload_files)
     val _ =
       (if upload then
-         upload_spec_files hash_file remote jobs
-           {known = fn (path, hash) => not (is_spec path) andalso known ("blob " ^ hash),
-            learn = fn (path, hash) => if is_spec path then () else learn ("blob " ^ hash),
-            stopped = fn () => false}
-           upload_files
+         upload_files_with_ledger hash_file jobs
+           {is_spec = String.isPrefix (spec_dir ^ "/"), stopped = fn () => false} upload_files
        else ())
       handle e => (remove_specs (); raise e)
     val _ = remove_specs ()
     val _ = record_scratch_input_hash root recorded
-    (* The caller records the ledger once the batch is submitted: it waits
-       for the ledger's lock, which other builds hold to rewrite it. *)
-    fun record () =
-      if not ledger orelse Binaryset.isEmpty (!learned) then ()
-      else record_remote_ledger_entries ledger_path {learned = Binaryset.listItems (!learned), used = !used}
   in
     {batch = KV.render (action_batch_header :: action_lines),
      deferred = map (HolbuildBuildPlan.key o #1) deferred, record = record,

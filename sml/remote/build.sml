@@ -33,8 +33,9 @@ fun still_running _ NONE = true
   | still_running result (SOME followed) = HolbuildRemoteBuildFollow.batch_running (result followed)
 
 fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
-                          plan_build_with, planning_ahead, plan_dropped} fast_batch =
+                          plan_build_with, planning_ahead, plan_dropped} fast_submission =
   let
+    val fast_batch = Option.map #batch_id fast_submission
     val settled_ahead = ref NONE
     val ahead_mutex = Mutex.mutex ()
     fun with_ahead f = (Mutex.lock ahead_mutex; (f () before Mutex.unlock ahead_mutex)
@@ -71,7 +72,7 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
           settled_ahead := NONE));
        stop ())
 
-    fun follow_fast_batch batch_id (ready : HolbuildResubmit.ready) =
+    fun follow_fast_batch {batch_id, record} (ready : HolbuildResubmit.ready) =
       let
         (* Only the options and outputs are read here, none of the dependencies. *)
         val spec = WorkerInputs.parse_action_spec (fn _ => "") (#text ready)
@@ -79,12 +80,16 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
         val spans = TheoryActions.start_in_background
                       (fn () => WorkerInputs.spec_failure_spans spec (#script ready))
         val planning = TheoryActions.start_in_background (plan_ahead (#input_key ready))
+        (* Join before recovery can forget the ledger. *)
+        val recording = TheoryActions.start_in_background
+                          (fn () => HolbuildToolchain.time_phase "remote_exec.record_pending" record)
         val done = ref []
         val {result, logs, seen, misfit} =
-          HolbuildRemoteExec.while_followed url batch_id (fn () =>
-            HolbuildRemoteBuildFollow.collect url batch_id
-              {on_done = fn key => done := key :: !done, note_failure = ignore, on_failure = ignore})
-          handle e => (#stop spans (); drop_ahead (#stop planning); raise e)
+          (HolbuildRemoteExec.while_followed url batch_id (fn () =>
+             HolbuildRemoteBuildFollow.collect url batch_id
+               {on_done = fn key => done := key :: !done, note_failure = ignore, on_failure = ignore})
+           before ignore (#wait recording ()))
+          handle e => (#stop recording (); #stop spans (); drop_ahead (#stop planning); raise e)
         val collected = {result = result, logs = logs, seen = seen, misfit = misfit, done = !done}
         (* Matching recorded inputs let a terminal proof failure report before planning. *)
         val _ =
@@ -139,8 +144,8 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
       end
 
     val fast_followed =
-      case (fast_batch, HolbuildResubmit.ready ()) of
-          (SOME batch_id, SOME ready) => SOME (follow_fast_batch batch_id ready)
+      case (fast_submission, HolbuildResubmit.ready ()) of
+          (SOME submission, SOME ready) => SOME (follow_fast_batch submission ready)
         | _ => NONE
 
     (* Keep registration until the cancel answers. *)

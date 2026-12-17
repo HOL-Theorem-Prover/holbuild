@@ -526,7 +526,21 @@ resubmit cached declined "a cache holds the action"
 write_b 15 'A bool'
 rm -rf "${HOLBUILD_CACHE:?}/actions/$key_b15"
 batches_before=$(ls "$state"/*.batch | wc -l)
-check cached-remote 0
+ledger_file=$HOLBUILD_CACHE/remote-ledger/$(printf '%s' "$remote_url" | sha256sum | cut -d' ' -f1)
+cached_script=$(sha256sum "$project/src/BScript.sml" | cut -d' ' -f1)
+sed -i "/^blob $cached_script$/d" "$ledger_file"
+printf '%s\n' "$(exec_action_cache_key "$key_b15")" > "$tmpdir/control/action-get-key"
+touch "$tmpdir/control/action-get-enable"
+echo 503 > "$tmpdir/control/cas-put-status"
+: > "$request_log"
+check cached-remote 0 &
+held_pid=$!
+wait_for_log_count "^PUT /cas/$cached_script$" "$request_log" 1 30 "$held_pid"
+touch "$tmpdir/control/action-get-release"
+wait "$held_pid"
+held_pid=
+rm "$tmpdir/control/"{action-get-key,action-get-enable,action-get-release,cas-put-status}
+require_no_grep "^blob $cached_script$" "$ledger_file"
 resubmit cached-remote declined "a cache holds the action"
 [[ $(ls "$state"/*.batch | wc -l) -eq $batches_before ]] || { echo "a batch was sent for a remote hit" >&2; exit 1; }
 python3 - "$tmpdir/cached-remote.json" <<'PY'
@@ -535,6 +549,47 @@ record = json.load(open(sys.argv[1]))
 assert "remote_exec.lookup" in {p["name"] for p in record["client_phases"]}, record
 PY
 echo "PASS fast path declines on an action a cache holds"
+
+# Learn a previously unseen scratch blob on the early proof-failure path,
+# even when the ledger has to prune theories.
+scratch=$tmpdir/large-scratch
+head -c 65537 /dev/zero > "$scratch"
+scratch_hash=$(sha256sum "$scratch" | cut -d' ' -f1)
+write_b scratch-seed 'A bool'
+check scratch-seed 0 --scratch-input "$scratch"
+seq -f 'blob f%063g' 1 8 > "$tmpdir/other-blobs"
+{
+  printf '#started %s\n' "$(date +%s)"
+  cat "$tmpdir/other-blobs"
+  seq -f 'theory f%063g' 1 100001
+} > "$ledger_file"
+: > "$request_log"
+write_b scratch-fail-one 'A bool' 'FAIL_TAC "scratch first failure"'
+printf '! grep -Fxq %q %q\n' "blob $scratch_hash" "$ledger_file" > "$state/on-submit"
+HOLBUILD_TIMING_LOG="$tmpdir/scratch-fail-one.timing" check scratch-fail-one 1 --scratch-input "$scratch"
+rm "$state/on-submit"
+resubmit scratch-fail-one submitted
+require_grep 'scratch first failure' "$tmpdir/scratch-fail-one.log"
+require_no_grep 'name=build.execute' "$tmpdir/scratch-fail-one.timing"
+require_grep "^PUT /cas/$scratch_hash$" "$request_log"
+require_grep "^blob $scratch_hash$" "$ledger_file"
+require_no_grep '^theory f' "$ledger_file"
+diff -u "$tmpdir/other-blobs" <(grep '^blob f' "$ledger_file")
+: > "$request_log"
+write_b scratch-fail-two 'A bool' 'FAIL_TAC "scratch second failure"'
+check scratch-fail-two 1 --scratch-input "$scratch"
+resubmit scratch-fail-two submitted
+require_no_grep "^PUT /cas/$scratch_hash$" "$request_log"
+
+rm -f "$tmpdir/remote/cas/$scratch_hash" "$tmpdir/worker-cache/blobs/$scratch_hash"
+: > "$request_log"
+write_b scratch-recovered 'A bool'
+check scratch-recovered 0 --scratch-input "$scratch"
+resubmit scratch-recovered declined "the batch came back for missing inputs"
+require_grep "missing blob $scratch_hash.*; resubmitting$" "$tmpdir/scratch-recovered.log"
+require_grep "^PUT /cas/$scratch_hash$" "$request_log"
+require_file "$tmpdir/remote/cas/$scratch_hash"
+echo "PASS fast resubmit preserves shared blobs and recovers a lost scratch input"
 
 # With --json or a batch priority, as without them: neither changes the
 # action, so the record of a plain check serves.
@@ -987,6 +1042,24 @@ rm "$record_dir/dangling-record"
 marked_batch=$(awk '/^holbuild: remote batch / {print $NF; exit}' "$tmpdir/marked-edit.log")
 marked_spec=$(awk '$1 == "action" {print $4; exit}' "$state/$marked_batch.batch")
 require_grep '^deps-bundle ' "$tmpdir/remote/cas/$marked_spec"
+marked_bundle=$(awk '$1 == "deps-bundle" {print $2; exit}' "$tmpdir/remote/cas/$marked_spec")
+require_file "$tmpdir/remote/cas/$marked_bundle"
+: > "$request_log"
+write_marked bundle-kept 'FAIL_TAC "marked bundle kept"'
+check marked-bundle-kept 1 "${marked_options[@]}"
+resubmit marked-bundle-kept submitted
+require_grep 'marked bundle kept' "$tmpdir/marked-bundle-kept.log"
+require_no_grep "^PUT /cas/$marked_bundle$" "$request_log"
+
+rm -f "$tmpdir/remote/cas/$marked_bundle" "$tmpdir/worker-cache/blobs/$marked_bundle"
+: > "$request_log"
+write_marked bundle-recovered 'ACCEPT_TAC a_thm'
+check marked-bundle-recovered 0 "${marked_options[@]}"
+resubmit marked-bundle-recovered declined "the batch came back for missing inputs"
+require_grep "missing blob $marked_bundle.*; resubmitting$" "$tmpdir/marked-bundle-recovered.log"
+require_grep "^PUT /cas/$marked_bundle$" "$request_log"
+require_file "$tmpdir/remote/cas/$marked_bundle"
+write_marked edit 'FAIL_TAC "marked edit"'
 
 reset_marked_record() {
   rm -f "$record_dir"/*
