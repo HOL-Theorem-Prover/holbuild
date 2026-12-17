@@ -3274,9 +3274,10 @@ supplied from disk. Overridden dependencies still need a matching `project.name`
 in their manifest; `dependencies.hol` cannot be overridden this way.
 A `from/path/manifest` shim cannot be overridden directly; override the direct
 source dependency named by `from` instead.
-The checkout at `.holbuild/src/NAME` is read-only and shared with other
-projects, so to build against edited dependency sources, point a `path`
-override at your own checkout.
+Git dependencies usually link to a read-only shared checkout from
+`.holbuild/src/NAME`. A dependency with generators uses a writable private
+checkout there. To build against your own edits, point a `path` override at
+your checkout.
 
 Unknown fields in recognised manifest and `.holconfig.toml` tables are
 errors.
