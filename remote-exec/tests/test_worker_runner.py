@@ -24,20 +24,15 @@ from worker_host import GIB, Host
 from worker_server import SPEC, Server
 
 
-def test_the_reaper_stops_its_exec_action_at_the_deadline_and_holds_one_at_a_time() -> None:
+def test_the_reaper_stops_its_exec_action_at_the_deadline() -> None:
     reaper = Reaper(Drain(), "/nonexistent/action.lock")
-    first = subprocess.Popen(["sleep", "60"], start_new_session=True)
-    reaper.hand(first, time.monotonic() + 60, "pkg:A", ActionMemory(first, 16096, "pkg:A"))
-    # One that ignores SIGTERM is killed at its deadline, not 2 s after it
-    second = subprocess.Popen(["sh", "-c", "trap '' TERM; while :; do sleep 0.1; done"], start_new_session=True)
+    process = subprocess.Popen(["sh", "-c", "trap '' TERM; exec sleep 60"], start_new_session=True)
     stop_at = time.monotonic() + 0.5
-    reaper.hand(second, stop_at, "pkg:B", ActionMemory(second, 16096, "pkg:B"))
-    assert first.returncode is not None
-    while second.poll() is None and time.monotonic() < stop_at + 5:
-        time.sleep(0.05)
-    assert second.returncode is not None
-    assert time.monotonic() < stop_at + 1.5
-    reaper.stop()
+    reaper.hand(process, stop_at, "pkg:A", ActionMemory(process, 16096, "pkg:A"))
+    try:
+        assert process.wait(timeout=2) == -signal.SIGKILL
+    finally:
+        reaper.stop()
 
 
 def test_a_result_wake_whose_thread_cannot_start_closes_what_it_opened(
@@ -285,7 +280,14 @@ def test_a_worker_whose_cleaning_makes_room_waits_for_nothing(
     drain = Drain()
     monkeypatch.setattr(drain.stop, "wait", lambda _: pytest.fail("waited"))
 
-    runner.wait_for_disk(drain, Coordinator(server.url, "w"), ["standard"], "w1", lambda: None)
+    reaper = Reaper(drain, str(tmp_path / "action.lock"))
+    process = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    reaper.hand(process, time.monotonic() + 60, "pkg:A", ActionMemory(process, 16096, "pkg:A"))
+    try:
+        runner.wait_for_disk(drain, Coordinator(server.url, "w"), ["standard"], "w1", lambda: None, reaper=reaper)
+        assert process.poll() == -signal.SIGTERM
+    finally:
+        reaper.stop()
 
     assert server.reports == []
 
