@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from collections import Counter
-from collections.abc import AsyncIterator, Awaitable, Callable, Generator
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -1038,9 +1038,13 @@ class CallCoordinator:
                     totals.cancelled += row.count
             if row.off_host:
                 totals.off_host += row.count
+        self._count_edits(totals, map(_EditMetric.model_validate, edits))
+        return totals
+
+    def _count_edits(self, totals: CallMetrics, edits: Iterable[_EditMetric]) -> None:
         declined = self._edit_rejections.copy()
         phases: Counter[str] = Counter()
-        for edit in map(_EditMetric.model_validate, edits):
+        for edit in edits:
             if edit.receipt.reason is not None:
                 declined[edit.receipt.reason] += 1
             elif edit.off_host:
@@ -1051,4 +1055,3 @@ class CallCoordinator:
             phases.update(edit.receipt.statistics.phases_ms)
         totals.edit_declined = dict(declined)
         totals.edit_phases_ms = dict(phases)
-        return totals

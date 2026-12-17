@@ -72,21 +72,6 @@ class CallClaim:
                         wall = None
                     case _:
                         raise FormatError("invalid wall limit in call claim")
-                try:
-                    checkout = body["checkout"]
-                except KeyError:
-                    checkout = None
-                if checkout is not None and not isinstance(checkout, str):
-                    raise FormatError("invalid checkout in call claim")
-                match body:
-                    case {"previous_source": str(previous)} if SHA256.fullmatch(previous):
-                        previous_source = previous
-                    case {"previous_source": None}:
-                        previous_source = None
-                    case _ if "previous_source" not in body:
-                        previous_source = None
-                    case _:
-                        raise FormatError("invalid previous source in call claim")
                 return cls(
                     UUID(call_id),
                     UUID(attempt),
@@ -97,8 +82,32 @@ class CallClaim:
                     off_host,
                     heap,
                     wall,
-                    checkout,
-                    previous_source,
+                    _checkout(body),
+                    _previous_source(body),
                 )
             case _:
                 raise FormatError("invalid call claim")
+
+
+def _checkout(body: dict[str, JsonValue]) -> str | None:
+    match body:
+        case {"checkout": str(checkout)}:
+            return checkout
+        case {"checkout": None}:
+            return None
+        case _ if "checkout" not in body:
+            return None
+        case _:
+            raise FormatError("invalid checkout in call claim")
+
+
+def _previous_source(body: dict[str, JsonValue]) -> str | None:
+    match body:
+        case {"previous_source": str(previous)} if SHA256.fullmatch(previous):
+            return previous
+        case {"previous_source": None}:
+            return None
+        case _ if "previous_source" not in body:
+            return None
+        case _:
+            raise FormatError("invalid previous source in call claim")
