@@ -168,11 +168,11 @@ assert ill_typed["verdict"] == "failed" and "Type error in function application"
 # name is outside its recorded dependency cone.
 d = action_specs("--probes-may-follow", "DTheory")["editcheck:DTheory"]
 e = action_specs("--probes-may-follow", "ETheory")["editcheck:ETheory"]
-build(d)
-build(e)
 bundled_e = action_specs("--probes-may-follow", "ETheory", bundle=True)["editcheck:ETheory"]
 assert bundled_e.action == e.action
 assert b"\ndeps-bundle " in (CAS / bundled_e.spec).read_bytes()
+build(d)
+build(e)
 cached_result = ROOT / "cached-marked.result"
 build(bundled_e, options=("--result", str(cached_result)))
 cached = dict(line.split("=", 1) for line in cached_result.read_text().splitlines() if "=" in line)
