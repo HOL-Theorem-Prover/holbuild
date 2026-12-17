@@ -782,8 +782,14 @@ fun checkpoint_cache_root () =
   case session_checkpoints () of SOME path => path | NONE => HolbuildCache.cache_root ()
 
 fun module_stores () =
-  HolbuildCache.theory_modules_dir
-    (Path.mkAbsolute {path = getOpt (session_checkpoints (), HolbuildCacheConfig.cache_root ()), relativeTo = FS.getDir ()})
+  let
+    val cache = HolbuildCacheConfig.cache_root ()
+    val _ = ensure_dir cache
+    val stores = HolbuildCache.theory_modules_dir (FS.fullPath cache)
+  in
+    FS.fullPath stores handle e as OS.SysErr (_, error) =>
+      if error = SOME Posix.Error.noent then stores else raise e
+  end
 
 (* Each HOL toolchain keeps its modules in its own directory, named by its
    HOL directory.  A worker may trust any HOL repository, and a toolchain's
