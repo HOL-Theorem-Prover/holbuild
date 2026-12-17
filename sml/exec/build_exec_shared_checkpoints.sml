@@ -1773,7 +1773,7 @@ datatype publish_mode = PublishNow | PublishEarly | PublishStandalone
                       | StageOnly of string * string option | PublishStaged of string
                       | PublishStagedHeap of {file : string, sha : string, attempt : string, prefix : bool}
 
-fun publish_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_root, heap_key, index_key, standalone_key, base_state,
+fun publish_shared_checkpoints cancelled acquire_record remote (ctx as {store, checkpoint_root, heap_key, index_key, standalone_key, base_state,
                                               deps_key, deps_loaded, candidates, module_store, ...} : shared_context)
                                ({heap = restored_heap, files = restored, stale, missing, poisoned, prefix, entry, ...} : shared_restore)
                                (captured : {missing : int, cone : int, infer : string -> int option} option) failed mode =
@@ -1959,7 +1959,8 @@ fun publish_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_
                      NONE)
                 | NONE => upload_modules claim_text (map (fn (_, copy) => (copy, HolbuildHash.file_sha256 copy)) snapshot))
         in
-          case claim () of
+          if cancelled () then (verdict "cancelled"; NONE)
+          else case claim () of
               SOME text => ((upload text before release text) handle e => (release text; raise e))
             | NONE =>
                 (verdict "skipped-claimed";
@@ -1988,6 +1989,7 @@ fun publish_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_
         | NONE => false
     fun publish_deps_heap () =
       if not (ProofSetup.deps_checkpoint_exists deps_loaded deps_key) then NONE
+      else if restored_heap = NONE andalso cancelled () then (verdict "cancelled"; NONE)
       else
         let val sha = hash deps_loaded
         in
@@ -1995,6 +1997,7 @@ fun publish_shared_checkpoints acquire_record remote (ctx as {store, checkpoint_
           if restored_heap = SOME sha then
             if Option.isSome entry orelse current sha then (verdict "restored"; restored_heap)
             else (verdict "awaiting-heap"; NONE)
+          else if cancelled () then (verdict "cancelled"; NONE)
           else if !TheoryActions.captured_deps_heap = SOME sha then
             (case mode of
                  PublishStagedHeap staged => if sha = #sha staged then publish_heap_file (#file staged) sha else NONE

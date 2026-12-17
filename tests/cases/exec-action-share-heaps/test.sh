@@ -802,12 +802,15 @@ Proof
   simp[completed_def]
 QED
 SML
-(cd "$project" && "$HOLBUILD_BIN" --remote-cache "$shared_url" action-spec --upload InterruptedTheory) > "$tmpdir/cancel.batch"
-spec_interrupt=$(action_field "$tmpdir/cancel.batch" share:InterruptedTheory 4)
-key_interrupt=$(action_field "$tmpdir/cancel.batch" share:InterruptedTheory 3)
-interrupted=$tmpdir/worker-interrupted
-link_hol_toolchain_cache "$interrupted"
-python3 - "$HOLBUILD_BIN" "$shared_url" "$spec_interrupt" "$interrupted" "$tmpdir" <<'PYTEST'
+export_interrupted() {
+  (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$1" action-spec --upload InterruptedTheory) > "$tmpdir/interrupt.batch"
+  spec_interrupt=$(action_field "$tmpdir/interrupt.batch" share:InterruptedTheory 4)
+  key_interrupt=$(action_field "$tmpdir/interrupt.batch" share:InterruptedTheory 3)
+}
+interrupt_worker() {
+  local name=$1 url=$2 cache=$3
+  link_hol_toolchain_cache "$cache"
+  python3 - "$HOLBUILD_BIN" "$url" "$spec_interrupt" "$cache" "$tmpdir" "$name" <<'PYTEST'
 import hashlib
 import os
 from pathlib import Path
@@ -816,14 +819,14 @@ import subprocess
 import sys
 import time
 
-binary, url, spec, cache, temp = sys.argv[1:]
+binary, url, spec, cache, temp, name = sys.argv[1:]
 # The suite timing wrapper is a shell; signal the driver itself.
 binary = os.environ.get("REAL_HOLBUILD_BIN", binary)
 root = Path(cache)
-with open(f"{temp}/interrupted.log", "w") as log:
+with open(f"{temp}/{name}.log", "w") as log:
     process = subprocess.Popen(
         [binary, "--remote-cache", url, "exec-action", spec, "--share-heaps",
-         "--cache-limit-gb", "1000", "--result", f"{temp}/interrupted.result"],
+         "--cache-limit-gb", "1000", "--result", f"{temp}/{name}.result"],
         env={**os.environ, "HOLBUILD_CACHE": cache}, stdout=log, stderr=log,
     )
     try:
@@ -834,23 +837,31 @@ with open(f"{temp}/interrupted.log", "w") as log:
                 raise AssertionError("HOL never reached the interruption point")
             time.sleep(0.05)
         assert list(root.glob("checkpoints/**/*_context.save.ok")), "no completed theorem save"
-        # Model a save interrupted before its atomic .ok commit. It is a
-        # real candidate, but neither its partial bytes nor .ok.tmp may publish.
-        incomplete = next(root.glob("checkpoints/**/uncommitted_context.save"))
-        ok = Path(str(incomplete) + ".ok")
-        ok.rename(str(ok) + ".tmp")
-        partial = b"interrupted-checkpoint-save"
-        incomplete.write_bytes(partial)
+        partial = None
+        if name == "interrupted":
+            # Neither an uncommitted save's partial bytes nor .ok.tmp may publish.
+            incomplete = next(root.glob("checkpoints/**/uncommitted_context.save"))
+            ok = Path(str(incomplete) + ".ok")
+            ok.rename(str(ok) + ".tmp")
+            partial = b"interrupted-checkpoint-save"
+            incomplete.write_bytes(partial)
         process.send_signal(signal.SIGTERM)
         assert process.wait(timeout=15) != 0, "interrupted action succeeded"
-        assert not (Path(temp) / "remote/cas" / hashlib.sha256(partial).hexdigest()).exists()
+        if partial is not None:
+            assert not (Path(temp) / "remote/cas" / hashlib.sha256(partial).hexdigest()).exists()
     finally:
         if process.poll() is None:
             process.kill()
         process.wait()
 PYTEST
+}
+export_interrupted "$shared_url"
+# Legacy published the heap for this preload at the same action root.
+interrupted=$legacy
+interrupt_worker interrupted "$shared_url" "$interrupted"
 require_grep '^status=failed$' "$tmpdir/interrupted.result"
 require_grep '^failure=unavailable$' "$tmpdir/interrupted.result"
+require_grep 'shared-heap publish .* result=restored checkpoints=[1-9]' "$tmpdir/interrupted.log"
 # The log so far is uploaded, for the client to see how far the action got.
 interrupted_log=$(result_log_hash "$tmpdir/interrupted.result")
 [[ -n "$interrupted_log" ]] || { echo "interrupted action uploaded no log" >&2; cat "$tmpdir/interrupted.result" >&2; exit 1; }
@@ -858,9 +869,26 @@ require_grep 'checkpoint-cancel-ready' "$tmpdir/remote/cas/$interrupted_log"
 require_grep 'exec-action failed: interrupted' "$tmpdir/remote/cas/$interrupted_log"
 [[ ! -e "$tmpdir/remote/ac/$key_interrupt" ]] || { echo "interrupted action published a built result" >&2; exit 1; }
 [[ ! -e "$interrupted/checkpoints" ]] || { echo "interrupted action kept private checkpoints" >&2; exit 1; }
+
+export_interrupted "$cold_url"
+interrupted_cold=$tmpdir/worker-interrupted-cold
+interrupt_worker interrupted-cold "$cold_url" "$interrupted_cold"
+require_grep '^failure=unavailable$' "$tmpdir/interrupted-cold.result"
+cold_heap=$(sed -n 's/.*shared-heap lookup .* heap=\([[:xdigit:]]*\) result=miss$/\1/p' "$tmpdir/interrupted-cold.log")
+[[ -n "$cold_heap" ]] || { echo "interrupted worker did not miss the shared heap" >&2; exit 1; }
+if grep -l '^holbuild-shared-heap-claim-v1$' "$tmpdir"/remote-cold/ac/*; then
+  echo "interrupted cold worker wrote a heap upload claim" >&2
+  exit 1
+fi
 sed -i 's/OS.Process.sleep (Time.fromSeconds 120)/()/' "$project/src/InterruptedScript.sml"
-(cd "$project" && "$HOLBUILD_BIN" --remote-cache "$shared_url" action-spec --upload InterruptedTheory) > "$tmpdir/resume.batch"
-spec_interrupt=$(action_field "$tmpdir/resume.batch" share:InterruptedTheory 4)
+export_interrupted "$cold_url"
+# Keep the action root in the heap key while replacing the worker's state.
+cleanup_temp_dir "$interrupted_cold" 0
+worker interrupted-cold-retry "$cold_url" "$interrupted_cold" "$spec_interrupt" --share-heaps
+expect_exec_action interrupted-cold-retry 0 "status=built"
+require_grep "shared-heap publish .* heap=$cold_heap result=published" "$tmpdir/interrupted-cold-retry.log"
+
+export_interrupted "$shared_url"
 # A replacement worker uses the same canonical paths but has no local store.
 rm -rf "$interrupted/checkpoint-store"
 worker interrupted-resume "$shared_url" "$interrupted" "$spec_interrupt" --share-heaps
