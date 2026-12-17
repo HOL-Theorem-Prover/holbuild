@@ -187,6 +187,7 @@ use "sml/remote/resubmit_record.sml";
 use "sml/remote/build_follow.sml";
 use "sml/remote/build_recovery.sml";
 use "sml/remote/build.sml";
+use "sml/cli/theory_handoff.sml";
 use "sml/cli/help.sml";
 use "sml/cli/options.sml";
 use "sml/cli/build_options.sml";

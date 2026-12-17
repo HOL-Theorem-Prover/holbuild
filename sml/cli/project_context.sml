@@ -235,7 +235,7 @@ fun with_load_stems index names body =
     else body (map #implementation stems)
   end
 
-fun prepare_source_index_with {observe_dirs, record_generator_runs} phase_prefix resolution project =
+fun prepare_source_inventory {observe_dirs, record_generator_runs} phase_prefix resolution project =
   let
     val graph = time (phase_prefix ^ ".graph.resolve")
                   (fn () => HolbuildProjectGraph.resolve
@@ -247,13 +247,20 @@ fun prepare_source_index_with {observe_dirs, record_generator_runs} phase_prefix
     val {discovery, dirs} = time (phase_prefix ^ ".inventory.construct")
                       (fn () => HolbuildSourceIndex.discover_prepared_with_inventories
                         {observe_dirs = observe_dirs} scans preparation)
+  in
+    {preparation = preparation, discovery = discovery, dirs = prevalidated_dirs @ dirs}
+  end
+
+fun prepare_source_index_with observations phase_prefix resolution project =
+  let
+    val {preparation, discovery, dirs} = prepare_source_inventory observations phase_prefix resolution project
     val components = time (phase_prefix ^ ".components.load")
                        (fn () => HolbuildComponentProvider.load
                          HolbuildComponentProvider.LiveProvider
                          {preparation = preparation, discovery = discovery})
   in
     {sources = {index = HolbuildComponentProvider.sources components, components = components},
-     dirs = prevalidated_dirs @ dirs}
+     dirs = dirs}
   end
 
 fun prepare_source_index phase_prefix resolution project =

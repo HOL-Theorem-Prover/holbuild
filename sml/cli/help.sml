@@ -85,6 +85,7 @@ fun show_version_json () =
     val fields =
       [json_string_field "release" HolbuildVersion.version,
        json_int_field "api_version" 1,
+       json_int_field "theory_handoff" HolbuildTheoryHandoff.version,
        json_string_field "runtime" (HolbuildBuildExecProofSetup.runtime_identity ()),
        json_string_field "manifest" HolbuildTheoryCacheManifest.header,
        json_int_field "cutoff" HolbuildBuildExecTheoryCache.cutoff_version,
@@ -237,22 +238,25 @@ fun command_text "build" =
   | command_text "plan" =
     "Usage:\n\
     \  holbuild [GLOBAL OPTIONS] plan --json [RUN OPTIONS] [TARGET ...]\n\
+    \  holbuild [GLOBAL OPTIONS] plan --json [RUN OPTIONS] --plan-out FILE THEORY\n\
     \  holbuild [GLOBAL OPTIONS] plan --json [RUN OPTIONS]\n\
     \    [--context C]... [--load L]... [--stage T]...\n\
     \Print a single JSON line with the HOL toolchain's theories and the project\n\
     \theory inputs, keys and direct dependencies. With --context, --load or\n\
     \--stage, plan only the project dependencies of those inputs. For toolchain\n\
     \contexts use hol:NAME or hol:*. --stage requires the single context hol:bool.\n\
+    \--plan-out FILE writes an opaque handoff for one logical theory target.\n\
     \" ^ theory_run_options ^
     "See man holbuild for details.\n"
   | command_text "run-theory" =
     "Usage:\n\
     \  holbuild [GLOBAL OPTIONS] run-theory --target THEORY\n\
-    \    --input-key SHA256 --event-fd N [--control-fd M] [RUN OPTIONS]\n\
+    \    --input-key SHA256 --event-fd N [--control-fd M] [--plan FILE] [RUN OPTIONS]\n\
     \Run one planned theory against the local cache. Events use the named\n\
     \descriptor (1 for stdout). The control descriptor receives JSON lines.\n\
     \The matching HOL toolchain must be ready in the cache. If supplied,\n\
-    \--holdir PATH must name that toolchain.\n\
+    \--holdir PATH must name that toolchain. --plan FILE consumes a handoff\n\
+    \from plan --plan-out for the same snapshot, theory, key, HOL and run options.\n\
     \Repeat --late-parent THEORY to wait for dependencies on that descriptor.\n\
     \Takes the run options of plan and also --max-heap MB, --force=theory,\n\
     \  --checkpoint-target, --allow-cache-timeout-discrepancy, --tool-cache-dir PATH,\n\

@@ -51,11 +51,11 @@ fun command name : command =
          operands = Targets}
     | "plan" =>
         {flags = theory_run_flags,
-         valued = theory_run_valued @ [("--context", Theories), ("--load", Targets), ("--stage", Theories)],
+         valued = theory_run_valued @ [("--context", Theories), ("--load", Targets), ("--stage", Theories), ("--plan-out", Nothing)],
          operands = Targets}
     | "run-theory" =>
         {flags = ["--checkpoint-target", "--force=theory", "--allow-cache-timeout-discrepancy"] @ theory_run_flags,
-         valued = theory_run_valued @ [("--target", Theories), ("--input-key", Nothing),
+         valued = theory_run_valued @ [("--target", Theories), ("--input-key", Nothing), ("--plan", Nothing),
                    ("--event-fd", Nothing), ("--control-fd", Nothing), ("--late-parent", Theories),
                    ("--tool-cache-dir", Nothing), ("--scratch-input", Nothing),
                    ("--edit-base-sha", Nothing), ("--session-checkpoints", Nothing),
