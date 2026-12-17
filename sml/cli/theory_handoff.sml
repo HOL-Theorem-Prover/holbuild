@@ -1,13 +1,15 @@
 structure HolbuildTheoryHandoff : sig
   exception Error of string
   val version : int
+  type options = {proof_steps : bool, proof_scope : HolbuildTacticTimeoutPolicy.proof_scope,
+                  tactic_timeout : real option option}
   val write : string -> {project : HolbuildProject.t, graph : HolbuildProjectGraph.t,
-    index : HolbuildSourceIndex.t, plan : HolbuildBuildPlan.t, toolchain_key : string,
-    flags : string list, target : string, input_key : string,
-    timeouts : HolbuildTacticTimeoutPolicy.timeouts} -> unit
+    toolchain_key : string, options : options,
+    planned : {index : HolbuildSourceIndex.t, plan : HolbuildBuildPlan.t,
+               timeouts : HolbuildTacticTimeoutPolicy.timeouts} option} -> unit
   val read : string -> {project : HolbuildProject.t, preparation : HolbuildPackagePrepare.t,
     index : HolbuildSourceIndex.t, holdir : string, toolchain_key : string,
-    flags : string list, target : string, input_key : string} ->
+    options : options, target : string} ->
     HolbuildBuildPlan.t * HolbuildTacticTimeoutPolicy.timeouts
 end =
 struct
@@ -16,7 +18,7 @@ structure Plan = HolbuildBuildPlan
 structure Record = HolbuildPlanRecord
 structure Hash = HolbuildHash
 structure File = HolbuildFileUtil
-structure Timeout = HolbuildBuildExecTheoryCache
+structure Timeout = HolbuildTacticTimeoutPolicy
 
 exception Error of string
 
@@ -44,22 +46,38 @@ fun require_no_generators graph =
   then reject "projects with manifest generators require ordinary planning"
   else ()
 
-fun write path {project, graph, index, plan, toolchain_key, flags, target, input_key, timeouts} =
+type options = {proof_steps : bool, proof_scope : Timeout.proof_scope, tactic_timeout : real option option}
+
+fun timeout_text NONE = "none"
+  | timeout_text (SOME seconds) = Real.fmt (StringCvt.SCI (SOME 17)) seconds
+
+fun options_text ({proof_steps, proof_scope, tactic_timeout} : options) =
+  Record.items
+    [Bool.toString proof_steps,
+     case proof_scope of Timeout.ProofRoot => "root" | Timeout.ProofAll => "all",
+     case tactic_timeout of NONE => "default" | SOME timeout => timeout_text timeout]
+
+fun node_tag key = "N" ^ Record.items (String.fields (fn c => c = #"\000") key)
+
+fun node_rows {index, plan, timeouts} =
   let
-    val _ = require_no_generators graph
     val nodes = Plan.selected_nodes plan
     val positions = Plan.build_key_index nodes
-    fun timeout_text NONE = "none"
-      | timeout_text (SOME seconds) = Real.fmt (StringCvt.SCI (SOME 17)) seconds
     fun node n =
-      Record.line "N"
-        ([Record.items (String.fields (fn c => c = #"\000") (Plan.key n)),
-          Plan.source_hash plan n,
-          timeout_text (HolbuildTacticTimeoutPolicy.timeout_of timeouts (Plan.key n))] @
+      Record.line ""
+        ([node_tag (Plan.key n), Plan.source_hash plan n,
+          timeout_text (Timeout.timeout_of timeouts (Plan.key n))] @
          Record.encode_dependencies plan (Plan.indexed_key_id positions) n)
+  in
+    (index, map node nodes)
+  end
+
+fun write path {project, graph, toolchain_key, options, planned} =
+  let
+    val _ = require_no_generators graph
+    val (index, rows) = case planned of NONE => ([], []) | SOME plan => node_rows plan
     val text = String.concat
-      (Record.line "H" [identity project graph index, toolchain_key, Record.items flags,
-                         Record.check_text target, input_key] :: map node nodes)
+      (Record.line "H" [identity project graph index, toolchain_key, options_text options] :: rows)
   in
     File.write_text_atomic path (format ^ Hash.string_sha256 text ^ "\n" ^ text)
   end
@@ -68,7 +86,7 @@ fun write path {project, graph, index, plan, toolchain_key, flags, target, input
        | IO.Io {cause, ...} => reject ("cannot write " ^ Hash.quote path ^ ": " ^ General.exnMessage cause)
        | OS.SysErr (msg, _) => reject ("cannot write " ^ Hash.quote path ^ ": " ^ msg)
 
-fun read path {project, preparation, index, holdir, toolchain_key, flags, target, input_key} =
+fun read path {project, preparation, index, holdir, toolchain_key, options, target} =
   let
     val text = File.read_regular_text path
     val framed = Substring.full text
@@ -82,58 +100,82 @@ fun read path {project, preparation, index, holdir, toolchain_key, flags, target
     val rows = List.filter (fn row => row <> [""]) (Record.lines_fields body)
     val graph = HolbuildPackagePrepare.graph preparation
     val _ = require_no_generators graph
-    val nodes =
+    val (saved_identity, nodes) =
       case rows of
-          [tag, saved_tc, saved_flags, saved_target, saved_key] :: nodes =>
-            (if saved_target <> target then reject "target does not match --target"
-             else if saved_key <> input_key then reject "input key does not match --input-key"
-             else if saved_tc <> toolchain_key then reject "toolchain changed"
-             else if Record.split_items saved_flags <> flags then reject "planning options changed"
-             else if tag <> "H" ^ identity project graph index
-                  then reject "project configuration or source inventory changed"
-             else nodes)
+          [tag, saved_tc, saved_options] :: nodes =>
+            (if saved_tc <> toolchain_key then reject "toolchain changed"
+             else if saved_options <> options_text options then reject "planning options changed"
+             else (tag, Vector.fromList nodes))
         | _ => reject "missing request header"
     val by_key = List.foldl (fn (source, m) => Binarymap.insert (m, Plan.source_key source, source))
                    (Binarymap.mkDict String.compare) index
-    fun decode position (row, (sources, facts, edges, times, roots)) =
-      case row of
-          tag :: expected :: timeout :: fields =>
-            let
-              val key =
-                if String.isPrefix "N" tag
-                then String.concatWith "\000" (Record.split_items (String.extract (tag, 1, NONE)))
-                else reject "unknown entry"
-              val source =
-                case Binarymap.peek (by_key, key) of
-                    SOME source => source
-                  | NONE => reject ("source no longer exists: " ^ key)
-              val hash = File.hash_regular (#source_path source)
-              val _ = if hash = expected then () else reject ("source changed: " ^ #source_path source)
-              val {deps, edges = decoded} = Record.decode_dependencies fields
-              fun prior (id, _, _) =
-                if id >= 0 andalso id < position then () else reject "dependency order is invalid"
-              val _ = List.app prior (#resolved decoded)
-              val time =
-                case Timeout.parse_timeout_text timeout of
-                    SOME value => value
-                  | NONE => reject "invalid proof timeout"
-              val roots =
-                if #kind source = HolbuildSourceIndex.TheoryScript andalso #logical_name source = target
-                then position :: roots else roots
-            in
-              (source :: sources, (source, hash, deps) :: facts, decoded :: edges,
-               (key, time) :: times, roots)
-            end
-        | _ => reject "invalid node entry"
-    val (sources, facts, edges, times, roots) =
-      List.foldl (fn ((i, row), state) => decode i (row, state)) ([], [], [], [], [])
-        (ListPair.zipEq (List.tabulate (length nodes, fn i => i), nodes))
-    val _ = if roots = [length nodes - 1] then () else reject "request does not name the handoff's sole theory root"
+    fun node_key (tag :: _) =
+          if String.isPrefix "N" tag
+          then String.concatWith "\000" (Record.split_items (String.extract (tag, 1, NONE)))
+          else reject "unknown entry"
+      | node_key _ = reject "invalid node entry"
+    val target_tags =
+      List.mapPartial (fn source =>
+        if #kind source = HolbuildSourceIndex.TheoryScript andalso #logical_name source = target
+        then SOME (node_tag (Plan.source_key source)) else NONE) index
+    fun add_target (i, tag :: _, matches) =
+          if List.exists (fn wanted => wanted = tag) target_tags then i :: matches else matches
+      | add_target (_, [], matches) = matches
+    val root =
+      case Vector.foldli add_target [] nodes of
+          [i] => i
+        | _ => reject "--target must name one theory in the handoff"
+    val _ = if saved_identity = "H" ^ identity project graph index then ()
+            else reject "project configuration or source inventory changed"
+    val included = Array.array (Vector.length nodes, NONE)
+    fun include_node position =
+      if isSome (Array.sub (included, position)) then ()
+      else
+        let
+          val row = Vector.sub (nodes, position)
+          val key = node_key row
+          val source =
+            case Binarymap.peek (by_key, key) of
+                SOME source => source
+              | NONE => reject ("source no longer exists: " ^ key)
+        in
+          case row of
+              _ :: expected :: timeout :: fields =>
+                let
+                  val hash = File.hash_regular (#source_path source)
+                  val _ = if hash = expected then () else reject ("source changed: " ^ #source_path source)
+                  val {deps, edges} = Record.decode_dependencies fields
+                  fun include_dep (id, _, _) =
+                    if id >= 0 andalso id < position then include_node id
+                    else reject "dependency order is invalid"
+                  val _ = List.app include_dep (#resolved edges)
+                  val time =
+                    case HolbuildTheoryCacheManifest.parse_timeout_text timeout of
+                        SOME value => value
+                      | NONE => reject "invalid proof timeout"
+                in
+                  Array.update (included, position, SOME (source, hash, deps, edges, (key, time)))
+                end
+            | _ => reject "invalid node entry"
+        end
+    val _ = include_node root
+    val positions = Array.array (Vector.length nodes, ~1)
+    fun collect (old_id, SOME (source, hash, deps, {symbolic, resolved, external}, timeout),
+                 (i, sources, facts, edges, times)) =
+          let
+            val _ = Array.update (positions, old_id, i)
+            val resolved = map (fn (id, name, reason) => (Array.sub (positions, id), name, reason)) resolved
+          in
+            (i + 1, source :: sources, (source, hash, deps) :: facts,
+             {symbolic = symbolic, resolved = resolved, external = external} :: edges, timeout :: times)
+          end
+      | collect (_, NONE, acc) = acc
+    val (count, sources, facts, edges, times) = Array.foldli collect (0, [], [], [], []) included
     val analysis = HolbuildComponentProvider.restored_analysis_state preparation (rev facts)
-    val plan = Plan.restore {holdir = holdir, sources = rev sources, roots = roots,
-      selected = List.tabulate (length nodes, fn i => i), analysis = analysis, edges = rev edges}
+    val plan = Plan.restore {holdir = holdir, sources = rev sources, roots = [count - 1],
+      selected = List.tabulate (count, fn i => i), analysis = analysis, edges = rev edges}
   in
-    (plan, HolbuildTacticTimeoutPolicy.replace_timeouts HolbuildTacticTimeoutPolicy.no_timeouts times)
+    (plan, Timeout.replace_timeouts Timeout.no_timeouts times)
   end
   handle Record.Error msg => reject msg
        | Plan.Error msg => reject msg

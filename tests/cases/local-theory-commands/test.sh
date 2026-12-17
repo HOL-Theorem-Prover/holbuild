@@ -364,6 +364,23 @@ mismatch, = run("ParentTheory", parent, selected_holdir=str(temp), expected=4)
 assert mismatch["type"] == "failed" and mismatch["kind"] == "rejected", mismatch
 assert "--holdir must match" in mismatch["detail"], mismatch
 
+for selectors, planner_flag in (
+    ((), "--probes-may-follow"),
+    (("MiddleTheory", "ChildTheory"), "--check-only"),
+):
+    path = temp / "ancestor.handoff"
+    subprocess.run([*base, "plan", "--json", planner_flag, "--plan-out", str(path), *selectors],
+                   check=True, capture_output=True, timeout=30)
+    events = run("ParentTheory", parent, "--plan", str(path))
+    assert events[-1]["type"] == "outputs" and events[-1]["input_key"] == parent, events
+    assert (parent_action / "manifest").read_bytes() == manifest
+
+empty_handoff = temp / "empty.handoff"
+subprocess.run([*base, "plan", "--json", "--context", "hol:bool", "--plan-out", str(empty_handoff)],
+               check=True, capture_output=True, timeout=30)
+rejected, = run("ParentTheory", parent, "--plan", str(empty_handoff), expected=4)
+assert rejected["kind"] == "rejected", rejected
+
 handoff = temp / "parent.handoff"
 for target, key, extra in (
     ("ParentTheory", "0" * 64, ()),

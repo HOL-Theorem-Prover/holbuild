@@ -237,15 +237,14 @@ fun command_text "build" =
   | command_text "run" = hol_session_text "run" "Run HOL"
   | command_text "plan" =
     "Usage:\n\
-    \  holbuild [GLOBAL OPTIONS] plan --json [RUN OPTIONS] [TARGET ...]\n\
-    \  holbuild [GLOBAL OPTIONS] plan --json [RUN OPTIONS] --plan-out FILE THEORY\n\
-    \  holbuild [GLOBAL OPTIONS] plan --json [RUN OPTIONS]\n\
+    \  holbuild [GLOBAL OPTIONS] plan --json [RUN OPTIONS] [--plan-out FILE] [TARGET ...]\n\
+    \  holbuild [GLOBAL OPTIONS] plan --json [RUN OPTIONS] [--plan-out FILE]\n\
     \    [--context C]... [--load L]... [--stage T]...\n\
     \Print a single JSON line with the HOL toolchain's theories and the project\n\
     \theory inputs, keys and direct dependencies. With --context, --load or\n\
     \--stage, plan only the project dependencies of those inputs. For toolchain\n\
     \contexts use hol:NAME or hol:*. --stage requires the single context hol:bool.\n\
-    \--plan-out FILE writes an opaque handoff for one logical theory target.\n\
+    \--plan-out FILE writes an opaque handoff for the selected theories.\n\
     \" ^ theory_run_options ^
     "See man holbuild for details.\n"
   | command_text "run-theory" =
@@ -256,7 +255,7 @@ fun command_text "build" =
     \descriptor (1 for stdout). The control descriptor receives JSON lines.\n\
     \The matching HOL toolchain must be ready in the cache. If supplied,\n\
     \--holdir PATH must name that toolchain. --plan FILE consumes a handoff\n\
-    \from plan --plan-out for the same snapshot, theory, key, HOL and run options.\n\
+    \from plan --plan-out and validates the theory, key, HOL and proof options.\n\
     \Repeat --late-parent THEORY to wait for dependencies on that descriptor.\n\
     \Takes the run options of plan and also --max-heap MB, --force=theory,\n\
     \  --checkpoint-target, --allow-cache-timeout-discrepancy, --tool-cache-dir PATH,\n\

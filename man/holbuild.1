@@ -162,8 +162,10 @@ The machine plan rejects selected theories that generate discoverable SML source
 and actions whose extra inputs include outputs from selected theories.
 With
 .BI \-\-plan\-out " FILE"
-and one logical theory target, also write an opaque handoff for
-.BR run\-theory .
+also write an opaque handoff for the selected theories.
+Each
+.B run\-theory
+request restores its theory and dependencies.
 The JSON output keeps the same fields.
 Projects with manifest generators require ordinary planning.
 The integer
@@ -196,8 +198,9 @@ Invalid options give exit status 4.
 .BI \-\-plan " FILE"
 uses a handoff written by
 .B plan \-\-plan\-out
-for the same snapshot, logical target, input key, exact HOL toolchain and run
-options. A separate checkout of the same snapshot can use the handoff.
+to select one of the planned theories. The request must match its input key,
+exact HOL toolchain and planning proof options. A separate checkout of the
+same snapshot can use the handoff.
 A stale or mismatched handoff gives exit status 4. Omit the option to plan
 from the current checkout.
 The output event names the manifest for the installed theory and includes

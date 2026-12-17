@@ -44,8 +44,8 @@ fun report_unreachable deny (unreachable : HolbuildSourceIndex.source list) =
    theories for remote execution. *)
 datatype theory_plan_transfer =
     PlanHere
-  | WritePlan of {path : string, target : string, flags : string list}
-  | ReadPlan of {path : string, target : string, input_key : string, flags : string list}
+  | WritePlan of string
+  | ReadPlan of {path : string, target : string}
 
 datatype build_mode =
     BuildTargets
@@ -56,7 +56,7 @@ datatype build_mode =
   | UsePlan of {transfer : theory_plan_transfer,
                 checkpoint_targets : string list -> string list,
                 run_targets : {staged : (HolbuildSourceIndex.t -> string list) option,
-                               empty : HolbuildProject.t -> unit} option,
+                               empty : HolbuildProject.t -> string -> unit} option,
                 run : HolbuildProject.t -> HolbuildBuildExecProofSetup.build_options -> BP.t -> string ->
                       (string, string) Binarymap.dict -> unit}
   | RemoteExec of HolbuildRemoteBuild.request
@@ -547,30 +547,33 @@ fun run_once mode tc cli_jobs prepared
     case mode of
         UsePlan {transfer, run_targets, run, ...} =>
           let
+            val handoff_options =
+              {proof_steps = proof_steps, proof_scope = proof_scope,
+               tactic_timeout = if tactic_timeout_set then SOME tactic_timeout else NONE}
+            fun write_handoff toolchain_key planned =
+              case transfer of
+                  WritePlan path =>
+                    time "theory_handoff.write" (fn () =>
+                      Handoff.write path
+                        {project = project,
+                         graph = HolbuildProjectGraph.resolve {project = project, resolution = resolution},
+                         toolchain_key = toolchain_key, options = handoff_options, planned = planned})
+                | _ => ()
             fun finish (({index, plan, toolchain_key, ...} : HolbuildRemoteBuild.planned), options, keys) =
               let
                 val keys = keys ()
-                val _ =
-                  case transfer of
-                      WritePlan {path, target, flags} =>
-                        (case BP.root_nodes plan of
-                             [node] =>
-                               if BP.logical_name node = target andalso
-                                  #kind (BP.source_of node) = HolbuildSourceIndex.TheoryScript then
-                                 Handoff.write path
-                                   {project = project,
-                                    graph = HolbuildProjectGraph.resolve {project = project, resolution = resolution},
-                                    index = index, plan = plan, toolchain_key = toolchain_key, flags = flags,
-                                    target = target, input_key = BP.input_key_for keys node,
-                                    timeouts = #node_tactic_timeouts options}
-                               else raise Error "--plan-out requires one logical theory target"
-                           | _ => raise Error "--plan-out requires one logical theory target")
-                    | _ => ()
+                val _ = write_handoff toolchain_key
+                  (SOME {index = index, plan = plan, timeouts = #node_tactic_timeouts options})
               in fn () => run project options plan toolchain_key keys end
+            fun empty_plan empty =
+              let
+                val toolchain_key = time "toolchain.key" (fn () => HolbuildToolchain.toolchain_key tc)
+                val _ = write_handoff toolchain_key NONE
+              in fn () => empty project toolchain_key end
             fun plan_targets () =
               (reset_extra_output_roots ();
                case transfer of
-                   ReadPlan {path, target, input_key, flags} =>
+                   ReadPlan {path, target} =>
                      (let
                        val {preparation, discovery, ...} = Project.prepare_source_inventory
                          {observe_dirs = false, record_generator_runs = ignore} "theory_handoff" resolution project
@@ -578,7 +581,7 @@ fun run_once mode tc cli_jobs prepared
                        val toolchain_key = time "toolchain.key" (fn () => HolbuildToolchain.toolchain_key tc)
                        val (plan, timeouts) = time "theory_handoff.read" (fn () => Handoff.read path
                          {project = project, preparation = preparation, index = index, holdir = #holdir tc,
-                          toolchain_key = toolchain_key, flags = flags, target = target, input_key = input_key})
+                          toolchain_key = toolchain_key, options = handoff_options, target = target})
                        val _ = HolbuildDependencies.configure_analyser_for_holdir (#holdir tc)
                      in
                        finish (with_plan_options (fn _ => fn _ => fn _ => timeouts)
@@ -593,14 +596,14 @@ fun run_once mode tc cli_jobs prepared
               case run_targets of
                   NONE => plan_targets ()
                 | SOME {staged = NONE, empty} =>
-                    if null targets then fn () => empty project else plan_targets ()
+                    if null targets then empty_plan empty else plan_targets ()
                 | SOME {staged = SOME select, empty} =>
                     let
                       val _ = reset_extra_output_roots ()
                       val sources = prepared_sources ()
                       val selected = BP.unique_strings (targets @ select (#index sources))
                     in
-                      if null selected then fn () => empty project
+                      if null selected then empty_plan empty
                       else finish (with_options (prepare_plan selected sources))
                     end
           in
@@ -661,11 +664,7 @@ fun machine_plan_command json holdir maxheap jobs args =
     val _ = if run_mode andalso not (null targets) then
               raise Error "plan cannot combine positional targets with --context, --load or --stage"
             else ()
-    val transfer =
-      case (plan_out, targets, run_mode) of
-          (NONE, _, _) => PlanHere
-        | (SOME path, [target], false) => WritePlan {path = path, target = target, flags = flags}
-        | _ => raise Error "--plan-out requires one logical theory target"
+    val transfer = case plan_out of NONE => PlanHere | SOME path => WritePlan path
     val (options, _) = BuildOptions.split_flags flags
   in
     HolbuildMachineOutput.with_events 1 (fn emit =>
@@ -674,7 +673,7 @@ fun machine_plan_command json holdir maxheap jobs args =
         val theories = RunClient.toolchain_theories (#holdir tc)
         fun write project key planned =
           emit (HolbuildCliMachinePlan.render tc theories project key planned)
-        fun empty project = write project (HolbuildToolchain.toolchain_key tc) NONE
+        fun empty project key = write project key NONE
         val selection =
           if run_mode then
             SOME (RunClient.run_selection "plan" (#holdir tc) (fn () => theories)

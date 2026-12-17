@@ -986,9 +986,7 @@ fun run interrupted holdir maxheap jobs args =
                    val transfer =
                      case #plan_file request of
                          NONE => HolbuildCliBuild.PlanHere
-                       | SOME path => HolbuildCliBuild.ReadPlan
-                           {path = path, target = #target request, input_key = #key request,
-                            flags = #1 (HolbuildCliMachinePlan.build_flags (#flags request))}
+                       | SOME path => HolbuildCliBuild.ReadPlan {path = path, target = #target request}
                  in
                    HolbuildCliBuild.with_theory_plan transfer execute_plan (#checkpoint_target request)
                      tc jobs parsed
