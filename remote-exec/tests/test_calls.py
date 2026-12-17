@@ -31,9 +31,12 @@ from helpers import (
     WORKER,
     WORKER_TOKEN,
     Point,
+    batch,
+    batch_text,
     blocked_by,
     claim,
     complete,
+    input_key,
     make_host_report,
     notify_backend,
     result,
@@ -127,6 +130,41 @@ async def call_claim(
         },
         headers=WORKER,
     )
+
+
+async def test_an_inflight_run_is_joined_by_another_submit_a_run_and_a_call(http, point, cache) -> None:
+    async def run_batch(body: str) -> str:
+        reply = await http.post("/v1/batches?class=run&join=true", content=body, headers=CLIENT)
+        assert reply.status_code == 201, reply.text
+        return reply.json()["batch_id"]
+
+    for name in ("one", "two"):
+        cache.publish_run(name, "piece", sha256(name.encode()).hexdigest())
+    composing = batch_text(["combine"]) + "".join(f"run-input {input_key(name)} piece\n" for name in ("one", "two"))
+    leader, duplicate = await asyncio.gather(run_batch(composing), run_batch(composing))
+    lease = await claim(http)
+    assert lease is not None and lease["theory"] == "pkg:combine"
+    follower = duplicate if lease["batch_id"] == leader else leader
+    assert (await batch(http, follower))["actions"][0]["state"] == "waiting"
+    key = input_key("combine")
+    child = await run_batch(batch_text(["consumer"]) + f"run-input {key} piece\n")
+    request = point.request("producer-data") + f"producer-data={key} piece data.bin\n"
+    call_id = await start_call(http, request)
+    digest = sha256(b"the producer's bytes").hexdigest()
+    cache.publish_run("combine", "piece", digest)
+    assert await claim(http) is None
+    assert (await call_claim(http)).status_code == 204
+
+    assert (await complete(http, lease["attempt_token"], result("combine", "built"))).is_success
+    joined = (await batch(http, follower))["actions"][0]
+    assert (joined["state"], joined["attempts"]) == ("done", 0)
+    next_run = await claim(http)
+    assert next_run is not None and next_run["batch_id"] == child
+    call = await call_claim(http)
+    assert call.status_code == 200
+    assert call.json()["call_id"] == call_id
+    assert f"data={digest} data.bin" in call.json()["request"].splitlines()
+    assert await start_call(http, request) == call_id
 
 
 async def take_call(http: httpx.AsyncClient, call_id: str, host: str = "saver", *, kind: str = "ordinary") -> str:

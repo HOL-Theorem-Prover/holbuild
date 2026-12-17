@@ -160,7 +160,7 @@ hol_key=$(line hol HOL:boolTheory done)
 [[ $(< "$out/HOL/boolTheory/CONTEXT") == HOL:boolTheory ]]
 [[ $(< "$out/HOL/boolTheory/first") == HOL:boolTheory ]]
 require_no_file "$out/HOL/boolTheory/LOG"
-require_grep '^POST /v1/batches?class=run ' "$state/requests.log"
+require_grep '^POST /v1/batches?class=run&join=true ' "$state/requests.log"
 python3 - "$state/result-$hol_key" <<'PY'
 import pathlib,sys
 fields=dict(line.split('=',1) for line in pathlib.Path(sys.argv[1]).read_text().splitlines() if '=' in line)
@@ -176,7 +176,7 @@ PY
 run two 0 --remote-exec "$coordinator" --profile p1 --script "$runner/run.sml" rr:CTheory hol:bool
 [[ $(line two HOL:boolTheory cached) == "$hol_key" ]]
 c_run=$(line two rr:CTheory done)
-require_grep '^POST /v1/batches?class=run&profile=p1 ' "$state/requests.log"
+require_grep '^POST /v1/batches?class=run&profile=p1&join=true ' "$state/requests.log"
 [[ $(grep -c ' rr:CTheory$' "$state/b2.batch") -eq 1 ]]
 if grep -q 'HOL:boolTheory' "$state/b2.batch"; then
   echo "a cached run was submitted" >&2
@@ -279,10 +279,8 @@ run cancelled 1 --remote-exec "$coordinator" --script "$runner/fresh.sml" hol:bo
 require_grep 'cancelled' "$tmpdir/cancelled.err"
 rm "$state/cancelled"
 
-# Runs never execute here: without a coordinator it is a usage error, 75
-# under --remote-only.
-run no-coordinator 1 --script "$runner/fresh.sml" hol:bool
-require_grep 'pass --remote-exec URL' "$tmpdir/no-coordinator.err"
+# Only explicit --remote-only requires a coordinator.
+run no-coordinator 0 --script "$runner/fresh.sml" hol:bool
 run no-coordinator-remote-only 75 --remote-only --script "$runner/fresh.sml" hol:bool
 
 # Following a remote batch must leave the project available to local builds.
@@ -538,7 +536,7 @@ status=0
 [[ $status == 1 ]]
 require_grep 'needs --remote-exec' "$tmpdir/no-check-coordinator.err"
 check_case shared 0 --fingerprint CTheory BTheory
-require_grep '^POST /v1/batches?class=run&priority=5 ' "$state/requests.log"
+require_grep '^POST /v1/batches?class=run&priority=5&join=true ' "$state/requests.log"
 [[ $(grep -c $'^fingerprint\tATheory\ttheorem\ta_thm\t' "$tmpdir/shared.fleet.out") == 1 ]]
 check_case clean 0 --with-fingerprints CTheory:c_thm
 require_grep '"local_hol_starts":[[:space:]]*1,' "$tmpdir/clean.local.json"
@@ -674,3 +672,47 @@ PYTEST
 require_grep '^status=failed$' "$tmpdir/interrupted.result"
 require_grep '^failure=unavailable$' "$tmpdir/interrupted.result"
 require_no_file "$(ac_file "$interrupted_key")"
+
+# Run inputs enter the key in order. Content names and producer names are
+# understood by the local and fleet runners, which see the same staged data.
+for payload in one two three; do
+  cat > "$runner/produce-$payload.sml" <<SML
+val out = TextIO.openOut (OS.Path.concat (valOf (OS.Process.getEnv "HOLBUILD_RUN_OUTPUT_DIR"), "piece"));
+val _ = (TextIO.output (out, "$payload"); TextIO.closeOut out);
+SML
+  run_action "fleet-$payload" 0 --remote-exec "$coordinator" --output piece --script "$runner/produce-$payload.sml" hol:bool
+  line "fleet-$payload" HOL:boolTheory done > "$tmpdir/$payload.key"
+  run_action "local-$payload" 0 --output piece --script "$runner/produce-$payload.sml" hol:bool
+  [[ $(line "local-$payload" HOL:boolTheory done) == "$(< "$tmpdir/$payload.key")" ]]
+done
+cat > "$runner/combine.sml" <<'SML'
+fun path var name = OS.Path.concat (valOf (OS.Process.getEnv var), name);
+fun read name =
+  let val input = TextIO.openIn (path "HOLBUILD_RUN_INPUT_DIR" name)
+  in TextIO.inputAll input before TextIO.closeIn input end;
+val out = TextIO.openOut (path "HOLBUILD_RUN_OUTPUT_DIR" "combined");
+val _ = (TextIO.output (out, read "1" ^ read "2"); TextIO.closeOut out);
+SML
+one=$(< "$tmpdir/one.key")
+two=$(printf two | sha256sum | cut -d' ' -f1)
+three=$(< "$tmpdir/three.key")
+combine() {
+  local label=$1 first=$2 second=$3
+  shift 3
+  run_action "$label" 0 --script "$runner/combine.sml" --output combined \
+    --input "$first" --input "$second" "$@" hol:bool
+}
+combine combine-fleet "$one:piece" "$two" --remote-exec "$coordinator"
+combined=$(line combine-fleet HOL:boolTheory done)
+cmp "$out/HOL/boolTheory/combined" <(printf onetwo)
+combine combined-again "$one:piece" "$two" --remote-exec "$coordinator"
+[[ $(line combined-again HOL:boolTheory cached) == "$combined" ]]
+combine combine-local "$one:piece" "$two"
+[[ $(line combine-local HOL:boolTheory done) == "$combined" ]]
+cmp "$out/HOL/boolTheory/combined" <(printf onetwo)
+combine changed "$three:piece" "$two" --remote-exec "$coordinator"
+[[ $(line changed HOL:boolTheory done) != "$combined" ]]
+cmp "$out/HOL/boolTheory/combined" <(printf threetwo)
+combine reversed "$two" "$one:piece" --remote-exec "$coordinator"
+[[ $(line reversed HOL:boolTheory done) != "$combined" ]]
+cmp "$out/HOL/boolTheory/combined" <(printf twoone)

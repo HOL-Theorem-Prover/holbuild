@@ -37,6 +37,7 @@ __all__ = [
     "READ_CALL",
     "READ_REQUEST",
     "READY_CHANNEL",
+    "PRODUCER_WAITERS",
     "REQUEUE",
     "RESULT_COUNT",
     "SET_CONTROL",
@@ -67,6 +68,8 @@ _results = sa.table("call_results", _call_id, _attempt, _sequence, _position, _f
 
 _control = r.action_display_timings
 _pending = sa.cast(sa.func.jsonb_extract_path_text(_control, "pending"), r.boolean)
+_blocked = sa.func.coalesce(sa.cast(sa.func.jsonb_extract_path_text(_control, "producer_wait"), r.boolean), False)
+_runnable = _pending & ~_blocked
 _target = sa.func.jsonb_extract_path_text(_control, "target", type_=r.string)
 _outcome = sa.func.jsonb_extract_path_text(_control, "outcome", type_=r.string)
 _off_host = sa.cast(sa.func.jsonb_extract_path_text(_control, "off_host"), r.boolean)
@@ -91,14 +94,15 @@ _refused = sa.cast(sa.func.jsonb_extract_path_text(_control, "refused"), r.boole
 _released = sa.cast(sa.func.jsonb_extract_path_text(_control, "released"), r.boolean)
 _open = _target.is_(None) | _refused | _released | (r.action_ready <= sa.bindparam("hold_cutoff", type_=r.ts))
 _active = (r.batch_state == sa.literal("running", literal_execute=True)) & (r.batch_mark == ACTIVE)
-COUNT_OPEN = sa.select(sa.func.count()).select_from(_call).where(_active, _pending, _open)
+COUNT_OPEN = sa.select(sa.func.count()).select_from(_call).where(_active, _runnable, _open)
+PRODUCER_WAITERS = sa.select(r.batch_id).select_from(_call).where(_active, _pending, _blocked)
 _ready_key = (_rank, r.action_ready, r.batch_id)
 CALLS_READY = (
     sa.select(_rank.label("rank"), r.action_ready.label("ready_at"), r.batch_id.label("call_id"))
     .select_from(_call)
     .where(
         _active,
-        _pending,
+        _runnable,
         ~sa.bindparam("checks_only", type_=r.boolean) | (_home & ~_refused),
         sa.tuple_(*_ready_key)
         > sa.tuple_(
@@ -128,7 +132,7 @@ OVERDUE_PENDING = (
 )
 WORK_COUNTS = (
     sa.select(
-        sa.func.count().filter(_pending).label("ready"),
+        sa.func.count().filter(_runnable).label("ready"),
         sa.func.count(r.lease_token).label("running"),
     )
     .select_from(_call.outerjoin(r.leases, (r.lease_token == _latest) & (r.lease_expiry > sa.func.now())))

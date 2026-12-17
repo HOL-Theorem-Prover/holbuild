@@ -49,7 +49,7 @@ from .call_protocol import (
 )
 from .calls import CALL_ACTION, CallCoordinator, CallMetrics
 from .database import BatchTurns, DatabaseAuth, create_database_engine, is_auth_failure
-from .holds import CheckRouting, Holds, publication_cap
+from .holds import LOCALITY_HOLD_SECONDS, CheckRouting, Holds, publication_cap
 from .hosts import (
     HOST_REPORT_SECONDS,
     RESULT_ROOM_TTL,
@@ -107,6 +107,7 @@ from .models import (
 from .models import (
     Quarantine as Quarantine,
 )
+from .producers import ProducerUnavailable, RunProducers, WaitingRun
 from .spans import TURNAROUND_SECONDS
 from .summary import CheckSummary, summarize
 
@@ -706,6 +707,9 @@ class Coordinator:
         self.live_slots: deque[tuple[datetime, int]] = deque()
         self.locality_index = LocalityIndex()
         self.holds = Holds()
+        self.producers = RunProducers(engine, cache, self.cache_nodes)
+        self.producer_release_task: asyncio.Task[None] | None = None
+        self.producer_release_pending = False
         self.calls = CallCoordinator(
             engine,
             settings,
@@ -716,6 +720,7 @@ class Coordinator:
             self._call_room_released,
             self._rollback_grant,
             self._ordinary_call_allowed,
+            self.producers,
         )
         self.check_routes: dict[tuple[UUID, str], CheckRouting] = {}
         self.check_timers: dict[tuple[UUID, str], asyncio.TimerHandle] = {}
@@ -769,6 +774,8 @@ class Coordinator:
         if self.scale_task is not None:
             await self.scale_task
         tasks = [*self.releasers.values(), *self.unheld_releases.values(), *self.contention_logs]
+        if self.producer_release_task is not None:
+            tasks.append(self.producer_release_task)
         for task in tasks:
             task.cancel()
         for task in tasks:
@@ -791,6 +798,8 @@ class Coordinator:
         checkout: str | None = None,
         probe: bool | None = None,
         deadline_s: float | None = None,
+        join_runs: bool = False,
+        preferred_host: str | None = None,
     ) -> UUID:
         """Store a batch; its actions without uncached parents become ready. With ``ahead_cap``, up to that many
         of its actions at once may be claimed ahead of their parents; see _claim_ahead.
@@ -803,11 +812,6 @@ class Coordinator:
         mark = None
         if action_class == "build" and len(batch.actions) == 1 and probe is not False:
             mark = "client" if probe else "shape"
-        parents: defaultdict[str, int] = defaultdict(int)
-        for child, _ in batch.edges:
-            parents[child] += 1
-        dag_priority = dag_priorities([a.input_key for a in batch.actions], batch.edges)
-        peaks = records.SubmitPeakHints()
         refresh_age = timedelta(days=self.settings.hint_ttl_days) / 2
         deadline = (
             None
@@ -815,6 +819,8 @@ class Coordinator:
             else timedelta(seconds=min(deadline_s, self.settings.batch_deadline_hours * 3600))
         )
         async with self.engine.begin() as conn:
+            if join_runs:
+                await self.producers.serialize_submissions(conn)
             stored = await conn.scalar(
                 records.store_batch(
                     batch_id,
@@ -822,7 +828,7 @@ class Coordinator:
                     max_heap_mb,
                     priority,
                     ahead_cap,
-                    checkout,
+                    preferred_host if action_class == "run" else checkout,
                     mark,
                     fail_fast=fail_fast,
                     running=bool(batch.actions),
@@ -832,41 +838,66 @@ class Coordinator:
             if stored is None:
                 logger.warning("batch %s was submitted again; answering with the batch already stored", batch_id)
                 return batch_id
-            if batch.actions:
-                peaks = await self._read_submit_peaks(conn, batch, profile, refresh_age)
-                action_rows = records.BatchActionRows(
-                    batch_id=batch_id,
-                    action_class=action_class,
-                    input_key=[a.input_key for a in batch.actions],
-                    ac_key=[a.ac_key for a in batch.actions],
-                    spec_sha256=[a.spec_sha256 for a in batch.actions],
-                    theory=[a.theory for a in batch.actions],
-                    remaining_deps=[parents[a.input_key] for a in batch.actions],
-                    tier=["high" if a.theory in peaks.high else "standard" for a in batch.actions],
-                    critical_depth=[dag_priority[a.input_key].critical_depth for a in batch.actions],
-                    descendant_count=[dag_priority[a.input_key].descendant_count for a in batch.actions],
-                )
-                await conn.execute(records.INSERT_BATCH_ACTIONS, vars(action_rows))
-            if batch.edges:
-                edge_rows = records.BatchEdgeRows(
-                    batch_id=batch_id,
-                    input_key=[child for child, _ in batch.edges],
-                    parent_key=[parent for _, parent in batch.edges],
-                )
-                await conn.execute(records.INSERT_BATCH_EDGES, vars(edge_rows))
-            await records.store_inline(conn, batch_id, batch.inline)
-            if batch.actions:
-                await records.queue_changes(
-                    conn,
-                    batch_id,
-                    records.BATCH_SUBMITTED,
-                    [records.QueueChange(batch.actions[0].input_key, "waiting")],
-                )
+            peaks = await self._store_graph(
+                conn, batch_id, batch, profile, action_class, refresh_age, join_runs=join_runs
+            )
         await self.release(batch_id)
+        if join_runs or batch.run_inputs:
+            self._request_producer_release()
         if batch.actions:
             self.request_scale()
         await self._refresh_submit_peaks(batch_id, profile, refresh_age, peaks)
         return batch_id
+
+    async def _store_graph(
+        self,
+        conn: AsyncConnection,
+        batch_id: UUID,
+        batch: Batch,
+        profile: str,
+        action_class: str,
+        refresh_age: timedelta,
+        *,
+        join_runs: bool,
+    ) -> records.SubmitPeakHints:
+        parents: defaultdict[str, int] = defaultdict(int)
+        for child, _ in batch.edges:
+            parents[child] += 1
+        dag_priority = dag_priorities([a.input_key for a in batch.actions], batch.edges)
+        peaks = records.SubmitPeakHints()
+        if batch.actions:
+            peaks = await self._read_submit_peaks(conn, batch, profile, refresh_age)
+            action_rows = records.BatchActionRows(
+                batch_id=batch_id,
+                action_class=action_class,
+                input_key=[a.input_key for a in batch.actions],
+                ac_key=[a.ac_key for a in batch.actions],
+                spec_sha256=[a.spec_sha256 for a in batch.actions],
+                theory=[a.theory for a in batch.actions],
+                remaining_deps=[parents[a.input_key] for a in batch.actions],
+                tier=["high" if a.theory in peaks.high else "standard" for a in batch.actions],
+                critical_depth=[dag_priority[a.input_key].critical_depth for a in batch.actions],
+                descendant_count=[dag_priority[a.input_key].descendant_count for a in batch.actions],
+            )
+            await conn.execute(records.INSERT_BATCH_ACTIONS, vars(action_rows))
+            if join_runs or batch.run_inputs:
+                await self.producers.record(conn, batch_id, action_rows.input_key, batch.run_inputs, join=join_runs)
+        if batch.edges:
+            edge_rows = records.BatchEdgeRows(
+                batch_id=batch_id,
+                input_key=[child for child, _ in batch.edges],
+                parent_key=[parent for _, parent in batch.edges],
+            )
+            await conn.execute(records.INSERT_BATCH_EDGES, vars(edge_rows))
+        await records.store_inline(conn, batch_id, batch.inline)
+        if batch.actions:
+            await records.queue_changes(
+                conn,
+                batch_id,
+                records.BATCH_SUBMITTED,
+                [records.QueueChange(batch.actions[0].input_key, "waiting")],
+            )
+        return peaks
 
     async def get(self, batch_id: UUID) -> BatchStatus | None:
         changed = await self.changes(batch_id, 0)
@@ -1573,7 +1604,7 @@ class Coordinator:
                 # A preceding admission may have filled the floor/cap; don't rank every batch again in that case.
                 if not await conn.scalar(available, params):
                     return None, False
-                row = await self._claim_first(conn, tiers, slots)
+                row = await self._claim_first(conn, tiers, slots, ctx.host_id)
                 if row is None:
                     return None, False
                 claimed = await self._lease(conn, row, ctx)
@@ -2033,11 +2064,27 @@ class Coordinator:
             taken.append(row.input_key)
         return None
 
-    async def _claim_first(self, conn: AsyncConnection, tiers: list[str], slots: int) -> Claimed | None:
+    async def _claim_first(
+        self,
+        conn: AsyncConnection,
+        tiers: list[str],
+        slots: int,
+        host: str | None,
+    ) -> Claimed | None:
         """Lock the first ready run that no other claim holds."""
         result = await conn.execute(sql.CLAIM_CANDIDATES, {"tiers": tiers, "classes": ["run"], "run_slots": slots})
         for item in result.mappings():
             candidate = records.ClaimCandidate.model_validate(item)
+            preferred = candidate.checkout
+            if (
+                preferred is not None
+                and preferred != host
+                and candidate.ready_at is not None
+                and self.clock() < candidate.ready_at + timedelta(seconds=LOCALITY_HOLD_SECONDS)
+                and not self.hosts.memory_short(preferred, self.clock)
+                and self.hosts.quarantine(preferred, self.clock) is None
+            ):
+                continue
             row = await sql.lock_ready_action(
                 conn,
                 candidate.batch_id,
@@ -4342,6 +4389,8 @@ class Coordinator:
         action = completion.action
         if action.action_class == "run":
             self._runs_changed()  # a run slot came free, or the run is ready again
+            if completion.state in ("done", "failed", "cancelled"):
+                self._request_producer_release()
         self._log_memory(
             batch_id,
             action.input_key,
@@ -4525,6 +4574,43 @@ class Coordinator:
             )
         return previous
 
+    def _request_producer_release(self) -> None:
+        self.producer_release_pending = True
+        if self.producer_release_task is None or self.producer_release_task.done():
+            self.producer_release_task = asyncio.create_task(self._release_producers())
+
+    async def _release_producers(self) -> None:
+        while self.producer_release_pending:
+            self.producer_release_pending = False
+            try:
+                for run in await self.producers.waiting():
+                    await self._release_run(run)
+                await self.calls.release_producers()
+            except Exception:
+                logger.exception("releasing producer inputs failed")
+
+    async def _release_run(self, run: WaitingRun) -> None:
+        try:
+            state = await self.producers.ready(run)
+        except ProducerUnavailable as error:
+            state = "failed"
+            logger.info("run %s: %s", run.input_key, error)
+        if state is None:
+            return
+        batch = run.batch_id
+        async with self._revoking_transaction(batch) as (conn, _):
+            if await self._lock_batch(conn, batch) != "running" or not await run.unblock(conn):
+                return
+            if state != "ready":
+                await self._set_state(conn, batch, run.input_key, state)
+                await records.queue_changes(conn, batch, "producer_joined", [records.QueueChange(run.input_key, state)])
+                await self._finish_if_done(conn, batch)
+        if state == "ready":
+            self.request_release(batch)
+        else:
+            self._batch_changed(batch)
+            self.producer_release_pending = True
+
     def request_release(self, batch_id: UUID | None = None) -> None:
         """Have ``release`` run for ``batch_id``, or every batch, in the background, so neither a worker's
         completion nor the sweep waits on the cache requests it makes.
@@ -4552,7 +4638,9 @@ class Coordinator:
     async def released(self) -> None:
         """Wait until all requested releases and deferred unheld leases are handled."""
         while running := [
-            task for task in (*self.releasers.values(), *self.unheld_releases.values()) if not task.done()
+            task
+            for task in (*self.releasers.values(), *self.unheld_releases.values(), self.producer_release_task)
+            if task is not None and not task.done()
         ]:
             await asyncio.shield(asyncio.gather(*running))
 
@@ -5180,6 +5268,7 @@ class Coordinator:
         await self.fail_overdue()
         await self.finish_done()
         self.request_release()
+        self._request_producer_release()
         await self.delete_expired()
         await self.scale()
 

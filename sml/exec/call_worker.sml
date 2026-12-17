@@ -61,15 +61,18 @@ fun materialize stop remote dir chain (request : Request.t) =
       in
         case remote of
             SOME cache =>
-              HolbuildBuildExecWorkerInputs.fetch_spec_blob cache {hash = sha, dst = destination}
+              (case HolbuildCache.restore_blob (HolbuildCache.cache_root ()) {hash = sha, dst = destination} of
+                   HolbuildCacheBackend.Hit => HolbuildCache.touch source
+                 | _ => HolbuildBuildExecWorkerInputs.fetch_spec_blob cache {hash = sha, dst = destination})
           | NONE =>
               if not (Storage.file_exists source) then raise Ended (Failed ("the cache has no blob " ^ sha))
               else if HolbuildFileUtil.checked_regular_sha256 (fn () => require_running stop)
                 {source = source, copy_to = SOME destination} = sha
               then () else raise Ended (Failed ("the cache blob " ^ sha ^ " is corrupt"))
       end
-    fun put {sha, name} =
+    fun put {input, name} =
       let
+        val sha = HolbuildRunInputs.resolve (fn () => require_running stop) remote input
         val destination = Path.concat (files, name)
         val mode = Posix.FileSys.S.flags [Posix.FileSys.S.irusr, Posix.FileSys.S.iwusr]
         val fd = Posix.FileSys.createf (destination, Posix.FileSys.O_WRONLY, Posix.FileSys.O.excl, mode)
@@ -374,6 +377,7 @@ fun execute toolchain (request : Request.t) (fleet : fleet option) deliver can_w
       | classify (HolbuildSavedPoint.Unavailable msg) = Unavailable msg
       | classify (OS.SysErr (msg, _)) = Failed msg
       | classify (Base.Error msg) = Failed msg
+      | classify (HolbuildRunInputs.Error msg) = Failed msg
       | classify (HolbuildFileLock.Error msg) = Failed msg
       | classify (HolbuildMachineMemory.Error msg) = Failed msg
       | classify e = Failed (General.exnMessage e)

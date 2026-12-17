@@ -472,11 +472,20 @@ class FakeCache:
 
     def __init__(self) -> None:
         self.keys: set[str] = set()
+        self.run_outputs: dict[str, str] = {}
         self.broken: set[str] = set()
         self.asked: list[str] = []
         self.hold: asyncio.Event | None = None  # while set to an unset event, entry requests wait for it
         self.hold_only: set[str] | None = None  # if set, only the requests for these entries wait
         self.held = 0
+
+    def publish_run(self, name: str, output: str, digest: str) -> None:
+        manifest = f"holbuild-cache-action-v4\ninput_key={input_key(name)}\nkind=run\nblob output:{output} {digest}\n"
+        checksum = hashlib.sha256(manifest.encode()).hexdigest()
+        self.run_outputs[ac_key(name)] = (
+            f"holbuild-remote-cache-action-v2\nmanifest-sha256 {checksum}\nmanifest-size {len(manifest)}\n"
+            f"manifest-text-v1\n{manifest}"
+        )
 
     async def handle_async(self, request: httpx.Request) -> httpx.Response:
         key = request.url.path.removeprefix("/ac/")
@@ -495,6 +504,8 @@ class FakeCache:
         self.asked.append(key)
         if key in self.broken:
             return httpx.Response(503)
+        if key in self.run_outputs:
+            return httpx.Response(200, text=self.run_outputs[key])
         if key not in self.keys:
             return httpx.Response(404)
         blob = hashlib.sha256(key.encode()).hexdigest()

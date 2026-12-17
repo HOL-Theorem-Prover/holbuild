@@ -283,6 +283,8 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
         deadline_s: float | None = Query(default=None, gt=0, allow_inf_nan=False),
         action_class: Literal["build", "run"] = Query(default="build", alias="class"),
         speculative_loading: int | None = Query(default=None, ge=1, le=64),
+        join: bool = False,
+        preferred_host: str | None = Query(default=None, max_length=64, pattern=r"^[A-Za-z0-9._-]+$"),
         batch_id: UUID | None = Header(default=None, alias="Holbuild-Batch-Id"),
         # The client checkout the batch comes from, as an opaque SHA-256: locality is kept per checkout.
         checkout: str | None = Header(default=None, alias="Holbuild-Checkout", pattern="^[0-9a-f]{64}$"),
@@ -302,10 +304,13 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
                 )
             if action_class == "run" and batch.inline:
                 raise HTTPException(400, "run batches carry no inline files: send them to the cache instead")
+            if action_class != "run" and (join or preferred_host is not None or batch.run_inputs):
+                raise HTTPException(400, "producer options require a run batch")
             return {"batch_id": await coordinator.submit(
                 batch, profile, action_class, max_heap_mb, fail_fast=fail_fast, priority=priority,
                 ahead_cap=speculative_loading, batch_id=batch_id, checkout=checkout,
                 probe=None if probe is None else probe == "true", deadline_s=deadline_s,
+                join_runs=join, preferred_host=preferred_host,
             )}
         finally:
             # Timed from before the body is read, so a slow upload or parse shows too.

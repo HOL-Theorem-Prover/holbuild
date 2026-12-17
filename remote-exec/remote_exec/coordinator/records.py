@@ -445,6 +445,7 @@ class ClaimCandidate(BaseModel):
     spec_sha256: str
     check_mark: str | None
     check_last_claimed_at: datetime | None
+    ready_at: datetime | None = None
     running: int
     last_claimed_at: datetime | None
     created_at: datetime

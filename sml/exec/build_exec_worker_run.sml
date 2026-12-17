@@ -437,7 +437,7 @@ type run_spec =
    deps : WorkerInputs.spec_deps,
    context_scripts : WorkerInputs.spec_file list, inputs : WorkerInputs.spec_file list,
    script : {sha256 : string, size : string},
-   supports : WorkerInputs.spec_file list,
+   supports : WorkerInputs.spec_file list, run_inputs : HolbuildRunInputs.t list,
    run_loads : string list, outputs : string list, timeout : int option, streams : bool,
    staged : bound_theory list, targets : bound_theory list,
    startup : startup option, startup_loads : Base.theory_load list,
@@ -535,6 +535,8 @@ fun parse_run_spec text : run_spec =
      script = (case !script of SOME s => s | NONE => WorkerInputs.reject_spec "spec has no script"),
      supports = rev (!supports), run_loads = rev (!run_loads), outputs = rev (!outputs),
      timeout = !timeout, streams = Option.getOpt (!streams, false),
+     run_inputs = map HolbuildRunInputs.parse (text_values "run-input=")
+       handle HolbuildRunInputs.Error msg => WorkerInputs.reject_spec msg,
      staged = map bound_theory (text_values "stage="), targets = map bound_theory (text_values "target="),
      startup = startup, startup_loads = map startup_load (text_values "start-load="),
      check_cwd = check_cwd, run_text = run_text}
@@ -702,7 +704,7 @@ fun toolchain_theory_script holdir theory =
   end
   handle OS.SysErr _ => ""
 
-fun execute_run hol_phase check_cancelled hydrate root tc (spec : run_spec) log
+fun execute_run hol_phase check_cancelled hydrate remote root tc (spec : run_spec) log
     {output_dir, chain, token, record_usage, on_streams, on_outputs} =
   let
     val src = Base.in_root root ".holbuild/run-src"
@@ -712,10 +714,16 @@ fun execute_run hol_phase check_cancelled hydrate root tc (spec : run_spec) log
       case #check_cwd spec of
           SOME path => (Base.in_root root path, script)
         | NONE => (src, run_script_name)
+    val input_dir = Base.in_root root ".holbuild/run-inputs"
+    val keyed_inputs = ListPair.mapEq (fn (n, input) =>
+      {hash = HolbuildRunInputs.resolve check_cancelled remote input,
+       dst = Path.concat (input_dir, Int.toString n)})
+      (List.tabulate (length (#run_inputs spec), fn i => i + 1), #run_inputs spec)
+      handle HolbuildRunInputs.Error msg => raise WorkerInputs.action_failed (WorkerInputs.InputMissing []) msg
     val files =
       {hash = #sha256 (#script spec), dst = script} ::
       map (fn {path, sha256, ...} => {hash = sha256, dst = Path.concat (src, path)}) (#supports spec) @
-      map (fn {path, sha256, ...} => {hash = sha256, dst = Base.in_root root path}) (#context_scripts spec @ #inputs spec)
+      map (fn {path, sha256, ...} => {hash = sha256, dst = Base.in_root root path}) (#context_scripts spec @ #inputs spec) @ keyed_inputs
     val {libraries, deps, libs, orders} = #deps spec
     val deps = {libraries = libraries, libs = libs, orders = orders,
                 deps = deps @ (case (#context_theory spec, chain) of (SOME theory, []) => [theory] | _ => [])}
@@ -798,7 +806,8 @@ fun execute_run hol_phase check_cancelled hydrate root tc (spec : run_spec) log
        "HOLBUILD_RUN_CONTEXT_KEY=" ^ context_key,
        "HOLBUILD_RUN_SOURCE=" ^ source,
        "HOLBUILD_RUN_OUTPUT_DIR=" ^ output_dir,
-       "HOLBUILD_RUN_SCRATCH=" ^ scratch]
+       "HOLBUILD_RUN_SCRATCH=" ^ scratch] @
+      (if null keyed_inputs then [] else ["HOLBUILD_RUN_INPUT_DIR=" ^ input_dir])
     val argv =
       HolbuildToolchain.hol_subcommand_argv tc "run" @
       ["--noconfig", "--holstate", HolbuildToolchain.base_state tc, prelude, script_arg]
@@ -904,7 +913,16 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
       in set_stream_log (hash, Position.toString (FS.fileSize manifest)) end)
     fun on_outputs paths = publish_phase (fn () =>
       let
-        val outputs = map publish paths
+        val cache = HolbuildCache.cache_root ()
+        fun publish_output (name, path) =
+          let val output as (_, hash) = publish (name, path)
+          in
+            (case HolbuildCache.publish_blob cache {hash = hash, src = path} of
+                 HolbuildCacheBackend.Conflict msg => Base.warn ("could not keep run output " ^ hash ^ ": " ^ msg)
+               | _ => ());
+            output
+          end
+        val outputs = map publish_output paths
         val manifest =
           HolbuildTheoryCacheManifest.run_manifest_text
             {input_key = #run_key spec, parent = Option.map #key (#context_theory spec),
@@ -923,7 +941,7 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
                 (WorkerInputs.PublishFailure, "the remote cache holds different outputs for the run")
       end)
   in
-    execute_run hol_phase check_cancelled hydrate root tc spec log
+    execute_run hol_phase check_cancelled hydrate (SOME remote) root tc spec log
       {output_dir = Base.in_root root ".holbuild/run-output", chain = [], token = NONE,
        record_usage = record_usage, on_streams = on_streams, on_outputs = on_outputs}
   end
