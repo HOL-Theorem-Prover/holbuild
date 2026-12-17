@@ -132,10 +132,12 @@ with a private index, its files made read-only (directories stay writable, so
 `git/checkouts/.locks/<key>.lock`, so a checkout directory that exists is
 complete. Nothing writes into it: builds write to `.holbuild/packages`, and a
 dependency whose package (or a `from` shim in its tree) declares generators,
-which write into their package's sources, gets a private clone at
-`.holbuild/src/<package>` instead. A private clone already at the pinned commit
-is used as it is, so clones made before shared checkouts stay until the pin
-changes. When the shared checkout cannot be made, holbuild warns and clones.
+which write into their package's sources, gets a writable copy at
+`.holbuild/src/<package>` instead. Holbuild copies the shared tree under its
+usage lease, including in offline mode. The copy's pinned revision is recorded
+beside its project lock. Existing private copies and Git clones are reused
+at their pinned revision. When the shared checkout is unavailable, creating
+a private checkout falls back to the online clone path.
 Every process that uses a shared checkout holds a shared usage lease,
 `git/checkouts/.locks/<key>.usage`, until it exits, and rewrites its
 `<key>.last-used` marker; cache GC removes checkouts unused for the retention

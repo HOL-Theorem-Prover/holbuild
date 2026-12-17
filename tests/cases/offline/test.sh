@@ -198,6 +198,64 @@ require_grep 'cache hit' "$tmpdir/reuse"
 no_requests
 unset HOLBUILD_REMOTE_CACHE_URL HOLBUILD_REMOTE_CACHE_CURL_CONFIG HOLBUILD_TEST_LIBCURL
 
+# A fresh project can build a generator dependency with just its cached tree.
+mkdir -p "$tmpdir/dep/src"
+cat >> "$tmpdir/dep/holproject.toml" <<'TOML'
+
+[[generate]]
+name = "generate-theory"
+command = ["./generate.sh"]
+inputs = ["theory.sml.in"]
+outputs = ["src/GeneratedScript.sml"]
+TOML
+cat > "$tmpdir/dep/generate.sh" <<'SH'
+#!/bin/sh
+set -eu
+cat theory-input > src/GeneratedScript.sml
+SH
+chmod +x "$tmpdir/dep/generate.sh"
+cat > "$tmpdir/dep/theory.sml.in" <<'SML'
+Theory Generated
+Ancestors bool
+Theorem generated:
+  T
+Proof
+  simp[]
+QED
+SML
+ln -s theory.sml.in "$tmpdir/dep/theory-input"
+printf '(* Source before generation. *)\n' > "$tmpdir/dep/src/GeneratedScript.sml"
+git -C "$tmpdir/dep" add .
+git -C "$tmpdir/dep" commit -qm generator
+gen_rev=$(git -C "$tmpdir/dep" rev-parse HEAD)
+dep_key=$(printf %s "$tmpdir/dep" | sha1sum | cut -d' ' -f1)
+gen_checkout=$HOLBUILD_CACHE/git/checkouts/$dep_key-$gen_rev-v2
+write_manifest "$gen_rev"
+"$HOLBUILD_BIN" context > "$tmpdir/gen-seed"
+require_file "$gen_checkout/src/GeneratedScript.sml"
+mv "$tmpdir/dep" "$tmpdir/removed-origin"
+mv "$HOLBUILD_CACHE/git/remotes/$dep_key.git" "$tmpdir/removed-mirror"
+
+mkdir "$tmpdir/fresh"
+cp holproject.toml "$tmpdir/fresh/"
+cd "$tmpdir/fresh"
+mkdir src
+run_intercepted --offline build GeneratedTheory > "$tmpdir/generated-build" 2>&1 ||
+  { cat "$tmpdir/generated-build" >&2; exit 1; }
+private=$PWD/.holbuild/src/dep
+[[ -d $private && ! -L $private && ! -e $private/.git ]]
+cmp "$gen_checkout/theory.sml.in" "$private/src/GeneratedScript.sml"
+cmp "$tmpdir/removed-origin/src/GeneratedScript.sml" "$gen_checkout/src/GeneratedScript.sml"
+[[ -z $(find "$gen_checkout/src/GeneratedScript.sml" -perm -u=w) ]]
+run_intercepted --offline context > "$tmpdir/generated-context"
+grep -Fx "package-source-root: dep $private" "$tmpdir/generated-context"
+grep -Fx "package-cache-checkout: dep $gen_checkout" "$tmpdir/generated-context"
+mv "$gen_checkout" "$tmpdir/removed-checkout"
+run_intercepted --offline context > "$tmpdir/reused-context"
+cmp "$tmpdir/generated-context" "$tmpdir/reused-context"
+cmp "$tmpdir/removed-checkout/theory.sml.in" "$private/src/GeneratedScript.sml"
+no_requests
+
 # The online control fetches the same missing commit tested offline.
 mkdir "$tmpdir/promisor-origin"
 printf 'payload\n' > "$tmpdir/promisor-origin/file"

@@ -620,7 +620,7 @@ fun checkout_dependency (project : t) (dep as Dependency {source, ...}) =
 
 (* Generators write their outputs into their package's sources, which a shared
    checkout keeps read-only, so the checkout holding a package that declares
-   any is replaced by a private clone at the same path. *)
+   any is replaced by a private checkout at the same path. *)
 fun dependency_project_with resolution project dep =
   let
     val _ = materialize_dependency true project dep
@@ -804,6 +804,19 @@ fun describe_with resolution (project : t) =
          overrides, local_build_excludes, local_build_exclude_globs, local_build_jobs, build_tactic_timeout, run_heap, run_loads, heaps, action_policies, generators, ...} = project
     fun opt label value =
       case value of NONE => () | SOME s => print (label ^ s ^ "\n")
+    fun describe_checkout name provenance =
+      let
+        open HolbuildPackageProvenance
+        fun show git rev =
+          print ("package-cache-checkout: " ^ name ^ " " ^
+                 HolbuildGitCache.checkout_path {git = git, rev = rev} ^ "\n")
+      in
+        case (snapshot provenance, retrieval provenance) of
+            (GitSnapshot {rev, ...}, DeclaredGitRetrieval {git}) => show git rev
+          | (GitSnapshot {rev, ...}, AlternateGitRetrieval {retrieval_git, ...}) =>
+              show retrieval_git rev
+          | _ => ()
+      end
     fun describe_package (package as Package {name, root, manifest, artifact_root,
                                               provenance, ...}) =
       (print ("package: " ^ name ^ " [root=" ^ root ^ ", manifest=" ^ manifest ^
@@ -820,6 +833,7 @@ fun describe_with resolution (project : t) =
               HolbuildPackageProvenance.retrieval_description (#retrieval provenance) ^ "\n");
        print ("package-source-root: " ^ name ^ " " ^
               HolbuildPackageProvenance.source_root provenance ^ "\n");
+       describe_checkout name provenance;
        print ("package-root: " ^ name ^ " " ^ root ^ "\n"))
     fun describe_group group =
       print ("group: " ^ group_name group ^
