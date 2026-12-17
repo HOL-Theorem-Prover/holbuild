@@ -1694,7 +1694,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               Option.app (fn ctx => Shared.shared_heap_line "publish" (#theory ctx) (#heap_key ctx)
                            (verdict ^ " checkpoints=" ^ Int.toString (!Actions.published_checkpoints))) shared
             fun publish_checkpoints ctx failed mode =
-              Shared.publish_shared_checkpoints acquire_record remote ctx restored (captured_missing ()) failed
+              Shared.publish_shared_checkpoints (fn () => !cancelled) acquire_record remote ctx restored (captured_missing ()) failed
                 (if marked_check_only then Shared.PublishStandalone else mode)
             fun publish_shared failed mode =
               ((if not (!HolbuildActionSandbox.child_completed) then publish_line "unvalidated"
