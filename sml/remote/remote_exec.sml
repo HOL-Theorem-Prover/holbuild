@@ -661,36 +661,45 @@ fun cancel_within max_time_seconds url batch_id =
 
 val cancel = cancel_within request_max_time_seconds
 
-(* The logs of an ended batch's cancelled actions.  A worker can finish one
-   after the batch failed: the coordinator leaves it cancelled, with any
-   earlier attempt's failure, and stores its log as its result comes, after
-   the batch's event stream ended.  An ended batch's stream replays each
-   action's last state.  A failure only warns, as the logs are a
-   diagnostic. *)
-fun late_logs url batch_id =
+(* The action lines of an ended batch's event stream, which replays each
+   action's last state.  A failed or slow read only warns, as callers use
+   them for diagnostics. *)
+fun replayed_actions {max_time_seconds, what} url batch_id =
   let
     val result =
       HolbuildSpawn.run
         {program = "curl",
          args = curl_args (endpoint url ("/v1/batches/" ^ batch_id ^ "/events"))
-                  ["--max-time", Int.toString request_max_time_seconds, "-w", "\n%{http_code}"],
+                  ["--max-time", Int.toString max_time_seconds, "-w", "\n%{http_code}"],
          stderr = HolbuildSpawn.Merge}
     val (lines, status) = split_status (#output result)
+  in
+    (* curl gives up a stream cut off at max_time with the status it began with. *)
+    if HolbuildSpawn.succeeded result andalso status >= 200 andalso status < 300 then
+      List.filter (fn line => json_string_field "type" line = SOME "action") lines
+    else
+      (HolbuildStatus.message_stderr
+         ("holbuild: warning: could not read the " ^ what ^ " of remote batch " ^ batch_id ^
+          (if status = 0 then "" else " (HTTP " ^ Int.toString status ^ ")") ^
+          (case lines of [] => "" | _ => ": " ^ String.concatWith " " lines) ^ "\n");
+       [])
+  end
+
+(* The logs of an ended batch's cancelled actions.  A worker can finish one
+   after the batch failed: the coordinator leaves it cancelled, with any
+   earlier attempt's failure, and stores its log as its result comes, after
+   the batch's event stream ended. *)
+fun late_logs url batch_id =
+  let
     fun late line =
-      if json_string_field "type" line = SOME "action" andalso json_string_field "state" line = SOME "cancelled"
-      then
+      if json_string_field "state" line = SOME "cancelled" then
         case (json_string_field "input_key" line, json_string_field "log_sha256" line) of
             (SOME key, SOME sha) => SOME (key, sha)
           | _ => NONE
       else NONE
   in
-    if status >= 200 andalso status < 300 then List.mapPartial late lines
-    else
-      (HolbuildStatus.message_stderr
-         ("holbuild: warning: could not read the logs of remote batch " ^ batch_id ^
-          (if status = 0 then "" else " (HTTP " ^ Int.toString status ^ ")") ^
-          (case lines of [] => "" | _ => ": " ^ String.concatWith " " lines) ^ "\n");
-       [])
+    List.mapPartial late
+      (replayed_actions {max_time_seconds = request_max_time_seconds, what = "logs"} url batch_id)
   end
 
 (* The batch a build is following and would cancel if it stopped following
@@ -711,6 +720,7 @@ fun unregister () = followed := NONE
 
 (* Whoever interrupts a build may kill it soon after, so this waits briefly. *)
 val interrupt_cancel_seconds = 5
+val interrupt_status_seconds = 2
 
 (* With HOLBUILD_KEEP_BATCH_ON_INTERRUPT=1 an interrupt leaves the batch
    running, so a caller that stops the build at a time limit keeps what the
@@ -727,8 +737,11 @@ fun cancel_followed () =
            HolbuildStatus.message_stderr
              ("holbuild: left remote batch " ^ batch_id ^ " running; reattach with --attach " ^
               batch_id ^ "\n")
-         else if cancel_within interrupt_cancel_seconds url batch_id
-         then HolbuildStatus.message_stderr ("holbuild: cancelled remote batch " ^ batch_id ^ "\n")
+         else if cancel_within interrupt_cancel_seconds url batch_id then
+           (HolbuildStatus.message_stderr ("holbuild: cancelled remote batch " ^ batch_id ^ "\n");
+            (* The followed stream may not have delivered where the stopped runs started yet. *)
+            app (fn line => !command_action (batch_id, line))
+              (replayed_actions {max_time_seconds = interrupt_status_seconds, what = "dependency heaps"} url batch_id))
          else ())
 
 end

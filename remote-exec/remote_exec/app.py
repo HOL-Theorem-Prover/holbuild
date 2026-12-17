@@ -47,7 +47,7 @@ from remote_exec.coordinator import (
     ResultMismatch,
     Settings,
 )
-from remote_exec.formats import MAX_PG_INT, Batch, FormatError, WorkerKind, parse_batch, parse_result
+from remote_exec.formats import MAX_PG_INT, Batch, DepsHeapReport, FormatError, WorkerKind, parse_batch, parse_result
 
 logger = logging.getLogger(__name__)
 # Under uvicorn's own logger, which uvicorn sends to stderr at INFO; this module's would show only warnings.
@@ -83,6 +83,7 @@ class ClaimRequest(WorkerRequest):
 class HeartbeatRequest(BaseModel):
     host: HostReport | None = None
     draining: bool = False
+    deps_heap: DepsHeapReport | None = None
 
 
 class PublishedRequest(BaseModel):
@@ -494,6 +495,7 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
             coordinator.report_host(body.host)
         return await coordinator.heartbeat(
             attempt_token, arrived, draining=body is not None and body.draining, call_work=call_work,
+            deps_heap=None if body is None else body.deps_heap,
         )
 
     @app.post("/v1/work/{attempt_token}/heartbeat", dependencies=worker)

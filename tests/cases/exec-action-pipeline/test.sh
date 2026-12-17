@@ -335,6 +335,8 @@ memory_action plain-oom plain-oom
 expect plain-oom 2 status=failed failure=memory memory-cause=kernel-oom
 require_grep '^phase-ms=.*fallback:1,fallbackmemory:1\(,\|$\)' "$tmpdir/plain-oom.result"
 require_no_grep '^peak-rss-mb=' "$tmpdir/plain-oom.result"
+# The fallback relaunches report again; the newest names the run the result describes.
+require_grep "^[2-9] $(sed -n 's/^deps-heap=//p' "$tmpdir/plain-oom.result")\$" "$tmpdir/plain-oom.result.deps-heap"
 require_grep 'plain proof failed' "$tmpdir/remote/cas/$(result_log_hash "$tmpdir/plain-oom.result")"
 require_no_file "$tmpdir/remote/ac/$(exec_action_cache_key "$key_M")"
 

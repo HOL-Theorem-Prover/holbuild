@@ -35,6 +35,17 @@ val _ = observe (result "done" 0 2000 "");
 val _ = assert (length (entries "result") = 2 andalso length (entries "attempt") = 1)
   "lost observed executions when the coordinator reused its counter";
 
+(* Each lease's run has its own deps_heap: a refunded attempt's next lease starts unknown, and a cancel's
+   line fills in the run it stopped. *)
+val _ = reset ();
+fun claimed at heap = ",\"last_claimed_at\":\"" ^ at ^ "\"" ^ heap;
+fun attempt_heaps () = map (HolbuildRemoteExec.json_string_field "deps_heap") (entries "attempt");
+val _ = observe (event "running" 1 (claimed "t1" ",\"deps_heap\":\"cold\""));
+val _ = observe (event "running" 1 (claimed "t2" ""));
+val _ = assert (attempt_heaps () = [SOME "cold", SOME "unknown"]) "gave a new lease the previous run's deps_heap";
+val _ = observe (event "cancelled" 1 (claimed "t2" ",\"deps_heap\":\"remote\""));
+val _ = assert (attempt_heaps () = [SOME "cold", SOME "remote"]) "missed where a cancelled run started";
+
 (* Lease expiry has no result; retain the marker whether or not a retry's running state was polled. *)
 val _ = reset ();
 val _ = List.app observe [event "running" 1 "", event "waiting" 1 "", event "done" 2 ""];

@@ -1161,6 +1161,8 @@ require_grep 'shared-heap lookup .* result=wait-hit$' "$tmpdir/cold-sibling.log"
 require_grep 'shared-heap publish .* result=restored ' "$tmpdir/cold-sibling.log"
 require_grep '^deps-heap=remote$' "$tmpdir/cold-sibling.result"
 require_grep '^deps-heap=cold$' "$tmpdir/cold-pass.result"
+require_grep '^1 remote$' "$tmpdir/cold-sibling.result.deps-heap"
+require_grep '^1 cold$' "$tmpdir/cold-pass.result.deps-heap"
 [[ $tmpdir/remote/ac/$(exec_action_cache_key "$(sed -n 's/^heap-key=//p' "$tmpdir/cold-sibling.result")") == "$heap_entry" ]] ||
   { echo "cold-sibling's result names another heap" >&2; cat "$tmpdir/cold-sibling.result" >&2; exit 1; }
 

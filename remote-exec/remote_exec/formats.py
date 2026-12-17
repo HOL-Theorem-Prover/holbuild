@@ -4,13 +4,14 @@ import graphlib
 import hashlib
 import re
 from dataclasses import dataclass, field
-from typing import Literal, cast
+from typing import Literal, cast, get_args
 
 from remote_exec.memory_shadow import StartMemory
 
 __all__ = [
     "AheadParent",
     "Batch",
+    "DepsHeapReport",
     "DISK_FLOOR",
     "FormatError",
     "InlineBlob",
@@ -24,11 +25,14 @@ __all__ = [
     "SHA256",
     "WorkerKind",
     "parse_batch",
+    "parse_deps_heap_report",
     "parse_result",
     "sanitize_detail",
 ]
 
 WorkerKind = Literal["ordinary", "check"]
+# Where the HOL run an action last started got its dependencies.
+DepsHeap = Literal["remote", "staged", "local", "cold", "unknown"]
 
 SHA256 = re.compile(r"[0-9a-f]{64}")
 INLINE_MAX_BYTES = 64 * 1024
@@ -37,7 +41,7 @@ INLINE_MAX_BLOBS = 4
 _INLINE_HEX = re.compile(rf"(?:[0-9a-f]{{2}}){{0,{INLINE_MAX_BYTES}}}")
 THEORY = re.compile(r"[^\s:]+:\S+")
 PHASE = re.compile(r"[a-z]+")
-DEPS_HEAP = re.compile(r"remote|staged|local|cold|unknown")
+DEPS_HEAP = re.compile("|".join(get_args(DepsHeap)))
 MEMORY_CAUSE = re.compile(r"[a-z][a-z-]{0,31}")
 DETAIL_MAX = 500
 MAX_HOST_RANK = 1000
@@ -84,6 +88,14 @@ FINAL_FAILURES = frozenset({"proof", "tactic-timeout", "script", "timeout"})
 
 class FormatError(ValueError):
     """A batch or result record that doesn't follow holbuild's format."""
+
+
+@dataclass(frozen=True)
+class DepsHeapReport:
+    """exec-action's ``<result>.deps-heap``: its ``seq``-th HOL child launch started from ``value``."""
+
+    seq: int
+    value: DepsHeap
 
 
 @dataclass(frozen=True)
@@ -191,6 +203,14 @@ def _expect(pattern: re.Pattern[str], value: str, what: str) -> str:
     if not pattern.fullmatch(value):
         raise FormatError(f"bad {what}: {value!r}")
     return value
+
+
+def parse_deps_heap_report(text: str) -> DepsHeapReport:
+    match text.split():
+        case [seq, value] if seq.isdigit() and DEPS_HEAP.fullmatch(value):
+            return DepsHeapReport(int(seq), cast(DepsHeap, value))
+        case _:
+            raise FormatError(f"bad deps-heap report: {text!r}")
 
 
 def _record_lines(text: str, header: str) -> list[str]:

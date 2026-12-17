@@ -49,7 +49,9 @@ fails having written what it found missing to `missing` (which is removed), as
 comma-separated, the batch fails for resubmission naming them, as the coordinator does, and its
 final events are recorded as STATE/<id>.events for a later read.  Otherwise
 the cancel answers that it cancelled the batch.  `cancel-gate` holds the
-cancel reply until the test removes it, for up to 5 seconds.  Every request is logged to
+cancel reply until the test removes it, for up to 5 seconds.  `deps-heap`, holding a value, makes a cancel
+record the batch's events for a later read as every action cancelled with that deps_heap, as the
+coordinator keeps where a stopped attempt's run started.  Every request is logged to
 STATE/requests.log, with its User-Agent to STATE/agents.log, with its client port to
 STATE/connections.log, and each POST
 /v1/batches's Holbuild-Batch-Id header to STATE/submitted-ids, its Holbuild-Checkout header to
@@ -135,6 +137,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.answer(200, {"state": "done"})
         if (state / "down").exists():
             return self.answer(503, {"detail": "restarting"})
+        deps_heap = state / "deps-heap"
+        if deps_heap.exists():
+            batch_id = self.path.split("/")[3]
+            batch = (state / f"{batch_id}.batch").read_text()
+            events = [
+                {"type": "action", "input_key": fields[1], "theory": fields[4], "state": "cancelled", "tier": "standard",
+                 "attempts": 1, "last_failure": None, "log_sha256": None, "deps_heap": deps_heap.read_text().strip()}
+                for fields in (line.split() for line in batch.splitlines() if line.startswith("action "))
+            ] + [{"type": "batch", "state": "cancelled", "failure": None}]
+            (state / f"{batch_id}.events").write_text("".join(json.dumps(event) + "\n" for event in events))
         return self.answer(200, {"state": "cancelled"})
 
     def do_POST(self):

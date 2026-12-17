@@ -193,6 +193,7 @@ expect never 3 "status=failed" "failure=ahead-abandoned"
 require_grep 'did not arrive in time' "$tmpdir/never.log"
 # Its child had launched, loading its dependencies itself.
 require_grep '^deps-heap=cold$' "$tmpdir/never.result"
+require_grep '^1 cold$' "$tmpdir/never.result.deps-heap"
 
 # A late parent's source, which only loading ahead fetches, missing from the
 # cache gives the run up rather than reporting a missing input.

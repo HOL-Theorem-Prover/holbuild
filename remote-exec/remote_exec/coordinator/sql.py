@@ -677,7 +677,7 @@ UPDATE actions SET
     log_sha256 = CASE WHEN CAST(:failed AS boolean) THEN COALESCE(:log, log_sha256) ELSE :log END,
     last_failure = :failure, failure_detail = :detail,
     timings = CAST(CAST(:timings AS text) AS jsonb), finished_at = now(), display_log = :log_inline,
-    display_timings = (coalesce(display_timings, '{}'::jsonb) - 'deps_heap' - 'heap_key') || jsonb_strip_nulls(
+    display_timings = (coalesce(display_timings, '{}'::jsonb) - 'heap_key') || jsonb_strip_nulls(
         jsonb_build_object('deps_heap', CAST(:deps_heap AS text), 'heap_key', CAST(:heap_key AS text)))
 WHERE batch_id = :batch_id AND input_key = :input_key
 """)
@@ -688,7 +688,7 @@ UPDATE actions SET log_sha256 = COALESCE(:log, log_sha256),
     timings = CASE WHEN state = 'cancelled' THEN CAST(CAST(:timings AS text) AS jsonb) ELSE timings END,
     display_timings = CASE WHEN state = 'cancelled' THEN
         (coalesce(CASE WHEN :log IS NULL THEN display_timings ELSE display_timings - 'proof_attempt' END, '{}'::jsonb)
-            - 'deps_heap' - 'heap_key')
+            - 'heap_key')
         || jsonb_strip_nulls(jsonb_build_object('deps_heap', CAST(:deps_heap AS text), 'heap_key', CAST(:heap_key AS text)))
         WHEN :log IS NULL THEN display_timings ELSE display_timings - 'proof_attempt' END
 WHERE batch_id = :batch_id AND input_key = :input_key AND spec_sha256 = :spec

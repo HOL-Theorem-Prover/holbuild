@@ -11,7 +11,7 @@ from typing import NoReturn
 
 import pytest
 
-from remote_exec.formats import DISK_FLOOR, parse_result
+from remote_exec.formats import DISK_FLOOR, DepsHeapReport, parse_result
 from remote_exec.worker import runner
 from remote_exec.worker import telemetry as telemetry_module
 from remote_exec.worker.client import Coordinator
@@ -64,7 +64,7 @@ class FlakyCoordinator:
         self.alive = alive
         self.beats: list[float] = []
 
-    def heartbeat(self, token: str, *, draining: bool) -> bool:
+    def heartbeat(self, token: str, *, draining: bool, deps_heap: DepsHeapReport | None = None) -> bool:
         self.beats.append(time.monotonic())
         if len(self.beats) <= self.errors:
             raise OSError("unreachable")
@@ -123,7 +123,7 @@ class ScriptedCoordinator(FlakyCoordinator):
         super().__init__(errors=0)
         self.failures = failures
 
-    def heartbeat(self, token: str, *, draining: bool) -> bool:
+    def heartbeat(self, token: str, *, draining: bool, deps_heap: DepsHeapReport | None = None) -> bool:
         self.beats.append(time.monotonic())
         if len(self.beats) <= len(self.failures) and self.failures[len(self.beats) - 1]:
             raise OSError("unreachable")
@@ -158,7 +158,7 @@ class StuckCoordinator:
         self.drain = Drain()
         self.release = threading.Event()
 
-    def heartbeat(self, token: str, *, draining: bool) -> bool:
+    def heartbeat(self, token: str, *, draining: bool, deps_heap: DepsHeapReport | None = None) -> bool:
         self.release.wait()
         return True
 

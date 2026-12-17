@@ -3885,6 +3885,99 @@ async def test_a_result_sets_the_deps_heap_and_heap_key_and_a_new_lease_clears_t
     assert [(e["deps_heap"], e["heap_key"]) for e in events if e["type"] == "action"] == [("cold", None)]
 
 
+async def report_deps_heap(http: httpx.AsyncClient, token: str, seq: int, value: str) -> int:
+    body = {"deps_heap": {"seq": seq, "value": value}}
+    return (await http.post(f"/v1/work/{token}/heartbeat", headers=WORKER, json=body)).status_code
+
+
+async def test_a_heartbeat_sets_the_running_actions_deps_heap_unless_a_later_launch_already_did(
+    http: httpx.AsyncClient,
+) -> None:
+    batch_id = await submit(http, ["a", "b"])
+    first = await claim_named(http, "a")
+    await claim_named(http, "b")
+
+    async def deps_heaps() -> dict[str, str | None]:
+        return {a["theory"]: a["deps_heap"] for a in (await batch(http, batch_id))["actions"]}
+
+    assert await report_deps_heap(http, first, 2, "remote") == 200
+    assert await report_deps_heap(http, first, 1, "cold") == 200
+    assert await deps_heaps() == {"pkg:a": "remote", "pkg:b": None}
+
+    # A completion without a deps-heap line, as the worker's own records for a killed run are, keeps the report.
+    assert (await complete(http, first, result("a", "failed", "publish"))).status_code == 200
+    assert await deps_heaps() == {"pkg:a": "remote", "pkg:b": None}
+    second = await claim_named(http, "a")
+    assert await report_deps_heap(http, first, 3, "local") == 409
+    assert await deps_heaps() == {"pkg:a": None, "pkg:b": None}
+    assert await report_deps_heap(http, second, 1, "cold") == 200
+    assert await deps_heaps() == {"pkg:a": "cold", "pkg:b": None}
+
+
+async def test_a_heartbeats_deps_heap_waits_for_an_action_a_cancel_holds_without_holding_its_lease(
+    http: httpx.AsyncClient, remote_exec_engine: Any
+) -> None:
+    batch_id = await submit(http, ["a"])
+    token = await claim_named(http, "a")
+    waiting = sa.text(
+        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'"
+    )
+    async with remote_exec_engine.connect() as cancel, remote_exec_engine.connect() as probe:
+        # A cancel's order: the batch's actions, then their leases.
+        transaction = await cancel.begin()
+        await cancel.execute(sa.text("UPDATE actions SET state = state WHERE batch_id = :id"), {"id": UUID(batch_id)})
+        beat = asyncio.create_task(report_deps_heap(http, token, 1, "cold"))
+        async with asyncio.timeout(5):
+            while not await probe.scalar(waiting):
+                await probe.rollback()  # a transaction keeps its first snapshot of pg_stat_activity
+                await asyncio.sleep(0.01)
+        await cancel.execute(
+            sa.text("UPDATE leases SET expires_at = expires_at WHERE attempt_token = :token"), {"token": UUID(token)}
+        )
+        await transaction.commit()
+    assert await asyncio.wait_for(beat, 5) == 200
+    assert (await batch(http, batch_id))["actions"][0]["deps_heap"] == "cold"
+
+
+async def test_a_heartbeats_deps_heap_reaches_the_batchs_event_stream_at_once(
+    coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = coordinator.settings.model_copy(update={"events_fallback_seconds": 60.0})
+    reads = 0
+    changes = coordinator.changes
+
+    async def counted(batch: UUID, since: int, held: Any = ()) -> Any:
+        nonlocal reads
+        reads += 1
+        return await changes(batch, since, held)
+
+    monkeypatch.setattr(coordinator, "changes", counted)
+    async with httpx.AsyncClient(
+        transport=Settled(create_app(coordinator, settings), coordinator), base_url="http://coordinator.test"
+    ) as http:
+        batch_id = await submit(http, ["a"])
+        token = await claim_named(http, "a")
+
+        async def follow() -> list[dict[str, Any]]:
+            async with http.stream("GET", f"/v1/batches/{batch_id}/events", headers=CLIENT) as response:
+                return [json.loads(line) async for line in response.aiter_lines() if line]
+
+        stream = asyncio.create_task(follow())
+        async with asyncio.timeout(5):
+            while reads < 2:  # the full read, then the one that covers a write before the stream began watching
+                await asyncio.sleep(0.01)
+        assert await report_deps_heap(http, token, 1, "cold") == 200
+        async with asyncio.timeout(5):
+            while reads < 3:  # without the wake, the next read would wait for the 60 s fallback
+                await asyncio.sleep(0.01)
+        await http.post(f"/v1/batches/{batch_id}/cancel", headers=CLIENT)
+        events = await asyncio.wait_for(stream, 5)
+
+    assert [(e["state"], e["deps_heap"]) for e in events if e["type"] == "action"] == [
+        ("running", None), ("running", "cold"), ("cancelled", "cold"),
+    ]
+
+
 async def test_a_revoked_result_keeps_its_timings_and_deps_heap_only_for_a_cancelled_action(
     http: httpx.AsyncClient, remote_exec_engine: Any
 ) -> None:

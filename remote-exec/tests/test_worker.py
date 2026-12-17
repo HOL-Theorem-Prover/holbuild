@@ -135,6 +135,11 @@ while [ "$#" -gt 0 ]; do
     fi
     while [ ! -e "$HOLBUILD_FAKE_OUTLINE_FINISH" ]; do sleep 0.05; done
   fi
+  if [ "$1" = --result ] && [ -n "$HOLBUILD_FAKE_DEPS_HEAP" ]; then
+    echo "$HOLBUILD_FAKE_DEPS_HEAP" > "$2.deps-heap.tmp"
+    mv "$2.deps-heap.tmp" "$2.deps-heap"
+    while [ ! -e "$HOLBUILD_FAKE_DEPS_HEAP_GATE" ]; do sleep 0.05; done
+  fi
   # HOLBUILD_FAKE_RENAME_AFTER: write the result's temporary file that many seconds before renaming it
   if [ "$1" = --result ]; then
     printf '%s' "${{HOLBUILD_FAKE_RECORD:-{RECORD}}}" > "$2.tmp"
@@ -1023,6 +1028,31 @@ def test_worker_delivers_outline_reports_while_the_lease_holds(
     assert posts == ["outlined", *["outline-withdrawn"] * len(withdrawal_statuses), "complete"], (
         tmp_path / "worker.log"
     ).read_text()
+
+
+def test_worker_sends_a_new_deps_heap_report_on_a_heartbeat_at_once(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stage_release(tmp_path, server, "1.2.3")
+    server.next_claim = replace(claim(), lease_s=30)
+    gate = tmp_path / "gate"
+    monkeypatch.setenv("HOLBUILD_FAKE_DEPS_HEAP", "1 cold")
+    monkeypatch.setenv("HOLBUILD_FAKE_DEPS_HEAP_GATE", str(gate))
+    reported = {"host": None, "draining": False, "deps_heap": {"seq": 1, "value": "cold"}}
+    with running_worker(tmp_path, server, "0") as process:
+        deadline = time.monotonic() + 8  # renewals come every lease_s / 3
+        while time.monotonic() < deadline and not any(
+            {**beat, "host": None} == reported for beat in server.heartbeats
+        ):
+            time.sleep(0.05)
+        gate.touch()
+        deadline = time.monotonic() + 10
+        while not server.completed and time.monotonic() < deadline:
+            time.sleep(0.05)
+        process.send_signal(signal.SIGTERM)
+        assert process.wait(timeout=10) == 0, (tmp_path / "worker.log").read_text()
+    assert any({**beat, "host": None} == reported for beat in server.heartbeats), (tmp_path / "worker.log").read_text()
+    assert server.completed == [RECORD]
 
 
 @pytest.mark.parametrize("blocked_event", ["outlined", "outline-withdrawn"])
