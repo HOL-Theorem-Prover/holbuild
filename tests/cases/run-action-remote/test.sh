@@ -716,3 +716,11 @@ cmp "$out/HOL/boolTheory/combined" <(printf threetwo)
 combine reversed "$two" "$one:piece" --remote-exec "$coordinator"
 [[ $(line reversed HOL:boolTheory done) != "$combined" ]]
 cmp "$out/HOL/boolTheory/combined" <(printf twoone)
+
+script local-failure.sml local-failure
+run local-failure 0 --script "$runner/local-failure.sml" rr:ATheory rr:CTheory
+line local-failure rr:ATheory 'failed script' > /dev/null
+line local-failure rr:CTheory done > /dev/null
+run_action local-stream-failure 0 --streams --script "$runner/local-failure.sml" rr:ATheory hol:bool
+line local-stream-failure rr:ATheory 'failed script' > /dev/null
+line local-stream-failure HOL:boolTheory done > /dev/null

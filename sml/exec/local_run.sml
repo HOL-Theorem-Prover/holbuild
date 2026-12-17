@@ -12,7 +12,8 @@ structure HolbuildLocalRun : sig
     {dir : string, held : string list, fetch_only : bool, write_fetched : bool,
      expect_hit : bool, report_log : bool} ->
     (string -> string) -> HolbuildBuildExecRemoteClient.run ->
-    (unit -> {text : string, files : string list}) -> string * int
+    (unit -> {text : string, files : string list}) ->
+    string * HolbuildBuildExecWorkerInputs.action_failure option
 end =
 struct
 
@@ -41,6 +42,7 @@ fun run check token with_chain tc (request : Client.run_request)
     val cache = Cache.cache_root ()
     val {outputs, streams, ...} = request
     val output_path = Client.run_output_dir dir name
+    fun with_outputs install = Client.with_run_outputs (fn _ => fn finish => (check (); finish ())) dir run install
     fun publish (spec : Runner.run_spec) files =
       let
         fun output (name, path) =
@@ -93,40 +95,51 @@ fun run check token with_chain tc (request : Client.run_request)
              record_usage = fn _ => (), on_streams = on_streams, on_outputs = on_outputs}
         fun start () =
           (with_chain launch;
-           SOME ("done", 0))
+           SOME ("done", NONE))
           handle e as Inputs.ActionFailed (failure, _) =>
-            if !wrote_streams then SOME ("failed", Inputs.failure_exit_code failure)
-            else (if report_log andalso HolbuildBuildExecCheckpointStorage.file_exists log
-                  then HolbuildStatus.message_stderr (Base.read_text log) else ();
-                  raise e)
+            let
+              val has_log = report_log andalso HolbuildBuildExecCheckpointStorage.file_exists log
+              val _ = if has_log andalso not (!wrote_streams) then
+                        HolbuildStatus.message_stderr (Base.read_text log) else ()
+            in
+              if !wrote_streams then SOME ("failed", SOME failure)
+              else if report_log andalso Inputs.failure_exit_code failure = 1 then
+                (if has_log then Base.copy_binary log (Path.concat (output_dir, "LOG")) else ();
+                 SOME ("failed", SOME failure))
+              else raise e
+            end
       in
         (start () before cleanup ()) handle e => (cleanup (); raise e)
       end
     fun perform_run () =
-      if List.exists (fn key => key = run_key) held then ("held", 0)
+      if List.exists (fn key => key = run_key) held then ("held", NONE)
       else
         let
           fun use_cache files =
             if fetch_only andalso not write_fetched then List.all (Cache.verify_blob cache o #2) files
-            else isSome (Client.with_run_outputs dir run (fn tmp =>
+            else isSome (with_outputs (fn tmp =>
               if List.all (fn (file, hash) => Cache.fetch_blob cache {hash = hash, dst = Path.concat (tmp, file)} =
                                              HolbuildCacheBackend.Hit) files
               then (check (); SOME ()) else NONE))
           fun perform () =
-            if streams then (Base.remove_tree output_path; valOf (Client.with_run_outputs dir run execute))
+            if streams then (Base.remove_tree output_path; valOf (with_outputs execute))
             else
               let val entry = Client.run_entry (Cache.get_action cache) run_key outputs
               in
-                if Option.getOpt (Option.map (use_cache o #2) entry, false) then ("cached", 0)
-                else if fetch_only then ("missing", 0)
+                if Option.getOpt (Option.map (use_cache o #2) entry, false) then ("cached", NONE)
+                else if fetch_only then ("missing", NONE)
                 else if expect_hit then
                   raise Inputs.action_failed (Inputs.InputMissing ["run " ^ run_key])
                     "run_ready reported a hit without readable cached outputs"
-                else valOf (Client.with_run_outputs dir run execute)
+                else valOf (with_outputs execute)
               end
+          fun locked () =
+            if fetch_only then perform ()
+            else HolbuildRunInputs.with_lock check run_key (fn () => (check (); perform ()))
         in
-          if fetch_only then perform ()
-          else HolbuildRunInputs.with_lock check run_key (fn () => (check (); perform ()))
+          if fetch_only andalso not write_fetched then perform ()
+          (* A producer using this destination must hold its context before its run key. *)
+          else Client.with_run_output_lock check output_path (fn () => (check (); locked ()))
         end
   in perform_run () end
 

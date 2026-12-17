@@ -31,6 +31,7 @@ from helpers import (
     WORKER,
     WORKER_TOKEN,
     Point,
+    ac_key,
     batch,
     batch_text,
     blocked_by,
@@ -165,6 +166,64 @@ async def test_an_inflight_run_is_joined_by_another_submit_a_run_and_a_call(http
     assert call.json()["call_id"] == call_id
     assert f"data={digest} data.bin" in call.json()["request"].splitlines()
     assert await start_call(http, request) == call_id
+
+
+async def test_cancelled_producer_hands_off_to_one_follower(http, point, cache) -> None:
+    params = {"class": "run", "join": "true"}
+    leader = await submit(http, ["producer"], **params)
+    first = await claim(http)
+    assert first is not None and first["batch_id"] == leader
+    followers = [await submit(http, ["producer"], **params) for _ in range(2)]
+    call_id = await start_call(http, point.request("handoff") + f"producer-data={input_key('producer')} piece p\n")
+
+    assert (await http.post(f"/v1/batches/{leader}/cancel", headers=CLIENT)).is_success
+    lease = await claim(http)
+    assert lease is not None and lease["batch_id"] in followers
+    assert await claim(http) is None
+    assert (await call_claim(http)).status_code == 204
+
+    cache.publish_run("producer", "piece", sha256(b"piece").hexdigest())
+    assert (await complete(http, lease["attempt_token"], result("producer", "built"))).is_success
+    actions = [(await batch(http, follower))["actions"][0] for follower in followers]
+    assert sorted((action["state"], action["attempts"]) for action in actions) == [("done", 0), ("done", 1)]
+    assert (await call_claim(http)).json()["call_id"] == call_id
+
+
+async def test_joined_run_reports_the_producers_failure(http: httpx.AsyncClient) -> None:
+    params = {"class": "run", "join": "true"}
+    await submit(http, ["producer"], **params)
+    lease = await claim(http)
+    assert lease is not None
+    follower = await submit(http, ["producer"], **params)
+    record = result("producer", "failed", "script", detail="script failed", log=f"{'a' * 64} 12")
+    assert (await complete(http, lease["attempt_token"], record)).is_success
+    action = (await batch(http, follower))["actions"][0]
+    assert (action["state"], action["last_failure"], action["failure_detail"], action["log_sha256"]) == (
+        "failed",
+        "script",
+        "script failed",
+        "a" * 64,
+    )
+    assert action["attempts"] == 0
+
+
+async def test_completed_producers_confirmed_cache_miss_fails_waiting_call(http, point, cache, coordinator) -> None:
+    await submit(http, ["producer"], **{"class": "run", "join": "true"})
+    lease = await claim(http)
+    assert lease is not None
+    cache.publish_run("producer", "piece", sha256(b"piece").hexdigest())
+    assert (await complete(http, lease["attempt_token"], result("producer", "built"))).is_success
+    key = ac_key("producer")
+    cache.run_outputs.pop(key)
+    cache.broken.add(key)
+    call_id = await start_call(http, point.request("evicted") + f"producer-data={input_key('producer')} piece p\n")
+    assert (await batch(http, call_id))["state"] == "running"
+    cache.broken.remove(key)
+    await coordinator.sweep()
+    await coordinator.released()
+    assert (await batch(http, call_id))["state"] == "failed"
+    frames = await follow(http, call_id)
+    assert frames[-1]["outcome"] == "unavailable"
 
 
 async def take_call(http: httpx.AsyncClient, call_id: str, host: str = "saver", *, kind: str = "ordinary") -> str:

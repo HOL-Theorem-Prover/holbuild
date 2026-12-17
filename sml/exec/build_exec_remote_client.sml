@@ -1769,7 +1769,10 @@ fun run_output_dir dir name =
       [package, theory] => Path.concat (Path.concat (dir, package), theory)
     | _ => raise Base.Error ("internal error: run context " ^ name)
 
-fun with_run_outputs dir ({name, context, run_key} : run) fetch =
+fun with_run_output_lock check final =
+  HolbuildFileLock.with_exclusive_path_wait_checked check {path = final ^ ".lock"}
+
+fun with_run_outputs lock dir ({name, context, run_key} : run) fetch =
   let
     val final = run_output_dir dir name
     val tmp = HolbuildTempPath.near final ".fetch"
@@ -1782,17 +1785,19 @@ fun with_run_outputs dir ({name, context, run_key} : run) fetch =
        | SOME result =>
            (Base.write_text (Path.concat (tmp, "KEY")) (run_key ^ "\n");
             Base.write_text (Path.concat (tmp, "CONTEXT")) (context ^ "\n");
-            HolbuildFileLock.with_exclusive_path_wait {path = final ^ ".lock"}
-              (fn () => (Base.remove_tree final; FS.rename {old = tmp, new = final}));
+            lock final (fn () => (Base.remove_tree final; FS.rename {old = tmp, new = final}));
             SOME result))
     handle e => (cleanup (); raise e)
   end
+
+fun fetch_run_outputs dir run fetch =
+  with_run_outputs (with_run_output_lock (fn () => ())) dir run fetch
 
 fun fetch_run remote dir outputs (run : run) =
   case remote_run_entry remote (#run_key run) outputs of
       NONE => false
     | SOME (_, found) =>
-        Option.isSome (with_run_outputs dir run (fn tmp =>
+        Option.isSome (fetch_run_outputs dir run (fn tmp =>
           if List.all (fn (output, hash) =>
                HolbuildRemoteCache.required (fn () =>
                  HolbuildRemoteCache.fetch_blob remote {hash = hash, dst = Path.concat (tmp, output)}) =
@@ -1800,7 +1805,7 @@ fun fetch_run remote dir outputs (run : run) =
           then SOME () else NONE))
 
 fun fetch_run_streams remote dir (run : run) {log, accepts, queued} =
-  with_run_outputs dir run (fn tmp =>
+  fetch_run_outputs dir run (fn tmp =>
     let
       val out = Path.concat (tmp, "STDOUT")
       val err = Path.concat (tmp, "STDERR")
@@ -1834,7 +1839,7 @@ fun fetch_run_streams remote dir (run : run) {log, accepts, queued} =
 
 (* A diagnostic fetch failure must not hide the known run failure. *)
 fun fetch_failed_run remote dir (run : run) log_sha256 =
-  ignore (with_run_outputs dir run (fn tmp =>
+  ignore (fetch_run_outputs dir run (fn tmp =>
     let
       val log = Path.concat (tmp, "LOG")
       val _ =

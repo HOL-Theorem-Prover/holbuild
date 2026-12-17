@@ -13,10 +13,11 @@ from remote_exec.formats import SHA256, RunOutput
 
 from . import records as r
 
-__all__ = ["ProducerUnavailable", "RunProducers", "WaitingRun"]
+__all__ = ["ProducerUnavailable", "RunOutcome", "RunProducers", "WaitingRun"]
 
 _batch = sa.bindparam("run_batch", type_=r.uuid)
 _keys = sa.bindparam("keys", type_=r.tiers)
+_key = sa.bindparam("key", type_=r.string)
 _meta = r.action_display_timings["producer"]
 _joined = sa.cast(sa.func.jsonb_extract_path_text(_meta, "joined"), r.uuid)
 _running = (r.batch_state == "running") & r.action_state.in_(("waiting", "ready", "running"))
@@ -31,7 +32,6 @@ _find = (
     .where(
         r.action_class == "run",
         r.action_key == sa.any_(_keys),
-        _joined.is_(None),
     )
 )
 _active = _find.where(
@@ -39,7 +39,9 @@ _active = _find.where(
     r.action_state.in_(("waiting", "ready", "running")),
 )
 _leaders = (
-    _active.where(r.action_batch != _batch).distinct(r.action_key).order_by(r.action_key, r.batch_created, r.batch_id)
+    _active.where(r.action_batch != _batch, _joined.is_(None))
+    .distinct(r.action_key)
+    .order_by(r.action_key, r.batch_created, r.batch_id)
 )
 
 _recent = _find.distinct(r.action_key).order_by(
@@ -66,7 +68,7 @@ _set = (
     r.actions.update()
     .where(
         r.action_batch == _batch,
-        r.action_key == sa.bindparam("key", type_=r.string),
+        r.action_key == _key,
     )
     .values(
         display_timings=sa.bindparam("control", type_=sa.JSON()),
@@ -77,20 +79,46 @@ _unblock = (
     r.actions.update()
     .where(
         r.action_batch == _batch,
-        r.action_key == sa.bindparam("key", type_=r.string),
+        r.action_key == _key,
         r.action_state == "waiting",
         r.action_remaining > 0,
     )
-    .values(remaining_deps=0)
+    .values(
+        remaining_deps=0,
+        last_failure=sa.bindparam("last_failure", type_=r.string),
+        failure_detail=sa.bindparam("failure_detail", type_=r.string),
+        log_sha256=sa.bindparam("log_sha256", type_=r.string),
+        display_log=sa.bindparam("display_log", type_=sa.LargeBinary()),
+        finished_at=sa.case((sa.bindparam("terminal", type_=r.boolean), sa.func.now()), else_=r.action_finished),
+    )
     .returning(r.action_key)
 )
-_get_joined = sa.select(r.action_state).where(
-    r.action_batch == _batch,
-    r.action_key == sa.bindparam("key", type_=r.string),
+_joined_result = sa.select(
+    r.action_state, r.action_failure, r.action_failure_detail, r.action_log, r.action_display_log
+).where(r.action_batch == _batch, r.action_key == _key)
+_follows = sa.select(_joined).where(r.action_batch == _batch, r.action_key == _key, r.action_state == "waiting")
+_new_leader = sa.bindparam("new_leader", type_=r.uuid)
+_rejoin = (
+    r.actions.update()
+    .where(r.action_key == _key, r.action_state == "waiting", _joined == sa.bindparam("old_leader", type_=r.uuid))
+    .values(
+        display_timings=sa.func.jsonb_set(
+            r.action_display_timings,
+            sa.literal(["producer", "joined"], type_=r.tiers),
+            sa.case(
+                (r.action_batch == _new_leader, sa.cast(sa.literal("null"), r.action_display_timings.type)),
+                else_=sa.func.to_jsonb(sa.cast(_new_leader, r.string)),
+            ),
+        ),
+    )
 )
 
 
 class ProducerUnavailable(ValueError):
+    pass
+
+
+class _CacheUnavailable(Exception):
     pass
 
 
@@ -110,13 +138,30 @@ class _Metadata(BaseModel):
     preferred_host: str | None = None
 
 
+class RunOutcome(BaseModel):
+    state: str
+    last_failure: str | None = None
+    failure_detail: str | None = None
+    log_sha256: str | None = None
+    display_log: bytes | None = None
+
+
 class WaitingRun(BaseModel):
     batch_id: UUID
     input_key: str
     producer: _Wait
 
-    async def unblock(self, conn: AsyncConnection) -> bool:
-        return await conn.scalar(_unblock, dict(run_batch=self.batch_id, key=self.input_key)) is not None
+    async def unblock(self, conn: AsyncConnection, outcome: RunOutcome) -> bool:
+        params = dict(
+            run_batch=self.batch_id,
+            key=self.input_key,
+            terminal=outcome.state != "ready",
+            last_failure=outcome.last_failure,
+            failure_detail=outcome.failure_detail,
+            log_sha256=outcome.log_sha256,
+            display_log=outcome.display_log,
+        )
+        return await conn.scalar(_unblock, params) is not None
 
 
 def _manifest(content: bytes, key: str) -> dict[str, str]:
@@ -195,29 +240,54 @@ class RunProducers:
             rows = await conn.execute(_waiting)
             return [WaitingRun.model_validate(row) for row in rows.mappings()]
 
-    async def ready(self, run: WaitingRun) -> str | None:
+    async def ready(self, run: WaitingRun) -> RunOutcome | None:
         if run.producer.joined is None:
-            return "ready" if await self.resolve(run.producer.inputs) is not None else None
+            return RunOutcome(state="ready") if await self.resolve(run.producer.inputs) is not None else None
         async with self._engine.connect() as conn:
-            state = await conn.scalar(_get_joined, dict(run_batch=run.producer.joined, key=run.input_key))
-        if state == "done":
-            return "done"
-        if state is None or state in ("failed", "cancelled"):
-            raise ProducerUnavailable(f"joined run {run.input_key} ended without outputs")
-        return None
+            row = (
+                await conn.execute(_joined_result, dict(run_batch=run.producer.joined, key=run.input_key))
+            ).mappings()
+            result = row.one_or_none()
+        if result is None:
+            return RunOutcome(state="cancelled")
+        outcome = RunOutcome.model_validate(result)
+        return outcome if outcome.state in ("done", "failed", "cancelled") else None
+
+    @staticmethod
+    async def handoff(conn: AsyncConnection, run: WaitingRun) -> bool:
+        old_leader = run.producer.joined
+        params = dict(run_batch=run.batch_id, key=run.input_key)
+        if old_leader is None or await conn.scalar(_follows, params) != old_leader:
+            return False
+        rows = (await conn.execute(_leaders, dict(run_batch=run.batch_id, keys=[run.input_key]))).mappings()
+        current = rows.one_or_none()
+        new_leader = run.batch_id if current is None else _Run.model_validate(current).batch_id
+        await conn.execute(_rejoin, dict(key=run.input_key, old_leader=old_leader, new_leader=new_leader))
+        return True
 
     async def _outputs(self, key: str) -> dict[str, str] | None:
         ac_key = sha256(f"holbuild-remote-ac-v1\n{key}\n".encode()).hexdigest()
+        failed = False
+        missing = False
         for node in ranked_nodes(self._nodes, ac_key):
             try:
                 response = await self._cache.get(f"{node}/ac/{ac_key}")
-            except httpx.RequestError:
+            except httpx.HTTPError:
+                failed = True
                 continue
             if response.status_code == 200:
                 return _manifest(response.content, key)
+            if response.status_code == 404:
+                missing = True
+            else:
+                failed = True
+        if failed or not missing:
+            raise _CacheUnavailable
         return None
 
     async def resolve(self, inputs: list[RunOutput]) -> list[str] | None:
+        if not inputs:
+            return []
         keys = list(dict.fromkeys(ref.key for ref in inputs))
         async with self._engine.connect() as conn:
             active = (await conn.execute(_active.limit(1), dict(keys=keys))).first()
@@ -225,12 +295,15 @@ class RunProducers:
             return None
         manifests: dict[str, dict[str, str]] = {}
         for key in keys:
-            outputs = await self._outputs(key)
+            try:
+                outputs = await self._outputs(key)
+            except _CacheUnavailable:
+                return None
             if outputs is None:
                 async with self._engine.connect() as conn:
                     row = (await conn.execute(_recent, dict(keys=[key]))).mappings().one_or_none()
-                if row is not None and _Run.model_validate(row).state in ("failed", "cancelled"):
-                    raise ProducerUnavailable(f"producer {key} ended without outputs")
+                if row is not None and _Run.model_validate(row).state in ("done", "failed", "cancelled"):
+                    raise ProducerUnavailable(f"producer {key} has no cached outputs")
                 return None
             manifests[key] = outputs
         try:

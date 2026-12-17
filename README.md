@@ -3190,11 +3190,10 @@ theory whose closure is unavailable is omitted and reported on stderr. If a
 staged input disappears after planning, the command exits 75. `--priority N`
 sets the batch's coordinator priority.
 
-`--fetch-only` fetches what the remote cache already holds and prints
+`--fetch-only` fetches what the configured remote cache already holds or
+copies results from the local cache. It prints
 `cached` or `missing` for each run, without exporting, publishing or
-submitting anything, so it needs no `--remote-exec`. Runs never execute
-locally: without `--remote-exec` or one of `--fetch-only` and
-`--export-only`, the command is a usage error.
+submitting anything, so it needs no `--remote-exec`.
 
 `--held FILE` names run keys, one per line, whose outputs the caller already
 has, such as a cache of earlier fetches: those runs print `held` and are

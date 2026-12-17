@@ -329,13 +329,13 @@ fun run_local tc project planned_runs with_project_lock
     fun run token {run, prepare : unit -> {spec : unit -> {text : string, files : string list},
                                          theories : HolbuildBuildPlan.node list}} =
       let
-        val (status, code) = HolbuildLocalRun.run
+        val (status, failed) = HolbuildLocalRun.run
           (fn () => HolbuildProcessGroup.require_uncancelled token) (SOME token) (fn launch => launch [])
           tc request {dir = outputs_dir, held = held, fetch_only = fetch_only, write_fetched = true,
                       expect_hit = false, report_log = true}
           hash_file run (fn () => #spec (prepare ()) ())
-        val _ = print (String.concatWith " " [#name run, #run_key run, status] ^ "\n")
-      in if code = 0 then () else raise Error ("run-action: " ^ #name run ^ " failed") end
+        val detail = case failed of NONE => [] | SOME failure => [HolbuildBuildExecWorkerInputs.failure_name failure]
+      in print (String.concatWith " " ([#name run, #run_key run, status] @ detail) ^ "\n") end
   in
     HolbuildProcessGroup.with_cancellation_token (fn token => List.app (run token) runs)
   end

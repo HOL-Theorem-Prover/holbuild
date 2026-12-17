@@ -107,7 +107,7 @@ from .models import (
 from .models import (
     Quarantine as Quarantine,
 )
-from .producers import ProducerUnavailable, RunProducers, WaitingRun
+from .producers import ProducerUnavailable, RunOutcome, RunProducers, WaitingRun
 from .spans import TURNAROUND_SECONDS
 from .summary import CheckSummary, summarize
 
@@ -999,6 +999,8 @@ class Coordinator:
             call = await self.calls.cancel_batch(conn, batch_id)
             if call is None:
                 await self._end_batch(conn, batch_id, "cancelled", None)
+        if call is None:
+            self._request_producer_release()
         await self._wake_revocation_peers(batch_id, revoked)
         self._refresh_check_wakes()
         self._batch_changed(batch_id)
@@ -4606,15 +4608,24 @@ class Coordinator:
 
     async def _release_run(self, run: WaitingRun) -> None:
         try:
-            state = await self.producers.ready(run)
+            outcome = await self.producers.ready(run)
         except ProducerUnavailable as error:
-            state = "failed"
             logger.info("run %s: %s", run.input_key, error)
-        if state is None:
+            outcome = RunOutcome(state="failed", last_failure="input-missing", failure_detail=str(error))
+        if outcome is None:
             return
+        state = outcome.state
         batch = run.batch_id
         async with self._revoking_transaction(batch) as (conn, _):
-            if await self._lock_batch(conn, batch) != "running" or not await run.unblock(conn):
+            if state == "cancelled":
+                await self.producers.serialize_submissions(conn)
+            if await self._lock_batch(conn, batch) != "running":
+                return
+            if state == "cancelled":
+                if await self.producers.handoff(conn, run):
+                    self.producer_release_pending = True
+                return
+            if not await run.unblock(conn, outcome):
                 return
             if state != "ready":
                 await self._set_state(conn, batch, run.input_key, state)

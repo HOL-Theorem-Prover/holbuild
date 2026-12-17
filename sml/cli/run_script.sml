@@ -182,11 +182,12 @@ fun run_files check emit token input fetch_only held probe tc project planned re
               NONE => launch []
             | SOME point => (HolbuildSavedPoint.wait check point;
                              HolbuildSavedPoint.with_state check NONE point (fn {chain, ...} => launch chain))
-      in
-        HolbuildLocalRun.run check (SOME token) with_chain tc request
+        val (status, failed) = HolbuildLocalRun.run check (SOME token) with_chain tc request
           {dir = dir, held = held, fetch_only = fetch_only, write_fetched = false,
            expect_hit = found = SOME true, report_log = false}
           hash_file run (fn () => #spec (prepare ()) ())
+      in
+        (status, case failed of NONE => 0 | SOME cause => Inputs.failure_exit_code cause)
       end
     fun failure (message, code) =
       (HolbuildStatus.message_stderr ("holbuild: " ^ message ^ "\n"); ("failed", code))
