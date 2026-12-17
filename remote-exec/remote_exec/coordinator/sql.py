@@ -72,6 +72,8 @@ RELEASABLE_BATCH = sa.text(RELEASABLE.format(batch=" AND a.batch_id = :batch_id"
 ACTION_COLUMNS = """input_key, theory, state, tier, attempts, interruptions, last_failure, log_sha256, failure_detail,
        last_claimed_at, finished_at, worker, CAST(timings AS text) AS timings, encode(display_log, 'hex') AS log_inline,
        display_timings ->> 'proof_attempt' AS proof_attempt,
+       display_timings ->> 'proof_lease' AS proof_lease,
+       display_timings ->> (display_timings ->> 'proof_lease') AS proof_source,
        display_timings ->> 'deps_heap' AS deps_heap, display_timings ->> 'heap_key' AS heap_key"""
 CHANGED_ACTIONS = sa.text(f"""
 SELECT {ACTION_COLUMNS}

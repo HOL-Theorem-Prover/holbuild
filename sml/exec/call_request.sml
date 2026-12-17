@@ -2,13 +2,21 @@ structure HolbuildCallRequest : sig
   exception Error of string
 
   type point = {family : string, reference : string, saved : bool, file : string, deps : string, runtime : string}
+  datatype visit_kind = Step | Hole
+  datatype location = Visit of {declaration : int, path : string, span : string, visit : int, kind : visit_kind}
+                    | Before of int
+                    | End
+  datatype target = Saved of point
+                  | Replay of {file : string, deps : string, locations : location list,
+                               placeholders : bool, statement : string option}
   type blob = {sha : string, name : string}
   type t =
-    {point : point, entry : string, arguments : string, modules : blob list,
+    {target : target, entry : string, arguments : string, modules : blob list,
      data : blob list, cores : int, limits : string, wall : Time.time option,
      invocation : string}
 
   val probe_point : string -> point
+  val family : target -> string
   val parse : string -> t
 end =
 struct
@@ -18,9 +26,16 @@ exception Error of string
 structure KV = HolbuildKVCodec
 
 type point = {family : string, reference : string, saved : bool, file : string, deps : string, runtime : string}
+datatype visit_kind = Step | Hole
+datatype location = Visit of {declaration : int, path : string, span : string, visit : int, kind : visit_kind}
+                  | Before of int
+                  | End
+datatype target = Saved of point
+                | Replay of {file : string, deps : string, locations : location list,
+                             placeholders : bool, statement : string option}
 type blob = {sha : string, name : string}
 type t =
-  {point : point, entry : string, arguments : string, modules : blob list,
+  {target : target, entry : string, arguments : string, modules : blob list,
    data : blob list, cores : int, limits : string, wall : Time.time option,
    invocation : string}
 
@@ -69,11 +84,11 @@ fun parse_point line expected =
         | "none" => false
         | value => raise Error ("invalid probe-point state: " ^ value)
   in
-    {family = family, reference = hash (field "point") ^ "." ^ hash (field "gen"), saved = saved,
-     file = file, deps = deps, runtime = runtime}
+    ({family = family, reference = if saved then hash (field "point") ^ "." ^ hash (field "gen") else "", saved = saved,
+      file = file, deps = deps, runtime = runtime}, fields)
   end
 
-fun probe_point line = parse_point line NONE
+fun probe_point line = #1 (parse_point line NONE)
 
 fun blob text =
   case String.tokens Char.isSpace text of
@@ -83,12 +98,75 @@ fun blob text =
         else raise Error ("invalid call file name: " ^ name)
     | _ => raise Error ("expected a SHA256 NAME pair, got: " ^ text)
 
-fun natural what text =
+fun integer minimum what text =
   case (Int.fromString text handle Overflow => NONE) of
       SOME n =>
-        if n > 0 andalso CharVector.all Char.isDigit text then n
-        else raise Error (what ^ " must be a positive integer: " ^ text)
-    | NONE => raise Error (what ^ " must be a positive integer: " ^ text)
+        if n >= minimum andalso CharVector.all Char.isDigit text then n
+        else raise Error (what ^ " is out of range: " ^ text)
+    | NONE => raise Error (what ^ " is out of range: " ^ text)
+
+val natural = integer 1
+val offset = integer 0 "source byte offset"
+
+fun family (Saved {family, ...}) = family
+  | family (Replay {file, deps, ...}) = HolbuildBuildExecTheoryActions.probe_family deps file
+
+fun location "end" = End
+  | location text =
+      case String.tokens Char.isSpace text of
+          ["before", byte] => Before (offset byte)
+        | [kind, decl, path, span, visit] =>
+            Visit {declaration = offset decl, path = path, span = span, visit = natural "visit" visit,
+                   kind = case kind of "step" => Step | "hole" => Hole
+                                    | _ => raise Error ("invalid proof point kind: " ^ kind)}
+        | _ => raise Error ("invalid replay location: " ^ text)
+
+fun parse_target fields =
+  let
+    val file = hash (required fields "file")
+    val deps = hash (required fields "deps")
+    val locations = List.mapPartial
+      (fn ("location", text) => SOME (location text) | _ => NONE) fields
+    val statement = Option.map hash (optional fields "statement")
+    val placeholders =
+      case optional fields "placeholders" of
+          NONE => false
+        | SOME "false" => false
+        | SOME "true" => true
+        | SOME text => raise Error ("invalid placeholders value: " ^ text)
+    fun replay places =
+      let
+        fun before_locations prev [] = true
+          | before_locations prev (Before next :: rest) = next > prev andalso before_locations next rest
+          | before_locations _ _ = false
+        val boundaries = before_locations ~1 places
+        val _ = if boundaries orelse (length places = 1 andalso not (isSome statement) andalso not placeholders)
+                then () else raise Error "statements, placeholders and batches require ordered before-declaration locations"
+      in Replay {file = file, deps = deps, locations = places, placeholders = placeholders, statement = statement} end
+  in
+    case (optional fields "handle", locations) of
+        (SOME line, []) =>
+          let
+            val (point, handle_fields) = parse_point line (SOME (file, deps))
+            val field = required handle_fields
+            val _ = if optional handle_fields "kind" = SOME "continuation" then raise Error "a continuation is not a call point" else ()
+          in
+            if #saved point orelse Option.getOpt (optional handle_fields "gen", "") <> "" then
+              if isSome statement orelse placeholders then raise Error "saved handles do not accept statements or placeholders"
+              else Saved point
+            else
+              let
+                val kind = if field "kind" = "hole" then Hole else Step
+              in
+                replay [Visit {declaration = offset (field "decl_start"), path = field "path",
+                               span = field "span", visit = natural "visit" (field "visit"), kind = kind}]
+              end
+          end
+      | (NONE, _ :: _) =>
+          if hash (required fields "checked-file") = file andalso hash (required fields "checked-deps") = deps
+          then replay locations else raise Error "the checked replay location is stale"
+      | _ => raise Error "a call requires a handle or replay locations"
+  end
 
 fun entry text =
   let
@@ -105,9 +183,10 @@ fun parse text =
   case KV.lines text of
       "holbuild-call-request-v1" :: lines =>
         let
-          val fields = parse_fields "scalar call" (fn key => key = "module" orelse key = "data") lines
+          val fields = parse_fields "scalar call" (fn key => key = "module" orelse key = "data" orelse key = "location") lines
           val field_names = ["handle", "file", "deps", "entry", "arguments", "module", "data",
-                             "cores", "limits", "wall", "invocation"]
+                             "cores", "limits", "wall", "invocation", "location", "action", "attempt",
+                             "checked-file", "checked-deps", "placeholders", "statement"]
           val _ = Option.app (fn (key, _) => raise Error ("unknown call field: " ^ key))
             (List.find (fn (key, _) => not (List.exists (fn name => key = name) field_names)) fields)
           val field = required fields
@@ -122,7 +201,7 @@ fun parse text =
           val invocation = field "invocation"
           val _ = if invocation = "" then raise Error "call invocation must be nonempty" else ()
         in
-          {point = parse_point (field "handle") (SOME (hash (field "file"), hash (field "deps"))),
+          {target = parse_target fields,
            entry = entry (field "entry"), arguments = hash (field "arguments"),
            modules = modules, data = data,
            cores = natural "cores" (Option.getOpt (optional fields "cores", "1")),

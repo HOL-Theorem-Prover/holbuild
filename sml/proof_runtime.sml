@@ -1445,25 +1445,28 @@ fun probe_point kind path span note saved count goals =
                        | Interrupt => raise Interrupt
                        | e => HolbuildProbePoints.end_run e
           val continuation_ok =
-            if kind = "failed" andalso Option.isSome (!active_plan_ref) andalso
+            if (kind = "failed" orelse kind = "continuation") andalso Option.isSome (!active_plan_ref) andalso
                failed_prefix_save_eligible proof_kind prefix_path attrs andalso
                !theorem_epoch_ref = !theory_epoch_ref
             then SOME prefix_ok else NONE
-          fun save ({path, goals, focus, application} : probe_state) (save_path, ok_text) =
-            (HolbuildProbePoints.saved_ref :=
-               SOME {statement = project_history goalStack.initial_goal, goals = goals, focus = focus,
-                     path = path_text path, application = application};
-             HolbuildProbePoints.in_forked_process (fn () =>
-               (failed_point_metadata :=
-                  Option.map (fn _ => #1 (failed_prefix_texts ())) continuation_ok;
-                HolbuildCheckpointSaveRuntime.save_checkpoint
-                 {label = "probe_point", default_share = false, path = save_path, ok_text = ok_text,
-                  depth = if !failed_prefix_resume_active_ref then depth - 1 else depth})))
+          fun saved_state ({path, goals, focus, application} : probe_state) : HolbuildProbePoints.saved =
+            {statement = project_history goalStack.initial_goal, goals = goals, focus = focus,
+             path = path_text path, application = application}
+          fun save state (save_path, ok_text) =
+            HolbuildProbePoints.in_forked_process (fn () =>
+              (HolbuildProbePoints.saved_ref := SOME (saved_state state);
+               HolbuildProbePoints.replay := NONE;
+               failed_point_metadata :=
+                 Option.map (fn _ => #1 (failed_prefix_texts ())) continuation_ok;
+               HolbuildCheckpointSaveRuntime.save_checkpoint
+                {label = "probe_point", default_share = false, path = save_path, ok_text = ok_text,
+                 depth = if !failed_prefix_resume_active_ref then depth - 1 else depth}))
         in
           HolbuildProbePoints.report
             {kind = kind, decl = name, decl_start = start, path = path_text path,
              span = span, goal_count = count, goal = (#contents buffer) (), note = note}
-            {save = Option.map save saved, continuation_ok = continuation_ok}
+            {save = Option.map save saved, continuation_ok = continuation_ok,
+             state = Option.map (fn state => fn () => saved_state state) saved}
         end
 
 (* The tactic text a step's span covers. *)
@@ -1508,9 +1511,12 @@ fun outer_state path proof_step =
 fun probe_failed_step note outer ({path, span, goals, application, reported} : failed_step) =
   (Option.app HolbuildProbePoints.report_failed_execution reported;
    failed_point_emitted_ref := true;
-   probe_point "failed" path span (if Option.isSome outer then "outer-combinator" else note)
-    (SOME (Option.getOpt (outer, probe_state_here path application (length goals))))
-    (length goals) goals)
+   case outer of
+       NONE => probe_point "failed" path span note
+                 (SOME (probe_state_here path application (length goals))) (length goals) goals
+     | SOME (state as {path = outer_path, goals = outer_goals, focus, ...}) =>
+         (probe_point "failed" path span "outer-combinator" NONE (length goals) goals;
+          probe_point "continuation" outer_path NONE "" (SOME state) focus (take_goals focus outer_goals)))
 
 (* A structural step that fails (selected goals left open, a case count that
    does not match) is a failing step of the proof too: it is reported as a
@@ -1580,8 +1586,32 @@ fun probe_hole_step proof_step =
         else ()
     | _ => ()
 
+fun replay_wants kind path =
+  case !theorem_info_ref of
+      SOME (_, _, _, _, _, _, _, _, _, start) => HolbuildProbePoints.wants_point start (path_text path) kind
+    | NONE => false
+
 fun probe_nested_hole (span, goal) =
-  outside_execution (fn () => probe_point "hole" (!current_path_ref) (SOME span) "nested" NONE 1 [goal]) ()
+  outside_execution (fn () =>
+    let
+      val path = !current_path_ref
+      val saved =
+        if replay_wants "hole" path then
+          SOME {path = path, goals = [goal], focus = 1, application = "cheat"}
+        else NONE
+    in probe_point "hole" path (SOME span) "nested" saved 1 [goal] end) ()
+
+fun replay_step path proof_step =
+  if not (replay_wants "step" path) then ()
+  else
+    let
+      val span = (HolbuildProofIr.step_start proof_step, HolbuildProofIr.step_end proof_step)
+      val {goals, generated_count, ...} = active_focus_snapshot "replay"
+      val focused = take_goals generated_count goals
+    in
+      probe_point "step" path (SOME span) "" (SOME (probe_state_here path (step_source span) generated_count))
+        generated_count focused
+    end
 
 fun save_with_failure_diagnostic e diagnostic =
   case early_failure_path e of
@@ -2575,7 +2605,8 @@ fun run_built_steps resume_after_path display_index steps =
       with_plan_position d (HolbuildProofIr.step_kind proof_step) (HolbuildProofIr.step_label proof_step)
         (HolbuildProofIr.step_start proof_step, HolbuildProofIr.step_end proof_step)
         (fn () =>
-          case proof_step of
+          (if HolbuildProbePoints.replaying () andalso !resume_reached_ref then replay_step path proof_step else ();
+           case proof_step of
               HolbuildProofIr.StepTactic _ => run_leaf d path proof_step
             | HolbuildProofIr.StepList _ => run_leaf d path proof_step
             | HolbuildProofIr.StepSelect {selector, mode, body, ...} => run_select d path proof_step selector mode body
@@ -2583,7 +2614,7 @@ fun run_built_steps resume_after_path display_index steps =
             | HolbuildProofIr.StepCases {cases, ...} => run_cases d path proof_step cases
             | HolbuildProofIr.StepChoice {label, alternatives, ...} => run_choice d path proof_step label alternatives
             | HolbuildProofIr.StepTry {body, ...} => run_try d path proof_step body
-            | HolbuildProofIr.StepRepeat {body, ...} => run_repeat d path proof_step body)
+            | HolbuildProofIr.StepRepeat {body, ...} => run_repeat d path proof_step body))
   in
     run_list display_index [] 0 steps;
     case resume_after_path of
@@ -2643,7 +2674,9 @@ fun finish_proof name plan run top =
     reset_built_leaves ();
     th
   end
-  handle e => (reset_built_leaves (); HolbuildProbePoints.abort_declaration (); raise e)
+  handle e => (reset_built_leaves (); HolbuildProbePoints.abort_declaration ();
+               (case e of Interrupt => () | _ => HolbuildProbePoints.replay_proof_failed name);
+               raise e)
 
 datatype 'a traced_result = TraceOk of 'a | TraceError of exn
 
@@ -2733,9 +2766,12 @@ fun termination_finalizer th =
         let val equations = complete_termination {interactive = true} th
         in bind equations; equations end
 
+fun replay_placeholder goal = Thm.mk_oracle_thm "holbuild-call-placeholder" goal
+
 fun termination_tactic name start tactic_text plan original_tac factories checkpoint =
   HolbuildTacticCompat.lift_context_tactic (fn ctxt => fn g =>
-  let
+  if HolbuildProbePoints.skips_proofs () then ([], fn _ => replay_placeholder g)
+  else let
     val depth = length (PolyML.SaveState.showHierarchy())
     val (path, ok) =
       case checkpoint of
@@ -3211,12 +3247,17 @@ fun prove_outer_theorem ctxt (g, tac) (_, name, tactic_text, _, _, _, _, _, _, _
     val th =
       with_proof_ir_execution ctxt (fn () =>
         with_theorem_trace name (fn () =>
-          if atomic then atomic_prove name g tac
+          if HolbuildProbePoints.skips_proofs () then replay_placeholder g
+          else if atomic then atomic_prove name g tac
           else proof_ir_prove name g tac tactic_text))
     val _ = theorem_info_ref := NONE
   in
     th
   end
+  handle e =>
+    ((case e of Interrupt => () | _ => if HolbuildProbePoints.replaying ()
+                                      then HolbuildProbePoints.replay_proof_failed name else ());
+     raise e)
 
 fun proof_ir_prover ctxt (g, tac) =
   if !proving_with_proof_ir_ref then

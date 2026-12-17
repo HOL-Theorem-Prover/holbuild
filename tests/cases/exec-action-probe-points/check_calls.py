@@ -80,8 +80,12 @@ class CallCoordinator(Coordinator):
     def heartbeat_call(self, claim: CallClaim, *, draining: bool = False) -> bool | None:
         return self.should_cancel()
 
-    def finish_call(self, claim: CallClaim, outcome: FinishOutcome, timeout: float) -> None:
+    def finish_call(
+        self, claim: CallClaim, outcome: FinishOutcome, timeout: float, *, replayed: bool = False, saved: bool = False
+    ) -> None:
         self.outcome = outcome
+        self.replayed = replayed
+        self.saved = saved
 
     def call_pins_to_release(self, call_ids: list[UUID]) -> list[UUID]:
         return []
@@ -93,7 +97,9 @@ def put_blob(remote: Path, body: bytes) -> str:
     return digest
 
 
-def main(binary: str, url: str, root: Path, point: Point, unrelated: Point) -> None:
+def main(
+    binary: str, url: str, root: Path, point: Point, unrelated: Point, replay_spec: str, changed_spec: str
+) -> None:
     cache = Path(os.environ["HOLBUILD_CACHE"])
     remote = root / "remote"
     source = (remote / "cas" / point.spec).read_text()
@@ -111,12 +117,14 @@ def main(binary: str, url: str, root: Path, point: Point, unrelated: Point) -> N
 
     def call(
         pins: CallPins, saved: Point, arguments: str, *, wall_s: int | None = None, lease_s: int = 60,
-        input_sha: str = data,
+        input_sha: str = data, selector: str | None = None, entry: str = "FleetTest.run",
     ) -> None:
         argument_sha = put_blob(remote, arguments.encode())
+        if selector is None:
+            selector = f"handle={saved.handle}\n"
         request = (
-            f"holbuild-call-request-v1\nhandle={saved.handle}\nfile={saved.field('file')}\ndeps={saved.field('deps')}\n"
-            f"entry=FleetTest.run\nmodule={module} FleetTest.pmo\ndata={input_sha} input.save\n"
+            f"holbuild-call-request-v1\n{selector}file={saved.field('file')}\ndeps={saved.field('deps')}\n"
+            f"entry={entry}\nmodule={module} FleetTest.pmo\ndata={input_sha} input.save\n"
             f"arguments={argument_sha}\ninvocation={uuid4()}\n"
         )
         claim = CallClaim(uuid4(), uuid4(), UUID(saved.field("lease")), saved.spec, request, lease_s, True, wall_s=wall_s)
@@ -187,9 +195,67 @@ def main(binary: str, url: str, root: Path, point: Point, unrelated: Point) -> N
     assert worker.outcome == "unavailable" and not worker.frames and not generation.exists()
     phases = timing.read_text()
     assert "name=call-pin\tstatus=fail" in phases and "name=call-admit\t" not in phases
+    with closing(CallPins(cache, worker)) as pins:
+        def location(saved: Point, *places: str) -> str:
+            return (
+                f"checked-file={saved.field('file')}\nchecked-deps={saved.field('deps')}\n"
+                f"action={saved.field('action')}\nattempt={saved.field('lease')}\n"
+                + "".join(f"location={place}\n" for place in places)
+            )
+
+        hole = "hole " + " ".join(unrelated.field(key) for key in ("decl_start", "path", "span", "visit"))
+        call(pins, unrelated, "find", selector=location(unrelated, hole), entry="FleetTest.describe")
+        assert worker.outcome == "done" and worker.replayed and worker.saved, worker.frames
+        assert any(kind == "replay-us" and int(value) > 0 for kind, value in worker.frames)
+        replayed = Point(unrelated.spec, next(value.decode().strip() for kind, value in worker.frames if kind == "saved"))
+        assert replayed.generation(cache).is_file()
+        call(pins, replayed, "find", entry="FleetTest.describe")
+        assert worker.outcome == "done" and not worker.replayed, worker.frames
+        call(pins, unrelated, "find", selector=location(unrelated, "end"), entry="FleetTest.describe")
+        assert worker.outcome == "done" and worker.replayed and worker.saved, worker.frames
+        call(pins, Point(changed_spec, unrelated.handle), "find", selector=location(unrelated, hole))
+        assert worker.outcome == "stale_handle", worker.outcome
+        repeated = [
+            Point(replay_spec, line)
+            for line in (root / "replay.handles").read_text().splitlines()
+            if "\tdecl=repeated\t" in line and "\tkind=hole\t" in line
+        ]
+        assert [point.field("visit") for point in repeated] == ["1", "2"]
+        assert all(point.field("gen") == "" and point.field("state") == "none" for point in repeated)
+        for visit, nested in enumerate(repeated, 1):
+            call(pins, nested, "find", entry="FleetTest.observe")
+            assert worker.outcome == "done" and worker.saved, worker.frames
+            assert ("candidate", f"{visit}:T ∧ T".encode()) in worker.frames, worker.frames
+
+        source = (root / "project" / "src" / "ReplayScript.sml").read_bytes()
+        before_changes = source.index(b"Theorem changes_state:")
+        before_after = source.index(b"Theorem after_failure:")
+        statement = put_blob(remote, b"~F")
+        header = f"statement={statement}\n"
+        base = repeated[0]
+        # Stop at a real declaration boundary before the failing tactic changes the ref.
+        call(pins, base, "find", selector=header + location(base, f"before {before_changes}"),
+             entry="FleetTest.observe")
+        assert worker.outcome == "done" and ("candidate", "2:¬F".encode()) in worker.frames, worker.frames
+
+        call(pins, base, "find", selector=header + location(base, f"before {before_after}"),
+             entry="FleetTest.observe")
+        assert worker.outcome == "failed" and ("refused", b"changes_state") in worker.frames, worker.frames
+
+        # Skipping proofs leaves the script's initial value intact. The first solver
+        # sets it to 100 in its own process, which the second must never observe.
+        earlier = source.index(b"Theorem repeated:")
+        combined = header + "placeholders=true\n" + location(base, f"before {earlier}", f"before {before_after}")
+        call(pins, base, "find", selector=combined, entry="FleetTest.observe")
+        assert worker.outcome == "done" and not worker.saved, worker.frames
+        assert [value for kind, value in worker.frames if kind == "candidate"] == ["0:¬F".encode(), "0:¬F".encode()], worker.frames
+        call(pins, base, "find", selector=location(base, f"step {base.field('decl_start')} step:0 - 1"),
+             entry="FleetTest.describe")
+        assert worker.outcome == "done" and worker.saved, worker.frames
+
     worker.close()
 
 
 if __name__ == "__main__":
-    binary, url, root, spec, handle, other_spec, other_handle = sys.argv[1:]
-    main(binary, url, Path(root), Point(spec, handle), Point(other_spec, other_handle))
+    binary, url, root, spec, handle, other_spec, other_handle, replay_spec, changed_spec = sys.argv[1:]
+    main(binary, url, Path(root), Point(spec, handle), Point(other_spec, other_handle), replay_spec, changed_spec)

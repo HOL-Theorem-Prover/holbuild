@@ -1041,6 +1041,37 @@ fun observing_script_failure observe run =
     (run () before script_failure := previous) handle e => (script_failure := previous; raise e)
   end
 
+fun write_probe_config policy (action : Base.theory_action)
+      {probe_config, probe_store, probe_points_dir, family, source_hash, probe_inputs, plumbing,
+       depth, boundaries, termination_diagnostics, probe_attempt, lease} =
+  let
+    val deps_key = #deps_key action
+    val input_key = #input_key action
+    fun tactic_span decl first last = String.concatWith ":" (map Int.toString [decl, first, last])
+  in
+    Base.write_text probe_config
+           (KV.render ["points_dir=" ^ probe_points_dir,
+                       "generations_dir=" ^ Path.concat (probe_store, family),
+                       "family=" ^ family,
+                       "file=" ^ source_hash, "deps=" ^ deps_key, "source_name_key=" ^ point_source_name_key action,
+                       "runtime=" ^ ProofSetup.runtime_identity (), "inputs=" ^ probe_inputs,
+                       "plumbing=" ^ String.concatWith "," plumbing,
+                       "action=" ^ input_key,
+                       "proof_timeout=" ^ TheoryCache.timeout_text (ProofSetup.tactic_timeout policy),
+                       "heavy_tactic_timeout=" ^ TheoryCache.timeout_text (ProofSetup.heavy_tactic_timeout policy),
+                       "declaration_limit=" ^ Int.toString Base.probe_metadata_limit,
+                       "standalone_failed_prefix_depth=" ^
+                         depth,
+                       "tactic_spans=" ^
+                         String.concatWith ","
+                           (map (fn ({theorem_start, tactic_start, tactic_end, ...} : HolbuildTheoryCheckpoints.boundary) =>
+                                   tactic_span theorem_start tactic_start tactic_end) boundaries @
+                            map (fn ({definition_start, tactic_start, tactic_end, ...} : HolbuildTheoryCheckpoints.termination) =>
+                                   tactic_span definition_start tactic_start tactic_end) termination_diagnostics),
+                       "attempt=" ^ probe_attempt,
+                       "lease=" ^ lease])
+  end
+
 fun run_theory_action_once check_cancelled observe_child observe_checked on_verdict early_failure speculative_log cache_allowed policy tc root checkpoint_root base_context resume (action : Base.theory_action)
       {original_source, script_source = source_text} boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations =
   let
@@ -1097,7 +1128,6 @@ fun run_theory_action_once check_cancelled observe_child observe_checked on_verd
                        then probe_run_inputs tc action else ""
     val plumbing = if probe_inputs = "" then [] else probe_plumbing ()
     val _ = Base.proof_source := NONE
-    fun tactic_span decl first last = String.concatWith ":" (map Int.toString [decl, first, last])
     fun state_depth path depth =
       case saved_parent path of SOME parent => state_depth parent (depth + 1) | NONE => depth
     val _ =
@@ -1105,29 +1135,13 @@ fun run_theory_action_once check_cancelled observe_child observe_checked on_verd
         (Base.remove_tree probe_points_dir;
          Base.ensure_parent (Path.concat(probe_points_dir, "point"));
          Base.ensure_parent probe_config;
-         Base.write_text probe_config
-           (KV.render ["points_dir=" ^ probe_points_dir,
-                       "generations_dir=" ^ Path.concat (probe_store, family),
-                       "family=" ^ family,
-                       "file=" ^ source_hash, "deps=" ^ deps_key, "source_name_key=" ^ point_source_name_key action,
-                       "runtime=" ^ ProofSetup.runtime_identity (), "inputs=" ^ probe_inputs,
-                       "plumbing=" ^ String.concatWith "," plumbing,
-                       "action=" ^ input_key,
-                       "proof_timeout=" ^ TheoryCache.timeout_text (ProofSetup.tactic_timeout policy),
-                       "heavy_tactic_timeout=" ^ TheoryCache.timeout_text (ProofSetup.heavy_tactic_timeout policy),
-                       "declaration_limit=" ^ Int.toString Base.probe_metadata_limit,
-                       "standalone_failed_prefix_depth=" ^
-                         (if ProofSetup.checks_only policy then
-                            Int.toString (state_depth (TheoryCache.hol_context_path base_context) 1)
-                          else ""),
-                       "tactic_spans=" ^
-                         String.concatWith ","
-                           (map (fn ({theorem_start, tactic_start, tactic_end, ...} : HolbuildTheoryCheckpoints.boundary) =>
-                                   tactic_span theorem_start tactic_start tactic_end) boundaries @
-                            map (fn ({definition_start, tactic_start, tactic_end, ...} : HolbuildTheoryCheckpoints.termination) =>
-                                   tactic_span definition_start tactic_start tactic_end) termination_diagnostics),
-                       "attempt=" ^ probe_attempt,
-                       "lease=" ^ getOpt (OS.Process.getEnv probe_lease_env, "")]))
+         write_probe_config policy action
+           {probe_config = probe_config, probe_store = probe_store, probe_points_dir = probe_points_dir,
+            family = family, source_hash = source_hash, probe_inputs = probe_inputs, plumbing = plumbing,
+            depth = if ProofSetup.checks_only policy then
+                      Int.toString (state_depth (TheoryCache.hol_context_path base_context) 1) else "",
+            boundaries = boundaries, termination_diagnostics = termination_diagnostics,
+            probe_attempt = probe_attempt, lease = getOpt (OS.Process.getEnv probe_lease_env, "")})
       else ()
     val termination_repl = ProofSetup.termination_repl_output policy (SOME timeout_marker)
     fun clear_termination_repl () = Option.app Base.remove_checkpoint termination_repl

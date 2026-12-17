@@ -58,8 +58,14 @@ class _Handle(_Identity):
     family: str
     runtime: Digest
     point: Digest
-    gen: Digest
+    gen: Digest | Literal[""] = ""
     state: Literal["saved", "none"]
+
+    @model_validator(mode="after")
+    def saved_has_generation(self) -> "_Handle":
+        if self.state == "saved" and not self.gen:
+            raise ValueError("saved point has no generation")
+        return self
 
     @classmethod
     def parse(cls, line: str) -> "_Handle":
@@ -127,6 +133,8 @@ def _request_fields(lines: list[str]) -> _Fields:
         elif key in {"producer-module", "producer-data"}:
             producer, output, name = value.split()
             _ProducedBlob(producer=producer, output=output, name=name)
+        elif key == "location":
+            scalars.setdefault(key, value)
         elif key != "load":
             if key in scalars:
                 raise ValueError("duplicate field")

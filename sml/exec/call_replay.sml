@@ -1,0 +1,208 @@
+structure HolbuildCallReplay : sig
+  exception Stale
+  type launch = {directory : string, state : string, chain : string list,
+                 environment : string list, publish : unit -> string list}
+  val with_source : (unit -> unit) -> HolbuildRemoteCache.t -> HolbuildToolchain.t ->
+    {spec : string, attempt : string, checkout : string option, file : string, deps : string,
+     locations : HolbuildCallRequest.location list, placeholders : bool, statement : string option} ->
+    string -> (launch -> 'a) -> 'a
+end =
+struct
+
+structure Base = HolbuildBuildExecBase
+structure Inputs = HolbuildBuildExecWorkerInputs
+structure Worker = HolbuildBuildExecWorkerRun
+structure Actions = HolbuildBuildExecTheoryActions
+structure Storage = HolbuildBuildExecCheckpointStorage
+structure Cache = HolbuildBuildExecTheoryCache
+structure Setup = HolbuildBuildExecProofSetup
+structure Shared = HolbuildBuildExecSharedCheckpoints
+structure Modules = HolbuildBuildExecWorkerModules
+structure Checked = Shared.Checked
+structure Local = HolbuildBuildExecLocalBuild
+structure Request = HolbuildCallRequest
+structure TC = HolbuildToolchain
+structure Path = OS.Path
+
+exception Stale
+type launch = {directory : string, state : string, chain : string list,
+                 environment : string list, publish : unit -> string list}
+
+fun location_code (Request.Before byte) = "HolbuildProbePoints.Before " ^ Int.toString byte
+  | location_code Request.End = "HolbuildProbePoints.End"
+  | location_code (Request.Visit {declaration, path, span, visit, kind}) =
+      "HolbuildProbePoints.Visit (" ^ String.concatWith ", "
+        [Int.toString declaration, TC.sml_string path, TC.sml_string span, Int.toString visit,
+         TC.sml_string (case kind of Request.Step => "step" | Request.Hole => "hole")] ^ ")"
+
+fun location_limit source place =
+  case place of
+      Request.Before byte => byte
+    | Request.Visit {declaration, ...} => declaration
+    | Request.End => size source
+
+fun with_source check remote tc {spec = text, attempt, checkout, file, deps, locations, placeholders, statement} dir launch =
+  let
+    val root = Path.concat (dir, "action")
+    val checkpoints = Path.concat (dir, "checkpoints")
+    val points = Path.concat (dir, "points")
+    val spec = Inputs.parse_action_spec
+      (fn sha => Inputs.fetch_spec_text remote {hash = sha, dst = Path.concat (dir, "deps-bundle")}) text
+    val _ = Inputs.verify_action_spec spec
+    val _ = if #sha256 (#source spec) = file andalso
+                   TC.action_toolchain_key tc Base.exact_toolchain_key = Inputs.action_text_value spec "toolchain"
+            then () else raise Stale
+    val _ = check ()
+    val _ = HolbuildDependencies.configure_analyser_for_holdir (#holdir tc)
+    val _ = HolbuildActionSandbox.enable (root, checkpoints)
+    val resident = HolbuildActionResident.empty ()
+    val _ = ignore (Inputs.hydrate_action_root remote root resident spec Inputs.Full)
+    val snapshots = [HolbuildActionResident.snapshot resident]
+    val loaded = Worker.base_loaded_modules {check_cancelled = check, record_phase = ignore} tc
+    val cutoff = Worker.spec_early_cutoff_with
+      {dep_hashes = Worker.resident_hashes root snapshots,
+       skip_loaded = {base_loaded = loaded, follow = true,
+                      known_manifest = Inputs.resident_manifests root (Inputs.theory_spec_deps spec) snapshots}}
+      root spec
+    val action = Inputs.spec_theory_action root spec (Worker.cutoff_context spec cutoff)
+    val _ = if #deps_key action = deps then () else raise Stale
+    val policy = Setup.without_checkpoints (Inputs.spec_policy spec)
+    val _ = if Setup.probe_points_enabled policy then () else raise Stale
+    val source = Base.read_text (#source_file action)
+    val _ = if HolbuildHash.string_sha256 source = file then () else raise Stale
+    val {boundaries, theorem_checkpoints, declaration_checkpoints, termination_diagnostics, declarations, ...} =
+      Local.action_checkpoints tc policy checkpoints action source
+    val _ = List.app (fn place =>
+      case place of Request.End => ()
+      | _ => if List.exists (fn (start, _) => start = location_limit source place) (#spans declarations)
+             then () else raise Stale) locations
+    val stage = Actions.action_stage root action
+    val _ = Actions.prepare_theory_stage false true true tc root action
+    val _ = Base.ensure_dir points
+    fun scratch_file sha =
+      let val path = Path.concat (dir, "scratch/" ^ sha)
+      in Base.ensure_parent path; Inputs.fetch_spec_blob remote {hash = sha, dst = path}; path end
+    val scratch = map scratch_file (#scratch_inputs spec)
+    val tools = Option.map (fn name =>
+      let
+        val (deps_key, _) = Modules.tool_cache_deps_keys (#deps_key spec) cutoff
+        val key = HolbuildActionAuxKeys.tool_cache_key (Inputs.action_text_value spec "toolchain") deps_key name
+        val tools = Path.concat (dir, "tools")
+        val _ = Base.ensure_dir tools
+        val _ = Modules.restore_tool_cache remote (Storage.share_store (HolbuildCache.cache_root ())) key tools
+      in tools end) (#tool_cache spec)
+    val environment = Cache.theory_input_env {tools = tools, scratch = scratch}
+    val family = Actions.probe_family deps file
+    val cache = HolbuildCache.cache_root ()
+    val store = Storage.share_store cache
+    val generation = Base.probe_attempt_id ()
+    val _ = Actions.write_probe_config policy action
+      {probe_config = Path.concat (stage, Base.probe_config_file), probe_store = store,
+       probe_points_dir = points, family = family, source_hash = file,
+       probe_inputs = generation, plumbing = [], depth = "", boundaries = boundaries,
+       termination_diagnostics = termination_diagnostics, probe_attempt = generation, lease = attempt}
+    val statement_path = Path.concat (dir, "statement")
+    val _ = Option.app (fn sha => Inputs.fetch_spec_blob remote {hash = sha, dst = statement_path}) statement
+    val statement_code =
+      case statement of
+          NONE => "boolSyntax.T"
+        | SOME _ =>
+            "let val input = TextIO.openIn " ^ TC.sml_string statement_path ^
+            " val text = TextIO.inputAll input before TextIO.closeIn input in Parse.Term [QUOTE text] end"
+    val _ = Base.write_text (Path.concat (stage, "holbuild-call-location.sml"))
+      ("val _ = HolbuildProbePoints.install_replay [" ^ String.concatWith ", " (map location_code locations) ^ "] " ^
+       Bool.toString placeholders ^
+       " (fn saved => (HolbuildCallEntry.replay_ready (); HolbuildCallEntry.solve (fn () => " ^
+       "HolbuildProbePoints.saved_ref := (case saved of SOME point => SOME point | NONE => " ^
+       "SOME {statement = ([], " ^ statement_code ^ "), path = \"\", goals = [], focus = 0, application = \"\"})))) " ^
+       "HolbuildCallEntry.finish_replay HolbuildCallEntry.refuse_replay;\n")
+    val child_policy = Path.concat (stage, "holbuild-child-policy.sml")
+    val preload = Path.concat (stage, "holbuild-preload.sml")
+    val start = Path.concat (stage, Base.script_start_file)
+    val timeout = Path.concat (stage, "holbuild-tactic-timeout.txt")
+    val generated = Path.concat (stage, Base.generated_script_file)
+    fun run boundary chain =
+      let
+        val _ = check ()
+        val _ = Base.write_plain_preload (map (Base.theory_load_line root) (#loads action)) preload
+        val _ = Base.write_text generated
+          (Setup.instrumented_source NONE policy true (SOME timeout) (#source_name action)
+             source boundary theorem_checkpoints declaration_checkpoints termination_diagnostics declarations)
+        val restore =
+          if null chain then "val _ = use " ^ TC.sml_string preload ^ ";\n"
+          else ""
+        val _ = Base.write_text (Path.concat (dir, "replay.sml"))
+          ("val _ = use " ^ TC.sml_string child_policy ^ ";\n" ^ restore ^
+           "val _ = HolbuildRuntime.use " ^ TC.sml_string start ^ ";\n" ^
+           "val _ = HolbuildProbePoints.replay_ended ();\n")
+        fun publish () =
+          if placeholders then []
+          else
+            let
+              val handles = Path.concat (points, Base.probe_handles_file)
+              fun saved line = List.exists (fn field => field = "state=saved")
+                (String.fields (fn c => c = #"\t") line)
+              val lines = if Storage.file_exists handles then List.filter saved (Base.probe_handles
+                (Base.read_probe_sidecar handles Base.proof_log_footer_limit Base.proof_log_footer_overflow)) else []
+              val _ = List.app (Actions.publish_probe_handle store family (rev chain) points) lines
+              val _ = HolbuildRemoteCallState.publish_for_attempt remote tc
+                {store = store, family = family, handles = lines, stop = check} attempt
+            in lines end
+      in launch {directory = stage, state = TC.base_state tc, chain = chain,
+                 environment = environment, publish = publish} end
+    fun from_context () =
+      let
+        val resident_root = Path.concat (cache, "action")
+        val present = OS.FileSys.isDir resident_root handle OS.SysErr _ => false
+      in
+        case if present then cutoff else NONE of
+            NONE => run 0 []
+          | SOME cone =>
+              let
+                val heap_key = Shared.shared_heap_key tc resident_root action
+                val identity = {action = action, source = source, first_changed = location_limit source (hd locations),
+                  deps_output_key = #deps_output_key cone, heap_key = heap_key,
+                  declaration_ends = map #2 (#spans declarations), requested_timeouts = Setup.proof_timeouts policy}
+                fun retained slot (record : Checked.record) =
+                  let
+                    fun try_state ({boundary, files, modules, ...} : Checked.state) =
+                      let
+                        val chain = List.rev (List.mapPartial (fn (name, sha) =>
+                          if String.isSuffix ".ok" name then NONE else SOME (Actions.store_path store (#family record) sha)) files)
+                        val launched = ref false
+                      in
+                        SOME (HolbuildSavedPoint.with_modules check NONE chain modules
+                          (fn () => (launched := true; run boundary chain)))
+                        handle e as HolbuildSavedPoint.Unavailable _ => if !launched then raise e else NONE
+                      end
+                  in
+                    if #source_hash record = file then
+                      let fun first [] = NONE
+                            | first (candidate :: rest) =
+                                case try_state candidate of NONE => first rest | result => result
+                      in first (Checked.replay_contexts slot record identity) end
+                    else NONE
+                  end
+                fun from_deps () =
+                  let
+                    val base = Cache.toolchain_base_context tc
+                    val path = Storage.deps_loaded_path (Actions.action_checkpoint_base checkpoints action) deps
+                    val location = Local.host_heap_location store (Shared.checked_preload_family heap_key)
+                  in
+                    HolbuildCache.with_module_store_pin (Base.module_store tc) check (fn () =>
+                      case Local.restore_local_heap ignore location base checkpoints action of
+                          SOME _ => run 0 [TC.base_state tc, path]
+                        | NONE => run 0 [])
+                  end
+              in
+                if placeholders then from_deps ()
+                else Checked.with_slot cache checkout {package = #package action, relative_path = #relative_path action}
+                  (fn slot =>
+                    case Option.join (Checked.with_record slot (retained slot)) of
+                        SOME result => result
+                      | NONE => from_deps ())
+              end
+      end
+  in Storage.with_store_family_lease store family from_context end
+
+end

@@ -19,12 +19,13 @@ fun drive maxheap (limit, floor) spec_digest attempt =
         | NONE => raise Error "exec-call requires a remote cache"
     val body = HolbuildFileUtil.read_regular_text "request"
     val request = HolbuildCallRequest.parse body handle HolbuildCallRequest.Error msg => raise Error msg
+    val spec = HolbuildFileUtil.read_regular_text "spec"
+    val checkout = if OS.FileSys.access ("checkout", []) then SOME (HolbuildFileUtil.read_regular_text "checkout") else NONE
+    val _ = if HolbuildHash.string_sha256 spec = spec_digest then ()
+            else raise Error "the source build's spec does not match its digest"
     fun toolchain check : HolbuildToolchain.t =
       let
-        val spec = HolbuildFileUtil.read_regular_text "spec"
         val _ = check ()
-        val _ = if HolbuildHash.string_sha256 spec = spec_digest then ()
-                else raise Error "the source build's spec does not match its digest"
         val (lines, _) = Inputs.spec_lines "action-text" HolbuildBuildExecRemoteClient.action_spec_header "an ActionSpec" spec
         val options = List.mapPartial (HolbuildKVCodec.strip_prefix "toolchain ") lines
         val {git, rev, kernel} =
@@ -54,11 +55,14 @@ fun drive maxheap (limit, floor) spec_digest attempt =
         fun deliver "invocation" _ = ()
           | deliver tag text =
               if send tag text then () else raise Error "the call worker stopped accepting frames"
-        val _ = deliver "family" (#family (#point request))
+        val family = HolbuildCallRequest.family (#target request)
+        fun emit "saved" text = (deliver "family" family; deliver "saved" text)
+          | emit tag text = deliver tag text
+        val _ = case #target request of HolbuildCallRequest.Saved _ => deliver "family" family | _ => ()
       in
-        ignore (HolbuildCallWorker.run_fleet toolchain request
-          {remote = remote, attempt = attempt, lost = fn () => Channel.disconnected channel,
-           admit = admit, emit = deliver})
+        ignore (HolbuildCallWorker.run_fleet toolchain spec request
+          {remote = remote, attempt = attempt, checkout = checkout, lost = fn () => Channel.disconnected channel,
+           admit = admit, emit = emit})
       end
   in Channel.with_sender "bridge" connect end
 

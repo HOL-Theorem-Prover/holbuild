@@ -14,7 +14,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from .records import ClaimReading
 
 from remote_exec.cache import cache_nodes
-from remote_exec.formats import AheadParent, MAX_HOST_RANK, InlineBlob, WorkerKind
+from remote_exec.formats import AheadParent, MAX_HOST_RANK, InlineBlob, ProofSource, WorkerKind
 
 
 INFRA_FAILURES = frozenset({"internal", "disk", "toolchain", "publish", "unavailable"})
@@ -151,6 +151,8 @@ class ActionStatus:
 @dataclass(frozen=True, kw_only=True)
 class MarkedActionStatus(ActionStatus):
     proof_attempt: str
+    proof_lease: UUID | None = None
+    proof_source: Json[ProofSource] | None = None
 
 
 @dataclass(frozen=True)

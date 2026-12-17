@@ -657,7 +657,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             {status = status, failure = failure, memory_cause = !Diagnostics.memory_cause, wall_ms = wall_ms, phases = phases,
              peak = !peak, log = log, log_inline = inline_log_hex failure log log_path, log_error = !log_error,
              fallback = !fallback, pending = pending,
-             proof = Option.mapPartial (fn _ => !Base.proof_source) log,
+             proof = if status = "cached" orelse isSome log then !Base.proof_source else NONE,
              proof_attempt = attempt_id, heap_key = !result_heap_key,
              deps_heap = !launched_deps_heap}
       in
@@ -1048,6 +1048,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             Run.reuse_earlier_build known remote root spec {alias = true} (earlier ()))
         fun cached_result () =
           let
+            val _ =
+              if #probe_points spec then
+                Base.proof_source := SOME (#sha256 (#source spec), #deps_key (Run.cutoff_context spec cutoff))
+              else ()
             fun retain identity (cone : Run.early_cutoff) =
               let
                 val generation = Actions.run_stamp start

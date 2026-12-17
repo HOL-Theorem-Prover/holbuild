@@ -137,7 +137,7 @@ WORK_COUNTS = (
 # Keep provenance by lease even when another attempt replaces the displayed log.
 _source = sa.cast(sa.bindparam("source", type_=r.string), JSONB())
 FIND_ANCHOR = (
-    sa.select(r.attempt_host.label("host"), r.attempt_spec.label("spec"), r.batches.c.max_heap_mb)
+    sa.select(r.attempt_host.label("host"), r.attempt_spec.label("spec"), r.batches.c.max_heap_mb, r.batch_checkout)
     .select_from(
         r.attempts.join(r.actions, (r.action_batch == r.attempt_batch) & (r.action_key == r.attempt_key)).join(
             r.batches, r.batch_id == r.attempt_batch
@@ -158,7 +158,7 @@ STORE_SOURCE = (
     )
     .values(
         display_timings=sa.func.coalesce(_control, sa.func.jsonb_build_object()).op("||")(
-            sa.func.jsonb_build_object(sa.cast(_token, r.string), _source)
+            sa.func.jsonb_build_object(sa.cast(_token, r.string), _source, "proof_lease", _token)
         )
     )
 )

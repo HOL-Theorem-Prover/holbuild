@@ -20,6 +20,50 @@ type config = {points_dir : string, generations_dir : string, family : string, f
                proof_timeout : string, heavy_tactic_timeout : string, declaration_limit : int,
                standalone_failed_prefix_depth : int option, tactic_spans : (int, int * int) Binarymap.dict}
 
+(* What a state saved at a point holds for a call that loads it: the
+   theorem's statement as a goal, the proof path it stands at, the open goals
+   with how many of them (the first ones) the step applies to, and the tactic
+   application it stands before. *)
+type saved = {statement : Abbrev.goal, path : string, goals : Abbrev.goal list, focus : int, application : string}
+
+val saved_ref : saved option ref = ref NONE
+
+fun saved_point () = !saved_ref
+
+datatype replay_location = Visit of int * string * string * int * string | Before of int | End
+type replay =
+  {locations : replay_location list ref, placeholders : bool,
+   solve : saved option -> unit, finish : unit -> unit,
+   refuse : string -> unit}
+val replay : replay option ref = ref NONE
+
+fun replaying () = isSome (!replay)
+fun skips_proofs () = Option.getOpt (Option.map #placeholders (!replay), false)
+
+fun install_replay locations placeholders solve finish refuse =
+  replay := SOME {locations = ref locations, placeholders = placeholders, solve = solve,
+                  finish = finish, refuse = refuse}
+
+fun replay_at location state =
+  case !replay of
+      NONE => ()
+    | SOME {locations, solve, finish, ...} =>
+        (case !locations of
+             next :: rest =>
+               if next = location then
+                 (locations := rest;
+                  solve state;
+                  if null rest then finish () else ())
+               else ()
+           | [] => ())
+
+fun replay_proof_failed name =
+  Option.app (fn {refuse, ...} => refuse name) (!replay)
+
+fun replay_ended () =
+  (replay_at End NONE;
+   Option.app (fn {refuse, ...} => refuse "") (!replay))
+
 val config_ref : config option ref = ref NONE
 fun enabled () = Option.isSome (!config_ref)
 fun standalone_failed_prefix_depth () = Option.mapPartial #standalone_failed_prefix_depth (!config_ref)
@@ -99,7 +143,10 @@ fun load stage_dir =
     config_ref :=
       (case path of
            SOME path => if OS.FileSys.access (path, []) then configure (read path) else NONE
-         | NONE => NONE)
+         | NONE => NONE);
+    Option.app (fn dir =>
+      let val setup = OS.Path.concat (dir, "holbuild-call-location.sml")
+      in if OS.FileSys.access (setup, []) then PolyML.use setup else () end) stage_dir
   end
 
 fun next_visit key =
@@ -295,7 +342,8 @@ fun parents () =
 
 fun begin_declaration start boundary =
   (declaration := SOME {start = start, boundary = boundary, began = Time.now ()};
-   saving_time := Time.zeroTime)
+   saving_time := Time.zeroTime;
+   replay_at (Before start) NONE)
 
 fun finish_declaration finished =
   case !declaration of
@@ -346,12 +394,23 @@ fun in_forked_process f =
              (_, Posix.Process.W_EXITED) => ()
            | _ => raise Fail "the process saving a probe point's state failed")
 
-fun record config (point : point) {save, continuation_ok} =
+fun record config (point : point) {save, continuation_ok, state} =
   let
     val visit =
       next_visit (String.concatWith "\n"
                     [#decl point, Int.toString (#decl_start point), #path point,
                      span_option (#span point), #kind point])
+    val selected =
+      case !replay of
+          SOME {locations, ...} =>
+            (case !locations of
+                 (target as Visit (decl, path, span, n, kind)) :: _ =>
+                   if decl = #decl_start point andalso path = #path point andalso n = visit andalso
+                      kind = #kind point andalso (span = "-" orelse span = span_option (#span point))
+                   then SOME target else NONE
+               | _ => NONE)
+        | NONE => NONE
+    val save = if skips_proofs () orelse (#note point = "nested" andalso not (isSome selected)) then NONE else save
     val identity = identity config point visit
     val metadata =
       ["continuation=" ^ Bool.toString (isSome continuation_ok), "proof_timeout=" ^ #proof_timeout config,
@@ -370,12 +429,13 @@ fun record config (point : point) {save, continuation_ok} =
             (record_save (fn () => save (path, identity ^ "\n"));
              HolbuildCheckpointSaveRuntime.file_exists (HolbuildCheckpointSaveRuntime.ok_path path) orelse
              raise Fail ("no state was saved at " ^ path))
-    val line = handle_line config point visit identity gen (if saved then "saved" else "none")
+    val line = handle_line config point visit identity (if saved then gen else "") (if saved then "saved" else "none")
   in
     if saved andalso not stored then
       write_file (OS.Path.concat (#points_dir config, base ^ ".point")) (String.concatWith "\n" metadata ^ "\ncomplete\n")
     else ();
-    append_file (OS.Path.concat (#points_dir config, handles_file)) line
+    append_file (OS.Path.concat (#points_dir config, handles_file)) line;
+    Option.app (fn target => replay_at target (Option.map (fn value => value ()) state)) selected
   end
 
 fun end_run e =
@@ -391,6 +451,13 @@ fun end_run e =
    which prints it once the state is stored.  A proof's combinators swallow
    the failure of a step they run, so a point that cannot be recorded, and a
    state that cannot be saved, end the run. *)
+fun wants_point decl path kind =
+  case !replay of
+      SOME {locations, ...} =>
+        (case !locations of Visit (start, route, _, _, wanted) :: _ => decl = start andalso path = route andalso kind = wanted
+                          | _ => false)
+    | NONE => false
+
 fun report point state =
   case !config_ref of
       NONE => ()
@@ -437,16 +504,6 @@ fun discard_executions_since first =
   if first < !execution_count then
     append_execution ("holbuild proof-rollback\t" ^ Int.toString first)
   else ()
-
-(* What a state saved at a point holds for a call that loads it: the
-   theorem's statement as a goal, the proof path it stands at, the open goals
-   with how many of them (the first ones) the step applies to, and the tactic
-   application it stands before. *)
-type saved = {statement : Abbrev.goal, path : string, goals : Abbrev.goal list, focus : int, application : string}
-
-val saved_ref : saved option ref = ref NONE
-
-fun saved_point () = !saved_ref
 
 (* Set by the proof runtime: reports the point of a hole inside an unsplit
    tactic, given its span and the goal the tactic was applied to. The hole
