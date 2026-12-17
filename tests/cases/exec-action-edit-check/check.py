@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
-from time import sleep
+from time import monotonic, sleep
 from uuid import uuid4
 
 from holbuild_checkout import (
@@ -372,6 +372,44 @@ parent.unlink()
 miss = edit(below, b, "stale-miss")
 assert miss["verdict"] == "declined" and miss["reason"] == "parent_changed", miss
 assert not local_manifest.exists()
+parent.write_bytes(replacement)
+
+build(b, "stale-miss", expected=1)
+published = local_manifest.read_bytes()
+refused_get = CONTROL / f"ac-get-status-{ac}"
+refused_get.write_text("403")
+try:
+    unreadable = edit(below, b, "stale-miss")
+    assert unreadable["verdict"] == "declined" and unreadable["reason"] == "parent_changed", unreadable
+    assert local_manifest.read_bytes() == published
+finally:
+    refused_get.unlink()
+
+build(b, "stale-miss", expected=1)
+parent.unlink()
+held_get = CONTROL / "action-get-enable"
+released_get = CONTROL / "action-get-release"
+observed_get = CONTROL / "action-get-count"
+(CONTROL / "action-get-key").write_text(ac)
+held_get.touch()
+with ThreadPoolExecutor(max_workers=1) as calls:
+    pending = calls.submit(edit, below, b, "stale-miss")
+    try:
+        deadline = monotonic() + 12
+        while not observed_get.exists() and not pending.done() and monotonic() < deadline:
+            sleep(0.01)
+        assert observed_get.exists(), "the parent revalidation did not reach the cache"
+        new_text = first_parent.split(b"manifest-text-v1\n", 1)[1]
+        assert local_manifest.read_bytes() != new_text
+        new_manifest = local_manifest.with_suffix(".replacement")
+        new_manifest.write_bytes(new_text)
+        new_manifest.replace(local_manifest)
+    finally:
+        released_get.touch()
+    raced = pending.result()
+    assert raced["verdict"] == "declined" and raced["reason"] == "parent_changed", raced
+    assert local_manifest.read_bytes() == new_text
+held_get.unlink()
 parent.write_bytes(replacement)
 
 output_header = b"""

@@ -714,7 +714,13 @@ local
 in
   fun revalidated_parent remote key =
     HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.revalidating (fn () =>
-      Option.map (fn text => (parent_hash remote key text, text)) (HolbuildRemoteCache.get_action remote key)))
+      case HolbuildRemoteCache.probe_action remote key of
+          HolbuildRemoteCache.ActionFound text =>
+            (HolbuildRemoteCache.ActionFound (parent_hash remote key text, text)
+             handle Base.Error _ => HolbuildRemoteCache.ActionCorrupt)
+        | HolbuildRemoteCache.ActionMissing => HolbuildRemoteCache.ActionMissing
+        | HolbuildRemoteCache.ActionCorrupt => HolbuildRemoteCache.ActionCorrupt
+        | HolbuildRemoteCache.ActionUnreadable => HolbuildRemoteCache.ActionUnreadable))
 
   fun remote_parent_hashes_match remote (spec : spec_deps) recorded =
     let
@@ -723,7 +729,9 @@ in
         map (fn {key, ...} => (key, hash, ref false)) (getOpt (Binarymap.peek (by_name, name), []))
       val checks = List.concat (map required recorded)
       fun check (key, hash, matched) =
-        matched := Option.mapPartial #1 (revalidated_parent remote key) = SOME hash
+        matched := (case revalidated_parent remote key of
+                        HolbuildRemoteCache.ActionFound (current, _) => current = SOME hash
+                      | _ => false)
     in
       ProofSetup.parallel_all Scheduling.remote_probe_width check checks;
       List.all (fn (_, _, matched) => !matched) checks

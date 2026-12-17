@@ -1218,7 +1218,9 @@ async def test_worker_reports_source_unavailable(
         worker.close()
 
 
-@pytest.mark.parametrize("edit_driver", [False, True], ids=["old-release", "supported-release"])
+@pytest.mark.parametrize(
+    ("version", "edit_driver"), [("0.15.78", False), ("0.15.79", True)], ids=["old-release", "supported-release"]
+)
 async def test_edit_worker_reserves_memory_before_relaying_result(
     http: httpx.AsyncClient,
     replica: httpx.AsyncClient,
@@ -1227,6 +1229,7 @@ async def test_edit_worker_reserves_memory_before_relaying_result(
     server: Server,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    version: str,
     edit_driver: bool,
 ) -> None:
     checkout = spec("checkout")
@@ -1246,7 +1249,6 @@ async def test_edit_worker_reserves_memory_before_relaying_result(
     response.raise_for_status()
     claim = CallClaim.from_wire(response.json())
     assert str(claim.call_id) == call_id and claim.previous_source == point.file
-    version = "0.15.78" if edit_driver else CALL_DRIVER_VERSION
     server.specs[claim.source_spec_sha256] = f"holbuild-version={version}\n"
     if edit_driver:
         driver = Path(proof_call_driver.baked_root) / f"v{version}/bin/holbuild"

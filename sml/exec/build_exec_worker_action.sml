@@ -1855,29 +1855,27 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             fun parent_checks () =
               let
                 val by_name = Inputs.deps_by_parent_name (Inputs.theory_spec_deps spec)
+                fun check_dep (hash, key) =
+                  let
+                    val local_text = HolbuildCache.get_action cache key
+                    fun drop_if stale =
+                      Option.app (fn text => if stale text then
+                        ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Mismatch key text)
+                        else ()) local_text
+                    fun invalid () = (drop_if (fn _ => true); false)
+                  in
+                    case Inputs.revalidated_parent remote key of
+                        HolbuildRemoteCache.ActionFound (current_hash, current_text) =>
+                          if current_hash = SOME hash then true
+                          else (drop_if (fn old => not (Cache.cache_manifest_outputs_equal key old current_text)); false)
+                      | HolbuildRemoteCache.ActionMissing => invalid ()
+                      | HolbuildRemoteCache.ActionCorrupt => invalid ()
+                      | HolbuildRemoteCache.ActionUnreadable => false
+                  end
+                  handle HolbuildRemoteCache.Unavailable _ => false | IO.Io _ => false
                 fun check (_, []) = true
                   | check (hash, (dep : {target : string, stem : string, key : string}) :: rest) =
-                      let
-                        val key = #key dep
-                        val observed = SOME (Inputs.revalidated_parent remote key)
-                          handle HolbuildRemoteCache.Unavailable _ => NONE
-                               | Inputs.ActionFailed _ => SOME NONE
-                               | IO.Io _ => NONE
-                               | Base.Error _ => SOME NONE
-                        val ok = Option.mapPartial (Option.mapPartial #1) observed = SOME hash
-                        fun changed local_text =
-                          case observed of
-                              NONE => false
-                            | SOME NONE => true
-                            | SOME (SOME (_, current)) => not (Cache.cache_manifest_outputs_equal key local_text current)
-                        val _ = if ok then () else
-                          (case HolbuildCache.get_action cache key of
-                               SOME local_text =>
-                                 if changed local_text then
-                                   ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Mismatch key local_text)
-                                 else ()
-                             | _ => ())
-                      in check (hash, rest) andalso ok end
+                      let val ok = check_dep (hash, #key dep) in check (hash, rest) andalso ok end
               in fn parent as (name, hash) =>
                 case Binarymap.peek (by_name, name) of
                     NONE => Checkpoints.installed_parent_matches (#holdir tc) parent
