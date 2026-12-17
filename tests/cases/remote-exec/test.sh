@@ -2808,13 +2808,13 @@ write_simple_project "$project" rxr
 for protocol in legacy memory-retry; do
   write_theories "retried-$protocol"
   echo '{}' > "$state/retried"
-  retry='memory: killed by SIGKILL), attempts 1'
+  retry='waiting (memory: killed by SIGKILL), attempts 1'
   if [[ $protocol == memory-retry ]]; then
-    echo '{"memory_retry":{"cause":"kernel-oom","max_heap_mb":12000,"max_attempts":3}}' > "$state/retried"
-    retry='memory: kernel-oom at 12000 MiB: killed by SIGKILL), attempts 1 of 3'
+    echo '{"state":"running","attempts":2,"memory_retry":{"attempt":1,"cause":"kernel-oom","max_heap_mb":12000,"max_attempts":3}}' > "$state/retried"
+    retry='running (memory: kernel-oom at 12000 MiB: killed by SIGKILL), attempts 1 of 3'
   fi
   run "retried-$protocol" 0 build --remote-exec "$coordinator" --remote-only BTheory
-  require_grep "holbuild: remote rxr:BTheory: waiting ($retry, tier high, log /cas/$(printf 'c%.0s' {1..64})$" \
+  require_grep_count 1 "holbuild: remote rxr:BTheory: $retry, tier high, log /cas/$(printf 'c%.0s' {1..64})$" \
     "$tmpdir/retried-$protocol.log"
   require_grep 'holbuild: remote rxr:BTheory: done$' "$tmpdir/retried-$protocol.log"
 done

@@ -4052,7 +4052,7 @@ async def test_events_describe_the_queued_memory_retry_without_a_host_lease(
     app = create_app(coordinator, coordinator.settings)
     started = asyncio.Event()
     noticed = asyncio.Event()
-    retry = {"max_attempts": 3, "cause": "kernel-oom", "max_heap_mb": 12000}
+    retry = {"max_attempts": 3, "cause": "kernel-oom", "max_heap_mb": 12000, "attempt": 1}
 
     async def observe(scope: Scope, receive: Receive, send: Send) -> None:
         async def capture(message: Message) -> None:
@@ -4082,6 +4082,8 @@ async def test_events_describe_the_queued_memory_retry_without_a_host_lease(
 
             token = await claim_named(http, "a", "high")
             assert not coordinator.hosts.leases  # no worker reported a host; the database lease is live
+            running = (await batch(http, batch_id))["actions"][0]
+            assert (running["state"], running["attempts"], running["memory_retry"]) == ("running", 2, retry)
             assert (await complete(http, token, record)).status_code == 200
             token = await claim_named(http, "a", "high")
             assert (await complete(http, token, record)).status_code == 200

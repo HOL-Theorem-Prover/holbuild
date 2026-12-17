@@ -1299,9 +1299,9 @@ nested phase durations. Do not add their totals to obtain elapsed wall time.
   stream again with the same `batch_id`. A read of the batch that fails while
   the database is out of reach is retried; the stream stays open.
   An action retrying after a memory failure has a `memory_retry` object in
-  its status and event, with `max_attempts`, `cause` and `max_heap_mb` in MiB.
-  The latter two can be null when the worker did not report them. Older
-  coordinators omit the object.
+  its status and event. It gives the failed `attempt`, `max_attempts`,
+  `cause` and `max_heap_mb` in MiB. The cause and cap can be null when the
+  worker did not report them. Older coordinators omit the object.
 - 404 when there is no such batch
 
 `GET /v1/queue`

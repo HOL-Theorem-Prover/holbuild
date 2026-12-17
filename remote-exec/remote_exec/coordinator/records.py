@@ -316,11 +316,11 @@ class MemoryRetry:
     max_attempts: int
     cause: str | None
     max_heap_mb: int | None
+    attempt: int
 
 
 @dataclass(frozen=True)
 class MemoryAttempt(MemoryRetry):
-    attempt: int
     resumed: tuple[int, ...]
     published: int
 
