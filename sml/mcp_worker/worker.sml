@@ -1289,12 +1289,15 @@ fun try_tactics id request =
    over the top applicable theorems. Each attempt has its own limit (inside
    attempt_ms and the gap's remaining gap_ms), and a closing tactic is
    re-applied once and checked through the kernel before it is reported. *)
-type gap_stage = {stage : int, tactics : string list, applicable_top : int}
+type gap_stage = {stage : int, tactics : string list, applicable_top : int,
+                  holyhammer : bool, provers : string list}
 
 fun parse_gap_stage i item =
   {stage = int_field item "stage" (i + 1),
    tactics = strings_field item "tactics",
-   applicable_top = int_field item "applicable_top" 0}
+   applicable_top = int_field item "applicable_top" 0,
+   holyhammer = bool_field item "holyhammer" false,
+   provers = strings_field item "provers"}
 
 fun gap_stages request =
   case lookup "stages" request of
@@ -1332,6 +1335,7 @@ fun search_gap id request =
               val timed_out = ref 0
               val longest_ms = ref 0
               val found : {tactic : string, stage : int, ms : int} option ref = ref NONE
+              val note_ref : string option ref = ref NONE
 
               fun verify_closed tactic =
                 let val rem = remaining () in
@@ -1447,6 +1451,11 @@ fun search_gap id request =
 
               fun run_stage st =
                 if isSome (!found) orelse remaining () <= 0 then ()
+                else if #stage st = 4 then
+                  (if #holyhammer st then
+                     (if null (#provers st) then note_ref := SOME "holyhammer: no prover"
+                      else ())
+                   else ())
                 else if #stage st = 3 orelse (#tactics st = [] andalso #applicable_top st > 0) then
                   stage3 (#applicable_top st)
                 else
@@ -1460,9 +1469,12 @@ fun search_gap id request =
                     NONE => JSON.NULL
                   | SOME {tactic, stage, ms} =>
                       JSON.OBJECT [str "tactic" tactic, num "stage" stage, num "ms" ms]
+              val note_json =
+                case !note_ref of NONE => JSON.NULL | SOME s => JSON.STRING s
             in
               reply id [("found", found_json), num "tried" (!tried),
-                        num "timed_out" (!timed_out), num "ms" (!longest_ms)]
+                        num "timed_out" (!timed_out), num "ms" (!longest_ms),
+                        ("note", note_json)]
             end
   end
 

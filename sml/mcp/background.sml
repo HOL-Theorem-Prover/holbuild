@@ -12,7 +12,8 @@ structure Json = HolbuildMcpJson
 
 type finding =
   {theorem : string, path : string, kind : string, status : string,
-   tactic : string option, stage : int option, ms : int option}
+   tactic : string option, stage : int option, ms : int option,
+   note : string option}
 
 (* A gap or failing step to search: its theorem, the proof plan that reaches
    it, the state index before the gap, and a thunk that launches a fresh worker
@@ -90,7 +91,7 @@ fun as_int value =
 
 fun finding_of_gap (g : gap) : finding =
   {theorem = #theorem g, path = #path g, kind = #kind g, status = "searching",
-   tactic = NONE, stage = NONE, ms = NONE}
+   tactic = NONE, stage = NONE, ms = NONE, note = NONE}
 
 fun put_file_findings file file_hash gaps =
   locked (fn () =>
@@ -111,7 +112,7 @@ fun put_file_findings file file_hash gaps =
         (key, next) :: List.filter (fn (k, _) => #1 k <> file) (!findings_table)
     in broadcast_locked () end)
 
-fun update_finding file file_hash theorem path status tactic stage ms =
+fun update_finding file file_hash theorem path status tactic stage ms note =
   locked (fn () =>
     let
       val key = (file, file_hash)
@@ -123,12 +124,12 @@ fun update_finding file file_hash theorem path status tactic stage ms =
         List.map (fn f =>
           if same f
           then {theorem = #theorem f, path = #path f, kind = #kind f, status = status,
-                tactic = tactic, stage = stage, ms = ms}
+                tactic = tactic, stage = stage, ms = ms, note = note}
           else f) current
       val changed =
         if List.exists same current then changed
         else changed @ [{theorem = theorem, path = path, kind = "gap", status = status,
-                         tactic = tactic, stage = stage, ms = ms}]
+                         tactic = tactic, stage = stage, ms = ms, note = note}]
     in
       findings_table := (key, changed) :: List.filter (fn (k, _) => k <> key) (!findings_table);
       broadcast_locked ()
@@ -229,11 +230,19 @@ fun stages_json (bg : HolbuildMcpConfig.background) =
   let
     fun tactics xs = JSON.ARRAY (List.map JSON.STRING xs)
     fun int n = JSON.INT (IntInf.fromInt n)
+    val provers =
+      JSON.ARRAY (List.map (fn (name, _) => JSON.STRING name) (#provers bg))
+    val stage4 =
+      if #holyhammer bg then
+        [JSON.OBJECT [("stage", int 4), ("tactics", tactics []),
+                      ("holyhammer", JSON.BOOL true), ("provers", provers)]]
+      else []
   in
     JSON.ARRAY
-      [JSON.OBJECT [("stage", int 1), ("tactics", tactics (#closers bg))],
-       JSON.OBJECT [("stage", int 2), ("tactics", tactics (#project_closers bg))],
-       JSON.OBJECT [("stage", int 3), ("applicable_top", int (#applicable_top bg))]]
+      ([JSON.OBJECT [("stage", int 1), ("tactics", tactics (#closers bg))],
+        JSON.OBJECT [("stage", int 2), ("tactics", tactics (#project_closers bg))],
+        JSON.OBJECT [("stage", int 3), ("applicable_top", int (#applicable_top bg))]] @
+       stage4)
   end
 
 (* --- task execution ----------------------------------------------------- *)
@@ -265,7 +274,8 @@ fun release_task task =
 
 fun stop_channel_child (channel, child) =
   ((Process.close_channel channel handle _ => ());
-   (Process.stop (child, 1000) handle _ => ()))
+   (Process.stop (child, 1000) handle _ => ());
+   (HolbuildMcpProvers.release_pid (#pid child) handle _ => ()))
 
 fun run_task (task : task) =
   let
@@ -278,8 +288,9 @@ fun run_task (task : task) =
     val started = Time.now ()
     val theorem = #theorem gap
     val path = #path gap
-    fun mark_open elapsed =
-      update_finding file file_hash theorem path "open" NONE NONE (SOME elapsed)
+    fun mark_open_note note elapsed =
+      update_finding file file_hash theorem path "open" NONE NONE (SOME elapsed) note
+    fun mark_open elapsed = mark_open_note NONE elapsed
   in
     ((let
         val can_launch = locked (fn () => not (!cancelled))
@@ -351,6 +362,10 @@ fun run_task (task : task) =
                                   case lookup_json "ms" (#value answer) of
                                       SOME (JSON.INT n) => (IntInf.toInt n handle Overflow => elapsed)
                                     | _ => elapsed
+                                val answer_note =
+                                  let val note = json_string_field "note" (#value answer) in
+                                    if note = "" then NONE else SOME note
+                                  end
                                 val _ =
                                   if #ok answer then
                                     case lookup_json "found" (#value answer) of
@@ -364,12 +379,12 @@ fun run_task (task : task) =
                                               let val n = json_int_field "ms" found
                                               in if n >= 0 then n else elapsed end
                                           in
-                                            if tactic = "" then mark_open open_ms
+                                            if tactic = "" then mark_open_note answer_note open_ms
                                             else update_finding file file_hash theorem path "closed"
-                                              (SOME tactic) stage (SOME ms)
+                                              (SOME tactic) stage (SOME ms) answer_note
                                           end
-                                      | _ => mark_open open_ms
-                                  else mark_open open_ms
+                                      | _ => mark_open_note answer_note open_ms
+                                  else mark_open_note answer_note open_ms
                               in
                                 (* the worker is ended after its gap; if a user
                                    preempted it, it is already gone from active *)

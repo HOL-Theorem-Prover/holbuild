@@ -1,0 +1,112 @@
+(* Per-session prover directories for holyHammer.  HolyHammer's shipped shell
+   wrappers look for the prover binaries beside themselves; the shared HOL
+   toolchain cache is read-only, so every session gets its own directory with
+   copies of the wrappers and links to the configured binaries. *)
+
+structure HolbuildMcpProvers =
+struct
+
+structure Path = OS.Path
+structure FS = OS.FileSys
+
+exception Error of string
+
+val scripts = ["eprover", "vampire", "z3"]
+val counter = ref 0
+val owned : string list ref = ref []
+val attached : (int * string) list ref = ref []
+
+fun safe_name name =
+  name <> "" andalso
+  List.all (fn c => Char.isAlphaNum c orelse c = #"_" orelse c = #"-")
+           (String.explode name)
+
+fun toolchain_holdir () =
+  let
+    val project = HolbuildProject.discover ()
+    val resolution = HolbuildProject.standard_resolution
+    val _ = HolbuildProjectGraph.resolve {project = project, resolution = resolution}
+  in
+    case HolbuildProject.resolved_hol_dependency_with resolution project of
+        SOME (HolbuildProject.Dependency
+              {source = HolbuildProject.GitSource {git, rev}, ...}) =>
+          HolbuildProject.hol_holdir resolution {git = git, rev = rev}
+      | _ => raise Error "the project has no HOL toolchain dependency"
+  end
+  handle HolbuildProject.Error msg => raise Error msg
+       | HolbuildProjectGraph.Error msg => raise Error msg
+
+fun unique_dir () =
+  let
+    val root = OS.Path.concat (HolbuildCacheConfig.cache_root (), "mcp/provers")
+    val _ = HolbuildFileUtil.ensure_dir root
+    fun loop () =
+      let
+        val n = !counter
+        val _ = counter := n + 1
+        val dir = OS.Path.concat (root, Int.toString n)
+      in
+        if HolbuildFileUtil.path_exists dir then loop () else dir
+      end
+  in loop () end
+
+fun remove_dir dir =
+  (HolbuildRemoveTree.remove_untrusted dir handle _ => ())
+
+fun release_dir dir =
+  (owned := List.filter (fn d => d <> dir) (!owned);
+   attached := List.filter (fn (_, d) => d <> dir) (!attached);
+   remove_dir dir)
+
+fun release dir =
+  if List.exists (fn d => d = dir) (!owned) then release_dir dir else ()
+
+fun attach (pid, dir) =
+  attached := (pid, dir) :: List.filter (fn (p, _) => p <> pid) (!attached)
+
+fun release_pid pid =
+  case List.find (fn (p, _) => p = pid) (!attached) of
+      NONE => ()
+    | SOME (_, dir) => release dir
+
+fun release_all () =
+  (List.app remove_dir (!owned);
+   owned := [];
+   attached := [])
+
+val _ = OS.Process.atExit release_all
+
+fun prepare provers =
+  let
+    val holdir = toolchain_holdir ()
+    val source_dir = OS.Path.concat (holdir, "src/holyhammer/provers")
+    val dir = unique_dir ()
+    val _ = HolbuildFileUtil.ensure_dir dir
+    fun copy_script name =
+      let
+        val source = OS.Path.concat (source_dir, name ^ ".sh")
+        val target = OS.Path.concat (dir, name ^ ".sh")
+      in
+        if HolbuildFileUtil.readable source then
+          HolbuildFileUtil.write_text target (HolbuildFileUtil.read_text source)
+        else ()
+      end
+    fun link_prover (name, binary) =
+      let
+        val _ = if safe_name name then ()
+                else raise Error ("invalid prover name: " ^ name)
+        val target = OS.Path.concat (dir, name)
+        val absolute = Path.mkAbsolute {path = binary, relativeTo = FS.getDir ()}
+        val _ = HolbuildFileUtil.remove_file target
+      in
+        Posix.FileSys.symlink {old = absolute, new = target}
+      end
+  in
+    ((List.app copy_script scripts;
+      List.app link_prover provers;
+      owned := dir :: !owned;
+      dir)
+     handle e => (remove_dir dir; raise e))
+  end
+
+end

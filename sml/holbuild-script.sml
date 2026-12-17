@@ -187,6 +187,7 @@ use "sml/mcp_script.sml";
 use "sml/mcp_jobs.sml";
 use "sml/mcp/file_states.sml";
 use "sml/mcp/session_start.sml";
+use "sml/mcp/provers.sml";
 use "sml/mcp/background.sml";
 use "sml/mcp_supervisor.sml";
 use "sml/mcp/repair.sml";

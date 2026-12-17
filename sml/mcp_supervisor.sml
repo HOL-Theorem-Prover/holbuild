@@ -137,7 +137,7 @@ type session =
   {id : string, script : string, theory : string, opens : string list,
    open_text : string, start_key : string, cheated : string list ref,
    child : Process.child, channel : Process.channel, stamp : string ref,
-   states : (string list) ref}
+   states : (string list) ref, prover_dir : string option}
 
 val sessions : session list ref = ref []
 (* File tool sessions, keyed by canonical script path. User sessions made
@@ -365,123 +365,157 @@ fun json_string_list_field name value =
       SOME (JSON.ARRAY items) => List.mapPartial (fn JSON.STRING s => SOME s | _ => NONE) items
     | _ => []
 
+fun prepare_prover_dir () =
+  let
+    val bg = #background (!effective_config)
+  in
+    if #holyhammer bg andalso not (null (#provers bg))
+    then SOME (HolbuildMcpProvers.prepare (#provers bg))
+    else NONE
+  end
+
+fun prover_env NONE = []
+  | prover_env (SOME dir) = [("HOLMCP_PROVERS_DIR", dir)]
+
 fun launch_for_plan {path, text, hash, opens, plan} =
   let
-    val project = project_of path
-    val theory = #theory plan
-    val base_env = [("HOLMCP_SML_DIR", HolbuildRuntimePaths.compile_source_root ^ "/sml"),
-                    ("HOLMCP_RUNTIME", "holbuild " ^ HolbuildVersion.version)]
-    val env =
-      (case #point plan of
-          SOME {chain, ...} =>
-            ("HOLMCP_POINT_CHAIN", HolbuildMcpSessionStart.point_env chain) :: base_env
-        | NONE => base_env) @
-      (if #kind plan = "prefix" then [("HOLBUILD_MCP_PREFIX_DEPS_ONLY", "1")] else [])
-    val command = [binary (), "run", "--from", theory,
-                   HolbuildRuntimePaths.compile_source_root ^ "/sml/mcp_worker/bootstrap.sml"]
-    fun preempt_for_user_if_needed () =
-      let val c = !effective_config
-          fun loop () =
-            let val live = length (!sessions) + HolbuildMcpBackground.active_worker_count ()
-            in
-              if live >= #max_workers c andalso HolbuildMcpBackground.preempt_for_user ()
-              then loop () else ()
-            end
-      in loop () end
-    val _ = preempt_for_user_if_needed ()
-    val child = Process.launch {command = command, session = "", requests = true,
-                                cwd = SOME project, env = env, quiet = true, log = NONE}
-    val channel = Process.open_channel child
-    fun fail message = (Process.stop (child, 1000); (NONE, message))
-    fun make_session cheated =
+    val prover_dir = prepare_prover_dir ()
+    fun release_prover () =
+      (case prover_dir of SOME dir => (HolbuildMcpProvers.release dir handle _ => ()) | NONE => ())
+    fun run () =
       let
-        val id = "ses" ^ Int.toString (!next_session)
-        val session = ({id = id, script = path, theory = theory, opens = opens,
-                        open_text = text, start_key = #key plan, cheated = ref cheated,
-                        child = child, channel = channel, stamp = ref (stamp_of path),
-                        states = ref []} : session)
+        val project = project_of path
+        val theory = #theory plan
+        val base_env = [("HOLMCP_SML_DIR", HolbuildRuntimePaths.compile_source_root ^ "/sml"),
+                        ("HOLMCP_RUNTIME", "holbuild " ^ HolbuildVersion.version)] @
+                       prover_env prover_dir
+        val env =
+          (case #point plan of
+              SOME {chain, ...} =>
+                ("HOLMCP_POINT_CHAIN", HolbuildMcpSessionStart.point_env chain) :: base_env
+            | NONE => base_env) @
+          (if #kind plan = "prefix" then [("HOLBUILD_MCP_PREFIX_DEPS_ONLY", "1")] else [])
+        val command = [binary (), "run", "--from", theory,
+                       HolbuildRuntimePaths.compile_source_root ^ "/sml/mcp_worker/bootstrap.sml"]
+        fun preempt_for_user_if_needed () =
+          let val c = !effective_config
+              fun loop () =
+                let val live = length (!sessions) + HolbuildMcpBackground.active_worker_count ()
+                in
+                  if live >= #max_workers c andalso HolbuildMcpBackground.preempt_for_user ()
+                  then loop () else ()
+                end
+          in loop () end
+        val _ = preempt_for_user_if_needed ()
+        val child = Process.launch {command = command, session = "", requests = true,
+                                    cwd = SOME project, env = env, quiet = true, log = NONE}
+        val channel = Process.open_channel child
+        fun fail message = (Process.stop (child, 1000); release_prover (); (NONE, message))
+        fun make_session cheated =
+          let
+            val id = "ses" ^ Int.toString (!next_session)
+            val session = ({id = id, script = path, theory = theory, opens = opens,
+                            open_text = text, start_key = #key plan, cheated = ref cheated,
+                            child = child, channel = channel, stamp = ref (stamp_of path),
+                            states = ref [], prover_dir = prover_dir} : session)
+          in
+            next_session := !next_session + 1;
+            sessions := session :: !sessions;
+            (SOME session, "")
+          end
+        val hello = ask_worker (channel, JSON.OBJECT [("id", JSON.STRING "hello"),
+                                                      ("op", JSON.STRING "hello"),
+                                                      ("theory", JSON.STRING theory),
+                                                      ("opens", JSON.ARRAY (List.map JSON.STRING opens))],
+                                worker_limits ())
       in
-        next_session := !next_session + 1;
-        sessions := session :: !sessions;
-        (SOME session, "")
+        if not (#ok hello) then
+          fail ("the worker did not start: " ^ #message hello)
+        else
+          case #kind plan of
+              "theory" =>
+                let val scope = ask_worker (channel,
+                                            JSON.OBJECT [("id", JSON.STRING "scope"),
+                                                         ("op", JSON.STRING "scope"),
+                                                         ("theory", JSON.STRING theory),
+                                                         ("opens", JSON.ARRAY (List.map JSON.STRING opens))],
+                                            worker_limits ())
+                in
+                  if not (#ok scope) then
+                    fail ("the script's scope did not compile: " ^ #message scope)
+                  else make_session []
+                end
+            | "point" => make_session []
+            | "prefix" =>
+                let
+                  val p = valOf (#prefix plan)
+                  val request = JSON.OBJECT
+                    [("id", JSON.STRING "prefix"),
+                     ("op", JSON.STRING "run_prefix"),
+                     ("text", JSON.STRING (#text p)),
+                     ("theorems_before", JSON.ARRAY (List.map JSON.STRING (#theorems_before p))),
+                     ("cheat_failed", JSON.BOOL (#prefix_cheat_failed (!effective_config)))]
+                  val answer = ask_worker (channel, request, worker_limits ())
+                in
+                  if not (#ok answer) then
+                    fail ("no_start: prefix failed: " ^ #kind answer ^ ": " ^ #message answer)
+                  else
+                    case Json.find "failed" [#value answer] of
+                        SOME JSON.NULL =>
+                          let
+                            val cheated = json_string_list_field "cheated" (#value answer)
+                            val _ = remember_cheated (cheated_key path (#key plan) hash, cheated)
+                          in make_session cheated end
+                      | SOME failed =>
+                          let val name = json_string_field "name" failed
+                              val error = json_string_field "error" failed
+                          in fail ("no_start: prefix failed at " ^ name ^ ": " ^ error) end
+                      | NONE => fail "no_start: prefix failed without a result"
+                end
+            | _ => make_session []
       end
-    val hello = ask_worker (channel, JSON.OBJECT [("id", JSON.STRING "hello"),
-                                                  ("op", JSON.STRING "hello"),
-                                                  ("theory", JSON.STRING theory),
-                                                  ("opens", JSON.ARRAY (List.map JSON.STRING opens))],
-                            worker_limits ())
   in
-    if not (#ok hello) then
-      fail ("the worker did not start: " ^ #message hello)
-    else
-      case #kind plan of
-          "theory" =>
-            let val scope = ask_worker (channel,
-                                        JSON.OBJECT [("id", JSON.STRING "scope"),
-                                                     ("op", JSON.STRING "scope"),
-                                                     ("theory", JSON.STRING theory),
-                                                     ("opens", JSON.ARRAY (List.map JSON.STRING opens))],
-                                        worker_limits ())
-            in
-              if not (#ok scope) then
-                fail ("the script's scope did not compile: " ^ #message scope)
-              else make_session []
-            end
-        | "point" => make_session []
-        | "prefix" =>
-            let
-              val p = valOf (#prefix plan)
-              val request = JSON.OBJECT
-                [("id", JSON.STRING "prefix"),
-                 ("op", JSON.STRING "run_prefix"),
-                 ("text", JSON.STRING (#text p)),
-                 ("theorems_before", JSON.ARRAY (List.map JSON.STRING (#theorems_before p))),
-                 ("cheat_failed", JSON.BOOL (#prefix_cheat_failed (!effective_config)))]
-              val answer = ask_worker (channel, request, worker_limits ())
-            in
-              if not (#ok answer) then
-                fail ("no_start: prefix failed: " ^ #kind answer ^ ": " ^ #message answer)
-              else
-                case Json.find "failed" [#value answer] of
-                    SOME JSON.NULL =>
-                      let
-                        val cheated = json_string_list_field "cheated" (#value answer)
-                        val _ = remember_cheated (cheated_key path (#key plan) hash, cheated)
-                      in make_session cheated end
-                  | SOME failed =>
-                      let val name = json_string_field "name" failed
-                          val error = json_string_field "error" failed
-                      in fail ("no_start: prefix failed at " ^ name ^ ": " ^ error) end
-                  | NONE => fail "no_start: prefix failed without a result"
-            end
-        | _ => make_session []
+    run ()
+    handle Process.Error message => (release_prover (); (NONE, message))
+         | HolbuildMcpProvers.Error message => (release_prover (); (NONE, message))
   end
-  handle Process.Error message => (NONE, message)
 
 (* A worker for one background gap: everything launch_for_plan does to bring
    the script's scope into a worker, without registering a session. *)
 fun launch_bg_worker {path, text, hash, opens, plan} =
   let
     val _ = hash
-    val project = project_of path
-    val theory = #theory plan
-    val base_env = [("HOLMCP_SML_DIR", HolbuildRuntimePaths.compile_source_root ^ "/sml"),
-                    ("HOLMCP_RUNTIME", "holbuild " ^ HolbuildVersion.version)]
-    val env =
-      (case #point plan of
-          SOME {chain, ...} =>
-            ("HOLMCP_POINT_CHAIN", HolbuildMcpSessionStart.point_env chain) :: base_env
-        | NONE => base_env) @
-      (if #kind plan = "prefix" then [("HOLBUILD_MCP_PREFIX_DEPS_ONLY", "1")] else [])
-    val command = [binary (), "run", "--from", theory,
-                   HolbuildRuntimePaths.compile_source_root ^ "/sml/mcp_worker/bootstrap.sml"]
-    val child = Process.launch {command = command, session = "background", requests = true,
-                                cwd = SOME project, env = env, quiet = true, log = NONE}
-    val channel = Process.open_channel child
-    fun fail message =
-      ((Process.close_channel channel handle _ => ());
-       Process.stop (child, 1000);
-       (NONE, message))
+    val prover_dir = prepare_prover_dir ()
+    fun release_prover () =
+      (case prover_dir of SOME dir => (HolbuildMcpProvers.release dir handle _ => ()) | NONE => ())
+    fun run () =
+      let
+        val project = project_of path
+        val theory = #theory plan
+        val base_env = [("HOLMCP_SML_DIR", HolbuildRuntimePaths.compile_source_root ^ "/sml"),
+                        ("HOLMCP_RUNTIME", "holbuild " ^ HolbuildVersion.version)] @
+                       prover_env prover_dir
+        val env =
+          (case #point plan of
+              SOME {chain, ...} =>
+                ("HOLMCP_POINT_CHAIN", HolbuildMcpSessionStart.point_env chain) :: base_env
+            | NONE => base_env) @
+          (if #kind plan = "prefix" then [("HOLBUILD_MCP_PREFIX_DEPS_ONLY", "1")] else [])
+        val command = [binary (), "run", "--from", theory,
+                       HolbuildRuntimePaths.compile_source_root ^ "/sml/mcp_worker/bootstrap.sml"]
+        val child = Process.launch {command = command, session = "background", requests = true,
+                                    cwd = SOME project, env = env, quiet = true, log = NONE}
+        val _ = case prover_dir of
+                    SOME dir => (HolbuildMcpProvers.attach (#pid child, dir) handle _ => ())
+                  | NONE => ()
+        val channel = Process.open_channel child
+        fun fail message =
+          ((Process.close_channel channel handle _ => ());
+           Process.stop (child, 1000);
+           (case prover_dir of
+                SOME dir => (HolbuildMcpProvers.release dir handle _ => ())
+              | NONE => ());
+           (NONE, message))
     fun limits () = worker_limits ()
     val hello =
       ask_worker (channel,
@@ -530,12 +564,16 @@ fun launch_bg_worker {path, text, hash, opens, plan} =
                             ": " ^ json_string_field "error" failed)
                   | NONE => fail "the prefix failed without a result"
             end
-        | _ => (SOME (child, channel), "")
+                | _ => (SOME (child, channel), "")
+      end
+  in
+    run ()
+    handle Process.Error message => (release_prover (); (NONE, message))
+         | HolbuildMcpProvers.Error message => (release_prover (); (NONE, message))
+         | e =>
+             let val m = General.exnMessage e
+             in (release_prover (); (NONE, if m = "" then General.exnName e else m)) end
   end
-  handle Process.Error message => (NONE, message)
-       | e =>
-           let val m = General.exnMessage e
-           in (NONE, if m = "" then General.exnName e else m) end
 
 fun first_theorem_name text =
   case (HolbuildMcpScript.outline text handle _ => []) of
@@ -851,11 +889,12 @@ fun canonical_path path =
                      else OS.Path.concat (OS.FileSys.getDir (), path)
   in (OS.FileSys.realPath absolute) handle _ => absolute end
 
-fun stop_session ({id, script, child, channel, ...} : session) =
+fun stop_session ({id, script, child, channel, prover_dir, ...} : session) =
   let
     val is_file_session = List.exists (fn (_, sid) => sid = id) (!file_sessions)
     val _ = Process.close_channel channel
     val _ = Process.stop (child, 2000)
+    val _ = (case prover_dir of SOME dir => (HolbuildMcpProvers.release dir handle _ => ()) | NONE => ())
     val _ = sessions := List.filter (fn ({id = key, ...} : session) => key <> id) (!sessions)
     val _ = file_sessions := List.filter (fn (_, sid) => sid <> id) (!file_sessions)
     val _ = if is_file_session
@@ -938,7 +977,8 @@ fun finding_json (f : HolbuildMcpBackground.finding) =
      ("status", JSON.STRING (#status f)),
      ("tactic", option_string_json (#tactic f)),
      ("stage", option_int_json (#stage f)),
-     ("ms", option_int_json (#ms f))]
+     ("ms", option_int_json (#ms f)),
+     ("note", option_string_json (#note f))]
 
 fun line_col_of_offset text offset =
   let
