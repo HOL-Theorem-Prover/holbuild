@@ -427,20 +427,9 @@ fun failed_theory_line line =
     else NONE
   end
 
-fun built_theory_line line =
-  let
-    val suffix = " built"
-    val n = size line
-    val m = size suffix
-  in
-    if n > m andalso String.substring (line, n - m, m) = suffix
-    then SOME (String.substring (line, 0, n - m))
-    else NONE
-  end
-
 type build_verdict =
   {proved : bool, cheated : (string * string) list,
-   failed_theories : string list, built : string list, attributed : bool}
+   failed_theories : string list, attributed : bool}
 
 fun build_verdict (root, config, targets) =
   let
@@ -455,7 +444,6 @@ fun build_verdict (root, config, targets) =
     val cheated = ref []
     val malformed = ref false
     val failed_theories = ref []
-    val built = ref []
     val _ =
       List.app
         (fn line =>
@@ -463,16 +451,13 @@ fun build_verdict (root, config, targets) =
                Not_cheated =>
                  (case failed_theory_line line of
                       SOME theory => failed_theories := theory :: !failed_theories
-                    | NONE =>
-                        (case built_theory_line line of
-                             SOME theory => built := theory :: !built
-                           | NONE => ()))
+                    | NONE => ())
              | Malformed_cheated => malformed := true
              | Cheated pair => cheated := pair :: !cheated)
         lines
   in
     {proved = state = "proved", cheated = !cheated,
-     failed_theories = !failed_theories, built = !built,
+     failed_theories = !failed_theories,
      attributed = not (!malformed) andalso
                   (not (null (!cheated)) orelse not (null (!failed_theories)) orelse
                    state = "proved") andalso
@@ -493,11 +478,8 @@ fun verdict_accepts (verdict : build_verdict, r : result) =
       val theory_failed =
         List.exists (fn theory => theory_name_matches (theory, #theory r))
           (#failed_theories verdict)
-      val theory_built =
-        List.exists (fn theory => theory_name_matches (theory, #theory r))
-          (#built verdict)
     in
-      not theorem_rejected andalso not theory_failed andalso theory_built
+      not theorem_rejected andalso not theory_failed
     end
 
 fun write_selection (originals, edits) =
@@ -634,11 +616,12 @@ fun run {config : HolbuildMcpConfig.config, write : bool, targets : string list}
         OS.Process.success
       end
   in
-    ((body () handle Thread.Interrupt => (cleanup (); raise Thread.Interrupt))
-       handle e => (cleanup ();
-                    let val m = General.exnMessage e
-                    in raise Error (if m = "" then General.exnName e else m) end))
-      before cleanup ()
+    ((body () handle Thread.Interrupt => (cleanup (); raise Thread.Interrupt)
+              | e =>
+                  (cleanup ();
+                   let val m = General.exnMessage e
+                   in raise Error (if m = "" then General.exnName e else m) end))
+       before cleanup ())
   end
 
 end

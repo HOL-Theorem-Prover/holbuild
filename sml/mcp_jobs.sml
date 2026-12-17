@@ -31,7 +31,8 @@ fun start {project, targets, mode, limits, cheat_failures} =
     val command = [CommandLine.name (), if mode = "check" then "check" else "build", "-j2"] @
                   (if cheat_failures then ["--cheat-failures"] else []) @ targets
     val child = Process.launch {command = command, session = id, requests = false,
-                                cwd = SOME project, env = [], quiet = false, log = SOME log}
+                                cwd = SOME project, env = [("HOLBUILD_STATUS", "0")],
+                                quiet = false, log = SOME log}
     val outcome = ref NONE
     val state = {id = id, log = log, started = Time.now (), child = child,
                  outcome = outcome, mutable = ref true}

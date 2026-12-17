@@ -298,6 +298,24 @@ if [[ "$(tail -n 1 "$tmpdir/pre.out")" != "repair written=1 kept=1 reverted=0" ]
   echo "pre-existing-failure repair assertions failed" >&2
   cat "$tmpdir/pre.out" >&2; cat -n "$preproject/src/GOODScript.sml" >&2; exit 1
 fi
+# Restore GOOD's cheat while keeping the metadata from its accepted fs[] build;
+# the next repair writes the same fs[] content again, so the build finds GOOD
+# restored or up to date while PRE still fails.
+python3 - "$preproject/src/GOODScript.sml" <<'PY'
+import sys
+path = sys.argv[1]
+text = open(path).read().replace("  fs[]\n", "  cheat\n")
+open(path, "w").write(text)
+PY
+(cd "$preproject" && "$HOLBUILD_BIN" mcp repair --write --closers 'fs[]' GOODTheory PRETheory) \
+  > "$tmpdir/pre2.out" 2> "$tmpdir/pre2.err" || {
+  echo "cached-write repair --write failed" >&2
+  cat "$tmpdir/pre2.err" >&2; cat "$tmpdir/pre2.out" >&2; exit 1; }
+if [[ "$(tail -n 1 "$tmpdir/pre2.out")" != "repair written=1 kept=1 reverted=0" ]] ||
+   ! grep -q '^  fs\[\]$' "$preproject/src/GOODScript.sml"; then
+  echo "cached-write repair assertions failed" >&2
+  cat "$tmpdir/pre2.out" >&2; cat -n "$preproject/src/GOODScript.sml" >&2; exit 1
+fi
 
 for p in "$project" "$badproject" "$mixproject" "$preproject"; do
   if [[ -n "$(leftovers "$p")" ]]; then
