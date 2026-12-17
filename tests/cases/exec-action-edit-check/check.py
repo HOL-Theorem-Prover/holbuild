@@ -198,6 +198,14 @@ assert theorem_diagnostic in earlier["detail"], earlier
 goal_count = next(line.split(": ", 1)[1] for line in ordinary.splitlines() if "failed tactic input goal count:" in line)
 assert f"failed tactic input goals: {goal_count}" in earlier["detail"], earlier
 
+# A mutation inside the failing tactic rules out saving its proof state.
+mutated = ORIGINAL.replace(
+    b'FAIL_TAC "original failure"',
+    b'(fn goal => (Theory.new_type ("edit_state", 0); FAIL_TAC "failure after theory mutation" goal))',
+)
+mutation = edit(mutated, b, "above")
+assert mutation["verdict"] == "failed" and "failure after theory mutation" in mutation["detail"], mutation
+
 # With a separate blob mount, losing a symbolic link's target is a worker
 # failure even when HOL has already reported a failed proof.
 shared_memory = Path("/dev/shm")
@@ -241,6 +249,22 @@ def check_new_parent(result):
 
 edit(loads_c, Seed(result["action"], b.spec), previous=after, on_verdict=check_new_parent)
 assert edit(PASSED.replace(b"Ancestors A", b"Ancestors bool"), b)["reason"] == "dependencies_changed"
+
+# Keep the checked states and cone but start with an empty action root.
+# The first replay can catch the missing C and appear to pass.
+caught_source = PASSED + b"\n(* caught load seed *)\n"
+SCRIPT.write_bytes(caught_source)
+caught_seed = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
+build(caught_seed, "caught-load")
+SCRIPT.write_bytes(PASSED)
+(ROOT / "caught-load" / "action" / ".holbuild" / "resident").unlink()
+caught_load = caught_source.replace(
+    b'val _ = if false then load ("../../../obj/src/C" ^ "Theory") else ();',
+    b'''val c_loaded = (load ("../../../obj/src/C" ^ "Theory"); true) handle _ => false;
+val _ = if c_loaded then raise Fail "loaded C after rerun" else ();''',
+)
+reran = edit(caught_load, caught_seed, "caught-load", previous=caught_source)
+assert reran["verdict"] == "failed" and "loaded C after rerun" in reran["detail"], reran
 
 # A cone-free worker cannot answer. A worker with the old cone and parent
 # must consult the store before answering even while HOL has already run.
@@ -297,7 +321,8 @@ output_header = b"""
 fun holbuild_extra_outputs (_ : string list) = ();
 val _ = holbuild_extra_outputs ["replayed"];
 val _ = Theory.register_hook ("write replayed output", fn TheoryDelta.ExportTheory "B" =>
-  if true then TextIO.closeOut (TextIO.openOut "replayed") else () | _ => ());
+  if true then TextIO.closeOut (TextIO.openOut "replayed")
+  else if false then raise Fail "extra output hook failed" else () | _ => ());
 """
 with_output = ORIGINAL.replace(b"Ancestors A\n", b"Ancestors A\n" + output_header)
 SCRIPT.write_bytes(with_output)
@@ -312,6 +337,10 @@ without_output = with_output.replace(b'FAIL_TAC "original failure"', b"simp[]").
 )
 missing = edit(without_output, output_seed, "stale-fail", previous=with_output)
 assert missing["verdict"] == "failed" and "did not produce declared extra output: replayed" in missing["detail"], missing
+
+bad_export = without_output.replace(b'else if false then raise', b'else if true then raise')
+exported = edit(bad_export, output_seed, "stale-fail", previous=with_output)
+assert exported["verdict"] == "failed" and "extra output hook failed" in exported["detail"], exported
 
 # Model a manifest replacement after the failed-step state was kept.
 # The cone is stale and no HOL child should start on that state.

@@ -1888,9 +1888,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               let
                 val _ = edit_verdict := SOME (event, Time.now ())
                 val _ = check_cancelled ()
+                val detail = getOpt (failure, "")
+                val _ = if needs_light_rerun spec detail log then raise LightRerun else ()
                 fun classify detail =
                   let
-                    val _ = if needs_light_rerun spec detail log then raise LightRerun else ()
                     val status =
                       case #outcome (observed_child ()) of
                           SOME {status, ...} => (not (OS.Process.isSuccess status), Cache.death_signal status)
@@ -1918,7 +1919,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                 val _ = phase "editcone" cone_at_verdict
                 val _ = check_cancelled ()
               in
-                edit_result (if isSome failure then "failed" else "passed") NONE (getOpt (failure, ""))
+                edit_result (if isSome failure then "failed" else "passed") NONE detail
               end
             fun execute resume =
               LocalBuild.run_theory_action_checkpoints check_cancelled reset_checked observe_child

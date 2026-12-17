@@ -1197,12 +1197,17 @@ fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipeli
                 "val _ = OS.FileSys.remove " ^ HolbuildToolchain.sml_string pending ^ ";\n"]));
              "val _ = " ^ verdict_if_pending ^ ";")
     val peak_rss = peak_rss_report_line (Path.concat(Path.dir path, peak_rss_report_name))
+    val export = "HolbuildRuntime.export_theory_if_needed " ^ HolbuildToolchain.sml_string sig_path
+    val export =
+      case if verdict_after_export then edit_parents else NONE of
+          NONE => export
+        | SOME file => export ^ " handle e => (" ^ edit_parent_event file ^ "; PolyML.Exception.reraise e)"
     val lines =
       (if verdict_after_export then [] else [barrier]) @
       (if check_only then [peak_rss] else
       generated_metadata_report_lines {parents_report = parents_report,
                                        mldeps_report = mldeps_report} @
-      ["val _ = HolbuildRuntime.export_theory_if_needed " ^ HolbuildToolchain.sml_string sig_path ^ ";"] @
+      ["val _ = " ^ export ^ ";"] @
       (if verdict_after_export then [barrier] else []) @
       (if pipelined then
          [phase_mark_line "holexportend",

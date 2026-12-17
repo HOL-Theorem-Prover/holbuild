@@ -1432,38 +1432,41 @@ fun discard_edit_failure () =
 
 (* The fork retains the live proof state while the parent renders the failure.
    EOF on the pipe discards the snapshot. The accepted verdict releases the save. *)
+fun fork_edit_failure save =
+  let val {infd, outfd} = Posix.IO.pipe ()
+  in
+    case Posix.Process.fork () of
+        NONE =>
+          ((Posix.IO.close outfd;
+            if Word8Vector.length (Posix.IO.readVec (infd, 1)) = 0 then ()
+            else (pause_failure_save (); save ());
+            Posix.Process.exit 0w0)
+           handle _ => Posix.Process.exit 0w1)
+      | SOME pid =>
+          (Posix.IO.close infd;
+           Posix.IO.setfd (outfd, Posix.IO.FD.cloexec);
+           fn accepted =>
+             (if accepted then ignore (Posix.IO.writeVec (outfd, Word8VectorSlice.full (Byte.stringToBytes "1")))
+              else ();
+              Posix.IO.close outfd;
+              case Posix.Process.waitpid (Posix.Process.W_CHILD pid, []) of
+                  (_, Posix.Process.W_EXITED) => ()
+                | _ => raise Fail "could not save the failed step"))
+  end
+
 fun save_edit_failure e save =
   case OS.Process.getEnv "HOLBUILD_EDIT_FAILURE" of
       NONE => save ()
     | SOME path =>
-        if not (reportable_failure e) orelse !theorem_epoch_ref <> !theory_epoch_ref orelse
-           QUse.hadError () orelse isSome (!pending_edit_failure)
-        then ()
+        if not (reportable_failure e) orelse isSome (!pending_edit_failure) then ()
         else
-          let val {infd, outfd} = Posix.IO.pipe ()
+          let
+            val finish =
+              if !theorem_epoch_ref = !theory_epoch_ref andalso not (QUse.hadError ())
+              then fork_edit_failure save else fn _ => ()
           in
-            case Posix.Process.fork () of
-                NONE =>
-                  ((Posix.IO.close outfd;
-                    if Word8Vector.length (Posix.IO.readVec (infd, 1)) = 0 then ()
-                    else (pause_failure_save (); save ());
-                    Posix.Process.exit 0w0)
-                   handle _ => Posix.Process.exit 0w1)
-              | SOME pid =>
-                  let
-                    val _ = Posix.IO.close infd
-                    val _ = Posix.IO.setfd (outfd, Posix.IO.FD.cloexec)
-                    fun finish accepted =
-                      (if accepted then ignore (Posix.IO.writeVec (outfd, Word8VectorSlice.full (Byte.stringToBytes "1")))
-                       else ();
-                       Posix.IO.close outfd;
-                       case Posix.Process.waitpid (Posix.Process.W_CHILD pid, []) of
-                           (_, Posix.Process.W_EXITED) => ()
-                         | _ => raise Fail "could not save the failed step")
-                  in
-                    pending_edit_failure := SOME (path, finish);
-                    OS.Process.atExit (fn () => finish_edit_failure NONE)
-                  end
+            pending_edit_failure := SOME (path, finish);
+            OS.Process.atExit (fn () => finish_edit_failure NONE)
           end
 
 fun take_goals n goals =
