@@ -9,9 +9,7 @@ from .formats import SHA256, FormatError
 
 __all__ = ["CallClaim", "EditDecline", "FinishOutcome", "FrameKind", "JsonValue"]
 
-type FinishOutcome = Literal[
-    "done", "failed", "cancelled", "stale_handle", "unavailable", "memory_refused", "edit_declined"
-]
+type FinishOutcome = Literal["done", "failed", "cancelled", "stale_handle", "unavailable", "memory_refused"]
 type FrameKind = Literal["candidate", "checked", "saved", "replay-us", "refused", "edit-result"]
 type JsonValue = dict[str, JsonValue] | list[JsonValue] | str | int | float | bool | None
 

@@ -42,9 +42,7 @@ from .hosts import HostLease, HostTracker
 from .models import HostReport, QueueCounts, ReadyCheck, Settings
 from .producers import ProducerUnavailable, RunProducers
 
-__all__ = ["CALL_ACTION", "CallCoordinator", "CallMetrics"]
-
-CALL_ACTION = q.ACTION
+__all__ = ["CallCoordinator", "CallMetrics"]
 
 _NAMESPACE = UUID("814277ba-db71-4e7b-8d55-5cc05848cc47")
 _hold = timedelta(seconds=LOCALITY_HOLD_SECONDS)
@@ -76,6 +74,9 @@ class _Anchor(BaseModel):
     previous_source: str | None
     record: str | None = None
 
+    def off_host(self, host: str, *, edit: bool) -> bool:
+        return host != self.host and (self.host is not None or edit)
+
 
 class _Control(BaseModel):
     target: str | None
@@ -102,10 +103,12 @@ class _Status(BaseModel):
     control: _Control
 
     def tail(self) -> CallTail:
+        receipt = self.control.edit_receipt
+        declined = self.state != "running" and receipt is not None and receipt.verdict == "declined"
         return CallTail(
             cursor=self.control.cursor,
             state=self.state,
-            outcome=self.control.outcome,
+            outcome="edit_declined" if declined else self.control.outcome,
             off_host=self.control.off_host,
             collected=self.mark == q.COLLECTED,
         )
@@ -119,6 +122,10 @@ class _Call(_Status):
     @property
     def claimable(self) -> bool:
         return self.state == "running" and self.control.pending and not self.control.producer_wait
+
+    @property
+    def carrier(self) -> str:
+        return r.EDIT_CALL_ACTION if self.control.edit else r.CALL_ACTION
 
     def join(self, digest: str) -> CallId:
         if self.request_sha != digest:
@@ -222,6 +229,8 @@ class _ControlWrite(_Key):
 @dataclass(frozen=True)
 class _CarrierWrite(_RequestKey):
     control: str
+    carrier: str
+    theory: str
 
 
 @dataclass(frozen=True)
@@ -333,7 +342,7 @@ class CallCoordinator:
         clock: Callable[[], datetime],
         room_released: Callable[[UUID, bool], None],
         rollback_grant: Callable[[UUID], None],
-        ordinary_allowed: Callable[[r.ClaimReading, int], bool],
+        ordinary_allowed: Callable[[r.ClaimReading, int, bool], bool],
         producers: RunProducers,
     ) -> None:
         self._engine = engine
@@ -401,13 +410,16 @@ class CallCoordinator:
                 return existing.join(digest)
             await conn.execute(q.PUT_REQUEST, vars(_RequestWrite(call_id, digest, body)))
             # A waiting carrier supplies the lease foreign key. It has no release edge or ordinary claim.
+            edit = isinstance(request, EditRequest)
             control = _Control(
                 target=anchor.host,
                 producer_wait=producer_wait,
-                edit=isinstance(request, EditRequest),
-                edit_seed=anchor if isinstance(request, EditRequest) else None,
+                edit=edit,
+                edit_seed=anchor if edit else None,
             ).model_dump_json()
-            await conn.execute(q.CREATE_CARRIER, vars(_CarrierWrite(call_id, digest, control)))
+            carrier = r.EDIT_CALL_ACTION if edit else r.CALL_ACTION
+            theory = request.theory if isinstance(request, EditRequest) else "call"
+            await conn.execute(q.CREATE_CARRIER, vars(_CarrierWrite(call_id, digest, control, carrier, theory)))
             if not producer_wait:
                 await conn.execute(q.NOTIFY_READY)
         if producer_wait:
@@ -479,7 +491,7 @@ class CallCoordinator:
 
     @staticmethod
     async def _edit_anchor(conn: AsyncConnection, request: EditRequest) -> _Anchor:
-        key = dict(token=request.attempt, action=request.action)
+        key = dict(token=request.attempt, action=request.action, theory=request.theory)
         seed = (await conn.execute(q.FIND_EDIT_SEED, key)).mappings().first()
         if seed is None:
             seed = (await conn.execute(q.FIND_EDIT_PREDECESSOR, key)).mappings().first()
@@ -585,7 +597,7 @@ class CallCoordinator:
             await self._end(conn, call, "failed", "stale_handle")
             return None
         if (
-            not await self._fits_packing(conn, reading, kind)
+            not await self._fits_packing(conn, reading, kind, edit=call.control.edit)
             or await disconnected()
             or not self._worker_available(host, worker, kind)
         ):
@@ -603,11 +615,11 @@ class CallCoordinator:
         if not room.allowed:
             return None
 
-        off_host = anchor.host is not None and host != anchor.host
+        off_host = anchor.off_host(host, edit=call.control.edit)
         grant = r.Grant(
             token,
             call_id,
-            CALL_ACTION,
+            call.carrier,
             call.request_sha,
             "run",
             worker,
@@ -645,11 +657,16 @@ class CallCoordinator:
     def _worker_available(self, host: str, worker: str, kind: WorkerKind) -> bool:
         return not self._hosts.draining(host, worker) and self._hosts.quarantine(host, self._clock, kind=kind) is None
 
-    async def _fits_packing(self, conn: AsyncConnection, reading: r.ClaimReading, kind: WorkerKind) -> bool:
+    async def _fits_packing(
+        self, conn: AsyncConnection, reading: r.ClaimReading, kind: WorkerKind, *, edit: bool
+    ) -> bool:
         if kind != "ordinary" or reading.tiers[0] == q.TIER:
             return True
-        ready = _count.validate_python(await conn.scalar(q.COUNT_OPEN, dict(hold_cutoff=self._clock() - _hold)))
-        return self._ordinary_allowed(reading, max(1, ready))
+        carrier = r.EDIT_CALL_ACTION if edit else r.CALL_ACTION
+        ready = _count.validate_python(
+            await conn.scalar(q.COUNT_OPEN, dict(hold_cutoff=self._clock() - _hold, carrier=carrier))
+        )
+        return self._ordinary_allowed(reading, max(1, ready), edit)
 
     async def _has_call_memory(self, conn: AsyncConnection, call: _Call, report: HostReport, kind: WorkerKind) -> bool:
         if not (report.memory_short or (kind == "ordinary" and self._hosts.memory_short(report.id, self._clock))):
@@ -672,7 +689,7 @@ class CallCoordinator:
         if target is None or call.control.refused:
             return kind == "ordinary"
         if target in self._hosts.host_bases:
-            check = ReadyCheck(call.call_id, q.TIER, CALL_ACTION, CALL_ACTION, call.ready_at)
+            check = ReadyCheck(call.call_id, q.TIER, r.CALL_ACTION, r.CALL_ACTION, call.ready_at)
             route = self._holds.route_check(
                 check,
                 self._hosts,
@@ -780,8 +797,6 @@ class CallCoordinator:
     async def _finish_attempt(self, conn: AsyncConnection, call: _Call, token: UUID, finish: CallFinish) -> None:
         if call.control.edit_receipt is not None:
             await self._end_edit(conn, call)
-        elif finish.outcome == "edit_declined":
-            await self._end(conn, call, "failed", "failed")
         elif call.control.cancel_requested or finish.outcome == "cancelled":
             await self._end(conn, call, "cancelled", "cancelled")
         elif finish.outcome == "memory_refused":
@@ -790,6 +805,8 @@ class CallCoordinator:
             call.control.refused |= not call.control.off_host
             await self._save(conn, call)
             await conn.execute(q.NOTIFY_READY)
+        elif finish.outcome == "done" and call.control.edit:
+            await self._end(conn, call, "failed", "failed")
         elif finish.outcome == "done":
             if finish.replayed:
                 outcome: Outcome | None = "replayed"
@@ -819,7 +836,7 @@ class CallCoordinator:
         if receipt is None:
             raise ValueError("edit check has no receipt")
         if receipt.verdict == "declined":
-            await self._end(conn, call, "failed", "edit_declined")
+            await self._end(conn, call, "failed", "failed")
         else:
             await self._end(conn, call, "done", "off_host" if call.control.off_host else "on_host")
 
@@ -1024,7 +1041,7 @@ class CallCoordinator:
         totals = CallMetrics(result_rows=results, stale_submissions=self._stale_submissions)
         for row in map(_OutcomeCount.model_validate, rows):
             match row.outcome:
-                case "off_host" | "edit_declined":
+                case "off_host":
                     pass
                 case "on_host":
                     totals.on_host += row.count
