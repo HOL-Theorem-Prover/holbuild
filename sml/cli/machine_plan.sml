@@ -111,10 +111,6 @@ fun render_nodes tc project options plan theory_key keys =
       in Binaryset.listItems (Binaryset.addList (Binaryset.empty Int.compare, edges)) end
     val _ = List.app (fn node => if is_theory node then () else
               Array.update (library_edges, Plan.plan_node_id plan node, direct node)) all
-    val library_nodes = Array.array (length all, NONE)
-    val _ = List.app (fn node =>
-      if is_theory node then () else Array.update (library_nodes, Plan.plan_node_id plan node,
-        SOME (node, "lib " ^ Plan.self_input_key plan config theory_key node))) all
     (* The selected toolchain supplies these files separately. The plan still
        uses their hashes when it computes the keys. *)
     fun file path hash =
@@ -130,30 +126,41 @@ fun render_nodes tc project options plan theory_key keys =
           end
       end
     fun source dep = file (Base.source_file dep) (Plan.source_hash plan dep)
+    fun input_paths node = map #from (#inputs (Actions.theory_inputs plan node))
+    fun dependency node =
+      (Proof.dependency_input_line keys node,
+       if is_theory node then NONE
+       else SOME {self_line = "lib " ^ Plan.self_input_key plan config theory_key node,
+                  source = source node, input_paths = input_paths node})
+    val dependencies = Vector.fromList (map dependency all)
+    val fold_dependencies = Plan.project_dependency_fold plan
+      (fn (id, (lines, libraries)) =>
+        case Vector.sub (dependencies, id) of
+            (line, NONE) => (line :: lines, libraries)
+          | (line, SOME library) => (line :: lines, library :: libraries))
     fun json_real value = String.map (fn #"~" => #"-" | c => c) (Real.toString value)
     fun node_json node =
       let
         val policy = Actions.checkpoint_policy_for_node options project node
-        val libraries =
-          List.mapPartial (fn dep => Array.sub (library_nodes, Plan.plan_node_id plan dep))
-            (Plan.transitive_project_deps plan node)
+        val (dependency_lines, libraries) = fold_dependencies node ([], [])
+        val libraries = rev libraries
         val self = Plan.self_input_key plan config theory_key node
         val self_key =
           if null libraries then self
           else HolbuildHash.string_sha256 (HolbuildKVCodec.render
-                 (self :: map #2 libraries))
+                 (self :: map #self_line libraries))
         (* Local libraries' extra inputs are in the key through their self keys. *)
         val inputs =
-          Plan.unique_strings (List.concat (map (fn n => map #from (#inputs (Actions.theory_inputs plan n)))
-                                                (node :: map #1 libraries)))
+          Plan.unique_strings (input_paths node @ List.concat (map #input_paths libraries))
         fun extra from = file from (Plan.input_hash plan from)
+        val sources = List.mapPartial (fn record => record) (source node :: map #source libraries)
       in
         Schema.object
           [JSON.json_string_field "id" (Plan.logical_name node),
            JSON.json_string_field "stem" (relative (Base.root_relative root (Base.load_stem node))),
            JSON.json_string_field "input_key" (Plan.input_key_for keys node),
            JSON.json_string_field "self_key" self_key,
-           JSON.json_string_field "deps_key" (Proof.dependency_input_context_key theory_key plan keys node),
+           JSON.json_string_field "deps_key" (Proof.dependency_input_digest theory_key plan node (rev dependency_lines)),
            JSON.json_string_field "run_contract" (run_contract policy),
            JSON.json_bool_field "target" (Binaryset.member (targets, Plan.key node)),
            Schema.field "edges" (Schema.array (map Int.toString (direct node))),
@@ -163,7 +170,7 @@ fun render_nodes tc project options plan theory_key keys =
              [Schema.field "proof_timeout" (Schema.nullable json_real (Proof.tactic_timeout policy)),
               Schema.field "extra_outputs" (Schema.array (map (Schema.string o relative) (Base.source_extra_output_declarations plan node))),
               JSON.json_bool_field "require_trace" (Proof.trknl_enabled policy)],
-           Schema.field "sources" (Schema.array (List.mapPartial source (node :: map #1 libraries))),
+           Schema.field "sources" (Schema.array sources),
            Schema.field "extra_inputs" (Schema.array (List.mapPartial extra inputs))]
       end
     val ids = map Plan.logical_name theories

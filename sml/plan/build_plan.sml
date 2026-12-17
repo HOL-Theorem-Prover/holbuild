@@ -69,6 +69,7 @@ structure HolbuildBuildPlan : sig
   val node_named: t -> string -> node option
   val package: node -> string
   val plan_node_id: t -> node -> int
+  val project_dependency_fold: t -> (int * 'a -> 'a) -> node -> 'a -> 'a
   val plan_roots: HolbuildComponentProvider.project_components -> HolbuildComponentProvider.analysis_state ->
    string -> HolbuildSourceIndex.source list -> ((string -> node list) -> node list -> node list) -> t
   val plan_targets: HolbuildComponentProvider.project_components -> string -> HolbuildSourceIndex.source list -> string list -> t
@@ -581,20 +582,37 @@ fun build_selected_adjacency key_index selected (graph : resolved_dependency_gra
                 (graph_values (#resolved graph) node))
          selected)
 
-(* The selected subgraph has already been checked for cycles. *)
+(* Visit each ID after its dependencies, in the order of the resolved edges. *)
+fun closure_fold adjacency step =
+  let
+    val visited = Array.array(Vector.length adjacency, 0)
+    val generation = ref 0
+    fun fold roots initial =
+      let
+        val visit_id = !generation + 1
+        val () = generation := visit_id
+        fun visit (id, acc) =
+          if Array.sub(visited, id) = visit_id then acc
+          else
+            (Array.update(visited, id, visit_id);
+             step (id, List.foldl visit acc (Vector.sub(adjacency, id))))
+      in List.foldl visit initial roots end
+  in fold end
+
+fun project_dependency_fold ({selected_key_index, selected_adjacency, ...} : t) step =
+  let val fold = closure_fold selected_adjacency step
+  in
+    fn node => fold (Vector.sub(selected_adjacency, indexed_key_id selected_key_index (key node)))
+  end
+
 fun selected_closure
       ({selected_key_index, selected_node_index, selected_adjacency, ...} : t) roots =
   let
-    val visited = Array.array(Vector.length selected_node_index, false)
-    fun visit (id, order) =
-      if Array.sub(visited, id) then order
-      else
-        (Array.update(visited, id, true);
-         Vector.sub(selected_node_index, id) ::
-           List.foldl visit order (Vector.sub(selected_adjacency, id)))
+    val fold = closure_fold selected_adjacency
+      (fn (id, acc) => Vector.sub(selected_node_index, id) :: acc)
     val root_ids = map (fn root => indexed_key_id selected_key_index (key root)) roots
   in
-    rev (List.foldl visit [] root_ids)
+    rev (fold root_ids [])
   end
 
 fun transitive_project_deps

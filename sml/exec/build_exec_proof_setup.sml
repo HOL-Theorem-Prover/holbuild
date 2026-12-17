@@ -275,15 +275,25 @@ fun preload_order_lines plan node =
       (Base.ordered_loads plan node (fn dep => Base.package dep ^ ":" ^ HolbuildBuildPlan.relative_path dep)
                      (Base.project_preload_deps plan node))
 
+fun dependency_input_line keys dep =
+  "project " ^ HolbuildBuildPlan.key dep ^ " " ^ HolbuildBuildPlan.input_key_for keys dep
+
+fun dependency_input_digest toolchain_key plan node project_lines =
+  HolbuildToolchain.hash_text
+    (KV.render
+       (* Deps heaps contain the heap runtime, so they are keyed on it.
+          Artifact action keys don't depend on it. *)
+       (["holbuild-dependency-context-v4",
+         "toolchain_key=" ^ toolchain_key,
+         "runtime=" ^ heap_runtime_identity ()] @ project_lines @ preload_order_lines plan node))
+
 (* The dependency context keyed on the dependencies' input keys.  Remote
    action specs and key dumps use this one: it is known before anything is
    built. *)
 fun dependency_input_context_key toolchain_key plan keys node =
   let
     val project_deps = HolbuildBuildPlan.transitive_project_deps plan node
-    val project_lines = map (fn dep => "project " ^ HolbuildBuildPlan.key dep ^ " " ^
-                                       HolbuildBuildPlan.input_key_for keys dep)
-                            project_deps
+    val project_lines = map (dependency_input_line keys) project_deps
     (* The plan may be reused with a different input-key map.  Include the
        relevant map entries in the memo discriminator, not just the toolchain:
        their hash, since the plan keeps the discriminator of every node and
@@ -294,14 +304,7 @@ fun dependency_input_context_key toolchain_key plan keys node =
         SOME key => key
       | NONE =>
           let
-            val key =
-              HolbuildToolchain.hash_text
-                (KV.render
-                   (* Deps heaps contain the heap runtime, so they are keyed
-                      on it.  Artifact action keys don't depend on it. *)
-                   (["holbuild-dependency-context-v4",
-                     "toolchain_key=" ^ toolchain_key,
-                     "runtime=" ^ heap_runtime_identity ()] @ project_lines @ preload_order_lines plan node))
+            val key = dependency_input_digest toolchain_key plan node project_lines
           in
             HolbuildBuildPlan.remember_dependency_context_key plan node context_id key;
             key
