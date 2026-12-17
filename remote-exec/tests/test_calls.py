@@ -11,7 +11,7 @@ import subprocess
 import sys
 import threading
 import time
-from base64 import b64encode
+from base64 import b64decode, b64encode
 from collections.abc import AsyncIterator
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import asdict, replace
@@ -1213,6 +1213,103 @@ async def test_worker_reports_source_unavailable(
         [tail] = await follow(http, str(claim.call_id))
         assert tail["outcome"] == "unavailable"
         assert not Path(proof_call_driver.root).exists()
+    finally:
+        await asyncio.to_thread(pins.close)
+        worker.close()
+
+
+@pytest.mark.parametrize("edit_driver", [False, True], ids=["old-release", "supported-release"])
+async def test_edit_worker_reserves_memory_before_relaying_result(
+    http: httpx.AsyncClient,
+    replica: httpx.AsyncClient,
+    cache,
+    proof_call_driver: Releases,
+    server: Server,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    edit_driver: bool,
+) -> None:
+    checkout = spec("checkout")
+    point = await save_point(http, cache, "edit", checkout=checkout)
+    text = b"Theory edited"
+    digest = sha256(text).hexdigest()
+    call_id = await start_call(
+        http,
+        (
+            f"holbuild-edit-check-v1\ninvocation={uuid4()}\ntheory=pkg:edit\n"
+            f"action={input_key(point.name)}\nattempt={point.attempt}\nhost=saver\n"
+            f"checkout={checkout}\nrecord={spec('record')}\nfile={digest}\n"
+            f"source={text.hex()}\nprepare=false\n"
+        ),
+    )
+    response = await call_claim(http, worker="edit-worker", accept_edits=True)
+    response.raise_for_status()
+    claim = CallClaim.from_wire(response.json())
+    assert str(claim.call_id) == call_id and claim.previous_source == point.file
+    version = "0.15.78" if edit_driver else CALL_DRIVER_VERSION
+    server.specs[claim.source_spec_sha256] = f"holbuild-version={version}\n"
+    if edit_driver:
+        driver = Path(proof_call_driver.baked_root) / f"v{version}/bin/holbuild"
+        driver.parent.mkdir(parents=True)
+        driver.write_text("""#!/usr/bin/env python3
+import json
+import os
+import socket
+import sys
+from pathlib import Path
+
+if sys.argv[1:] == ["sandbox-check"]:
+    sys.exit(0)
+cooperate_dir = Path(sys.argv[sys.argv.index("--cooperate-dir") + 1])
+assert Path("call-attempt").read_text() == os.environ["HOLBUILD_PROBE_LEASE"]
+assert len(Path("previous-source").read_text()) == 64
+fields = dict(line.split("=", 1) for line in Path("request").read_text().splitlines()[1:])
+with socket.socket(socket.AF_UNIX) as bridge:
+    bridge.connect("bridge")
+
+    def emit(tag, payload):
+        bridge.sendall(f"{tag} {len(payload)}\\n".encode() + payload)
+        assert bridge.recv(1) == b"A"
+
+    emit("admit", b"")
+    assert any(p.read_text() == str(os.getpid()) for p in cooperate_dir.glob("pending-start-*"))
+    emit("edit-result", json.dumps({
+        "verdict": "passed", "action": fields["action"], "file": fields["file"],
+        "record": fields["record"], "prepare": False, "detail": "", "execution_rows": "",
+        "statistics": {"phases_ms": {"admit": 1}, "executions": 0},
+    }).encode())
+    emit("status", b"completed")
+""")
+        driver.chmod(0o755)
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal: 65536000 kB\nMemAvailable: 16777216 kB\n")
+    monkeypatch.setenv("HOLBUILD_TEST_MEMINFO", str(meminfo))
+    worker = WorkerCoordinator(str(replica.base_url), WORKER_TOKEN, drain=proof_call_driver.drain)
+    pins = CallPins(tmp_path, worker)
+    try:
+        await asyncio.to_thread(
+            run_call,
+            worker,
+            argparse.Namespace(
+                max_heap=1000, cooperate_dir=str(tmp_path / "memory"), cache_limit_gb=32, cache_min_free_gb=0
+            ),
+            proof_call_driver,
+            Protection(None, None),
+            claim,
+            pins,
+            Phases(),
+            time.monotonic(),
+        )
+        rows = await follow(http, call_id)
+        if edit_driver:
+            frame, tail = rows
+            assert frame["frame"]["kind"] == "edit-result"
+            verdict = json.loads(b64decode(frame["frame"]["content"]))
+            assert (verdict["verdict"], verdict["file"]) == ("passed", digest)
+            assert tail["state"] == "done"
+        else:
+            (tail,) = rows
+            assert tail["outcome"] == "unavailable"
     finally:
         await asyncio.to_thread(pins.close)
         worker.close()

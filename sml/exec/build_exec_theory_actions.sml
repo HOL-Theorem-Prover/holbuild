@@ -819,7 +819,9 @@ fun prepare_theory_stage_with_verdict verdict_ready edit_parents speculative che
        path = Path.concat(stage, "holbuild-export-theory.sml"),
        parents_report = SOME (Path.concat(stage, "holbuild-theory-parents.txt")),
        mldeps_report = SOME (Path.concat(stage, "holbuild-theory-mldeps.txt")),
-       pipelined = speculative, check_only = check_only, verdict_ready = verdict_ready, edit_parents = edit_parents}
+       pipelined = speculative, check_only = check_only, verdict_ready = verdict_ready, edit_parents = edit_parents,
+       (* An export hook may produce a declared extra output. *)
+       verdict_after_export = isSome edit_parents andalso not (null (#extra_outputs action))}
   end
 
 val prepare_theory_stage = prepare_theory_stage_with_verdict NONE NONE
@@ -1410,6 +1412,16 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
       else checkpoint_failure_error msg
     fun read_executions () =
       Base.read_proof_executions (Path.concat (probe_points_dir, Base.proof_executions_file))
+    fun check_extra_outputs () =
+      List.app
+        (fn (declaration, staged) =>
+            if not (Storage.file_exists staged) then
+              raise Base.Error ("theory " ^ logical ^
+                           " did not produce declared extra output: " ^ declaration)
+            else if OS.FileSys.isDir staged then
+              raise Base.Error ("declared extra output is not a file: " ^ declaration)
+            else ())
+        staged_extra_outputs
     fun await_verdict ready failure_ready report child =
       let
         fun watch () =
@@ -1417,9 +1429,13 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
           else if Storage.file_exists ready then
             let
               val (handles, executions) = prepare_probe_footer ()
+              val failure =
+                case edit_parents of
+                    NONE => NONE
+                  | SOME _ => ((check_extra_outputs (); NONE) handle Base.Error msg => SOME msg)
               val _ = report {log = build_log, handles = handles, executions = executions,
-                              parents = Option.getOpt (Option.map current_parents edit_parents, []), failure = NONE}
-            in passed := true; Base.remove_file ready end
+                              parents = Option.getOpt (Option.map current_parents edit_parents, []), failure = failure}
+            in passed := not (isSome failure); failed_reported := isSome failure; Base.remove_file ready end
           else if Option.isSome failure_ready andalso Storage.file_exists (valOf failure_ready) then
             let
               val marker = valOf failure_ready
@@ -1621,16 +1637,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
       (Base.remove_file (Storage.current_checkpoint_failure_log log_dir); {parents = [], mldeps = []})
     else
       let
-        val _ =
-          List.app
-            (fn (declaration, staged) =>
-                if not (Storage.file_exists staged) then
-                  raise Base.Error ("theory " ^ logical ^
-                               " did not produce declared extra output: " ^ declaration)
-                else if OS.FileSys.isDir staged then
-                  raise Base.Error ("declared extra output is not a file: " ^ declaration)
-                else ())
-            staged_extra_outputs
+        val _ = check_extra_outputs ()
         val generated_metadata =
           TheoryCache.read_generated_load_metadata {parents_report = parents_report,
                                         mldeps_report = mldeps_report}

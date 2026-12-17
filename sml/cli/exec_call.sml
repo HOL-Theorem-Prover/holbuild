@@ -56,13 +56,17 @@ fun drive maxheap (limit, floor) spec_digest attempt =
           if Channel.send_frame channel "edit-result" text then
             (HolbuildCommandSummary.extra_fields := (fn () => ["\"edit_check\":" ^ text]); answered := true)
           else raise Error "the call worker stopped accepting the edit result"
-        val _ = HolbuildBuildExecWorkerAction.exec_action
+        val began = Time.now ()
+        val admitted = Channel.send_frame channel "admit" ""
+        val admit_ms = Time.toMilliseconds (Time.- (Time.now (), began))
+        val _ = if not admitted then () else ignore (HolbuildBuildExecWorkerAction.exec_action
           {spec_sha256 = spec_digest, spec_file = SOME "spec", blob_files = [], result_file = NONE,
            inline_log = false, cache_cap = {limit_bytes = limit_bytes, reserve_bytes = limit_bytes div 10, min_free_bytes = floor},
            share_heaps = true, deps_heap_only = false, toolchain = fn _ => toolchain (check channel),
            ahead_parents = [], pipeline = false, last_host = false, checkout = checkout,
-           answer_before_upload = false, cone_records = true, edit = SOME {request = request, emit = emit}}
-      in ignore (Channel.send_frame channel "status" (if !answered then "completed" else "failed")) end
+           answer_before_upload = false, cone_records = true, edit = SOME {request = request, admit_ms = admit_ms, emit = emit}})
+        val status = if not admitted then "memory-refused" else if !answered then "completed" else "failed"
+      in ignore (Channel.send_frame channel "status" status) end
     fun proof_call channel =
       let
         val request = HolbuildCallRequest.parse body handle HolbuildCallRequest.Error msg => raise Error msg

@@ -7,6 +7,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
@@ -58,7 +59,7 @@ def build(seed, cache="worker", expected=0, options=()):
 
 
 def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: None, record=None,
-         from_shared_heap=False):
+         from_shared_heap=False, worker_failure=None):
     record = RECORD if record is None else record
     identifier = uuid4()
     request = edit_check_request(
@@ -85,17 +86,27 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
             try:
                 with listener.accept()[0] as connection, connection.makefile("rb") as frames:
                     connection.settimeout(30)
-                    tag, size = frames.readline().split()
-                    assert tag == b"edit-result", tag
-                    result = json.loads(frames.read(int(size)))
-                    on_verdict(result)
+                    assert frames.readline() == b"admit 0\n"
                     connection.sendall(b"A")
-                    assert frames.readline() == b"status 9\n"
-                    assert frames.read(9) == b"completed"
+                    tag, size = frames.readline().split()
+                    payload = frames.read(int(size))
+                    if worker_failure is None:
+                        assert tag == b"edit-result", (tag, payload)
+                        result = json.loads(payload)
+                        on_verdict(result)
+                        connection.sendall(b"A")
+                        assert frames.readline() == b"status 9\n"
+                        assert frames.read(9) == b"completed"
+                    else:
+                        assert tag == b"status" and payload == b"failed", (tag, payload)
+                        result = None
                     connection.sendall(b"A")
                 assert process.wait(timeout=30) == 0
-                if from_shared_heap:
+                if from_shared_heap or worker_failure:
                     output.seek(0)
+                if worker_failure:
+                    assert worker_failure in output.read()
+                if from_shared_heap:
                     assert any(
                         line.startswith("holbuild shared-heap lookup ") and line.rstrip().endswith("result=hit")
                         for line in output
@@ -105,7 +116,11 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
                 output.seek(0)
                 print(output.read(), file=sys.stderr)
                 raise
-        assert json.loads((work / "command.json").read_text())["edit_check"] == result
+        summary = json.loads((work / "command.json").read_text())
+        if worker_failure:
+            assert "edit_check" not in summary
+            return None
+        assert summary["edit_check"] == result
     statistics = result["statistics"]
     assert set(statistics["phases_ms"]) == {
         "validate", "analyse", "select", "cone", "parents", "admit", "start_hol",
@@ -160,6 +175,55 @@ failure = edit(below, b, on_verdict=before_save)
 assert set(probes.glob("probe-*/*.gen")) - prior_generations
 assert failure["statistics"]["executions"] == 1, failure
 assert parent_reads() == [ac]
+
+build(b, "above", expected=1)
+above = ORIGINAL.replace(b"simp[]", b'FAIL_TAC "failure above the saved step"', 1)
+SCRIPT.write_bytes(above)
+above_spec = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
+ordinary_result = ROOT / "above-ordinary.result"
+build(above_spec, "ordinary", expected=1, options=("--result", str(ordinary_result)))
+log_sha = next(line.split()[0][4:] for line in ordinary_result.read_text().splitlines() if line.startswith("log="))
+ordinary = (CAS / log_sha).read_text()
+SCRIPT.write_bytes(ORIGINAL)
+with ThreadPoolExecutor(max_workers=2) as calls:
+    earlier_call = calls.submit(edit, above, b, "above")
+    later_call = calls.submit(edit, below, b, "above")
+    earlier = earlier_call.result()
+    later = later_call.result()
+assert earlier["verdict"] == "failed" and "failure above the saved step" in earlier["detail"], earlier
+assert later["verdict"] == "failed" and "original failure" in later["detail"], later
+assert earlier["statistics"]["executions"] == 1, earlier
+theorem_diagnostic = next(line.strip() for line in ordinary.splitlines() if "Failed to prove theorem" in line)
+assert theorem_diagnostic in earlier["detail"], earlier
+goal_count = next(line.split(": ", 1)[1] for line in ordinary.splitlines() if "failed tactic input goal count:" in line)
+assert f"failed tactic input goals: {goal_count}" in earlier["detail"], earlier
+
+# With a separate blob mount, losing a symbolic link's target is a worker
+# failure even when HOL has already reported a failed proof.
+shared_memory = Path("/dev/shm")
+if shared_memory.is_dir() and os.access(shared_memory, os.W_OK) and shared_memory.stat().st_dev != ROOT.stat().st_dev:
+    scratch = ROOT / "scratch.txt"
+    scratch.write_text("edit-check scratch input\n")
+    scratch_proof = ORIGINAL.replace(
+        b'FAIL_TAC "original failure"',
+        b'''(fn goal =>
+          (if false then
+             OS.FileSys.remove (Posix.FileSys.readlink (valOf (OS.Process.getEnv "HOLBUILD_SCRATCH_INPUT")))
+           else ();
+           FAIL_TAC "original failure" goal))''',
+    )
+    SCRIPT.write_bytes(scratch_proof)
+    scratch_seed = action_specs("--probes-may-follow", "--scratch-input", str(scratch), "BTheory")["editcheck:BTheory"]
+    SCRIPT.write_bytes(ORIGINAL)
+    with tempfile.TemporaryDirectory(dir=shared_memory, prefix="holbuild-edit-") as blob_mount:
+        scratch_cache = ROOT / "evicted"
+        scratch_cache.mkdir()
+        (scratch_cache / "blobs").symlink_to(blob_mount)
+        (scratch_cache / "hol-toolchains").symlink_to((ROOT / "worker" / "hol-toolchains").resolve())
+        build(scratch_seed, "evicted", expected=1)
+        edit(scratch_proof.replace(b"if false then\n", b"if true then\n"), scratch_seed, "evicted",
+             previous=scratch_proof, worker_failure="a scratch input left the worker's cache")
+
 passed = edit(PASSED, Seed(failure["action"], b.spec), previous=below)
 assert passed["verdict"] == "passed", passed
 assert passed["statistics"]["executions"] == 1, passed
@@ -232,7 +296,8 @@ for source, cache in ((PASSED, "stale-pass"), (below, "stale-fail")):
 output_header = b"""
 fun holbuild_extra_outputs (_ : string list) = ();
 val _ = holbuild_extra_outputs ["replayed"];
-val _ = TextIO.closeOut (TextIO.openOut "replayed");
+val _ = Theory.register_hook ("write replayed output", fn TheoryDelta.ExportTheory "B" =>
+  if true then TextIO.closeOut (TextIO.openOut "replayed") else () | _ => ());
 """
 with_output = ORIGINAL.replace(b"Ancestors A\n", b"Ancestors A\n" + output_header)
 SCRIPT.write_bytes(with_output)
@@ -242,6 +307,11 @@ output_result = edit(with_output.replace(b'FAIL_TAC "original failure"', b"simp[
                      "stale-fail", previous=with_output)
 assert output_result["verdict"] == "passed", output_result
 assert output_result["statistics"]["executions"] == 3, output_result
+without_output = with_output.replace(b'FAIL_TAC "original failure"', b"simp[]").replace(
+    b'if true then TextIO.closeOut', b'if false then TextIO.closeOut',
+)
+missing = edit(without_output, output_seed, "stale-fail", previous=with_output)
+assert missing["verdict"] == "failed" and "did not produce declared extra output: replayed" in missing["detail"], missing
 
 # Model a manifest replacement after the failed-step state was kept.
 # The cone is stale and no HOL child should start on that state.

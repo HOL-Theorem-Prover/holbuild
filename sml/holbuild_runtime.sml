@@ -1,5 +1,8 @@
 structure HolbuildRuntime =
 struct
+  (* The script loader is compiled before the proof runtime may be loaded. *)
+  val on_edit_exception = ref (fn (_ : exn) => ())
+
   (* Poly/ML's GC no longer shares common data by itself, and loading a
      theory keeps its decoded .dat live.  Where each theory's .dat repeats
      most of its parent's, as CakeML's translator theories do (each tens of

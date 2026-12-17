@@ -70,6 +70,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     val release_prefix_save = ref (fn () => ())
     val attempt_id = HolbuildTempPath.new_token ()
     val edit_request = Option.map #request edit
+    val edit_admission_before = Cache.admission_totals ()
     val tools_first = ref (fn () => ())
     fun publish_tools_now () =
       let val publish = !tools_first
@@ -789,7 +790,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       in (#spec assembled, tc) end
 
     fun edit_result verdict decline detail =
-      Option.app (fn ({request, emit} : Edit.observer) =>
+      Option.app (fn ({request, admit_ms, emit} : Edit.observer) =>
         if !edit_answered then () else
           let
             val rows = getOpt (Option.map (#executions o #1) (!edit_verdict), "")
@@ -804,7 +805,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             val timings =
               [("validate", measured "validate"), ("analyse", measured "analyse"), ("select", measured "select"),
                ("cone", measured "editcone"), ("parents", measured "editparents"),
-               ("admit", !Cache.hol_children_admission_ms), ("start_hol", measured "holload"),
+               ("admit", admit_ms + #2 (Cache.admission_since edit_admission_before)), ("start_hol", measured "holload"),
                ("replay", measured "holreplay"), ("run", measured "holscript"), ("answer", answer_ms)]
             val body = "{" ^ String.concatWith ","
               ([Json.json_string_field "verdict" verdict,
@@ -961,8 +962,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           case #deps_bundle spec of SOME hash => hash
             | NONE => Inputs.inline_cone_key (!marked_spec)
         val light_hydrate =
-          editing orelse (not forced andalso not pipelined andalso not (#install_dependencies_first spec) andalso not (#probe_points spec) andalso
-          (#check_only spec orelse (#checkpoint_target spec andalso not (#skip_checkpoints spec) andalso share_heaps)))
+          not (#install_dependencies_first spec) andalso
+          (editing orelse (not forced andalso not pipelined andalso not (#probe_points spec) andalso
+           (#check_only spec orelse (#checkpoint_target spec andalso not (#skip_checkpoints spec) andalso share_heaps))))
         (* A cone's cutoff the host recorded: the light hydrate then
            leaves the dependencies' records unread until they are wanted. *)
         val cone_record =
@@ -981,7 +983,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             in cone_diagnostics := note :: !cone_diagnostics end)
             (#deps_bundle spec)
         val known_cone =
-          case (cone_record, generation) of
+          case (if editing orelse light_hydrate then cone_record else NONE, generation) of
               (SOME path, SOME settled) =>
                 (case Run.read_cone_record cache path settled of
                      Run.ConeRecorded cone => (mark_cone_bundle (); mark_cone_phase "conehit"; SOME cone)
@@ -1088,7 +1090,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                     handle _ => (discard_unselected states []; saved_preload := NONE))
             end
         val light = hydrate_phase (fn () => Inputs.hydrate_action_root remote root (!resident) spec
-                                            (if isSome known_cone then Inputs.LightKnown start_preload
+                                            (if light_hydrate andalso isSome known_cone then Inputs.LightKnown start_preload
                                              else if light_hydrate then Inputs.Light else Inputs.Full))
         val _ = if isSome known_cone orelse not (isSome light) then () else start_preload ()
         (* The script's analysis with proof steps, which the build needs
@@ -1115,19 +1117,26 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           phase "cutoff" (fn () =>
             let
               val (cutoff, cutoff_inputs) = phase "cutofflocal" (fn () =>
-                case known_cone of
+                case if light_hydrate then known_cone else NONE of
                     SOME cone => (Run.known_early_cutoff spec cone, NONE)
                   | NONE =>
                       let
-                        val settled = if record_marked then Run.settled_generation cache else NONE
                         val {snapshots, cone, disk_manifest} =
                           walked_cone spec ((case light of SOME {records, ...} => [records ()] | NONE => []) @ [!resident])
                         val cutoff = Option.mapPartial (Run.known_early_cutoff spec) cone
+                        val _ =
+                          if not editing orelse Option.map #deps_output_key cone = Option.map #deps_output_key known_cone
+                          then ()
+                          else
+                            (Option.app (fn {path, generation, ...} =>
+                               Run.forget_cone_record cache {path = path, generation = generation}) (!edit_cone);
+                             raise Edit.Decline (Edit.ConeChanged, "the installed outputs differ from the dependency cone"))
                         (* Only from the host's own manifests, which the
                            generation covers. *)
                         val _ =
-                          if record_marked then
-                            (case (cone_record, settled, cone) of
+                          if editing then ()
+                          else if record_marked then
+                            (case (cone_record, generation, cone) of
                                  (SOME path, SOME token, SOME current) =>
                                    if not disk_manifest andalso Run.write_cone_record cache path token current
                                    then mark_cone_phase "conewrite" else ()
@@ -1396,8 +1405,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             in
               if hydrate_phase install then ()
               else (Option.app (Run.forget_cone_record cache) cone_hit;
-                    raise Inputs.action_failed Inputs.InternalFailure
-                            "the dependencies installed differ from the records the build started from");
+                    let val message = "the dependencies installed differ from the records the build started from"
+                    in if isSome edit then raise Edit.Decline (Edit.ConeChanged, message)
+                       else raise Inputs.action_failed Inputs.InternalFailure message
+                    end);
               cone_modules := NONE;
               Modules.store_missing_modules := NONE
             end
@@ -1479,6 +1490,17 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           else policy
         val log_dir = Checkpoints.current_log_dir root (#package spec) (#logical spec)
         val oom_before = Diagnostics.cgroup_oom_kills ()
+        fun validated_child_failure status log_path msg =
+          let
+            val (failure, text) = Diagnostics.classify_run_failure_with_status status stage log_path oom_before msg
+          in
+            if failure = Inputs.ProofFailure andalso Diagnostics.lost_restored_file (!resident) root msg log_path then
+              (Base.remove_file resident_file;
+               (Inputs.InternalFailure, "the action root lost a file the hydrate restored:\n" ^ text))
+            else if (failure = Inputs.ProofFailure orelse failure = Inputs.TacticTimeoutFailure) andalso scratch_input_lost () then
+              (Inputs.InternalFailure, "a scratch input left the worker's cache while the action ran:\n" ^ text)
+            else (failure, text)
+          end
         val _ = Actions.dropped_checkpoints := 0
         val _ = Actions.rejected_heap_modules := 0
         val _ = Actions.published_checkpoints := 0
@@ -1866,7 +1888,18 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               let
                 val _ = edit_verdict := SOME (event, Time.now ())
                 val _ = check_cancelled ()
-                val _ = if needs_light_rerun spec (getOpt (failure, "")) log then raise LightRerun else ()
+                fun classify detail =
+                  let
+                    val _ = if needs_light_rerun spec detail log then raise LightRerun else ()
+                    val status =
+                      case #outcome (observed_child ()) of
+                          SOME {status, ...} => (not (OS.Process.isSuccess status), Cache.death_signal status)
+                        | NONE => (true, NONE)
+                    val result as (kind, _) = validated_child_failure status log detail
+                  in if kind = Inputs.ProofFailure orelse kind = Inputs.TacticTimeoutFailure then ()
+                     else raise Inputs.ActionFailed result
+                  end
+                val _ = Option.app classify failure
                 val _ = phase "editparents" (fn () =>
                   let
                     val (old, valid) =
@@ -1967,21 +2000,11 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
              else
              let
                val log_path = build_log ()
-               val status = Option.map #status (#outcome (observed_child ()))
-               val (failure, text) = Diagnostics.classify_run_failure status stage log_path oom_before msg
-             in
-               (* HOL found a file of the root missing, which the hydrate
-                  left in place: no fault of the proof.  The records can't
-                  be trusted, so the next action starts from an empty root. *)
-               if failure = Inputs.ProofFailure andalso Diagnostics.lost_restored_file (!resident) root msg log_path then
-                 (Base.remove_file resident_file;
-                  raise Inputs.ActionFailed (Inputs.InternalFailure, "the action root lost a file the hydrate restored:\n" ^ text))
-               (* The child may have failed for want of it; the retry
-                  fetches it again. *)
-               else if (failure = Inputs.ProofFailure orelse failure = Inputs.TacticTimeoutFailure) andalso scratch_input_lost () then
-                 raise Inputs.ActionFailed (Inputs.InternalFailure, "a scratch input left the worker's cache while the action ran:\n" ^ text)
-               else raise Inputs.ActionFailed (failure, text)
-             end))
+               val status =
+                 case #outcome (observed_child ()) of
+                     SOME {status, ...} => (not (OS.Process.isSuccess status), Cache.death_signal status)
+                   | NONE => (false, NONE)
+             in raise Inputs.ActionFailed (validated_child_failure status log_path msg) end))
           handle e => build_failure e
         val _ = peak := Diagnostics.peak_rss_mb stage
         val cutoff =
@@ -2615,7 +2638,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                      edit_result "declined" (SOME Edit.SourceUnavailable) msg
                  | decline_input (Inputs.SpecRejected, msg) =
                      edit_result "declined" (SOME Edit.IneligibleSeed) msg
-                 | decline_input _ = ()
+                 | decline_input (kind, msg) = Base.warn ("edit check " ^ Inputs.failure_name kind ^ ": " ^ msg)
                val _ = if not (!edit_answered) andalso not (!cancelled) then
                          Option.app decline_input normal_failure
                        else ()

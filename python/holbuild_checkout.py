@@ -347,6 +347,8 @@ class _Record:
     files: tuple[_File, ...]
     inputs: tuple[_File, ...]
     input_dirs: tuple[_Directory, ...]
+    action_head: tuple[str, ...]
+    action_tail: tuple[str, ...]
 
     @classmethod
     def load(cls, path: Path) -> _Record:
@@ -382,9 +384,9 @@ class _Record:
                     input_dirs.append(
                         _Directory(Path(directory), _Stamp.parse(stamp), racy == "1")
                     )
-                case ("F" | "S" | "n" | "p" | "C" | "N") as tag, fields:
+                case ("F" | "S" | "n" | "a" | "p" | "C" | "N") as tag, fields:
                     single[tag] = fields
-                case "I" | "T" | "a" | "x" | "z" | "b", _:
+                case "I" | "T" | "x" | "z" | "b", _:
                     pass
                 case _:
                     raise _Decline("record entry")
@@ -407,6 +409,7 @@ class _Record:
         script, *_ = single["S"]
         theory, *_ = single["n"]
         _, _, deps_key, *_ = single["p"]
+        action_head, action_tail = single["a"]
         return cls(
             CheckoutRecord(
                 path,
@@ -424,7 +427,13 @@ class _Record:
             tuple(files),
             tuple(inputs),
             tuple(input_dirs),
+            tuple(_items(action_head)),
+            tuple(_items(action_tail)),
         )
+
+    def action_key(self, source_hash: str) -> str:
+        lines = (*self.action_head, f"source-sha256={source_hash}", *self.action_tail)
+        return hashlib.sha256(os.fsencode("\n".join(lines) + "\n")).hexdigest()
 
     def matches(self, script: Path) -> bool:
         kept = {file.path for file in self.files}
@@ -507,6 +516,7 @@ class EditCheckResult:
     file: str
     record: str
     execution_rows: str = ""
+    action: str | None = None
 
     def proof_executions(self, checkout: CheckoutRecord) -> tuple[ProofStepExecution, ...]:
         """Return timing evidence only for a verdict the live checkout can use."""
@@ -566,6 +576,7 @@ def validate_edit_check_result(record: CheckoutRecord, result: EditCheckResult) 
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         return (
             digest == result.file
+            and result.action == current.action_key(digest)
             and current.matches(script)
             and _Stamp.read(script, regular=True) == stamp
             and _Stamp.read(record.path, regular=True) == record_stamp

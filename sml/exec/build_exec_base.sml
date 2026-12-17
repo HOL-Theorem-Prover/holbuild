@@ -1113,6 +1113,7 @@ fun write_theory_script_start verdict_target edit_parents time_declarations path
   let
     val abort = if time_declarations then "(!HolbuildAbortDeclaration) (); " else ""
     val failure_event = case edit_parents of NONE => "" | SOME path => edit_parent_event path ^ "; "
+    val pending_failure = if isSome edit_parents then "(!HolbuildRuntime.on_edit_exception) e; " else ""
     val compile = "PolyML.compiler (read, [PolyML.Compiler.CPFileName file, PolyML.Compiler.CPLineNo line]) ()"
   in
   write_text path (String.concatWith "\n" (
@@ -1157,7 +1158,7 @@ fun write_theory_script_start verdict_target edit_parents time_declarations path
      "   handle e => (",
      "     ((TextIO.flushOut TextIO.stdOut; TextIO.output (TextIO.stdErr, \"\\n\");",
      "       TextIO.flushOut TextIO.stdErr) handle IO.Io _ => () | OS.SysErr _ => ());",
-     "     " ^ failure_event ^ "PolyML.Exception.reraise e));",
+     "     " ^ pending_failure ^ failure_event ^ "PolyML.Exception.reraise e));",
      "  if marked then OS.FileSys.rename {old = active, new = " ^ HolbuildToolchain.sml_string script_finished_file ^ "} else ();",
      "  HOLFileSys.closeIn input",
      "end;", ""]))
@@ -1168,7 +1169,8 @@ fun write_theory_script_start verdict_target edit_parents time_declarations path
    PIPELINED: whether the child defers its proofs (deferred_source), so it
    publishes its outline after the export and then proves them.  CHECK_ONLY:
    the child exports nothing, and only reports its peak memory. *)
-fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipelined, check_only, verdict_ready, edit_parents} =
+fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipelined, check_only,
+                           verdict_ready, edit_parents, verdict_after_export} =
   let
     val pending = Path.concat (Path.dir path, verdict_file)
     val barrier =
@@ -1176,7 +1178,9 @@ fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipeli
           NONE => phase_mark_line "holscriptend"
         | SOME ready =>
             (write_text pending (String.concatWith "\n"
-               (Option.getOpt (Option.map (fn file => ["val _ = " ^ edit_parent_event file ^ ";"]) edit_parents, []) @
+               (Option.getOpt (Option.map (fn file => [if_structure_has "HolbuildProofRuntime" ["discard_edit_failure"]
+                                                      "val _ = HolbuildProofRuntime.discard_edit_failure ();",
+                                                    "val _ = " ^ edit_parent_event file ^ ";"]) edit_parents, []) @
                [phase_mark_line "holscriptend",
                 if_structure_has "HolbuildProbePoints" ["finish_declarations"] "val _ = HolbuildProbePoints.finish_declarations ();",
                 if_structure_has "HolbuildProofRuntime" ["print_hol_phases"]
@@ -1188,11 +1192,12 @@ fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipeli
              "val _ = " ^ verdict_if_pending ^ ";")
     val peak_rss = peak_rss_report_line (Path.concat(Path.dir path, peak_rss_report_name))
     val lines =
-      [barrier] @
+      (if verdict_after_export then [] else [barrier]) @
       (if check_only then [peak_rss] else
       generated_metadata_report_lines {parents_report = parents_report,
                                        mldeps_report = mldeps_report} @
       ["val _ = HolbuildRuntime.export_theory_if_needed " ^ HolbuildToolchain.sml_string sig_path ^ ";"] @
+      (if verdict_after_export then [barrier] else []) @
       (if pipelined then
          [phase_mark_line "holexportend",
           "val _ = HolbuildDeferred.publish_outline {sig_path = " ^ HolbuildToolchain.sml_string sig_path ^
