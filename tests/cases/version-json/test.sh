@@ -20,7 +20,9 @@ import sys
 
 line, = Path("version.json").read_text().splitlines()
 version = json.loads(line)
-assert set(version) == {"release", "api_version", "runtime", "manifest", "cutoff", "theory_manifest"}
+assert set(version) == {
+    "release", "api_version", "runtime", "manifest", "cutoff", "theory_manifest", "theory_handoff",
+}
 assert sys.argv[1] == f"holbuild {version['release']}"
 assert re.fullmatch(r"\d+\.\d+\.\d+", version["release"])
 assert type(version["api_version"]) is int and version["api_version"] == 1
@@ -28,4 +30,5 @@ assert re.fullmatch("[a-f0-9]{64}", version["runtime"])
 assert version["manifest"] == "holbuild-cache-action-v4"
 assert type(version["cutoff"]) is int and version["cutoff"] == 1
 assert version["theory_manifest"] == "5"
+assert type(version["theory_handoff"]) is int and version["theory_handoff"] == 1
 PY

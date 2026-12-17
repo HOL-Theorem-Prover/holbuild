@@ -29,7 +29,7 @@ local
 
   datatype operation = Build of string option | Probe of HolbuildCallRequest.point * string
 
-  type request = {target : string, key : string, control_fd : int option, late : string list,
+  type request = {target : string, key : string, plan_file : string option, control_fd : int option, late : string list,
                   tool_cache : string option, scratch : string list, session_checkpoints : string option,
                   checkpoint_target : bool, flags : string list, operation : operation}
 
@@ -40,6 +40,7 @@ local
     let
       val target = ref NONE
       val key = ref NONE
+      val plan_file = ref NONE
       val control_fd = ref NONE
       val late = ref []
       val tool_cache = ref NONE
@@ -55,6 +56,7 @@ local
         case (name, value) of
             ("--target", _) => path name (fn text => (target := SOME text; flags))
           | ("--input-key", _) => path name (fn text => (key := SOME text; flags))
+          | ("--plan", _) => path name (fn text => (plan_file := SOME text; flags))
           | ("--control-fd", _) => path name (fn text => (control_fd := SOME (Wire.parse_fd name text); flags))
           | ("--late-parent", _) => path name (fn text => (late := text :: !late; flags))
           | ("--tool-cache-dir", _) => path name (fn text => (tool_cache := SOME text; flags))
@@ -103,7 +105,7 @@ local
         end
       val scratch = map scratch_path (rev (!scratch))
     in
-      {target = required "--target" (!target), key = key, control_fd = !control_fd, late = rev (!late),
+      {target = required "--target" (!target), key = key, plan_file = !plan_file, control_fd = !control_fd, late = rev (!late),
        tool_cache = Option.map HolbuildProject.absolute_from_cwd (!tool_cache), scratch = scratch,
        session_checkpoints = Option.map HolbuildProject.absolute_from_cwd (!session_checkpoints),
        checkpoint_target = !checkpoint_target orelse List.exists (fn flag => flag = "--probes-may-follow") flags,
@@ -980,9 +982,15 @@ fun run interrupted holdir maxheap jobs args =
                                   | NONE => run ())
                    end
                in
-                 HolbuildCliBuild.prebuild
-                   (HolbuildCliBuild.UsePlan {run = execute_plan, run_targets = NONE,
-                     checkpoint_targets = fn targets => if #checkpoint_target request then targets else []}) tc jobs parsed;
+                 let
+                   val transfer =
+                     case #plan_file request of
+                         NONE => HolbuildCliBuild.PlanHere
+                       | SOME path => HolbuildCliBuild.ReadPlan {path = path, target = #target request}
+                 in
+                   HolbuildCliBuild.with_theory_plan transfer execute_plan (#checkpoint_target request)
+                     tc jobs parsed
+                 end;
                  !result
                end
            in

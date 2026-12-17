@@ -299,6 +299,25 @@ link_hol_toolchain_cache "$tmp/ordinary-cache"
 (cd "$tmp/ordinary" && "$HOLBUILD_BIN" --cache-dir "$tmp/ordinary-cache" build --skip-checkpoints ParentTheory)
 cmp "$tmp/cache/actions/$key/manifest" "$tmp/ordinary-cache/actions/$key/manifest"
 
+plan ParentTheory > "$tmp/parent-plan.json"
+plan --plan-out "$tmp/parent.handoff" ParentTheory > "$tmp/parent-handoff.json"
+cmp "$tmp/parent-plan.json" "$tmp/parent-handoff.json"
+mkdir "$tmp/handoff"
+cp holproject.toml "$tmp/handoff/"
+cp -R src data "$tmp/handoff/"
+link_hol_toolchain_cache "$tmp/handoff-cache"
+(cd "$tmp/handoff" && HOLBUILD_TIMING_LOG="$tmp/handoff.time" "$HOLBUILD_BIN" run-theory \
+  --cache-dir "$tmp/handoff-cache" --skip-checkpoints --plan "$tmp/parent.handoff" \
+  --target ParentTheory --input-key "$key" --event-fd 1) > "$tmp/handoff-events"
+require_no_grep 'name=build.plan' "$tmp/handoff.time"
+cmp "$tmp/cache/actions/$key/manifest" "$tmp/handoff-cache/actions/$key/manifest"
+cmp "$tmp/cache/actions/$key/cutoff" "$tmp/handoff-cache/actions/$key/cutoff"
+cmp ".holbuild/dep/local-theory-commands/src/ParentScript.sml.key" \
+  "$tmp/handoff/.holbuild/dep/local-theory-commands/src/ParentScript.sml.key"
+for ext in dat sig sml; do
+  cmp ".holbuild/obj/src/ParentTheory.$ext" "$tmp/handoff/.holbuild/obj/src/ParentTheory.$ext"
+done
+
 python3 - "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$tmp" "$managed_holdir" <<'PY'
 import fcntl
 import hashlib
@@ -344,6 +363,63 @@ assert result.returncode == 4 and not result.stdout and "invalid --event-fd" in 
 mismatch, = run("ParentTheory", parent, selected_holdir=str(temp), expected=4)
 assert mismatch["type"] == "failed" and mismatch["kind"] == "rejected", mismatch
 assert "--holdir must match" in mismatch["detail"], mismatch
+
+for selectors, planner_flag in (
+    ((), "--probes-may-follow"),
+    (("MiddleTheory", "ChildTheory"), "--check-only"),
+):
+    path = temp / "ancestor.handoff"
+    subprocess.run([*base, "plan", "--json", planner_flag, "--plan-out", str(path), *selectors],
+                   check=True, capture_output=True, timeout=30)
+    events = run("ParentTheory", parent, "--plan", str(path))
+    assert events[-1]["type"] == "outputs" and events[-1]["input_key"] == parent, events
+    assert (parent_action / "manifest").read_bytes() == manifest
+
+empty_handoff = temp / "empty.handoff"
+subprocess.run([*base, "plan", "--json", "--context", "hol:bool", "--plan-out", str(empty_handoff)],
+               check=True, capture_output=True, timeout=30)
+rejected, = run("ParentTheory", parent, "--plan", str(empty_handoff), expected=4)
+assert rejected["kind"] == "rejected", rejected
+
+handoff = temp / "parent.handoff"
+for target, key, extra in (
+    ("ParentTheory", "0" * 64, ()),
+    ("MiddleTheory", middle, ()),
+    ("ParentTheory", parent, ("--tactic-timeout", "1")),
+):
+    rejected, = run(target, key, "--plan", str(handoff), *extra, expected=4)
+    assert rejected["kind"] == "rejected", rejected
+tampered = temp / "tampered.handoff"
+tampered.write_bytes(handoff.read_bytes() + b"extra")
+rejected, = run("ParentTheory", parent, "--plan", str(tampered), expected=4)
+assert rejected["kind"] == "rejected", rejected
+input_path = Path("data/message")
+original = input_path.read_bytes()
+input_path.write_bytes(b"changed")
+rejected, = run("ParentTheory", parent, "--plan", str(handoff), expected=4)
+assert rejected["kind"] == "rejected", rejected
+input_path.write_bytes(original)
+
+# A configured root's dependency closure can set the target's budget without
+# being part of the target's own action key.
+project_manifest = Path("holproject.toml")
+original_manifest = project_manifest.read_text()
+project_manifest.write_text(original_manifest + '\n[build.root_tactic_timeouts]\nChildTheory = 0.1\n')
+budget_handoff = temp / "budget.handoff"
+plan_command = [*base, "plan", "--json", *flags]
+before = json.loads(subprocess.check_output([*plan_command, "--plan-out", str(budget_handoff)]))
+parent_before = next(node for node in before["nodes"] if node["id"] == "ParentTheory")
+assert parent_before["reuse"]["proof_timeout"] == 0.1, parent_before
+bridge = Path("src/MiddleScript.sml")
+original_bridge = bridge.read_text()
+bridge.write_text('open HolKernel;\nval _ = new_theory "Middle";\nval _ = export_theory ();\n')
+after = json.loads(subprocess.check_output([*plan_command, "ParentTheory"]))["nodes"][-1]
+assert after["input_key"] == parent_before["input_key"] == parent, after
+assert after["reuse"]["proof_timeout"] == 2.5, after
+rejected, = run("ParentTheory", parent, "--plan", str(budget_handoff), expected=4)
+assert rejected["kind"] == "rejected" and "tactic timeout source changed" in rejected["detail"], rejected
+bridge.write_text(original_bridge)
+project_manifest.write_text(original_manifest)
 
 missing, = run("ParentTheory", parent, "--cache-dir", str(temp / "empty-cache"), selected_holdir=None, expected=3)
 assert missing["type"] == "failed" and missing["kind"] == "infra", missing
@@ -652,8 +728,10 @@ def session_plan(root, attempt_cache, *extra):
     assert "integerTheory" in keys, keys
     return keys["SessionTheory"]
 
-def session_run(root, attempt_cache, *extra, expected=0, selected_holdir=str(session_hol)):
+def session_run(root, attempt_cache, *extra, expected=0, selected_holdir=str(session_hol), handoff=None):
     target_key = session_plan(root, attempt_cache)
+    if handoff is not None:
+        extra = (*extra, "--plan", str(handoff))
     result = session_command(root, attempt_cache, "run-theory", "--holdir", selected_holdir,
                              "--target", "SessionTheory", "--input-key", target_key,
                              "--event-fd", "1", marked, "--session-checkpoints", str(session), *extra)
@@ -697,7 +775,8 @@ first_script = first_root / "src/SessionScript.sml"
 second_script = second_root / "src/SessionScript.sml"
 passing = session_source.replace(">- cheat", ">- simp[]")
 second_holdir = second_cache / "hol-toolchains" / installed.parent.name / "hol"
-target_key = session_plan(first_root, first_cache, "--holdir", str(session_hol))
+session_handoff = temp / "session.handoff"
+target_key = session_plan(first_root, first_cache, "--holdir", str(session_hol), "--plan-out", str(session_handoff))
 assert session_plan(second_root, second_cache, "--holdir", str(second_holdir)) == target_key
 ordinary = session_command(second_root, second_cache, "run-theory", "--holdir", str(second_holdir),
                            "--target", "SessionTheory", "--input-key", target_key, "--event-fd", "1", marked)
@@ -718,7 +797,10 @@ val [_] = #goals point;
 val _ = LocalLib.identity (DB.fetch "Session" "first");
 """)
 probe_flags = ("--probe-point", saved_point, "--probe-script", str(probe))
-assert session_run(second_root, second_cache, *probe_flags, selected_holdir=str(second_holdir))["resume_kind"] == "probe"
+probe_verdict = session_run(second_root, second_cache, *probe_flags, selected_holdir=str(second_holdir))
+handed_off_probe = session_run(second_root, second_cache, *probe_flags, selected_holdir=str(second_holdir),
+                              handoff=session_handoff)
+assert probe_verdict["resume_kind"] == handed_off_probe["resume_kind"] == "probe"
 
 point_fields = dict(field.split("=", 1) for field in saved_point.split("\t")[1:])
 family = session / "checkpoint-store" / point_fields["family"]
@@ -750,7 +832,8 @@ assert changed_library["resume_kind"] in (None, "deps"), changed_library
 parent_dat.write_bytes(original_dat)
 
 session_run(second_root, second_cache, *probe_flags, expected=4)
-resumed = session_run(second_root, second_cache, "--edit-base-sha", base_sha)
+session_plan(second_root, second_cache, "--plan-out", str(session_handoff))
+resumed = session_run(second_root, second_cache, "--edit-base-sha", base_sha, handoff=session_handoff)
 assert resumed["resume_kind"] == "context" and resumed["timings"]["resctxn"] == 1, resumed
 assert resumed["timings"]["resboundary"] > 0 and resumed["timings"]["rstdepskb"] > 0, resumed
 
@@ -786,6 +869,10 @@ for entry in (installed / "bin").iterdir():
 other_hol = other / "bin/hol"
 other_hol.write_text(f'#!/bin/sh\nexec {shlex.quote(str(installed / "bin/hol"))} "$@"\n')
 other_hol.chmod(0o755)
+session_plan(second_root, second_cache, "--plan-out", str(session_handoff))
+wrong_toolchain = session_run(second_root, other_cache, expected=4, selected_holdir=str(other),
+                              handoff=session_handoff)
+assert wrong_toolchain["kind"] == "rejected" and "toolchain changed" in wrong_toolchain["detail"], wrong_toolchain
 other_toolchain = session_run(second_root, other_cache, "--edit-base-sha", current_sha, selected_holdir=str(other))
 assert other_toolchain["resume_kind"] is None and "rstdepskb" not in other_toolchain["timings"], other_toolchain
 index.write_text(valid_index)
@@ -1030,6 +1117,18 @@ if plan["ParentTheory"]["pipeline"] and plan["MiddleTheory"]["pipeline"]:
     assert event_types(events)[-2:] == ["verdict", "outputs"] and events[-2]["ok"], events
     published = (cache / "actions" / middle / "manifest").read_bytes()
     assert events[-1]["manifest_sha256"] == hashlib.sha256(published).hexdigest(), events
+
+    middle_path = cache / "actions" / middle / "manifest"
+    middle_handoff = temp / "middle.handoff"
+    subprocess.run([*base, "plan", "--json", *flags, "--plan-out", str(middle_handoff), "MiddleTheory"],
+                   check=True, capture_output=True, timeout=30)
+    middle_path.unlink()
+    code, handed_off, details = streamed("MiddleTheory", middle, "--late-parent", "ParentTheory",
+                                        "--plan", str(middle_handoff), early=(early_outline,), react=finish_parent)
+    assert code == 0 and event_types(handed_off) == event_types(events), (handed_off, events, details)
+    for field in ("input_key", "manifest_sha256", "cutoff"):
+        assert handed_off[-1][field] == events[-1][field], (handed_off, events)
+    assert middle_path.read_bytes() == published
 
     code, events, details = streamed("MiddleTheory", middle, "--late-parent", "ParentTheory",
                                     early=(final_parent,), react=miss)

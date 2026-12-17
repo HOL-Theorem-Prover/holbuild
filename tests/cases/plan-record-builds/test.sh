@@ -320,6 +320,27 @@ PY
   fi
 }
 
+machine_plans_do_not_save_records() {
+  local p=$tmpdir/machine mode
+  make_project "$p" ""
+  for mode in on off; do
+    for marked in no yes; do
+      local -a flags=()
+      if [[ $marked == yes ]]; then flags+=(--probes-may-follow); fi
+      (cd "$p" && HOLBUILD_PLAN_RECORD=$mode HOLBUILD_TIMING_LOG="$tmpdir/machine-$mode-$marked.time" \
+        "$HOLBUILD_BIN" plan --json "${flags[@]}" ATheory) > "$tmpdir/machine-$mode-$marked.json"
+      require_no_grep 'name=plan.record.build' "$tmpdir/machine-$mode-$marked.time"
+      require_no_grep 'name=plan.record.write' "$tmpdir/machine-$mode-$marked.time"
+    done
+  done
+  cmp "$tmpdir/machine-on-no.json" "$tmpdir/machine-off-no.json"
+  cmp "$tmpdir/machine-on-yes.json" "$tmpdir/machine-off-yes.json"
+  require_no_file "$p/.holbuild/plan"
+  expect_build "full (no plan record" "$p" "$tmpdir/machine-local-first.log" --dry-run ATheory
+  expect_build "from record" "$p" "$tmpdir/machine-local-next.log" --dry-run ATheory
+}
+
+machine_plans_do_not_save_records
 cache_miss_and_force
 dry_run_then_build
 warn_unreachable

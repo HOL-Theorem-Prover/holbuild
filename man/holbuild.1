@@ -160,6 +160,20 @@ when no project targets are needed.
 An explicit library target must be a dependency of a planned theory.
 The machine plan rejects selected theories that generate discoverable SML sources
 and actions whose extra inputs include outputs from selected theories.
+With
+.BI \-\-plan\-out " FILE"
+also write an opaque handoff for the selected theories.
+Each
+.B run\-theory
+request restores its theory and dependencies.
+The JSON output keeps the same fields.
+Projects with manifest generators require ordinary planning.
+The integer
+.B theory_handoff
+in
+.B holbuild \-\-version \-\-json
+advertises the handoff format version (1).
+Both commands must use the same holbuild release.
 The plan uses the HOL toolchain that the cache selects for the project pin,
 the requested kernel and the Poly/ML in use, and holds its usage lease.
 It never builds that toolchain: a missing or incomplete one gives exit status 3.
@@ -181,6 +195,14 @@ A write failure on the event descriptor stops the run and gives exit status 3.
 When a write fails before the theory is ready to install, the command leaves its
 checkout outputs in place.
 Invalid options give exit status 4.
+.BI \-\-plan " FILE"
+uses a handoff written by
+.B plan \-\-plan\-out
+to select one of the planned theories. The request must match its input key,
+exact HOL toolchain and planning proof options. A separate checkout of the
+same snapshot can use the handoff.
+A stale or mismatched handoff gives exit status 4. Omit the option to plan
+from the current checkout.
 The output event names the manifest for the installed theory and includes
 cutoff metadata bound to that manifest. On a cache hit, the verdict has no
 probe handles and reports null for timings that require a HOL child.

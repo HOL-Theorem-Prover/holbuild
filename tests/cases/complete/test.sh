@@ -93,6 +93,8 @@ complete "$outside" no-project build ""
 expect no-project
 complete "$outside" plan-timeout plan --tactic-timeout ""
 expect plan-timeout none
+complete "$outside" plan-handoff plan --plan
+expect plan-handoff --plan-out
 complete "$outside" run-theory-keys run-theory --input
 expect run-theory-keys --input-key
 complete "$outside" run-theory-control run-theory --control

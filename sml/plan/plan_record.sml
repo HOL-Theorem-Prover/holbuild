@@ -73,6 +73,12 @@ structure HolbuildPlanRecord : sig
     ({components: 'b option, entry_plan: HolbuildBuildPlan.t option,
       index: HolbuildSourceIndex.source list, plan: HolbuildBuildPlan.t,
       targets: string list, toolchain_key: string} * (string, string) Binarymap.dict) -> unit
+  val decode_dependencies: string list ->
+    {deps: HolbuildDependencies.t,
+     edges: {symbolic: (string * HolbuildBuildPlan.dependency_reason) list,
+             resolved: (int * string * HolbuildBuildPlan.dependency_reason) list,
+             external: (string * HolbuildBuildPlan.external_dependency_kind * HolbuildBuildPlan.dependency_reason) list}}
+  val encode_dependencies: HolbuildBuildPlan.t -> (string -> int) -> HolbuildBuildPlan.node -> string list
   val deps_fields: HolbuildDependencies.t -> string list
   val execution_env_prefixes: string list
   val fields_on: char -> string -> string list
@@ -340,6 +346,42 @@ fun expand_edges deps declared external_codes resolved =
                     resolved}
   end
 
+fun dependency_edges plan position node =
+  {symbolic = map (fn BP.SymbolicDependency {name, reason, ...} => (name, reason))
+                  (BP.symbolic_dependencies plan node),
+   resolved = map (fn {to_node, symbolic_name, reason, ...} => (position to_node, symbolic_name, reason))
+                  (BP.resolved_dependency_edges plan node),
+   external = map (fn {name, kind, reason, ...} => (name, kind, reason))
+                  (BP.external_dependencies plan node)}
+
+fun encode_dependencies plan position node =
+  let
+    val deps = BP.dependencies plan node
+    val {symbolic, resolved, external} = dependency_edges plan position node
+  in
+    deps_fields deps @ encoded_edges deps symbolic resolved external
+  end
+  handle Irregular => bad "dependency edges out of their usual order"
+
+fun decode_dependencies [loads, uses, extra_deps, extra_outputs, mentions, declared, external, resolved] =
+  let
+    val deps =
+      {loads = split_items loads, uses = split_items uses, extra_deps = split_items extra_deps,
+       extra_outputs = split_items extra_outputs, holdep_mentions = split_items mentions}
+    val edges =
+      expand_edges deps
+        (map (fn item => case split_parts item of
+                             [name, reason] => (name, parse_reason reason)
+                           | _ => bad "declared dependency") (split_items declared))
+        external
+        (map (fn item => case split_parts item of
+                             [position, target] => (parse_int position, parse_int target)
+                           | _ => bad "resolved edge") (split_items resolved))
+  in
+    {deps = deps, edges = edges}
+  end
+  | decode_dependencies _ = bad "dependency fields"
+
 fun default_source_path root rel = root ^ "/" ^ rel
 
 fun encode ({fingerprint, toolchain, action_toolchain_key, packages, members, dirs, files, generator_files,
@@ -401,27 +443,14 @@ fun decode text : t =
              source_path = if path = "" then default_source_path root rel else path}
           end
       | source_line _ = bad "source"
-    fun node_line [source, hash, input_key, extra_key, config, loads, uses, extra_deps,
-                   extra_outputs, mentions, declared, external, resolved] =
-          let
-            val deps =
-              {loads = split_items loads, uses = split_items uses, extra_deps = split_items extra_deps,
-               extra_outputs = split_items extra_outputs, holdep_mentions = split_items mentions}
-            val edges =
-              expand_edges deps
-                (map (fn item => case split_parts item of
-                                     [name, reason] => (name, parse_reason reason)
-                                   | _ => bad "declared dependency") (split_items declared))
-                external
-                (map (fn item => case split_parts item of
-                                     [position, target] => (parse_int position, parse_int target)
-                                   | _ => bad "resolved edge") (split_items resolved))
+    fun node_line (source :: hash :: input_key :: extra_key :: config :: fields) =
+          let val {deps, edges} = decode_dependencies fields
           in
             {source = parse_int source, hash = hash, input_key = input_key,
              extra_inputs_key = if extra_key = "" then NONE else SOME extra_key,
              config_lines = split_items config, deps = deps,
              symbolic = #symbolic edges, resolved = #resolved edges, external = #external edges,
-             edges = [declared, external, resolved]}
+             edges = List.drop (fields, 5)}
           end
       | node_line _ = bad "node"
     fun entry [""] = ()
@@ -698,11 +727,7 @@ fun build dir ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, m
           let
             val known = known_of node
             val deps = BP.dependencies plan node
-            val symbolic = map (fn BP.SymbolicDependency {name, reason, ...} => (name, reason))
-                             (BP.symbolic_dependencies plan node)
-            val resolved = map (fn {to_node, symbolic_name, reason, ...} => (position_of_key to_node, symbolic_name, reason))
-                             (BP.resolved_dependency_edges plan node)
-            val external = map (fn {name, kind, reason, ...} => (name, kind, reason)) (BP.external_dependencies plan node)
+            val {symbolic, resolved, external} = dependency_edges plan position_of_key node
           in
             node_entry (position node) (BP.source_hash plan node) deps
               (symbolic, resolved, external, encoded_edges deps symbolic resolved external) known
