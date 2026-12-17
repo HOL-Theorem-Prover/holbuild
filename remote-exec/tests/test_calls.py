@@ -120,6 +120,7 @@ async def call_claim(
     tier: str = "standard",
     worker: str | None = None,
     accept_edits: bool = False,
+    rank: int = 0,
 ) -> httpx.Response:
     return await http.post(
         "/v1/call-work/claim",
@@ -127,7 +128,7 @@ async def call_claim(
             "tier": tier,
             "also_claim": ["standard"] if tier != "standard" else [],
             "worker": worker or f"{host}-{uuid4().hex[:8]}",
-            "host": asdict(make_host_report(host, memory_short=memory_short)),
+            "host": asdict(make_host_report(host, memory_short=memory_short, rank=rank)),
             "kind": kind,
             "accept_edits": accept_edits,
             "host_workers": 32 if kind == "check" else None,
@@ -252,9 +253,16 @@ async def test_edit_verdict_is_committed_once_and_seeds_another_edit(http, cache
     assert replacement["attempt_token"] != expired["attempt_token"]
 
 
-async def test_edit_packing_excludes_legacy_workers(http, cache) -> None:
+@pytest.mark.parametrize("mixed_burst", [False, True], ids=["eligible-capacity", "host-order"])
+async def test_edit_packing_excludes_legacy_capacity(http, cache, mixed_burst: bool) -> None:
     checkout = sha256(b"checkout").hexdigest()
     point = await save_point(http, cache, "edit", host=None, checkout=checkout)
+    if mixed_burst:
+        for _ in range(2):
+            assert (await call_claim(http, "burst", tier="high", rank=1)).status_code == 204
+            assert (await call_claim(http, "draining", tier="high", rank=1, accept_edits=True)).status_code == 204
+    else:
+        assert (await call_claim(http, "warm")).status_code == 204
     edit = await start_call(
         http,
         (
@@ -264,8 +272,7 @@ async def test_edit_packing_excludes_legacy_workers(http, cache) -> None:
             f"source={b'Theory T'.hex()}\nprepare=false\n"
         ),
     )
-    assert (await call_claim(http, "warm")).status_code == 204
-    response = await call_claim(http, "burst", tier="high", accept_edits=True)
+    response = await call_claim(http, "burst", tier="high", rank=1, accept_edits=True)
     assert response.status_code == 200, response.text
     assert response.json()["call_id"] == edit
     assert response.json()["off_host"]
