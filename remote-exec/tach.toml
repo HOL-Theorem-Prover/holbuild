@@ -51,7 +51,7 @@ expose = ["blob_key", "cache_nodes", "node_identity", "preferred_identities", "r
 
 [[interfaces]]
 from = ["remote_exec.formats"]
-expose = ["AheadParent", "Batch", "DISK_FLOOR", "DepsHeapReport", "FormatError", "InlineBlob", "MAX_HOST_RANK", "MAX_PG_INT", "PHASE_FIELDS", "POST_RESULT_SECONDS", "PROCESS_STOP_GRACE_SECONDS", "ProofSource", "Result", "SHA256", "WorkerKind", "parse_batch", "parse_deps_heap_report", "parse_result", "sanitize_detail"]
+expose = ["AheadParent", "Batch", "DISK_FLOOR", "DepsHeapReport", "FormatError", "InlineBlob", "MAX_HOST_RANK", "MAX_PG_INT", "PHASE_FIELDS", "POST_RESULT_SECONDS", "PROCESS_STOP_GRACE_SECONDS", "ProofSource", "Result", "RunOutput", "SHA256", "WorkerKind", "parse_batch", "parse_deps_heap_report", "parse_result", "sanitize_detail"]
 
 [[interfaces]]
 from = ["remote_exec.membership"]

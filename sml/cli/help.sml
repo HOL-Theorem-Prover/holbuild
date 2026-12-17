@@ -37,7 +37,7 @@ fun show_global () = print
   \  export -o FILE [TARGET ...]  Export cached build outputs\n\
   \  action-spec [TARGET ...]   Export uncached theories for remote execution\n\
   \  exec-action SPEC-SHA256    Run one exported theory action as a remote worker\n\
-  \  run-action TARGET ...      Run a script in theories' contexts on remote workers\n\
+  \  run-action TARGET ...      Run a script in theories' contexts locally or on the fleet\n\
   \  import FILE                  Import cached build outputs\n\
   \  gc                          Remove stale project/cache state\n\n\
   \Global options:\n\
@@ -455,20 +455,20 @@ fun command_text "build" =
     \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
   | command_text "run-action" =
     "Usage:\n\
-    \  holbuild [GLOBAL OPTIONS] run-action --remote-exec URL [--remote-only]\n\
+    \  holbuild [GLOBAL OPTIONS] run-action [--remote-exec URL [--remote-only] [--prefer-host HOST]]\n\
     \      --outputs-dir D [--profile P] --script S [--support F]... [--load L]...\n\
-    \      [--stage T]... (--output N... | --streams) [--option timeout=SECONDS]\n\
+    \      [--input SHA256|RUN_KEY:OUTPUT]... [--stage T]...\n\
+    \      (--output N... | --streams) [--option timeout=SECONDS]\n\
     \      [--closure] [--priority N] [OPTIONS] TARGET...\n\
     \  holbuild [GLOBAL OPTIONS] run-action --fetch-only --outputs-dir D --script S ...\n\
     \  holbuild [GLOBAL OPTIONS] run-action --export-only --script S ...\n\n\
-    \Run script S in the context of each TARGET on remote workers, once per\n\
-    \set of inputs: runs the remote cache already holds aren't run again. The\n\
-    \others go to the coordinator at URL as one batch; then every run's\n\
-    \outputs are fetched into D/PACKAGE/THEORY (D/HOL/THEORY for a toolchain\n\
+    \Run script S in the context of each TARGET, locally or on the fleet.\n\
+    \Both modes use the same run key and reuse cached outputs. Local runs\n\
+    \share a per-key lock, and fleet runs can join an active producer.\n\
+    \Outputs are installed under D/PACKAGE/THEORY (D/HOL/THEORY for a toolchain\n\
     \theory), beside KEY (the run key) and CONTEXT. Failed runs fetch LOG when\n\
     \available; a missing log warns without changing the run failure. A line is\n\
-    \printed: `CONTEXT RUN-KEY done|cached|failed CLASS|missing|held`. Runs\n\
-    \never execute locally.\n\n\
+    \printed: `CONTEXT RUN-KEY done|cached|failed CLASS|missing|held`.\n\n\
     \A TARGET is a project theory (a logical name as build takes, or\n\
     \PACKAGE:NAME), a theory of the HOL toolchain (hol:bool or hol:boolTheory),\n\
     \or hol:* for every theory of the toolchain. A project theory must be built\n\
@@ -476,6 +476,9 @@ fun command_text "build" =
     \published to the remote cache. Contexts reuse timed and untimed artifacts;\n\
     \proof-step timeouts are checked by build, not by run-action.\n\n\
     \--support F     A file the script reads, under the script's directory.\n\
+    \--input SHA256|RUN_KEY:OUTPUT\n\
+    \                A cached blob or an earlier run's output. Staged in\n\
+    \                order as files 1, 2, ... in HOLBUILD_RUN_INPUT_DIR.\n\
     \--load L        A library to load before the script, in order.\n\
     \--stage T       With hol:bool, make a theory and its ancestors available\n\
     \                to the script's own loads if the cache holds their outputs.\n\
@@ -485,9 +488,10 @@ fun command_text "build" =
     \--option timeout=SECONDS  How long the run may take; not part of its key.\n\
     \--closure       Also run in the context of each project TARGET's ancestry.\n\
     \--profile P     The coordinator's memory profile for the batch.\n\
+    \--prefer-host HOST  Prefer a fleet worker on this host.\n\
     \--priority N    The coordinator's priority for the batch.\n\
     \--remote-only   Exit 75, not 1, when no --remote-exec is given.\n\
-    \--fetch-only    Fetch what the remote cache holds; submit nothing.\n\
+    \--fetch-only    Fetch cached outputs without running the script.\n\
     \--export-only   Only write and upload each run's spec and print\n\
     \                `CONTEXT RUN-KEY SPEC-SHA256`.\n\
     \--held FILE     Run keys, one per line, whose outputs the caller already\n\
@@ -496,7 +500,7 @@ fun command_text "build" =
     \--fetch-only, missing), 75 when the coordinator can't take or finish the batch or an\n\
     \ended run can't be fetched, and 1 on errors, a cancelled batch, or a\n\
     \TARGET that isn't built.\n\n\
-    \Takes build's cache options. Needs --remote-cache.\n\n\
+    \Takes build's cache options. Fleet runs and export need --remote-cache.\n\n\
     \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
   | command_text "import" =
     "Usage:\n\

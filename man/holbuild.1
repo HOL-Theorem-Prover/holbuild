@@ -791,17 +791,16 @@ How long to wait for the parents named by
 .B run\-action \fIFORM\fR \fITARGET\fR ...
 Run script
 .I S
-in the context of each target on remote workers, once per set of inputs:
-runs the remote cache already holds are not run again.
-The others go to the coordinator as one batch; then every run's outputs are
-fetched into
+in the context of each target, locally or on remote workers.
+Both modes use the same run key and reuse cached outputs. On a cache miss,
+local runs share a per-key lock and fleet runs can join an active producer.
+Every run's outputs are installed under
 .IR D/PACKAGE/THEORY
 .RI ( D/HOL/THEORY
 for a toolchain theory), beside
 .I KEY
 (the run key) and
 .IR CONTEXT .
-Runs never execute locally.
 For each run a line is printed:
 .IR "CONTEXT RUN\-KEY" " done|cached|failed " "CLASS|missing" .
 A target is a project theory (a logical name as
@@ -819,7 +818,7 @@ A project theory must be built, in the local or remote cache, first.
 Takes
 .BR build 's
 cache options.
-Needs
+Fleet runs and export need
 .BR \-\-remote\-cache .
 .IP
 There are three forms; a
@@ -828,8 +827,9 @@ is required in each:
 .RS
 .IP
 .nf
-run\-action \-\-remote\-exec URL [\-\-remote\-only] \-\-outputs\-dir D [\-\-profile P]
-    \-\-script S [\-\-support F]... [\-\-load L]... [\-\-stage T]...
+run\-action [\-\-remote\-exec URL [\-\-remote\-only] [\-\-prefer\-host HOST]]
+    \-\-outputs\-dir D [\-\-profile P] \-\-script S [\-\-support F]...
+    [\-\-input SHA256|RUN_KEY:OUTPUT]... [\-\-load L]... [\-\-stage T]...
     (\-\-output N... | \-\-streams) [\-\-option timeout=SECONDS]
     [\-\-closure] [\-\-priority N] TARGET...
 run\-action \-\-fetch\-only \-\-outputs\-dir D \-\-script S ... TARGET...
@@ -842,6 +842,7 @@ takes none of
 .BR \-\-fetch\-only ,
 .BR \-\-remote\-exec ,
 .BR \-\-remote\-only ,
+.BR \-\-prefer\-host ,
 .BR \-\-outputs\-dir ,
 .B \-\-profile
 and
@@ -863,13 +864,21 @@ Exit 75, not 1, when no
 is given.
 .TP
 .BI \-\-outputs\-dir " D"
-Where to fetch the outputs.
+Where to install the outputs.
 .TP
 .BI \-\-script " S"
 The script to run.
 .TP
 .BI \-\-support " F"
 A file the script reads, under the script's directory.
+May be repeated.
+.TP
+.BI \-\-input " SHA256|RUN_KEY:OUTPUT"
+A cached blob or a named output of an earlier run.
+Inputs are staged in order as files
+.IR 1 ", " 2 ", ..."
+in
+.BR HOLBUILD_RUN_INPUT_DIR .
 May be repeated.
 .TP
 .BI \-\-stage " T"
@@ -906,8 +915,11 @@ Also run in the context of each project target's ancestry.
 .BI \-\-profile " P"
 The coordinator's memory profile for the batch.
 .TP
+.BI \-\-prefer\-host " HOST"
+Prefer a fleet worker on this host.
+.TP
 .B \-\-fetch\-only
-Fetch what the remote cache holds; submit nothing.
+Fetch cached outputs without running the script.
 .TP
 .B \-\-export\-only
 Only write and upload each run's spec, and print
@@ -1563,7 +1575,7 @@ Set by holbuild, with
 .BR \-\-scratch\-input ,
 for each theory's HOL processes.
 .TP
-.BR HOLBUILD_RUN_ROOT ", " HOLBUILD_RUN_CONTEXT ", " HOLBUILD_RUN_CONTEXT_KEY ", " HOLBUILD_RUN_SOURCE ", " HOLBUILD_RUN_OUTPUT_DIR ", " HOLBUILD_RUN_SCRATCH
+.BR HOLBUILD_RUN_ROOT ", " HOLBUILD_RUN_CONTEXT ", " HOLBUILD_RUN_CONTEXT_KEY ", " HOLBUILD_RUN_SOURCE ", " HOLBUILD_RUN_OUTPUT_DIR ", " HOLBUILD_RUN_INPUT_DIR ", " HOLBUILD_RUN_SCRATCH
 Set by holbuild for a script started by
 .BR run\-action .
 .TP

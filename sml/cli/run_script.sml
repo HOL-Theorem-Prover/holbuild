@@ -5,11 +5,9 @@ struct
 
 structure Base = HolbuildBuildExecBase
 structure Client = HolbuildBuildExecRemoteClient
-structure Runner = HolbuildBuildExecWorkerRun
 structure Inputs = HolbuildBuildExecWorkerInputs
 structure Wire = HolbuildMachineOutput
 structure Options = HolbuildCliOptions
-structure Cache = HolbuildCache
 structure Path = OS.Path
 structure IOPosix = Posix.IO
 exception Error = Options.Error
@@ -75,7 +73,7 @@ fun parse args =
   in
     {request = {targets = [context], script = script, supports = rev (!supports), loads = rev (!loads),
                 stages = rev (!stages), outputs = rev (!outputs), timeout = !timeout_s, closure = false,
-                streams = !streams}, held = held, fetch_only = !fetch_only, probe = !probe}
+                streams = !streams, inputs = []}, held = held, fetch_only = !fetch_only, probe = !probe}
   end
   handle HolbuildCallRequest.Error msg => raise Error msg
 
@@ -165,116 +163,32 @@ fun with_control input key run =
 
 fun run_files check emit token input fetch_only held probe tc project planned request =
   let
-    val cache = Cache.cache_root ()
-    fun missing plan key nodes =
-      case plan of
-          NONE => []
-        | SOME {options, plan, ...} =>
-            List.filter (fn node =>
-              not (HolbuildBuildExecLocalBuild.local_entry_satisfies options project plan node (key node))) nodes
     val probe_key = Option.map (fn {family, reference, ...} => family ^ "@" ^ reference) probe
-    val {runs, hash_file, ...} = Client.prepare_runs tc project planned missing probe_key request
+    val {runs, hash_file} = HolbuildLocalRun.prepare tc project planned probe_key request
     val {run, prepare} =
       case runs of [single] => single | _ => raise Error "run-script requires a single context"
     val {name, run_key, ...} = run
-    val outputs = #outputs (request : Client.run_request)
-    val streams = #streams request
     val dir = Path.concat (Base.project_artifact_root project, ".holbuild/run-output")
-    val output_path = Client.run_output_dir dir name
     fun event kind fields = emit (Wire.object (Wire.field "type" (Wire.string kind) :: fields))
     val _ = event "run_need" [Wire.field "key" (Wire.string run_key)]
     fun finish (status, code) =
       (event "run_status" [Wire.field "name" (Wire.string name), Wire.field "run_key" (Wire.string run_key),
                            Wire.field "status" (Wire.string status)];
        code)
-    fun publish (spec : Runner.run_spec) files =
-      let
-        fun output (name, path) =
-          let val hash = HolbuildHash.file_sha256 path
-          in
-            check ();
-            case Cache.publish_blob cache {hash = hash, src = path} of
-                HolbuildCacheBackend.Conflict msg => raise Inputs.action_failed Inputs.PublishFailure msg
-              | _ => (name, hash)
-          end
-        val text = HolbuildTheoryCacheManifest.run_manifest_text
-          {input_key = run_key, parent = Option.map #key (#context_theory spec), outputs = map output files}
-      in
-        check ();
-        case Cache.put_action cache HolbuildCacheBackend.PutIfAbsentOrSame {key = run_key, text = text} of
-            HolbuildCacheBackend.Conflict msg => raise Inputs.action_failed Inputs.PublishFailure msg
-          | _ => ()
-      end
-    fun execute output_dir =
-      let
-        val {text, files} = #spec (prepare ()) ()
-        val spec = Runner.parse_run_spec text
-        val _ = Runner.verify_run_spec spec
-        val sources = List.foldl (fn (src, index) => Binarymap.insert (index, hash_file src, src))
-                                 (Binarymap.mkDict String.compare) files
-        fun fetch {hash, dst} =
-          (check ();
-           case Binarymap.peek (sources, hash) of
-               NONE => raise Inputs.action_failed (Inputs.InputMissing ["blob " ^ hash]) ("run input changed: " ^ dst)
-             | SOME source =>
-                 (Base.ensure_parent dst;
-                  if HolbuildFileUtil.checked_regular_sha256 check {source = source, copy_to = SOME dst} = hash then ()
-                  else raise Inputs.action_failed (Inputs.InputMissing ["blob " ^ hash]) ("run input changed: " ^ source)))
-        val root = HolbuildTempPath.temporary "run-script"
-        val _ = OS.FileSys.mkDir root
-        fun cleanup () = Base.remove_tree root
-        val log = Path.concat (root, "run.log")
-        val wrote_streams = ref false
-        fun on_streams status {stdout, stderr} =
-          (Base.copy_binary stdout (Path.concat (output_dir, "STDOUT"));
-           Base.copy_binary stderr (Path.concat (output_dir, "STDERR"));
-           Base.write_text (Path.concat (output_dir, "STATUS")) (Client.stream_status_text status ^ "\n");
-           wrote_streams := true)
-        fun on_outputs files =
-          (publish spec files;
-           List.app (fn (name, path) => Base.link_or_copy_file path (Path.concat (output_dir, name))) files)
-        fun launch chain =
-          Runner.execute_run (fn f => f ()) check (Inputs.hydrate_local_run fetch) root tc spec log
-            {output_dir = Base.in_root root ".holbuild/run-output", chain = chain, token = SOME token,
-             record_usage = fn _ => (), on_streams = on_streams, on_outputs = on_outputs}
-        fun start () =
-          ((case probe of
-                NONE => launch []
-              | SOME point => (HolbuildSavedPoint.wait check point;
-                               HolbuildSavedPoint.with_state check NONE point (fn {chain, ...} => launch chain)));
-           SOME ("done", 0))
-          handle e as Inputs.ActionFailed (failure, _) =>
-            if !wrote_streams then SOME ("failed", Inputs.failure_exit_code failure) else raise e
-      in
-        (start () before cleanup ()) handle e => (cleanup (); raise e)
-      end
     fun run_after found =
-      if List.exists (fn key => key = run_key) held then ("held", 0)
-      else
-        let
-          fun use_cache files =
-            if fetch_only then List.all (Cache.verify_blob cache o #2) files
-            else isSome (Client.with_run_outputs dir run (fn tmp =>
-              if List.all (fn (file, hash) => Cache.fetch_blob cache {hash = hash, dst = Path.concat (tmp, file)} =
-                                             HolbuildCacheBackend.Hit) files
-              then (check (); SOME ()) else NONE))
-          fun perform () =
-            if streams then (Base.remove_tree output_path; valOf (Client.with_run_outputs dir run execute))
-            else
-              let val entry = Client.run_entry (Cache.get_action cache) run_key outputs
-              in
-                if Option.getOpt (Option.map (use_cache o #2) entry, false) then ("cached", 0)
-                else if fetch_only then ("missing", 0)
-                else if found = SOME true then
-                  raise Inputs.action_failed (Inputs.InputMissing ["run " ^ run_key])
-                    "run_ready reported a hit without readable cached outputs"
-                else valOf (Client.with_run_outputs dir run execute)
-              end
-        in
-          if fetch_only then perform ()
-          else HolbuildFileLock.with_exclusive_path_wait_checked check {path = output_path ^ ".lock"}
-                 (fn () => (check (); perform ()))
-        end
+      let
+        fun with_chain launch =
+          case probe of
+              NONE => launch []
+            | SOME point => (HolbuildSavedPoint.wait check point;
+                             HolbuildSavedPoint.with_state check NONE point (fn {chain, ...} => launch chain))
+        val (status, failed) = HolbuildLocalRun.run check (SOME token) with_chain tc request
+          {dir = dir, held = held, fetch_only = fetch_only, write_fetched = false,
+           expect_hit = found = SOME true, report_log = false}
+          hash_file run (fn () => #spec (prepare ()) ())
+      in
+        (status, case failed of NONE => 0 | SOME cause => Inputs.failure_exit_code cause)
+      end
     fun failure (message, code) =
       (HolbuildStatus.message_stderr ("holbuild: " ^ message ^ "\n"); ("failed", code))
     val result =

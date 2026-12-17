@@ -2,7 +2,7 @@ structure HolbuildCallRequest : sig
   exception Error of string
 
   type point = {family : string, reference : string, saved : bool, file : string, deps : string, runtime : string}
-  type blob = {sha : string, name : string}
+  type blob = {input : HolbuildRunInputs.t, name : string}
   type t =
     {point : point, entry : string, arguments : string, modules : blob list,
      data : blob list, cores : int, limits : string, wall : Time.time option,
@@ -18,7 +18,7 @@ exception Error of string
 structure KV = HolbuildKVCodec
 
 type point = {family : string, reference : string, saved : bool, file : string, deps : string, runtime : string}
-type blob = {sha : string, name : string}
+type blob = {input : HolbuildRunInputs.t, name : string}
 type t =
   {point : point, entry : string, arguments : string, modules : blob list,
    data : blob list, cores : int, limits : string, wall : Time.time option,
@@ -75,13 +75,19 @@ fun parse_point line expected =
 
 fun probe_point line = parse_point line NONE
 
-fun blob text =
-  case String.tokens Char.isSpace text of
-      [sha, name] =>
-        if OS.Path.file name = name andalso name <> "." andalso name <> ".." then
-          {sha = hash sha, name = name}
-        else raise Error ("invalid call file name: " ^ name)
-    | _ => raise Error ("expected a SHA256 NAME pair, got: " ^ text)
+fun blob producer text =
+  let
+    fun named name input =
+      if OS.Path.file name = name andalso name <> "." andalso name <> ".." then
+        {input = input, name = name}
+      else raise Error ("invalid call file name: " ^ name)
+  in
+    case (producer, String.tokens Char.isSpace text) of
+        (false, [sha, name]) => named name (HolbuildRunInputs.Blob (hash sha))
+      | (true, [key, output, name]) => named name (HolbuildRunInputs.parse (key ^ ":" ^ output))
+      | _ => raise Error ("invalid call file input: " ^ text)
+  end
+  handle HolbuildRunInputs.Error msg => raise Error msg
 
 fun natural what text =
   case (Int.fromString text handle Overflow => NONE) of
@@ -105,14 +111,17 @@ fun parse text =
   case KV.lines text of
       "holbuild-call-request-v1" :: lines =>
         let
-          val fields = parse_fields "scalar call" (fn key => key = "module" orelse key = "data") lines
-          val field_names = ["handle", "file", "deps", "entry", "arguments", "module", "data",
-                             "cores", "limits", "wall", "invocation"]
+          val file_fields = ["module", "data", "producer-module", "producer-data"]
+          val fields = parse_fields "scalar call" (fn key => List.exists (fn x => x = key) file_fields) lines
+          val field_names = ["handle", "file", "deps", "entry", "arguments",
+                             "cores", "limits", "wall", "invocation"] @ file_fields
           val _ = Option.app (fn (key, _) => raise Error ("unknown call field: " ^ key))
             (List.find (fn (key, _) => not (List.exists (fn name => key = name) field_names)) fields)
           val field = required fields
           fun entries key = List.mapPartial
-            (fn (name, value) => if key = name then SOME (blob value) else NONE) fields
+            (fn (name, value) =>
+              if key = name then SOME (blob false value)
+              else if "producer-" ^ key = name then SOME (blob true value) else NONE) fields
           val modules = entries "module"
           val data = entries "data"
           val names = map #name (modules @ data)

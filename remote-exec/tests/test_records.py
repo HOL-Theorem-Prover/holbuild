@@ -6,7 +6,7 @@ import os
 import sys
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
@@ -97,6 +97,26 @@ async def test_probe_mark_is_resolved_once(
     batch = next(item for item in await export(coordinator) if isinstance(item, BatchRow))
     assert str(batch.id) == batch_id
     assert (batch.check_mark, batch.checkout) == (expected, CHECKOUT)
+
+
+@pytest.mark.parametrize("preferred_available", (True, False))
+async def test_preferred_run_host_preserves_checkout(
+    http: httpx.AsyncClient, coordinator: Coordinator, preferred_available: bool
+) -> None:
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    batch_id = await submit_text(
+        http, batch_text(["producer"]), params={"class": "run", "preferred_host": "saver"}, checkout=CHECKOUT
+    )
+    away = asdict(make_host_report("away"))
+    assert await claim(http, host=away) is None
+    if preferred_available:
+        lease = await claim_on(http, "saver")
+    else:
+        now += timedelta(seconds=1)
+        lease = await claim(http, host=away)
+    assert lease is not None
+    assert (lease["batch_id"], lease["checkout"]) == (batch_id, CHECKOUT)
 
 
 @pytest.mark.parametrize("away", (False, True))
