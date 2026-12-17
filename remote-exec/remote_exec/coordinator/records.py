@@ -13,7 +13,7 @@ from sqlalchemy.sql.dml import Insert, ReturningInsert, ReturningUpdate, Update
 from sqlalchemy.sql.elements import ColumnClause
 from sqlalchemy.sql.selectable import FromClause
 
-from remote_exec.formats import InlineBlob, WorkerKind
+from remote_exec.formats import DepsHeapReport, InlineBlob, WorkerKind
 
 
 def alias_column[T](source: FromClause, column: ColumnClause[T]) -> sa.ColumnElement[T]:
@@ -585,8 +585,8 @@ def lease_action(
             worker=worker,
             ahead=ahead_status,
             # The new attempt hasn't said where its HOL run starts from yet.
-            display_timings=action_display_timings.op("-")(sa.cast("deps_heap", string)).op("-")(
-                sa.cast("heap_key", string)
+            display_timings=action_display_timings.op("-")(
+                sa.literal(["deps_heap", "deps_heap_seq", "heap_key"], tiers)
             ),
         )
         .returning(
@@ -967,6 +967,29 @@ class ClosedRevocation(BaseModel):
 class LeaseHeartbeat(BaseModel):
     worker: str
     expires_at: datetime
+
+
+def report_deps_heap(token: UUID, report: DepsHeapReport) -> ReturningUpdate[tuple[UUID]]:
+    """Set the ``deps_heap`` of the action a live lease runs, unless a later launch of the same attempt already did."""
+    reported_seq = sa.cast(sa.func.jsonb_extract_path_text(action_display_timings, "deps_heap_seq"), integer)
+    return (
+        actions.update()
+        .where(
+            sa.tuple_(action_batch, action_key).in_(
+                sa.select(lease_batch, lease_key).where(
+                    lease_token == token, lease_expiry > sa.func.statement_timestamp()
+                )
+            ),
+            action_state == "running",
+            sa.func.coalesce(reported_seq, 0) < report.seq,
+        )
+        .values(
+            display_timings=sa.func.coalesce(action_display_timings, sa.func.jsonb_build_object()).op("||")(
+                sa.func.jsonb_build_object("deps_heap", report.value, "deps_heap_seq", report.seq)
+            )
+        )
+        .returning(action_batch)
+    )
 
 
 def close_revocations_statement(

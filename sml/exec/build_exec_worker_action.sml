@@ -353,9 +353,16 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     val result_heap_key = ref (NONE : string option)
     val deps_heap_start = ref (NONE : string option)
     val launched_deps_heap = ref (NONE : string option)
+    val launches = ref 0
+    (* The worker reports <result>.deps-heap on its heartbeat while the action runs. *)
+    fun report_launch value =
+      (launches := !launches + 1;
+       Option.app (fn file => Base.write_text (file ^ ".deps-heap") (Int.toString (!launches) ^ " " ^ value ^ "\n"))
+         (!HolbuildActionSandbox.result_file))
+      handle Base.Error msg => Base.warn ("could not report the dependency heap: " ^ msg)
     val _ = Cache.on_child_launch := (fn context =>
-      launched_deps_heap :=
-        SOME (if Cache.loads_deps_itself context then "cold" else Option.getOpt (!deps_heap_start, "unknown")))
+      let val value = if Cache.loads_deps_itself context then "cold" else Option.getOpt (!deps_heap_start, "unknown")
+      in launched_deps_heap := SOME value; report_launch value end)
     fun note_heap_key_inputs tc (spec : Inputs.action_spec) (cutoff : Run.early_cutoff option) (action : Base.theory_action) =
       let val {preload, rest} = Shared.shared_heap_key_parts tc root action
       in

@@ -424,6 +424,16 @@ interrupt interrupted-only build --remote-exec "$coordinator" --remote-only BThe
 batch=$(batch_ids interrupted-only)
 require_grep "^POST /v1/batches/$batch/cancel " "$state/requests.log"
 require_grep "holbuild: cancelled remote batch $batch" "$tmpdir/interrupted-only.log"
+# Where the stopped run started, which the followed stream never said, comes from a read after the cancel.
+echo cold > "$state/deps-heap"
+interrupt interrupted-heap build --remote-exec "$coordinator" BTheory
+rm "$state/deps-heap"
+python3 - "$project" "$(batch_ids interrupted-heap)" <<'PY'
+import json,pathlib,sys
+records=[json.loads(p.read_text()) for p in (pathlib.Path(sys.argv[1])/'.holbuild/commands').glob('*.json')]
+record=next(r for r in records if r['fleet_batches']==[sys.argv[2]])
+assert [a['deps_heap'] for a in record['fleet_actions'] if a['observation']=='attempt']==['cold'], record['fleet_actions']
+PY
 rm "$state/hang"
 
 run forced-only 0 build --remote-exec "$coordinator" --remote-only --force BTheory

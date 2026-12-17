@@ -278,14 +278,18 @@ fun observe_action (batch, line) =
     val attempt = getOpt (HolbuildRemoteExec.json_int_field "attempts" line, 0)
     val began = HolbuildRemoteExec.json_int_field "started" line
     val identity = batch ^ "\000" ^ key
-    fun retain suffix observation action =
+    (* A refunded attempt's count comes back with its next lease, a new run: its claim time tells them apart. *)
+    val attempt_id = "attempt\000" ^ LargeInt.toString attempt ^ "\000" ^ getOpt (field "last_claimed_at", "")
+    val reported = Option.isSome (field "deps_heap")
+    (* A running action's deps_heap is where its current attempt last started a HOL run, so a later report replaces an
+       earlier one; any other observation is kept as first seen. *)
+    fun retain {replace} suffix observation action =
       let val id = identity ^ "\000" ^ suffix
-      in if Option.isSome (Binarymap.peek (!actions, id)) then () else
+      in if not replace andalso Option.isSome (Binarymap.peek (!actions, id)) then () else
            actions := Binarymap.insert (!actions, id, object
              [J.json_string_field "batch_id" batch,
               J.json_string_field "observation" observation,
-              J.json_string_field "deps_heap"
-                (if observation = "attempt" then "unknown" else getOpt (field "deps_heap", "unknown")),
+              J.json_string_field "deps_heap" (getOpt (field "deps_heap", "unknown")),
               "\"action\":" ^ action])
       end
     val raw = without_inline_log (Substring.string (Substring.dropr Char.isSpace (Substring.full line)))
@@ -306,15 +310,20 @@ fun observe_action (batch, line) =
     (* A retry snapshot may be the only observation of the preceding result.
        Retain that payload independently, without assigning it to an attempt. *)
     (case began of
-         SOME ms => retain ("result\000" ^ LargeInt.toString ms) "result" raw
+         SOME ms => retain {replace = false} ("result\000" ^ LargeInt.toString ms) "result" raw
        | NONE =>
            if not (null failure_fields) then
-             retain ("untimed-failure\000" ^ HolbuildSha256.string_hex (object failure_fields)) "untimed" raw
+             retain {replace = false} ("untimed-failure\000" ^ HolbuildSha256.string_hex (object failure_fields)) "untimed" raw
            else if field "state" = SOME "running" then () else
-             retain ("untimed\000" ^ HolbuildSha256.string_hex raw) "untimed" raw);
-    if field "state" = SOME "running" then
-      retain ("attempt\000" ^ LargeInt.toString attempt) "attempt" marker
-    else ()
+             retain {replace = false} ("untimed\000" ^ HolbuildSha256.string_hex raw) "untimed" raw);
+    case field "state" of
+        SOME "running" => retain {replace = reported} attempt_id "attempt" marker
+      (* A cancel stopped the attempt; its line still says where the attempt's last run started. *)
+      | SOME "cancelled" =>
+          if reported andalso Option.isSome (Binarymap.peek (!actions, identity ^ "\000" ^ attempt_id)) then
+            retain {replace = true} attempt_id "attempt" marker
+          else ()
+      | _ => ()
   end
 
 fun observe_follow (batch, start, finish) =

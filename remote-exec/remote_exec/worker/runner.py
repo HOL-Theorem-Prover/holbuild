@@ -17,7 +17,15 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from remote_exec.formats import DISK_FLOOR, POST_RESULT_SECONDS, AheadParent, parse_result, sanitize_detail
+from remote_exec.formats import (
+    DISK_FLOOR,
+    POST_RESULT_SECONDS,
+    AheadParent,
+    DepsHeapReport,
+    parse_deps_heap_report,
+    parse_result,
+    sanitize_detail,
+)
 from remote_exec.memory_shadow import StartSample
 
 from . import lifecycle, telemetry
@@ -85,6 +93,7 @@ class Lease:
         self.start_sample: StartSample | None = None
         self.spec_head: SpecHead | None = None
         self.enabled = threading.Event()  # the enable at the lease's start has its answer: ``refused`` is final
+        self.deps_heap: DepsHeapReport | None = None  # exec-action's newest report, sent on each heartbeat
         self.thread = threading.Thread(target=self._beat, daemon=True)
 
     @contextlib.contextmanager
@@ -106,6 +115,12 @@ class Lease:
     def stop_renewing(self) -> None:
         self.renewals_done.set()
         self.coordinator.drain.heartbeat_wake.set()
+
+    def report_deps_heap(self, report: DepsHeapReport | None) -> None:
+        # A new HOL run: say where it started without waiting for the next renewal.
+        if report is not None and report != self.deps_heap:
+            self.deps_heap = report
+            self.coordinator.drain.heartbeat_wake.set()
 
     def withdraw_outline(self, outline_report: threading.Thread | None) -> None:
         if outline_report is not None:
@@ -146,7 +161,7 @@ class Lease:
                 break
             sent = time.monotonic()
             try:
-                alive = (self.coordinator.heartbeat(self.token, draining=draining)
+                alive = (self.coordinator.heartbeat(self.token, draining=draining, deps_heap=self.deps_heap)
                          if self.renew is None else self.renew(draining))
             except COORDINATOR_ERRORS as error:
                 wait = min(retry, self.interval) * random.uniform(0.5, 1.0)
@@ -541,6 +556,14 @@ def read_published(result: str) -> bool | None:
         return None
 
 
+def read_deps_heap(result: str) -> DepsHeapReport | None:
+    try:
+        with open(result + ".deps-heap") as file:
+            return parse_deps_heap_report(file.read())
+    except FileNotFoundError:
+        return None
+
+
 def read_result(path: str) -> str | None:
     try:
         with open(path) as file:
@@ -731,6 +754,7 @@ def _watch_action(
                 if lease.check():
                     lost = True
                     break
+                lease.report_deps_heap(read_deps_heap(result))
                 if published_outline and outline_report is None and not withdrawal_started:
                     outline_report = threading.Thread(
                         target=lease.coordinator.outlined, args=(lease.token,), daemon=True,

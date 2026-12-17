@@ -20,7 +20,7 @@ from uuid import UUID
 
 from remote_exec.call_work import CallClaim, FinishOutcome, FrameKind
 from remote_exec.call_work import JsonValue as _JSON
-from remote_exec.formats import AheadParent, FormatError, InlineBlob, WorkerKind
+from remote_exec.formats import AheadParent, DepsHeapReport, FormatError, InlineBlob, WorkerKind
 from remote_exec.membership import REFRESH_SECONDS, Membership
 from remote_exec.memory_shadow import StartSample
 
@@ -236,6 +236,7 @@ class _HostReport:
 @dataclass(frozen=True)
 class _Heartbeat(_HostReport):
     draining: bool
+    deps_heap: DepsHeapReport | None = None
 
 
 @dataclass(frozen=True)
@@ -493,12 +494,18 @@ class Coordinator:
         if reply.status not in (204, 404):
             raise RuntimeError(f"host report answered {reply.status}: {reply.body}")
 
-    def heartbeat(self, token: str, *, draining: bool | None = None) -> bool:
+    def heartbeat(
+        self,
+        token: str,
+        *,
+        draining: bool | None = None,
+        deps_heap: DepsHeapReport | None = None,
+    ) -> bool:
         if draining is None:
             draining = self.drain.stop.is_set()
         reply = self._post_json(
             f"/v1/work/{token}/heartbeat",
-            _Heartbeat(self._host_report(), draining),
+            _Heartbeat(self._host_report(), draining, deps_heap),
             REQUEST_TIMEOUT_S,
         )
         if reply.status not in (200, 409):

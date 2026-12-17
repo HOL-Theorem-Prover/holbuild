@@ -31,7 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from remote_exec.cache import cache_nodes, node_identity, ranked_nodes
 from remote_exec.call_work import CallClaim
-from remote_exec.formats import PHASE_FIELDS, AheadParent, Batch, Result, WorkerKind
+from remote_exec.formats import PHASE_FIELDS, AheadParent, Batch, DepsHeapReport, Result, WorkerKind
 
 from . import records, sql
 from .call_protocol import (
@@ -957,6 +957,13 @@ class Coordinator:
         self._refresh_check_wakes()
         self._batch_changed(batch_id)
         return "cancelled" if call is None else call.state
+
+    async def _report_deps_heap(self, token: UUID, report: DepsHeapReport) -> None:
+        # Not in the renewal's transaction: the lock order takes the action before its lease, as a cancel does.
+        async with self.engine.begin() as conn:
+            batch = await conn.scalar(records.report_deps_heap(token, report))
+        if batch is not None:
+            self._batch_changed(batch)
 
     async def claim_work(
         self,
@@ -3846,8 +3853,10 @@ class Coordinator:
         *,
         draining: bool = False,
         call_work: bool = False,
+        deps_heap: DepsHeapReport | None = None,
     ) -> bool:
-        """Extend a live lease; False when it expired or was revoked, so the worker should stop. The worker runs one
+        """Extend a live lease; False when it expired or was revoked, so the worker should stop. A ``deps_heap``
+        report sets the running action's value for the batch's followers. The worker runs one
         action at a time, so it holds none of its other live leases claimed before the heartbeat ``arrived``: they end
         as ``release_unheld`` ends them. One claimed since may be one it runs, the heartbeat having outlasted the
         worker's wait for it and its result."""
@@ -3870,6 +3879,8 @@ class Coordinator:
                     sql.UNHELD_LEASES, {"worker": renewed.worker, "held": token, "before": arrived}
                 )
                 unheld = [records.LeaseIdentity.model_validate(row) for row in rows.mappings()]
+        if renewed is not None and deps_heap is not None:
+            await self._report_deps_heap(token, deps_heap)
         if renewed is not None and (lease := self.hosts.leases.get(token)) is not None:
             self.hosts.leases[token] = replace(lease, expires_at=renewed.expires_at)
         restored = self.hosts.restored_leases.get(token)
