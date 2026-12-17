@@ -704,8 +704,8 @@ LEASE_BATCH = sa.text("SELECT batch_id, input_key FROM leases WHERE attempt_toke
 RENEW_LEASE = sa.text(
     "UPDATE leases SET expires_at = now() + make_interval(secs => :lease) "
     "WHERE attempt_token = :token AND expires_at > now() "
-    "AND (input_key = :call_action) = :call_work RETURNING worker, expires_at"
-).bindparams(call_action=r.CALL_ACTION)
+    "AND (input_key = ANY(:call_actions)) = :call_work RETURNING worker, expires_at"
+).bindparams(call_actions=r.CALL_ACTIONS)
 
 # Lock a built action :key of batch :batch_id and its children, in key order, returning nothing. A build's result holds
 # its batch only shared (see Coordinator.complete), so builds of one batch finish at once: each takes every action

@@ -52,6 +52,8 @@ ACTIONS, ROOTS, FAN = 5000, 1500, 48
 FINISHED_BATCHES = 50_000
 READY_CALL, RETAINED_CALL, NEW_CALL, LEASED_CALL, ORPHANED_CALL = (UUID(int=100 + i) for i in range(5))
 CALL_TOKEN, ANCHOR_TOKEN, ORPHANED_TOKEN = (UUID(int=105 + i) for i in range(3))
+READY_EDIT, RETAINED_EDIT, EDIT_TOKEN = (UUID(int=108 + i) for i in range(3))
+EDITED_ACTION = "e" * 64
 REQUEST_SHA = "a" * 64
 CALL_CONTROL = '{"pending":true,"target":"saver","outcome":"on_host","off_host":false,"refused":false,"released":false}'
 CALL_SOURCE = '{"file":"' + "a" * 64 + '","deps":"' + "b" * 64 + '"}'
@@ -315,19 +317,20 @@ async def seed_calls(connection: sa.ext.asyncio.AsyncConnection, anchor_batch: U
         ))
     for call_id in (READY_CALL, RETAINED_CALL):
         request = {"call_id": call_id, "request_sha": REQUEST_SHA}
-        await connection.execute(calls.CREATE_CARRIER, {**request, "control": CALL_CONTROL})
+        await connection.execute(calls.CREATE_CARRIER, {**request, "control": CALL_CONTROL, "carrier": calls.ACTION, "theory": "call"})
         await connection.execute(calls.PUT_REQUEST, {**request, "request": b"call request"})
     reading = r.ClaimReading("saver", 0, ["standard"], datetime.now(UTC), None)
     for call_id, token in ((LEASED_CALL, CALL_TOKEN), (ORPHANED_CALL, ORPHANED_TOKEN)):
         request = {"call_id": call_id, "request_sha": REQUEST_SHA}
         control = json.dumps({"target": "saver", "latest": str(token), "pending": False})
-        await connection.execute(calls.CREATE_CARRIER, {**request, "control": control})
+        await connection.execute(calls.CREATE_CARRIER, {**request, "control": control, "carrier": calls.ACTION, "theory": "call"})
         grant = r.Grant(
             token, call_id, calls.ACTION, REQUEST_SHA, "run", "worker", reading,
             reading.at, False, None, None, "saver", None, None,
         )
         await r.record_grant(connection, grant, 60)
     await connection.execute(calls.LEASE_END, {"call_id": ORPHANED_CALL, "token": ORPHANED_TOKEN})
+    await seed_edit_calls(connection, reading)
     missing = (await connection.execute(calls.ORPHANED_LEASES)).one()
     assert (missing.batch_id, missing.attempt_token) == (ORPHANED_CALL, ORPHANED_TOKEN)
     await connection.execute(
@@ -345,6 +348,34 @@ async def seed_calls(connection: sa.ext.asyncio.AsyncConnection, anchor_batch: U
         await connection.execute(
             calls.APPEND_FRAME, {"call_id": call_id, "token": CALL_TOKEN, "seq": 0, "cursor": 1, "content": b"proof"},
         )
+
+
+async def seed_edit_calls(connection: sa.ext.asyncio.AsyncConnection, reading: r.ClaimReading) -> None:
+    for call_id in (READY_EDIT, RETAINED_EDIT):
+        pending = call_id == READY_EDIT
+        await connection.execute(r.store_batch(
+            call_id, "call", None, 0, None, None, calls.ACTIVE, fail_fast=False, running=True,
+        ))
+        control = {"target": "saver", "pending": pending, "off_host": False, "refused": False, "released": False}
+        if not pending:
+            control.update({
+                "latest": str(EDIT_TOKEN),
+                "outcome": "on_host",
+                "edit_seed": {"spec": REQUEST_SHA, "checkout": REQUEST_SHA},
+                "edit_receipt": {"file": REQUEST_SHA, "action": EDITED_ACTION, "verdict": "passed"},
+            })
+        await connection.execute(calls.CREATE_CARRIER, {
+            "call_id": call_id, "request_sha": REQUEST_SHA, "control": json.dumps(control),
+            "carrier": r.EDIT_CALL_ACTION, "theory": "pkg:t0",
+        })
+    grant = r.Grant(
+        EDIT_TOKEN, RETAINED_EDIT, r.EDIT_CALL_ACTION, REQUEST_SHA, "run", "worker", reading,
+        reading.at, False, None, None, "saver", None, None,
+    )
+    await r.record_grant(connection, grant, 60)
+    await connection.execute(calls.LEASE_END, {"call_id": RETAINED_EDIT, "token": EDIT_TOKEN})
+    await connection.execute(calls.BATCH_END, {"call_id": RETAINED_EDIT, "state": "done", "failure": None})
+    await connection.execute(calls.MARK_COLLECTED, {"call_id": RETAINED_EDIT})
 
 
 @asynccontextmanager
@@ -621,9 +652,9 @@ STATEMENTS = [
         11_000,
     ),
     Statement(sql.RENEW_LEASE,
-              lambda f: {"lease": 120, "token": f.token, "call_action": calls.ACTION, "call_work": False}, 100),
+              lambda f: {"lease": 120, "token": f.token, "call_actions": list(r.CALL_ACTIONS), "call_work": False}, 100),
     Statement(sql.RENEW_LEASE,
-              lambda f: {"lease": 120, "token": CALL_TOKEN, "call_action": calls.ACTION, "call_work": True}, 100),
+              lambda f: {"lease": 120, "token": CALL_TOKEN, "call_actions": list(r.CALL_ACTIONS), "call_work": True}, 100),
     # complete
     Statement(sql.LEASE_BATCH, lambda f: {"token": f.token}, 100),
     Statement("SELECT failure IS NOT NULL FROM batches WHERE id = :id", lambda f: {"id": f.fresh}, 100),
@@ -754,17 +785,23 @@ STATEMENTS = [
     Statement(calls.ATTEMPT_EXISTS, lambda f: {"call_id": LEASED_CALL, "token": CALL_TOKEN}, 8),
     Statement(calls.BATCH_END, lambda f: {"call_id": READY_CALL, "state": "done", "failure": None}, 8),
     Statement(calls.CALLS_READY,
-              lambda f: {"host": "saver", "checks_only": False, "rank": 0,
+              lambda f: {"host": "saver", "checks_only": False, "accept_edits": True, "rank": 0,
                          "ready_at": datetime.min.replace(tzinfo=UTC), "call_id": UUID(int=0)}, 24),
     Statement(calls.CARRIER_END, lambda f: {"call_id": READY_CALL, "state": "done"}, 8),
     Statement(calls.COLLECT_FRAMES, lambda f: {"call_id": RETAINED_CALL}, 8),
-    Statement(calls.COUNT_OPEN, lambda f: {"hold_cutoff": datetime.now(UTC)}, 24),
+    Statement(calls.COUNT_OPEN, lambda f: {"hold_cutoff": datetime.now(UTC), "carrier": r.EDIT_CALL_ACTION}, 24),
     Statement(calls.CREATE_CARRIER,
-              lambda f: {"call_id": NEW_CALL, "request_sha": REQUEST_SHA, "control": CALL_CONTROL}, 8),
+              lambda f: {"call_id": NEW_CALL, "request_sha": REQUEST_SHA, "control": CALL_CONTROL,
+                         "carrier": calls.ACTION, "theory": "call"}, 8),
     Statement(calls.DROP_REQUEST, lambda f: {"call_id": READY_CALL}, 8),
+    Statement(calls.EDIT_METRICS, lambda f: {}, 2 * (FINISHED_BATCHES + 30)),
     Statement(calls.FIND_ANCHOR, lambda f: {"token": ANCHOR_TOKEN, "action": key(0), "source": CALL_SOURCE}, 12),
+    Statement(calls.FIND_EDIT_SEED, lambda f: {"token": ANCHOR_TOKEN, "action": key(0), "theory": "pkg:t0"}, 12),
+    Statement(calls.FIND_EDIT_PREDECESSOR,
+              lambda f: {"token": EDIT_TOKEN, "action": EDITED_ACTION, "theory": "pkg:t0"}, 12),
     Statement(calls.FRAME_CURSOR, lambda f: {"call_id": LEASED_CALL, "token": CALL_TOKEN, "seq": 0}, 8),
     Statement(calls.LAST_CLAIM, lambda f: {"call_id": READY_CALL}, 8),
+    Statement(calls.LEASE_CURRENT, lambda f: {"call_id": LEASED_CALL, "token": CALL_TOKEN}, 8),
     Statement(calls.LEASE_END, lambda f: {"call_id": LEASED_CALL, "token": CALL_TOKEN}, 8),
     Statement(calls.LISTENER_READY, lambda f: {}, 8),
     Statement(calls.LOCK_CALL, lambda f: {"call_id": READY_CALL}, 8),

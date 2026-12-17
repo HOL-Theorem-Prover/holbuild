@@ -78,6 +78,7 @@ class ClaimRequest(WorkerRequest):
     phases: PhaseReport | None = None
     ahead: bool = False
     accept_calls: bool = False
+    accept_edits: bool = False
 
 
 class HeartbeatRequest(BaseModel):
@@ -451,12 +452,14 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
             coordinator.report_worker(
                 body.host.id, body.worker, tiers, idle=True, ahead=body.ahead,
                 kind=body.kind, host_workers=body.host_workers, host_report=body.host,
+                accepts_edits=body.accept_calls and body.accept_edits,
             )
         if body.phases is not None:
             coordinator.report_phases(body.phases)
         claimed = await coordinator.claim_work(
             tiers, body.worker, body.wait_s, request.is_disconnected,
             host=body.host, ahead=body.ahead, arrived=arrived, kind=body.kind, accept_calls=body.accept_calls,
+            accept_edits=body.accept_edits,
         )
         if claimed is None and body.host is not None and not await request.is_disconnected():
             # Seen again as the wait ends, so until its next claim the worker still counts as a free slot on the
@@ -565,16 +568,18 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
         return await coordinator.calls.cancel(call_id)
 
     @app.post("/v1/call-work/claim", dependencies=worker, response_model=None)
-    async def claim_call(body: WorkerRequest, request: Request) -> CallClaim | Response:
+    async def claim_call(body: ClaimRequest, request: Request) -> CallClaim | Response:
         if body.host is None:
             raise HTTPException(422, "call claims require a host report")
         arrived = datetime.now(UTC)
         tiers = claim_tiers(body)
         coordinator.report_worker(
             body.host.id, body.worker, tiers, idle=True, kind=body.kind, host_workers=body.host_workers,
-            host_report=body.host,
+            host_report=body.host, accepts_edits=body.accept_edits,
         )
-        claim = await coordinator.calls.claim(body.host, tiers, body.worker, body.kind, request.is_disconnected)
+        claim = await coordinator.calls.claim(
+            body.host, tiers, body.worker, body.kind, request.is_disconnected, accept_edits=body.accept_edits,
+        )
         await coordinator.release_unheld(body.worker, None if claim is None else str(claim.attempt_token), arrived)
         if claim is None:
             return Response(status_code=204)

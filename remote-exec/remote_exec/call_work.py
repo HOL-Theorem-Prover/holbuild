@@ -1,16 +1,29 @@
 """Call lease data shared by the coordinator and the standalone worker."""
 
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Literal
 from uuid import UUID
 
 from .formats import SHA256, FormatError
 
-__all__ = ["CallClaim", "FinishOutcome", "FrameKind", "JsonValue"]
+__all__ = ["CallClaim", "EditDecline", "FinishOutcome", "FrameKind", "JsonValue"]
 
 type FinishOutcome = Literal["done", "failed", "cancelled", "stale_handle", "unavailable", "memory_refused"]
-type FrameKind = Literal["candidate", "checked", "saved", "replay-us", "refused"]
+type FrameKind = Literal["candidate", "checked", "saved", "replay-us", "refused", "edit-result"]
 type JsonValue = dict[str, JsonValue] | list[JsonValue] | str | int | float | bool | None
+
+
+class EditDecline(StrEnum):
+    STALE_SEED = "stale_seed"
+    WRONG_CHECKOUT = "wrong_checkout"
+    INELIGIBLE_SEED = "ineligible_seed"
+    SOURCE_UNAVAILABLE = "source_unavailable"
+    ANALYSIS_FAILED = "analysis_failed"
+    DEPENDENCIES_CHANGED = "dependencies_changed"
+    CONE_MISSING = "cone_missing"
+    CONE_CHANGED = "cone_changed"
+    PARENT_CHANGED = "parent_changed"
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,6 +38,7 @@ class CallClaim:
     max_heap_mb: int | None = None
     wall_s: int | None = None
     checkout: str | None = None
+    previous_source: str | None = None
 
     @classmethod
     def from_wire(cls, body: JsonValue) -> "CallClaim":
@@ -56,14 +70,42 @@ class CallClaim:
                         wall = None
                     case _:
                         raise FormatError("invalid wall limit in call claim")
-                try:
-                    checkout = body["checkout"]
-                except KeyError:
-                    checkout = None
-                if checkout is not None and not isinstance(checkout, str):
-                    raise FormatError("invalid checkout in call claim")
                 return cls(
-                    UUID(call_id), UUID(attempt), UUID(source), spec, request, lease, off_host, heap, wall, checkout
+                    UUID(call_id),
+                    UUID(attempt),
+                    UUID(source),
+                    spec,
+                    request,
+                    lease,
+                    off_host,
+                    heap,
+                    wall,
+                    _checkout(body),
+                    _previous_source(body),
                 )
             case _:
                 raise FormatError("invalid call claim")
+
+
+def _checkout(body: dict[str, JsonValue]) -> str | None:
+    match body:
+        case {"checkout": str(checkout)}:
+            return checkout
+        case {"checkout": None}:
+            return None
+        case _ if "checkout" not in body:
+            return None
+        case _:
+            raise FormatError("invalid checkout in call claim")
+
+
+def _previous_source(body: dict[str, JsonValue]) -> str | None:
+    match body:
+        case {"previous_source": str(previous)} if SHA256.fullmatch(previous):
+            return previous
+        case {"previous_source": None}:
+            return None
+        case _ if "previous_source" not in body:
+            return None
+        case _:
+            raise FormatError("invalid previous source in call claim")

@@ -47,7 +47,7 @@ from .call_protocol import (
     PinQuery,
     PinRelease,
 )
-from .calls import CALL_ACTION, CallCoordinator, CallMetrics
+from .calls import CallCoordinator, CallMetrics
 from .database import BatchTurns, DatabaseAuth, create_database_engine, is_auth_failure
 from .holds import LOCALITY_HOLD_SECONDS, CheckRouting, Holds, publication_cap
 from .hosts import (
@@ -574,12 +574,14 @@ class _HostPacking:
     waiting: Counter[str]
     leases: Counter[str]
     ranks: dict[str, int]
+    eligible: set[tuple[str, str]] | None
 
     def accepts(
         self, host: str, worker: str, tiers: tuple[str, ...], ahead_workers: Collection[tuple[str, str]]
     ) -> bool:
         return (
             self.tier in tiers
+            and (self.eligible is None or (host, worker) in self.eligible)
             and (not self.burst_only or "high" in tiers)
             and (host, worker) not in self.leased
             and (not self.ahead or (host, worker) in ahead_workers)
@@ -1025,6 +1027,7 @@ class Coordinator:
         ahead: bool,
         kind: WorkerKind,
         accept_calls: bool,
+        accept_edits: bool = False,
     ) -> Claim | CallClaim | None:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + wait_s
@@ -1037,7 +1040,7 @@ class Coordinator:
             wait = wait_s
             if call_host is not None:
                 call_ready = self.calls.ready()
-                call = await self.calls.claim(call_host, tiers, worker, kind, disconnected)
+                call = await self.calls.claim(call_host, tiers, worker, kind, disconnected, accept_edits=accept_edits)
                 if call is not None:
                     return call
                 wait = min(CLAIM_RECHECK_SECONDS, max(0, deadline - loop.time()))
@@ -3014,6 +3017,14 @@ class Coordinator:
             self.hosts.spans.gap(token, "publication", self.clock())
             logger.warning("could not record publication for attempt %s", token, exc_info=True)
 
+    def _edit_workers(self, now: datetime) -> set[tuple[str, str]]:
+        return {
+            (host, worker)
+            for host in self.hosts.workers
+            for worker, sighting in self.hosts.ordinary_workers(host)
+            if sighting.accepts_edits and (now - sighting.at).total_seconds() < HOST_REPORT_SECONDS
+        }
+
     def _kept_hosts(
         self,
         ready: int = 0,
@@ -3021,6 +3032,7 @@ class Coordinator:
         *,
         ahead: bool = False,
         include_full_check_hosts: bool = False,
+        edit: bool = False,
     ) -> set[str]:
         """Pack enough hosts for the tier's live leases and ready work, leaving other burst hosts to drain.
 
@@ -3029,7 +3041,12 @@ class Coordinator:
         now = self.clock()
         full = self.hosts.hosts_at_base(now)
         burst_only = tier == "high" or ahead
-        ordinary = list(self.hosts.ordinary_leases())
+        eligible = self._edit_workers(now) if edit else None
+        ordinary = [
+            lease
+            for lease in self.hosts.ordinary_leases()
+            if eligible is None or (lease.host, lease.worker) in eligible
+        ]
         leases = Counter(lease.host for lease in ordinary if not burst_only or "high" in lease.tiers)
         packing = _HostPacking(
             tier,
@@ -3038,13 +3055,15 @@ class Coordinator:
             now,
             full,
             {(lease.host, lease.worker) for lease in ordinary},
-            self._packing_waiters(tier, ahead=ahead, burst_only=burst_only, full=full),
+            self._packing_waiters(tier, ahead=ahead, burst_only=burst_only, full=full, eligible=eligible),
             leases,
             self._burst_ranks(now),
+            eligible,
         )
+        live_hosts = self.hosts.workers if eligible is None else {host for host, _ in eligible}
         hosts = [
             capacity
-            for host in self.hosts.workers
+            for host in live_hosts
             if (capacity := self._packing_capacity(host, packing, include_full_check_hosts)) is not None
         ]
         if burst_only:
@@ -3052,6 +3071,8 @@ class Coordinator:
             if ahead:
                 demand += self._ahead_ready(tier)
             budget = sum(leases[capacity.host] for capacity in hosts) + max(ready, demand)
+        elif edit:
+            budget = len(ordinary) + ready
         else:
             budget = max(self.settings.warm_workers, len(ordinary) + max(ready, self.ready_builds))
         kept: set[str] = set()
@@ -3062,12 +3083,21 @@ class Coordinator:
             budget -= capacity.slots
         return kept
 
-    def _packing_waiters(self, tier: str, *, ahead: bool, burst_only: bool, full: set[str]) -> Counter[str]:
+    def _packing_waiters(
+        self,
+        tier: str,
+        *,
+        ahead: bool,
+        burst_only: bool,
+        full: set[str],
+        eligible: set[tuple[str, str]] | None,
+    ) -> Counter[str]:
         return Counter(
             w.rank.host_id
             for w in self.claim_waiters
             if w.kind == "ordinary"
             and not w.wake.done()
+            and (eligible is None or (w.rank.host_id, w.worker) in eligible)
             and tier in w.tiers
             and (not burst_only or "high" in w.tiers)
             and (w.ahead or not ahead)
@@ -3101,7 +3131,11 @@ class Coordinator:
         free, claiming = self._packing_workers(host, packing)
         # Claims already past the memory wait keep their slots between wake and lease.
         if report is not None and report.memory_short:
-            reported = report.leases if report.leases is not None and not packing.burst_only else 0
+            reported = (
+                report.leases
+                if report.leases is not None and not packing.burst_only and packing.eligible is None
+                else 0
+            )
             return max(reported, busy, leased + claiming, int(not packing.ahead))
         return max(leased + free, busy)
 
@@ -3486,11 +3520,12 @@ class Coordinator:
                     return True
         return False
 
-    def _ordinary_call_allowed(self, reading: records.ClaimReading, ready_calls: int) -> bool:
+    def _ordinary_call_allowed(self, reading: records.ClaimReading, ready_calls: int, edit: bool) -> bool:
         rank = self._waiter_rank(reading.tiers, reading.host, reading.rank)
         if not self._known_burst(rank):
             return True
-        return not self._tail_host(rank, self._kept_hosts(self.ready_builds + ready_calls))
+        ready = ready_calls if edit else self.ready_builds + ready_calls
+        return not self._tail_host(rank, self._kept_hosts(ready, edit=edit))
 
     def _known_burst(self, rank: ClaimRank) -> bool:
         return rank.burst and rank.host_id in self.hosts.workers
@@ -3839,6 +3874,7 @@ class Coordinator:
         host_workers: int | None = None,
         draining: bool = False,
         host_report: HostReport | None = None,
+        accepts_edits: bool | None = None,
     ) -> None:
         """An idle worker has released its previous action root or stopped the driver."""
         if host_report is not None and kind == "ordinary":
@@ -3855,6 +3891,7 @@ class Coordinator:
             kind=kind,
             host_workers=host_workers,
             draining=draining,
+            accepts_edits=accepts_edits,
         ):
             if ahead and kind == "ordinary":
                 self.ahead_workers.add((host_id, worker))
@@ -4134,7 +4171,7 @@ class Coordinator:
                 await self._finish_revoked_result(conn, token, origin, spawned=not gave_back)
                 return False
             lease = records.LeaseAction.model_validate(row)
-            if lease.input_key == CALL_ACTION:
+            if lease.input_key in records.CALL_ACTIONS:
                 return False
             batch_id = lease.batch_id
         async with self._revoking_transaction(batch_id, shared=built) as (conn, revoked):
@@ -4914,7 +4951,7 @@ class Coordinator:
         outcome: Literal["give_back", "expired", "unheld"],
         expired_at: datetime | None,
     ) -> records.ExpiringAction | None:
-        if input_key == CALL_ACTION:
+        if input_key in records.CALL_ACTIONS:
             await self.calls.lost(conn, batch_id, token, outcome, expired_at)
             return None
         action_row = (

@@ -20,9 +20,13 @@ __all__ = [
     "CREATE_CARRIER",
     "DROP_REQUEST",
     "FIND_ANCHOR",
+    "FIND_EDIT_SEED",
+    "FIND_EDIT_PREDECESSOR",
+    "EDIT_METRICS",
     "FRAME_CURSOR",
     "LAST_CLAIM",
     "LEASE_END",
+    "LEASE_CURRENT",
     "LISTENER_READY",
     "LOCK_CALL",
     "MARK_COLLECTED",
@@ -74,7 +78,7 @@ _target = sa.func.jsonb_extract_path_text(_control, "target", type_=r.string)
 _outcome = sa.func.jsonb_extract_path_text(_control, "outcome", type_=r.string)
 _off_host = sa.cast(sa.func.jsonb_extract_path_text(_control, "off_host"), r.boolean)
 _control_write = sa.cast(sa.bindparam("control", type_=r.string), JSONB())
-_call = r.batches.join(r.actions, (r.action_batch == r.batch_id) & (r.action_key == ACTION))
+_call = r.batches.join(r.actions, (r.action_batch == r.batch_id) & r.action_key.in_(r.CALL_ACTIONS))
 _is_call = r.batch_mark.in_((ACTIVE, COLLECTED))
 _call_columns = (
     r.batch_id.label("call_id"),
@@ -94,7 +98,16 @@ _refused = sa.cast(sa.func.jsonb_extract_path_text(_control, "refused"), r.boole
 _released = sa.cast(sa.func.jsonb_extract_path_text(_control, "released"), r.boolean)
 _open = _target.is_(None) | _refused | _released | (r.action_ready <= sa.bindparam("hold_cutoff", type_=r.ts))
 _active = (r.batch_state == sa.literal("running", literal_execute=True)) & (r.batch_mark == ACTIVE)
-COUNT_OPEN = sa.select(sa.func.count()).select_from(_call).where(_active, _runnable, _open)
+COUNT_OPEN = (
+    sa.select(sa.func.count())
+    .select_from(_call)
+    .where(
+        _active,
+        _runnable,
+        _open,
+        r.action_key == sa.bindparam("carrier", type_=r.string),
+    )
+)
 PRODUCER_WAITERS = sa.select(r.batch_id).select_from(_call).where(_active, _pending, _blocked)
 _ready_key = (_rank, r.action_ready, r.batch_id)
 CALLS_READY = (
@@ -103,6 +116,7 @@ CALLS_READY = (
     .where(
         _active,
         _runnable,
+        sa.bindparam("accept_edits", type_=sa.Boolean()) | (r.action_key == ACTION),
         ~sa.bindparam("checks_only", type_=r.boolean) | (_home & ~_refused),
         sa.tuple_(*_ready_key)
         > sa.tuple_(
@@ -140,18 +154,52 @@ WORK_COUNTS = (
 )
 # Keep provenance by lease even when another attempt replaces the displayed log.
 _source = sa.cast(sa.bindparam("source", type_=r.string), JSONB())
-FIND_ANCHOR = (
-    sa.select(r.attempt_host.label("host"), r.attempt_spec.label("spec"), r.batches.c.max_heap_mb, r.batch_checkout)
-    .select_from(
-        r.attempts.join(r.actions, (r.action_batch == r.attempt_batch) & (r.action_key == r.attempt_key)).join(
-            r.batches, r.batch_id == r.attempt_batch
-        )
+_source_record = _control[sa.cast(_token, r.string)]
+_attempt_action = r.attempts.join(
+    r.actions, (r.action_batch == r.attempt_batch) & (r.action_key == r.attempt_key)
+).join(r.batches, r.batch_id == r.attempt_batch)
+_build_anchor = (
+    sa.select(
+        r.attempt_host.label("host"),
+        r.attempt_spec.label("spec"),
+        r.batches.c.max_heap_mb,
+        r.batch_checkout,
+        sa.func.jsonb_extract_path_text(_source_record, "file", type_=r.string).label("previous_source"),
     )
+    .select_from(_attempt_action)
     .where(
         r.attempt_token == _token,
         r.attempt_key == sa.bindparam("action", type_=r.string),
         r.attempt_class == "build",
-        _control[sa.cast(_token, r.string)] == _source,
+    )
+)
+FIND_ANCHOR = _build_anchor.where(_source_record == _source)
+_edit_theory = r.action_theory == sa.bindparam("theory", type_=r.string)
+FIND_EDIT_SEED = _build_anchor.where(
+    _edit_theory, sa.func.jsonb_extract_path_text(_source_record, "file", type_=r.string).is_not(None)
+)
+_EDIT_RESULT = _control["edit_receipt"]
+FIND_EDIT_PREDECESSOR = (
+    sa.select(
+        r.attempt_host.label("host"),
+        sa.func.jsonb_extract_path_text(_control, "edit_seed", "spec", type_=r.string).label("spec"),
+        sa.cast(
+            sa.func.jsonb_extract_path_text(_control, "edit_seed", "max_heap_mb", type_=r.string), sa.Integer()
+        ).label("max_heap_mb"),
+        sa.func.jsonb_extract_path_text(_control, "edit_seed", "checkout", type_=r.string).label("checkout"),
+        sa.func.jsonb_extract_path_text(_control, "edit_receipt", "file", type_=r.string).label("previous_source"),
+        sa.func.jsonb_extract_path_text(_control, "edit_receipt", "record", type_=r.string).label("record"),
+    )
+    .select_from(_attempt_action)
+    .where(
+        _is_call,
+        r.attempt_token == _token,
+        _latest == _token,
+        r.action_key == r.EDIT_CALL_ACTION,
+        _edit_theory,
+        sa.func.jsonb_extract_path_text(_control, "edit_receipt", "action", type_=r.string)
+        == sa.bindparam("action", type_=r.string),
+        sa.func.jsonb_extract_path_text(_control, "edit_receipt", "verdict", type_=r.string).in_(("passed", "failed")),
     )
 )
 STORE_SOURCE = (
@@ -168,10 +216,10 @@ STORE_SOURCE = (
 )
 CREATE_CARRIER = r.actions.insert().values(
     batch_id=_id,
-    input_key=ACTION,
+    input_key=sa.bindparam("carrier", type_=r.string),
     ac_key=sa.bindparam("request_sha", type_=r.string),
     spec_sha256=sa.bindparam("request_sha", type_=r.string),
-    theory="call",
+    theory=sa.bindparam("theory", type_=r.string),
     remaining_deps=1,
     state="waiting",
     tier=TIER,
@@ -190,7 +238,7 @@ READ_REQUEST = sa.select(r.blob_content).where(
 DROP_REQUEST = r.batch_blobs.delete().where(r.blob_batch == _id)
 SET_CONTROL = (
     r.actions.update()
-    .where(r.action_batch == _id, r.action_key == ACTION)
+    .where(r.action_batch == _id, r.action_key.in_(r.CALL_ACTIONS))
     .values(
         display_timings=_control_write,
     )
@@ -198,16 +246,14 @@ SET_CONTROL = (
 REQUEUE = SET_CONTROL.values(ready_at=sa.func.statement_timestamp())
 LAST_CLAIM = (
     r.actions.update()
-    .where(r.action_batch == _id, r.action_key == ACTION)
+    .where(r.action_batch == _id, r.action_key.in_(r.CALL_ACTIONS))
     .values(
         last_claimed_at=sa.func.clock_timestamp(),
     )
 )
-LEASE_END = (
-    r.leases.delete()
-    .where(r.lease_batch == _id, r.lease_token == _token, r.lease_expiry > sa.func.statement_timestamp())
-    .returning(r.lease_token)
-)
+_held = (r.lease_batch == _id, r.lease_token == _token, r.lease_expiry > sa.func.statement_timestamp())
+LEASE_CURRENT = sa.select(r.lease_token).where(*_held).with_for_update()
+LEASE_END = r.leases.delete().where(*_held).returning(r.lease_token)
 BATCH_END = (
     r.batches.update()
     .where(r.batch_id == _id)
@@ -219,7 +265,7 @@ BATCH_END = (
 )
 CARRIER_END = (
     r.actions.update()
-    .where(r.action_batch == _id, r.action_key == ACTION)
+    .where(r.action_batch == _id, r.action_key.in_(r.CALL_ACTIONS))
     .values(
         state=sa.bindparam("state", type_=r.string),
         finished_at=sa.func.statement_timestamp(),
@@ -274,7 +320,17 @@ METRICS = (
         sa.func.count().label("count"),
     )
     .select_from(_call)
-    .where(_is_call, r.batch_state != "running", _outcome.is_not(None))
+    .where(_is_call, r.action_key == ACTION, r.batch_state != "running", _outcome.is_not(None))
     .group_by(_outcome, _off_host)
 )
 RESULT_COUNT = sa.select(sa.func.count()).select_from(_results)
+
+EDIT_METRICS = (
+    sa.select(_EDIT_RESULT.label("receipt"), _off_host.label("off_host"))
+    .select_from(_call)
+    .where(
+        _is_call,
+        r.action_key == r.EDIT_CALL_ACTION,
+        sa.func.jsonb_extract_path_text(_control, "edit_receipt", "verdict", type_=r.string).is_not(None),
+    )
+)

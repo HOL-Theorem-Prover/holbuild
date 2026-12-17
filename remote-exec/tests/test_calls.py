@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+from base64 import b64encode
 from collections.abc import AsyncIterator
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import asdict, replace
@@ -118,6 +119,8 @@ async def call_claim(
     memory_short: bool = False,
     tier: str = "standard",
     worker: str | None = None,
+    accept_edits: bool = False,
+    rank: int = 0,
 ) -> httpx.Response:
     return await http.post(
         "/v1/call-work/claim",
@@ -125,12 +128,154 @@ async def call_claim(
             "tier": tier,
             "also_claim": ["standard"] if tier != "standard" else [],
             "worker": worker or f"{host}-{uuid4().hex[:8]}",
-            "host": asdict(make_host_report(host, memory_short=memory_short)),
+            "host": asdict(make_host_report(host, memory_short=memory_short, rank=rank)),
             "kind": kind,
+            "accept_edits": accept_edits,
             "host_workers": 32 if kind == "check" else None,
         },
         headers=WORKER,
     )
+
+
+async def test_edit_verdict_is_committed_once_and_seeds_another_edit(http, cache, coordinator: Coordinator) -> None:
+    checkout = sha256(b"checkout").hexdigest()
+    record = sha256(b"record").hexdigest()
+    point = await save_point(http, cache, "edit", checkout=checkout)
+    source = b"Theory edited"
+    digest = sha256(source).hexdigest()
+    edited_action = sha256(b"edited action").hexdigest()
+
+    def request(action: str, attempt: str, *, checkout_id: str = checkout, theory: str = "edit") -> str:
+        return (
+            f"holbuild-edit-check-v1\ninvocation={uuid4()}\ntheory=pkg:{theory}\n"
+            f"action={action}\nattempt={attempt}\nhost=wrong-hint\n"
+            f"checkout={checkout_id}\nrecord={record}\nfile={digest}\nsource={source.hex()}\nprepare=true\n"
+        )
+
+    action = input_key(point.name)
+    for body, reason in (
+        (request(action, str(uuid4())), "stale_seed"),
+        (request(action, point.attempt, theory="other"), "stale_seed"),
+        (request(action, point.attempt, checkout_id="e" * 64), "wrong_checkout"),
+    ):
+        response = await http.post("/v1/calls", content=body, headers=CLIENT)
+        assert response.status_code == 409
+        assert response.json()["detail"] == reason
+
+    first, second = await asyncio.gather(*(start_call(http, request(action, point.attempt)) for _ in range(2)))
+    assert first != second
+    assert (await call_claim(http)).status_code == 204
+    async with coordinator.engine.connect() as conn:
+        # The previous coordinator joins only the original carrier key in its claim and metrics queries.
+        legacy = await conn.scalar(
+            sa.text(
+                "SELECT count(*) FROM batches b JOIN actions a ON a.batch_id = b.id AND a.input_key = 'call' "
+                "WHERE b.id = ANY(:ids)"
+            ),
+            {"ids": [UUID(first), UUID(second)]},
+        )
+        assert legacy == 0
+    leases = [(await call_claim(http, accept_edits=True)).json() for _ in range(2)]
+    assert {lease["call_id"] for lease in leases} == {first, second}
+    assert all(lease["previous_source"] == point.file and not lease["off_host"] for lease in leases)
+
+    async def commit(lease: dict, **changes: str) -> httpx.Response:
+        body = {
+            "verdict": "passed",
+            "file": digest,
+            "record": record,
+            "action": edited_action,
+            "prepare": True,
+            "detail": "",
+            "execution_rows": "",
+            "statistics": {"phases_ms": {"analyse": 2, "run": 13}, "executions": 1},
+        }
+        body.update(changes)
+        path = attempt_path(lease["call_id"], lease["attempt_token"])
+        return await http.post(
+            f"{path}/frames/0",
+            headers=WORKER,
+            json={"kind": "edit-result", "content": b64encode(json.dumps(body).encode()).decode()},
+        )
+
+    active = next(lease for lease in leases if lease["call_id"] == first)
+    expired = next(lease for lease in leases if lease["call_id"] == second)
+    await expire(coordinator, expired["attempt_token"], previous_image=False, sweep=False)
+    assert (await commit(expired)).status_code == 409
+    assert (await commit(active, file="a" * 64)).status_code == 422
+    receipt = await commit(active)
+    assert receipt.status_code == 200, receipt.text
+    assert (await commit(active)).json() == receipt.json()
+    call_id, attempt = active["call_id"], active["attempt_token"]
+    assert (await finish(http, call_id, attempt)).json()["outcome"] == "on_host"
+    frames = await follow(http, call_id)
+    assert frames[0]["frame"]["kind"] == "edit-result"
+    assert (await collect(http, call_id, frames[-1]["cursor"])).json()["collected"]
+
+    wrong_theory = await http.post("/v1/calls", content=request(edited_action, attempt, theory="other"), headers=CLIENT)
+    assert wrong_theory.status_code == 409
+    assert wrong_theory.json()["detail"] == "stale_seed"
+
+    next_call = await start_call(http, request(edited_action, attempt))
+    next_lease = (await call_claim(http, accept_edits=True)).json()
+    assert next_lease["call_id"] == next_call
+    assert next_lease["source_spec_sha256"] == active["source_spec_sha256"]
+    assert next_lease["previous_source"] == digest
+    declined = await commit(next_lease, verdict="declined", reason="cone_missing")
+    assert declined.is_success, declined.text
+    assert (await finish(http, next_call, next_lease["attempt_token"])).json()["outcome"] == "edit_declined"
+
+    off_host_call = await start_call(http, request(edited_action, attempt))
+    later = coordinator.clock() + timedelta(seconds=10)
+    coordinator.clock = lambda: later
+    off_host = (await call_claim(http, "elsewhere", accept_edits=True)).json()
+    assert off_host["call_id"] == off_host_call and off_host["off_host"]
+    sent = await commit(off_host)
+    assert sent.is_success, sent.text
+    assert (await finish(http, off_host_call, off_host["attempt_token"])).json()["outcome"] == "off_host"
+
+    metrics = (await http.get("/v1/calls/metrics", headers=CLIENT)).json()
+    assert metrics["edit_on_host"] == 1
+    assert metrics["edit_off_host"] == 1
+    assert metrics["edit_executions"] == 3
+    assert metrics["edit_phases_ms"] == {"analyse": 6, "run": 39}
+    assert metrics["edit_declined"] == {"stale_seed": 3, "wrong_checkout": 1, "cone_missing": 1}
+
+    incomplete = await start_call(http, request(edited_action, attempt))
+    lease = (await call_claim(http, accept_edits=True)).json()
+    assert lease["call_id"] == incomplete
+    tail = (await finish(http, incomplete, lease["attempt_token"])).json()
+    assert (tail["state"], tail["outcome"], tail["cursor"]) == ("failed", "failed", 0)
+
+    await expire(coordinator, expired["attempt_token"], previous_image=True)
+    replacement = (await call_claim(http, accept_edits=True)).json()
+    assert replacement["call_id"] == second
+    assert replacement["attempt_token"] != expired["attempt_token"]
+
+
+@pytest.mark.parametrize("mixed_burst", [False, True], ids=["eligible-capacity", "host-order"])
+async def test_edit_packing_excludes_legacy_capacity(http, cache, mixed_burst: bool) -> None:
+    checkout = sha256(b"checkout").hexdigest()
+    point = await save_point(http, cache, "edit", host=None, checkout=checkout)
+    if mixed_burst:
+        for _ in range(2):
+            assert (await call_claim(http, "burst", tier="high", rank=1)).status_code == 204
+            assert (await call_claim(http, "draining", tier="high", rank=1, accept_edits=True)).status_code == 204
+    else:
+        assert (await call_claim(http, "warm")).status_code == 204
+    edit = await start_call(
+        http,
+        (
+            f"holbuild-edit-check-v1\ninvocation={uuid4()}\ntheory=pkg:edit\n"
+            f"action={input_key(point.name)}\nattempt={point.attempt}\nhost=saver\n"
+            f"checkout={checkout}\nrecord={spec('record')}\nfile={sha256(b'Theory T').hexdigest()}\n"
+            f"source={b'Theory T'.hex()}\nprepare=false\n"
+        ),
+    )
+    response = await call_claim(http, "burst", tier="high", rank=1, accept_edits=True)
+    assert response.status_code == 200, response.text
+    assert response.json()["call_id"] == edit
+    assert response.json()["off_host"]
 
 
 async def test_an_inflight_run_is_joined_by_another_submit_a_run_and_a_call(http, point, cache) -> None:

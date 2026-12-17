@@ -413,8 +413,10 @@ class Point:
         )
 
 
-async def save_point(http: httpx.AsyncClient, cache: FakeCache, name: str, *, host: str | None = "saver") -> Point:
-    batch = await submit(http, [name])
+async def save_point(
+    http: httpx.AsyncClient, cache: FakeCache, name: str, *, host: str | None = "saver", checkout: str | None = None
+) -> Point:
+    batch = await submit_text(http, batch_text([name]), checkout=checkout)
     report = asdict(make_host_report(host)) if host is not None else None
     lease = await claim(http, worker="source-worker", host=report)
     assert lease is not None
