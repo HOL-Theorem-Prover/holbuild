@@ -124,6 +124,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     val first_changed = ref 0
     val edit_scan = ref NONE
     val edit_cone = ref NONE
+    fun cone_intersects (spec : Inputs.action_spec) keys =
+      List.exists (fn {key, ...} => Binaryset.member (keys, key)) (#deps spec)
     val peak = ref NONE
     val phases = ref ([] : (string * LargeInt.int) list)
     (* The hydrate time inside the current hol phase: a light hydrate's
@@ -177,7 +179,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     val light_records =
       ref (NONE : {records : unit -> Inputs.Resident.t, hints : unit -> Inputs.manifest_hints,
                    cutoff_inputs : (string * (string -> Inputs.Resident.theory option) list) option,
-                   cone_hit : {path : string, generation : string} option} option)
+                   cone_hit : string option} option)
     (* A light build that passed though HOL found no file it asked for. *)
     exception LightRerun
     (* The analyser's scan of the action's script, started alongside the
@@ -556,20 +558,22 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       List.app (fn ConeJournal line => append_to_log path line | ConeHints render => append_cone_hints path render)
         (rev (!cone_diagnostics))
     fun upload_cached_cone_diagnostics () =
-      let val diagnostics = rev (!cone_diagnostics)
-      in
-      (case List.mapPartial (fn ConeJournal line => SOME line | ConeHints _ => NONE) diagnostics of
-           [] => NONE
-         | lines =>
-             let val path = Base.temp_near (OS.Path.concat (cache, "action-log"))
-             in
-               (HolbuildFileUtil.write_text path (String.concatWith "\n" lines ^ "\n");
-                List.app (fn ConeHints render => append_cone_hints path render | ConeJournal _ => ()) diagnostics;
-                upload_log_from false path) before Base.remove_file path
-               handle e => (Base.remove_file path; raise e)
-             end)
-      end
-      handle e => log_failed (General.exnMessage e)
+      if isSome (!marked_checkout) then NONE
+      else
+        let val diagnostics = rev (!cone_diagnostics)
+        in
+          case List.mapPartial (fn ConeJournal line => SOME line | ConeHints _ => NONE) diagnostics of
+              [] => NONE
+            | lines =>
+                let val path = Base.temp_near (OS.Path.concat (cache, "action-log"))
+                in
+                  (HolbuildFileUtil.write_text path (String.concatWith "\n" lines ^ "\n");
+                   List.app (fn ConeHints render => append_cone_hints path render | ConeJournal _ => ()) diagnostics;
+                   upload_log_from false path) before Base.remove_file path
+                  handle e => (Base.remove_file path; raise e)
+                end
+        end
+        handle e => log_failed (General.exnMessage e)
     fun upload_log () =
       if !HolbuildActionSandbox.child_completed then
         let val path = build_log ()
@@ -994,7 +998,6 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           if editing orelse record_marked then SOME (Run.cone_record_path cache root tc (bundle ()))
           else if cone_records andalso light_hydrate then Option.map (Run.cone_record_path cache root tc) (#deps_bundle spec)
           else NONE
-        val generation = Option.mapPartial (fn _ => Run.cone_generation cache) cone_record
         fun cone_phase phase = phases := phase :: !phases
         fun mark_cone_phase name = cone_phase (name, 1)
         fun mark_cone_bundle () = Option.app (CacheMaintenance.note_cone_bundle cache) (#deps_bundle spec)
@@ -1010,26 +1013,54 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           Option.app (fn bundle =>
             cone_diagnostics := ConeHints (Diagnostics.cone_hint_line bundle (#deps spec) hints) :: !cone_diagnostics)
             (#deps_bundle spec)
-        val known_cone =
-          case (if editing orelse light_hydrate then cone_record else NONE, generation) of
-              (SOME path, SOME settled) =>
-                (case Run.read_cone_record cache path settled of
-                     Run.ConeRecorded cone => (mark_cone_bundle (); mark_cone_phase "conehit"; SOME cone)
-                   | Run.ConeStale recorded =>
-                       (mark_cone_phase "conestale";
-                        note_cone path "stale" [String.toString recorded, String.toString settled];
-                        NONE)
-                   | Run.ConeUnsettled => (mark_cone_phase "coneskip"; NONE)
-                   | Run.ConeAbsent => (mark_cone_phase "coneabsent"; NONE))
-            | (SOME _, NONE) => (mark_cone_phase "coneskip"; NONE)
-            | _ =>
+        fun fence_columns (SOME ({epoch, ordinal, generation} : HolbuildCacheBackend.manifest_fence)) =
+              [epoch, IntInf.toString ordinal, String.toString generation]
+          | fence_columns NONE = ["-", "-", "-"]
+        fun skip_cone path reason = (mark_cone_phase "coneskip"; note_cone path "skip" [reason])
+        fun start_manifest_fence path checked =
+          case checked of
+              HolbuildCacheBackend.ManifestFenced {fence, ...} => SOME fence
+            | HolbuildCacheBackend.ManifestUnfenced reason =>
+                (case HolbuildCache.settle_manifest_fence cache of
+                     HolbuildCacheBackend.ManifestFenced {fence, ...} => SOME fence
+                   | HolbuildCacheBackend.ManifestUnfenced failure =>
+                       (skip_cone path (reason ^ "/" ^ failure); NONE)
+                   | HolbuildCacheBackend.ManifestsBusy => (skip_cone path reason; NONE))
+            | HolbuildCacheBackend.ManifestsBusy => NONE
+        fun read_cone path =
+          let
+            open HolbuildCacheBackend
+            val {record, checked, stored} = Run.read_cone_record cache path (cone_intersects spec)
+            val current = case checked of ManifestFenced {fence, ...} => SOME fence | _ => NONE
+            val known =
+              case record of
+                  Run.ConeRecorded cone =>
+                    (mark_cone_bundle (); mark_cone_phase "conehit";
+                     if stored <> current then mark_cone_phase "coneadvance" else ();
+                     SOME cone)
+                | Run.ConeStale reason =>
+                    (mark_cone_phase "conestale";
+                     note_cone path "stale" (reason :: fence_columns stored @ fence_columns current);
+                     NONE)
+                | Run.ConeUnsettled => (skip_cone path "busy"; NONE)
+                | Run.ConeAbsent => NONE
+            val fence = start_manifest_fence path checked
+            val _ = case (record, fence) of (Run.ConeAbsent, SOME _) => mark_cone_phase "coneabsent" | _ => ()
+          in (known, fence) end
+        val (known_cone, start_fence) =
+          case cone_record of
+              SOME path =>
+                phase "coneguard" (fn () =>
+                  if editing orelse light_hydrate then read_cone path
+                  else (NONE, start_manifest_fence path (HolbuildCache.check_manifest_fence cache NONE (fn _ => false))))
+            | NONE =>
                 (if cone_records andalso light_hydrate then mark_cone_phase "conenopath" else ();
-                 NONE)
+                 (NONE, NONE))
         val _ =
           if editing then
             phase "editcone" (fn () =>
-              case (cone_record, generation, known_cone) of
-                  (SOME path, SOME generation, SOME cone) =>
+              case (cone_record, start_fence, known_cone) of
+                  (SOME path, SOME {generation, ...}, SOME cone) =>
                     edit_cone := SOME {path = path, generation = generation, key = #deps_output_key cone}
                 | (_, NONE, _) => raise Edit.Decline (Edit.ConeChanged, "the worker's dependency generation is unsettled")
                 | (SOME path, _, _) =>
@@ -1156,41 +1187,37 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                           if not editing orelse Option.map #deps_output_key cone = Option.map #deps_output_key known_cone
                           then ()
                           else
-                            (Option.app (fn {path, generation, ...} =>
-                               Run.forget_cone_record cache {path = path, generation = generation}) (!edit_cone);
+                            (Option.app (Run.forget_cone_record cache o #path) (!edit_cone);
                              raise Edit.Decline (Edit.ConeChanged, "the installed outputs differ from the dependency cone"))
-                        (* Only from the host's own manifests, which the
-                           generation covers. *)
+                        fun write_cone path start cone =
+                          let
+                            val _ = Actions.test_pause "HOLBUILD_TEST_CONE_WRITE_PAUSE"
+                            val started = Time.toNanoseconds (Time.now ())
+                          in
+                            case Run.write_cone_record cache path start (cone_intersects spec) cone of
+                                Run.ConeWritten fence =>
+                                  (mark_cone_bundle (); mark_cone_phase "conewrite";
+                                   note_cone path "write" (IntInf.toString started :: fence_columns (SOME fence)))
+                              | Run.ConeWriteRefused reason =>
+                                  (mark_cone_phase "coneskip"; note_cone path "write-skip" [reason])
+                          end
                         val _ =
                           if editing then ()
                           else if record_marked then
-                            (case (cone_record, generation, cone) of
-                                 (SOME path, SOME token, SOME current) =>
-                                   if not disk_manifest andalso Run.write_cone_record cache path token current
-                                   then mark_cone_phase "conewrite" else ()
+                            (case (cone_record, start_fence, cone) of
+                                 (SOME path, SOME start, SOME current) =>
+                                   if disk_manifest then () else write_cone path start current
                                | _ => ())
                           else Run.when_cone_record_writable
-                            {enabled = cone_records, path = cone_record, generation = generation, cone = cone,
+                            {enabled = cone_records, path = cone_record, fence = start_fence, cone = cone,
                              light = light, disk_manifest = disk_manifest, base_loaded = not (null (!base_loaded)),
                              mark = cone_phase, note_hints = note_cone_hints}
-                            (fn path => fn settled => fn cone =>
-                              let
-                                val _ = Actions.test_pause "HOLBUILD_TEST_CONE_WRITE_PAUSE"
-                                val started = Time.toNanoseconds (Time.now ())
-                              in
-                                if Run.write_cone_record cache path settled cone
-                                then (mark_cone_bundle (); mark_cone_phase "conewrite";
-                                      note_cone path "write" [IntInf.toString started, String.toString settled])
-                                else mark_cone_phase "coneskip"
-                              end)
+                            write_cone
                       in
                         (cutoff, if disk_manifest then NONE
                                  else Option.map (fn {deps_key, ...} => (deps_key, snapshots)) cutoff)
                       end)
-              val cone_hit =
-                case (known_cone, cone_record, generation) of
-                    (SOME _, SOME path, SOME settled) => SOME {path = path, generation = settled}
-                  | _ => NONE
+              val cone_hit = if isSome known_cone then cone_record else NONE
               val _ = light_records := Option.map
                 (fn {records, hints} =>
                     {records = records, hints = hints, cutoff_inputs = cutoff_inputs, cone_hit = cone_hit}) light
@@ -1871,13 +1898,18 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               (finish_checked false; active_child := NONE; preload_timing := NONE;
                if retains_checked then (Actions.captured_deps_heap := NONE; Actions.preloaded_deps_heap := false) else ())
             fun cone_at_verdict () =
-              let val {path, generation, key} = valOf (!edit_cone)
+              let
+                val {path, generation, key} = valOf (!edit_cone)
+                val {record, checked, ...} = Run.read_cone_record cache path (cone_intersects spec)
+                fun changed () = raise Edit.Decline (Edit.ConeChanged, "the worker's dependency generation changed")
               in
-                case Run.read_cone_record cache path generation of
-                    Run.ConeRecorded {deps_output_key, ...} =>
-                      if deps_output_key = key then ()
+                case (record, checked) of
+                    (Run.ConeRecorded {deps_output_key, ...},
+                     HolbuildCacheBackend.ManifestFenced {fence, ...}) =>
+                      if #generation fence <> generation then changed ()
+                      else if deps_output_key = key then ()
                       else raise Edit.Decline (Edit.ConeChanged, "the worker's dependency outputs changed")
-                  | _ => raise Edit.Decline (Edit.ConeChanged, "the worker's dependency generation changed")
+                  | _ => changed ()
               end
             val chosen_parents = ref (NONE : ((string * string) list * (unit -> bool) * (unit -> unit)) option)
             fun parent_checks () =
@@ -1949,7 +1981,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                   in
                     if all_valid then verified_edit_parents := old @ List.filter new parents
                     else
-                      (Option.app (fn {path, generation, ...} => Run.forget_cone_record cache {path = path, generation = generation}) (!edit_cone);
+                      (Option.app (Run.forget_cone_record cache o #path) (!edit_cone);
                        raise Edit.Decline (Edit.ParentChanged, "a parent differs from the current cache entry or cannot be read"))
                   end)
                 val _ = phase "editcone" cone_at_verdict

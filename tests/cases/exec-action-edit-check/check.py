@@ -37,9 +37,10 @@ class Seed:
     spec: str
 
 
-def action_specs(*args):
+def action_specs(*args, bundle=False):
     command = [BINARY, "--remote-cache", REMOTE, "action-spec", "--upload", *args]
-    text = subprocess.run(command, cwd=PROJECT, capture_output=True, text=True, check=True).stdout
+    env = {**os.environ, "HOLBUILD_TEST_DEPS_BUNDLE_BYTES": "0"} if bundle else None
+    text = subprocess.run(command, cwd=PROJECT, env=env, capture_output=True, text=True, check=True).stdout
     return {fields[4]: Seed(fields[1], fields[3]) for line in text.splitlines()
             if (fields := line.split()) and fields[0] == "action"}
 
@@ -167,8 +168,17 @@ assert ill_typed["verdict"] == "failed" and "Type error in function application"
 # name is outside its recorded dependency cone.
 d = action_specs("--probes-may-follow", "DTheory")["editcheck:DTheory"]
 e = action_specs("--probes-may-follow", "ETheory")["editcheck:ETheory"]
+bundled_e = action_specs("--probes-may-follow", "ETheory", bundle=True)["editcheck:ETheory"]
+assert bundled_e.action == e.action
+assert b"\ndeps-bundle " in (CAS / bundled_e.spec).read_bytes()
 build(d)
 build(e)
+cached_result = ROOT / "cached-marked.result"
+build(bundled_e, options=("--result", str(cached_result)))
+cached = dict(line.split("=", 1) for line in cached_result.read_text().splitlines() if "=" in line)
+assert cached["status"] == "cached" and "conewrite:1" in cached["phase-ms"].split(","), cached
+assert "log" not in cached, cached
+
 assert (ROOT / "worker/action/.holbuild/obj/src/DTheory.ui").is_file()
 outside = PASSED.replace(b'if false then load ("../../../obj/src/C"', b'if true then load ("../../../obj/src/D"')
 unlisted_parent = edit(outside, b)

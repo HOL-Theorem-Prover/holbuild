@@ -40,6 +40,7 @@ fun write_text path text =
   let val out = TextIO.openOut path
   in TextIO.output (out, text); TextIO.closeOut out end
 fun replace_text path text = (OS.FileSys.remove path; write_text path text)
+fun token_at path = SOME (HolbuildFileUtil.read_text path) handle IO.Io _ => NONE
 fun inode path = Posix.FileSys.ST.ino (Posix.FileSys.stat path)
 fun mode path = Posix.FileSys.S.toWord (Posix.FileSys.ST.mode (Posix.FileSys.stat path))
 
@@ -62,7 +63,7 @@ fun check_manifest_journal () =
           [epoch, _, _, token, name, subject'] =>
             (assert ("wrong journal entry for " ^ manifest_bump_name cause)
                (name = manifest_bump_name cause andalso subject' = subject andalso
-                SOME token = Backend.manifest_generation cache);
+                SOME token = token_at generation);
              epoch)
         | _ => fail "invalid journal row"
     fun remove cause =
@@ -70,9 +71,10 @@ fun check_manifest_journal () =
        Backend.remove_action cache cause key;
        ignore (expect cause key);
        assert "remove left the manifest" (Backend.get_action cache key = NONE))
-    fun reset cause bump =
-      Backend.with_manifest_mutation cache {cause = cause, entry = Reset, bump = bump} (fn () =>
-        (assert "journal callback ran without the manifest lock" (not (Backend.manifests_settled cache));
+    fun reset cause =
+      Backend.with_manifest_mutation cache {cause = cause, entry = Reset} (fn () =>
+        (assert "journal callback ran without the manifest lock"
+           (Backend.check_manifest_fence cache NONE (fn _ => false) = ManifestsBusy);
          ignore (expect cause "-")))
     fun expect_gap old_token =
       case rev (read_rows ()) of
@@ -86,12 +88,11 @@ fun check_manifest_journal () =
     ignore (expect Replace key);
     List.app remove [Outline, OutlinePublish, Rerun, Mismatch, BlobMissing, BadParent,
                      Retired, Transient, Rejected, Drop];
-    reset Settle true;
-    reset Forget true;
-    let val before_forget = Backend.manifest_generation cache
+    reset Settle;
+    let val before_forget = token_at generation
     in
-      reset Forget false;
-      assert "journal-only Forget changed the generation" (before_forget = Backend.manifest_generation cache)
+      reset Forget;
+      assert "Forget kept the generation" (before_forget <> token_at generation)
     end;
     write_text generation "legacy-token";
     remove Drop;
@@ -102,7 +103,7 @@ fun check_manifest_journal () =
       val out = TextIO.openAppend journal
       val _ = TextIO.output (out, "partial row");
       val _ = TextIO.closeOut out
-      val token = valOf (Backend.manifest_generation cache)
+      val token = valOf (token_at generation)
     in
       remove Drop;
       expect_gap token;
@@ -125,7 +126,7 @@ fun check_manifest_journal () =
     assert "journal I/O failure prevented the manifest drop" (Backend.get_action cache key = NONE);
     OS.FileSys.rmDir journal;
     OS.FileSys.rename {old = journal ^ ".saved", new = journal};
-    let val token = valOf (Backend.manifest_generation cache)
+    let val token = valOf (token_at generation)
     in remove Drop; expect_gap token end
   end
 end
@@ -215,7 +216,7 @@ val _ = assert "action referencing a missing blob replaced the resident manifest
 val _ = assert "action naming a blob outside blobs/ replaced the resident manifest" refused_escape;
 
 (* Only replacing or dropping a manifest changes the host's generation. *)
-val generation = HolbuildFSCacheBackend.manifest_generation;
+fun generation cache = token_at (join (HolbuildFSCacheBackend.action_locks_dir cache, "manifests.generation"));
 fun bumps cause =
   case List.find (fn (counted, _) => counted = cause) (HolbuildFSCacheBackend.manifest_bumps ()) of
       SOME (_, n) => n
@@ -240,7 +241,11 @@ val _ = assert "the replacement and the drop were not counted by cause"
   (replaces_after = replaces_before + 1 andalso bumps HolbuildCacheBackend.Outline = 1);
 val _ = assert "dropping an absent manifest changed the generation"
   (generation cache = dropped andalso HolbuildFSCacheBackend.manifest_bumps () = bumps_after_drop);
-val _ = assert "manifests stayed unsettled after a mutation" (HolbuildFSCacheBackend.manifests_settled cache);
+val _ =
+  case HolbuildFSCacheBackend.check_manifest_fence cache NONE (fn _ => false) of
+      HolbuildCacheBackend.ManifestFenced {fence, refusal = NONE} =>
+        assert "journal head did not match generation" (SOME (#generation fence) = dropped)
+    | _ => fail "manifests stayed unsettled after a mutation";
 
 (* A fetch result is trusted by generic cache transfer callers, so a corrupt
    content-addressed source must not be reported as Hit. *)
