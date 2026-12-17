@@ -663,6 +663,26 @@ cone_check cone-rotated stale,write
 cone_reason cone-rotated missing-anchor
 cone_check cone-rotation-rewritten hit
 
+# The live token and the recorded anchor still match across a missing row.
+ordinal=$(sed -n 's/^ordinal=//p' "$record")
+replace_c "" "$unrelated_key"
+replace_c "" "$unrelated_key"
+awk -F '\t' -v missing="$((ordinal + 1))" '$2 != missing' "$journal" > "$tmpdir/cone-journal"
+mv "$tmpdir/cone-journal" "$journal"
+cone_check cone-gapped stale,write
+cone_reason cone-gapped sequence-gap
+cone_check cone-gap-rewritten hit
+
+# A matching sequence number alone cannot establish the anchor.
+ordinal=$(sed -n 's/^ordinal=//p' "$record")
+replace_c "" "$unrelated_key"
+awk -F '\t' -v OFS='\t' -v anchor="$ordinal" '$2 == anchor {$4 = "wrong-anchor-token"} 1' \
+  "$journal" > "$tmpdir/cone-journal"
+mv "$tmpdir/cone-journal" "$journal"
+cone_check cone-anchor-token stale,write
+cone_reason cone-anchor-token anchor-token
+cone_check cone-anchor-rewritten hit
+
 # The rollback reader requires the v2 header. The v3 reader also refuses a
 # token-only record even if one is placed at the v3 path with the live token.
 grep -Fx 'holbuild-cone-record-v3' "$record"
