@@ -1,5 +1,6 @@
 structure HolbuildStatus : sig
   type debug_artifacts = {log: string option}
+  type declaration_timing = {start : int, boundary : int, elapsed_us : LargeInt.int, finished : bool}
   type node_identity = {key: string, label: string, source_path: string}
   datatype outcome = Built | Restored | RestoredRemote | UpToDate
   type t
@@ -37,6 +38,9 @@ structure HolbuildStatus : sig
   val message_stderr: string -> unit
   val message_stdout: string -> unit
   val no_debug_artifacts: debug_artifacts
+  val preparation_declarations: {generation : string, prefix_complete : bool} ->
+    ('a -> declaration_timing * bool) -> 'a list -> unit
+  val preparation_record: string -> (unit -> string list) -> unit
   val project_work: int ref
   val quiet_mode: unit -> bool
   val report_remote_failure: node_identity -> string -> debug_artifacts -> unit
@@ -397,6 +401,18 @@ fun json_failure_fields source_override message =
     json_evidence_limit_fields message
   end
 
+fun utf8_prefix limit text =
+  if size text <= limit then text
+  else
+    let
+      fun boundary 0 = 0
+        | boundary i =
+            let val byte = Char.ord (String.sub (text, i))
+            in if 0x80 <= byte andalso byte <= 0xBF then boundary (i - 1) else i end
+    in
+      String.substring (text, 0, boundary limit)
+    end
+
 fun failure_error message =
   let
     val lines = String.fields (fn c => c = #"\n") message
@@ -409,7 +425,7 @@ fun failure_error message =
           [] => Option.getOpt (List.find (String.isSubstring "error:") lines, hd lines)
         | excerpt => String.concatWith " " excerpt
   in
-    if size text > 300 then String.substring (text, 0, 297) ^ "..." else text
+    if size text > 300 then utf8_prefix 297 text ^ "..." else text
   end
 
 fun failure_brief message =
@@ -430,6 +446,41 @@ fun json_failure_field_for_node key message =
   [json_object_field "failure" (json_failure_fields (json_node_source key) message)]
 
 fun json_fields fields = "{" ^ String.concatWith "," fields ^ "}\n"
+
+fun preparation_record event fields =
+  case OS.Process.getEnv "HOLBUILD_REMOTE_PREPARATION_TRACE" of
+      NONE => ()
+    | SOME attempt =>
+        let
+          val line = "holbuild-preparation-v1 " ^
+            json_fields (json_string_field "event" event :: json_string_field "attempt" attempt :: fields ())
+        in
+          ignore (Posix.IO.writeVec (Posix.FileSys.stderr, Word8VectorSlice.full (Byte.stringToBytes line)))
+        end handle OS.SysErr _ => ()
+
+type declaration_timing = {start : int, boundary : int, elapsed_us : LargeInt.int, finished : bool}
+
+fun preparation_declarations {generation, prefix_complete} timing declarations =
+  if not (isSome (OS.Process.getEnv "HOLBUILD_REMOTE_PREPARATION_TRACE")) then ()
+  else
+    let
+      val now = Time.toMicroseconds (Time.now ())
+      fun record event fields = preparation_record event (fn () => json_string_field "generation" generation :: fields ())
+      fun json ({start, boundary, elapsed_us, finished} : declaration_timing, kept) =
+        "{" ^ String.concatWith "," [json_int_field "start" start, json_int_field "end" boundary,
+          "\"elapsed_us\":" ^ LargeInt.toString (LargeInt.max (0, elapsed_us)),
+          json_bool_field "finished" finished, json_bool_field "kept" kept] ^ "}"
+      fun emit offset rows = record "declarations" (fn () =>
+        [json_int_field "offset" offset, "\"rows\":[" ^ String.concatWith "," (rev rows) ^ "]"])
+      fun chunks _ [] [] _ = ()
+        | chunks offset [] rows _ = emit offset rows
+        | chunks offset remaining rows 24 = (emit offset rows; chunks (offset + 24) remaining [] 0)
+        | chunks offset (d :: rest) rows n = chunks offset rest (json (timing d) :: rows) (n + 1)
+    in
+      chunks 0 declarations [] 0;
+      record "checked" (fn () => ["\"at_us\":" ^ LargeInt.toString now,
+        json_int_field "declarations" (length declarations), json_bool_field "prefix_complete" prefix_complete])
+    end
 
 fun emit_json event fields =
   (Mutex.lock json_mutex;
@@ -596,7 +647,7 @@ fun fit width s =
     | SOME columns =>
         if size s <= columns then s
         else if columns <= 3 then ""
-        else String.substring (s, 0, columns - 3) ^ "..."
+        else utf8_prefix (columns - 3) s ^ "..."
 
 val width_refresh_seconds = 0.5
 

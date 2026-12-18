@@ -69,6 +69,13 @@ class HostMemory:
             leases=len(charges),
         )
 
+    def spare_for_preparation(self) -> int | None:
+        """Bytes available under the ordinary admission rule with a preparation lease held."""
+        if self.budget is None or self.available is None or self.total is None:
+            return None
+        margin = min(reserve(self.total), max(GIB, self.total - self.budget))
+        return min(self.budget - self.reserved, self.available - self.starting - margin)
+
     def shortfall(self, charge: int) -> str | None:
         # With no held lease or budget, exec-action's own admission decides.
         if self.reserved == 0 or self.budget is None:

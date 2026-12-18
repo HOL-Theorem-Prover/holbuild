@@ -29,6 +29,7 @@ READS = CONTROL / "no-cache-gets"
 ORIGINAL = SCRIPT.read_bytes()
 PASSED = ORIGINAL.replace(b'FAIL_TAC "original failure"', b"simp[]")
 LEASE = uuid4()
+TIMING_PREFIX = "holbuild-preparation-v1 "
 
 
 @dataclass(frozen=True)
@@ -103,7 +104,8 @@ def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure,
 
 
 def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: None, record=None,
-         from_shared_heap=False, worker_failure=None, lose_worker=False, refuse_build=False):
+         from_shared_heap=False, worker_failure=None, lose_worker=False, refuse_build=False,
+         check_failed_point_timing=False):
     record = RECORD if record is None else record
     identifier = uuid4()
     request = edit_check_request(
@@ -122,6 +124,8 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
         listener.listen(1)
         env = {**os.environ, "HOLBUILD_CACHE": str(ROOT / cache), "HOLBUILD_PROBE_LEASE": str(identifier),
                "HOLBUILD_COMMAND_RECORD": str(work / "command.json")}
+        if check_failed_point_timing:
+            env["HOLBUILD_REMOTE_PREPARATION_TRACE"] = str(identifier)
         argv = [BINARY, "--remote-cache", REMOTE, "exec-call", seed.spec, str(LEASE), "--cache-limit-gb", "100"]
         with (work / "output").open("w+") as output, subprocess.Popen(
             ["sh", "-c", 'export HOLBUILD_COMMAND_RECORD_PID=$$; exec "$@"', "exec-call", *argv],
@@ -143,6 +147,12 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
                         line.startswith("holbuild shared-heap lookup ") and line.rstrip().endswith("result=hit")
                         for line in output
                     ), "the worker did not restore the dependency heap from the shared store"
+                if check_failed_point_timing:
+                    output.seek(0)
+                    trace = [json.loads(line.removeprefix(TIMING_PREFIX)) for line in output
+                             if line.startswith(TIMING_PREFIX)]
+                    checked, = (row for row in trace if row["event"] == "checked")
+                    assert checked["declarations"] > 0 and not checked["prefix_complete"], trace
             except BaseException:
                 process.kill()
                 output.seek(0)
@@ -363,7 +373,7 @@ def seed_conflicting_manifest(cache, action):
 # An old local entry under this key must not stand in for this edit's output.
 local_entry = seed_conflicting_manifest("worker", passing_spec.action)
 previous_manifest = local_entry.read_bytes()
-passed = edit(PASSED, Seed(failure["action"], b.spec), previous=below)
+passed = edit(PASSED, Seed(failure["action"], b.spec), previous=below, check_failed_point_timing=True)
 assert passed["verdict"] == "passed", passed
 assert passed["statistics"]["executions"] == 1, passed
 assert passed["registered"] == {"input_key": passing_spec.action, "spec_sha256": passing_spec.spec}
@@ -638,5 +648,35 @@ assert exported["publication"]["status"] == "not_stored", exported
 assert "extra output hook failed" in exported["publication"]["error"], exported
 assert exported["publication"]["phases_ms"]["export"] >= 20, exported
 assert not (ROOT / "remote" / "ac" / cache_key(exported["action"])).exists()
+
+# An ordinary worker recheck records the declaration even with proof steps disabled.
+slow_declaration = b"val _ = OS.Process.sleep (Time.fromMilliseconds 120);"
+for options in ((), ("--skip-proof-steps",)):
+    plain = (
+        b'val _ = if isSome (#lookupStruct PolyML.globalNameSpace "HolbuildProofRuntime")\n'
+        b'        then raise Fail "plain recheck installed proof runtime" else ();\n'
+        if options else b""
+    )
+    text = (
+        b"Theory Timing\nAncestors bool\n\n" + plain + slow_declaration
+        + b"\nTheorem timing_example:\n  T\nProof\n  simp[]\nQED\n"
+    )
+    (PROJECT / "src/TimingScript.sml").write_bytes(text)
+    seed = action_specs(*options, "TimingTheory")["editcheck:TimingTheory"]
+    run = subprocess.run(
+        [BINARY, "--remote-cache", REMOTE, "exec-action", seed.spec, "--checkout", CHECKOUT,
+         "--cache-limit-gb", "100"],
+        env={**os.environ, "HOLBUILD_CACHE": str(ROOT / "checkpoint-policy"),
+             "HOLBUILD_REMOTE_PREPARATION_TRACE": "ordinary", "HOLBUILD_REMOTE_PREPARATION_RECHECK": "1"},
+        capture_output=True, text=True, timeout=90,
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+    trace = [json.loads(line.removeprefix(TIMING_PREFIX)) for line in run.stderr.splitlines()
+             if line.startswith(TIMING_PREFIX)]
+    checked, = (row for row in trace if row["event"] == "checked")
+    rows = [row for chunk in trace if chunk["event"] == "declarations" for row in chunk["rows"]]
+    assert checked["attempt"] == "ordinary" and checked["prefix_complete"] and checked["declarations"] == len(rows), trace
+    recorded, = (row for row in rows if row["start"] == text.index(slow_declaration))
+    assert recorded["finished"] and recorded["elapsed_us"] >= 100_000, recorded
 
 print("PASS edit checks resume, bind source and revalidate only the parents before each verdict")

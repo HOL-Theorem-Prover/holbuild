@@ -14,6 +14,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from .records import ClaimReading, MemoryRetry
 
 from remote_exec.cache import cache_nodes
+from remote_exec.call_work import ClaimTrace
 from remote_exec.formats import AheadParent, MAX_HOST_RANK, InlineBlob, ProofSource, TheoryOutputs, WorkerKind
 
 
@@ -123,6 +124,7 @@ class Claim:
     last_host: bool = False  # the claiming host ran the theory's latest action that saved checkpoints (level 3)
     checkout: str | None = None  # the checkout its batch named, if any; see LocalityIndex.theory_key
     inline: tuple[InlineBlob, ...] = ()  # the files its batch carried inline; see Coordinator.submit
+    trace: ClaimTrace | None = None
 
 
 @dataclass(frozen=True)

@@ -31,6 +31,7 @@ from .call_pins import CallPins
 from .calls import run_call
 from .client import COORDINATOR_ERRORS, Coordinator
 from .lifecycle import Drain, DrainStopped
+from .preparation_trace import WorkerTrace, now_us
 from .protection import MAX_PROTECTION_MINUTES, MIN_PROTECTION_MINUTES, PROTECTION_MINUTES, Protection
 from .releases import MIN_SANDBOX_RELEASE, RELEASE, Releases
 from .telemetry import Phases, child_charge
@@ -393,6 +394,11 @@ def main() -> None:
 
         resources.callback(report_drain)
 
+        trace = WorkerTrace(host.id, args.name, checks_only=args.checks_only) if host is not None else None
+        idle_exit = False
+        if trace is not None:
+            resources.callback(lambda: trace.close(drained_us=drain.requested_us, idle_exit=idle_exit))
+
         # A stopping task must regain protection before claiming again.
         protect_first = False
         # A burst task must run an action before it can exit idle, to avoid restart loops.
@@ -404,7 +410,8 @@ def main() -> None:
                 try:
                     with phases.timed("memory_wait"), drain.interruptible():
                         runner.wait_for_memory(
-                            args.cooperate_dir, charge, drain, while_waiting=waiting_for_memory, check_memory=check_memory,
+                            args.cooperate_dir, charge, drain, while_waiting=waiting_for_memory,
+                            check_memory=check_memory, trace=trace,
                         )
                 except DrainStopped:
                     break
@@ -420,9 +427,16 @@ def main() -> None:
                         drain.stop.wait(CLAIM_RETRY_SECONDS)
                     continue
             started = time.monotonic()
+            started_us = now_us()
             claim = coordinator.claim(tiers, args.name, args.claim_wait_seconds, phases)
             call = claim.call
             action = claim.action
+            if trace is not None:
+                work = call if call is not None else action
+                trace.claim(
+                    started_us, now_us(), str(work.attempt_token) if work is not None else None,
+                    work.trace if work is not None else None, drained_us=drain.requested_us,
+                )
             if call is None and action is None:
                 waited_out = claim.timed_out and time.monotonic() - started >= args.claim_wait_seconds
                 protect_first = False
@@ -433,6 +447,7 @@ def main() -> None:
                 )
                 if (idle_long and waited_out and protection.spells and tiers[0] != "standard"
                         and not reaper.busy()):
+                    idle_exit = True
                     print("no work after an action: exiting so the task can go or move", file=sys.stderr, flush=True)
                     break
                 # A claim that failed at once, or a coordinator that doesn't wait, isn't retried in a tight loop.
@@ -454,6 +469,8 @@ def main() -> None:
             except Exception as error:  # noqa: BLE001
                 print(f"action failed in the worker: {error}", file=sys.stderr)
                 unavailable = True
+            if trace is not None:
+                trace.action_ended()
             idle_since = time.monotonic()
             spell_over = protection.spells and time.monotonic() - protection.since > PROTECTED_SPELL_SECONDS
             if protection.blocked or (protection.on is not False and (unavailable or spell_over)):
