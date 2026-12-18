@@ -26,8 +26,8 @@ ends it midway through its first action event (and is removed), `replay`,
 holding a count, makes that many event streams send the first action's running
 state and then break, without running RUN, `down`
 makes the event stream and POST /v1/batches/<id>/cancel answer 503, `ended`
-makes the event stream answer 503 and the cancel answer that the batch is
-already done, `watch`, holding a directory, makes each submitted batch <id> leave
+makes the event stream answer 503 and the cancel answer with the file's state
+(defaulting to done), `watch`, holding a directory, makes each submitted batch <id> leave
 STATE/<id>.watched: the sha256 of that directory's files, concatenated in name
 order, or `absent` when it has none, `skip` reports the batch done without running RUN, `hang` streams one
 running event and then nothing until `hang` is removed, without running RUN, `hold`
@@ -48,7 +48,8 @@ fails having written what it found missing to `missing` (which is removed), as
 "theory <input key>" or "blob <sha256>", and on a second line the others it found missing,
 comma-separated, the batch fails for resubmission naming them, as the coordinator does, and its
 final events are recorded as STATE/<id>.events for a later read.  Otherwise
-the cancel answers that it cancelled the batch.  `cancel-gate` holds the
+the cancel answers that it cancelled the batch.  `unknown-batch` makes cancel
+answer 404 for the batch id.  `cancel-gate` holds the
 cancel reply until the test removes it, for up to 5 seconds.  `deps-heap`, holding a value, makes a cancel
 record the batch's events for a later read as every action cancelled with that deps_heap, as the
 coordinator keeps where a stopped attempt's run started.  Every request is logged to
@@ -133,13 +134,16 @@ class Handler(BaseHTTPRequestHandler):
             if not (state / "cancel-gate").exists():
                 break
             time.sleep(0.01)
-        if (state / "ended").exists():
-            return self.answer(200, {"state": "done"})
+        batch_id = self.path.split("/")[3]
+        if (state / "unknown-batch").exists():
+            return self.answer(404, {"detail": f"no batch {batch_id}"})
+        ended = state / "ended"
+        if ended.exists():
+            return self.answer(200, {"state": ended.read_text().strip() or "done"})
         if (state / "down").exists():
             return self.answer(503, {"detail": "restarting"})
         deps_heap = state / "deps-heap"
         if deps_heap.exists():
-            batch_id = self.path.split("/")[3]
             batch = (state / f"{batch_id}.batch").read_text()
             events = [
                 {"type": "action", "input_key": fields[1], "theory": fields[4], "state": "cancelled", "tier": "standard",
