@@ -392,6 +392,13 @@ fun run_task (task : task) =
                               let
                                 val remaining = ms_until (#deadline task)
                                 val gap_ms = Int.max (1, Int.min (#gap_ms bg, remaining))
+                                val gap_deadline =
+                                  Time.+ (Time.now (), Time.fromMilliseconds (IntInf.fromInt gap_ms))
+                                fun gap_left () =
+                                  let
+                                    val left = Real.round
+                                      (Time.toReal (Time.- (gap_deadline, Time.now ())) * 1000.0)
+                                  in Int.max (0, left) end
                                 val search_start = Time.now ()
                                 val answer =
                                   case #original gap of
@@ -406,16 +413,18 @@ fun run_task (task : task) =
                                                 val names = List.filter (fn t => t <> "") names
                                                 val unique = uniq_strings names
                                               in
-                                                if length unique > 0 andalso length unique < length names
-                                                then ["simp[" ^ String.concatWith "," unique ^ "]",
-                                                      "simp[]"]
-                                                else ["simp[]"]
+                                                if null unique then ["simp[]"]
+                                                else ["simp[" ^ String.concatWith "," unique ^ "]", "simp[]"]
                                               end
                                             else []
-                                          val base_candidates =
-                                            simp_narrowed original
+                                          val base_candidates = simp_narrowed original
+                                          fun qual_name theory name =
+                                            if theory = "" then name
+                                            else if String.isSuffix "Theory" theory
+                                            then theory ^ "." ^ name
+                                            else theory ^ "Theory." ^ name
                                           val applicable_cands =
-                                            if #applicable_top bg > 0 andalso remaining > 0 then
+                                            if #applicable_top bg > 0 andalso gap_left () > 0 then
                                               let
                                                 val req =
                                                   JSON.OBJECT
@@ -434,47 +443,61 @@ fun run_task (task : task) =
                                                                 let
                                                                   val name = json_string_field "name" item
                                                                   val theory = json_string_field "theory" item
-                                                                  val plain = name
-                                                                  val mixed =
-                                                                    if theory = "" then name else theory ^ "." ^ name
                                                                 in
                                                                   if name = "" then NONE
-                                                                  else SOME (plain ^ ", " ^ mixed)
+                                                                  else SOME (theory, name)
                                                                 end
                                                             | _ => NONE
                                                         val pairs = List.mapPartial pair items
+                                                        fun names f = String.concatWith "," (map f pairs)
+                                                        val plain = names (fn (_, n) => n)
+                                                        val qualified = names (fn (t, n) => qual_name t n)
                                                       in
-                                                        if null pairs then []
-                                                        else ["metis_tac[" ^ String.concatWith ", " pairs ^ "]"]
+                                                        List.filter (fn s => s <> "")
+                                                          ["metis_tac[" ^ plain ^ "]",
+                                                           "metis_tac[" ^ qualified ^ "]"]
                                                       end
                                                   | _ => []
                                               end
                                             else []
                                           val hammer_cands =
                                             if #holyhammer bg andalso not (null (#provers bg))
-                                               andalso remaining > 0 then
+                                               andalso gap_left () > 0 then
                                               let
+                                                val lim = Int.max (1, Int.min (#attempt_ms bg, gap_left ()))
                                                 val req =
                                                   JSON.OBJECT
                                                     [("id", JSON.STRING "hammer"),
                                                      ("op", JSON.STRING "hammer"),
                                                      ("state", JSON.STRING state_id),
-                                                     ("timeout_ms", JSON.INT (IntInf.fromInt
-                                                       (Int.max (1, Int.min (#attempt_ms bg, remaining)))))]
+                                                     ("timeout_ms", JSON.INT (IntInf.fromInt lim))]
                                                 val ans = ask_worker (channel, req, limits)
                                               in
                                                 case lookup_json "found" (#value ans) of
                                                     SOME found =>
-                                                      let val t = json_string_field "tactic" found
-                                                      in if t = "" then [] else [t] end
+                                                      let
+                                                        val t = json_string_field "tactic" found
+                                                        val lemmas =
+                                                          case lookup_json "lemmas" found of
+                                                              SOME (JSON.ARRAY xs) =>
+                                                                List.mapPartial
+                                                                  (fn JSON.STRING n => SOME n | _ => NONE) xs
+                                                            | _ => []
+                                                        val from_lemmas =
+                                                          if null lemmas then []
+                                                          else ["metis_tac[" ^ String.concatWith "," lemmas ^ "]"]
+                                                      in
+                                                        (if t = "" then [] else [t]) @ from_lemmas
+                                                      end
                                                   | _ => []
                                               end
                                             else []
                                           val candidates =
                                             uniq_strings (base_candidates @ applicable_cands @
                                                           hammer_cands @ #closers bg @ #project_closers bg)
-                                          val attempt_left = Int.max (1, Int.min (#attempt_ms bg, remaining))
-                                          val budget_ms = Int.max (1, Int.min (#gap_ms bg, remaining))
+                                          val left_now = gap_left ()
+                                          val attempt_left = Int.max (1, Int.min (#attempt_ms bg, left_now))
+                                          val budget_ms = Int.max (1, left_now)
                                           val request =
                                             JSON.OBJECT
                                               [("id", JSON.STRING "faster"),

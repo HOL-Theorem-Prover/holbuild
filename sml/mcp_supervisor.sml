@@ -1847,6 +1847,7 @@ fun hol_slow_steps_tool args =
     | SOME scope =>
         let
           val c = !effective_config
+          val budget = #max_output_chars c
           val min_ms =
             case int_arg args "min_ms" of
                 SOME n => n
@@ -1857,25 +1858,40 @@ fun hol_slow_steps_tool args =
               | NONE => 50
           val steps =
             HolbuildMcpSlowSteps.list {scope = scope, min_ms = Int.max (0, min_ms), limit = limit}
+          val text_cap = Int.max (80, budget div 4)
+          fun short_text text =
+            if size text <= text_cap then (text, false)
+            else (String.substring (text, 0, text_cap) ^ "...", true)
+          val shortened =
+            List.exists (fn (s : HolbuildMcpSlowSteps.slow_step) => #text s <> #1 (short_text (#text s))) steps
           fun step_json (s : HolbuildMcpSlowSteps.slow_step) =
+            let val (text, _) = short_text (#text s) in
+              JSON.OBJECT
+                [("theory", JSON.STRING (#theory s)),
+                 ("theorem", JSON.STRING (#theorem s)),
+                 ("step", JSON.INT (IntInf.fromInt (#step s))),
+                 ("line", JSON.INT (IntInf.fromInt (#line s))),
+                 ("ms", JSON.INT (IntInf.fromInt (#ms s))),
+                 ("text", JSON.STRING text)]
+            end
+          fun assemble kept cut =
             JSON.OBJECT
-              [("theory", JSON.STRING (#theory s)),
-               ("theorem", JSON.STRING (#theorem s)),
-               ("step", JSON.INT (IntInf.fromInt (#step s))),
-               ("line", JSON.INT (IntInf.fromInt (#line s))),
-               ("ms", JSON.INT (IntInf.fromInt (#ms s))),
-               ("text", JSON.STRING (#text s))]
-        in
-          let
-            val full = JSON.OBJECT
               [("scope", JSON.STRING scope),
                ("min_ms", JSON.INT (IntInf.fromInt min_ms)),
-               ("steps", JSON.ARRAY (List.map step_json steps))]
-            val budget = #max_output_chars (!effective_config)
-            val limited = HolbuildMcpOutputLimit.answer budget full
-          in
-            text_result (Json.encode limited)
-          end
+               ("cut", JSON.BOOL cut),
+               ("steps", JSON.ARRAY (List.map step_json kept))]
+          fun fit [] kept _ = (List.rev kept, false)
+            | fit (s :: rest) kept cut =
+                let val candidate = assemble (List.rev (s :: kept)) true in
+                  if size (Json.encode candidate) <= budget then fit rest (s :: kept) cut
+                  else (List.rev kept, true)
+                end
+          val (kept, dropped) = fit steps [] false
+          val cut = shortened orelse dropped orelse length kept < length steps
+          val full = assemble kept cut
+          val limited = HolbuildMcpOutputLimit.answer budget full
+        in
+          text_result (Json.encode limited)
         end
 
 val _ =

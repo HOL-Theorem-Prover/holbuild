@@ -63,6 +63,24 @@ Path(sys.argv[1]).write_text(
     "val _ = export_theory();\n")
 PY
 
+python3 - "$project/src/BScript.sml" <<'PYFIX'
+import sys
+from pathlib import Path
+items = ','.join(['arithmeticTheory.ADD_CLAUSES'] * 30000)
+Path(sys.argv[1]).write_text(
+    "open HolKernel Parse boolLib bossLib;\n"
+    "open arithmeticTheory;\n"
+    'val _ = new_theory "B";\n'
+    "Theorem slow_b:\n"
+    "  T\n"
+    "Proof\n"
+    "  simp[" + items + "]\n"
+    "QED\n"
+    "val _ = export_theory();\n")
+PYFIX
+bslow_line=$(grep -n '^  simp\[arithmeticTheory.ADD_CLAUSES' "$project/src/BScript.sml" | head -n 1 | cut -d: -f1)
+test -n "$bslow_line" || { echo "could not find slow_b simp line" >&2; exit 1; }
+
 slow_line=$(grep -n '^  simp\[arithmeticTheory.ADD_CLAUSES' "$script" | head -n 1 | cut -d: -f1)
 test -n "$slow_line" || { echo "could not find slow_t simp line" >&2; exit 1; }
 
@@ -110,6 +128,12 @@ stop_server() {
     wait "$server_pid" 2>/dev/null || true
     server_pid=
   fi
+  for _ in $(seq 1 100); do
+    if [[ -z "$(leftovers)" ]]; then return 0; fi
+    sleep 0.1
+  done
+  echo "background workers outlived the server: $(leftovers)" >&2
+  return 1
 }
 send() { printf '%s\n' "$1" >&3; }
 wait_id() {
@@ -187,6 +211,53 @@ assert_slow_steps "$ans" 4 500
 call_tool 5 hol_slow_steps '{"scope":"project","min_ms":500,"limit":1}'
 wait_id 5 60
 assert_slow_steps "$ans" 5 500
+
+# per_step fallback: BTheory is checked through hol_check only, never built
+# with traces, and must still be found.
+call_tool 6 hol_check '{"file":"src/BScript.sml","theorem":"slow_b"}'
+wait_id 6 120
+python3 - "$ans" 6 <<'PYCHECK'
+import json, sys
+ans, rid = sys.argv[1], sys.argv[2]
+for raw in open(ans):
+    try:
+        obj = json.loads(raw)
+    except Exception:
+        continue
+    if str(obj.get("id")) != rid:
+        continue
+    res = obj["result"]
+    assert not res.get("isError"), res
+    a = json.loads(res["content"][0]["text"])
+    assert a["status"] == "proved", a
+    break
+else:
+    raise SystemExit("missing check answer")
+PYCHECK
+call_tool 7 hol_slow_steps '{"scope":"BTheory","min_ms":500}'
+wait_id 7 60
+python3 - "$ans" 7 "$bslow_line" <<'PYFALLBACK'
+import json, sys
+ans, rid, line = sys.argv[1], sys.argv[2], int(sys.argv[3])
+for raw in open(ans):
+    try:
+        obj = json.loads(raw)
+    except Exception:
+        continue
+    if str(obj.get("id")) != rid:
+        continue
+    res = obj["result"]
+    assert not res.get("isError"), res
+    a = json.loads(res["content"][0]["text"])
+    steps = [x for x in a["steps"] if x["theorem"] == "slow_b"]
+    assert steps, a
+    assert steps[0]["line"] == line, (steps[0], line)
+    assert steps[0]["ms"] >= 500, steps[0]
+    assert steps[0]["text"].startswith("simp["), steps[0]["text"][:60]
+    break
+else:
+    raise SystemExit("missing slow_b answer")
+PYFALLBACK
 stop_server
 
 # 2. --set slow.min_ms=999999 lists none.

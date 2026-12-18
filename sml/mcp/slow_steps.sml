@@ -65,20 +65,6 @@ fun split_at_sub s sub =
       else go (i + 1)
   in if m = 0 then SOME ("", s) else go 0 end
 
-fun find_in_range s start stop needle =
-  let
-    val n = size s
-    val m = size needle
-    val lo = Int.max (0, Int.min (n, start))
-    val hi = Int.max (lo, Int.min (n, stop))
-    fun go i =
-      if i + m > hi then NONE
-      else if String.substring (s, i, m) = needle then SOME i
-      else go (i + 1)
-  in
-    if m = 0 orelse hi - lo < m then NONE else go lo
-  end
-
 fun skip_space s i stop =
   if i >= stop then i
   else if Char.isSpace (String.sub (s, i)) then skip_space s (i + 1) stop
