@@ -36,6 +36,8 @@ val dir =
 
 val _ = OS.FileSys.chDir root;
 use "tests/lib/cache-primitives.sml";
+use "vendor/hol/src/portableML/poly/SHA1_ML.sig";
+use "vendor/hol/src/portableML/poly/w64-SHA1.ML";
 
 fun fail message = (TextIO.output (TextIO.stdErr, message ^ "\n");
                     OS.Process.exit OS.Process.failure)
@@ -70,16 +72,16 @@ val _ =
     (fn (path, (b, e)) => if b = e then () else fail ("digest mismatch for " ^ path ^ ": " ^ b ^ " vs " ^ e))
     (paths, ListPair.zipEq (batched, expected))
 (* The raw .dat digests used in theory module names. *)
+fun sha1 path = SHA1_ML.sha1_file {filename = path}
 val _ =
   ListPair.appEq
     (fn (path, (b, e)) => if b = e then () else fail ("sha1 mismatch for " ^ path ^ ": " ^ b ^ " vs " ^ e))
-    (paths, ListPair.zipEq (HolbuildHash.files_sha1 HolbuildBuildExecCheckpointStorage.hol_file_sha1 paths,
-                            map (fn path => SHA1_ML.sha1_file {filename = path}) paths))
+    (paths, ListPair.zipEq (HolbuildHash.files_sha1 sha1 paths, map sha1 paths))
 val _ = print "batch file hash test passed\n"
 SML
 
 run_check() {
-  BATCH_FILE_HASH_DIR="$tmpdir/files" "${HOLBUILD_POLY:-poly}" < "$tmpdir/batch-file-hash.sml" > "$tmpdir/$1.log" 2>&1 || {
+  BATCH_FILE_HASH_DIR="$tmpdir/files" "${HOLBUILD_POLY:-poly}" -q --error-exit < "$tmpdir/batch-file-hash.sml" > "$tmpdir/$1.log" 2>&1 || {
     cat "$tmpdir/$1.log" >&2
     exit 1
   }
