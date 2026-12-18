@@ -45,6 +45,7 @@ from .call_protocol import (
 from .database import BatchTurns, probe_connection
 from .holds import LOCALITY_HOLD_SECONDS, Holds
 from .hosts import HostLease, HostTracker
+from .locality import edit_key
 from .models import HostReport, QueueCounts, ReadyCheck, Settings
 from .producers import ProducerUnavailable, RunProducers
 
@@ -52,6 +53,8 @@ __all__ = ["CallCoordinator", "CallMetrics"]
 
 _NAMESPACE = UUID("814277ba-db71-4e7b-8d55-5cc05848cc47")
 _hold = timedelta(seconds=LOCALITY_HOLD_SECONDS)
+_probe_wait = timedelta(seconds=60)
+_probe_publication_failed = "the edit check could not publish its probe points"
 _listener_probe_seconds = 5
 _count = TypeAdapter(int)
 _ids = TypeAdapter(list[UUID])
@@ -71,6 +74,7 @@ class _EditReceipt(BaseModel):
     record: str
     prepare: bool
     statistics: EditStatistics
+    proof_deps: str | None = None
 
 
 class _Anchor(BaseModel):
@@ -80,6 +84,8 @@ class _Anchor(BaseModel):
     checkout: str | None
     previous_source: str | None
     record: str | None = None
+    probe_source: UUID | None = None
+    probe_status: Literal["pending", "ready", "failed"] | None = None
 
     def off_host(self, host: str, *, edit: bool) -> bool:
         return host != self.host and (self.host is not None or edit)
@@ -104,6 +110,9 @@ class _Control(BaseModel):
     edit_receipt: _EditReceipt | None = None
     edit_build: EditBuild | None = None
     publication: EditPublication | None = None
+    probe_source: UUID | None = None
+    probes_ready: bool = False
+    detail: str | None = None
     phase_ms: CallPhaseMilliseconds | None = None
     saver_released_at: datetime | None = None
     saver_hold_end_at: datetime | None = None
@@ -134,6 +143,7 @@ class _Status(BaseModel):
             ready_at=self.ready_at if not self.control.edit else None,
             saver_hold_end_at=self.control.saver_hold_end_at,
             phase_ms=self.control.phase_ms,
+            detail=self.control.detail,
         )
 
 
@@ -424,6 +434,8 @@ class CallCoordinator:
             if (existing := await self._read(conn, call_id)) is not None:
                 return existing.join(digest)
             anchor = await self._anchor(conn, request)
+            if anchor.probe_status == "failed":
+                raise CallError("probe_publication_failed", 409)
             if (
                 await conn.scalar(
                     r.store_batch(
@@ -452,6 +464,7 @@ class CallCoordinator:
                 producer_wait=producer_wait,
                 edit=edit,
                 edit_seed=anchor if edit else None,
+                probe_source=anchor.probe_source,
             ).model_dump_json()
             carrier = r.EDIT_CALL_ACTION if edit else r.CALL_ACTION
             theory = request.theory if isinstance(request, EditRequest) else "call"
@@ -522,7 +535,8 @@ class CallCoordinator:
         key = _AnchorKey(identity.attempt, identity.action, _proof_source.dump_json(source).decode())
         row = (await conn.execute(q.FIND_ANCHOR, vars(key))).mappings().first()
         if row is None:
-            row = (await conn.execute(q.FIND_EDIT_ANCHOR, vars(key))).mappings().first()
+            binding = dict(vars(key), checkout=request.checkout)
+            row = (await conn.execute(q.FIND_EDIT_ANCHOR, binding)).mappings().first()
         if row is None:
             raise CallError("stale_handle", 409)
         return _Anchor.model_validate(row)
@@ -629,10 +643,8 @@ class CallCoordinator:
         if not await self._offered(conn, call, report, kind, now):
             return None
         request = await self._request(conn, call)
-        try:
-            anchor = call.control.edit_seed or await self._anchor(conn, request)
-        except CallError:
-            await self._end(conn, call, "failed", "stale_handle")
+        anchor = await self._claim_anchor(conn, call, request)
+        if anchor is None:
             return None
         if (
             not await self._fits_packing(conn, reading, kind, edit=call.control.edit)
@@ -654,6 +666,7 @@ class CallCoordinator:
             return None
 
         off_host = anchor.off_host(host, edit=call.control.edit)
+        edit = isinstance(request, EditRequest)
         grant = r.Grant(
             token,
             call_id,
@@ -664,14 +677,14 @@ class CallCoordinator:
             reading,
             call.ready_at,
             False,
-            None,
+            edit_key(request.theory, request.checkout) if edit else None,
             None,
             anchor.host,
             "off_host" if off_host else "on_target",
             room.observation,
             kind,
         )
-        if isinstance(request, EditRequest):
+        if edit:
             await conn.execute(q.LAST_CLAIM, vars(_Key(call_id)))
         else:
             result = await conn.execute(q.PROOF_CLAIM, vars(_ProofClaim(call_id, worker)))
@@ -685,16 +698,31 @@ class CallCoordinator:
         return CallClaim(
             call_id=call_id,
             attempt_token=token,
-            source_attempt=request.attempt if isinstance(request, EditRequest) else request.identity.attempt,
+            source_attempt=request.attempt,
             source_spec_sha256=anchor.spec,
-            request=request.text,
+            request=request.worker_text(),
             lease_s=self._settings.lease_seconds,
             off_host=off_host,
             max_heap_mb=anchor.max_heap_mb,
             wall_s=request.wall_s,
             checkout=anchor.checkout,
-            previous_source=anchor.previous_source if isinstance(request, EditRequest) else None,
+            previous_source=anchor.previous_source if edit else None,
+            local_spec=anchor.probe_source is not None,
         )
+
+    async def _claim_anchor(
+        self, conn: AsyncConnection, call: _Call, request: CallRequest | EditRequest
+    ) -> _Anchor | None:
+        try:
+            anchor = call.control.edit_seed or await self._anchor(conn, request)
+        except CallError:
+            await self._end(conn, call, "failed", "stale_handle")
+            return None
+        if anchor.probe_status == "failed":
+            await self._end(conn, call, "failed", "unavailable", detail=_probe_publication_failed)
+        if anchor.probe_status in ("failed", "pending"):
+            return None
+        return anchor
 
     def _worker_available(self, host: str, worker: str, kind: WorkerKind) -> bool:
         return not self._hosts.draining(host, worker) and self._hosts.quarantine(host, self._clock, kind=kind) is None
@@ -731,6 +759,8 @@ class CallCoordinator:
     ) -> bool:
         host = report.id
         target = call.control.target
+        if call.control.probe_source is not None:
+            return host == target and (kind == "ordinary" or not call.control.refused)
         if target is None or call.control.refused:
             return kind == "ordinary"
         if target in self._hosts.host_bases:
@@ -790,9 +820,8 @@ class CallCoordinator:
                     or call.control.pending
                     or call.state != "running"
                     or call.control.cancel_requested
+                    or await conn.scalar(q.LEASE_CURRENT, vars(_AttemptKey(call_id, token))) is None
                 ):
-                    raise CallError("lease_revoked", 409)
-                if await conn.scalar(q.LEASE_CURRENT, vars(_AttemptKey(call_id, token))) is None:
                     raise CallError("lease_revoked", 409)
                 match frame.kind:
                     case "edit-build":
@@ -800,12 +829,15 @@ class CallCoordinator:
                         await self._save(conn, call)
                         return 1
                     case "edit-result":
-                        await self._accept_edit_verdict(conn, call, frame.content)
+                        await self._accept_edit_verdict(conn, call, token, frame.content)
                     case "edit-publication":
                         self._accept_edit_publication(call, frame.content)
+                    case "edit-probes-ready":
+                        await self._accept_edit_probes(conn, call, frame.content)
+                        return call.control.cursor
                     case _:
                         raise CallError("invalid_call_frame", 422)
-            elif frame.kind in ("edit-result", "edit-build", "edit-publication"):
+            elif frame.kind in ("edit-result", "edit-build", "edit-publication", "edit-probes-ready"):
                 raise CallError("invalid_call_frame", 422)
             cursor = call.control.cursor + 1
             await conn.execute(
@@ -825,7 +857,7 @@ class CallCoordinator:
             await self._notify(conn, call_id)
         return cursor
 
-    async def _accept_edit_verdict(self, conn: AsyncConnection, call: _Call, content: bytes) -> None:
+    async def _accept_edit_verdict(self, conn: AsyncConnection, call: _Call, token: UUID, content: bytes) -> None:
         if call.control.edit_receipt is not None:
             raise CallError("lease_revoked", 409)
         try:
@@ -838,9 +870,28 @@ class CallCoordinator:
             not isinstance(request, EditRequest)
             or (edit.file, edit.record, edit.prepare) != (request.file, request.record, request.prepare == "true")
             or (build is not None and edit.action != build.input_key)
+            or (edit.handle_lease is not None and (edit.handle_lease != token or build is None))
         ):
             raise CallError("edit_result_mismatch", 422)
-        call.control.edit_receipt = _EditReceipt.model_validate(edit.model_dump())
+        call.control.edit_receipt = _EditReceipt(
+            verdict=edit.verdict,
+            reason=edit.reason,
+            action=edit.action,
+            file=edit.file,
+            record=edit.record,
+            prepare=edit.prepare,
+            statistics=edit.statistics,
+            proof_deps=edit.proof_deps,
+        )
+
+    async def _accept_edit_probes(self, conn: AsyncConnection, call: _Call, content: bytes) -> None:
+        receipt = call.control.edit_receipt
+        if content or receipt is None or receipt.proof_deps is None:
+            raise CallError("edit_result_mismatch", 422)
+        if not call.control.probes_ready:
+            call.control.probes_ready = True
+            await self._save(conn, call)
+            await conn.execute(q.NOTIFY_READY)
 
     @staticmethod
     def _accept_edit_publication(call: _Call, content: bytes) -> None:
@@ -983,6 +1034,8 @@ class CallCoordinator:
             await self._end(conn, call, "failed", "failed")
         else:
             await self._end(conn, call, "done", "off_host" if call.control.off_host else "on_host")
+        if receipt.proof_deps is not None and not call.control.probes_ready:
+            await conn.execute(q.NOTIFY_READY)
 
     async def lost(
         self,
@@ -1011,12 +1064,26 @@ class CallCoordinator:
 
     async def fail_overdue(self, age: timedelta) -> None:
         async with self._engine.connect() as conn:
-            ids = _ids.validate_python((await conn.scalars(q.OVERDUE_PENDING, dict(age=age))).all())
+            ids = _ids.validate_python(
+                (await conn.scalars(q.OVERDUE_PENDING, dict(age=age, probe_age=_probe_wait))).all()
+            )
         for call_id in ids:
             async with self._turns.enter(call_id), self._engine.begin() as conn:
                 call = await self._read(conn, call_id, lock=True)
                 if call is not None and call.state == "running" and call.control.pending:
-                    await self._end(conn, call, "failed", "failed")
+                    await self._expire_pending(conn, call)
+
+    async def _expire_pending(self, conn: AsyncConnection, call: _Call) -> None:
+        if call.control.probe_source is None:
+            await self._end(conn, call, "failed", "failed")
+            return
+        request = await self._request(conn, call)
+        anchor = await self._claim_anchor(conn, call, request)
+        if call.state == "running":
+            detail = (
+                "timed out waiting for edit probe points" if anchor is None else "the edit host did not claim the probe"
+            )
+            await self._end(conn, call, "failed", "unavailable", detail=detail)
 
     @staticmethod
     async def count_work(conn: AsyncConnection, counts: QueueCounts) -> QueueCounts:
@@ -1092,9 +1159,18 @@ class CallCoordinator:
             raise CallError("lease_revoked", 409)
         return call.control.cancel_requested
 
-    async def _end(self, conn: AsyncConnection, call: _Call, state: BatchState, outcome: Outcome | None) -> None:
+    async def _end(
+        self,
+        conn: AsyncConnection,
+        call: _Call,
+        state: BatchState,
+        outcome: Outcome | None,
+        *,
+        detail: str | None = None,
+    ) -> None:
         call.state = state
         call.control.outcome = outcome
+        call.control.detail = detail
         call.control.pending = False
         await self._save(conn, call)
         await conn.execute(q.CARRIER_END, vars(_StateWrite(call.call_id, state, None)))

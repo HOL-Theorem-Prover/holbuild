@@ -1407,13 +1407,13 @@ fun signal_failure_ready path e =
   (print_failure_exception e; ignore (wait_failure_ready (SOME (Time.fromSeconds 5)) path); pause_failure_save ())
   handle OS.SysErr _ => () | IO.Io _ => ()
 
-val pending_edit_failure = ref (NONE : (string * (bool -> unit)) option)
+val pending_edit_failure = ref (NONE : (string * (unit -> unit) * (bool -> unit)) option)
 val edit_failure_open = ref true
 
 fun finish_edit_failure uncaught =
   case !pending_edit_failure of
       NONE => ()
-    | SOME (path, finish) =>
+    | SOME (path, prepared, finish) =>
         let
           val _ = pending_edit_failure := NONE
           fun acknowledge () =
@@ -1421,6 +1421,7 @@ fun finish_edit_failure uncaught =
              HolbuildCheckpointSaveRuntime.write_text_atomically (path ^ ".parents")
                (String.concat (map (fn thy => thy ^ " " ^ Theory.hash thy ^ "\n") (Theory.parents "-")));
              add_hol_phase "holscriptend" (Time.toMilliseconds (Time.now ()));
+             prepared ();
              wait_failure_ready NONE path)
           val accepted = acknowledge () handle e => (finish false; raise e)
         in finish accepted end
@@ -1431,30 +1432,50 @@ fun discard_edit_failure () =
   (edit_failure_open := false;
    case !pending_edit_failure of
        NONE => ()
-     | SOME (_, finish) => (pending_edit_failure := NONE; finish false))
+     | SOME (_, _, finish) => (pending_edit_failure := NONE; finish false))
 
-(* The fork retains the live proof state while the parent renders the failure.
-   EOF on the pipe discards the snapshot. The accepted verdict releases the save. *)
-fun fork_edit_failure save =
-  let val {infd, outfd} = Posix.IO.pipe ()
+(* Prepare handles while the parent renders the failure. EOF discards the
+   retained state. The verdict acknowledgement releases the save. *)
+fun fork_edit_failure path save =
+  let
+    val {infd, outfd} = Posix.IO.pipe ()
+    val preview = if HolbuildProbePoints.enabled () then SOME (Posix.IO.pipe ()) else NONE
+    fun prepare () =
+      case preview of
+          NONE => save
+        | SOME {infd, outfd} =>
+            let
+              val _ = Posix.IO.close infd
+              val (handles, persist) = HolbuildProbePoints.prepare_failure_points save
+              val _ = HolbuildCheckpointSaveRuntime.write_text_atomically (path ^ ".handles") handles
+            in Posix.IO.close outfd; persist end
   in
     case Posix.Process.fork () of
         NONE =>
-          ((Posix.IO.close outfd;
-            if Word8Vector.length (Posix.IO.readVec (infd, 1)) = 0 then ()
-            else (pause_failure_save (); save ());
-            Posix.Process.exit 0w0)
+          ((let
+              val _ = Posix.IO.close outfd
+              val persist = prepare ()
+            in
+              if Word8Vector.length (Posix.IO.readVec (infd, 1)) = 0 then ()
+              else (pause_failure_save (); persist ());
+              Posix.Process.exit 0w0
+            end)
            handle _ => Posix.Process.exit 0w1)
       | SOME pid =>
-          (Posix.IO.close infd;
-           Posix.IO.setfd (outfd, Posix.IO.FD.cloexec);
-           fn accepted =>
-             (if accepted then ignore (Posix.IO.writeVec (outfd, Word8VectorSlice.full (Byte.stringToBytes "1")))
-              else ();
-              Posix.IO.close outfd;
-              case Posix.Process.waitpid (Posix.Process.W_CHILD pid, []) of
-                  (_, Posix.Process.W_EXITED) => ()
-                | _ => raise Fail "could not save the failed step"))
+          let
+            val _ = Posix.IO.close infd
+            val _ = Posix.IO.setfd (outfd, Posix.IO.FD.cloexec)
+            val readfd = Option.map (fn {infd, outfd} => (Posix.IO.close outfd; infd)) preview
+            fun prepared () = Option.app (fn fd => ignore (Posix.IO.readVec (fd, 1))) readfd
+            fun finish accepted =
+              (Option.app Posix.IO.close readfd;
+               if accepted then ignore (Posix.IO.writeVec (outfd, Word8VectorSlice.full (Byte.stringToBytes "1")))
+               else ();
+               Posix.IO.close outfd;
+               case Posix.Process.waitpid (Posix.Process.W_CHILD pid, []) of
+                   (_, Posix.Process.W_EXITED) => ()
+                 | _ => raise Fail "could not save the failed step")
+          in (prepared, finish) end
   end
 
 fun save_edit_failure e save =
@@ -1464,12 +1485,14 @@ fun save_edit_failure e save =
         if not (!edit_failure_open) orelse not (reportable_failure e) orelse isSome (!pending_edit_failure) then ()
         else
           let
-            val finish =
-              if !theorem_epoch_ref = !theory_epoch_ref andalso not (QUse.hadError ())
-              then (case save of SOME run => fork_edit_failure run | NONE => fn _ => ())
-              else fn _ => ()
+            val (prepared, finish) =
+              case save of
+                  SOME run =>
+                    if !theorem_epoch_ref = !theory_epoch_ref andalso not (QUse.hadError ())
+                    then fork_edit_failure path run else (fn () => (), fn _ => ())
+                | NONE => (fn () => (), fn _ => ())
           in
-            pending_edit_failure := SOME (path, finish);
+            pending_edit_failure := SOME (path, prepared, finish);
             OS.Process.atExit (fn () => finish_edit_failure NONE)
           end
 

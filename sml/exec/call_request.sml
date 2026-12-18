@@ -198,10 +198,11 @@ fun parse text =
             (fn key => key = "location" orelse List.exists (fn x => x = key) file_fields) lines
           val field_names = ["handle", "file", "deps", "entry", "arguments",
                              "cores", "limits", "wall", "invocation", "location", "action", "attempt",
-                             "checked-file", "checked-deps", "placeholders", "statement"] @ file_fields
+                             "checked-file", "checked-deps", "placeholders", "statement", "checkout"] @ file_fields
           val _ = Option.app (fn (key, _) => raise Error ("unknown call field: " ^ key))
             (List.find (fn (key, _) => not (List.exists (fn name => key = name) field_names)) fields)
           val field = required fields
+          val _ = Option.app (ignore o hash) (optional fields "checkout")
           fun entries key = List.mapPartial
             (fn (name, value) =>
               if key = name then SOME (blob false value)

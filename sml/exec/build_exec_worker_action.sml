@@ -123,6 +123,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     val edit_answered = ref false
     val edit_verdict = ref (NONE : (Actions.verdict_event * Time.time) option)
     val edit_passed_at = ref NONE
+    val store_edit_spec = ref (fn () => ())
     val publish_edit_spec = ref (fn () => ())
     val outputs = ref (NONE : string option)
     val first_changed = ref 0
@@ -828,6 +829,16 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             val rows = getOpt (Option.map (#executions o #1) (!edit_verdict), "")
             val counts = length (String.tokens (fn c => c = #"\n") rows)
             val log = getOpt (Option.map (#log o #1) (!edit_verdict), build_log ())
+            val evidence =
+              if verdict <> "failed" then []
+              else
+                let
+                  val handles = getOpt (Option.map (#handles o #1) (!edit_verdict), [])
+                  fun quote row = "\"" ^ Json.json_escape row ^ "\""
+                in
+                  ["\"handles\":[" ^ String.concatWith "," (map quote handles) ^ "]",
+                   Json.json_string_field "goal_log" (HolbuildTheoryDiagnostics.failed_goal_log log)]
+                end
             val view = Diagnostics.hol_log_phases true log (#started (observed_child ()))
                          (Option.map #ended (#outcome (observed_child ())))
             val display = Diagnostics.merge_phases (!phases @ view @ !Actions.resume_steps)
@@ -844,13 +855,13 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                 Json.json_string_field "file" (#file request),
                 Json.json_string_field "record" (#record request),
                 Json.json_bool_field "prepare" (#prepare request),
-                Json.json_string_field "detail" detail,
+                Json.json_string_field "detail" (Diagnostics.result_detail detail),
                 Json.json_string_field "execution_rows" rows,
                 Json.json_object_field "statistics"
                   [Json.json_object_field "phases_ms"
                      (map (fn (name, ms) => "\"" ^ name ^ "\":" ^ LargeInt.toString (LargeInt.max (0, ms))) timings),
                    Json.json_int_field "executions" counts]] @
-                Json.json_optional_string_field "reason" (Option.map Edit.reason decline) @
+                evidence @ Json.json_optional_string_field "reason" (Option.map Edit.reason decline) @
                 Json.json_optional_string_field "action" (if !input_key = "" then NONE else SOME (!input_key))) ^ "}"
 
           in
@@ -966,20 +977,22 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val _ = Option.app (fn ({emit, ...} : Edit.observer) =>
           let
             val hash = HolbuildHash.string_sha256 spec_text
-            fun publish () =
+            fun with_spec use =
               let
                 val file = HolbuildTempPath.temporary "edit-spec"
-                fun put () =
-                  (Base.write_text file spec_text;
-                   case HolbuildRemoteCache.required (fn () =>
-                          HolbuildRemoteCache.publish_hashed_blob remote {hash = hash, src = file}) of
-                       HolbuildCacheBackend.Published => ()
-                     | HolbuildCacheBackend.AlreadyPresent => ()
-                     | _ => raise Inputs.ActionFailed (Inputs.PublishFailure, "could not store the edited action spec"))
-              in (put () before Base.remove_file file) handle e => (Base.remove_file file; raise e) end
+                fun place () = (Base.write_text file spec_text; use {hash = hash, src = file})
+              in (place () before Base.remove_file file) handle e => (Base.remove_file file; raise e) end
+            fun require result =
+              case result of
+                  HolbuildCacheBackend.Published => ()
+                | HolbuildCacheBackend.AlreadyPresent => ()
+                | _ => raise Inputs.ActionFailed (Inputs.PublishFailure, "could not store the edited action spec")
+            fun publish () = with_spec (fn blob =>
+              require (HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.publish_hashed_blob remote blob)))
           in
             emit "edit-build" ("{" ^ String.concatWith ","
               [Json.json_string_field "input_key" (#input_key spec), Json.json_string_field "spec_sha256" hash] ^ "}");
+            store_edit_spec := (fn () => with_spec (require o HolbuildCache.publish_blob cache));
             publish_edit_spec := publish
           end) edit
         (* Names the build log, so only once the names are known safe. *)
@@ -1954,9 +1967,27 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                        handle e => Base.warn ("could not retain checked states: " ^ General.exnMessage e))
               in
                 Checkpoints.lease_store_family store family;
-                (HolbuildRemoteCallState.publish remote tc
-                    {store = store, family = family, handles = handles, stop = check_cancelled}
-                 handle e => (Checkpoints.release_store_family store family; raise e));
+                (let
+                   val points = {store = store, family = family, handles = handles, stop = check_cancelled}
+                   fun report_ready emit offered =
+                     if null offered then ()
+                     else if offered <> handles then Base.warn "the saved edit probe points differ from the verdict"
+                     else
+                       (((!store_edit_spec) (); emit "edit-probes-ready" "")
+                        handle Thread.Interrupt => raise Thread.Interrupt
+                             | e => (check_cancelled ();
+                                     Base.warn ("could not ready edit probe points: " ^ General.exnMessage e)))
+                   fun publish_spec () =
+                     ((!publish_edit_spec) ()
+                      handle Inputs.ActionFailed (_, msg) => Base.warn msg
+                           | HolbuildRemoteCache.Unavailable msg => Base.warn msg)
+                 in
+                   (case (edit, !edit_verdict) of
+                        (SOME {emit, ...}, SOME (({failure = SOME _, handles = offered, ...}, _))) =>
+                          (report_ready emit offered; if null offered then () else publish_spec ())
+                      | _ => ());
+                   HolbuildRemoteCallState.publish remote tc points
+                 end handle e => (Checkpoints.release_store_family store family; raise e));
                 pending_checked := (fn accepted =>
                   (finish accepted before Checkpoints.release_store_family store family)
                   handle e => (Checkpoints.release_store_family store family; raise e))

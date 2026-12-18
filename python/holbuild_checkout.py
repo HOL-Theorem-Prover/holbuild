@@ -17,6 +17,7 @@ from uuid import UUID
 __all__ = [
     "CheckoutRecord",
     "EditCheckResult",
+    "checkout_identity",
     "edit_check_request",
     "validate_edit_check_result",
     "ProofExecutionOutcome",
@@ -525,6 +526,12 @@ class EditCheckResult:
         return _proof_executions(self.execution_rows)
 
 
+def checkout_identity(checkout_root: Path) -> str:
+    return hashlib.sha256(
+        os.fsencode(f"host={os.uname().nodename}\nroot={checkout_root.resolve(strict=True)}\n")
+    ).hexdigest()
+
+
 def edit_check_request(
     record: CheckoutRecord,
     *,
@@ -537,18 +544,13 @@ def edit_check_request(
     host: str | None = None,
 ) -> bytes:
     """Encode an edit check for POST /v1/calls on the caller's connection."""
-    checkout = hashlib.sha256(
-        os.fsencode(
-            f"host={os.uname().nodename}\nroot={checkout_root.resolve(strict=True)}\n"
-        )
-    ).hexdigest()
     fields = [
         "holbuild-edit-check-v1",
         f"invocation={invocation}",
         f"theory={record.theory}",
         f"action={action}",
         f"attempt={attempt}",
-        f"checkout={checkout}",
+        f"checkout={checkout_identity(checkout_root)}",
         f"record={record.identity}",
         f"file={hashlib.sha256(source).hexdigest()}",
         f"source={source.hex()}",

@@ -4,6 +4,7 @@ structure HolbuildTheoryDiagnostics : sig
     {source_name: string, statement_source_matches: unit -> bool} -> string -> string option
   val column_number_at: string -> int -> int
   val find_failed_declaration_start: string list -> int option
+  val failed_goal_log: string -> string
   val has_child_parse_error: string -> string -> bool
   val line_number_at: string -> int -> int
   val open_termination_start: string list -> int option
@@ -772,6 +773,39 @@ val failed_fragment_prefix = "holbuild goal state at failed fragment: "
 val failed_fragment_end_prefix = "holbuild failed fragment end: "
 val failed_fragment_span_prefix = "holbuild failed fragment span: "
 val plan_position_prefix = "holbuild plan position: "
+
+fun failed_goal_log path =
+  let
+    val in_stream = TextIO.openIn path
+    fun through last acc =
+      case TextIO.inputLine in_stream of
+          NONE => acc
+        | SOME line => if last line then line :: acc else through last (line :: acc)
+    fun rest acc =
+      case TextIO.inputLine in_stream of
+          SOME line =>
+            if String.isPrefix "holbuild failed tactic top input goal omitted: " line then rest (line :: acc)
+            else if line = "holbuild all failed tactic input goals:\n" then
+              through (fn line => line = "holbuild end all failed tactic input goals\n") (line :: acc)
+            else acc
+        | NONE => acc
+    fun seek prefix =
+      case TextIO.inputLine in_stream of
+          SOME line => if String.isPrefix prefix line then SOME line else seek prefix
+        | NONE => NONE
+    fun report header =
+      let
+        val headers = through (String.isPrefix remaining_goals_marker) [header]
+      in
+        case seek (goal_state_start_marker ^ "\n") of
+            SOME line => rest (through (fn line => line = goal_state_end_marker ^ "\n") (line :: headers))
+          | NONE => headers
+      end
+  in
+    (String.concat (rev (Option.getOpt (Option.map report (seek failed_fragment_prefix), [])))
+     before TextIO.closeIn in_stream)
+    handle e => ((TextIO.closeIn in_stream handle IO.Io _ => ()); raise e)
+  end
 
 fun skip_line_break text offset =
   if offset < size text andalso String.sub(text, offset) = #"\n" then offset + 1

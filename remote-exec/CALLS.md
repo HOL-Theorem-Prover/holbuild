@@ -24,7 +24,9 @@ per line.
 - `handle` is the complete `holbuild probe-point` line from a marked check.
   The handle includes `lease`, the fleet attempt UUID used for routing.
   Supply `file` and `deps` separately with the checked source digest and
-  dependency identity the caller expects.
+  dependency identity the caller expects. For a handle from a failed edit
+  verdict, supply `checkout`, the caller's checkout digest as used in the edit
+  request. This also applies to a location call anchored on that verdict.
 - A handle with a generation opens that exact state or returns `unavailable`.
   An unsaved handle with an empty generation requests a replay at its visit.
 - To address a location directly, supply `location` as
@@ -115,8 +117,20 @@ ends it as cancelled. Both drain results already emitted by the child.
 
 ## Edit-check publication
 
-An edit check streams an `edit-result` frame with its verdict. After a
-`passed` verdict, the same HOL run finishes the ordinary build and the
+An edit check streams an `edit-result` frame with its verdict. A
+`failed` verdict supplies `handles`, the ordinary marked probe-point lines,
+and `goal_log`, the ordinary goal report including its header and all rendered
+goals. An empty list or string denotes absent handles or goal output. Older
+workers omit these fields. The verdict anchors calls to its revision and
+checkout as soon as the frame arrives. The coordinator holds those calls
+until the edited spec and probe points are installed in the edit host's
+cache, then offers them there while the worker publishes the remote copies.
+The pending deadline is 60 seconds. A local installation failure
+returns HTTP 409 with `probe_publication_failed` on submission, or an
+`unavailable` tail with optional `detail` for a queued call. A newer edit
+verdict in the same checkout and theory makes the handles stale.
+
+After a `passed` verdict, the same HOL run finishes the ordinary build and the
 worker streams an `edit-publication` frame. Its JSON content has an
 `action` with the ordinary input key and one of these statuses.
 

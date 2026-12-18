@@ -11,6 +11,8 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from hashlib import sha256
+from pathlib import Path
 
 from remote_exec.cache import blob_key, cache_nodes, preferred_identities, ranked_nodes
 from remote_exec.formats import SHA256, InlineBlob
@@ -34,6 +36,14 @@ PROXY_ENV = ("http_proxy", "https_proxy", "all_proxy", "no_proxy")  # in either 
 _PREPARE_POLL_SECONDS = 0.1
 _CHECKED_SANDBOX: set[tuple[str, str]] = set()
 ONE_NODE_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0, 15.0, 15.0, 15.0, 15.0, 15.0)
+
+
+def _local_spec(cache: str, digest: str) -> bytes | None:
+    try:
+        spec = (Path(cache) / "blobs" / digest).read_bytes()
+    except OSError:
+        return None
+    return spec if sha256(spec).hexdigest() == digest else None
 
 
 class Unreleased(Exception):
@@ -180,9 +190,13 @@ class Releases:
             except BlockingIOError:
                 self._wait(_PREPARE_POLL_SECONDS)
 
-    def read_spec(self, spec_sha256: str, inline: Sequence[InlineBlob] = ()) -> SpecHead:
-        """Take the spec from the claim's verified inline files, else from the remote cache."""
+    def read_spec(
+        self, spec_sha256: str, inline: Sequence[InlineBlob] = (), *, local_cache: str | None = None
+    ) -> SpecHead:
+        """Take the spec from verified inline files, the same-host cache, or the remote cache."""
         spec = next((bytes.fromhex(blob.hex) for blob in inline if blob.sha256 == spec_sha256), None)
+        if spec is None and local_cache is not None:
+            spec = _local_spec(local_cache, spec_sha256)
         # Older clients write to /cas/; since 0.15.0 they write compressed specs to /ac/.
         if spec is None:
             spec = self._fetch_spec(spec_sha256, f"cas/{spec_sha256}", spec_sha256)

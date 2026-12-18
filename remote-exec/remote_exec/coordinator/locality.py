@@ -80,3 +80,7 @@ class LocalityIndex:
 
 def theory_key(theory: str, checkout: str | None) -> str:
     return theory if checkout is None else f"{theory} {checkout}"
+
+
+def edit_key(theory: str, checkout: str) -> str:
+    return f"edit {theory_key(theory, checkout)}"

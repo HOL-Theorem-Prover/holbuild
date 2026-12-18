@@ -7,7 +7,7 @@ from hashlib import sha256
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import Base64Encoder, BaseModel, EncodedBytes, Field, model_validator
+from pydantic import Base64Encoder, BaseModel, EncodedBytes, Field, PrivateAttr, model_validator
 
 from remote_exec.call_work import EditDecline, FinishOutcome, FrameKind
 from remote_exec.formats import MAX_PG_INT, SHA256, RunOutput, TheoryOutputs
@@ -130,6 +130,7 @@ class _Fields(BaseModel):
     deps: Digest
     entry: Annotated[str, Field(pattern=r"^(?:[A-Za-z][A-Za-z0-9_']*\.)+[A-Za-z][A-Za-z0-9_']*$")]
     arguments: Digest
+    checkout: Digest | None = None
     cores: _Natural = 1
     wall: _Natural | None = None
     producers: list[_ProducerFile]
@@ -182,6 +183,7 @@ class CallRequest(BaseModel):
     deps: Digest
     text: str
     wall_s: _Natural | None
+    checkout: Digest | None
     producers: list[_ProducerFile]
 
     def producer_inputs(self) -> list[RunOutput]:
@@ -192,6 +194,15 @@ class CallRequest(BaseModel):
         for producer, digest in zip(self.producers, hashes, strict=True):
             lines[producer.line] = f"{producer.kind}={digest} {producer.name}"
         return "\n".join(lines) + "\n"
+
+    def worker_text(self) -> str:
+        if self.checkout is None:
+            return self.text
+        return "\n".join(line for line in self.text.split("\n") if not line.startswith("checkout="))
+
+    @property
+    def attempt(self) -> UUID:
+        return self.identity.attempt
 
     def validate_identity(self) -> None:
         if not self.identity.matches(self.source, self.deps):
@@ -211,6 +222,7 @@ class CallRequest(BaseModel):
                 deps=fields.deps,
                 text=text,
                 wall_s=fields.wall,
+                checkout=fields.checkout,
                 producers=fields.producers,
             )
         except ValueError as error:
@@ -256,6 +268,9 @@ class EditRequest(_EditFields):
     def producer_inputs(self) -> list[RunOutput]:
         return []
 
+    def worker_text(self) -> str:
+        return self.text
+
 
 class EditStatistics(BaseModel):
     phases_ms: dict[str, Annotated[int, Field(ge=0)]]
@@ -272,6 +287,17 @@ class EditResult(BaseModel):
     detail: str
     execution_rows: str
     statistics: EditStatistics
+    handles: list[str] | None = None
+    goal_log: str | None = None
+    _point: _Identity | None = PrivateAttr(default=None)
+
+    @property
+    def proof_deps(self) -> str | None:
+        return None if self._point is None else self._point.deps
+
+    @property
+    def handle_lease(self) -> UUID | None:
+        return None if self._point is None else self._point.attempt
 
     @model_validator(mode="after")
     def decision(self) -> "EditResult":
@@ -280,7 +306,22 @@ class EditResult(BaseModel):
                 raise ValueError("a declined edit check requires a reason")
         elif self.action is None or self.reason is not None:
             raise ValueError("an edit verdict requires its action key")
+        self._validate_evidence()
         return self
+
+    def _validate_evidence(self) -> None:
+        if self.verdict != "failed" and (self.handles is not None or self.goal_log is not None):
+            raise ValueError("only a failed edit verdict carries probe evidence")
+        for line in self.handles or ():
+            try:
+                handle = _Handle.parse(line)
+            except CallError as error:
+                raise ValueError("invalid failed edit handle") from error
+            if not handle.matches(self.file, handle.deps) or handle.action != self.action:
+                raise ValueError("failed edit handle does not match the verdict")
+            if self._point is not None and (handle.deps, handle.attempt) != (self._point.deps, self._point.attempt):
+                raise ValueError("failed edit handles disagree on dependencies or lease")
+            self._point = handle
 
 
 class EditBuild(BaseModel):
@@ -357,6 +398,7 @@ class CallTail(CursorAck):
     ready_at: datetime | None = None
     saver_hold_end_at: datetime | None = None
     phase_ms: CallPhaseMilliseconds | None = None
+    detail: str | None = None
 
 
 class Collected(CursorAck):

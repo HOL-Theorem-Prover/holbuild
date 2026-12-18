@@ -229,7 +229,7 @@ def _serve(
                         if accepted:
                             pending.track(process)
                         bridge.answer(accepted)
-            case "edit-build":
+            case "edit-build" | "edit-probes-ready":
                 # A refused reservation lets the driver emit a typed decline.
                 bridge.answer(attempt.append(frame.tag, frame.body, tick))
             case "candidate" | "checked" | "saved" | "replay-us" | "refused" | "edit-result" | "edit-publication":
@@ -261,7 +261,10 @@ def _drive(
     check_preparing()
     previous_source = attempt.claim.previous_source
     with phases.timed("release"):
-        head = releases.read_spec(attempt.claim.source_spec_sha256)
+        head = releases.read_spec(
+            attempt.claim.source_spec_sha256,
+            local_cache=os.environ.get("HOLBUILD_CACHE") if attempt.claim.local_spec else None,
+        )
         check_preparing()
         minimum = _FIRST_CALL_DRIVER_RELEASE if previous_source is None else _FIRST_EDIT_DRIVER_RELEASE
         if RELEASE.fullmatch(head.version) and tuple(map(int, head.version.split("."))) < minimum:
