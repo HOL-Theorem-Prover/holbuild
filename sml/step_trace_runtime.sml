@@ -54,11 +54,11 @@ fun sample NONE run = run ()
       val (allocated, thread_cpu) = valOf counters
       val wall_start = Timer.startRealTimer ()
       val cpu_start = thread_cpu ()
-      val inference_start = Count.total ()
+      val inference_start = #total (Count.thm_count ())
       val words_start = allocated ()
       val result = run ()
       val words = allocated () - words_start
-      val inferences = Count.total () - inference_start
+      val inferences = #total (Count.thm_count ()) - inference_start
       val cpu = thread_cpu () - cpu_start
       val wall = Time.toNanoseconds (Timer.checkRealTimer wall_start)
       val _ = reading := SOME {wall = wall, cpu = cpu, words = words, inferences = inferences}
