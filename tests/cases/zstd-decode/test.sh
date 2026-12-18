@@ -47,6 +47,7 @@ use "tests/lib/cache-primitives.sml";
 use "sml/core/process_group.sml";
 use "sml/core/file_util.sml";
 use "sml/core/offline.sml";
+use "sml/core/cache_request_stats.sml";
 use "sml/core/http.sml";
 use "sml/core/zstd.sml";
 fun read_binary path =

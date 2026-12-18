@@ -7,6 +7,7 @@ local
   structure Path = OS.Path
   structure Base = HolbuildBuildExecBase
   structure Storage = HolbuildBuildExecCheckpointStorage
+  structure Stats = HolbuildCacheRequestStats
 in
 
 datatype hol_context = HolState of string
@@ -876,9 +877,10 @@ fun copy_remote_cache_entry_with preferred fits usable root remote key =
                if HolbuildRemoteCache.reads_revalidate () orelse
                   not (String.isPrefix "source cache blob missing: " message) then raise e
                else
-                 case HolbuildRemoteCache.revalidating lookup of
-                     SOME fresh => copy_manifest fresh
-                   | NONE => raise e)
+                 Stats.retry (fn () =>
+                   case HolbuildRemoteCache.revalidating lookup of
+                       SOME fresh => copy_manifest fresh
+                     | NONE => raise e))
   in
     if remote_entry_expected key then HolbuildRemoteCache.required copy else copy ()
   end
@@ -1261,7 +1263,7 @@ fun install_cache_entry {theory_blob, sml_text, object, refresh} input_key subje
     val _ = theory_blob sig_hash sig_path
     val _ = object sig_path
   in
-    Base.write_text sml_path text;
+    Stats.timed Stats.Place (fn () => Base.write_text sml_path text);
     object sml_path;
     (case trace_hash of
          NONE => ()

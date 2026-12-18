@@ -111,7 +111,8 @@ local
       {target = required "--target" (!target), key = key, plan_file = !plan_file, control_fd = !control_fd, late = rev (!late),
        tool_cache = Option.map HolbuildProject.absolute_from_cwd (!tool_cache), scratch = scratch,
        session_checkpoints = Option.map HolbuildProject.absolute_from_cwd (!session_checkpoints),
-       checkpoint_target = !checkpoint_target orelse List.exists (fn flag => flag = "--probes-may-follow") flags,
+       checkpoint_target = !checkpoint_target orelse isSome (!session_checkpoints) orelse
+                           List.exists (fn flag => flag = "--probes-may-follow") flags,
        flags = flags, operation = operation}
     end
 
@@ -258,7 +259,8 @@ local
       val observation = ref (ref Cache.unstarted_child)
       fun observe value = observation := value
       val notified = ref false
-      val verdict_sent = ref false
+      datatype verdict_state = AwaitingVerdict | PassingVerdict | FailingVerdict of Failure.action_failure
+      val verdict = ref AwaitingVerdict
       val event_lock = Mutex.mutex ()
       fun locked f =
         (Mutex.lock event_lock;
@@ -357,7 +359,7 @@ local
              Wire.field "resume_kind" (Wire.nullable Wire.string resumed),
              Wire.field "timings" (Wire.object
                (map (fn (name, value) => Wire.field name (LargeInt.toString value)) timings))];
-          verdict_sent := true
+          verdict := (case failed of NONE => PassingVerdict | SOME cause => FailingVerdict cause)
         end
       fun recorded_verdict failure detail =
         let
@@ -584,7 +586,7 @@ local
           val finish_aux = aux (!deps_restored) theory_deps (#loads action)
           val checkpoints = LocalBuild.action_checkpoints tc policy checkpoint_root action source
           val declaration_ends = map #2 (#spans (#declarations checkpoints))
-          val checked = marked orelse isSome edit_base
+          val checked = Proof.checked_evidence_enabled policy orelse isSome edit_base
           (* A dependency heap precedes all script effects, including extra outputs. *)
           val shared_preload =
             not (pipelined orelse forced orelse check_only orelse Proof.trace_steps policy orelse
@@ -608,7 +610,9 @@ local
             if session then worker_key
             else if checked andalso isSome deps_output_key then SOME (input_key (Shared.shared_heap_key tc root action))
             else NONE
-          val checkout = if session then NONE else SOME ("run-theory:" ^ root)
+          val checkout =
+            if session then (if marked then NONE else SOME "session-edit")
+            else SOME ("run-theory:" ^ root)
           val identity = {package = #package action, relative_path = #relative_path action}
           val preload_key = if shared_preload then worker_key else NONE
           val saves = Proof.checkpoint_saves_enabled policy
@@ -619,7 +623,7 @@ local
             handle IO.Io _ => () | OS.SysErr _ => ()
                  | Base.Error msg => Base.warn msg
                  | HolbuildFileLock.Error msg => Base.warn msg
-          fun record {publishable, context_paths, resumed_chain, declaration_path, handles, resume_before,
+          fun record {publishable, context_paths, resumed_chain, declaration_path, handles, continuations, resume_before,
                       source_hash, saves_before_contexts = _} =
             if not publishable then ()
             else Option.app (fn deps_key =>
@@ -628,7 +632,7 @@ local
                 val family = Actions.probe_family (#deps_key action) source_hash
                 val evidence = Checked.read_evidence declaration_path
                 val points = Checked.read_points store family
-                  {action = action, deps_output_key = deps_key, handles = handles}
+                  {action = action, deps_output_key = deps_key, handles = handles, continuations = continuations}
                 val parents = Checked.recorded_parents evidence points
               in
                 if parents_match (if !deps_restored then NONE else cached) parents
@@ -647,7 +651,8 @@ local
                    | Base.Error msg => Base.warn ("could not retain checked states: " ^ msg)
                    | HolbuildFileLock.Error msg => Base.warn ("could not retain checked states: " ^ msg))
               deps_output_key
-          val observer = if marked then SOME record else NONE
+          val observer =
+            if marked orelse (session andalso Proof.checkpoint_enabled policy andalso saves) then SOME record else NONE
           val export_start = ref NONE
           fun written name = Storage.file_exists (Base.staged_extra_output_path stage name)
           (* A script that exits cleanly without a declared output fails the same way on every retry. *)
@@ -682,20 +687,31 @@ local
                 then () else need_dependencies ()
               val _ = if passed then prepare_export parents else ()
             in Deps.refresh view; verified := true end
-          fun proved ({log, handles, executions, failure, ...} : Actions.verdict_event) =
-             case failure of
-                 SOME _ => ()
-               | NONE =>
-                   (check (); loaded heap_key;
-                    send_verdict (observed_phases true log) handles
-                      (proof_time (String.tokens (fn c => c = #"\n") executions)) NONE "";
-                    export_start := SOME (Time.now ()))
+          fun proved ({log, handles, executions, parents, failure} : Actions.verdict_event) =
+            if marked andalso isSome failure then ()
+            else let
+              val _ = check ()
+              val _ = if !verified orelse parents_match NONE parents then ()
+                      else missing key ("parent outputs changed for " ^ target)
+              val _ = loaded heap_key
+              val (failed, detail) =
+                case failure of
+                    NONE => (NONE, "")
+                  | SOME detail =>
+                      let val (cause, msg) = Diagnostics.classify_run_failure_with_status (true, NONE) root log [] detail
+                      in (SOME cause, msg) end
+            in
+              send_verdict (observed_phases true log) handles
+                (proof_time (String.tokens (fn c => c = #"\n") executions)) failed detail;
+              if isSome failed then () else export_start := SOME (Time.now ())
+            end
           fun execute resume =
             let
               fun run directory selected = with_marker marker (fn () => loaded heap_key) (fn marker_check =>
                 LocalBuild.run_theory_action_checkpoints (fn () => (marker_check (); check ()))
                   require_restored observe observer
-                  (SOME {edit = false, report_parents = isSome cached, report = proved,
+                  (SOME {edit = session andalso not marked,
+                         report_parents = isSome cached orelse (session andalso not marked), report = proved,
                          validate = Option.map validate cached}) NONE NONE false policy
                   tc root directory context resume action {original_source = source, script_source = source} selected)
               fun restore key directory selected =
@@ -988,7 +1004,7 @@ local
               let
                 fun fallback e =
                   (check ();
-                   if !verdict_sent then raise e
+                   if !verdict <> AwaitingVerdict then raise e
                    else if List.exists is_late theory_deps then
                      raise LocalBuild.AheadAbandoned ("speculative run failed: " ^ Schedule.build_error_message e)
                    else plain_build NONE)
@@ -1006,7 +1022,7 @@ local
           val _ =
             if check_only then ()
             else Actions.write_metadata false policy built_timeout project plan keys key toolchain_key node
-          val _ = if !verdict_sent then () else recorded_verdict NONE ""
+          val _ = if !verdict <> AwaitingVerdict then () else recorded_verdict NONE ""
           val _ = Option.app (send "outputs") outputs
         in
           0
@@ -1025,7 +1041,7 @@ local
                   let val (failure, detail) =
                         Diagnostics.classify_run_failure (Option.map #status outcome) root log [] detail
                   in
-                    if !verdict_sent andalso failure = Failure.ProofFailure then (Failure.PublishFailure, detail)
+                    if !verdict = PassingVerdict andalso failure = Failure.ProofFailure then (Failure.PublishFailure, detail)
                     else (failure, detail)
                   end
                 else Diagnostics.classify_run_failure_with_logs (false, NONE) root [] [] detail
@@ -1038,11 +1054,12 @@ local
           | Control.Closed => (send "abandoned" [Status.json_string_field "why" "control fd closed"]; 3)
           | LocalBuild.AheadAbandoned why => (send "abandoned" [Status.json_string_field "why" why]; 3)
           | e =>
-          let val (failure, detail) = classify e
+          let val (classified, detail) = classify e
+              val failure = case !verdict of FailingVerdict cause => cause | _ => classified
               val code = Failure.failure_exit_code failure
               val missing = case failure of Failure.InputMissing keys => keys | _ => []
           in
-            if not (!verdict_sent) andalso (code = 1 orelse code = 2) then recorded_verdict (SOME failure) detail else ();
+            if !verdict = AwaitingVerdict andalso (code = 1 orelse code = 2) then recorded_verdict (SOME failure) detail else ();
             failed emit (kind failure) detail missing (!Diagnostics.memory_cause);
             code
           end

@@ -913,6 +913,116 @@ assert error["resume_kind"] == "deps" and error["timings"]["rstdepskb"] > 0, err
 assert heap.stat().st_ino == heap_stat.st_ino and heap.stat().st_mtime_ns == heap_stat.st_mtime_ns
 assert list(worker_cache.glob("checkpoint-store/probe-deps-*/deps_loaded.save")) == [heap]
 
+objects = second_root / ".holbuild/obj"
+hol_objects = second_root / ".holbuild/packages/hol/obj"
+parent_extra = second_root / "src/parent.txt"
+
+def remove_dependency_outputs():
+    for directory in (objects, hol_objects):
+        if directory.is_dir():
+            shutil.rmtree(directory)
+    parent_extra.unlink(missing_ok=True)
+
+def assert_no_dependency_outputs():
+    for directory in (objects, hol_objects):
+        assert not list(directory.rglob("*.dat")) and not list(directory.rglob("*.uo"))
+    assert not parent_extra.exists()
+
+# Unmarked session checks retain a private failed prefix even on their first run.
+edit_session = temp / "unmarked-edits"
+save_pause = temp / "unmarked-save-pause"
+save_pause.mkdir()
+edit_env = {**os.environ, "HOLBUILD_TEST_FAILED_PREFIX_SAVE_PAUSE": str(save_pause)}
+edit_source = session_source.replace("ACCEPT_TAC parent_true", "cheat").replace(
+    "conj_tac >- simp[] >- cheat", 'conj_tac >> FAIL_TAC "seed"')
+previous_sha = None
+for steps, failing in (('FAIL_TAC "seed"', True),
+                       ('TRY (FAIL_TAC "one") >> FAIL_TAC "first edit"', True),
+                       ('TRY (FAIL_TAC "one") >> TRY (FAIL_TAC "two") >> FAIL_TAC "second edit"', True),
+                       ('TRY (FAIL_TAC "one") >> TRY (FAIL_TAC "two") >> simp[]', False)):
+    second_script.write_text(edit_source.replace('FAIL_TAC "seed"', steps))
+    source_sha = hashlib.sha256(second_script.read_bytes()).hexdigest()
+    target_key = session_plan(second_root, second_cache, mark=False)
+    index_files = list(edit_session.glob("checkpoint-store/checked-index.lease/*/current"))
+    previous_index = index_files[0].read_bytes() if index_files else None
+    (save_pause / "reached").unlink(missing_ok=True)
+    (save_pause / "release").unlink(missing_ok=True)
+    command = [bin_path, "--cache-dir", str(second_cache), "run-theory", "--holdir", str(second_holdir),
+               "--target", "SessionTheory", "--input-key", target_key, "--event-fd", "1",
+               "--session-checkpoints", str(edit_session)]
+    if previous_sha is not None:
+        command.extend(("--edit-base-sha", previous_sha))
+        if failing:
+            remove_dependency_outputs()
+
+    def release_save(event, send):
+        if event["type"] == "module_need":
+            send("module_ready", key=event["key"], found=False)
+        if event["type"] != "verdict":
+            return
+        assert event["probe_points"] == [] and event["ok"] != failing, event
+        if failing:
+            assert event["failure"] == "proof", event
+            while not (save_pause / "reached").exists():
+                time.sleep(0.01)
+            current = list(edit_session.glob("checkpoint-store/checked-index.lease/*/current"))
+            assert (current[0].read_bytes() if current else None) == previous_index
+            (save_pause / "release").touch()
+
+    try:
+        code, events, log = streamed("SessionTheory", target_key, command=command, cwd=second_root,
+                                     env=edit_env, react=release_save)
+    finally:
+        (save_pause / "release").touch()
+    verdicts = [event for event in events if event["type"] == "verdict"]
+    assert len(verdicts) == 1, (code, events, log)
+    verdict = verdicts[0]
+    if previous_sha is not None:
+        assert verdict["resume_kind"] == "failed_prefix" and verdict["timings"]["resfpn"] == 1, events
+        assert verdict["timings"].get("holrewoundn", 0) == 0, events
+    if failing:
+        if previous_sha is not None:
+            assert_no_dependency_outputs()
+        assert code == 1 and events[-1]["type"] == "failed", (events, log)
+        assert events[-1]["kind"] == verdict["failure"] == "proof", events
+    else:
+        assert code == 0 and events[-1]["type"] == "outputs", (events, log)
+    index, = edit_session.glob("checkpoint-store/checked-index.lease/*/current")
+    assert f"source={source_sha}\n" in index.read_text(), index.read_text()
+    generations = list(edit_session.glob("checkpoint-store/*/*.gen"))
+    assert generations and all("continuation=true\n" in gen.read_text() for gen in generations)
+    assert not list(edit_session.rglob("handles")) and "holbuild probe-point\t" not in log, log
+    previous_sha = source_sha
+
+# Simulate a resume-rejection diagnostic in the child, then succeed on replay.
+retry_session = temp / "rejected-resume"
+retry_marker = temp / "retried-prefix"
+retry_source = edit_source.replace('Theorem first:', f"""
+val replayed = OS.FileSys.access ("{retry_marker}", []);
+val () = TextIO.closeOut (TextIO.openOut "{retry_marker}");
+Theorem first:""")
+second_script.write_text(retry_source)
+retry_sha = hashlib.sha256(second_script.read_bytes()).hexdigest()
+session_run(second_root, second_cache, expected=1, session_dir=retry_session,
+            selected_holdir=str(second_holdir), mark=False)
+second_script.write_text(retry_source.replace('FAIL_TAC "seed"',
+    '(if replayed then ALL_TAC else FAIL_TAC "proof-ir dynamic replay mismatch") >> simp[]'))
+retried = session_run(second_root, second_cache, "--edit-base-sha", retry_sha,
+                      session_dir=retry_session, selected_holdir=str(second_holdir), mark=False)
+assert retried["resume_kind"] in (None, "deps"), retried
+
+# A marked edit must still visit the hole above an unmarked failed prefix.
+transition_session = temp / "marked-transition"
+second_script.write_text(edit_source)
+unmarked_sha = hashlib.sha256(second_script.read_bytes()).hexdigest()
+session_run(second_root, second_cache, expected=1, session_dir=transition_session,
+            selected_holdir=str(second_holdir), mark=False)
+second_script.write_text(edit_source.replace('FAIL_TAC "seed"', 'simp[]'))
+transition = session_run(second_root, second_cache, "--edit-base-sha", unmarked_sha,
+                         session_dir=transition_session, selected_holdir=str(second_holdir))
+assert transition["resume_kind"] in (None, "deps"), transition
+assert any("\tkind=hole\t" in point and "\tstate=saved" in point for point in transition["probe_points"]), transition
+
 first_script.write_text(session_source)
 second_script.write_text(session_source)
 baseline = session_run(first_root, first_cache)
@@ -970,19 +1080,6 @@ session_plan(second_root, second_cache, "--plan-out", str(session_handoff))
 # object tree of a fresh attempt. Acceptance binds all three dependency keys.
 index, = session.glob("checkpoint-store/checked-index.lease/*/current")
 baseline_index = index.read_text()
-objects = second_root / ".holbuild/obj"
-hol_objects = second_root / ".holbuild/packages/hol/obj"
-parent_extra = second_root / "src/parent.txt"
-
-def remove_dependency_outputs():
-    shutil.rmtree(objects)
-    shutil.rmtree(hol_objects)
-    parent_extra.unlink(missing_ok=True)
-
-def assert_no_dependency_outputs():
-    for directory in (objects, hol_objects):
-        assert not list(directory.rglob("*.dat")) and not list(directory.rglob("*.uo"))
-    assert not parent_extra.exists()
 
 def dependency_keys(index_text):
     fields = dict(line.split("=", 1) for line in index_text.splitlines() if "=" in line)
@@ -1296,6 +1393,15 @@ val _ = Theory.export_theory ();
                                  react=release_export)
     assert code == 0 and [event["type"] for event in events] == ["deps_loaded", "verdict", "outputs"], (events, log)
     assert events[1]["resume_kind"] == "context", events
+
+    export_script.write_text("(* Unmarked session export. *)\n" + export_script.read_text())
+    export = plan_theory(target)
+    command = [*base, "run-theory", "--holdir", holdir, "--target", target,
+               "--input-key", export["input_key"], "--event-fd", "1",
+               "--session-checkpoints", str(temp / "export-session")]
+    code, events, log = streamed(target, export["input_key"], command=command, react=release_export)
+    assert code == 0 and [event["type"] for event in events] == ["deps_loaded", "verdict", "outputs"], (events, log)
+    assert events[1]["probe_points"] == [], events
 
     saved_gate.unlink()
     export_lib.write_text(export_lib.read_text().replace(

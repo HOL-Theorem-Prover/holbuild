@@ -423,6 +423,11 @@ exec_theory B fetch
 remote_url=$primary_url
 rm "$miss_control/cas-get-status-$module_sha"
 phase fetch-B 'rstmodn:1'
+phase fetch-B 'cachemodulesmodulemissn:1'
+phase fetch-B 'cachemodulesmoduleokn:1'
+phase fetch-B 'cachemodulesmodulereplican:1'
+phase fetch-B 'cachemodulesmoduleokbytes:[1-9][0-9]*'
+phase fetch-B 'cacherestoremanifestretryn:1'
 phase fetch-B 'rstmodhashn:[1-9][0-9]*'
 require_grep 'restored shared' "$tmpdir/fetch-B.log"
 resumed fetch-B

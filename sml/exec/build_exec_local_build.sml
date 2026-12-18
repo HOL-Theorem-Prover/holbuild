@@ -254,7 +254,9 @@ fun action_checkpoints_with early tc policy checkpoint_root (action : Base.theor
                           (fn () =>
                               case early of
                                   SOME wait => wait ()
-                                | NONE => HolbuildTheorySpans.scan_with_proof_ir_plans (ProofSetup.probe_points_enabled policy) (#source_file action) source_text)))
+                                | NONE => HolbuildTheorySpans.scan_with_proof_ir_plans
+                                    (ProofSetup.checked_evidence_enabled policy)
+                                    (#source_file action) source_text)))
         in
           (SOME scanned,
            {source_boundaries = SOME {boundaries = boundaries, errors = errors},

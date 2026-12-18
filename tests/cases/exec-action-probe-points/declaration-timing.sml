@@ -19,7 +19,7 @@ val _ = List.app load ["probe_points_runtime.sml", "diagnostic_limits.sml", "pro
 val _ = Theory.new_theory "declarationTiming";
 val _ = HolbuildProbePoints.config_ref := SOME
   {points_dir = ".", generations_dir = ".", family = "", file_hash = "", source_name_key = "",
-   deps_key = "", runtime = "", generation = "", action = "", attempt = "", lease = "", proof_timeout = "none",
+   capture_probes = true, deps_key = "", runtime = "", generation = "", action = "", attempt = "", lease = "", proof_timeout = "none",
    heavy_tactic_timeout = "none", standalone_failed_prefix_depth = NONE,
    declaration_limit = 256, tactic_spans = Binarymap.mkDict Int.compare};
 val _ = HolbuildProbePoints.begin_declaration 10 20;

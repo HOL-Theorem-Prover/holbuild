@@ -2,6 +2,7 @@ structure HolbuildBuildExecWorkerAction =
 struct
 local
   structure Base = HolbuildBuildExecBase
+structure Stats = HolbuildCacheRequestStats
   structure Checkpoints = HolbuildBuildExecCheckpointStorage
   structure Cache = HolbuildBuildExecTheoryCache
   structure ProofSetup = HolbuildBuildExecProofSetup
@@ -131,6 +132,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       List.exists (fn {key, ...} => Binaryset.member (keys, key)) (#deps spec)
     val peak = ref NONE
     val phases = ref ([] : (string * LargeInt.int) list)
+    val cache_stats = Stats.create ()
     (* The hydrate time inside the current hol phase: a light hydrate's
        install before HOL starts from a fresh preload or after it passed,
        which is not HOL's and is left out of the phase's time, not its
@@ -688,7 +690,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                 (case deps_output of SOME k => [("heapdepsout", key_prefix k)] | NONE => []) @
                 [("heaploads", key_prefix preload), ("heapskipn", LargeInt.fromInt skipped),
                  ("heaprest", key_prefix rest)]
-        val phases = merged @ driver @ tool_cache_fields @ heap_key_fields @
+        val phases = merged @ driver @ tool_cache_fields @ heap_key_fields @ Stats.fields cache_stats @
           [("started", Time.toMilliseconds start),
            ("finished", Time.toMilliseconds (Time.now ()))] @
           (if !theory_action then [("rebuilt", if status = "built" then 1 else 0)] else [])
@@ -1206,7 +1208,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                     in () end
                     handle _ => (discard_unselected states []; saved_preload := NONE))
             end
-        val light = hydrate_phase (fn () => Inputs.hydrate_action_root remote root (!resident) spec
+        val light = hydrate_phase (fn () => Inputs.hydrate_action_root (SOME cache_stats) remote root (!resident) spec
                                             (if light_hydrate andalso isSome known_cone then Inputs.LightKnown start_preload
                                              else if light_hydrate then Inputs.Light else Inputs.Full))
         val _ = if isSome known_cone orelse not (isSome light) then () else start_preload ()
@@ -1504,7 +1506,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               val deps_key = Option.map #deps_key cutoff
               fun install () =
                 let
-                  val _ = Inputs.hydrate_action_root remote root (!resident) spec (Inputs.Install (hints ()))
+                  val _ = Inputs.hydrate_action_root (SOME cache_stats) remote root (!resident) spec (Inputs.Install (hints ()))
                   val installed = Inputs.Resident.snapshot (!resident)
                   fun recompute () =
                     Option.map #deps_key (Run.spec_early_cutoff_with
@@ -1694,7 +1696,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                       val restored =
                         (Shared.restore_steps := [];
                          Modules.declining_heap := NONE;
-                         (phase "restore" (fn () =>
+                         (phase "restore" (fn () => Stats.phase (SOME cache_stats) Stats.Restore (fn () =>
                             Shared.restore_shared_checkpoints_with_preload keep_preloaded stop_preloaded
                               (Option.map #started (!saved_preload))
                               acquire_record remote ctx (Actions.resumes_from_checkpoints policy action)
@@ -1703,7 +1705,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                               (Modules.fetch_heap_modules remote tc)
                               (fn found =>
                                  not (#check_only spec) andalso ProofSetup.saves_progress policy andalso
-                                 Modules.declines_short_heap tc cone install (infer_missing ctx) found))
+                                 Modules.declines_short_heap tc cone install (infer_missing ctx) found)))
                           before add_restore_steps ())
                          handle e => (add_restore_steps (); Modules.release_heap_decline (); raise e))
                     in
@@ -1894,7 +1896,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                     else NONE
                 | _ => NONE
             val verified_edit_parents = ref ([] : (string * string) list)
-            fun observe_checked {publishable, context_paths, resumed_chain, declaration_path, handles, resume_before, source_hash, saves_before_contexts} =
+            fun observe_checked {publishable, context_paths, resumed_chain, declaration_path, handles, continuations, resume_before, source_hash, saves_before_contexts} =
               (checked_saves := !checked_saves + length context_paths + saves_before_contexts;
                finish_checked false;
                if not publishable then () else
@@ -1927,7 +1929,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                         let
                           val evidence = Shared.Checked.read_evidence declaration_path
                           val points = Shared.Checked.read_points store family
-                            {action = action, deps_output_key = deps_output_key, handles = handles}
+                            {action = action, deps_output_key = deps_output_key, handles = handles, continuations = continuations}
                         in
                           if Inputs.remote_parent_hashes_match remote (Inputs.theory_spec_deps spec)
                                (List.filter (fn parent => not (List.exists (fn verified => verified = parent) (!verified_edit_parents)))
@@ -2210,7 +2212,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         fun file {path, sha256, ...} = {hash = sha256, dst = Base.in_root root (Inputs.action_source_path package path)}
         val _ = Inputs.hydrate_steps := []
         val _ = hydrate_phase (fn () =>
-          Inputs.hydrate_spec_deps remote root (!resident)
+          Inputs.hydrate_spec_deps (SOME cache_stats) remote root (!resident)
             (Inputs.own_scratch spec :: map (fn ({stem, key, ...}, _) => (stem, key)) late)
             (map file (#source spec :: #inputs spec))
             {libraries = #libraries spec, deps = present, libs = #libs spec, orders = #orders spec}

@@ -2,6 +2,7 @@ structure HolbuildBuildExecWorkerModules =
 struct
 local
   structure Base = HolbuildBuildExecBase
+  structure Stats = HolbuildCacheRequestStats
   structure Checkpoints = HolbuildBuildExecCheckpointStorage
   structure Cache = HolbuildBuildExecTheoryCache
   structure ProofSetup = HolbuildBuildExecProofSetup
@@ -530,8 +531,9 @@ fun fetch_heap_modules remote tc wanted =
         in
           (case get () of
               HolbuildCacheBackend.Hit =>
-                if not (Actions.module_file_has_id (id, tmp)) then problem := SOME OtherId
-                else if install_module store {src = tmp, name = file} orelse replace tmp file then ()
+                if not (Stats.timed Stats.Decode (fn () => Actions.module_file_has_id (id, tmp))) then problem := SOME OtherId
+                else if Stats.timed Stats.Place (fn () => install_module store {src = tmp, name = file} orelse replace tmp file)
+                then ()
                 else problem := SOME Blocked
             | HolbuildCacheBackend.Miss => problem := SOME Lost
             | _ => ());
