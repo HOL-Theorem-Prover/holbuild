@@ -371,7 +371,21 @@ rm "$tmpdir/control/cas-get-status-$first_dat"
 write_t 'ALL_TAC >> FAIL_TAC "fill-disk"'
 HOLBUILD_TEST_DISK_FLOOR="999999999999999999 0" HOLBUILD_TEST_DEPS_BUNDLE_BYTES=0 worker fill-disk
 expect_exec_action fill-disk 3 "status=failed" "failure=disk"
-require_grep "cone fill .*status=disk-full .*installed=0 " "$tmpdir/fill-disk.log"
+exec_action_phases fill-disk | grep -qx "conewhints:1"
+if grep -q "exec-action cone fill" "$tmpdir/fill-disk.log"; then
+  echo "worker started a cone fill after reporting a disk failure" >&2
+  exit 1
+fi
+require_no_file "$worker_cache/locks/cone-fill.lock"
+require_no_file "$worker_cache/actions/$first_key/manifest"
+
+write_t 'ALL_TAC >> ACCEPT_TAC TRUTH' '(* fill-disk-floor *)'
+HOLBUILD_TEST_DEPS_BUNDLE_BYTES=0 export_spec fill-disk-floor "" --check-only
+HOLBUILD_TEST_DISK_FLOOR="999999999999999999 0" run_spec fill-disk-floor
+expect_exec_action fill-disk-floor 0 "status=built"
+exec_action_phases fill-disk-floor | grep -qx "conewhints:1"
+require_grep "cone fill .*status=disk-full .*installed=0 " "$tmpdir/fill-disk-floor.log"
+require_no_file "$worker_cache/locks/cone-fill.lock"
 require_no_file "$worker_cache/actions/$first_key/manifest"
 
 # Light hydration drops a retired local entry. The fill uses its validated replacement.

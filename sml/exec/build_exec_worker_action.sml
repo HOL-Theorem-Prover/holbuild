@@ -714,7 +714,11 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         (case result_file of
              SOME path => Base.write_text path text
            | NONE => HolbuildBoundedOutput.print text);
-        (case !cone_fill of Hinted hints => cone_fill := Answered (hints, finished) | _ => ())
+        (case !cone_fill of
+             Hinted hints =>
+               if (case failure of NONE => true | SOME (kind, _) => final_failure kind)
+               then cone_fill := Answered (hints, finished) else ()
+           | _ => ())
       end
     fun empty_all () =
       (Base.remove_file resident_file;
@@ -2846,8 +2850,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           Answered (hints, finished) =>
             HolbuildBuildExecWorkerCache.fill_cone_hints
               {cache = cache, remote = remote, hints = hints, deadline = Time.+ (finished, Modules.module_writer_budget),
-               cancelled = fn () => !cancelled, attempt = attempt_id,
-               disk_failed = case failure of SOME (Inputs.DiskFailure, _) => true | _ => false}
+               cancelled = fn () => !cancelled, attempt = attempt_id}
         | _ => ()
   in
     case failure of

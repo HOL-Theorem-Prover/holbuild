@@ -10,11 +10,11 @@ sig
     {limit_bytes : Position.int, reserve_bytes : Position.int, min_free_bytes : Position.int} -> unit
   val fill_cone_hints :
     {cache : string, remote : HolbuildRemoteCache.t, hints : HolbuildBuildExecWorkerInputs.manifest_hints,
-     deadline : Time.time, cancelled : unit -> bool, disk_failed : bool, attempt : string} -> unit
+     deadline : Time.time, cancelled : unit -> bool, attempt : string} -> unit
 end =
 struct
 
-fun fill_cone_hints {cache, remote, hints, deadline, cancelled, disk_failed, attempt} =
+fun fill_cone_hints {cache, remote, hints, deadline, cancelled, attempt} =
   let
     val started = Time.now ()
     val local_cache = HolbuildFSCacheBackend.filesystem cache
@@ -27,11 +27,12 @@ fun fill_cone_hints {cache, remote, hints, deadline, cancelled, disk_failed, att
     fun downloaded n = bytes := !bytes + n
     exception Stopped of string
     fun copy_failed message =
-      if String.isSubstring HolbuildCacheTransfer.no_space message then raise Stopped "disk-full"
+      if not (active ()) then raise Stopped (stopped ())
+      else if String.isSubstring HolbuildCacheTransfer.no_space message then raise Stopped "disk-full"
       else failed := !failed + 1
     fun copy (key, {text, reason = _}) =
       if not (active ()) then raise Stopped (stopped ())
-      else if disk_failed orelse HolbuildCacheTransfer.below_disk_floor cache then raise Stopped "disk-full"
+      else if HolbuildCacheTransfer.below_disk_floor cache then raise Stopped "disk-full"
       else
         (if HolbuildBuildExecTheoryCache.copy_hinted_cache_entry {active = active, downloaded = downloaded}
              local_cache remote {key = key, text = text}
@@ -55,6 +56,7 @@ fun fill_cone_hints {cache, remote, hints, deadline, cancelled, disk_failed, att
       handle Stopped reason => reason
     val status =
       if not (active ()) then stopped ()
+      else if HolbuildCacheTransfer.below_disk_floor cache then "disk-full"
       else
         case HolbuildFileLock.try_acquire_path
                {path = OS.Path.concat (HolbuildCache.locks_dir cache, "cone-fill.lock"), obsolete_kind = NONE} of
