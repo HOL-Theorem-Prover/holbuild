@@ -2,6 +2,7 @@ structure HolbuildBuildExecWorkerInputs =
 struct
 local
   structure Base = HolbuildBuildExecBase
+structure Stats = HolbuildCacheRequestStats
   structure Checkpoints = HolbuildBuildExecCheckpointStorage
   structure Cache = HolbuildBuildExecTheoryCache
   structure Manifest = HolbuildTheoryCacheManifest
@@ -548,7 +549,8 @@ fun fetch_spec_text_from remote {hash, dst} =
   in
     case SOME (Base.read_text blob) handle IO.Io _ => NONE of
         SOME text =>
-          if HolbuildHash.string_sha256 text = hash then (HolbuildCache.touch blob; text)
+          if Stats.timed Stats.Hash (fn () => HolbuildHash.string_sha256 text) = hash
+          then (Stats.local_hits Stats.Blob 1; HolbuildCache.touch blob; text)
           else fetched ()
       | NONE => fetched ()
   end
@@ -580,7 +582,7 @@ fun with_portable_entry cache key restore =
     restore false check
     handle Cache.NonportableTheorySml msg =>
       if HolbuildRemoteCache.reads_revalidate () then raise missing msg
-      else HolbuildRemoteCache.revalidating (fn () => restore true check)
+      else Stats.retry (fn () => HolbuildRemoteCache.revalidating (fn () => restore true check))
            handle Cache.NonportableTheorySml msg => raise missing msg
   end
 
@@ -603,15 +605,16 @@ fun restore_spec_theory_from preferred remote {files, named} resolver
           let val {ui, uo} = theory_interfaces named resolver stem metadata
           in
             written := metadata;
-            Base.write_root_object_manifest (stem_path ^ ".ui") ui;
-            Base.write_root_object_manifest (stem_path ^ ".uo") uo
+            Stats.timed Stats.Place (fn () =>
+              (Base.write_root_object_manifest (stem_path ^ ".ui") ui;
+               Base.write_root_object_manifest (stem_path ^ ".uo") uo))
           end
         val {sml_text, ...} =
           check manifest_text (fn () =>
             Cache.install_cache_entry
             {theory_blob = fn hash => fn dst => fetch_spec_blob_from remote {hash = hash, dst = dst},
              sml_text = fn hash => fn dst => fetch_spec_text_from remote {hash = hash, dst = dst},
-             object = Base.place_root_object,
+             object = fn path => Stats.timed Stats.Place (fn () => Base.place_root_object path),
              (* The fetches refreshed every blob the entry names. *)
              refresh = fn () => HolbuildCache.touch (HolbuildCache.action_manifest cache key)}
             key subject entry
@@ -852,7 +855,7 @@ fun remove_resident root (entry as (_, kind)) =
    cutoff and the parent checks; or, when one's .dat hash isn't known
    without its .dat, all are installed and NONE returned, as it is without
    LIGHT. *)
-fun hydrate_spec_deps_from fetch_blob remote root resident scratch files (spec : spec_deps) direct mode =
+fun hydrate_spec_deps_from cache_stats fetch_blob remote root resident scratch files (spec : spec_deps) direct mode =
   let
     val light = case mode of Light => true | LightKnown _ => true | _ => false
     val cache = Cache.cache_root ()
@@ -1048,11 +1051,11 @@ fun hydrate_spec_deps_from fetch_blob remote root resident scratch files (spec :
                           | NONE => raise Base.Error ("no record of dependency " ^ stem))))
             (#deps spec)
         end)
-    fun restore_deps hint = hydrate_step "hyddeps" (fn () => restore_deps_now hint)
+    fun restore_deps hint = Stats.phase cache_stats Stats.Install (fn () => hydrate_step "hyddeps" (fn () => restore_deps_now hint))
     (* Kept local copies are trusted by their records here: the install
        (install_light) checks them against the remote's entries, and its
        records against these. *)
-    fun light_deps_now eager =
+    fun light_deps_now eager = Stats.phase cache_stats Stats.Walk (fn () =>
       let
         val stale = stale_deps ()
         val records = Resident.empty ()
@@ -1092,7 +1095,7 @@ fun hydrate_spec_deps_from fetch_blob remote root resident scratch files (spec :
                                 source_text dep
                 | NONE => ()
             val {sig_hash, sml_hash, parents, mldeps, ...} =
-              Cache.cache_manifest_blobs_from_lines key (Cache.cache_manifest_lines source_text)
+              Stats.timed Stats.Decode (fn () => Cache.cache_manifest_blobs_from_lines key (Cache.cache_manifest_lines source_text))
             val fetched = Base.in_root root (".holbuild/light-" ^ sml_hash)
             (* A local manifest whose blob is gone is dropped, as the full
                restore drops it, so a retry finds the remote's entry. *)
@@ -1100,19 +1103,23 @@ fun hydrate_spec_deps_from fetch_blob remote root resident scratch files (spec :
               fetch_spec_text_from remote {hash = sml_hash, dst = fetched} before Base.remove_file fetched
               handle e as ActionFailed (InputMissing _, _) =>
                 (ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.BlobMissing key source_text); raise e)
-            val _ = check source_text (fn () => Cache.require_portable_theory_sml (path ^ ".sml") sml_text)
+            val _ = check source_text (fn () => Stats.timed Stats.Decode (fn () => Cache.require_portable_theory_sml (path ^ ".sml") sml_text))
               handle e as Cache.NonportableTheorySml _ =>
                 (if isSome (!origin) then () else origin := SOME LocalRejected; raise e)
             val ui = [stem ^ ".sig"]
             val uo = uo_lines stem {parents = parents, mldeps = mldeps}
           in
-            case Checkpoints.theory_sml_hash_literal sml_text of
+            case Stats.timed Stats.Decode (fn () => Checkpoints.theory_sml_hash_literal sml_text) of
                 NONE => unknown := true
               | SOME dat_hash =>
-                  Resident.put records path
-                     (Resident.Theory {target = target, key = key, source = HolbuildHash.string_sha256 source_text,
-                                       parents = parents, mldeps = mldeps, dat_hash = dat_hash, dat_parents = [],
-                                       hashes = [sig_hash, sml_hash, manifest_hash ui, manifest_hash uo]})
+                  let val (source, ui_hash, uo_hash) = Stats.timed Stats.Hash (fn () =>
+                        (HolbuildHash.string_sha256 source_text, manifest_hash ui, manifest_hash uo))
+                  in
+                    Resident.put records path
+                      (Resident.Theory {target = target, key = key, source = source,
+                                        parents = parents, mldeps = mldeps, dat_hash = dat_hash, dat_parents = [],
+                                        hashes = [sig_hash, sml_hash, ui_hash, uo_hash]})
+                  end
           end end)
       in
         hydrate_count "hydlightn" (length stale);
@@ -1126,14 +1133,18 @@ fun hydrate_spec_deps_from fetch_blob remote root resident scratch files (spec :
            else (SOME {records = fn () => records, hints = fn () => !hints} : light_hydration option, !hints))
         else
           let val walked = ref false
-              fun walk () = (if !walked then () else (restorable_all record stale; walked := true); records)
+              fun walk () =
+                (if !walked then () else
+                   (Stats.phase cache_stats Stats.Walk (fn () => restorable_all record stale); walked := true);
+                 records)
           in (SOME {records = walk, hints = fn () => !hints}, !hints) end
-      end
+      end)
     fun refresh revalidate wanted =
       case remote of
           NONE => false
         | SOME cache =>
-            hydrate_step "hydstale" (fn () => drop_stale_dep_copies revalidate cache spec wanted) andalso
+            Stats.phase cache_stats Stats.Install (fn () =>
+              hydrate_step "hydstale" (fn () => drop_stale_dep_copies revalidate cache spec wanted)) andalso
             (restore_deps (fn _ => NONE); true)
     (* A light hydrate leaves what earlier actions installed in place: the
        resumed HOL reads none of it, and install_light prunes. *)
@@ -1249,10 +1260,10 @@ fun hydrate_spec_deps_from fetch_blob remote root resident scratch files (spec :
     end
   end
 
-fun hydrate_spec_deps remote = hydrate_spec_deps_from (fetch_spec_blob remote) (SOME remote)
+fun hydrate_spec_deps stats remote = hydrate_spec_deps_from stats (fetch_spec_blob remote) (SOME remote)
 
 fun hydrate_local_run fetch_blob root resident files spec =
-  ignore (hydrate_spec_deps_from fetch_blob NONE root resident [] files spec (fn () => fn _ => false) Full)
+  ignore (hydrate_spec_deps_from NONE fetch_blob NONE root resident [] files spec (fn () => fn _ => false) Full)
 
 (* The stems of the project objects the build loads: the ones its preload
    names and, through the libraries among them (a library with a signature
@@ -1280,12 +1291,12 @@ fun spec_direct_dep spec =
 (* The stem of the action's own outputs, with its key, for hydrate_spec_deps. *)
 fun own_scratch (spec : action_spec) = (Base.drop_suffix ".dat" (#data_path (#outputs spec)), #input_key spec)
 
-fun hydrate_action_root remote root resident (spec : action_spec) mode =
+fun hydrate_action_root stats remote root resident (spec : action_spec) mode =
   let
     val package = #package spec
     fun file {path, sha256, ...} = {hash = sha256, dst = Base.in_root root (action_source_path package path)}
   in
-    hydrate_spec_deps remote root resident [own_scratch spec]
+    hydrate_spec_deps stats remote root resident [own_scratch spec]
       (map file (#source spec :: #inputs spec)) (theory_spec_deps spec)
       (fn () => spec_direct_dep spec) mode
   end

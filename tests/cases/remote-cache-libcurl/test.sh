@@ -228,6 +228,7 @@ cat > "$tmpdir/http-test.sml" <<'SML'
 open Thread;
 use "sml/spawn.sml";
 use "sml/core/offline.sml";
+use "sml/core/cache_request_stats.sml";
 use "sml/core/http.sml";
 
 fun fail message = (TextIO.output (TextIO.stdErr, message ^ "\n");

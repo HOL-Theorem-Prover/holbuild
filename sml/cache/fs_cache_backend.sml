@@ -4,6 +4,7 @@ struct
 structure Path = OS.Path
 structure FS = OS.FileSys
 structure TheoryManifest = HolbuildTheoryCacheManifest
+structure Stats = HolbuildCacheRequestStats
 
 exception Error of string
 
@@ -442,7 +443,9 @@ fun remove_action cache cause key =
   end
 
 fun get_action cache key =
-  SOME (read_text (action_manifest cache key)) handle _ => NONE
+  let val text = read_text (action_manifest cache key)
+  in Stats.local_hits Stats.Manifest 1; SOME text end
+  handle _ => NONE
 
 fun touch_action cache key =
   (Option.app (app_manifest_blobs (touch o blob_path cache)) (get_action cache key);
@@ -535,6 +538,7 @@ fun write_binary path bytes =
 fun fetch_blob cache {hash, dst} =
   let
     val blob = blob_path cache hash
+    fun hit () = (Stats.local_hits Stats.Blob 1; HolbuildCacheBackend.Hit)
     fun mismatch () = (remove_file dst; HolbuildCacheBackend.Corrupt ("cache blob SHA256 mismatch: " ^ hash))
   in
     if not (path_exists blob) then HolbuildCacheBackend.Miss
@@ -542,14 +546,14 @@ fun fetch_blob cache {hash, dst} =
       (* The bytes hashed are the bytes written, so the copy isn't read back. *)
       let val bytes = read_binary blob
       in
-        if HolbuildHash.string_sha256 (Byte.bytesToString bytes) = hash
-        then (write_binary dst bytes; HolbuildCacheBackend.Hit)
+        if Stats.timed Stats.Hash (fn () => HolbuildHash.string_sha256 (Byte.bytesToString bytes)) = hash
+        then (Stats.timed Stats.Place (fn () => write_binary dst bytes); hit ())
         else mismatch ()
       end
     else
       (* Hashing the copy alone checks the cached blob as well. *)
-      (link_or_copy {src = blob, dst = dst};
-       if file_hash_matches dst hash then HolbuildCacheBackend.Hit else mismatch ())
+      (Stats.timed Stats.Place (fn () => link_or_copy {src = blob, dst = dst});
+       if Stats.timed Stats.Hash (fn () => file_hash_matches dst hash) then hit () else mismatch ())
   end
   handle Error msg => HolbuildCacheBackend.Corrupt msg
        | e => HolbuildCacheBackend.Corrupt (General.exnMessage e)
@@ -574,13 +578,14 @@ fun restore_blob cache (request as {hash, dst}) =
         val tmp = temp_near dst
         fun install () =
           let
-            val _ = from_blob (fn () => Posix.FileSys.link {old = blob, new = tmp})
+            val _ = Stats.timed Stats.Place (fn () => from_blob (fn () => Posix.FileSys.link {old = blob, new = tmp}))
             val linked = Posix.FileSys.lstat tmp
           in
             if not (Stat.isReg linked) orelse writable linked then raise UseCopy
-            else if not (file_hash_matches tmp hash) then
+            else if not (Stats.timed Stats.Hash (fn () => file_hash_matches tmp hash)) then
               HolbuildCacheBackend.Corrupt ("cache blob SHA256 mismatch: " ^ hash)
-            else (FS.rename {old = tmp, new = dst}; HolbuildCacheBackend.Hit)
+            else (Stats.timed Stats.Place (fn () => FS.rename {old = tmp, new = dst});
+                  Stats.local_hits Stats.Blob 1; HolbuildCacheBackend.Hit)
           end
       in
         (* A rename onto the same inode can leave the temporary link in place. *)

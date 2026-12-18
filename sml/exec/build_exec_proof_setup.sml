@@ -525,7 +525,8 @@ fun policy_config_lines _ =
    the items not yet started and waits for those in flight.  Failures are
    silent: for a prefetch, the demand restore of the same key retries and
    reports. *)
-fun start_background_pool limit work =
+local
+fun background_pool wrap limit work =
   let
     val front = ref [] and back = ref []
     val active = ref 0
@@ -558,7 +559,7 @@ fun start_background_pool limit work =
            if !stopped then false
            else if !active < limit then (active := !active + 1; true)
            else (back := item :: !back; false))
-      then ignore (Thread.fork (fn () => worker item, []))
+      then ignore (Thread.fork (wrap (fn () => worker item), []))
            handle e => (with_lock (fn () => (active := !active - 1;
                                              if !active = 0 then ConditionVar.broadcast idle else ()));
                         raise e)
@@ -571,6 +572,9 @@ fun start_background_pool limit work =
   in
     {add = add, drain = wait, stop = stop}
   end
+
+in
+fun start_background_pool limit work = background_pool (fn worker => worker) limit work
 
 (* Raise the first failure in input order. Skip later items that have yet
    to start. *)
@@ -591,12 +595,13 @@ fun parallel_all width work items =
                   SOME (j, _) => if j < i then () else failure := SOME (i, e)
                 | NONE => failure := SOME (i, e))
           fun run (i, item) = if after_failure i then () else work item handle e => note i e
-          val {add, drain, stop} = start_background_pool width run
+          val {add, drain, stop} = background_pool (HolbuildCacheRequestStats.inherit_scope ()) width run
         in
           (List.app add (ListPair.zip (List.tabulate (length items, fn i => i), items)); drain ())
           handle e => (stop (); raise e);
           case !failure of SOME (_, e) => raise e | NONE => ()
         end
+end
 
 (* The files a node hands its dependents, by role, plus a line for what they
    don't show.  A theory hands over its generated files, its load manifests

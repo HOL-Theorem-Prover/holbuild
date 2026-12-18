@@ -911,7 +911,7 @@ fun execute_run hol_phase check_cancelled hydrate remote root tc (spec : run_spe
 fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : run_spec) log {set_stream_log, record_usage} =
   let
     fun hydrate root resident files deps =
-      ignore (WorkerInputs.hydrate_spec_deps remote root resident [] files deps (fn () => fn _ => false) WorkerInputs.Full)
+      ignore (WorkerInputs.hydrate_spec_deps NONE remote root resident [] files deps (fn () => fn _ => false) WorkerInputs.Full)
     fun publish (name, path) =
       let
         val hash = HolbuildHash.file_sha256 path

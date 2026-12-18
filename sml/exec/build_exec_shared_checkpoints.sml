@@ -2,6 +2,7 @@ structure HolbuildBuildExecSharedCheckpoints =
 struct
 local
   structure Base = HolbuildBuildExecBase
+  structure Stats = HolbuildCacheRequestStats
   structure CheckpointStorage = HolbuildBuildExecCheckpointStorage
   structure TheoryCache = HolbuildBuildExecTheoryCache
   structure ProofSetup = HolbuildBuildExecProofSetup
@@ -53,7 +54,7 @@ fun place_shared_blob remote store heap {sha, dst, save} =
                 add_restore_step "rstfetchn" 1;
                 add_restore_step "rstfetchkb" kb;
                 if sha = heap then add_restore_step "rstheapkb" kb else ();
-                FS.rename {old = tmp, new = stored}
+                Stats.timed Stats.Place (fn () => FS.rename {old = tmp, new = stored})
               end
           | HolbuildCacheBackend.Miss => (Base.remove_file tmp; raise MissingSharedBlob sha)
           | HolbuildCacheBackend.Corrupt msg =>
@@ -62,10 +63,10 @@ fun place_shared_blob remote store heap {sha, dst, save} =
     fun copy () =
       (restore_step "rstcopy" (fn () => Base.copy_binary stored dst);
        add_restore_step "rstcopykb" (file_kb dst))
-    fun place () = if save then TheoryActions.place_state stored dst else copy ()
+    fun place () = Stats.timed Stats.Place (fn () => if save then TheoryActions.place_state stored dst else copy ())
     (* A cap sweep can evict the family between checking and linking a blob. *)
     fun from_store () =
-      CheckpointStorage.file_exists stored andalso ((place (); add_restore_step "rsthitn" 1; true) handle Base.Error _ => false)
+      CheckpointStorage.file_exists stored andalso ((place (); Stats.local_hits Stats.Blob 1; add_restore_step "rsthitn" 1; true) handle Base.Error _ => false)
   in
     CheckpointStorage.lease_store_family store heap;
     Base.ensure_parent dst;
@@ -1215,7 +1216,7 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
     val no_files = {heap = NONE, files = []}
     fun wipe () = (stop (); Base.remove_tree checkpoint_root)
     fun place heap (sha, dst) =
-      if keep (dst, sha) then add_restore_step "rsthitn" 1
+      if keep (dst, sha) then (Stats.local_hits Stats.Blob 1; add_restore_step "rsthitn" 1)
       else place_shared_blob remote store heap {sha = sha, dst = dst, save = true}
     (* States are replaced on save. Failed-prefix .meta and .prefix are written in place and must be copied. *)
     fun place_sidecar heap (sha, dst) = place_shared_blob remote store heap {sha = sha, dst = dst, save = false}
@@ -1234,7 +1235,7 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
       | add_digest (_, digests) = digests
     fun digest path =
       if Path.dir path = module_store then Redblackmap.peek (!heap_modules, Path.file path) else NONE
-    fun sha256 path = (add_restore_step "rstmodhashn" 1; HolbuildHash.file_sha256 path)
+    fun sha256 path = (add_restore_step "rstmodhashn" 1; Stats.timed Stats.Hash (fn () => HolbuildHash.file_sha256 path))
     val inspect = HolbuildModuleVerification.inspect_with_stamp
       {store = module_store, read_id = HolbuildModuleVerification.read_id, read_sha256 = sha256}
     val changed_since_preload = ref false
@@ -1265,13 +1266,13 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
                      case observed (SOME value) of ModulePoisoned => confirm () | state => state)
             end
             handle OS.SysErr _ => ModuleWrong | IO.Io _ => ModuleWrong
-    fun module_states modules =
+    fun module_states modules = Stats.modules (fn () =>
       let val checks = map (fn module => (module, ref ModuleWrong)) modules
       in
         restore_step "rstmodhash" (fn () =>
           Scheduling.transfer_all (fn (module, state) => state := module_state module) checks);
         map (fn (module, state) => (module, !state)) checks
-      end
+      end)
     fun in_state state checks = List.mapPartial (fn (module, s) => if s = state then SOME module else NONE) checks
     val modules_ok = ref (NONE : bool option)
     fun drop_heap why module =
@@ -1298,15 +1299,18 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
               val _ = if !changed_since_preload orelse List.exists (fn (_, state) => state <> ModuleMatches) checks
                       then stop () else ()
               val _ = refresh_heap_on_mismatch checks
+              val poisoned = in_state ModulePoisoned checks
+              val wrong = in_state ModuleWrong checks
+              val _ = Stats.modules (fn () => Stats.local_hits Stats.Module (length checks - length poisoned - length wrong))
               val ok =
-                case (in_state ModulePoisoned checks, in_state ModuleWrong checks) of
+                case (poisoned, wrong) of
                     ((_, path) :: _, _) => drop_poisoned path
                   | ([], []) => true
                   | ([], wrong) =>
                       let
                         fun want (id, path) = Option.map (fn sha => (sha, Path.file path, id)) (digest path)
                         val {other_ids, lost, blocked} =
-                          restore_step "rstmodfetch" (fn () => fetch_modules (List.mapPartial want wrong))
+                          restore_step "rstmodfetch" (fn () => Stats.modules (fn () => fetch_modules (List.mapPartial want wrong)))
                         val _ =
                           List.app (fn sha => Base.warn ("the cache lost blob " ^ sha ^ " of shared entry " ^ heap_key))
                                    lost

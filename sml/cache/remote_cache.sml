@@ -3,6 +3,7 @@ struct
 
 structure FS = OS.FileSys
 structure File = HolbuildFileUtil
+structure Stats = HolbuildCacheRequestStats
 
 exception Error of string
 
@@ -146,7 +147,12 @@ fun warn_restore_once message =
     else ()
   end
 
-fun cli_request timeout options url =
+fun cas_request url = OS.Path.file (OS.Path.dir url) = "cas"
+
+fun observe_request url f =
+  Stats.request (fn () => if cas_request url then Stats.Blob else Stats.Manifest) f
+
+fun cli_request timeout options url = observe_request url (fn () =>
   let
     val _ = HolbuildOffline.require_online "contact the remote cache"
     val (default_limit, scoped_limit) =
@@ -154,11 +160,29 @@ fun cli_request timeout options url =
           NONE => (["--max-time", Int.toString HolbuildHttp.max_transfer_seconds], [])
         | SOME _ => ([], ["--max-time",
                      Time.fmt 3 (Time.fromMilliseconds (Int.toLarge (HolbuildHttp.transfer_timeout_ms ())))])
+    fun transfer format =
+      run "curl" (["-q", "-sS", "-L", "--connect-timeout", Int.toString HolbuildHttp.connect_timeout_seconds,
+                   "--speed-limit", "1", "--speed-time", Int.toString timeout] @ default_limit @
+                  curl_config_args () @ options @ scoped_limit @ ["-w", format, url])
   in
-    run "curl" (["-q", "-sS", "-L", "--connect-timeout", Int.toString HolbuildHttp.connect_timeout_seconds,
-                 "--speed-limit", "1", "--speed-time", Int.toString timeout] @ default_limit @
-                curl_config_args () @ options @ scoped_limit @ ["-w", "%{http_code}", url])
-  end
+    case Stats.begin () of
+        NONE => transfer "%{http_code}"
+      | SOME attempt =>
+          let
+            val result = transfer "%{http_code} %{size_download} %{time_total}"
+              handle e => (Stats.finish attempt {status = NONE, us = 0, bytes = 0}; raise e)
+            val (status, bytes, us) =
+              case String.tokens Char.isSpace (#output result) of
+                  code :: size :: time :: _ =>
+                    (if HolbuildSpawn.succeeded result then Int.fromString code else NONE,
+                     Option.getOpt (LargeInt.fromString size, 0),
+                     Time.toMicroseconds (Option.getOpt (Time.fromString time, Time.zeroTime)))
+                | _ => (NONE, 0, 0)
+          in
+            Stats.finish attempt {status = status, us = us, bytes = bytes};
+            result
+          end
+  end)
 
 fun cli_response result =
   case (HolbuildSpawn.succeeded result, Int.fromString (first_token (#output result))) of
@@ -180,7 +204,7 @@ fun cli_put timeout headers {url, src} =
 
 fun get_status_with_headers headers {url, dst, timeout} =
   if HolbuildRemoteCacheConfig.uses_libcurl () then
-    HolbuildHttp.get_with_headers {url = url, dst = dst, headers = headers, timeout = timeout}
+    observe_request url (fn () => HolbuildHttp.get_with_headers {url = url, dst = dst, headers = headers, timeout = timeout})
   else
     cli_status timeout (["--compressed", "-o", dst] @ curl_headers headers) url
 
@@ -200,24 +224,24 @@ fun get_status_parallel_decode (request as {url, dst, timeout}) =
       val encoded = HolbuildTempPath.near dst ".zstd-get"
       fun remove () = File.remove_file encoded
       val (result, encoding) =
-        HolbuildHttp.get_zstd {url = url, dst = encoded, timeout = timeout}
+        observe_request url (fn () => HolbuildHttp.get_zstd {url = url, dst = encoded, timeout = timeout})
         handle e => (remove (); raise e)
     in
       case (result, encoding) of
           (HolbuildHttp.Response 200, HolbuildHttp.Zstd) =>
-            ((HolbuildZstd.decode_file {src = encoded, dst = dst, threads = decode_threads};
+            ((Stats.timed Stats.Decode (fn () => HolbuildZstd.decode_file {src = encoded, dst = dst, threads = decode_threads});
               remove ();
               trace_decode url ("zstd threads=" ^ Int.toString decode_threads);
               result)
              handle HolbuildZstd.Error message =>
                       (remove (); trace_decode url ("fallback: " ^ message);
-                       get_status request)
+                       Stats.retry (fn () => get_status request))
                   | e => (remove (); raise e))
         | (HolbuildHttp.Response 200, HolbuildHttp.Identity) =>
-            (FS.rename {old = encoded, new = dst}; trace_decode url "identity"; result)
+            (Stats.timed Stats.Place (fn () => FS.rename {old = encoded, new = dst}); trace_decode url "identity"; result)
         | (HolbuildHttp.Response 200, HolbuildHttp.OtherEncoding) =>
             (remove (); trace_decode url "fallback: another encoding";
-             get_status request)
+             Stats.retry (fn () => get_status request))
         | _ => (remove (); result)
     end
 
@@ -378,7 +402,7 @@ fun head_status_with revalidate url =
   let val headers = if revalidate then ["Cache-Control: no-cache"] else []
   in
     if HolbuildRemoteCacheConfig.uses_libcurl () then
-      HolbuildHttp.head {url = url, headers = headers, timeout = stall_timeout_seconds}
+      observe_request url (fn () => HolbuildHttp.head {url = url, headers = headers, timeout = stall_timeout_seconds})
     else
       cli_status stall_timeout_seconds
         (["-I", "--ignore-content-length", "-o", "/dev/null"] @ curl_headers headers) url
@@ -391,7 +415,7 @@ val refresh_header = "X-Bazel-Remote-Refresh: 1"
 
 fun head_refresh url =
   if HolbuildRemoteCacheConfig.uses_libcurl () then
-    HolbuildHttp.head_refresh_mark {url = url, headers = [refresh_header], timeout = stall_timeout_seconds}
+    observe_request url (fn () => HolbuildHttp.head_refresh_mark {url = url, headers = [refresh_header], timeout = stall_timeout_seconds})
   else
     let
       val headers_file = temp_path "head-headers"
@@ -428,8 +452,6 @@ fun write_access endpoint =
     Option.getOpt (Redblackmap.peek (!write_accesses, endpoint), Unknown))
 
 fun put_endpoint url = OS.Path.dir (OS.Path.dir url)
-fun cas_request url = OS.Path.file (OS.Path.dir url) = "cas"
-
 fun put_refused url code = code = 405 orelse (code = 403 andalso cas_request url)
 fun successful_put_code code = code = 200 orelse code = 201 orelse code = 204
 
@@ -454,7 +476,7 @@ fun put_status_within timeout observe headers {url, src} =
           let
             val result = traced "PUT" url src (fn () =>
               if HolbuildRemoteCacheConfig.uses_libcurl () then
-                HolbuildHttp.put {url = url, src = src, headers = headers, timeout = timeout}
+                observe_request url (fn () => HolbuildHttp.put {url = url, src = src, headers = headers, timeout = timeout})
               else
                 cli_put timeout headers {url = url, src = src})
           in
@@ -494,6 +516,7 @@ fun probe_all probe urls =
     fun stopped () = with_mutex mutex (fn () => (running := !running - 1; ConditionVar.broadcast finished))
     val deadline = HolbuildHttp.deadline ()
     fun helper () = (HolbuildHttp.with_deadline deadline work; release 1; stopped ())
+    val helper = Stats.inherit_scope () helper
     fun start 0 = ()
       | start slots =
           (with_mutex mutex (fn () => running := !running + 1);
@@ -541,13 +564,14 @@ fun routed_status_using usable method probe urls path request =
     fun unanswered (HolbuildHttp.Failed _) = true
       | unanswered (HolbuildHttp.Response _) = false
     fun ask node () = if read then traced method node path (fn () => request node) else request node
+    fun ask_replica node () = Stats.replica (ask node)
     fun probed node result () =
-      if method = "GET" andalso result = HolbuildHttp.Response 200 then ask node () else result
+      if method = "GET" andalso result = HolbuildHttp.Response 200 then ask_replica node () else result
     fun probe_rest rest =
       let val nodes = map #1 rest
       in
         ListPair.mapEq (fn (node, result) => (node, probed node result))
-          (nodes, probe_all (fn node => traced "HEAD" node "" (fn () => probe node)) nodes)
+          (nodes, Stats.replica (fn () => probe_all (fn node => traced "HEAD" node "" (fn () => probe node)) nodes))
       end
     val required = read andalso reads_required ()
     fun write_refusal (node, HolbuildHttp.Response code) =
@@ -580,7 +604,7 @@ fun routed_status_using usable method probe urls path request =
               val rest =
                 if count = 0 andalso null rest andalso not (!fail_closed) andalso transient result andalso
                    not (unanswered result) then
-                  [(node, ask node)]
+                  [(node, fn () => Stats.retry (ask node))]
                 else rest
               val failed = if transient result then SOME (node, result) else failed
             in
@@ -593,8 +617,11 @@ fun routed_status_using usable method probe urls path request =
               else (node, result)
             end
   in
-    loop (map (fn node => (node, ask node)) urls) 0 0 true false NONE NONE
-         (hd urls, HolbuildHttp.Failed "no cache response")
+    case urls of
+        first :: rest =>
+          loop ((first, ask first) :: map (fn node => (node, ask_replica node)) rest) 0 0 true false NONE NONE
+               (first, HolbuildHttp.Failed "no cache response")
+      | [] => raise Empty
   end
 
 fun routed_status method urls path request = routed_status_using (fn _ => true) method request urls path request
@@ -676,8 +703,8 @@ fun retrying_one_node method urls attempt =
             fun fits delay =
               let val start = Time.+ (Time.now (), whole_seconds delay)
               in Time.<= (start, window) andalso within_deadline start end
-            fun loop delays =
-              let val (url, result) = attempt ()
+            fun loop run delays =
+              let val (url, result) = run ()
               in
                 case delays of
                     delay :: rest =>
@@ -691,12 +718,12 @@ fun retrying_one_node method urls attempt =
                          TextIO.flushOut TextIO.stdErr;
                          wait_seconds delay;
                          if !retry_one_node andalso not (HolbuildHttp.deadline_elapsed ())
-                         then loop rest else (url, result))
+                         then loop (fn () => Stats.retry attempt) rest else (url, result))
                       else (url, result)
                   | [] => (url, result)
               end
           in
-            loop delays
+            loop attempt delays
           end
     | _ => attempt ()
 
@@ -877,7 +904,8 @@ fun first_value name lines =
 fun require_manifest_checksum lines manifest =
   case first_value "manifest-sha256" lines of
       SOME expected =>
-        if HolbuildHash.valid_sha256 expected andalso HolbuildHash.string_sha256 manifest = expected then ()
+        if HolbuildHash.valid_sha256 expected andalso
+           Stats.timed Stats.Hash (fn () => HolbuildHash.string_sha256 manifest) = expected then ()
         else raise Error "remote action metadata manifest SHA256 mismatch"
     | NONE => raise Error "remote action metadata missing manifest SHA256"
 
@@ -889,20 +917,23 @@ fun require_manifest_size lines manifest =
     | NONE => raise Error "remote action metadata missing manifest size"
 
 fun metadata_manifest text =
-  case split_at_marker text of
-      SOME (header_text, manifest) =>
-        let
-          val lines = String.tokens (fn c => c = #"\n") header_text
-          val _ =
-            case lines of
-                first :: _ => if first = metadata_header then () else raise Error "remote action metadata has unsupported header"
-              | [] => raise Error "remote action metadata is empty"
-          val _ = require_manifest_checksum lines manifest
-          val _ = require_manifest_size lines manifest
-        in
-          {blobs = List.mapPartial parse_blob_line lines, manifest = manifest}
-        end
-    | NONE => raise Error "remote action metadata missing manifest marker"
+  let
+    val (header, manifest) =
+      Stats.timed Stats.Decode (fn () =>
+        case split_at_marker text of
+            SOME (header_text, manifest) =>
+              (case String.tokens (fn c => c = #"\n") header_text of
+                   lines as first :: _ =>
+                     if first = metadata_header then (lines, manifest)
+                     else raise Error "remote action metadata has unsupported header"
+                 | [] => raise Error "remote action metadata is empty")
+          | NONE => raise Error "remote action metadata missing manifest marker")
+    val _ = require_manifest_checksum header manifest
+  in
+    Stats.timed Stats.Decode (fn () =>
+      (require_manifest_size header manifest;
+       {blobs = List.mapPartial parse_blob_line header, manifest = manifest}))
+  end
 
 fun metadata_text manifest blobs =
   String.concatWith "\n"
@@ -930,7 +961,7 @@ fun fetch_action_using usable cache key =
         end handle _ => true))
     val get = action_get ()
     fun again () = !passed_over andalso not (reads_revalidate ())
-    fun revalidated () = revalidating (fn () => fetch_action_using usable cache key)
+    fun revalidated () = Stats.retry (fn () => revalidating (fn () => fetch_action_using usable cache key))
     val result =
       curl_get_urls_by get usable_body {urls = action_urls cache key, dst = tmp, timeout = stall_timeout_seconds}
       before cleanup ()
@@ -1176,7 +1207,7 @@ fun blob_get_status cache sha256 =
   in
     send_urls "GET" (cas_urls cache sha256) "" (fn url =>
       if HolbuildRemoteCacheConfig.uses_libcurl () then
-        #1 (HolbuildHttp.get_zstd {url = url, dst = "/dev/null", timeout = timeout})
+        #1 (observe_request url (fn () => HolbuildHttp.get_zstd {url = url, dst = "/dev/null", timeout = timeout}))
       else
         cli_status timeout ["-H", "Accept-Encoding: zstd", "-o", "/dev/null"] url)
   end
@@ -1200,7 +1231,7 @@ fun fetch_cas_blob get cache {hash, dst, timeout, size} =
        HolbuildCacheBackend.Hit =>
          if Option.isSome size andalso SOME (Position.toString (FS.fileSize dst)) <> size then
            HolbuildCacheBackend.Corrupt ("downloaded blob size mismatch: " ^ hash)
-         else if HolbuildHash.file_sha256 dst <> hash then
+         else if Stats.timed Stats.Hash (fn () => HolbuildHash.file_sha256 dst) <> hash then
            HolbuildCacheBackend.Corrupt ("downloaded blob SHA256 mismatch: " ^ hash)
          else HolbuildCacheBackend.Hit
      | result as HolbuildCacheBackend.Corrupt message =>
