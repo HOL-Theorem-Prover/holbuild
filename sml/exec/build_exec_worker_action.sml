@@ -54,6 +54,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                  last_host, checkout, answer_before_upload, cone_records, edit : Edit.observer option} =
   let
     val cancelled = ref false
+    datatype cone_fill = NoFill | Hinted of Inputs.manifest_hints | Answered of Inputs.manifest_hints * Time.time
+    val cone_fill = ref NoFill
     val publishing_checkpoints = ref false
     (* Publishing for later actions, which the client fetches neither. The
        tool cache of a passing action goes first, before its result, since
@@ -688,9 +690,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                 (case deps_output of SOME k => [("heapdepsout", key_prefix k)] | NONE => []) @
                 [("heaploads", key_prefix preload), ("heapskipn", LargeInt.fromInt skipped),
                  ("heaprest", key_prefix rest)]
+        val finished = Time.now ()
         val phases = merged @ driver @ tool_cache_fields @ heap_key_fields @
           [("started", Time.toMilliseconds start),
-           ("finished", Time.toMilliseconds (Time.now ()))] @
+           ("finished", Time.toMilliseconds finished)] @
           (if !theory_action then [("rebuilt", if status = "built" then 1 else 0)] else [])
         val text =
           Diagnostics.result_text (spec_sha256, !input_key)
@@ -710,7 +713,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
            what follows is off the client's path. *)
         (case result_file of
              SOME path => Base.write_text path text
-           | NONE => HolbuildBoundedOutput.print text)
+           | NONE => HolbuildBoundedOutput.print text);
+        (case !cone_fill of Hinted hints => cone_fill := Answered (hints, finished) | _ => ())
       end
     fun empty_all () =
       (Base.remove_file resident_file;
@@ -1068,9 +1072,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             in cone_diagnostics := ConeJournal note :: !cone_diagnostics end)
             (#deps_bundle spec)
         fun note_cone_hints hints =
-          Option.app (fn bundle =>
+          (if null (!base_loaded) then () else cone_fill := Hinted hints;
+           Option.app (fn bundle =>
             cone_diagnostics := ConeHints (Diagnostics.cone_hint_line bundle (#deps spec) hints) :: !cone_diagnostics)
-            (#deps_bundle spec)
+            (#deps_bundle spec))
         fun fence_columns (SOME ({epoch, ordinal, generation} : HolbuildCacheBackend.manifest_fence)) =
               [epoch, IntInf.toString ordinal, String.toString generation]
           | fence_columns NONE = ["-", "-", "-"]
@@ -2835,6 +2840,13 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
          " modules_published=" ^ Int.toString published ^
          " " ^ Diagnostics.phases_text " " "=" (manifest_bump_phases ()) ^
          trace ^ "\n")
+    val _ =
+      case !cone_fill of
+          Answered (hints, finished) =>
+            HolbuildBuildExecWorkerCache.fill_cone_hints
+              {cache = cache, remote = remote, hints = hints, deadline = Time.+ (finished, Modules.module_writer_budget),
+               cancelled = fn () => !cancelled, attempt = attempt_id}
+        | _ => ()
   in
     case failure of
         NONE => 0
