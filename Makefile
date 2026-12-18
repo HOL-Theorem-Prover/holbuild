@@ -76,6 +76,9 @@ endif
 		install -d "$(DESTDIR)$(DATADIR)/$$(dirname "$$file")"; \
 		install -m 644 "$$file" "$(DESTDIR)$(DATADIR)/$$file" || exit; \
 	done
+	install -m 644 sml/mcp_json.sml "$(DESTDIR)$(DATADIR)/sml/mcp_json.sml"
+	install -d "$(DESTDIR)$(DATADIR)/sml/mcp_worker"
+	install -m 644 sml/mcp_worker/*.sml "$(DESTDIR)$(DATADIR)/sml/mcp_worker/"
 	install -d "$(DESTDIR)$(BASHCOMPDIR)" "$(DESTDIR)$(ZSHCOMPDIR)" "$(DESTDIR)$(FISHCOMPDIR)"
 	install -m 644 completions/holbuild.bash "$(DESTDIR)$(BASHCOMPDIR)/holbuild"
 	install -m 644 completions/_holbuild "$(DESTDIR)$(ZSHCOMPDIR)/_holbuild"

@@ -80,9 +80,21 @@ fun state_name NONE = "running"
 
 fun state_of ({outcome, ...} : state) = state_name (!outcome)
 
+(* The last lines of a job's log: the build's own diagnostic, for a client
+   that cannot read the registry. *)
+fun log_tail log =
+  let
+    val input = TextIO.openIn log
+    val text = TextIO.inputAll input before TextIO.closeIn input
+    val lines = String.fields (fn c => c = #"\n") text
+    val n = length lines
+  in String.concatWith "\n" (List.drop (lines, Int.max (0, n - 40))) end
+  handle _ => ""
+
 fun describe (state as {id, log, outcome, started, ...} : state) =
   [("job", JSON.STRING id), ("state", JSON.STRING (state_name (!outcome))),
    ("log", JSON.STRING log),
+   ("tail", JSON.STRING (case !outcome of NONE => "" | SOME _ => log_tail log)),
    ("wall_ms", JSON.INT (IntInf.fromInt (case !outcome of
                                             SOME (Process.Ok {wall_ms, ...}) => wall_ms
                                           | SOME (Process.Lost {wall_ms, ...}) => wall_ms
