@@ -13,7 +13,8 @@ source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
 cleanup() {
-  exec 3>&- || true
+  stop_servers 2>/dev/null || true
+  exec 3>&- 4>&- || true
   for pid in $(leftovers); do kill -KILL "$pid" 2>/dev/null || true; done
   rm -rf "$tmpdir"
 }
@@ -41,7 +42,7 @@ SML
 cat > "$project/src/BScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "B";
-fun slow_tac g = (OS.Process.sleep (Time.fromReal 2); ALL_TAC g);
+fun slow_tac g = (OS.Process.sleep (Time.fromReal 30); ALL_TAC g);
 Theorem G:
   T
 Proof
@@ -53,7 +54,8 @@ SML
 leftovers() {
   ps -axo pid=,comm=,args= |
     awk -v s="mcp_worker/bootstrap.sml" \
-        'index($0, s) && ($2 == "poly" || $2 == "holbuild") { print $1 }' |
+        'index($0, s) && ($2 == "poly" || $2 == "holbuild") { print $1; next }
+         $2 == "holbuild" && $0 ~ / build | check / { print $1 }' |
     while IFS= read -r pid; do
       if [ "$(readlink "/proc/$pid/cwd" 2>/dev/null)" = "$project" ]; then printf '%s\n' "$pid"; fi
     done
@@ -115,8 +117,8 @@ call() {
 flags=(--set max_total_mb=512 --set max_heap_mb=256 --set max_rss_mb=512 --set max_workers=2
        --set tools=file,session,search,build,background,slow
        --set background.enabled=true --set background.when=request
-       --set background.closers=slow_tac --set background.attempt_ms=10000
-       --set background.gap_ms=30000 --set background.total_ms=60000
+       --set background.closers=slow_tac --set background.attempt_ms=30000
+       --set background.gap_ms=60000 --set background.total_ms=60000
        --set background.max_workers=2)
 
 start_server 1 "$tmpdir/s1.jsonl" "$tmpdir/s1.err" "${flags[@]}"
@@ -147,6 +149,7 @@ pa, pb = payload(a), payload(b)
 assert pa["state"] == "proved" and pb["state"] == "proved", (pa,pb)
 assert "waited_ms" in pa and "waited_ms" in pb and "reused" in pa and "reused" in pb, (pa,pb)
 assert max(pa["waited_ms"], pb["waited_ms"]) > 0, (pa["waited_ms"], pb["waited_ms"])
+assert pa["reused"] or pb["reused"], (pa, pb)
 PY
 work_logs=0
 for log in "$HOLBUILD_CACHE"/mcp/registry/jobs/*.log; do
@@ -286,6 +289,15 @@ for raw in open(sys.argv[1]):
   break
 else: raise SystemExit("missing server2 session")
 PY
+for _ in $(seq 1 100); do
+  if ! grep -l 'role=background' "$HOLBUILD_CACHE"/mcp/registry/*.rec 2>/dev/null | grep -q .; then break; fi
+  sleep 0.1
+done
+if grep -l 'role=background' "$HOLBUILD_CACHE"/mcp/registry/*.rec 2>/dev/null | grep -q .; then
+  echo "background worker was not preempted for the user session" >&2
+  for f in "$HOLBUILD_CACHE"/mcp/registry/*.rec; do echo "--$f"; cat "$f"; done >&2
+  exit 1
+fi
 found_open=0
 deadline=$((SECONDS + 30))
 poll=0

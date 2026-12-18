@@ -599,16 +599,25 @@ fun charged_total () =
     0 (records ())
 
 fun kill_background_to_fit {max_total_mb, need_mb} =
-  List.foldl
-    (fn ((_, rec_opt), total) =>
-       case rec_opt of
-           NONE => total
-         | SOME (r : record) =>
-             if #role r = "background" andalso worker_of r <> NONE
-                andalso total + need_mb > max_total_mb then
-               (ignore (kill_record r); total - #charged_mb r)
-             else total)
-    0 (records ())
+  let
+    fun backgrounds () =
+      List.mapPartial
+        (fn (_, rec_opt) =>
+           case rec_opt of
+               NONE => NONE
+             | SOME (r : record) =>
+                 if #role r = "background" andalso worker_of r <> NONE
+                 then SOME r else NONE)
+        (records ())
+    fun loop () =
+      let val total = charged_total () in
+        if total + need_mb <= max_total_mb then total
+        else
+          case backgrounds () of
+              [] => total
+            | r :: _ => (ignore (kill_record r); loop ())
+      end
+  in loop () end
 
 fun kill_stale () =
   let

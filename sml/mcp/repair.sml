@@ -435,12 +435,17 @@ type build_verdict =
 fun build_verdict (root, config, targets) =
   let
     val limits = Bg.worker_limits config
-    val job = HolbuildMcpJobs.start
-                {project = root, targets = targets, mode = "build",
-                 limits = limits, cheat_failures = true,
-                 charge_mb = Int.min (#max_heap_mb config, Bg.total_mb config)}
-    val waited = HolbuildMcpJobs.wait (job, #max_wall_ms config)
-    val _ = if Option.isSome waited then () else HolbuildMcpJobs.stop job
+    val charge = Int.min (#max_heap_mb config, Bg.total_mb config)
+    val _ = Process.kill_background_to_fit {max_total_mb = Bg.total_mb config, need_mb = charge}
+    val (job, waited) =
+      Sup.with_build_queue root (fn () =>
+        let
+          val job = HolbuildMcpJobs.start
+                      {project = root, targets = targets, mode = "build",
+                       limits = limits, cheat_failures = true, charge_mb = charge}
+          val waited = HolbuildMcpJobs.wait (job, #max_wall_ms config)
+          val _ = if Option.isSome waited then () else HolbuildMcpJobs.stop job
+        in (job, waited) end)
     val state = if Option.isSome waited then HolbuildMcpJobs.state_of job else "timeout"
     val lines = (read_lines (#log job) handle _ => [])
     val cheated = ref []

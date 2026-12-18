@@ -28,7 +28,8 @@ fun start {project, targets, mode, limits, cheat_failures, charge_mb} =
     val id = "job" ^ Int.toString (!next_job)
     val _ = next_job := !next_job + 1
     val owner = LargeInt.toString (SysWord.toLargeInt (Posix.Process.pidToWord (Posix.ProcEnv.getpid ())))
-    val log = OS.Path.concat (log_dir (), id ^ "-" ^ owner ^ ".log")
+    val stamp = LargeInt.toString (Time.toMilliseconds (Time.now ()))
+    val log = OS.Path.concat (log_dir (), id ^ "-" ^ owner ^ "-" ^ stamp ^ ".log")
     val command = [CommandLine.name (), if mode = "check" then "check" else "build", "-j2"] @
                   (if cheat_failures then ["--cheat-failures"] else []) @ targets
     val child = Process.launch {command = command, session = id, requests = false,
