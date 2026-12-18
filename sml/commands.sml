@@ -163,6 +163,15 @@ fun main raw_args =
      val _ = Option.app (fn msg => raise Error msg) (!option_error)
      val _ =
        case args of
+           "cancel-batch" :: rest =>
+             (Options.reject_runtime_options runtime_options args;
+              if HolbuildHelp.handle_command args then ()
+              else (reject_json "cancel-batch"; HolbuildCliCancelBatch.run rest);
+              HolbuildCommandSummary.exit_code := 0;
+              OS.Process.exit OS.Process.success)
+         | _ => ()
+     val _ =
+       case args of
            "run-theory" :: _ => (interrupted_status := 3; machine_run := true)
          | "run-script" :: _ => (interrupted_status := 3; machine_run := true)
          | _ => ()
@@ -194,6 +203,7 @@ fun main raw_args =
    end)
   handle Thread.Interrupt => (interrupted := true; HolbuildToolchain.cleanup_active_children (); err "interrupted")
        | HolbuildOffline.Error msg => err msg
+       | HolbuildCliCancelBatch.RequestFailed msg => err_with_status 75 msg HolbuildStatus.no_debug_artifacts
        | Error msg => if !machine_run then HolbuildCliRunTheory.reject msg else plan_error msg
        | HolbuildRemoteBuild.Error msg => err msg
        | HolbuildHelp.Error msg => err msg
