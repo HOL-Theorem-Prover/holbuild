@@ -570,7 +570,9 @@ local
             if session then worker_key
             else if checked andalso isSome deps_output_key then SOME (input_key (Shared.shared_heap_key tc root action))
             else NONE
-          val checkout = if session then NONE else SOME ("run-theory:" ^ root)
+          val checkout =
+            if session then (if marked then NONE else SOME "session-edit")
+            else SOME ("run-theory:" ^ root)
           val identity = {package = #package action, relative_path = #relative_path action}
           val preload_key = if shared_preload then worker_key else NONE
           val saves = Proof.checkpoint_saves_enabled policy

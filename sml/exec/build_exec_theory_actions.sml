@@ -1308,6 +1308,13 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
       case #failed_prefix_context run_spec of
           SOME (path, _) => if resume_mismatch msg then SOME path else NONE
         | NONE => NONE
+    fun invalid_state msg = TheoryCache.invalid_checkpoint_retryable base_context (#context run_spec) msg
+    fun invalid_resume msg =
+      isSome resume andalso
+        (String.isSubstring point_load_failure msg orelse
+         (case resume of SOME (CheckedFailedPoint _) => resume_mismatch msg | _ => false))
+    fun retryable_failure msg =
+      invalid_state msg orelse invalid_resume msg orelse isSome (failed_prefix_to_discard msg)
     fun discard_failed_prefix_after_resume_failure path =
       (if discards then Base.remove_checkpoint path else ();
        dropped_checkpoints := !dropped_checkpoints + 1;
@@ -1458,10 +1465,16 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
             let
               val marker = valOf failure_ready
               val msg = failure_message ^ "\n" ^ TheoryCache.child_log_detail build_log
-              val detail = case describe_failure msg of Base.Error text => text | e => General.exnMessage e
-              val _ = report {log = build_log, handles = [], executions = read_executions (),
-                              parents = current_parents (marker ^ ".parents"), failure = SOME detail}
-            in failed_reported := true; Base.remove_file marker end
+              val _ =
+                if retryable_failure msg then ()
+                else
+                  let val detail = case describe_failure msg of Base.Error text => text | e => General.exnMessage e
+                  in
+                    report {log = build_log, handles = [], executions = read_executions (),
+                            parents = current_parents (marker ^ ".parents"), failure = SOME detail};
+                    failed_reported := true
+                  end
+            in Base.remove_file marker end
           else (OS.Process.sleep (Time.fromMilliseconds 1); watch ())
         val _ = watch () handle e => (#stop child (); ignore (#wait child () handle _ => ((), Time.zeroTime)); raise e)
       in ignore (#wait child ()) end
@@ -1484,8 +1497,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
               fun report_if_final () =
                 let val msg = failure_message ^ "\n" ^ TheoryCache.child_log_detail build_log
                 in
-                  if TheoryCache.invalid_checkpoint_retryable base_context (#context run_spec) msg orelse
-                     Option.isSome (failed_prefix_to_discard msg) then ()
+                  if retryable_failure msg then ()
                   else
                     case describe_failure msg of
                         Base.Error detail =>
@@ -1581,10 +1593,8 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
       handle Base.Error msg =>
         (let
            val answered = !passed orelse !failed_reported
-           val invalid_state = not answered andalso TheoryCache.invalid_checkpoint_retryable base_context (#context run_spec) msg
-           val invalid_resume = not answered andalso isSome resume andalso
-             (String.isSubstring point_load_failure msg orelse
-              (case resume of SOME (CheckedFailedPoint _) => resume_mismatch msg | _ => false))
+           val invalid_state = not answered andalso invalid_state msg
+           val invalid_resume = not answered andalso invalid_resume msg
            val invalid_prefix = if answered orelse invalid_state orelse invalid_resume then NONE else failed_prefix_to_discard msg
            val checked = not invalid_state andalso not invalid_resume andalso not (isSome invalid_prefix) andalso
              (script_failed () orelse (Storage.file_exists script_finished andalso child_exited_with_error ()))

@@ -968,6 +968,35 @@ for steps, failing in (('FAIL_TAC "seed"', True),
     assert not list(edit_session.rglob("handles")) and "holbuild probe-point\t" not in log, log
     previous_sha = source_sha
 
+# Simulate a resume-rejection diagnostic in the child, then succeed on replay.
+retry_session = temp / "rejected-resume"
+retry_marker = temp / "retried-prefix"
+retry_source = edit_source.replace('Theorem first:', f"""
+val replayed = OS.FileSys.access ("{retry_marker}", []);
+val () = TextIO.closeOut (TextIO.openOut "{retry_marker}");
+Theorem first:""")
+second_script.write_text(retry_source)
+retry_sha = hashlib.sha256(second_script.read_bytes()).hexdigest()
+session_run(second_root, second_cache, expected=1, session_dir=retry_session,
+            selected_holdir=str(second_holdir), mark=False)
+second_script.write_text(retry_source.replace('FAIL_TAC "seed"',
+    '(if replayed then ALL_TAC else FAIL_TAC "proof-ir dynamic replay mismatch") >> simp[]'))
+retried = session_run(second_root, second_cache, "--edit-base-sha", retry_sha,
+                      session_dir=retry_session, selected_holdir=str(second_holdir), mark=False)
+assert retried["resume_kind"] in (None, "deps"), retried
+
+# A marked edit must still visit the hole above an unmarked failed prefix.
+transition_session = temp / "marked-transition"
+second_script.write_text(edit_source)
+unmarked_sha = hashlib.sha256(second_script.read_bytes()).hexdigest()
+session_run(second_root, second_cache, expected=1, session_dir=transition_session,
+            selected_holdir=str(second_holdir), mark=False)
+second_script.write_text(edit_source.replace('FAIL_TAC "seed"', 'simp[]'))
+transition = session_run(second_root, second_cache, "--edit-base-sha", unmarked_sha,
+                         session_dir=transition_session, selected_holdir=str(second_holdir))
+assert transition["resume_kind"] in (None, "deps"), transition
+assert any("\tkind=hole\t" in point and "\tstate=saved" in point for point in transition["probe_points"]), transition
+
 first_script.write_text(session_source)
 second_script.write_text(session_source)
 baseline = session_run(first_root, first_cache)
