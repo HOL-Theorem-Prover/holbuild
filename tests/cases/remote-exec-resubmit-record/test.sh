@@ -1205,6 +1205,88 @@ check marked-pass 0 "${marked_options[@]}"
 python_marked accept
 echo "PASS marked verdict records and the in-process validator agree"
 
+(
+  rm -f "$record_dir"/*
+  wrapper=$tmpdir/caller-holbuild
+  export WRAPPER_REAL=${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}
+  mkdir "$tmpdir/caller-path"
+  ln -s "$configured_poly" "$tmpdir/caller-path/poly"
+  ln -s "$WRAPPER_REAL" "$tmpdir/wrapper-release"
+  export WRAPPER_RELEASE=$tmpdir/wrapper-release WRAPPER_ABSENT=$tmpdir/wrapper-absent
+  export WRAPPER_FILE=$tmpdir/wrapper-config
+  echo first > "$WRAPPER_FILE"
+  export WRAPPER_ROUTE=first WRAPPER_MANIFEST_DIR=$tmpdir HOLBUILD_REMOTE_EXEC_TOKEN=unused-test-token
+  printf '[overrides.unused]\npath = "$WRAPPER_MANIFEST_DIR"\n' > "$project/.holconfig.toml"
+  export PATH="$tmpdir/caller-path:$PATH"
+  unset HOLBUILD_POLY
+  cat > "$wrapper" <<'PYTHON'
+#!/usr/bin/env python3
+import hashlib
+import os
+import sys
+from pathlib import Path
+
+argv = sys.argv[1:]
+entry = Path(sys.argv[0])
+release = Path(os.environ["WRAPPER_RELEASE"])
+digest = hashlib.sha256(os.fsencode("\0".join(argv))).hexdigest()
+rows = [
+    ("A", str(entry), digest),
+    ("N", "WRAPPER_ROUTE"),
+    ("S", "WRAPPER_ROUTE", os.fsencode(os.environ["WRAPPER_ROUTE"]).hex()),
+    ("B", str(release), str(release.resolve(strict=True))),
+    ("X", os.environ["WRAPPER_ABSENT"]),
+    ("F", os.environ["WRAPPER_FILE"]),
+]
+if not os.environ.get("WRAPPER_KEEP_POLY"):
+    rows.append(("U", "HOLBUILD_POLY"))
+    os.environ["HOLBUILD_POLY"] = os.environ["WRAPPER_POLY"]
+os.environ["WRAPPER_ROUTE"] = "inner"
+os.environ.pop("HOLBUILD_REMOTE_EXEC_TOKEN", None)
+os.environ["HOLBUILD_CALLER_INVOCATION"] = "v1\n" + "\n".join(
+    "\x01".join(row) for row in rows
+)
+os.environ["HOLBUILD_CALLER_INVOCATION_PID"] = str(
+    os.getppid() if os.environ.get("WRAPPER_WRONG_PID") else os.getpid()
+)
+os.execv(release, [str(release), "-j1", *argv])
+PYTHON
+  chmod +x "$wrapper"
+  export WRAPPER_POLY=$configured_poly
+  ln -sfn /bin/false "$tmpdir/caller-path/poly"
+  REAL_HOLBUILD_BIN=$wrapper check wrapped-pass 0 "${marked_options[@]}"
+  REAL_HOLBUILD_BIN=$wrapper python_marked accept
+  HOLBUILD_POLY=$configured_poly WRAPPER_ROUTE=inner validate_marked accept -j1 --remote-cache "$remote_url" build \
+    --remote-exec "$coordinator" --remote-only "${marked_options[@]}" BTheory
+  REAL_HOLBUILD_BIN=$wrapper python_marked decline --verbose
+  REAL_HOLBUILD_BIN=$wrapper WRAPPER_ROUTE=second python_marked decline
+  REAL_HOLBUILD_BIN=$wrapper WRAPPER_MANIFEST_DIR=$project python_marked decline
+  REAL_HOLBUILD_BIN=$wrapper HOLBUILD_POLY=/bin/false python_marked decline
+  printf '\n# changed\n' >> "$wrapper"
+  REAL_HOLBUILD_BIN=$wrapper python_marked decline
+  REAL_HOLBUILD_BIN=$wrapper check wrapped-refreshed 0 "${marked_options[@]}"
+  touch "$WRAPPER_ABSENT"
+  REAL_HOLBUILD_BIN=$wrapper python_marked decline
+  rm "$WRAPPER_ABSENT"
+  ln -sfn /bin/false "$WRAPPER_RELEASE"
+  REAL_HOLBUILD_BIN=$wrapper python_marked decline
+  ln -sfn "$WRAPPER_REAL" "$WRAPPER_RELEASE"
+  echo second > "$WRAPPER_FILE"
+  REAL_HOLBUILD_BIN=$wrapper python_marked decline
+  rm -f "$record_dir"/*
+  WRAPPER_WRONG_PID=1 REAL_HOLBUILD_BIN=$wrapper check wrapped-wrong-pid 0 "${marked_options[@]}"
+  REAL_HOLBUILD_BIN=$wrapper python_marked decline
+  HOLBUILD_POLY=$configured_poly WRAPPER_ROUTE=inner validate_marked accept -j1 --remote-cache "$remote_url" build \
+    --remote-exec "$coordinator" --remote-only "${marked_options[@]}" BTheory
+  rm -f "$record_dir"/*
+  ln -sfn "$configured_poly" "$tmpdir/caller-path/poly"
+  WRAPPER_KEEP_POLY=1 REAL_HOLBUILD_BIN=$wrapper check wrapped-same-poly 0 "${marked_options[@]}"
+  REAL_HOLBUILD_BIN=$wrapper python_marked accept
+  ln -sfn /bin/false "$tmpdir/caller-path/poly"
+  REAL_HOLBUILD_BIN=$wrapper python_marked decline
+  rm "$project/.holconfig.toml"
+)
+
 rm -f "$record_dir"/*
 check marked-cached-pass 0 "${marked_options[@]}"
 python_marked accept

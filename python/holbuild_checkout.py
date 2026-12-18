@@ -8,7 +8,7 @@ import shutil
 import stat
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from io import BufferedReader
 from pathlib import Path
@@ -28,6 +28,7 @@ __all__ = [
 ]
 
 _FORMAT = "holbuild-resubmit-record-v3"
+_CALLER_EXECUTION_ENV = ("HOLBUILD_CALLER_INVOCATION", "HOLBUILD_REMOTE_EXEC_TOKEN=")
 
 
 class _Decline(ValueError):
@@ -181,6 +182,7 @@ class _Invocation:
     env_names: tuple[str, ...]
     env: str
     poly_runtime: str
+    check_poly: bool = True
 
     def matches(
         self,
@@ -195,6 +197,7 @@ class _Invocation:
             or self.argv != _digest(argv)
         ):
             return False
+        env_skip = self.env_skip + _CALLER_EXECUTION_ENV
         entries = (
             f"{name}={value}"
             for name, value in environment.items()
@@ -208,12 +211,14 @@ class _Invocation:
                     entry
                     for entry in entries
                     if entry.split("=", 1)[0] in self.env_names
-                    or not entry.startswith(self.env_skip)
+                    or not entry.startswith(env_skip)
                 ),
                 key=os.fsencode,
             )
         ):
             return False
+        if not self.check_poly:
+            return True
         command = environment.get("HOLBUILD_POLY", "poly")
         if "/" in command:
             command = str(cwd / command)
@@ -341,6 +346,7 @@ class _Binding:
 class _Record:
     checkout: CheckoutRecord
     invocation: _Invocation
+    caller: _Invocation | None
     absent: tuple[Path, ...]
     bindings: tuple[_Binding, ...]
     members: tuple[_Member, ...]
@@ -385,6 +391,10 @@ class _Record:
                     input_dirs.append(
                         _Directory(Path(directory), _Stamp.parse(stamp), racy == "1")
                     )
+                case "W", fields:
+                    if "W" in single:
+                        raise _Decline("duplicate caller invocation")
+                    single["W"] = fields
                 case ("F" | "S" | "n" | "a" | "p" | "C" | "N") as tag, fields:
                     single[tag] = fields
                 case "I" | "T" | "x" | "z" | "b", _:
@@ -405,6 +415,19 @@ class _Record:
             env,
             poly_runtime,
         )
+        caller = None
+        if "W" in single:
+            executable, argv, env_names, env, check_poly = single["W"]
+            if check_poly not in {"0", "1"}:
+                raise _Decline("caller Poly/ML check")
+            caller = replace(
+                invocation,
+                executable=Path(executable),
+                argv=argv,
+                env_names=tuple(_items(env_names)),
+                env=env,
+                check_poly=check_poly == "1",
+            )
         (absent, bindings) = single["N"]
         absent_paths = _items(absent)
         script, *_ = single["S"]
@@ -421,6 +444,7 @@ class _Record:
                 hashlib.sha256(data).hexdigest(),
             ),
             invocation,
+            caller,
             tuple(map(Path, absent_paths)),
             tuple(map(_Binding.parse, _items(bindings))),
             tuple(members),
@@ -485,6 +509,7 @@ def validate_checkout(
         cwd = (cwd if cwd is not None else Path.cwd()).resolve(strict=True)
         executable = (cwd / executable).resolve(strict=True)
         script = (cwd / script).resolve(strict=True)
+        environment = environment if environment is not None else os.environ
         directory = cwd / artifact_root / ".holbuild" / "resubmit"
         records: dict[Path, int] = {}
         for path in directory.iterdir():
@@ -499,11 +524,9 @@ def validate_checkout(
                 record = _Record.load(path)
             except (OSError, KeyError, ValueError):
                 continue
-            if record.invocation.matches(
-                cwd,
-                executable,
-                argv,
-                environment if environment is not None else os.environ,
+            if record.invocation.matches(cwd, executable, argv, environment) or (
+                record.caller is not None
+                and record.caller.matches(cwd, executable, argv, environment)
             ):
                 return record.checkout if record.matches(script) else None
     except (OSError, RuntimeError, ValueError):

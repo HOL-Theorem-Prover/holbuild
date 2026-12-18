@@ -50,13 +50,20 @@ type invocation =
   {cwd : string, executable : string, holdir : string, poly : string,
    argv : string, env_skip : string list, env_names : string list, env : string, poly_runtime : string}
 
-type checkout =
-  {invocation : invocation, absent : string list, files : PR.file list, bindings : (string * string) list}
+type caller_invocation =
+  {executable : string, argv : string, env_names : string list, env : string, check_poly : bool}
+
+type 'a checkout_facts =
+  {invocation : 'a, absent : string list, files : PR.file list, bindings : (string * string) list}
+
+type checkout = invocation checkout_facts
+type snapshot = checkout * caller_invocation checkout_facts option
 
 type record =
   {fingerprint : string,
    identity : string list,
    checkout : checkout option,
+   caller : caller_invocation option,
    toolchain : {hol : PR.stamp, state : PR.stamp, racy : bool},
    members : (string * string) list,
    dirs : PR.dir list,
@@ -97,7 +104,7 @@ fun record_name fingerprint identity =
 
 (* ---- Encoding, as the plan record's ---- *)
 
-fun encode ({fingerprint, identity, checkout, toolchain = {hol, state, racy}, members, dirs, files, input_dirs,
+fun encode ({fingerprint, identity, checkout, caller, toolchain = {hol, state, racy}, members, dirs, files, input_dirs,
              script = {path, cache_path, deps}, name, metadata, action = {head, tail},
              spec = {runtime, toolchain_line, deps_key, target, body, options, timing, files = spec_files},
              scratch, plan_size = {selected, universe}} : record) =
@@ -125,6 +132,10 @@ fun encode ({fingerprint, identity, checkout, toolchain = {hol, state, racy}, me
                             PR.items env_skip, PR.items env_names, env, PR.check_text poly_runtime],
                PR.line "N" [PR.items absent, PR.items (map (fn (path, real) => PR.parts [path, real]) bindings)]] @
               map (file_line "u") files) @
+       (case caller of
+            NONE => []
+          | SOME {executable, argv, env_names, env, check_poly} =>
+              [PR.line "W" [PR.check_text executable, argv, PR.items env_names, env, PR.bool_text check_poly]]) @
        map (fn (path, kind) => PR.line "M" [PR.check_text path, kind]) members @
        map (fn {path, stamp, racy, entries} =>
               PR.line "D" [PR.check_text path, PR.stamp_text stamp, PR.bool_text racy, PR.items entries]) dirs @
@@ -139,7 +150,7 @@ fun decode text : record =
     val fingerprint = ref NONE val identity = ref NONE val toolchain = ref NONE val script = ref NONE
     val action = ref NONE val spec = ref NONE val scratch = ref NONE val name = ref NONE val metadata = ref NONE
     val plan_size = ref NONE
-    val invocation = ref NONE val absent = ref NONE val identity_files = ref []
+    val invocation = ref NONE val caller = ref NONE val absent = ref NONE val identity_files = ref []
     val complete = ref false
     val members = ref [] val dirs = ref [] val files = ref [] val input_dirs = ref []
     val split = PR.split_items
@@ -174,6 +185,10 @@ fun decode text : record =
                   set invocation {cwd = cwd, executable = executable, holdir = holdir, poly = poly, argv = argv,
                                   env_skip = split env_skip, env_names = split env_names, env = env,
                                   poly_runtime = poly_runtime}
+              | (#"W", [executable, argv, env_names, env, check_poly]) =>
+                  if Option.isSome (!caller) then PR.bad "duplicate caller invocation"
+                  else set caller {executable = executable, argv = argv, env_names = split env_names,
+                                   env = env, check_poly = PR.parse_bool check_poly}
               | (#"N", [paths, bindings]) =>
                   set absent (split paths, map (fn item =>
                     case PR.split_parts item of [path, real] => (path, real) | _ => PR.bad "checkout path")
@@ -209,14 +224,15 @@ fun decode text : record =
                      | (SOME invocation, SOME (absent, bindings)) =>
                          SOME {invocation = invocation, absent = absent, bindings = bindings, files = rev (!identity_files)}
                      | _ => PR.bad "checkout stamps"),
-       toolchain = get (!toolchain),
+       caller = !caller, toolchain = get (!toolchain),
        members = rev (!members), dirs = rev (!dirs), files = rev (!files), input_dirs = rev (!input_dirs),
        script = get (!script), name = get (!name), metadata = get (!metadata), action = get (!action), spec = get (!spec), scratch = get (!scratch),
        plan_size = get (!plan_size)}
   end
 
-fun environment_stamp excluded names =
+fun environment_digest environment excluded names =
   let
+    val excluded = excluded @ PR.caller_execution_env_prefixes
     fun included entry =
       List.exists (fn name => String.isPrefix (name ^ "=") entry) names orelse
       String.isPrefix "LD_" entry orelse String.isPrefix "GLIBC_TUNABLES=" entry orelse
@@ -224,8 +240,10 @@ fun environment_stamp excluded names =
        not (List.exists (fn prefix => String.isPrefix prefix entry) excluded))
   in
     HolbuildHash.string_sha256
-      (String.concatWith "\000" (BP.sort_strings (List.filter included (Posix.ProcEnv.environ ()))))
+      (String.concatWith "\000" (BP.sort_strings (List.filter included environment)))
   end
+
+fun environment_stamp excluded names = environment_digest (Posix.ProcEnv.environ ()) excluded names
 
 fun argv_stamp () = HolbuildHash.string_sha256 (String.concatWith "\000" (CommandLine.arguments ()))
 
@@ -239,6 +257,99 @@ fun resolved_path path =
   handle e as OS.SysErr (_, SOME code) => if code = Posix.Error.noent then "" else raise e
 
 fun absolute cwd path = if OS.Path.isAbsolute path then path else OS.Path.concat (cwd, path)
+
+local
+  exception InvalidCaller
+  fun require ok = if ok then () else raise InvalidCaller
+  fun required (SOME item) = item | required NONE = raise InvalidCaller
+  fun name key =
+    (require (key <> "" andalso not (String.isSubstring "=" key)); PR.check_text key)
+  fun path value = (require (OS.Path.isAbsolute value); PR.check_text value)
+  fun env_key entry = Substring.string (#1 (Substring.splitl (fn c => c <> #"=") (Substring.full entry)))
+
+  (* A v1 declaration starts with the caller row. Re-entered wrappers append
+     observations; each environment key keeps its first original value. *)
+  fun read_declaration declaration =
+    let
+      val origin = ref (Binarymap.mkDict String.compare : (string, string option) Binarymap.dict)
+      val names = ref []
+      fun binding_order ((a, b), (c, d)) =
+        case String.compare (a, c) of EQUAL => String.compare (b, d) | order => order
+      val bindings = ref (Binaryset.empty binding_order)
+      val absent = ref []
+      val files = ref []
+      fun remember key value =
+        let val key = name key
+            val entry = key ^ "="
+            val _ = require (not (List.exists (fn prefix => String.isPrefix prefix entry) PR.caller_execution_env_prefixes))
+        in
+          if Option.isSome (Binarymap.peek (!origin, key)) then ()
+          else origin := Binarymap.insert (!origin, key, value)
+        end
+      fun row ["S", key, hex] =
+            let val value = required (File.hex_to_bytes hex)
+            in require (not (String.isSubstring "\000" value)); remember key (SOME value) end
+        | row ["U", key] = remember key NONE
+        | row ["N", key] = names := name key :: !names
+        | row ["B", alias, target] = bindings := Binaryset.add (!bindings, (path alias, path target))
+        | row ["X", missing] = absent := path missing :: !absent
+        | row ["F", file] = files := path file :: !files
+        | row _ = raise InvalidCaller
+    in
+      case PR.lines_fields declaration of
+          ["v1"] :: ["A", executable, argv] :: rows =>
+            let
+              val _ = require (size argv = 64 andalso Option.isSome (File.hex_to_bytes argv))
+              val _ = List.app row rows
+            in
+              {executable = path executable, argv = argv, origin = !origin,
+               names = !names, bindings = Binaryset.listItems (!bindings), absent = !absent, files = !files}
+            end
+        | _ => raise InvalidCaller
+    end
+in
+  fun capture_caller cwd poly excluded names capture_file : caller_invocation checkout_facts option =
+    let
+      val decimal_pid = SysWord.fmt StringCvt.DEC (Posix.Process.pidToWord (Posix.ProcEnv.getpid ()))
+    in
+      if OS.Process.getEnv "HOLBUILD_CALLER_INVOCATION_PID" <> SOME decimal_pid then NONE
+      else
+        let
+          val declaration = required (OS.Process.getEnv "HOLBUILD_CALLER_INVOCATION")
+          val {executable, argv, origin, names = extra, bindings, absent, files} = read_declaration declaration
+          val caller_exe = resolved_path executable
+          val _ = require (caller_exe <> "")
+          val inner_poly = OS.Process.getEnv "HOLBUILD_POLY"
+          fun outer key =
+            case Binarymap.peek (origin, key) of SOME value => value | NONE => OS.Process.getEnv key
+          val check_poly = inner_poly = outer "HOLBUILD_POLY" andalso OS.Process.getEnv "PATH" = outer "PATH"
+          val bindings =
+            (executable, caller_exe) ::
+            (if check_poly then bindings
+             else
+               let
+                 val selected = required inner_poly
+                 val _ = require (inner_poly <> outer "HOLBUILD_POLY" andalso String.isSubstring "/" selected)
+               in (absolute cwd selected, poly) :: bindings end)
+          val _ = require (List.all (fn (alias, target) => resolved_path alias = target) bindings)
+          val _ = require (not (List.exists present absent))
+          val env_names = SI.sort_unique_strings (names @ extra)
+          val origins = List.mapPartial
+            (fn (key, value) => Option.map (fn text => key ^ "=" ^ text) value) (Binarymap.listItems origin)
+          val reconstructed = origins @
+            List.filter (fn entry => not (Option.isSome (Binarymap.peek (origin, env_key entry))))
+              (Posix.ProcEnv.environ ())
+          val env = environment_digest reconstructed excluded env_names
+        in
+          SOME {invocation = {executable = caller_exe, argv = argv, env_names = env_names, env = env, check_poly = check_poly},
+                absent = SI.sort_unique_strings absent,
+                bindings = bindings,
+                files = map capture_file (SI.sort_unique_strings (caller_exe :: files))}
+        end
+    end
+    handle InvalidCaller => NONE | PR.Unencodable _ => NONE | PR.Unrecordable _ => NONE |
+           IO.Io _ => NONE | OS.SysErr _ => NONE
+end
 
 local
   structure Cache = HolbuildHolSharedCache
@@ -358,7 +469,7 @@ fun track_executable () =
   end handle OS.SysErr _ => started_executable := NONE
 
 fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments
-            {toolchain_key, action_toolchain_key} : checkout =
+            {toolchain_key, action_toolchain_key} : snapshot =
   let
     val (executable, startup_stamp) =
       case !started_executable of SOME image => image | NONE => raise PR.Unrecordable "cannot identify the running holbuild"
@@ -369,7 +480,8 @@ fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments
     val (poly_runtime, loader_files, loader_absent, loader_bindings) =
       poly_runtime_evidence poly (HolbuildToolchain.hol tc)
     val cwd = OS.FileSys.getDir ()
-    val env_skip = PR.execution_env_prefixes
+    val env_skip = List.filter (fn prefix => not (List.exists (fn p => p = prefix) PR.caller_execution_env_prefixes))
+                     PR.execution_env_prefixes
     val env_names =
       SI.sort_unique_strings
         (["HOLDIR", "HOME", "PATH", "XDG_CACHE_HOME",
@@ -438,9 +550,10 @@ fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments
           val text = File.read_text_and_close input
       in (opened, HolbuildHash.string_sha256 text, HolbuildHolSharedCache.parse_theory_toolchain_key path text) end)
       theory_toolchain
-    val files = semantic_file :: map (#1 o file (fn path =>
-      let val (opened, hash) = File.hash_regular_with_stat path in (opened, hash, ()) end))
-                                (List.filter (fn path => path <> theory_toolchain) paths)
+    fun capture_file path = #1 (file (fn path =>
+      let val (opened, hash) = File.hash_regular_with_stat path in (opened, hash, ()) end) path)
+    val files = semantic_file :: map capture_file (List.filter (fn path => path <> theory_toolchain) paths)
+    val caller = capture_caller cwd poly env_skip env_names capture_file
     fun digest path =
       case List.find (fn entry => #path entry = path) files of
           SOME entry => #hash entry
@@ -456,7 +569,7 @@ fun capture (project : HolbuildProject.t) (tc : HolbuildToolchain.t) arguments
                HolbuildBuildExecProofSetup.runtime_files_match digest
             then () else changed root
   in
-    {invocation = invocation, absent = SI.sort_unique_strings (absent @ loader_absent), bindings = bindings, files = files}
+    ({invocation = invocation, absent = SI.sort_unique_strings (absent @ loader_absent), bindings = bindings, files = files}, caller)
   end
 
 fun save project (record : record) =
@@ -478,7 +591,7 @@ fun recording fallback f =
 (* The record of a check whose batch held only the action EXPORTED, of the
    plan whose plan record is PLAN_RECORD and that selected PLAN_SIZE's
    sources. *)
-fun write project argv (plan_record : PR.t) (checkout : checkout option) plan_size {runtime, action_toolchain_key}
+fun write project argv (plan_record : PR.t) (marked : (checkout * caller_invocation option) option) plan_size {runtime, action_toolchain_key}
           ({node, action_parts, spec_parts} : RemoteClient.exported_spec) =
   let
     val source = BP.source_of node
@@ -496,11 +609,16 @@ fun write project argv (plan_record : PR.t) (checkout : checkout option) plan_si
             else ()
     val {hol, state, racy, ...} = #toolchain plan_record
     val scratch = !TheoryCache.scratch_input_files
+    val checkout = Option.map #1 marked
+    val caller = Option.join (Option.map #2 marked)
     val identity = identity argv {runtime = runtime, action_toolchain_key = action_toolchain_key} @
-      (case checkout of SOME {invocation, ...} => ["checkout-argv=" ^ #argv invocation] | NONE => [])
+      (case checkout of SOME {invocation, ...} => ["checkout-argv=" ^ #argv invocation] | NONE => []) @
+      (case caller of
+           SOME ({executable, argv, ...} : caller_invocation) => ["caller-executable=" ^ executable, "caller-argv=" ^ argv]
+         | NONE => [])
     val record =
       {fingerprint = #fingerprint plan_record,
-       identity = identity, checkout = checkout,
+       identity = identity, checkout = checkout, caller = caller,
        toolchain = {hol = hol, state = state, racy = racy},
        members = #members plan_record, dirs = #dirs plan_record,
        files = #files plan_record,
@@ -537,11 +655,32 @@ fun checkout_for_plan targets plan node (plan_record : PR.t) ({invocation, absen
      files = inputs @ List.filter (fn {path = input, ...} => input <> path orelse keep_scratch) files, bindings = bindings}
   end
 
+fun merge_caller (checkout : checkout) (caller : caller_invocation checkout_facts option) =
+  case caller of
+      NONE => (checkout, NONE)
+    | SOME {invocation, files, bindings, absent} =>
+        let
+          val valid =
+            not (List.exists present absent) andalso
+            List.all (fn (path, target) => resolved_path path = target) bindings andalso
+            List.all (fn {path, stamp, ...} =>
+              case HolbuildStatCache.regular_ident path of
+                  SOME current => HolbuildStatCache.same_ident (stamp, current)
+                | NONE => false) files
+            handle OS.SysErr _ => false
+        in
+          if valid then
+            ({invocation = #invocation checkout, files = #files checkout @ files,
+              absent = SI.sort_unique_strings (#absent checkout @ absent), bindings = #bindings checkout @ bindings},
+             SOME invocation)
+          else (checkout, NONE)
+        end
+
 fun prepare_checkout project tc argv targets last_plan_record snapshot (options : HolbuildBuildExecProofSetup.build_options) plan keys toolchain_key =
   if not (#use_cache options) then ignore
   else recording ignore (fn () =>
     case (last_plan_record, snapshot, BP.root_nodes plan) of
-        (SOME plan_record, SOME snapshot, [node]) =>
+        (SOME plan_record, SOME (snapshot, caller), [node]) =>
           if not (RemoteClient.is_theory_node node) orelse Option.isSome (RemoteClient.excluded_reason plan node)
           then ignore
           else
@@ -553,7 +692,8 @@ fun prepare_checkout project tc argv targets last_plan_record snapshot (options 
                               action_toolchain_key = #action_toolchain_key plan_record}
             in
               fn () => recording () (fn () =>
-                write project argv plan_record (SOME (checkout_for_plan targets plan node plan_record snapshot))
+                write project argv plan_record
+                  (SOME (merge_caller (checkout_for_plan targets plan node plan_record snapshot) caller))
                   plan_size identity exported)
             end
       | _ => ignore)
