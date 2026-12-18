@@ -1289,6 +1289,110 @@ fun try_tactics id request =
           end
   end
 
+(* --- faster -------------------------------------------------------------- *)
+
+(* Try candidate tactics from a state and keep one whose result leaves exactly
+   the same goals as the original tactic, with a median over RUNS attempts at
+   most half the original's time. *)
+fun same_goal ((h1, c1) : Tactic.goal, (h2, c2) : Tactic.goal) =
+  List.length h1 = List.length h2 andalso
+  ListPair.all (fn (a, b) => Term.aconv a b) (h1, h2) andalso
+  Term.aconv c1 c2
+  handle _ => false
+
+fun same_goal_list (gs1 : Tactic.goal list, gs2 : Tactic.goal list) =
+  List.length gs1 = List.length gs2 andalso
+  ListPair.all same_goal (gs1, gs2)
+  handle _ => false
+
+fun median_int xs =
+  let
+    fun sort [] = []
+      | sort (x :: rest) =
+          let val (hi, lo) = List.partition (fn y => y >= x) rest
+          in sort hi @ [x] @ sort lo end
+    val sorted = sort xs
+  in List.nth (sorted, List.length sorted div 2) end
+
+fun measure_tactic make goals limit runs =
+  let
+    fun once () =
+      let
+        val t0 = Time.now ()
+        val outcome =
+          ((SOME (within limit (fn () =>
+              let val (subgoals, _) = apply_to_goals (make (), goals)
+              in subgoals end)))
+           handle Interrupt => raise Interrupt
+                | TacticTimeout _ => NONE
+                | _ => NONE)
+        val ms = Real.round (Time.toReal (Time.- (Time.now (), t0)) * 1000.0)
+      in (outcome, ms) end
+    fun loop i acc = if i >= runs then rev acc else loop (i + 1) (once () :: acc)
+  in loop 0 [] end
+
+fun faster id request =
+  let
+    val state_id = text_field request "state" ""
+    val original = text_field request "original" ""
+    val candidates = strings_field request "candidates"
+    val runs = Int.max (1, Int.min (5, int_field request "runs" 3))
+    val limit = tactic_limit request
+  in
+    case find_state state_id of
+        NONE => refusal id "unknown_state" ("no state " ^ state_id)
+      | SOME (_, {goals, ...}) =>
+          if null goals then reply id [("found", JSON.NULL)]
+          else if original = "" then refusal id "bad_request" "faster needs an original tactic"
+          else
+            case compile_tactic_thunk original of
+                NONE => refusal id "compile_failed" ("the original tactic did not compile")
+              | SOME make_orig =>
+                  let
+                    val original_runs = measure_tactic make_orig goals limit runs
+                    val all_some = List.all (fn (outcome, _) => isSome outcome) original_runs
+                    val goal_sets = List.mapPartial (fn (outcome, _) => outcome) original_runs
+                    val same_original =
+                      case goal_sets of
+                          [] => false
+                        | gs :: rest => List.all (fn other => same_goal_list (gs, other)) rest
+                    val ms_before = median_int (List.map (fn (_, ms) => ms) original_runs)
+                  in
+                    if not (all_some andalso same_original) then
+                      reply id [("found", JSON.NULL)]
+                    else
+                      let
+                        val expected = hd goal_sets
+                        fun try [] = NONE
+                          | try (candidate :: rest) =
+                              case compile_tactic_thunk candidate of
+                                  NONE => try rest
+                                | SOME make =>
+                                    let
+                                      val candidate_runs = measure_tactic make goals limit runs
+                                      val ok =
+                                        List.all (fn (outcome, _) =>
+                                          case outcome of
+                                              SOME gs => same_goal_list (gs, expected)
+                                            | NONE => false) candidate_runs
+                                      val ms_after = median_int (List.map (fn (_, ms) => ms) candidate_runs)
+                                    in
+                                      if ok andalso 2 * ms_after <= ms_before
+                                      then SOME (candidate, ms_before, ms_after)
+                                      else try rest
+                                    end
+                      in
+                        case try candidates of
+                            NONE => reply id [("found", JSON.NULL)]
+                          | SOME (replacement, before_ms, after_ms) =>
+                              reply id [("found", JSON.OBJECT
+                                [str "replacement" replacement,
+                                 num "ms_before" before_ms,
+                                 num "ms_after" after_ms])]
+                      end
+                  end
+  end
+
 (* --- search_gap --------------------------------------------------------- *)
 
 (* Try the configured stages from a state until one closes its goals: stage 1
@@ -1754,6 +1858,7 @@ fun dispatch request =
         | "run_prefix" => run_prefix id request
         | "try_tactics" => try_tactics id request
         | "search_gap" => search_gap id request
+        | "faster" => faster id request
         | "hammer" => hammer_goal id request
         | "search" => search id request
         | "definition" => definition id request

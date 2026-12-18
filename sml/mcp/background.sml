@@ -13,7 +13,8 @@ structure Json = HolbuildMcpJson
 type finding =
   {theorem : string, path : string, kind : string, status : string,
    tactic : string option, stage : int option, ms : int option,
-   note : string option}
+   note : string option, replacement : string option,
+   ms_before : int option, ms_after : int option}
 
 (* A gap or failing step to search: its theorem, the proof plan that reaches
    it, the state index before the gap, and a thunk that launches a fresh worker
@@ -21,6 +22,7 @@ type finding =
 type gap =
   {theorem : string, path : string, kind : string, state_index : int,
    statement : string, plan_json : JSON.value,
+   original : string option,
    launch : unit -> ((Process.child * Process.channel) option * string)}
 
 type task =
@@ -91,7 +93,28 @@ fun as_int value =
 
 fun finding_of_gap (g : gap) : finding =
   {theorem = #theorem g, path = #path g, kind = #kind g, status = "searching",
-   tactic = NONE, stage = NONE, ms = NONE, note = NONE}
+   tactic = NONE, stage = NONE, ms = NONE, note = NONE,
+   replacement = NONE, ms_before = NONE, ms_after = NONE}
+
+fun update_slow_finding file file_hash theorem path (replacement : string) before_ms after_ms =
+  locked (fn () =>
+    let
+      val key = (file, file_hash)
+      val current = case List.find (fn (k, _) => k = key) (!findings_table) of
+                        SOME (_, fs) => fs
+                      | NONE => []
+      fun same (f : finding) = #theorem f = theorem andalso #path f = path
+      val fresh : finding =
+        {theorem = theorem, path = path, kind = "slow", status = "closed",
+         tactic = SOME replacement, stage = NONE, ms = SOME after_ms, note = NONE,
+         replacement = SOME replacement, ms_before = SOME before_ms, ms_after = SOME after_ms}
+      val changed =
+        List.map (fn f => if same f then fresh else f) current
+      val next = if List.exists same current then changed else changed @ [fresh]
+    in
+      findings_table := (key, next) :: List.filter (fn (k, _) => k <> key) (!findings_table);
+      broadcast_locked ()
+    end)
 
 fun put_file_findings file file_hash gaps =
   locked (fn () =>
@@ -124,12 +147,14 @@ fun update_finding file file_hash theorem path status tactic stage ms note =
         List.map (fn f =>
           if same f
           then {theorem = #theorem f, path = #path f, kind = #kind f, status = status,
-                tactic = tactic, stage = stage, ms = ms, note = note}
+                tactic = tactic, stage = stage, ms = ms, note = note,
+                replacement = NONE, ms_before = NONE, ms_after = NONE}
           else f) current
       val changed =
         if List.exists same current then changed
         else changed @ [{theorem = theorem, path = path, kind = "gap", status = status,
-                         tactic = tactic, stage = stage, ms = ms, note = note}]
+                         tactic = tactic, stage = stage, ms = ms, note = note,
+                         replacement = NONE, ms_before = NONE, ms_after = NONE}]
     in
       findings_table := (key, changed) :: List.filter (fn (k, _) => k <> key) (!findings_table);
       broadcast_locked ()
@@ -277,6 +302,9 @@ fun stop_channel_child (channel, child) =
    (Process.stop (child, 1000) handle _ => ());
    (HolbuildMcpProvers.release_pid (#pid child) handle _ => ()))
 
+fun uniq_strings xs =
+  List.foldl (fn (x, acc) => if List.exists (fn y => y = x) acc then acc else acc @ [x]) [] xs
+
 fun run_task (task : task) =
   let
     val file = #file task
@@ -291,6 +319,14 @@ fun run_task (task : task) =
     fun mark_open_note note elapsed =
       update_finding file file_hash theorem path "open" NONE NONE (SOME elapsed) note
     fun mark_open elapsed = mark_open_note NONE elapsed
+    fun note_of_answer answer =
+      let val note = json_string_field "note" (#value answer) in
+        if note = "" then NONE else SOME note
+      end
+    fun error_note answer fallback =
+      case note_of_answer answer of
+          SOME n => SOME n
+        | NONE => SOME (#kind answer ^ ": " ^ #message answer)
   in
     ((let
         val can_launch = locked (fn () => not (!cancelled))
@@ -349,49 +385,90 @@ fun run_task (task : task) =
                                 val remaining = ms_until (#deadline task)
                                 val gap_ms = Int.max (1, Int.min (#gap_ms bg, remaining))
                                 val search_start = Time.now ()
-                                val search_request =
-                                  JSON.OBJECT
-                                    [("id", JSON.STRING "gap"),
-                                     ("op", JSON.STRING "search_gap"),
-                                     ("state", JSON.STRING state_id),
-                                     ("stages", stages_json bg),
-                                     ("attempt_ms", JSON.INT (IntInf.fromInt (#attempt_ms bg))),
-                                     ("gap_ms", JSON.INT (IntInf.fromInt gap_ms))]
-                                val answer = ask_worker (channel, search_request, limits)
+                                val answer =
+                                  case #original gap of
+                                      SOME original =>
+                                        let
+                                          val narrowed =
+                                            if String.isPrefix "simp[" original
+                                            then ["simp[]"] else []
+                                          val candidates =
+                                            uniq_strings (narrowed @ #closers bg @ #project_closers bg)
+                                          val request =
+                                            JSON.OBJECT
+                                              [("id", JSON.STRING "faster"),
+                                               ("op", JSON.STRING "faster"),
+                                               ("state", JSON.STRING state_id),
+                                               ("original", JSON.STRING original),
+                                               ("candidates", JSON.ARRAY (List.map JSON.STRING candidates)),
+                                               ("runs", JSON.INT (IntInf.fromInt 3)),
+                                               ("timeout_ms", JSON.INT (IntInf.fromInt
+                                                 (Int.max (1, Int.min (#attempt_ms bg, remaining)))))]
+                                        in
+                                          ask_worker (channel, request, limits)
+                                        end
+                                    | NONE =>
+                                        let
+                                          val search_request =
+                                            JSON.OBJECT
+                                              [("id", JSON.STRING "gap"),
+                                               ("op", JSON.STRING "search_gap"),
+                                               ("state", JSON.STRING state_id),
+                                               ("stages", stages_json bg),
+                                               ("attempt_ms", JSON.INT (IntInf.fromInt (#attempt_ms bg))),
+                                               ("gap_ms", JSON.INT (IntInf.fromInt gap_ms))]
+                                        in
+                                          ask_worker (channel, search_request, limits)
+                                        end
                                 val elapsed = ms_between search_start (Time.now ())
                                 val open_ms =
                                   case lookup_json "ms" (#value answer) of
                                       SOME (JSON.INT n) => (IntInf.toInt n handle Overflow => elapsed)
                                     | _ => elapsed
-                                val answer_note =
-                                  let val note = json_string_field "note" (#value answer) in
-                                    if note = "" then NONE else SOME note
-                                  end
+                                val answer_note = note_of_answer answer
                                 val _ =
-                                  if #ok answer then
-                                    case lookup_json "found" (#value answer) of
-                                        SOME (found as JSON.OBJECT _) =>
-                                          let
-                                            val tactic = json_string_field "tactic" found
-                                            val stage =
-                                              let val n = json_int_field "stage" found
-                                              in if n >= 0 then SOME n else NONE end
-                                            val ms =
-                                              let val n = json_int_field "ms" found
-                                              in if n >= 0 then n else elapsed end
-                                          in
-                                            if tactic = "" then mark_open_note answer_note open_ms
-                                            else update_finding file file_hash theorem path "closed"
-                                              (SOME tactic) stage (SOME ms) answer_note
-                                          end
-                                      | _ => mark_open_note answer_note open_ms
-                                  else mark_open_note
-                                    (case answer_note of
-                                         SOME n => SOME n
-                                       | NONE => SOME (#kind answer ^ ": " ^ #message answer))
-                                    open_ms
+                                  case #original gap of
+                                      SOME _ =>
+                                        if #ok answer then
+                                          (case lookup_json "found" (#value answer) of
+                                               SOME (found as JSON.OBJECT _) =>
+                                                 let
+                                                   val replacement = json_string_field "replacement" found
+                                                   val before_ms =
+                                                     let val n = json_int_field "ms_before" found
+                                                     in if n >= 0 then n else open_ms end
+                                                   val after_ms =
+                                                     let val n = json_int_field "ms_after" found
+                                                     in if n >= 0 then n else open_ms end
+                                                 in
+                                                   if replacement = ""
+                                                   then mark_open_note (SOME "slow: no replacement") open_ms
+                                                   else update_slow_finding file file_hash theorem path
+                                                          replacement before_ms after_ms
+                                                 end
+                                             | _ => mark_open_note (SOME "slow: no replacement") open_ms)
+                                        else mark_open_note (error_note answer open_ms) open_ms
+                                    | NONE =>
+                                        if #ok answer then
+                                          case lookup_json "found" (#value answer) of
+                                              SOME (found as JSON.OBJECT _) =>
+                                                let
+                                                  val tactic = json_string_field "tactic" found
+                                                  val stage =
+                                                    let val n = json_int_field "stage" found
+                                                    in if n >= 0 then SOME n else NONE end
+                                                  val ms =
+                                                    let val n = json_int_field "ms" found
+                                                    in if n >= 0 then n else elapsed end
+                                                in
+                                                  if tactic = "" then mark_open_note answer_note open_ms
+                                                  else update_finding file file_hash theorem path "closed"
+                                                    (SOME tactic) stage (SOME ms) answer_note
+                                                end
+                                            | _ => mark_open_note answer_note open_ms
+                                        else mark_open_note (error_note answer open_ms) open_ms
                               in
-                                (* the worker is ended after its gap; if a user
+                                (* the worker is ended after its task; if a user
                                    preempted it, it is already gone from active *)
                                 (case take_active (#id task) of
                                      SOME (ch, chan) => stop_channel_child (chan, ch)

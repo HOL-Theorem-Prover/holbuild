@@ -980,7 +980,10 @@ fun finding_json (f : HolbuildMcpBackground.finding) =
      ("tactic", option_string_json (#tactic f)),
      ("stage", option_int_json (#stage f)),
      ("ms", option_int_json (#ms f)),
-     ("note", option_string_json (#note f))]
+     ("note", option_string_json (#note f)),
+     ("replacement", option_string_json (#replacement f)),
+     ("ms_before", option_int_json (#ms_before f)),
+     ("ms_after", option_int_json (#ms_after f))]
 
 fun line_col_of_offset text offset =
   let
@@ -1625,7 +1628,7 @@ fun collect_gaps {path, text, hash, theorems} =
       in
         {theorem = theorem, path = gap_path, kind = kind,
          state_index = state_index, statement = statement,
-         plan_json = plan_json, launch = launch}
+         plan_json = plan_json, original = NONE, launch = launch}
           : HolbuildMcpBackground.gap
       end
     fun gaps_from_paths proof gap_paths kind =
@@ -1681,6 +1684,45 @@ fun collect_gaps {path, text, hash, theorems} =
     val gaps = List.concat (List.map gap_for selected)
   in gaps end
 
+fun collect_slow {path, text, hash} =
+  let
+    val c = !effective_config
+    val slow_cfg = #slow c
+    val canonical = canonical_path path
+    val opens = script_opens text
+    val steps =
+      HolbuildMcpSlowSteps.list
+        {scope = canonical, min_ms = #min_ms slow_cfg, limit = 20}
+    fun make_slow (s : HolbuildMcpSlowSteps.slow_step) =
+      let
+        val theorem = #theorem s
+        val plan_choice = choose_plan {path = canonical, theorem = theorem, hash = hash}
+      in
+        case plan_choice of
+            (NONE, _) => []
+          | (SOME start_plan, _) =>
+              (case (plan_for {file = canonical, theorem = theorem} handle _ => NONE) of
+                   NONE => []
+                 | SOME ({theorem = tn, statement, tactic_start, steps} : plan) =>
+                     let
+                       val plan_json =
+                         HolbuildMcpFileStates.plan_json
+                           {tactic_start = tactic_start, steps = steps}
+                       val launch =
+                         fn () => launch_bg_worker {path = canonical, text = text,
+                                                   hash = hash, opens = opens,
+                                                   plan = start_plan}
+                     in
+                       [{theorem = tn, path = "slow:" ^ Int.toString (#step s),
+                         kind = "slow", state_index = #step s, statement = statement,
+                         plan_json = plan_json, original = SOME (#text s),
+                         launch = launch} : HolbuildMcpBackground.gap]
+                     end)
+      end
+  in
+    List.concat (List.map make_slow steps)
+  end
+
 val auto_mutex = Mutex.mutex ()
 val auto_started : string list ref = ref []
 
@@ -1690,7 +1732,10 @@ fun start_job_for_file {path, text, hash, theorems} =
   let
     val c = !effective_config
     val canonical = canonical_path path
-    val gaps = collect_gaps {path = canonical, text = text, hash = hash, theorems = theorems}
+    val gaps =
+      collect_gaps {path = canonical, text = text, hash = hash, theorems = theorems} @
+      (if #optimise (#slow c) then collect_slow {path = canonical, text = text, hash = hash}
+       else [])
     val job_id = HolbuildMcpBackground.start c {file = canonical, file_hash = hash, gaps = gaps}
   in (job_id, gaps) end
 
@@ -1794,6 +1839,37 @@ fun hol_search_gaps_tool args =
                            ("findings", JSON.ARRAY (List.map finding_json findings))]))
                       end
             end
+        end
+
+fun hol_slow_steps_tool args =
+  case string_arg args "scope" of
+      NONE => error_result "hol_slow_steps needs a scope"
+    | SOME scope =>
+        let
+          val c = !effective_config
+          val min_ms =
+            case int_arg args "min_ms" of
+                SOME n => n
+              | NONE => #min_ms (#slow c)
+          val limit =
+            case int_arg args "limit" of
+                SOME n => Int.max (1, Int.min (1000, n))
+              | NONE => 50
+          val steps =
+            HolbuildMcpSlowSteps.list {scope = scope, min_ms = Int.max (0, min_ms), limit = limit}
+          fun step_json (s : HolbuildMcpSlowSteps.slow_step) =
+            JSON.OBJECT
+              [("theory", JSON.STRING (#theory s)),
+               ("theorem", JSON.STRING (#theorem s)),
+               ("step", JSON.INT (IntInf.fromInt (#step s))),
+               ("line", JSON.INT (IntInf.fromInt (#line s))),
+               ("ms", JSON.INT (IntInf.fromInt (#ms s))),
+               ("text", JSON.STRING (#text s))]
+        in
+          text_result (Json.encode (JSON.OBJECT
+            [("scope", JSON.STRING scope),
+             ("min_ms", JSON.INT (IntInf.fromInt min_ms)),
+             ("steps", JSON.ARRAY (List.map step_json steps))]))
         end
 
 val _ =
@@ -1923,6 +1999,10 @@ val tools =
                    ("theorems", JSON.OBJECT [("type", JSON.STRING "array"),
                                              ("items", property "string" "theorem name"),
                                              ("description", JSON.STRING "only these theorems (default: all in the file)")])]) ["file"],
+   tool "hol_slow_steps" "The slowest proof steps of a file, a theory or the project, from recorded step timings, slowest first."
+     (JSON.OBJECT [("scope", property "string" "a file, a theory (ATheory) or project"),
+                   ("min_ms", property "integer" "minimum step time in ms (default slow.min_ms)"),
+                   ("limit", property "integer" "at most this many steps (default 50)")]) ["scope"],
    tool "hol_outline" "The script's declarations in order: kind, name, statement, and the byte range of each proof body (marked when it is a cheat)."
      (JSON.OBJECT [("session", property "string" "session")]) ["session"],
    tool "hol_write_proof" "Verify a proof text against the statement the script declares for a theorem, then write it into that theorem's body and nothing else. Answers verified_in_session, or stale if the file changed since the session read it. Only a build verdict makes it part of the theory."
@@ -1970,6 +2050,7 @@ val session_tools =
 val search_tools = ["hol_search", "hol_lookup", "hol_related", "hol_applicable"]
 val build_tools = ["hol_build", "hol_wait"]
 val background_tools = ["hol_search_gaps"]
+val slow_tools = ["hol_slow_steps"]
 val file_tools =
   ["hol_outline", "hol_write_proof", "hol_sync", "hol_project_status",
    "hol_check", "hol_state_at", "hol_try", "hol_file_status"]
@@ -1978,7 +2059,8 @@ fun member_tool name group = List.exists (fn tool => tool = name) group
 
 val grouped_tools =
   [("session", session_tools), ("search", search_tools),
-   ("build", build_tools), ("background", background_tools), ("file", file_tools)]
+   ("build", build_tools), ("background", background_tools), ("slow", slow_tools),
+   ("file", file_tools)]
 
 fun tool_group name =
   case List.find (fn (_, group) => member_tool name group) grouped_tools of
@@ -2020,6 +2102,7 @@ fun call_tool args =
       | "hol_check" => file_check_tool arguments
       | "hol_file_status" => file_status_tool arguments
       | "hol_search_gaps" => hol_search_gaps_tool arguments
+      | "hol_slow_steps" => hol_slow_steps_tool arguments
       | "hol_state_at" => state_at_tool arguments
       | "hol_try" => try_tool arguments
       | "hol_outline" => outline_tool arguments

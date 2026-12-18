@@ -275,9 +275,10 @@ for raw in open(ans):
     a = json.loads(res["content"][0]["text"])
     for f in a.get("findings", []):
         if f.get("kind") == "slow" and f.get("theorem") == "slow_t":
+            if f.get("status") != "closed":
+                raise SystemExit(1)
             repl = f.get("replacement") or f.get("tactic") or ""
             assert repl, f
-            assert f.get("status") == "closed", f
             assert repl != "rw[Q_def]", f
             assert repl.startswith("simp"), f
             assert f.get("ms_after") is not None and f.get("ms_before") is not None, f
