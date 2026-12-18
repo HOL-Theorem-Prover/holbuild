@@ -196,16 +196,17 @@ and convert_step source step =
               ProofStepPlan.TacticLeaf => HolbuildProofIr.StepTactic fields
             | ProofStepPlan.ListTacticLeaf =>
                 let
-                  val own_span =
+                  val span = SOME (start_pos, end_pos)
+                  val replay_span =
                     case tactic of
-                        Group _ => true
-                      | RepairGroup _ => true
-                      | RepairEmpty _ => true
-                      | LOpaque _ => true
-                      | _ => false
+                        Group _ => span
+                      | RepairGroup _ => span
+                      | RepairEmpty _ => span
+                      | LOpaque _ => span
+                      | _ => NONE
                 in
                   HolbuildProofIr.StepList {start_pos = start_pos, end_pos = end_pos,
-                    label = #label fields, program = #program fields, own_span = own_span}
+                    label = #label fields, program = #program fields, replay_span = replay_span}
                 end
         end
     | ProofStepPlan.Each body =>

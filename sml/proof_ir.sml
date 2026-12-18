@@ -113,6 +113,7 @@ and list_tactic =
   | LtSelectGoal of int * int
   | LtSelectGoals of int * int
   | LtRepairGroup of (int * int) * list_tactic
+  | LtSource of (int * int) * list_tactic
   | LtAtomic of int * (int * int)
 
 fun tactic_end (TacThen []) = 0
@@ -169,6 +170,7 @@ and list_tactic_end (LtThenLT []) = 0
   | list_tactic_end (LtSelectGoal sp) = span_end sp
   | list_tactic_end (LtSelectGoals sp) = span_end sp
   | list_tactic_end (LtRepairGroup (sp, _)) = span_end sp
+  | list_tactic_end (LtSource (_, lt)) = list_tactic_end lt
   | list_tactic_end (LtAtomic (_, sp)) = span_end sp
 
 fun atomic e = TacAtomic (precedence e, span e)
@@ -279,43 +281,47 @@ and parse_list_tactic_ast e =
            | Infix {left, id = (_, opn), right} => parse_list_tactic_infix left opn right e
            | _ => parse_list_tactic_app e)
 and parse_list_tactic_app e =
-  case app_name e of
+  let fun located lt = LtSource (span e, lt)
+  in case app_name e of
       SOME ("TACS_TO_LT", [xs]) =>
-        (case list_elems xs of SOME ts => LtTacsToLT (map parse_tactic_ast ts) | NONE => list_atomic e)
+        (case list_elems xs of SOME ts => located (LtTacsToLT (map parse_tactic_ast ts)) | NONE => list_atomic e)
     | SOME ("EVERY_LT", [xs]) => parse_every_lt e xs
     | SOME ("VALID_LT", [lt]) => LtUnary (span e, "VALID_LT", parse_list_tactic_ast lt)
     | SOME ("VALIDATE_LT", [lt]) => LtUnary (span e, "VALIDATE_LT", parse_list_tactic_ast lt)
     | SOME ("GEN_VALIDATE_LT", [flag, lt]) => LtGenValidate (span e, span flag, parse_list_tactic_ast lt)
     | SOME ("TRYALL", [t]) => LtTryAll (span e, parse_tactic_ast t)
     | SOME ("SELECT_LT", [t]) => LtSelect (span e, parse_tactic_ast t)
-    | SOME ("SELECT_LT_THEN", [selector, body]) => LtSelectThen (parse_tactic_ast selector, parse_tactic_ast body)
-    | SOME ("ALLGOALS", [t]) => LtAllGoals (parse_tactic_ast t)
-    | SOME ("NTH_GOAL", [t, n]) => LtNthGoal (parse_tactic_ast t, span n)
-    | SOME ("LASTGOAL", [t]) => LtLastGoal (parse_tactic_ast t)
-    | SOME ("HEADGOAL", [t]) => LtHeadGoal (parse_tactic_ast t)
+    | SOME ("SELECT_LT_THEN", [selector, body]) => located (LtSelectThen (parse_tactic_ast selector, parse_tactic_ast body))
+    | SOME ("ALLGOALS", [t]) => located (LtAllGoals (parse_tactic_ast t))
+    | SOME ("NTH_GOAL", [t, n]) => located (LtNthGoal (parse_tactic_ast t, span n))
+    | SOME ("LASTGOAL", [t]) => located (LtLastGoal (parse_tactic_ast t))
+    | SOME ("HEADGOAL", [t]) => located (LtHeadGoal (parse_tactic_ast t))
     | SOME ("SPLIT_LT", [n, branches]) => parse_split_lt e n branches
     | SOME ("NULL_OK_LT", [lt]) => LtNullOk (span e, parse_list_tactic_ast lt)
     | SOME ("ROTATE_LT", [n]) => LtRotate (span e, span n)
     | SOME ("REVERSE_LT", []) => LtReverse (span e)
     | SOME ("TRY_LT", [lt]) => LtTry (span e, parse_list_tactic_ast lt)
     | SOME ("REPEAT_LT", [lt]) => LtRepeat (span e, parse_list_tactic_ast lt)
-    | SOME ("FIRST_LT", [t]) => LtFirstLT (parse_tactic_ast t)
+    | SOME ("FIRST_LT", [t]) => located (LtFirstLT (parse_tactic_ast t))
     | _ => list_atomic e
+  end
 and parse_every_lt whole xs =
   (case list_elems xs of SOME lts => LtThenLT (map parse_list_tactic_ast lts) | NONE => list_atomic whole)
 and parse_split_lt whole n branches =
   case tuple_elems branches of
-      SOME [left, right] => LtSplit (span n, parse_list_tactic_ast left, parse_list_tactic_ast right)
+      SOME [left, right] => LtSource (span whole, LtSplit (span n, parse_list_tactic_ast left, parse_list_tactic_ast right))
     | _ => list_atomic whole
 and parse_list_tactic_infix left opn right whole =
-  case opn of
+  let fun then_tactic () = LtSource (span whole, LtThen (parse_list_tactic_ast left, flatten_then right))
+  in case opn of
       ">>>" => LtThenLT (flatten_thenlt left @ flatten_thenlt right)
     | "THEN_LT" => LtThenLT (flatten_thenlt left @ flatten_thenlt right)
-    | ">>" => LtThen (parse_list_tactic_ast left, flatten_then right)
-    | "\\\\" => LtThen (parse_list_tactic_ast left, flatten_then right)
-    | "THEN" => LtThen (parse_list_tactic_ast left, flatten_then right)
-    | "ORELSE_LT" => LtOrelse (flatten_orelse_lt left @ flatten_orelse_lt right)
+    | ">>" => then_tactic ()
+    | "\\\\" => then_tactic ()
+    | "THEN" => then_tactic ()
+    | "ORELSE_LT" => LtSource (span whole, LtOrelse (flatten_orelse_lt left @ flatten_orelse_lt right))
     | _ => list_atomic whole
+  end
 and flatten_thenlt e =
   case strip_closed_parens e of
       SOME inner => flatten_thenlt inner
@@ -407,6 +413,7 @@ and list_tactic_program source lt =
     | LtSelectGoal sp => "Q.SELECT_GOAL_LT " ^ source_text source sp
     | LtSelectGoals sp => "Q.SELECT_GOALS_LT " ^ source_text source sp
     | LtRepairGroup (_, lt) => list_tactic_program source lt
+    | LtSource (_, lt) => list_tactic_program source lt
     | LtAtomic (_, sp) => parenthesize (source_text source sp)
 and tactic_span tactic =
   case tactic of
@@ -466,6 +473,7 @@ and list_tactic_span lt =
     | LtSelectGoal sp => sp
     | LtSelectGoals sp => sp
     | LtRepairGroup (sp, _) => sp
+    | LtSource (_, inner) => list_tactic_span inner
     | LtAtomic (_, sp) => sp
 
 fun tactic_label source (TacThen []) = "ALL_TAC"
@@ -495,23 +503,15 @@ fun tactic_step source tactic =
 
 fun list_step source lt label =
   let
-    fun starts_at_source tactic =
-      case tactic of
-          LtTacsToLT _ => false
-        | LtAllGoals _ => false
-        | LtNthGoal _ => false
-        | LtLastGoal _ => false
-        | LtHeadGoal _ => false
-        | LtSplit _ => false
-        | LtFirstLT _ => false
-        | LtSelectThen _ => false
-        | LtThen (first, _) => starts_at_source first
-        | LtOrelse (first :: _) => starts_at_source first
-        | _ => true
-    val (start_pos, end_pos) = list_tactic_span lt
+    val step_span as (start_pos, end_pos) = list_tactic_span lt
+    val replay_span =
+      case lt of
+          LtSource (full_span, _) => SOME full_span
+        | LtThenLT [] => NONE
+        | _ => SOME step_span
   in
     StepList {start_pos = start_pos, end_pos = end_pos, label = label,
-              program = list_tactic_program source lt, own_span = starts_at_source lt}
+              program = list_tactic_program source lt, replay_span = replay_span}
   end
 
 fun each_step sp body = StepEach {start_pos = #1 sp, end_pos = #2 sp, body = body}
@@ -601,7 +601,7 @@ and plan_list_tactic source prefix lt =
                      selector = SelectMatchingAll (source_text source pats),
                      mode = SelectSolve,
                      body = [each_step (tactic_span body) (plan_tactic source body)]}]
-    | LtSelectThen (selector, body) =>
+    | LtSource (_, LtSelectThen (selector, body)) =>
         [list_step source lt
            ("SELECT_LT_THEN (" ^ tactic_label source selector ^ ") (" ^ tactic_label source body ^ ")")]
     | LtRepairGroup (sp, _) => [list_step source lt (source_text source sp)]
@@ -626,6 +626,7 @@ and list_tactic_label source lt =
     | LtFirstLT t => "FIRST_LT " ^ tactic_label source t
     | LtOrelse xs => String.concatWith " ORELSE_LT " (map (list_tactic_label source) xs)
     | LtRepairGroup (_, inner) => list_tactic_label source inner
+    | LtSource (_, inner) => list_tactic_label source inner
     | _ => source_text source (list_tactic_span lt)
 
 fun span_text source (start, stop) = String.substring(source, start, stop - start)

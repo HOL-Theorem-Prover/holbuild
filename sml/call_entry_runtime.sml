@@ -11,6 +11,7 @@ structure HolbuildCallEntry : sig
 end =
 struct
 
+structure Mutex = Thread.Mutex
 structure Thread = Thread.Thread
 
 fun send sock text =

@@ -193,6 +193,13 @@ Proof
   CONJ_TAC >>~- ([`T`], ACCEPT_TAC TRUTH ORELSE NO_TAC)
 QED
 
+Theorem selected_each_cases:
+  (T /\ T) /\ (T /\ T)
+Proof
+  CONJ_TAC >>~- ([`T /\ T`],
+    (CONJ_TAC >| [ALL_TAC, ALL_TAC]) >> ACCEPT_TAC TRUTH)
+QED
+
 Theorem list_operand:
   T /\ T
 Proof

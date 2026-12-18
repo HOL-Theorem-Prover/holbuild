@@ -1718,18 +1718,29 @@ fun probe_nested_hole (span, goal) =
     in probe_point "hole" path (SOME span) "nested" saved 1 [goal] end) ()
 
 fun replay_step selected path proof_step =
-  let val span = (HolbuildProofIr.step_start proof_step, HolbuildProofIr.step_end proof_step)
+  let
+    val by_span = HolbuildProbePoints.replaying_span ()
+    val span =
+      case (by_span, proof_step) of
+          (true, HolbuildProofIr.StepEach _) => NONE
+        | (true, HolbuildProofIr.StepCases _) => NONE
+        | (true, HolbuildProofIr.StepRepeat _) => NONE
+        | (true, HolbuildProofIr.StepList {replay_span, ...}) => replay_span
+        | _ => SOME (HolbuildProofIr.step_start proof_step, HolbuildProofIr.step_end proof_step)
   in
-    if not (replay_wants "step" path (SOME span)) then ()
-    else
-      let
-        val {goals, generated_count, ...} = active_focus_snapshot "replay"
-        val focused = take_goals generated_count goals
-        val state = {path = path, goals = if selected orelse HolbuildProbePoints.replaying_span () then focused else goals,
-                     focus = generated_count, application = step_source span}
-      in
-        probe_point "step" path (SOME span) "" (SOME state) generated_count focused
-      end
+    case span of
+        NONE => ()
+      | SOME span =>
+          if not (replay_wants "step" path (SOME span)) then ()
+          else
+            let
+              val {goals, generated_count, ...} = active_focus_snapshot "replay"
+              val focused = take_goals generated_count goals
+              val state = {path = path, goals = if selected orelse by_span then focused else goals,
+                           focus = generated_count, application = step_source span}
+            in
+              probe_point "step" path (SOME span) "" (SOME state) generated_count focused
+            end
   end
 
 fun checked_prefix_save () =
@@ -2750,14 +2761,8 @@ fun run_built_steps resume_after_path display_index steps =
         d + HolbuildProofIr.display_line_count proof_step
       end)
     and replay_before path proof_step =
-      if HolbuildProbePoints.replaying () andalso !resume_reached_ref andalso
-         (case proof_step of
-              HolbuildProofIr.StepSelect _ => false
-            | HolbuildProofIr.StepEach _ => not (HolbuildProbePoints.replaying_span ())
-            | HolbuildProofIr.StepRepeat _ => not (HolbuildProbePoints.replaying_span ())
-            | HolbuildProofIr.StepList {own_span, ...} => own_span orelse not (HolbuildProbePoints.replaying_span ())
-            | _ => true)
-      then replay_step false path proof_step
+      if HolbuildProbePoints.replaying () andalso !resume_reached_ref then
+        (case proof_step of HolbuildProofIr.StepSelect _ => () | _ => replay_step false path proof_step)
       else ()
     and run_one d path proof_step =
       with_plan_position d (HolbuildProofIr.step_kind proof_step) (HolbuildProofIr.step_label proof_step)
