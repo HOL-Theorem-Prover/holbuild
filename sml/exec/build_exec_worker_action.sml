@@ -1366,7 +1366,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                       val {heap, stored, ...} = LocalBuild.host_heap_location store (Shared.checked_preload_family heap_key)
                       fun publish deps preload_family =
                         Shared.Checked.write slot
-                          {generation = generation, attempt = attempt_id, inputs = SOME (Shared.Checked.inputs (!marked_spec) spec deps),
+                          {generation = generation, carry_previous = true, attempt = attempt_id, inputs = SOME (Shared.Checked.inputs (!marked_spec) spec deps),
                            action = action, source = source, source_hash = #sha256 (#source spec), context_paths = [],
                            resumed_chain = [], resume_before = size source, declaration_ends = map #2 (#spans (#declarations checkpoints)),
                            theorem_checkpoints = #theorem_checkpoints checkpoints, evidence = Shared.Checked.cached_evidence parents,
@@ -1950,7 +1950,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                           then
                             case retain_preload () of
                                 SOME preload_family => Shared.Checked.write slot
-                                  {generation = Actions.run_stamp start, attempt = attempt_id,
+                                  {generation = Actions.run_stamp start, carry_previous = true, attempt = attempt_id,
                                    inputs = SOME (Shared.Checked.inputs (!marked_spec) spec (valOf (#deps checkpoints))),
                                    action = action, source = original_source, source_hash = source_hash, context_paths = context_paths,
                                    resumed_chain = resumed_chain, resume_before = resume_before,
@@ -2090,7 +2090,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             fun execute resume =
               LocalBuild.run_theory_action_checkpoints check_cancelled reset_checked observe_child
                 (if #probe_points spec then SOME observe_checked else NONE)
-                (Option.map (fn _ => {edit = true, report = report_edit}) edit)
+                (Option.map (fn _ => {edit = true, report_parents = true, report = report_edit, validate = NONE}) edit)
                 early_failure (if pipelined then SOME log_dir else NONE) true policy tc
                 root checkpoint_root base_context resume action
                 {original_source = original_source, script_source = source_text} checkpoints

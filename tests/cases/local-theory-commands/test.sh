@@ -754,7 +754,8 @@ def session_run(root, attempt_cache, *extra, expected=0, selected_holdir=str(ses
     return verdict
 
 session_source = """open HolKernel Parse boolLib bossLib ParentTheory listRangeTheory integerTheory;
-val _ = LocalLib.identity ();
+val _ = LocalLib.identity ParentFacts.fact;
+val delayed_load = Meta.qload;
 val _ = new_theory "Session";
 Theorem first: parent
 Proof
@@ -772,6 +773,12 @@ for root, attempt_cache in zip(session_roots, session_caches, strict=True):
     shutil.copy("holproject.toml", root)
     shutil.copytree("src", root / "src")
     shutil.copytree("data", root / "data")
+    with (root / "src/ParentScript.sml").open("a") as script:
+        script.write("""
+fun holbuild_extra_outputs (_ : string list) = ();
+val _ = holbuild_extra_outputs ["parent.txt"];
+val _ = let val out = TextIO.openOut "parent.txt" in TextIO.closeOut out end;
+""")
     parent_built = session_command(root, attempt_cache, "build", "ParentTheory", "integerTheory")
     assert parent_built.returncode == 0, parent_built
     (attempt_cache / "hol-toolchains").unlink()
@@ -906,6 +913,21 @@ assert error["resume_kind"] == "deps" and error["timings"]["rstdepskb"] > 0, err
 assert heap.stat().st_ino == heap_stat.st_ino and heap.stat().st_mtime_ns == heap_stat.st_mtime_ns
 assert list(worker_cache.glob("checkpoint-store/probe-deps-*/deps_loaded.save")) == [heap]
 
+objects = second_root / ".holbuild/obj"
+hol_objects = second_root / ".holbuild/packages/hol/obj"
+parent_extra = second_root / "src/parent.txt"
+
+def remove_dependency_outputs():
+    for directory in (objects, hol_objects):
+        if directory.is_dir():
+            shutil.rmtree(directory)
+    parent_extra.unlink(missing_ok=True)
+
+def assert_no_dependency_outputs():
+    for directory in (objects, hol_objects):
+        assert not list(directory.rglob("*.dat")) and not list(directory.rglob("*.uo"))
+    assert not parent_extra.exists()
+
 # Unmarked session checks retain a private failed prefix even on their first run.
 edit_session = temp / "unmarked-edits"
 save_pause = temp / "unmarked-save-pause"
@@ -930,6 +952,8 @@ for steps, failing in (('FAIL_TAC "seed"', True),
                "--session-checkpoints", str(edit_session)]
     if previous_sha is not None:
         command.extend(("--edit-base-sha", previous_sha))
+        if failing:
+            remove_dependency_outputs()
 
     def release_save(event, send):
         if event["type"] == "module_need":
@@ -957,6 +981,8 @@ for steps, failing in (('FAIL_TAC "seed"', True),
         assert verdict["resume_kind"] == "failed_prefix" and verdict["timings"]["resfpn"] == 1, events
         assert verdict["timings"].get("holrewoundn", 0) == 0, events
     if failing:
+        if previous_sha is not None:
+            assert_no_dependency_outputs()
         assert code == 1 and events[-1]["type"] == "failed", (events, log)
         assert events[-1]["kind"] == verdict["failure"] == "proof", events
     else:
@@ -1050,12 +1076,197 @@ parent_dat.write_bytes(original_dat)
 
 session_run(second_root, second_cache, *probe_flags, expected=4)
 session_plan(second_root, second_cache, "--plan-out", str(session_handoff))
+# Keep the checked slot from an ordinary materialized run and recreate the empty
+# object tree of a fresh attempt. Acceptance binds all three dependency keys.
+index, = session.glob("checkpoint-store/checked-index.lease/*/current")
+baseline_index = index.read_text()
+
+def dependency_keys(index_text):
+    fields = dict(line.split("=", 1) for line in index_text.splitlines() if "=" in line)
+    return tuple(fields[key] for key in ("deps_output_key", "deps_key", "heap_key"))
+
+parents = json.loads(session_command(second_root, second_cache, "plan", "--json", "ParentTheory").stdout)
+parent_key = next(node["input_key"] for node in parents["nodes"] if node["id"] == "ParentTheory")
+parent_manifest = second_cache / "actions" / parent_key / "manifest"
+old_mtime = parent_manifest.stat().st_mtime - 10
+os.utime(parent_manifest, (old_mtime, old_mtime))
+
+remove_dependency_outputs()
+failing_source = passing.replace(">- simp[]", ">- NO_TAC")
+second_script.write_text(failing_source)
+warm_failed = session_run(second_root, second_cache, "--check-only", "--edit-base-sha", base_sha, expected=1)
+assert not warm_failed["ok"] and warm_failed["resume_kind"] == "context", warm_failed
+assert_no_dependency_outputs()
+assert parent_manifest.stat().st_mtime > old_mtime, "resuming did not refresh the cache entry"
+index.write_text(baseline_index)
+
+second_script.write_text(passing)
+warm_passed = session_run(second_root, second_cache, "--check-only", "--edit-base-sha", base_sha)
+assert warm_passed["resume_kind"] == "context", warm_passed
+assert_no_dependency_outputs()
+assert dependency_keys(index.read_text()) == dependency_keys(baseline_index), index.read_text()
+index.write_text(baseline_index)
+
+second_script.write_text(passing + 'val _ = delayed_load ("noSuch" ^ "Lib") handle Fail _ => ();\n')
+session_run(second_root, second_cache, "--check-only", "--edit-base-sha", base_sha)
+assert list(objects.rglob("LocalLib.uo")), "caught missing load through a saved binding did not restore dependencies"
+remove_dependency_outputs()
+second_script.write_text(passing)
+index.write_text(baseline_index)
+
+session_manifest = second_root / "holproject.toml"
+session_manifest_text = session_manifest.read_text()
+need_parent = second_root / ".holbuild/obj/src/ParentTheory.uo"
+try:
+    session_manifest.write_text(session_manifest_text.replace("[build]\n", "[build]\ninstall_dependencies_first = true\n"))
+    second_script.write_text(passing + f'val _ = if OS.FileSys.access ("{need_parent}", []) then () '
+                                       'else raise Fail "dependency must be installed";\n')
+    installed_first = session_run(second_root, second_cache, "--check-only", "--edit-base-sha", base_sha)
+    assert installed_first["resume_kind"] == "context" and need_parent.is_file(), installed_first
+finally:
+    session_manifest.write_text(session_manifest_text)
+    second_script.write_text(passing)
+    index.write_text(baseline_index)
+remove_dependency_outputs()
+
+tool_session = temp / "tool-session"
+tools_dir = temp / "session-tools"
+session_run(second_root, second_cache, "--check-only", "--tool-cache-dir", str(tools_dir),
+            session_dir=tool_session)
+remove_dependency_outputs()
+tools_dir.rmdir()
+tool_key = session_plan(second_root, second_cache)
+tool_command = [bin_path, "--cache-dir", str(second_cache), "run-theory", "--holdir", str(second_holdir),
+                "--target", "SessionTheory", "--input-key", tool_key, "--event-fd", "1", marked,
+                "--session-checkpoints", str(tool_session), "--tool-cache-dir", str(tools_dir),
+                "--check-only", "--edit-base-sha", hashlib.sha256(passing.encode()).hexdigest()]
+
+def ready_tools(event, send):
+    if event["type"] == "tool_cache_need":
+        send("tool_cache_ready", key=event["key"], found=False)
+
+code, events, diagnostics = streamed("SessionTheory", tool_key, cwd=second_root, command=tool_command, react=ready_tools)
+assert code == 0, (events, diagnostics)
+assert [e["type"] for e in events if e["type"].startswith("tool_cache_")] == ["tool_cache_need", "tool_cache_written"]
+assert next(e for e in events if e["type"] == "verdict")["resume_kind"] == "context", events
+assert_no_dependency_outputs()
+
+legacy_session = temp / "legacy-session"
+legacy_seed = temp / "save-unwrapped-load"
+legacy_source = passing.replace('val _ = new_theory "Session";', f"""
+val _ = if OS.FileSys.access ("{legacy_seed}", []) then
+  (CompilerSpecific.quietbind "val delayed_load = HolbuildMissingLoads.qload;";
+   PolyML.Compiler.forgetStructure "HolbuildCheckedLoadWrappers") else ();
+val _ = new_theory "Session";
+""")
+legacy_seed.touch()
+second_script.write_text(legacy_source)
+session_run(second_root, second_cache, "--check-only", session_dir=legacy_session)
+legacy_seed.unlink()
+remove_dependency_outputs()
+
+legacy_edit = legacy_source + 'val _ = delayed_load ("noSuch" ^ "Lib") handle Fail _ => ();\n'
+second_script.write_text(legacy_edit)
+legacy_sha = hashlib.sha256(legacy_source.encode()).hexdigest()
+replayed = session_run(second_root, second_cache, "--check-only", "--edit-base-sha", legacy_sha,
+                       session_dir=legacy_session)
+assert replayed["resume_kind"] is None and list(objects.rglob("LocalLib.uo")), replayed
+remove_dependency_outputs()
+
+second_script.write_text(legacy_source + "\n(* Check the replacement state. *)\n")
+replayed_sha = hashlib.sha256(legacy_edit.encode()).hexdigest()
+replacement = session_run(second_root, second_cache, "--check-only", "--edit-base-sha", replayed_sha,
+                          session_dir=legacy_session)
+assert replacement["resume_kind"] == "context", replacement
+assert_no_dependency_outputs()
+
+legacy_seed.touch()
+legacy_failure = legacy_source.replace("conj_tac >- simp[] >- simp[]", 'ALL_TAC >> FAIL_TAC "legacy failure"')
+second_script.write_text(legacy_failure)
+session_run(second_root, second_cache, "--check-only", expected=1, session_dir=legacy_session)
+legacy_seed.unlink()
+legacy_index, = legacy_session.glob("checkpoint-store/checked-index.lease/*/current")
+assert re.search(r"^failed-step ", legacy_index.read_text(), re.MULTILINE)
+remove_dependency_outputs()
+
+repaired = legacy_failure.replace('FAIL_TAC "legacy failure"', "(conj_tac >- simp[] >- simp[])")
+second_script.write_text(repaired)
+failed_sha = hashlib.sha256(legacy_failure.encode()).hexdigest()
+repaired_verdict = session_run(second_root, second_cache, "--check-only", "--edit-base-sha", failed_sha,
+                               session_dir=legacy_session)
+assert repaired_verdict["resume_kind"] is None and list(objects.rglob("LocalLib.uo")), repaired_verdict
+assert not re.search(r"^failed-step ", legacy_index.read_text(), re.MULTILINE), "rejected failed step was carried"
+remove_dependency_outputs()
+
+second_script.write_text(repaired.replace("conj_tac >- simp[]", "conj_tac >- (simp[])"))
+repaired_sha = hashlib.sha256(repaired.encode()).hexdigest()
+next_edit = session_run(second_root, second_cache, "--check-only", "--edit-base-sha", repaired_sha,
+                        session_dir=legacy_session)
+assert next_edit["resume_kind"] == "context", next_edit
+assert_no_dependency_outputs()
+second_script.write_text(passing)
+
+dat_hash, = re.findall(r"^blob dat ([0-9a-f]+)$", parent_manifest.read_text(), re.MULTILINE)
+parent_blob = second_cache / "blobs" / dat_hash
+for artifact, replacement in ((parent_manifest, None), (parent_blob, None), (parent_blob, b"corrupt")):
+    held = artifact.with_suffix(".held")
+    artifact.rename(held)
+    if replacement is not None:
+        artifact.write_bytes(replacement)
+    try:
+        failed = session_run(second_root, second_cache, "--check-only", "--edit-base-sha", base_sha, expected=3)
+        assert failed["missing"] == ["theory " + parent_key], failed
+        assert list(objects.rglob("LocalLib.uo")), "ordinary restore did not run"
+    finally:
+        held.replace(artifact)
+    remove_dependency_outputs()
+
+if sys.platform == "linux":
+    gate = temp / "dependency-verdict-gate"
+    os.mkfifo(gate)
+    held = parent_manifest.with_suffix(".held")
+
+    def remove_live_manifest(event, _send):
+        if event["type"] == "deps_loaded":
+            assert_no_dependency_outputs()
+            parent_manifest.rename(held)
+            gate.open("w").close()
+
+    for source in (passing, failing_source):
+        second_script.write_text(source.replace(
+            "Theorem second", f'val _ = TextIO.closeIn (TextIO.openIn "{gate}");\nTheorem second'))
+        key = session_plan(second_root, second_cache)
+        command = [bin_path, "--cache-dir", str(second_cache), "run-theory", "--holdir", str(second_holdir),
+                   "--target", "SessionTheory", "--input-key", key, "--event-fd", "1",
+                   marked, "--session-checkpoints", str(session), "--check-only", "--edit-base-sha", base_sha]
+        try:
+            saved_generations = set(session.rglob("*.gen"))
+            code, events, diagnostics = streamed("SessionTheory", key, cwd=second_root, command=command,
+                                                 react=remove_live_manifest)
+            assert code == 3 and [event["type"] for event in events] == ["deps_loaded", "failed"], (events, diagnostics)
+            assert events[-1]["missing"] == ["theory " + parent_key], events
+            assert list(objects.rglob("LocalLib.uo")), "verdict revalidation did not fall back to restore"
+            assert set(session.rglob("*.gen")) == saved_generations, "rejected resume published a probe"
+            assert index.read_text() == baseline_index, "rejected resume replaced the checked state"
+        finally:
+            if held.exists():
+                held.replace(parent_manifest)
+        remove_dependency_outputs()
+    second_script.write_text(passing)
+    index.write_text(baseline_index)
+    session_plan(second_root, second_cache, "--plan-out", str(session_handoff))
+
 resumed = session_run(second_root, second_cache, "--edit-base-sha", base_sha, handoff=session_handoff)
+assert parent_extra.is_file() and list(objects.rglob("ParentTheory.dat")), "export did not restore dependencies"
+export_key = session_plan(second_root, second_cache)
+assert (second_cache / "actions" / export_key / "manifest").is_file(), "warm edit did not publish"
+
 assert resumed["resume_kind"] == "context" and resumed["timings"]["resctxn"] == 1, resumed
 assert resumed["timings"]["resboundary"] > 0 and resumed["timings"]["rstdepskb"] > 0, resumed
 
 edited_sha = hashlib.sha256(second_script.read_bytes()).hexdigest()
 second_script.write_text("(* Edit before the first declaration. *)\n" + passing)
+remove_dependency_outputs()
 preloaded = session_run(second_root, second_cache, "--edit-base-sha", edited_sha)
 assert preloaded["resume_kind"] == "deps" and preloaded["timings"]["resdepsn"] == 1, preloaded
 assert preloaded["timings"]["rstdepskb"] > 0, preloaded
