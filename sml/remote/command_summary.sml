@@ -31,6 +31,7 @@ val follows = ref ([] : string list)
 val submissions = ref ([] : string list)
 val client_phases = ref ([] : string list)
 val batches = ref (Binaryset.empty String.compare)
+val local_actions = ref ([] : string list)
 val actions = ref (Binarymap.mkDict String.compare : (string, string) Binarymap.dict)
 val counts = Array.array (4, 0)
 (* The failed theories, in the order they failed, at most max_failures:
@@ -271,6 +272,15 @@ fun without_inline_log line =
           end
   end
 
+fun observe_local_action {action, attempt, theory, file, deps} = locked (fn () =>
+  local_actions := object
+    ["\"action\":" ^ object
+      [J.json_string_field "input_key" action,
+       J.json_string_field "proof_lease" attempt,
+       J.json_string_field "theory" theory,
+       "\"proof_source\":" ^ object [J.json_string_field "file" file, J.json_string_field "deps" deps]]]
+    :: !local_actions)
+
 fun observe_action (batch, line) =
   let
     val field = fn name => HolbuildRemoteExec.json_string_field name line
@@ -380,6 +390,7 @@ fun finish () = best_effort (fn () =>
            "\"fleet_batches\":" ^ array (map (fn id => "\"" ^ J.json_escape id ^ "\"") (Binaryset.listItems (!batches))),
            J.json_bool_field "fleet_history_complete" (fleet_history_complete ()),
            "\"fleet_actions\":" ^ array (map #2 (Binarymap.listItems (!actions))),
+           "\"local_actions\":" ^ array (rev (!local_actions)),
            "\"failures\":" ^ array (map #3 (!failures))] @
           (case !first_failure of SOME t => [timestamp "first_failure_at_ms" t] | NONE => []) @
           [J.json_object_field "local_outcomes"

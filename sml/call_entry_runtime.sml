@@ -196,7 +196,7 @@ fun run () =
         val _ = refuse_ref := (fn name => end_process "refused" name)
       in
         use script;
-        end_process "error" "the replay ended without reaching its location"
+        end_process "unavailable" "the replay ended without reaching its location"
       end
     fun run_entry () =
       case replay of

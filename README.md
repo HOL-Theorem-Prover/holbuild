@@ -605,11 +605,10 @@ Common global options:
   theory value modules, which have a separate maximum of 16. Only used with a
   remote cache.
 
-### Calls at a saved proof point
+### Calls at proof points
 
 `holbuild call --request FILE --results FILE` runs a compiled solver in a
-fresh HOL process on the state named by a handle from
-`build --probes-may-follow`. Run it in the project that printed the handle
+fresh HOL process at a point from `build --probes-may-follow`. Run it in the project that printed the handle
 with its built HOL runtime in the local toolchain cache.
 The solver sees the saved goals and declaration statement. Each result
 appears in the results file as the solver emits it. The request and results
@@ -624,10 +623,17 @@ The file must be regular and contain only curl `header` options with literal
 values. The call sends these headers only to its coordinator and follows no
 redirects. The fleet fetches call inputs from the remote cache.
 
-The fleet can replay to a proof visit, a declaration boundary or the end of a
-checked source revision. It replays an unsaved handle's location and returns
-any new generations it saves. A later call can open a returned generation.
-See the [fleet call protocol](remote-exec/CALLS.md) for location requests.
+Local and fleet calls can replay to a proof visit, a declaration boundary or the
+end of a checked revision. An unsaved handle replays its location. Replay returns
+any new state generations it saves, which later calls can open directly.
+
+For a local location request, use an entry under `local_actions[].action` in the
+marked build's command record. Set `action` to `input_key`, `attempt` to
+`proof_lease`, and `checked-file` and `checked-deps` to the two `proof_source`
+digests. Use the same digests for `file` and `deps`. Keep the build's local
+cache available when calling. A build with `--no-cache` leaves no local replay
+entry, and a call that needs an evicted entry or input returns `unavailable`.
+The [call protocol](remote-exec/CALLS.md#submit) describes location syntax.
 
 The fleet acknowledges each solver frame after the coordinator commits it.
 The client writes those frames to the results file in cursor order and can

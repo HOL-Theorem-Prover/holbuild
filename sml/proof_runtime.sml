@@ -1594,13 +1594,13 @@ fun probe_state_here path application focus =
 type failed_step = {path : HolbuildProofIr.proof_path, span : (int * int) option, goals : Abbrev.goal list,
                     application : string, reported : int option}
 
-fun replay_wants kind path =
+fun replay_wants kind path span =
   case !theorem_info_ref of
-      SOME (_, _, _, _, _, _, _, _, _, start) => HolbuildProbePoints.wants_point start (path_text path) kind
+      SOME (_, _, _, _, _, _, _, _, _, start) => HolbuildProbePoints.wants_point start (path_text path) span kind
     | NONE => false
 
 fun replay_failure note ({path, span, goals, application, ...} : failed_step) =
-  if replay_wants "failed" path then
+  if replay_wants "failed" path span then
     probe_point_at true "failed" path span note
       (SOME (probe_state_here path application (length goals))) (length goals) goals
   else ()
@@ -1712,22 +1712,29 @@ fun probe_nested_hole (span, goal) =
     let
       val path = !current_path_ref
       val saved =
-        if replay_wants "hole" path then
+        if replay_wants "hole" path (SOME span) then
           SOME {path = path, goals = [goal], focus = 1, application = "cheat"}
         else NONE
     in probe_point "hole" path (SOME span) "nested" saved 1 [goal] end) ()
 
-fun replay_step path proof_step =
-  if not (replay_wants "step" path) then ()
-  else
-    let
-      val span = (HolbuildProofIr.step_start proof_step, HolbuildProofIr.step_end proof_step)
-      val {goals, generated_count, ...} = active_focus_snapshot "replay"
-      val focused = take_goals generated_count goals
-    in
-      probe_point "step" path (SOME span) "" (SOME (probe_state_here path (step_source span) generated_count))
-        generated_count focused
-    end
+fun replay_step selected path proof_step =
+  let val span = (HolbuildProofIr.step_start proof_step, HolbuildProofIr.step_end proof_step)
+  in
+    if not (replay_wants "step" path (SOME span)) then ()
+    else
+      let
+        val {goals, generated_count, ...} = active_focus_snapshot "replay"
+        val focused = take_goals generated_count goals
+        val state = {path = path, goals = if selected orelse HolbuildProbePoints.replaying_span () then focused else goals,
+                     focus = generated_count, application = step_source span}
+        val _ = probe_point "step" path (SOME span) "" (SOME state) generated_count focused
+      in
+        if selected then
+          Option.app (fn (_, _, _, _, _, _, _, _, _, start) =>
+            HolbuildProbePoints.cover_selected_span start (path_text path) (SOME span)) (!theorem_info_ref)
+        else ()
+      end
+  end
 
 fun checked_prefix_save () =
   case !theorem_info_ref of
@@ -2540,6 +2547,9 @@ fun run_built_steps resume_after_path display_index steps =
                                 else probe_structural_failure (!HolbuildProbePoints.failed_execution) "" path proof_step e);
                                current_path_ref := old_path; raise e)
               in current_path_ref := old_path; count end
+          val _ =
+            if HolbuildProbePoints.replaying () andalso not entering_from_resume andalso selected_count > 0
+            then replay_step true path proof_step else ()
           val result = ((if selected_count = 0 then () else run_list (d + 1) (path @ [HolbuildProofIr.PathSelect]) 0 body); NONE) handle e => SOME e
         in
           case result of
@@ -2743,11 +2753,15 @@ fun run_built_steps resume_after_path display_index steps =
         else loop 0;
         d + HolbuildProofIr.display_line_count proof_step
       end)
+    and replay_before _ (HolbuildProofIr.StepSelect _) = ()
+      | replay_before path proof_step =
+          if HolbuildProbePoints.replaying () andalso !resume_reached_ref
+          then replay_step false path proof_step else ()
     and run_one d path proof_step =
       with_plan_position d (HolbuildProofIr.step_kind proof_step) (HolbuildProofIr.step_label proof_step)
         (HolbuildProofIr.step_start proof_step, HolbuildProofIr.step_end proof_step)
         (fn () =>
-          (if HolbuildProbePoints.replaying () andalso !resume_reached_ref then replay_step path proof_step else ();
+          (replay_before path proof_step;
            case proof_step of
               HolbuildProofIr.StepTactic _ => run_leaf d path proof_step
             | HolbuildProofIr.StepList _ => run_leaf d path proof_step

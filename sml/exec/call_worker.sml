@@ -11,6 +11,7 @@ structure HolbuildCallWorker : sig
 end =
 struct
 
+structure Inputs = HolbuildBuildExecWorkerInputs
 structure Base = HolbuildBuildExecBase
 structure Storage = HolbuildBuildExecCheckpointStorage
 structure Request = HolbuildCallRequest
@@ -476,24 +477,41 @@ fun execute toolchain spec (request : Request.t) (fleet : fleet option) deliver 
                HolbuildSavedPoint.with_fleet_state check remote attempt point run_pinned)
         handle e => (if !pin_recorded then () else pinned "fail"; raise e)
       end
-    fun replay {file, deps, locations, placeholders, statement} =
-      case (spec, fleet) of
-          (SOME spec, SOME {remote, attempt, checkout, admit, ...}) =>
-            let
-              val tc = toolchain check
-              fun before_admit scratch =
+    fun replay {file, deps, locations, placeholders, statement, origin} =
+      let
+        fun launch remote attempt checkout before_admit load =
+          let
+            val tc = toolchain check
+            fun prepare dir run =
+              HolbuildCallReplay.with_source check remote tc
+                {spec = load dir, attempt = attempt, checkout = checkout, file = file, deps = deps, locations = locations,
+                 placeholders = placeholders, statement = statement} dir
+                (fn {directory, state, chain, environment, script, setup, publish} =>
+                  run {directory = directory, chain = if null chain then [state] else chain, publish = publish,
+                       env = environment, replay = SOME
+                         {script = script, setup = setup, base = null chain, isolate = length locations > 1}})
+              handle e as Inputs.ActionFailed (Inputs.InputMissing _, msg) =>
+                       if isSome remote then raise e else raise Ended (Unavailable msg)
+                   | e as Inputs.ActionFailed (Inputs.SpecRejected, msg) =>
+                       if isSome remote then raise e else raise Ended (Unavailable msg)
+          in start tc request stop remote (before_admit tc) deliver report report_error prepare end
+        fun unavailable () = raise Ended (Unavailable "no local source build for the requested action and attempt")
+      in
+        case (spec, fleet) of
+            (SOME text, SOME {remote, attempt, checkout, admit, ...}) =>
+              launch (SOME remote) attempt checkout (fn tc => fn scratch =>
                 if admit {scratch = scratch, module_stores = [Base.module_store tc]}
-                then () else raise Ended MemoryRefused
-              fun prepare dir run =
-                HolbuildCallReplay.with_source check remote tc
-                  {spec = spec, attempt = attempt, checkout = checkout, file = file, deps = deps, locations = locations,
-                   placeholders = placeholders, statement = statement} dir
-                  (fn {directory, state, chain, environment, script, setup, publish} =>
-                    run {directory = directory, chain = if null chain then [state] else chain, publish = publish,
-                         env = environment, replay = SOME
-                           {script = script, setup = setup, base = null chain, isolate = length locations > 1}})
-            in start tc request stop (SOME remote) before_admit deliver report report_error prepare end
-        | _ => raise Ended (Unavailable "replay requires a source build on the fleet")
+                then () else raise Ended MemoryRefused) (fn _ => text)
+          | _ =>
+              (case origin of
+                   NONE => unavailable ()
+                 | SOME (identity as {attempt, ...}) =>
+                     case HolbuildBuildExecRemoteClient.local_replay_spec identity of
+                         NONE => unavailable ()
+                       | SOME sha =>
+                           launch NONE attempt NONE (fn _ => fn _ => ()) (fn dir =>
+                             Inputs.fetch_spec_text_from NONE {hash = sha, dst = Path.concat (dir, "spec")}))
+      end
     fun run () =
       (deliver "invocation" (#invocation request);
        case #target request of Request.Saved point => saved point | Request.Replay location => replay location)

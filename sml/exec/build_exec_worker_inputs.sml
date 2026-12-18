@@ -1292,15 +1292,17 @@ fun spec_direct_dep spec =
 (* The stem of the action's own outputs, with its key, for hydrate_spec_deps. *)
 fun own_scratch (spec : action_spec) = (Base.drop_suffix ".dat" (#data_path (#outputs spec)), #input_key spec)
 
-fun hydrate_action_root stats remote root resident (spec : action_spec) mode =
+fun hydrate_action_root_from stats remote root resident (spec : action_spec) mode =
   let
     val package = #package spec
     fun file {path, sha256, ...} = {hash = sha256, dst = Base.in_root root (action_source_path package path)}
   in
-    hydrate_spec_deps stats remote root resident [own_scratch spec]
+    hydrate_spec_deps_from stats (fetch_spec_blob_from remote) remote root resident [own_scratch spec]
       (map file (#source spec :: #inputs spec)) (theory_spec_deps spec)
       (fn () => spec_direct_dep spec) mode
   end
+
+fun hydrate_action_root stats remote = hydrate_action_root_from stats (SOME remote)
 
 (* Whether the remote holds an entry for the action that its restore would
    take: one meeting its timeout contract.  A weaker one, which a build

@@ -4,7 +4,7 @@ structure HolbuildCallReplay : sig
   type launch = {directory : string, state : string, chain : string list,
                  environment : string list, script : string, setup : string,
                  publish : unit -> string list}
-  val with_source : (unit -> unit) -> HolbuildRemoteCache.t -> HolbuildToolchain.t ->
+  val with_source : (unit -> unit) -> HolbuildRemoteCache.t option -> HolbuildToolchain.t ->
     {spec : string, attempt : string, checkout : string option, file : string, deps : string,
      locations : HolbuildCallRequest.location list, placeholders : bool, statement : string option} ->
     string -> (launch -> 'a) -> 'a
@@ -32,11 +32,16 @@ type launch = {directory : string, state : string, chain : string list,
                  environment : string list, script : string, setup : string,
                  publish : unit -> string list}
 
+fun address_code (Request.ExactPath (path, span)) =
+      "HolbuildProbePoints.ExactPath (" ^ TC.sml_string path ^ ", " ^ TC.sml_string span ^ ")"
+  | address_code (Request.SourceSpan (first, last)) =
+      "HolbuildProbePoints.SourceSpan (" ^ Int.toString first ^ ", " ^ Int.toString last ^ ")"
+
 fun location_code (Request.Before byte) = "HolbuildProbePoints.Before " ^ Int.toString byte
   | location_code Request.End = "HolbuildProbePoints.End"
-  | location_code (Request.Visit {declaration, path, span, visit, kind}) =
+  | location_code (Request.Visit {declaration, address, visit, kind}) =
       "HolbuildProbePoints.Visit (" ^ String.concatWith ", "
-        [Int.toString declaration, TC.sml_string path, TC.sml_string span, Int.toString visit,
+        [Int.toString declaration, address_code address, Int.toString visit,
          TC.sml_string (case kind of Request.Step => "step" | Request.Hole => "hole"
                                    | Request.FailedVisit => "failed")] ^ ")"
 
@@ -52,7 +57,7 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, loc
     val checkpoints = Path.concat (dir, "checkpoints")
     val points = Path.concat (dir, "points")
     val spec = Inputs.parse_action_spec
-      (fn sha => Inputs.fetch_spec_text remote {hash = sha, dst = Path.concat (dir, "deps-bundle")}) text
+      (fn sha => Inputs.fetch_spec_text_from remote {hash = sha, dst = Path.concat (dir, "deps-bundle")}) text
     val _ = Inputs.verify_action_spec spec
     val _ = if #sha256 (#source spec) = file andalso
                    TC.action_toolchain_key tc Base.exact_toolchain_key = Inputs.action_text_value spec "toolchain"
@@ -61,14 +66,18 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, loc
     val _ = HolbuildDependencies.configure_analyser_for_holdir (#holdir tc)
     val _ = HolbuildActionSandbox.enable (root, checkpoints)
     val resident = HolbuildActionResident.empty ()
-    val _ = ignore (Inputs.hydrate_action_root NONE remote root resident spec Inputs.Full)
-    val snapshots = [HolbuildActionResident.snapshot resident]
-    val loaded = Worker.base_loaded_modules {check_cancelled = check, record_phase = ignore} tc
-    val cutoff = Worker.spec_early_cutoff_with
-      {dep_hashes = Worker.resident_hashes root snapshots,
-       skip_loaded = {base_loaded = loaded, follow = true,
-                      known_manifest = Inputs.resident_manifests root (Inputs.theory_spec_deps spec) snapshots}}
-      root spec
+    val _ = ignore (Inputs.hydrate_action_root_from NONE remote root resident spec Inputs.Full)
+    val cutoff = Option.mapPartial (fn _ =>
+      let
+        val snapshots = [HolbuildActionResident.snapshot resident]
+        val loaded = Worker.base_loaded_modules {check_cancelled = check, record_phase = ignore} tc
+      in
+        Worker.spec_early_cutoff_with
+          {dep_hashes = Worker.resident_hashes root snapshots,
+           skip_loaded = {base_loaded = loaded, follow = true,
+                          known_manifest = Inputs.resident_manifests root (Inputs.theory_spec_deps spec) snapshots}}
+          root spec
+      end) remote
     val action = Inputs.spec_theory_action root spec (Worker.cutoff_context spec cutoff)
     val _ = if #deps_key action = deps then () else raise Stale
     val policy = Setup.without_checkpoints (Inputs.spec_policy spec)
@@ -86,7 +95,7 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, loc
     val _ = Base.ensure_dir points
     fun scratch_file sha =
       let val path = Path.concat (dir, "scratch/" ^ sha)
-      in Base.ensure_parent path; Inputs.fetch_spec_blob remote {hash = sha, dst = path}; path end
+      in Base.ensure_parent path; Inputs.fetch_spec_blob_from remote {hash = sha, dst = path}; path end
     val scratch = map scratch_file (#scratch_inputs spec)
     val tools = Option.map (fn name =>
       let
@@ -94,7 +103,19 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, loc
         val key = HolbuildActionAuxKeys.tool_cache_key (Inputs.action_text_value spec "toolchain") deps_key name
         val tools = Path.concat (dir, "tools")
         val _ = Base.ensure_dir tools
-        val _ = Modules.restore_tool_cache remote (Storage.share_store (HolbuildCache.cache_root ())) key tools
+        fun copy_local () =
+          let val local_dir = Path.concat (HolbuildCache.cache_root (), "tool-cache/" ^ name)
+          in
+            if (OS.FileSys.isDir local_dir handle OS.SysErr _ => false) then
+              List.app (fn file =>
+                Base.copy_binary (Path.concat (local_dir, file)) (Path.concat (tools, file)))
+                (Modules.tool_cache_listing local_dir)
+            else ()
+          end
+        val _ = case remote of
+                    NONE => copy_local ()
+                  | SOME cache => ignore (Modules.restore_tool_cache cache
+                      (Storage.share_store (HolbuildCache.cache_root ())) key tools)
       in tools end) (#tool_cache spec)
     val environment = Cache.theory_input_env {tools = tools, scratch = scratch}
     val family = Actions.probe_family deps file
@@ -105,9 +126,11 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, loc
       {probe_config = Path.concat (stage, Base.probe_config_file), probe_store = store,
        probe_points_dir = points, family = family, source_hash = file,
        probe_inputs = generation, plumbing = [], depth = "", boundaries = boundaries,
-       termination_diagnostics = termination_diagnostics, probe_attempt = generation, lease = attempt}
+       termination_diagnostics = termination_diagnostics,
+       probe_attempt = if isSome remote then generation else attempt,
+       lease = if isSome remote then attempt else ""}
     val statement_path = Path.concat (dir, "statement")
-    val _ = Option.app (fn sha => Inputs.fetch_spec_blob remote {hash = sha, dst = statement_path}) statement
+    val _ = Option.app (fn sha => Inputs.fetch_spec_blob_from remote {hash = sha, dst = statement_path}) statement
     val statement_code =
       case statement of
           NONE => "boolSyntax.T"
@@ -153,8 +176,8 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, loc
               val lines = if Storage.file_exists handles then List.filter saved (Base.probe_handles
                 (Base.read_probe_sidecar handles Base.proof_log_footer_limit Base.proof_log_footer_overflow)) else []
               val _ = List.app (Actions.publish_probe_handle store family (rev chain) points) lines
-              val _ = HolbuildRemoteCallState.publish_for_attempt remote tc
-                {store = store, family = family, handles = lines, stop = check} attempt
+              val _ = Option.app (fn cache => HolbuildRemoteCallState.publish_for_attempt cache tc
+                {store = store, family = family, handles = lines, stop = check} attempt) remote
             in lines end
       in launch {directory = stage, state = TC.base_state tc, chain = chain,
                  environment = environment, script = script, setup = setup, publish = publish} end

@@ -915,26 +915,31 @@ fun report_up_to_date_node status project keys node =
   end
 
 (* Previously settled nodes keep their digests; the caller reports remote failures. *)
-fun build_one is_settled is_failed speculated dat_hash_cache status options tc project base_context plan keys toolchain_key node =
-  if is_failed node then raise Base.Error (HolbuildBuildPlan.logical_name node ^ " failed on a remote worker")
-  else if is_settled node then
-    ((case #kind (HolbuildBuildPlan.source_of node) of
-          HolbuildSourceIndex.TheoryScript => Base.claim_extra_outputs project plan node (Base.source_extra_output_paths plan node)
-        | _ => ());
-     report_up_to_date_node status project keys node;
-     HolbuildStatus.UpToDate)
-  else
-    let
-      val identity = Base.status_identity node
-      val _ = HolbuildStatus.start_node status identity
-      val outcome = build_node speculated dat_hash_cache options tc project base_context plan keys toolchain_key node
-    in
-      (* Its outputs are final now; a digest taken earlier may be stale. *)
-      HolbuildBuildPlan.forget_output_digest plan node;
-      HolbuildStatus.finish_node status identity outcome
-        (TheoryCache.ran_remotely (HolbuildBuildPlan.input_key_for keys node));
-      outcome
-    end
+fun build_one prepare_probe is_settled is_failed speculated dat_hash_cache status options tc project base_context plan keys toolchain_key node =
+  let
+    fun build () =
+      if is_settled node then
+        ((case #kind (HolbuildBuildPlan.source_of node) of
+              HolbuildSourceIndex.TheoryScript => Base.claim_extra_outputs project plan node (Base.source_extra_output_paths plan node)
+            | _ => ());
+         report_up_to_date_node status project keys node;
+         HolbuildStatus.UpToDate)
+      else
+        let
+          val identity = Base.status_identity node
+          val _ = HolbuildStatus.start_node status identity
+          val outcome = build_node speculated dat_hash_cache options tc project base_context plan keys toolchain_key node
+        in
+          (* Its outputs are final now; a digest taken earlier may be stale. *)
+          HolbuildBuildPlan.forget_output_digest plan node;
+          HolbuildStatus.finish_node status identity outcome
+            (TheoryCache.ran_remotely (HolbuildBuildPlan.input_key_for keys node));
+          outcome
+        end
+  in
+    if is_failed node then raise Base.Error (HolbuildBuildPlan.logical_name node ^ " failed on a remote worker")
+    else Base.with_local_probe_attempt (prepare_probe node) build
+  end
 
 fun node_may_create_checkpoints options project node =
   case #kind (HolbuildBuildPlan.source_of node) of

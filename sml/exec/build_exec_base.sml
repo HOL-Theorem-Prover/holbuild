@@ -476,7 +476,19 @@ val show_probe_handles = ref false
 (* The attempt a worker's action runs as, which its handles name; a local
    build has none and gives each theory's build its own. *)
 val probe_attempt = ref (NONE : string option)
-fun probe_attempt_id () = getOpt (!probe_attempt, HolbuildTempPath.new_token ())
+local val local_attempt : string option Universal.tag = Universal.tag ()
+in
+fun with_local_probe_attempt NONE run = run ()
+  | with_local_probe_attempt attempt run =
+      (Thread.setLocal (local_attempt, attempt);
+       (run () before Thread.setLocal (local_attempt, NONE))
+       handle e => (Thread.setLocal (local_attempt, NONE); raise e))
+
+fun probe_attempt_id () =
+  case Option.join (Thread.getLocal local_attempt) of
+      SOME attempt => attempt
+    | NONE => (case !probe_attempt of SOME attempt => attempt | NONE => HolbuildTempPath.new_token ())
+end
 
 (* Whether storing a marked action's states or handles failed: the host's
    failure, whatever the child's status. *)

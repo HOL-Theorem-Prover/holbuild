@@ -245,7 +245,7 @@ fun raise_build_failures failures =
           else raise Base.ErrorWithDebugArtifacts (msg, artifacts)
         end
 
-fun build_serial is_settled is_failed dat_hash_cache status (options : ProofSetup.build_options)
+fun build_serial prepare_probe is_settled is_failed dat_hash_cache status (options : ProofSetup.build_options)
                  tc project base_context plan keys toolchain_key budget_state =
   let
     val blocked = ref (Redblackmap.mkDict String.compare)
@@ -263,7 +263,7 @@ fun build_serial is_settled is_failed dat_hash_cache status (options : ProofSetu
                HolbuildStatus.skip status (Base.status_identity node) cause;
                SOME HolbuildStatus.UpToDate)
           | [] =>
-              SOME (LocalBuild.build_one is_settled is_failed NONE dat_hash_cache status options tc project base_context plan keys toolchain_key node)
+              SOME (LocalBuild.build_one prepare_probe is_settled is_failed NONE dat_hash_cache status options tc project base_context plan keys toolchain_key node)
               handle Thread.Interrupt => raise Thread.Interrupt
                    | e =>
                        (report_build_failure status node e;
@@ -434,7 +434,7 @@ fun run_workers jobs worker wait_workers_result =
     result
   end
 in
-fun build_parallel is_settled is_failed dat_hash_cache status options tc project base_context plan keys toolchain_key jobs budget_state =
+fun build_parallel prepare_probe is_settled is_failed dat_hash_cache status options tc project base_context plan keys toolchain_key jobs budget_state =
   let
     (* A serial up-to-date scan would repeat the unchanged prefix before workers can start. *)
     val selected = HolbuildBuildPlan.selected_nodes plan
@@ -1313,7 +1313,7 @@ fun build_parallel is_settled is_failed dat_hash_cache status options tc project
        else finish_success id)
 
     fun build_node speculated node =
-      LocalBuild.build_one is_settled is_failed speculated dat_hash_cache status options tc project base_context
+      LocalBuild.build_one prepare_probe is_settled is_failed speculated dat_hash_cache status options tc project base_context
         plan keys toolchain_key node
 
     fun wait_workers_locked () =
@@ -1568,7 +1568,7 @@ fun trace_cpu_pressure_delta start =
     | _ => ()
 
 (* Remote failures skip dependents. The caller reports the remote errors. *)
-fun build_checked (settled : settled option) failed (options : ProofSetup.build_options) tc project plan keys toolchain_key jobs =
+fun build_checked (settled : settled option) failed (options : ProofSetup.build_options) tc project plan keys toolchain_key jobs prepare_probe =
   let
     val cpu_pressure_start =
       if HolbuildStatus.cache_trace_enabled () then cpu_pressure_total_us () else NONE
@@ -1622,8 +1622,8 @@ fun build_checked (settled : settled option) failed (options : ProofSetup.build_
         let
           val stop_prefetch = start_remote_cache_prefetch options project plan keys jobs no_entry
           fun build_nodes () =
-            if jobs <= 1 then build_serial is_settled is_failed dat_hash_cache status options tc project base_context plan keys toolchain_key budget_state
-            else build_parallel is_settled is_failed dat_hash_cache status options tc project base_context plan keys toolchain_key jobs budget_state
+            if jobs <= 1 then build_serial prepare_probe is_settled is_failed dat_hash_cache status options tc project base_context plan keys toolchain_key budget_state
+            else build_parallel prepare_probe is_settled is_failed dat_hash_cache status options tc project base_context plan keys toolchain_key jobs budget_state
         in
           (build_nodes (); stop_prefetch ())
           handle e => (stop_prefetch (); raise e)
@@ -1651,7 +1651,7 @@ fun build options tc project plan toolchain_key jobs =
   build_checked NONE [] options tc project plan
     (HolbuildBuildPlan.input_keys (TheoryActions.build_config_lines_for_node options project)
        (HolbuildToolchain.action_toolchain_key tc (fn _ => toolchain_key)) plan)
-    toolchain_key jobs
+    toolchain_key jobs (fn _ => NONE)
 
 fun remote_restore_options restore_only ({use_cache, force_targets, checkpoint_targets, skip_checkpoints, no_checkpoint_saves, checkpoint_seconds, proof_steps,
                            proof_scope, node_tactic_timeouts, heavy_tactic_timeout, repl_on_failure,

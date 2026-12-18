@@ -32,8 +32,13 @@ per line.
 - To address a location directly, supply `location` as
   `hole DECL_START PATH SPAN VISIT`, `step DECL_START PATH SPAN VISIT`,
   `before DECL_START`, or `end`. Declaration starts are byte offsets in
-  the source and visits start at one. Use the handle's proof path and span
-  format. A span of `-` matches any span.
+  the source and visits start at one. A span uses byte offsets relative to
+  the tactic text, in the same `START-END` format as a handle. To replay from
+  source without a dynamic proof path, use `PATH=-` with an explicit span.
+  It matches the first executed step at that start byte that ends within
+  the span, counting visits across dynamic paths. A selector's point sees
+  the goals it selected. A span inside an unsplit tactic is unavailable.
+  With an exact path, a span of `-` matches any span.
   Supply `action` (the marked build action's `input_key`), `attempt` (its
   `proof_lease`), and `checked-file` and `checked-deps` (its `proof_source`
   digests). Supply the caller's expected `file` and `deps` as with a handle.
