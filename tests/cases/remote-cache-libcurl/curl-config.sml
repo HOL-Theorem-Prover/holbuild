@@ -1,5 +1,6 @@
 use "tests/lib/cache-primitives.sml";
 use "sml/core/offline.sml";
+use "sml/core/cache_request_stats.sml";
 use "sml/core/http.sml";
 use "sml/cache/remote_cache_config.sml";
 

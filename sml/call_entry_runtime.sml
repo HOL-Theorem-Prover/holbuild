@@ -133,6 +133,7 @@ fun run () =
     val _ = in_dir dir (fn () => Socket.connect (sock, UnixSock.toAddr "ch"))
     val lock = Mutex.mutex ()
     fun send_frame tag text = (send sock (tag ^ " " ^ Int.toString (size text) ^ "\n"); send sock text)
+    val _ = send_frame "booted" ""
     fun serial f =
       let
         val attributes = Thread.getAttributes ()

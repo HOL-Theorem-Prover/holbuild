@@ -246,7 +246,7 @@ from() {
 }
 
 # probe NAME SLOT [OPTION...]: a check of $probe_spec, which saves no
-# checkpoints (as alan's probes), resuming from the host's record.
+# checkpoints and resumes from the host's record.
 probe() {
   local saved=$spec
   spec=$probe_spec

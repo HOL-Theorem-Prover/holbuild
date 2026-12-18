@@ -2,6 +2,7 @@
 
 from base64 import b64decode
 from binascii import unhexlify
+from datetime import datetime
 from hashlib import sha256
 from typing import Annotated, Literal
 from uuid import UUID
@@ -18,6 +19,7 @@ __all__ = [
     "CallFrame",
     "CallHeartbeat",
     "CallId",
+    "CallPhaseMilliseconds",
     "CallRequest",
     "CallTail",
     "Collected",
@@ -339,6 +341,12 @@ class FollowFrame(CursorAck):
     frame: CallFrame
 
 
+type CallPhaseMilliseconds = Annotated[
+    dict[Annotated[str, Field(pattern=r"^call-[a-z-]+$", max_length=64)], Annotated[int, Field(ge=0)]],
+    Field(max_length=32),
+]
+
+
 class CallTail(CursorAck):
     type: Literal["tail"] = "tail"
     state: BatchState
@@ -346,6 +354,9 @@ class CallTail(CursorAck):
     off_host: bool = False
     collected: bool = False
     publication: EditPublication | None = None
+    ready_at: datetime | None = None
+    saver_hold_end_at: datetime | None = None
+    phase_ms: CallPhaseMilliseconds | None = None
 
 
 class Collected(CursorAck):
@@ -356,6 +367,7 @@ class CallFinish(BaseModel):
     outcome: FinishOutcome
     replayed: bool = False
     saved: bool = False
+    phase_ms: CallPhaseMilliseconds | None = None
 
     @model_validator(mode="after")
     def save_requires_replay(self) -> "CallFinish":

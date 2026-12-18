@@ -398,6 +398,9 @@ HOLBUILD_TEST_DEPS_BUNDLE_BYTES=0 worker resume-fail keep
 expect_exec_action resume-fail 1 "status=failed" "failure=proof"
 require_grep "resumed failure" "$tmpdir/resume-fail.log"
 hydrated resume-fail 2 0
+exec_action_phases resume-fail | grep -qx 'cachewalkmanifestokn:2'
+exec_action_phases resume-fail | grep -qx 'cachewalkblobokbytes:[1-9][0-9]*'
+exec_action_phases resume-fail | grep -qx 'cachewalkpeak:[12]'
 exec_action_phases resume-fail | grep -qx "conewhints:1"
 exec_action_phases resume-fail | grep -qx "conewhintn:2"
 cmp "$tmpdir/$c_key.manifest" "$worker_cache/actions/$c_key/manifest"
@@ -444,6 +447,7 @@ worker resume-pass
 expect_exec_action resume-pass 0 "status=built"
 require_grep "from: failed-prefix checkpoint in t2" "$tmpdir/resume-pass.log"
 hydrated resume-pass 2 2
+exec_action_phases resume-pass | grep -qx 'cacheinstallblobokn:[1-9][0-9]*'
 c_manifest_read_once resume-pass
 outputs resume-pass
 # Run again on a fresh host, it restores its published entry, installs the
@@ -800,7 +804,10 @@ require_grep $'^holbuild: cone journal\twrite\t' "$tmpdir/remote/cas/$(result_lo
 marks=("$worker_cache"/action-locks/cone-deps/*)
 [[ ${#marks[@]} == 1 && -f ${marks[0]} ]] || { echo "a record write did not mark its bundle" >&2; exit 1; }
 touch -d @946684800 "${marks[0]}"
+rm -f "$worker_cache/action-manifest-stats"
 cone_check cone-hit hit
+exec_action_phases cone-walk | grep -qx 'cachewalkmanifestlocaln:[1-9][0-9]*'
+require_no_grep '^phase-ms=.*cachewalk' "$tmpdir/cone-hit.result"
 (( $(stat -c %Y "${marks[0]}") > 946684800 )) || { echo "a record hit did not refresh its bundle mark" >&2; exit 1; }
 unrelated_key=$(printf 'unrelated manifest' | sha256sum | cut -d ' ' -f1)
 mkdir -p "$worker_cache/actions/$unrelated_key"

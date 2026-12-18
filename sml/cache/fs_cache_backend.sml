@@ -4,6 +4,7 @@ struct
 structure Path = OS.Path
 structure FS = OS.FileSys
 structure TheoryManifest = HolbuildTheoryCacheManifest
+structure Stats = HolbuildCacheRequestStats
 
 exception Error of string
 
@@ -29,7 +30,7 @@ val rename_replace = HolbuildFileUtil.rename_replace
 
 val read_text = HolbuildFileUtil.read_text
 
-fun copy_binary_using install src dst =
+fun copy_binary_using copying install src dst =
   let
     val input = BinIO.openIn src
       handle e => raise Error ("could not read " ^ src ^ ": " ^ General.exnMessage e)
@@ -46,14 +47,12 @@ fun copy_binary_using install src dst =
         else (BinIO.output(output, chunk); loop ())
       end
   in
-    (loop ();
-     BinIO.closeIn input;
-     BinIO.closeOut output;
+    (copying (fn () => (loop (); BinIO.closeIn input; BinIO.closeOut output));
      install {old = tmp, new = dst})
     handle e => (close_input (); close_output (); remove_file tmp; raise e)
   end
 
-val copy_binary = copy_binary_using rename_replace
+val copy_binary = copy_binary_using (fn f => f ()) rename_replace
 
 fun link_or_copy {src, dst} =
   copy_binary src dst
@@ -207,7 +206,7 @@ fun try_evict_action_blobs cache f =
         (HolbuildFileLock.try_acquire_path {path = action_commit_path cache, obsolete_kind = NONE}))
   else NONE
 
-fun verify_blob cache hash = file_hash_matches (blob_path cache hash) hash
+fun verify_blob cache hash = Stats.timed Stats.Hash (fn () => file_hash_matches (blob_path cache hash) hash)
 
 structure Mode = Posix.FileSys.S
 structure Stat = Posix.FileSys.ST
@@ -232,14 +231,14 @@ fun refresh_resident_blob cache hash =
 fun install_blob cache hash (request as {old, ...}) =
   let
     fun install () =
-      (Posix.FileSys.link request; remove_file old; HolbuildCacheBackend.Published)
+      Stats.timed Stats.Place (fn () => (Posix.FileSys.link request; remove_file old; HolbuildCacheBackend.Published))
       handle e as OS.SysErr (_, err) =>
         if err = SOME Posix.Error.xdev then raise e
         else if refresh_resident_blob cache hash orelse
                 (* A concurrent repair may have replaced a corrupt resident. *)
                 (err = SOME Posix.Error.exist andalso refresh_resident_blob cache hash) then
-          (remove_file old; HolbuildCacheBackend.AlreadyPresent)
-        else (FS.rename request; HolbuildCacheBackend.Published)
+          Stats.timed Stats.Place (fn () => (remove_file old; HolbuildCacheBackend.AlreadyPresent))
+        else Stats.timed Stats.Place (fn () => (FS.rename request; HolbuildCacheBackend.Published))
   in
     Posix.FileSys.chmod (old, blob_mode);
     Posix.FileSys.utime (old, NONE);
@@ -254,12 +253,12 @@ fun publish_blob_using install cache {hash, src} =
   let
     val blob = blob_path cache hash
     val _ =
-      if file_hash_matches src hash then ()
+      if Stats.timed Stats.Hash (fn () => file_hash_matches src hash) then ()
       else raise Error ("blob SHA256 mismatch: expected " ^ hash)
   in
     if refresh_resident_blob cache hash then HolbuildCacheBackend.AlreadyPresent
     else
-      case copy_binary_using (install hash) src blob of
+      case copy_binary_using (Stats.timed Stats.Place) (install hash) src blob of
           HolbuildCacheBackend.Published =>
             if verify_blob cache hash then
               (add_growth cache (FS.fileSize blob); HolbuildCacheBackend.Published)
@@ -444,7 +443,9 @@ fun remove_action cache cause key =
   end
 
 fun get_action cache key =
-  SOME (read_text (action_manifest cache key)) handle _ => NONE
+  let val text = read_text (action_manifest cache key)
+  in Stats.local_hits Stats.Manifest 1; SOME text end
+  handle _ => NONE
 
 fun touch_action cache key =
   (Option.app (app_manifest_blobs (touch o blob_path cache)) (get_action cache key);
@@ -537,6 +538,7 @@ fun write_binary path bytes =
 fun fetch_blob cache {hash, dst} =
   let
     val blob = blob_path cache hash
+    fun hit () = (Stats.local_hits Stats.Blob 1; HolbuildCacheBackend.Hit)
     fun mismatch () = (remove_file dst; HolbuildCacheBackend.Corrupt ("cache blob SHA256 mismatch: " ^ hash))
   in
     if not (path_exists blob) then HolbuildCacheBackend.Miss
@@ -544,14 +546,14 @@ fun fetch_blob cache {hash, dst} =
       (* The bytes hashed are the bytes written, so the copy isn't read back. *)
       let val bytes = read_binary blob
       in
-        if HolbuildHash.string_sha256 (Byte.bytesToString bytes) = hash
-        then (write_binary dst bytes; HolbuildCacheBackend.Hit)
+        if Stats.timed Stats.Hash (fn () => HolbuildHash.string_sha256 (Byte.bytesToString bytes)) = hash
+        then (Stats.timed Stats.Place (fn () => write_binary dst bytes); hit ())
         else mismatch ()
       end
     else
       (* Hashing the copy alone checks the cached blob as well. *)
-      (link_or_copy {src = blob, dst = dst};
-       if file_hash_matches dst hash then HolbuildCacheBackend.Hit else mismatch ())
+      (Stats.timed Stats.Place (fn () => link_or_copy {src = blob, dst = dst});
+       if Stats.timed Stats.Hash (fn () => file_hash_matches dst hash) then hit () else mismatch ())
   end
   handle Error msg => HolbuildCacheBackend.Corrupt msg
        | e => HolbuildCacheBackend.Corrupt (General.exnMessage e)
@@ -576,13 +578,14 @@ fun restore_blob cache (request as {hash, dst}) =
         val tmp = temp_near dst
         fun install () =
           let
-            val _ = from_blob (fn () => Posix.FileSys.link {old = blob, new = tmp})
+            val _ = Stats.timed Stats.Place (fn () => from_blob (fn () => Posix.FileSys.link {old = blob, new = tmp}))
             val linked = Posix.FileSys.lstat tmp
           in
             if not (Stat.isReg linked) orelse writable linked then raise UseCopy
-            else if not (file_hash_matches tmp hash) then
+            else if not (Stats.timed Stats.Hash (fn () => file_hash_matches tmp hash)) then
               HolbuildCacheBackend.Corrupt ("cache blob SHA256 mismatch: " ^ hash)
-            else (FS.rename {old = tmp, new = dst}; HolbuildCacheBackend.Hit)
+            else (Stats.timed Stats.Place (fn () => FS.rename {old = tmp, new = dst});
+                  Stats.local_hits Stats.Blob 1; HolbuildCacheBackend.Hit)
           end
       in
         (* A rename onto the same inode can leave the temporary link in place. *)

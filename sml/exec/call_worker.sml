@@ -199,17 +199,21 @@ fun serve stop dir channel deliver report report_error admitted reap_writers (pr
       if !interruptible andalso isSome (!group) andalso not (!output_closed) andalso not (isSome (!status))
       then (interruptible := false; signal_writers Posix.Signal.int) else ()
     fun record tag text =
-      let val _ = deliver tag text
+      let val start = Time.now ()
+          val _ = deliver tag text
+          val _ =
+            if isSome (!status) then ()
+            else Channel.acknowledge channel (not (isSome (!stopping)))
           val at = Time.now ()
       in
         if isSome (!first_result) then () else first_result := SOME (!last_mark, at);
         last_result := SOME at;
-        if isSome (!status) then () else Channel.acknowledge channel (not (isSome (!stopping)))
+        phase "call-deliver-result" start at
       end
     fun frame {tag, text} =
       case tag of
-          "hello" =>
-            (interruptible := true; mark "call-start-hol")
+          "booted" => mark "call-start-hol"
+        | "hello" => (interruptible := true; mark "call-load-state")
         | "replay-start" => replay_start := SOME (Time.now ())
         | "replay-ready" =>
             Option.app (fn start =>
@@ -362,7 +366,8 @@ fun start tc request stop remote before_admit deliver report report_error prepar
                 val cwd = if isSome replay then directory else call_dir
                 val argv = (if null env then [] else "env" :: env) @
                   HolbuildToolchain.theory_run_argv tc @ ["--noconfig", "--poly", file]
-                val _ = materialize stop remote call_dir chain request
+                val _ = HolbuildToolchain.time_phase "call-inputs"
+                  (fn () => materialize stop remote call_dir chain request)
                 val channel = listen_in call_dir
                 fun report_result ending =
                   if rejected ending then ()

@@ -397,6 +397,9 @@ if linux:
         check(child, "failed", candidate)
     phases = json.loads(record.read_text())["client_phases"]
     assert {phase["name"] for phase in phases} >= {
+        "call-inputs",
+        "call-start-hol",
+        "call-load-state",
         "call-first-result",
         "call-last-result",
     }

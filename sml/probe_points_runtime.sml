@@ -11,11 +11,13 @@
    which the host prints. A saved point leaves `GEN.save`, `GEN.ok` and
    `GEN.point` in the points directory. `GEN.point` binds the saved state to
    its source, timeouts, parent hashes and optional continuation binding, ending in
-   `complete`. Nothing here runs without a marked build's config file. *)
+   `complete`. Unmarked sessions configure only declaration evidence and
+   private failed-prefix continuations. *)
 structure HolbuildProbePoints =
 struct
 
 type config = {points_dir : string, generations_dir : string, family : string, file_hash : string, source_name_key : string,
+               capture_probes : bool,
                deps_key : string, runtime : string, generation : string, action : string, attempt : string, lease : string,
                proof_timeout : string, heavy_tactic_timeout : string, declaration_limit : int,
                standalone_failed_prefix_depth : int option, tactic_spans : (int, int * int) Binarymap.dict}
@@ -64,11 +66,11 @@ fun replay_proof_failed name =
 fun replay_ended () = replay_at End NONE
 
 val config_ref : config option ref = ref NONE
-fun enabled () = Option.isSome (!config_ref)
+fun recording () = Option.isSome (!config_ref)
+fun enabled () = case !config_ref of SOME {capture_probes, ...} => capture_probes | NONE => false
 fun standalone_failed_prefix_depth () = Option.mapPartial #standalone_failed_prefix_depth (!config_ref)
 
-(* The host of a marked build writes this file in the script's stage
-   directory; any other build has none. *)
+(* Marked builds and session checks write this file in the script's stage. *)
 val config_file = ".holbuild/probe-points"
 
 (* The file of the points dir that says the run could not record a point (the
@@ -80,6 +82,7 @@ val failed_file = "failed"
 val handles_file = "handles"
 val executions_file = "executions"
 val declarations_file = "declarations"
+val continuations_file = "continuations"
 val declaration = ref (NONE : {start : int, boundary : int, began : Time.time} option)
 val declaration_evidence_closed = ref false
 val declaration_evidence_bytes = ref 0
@@ -124,6 +127,7 @@ fun load stage_dir =
             | _ => raise Fail "invalid proof span in probe points config"
       in
         SOME {points_dir = field "points_dir", generations_dir = field "generations_dir", family = field "family",
+              capture_probes = valOf (Bool.fromString (field "capture_probes")),
               file_hash = field "file", deps_key = field "deps", runtime = field "runtime", source_name_key = field "source_name_key",
               generation = generation (field "inputs") (String.fields (fn c => c = #",") (field "plumbing")),
               action = field "action", attempt = field "attempt", lease = field "lease",
@@ -360,7 +364,7 @@ fun end_declaration () = finish_declaration true
 fun abort_declaration () = finish_declaration false
 
 fun finish_declarations () =
-  if not (enabled ()) orelse !declaration_evidence_closed then ()
+  if not (recording ()) orelse !declaration_evidence_closed then ()
   else
     (abort_declaration ();
      declaration_row (fn () => "final-parents" :: parents ());
@@ -391,10 +395,8 @@ fun in_forked_process f =
              (_, Posix.Process.W_EXITED) => ()
            | _ => raise Fail "the process saving a probe point's state failed")
 
-fun record_point config (point : point) visit selected {save, continuation_ok, state} =
+fun save_generation (config : config) identity continuation_ok save =
   let
-    val save = if skips_proofs () orelse (#note point = "nested" andalso not (isSome selected)) then NONE else save
-    val identity = identity config point visit
     val metadata =
       ["continuation=" ^ Bool.toString (isSome continuation_ok), "proof_timeout=" ^ #proof_timeout config,
        "source_name_key=" ^ #source_name_key config, "heavy_tactic_timeout=" ^ #heavy_tactic_timeout config] @
@@ -412,11 +414,31 @@ fun record_point config (point : point) visit selected {save, continuation_ok, s
             (record_save (fn () => save (path, identity ^ "\n"));
              HolbuildCheckpointSaveRuntime.file_exists (HolbuildCheckpointSaveRuntime.ok_path path) orelse
              raise Fail ("no state was saved at " ^ path))
-    val line = handle_line config point visit identity (if saved then gen else "") (if saved then "saved" else "none")
   in
     if saved andalso not stored then
       write_file (OS.Path.concat (#points_dir config, base ^ ".point")) (String.concatWith "\n" metadata ^ "\ncomplete\n")
     else ();
+    if saved then SOME gen else NONE
+  end
+
+fun record_continuation start prefix_ok metadata save =
+  Option.app (fn (config : config) =>
+    let val identity = HolbuildSha256.string_hex (String.concatWith "\n"
+          ["continuation", #file_hash config, #deps_key config, #runtime config,
+           Int.toString start, metadata])
+    in
+      Option.app (fn gen => append_file (OS.Path.concat (#points_dir config, continuations_file))
+        (Int.toString start ^ "\t" ^ identity ^ "." ^ gen ^ "\n"))
+        (save_generation config identity (SOME prefix_ok) (SOME save))
+    end) (!config_ref)
+
+fun record_point config (point : point) visit selected {save, continuation_ok, state} =
+  let
+    val save = if skips_proofs () orelse (#note point = "nested" andalso not (isSome selected)) then NONE else save
+    val identity = identity config point visit
+    val gen = save_generation config identity continuation_ok save
+    val line = handle_line config point visit identity (getOpt (gen, "")) (if isSome gen then "saved" else "none")
+  in
     append_file (OS.Path.concat (#points_dir config, handles_file)) line;
     Option.app (fn target => replay_at target (Option.map (fn value => value ()) state)) selected
   end
@@ -466,6 +488,7 @@ fun report live_failure point state =
   case !config_ref of
       NONE => ()
     | SOME config =>
+        if not (#capture_probes config) then () else
         record live_failure config point state
         handle Interrupt => raise Interrupt
              | e => end_run e

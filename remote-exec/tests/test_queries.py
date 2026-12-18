@@ -816,6 +816,7 @@ STATEMENTS = [
               lambda f: {"token": EDIT_TOKEN, "action": EDITED_ACTION, "theory": "pkg:t0"}, 12),
     Statement(calls.FRAME_CURSOR, lambda f: {"call_id": LEASED_CALL, "token": CALL_TOKEN, "seq": 0}, 8),
     Statement(calls.LAST_CLAIM, lambda f: {"call_id": READY_CALL}, 8),
+    Statement(calls.PROOF_CLAIM, lambda f: {"call_id": READY_CALL, "worker": "worker"}, 8),
     Statement(calls.LEASE_CURRENT, lambda f: {"call_id": LEASED_CALL, "token": CALL_TOKEN}, 8),
     Statement(calls.LEASE_END, lambda f: {"call_id": LEASED_CALL, "token": CALL_TOKEN}, 8),
     Statement(calls.LISTENER_READY, lambda f: {}, 8),
