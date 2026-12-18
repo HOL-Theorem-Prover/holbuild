@@ -23,16 +23,18 @@ fun log_dir () =
     dir
   end
 
-fun start {project, targets, mode, limits, cheat_failures} =
+fun start {project, targets, mode, limits, cheat_failures, charge_mb} =
   let
     val id = "job" ^ Int.toString (!next_job)
     val _ = next_job := !next_job + 1
-    val log = OS.Path.concat (log_dir (), id ^ ".log")
+    val owner = LargeInt.toString (SysWord.toLargeInt (Posix.Process.pidToWord (Posix.ProcEnv.getpid ())))
+    val log = OS.Path.concat (log_dir (), id ^ "-" ^ owner ^ ".log")
     val command = [CommandLine.name (), if mode = "check" then "check" else "build", "-j2"] @
                   (if cheat_failures then ["--cheat-failures"] else []) @ targets
     val child = Process.launch {command = command, session = id, requests = false,
                                 cwd = SOME project, env = [("HOLBUILD_STATUS", "0")],
-                                quiet = false, log = SOME log}
+                                quiet = false, log = SOME log,
+                                charge_mb = charge_mb, role = "build"}
     val outcome = ref NONE
     val state = {id = id, log = log, started = Time.now (), child = child,
                  outcome = outcome, mutable = ref true}

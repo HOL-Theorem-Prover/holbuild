@@ -437,7 +437,8 @@ fun build_verdict (root, config, targets) =
     val limits = Bg.worker_limits config
     val job = HolbuildMcpJobs.start
                 {project = root, targets = targets, mode = "build",
-                 limits = limits, cheat_failures = true}
+                 limits = limits, cheat_failures = true,
+                 charge_mb = Int.min (#max_heap_mb config, Bg.total_mb config)}
     val waited = HolbuildMcpJobs.wait (job, #max_wall_ms config)
     val _ = if Option.isSome waited then () else HolbuildMcpJobs.stop job
     val state = if Option.isSome waited then HolbuildMcpJobs.state_of job else "timeout"

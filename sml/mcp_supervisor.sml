@@ -365,6 +365,16 @@ fun json_string_list_field name value =
       SOME (JSON.ARRAY items) => List.mapPartial (fn JSON.STRING s => SOME s | _ => NONE) items
     | _ => []
 
+fun user_charge_mb () =
+  let val c = !effective_config in
+    Int.min (#max_heap_mb c, HolbuildMcpBackground.total_mb c)
+  end
+
+fun background_charge_mb () =
+  let val c = !effective_config in
+    Int.min (#max_heap_mb c, HolbuildMcpBackground.total_mb c)
+  end
+
 fun prepare_prover_dir root =
   let
     val bg = #background (!effective_config)
@@ -409,8 +419,12 @@ fun launch_for_plan {path, text, hash, opens, plan} =
                 end
           in loop () end
         val _ = preempt_for_user_if_needed ()
+        val charge = user_charge_mb ()
+        val _ = Process.kill_background_to_fit {max_total_mb = HolbuildMcpBackground.total_mb (!effective_config),
+                                                need_mb = charge}
         val child = Process.launch {command = command, session = "", requests = true,
-                                    cwd = SOME project, env = env, quiet = true, log = NONE}
+                                    cwd = SOME project, env = env, quiet = true, log = NONE,
+                                    charge_mb = charge, role = "session"}
         val channel = Process.open_channel child
         fun fail message = (Process.stop (child, 1000); release_prover (); (NONE, message))
         fun make_session cheated =
@@ -506,7 +520,8 @@ fun launch_bg_worker {path, text, hash, opens, plan} =
         val command = [binary (), "run", "--from", theory,
                        HolbuildRuntimePaths.compile_source_root ^ "/sml/mcp_worker/bootstrap.sml"]
         val child = Process.launch {command = command, session = "background", requests = true,
-                                    cwd = SOME project, env = env, quiet = true, log = NONE}
+                                    cwd = SOME project, env = env, quiet = true, log = NONE,
+                                    charge_mb = background_charge_mb (), role = "background"}
         val _ = case prover_dir of
                     SOME dir => (HolbuildMcpProvers.attach (#pid child, dir) handle _ => ())
                   | NONE => ()
@@ -810,6 +825,8 @@ fun write_proof_tool args =
 
 (* Build jobs: hol_build starts one, hol_wait waits for its verdict. Only a
    build verdict may be reported as a proof. *)
+val build_queue_mutex = Mutex.mutex ()
+
 fun build_tool args =
   let
     val directory = OS.FileSys.getDir ()
@@ -823,29 +840,72 @@ fun build_tool args =
     if cheat_failures andalso mode <> "build" then
       error_result "cheat_failures is only supported by hol_build mode \"build\""
     else
-      let val job = HolbuildMcpJobs.start {project = project, targets = targets, mode = mode, limits = limits,
-                                            cheat_failures = cheat_failures}
+      let
+        val charge = user_charge_mb ()
+        val total = HolbuildMcpBackground.total_mb (!effective_config)
+        val _ = Process.kill_background_to_fit {max_total_mb = total, need_mb = charge}
+        fun with_build_lock f =
+          (Mutex.lock build_queue_mutex;
+           let
+             val lock_path = OS.Path.concat (OS.Path.concat (directory, ".holbuild/locks"),
+                                             "mcp-build.lock")
+             val lock = HolbuildFileLock.acquire_exclusive_path_wait {path = lock_path}
+             val result =
+               (f () handle e => (HolbuildFileLock.release lock; Mutex.unlock build_queue_mutex; raise e))
+           in
+             HolbuildFileLock.release lock;
+             Mutex.unlock build_queue_mutex;
+             result
+           end)
+        fun start_job () =
+          HolbuildMcpJobs.start {project = project, targets = targets, mode = mode,
+                                 limits = limits, cheat_failures = cheat_failures,
+                                 charge_mb = charge}
+        fun has_work log =
+          let val text = HolbuildFileUtil.read_text log handle _ => ""
+          in not (String.isSubstring "up to date" text) andalso
+             not (String.isSubstring "restored from cache" text)
+          end
+        fun describe_with job waited_ms reused =
+          JSON.OBJECT (HolbuildMcpJobs.describe job @
+            [("waited_ms", JSON.INT (IntInf.fromInt waited_ms)),
+             ("reused", JSON.BOOL reused)])
       in
         if wait then
-          case HolbuildMcpJobs.wait (job, #wall_ms limits) of
-              NONE => error_result "the job is still running after its wall-clock budget"
-            | SOME _ =>
-                let
-                  val _ =
-                    ignore (Thread.fork (fn () =>
-                      (((!background_build_hook)
-                          (project, HolbuildMcpJobs.state_of job <> "proved",
-                           #log job, targets))
-                       handle _ => ()), []))
-                  val answer = text_result (Json.encode (JSON.OBJECT (HolbuildMcpJobs.describe job)))
-                in answer end
+          let val wait_start = Time.now () in
+            with_build_lock (fn () =>
+              let
+                val raw = HolbuildMcpProcess.ms_since wait_start
+                val waited_ms = if raw < 25 then 0 else raw
+                val job = start_job ()
+                val result = HolbuildMcpJobs.wait (job, #wall_ms limits)
+              in
+                case result of
+                    NONE => error_result "the job is still running after its wall-clock budget"
+                  | SOME _ =>
+                      (ignore (Thread.fork (fn () =>
+                         (((!background_build_hook)
+                             (project, HolbuildMcpJobs.state_of job <> "proved",
+                              #log job, targets))
+                          handle _ => ()), []));
+                       text_result (Json.encode
+                         (describe_with job waited_ms (waited_ms > 0 andalso not (has_work (#log job))))))
+              end)
+          end
         else
           (ignore (Thread.fork (fn () =>
-             ((ignore (HolbuildMcpJobs.wait (job, #wall_ms limits));
+             ((ignore (HolbuildMcpJobs.wait (start_job (), #wall_ms limits));
                (!background_build_hook)
-                 (project, HolbuildMcpJobs.state_of job <> "proved", #log job, targets))
+                 (project, false, "", targets))
               handle _ => ()), []));
-           text_result (Json.encode (JSON.OBJECT (HolbuildMcpJobs.describe job))))
+           let val job = HolbuildMcpJobs.start {project = project, targets = targets, mode = mode,
+                                                limits = limits, cheat_failures = cheat_failures,
+                                                charge_mb = charge}
+           in text_result (Json.encode
+                (JSON.OBJECT (HolbuildMcpJobs.describe job @
+                  [("waited_ms", JSON.INT (IntInf.fromInt 0)),
+                   ("reused", JSON.BOOL false)])))
+           end)
       end
   end
 

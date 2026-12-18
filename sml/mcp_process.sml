@@ -28,6 +28,7 @@ datatype outcome =
 type child =
   {id : string, pid : int, start : string, record : string, lease : string,
    session : string, command : string list, started : Time.time,
+   charge_mb : int, role : string,
    (* the write end of the request pipe, when the launcher asked for one *)
    request : {out : TextIO.outstream, replies : TextIO.instream} option,
    (* what HolbuildProcessGroup.register_child_group_checked hands back *)
@@ -115,11 +116,12 @@ fun wait_for_pid pidfile =
             else NONE
   in wait () end
 
-fun record_text ({id, pid, start, session, command, lease, started, ...} : child) =
+fun record_text ({id, pid, start, session, command, lease, started, charge_mb, role, ...} : child) =
   String.concatWith "\n"
     ["id=" ^ id, "kind=worker", "pid=" ^ Int.toString pid, "start=" ^ start,
      "owner=" ^ pid_text (owner_pid ()), "owner_start=" ^ owner_start (),
      "session=" ^ session, "command=" ^ command_text command, "lease=" ^ lease,
+     "charged_mb=" ^ Int.toString charge_mb, "role=" ^ role,
      "started=" ^ Time.toString started] ^ "\n"
 
 (* Removes the record of CHILD; its lease ends with the last process that
@@ -149,7 +151,7 @@ fun fd_number fd = SysWord.toInt (Posix.FileSys.fdToWord fd)
    prints while it compiles, which the run in between may hold back.
    The parent keeps no copy of either child end, so a closed write end is the
    end of the worker's input. *)
-fun launch {command, session, requests = wants, cwd, env, quiet, log} : child =
+fun launch {command, session, requests = wants, cwd, env, quiet, log, charge_mb, role} : child =
   let
     val id = new_id ()
     val dir = registry_dir ()
@@ -215,7 +217,8 @@ fun launch {command, session, requests = wants, cwd, env, quiet, log} : child =
       {id = id, pid = pid,
        start = (case Table.start_key pid of SOME key => key | NONE => ""),
        record = record, lease = lease, session = session, command = command,
-       started = started, request = request, active = active}
+       started = started, charge_mb = charge_mb, role = role,
+       request = request, active = active}
   in
     write_atomically record (record_text child); child
   end
@@ -515,7 +518,8 @@ fun close_channel ({out, ...} : channel) = TextIO.closeOut out handle _ => ()
 
 type record =
   {id : string, pid : int, start : string, owner : int, owner_start : string,
-   session : string, command : string, path : string}
+   session : string, command : string, path : string,
+   charged_mb : int, role : string}
 
 fun lines_of path =
   let val input = TextIO.openIn path
@@ -542,7 +546,9 @@ fun parse_record path =
          value "session", value "command") of
         (SOME id, SOME pid, SOME start, SOME owner, SOME owner_start, SOME session, SOME command) =>
           SOME {id = id, pid = pid, start = start, owner = owner, owner_start = owner_start,
-                session = session, command = command, path = path}
+                session = session, command = command, path = path,
+                charged_mb = (case whole "charged_mb" of SOME n => n | NONE => 0),
+                role = (case value "role" of SOME r => r | NONE => "worker")}
       | _ => NONE
   end
 
@@ -581,6 +587,29 @@ fun kill_record ({pid, start, path, ...} : record) =
 
 (* Ends every worker whose owner is gone, and removes the records of workers
    that are gone. Returns how many it ended. *)
+fun charged_total () =
+  List.foldl
+    (fn ((_, rec_opt), total) =>
+       case rec_opt of
+           NONE => total
+         | SOME (r : record) =>
+             case worker_of r of
+                 SOME _ => total + #charged_mb r
+               | NONE => total)
+    0 (records ())
+
+fun kill_background_to_fit {max_total_mb, need_mb} =
+  List.foldl
+    (fn ((_, rec_opt), total) =>
+       case rec_opt of
+           NONE => total
+         | SOME (r : record) =>
+             if #role r = "background" andalso worker_of r <> NONE
+                andalso total + need_mb > max_total_mb then
+               (ignore (kill_record r); total - #charged_mb r)
+             else total)
+    0 (records ())
+
 fun kill_stale () =
   let
     fun owner_alive ({owner, owner_start, ...} : record) = Table.alive (owner, owner_start)

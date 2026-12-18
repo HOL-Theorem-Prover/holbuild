@@ -248,7 +248,7 @@ fun admissible (task : task) =
     val slots_cap = Int.min (#max_workers bg, #max_workers c)
   in
     !slots_used < slots_cap andalso
-    !charge_used + (!user_charge ()) + charge_mb c <= total_mb c
+    HolbuildMcpProcess.charged_total () + charge_mb c <= total_mb c
   end
 
 fun stages_json (bg : HolbuildMcpConfig.background) =
