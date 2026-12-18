@@ -25,10 +25,11 @@ preload_pid=""
 replace_pid=""
 writer_pid=""
 legacy_pid=""
+fill_pid=""
 cleanup() {
   if [[ -d "$tmpdir/preload.pause" ]]; then touch "$tmpdir/preload.pause/release"; fi
   if [[ -d "$tmpdir/cone.pause" ]]; then touch "$tmpdir/cone.pause/release"; fi
-  cleanup_pids KILL "$replace_pid"
+  cleanup_pids KILL "$replace_pid" "$fill_pid"
   cleanup_pids TERM "$writer_pid" "$preload_pid" "$server_pid" "$legacy_pid"
   cleanup_temp_dir "$tmpdir" "$1"
 }
@@ -211,10 +212,183 @@ asks_dependencies_first && { echo "a named target's spec asks for the dependenci
 hydrated first 2 2
 c_manifest_read_once first
 
-# A host resuming from it can fetch C's current manifest over an obsolete copy.
-# A failing check installs nothing.
+# Keep the obsolete C fixture for a separate check below.
 sed 's/^blob sml /blob sml-template /' "$worker_cache/actions/$c_key/manifest" > "$tmpdir/retired-c"
 require_grep '^blob sml-template ' "$tmpdir/retired-c"
+
+# Pause the second dependency's data fetch after the first entry is complete.
+a_key=$(cd "$project" && "$HOLBUILD_BIN" build --dry-run ATheory | awk '/input_key:/ {print $2; exit}')
+mapfile -t fill_keys < <(printf '%s\n' "$a_key" "$c_key" | LC_ALL=C sort)
+first_key=${fill_keys[0]}
+second_key=${fill_keys[1]}
+first_remote=$(exec_action_cache_key "$first_key")
+for key in "${fill_keys[@]}"; do
+  cp "$worker_cache/actions/$key/manifest" "$tmpdir/$key.manifest"
+done
+second_dat=$(awk '$1 == "blob" && $2 == "dat" { print $3 }' "$tmpdir/$second_key.manifest")
+[[ -n $second_dat ]]
+cp "$tmpdir/remote/ac/$first_remote" "$tmpdir/first-remote"
+python3 - "$tmpdir/first-remote" "$tmpdir/changed-remote" <<'PY'
+from hashlib import sha256
+from pathlib import Path
+import sys
+
+header, manifest = Path(sys.argv[1]).read_bytes().split(b"manifest-text-v1\n", 1)
+changed = b"".join(line for line in manifest.splitlines(keepends=True) if not line.startswith(b"proof-timeout="))
+changed += b"proof-timeout=9876\n"
+metadata = [line for line in header.splitlines() if not line.startswith((b"manifest-size ", b"manifest-sha256 "))]
+metadata += [f"manifest-size {len(changed)}".encode(), b"manifest-sha256 " + sha256(changed).hexdigest().encode()]
+Path(sys.argv[2]).write_bytes(b"\n".join(metadata) + b"\nmanifest-text-v1\n" + changed)
+PY
+
+pause_download() {
+  : > "$request_log"
+  rm -f "$tmpdir/control/download-event" "$tmpdir/control/download-release"
+  printf '%s\n' "$2" > "$tmpdir/control/download-key"
+  touch "$tmpdir/control/download-enable"
+  HOLBUILD_CACHE=$worker_cache "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --remote-cache "$url" exec-action "$spec" \
+    --share-heaps --answer-before-upload --cache-limit-gb 1000 --cone-records \
+    --result "$tmpdir/$1.result" > "$tmpdir/$1.log" 2>&1 &
+  fill_pid=$!
+  wait_for_exec_action_marker "$tmpdir/control/download-event" "$fill_pid" ||
+    { cat "$tmpdir/$1.log" >&2; exit 1; }
+}
+pause_fill() {
+  write_t "ALL_TAC >> FAIL_TAC \"$1\""
+  HOLBUILD_TEST_DEPS_BUNDLE_BYTES=0 export_spec "$1" ""
+  if [[ -f "$tmpdir/changed-remote" ]]; then
+    mv "$tmpdir/changed-remote" "$tmpdir/control/ac-then-$first_remote"
+  fi
+  pause_download "$1" "$second_dat"
+  require_file "$tmpdir/$1.result"
+  exec_action_phases "$1" | grep -qx "conewhints:1"
+  [[ ! -e "$worker_cache/actions/$second_key/manifest" ]]
+}
+finish_fill() {
+  touch "$tmpdir/control/download-release"
+  worker_status=0
+  wait "$fill_pid" || worker_status=$?
+  fill_pid=""
+  rm "$tmpdir/control/download-enable"
+  expect_exec_action "$1" 1 "status=failed" "failure=proof"
+}
+install_test_entry() {
+  local cache=$1 key=$2 manifest=$3 hash
+  local entry=$1/actions/$2
+  mkdir -p "$entry" "$cache/blobs"
+  while read -r hash; do
+    [[ -f "$cache/blobs/$hash" ]] ||
+      cp "$tmpdir/remote/cas/$hash" "$cache/blobs/$hash"
+  done < <(awk '$1 == "blob" { print $3 }' "$manifest")
+  cp "$manifest" "$entry/staged"
+  mv "$entry/"{staged,manifest}
+}
+
+rm -rf "$worker_cache"
+link_hol_toolchain_cache "$worker_cache"
+pause_fill fill-interrupted
+cmp "$tmpdir/$first_key.manifest" "$worker_cache/actions/$first_key/manifest"
+[[ $(awk -v path="/ac/$first_remote" '$1 == "GET" && $2 == path { n++ } END { print n+0 }' "$request_log") == 1 ]]
+python3 - "$worker_cache" <<'PY'
+import fcntl
+from pathlib import Path
+import sys
+
+cache = Path(sys.argv[1])
+for name in ("action.lock", "post-result.lock"):
+    with (cache / name).open("r+") as lock:
+        fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+PY
+kill -TERM "$fill_pid"
+finish_fill fill-interrupted
+require_grep "cone fill .*status=cancelled .*installed=1 " "$tmpdir/fill-interrupted.log"
+cmp "$tmpdir/$first_key.manifest" "$worker_cache/actions/$first_key/manifest"
+while read -r hash; do
+  require_file "$worker_cache/blobs/$hash"
+done < <(awk '$1 == "blob" { print $3 }' "$tmpdir/$first_key.manifest")
+[[ ! -e "$worker_cache/actions/$second_key/manifest" ]]
+mv "$tmpdir/first-remote" "$tmpdir/remote/ac/$first_remote"
+
+# A verified blob can survive cancellation without a manifest. Evict it to
+# force another transfer. Failure to fetch the hinted blob must not read a
+# fresh manifest.
+rm -f "$worker_cache/blobs/$second_dat"
+mv "$tmpdir/remote/cas/$second_dat" "$tmpdir/lost-dat"
+write_t 'ALL_TAC >> FAIL_TAC "fill-missing-blob"'
+HOLBUILD_TEST_DEPS_BUNDLE_BYTES=0 worker fill-missing-blob keep
+expect_exec_action fill-missing-blob 1 "status=failed" "failure=proof"
+require_grep "cone fill .*status=done .*installed=0 skipped=0 failed=1 " "$tmpdir/fill-missing-blob.log"
+second_remote=$(exec_action_cache_key "$second_key")
+[[ $(awk -v path="/ac/$second_remote" '$1 == "GET" && $2 == path { n++ } END { print n+0 }' "$request_log") == 1 ]]
+[[ ! -e "$worker_cache/actions/$second_key/manifest" ]]
+mv "$tmpdir/lost-dat" "$tmpdir/remote/cas/$second_dat"
+
+# A complete resident can win after the fill has begun transferring its blobs.
+pause_fill fill-race
+sed '/^proof-timeout=/d' "$tmpdir/$second_key.manifest" > "$tmpdir/racer"
+printf 'proof-timeout=0.001\n' >> "$tmpdir/racer"
+install_test_entry "$worker_cache" "$second_key" "$tmpdir/racer"
+finish_fill fill-race
+cmp "$tmpdir/racer" "$worker_cache/actions/$second_key/manifest"
+require_grep "cone fill .*status=done .*installed=0 skipped=1 failed=0 " "$tmpdir/fill-race.log"
+for phase in write hit; do
+  write_t "ALL_TAC >> FAIL_TAC \"fill-$phase\""
+  HOLBUILD_TEST_DEPS_BUNDLE_BYTES=0 worker "fill-$phase" keep
+  expect_exec_action "fill-$phase" 1 "status=failed" "failure=proof"
+  exec_action_phases "fill-$phase" | grep -qx "cone$phase:1"
+done
+
+# If a nonportable remote read loses to a valid local publication, the
+# successful retry contributes no hint and the cone can be written.
+rm -rf "$worker_cache"
+link_hol_toolchain_cache "$worker_cache"
+install_test_entry "$worker_cache" "$second_key" "$tmpdir/$second_key.manifest"
+nonportable=$tmpdir/nonportable
+install_test_entry "$nonportable" "$first_key" "$tmpdir/$first_key.manifest"
+python3 "$HOLBUILD_ROOT/tests/fixtures/rewrite_cached_dat_load.py" \
+  "$nonportable" "$first_key" '"/former-checkout/Theory.dat"'
+bad_sml=$(awk '$1 == "blob" && $2 == "sml" { print $3 }' "$nonportable/actions/$first_key/manifest")
+write_t 'ALL_TAC >> FAIL_TAC "fill-rejected-hint"'
+HOLBUILD_TEST_DEPS_BUNDLE_BYTES=0 export_spec fill-rejected-hint ""
+python3 "$HOLBUILD_ROOT/tests/fixtures/remote_cache_entry.py" "$nonportable" "$first_key" \
+  "$tmpdir/remote/cas" "$tmpdir/control/ac-stale-$first_remote"
+pause_download fill-rejected-hint "$bad_sml"
+install_test_entry "$worker_cache" "$first_key" "$tmpdir/$first_key.manifest"
+finish_fill fill-rejected-hint
+exec_action_phases fill-rejected-hint | grep -qx "conewrite:1"
+rm -f "$tmpdir/control/ac-stale-$first_remote"
+
+# A store outage while copying the first entry stops before the second.
+first_dat=$(awk '$1 == "blob" && $2 == "dat" { print $3 }' "$tmpdir/$first_key.manifest")
+printf '503\n' > "$tmpdir/control/cas-get-status-$first_dat"
+write_t 'ALL_TAC >> FAIL_TAC "fill-unavailable"'
+HOLBUILD_TEST_CACHE_RETRY_DELAYS= HOLBUILD_TEST_DEPS_BUNDLE_BYTES=0 worker fill-unavailable
+expect_exec_action fill-unavailable 1 "status=failed" "failure=proof"
+require_grep "cone fill .*status=unavailable " "$tmpdir/fill-unavailable.log"
+require_no_file "$worker_cache/actions/$second_key/manifest"
+rm "$tmpdir/control/cas-get-status-$first_dat"
+
+write_t 'ALL_TAC >> FAIL_TAC "fill-disk"'
+HOLBUILD_TEST_DISK_FLOOR="999999999999999999 0" HOLBUILD_TEST_DEPS_BUNDLE_BYTES=0 worker fill-disk
+expect_exec_action fill-disk 3 "status=failed" "failure=disk"
+exec_action_phases fill-disk | grep -qx "conewhints:1"
+if grep -q "exec-action cone fill" "$tmpdir/fill-disk.log"; then
+  echo "worker started a cone fill after reporting a disk failure" >&2
+  exit 1
+fi
+require_no_file "$worker_cache/locks/cone-fill.lock"
+require_no_file "$worker_cache/actions/$first_key/manifest"
+
+write_t 'ALL_TAC >> ACCEPT_TAC TRUTH' '(* fill-disk-floor *)'
+HOLBUILD_TEST_DEPS_BUNDLE_BYTES=0 export_spec fill-disk-floor "" --check-only
+HOLBUILD_TEST_DISK_FLOOR="999999999999999999 0" run_spec fill-disk-floor
+expect_exec_action fill-disk-floor 0 "status=built"
+exec_action_phases fill-disk-floor | grep -qx "conewhints:1"
+require_grep "cone fill .*status=disk-full .*installed=0 " "$tmpdir/fill-disk-floor.log"
+require_no_file "$worker_cache/locks/cone-fill.lock"
+require_no_file "$worker_cache/actions/$first_key/manifest"
+
+# Light hydration drops a retired local entry. The fill uses its validated replacement.
 rm -rf "$worker_cache"
 link_hol_toolchain_cache "$worker_cache"
 mkdir -p "$worker_cache/actions/$c_key"
@@ -229,6 +403,7 @@ exec_action_phases resume-fail | grep -qx 'cachewalkblobokbytes:[1-9][0-9]*'
 exec_action_phases resume-fail | grep -qx 'cachewalkpeak:[12]'
 exec_action_phases resume-fail | grep -qx "conewhints:1"
 exec_action_phases resume-fail | grep -qx "conewhintn:2"
+cmp "$tmpdir/$c_key.manifest" "$worker_cache/actions/$c_key/manifest"
 resume_log="$tmpdir/remote/cas/$(result_log_hash "$tmpdir/resume-fail.result")"
 grep -Eq $'^holbuild: cone hints\t[0-9a-f]{64}\t2\t0\t(mt|tm)$' "$resume_log"
 
@@ -457,12 +632,18 @@ expect_exec_action kept-retry 0 "status=built"
 
 # A direct dependency changed on the remote after the light pass read it.
 write_t "ALL_TAC >> ALL_TAC >> ALL_TAC >> ALL_TAC >> ALL_TAC >> ALL_TAC >> ACCEPT_TAC TRUTH"
-export_spec remote-changed ""
+HOLBUILD_TEST_DEPS_BUNDLE_BYTES=0 export_spec remote-changed ""
 cp "$a_entry" "$tmpdir/control/ac-then-${a_entry##*/}"
 cp "$tmpdir/a-before" "$a_entry"
 run_spec remote-changed
 expect_exec_action remote-changed 3 "status=failed" "failure=internal"
 require_grep "the dependencies installed differ from the records the build started from" "$tmpdir/remote-changed.log"
+exec_action_phases remote-changed | grep -qx "conewhints:1"
+if grep -q 'exec-action cone fill' "$tmpdir/remote-changed.log"; then
+  echo "worker filled from the light walk after switching to a full install" >&2
+  cat "$tmpdir/remote-changed.log" >&2
+  exit 1
+fi
 run_spec remote-changed-retry keep
 expect_exec_action remote-changed-retry 0 "status=built"
 

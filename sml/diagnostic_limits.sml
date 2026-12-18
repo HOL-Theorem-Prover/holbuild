@@ -19,6 +19,18 @@ fun from_env name =
 fun failed_goals () = from_env "HOLBUILD_FAILED_GOALS_LIMIT"
 fun goal_state () = from_env "HOLBUILD_GOAL_STATE_LIMIT"
 
+fun utf8_prefix text limit =
+  if size text <= limit then text
+  else
+    let
+      fun boundary end_pos =
+        let val byte = Char.ord (String.sub (text, end_pos))
+        in
+          if end_pos > 0 andalso 128 <= byte andalso byte < 192 then boundary (end_pos - 1)
+          else end_pos
+        end
+    in String.substring (text, 0, boundary limit) end
+
 fun validate () = (ignore (failed_goals ()); ignore (goal_state ()))
 
 end

@@ -266,6 +266,131 @@ async def test_edit_verdict_is_committed_once_and_seeds_another_edit(http, cache
     assert replacement["attempt_token"] != expired["attempt_token"]
 
 
+@pytest.mark.parametrize(
+    ("publication", "burst"), [("ready", False), ("ready", True), ("failed", False), ("timeout", False)]
+)
+async def test_failed_edit_anchors_probes_until_a_newer_verdict(
+    http: httpx.AsyncClient, cache, coordinator: Coordinator, publication: str, burst: bool
+) -> None:
+    checkout = spec("checkout")
+    record = spec("checkout record")
+    seed = await save_point(http, cache, "seed", host=None if burst else "saver", checkout=checkout)
+
+    async def claim_on_edit_host(*, accept_edits: bool = False) -> httpx.Response:
+        if burst:
+            return await call_claim(http, "burst", tier="high", rank=1, accept_edits=accept_edits)
+        return await call_claim(http, accept_edits=accept_edits)
+
+    async def fail_edit(name: str, action: str, attempt: str) -> tuple[Point, str, JsonValue]:
+        source = name.encode()
+        digest = sha256(source).hexdigest()
+        call_id = await start_call(
+            http,
+            f"holbuild-edit-check-v1\ninvocation={uuid4()}\ntheory=pkg:seed\n"
+            f"action={action}\nattempt={attempt}\n"
+            f"checkout={checkout}\nrecord={record}\nfile={digest}\nsource={source.hex()}\nprepare=false\n",
+        )
+        lease = (await claim_on_edit_host(accept_edits=True)).json()
+        point = Point(call_id, lease["attempt_token"], name, file=digest)
+        descriptor = spec(name)
+        path = attempt_path(call_id, point.attempt)
+
+        async def post(seq: int, kind: FrameKind, content: JsonValue) -> None:
+            response = await http.post(
+                f"{path}/frames/{seq}",
+                headers=WORKER,
+                json={"kind": kind, "content": b64encode(json.dumps(content).encode()).decode()},
+            )
+            response.raise_for_status()
+
+        await post(0, "edit-build", {"input_key": input_key(name), "spec_sha256": descriptor})
+        handle = point.request("fixture").splitlines()[1].removeprefix("handle=")
+        verdict = {
+            "verdict": "failed",
+            "file": digest,
+            "record": record,
+            "action": input_key(name),
+            "prepare": False,
+            "detail": "failed proof",
+            "handles": [handle],
+            "goal_log": "failure report\n",
+            "execution_rows": "",
+            "statistics": {"phases_ms": {}, "executions": 0},
+        }
+        await post(1, "edit-result", verdict)
+        return point, descriptor, verdict
+
+    point, descriptor, verdict = await fail_edit("failed", input_key(seed.name), seed.attempt)
+
+    for caller in (None, spec("other checkout")):
+        request = point.request(str(uuid4()))
+        if caller is not None:
+            request += f"checkout={caller}\n"
+        response = await http.post("/v1/calls", content=request, headers=CLIENT)
+        assert response.status_code == 409 and response.json()["detail"] == "stale_handle"
+
+    request = point.request(str(uuid4())) + f"checkout={checkout}\n"
+    probe = await start_call(http, request)
+    assert (await call_claim(http, "elsewhere")).status_code == 204
+    assert (await claim_on_edit_host()).status_code == 204
+    path = attempt_path(point.batch, point.attempt)
+    if publication == "timeout":
+        async with coordinator.engine.begin() as conn:
+            await conn.execute(
+                records.batches.update()
+                .where(records.batch_id == UUID(probe))
+                .values(created_at=sa.func.now() - timedelta(minutes=2))
+            )
+        await coordinator.calls.fail_overdue(timedelta(hours=12))
+        (tail,) = await follow(http, probe)
+        assert tail["outcome"] == "unavailable" and "timed out" in tail["detail"]
+        await finish(http, point.batch, point.attempt)
+        return
+
+    if publication == "ready":
+        response = await http.post(
+            f"{path}/frames/2", headers=WORKER, json={"kind": "edit-probes-ready", "content": ""}
+        )
+        assert response.status_code == 200 and response.json()["cursor"] == 1
+    else:
+        (await finish(http, point.batch, point.attempt)).raise_for_status()
+
+    assert (await call_claim(http, "elsewhere")).status_code == 204
+    if publication == "failed":
+        assert (await claim_on_edit_host()).status_code == 204
+        (tail,) = await follow(http, probe)
+        assert tail["outcome"] == "unavailable" and "publish" in tail["detail"]
+        response = await http.post(
+            "/v1/calls", headers=CLIENT, content=point.request(str(uuid4())) + f"checkout={checkout}\n"
+        )
+        assert response.status_code == 409 and response.json()["detail"] == "probe_publication_failed"
+        return
+
+    grant = await claim_on_edit_host()
+    assert grant.status_code == 200, grant.text
+    lease = grant.json()
+    assert lease["call_id"] == probe and not lease["off_host"]
+    assert lease["checkout"] == checkout and lease["local_spec"]
+    assert lease["source_spec_sha256"] == descriptor
+    assert lease["previous_source"] is None
+    assert lease["request"] == request.removesuffix(f"checkout={checkout}\n")
+    (await finish(http, probe, lease["attempt_token"])).raise_for_status()
+
+    (await finish(http, point.batch, point.attempt)).raise_for_status()
+    frame, tail = await follow(http, point.batch)
+    assert json.loads(b64decode(frame["frame"]["content"])) == verdict
+    assert (await collect(http, point.batch, tail["cursor"])).json()["collected"]
+
+    newer, _, _ = await fail_edit("newer", input_key(point.name), point.attempt)
+    response = await http.post(
+        "/v1/calls",
+        content=point.request(str(uuid4())) + f"checkout={checkout}\n",
+        headers=CLIENT,
+    )
+    assert response.status_code == 409 and response.json()["detail"] == "stale_handle"
+    await start_call(http, newer.request(str(uuid4())) + f"checkout={checkout}\n")
+
+
 @pytest.mark.parametrize("settle", ["ready", "export_error", "lease_lost", "build_in_flight"])
 async def test_passing_edit_holds_only_its_ordinary_spec(
     http: httpx.AsyncClient, cache, coordinator: Coordinator, settle: str

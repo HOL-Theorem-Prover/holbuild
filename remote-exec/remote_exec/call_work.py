@@ -12,7 +12,15 @@ __all__ = ["CallClaim", "ClaimTrace", "EditDecline", "FinishOutcome", "FrameKind
 
 type FinishOutcome = Literal["done", "failed", "cancelled", "stale_handle", "unavailable", "memory_refused"]
 type FrameKind = Literal[
-    "candidate", "checked", "saved", "replay-us", "refused", "edit-result", "edit-build", "edit-publication"
+    "candidate",
+    "checked",
+    "saved",
+    "replay-us",
+    "refused",
+    "edit-result",
+    "edit-build",
+    "edit-publication",
+    "edit-probes-ready",
 ]
 type JsonValue = dict[str, JsonValue] | list[JsonValue] | str | int | float | bool | None
 
@@ -86,6 +94,7 @@ class CallClaim:
     wall_s: int | None = None
     checkout: str | None = None
     previous_source: str | None = None
+    local_spec: bool = False
     trace: ClaimTrace | None = None
 
     @classmethod
@@ -130,6 +139,7 @@ class CallClaim:
                     wall,
                     _checkout(body),
                     _previous_source(body),
+                    _local_spec(body),
                     ClaimTrace.from_wire(body),
                 )
             case _:
@@ -158,3 +168,13 @@ def _previous_source(body: dict[str, JsonValue]) -> str | None:
             return None
         case _:
             raise FormatError("invalid previous source in call claim")
+
+
+def _local_spec(body: dict[str, JsonValue]) -> bool:
+    match body:
+        case {"local_spec": bool(local_spec)}:
+            return local_spec
+        case _ if "local_spec" not in body:
+            return False
+        case _:
+            raise FormatError("invalid local spec flag in call claim")

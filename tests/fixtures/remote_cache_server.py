@@ -59,6 +59,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if not (control / "download-enable").exists():
             return
+        key = control / "download-key"
+        if key.exists() and self.path != f"/cas/{key.read_text().strip()}":
+            return
         (control / "download-event").write_text("observed\n", encoding="utf-8")
         while not (control / "download-release").exists():
             time.sleep(0.01)

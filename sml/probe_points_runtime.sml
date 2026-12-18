@@ -395,7 +395,8 @@ fun in_forked_process f =
              (_, Posix.Process.W_EXITED) => ()
            | _ => raise Fail "the process saving a probe point's state failed")
 
-fun save_generation (config : config) identity continuation_ok save =
+fun prepare_generation _ _ _ NONE = (NONE, fn () => ())
+  | prepare_generation (config : config) identity continuation_ok (SOME save) =
   let
     val metadata =
       ["continuation=" ^ Bool.toString (isSome continuation_ok), "proof_timeout=" ^ #proof_timeout config,
@@ -404,22 +405,19 @@ fun save_generation (config : config) identity continuation_ok save =
       map (fn parent => "parent " ^ parent) (Listsort.sort String.compare (parents ()))
     val gen = HolbuildSha256.string_hex (String.concatWith "\n" (#generation config :: metadata))
     val base = identity ^ "." ^ gen
-    val stored = isSome save andalso OS.FileSys.access (OS.Path.concat (#generations_dir config, base ^ ".gen"), [])
-    val path = OS.Path.concat (#points_dir config, base ^ ".save")
-    val saved =
-      case save of
-          NONE => false
-        | SOME save =>
-            stored orelse
-            (record_save (fn () => save (path, identity ^ "\n"));
-             HolbuildCheckpointSaveRuntime.file_exists (HolbuildCheckpointSaveRuntime.ok_path path) orelse
-             raise Fail ("no state was saved at " ^ path))
-  in
-    if saved andalso not stored then
-      write_file (OS.Path.concat (#points_dir config, base ^ ".point")) (String.concatWith "\n" metadata ^ "\ncomplete\n")
-    else ();
-    if saved then SOME gen else NONE
-  end
+    fun persist () =
+      if OS.FileSys.access (OS.Path.concat (#generations_dir config, base ^ ".gen"), []) then ()
+      else
+        let
+          val path = OS.Path.concat (#points_dir config, base ^ ".save")
+          val _ = record_save (fn () => save (path, identity ^ "\n"))
+          val _ = if HolbuildCheckpointSaveRuntime.file_exists (HolbuildCheckpointSaveRuntime.ok_path path)
+                  then () else raise Fail ("no state was saved at " ^ path)
+        in
+          write_file (OS.Path.concat (#points_dir config, base ^ ".point"))
+            (String.concatWith "\n" metadata ^ "\ncomplete\n")
+        end
+  in (SOME gen, persist) end
 
 fun record_continuation start prefix_ok metadata save =
   Option.app (fn (config : config) =>
@@ -427,20 +425,38 @@ fun record_continuation start prefix_ok metadata save =
           ["continuation", #file_hash config, #deps_key config, #runtime config,
            Int.toString start, metadata])
     in
-      Option.app (fn gen => append_file (OS.Path.concat (#points_dir config, continuations_file))
-        (Int.toString start ^ "\t" ^ identity ^ "." ^ gen ^ "\n"))
-        (save_generation config identity (SOME prefix_ok) (SOME save))
+      let val (generation, persist) = prepare_generation config identity (SOME prefix_ok) (SOME save)
+      in
+        persist ();
+        Option.app (fn gen => append_file (OS.Path.concat (#points_dir config, continuations_file))
+          (Int.toString start ^ "\t" ^ identity ^ "." ^ gen ^ "\n")) generation
+      end
     end) (!config_ref)
+
+val deferred_points = ref (NONE : (string * (unit -> unit)) list ref option)
+
+fun prepare_failure_points capture =
+  let
+    val points = ref []
+    val _ = deferred_points := SOME points
+    val _ = (capture () before deferred_points := NONE) handle e => (deferred_points := NONE; raise e)
+    val prepared = rev (!points)
+  in (String.concat (map #1 prepared), fn () => List.app (fn (_, persist) => persist ()) prepared) end
 
 fun record_point config (point : point) visit selected {save, continuation_ok, state} =
   let
     val save = if skips_proofs () orelse (#note point = "nested" andalso not (isSome selected)) then NONE else save
     val identity = identity config point visit
-    val gen = save_generation config identity continuation_ok save
+    val (gen, save_state) = prepare_generation config identity continuation_ok save
     val line = handle_line config point visit identity (getOpt (gen, "")) (if isSome gen then "saved" else "none")
+    fun persist () =
+      (save_state ();
+       append_file (OS.Path.concat (#points_dir config, handles_file)) line;
+       Option.app (fn target => replay_at target (Option.map (fn value => value ()) state)) selected)
   in
-    append_file (OS.Path.concat (#points_dir config, handles_file)) line;
-    Option.app (fn target => replay_at target (Option.map (fn value => value ()) state)) selected
+    case !deferred_points of
+        NONE => persist ()
+      | SOME points => points := (line, persist) :: !points
   end
 
 fun record live_failure config (point : point) data =
