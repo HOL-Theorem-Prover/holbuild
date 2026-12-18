@@ -30,6 +30,7 @@ val () = List.app use
    "sml/core/kv_codec.sml",
    "sml/cache/cache_config.sml",
    "sml/core/offline.sml",
+   "sml/core/cache_request_stats.sml",
    "sml/core/http.sml",
    "sml/core/zstd.sml",
    "sml/cache/remote_cache_config.sml",

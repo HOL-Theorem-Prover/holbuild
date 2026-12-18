@@ -3,6 +3,7 @@ val _ = OS.FileSys.chDir root;
 use "sml/holbuild-script.sml";
 structure RC = HolbuildRemoteCache;
 structure CB = HolbuildCacheBackend;
+structure Stats = HolbuildCacheRequestStats;
 fun env name = valOf (OS.Process.getEnv name);
 val dir = env "RING_DIR";
 val one = env "RING_ONE";
@@ -254,10 +255,20 @@ val _ = HolbuildBuildExecSharedCheckpoints.place_shared_blob quad (dir ^ "/share
           {sha = digest, dst = placed, save = false};
 val _ = assert "a shared blob only the last node holds is placed" (HolbuildFileUtil.read_text placed = text);
 val _ = HolbuildFileUtil.remove_file (stored q4 "ac" theory_ac);
+val stats = Stats.create ();
+fun stat name = Option.map #2 (List.find (fn (field, _) => field = name) (Stats.fields stats));
 val _ = assert "a required miss asks two nodes, then probes the rest"
-  (asked_during (fn () => required (fn () => RC.get_action quad theory_key)) =
+  (asked_during (fn () => Stats.phase (SOME stats) Stats.Walk (fn () =>
+     required (fn () => RC.get_action quad theory_key))) =
    (NONE, [["GET"], ["GET"], ["HEAD"], ["HEAD"]]));
+val _ = assert "every miss and replica probe is attributed to the walk"
+  (stat "cachewalkmanifestmissn" = SOME 4 andalso stat "cachewalkmanifestreplican" = SOME 3);
 val _ = put q1 "get-status" "503";
+val _ = RC.fail_closed := false;
+val _ = Stats.phase (SOME stats) Stats.Install (fn () => RC.get_action (RC.remote q1) theory_key);
+val _ = RC.fail_closed := true;
+val _ = assert "a retry shares the outcome totals and is also counted separately"
+  (stat "cacheinstallmanifestservern" = SOME 2 andalso stat "cacheinstallmanifestretryn" = SOME 1);
 val _ = assert "an optional read goes past a failed node to the next one's 404"
   (asked_during (fn () => RC.get_action quad theory_key) = (NONE, [["GET"], ["GET"], [], []]));
 val _ = clear q1 "get-status";

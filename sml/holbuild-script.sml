@@ -110,6 +110,7 @@ use "sml/cache/builtin_manifests.sml";
 use "sml/cache/hol_source_manifest.sml";
 use "sml/cache/cache_config.sml";
 use "sml/core/offline.sml";
+use "sml/core/cache_request_stats.sml";
 use "sml/core/http.sml";
 use "sml/core/zstd.sml";
 use "sml/cache/remote_cache_config.sml";

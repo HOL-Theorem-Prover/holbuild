@@ -697,7 +697,8 @@ fun drop_local_copy_if_stale remote key =
                 | SOME theirs => not (TheoryCache.cache_manifest_outputs_equal key mine theirs handle _ => false)
           in
             differs () andalso
-            (HolbuildRemoteCache.reads_revalidate () orelse HolbuildRemoteCache.revalidating differs) andalso
+            (HolbuildRemoteCache.reads_revalidate () orelse
+             HolbuildCacheRequestStats.retry (fn () => HolbuildRemoteCache.revalidating differs)) andalso
             TheoryCache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Mismatch key mine
           end
   end

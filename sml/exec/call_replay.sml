@@ -61,7 +61,7 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, loc
     val _ = HolbuildDependencies.configure_analyser_for_holdir (#holdir tc)
     val _ = HolbuildActionSandbox.enable (root, checkpoints)
     val resident = HolbuildActionResident.empty ()
-    val _ = ignore (Inputs.hydrate_action_root remote root resident spec Inputs.Full)
+    val _ = ignore (Inputs.hydrate_action_root NONE remote root resident spec Inputs.Full)
     val snapshots = [HolbuildActionResident.snapshot resident]
     val loaded = Worker.base_loaded_modules {check_cancelled = check, record_phase = ignore} tc
     val cutoff = Worker.spec_early_cutoff_with

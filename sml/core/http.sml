@@ -184,6 +184,8 @@ val CURLOPT_POSTFIELDSIZE_LARGE = 30120
 val CURLOPT_COPYPOSTFIELDS = 10165
 val CURLOPT_TCP_KEEPALIVE = 213
 val CURLINFO_RESPONSE_CODE = 0x200002
+val CURLINFO_SIZE_DOWNLOAD_T = 0x600008
+val CURLINFO_TOTAL_TIME_T = 0x600032
 val CURLMOPT_MAXCONNECTS = 6
 val CURLE_PEER_FAILED_VERIFICATION = 60
 val CURLE_ABORTED_BY_CALLBACK = 42
@@ -538,6 +540,29 @@ fun transfer_result ({easy, errors, no_ca_directory} : request_handle) outcome =
                   (case c_string_at errors of "" => "" | detail => ": " ^ detail))
         else Response (response_code easy)
 
+local
+  structure Stats = HolbuildCacheRequestStats
+
+  fun transfer_total easy field =
+    Foreign.Memory.alloca (0w8, fn value =>
+      if getinfo_ptr (easy, field, value) = 0
+      then LargeInt.max (0, SysWord.toLargeIntX (Foreign.Memory.get64 (value, 0w0)))
+      else 0)
+in
+fun transfer handle_ easy =
+  case Stats.begin () of
+      NONE => transfer_result handle_ (run_transfer easy)
+    | SOME attempt =>
+        let
+          fun record status = Stats.finish attempt
+            {status = status, us = transfer_total easy CURLINFO_TOTAL_TIME_T,
+             bytes = transfer_total easy CURLINFO_SIZE_DOWNLOAD_T}
+          val result = transfer_result handle_ (run_transfer easy)
+            handle e => (record NONE; raise e)
+          val _ = record (case result of Response code => SOME code | Failed _ => NONE)
+        in result end
+end
+
 fun with_file path mode f =
   let val file = fopen (path, mode)
   in
@@ -564,7 +589,7 @@ fun request_once {url, timeout, files} =
       in
         (* run_transfer raises only before the handle is queued or after the
            pump is done with it, so closing it then is safe. *)
-        (transfer_result handle_ (run_transfer easy) before close handle_)
+        (transfer handle_ easy before close handle_)
         handle e => (close handle_; raise e)
       end)
     before leave ())
@@ -572,7 +597,8 @@ fun request_once {url, timeout, files} =
 
 fun request args =
   request_once args
-  handle CaDirectoryNeeded => (clear_ca_directory := false; request_once args)
+  handle CaDirectoryNeeded =>
+    (clear_ca_directory := false; HolbuildCacheRequestStats.retry (fn () => request_once args))
 
 (* The request closes its easy handle before the attached header list is freed. *)
 fun with_header_list headers f =
