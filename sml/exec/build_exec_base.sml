@@ -23,6 +23,8 @@ val after_child_passed = ref (fn (_ : string) => ())
    names (exec_action, build_light; missing_loads_line). *)
 val report_missing_loads = ref false
 val report_missing_loads_env = "HOLBUILD_REPORT_MISSING_LOADS"
+datatype missing_load_wrappers = DefaultWrappers | InstallWrappers | RequireWrappers
+val checked_load_wrappers = ref DefaultWrappers
 
 (* How HOL says a load or use found no file (tools-poly/poly/poly-init2.ML),
    before the path it was given. *)
@@ -952,6 +954,14 @@ val missing_loads_line =
 
 val statement_error_env = "HOLBUILD_STATEMENT_ERROR"
 
+fun missing_load_policy () =
+  case !checked_load_wrappers of
+      InstallWrappers => missing_loads_line
+    | DefaultWrappers => if !report_missing_loads then missing_loads_line else ""
+    | RequireWrappers =>
+        "val _ = if Option.isSome (#lookupStruct PolyML.globalNameSpace \"HolbuildMissingLoads\") then () " ^
+        "else raise Fail \"checked state lacks missing-load reporting\";\n"
+
 val statement_error_line =
   let
     val sml_string = HolbuildToolchain.sml_string
@@ -1037,7 +1047,7 @@ fun write_child_policy_with {module_cache = use_module_cache} tc path =
        String.concat
          (map (fn trace => trace_line ("set_trace " ^ HolbuildToolchain.sml_string trace ^ " 0") ^ "\n")
               child_policy_traces) ^ (if use_module_cache then module_cache else "") ^ "\n" ^
-       statement_error_line ^ (if !report_missing_loads then missing_loads_line else "") ^
+       statement_error_line ^ missing_load_policy () ^
        (if timing_source_loads () then start_source_load_report_line else ""))
   end
 

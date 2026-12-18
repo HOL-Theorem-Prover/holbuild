@@ -416,6 +416,7 @@ local
             | NONE => publication "cache publication did not retain this theory's outputs"
         end
       val expected_modules = ref NONE
+      val finish_tools = ref NONE
       fun restored_heap heap modules =
         (metric "rstdepskb" (Shared.file_kb heap);
          Option.app (fn expected => count "depsmissn" (length (Modules.unstored_modules modules expected)))
@@ -462,9 +463,9 @@ local
                    (List.filter (fn name => HolbuildCache.is_regular_entry (Path.concat (dir, name)))
                      (inventory "listed" (fn () => Modules.tool_cache_listing dir)))))]
             end
-          val tools = Option.map tool_dir tool_cache
+          val _ = if isSome (!finish_tools) then () else finish_tools := Option.map tool_dir tool_cache
           val unresolved = List.filter (fn (_, key) => not (await (answered key))) missing
-        in fn () => (check (); Option.app (fn publish => publish ()) tools; modules unresolved) end
+        in fn () => (check (); Option.app (fn publish => publish ()) (!finish_tools); modules unresolved) end
       val parent_index = ref NONE
       fun project_parents () =
         case !parent_index of
@@ -567,7 +568,7 @@ local
       fun plain edit_base cached checkpoint_root =
         let
           val selected_parents = ref []
-          val reported_parents = ref NONE
+          val verified = ref false
           fun require_restored () = if !deps_restored then () else raise RestoreDependencies
           val cached_key = Option.map Deps.output_key cached
           val heap_key =
@@ -579,7 +580,7 @@ local
           val marker = Path.concat (stage, Base.deps_loaded_marker)
           val _ = Base.remove_file marker
           val source = Base.read_text (#source_file action)
-          val finish_aux = if !deps_restored then aux true theory_deps (#loads action) else fn () => ()
+          val finish_aux = aux (!deps_restored) theory_deps (#loads action)
           val checkpoints = LocalBuild.action_checkpoints tc policy checkpoint_root action source
           val declaration_ends = map #2 (#spans (#declarations checkpoints))
           val checked = marked orelse isSome edit_base
@@ -628,7 +629,6 @@ local
                 val points = Checked.read_points store family
                   {action = action, deps_output_key = deps_key, handles = handles}
                 val parents = Checked.recorded_parents evidence points
-                val _ = if isSome (!reported_parents) then () else reported_parents := SOME parents
               in
                 if parents_match (if !deps_restored then NONE else cached) parents
                 then Checked.with_slot checkpoint_cache checkout identity (fn slot =>
@@ -657,36 +657,43 @@ local
                        then Failure.ActionFailed (Failure.ScriptFailure, msg) else e
                    | NONE => e)
             | script_failure e = e
-          fun verify_resume path =
-            Option.app (fn view =>
-              case !reported_parents of
-                  SOME parents =>
-                    if Deps.revalidate view andalso parents_match cached (!selected_parents @ parents) andalso
-                       not (Diagnostics.log_names_missing_file (fn _ => true) path)
-                    then () else raise RestoreDependencies
-                | NONE => raise RestoreDependencies) cached
-          fun prepare_export () =
+          fun prepare_export parents =
             if check_only orelse !deps_restored then ()
             else
               (restore_deps ();
                if Proof.deps_output_key project toolchain_key plan node = cached_key andalso
-                  parents_match NONE (!selected_parents @ getOpt (!reported_parents, []))
+                  parents_match NONE parents
                then () else raise RestoreDependencies)
-          fun proved ({log, handles, executions, parents, failure} : Actions.verdict_event) =
-            (reported_parents := SOME parents;
+          fun validate view {log, declaration_path, parents = reported, passed} =
+            let
+              fun failed_parents () =
+                if passed orelse not marked then raise RestoreDependencies
+                else Checked.recorded_parents (Checked.read_evidence declaration_path) []
+                     handle Base.Error _ => raise RestoreDependencies | IO.Io _ => raise RestoreDependencies
+                          | OS.SysErr _ => raise RestoreDependencies | Option.Option => raise RestoreDependencies
+              val parents = !selected_parents @ (case reported of SOME parents => parents | NONE => failed_parents ())
+              val _ = check ()
+              val _ =
+                if Deps.revalidate view andalso parents_match cached parents andalso
+                   not (Diagnostics.log_names_missing_file (fn _ => true) log)
+                then () else raise RestoreDependencies
+              val _ = if passed then prepare_export parents else ()
+            in Deps.refresh view; verified := true end
+          fun proved ({log, handles, executions, failure, ...} : Actions.verdict_event) =
              case failure of
                  SOME _ => ()
                | NONE =>
-                   (check (); verify_resume log; prepare_export (); loaded heap_key;
+                   (check (); loaded heap_key;
                     send_verdict (observed_phases true log) handles
                       (proof_time (String.tokens (fn c => c = #"\n") executions)) NONE "";
-                    export_start := SOME (Time.now ())))
+                    export_start := SOME (Time.now ()))
           fun execute resume =
             let
               fun run directory selected = with_marker marker (fn () => loaded heap_key) (fn marker_check =>
                 LocalBuild.run_theory_action_checkpoints (fn () => (marker_check (); check ()))
                   require_restored observe observer
-                  (SOME {edit = false, report_parents = isSome cached, report = proved}) NONE NONE false policy
+                  (SOME {edit = false, report_parents = isSome cached, report = proved,
+                         validate = Option.map validate cached}) NONE NONE false policy
                   tc root directory context resume action {original_source = source, script_source = source} selected)
               fun restore key directory selected =
                 Session.with_restored_preload check (preload_at directory key) context directory action
@@ -729,8 +736,13 @@ local
             else ()
           fun finish_capture () =
             (retain_preload () handle e => (release_capture (); raise e)) before release_capture ()
+          fun reset_load_policy () =
+            (Base.report_missing_loads := false; Base.checked_load_wrappers := Base.DefaultWrappers)
           val metadata =
             (Base.report_missing_loads := isSome cached;
+             Base.checked_load_wrappers :=
+               (if isSome cached then Base.RequireWrappers
+                else if checked then Base.InstallWrappers else Base.DefaultWrappers);
              (case (edit_base, deps_output_key) of
                  (SOME base, SOME deps_key) =>
                    if Proof.checkpoint_enabled policy andalso Actions.checkpoint_source_reusable policy action then
@@ -747,15 +759,14 @@ local
                    else execute (SOME Actions.ReplayEdit)
                | (SOME _, NONE) => execute (SOME Actions.ReplayEdit)
                | (NONE, _) => execute NONE)
-             before Base.report_missing_loads := false)
+             before reset_load_policy ())
             handle e =>
-              (Base.report_missing_loads := false;
+              (reset_load_policy ();
                finish_capture ();
                case e of
                    RestoreDependencies => raise e
-                 | _ => (if !verdict_sent then () else verify_resume log;
+                 | _ => (if !verified then () else require_restored ();
                          raise script_failure e))
-          val _ = if !verdict_sent then () else (verify_resume log; prepare_export ())
           val _ = finish_capture ()
           val _ = if Proof.checkpoint_saves_enabled policy
                   then Proof.remove_failed_prefix_checkpoints (#theorem_checkpoints checkpoints) else ()
@@ -926,8 +937,17 @@ local
         end
       fun build edit_base =
         let
+          fun requires_dependency_files () =
+            let
+              val packages = Plan.analysis_packages (Plan.analysis_state plan)
+            in
+              case List.find (fn pkg => HolbuildProject.package_name pkg = Base.package node) packages of
+                  SOME pkg => HolbuildProject.package_install_dependencies_first pkg
+                | NONE => true
+            end
           val cached =
-            if isSome edit_base andalso not (null deps) andalso null late andalso not forced andalso Proof.checkpoint_enabled policy
+            if isSome edit_base andalso not (null deps) andalso null late andalso not forced andalso
+               Proof.checkpoint_enabled policy andalso not (requires_dependency_files ())
             then Deps.resolve {cache = cache, project = project, plan = plan, toolchain_key = toolchain_key,
                                deps = deps, input_key = input_key,
                                policy = Actions.checkpoint_policy_for_node options project,
@@ -967,7 +987,7 @@ local
                                      | e as Base.ErrorWithDebugArtifacts _ => fallback e end
             else plain_build cached
                  handle RestoreDependencies =>
-                   (observe (ref Cache.unstarted_child); restore_deps (); plain_build NONE)
+                   (observe (ref Cache.unstarted_child); check (); restore_deps (); plain_build NONE)
           val (built_timeout, published) =
             case restored of
                 Cache.CacheMiss => (Proof.tactic_timeout policy, build ())

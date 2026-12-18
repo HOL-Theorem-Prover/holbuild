@@ -8,6 +8,7 @@ structure HolbuildRunTheoryDependencies : sig
   val output_key : t -> string
   val parent_hashes : t -> string -> string list
   val revalidate : t -> bool
+  val refresh : t -> unit
 end =
 struct
 
@@ -18,11 +19,13 @@ structure Cache = HolbuildBuildExecTheoryCache
 structure Storage = HolbuildBuildExecCheckpointStorage
 structure Stat = HolbuildStatCache
 
-type t = {key : string, hashes : (string, string list) Binarymap.dict, current : unit -> bool}
+type t = {key : string, hashes : (string, string list) Binarymap.dict,
+          current : unit -> bool, touch : unit -> unit}
 
 fun output_key ({key, ...} : t) = key
 fun parent_hashes ({hashes, ...} : t) name = getOpt (Binarymap.peek (hashes, name), [])
 fun revalidate ({current, ...} : t) = current ()
+fun refresh ({touch, ...} : t) = touch ()
 
 exception Unavailable
 
@@ -93,7 +96,8 @@ fun resolve {cache, project, plan, toolchain_key, deps, input_key, policy, allow
         verified (List.mapPartial (fn entry as (hash, stamp) =>
                     if same entry andalso not (Stat.racy_at started stamp) then NONE else SOME hash) stamps)
     in
-      {key = key, hashes = dats, current = fn () => getOpt (usable current, false)}
+      {key = key, hashes = dats, current = fn () => getOpt (usable current, false),
+       touch = fn () => List.app (fn (key, _, _) => HolbuildCache.touch_action cache key) theories}
     end)
 
 end

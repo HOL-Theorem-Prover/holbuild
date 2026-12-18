@@ -1076,7 +1076,10 @@ fun write_probe_config policy (action : Base.theory_action)
 type verdict_event =
   {log : string, handles : string list, executions : string, parents : (string * string) list,
    failure : string option}
-type verdict_observer = {edit : bool, report_parents : bool, report : verdict_event -> unit}
+type verdict_observer =
+  {edit : bool, report_parents : bool, report : verdict_event -> unit,
+   validate : ({log : string, declaration_path : string, parents : (string * string) list option,
+                passed : bool} -> unit) option}
 
 fun run_theory_action_once check_cancelled observe_child observe_checked (on_verdict : verdict_observer option) early_failure speculative_log cache_allowed policy tc root checkpoint_root base_context resume (action : Base.theory_action)
       {original_source, script_source = source_text} boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations =
@@ -1306,6 +1309,20 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
           failure_output
       end
     val build_log = Path.concat(stage, "holbuild-build.log")
+    val validate = Option.mapPartial #validate on_verdict
+    val validated = ref false
+    fun validate_attempt passed =
+      Option.app (fn accept =>
+        let
+          val parents = Option.mapPartial (fn path =>
+            if Storage.file_exists path then SOME (current_parents path) else NONE) edit_parents
+            handle IO.Io _ => NONE | OS.SysErr _ => NONE | Base.Error _ => NONE
+        in
+          accept {log = build_log, declaration_path = Path.concat (probe_points_dir, "declarations"),
+                  parents = parents, passed = passed};
+          validated := true
+        end)
+        validate
     fun checkpoint_file_id path =
       if Storage.checkpoint_exists path then SOME (FS.fileId path, FS.modTime path) else NONE
     fun wrote_checkpoint path previous =
@@ -1348,6 +1365,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
     val prepared_probe_footer = ref NONE
     fun prepare_probe_footer () =
       if not (ProofSetup.probe_points_enabled policy) then ([], "")
+      else if isSome validate andalso not (!validated) then ([], "")
       else if isSome (!prepared_probe_footer) then ([], "")
       else
         let
@@ -1429,6 +1447,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
           if #done child () then ()
           else if Storage.file_exists ready then
             let
+              val _ = validate_attempt true
               val (handles, executions) = prepare_probe_footer ()
               val _ = report {log = build_log, handles = handles, executions = executions,
                               parents = Option.getOpt (Option.map current_parents edit_parents, []), failure = NONE}
@@ -1567,6 +1586,8 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
            val checked = not invalid_state andalso not invalid_resume andalso not (isSome invalid_prefix) andalso
              (script_failed () orelse (Storage.file_exists script_finished andalso child_exited_with_error ()))
          in
+           (if !passed orelse invalid_state orelse invalid_resume orelse isSome invalid_prefix then ()
+            else validate_attempt false);
            (case (on_verdict, edit_parents) of
                 (SOME {report, ...}, SOME path) =>
                   if not (!passed orelse !failed_reported orelse invalid_state orelse invalid_resume) andalso
@@ -1620,7 +1641,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
     val _ = check_cancelled () handle e => (finish_probe_points false; raise e)
     in
       if !passed then (finish_probe_points true; !Base.after_child_passed build_log)
-      else (!Base.after_child_passed build_log; finish_probe_points true)
+      else (!Base.after_child_passed build_log; validate_attempt true; finish_probe_points true)
     end)
     val _ =
       if ProofSetup.trace_steps policy then
