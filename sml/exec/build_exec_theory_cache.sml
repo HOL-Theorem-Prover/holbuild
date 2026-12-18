@@ -801,12 +801,6 @@ fun remote_cache_destination remote : HolbuildCacheTransfer.destination =
    put_action = put_remote_theory_action remote,
    publish_blob = HolbuildRemoteCache.publish_hashed_blob remote}
 
-(* The blobs an entry names are read as required: the entry can reach the
-   backing store before them, leaving them on the writer's node only. *)
-fun remote_cache_source_with_action remote key manifest : HolbuildCacheTransfer.source =
-  {get_action = fn requested => if requested = key then SOME manifest else HolbuildRemoteCache.get_action remote requested,
-   fetch_blob = fn request => HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.fetch_blob remote request)}
-
 val remote_copied_keys = HolbuildSyncSet.create ()
 val note_remote_copy = HolbuildSyncSet.add remote_copied_keys
 val copied_from_remote = HolbuildSyncSet.member remote_copied_keys
@@ -846,24 +840,29 @@ val demand_keys = HolbuildSyncSet.create ()
 val demand_owns = HolbuildSyncSet.member demand_keys
 fun with_demand_key key f = HolbuildSyncSet.with_member demand_keys key f
 
+local
+(* The blobs an entry names can still be on the writer's node only. *)
+fun fetch_required_blob remote request =
+  HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.fetch_blob remote request)
+
+fun copy_remote_manifest fits local_cache fetch_blob key manifest =
+  (HolbuildFSCacheBackend.ensure_layout local_cache;
+   note_remote_copy key;
+   case #action (HolbuildCacheTransfer.copy_entry
+                   {source = {get_action = fn _ => SOME manifest, fetch_blob = fetch_blob},
+                    destination = fs_cache_destination_if fits local_cache,
+                    stage_dir = HolbuildFSCacheBackend.blobs_dir local_cache} key) of
+       HolbuildCacheBackend.Skipped => false
+     | _ => true)
+
+in
 (* A remote miss or skipped put returns false. Errors on unusable entries propagate. *)
 fun copy_remote_cache_entry_with preferred fits usable root remote key =
   let
     val local_cache = HolbuildFSCacheBackend.filesystem root
     val restorable = current_theory_manifest key usable
     fun lookup () = HolbuildRemoteCache.get_action_using restorable remote key
-    fun copy_manifest manifest =
-      (HolbuildFSCacheBackend.ensure_layout local_cache;
-       (* Before the copy, which a build worker may restore as soon as
-          its manifest lands. *)
-       note_remote_copy key;
-       case #action (HolbuildCacheTransfer.copy_entry
-                       {source = remote_cache_source_with_action remote key manifest,
-                        destination = fs_cache_destination_if fits local_cache,
-                        stage_dir = HolbuildFSCacheBackend.blobs_dir local_cache}
-                       key) of
-           HolbuildCacheBackend.Skipped => false
-         | _ => true)
+    fun copy_manifest manifest = copy_remote_manifest fits local_cache (fetch_required_blob remote) key manifest
     fun first () =
       case preferred of
           SOME manifest => if restorable manifest then preferred else lookup ()
@@ -884,6 +883,22 @@ fun copy_remote_cache_entry_with preferred fits usable root remote key =
   in
     if remote_entry_expected key then HolbuildRemoteCache.required copy else copy ()
   end
+
+fun copy_hinted_cache_entry {active, downloaded} local_cache remote {key, text} =
+  let
+    fun fits () = active () andalso not (HolbuildFSCacheBackend.action_present local_cache key)
+    fun fetch (request as {dst, ...}) =
+      if not (active ()) then HolbuildCacheBackend.Miss
+      else
+        case fetch_required_blob remote request of
+            HolbuildCacheBackend.Hit =>
+              (downloaded (OS.FileSys.fileSize dst); HolbuildCacheBackend.Hit)
+          | result => result
+  in
+    fits () andalso current_theory_manifest key (fn _ => true) text andalso
+    copy_remote_manifest fits local_cache fetch key text
+  end
+end
 
 fun copy_remote_cache_entry_if fits usable root url key =
   copy_remote_cache_entry_with NONE fits usable root (HolbuildRemoteCache.remote url) key

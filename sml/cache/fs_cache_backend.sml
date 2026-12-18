@@ -427,6 +427,8 @@ fun entry_present path =
   handle e as OS.SysErr (_, SOME err) =>
     if err = Posix.Error.noent orelse err = Posix.Error.notdir then false else raise e
 
+fun action_present cache key = entry_present (action_manifest cache key)
+
 (* Skip taking the lock for an absent manifest. A concurrent remover may
    win while we wait, so check again before bumping the generation. *)
 fun remove_action cache cause key =
