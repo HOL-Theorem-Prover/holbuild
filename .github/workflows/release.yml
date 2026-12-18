@@ -26,6 +26,7 @@ on:
       - sml/deferred_proofs_runtime.sml
       - sml/fingerprint_runtime.sml
       - sml/proof_runtime.sml
+      - sml/step_trace_runtime.sml
       - sml/probe_points_runtime.sml
       - sml/call_runtime.sml
       - sml/call_entry_runtime.sml

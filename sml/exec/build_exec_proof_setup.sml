@@ -71,7 +71,7 @@ val heap_runtime_source_files =
    exported by holbuild with the same sources. *)
 val runtime_source_files =
   heap_runtime_source_files @
-  ["sml/proof_runtime.sml", "sml/probe_points_runtime.sml", "sml/termination_checkpoint_runtime.sml", "sml/tactic_compat_runtime.sml", "sml/diagnostic_limits.sml", "sml/deferred_proofs_runtime.sml"] @
+  ["sml/proof_runtime.sml", "sml/step_trace_runtime.sml", "sml/probe_points_runtime.sml", "sml/termination_checkpoint_runtime.sml", "sml/tactic_compat_runtime.sml", "sml/diagnostic_limits.sml", "sml/deferred_proofs_runtime.sml"] @
   map (fn file => Base.normalize_path (Path.concat("sml/analyser", file)))
       HolbuildHolSharedCache.analyser_source_files
 

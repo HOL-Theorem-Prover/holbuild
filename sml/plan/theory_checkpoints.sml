@@ -284,6 +284,7 @@ fun runtime_prelude config =
        use_checkpoint_save_runtime (),
        use_runtime_source "sml/probe_points_runtime.sml",
        use_runtime_source "sml/tactic_compat_runtime.sml",
+       use_runtime_source "sml/step_trace_runtime.sml",
        use_runtime (proof_ir_runtime_helper_path ())]
     val load_line =
       "val _ = " ^

@@ -278,12 +278,17 @@ fun outside_execution f x =
                  val _ = probes := (start, SOME (Time.now ())) :: completed
                in release_timeout result end)
 
-fun capture_execution (clock : execution_clock option) f x =
-  case clock of
-      NONE => capture_timeout f x
-    | SOME {began, ended, ...} =>
-        (began := SOME (Time.now ());
-         capture_timeout f x before ended := SOME (Time.now ()))
+fun capture_execution trace (clock : execution_clock option) f x =
+  let
+    fun run () = HolbuildStepTraceRuntime.sample trace (fn () => capture_timeout f x)
+  in
+    (case clock of
+         NONE => run ()
+       | SOME {began, ended, ...} =>
+           (began := SOME (Time.now ());
+            run () before ended := SOME (Time.now ())))
+    handle Interrupt => TimeoutException Interrupt
+  end
 
 val timeout_attrib_async =
   [Thread.InterruptState Thread.InterruptAsynchOnce,
@@ -310,7 +315,7 @@ fun interruptkill worker =
 (* Local timeout helper adapted from HOL's smlTimeout.  Keeping this here avoids
    making holbuild's theorem runtime depend on src/AI/sml_inspection being built
    into the shared HOL toolchain. *)
-fun timeout clock seconds f x =
+fun timeout trace clock seconds f x =
   let
     val m = Mutex.mutex ()
     val curattrib = Thread.getAttributes ()
@@ -319,7 +324,7 @@ fun timeout clock seconds f x =
     val c = ConditionVar.conditionVar ()
     val resultref = ref NONE
     fun worker_fun () =
-      (resultref := SOME (capture_execution clock f x);
+      (resultref := SOME (capture_execution trace clock f x);
        Thread.setAttributes timeout_attrib_sync;
        Mutex.lock m; ConditionVar.signal c; Mutex.unlock m)
     val worker = Thread.fork (worker_fun, timeout_attrib_async)
@@ -491,14 +496,57 @@ fun measure_execution measurement retrying f x =
           release_timeout result
         end
 
-fun tactic_timeout span label program f x =
+datatype proof_execution_kind = TacticExecution | FailureOnly | InternalFocus
+
+fun path_component_text component =
+  case component of
+      HolbuildProofIr.PathStep n => "step:" ^ Int.toString n
+    | HolbuildProofIr.PathEach n => "each:" ^ Int.toString n
+    | HolbuildProofIr.PathSelect => "select"
+    | HolbuildProofIr.PathCase n => "case:" ^ Int.toString n
+    | HolbuildProofIr.PathAlternative n => "alternative:" ^ Int.toString n
+    | HolbuildProofIr.PathTry => "try"
+    | HolbuildProofIr.PathRepeat n => "repeat:" ^ Int.toString n
+
+fun path_text path = String.concatWith "/" (map path_component_text path)
+
+fun trace_attempt kind label budget retry run x =
+  if not HolbuildStepTraceRuntime.enabled then run NONE x
+  else
+    let
+      val phase = case kind of
+          TacticExecution => "tactic"
+        | FailureOnly => "probe"
+        | InternalFocus => "focus"
+      val position = case !failed_plan_position_ref of
+          NONE => "-"
+        | SOME (index, kind, _) => Int.toString index ^ ":" ^ kind
+      val trace = HolbuildStepTraceRuntime.start
+        {theory = Theory.current_theory (),
+         theorem = Option.getOpt (active_theorem_name (), !trace_current_theorem_ref),
+         phase = phase, position = position, path = path_text (!current_path_ref),
+         label = label, retry = retry, budget = budget}
+      val result = capture_timeout (run (SOME trace)) x
+      val status = case result of
+          TimeoutResult _ => "ok"
+        | TimeoutException FunctionTimeout => "timeout"
+        | TimeoutException FunctionInterrupted => "interrupted"
+        | TimeoutException Interrupt => "interrupted"
+        | TimeoutException _ => "failed"
+    in
+      HolbuildStepTraceRuntime.report trace status;
+      release_timeout result
+    end
+
+fun tactic_timeout kind span label program f x =
   case (case (!tactic_timeout_ref, !heavy_tactic_timeout_ref) of
             (NONE, NONE) => NONE
           | _ => step_budget program) of
       NONE =>
-        (case span of
-             NONE => f x
-           | SOME _ => measure_execution span (fn () => false) (fn clock => release_timeout o capture_execution clock f) x)
+        if not HolbuildStepTraceRuntime.enabled andalso not (isSome span) then f x
+        else trace_attempt kind label NONE false
+          (fn trace => measure_execution span (fn () => false)
+             (fn clock => release_timeout o capture_execution trace clock f)) x
     | SOME seconds =>
         let
           val first_attempt = Timer.startCPUTimer ()
@@ -507,12 +555,14 @@ fun tactic_timeout span label program f x =
           val position = !failed_plan_position_ref
           val epoch = !theory_epoch_ref
           fun can_retry () = epoch = !theory_epoch_ref
-          fun attempt seconds retrying = measure_execution span retrying (fn clock => timeout clock seconds f)
+          fun attempt seconds retry retrying =
+            trace_attempt kind label (SOME seconds) retry
+              (fn trace => measure_execution span retrying (fn clock => timeout trace clock seconds f))
           val result = capture_timeout (fn () =>
-            attempt seconds can_retry x
+            attempt seconds false can_retry x
             handle FunctionTimeout =>
                      if can_retry () then retry_after_timeout label seconds first_attempt
-                       (attempt (seconds / 2.0) (fn () => false)) x
+                       (attempt (seconds / 2.0) true (fn () => false)) x
                      else raise_tactic_timeout label seconds
                  | FunctionInterrupted => raise tactic_interrupted label) ()
           val elapsed = Time.toReal (Timer.checkRealTimer wall)
@@ -536,8 +586,6 @@ fun tactic_timeout span label program f x =
           release_timeout result
         end
 
-datatype proof_execution_kind = TacticExecution | FailureOnly | InternalFocus
-
 fun selector_execution_span _ HolbuildProofIr.SelectFirst = NONE
   | selector_execution_span start (HolbuildProofIr.SelectMatchingFirst pats) = SOME (start, start + size pats)
   | selector_execution_span start (HolbuildProofIr.SelectMatchingAll pats) = SOME (start, start + size pats)
@@ -556,7 +604,7 @@ fun with_step_timeout kind relative label program f x =
            | _ => NONE)
       else NONE
   in
-    tactic_timeout span label program f x
+    tactic_timeout kind span label program f x
   end
 
 fun save_checkpoint label default_share path ok_text depth =
@@ -569,18 +617,6 @@ fun save_checkpoint label default_share path ok_text depth =
 fun write_text_file path text =
   let val out = TextIO.openOut path
   in HolbuildBoundedOutput.text (out, text); TextIO.closeOut out end
-
-fun path_component_text component =
-  case component of
-      HolbuildProofIr.PathStep n => "step:" ^ Int.toString n
-    | HolbuildProofIr.PathEach n => "each:" ^ Int.toString n
-    | HolbuildProofIr.PathSelect => "select"
-    | HolbuildProofIr.PathCase n => "case:" ^ Int.toString n
-    | HolbuildProofIr.PathAlternative n => "alternative:" ^ Int.toString n
-    | HolbuildProofIr.PathTry => "try"
-    | HolbuildProofIr.PathRepeat n => "repeat:" ^ Int.toString n
-
-fun path_text path = String.concatWith "/" (map path_component_text path)
 
 fun dynamic_event_text event =
   case event of
