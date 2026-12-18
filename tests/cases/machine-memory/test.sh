@@ -116,16 +116,42 @@ require_grep 'cooperate-dir requires DIR' "$tmpdir/empty-dir.out"
 coop=$tmpdir/coop
 make_project p1 2 P1a P1b
 make_project p2 2 P2a P2b
-holbuild_in "$tmpdir/p1" --cooperate-dir "$coop" --machine-max-mem 3072 --child-charge 2048 -j2 \
+HOLBUILD_REMOTE_PREPARATION_TRACE=p1 holbuild_in "$tmpdir/p1" --cooperate-dir "$coop" --machine-max-mem 3072 --child-charge 2048 -j2 \
   build --skip-checkpoints --skip-proof-steps > "$tmpdir/p1.out" 2>&1 &
 p1_pid=$!
-holbuild_in "$tmpdir/p2" --cooperate-dir "$coop" --machine-max-mem 3072 --child-charge 2048 -j2 \
+HOLBUILD_REMOTE_PREPARATION_TRACE=p2 holbuild_in "$tmpdir/p2" --cooperate-dir "$coop" --machine-max-mem 3072 --child-charge 2048 -j2 \
   build --skip-checkpoints --skip-proof-steps > "$tmpdir/p2.out" 2>&1 &
 p2_pid=$!
 wait "$p1_pid" || { cat "$tmpdir/p1.out" >&2; exit 1; }
 wait "$p2_pid" || { cat "$tmpdir/p2.out" >&2; exit 1; }
 check_overlaps single
 cat "$tmpdir/p1.out" "$tmpdir/p2.out" > "$tmpdir/both.out"
+python3 - "$tmpdir/both.out" <<'PYTHON'
+import json
+import sys
+from collections import defaultdict
+
+records = defaultdict(list)
+prefix = "holbuild-preparation-v1 "
+with open(sys.argv[1]) as log:
+    for line in log:
+        if line.startswith(prefix):
+            row = json.loads(line[len(prefix):])
+            records[row["attempt"], row["reservation"]].append(row)
+
+assert {attempt for attempt, _ in records} == {"p1", "p2"}
+waits = 0
+for rows in records.values():
+    events = [row["event"] for row in rows]
+    assert events in (
+        ["reservation-request", "reservation-grant", "reservation-release"],
+        ["reservation-request", "reservation-wait", "reservation-grant", "reservation-release"],
+    ), rows
+    waits += "reservation-wait" in events
+    times = [row["at_us"] for row in rows]
+    assert 0 < times[0] < times[-1] and times == sorted(times), rows
+assert waits
+PYTHON
 require_grep 'waiting for machine memory: needs 2048 MiB, 2048 MiB of 3072 MiB reserved' "$tmpdir/both.out"
 [[ "$(cat "$coop/budget")" == "$((3 * gib))" ]] || { echo "unexpected budget: $(cat "$coop/budget")" >&2; exit 1; }
 require_no_live_leases "$coop"

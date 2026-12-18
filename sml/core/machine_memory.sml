@@ -479,7 +479,7 @@ fun cgroup_shortfall dir charge starting =
                    ", below the charge")
     | _ => NONE
 
-fun acquire open_file wait {dir, budget_mb, charge_mb} =
+fun acquire open_file wait on_wait on_grant on_release {dir, budget_mb, charge_mb} =
   let
     val charge = charge_mb * mib
     val cleanups = HolbuildProcessGroup.cleanup_count ()
@@ -524,7 +524,8 @@ fun acquire open_file wait {dir, budget_mb, charge_mb} =
     fun loop waiting =
       case try () of
           Admitted lease =>
-            ((check_not_stopped () handle e => (release lease; raise e));
+            (on_grant lease;
+             (check_not_stopped () handle e => (on_release lease; raise e));
              if waiting then HolbuildStatus.set_waiting_for_memory NONE else ();
              SOME lease)
         | Wait why =>
@@ -532,8 +533,9 @@ fun acquire open_file wait {dir, budget_mb, charge_mb} =
             else
             (check_not_stopped ();
              (if waiting then ()
-              else HolbuildStatus.set_waiting_for_memory
-                     (SOME ("needs " ^ mib_text charge ^ ", " ^ why)));
+              else (on_wait ();
+                    HolbuildStatus.set_waiting_for_memory
+                      (SOME ("needs " ^ mib_text charge ^ ", " ^ why))));
              OS.Process.sleep (retry_delay ());
              loop true)
   in
@@ -552,10 +554,31 @@ fun reserve_with open_file wait on_lease launch =
   case !settings of
       NONE => SOME (launch NONE)
     | SOME s =>
-        let val start = Time.now ()
+        let
+          val start = Time.now ()
+          val recording = isSome (OS.Process.getEnv "HOLBUILD_REMOTE_PREPARATION_TRACE")
+          val id = if recording then HolbuildTempPath.suffix () else ""
+          fun record event at fields =
+            if not recording then ()
+            else HolbuildStatus.preparation_record event (fn () =>
+              HolbuildStatus.json_string_field "reservation" id ::
+              ("\"at_us\":" ^ LargeInt.toString (Time.toMicroseconds at)) :: fields ())
+          fun stamp event = if recording then record event (Time.now ()) (fn () => []) else ()
+          fun granted ({path, ...} : lease) =
+            if recording then record "reservation-grant" (Time.now ()) (fn () =>
+              [HolbuildStatus.json_string_field "lease" (Path.file path)])
+            else ()
+          fun released lease =
+            (release lease;
+             stamp "reservation-release")
+          val _ = record "reservation-request" start (fn () =>
+            [HolbuildStatus.json_int_field "charge_bytes" (#charge_mb s * mib)])
+          val acquired =
+            acquire open_file wait (fn () => stamp "reservation-wait") granted released s
+            handle e => (stamp "reservation-cancelled"; raise e)
         in
-          case acquire open_file wait s of
-              NONE => NONE
+          case acquired of
+              NONE => (stamp "reservation-cancelled"; NONE)
             | SOME lease =>
                 (admissions := !admissions + 1;
                  admission_ms := !admission_ms + LargeInt.max (0, Time.toMilliseconds (Time.- (Time.now (), start)));
@@ -565,8 +588,8 @@ fun reserve_with open_file wait on_lease launch =
                         if #charge (lease_charge open_file (#dir s) (Path.file (#path lease))) = 0 then ()
                         else (ignore (Posix.Process.sleep (Time.fromMilliseconds 1)); await ())
                     in await () end);
-                  SOME (launch (SOME (#fd lease))) before release lease)
-                 handle e => (release lease; raise e))
+                  SOME (launch (SOME (#fd lease))) before released lease)
+                 handle e => (released lease; raise e))
         end
 in
 fun reserve wait on_lease launch = reserve_with (open_existing false) wait on_lease launch

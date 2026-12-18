@@ -37,6 +37,7 @@ structure HolbuildStatus : sig
   val message_stderr: string -> unit
   val message_stdout: string -> unit
   val no_debug_artifacts: debug_artifacts
+  val preparation_record: string -> (unit -> string list) -> unit
   val project_work: int ref
   val quiet_mode: unit -> bool
   val report_remote_failure: node_identity -> string -> debug_artifacts -> unit
@@ -430,6 +431,17 @@ fun json_failure_field_for_node key message =
   [json_object_field "failure" (json_failure_fields (json_node_source key) message)]
 
 fun json_fields fields = "{" ^ String.concatWith "," fields ^ "}\n"
+
+fun preparation_record event fields =
+  case OS.Process.getEnv "HOLBUILD_REMOTE_PREPARATION_TRACE" of
+      NONE => ()
+    | SOME attempt =>
+        let
+          val line = "holbuild-preparation-v1 " ^
+            json_fields (json_string_field "event" event :: json_string_field "attempt" attempt :: fields ())
+        in
+          ignore (Posix.IO.writeVec (Posix.FileSys.stderr, Word8VectorSlice.full (Byte.stringToBytes line)))
+        end handle OS.SysErr _ => ()
 
 fun emit_json event fields =
   (Mutex.lock json_mutex;

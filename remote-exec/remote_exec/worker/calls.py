@@ -306,6 +306,7 @@ def _drive(
 def _driver_env(version: str, releases: Releases, claim: CallClaim, timing: Path) -> dict[str, str]:
     env = exec_action_env(version=version, discovery_config=releases.discovery_config)
     env.pop("HOLBUILD_PROBE_LEASE", None)
+    env["HOLBUILD_REMOTE_PREPARATION_TRACE"] = str(claim.attempt_token)
     if claim.previous_source is None:
         env.setdefault("HOLBUILD_TIMING_LOG", str(timing))
     else:

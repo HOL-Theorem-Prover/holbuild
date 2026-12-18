@@ -15,7 +15,7 @@ import asyncpg
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from remote_exec.call_work import CallClaim, EditDecline
+from remote_exec.call_work import CallClaim, ClaimTrace, EditDecline
 from remote_exec.formats import ProofSource, WorkerKind, action_cache_key
 
 from . import call_queries as q
@@ -45,6 +45,7 @@ from .call_protocol import (
 from .database import BatchTurns, probe_connection
 from .holds import LOCALITY_HOLD_SECONDS, Holds
 from .hosts import HostLease, HostTracker
+from .locality import theory_key
 from .models import HostReport, QueueCounts, ReadyCheck, Settings
 from .producers import ProducerUnavailable, RunProducers
 
@@ -148,6 +149,17 @@ class _Call(_Status):
     @property
     def carrier(self) -> str:
         return r.EDIT_CALL_ACTION if self.control.edit else r.CALL_ACTION
+
+    def claim_trace(self, request: CallRequest | EditRequest, leased: datetime) -> ClaimTrace:
+        edit = request if isinstance(request, EditRequest) else None
+        file = None if edit is None else theory_key(edit.theory, edit.checkout)
+        return ClaimTrace.observe(
+            str(self.call_id),
+            self.ready_at,
+            leased,
+            file,
+            recheck=edit is not None and edit.prepare == "true",
+        )
 
     def saver_hold_end(self, claimed_at: datetime) -> datetime:
         if self.control.target is None:
@@ -676,7 +688,7 @@ class CallCoordinator:
         else:
             result = await conn.execute(q.PROOF_CLAIM, vars(_ProofClaim(call_id, worker)))
             call.control.saver_hold_end_at = call.saver_hold_end(result.scalar_one())
-        await r.record_grant(conn, grant, self._settings.lease_seconds)
+        leased_at = await r.record_grant(conn, grant, self._settings.lease_seconds)
         call.control.latest = token
         call.control.off_host = off_host
         call.control.pending = False
@@ -694,6 +706,7 @@ class CallCoordinator:
             wall_s=request.wall_s,
             checkout=anchor.checkout,
             previous_source=anchor.previous_source if isinstance(request, EditRequest) else None,
+            trace=call.claim_trace(request, leased_at),
         )
 
     def _worker_available(self, host: str, worker: str, kind: WorkerKind) -> bool:

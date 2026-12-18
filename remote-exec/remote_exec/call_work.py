@@ -1,19 +1,63 @@
 """Call lease data shared by the coordinator and the standalone worker."""
 
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from typing import Literal
 from uuid import UUID
 
 from .formats import SHA256, FormatError
 
-__all__ = ["CallClaim", "EditDecline", "FinishOutcome", "FrameKind", "JsonValue"]
+__all__ = ["CallClaim", "ClaimTrace", "EditDecline", "FinishOutcome", "FrameKind", "JsonValue"]
 
 type FinishOutcome = Literal["done", "failed", "cancelled", "stale_handle", "unavailable", "memory_refused"]
 type FrameKind = Literal[
     "candidate", "checked", "saved", "replay-us", "refused", "edit-result", "edit-build", "edit-publication"
 ]
 type JsonValue = dict[str, JsonValue] | list[JsonValue] | str | int | float | bool | None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ClaimTrace:
+    request: str
+    ready_us: int | None
+    leased_us: int
+    file: str | None
+    recheck: bool
+
+    @classmethod
+    def observe(
+        cls,
+        request: str,
+        ready: datetime | None,
+        leased: datetime,
+        file: str | None,
+        *,
+        recheck: bool,
+    ) -> "ClaimTrace":
+        return cls(
+            request=request,
+            ready_us=None if ready is None else round(ready.timestamp() * 1_000_000),
+            leased_us=round(leased.timestamp() * 1_000_000),
+            file=file,
+            recheck=recheck,
+        )
+
+    @classmethod
+    def from_wire(cls, response: dict[str, JsonValue]) -> "ClaimTrace | None":
+        match response.get("trace"):
+            case None:
+                return None
+            case {
+                "request": str(request),
+                "ready_us": (int() | None) as ready,
+                "leased_us": int(leased),
+                "file": (str() | None) as file,
+                "recheck": bool(recheck),
+            } if (ready is None or type(ready) is int) and type(leased) is int:
+                return cls(request=request, ready_us=ready, leased_us=leased, file=file, recheck=recheck)
+            case _:
+                raise FormatError("invalid claim trace")
 
 
 class EditDecline(StrEnum):
@@ -42,6 +86,7 @@ class CallClaim:
     wall_s: int | None = None
     checkout: str | None = None
     previous_source: str | None = None
+    trace: ClaimTrace | None = None
 
     @classmethod
     def from_wire(cls, body: JsonValue) -> "CallClaim":
@@ -85,6 +130,7 @@ class CallClaim:
                     wall,
                     _checkout(body),
                     _previous_source(body),
+                    ClaimTrace.from_wire(body),
                 )
             case _:
                 raise FormatError("invalid call claim")

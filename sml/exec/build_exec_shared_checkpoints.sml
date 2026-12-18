@@ -918,18 +918,50 @@ struct
         end
     end
 
+  structure Log = HolbuildStatus
+
+  fun trace_declarations generation declarations =
+    if not (isSome (OS.Process.getEnv "HOLBUILD_REMOTE_PREPARATION_TRACE")) then ()
+    else
+      let
+        val now = Time.toMicroseconds (Time.now ())
+        fun record event fields = Log.preparation_record event (fn () =>
+          Log.json_string_field "generation" generation :: fields ())
+        fun json ({start, boundary, elapsed_us, finished, kept, ...} : declaration) =
+          "{" ^ String.concatWith "," [Log.json_int_field "start" start,
+            Log.json_int_field "end" boundary,
+            "\"elapsed_us\":" ^ LargeInt.toString (LargeInt.max (0, elapsed_us)),
+            Log.json_bool_field "finished" finished, Log.json_bool_field "kept" kept] ^ "}"
+        fun emit offset rows = record "declarations" (fn () =>
+          [Log.json_int_field "offset" offset, "\"rows\":[" ^ String.concatWith "," (rev rows) ^ "]"])
+        fun chunks _ [] [] _ = ()
+          | chunks offset [] rows _ = emit offset rows
+          | chunks offset remaining rows 24 = (emit offset rows; chunks (offset + 24) remaining [] 0)
+          | chunks offset (d :: rest) rows n = chunks offset rest (json d :: rows) (n + 1)
+      in
+        chunks 0 declarations [] 0;
+        record "checked" (fn () => ["\"at_us\":" ^ LargeInt.toString now,
+          Log.json_int_field "declarations" (length declarations)])
+      end
+
   fun accept_cached (slot as {store, path} : slot) {generation, deps_output_key, heap_key} spec_text
                     (spec : WorkerInputs.action_spec) =
     let
       fun replace () =
-        Option.getOpt (with_record slot (fn prior =>
-          #input_key prior = #input_key spec andalso #deps_output_key prior = deps_output_key andalso
-          matches_request prior heap_key (#runtime spec) andalso
-          getOpt (Option.map (fn previous => with_record_paths store prior (fn paths =>
-            List.all CheckpointStorage.file_exists paths andalso
-            (write_index path generation (SOME (inputs spec_text spec (dependency_facts previous))) prior; true)))
-            (#inputs prior), false)), false)
-    in Option.getOpt (new_generation slot generation replace, true) end
+        Option.join (with_record slot (fn prior =>
+          if #input_key prior <> #input_key spec orelse #deps_output_key prior <> deps_output_key orelse
+             not (matches_request prior heap_key (#runtime spec)) then NONE
+          else Option.mapPartial (fn previous => with_record_paths store prior (fn paths =>
+            if List.all CheckpointStorage.file_exists paths then
+              (write_index path generation (SOME (inputs spec_text spec (dependency_facts previous))) prior;
+               SOME (#declarations prior))
+            else NONE)) (#inputs prior)))
+    in
+      case new_generation slot generation replace of
+          NONE => true
+        | SOME NONE => false
+        | SOME (SOME declarations) => (trace_declarations generation declarations; true)
+    end
 
   fun write (slot as {store, path} : slot)
             {generation, attempt, inputs, action : Base.theory_action, source, source_hash, context_paths, resumed_chain,
@@ -997,17 +1029,20 @@ struct
           val declaration_rows = ListPair.mapEq (fn ({start, boundary, elapsed_us, finished}, hash) =>
             declaration start boundary elapsed_us finished (prefix_key action hash))
             (declarations, declaration_hashes)
+          val rows = prefix_rows @ declaration_rows
         in
           write_index path generation inputs
             {input_key = #input_key action, attempt = attempt, source_hash = source_hash, family = family, inputs = inputs, runtime = runtime,
              deps_key = #deps_key action, deps_output_key = deps_output_key, heap_key = SOME heap_key,
              preload_family = preload_family, contexts = contexts, points = points,
-             declarations = prefix_rows @ declaration_rows};
-          TheoryActions.touch_dir directory
+             declarations = rows};
+          TheoryActions.touch_dir directory;
+          rows
         end
+      val declarations = CheckpointStorage.with_store_family_lease store family
+        (fn () => new_generation slot generation (fn () => publish (read slot)))
     in
-      CheckpointStorage.with_store_family_lease store family
-        (fn () => ignore (new_generation slot generation (fn () => publish (read slot))))
+      Option.app (trace_declarations generation) declarations
     end
 end
 

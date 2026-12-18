@@ -692,6 +692,7 @@ def _start_action(
     heap_mb = effective_max_heap(args, max_heap_mb) or args.max_heap or DEFAULT_MAX_HEAP_MB
     stepped = time.monotonic()
     env = exec_action_env(version=version, discovery_config=releases.discovery_config)
+    env["HOLBUILD_REMOTE_PREPARATION_TRACE"] = claim.attempt_token
     if release >= MIN_PROBE_LEASE_RELEASE:
         env["HOLBUILD_PROBE_LEASE"] = claim.attempt_token
     else:
@@ -944,16 +945,19 @@ def _late_result(
 def wait_for_memory(
     directory: str, charge: int, drain: Drain | None = None, *, while_waiting: Callable[[], None] | None = None,
     check_memory: telemetry.CheckMemory | None = None,
-) -> None:
+) -> HostMemory | None:
     """Wait for local HOL admission. exec-action still reserves the charge itself."""
     logged = False
     called = 0.0
-    if drain is not None and drain.stop.is_set():
-        return
-    def shortfall() -> str | None:
-        return HostMemory.read(directory).shortfall(charge) if check_memory is None else check_memory.shortfall()
-
-    while (why := shortfall()) is not None:
+    while drain is None or not drain.stop.is_set():
+        if check_memory is None:
+            sample = HostMemory.read(directory)
+            why = sample.shortfall(charge)
+        else:
+            sample = None
+            why = check_memory.shortfall()
+        if why is None:
+            return sample
         if not logged:
             print(f"waiting for memory before claiming: {why}", file=sys.stderr, flush=True)
             logged = True
@@ -964,6 +968,7 @@ def wait_for_memory(
             time.sleep(MEMORY_POLL_SECONDS)
         elif drain.stop.wait(MEMORY_POLL_SECONDS):
             break
+    return None
 
 
 def disk_shortfall() -> str | None:
